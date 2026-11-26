@@ -3189,4 +3189,284 @@ describe("Session Driver", () => {
       }
     }
   });
+
+  it("defers continuation_result wakeups while an execution is in flight and clears stale continuation wakeups once signals are drained", async () => {
+    const cases = [
+      {
+        label: "event wakeup draining continuation signals clears pendingContinuationWakeup so no phantom run fires",
+        runningIdsAfter: ["exec_new_1"],
+        flushStartsEventRun: true,
+        expectContinuationRunWhileBusy: false,
+        expectContinuationRunAfterIdle: false,
+      },
+      {
+        label: "continuation signal arriving mid-run defers while new execution runs, then fires once idle if still undrained",
+        runningIdsAfter: ["exec_new_2"],
+        flushStartsEventRun: false,
+        expectContinuationRunWhileBusy: false,
+        expectContinuationRunAfterIdle: true,
+      },
+    ] as const;
+
+    for (const tc of cases) {
+      let now = 10_000;
+      let runningIds: string[] = [];
+      let pendingEvents = 0;
+      let continuationListener: ((sessionKey: string) => void) | undefined;
+      let observerListener: ((event: { kind: string; payload?: unknown }) => void) | undefined;
+      const queuedSignals: Array<{ id: string; kind: "event"; source: string; summary: string; createdAt: number }> = [];
+      const triggers: unknown[] = [];
+
+      const driver = createSessionDriver({
+        service: {
+          get: async () => ({
+            sessionKey: "s-cont",
+            phase: "running",
+            briefDelivered: true,
+            lastRunEndedAt: now,
+            offlineIntervals: [],
+          }),
+          spec: async () => ({
+            limits: { maxRunsPerHour: 100 },
+            driver: { idleHeartbeatSeconds: 60, maxIdleHeartbeatSeconds: 120 },
+          }),
+          continuationState: () => ({ inFlight: null, queued: null }),
+          subscribeContinuationTriggers: (_sk: string, cb: (sessionKey: string) => void) => {
+            continuationListener = cb;
+            return () => {
+              continuationListener = undefined;
+            };
+          },
+          openingRunInput: async () => null,
+          markOpeningDelivered: async () => undefined,
+          recordRunFinished: async () => undefined,
+          subscribeReflexTriggers: () => () => undefined,
+          adapterHealth: () => ({ state: "ready", observedAt: now }),
+          flushLearning: async () => undefined,
+          driverPort: async () => ({
+            sessionId: "ses_cont",
+            observer: {
+              subscribe: (cb: (event: { kind: string; payload?: unknown }) => void) => {
+                observerListener = cb;
+                return () => {
+                  observerListener = undefined;
+                };
+              },
+              history: () => [],
+            },
+            runtime: {
+              getSessionStatus: async () => ({
+                openExecutionIds: runningIds,
+                runningExecutionIds: runningIds,
+              }),
+              getPendingEventCount: async () => pendingEvents,
+              processPendingEvents: async () => {
+                if (pendingEvents > 0) {
+                  pendingEvents = 0;
+                  queuedSignals.splice(0);
+                  observerListener?.({ kind: "wakeup_run_accepted" });
+                  triggers.push({ type: "event" });
+                  runningIds = [...tc.runningIdsAfter];
+                  observerListener?.({
+                    kind: "wakeup_run_finished",
+                    payload: { result: { runId: "run_ev", status: "completed", endReason: "final_response" } },
+                  });
+                  return { wakeup: { started: true } };
+                }
+                return { wakeup: { started: false } };
+              },
+              run: async (input: { readonly trigger: unknown }) => {
+                triggers.push(input.trigger);
+                return {
+                  runId: `run_${triggers.length}`,
+                  status: "completed",
+                  endReason: "final_response",
+                };
+              },
+            },
+            drainSignals: () => queuedSignals.splice(0),
+          }),
+        } as never,
+        wakeups: {
+          read: async () => null,
+          clear: async () => undefined,
+          schedule: async () => undefined,
+          subscribe: () => () => undefined,
+        } as never,
+        clock: () => now,
+        timer: { schedule: () => () => undefined },
+      });
+
+      try {
+        await driver.start("s-cont");
+        triggers.length = 0;
+
+        // Simulate continuation completing just before/during another run starting a new long execution.
+        queuedSignals.push({
+          id: "continuation:terminal:queued_1:6",
+          kind: "event",
+          source: "continuation_result",
+          summary: "done",
+          createdAt: now,
+        });
+        pendingEvents = tc.flushStartsEventRun ? 1 : 0;
+        runningIds = tc.flushStartsEventRun ? [] : [...tc.runningIdsAfter];
+        continuationListener?.("s-cont");
+        await driver.tick("s-cont");
+        await driver.tick("s-cont");
+
+        const contRunsWhileBusy = triggers.filter(
+          (t) =>
+            typeof t === "object" &&
+            t !== null &&
+            (t as { reason?: string }).reason === "continuation_result"
+        );
+        assert.equal(
+          contRunsWhileBusy.length > 0,
+          tc.expectContinuationRunWhileBusy,
+          `${tc.label} (while execution is in flight)`
+        );
+
+        // Once the active execution finishes without an event wakeup, check idle behavior.
+        runningIds = [];
+        now += 1_000;
+        await driver.tick("s-cont");
+        const contRunsAfterIdle = triggers.filter(
+          (t) =>
+            typeof t === "object" &&
+            t !== null &&
+            (t as { reason?: string }).reason === "continuation_result"
+        );
+        assert.equal(
+          contRunsAfterIdle.length > 0,
+          tc.expectContinuationRunAfterIdle,
+          `${tc.label} (after execution becomes idle)`
+        );
+      } finally {
+        await driver.stop("s-cont");
+      }
+    }
+
+    // Also verify runOnce failure/race recovery:
+    // 1) Consecutive runtime.run failures (1st with serviceSignals, 2nd with empty
+    //    serviceSignals) preserve pendingContinuationWakeup from state.pendingSignals.
+    // 2) recordRunFinished throwing after runtime.run already succeeded does NOT
+    //    re-queue already-delivered continuation signals or re-arm pendingContinuationWakeup.
+    let now = 20_000;
+    let runThrowsRemaining = 2;
+    let throwOnRecordFinished = false;
+    let continuationListener: ((sessionKey: string) => void) | undefined;
+    const queuedSignals: Array<{ id: string; kind: "event"; source: string; summary: string; createdAt: number }> = [];
+    const deliveredSignalBatches: string[][] = [];
+
+    const recoveryDriver = createSessionDriver({
+      service: {
+        get: async () => ({
+          sessionKey: "s-cont-err",
+          phase: "running",
+          briefDelivered: true,
+          lastRunEndedAt: now,
+          offlineIntervals: [],
+        }),
+        spec: async () => ({
+          limits: { maxRunsPerHour: 100 },
+          driver: { idleHeartbeatSeconds: 60, maxIdleHeartbeatSeconds: 120 },
+        }),
+        continuationState: () => ({ inFlight: null, queued: null }),
+        subscribeContinuationTriggers: (_sk: string, cb: (sessionKey: string) => void) => {
+          continuationListener = cb;
+          return () => {
+            continuationListener = undefined;
+          };
+        },
+        openingRunInput: async () => null,
+        markOpeningDelivered: async () => undefined,
+        recordRunFinished: async () => {
+          if (throwOnRecordFinished) {
+            throw new Error("recordRunFinished persist failure");
+          }
+        },
+        subscribeReflexTriggers: () => () => undefined,
+        adapterHealth: () => ({ state: "ready", observedAt: now }),
+        flushLearning: async () => undefined,
+        driverPort: async () => ({
+          sessionId: "ses_cont_err",
+          observer: { subscribe: () => () => undefined, history: () => [] },
+          runtime: {
+            getSessionStatus: async () => ({ openExecutionIds: [], runningExecutionIds: [] }),
+            getPendingEventCount: async () => 0,
+            processPendingEvents: async () => ({ wakeup: { started: false } }),
+            run: async (input: { readonly signals?: readonly { readonly id: string }[] }) => {
+              if (runThrowsRemaining > 0) {
+                runThrowsRemaining -= 1;
+                throw new Error("session ses_cont_err already has an active run");
+              }
+              deliveredSignalBatches.push((input.signals ?? []).map((s) => s.id));
+              return { runId: "run_recovered", status: "completed", endReason: "final_response" };
+            },
+          },
+          drainSignals: () => queuedSignals.splice(0),
+        }),
+      } as never,
+      wakeups: {
+        read: async () => null,
+        clear: async () => undefined,
+        schedule: async () => undefined,
+        subscribe: () => () => undefined,
+      } as never,
+      clock: () => now,
+      timer: { schedule: () => () => undefined },
+    });
+
+    try {
+      await recoveryDriver.start("s-cont-err");
+      deliveredSignalBatches.length = 0;
+
+      queuedSignals.push({
+        id: "continuation:terminal:queued_err:1",
+        kind: "event",
+        source: "continuation_result",
+        summary: "done",
+        createdAt: now,
+      });
+      continuationListener?.("s-cont-err");
+      // Tick 1 (scheduled on tickChain by continuationListener): drainSignals returns signal, runtime.run races -> pushed to pendingSignals.
+      // Tick 2 (chained below): drainSignals returns [], runtime.run races again -> pendingSignals still keeps pendingContinuationWakeup = true.
+      await recoveryDriver.tick("s-cont-err");
+      assert.equal(deliveredSignalBatches.length, 0);
+      // Tick 3: runtime.run succeeds and receives the preserved continuation_result signal once.
+      await recoveryDriver.tick("s-cont-err");
+      assert.deepEqual(deliveredSignalBatches, [["continuation:terminal:queued_err:1"]]);
+
+      // Now verify recordRunFinished throwing after runtime.run succeeds does NOT re-arm continuation wakeup.
+      throwOnRecordFinished = true;
+      queuedSignals.push({
+        id: "continuation:terminal:queued_err:2",
+        kind: "event",
+        source: "continuation_result",
+        summary: "done-2",
+        createdAt: now + 100,
+      });
+      continuationListener?.("s-cont-err");
+      await recoveryDriver.tick("s-cont-err");
+      assert.equal(
+        recoveryDriver.status("s-cont-err")?.lastError,
+        "recordRunFinished persist failure"
+      );
+      assert.deepEqual(deliveredSignalBatches, [
+        ["continuation:terminal:queued_err:1"],
+        ["continuation:terminal:queued_err:2"],
+      ]);
+      throwOnRecordFinished = false;
+      now += 1_000;
+      await recoveryDriver.tick("s-cont-err");
+      assert.equal(
+        deliveredSignalBatches.length,
+        2,
+        "already-delivered continuation signal must not replay after recordRunFinished throws"
+      );
+    } finally {
+      await recoveryDriver.stop("s-cont-err");
+    }
+  });
 });

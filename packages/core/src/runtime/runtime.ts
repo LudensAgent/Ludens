@@ -4601,6 +4601,7 @@ export function createMindRuntimeInst(
     "no_active_execution",
     "duplicate_wakeup_in_turn",
     "execution_in_progress",
+    "resource_busy",
   ]);
   let redundantPollRunId: string | null = null;
   let consecutiveRedundantPollBatches = 0;
@@ -4623,8 +4624,9 @@ export function createMindRuntimeInst(
     afterToolBatchCommitted: ({ runId, results }) => {
       // If the Agent ignores a no-progress guard error (redundant
       // skill__status/skill__result poll, repeated skill__queue_next
-      // no_active_execution, or repeated session__schedule_wakeup
-      // duplicate_wakeup_in_turn/execution_in_progress) and loops exclusively
+      // no_active_execution, repeated session__schedule_wakeup
+      // duplicate_wakeup_in_turn/execution_in_progress, or repeated mutating
+      // skill__execute/skill__sequence resource_busy) and loops exclusively
       // on those errors a second consecutive time in the same Run, yield the
       // turn cleanly so it stops spinning instead of burning tool calls.
       const pureNoProgressGuard =

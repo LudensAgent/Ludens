@@ -5603,4 +5603,249 @@ describe("SessionService", () => {
     });
   });
 
+  it("closes open offline and paused intervals across restart, stop, resume, and restore transitions", async (t) => {
+    const cases: readonly {
+      readonly name: string;
+      readonly run: () => Promise<void>;
+    }[] = [
+      {
+        name: "degraded -> stop -> start closes open offline interval and emits offline fact",
+        run: async () => {
+          const fx = await fixture();
+          try {
+            await createAndStart(fx);
+            fx.now.value = 2_000;
+            await fx.service.checkHealth("session-1");
+            const host = fx.hosts[0] as GameAdapterHost & {
+              shutdown(): Promise<void>;
+            };
+            await host.shutdown();
+            fx.now.value = 3_000;
+            const degraded = await fx.service.checkHealth("session-1");
+            assert.deepEqual(degraded.offlineIntervals, [{ from: 2_000 }]);
+
+            fx.now.value = 3_500;
+            const stopped = await fx.service.stop("session-1");
+            assert.equal(stopped.phase, "stopped");
+            assert.deepEqual(stopped.offlineIntervals, [{ from: 2_000 }]);
+
+            fx.now.value = 5_000;
+            const restarted = await fx.service.start("session-1");
+            assert.equal(restarted.phase, "running");
+            assert.deepEqual(restarted.offlineIntervals, [
+              { from: 2_000, to: 5_000 },
+            ]);
+            const signals = fx.service.drainSignals("session-1");
+            assert.equal(signals.length, 1);
+            assert.equal(signals[0]?.source, "session_offline");
+            assert.match(signals[0]?.summary ?? "", /"fact":"session_not_observing"/);
+          } finally {
+            await fx.cleanup();
+          }
+        },
+      },
+      {
+        name: "failed with open offline interval -> start closes it without leaving trailing open entry",
+        run: async () => {
+          const fx = await fixture();
+          try {
+            await seedProfile(fx);
+            await fx.specs.create(spec(), {
+              profileId: "alpha",
+              memoryScope: "per_world",
+              revision: 1,
+            });
+            await fx.states.create({
+              sessionKey: "session-1",
+              phase: "failed",
+              profileId: "alpha",
+              profileRevision: 1,
+              packageId: PACKAGE_ID,
+              worldKey: "world-1",
+              memoryPartition: {
+                kind: "world",
+                profileId: "alpha",
+                worldKey: "world-1",
+              },
+              world: {
+                worldKey: "world-1",
+                worldId: "world-1",
+                generation: "gen-1",
+              },
+              createdAt: 1_000,
+              updatedAt: 2_000,
+              lastObservedAt: 1_800,
+              pausedIntervals: [],
+              offlineIntervals: [{ from: 1_800 }],
+              briefDelivered: true,
+            });
+            fx.now.value = 4_000;
+            const running = await fx.service.start("session-1");
+            assert.equal(running.phase, "running");
+            assert.deepEqual(running.offlineIntervals, [
+              { from: 1_800, to: 4_000 },
+            ]);
+          } finally {
+            await fx.cleanup();
+          }
+        },
+      },
+      {
+        name: "paused -> stop -> start closes paused interval and leaves no open intervals",
+        run: async () => {
+          const fx = await fixture();
+          try {
+            await createAndStart(fx);
+            fx.now.value = 2_000;
+            const paused = await fx.service.pause("session-1");
+            assert.deepEqual(paused.pausedIntervals, [{ from: 2_000 }]);
+
+            fx.now.value = 3_500;
+            const stopped = await fx.service.stop("session-1");
+            assert.equal(stopped.phase, "stopped");
+            assert.deepEqual(stopped.pausedIntervals, [
+              { from: 2_000, to: 3_500 },
+            ]);
+
+            fx.now.value = 5_000;
+            const restarted = await fx.service.start("session-1");
+            assert.equal(restarted.phase, "running");
+            assert.deepEqual(restarted.pausedIntervals, [
+              { from: 2_000, to: 3_500 },
+            ]);
+            assert.equal(
+              restarted.offlineIntervals.some((iv) => iv.to === undefined),
+              false
+            );
+          } finally {
+            await fx.cleanup();
+          }
+        },
+      },
+      {
+        name: "degraded -> pause -> resume closes existing open offline interval instead of appending behind it",
+        run: async () => {
+          const fx = await fixture();
+          try {
+            await createAndStart(fx);
+            fx.now.value = 2_000;
+            await fx.service.checkHealth("session-1");
+            const host = fx.hosts[0] as GameAdapterHost & {
+              shutdown(): Promise<void>;
+              reconnect(): void;
+            };
+            await host.shutdown();
+            fx.now.value = 3_000;
+            const degraded = await fx.service.checkHealth("session-1");
+            assert.deepEqual(degraded.offlineIntervals, [{ from: 2_000 }]);
+
+            fx.now.value = 3_500;
+            await fx.service.pause("session-1");
+            host.reconnect();
+            fx.now.value = 5_000;
+            const resumed = await fx.service.resume("session-1");
+            assert.equal(resumed.phase, "running");
+            assert.deepEqual(resumed.offlineIntervals, [
+              { from: 2_000, to: 5_000 },
+            ]);
+            assert.deepEqual(resumed.pausedIntervals, [
+              { from: 3_500, to: 5_000 },
+            ]);
+          } finally {
+            await fx.cleanup();
+          }
+        },
+      },
+      {
+        name: "degraded -> close -> restore closes existing open offline interval instead of appending behind it",
+        run: async () => {
+          const fx = await fixture();
+          try {
+            await createAndStart(fx);
+            fx.now.value = 2_000;
+            await fx.service.checkHealth("session-1");
+            const host = fx.hosts[0] as GameAdapterHost & {
+              shutdown(): Promise<void>;
+            };
+            await host.shutdown();
+            fx.now.value = 3_000;
+            const degraded = await fx.service.checkHealth("session-1");
+            assert.deepEqual(degraded.offlineIntervals, [{ from: 2_000 }]);
+
+            await fx.service.close();
+            fx.now.value = 6_000;
+            const next = fx.newService();
+            fx.service = next;
+            const restored = await next.restore("session-1");
+            assert.equal(restored.phase, "running");
+            assert.deepEqual(restored.offlineIntervals, [
+              { from: 2_000, to: 6_000 },
+            ]);
+          } finally {
+            await fx.cleanup();
+          }
+        },
+      },
+      {
+        name: "non-trailing legacy open offline interval and non-monotonic clock are closed safely with to >= from",
+        run: async () => {
+          const fx = await fixture();
+          try {
+            await seedProfile(fx);
+            await fx.specs.create(spec(), {
+              profileId: "alpha",
+              memoryScope: "per_world",
+              revision: 1,
+            });
+            await fx.states.create({
+              sessionKey: "session-1",
+              phase: "stopped",
+              profileId: "alpha",
+              profileRevision: 1,
+              packageId: PACKAGE_ID,
+              worldKey: "world-1",
+              memoryPartition: {
+                kind: "world",
+                profileId: "alpha",
+                worldKey: "world-1",
+              },
+              world: {
+                worldKey: "world-1",
+                worldId: "world-1",
+                generation: "gen-1",
+              },
+              createdAt: 1_000,
+              updatedAt: 5_000,
+              lastObservedAt: 5_000,
+              pausedIntervals: [{ from: 6_000 }],
+              offlineIntervals: [
+                { from: 1_500 },
+                { from: 2_000, to: 2_500 },
+                { from: 6_000 },
+              ],
+              briefDelivered: true,
+            });
+            fx.now.value = 5_500;
+            const running = await fx.service.start("session-1");
+            assert.equal(running.phase, "running");
+            assert.deepEqual(running.offlineIntervals, [
+              { from: 1_500, to: 5_500 },
+              { from: 2_000, to: 2_500 },
+              { from: 6_000, to: 6_000 },
+            ]);
+            assert.deepEqual(running.pausedIntervals, [
+              { from: 6_000, to: 6_000 },
+            ]);
+          } finally {
+            await fx.cleanup();
+          }
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      await t.test(testCase.name, testCase.run);
+    }
+  });
+
 });

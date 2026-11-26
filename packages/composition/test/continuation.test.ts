@@ -64,6 +64,10 @@ describe("continuation queue and skill__queue_next", () => {
       TOOL_CTX
     );
     assert.equal(staged.status, "completed");
+    assert.match(
+      staged.content,
+      /Mutating skill__execute and skill__sequence calls are busy while the active execution is still running \(read-only Skills remain available\)/
+    );
     assert.equal(queue.peek("s1")?.scopeEpoch, "epoch-1");
     assert.equal(queue.peek("s1")?.note, "continue north");
 
@@ -100,6 +104,10 @@ describe("continuation queue and skill__queue_next", () => {
     assert.equal(result.status, "completed");
     assert.equal(result.externalExecutionId, undefined);
     assert.match(result.content, /queued_ses_1_next_1/);
+    assert.match(
+      result.content,
+      /Mutating skill__execute and skill__sequence calls are now busy while queued_ses_1_next_1 runs \(read-only Skills remain available\)/
+    );
     assert.equal(dispatched.length, 1);
     assert.equal(queue.peek("s1"), null);
 

@@ -57,6 +57,23 @@ function formatSkillLabel(ref: SkillRef): string {
   return `${ref.namespace}/${ref.skillId}@${ref.version}`;
 }
 
+function isReadOnlyClosure(
+  description: FixedExecutionDescription,
+  env: TrustedResolveEnvironment,
+): boolean {
+  const baseNodes = description.nodes.filter((node) => node.kind === "base");
+  return (
+    baseNodes.length > 0 &&
+    baseNodes.every(
+      (node) =>
+        env.bindings.find(
+          (binding) =>
+            binding.bindingKey === node.base.implementation.bindingKey,
+        )?.readOnly === true,
+    )
+  );
+}
+
 /**
  * The first diagnostic that explains why resolution failed (preferring input
  * or sequence-step input errors, then falling back to the first diagnostic).
@@ -399,6 +416,27 @@ export function createSkillExecutionTools(
       ref,
     });
     const { description, inputSignature } = await describe(env);
+    if (!isReadOnlyClosure(description, env)) {
+      const inFlight = options.getActiveContinuation?.() ?? null;
+      if (inFlight !== null) {
+        throw new ExecutionError(
+          "resource_busy",
+          `your staged continuation ${inFlight.executionId} (${inFlight.skillLabel}) is already running in flight; wait for its automatic completion notification (do not poll ${SKILL_STATUS_TOOL_NAME} or schedule a wakeup merely to wait), or cancel it first with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${inFlight.executionId}" })`,
+        );
+      }
+      const active = (await options.getActiveExecution?.()) ?? null;
+      if (active !== null) {
+        const label = active.label === undefined ? "" : ` (${active.label})`;
+        const queueHint =
+          options.queueNextToolName === undefined
+            ? ""
+            : `, stage the follow-up with ${options.queueNextToolName}`;
+        throw new ExecutionError(
+          "resource_busy",
+          `execution ${active.executionId}${label} is already running in flight; wait for its automatic completion notification (do not poll ${SKILL_STATUS_TOOL_NAME} or schedule a wakeup merely to wait)${queueHint}, or cancel it first with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${active.executionId}" })`,
+        );
+      }
+    }
     let environment;
     try {
       environment = await options.adapter.getEnvironment(signal);
@@ -485,25 +523,6 @@ export function createSkillExecutionTools(
     }>,
   ): Pick<ExecutionRuntime, "start" | "getStatus"> => ({
     async start(request, access, signal) {
-      const inFlight = options.getActiveContinuation?.() ?? null;
-      if (inFlight !== null) {
-        throw new ExecutionError(
-          "resource_busy",
-          `your staged continuation ${inFlight.executionId} (${inFlight.skillLabel}) is already running in flight; wait for its automatic completion notification (do not poll ${SKILL_STATUS_TOOL_NAME} or schedule a wakeup merely to wait), or cancel it first with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${inFlight.executionId}" })`,
-        );
-      }
-      const active = (await options.getActiveExecution?.()) ?? null;
-      if (active !== null) {
-        const label = active.label === undefined ? "" : ` (${active.label})`;
-        const queueHint =
-          options.queueNextToolName === undefined
-            ? ""
-            : `, stage the follow-up with ${options.queueNextToolName}`;
-        throw new ExecutionError(
-          "resource_busy",
-          `execution ${active.executionId}${label} is already running in flight; wait for its automatic completion notification (do not poll ${SKILL_STATUS_TOOL_NAME} or schedule a wakeup merely to wait)${queueHint}, or cancel it first with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${active.executionId}" })`,
-        );
-      }
       const prepared = await prepare(request, signal);
       return options.execution.start(
         {

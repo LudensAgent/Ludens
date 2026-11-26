@@ -1636,6 +1636,14 @@ test("repeated consecutive no-progress guard batches end the Run cleanly while a
       metadata: { errorCode: "execution_in_progress" },
     }),
   });
+  const resourceBusyExecuteTool = testTool({
+    name: "skill__execute",
+    handler: async () => ({
+      status: "failed" as const,
+      content: "execution exec_live_1 is already running in flight",
+      metadata: { errorCode: "resource_busy" },
+    }),
+  });
   const pivotTool = testTool({
     name: "context__workspace",
     handler: async () => ({
@@ -1668,6 +1676,9 @@ test("repeated consecutive no-progress guard batches end the Run cleanly while a
     // Run 7: mixed ping-pong (redundant_status_poll -> duplicate_wakeup_in_turn) -> yields immediately
     toolResponse([{ id: "m1", name: "skill__status", arguments: {} }]),
     toolResponse([{ id: "m2", name: "session__schedule_wakeup", arguments: {} }]),
+    // Run 8: resource_busy #1 -> resource_busy #2 -> yields immediately
+    toolResponse([{ id: "b1", name: "skill__execute", arguments: {} }]),
+    toolResponse([{ id: "b2", name: "skill__execute", arguments: {} }]),
     textResponse("never reached"),
   ]);
 
@@ -1687,6 +1698,7 @@ test("repeated consecutive no-progress guard batches end the Run cleanly while a
         queueNextTool,
         dupWakeupTool,
         activeExecWakeupTool,
+        resourceBusyExecuteTool,
         pivotTool,
       ],
     },
@@ -1712,6 +1724,7 @@ test("repeated consecutive no-progress guard batches end the Run cleanly while a
     ["duplicate_wakeup_in_turn loop", 12],
     ["execution_in_progress loop", 14],
     ["mixed redundant_status_poll + duplicate_wakeup_in_turn ping-pong", 16],
+    ["resource_busy loop", 18],
   ] as const;
 
   for (const [label, expectedRequests] of cases) {
