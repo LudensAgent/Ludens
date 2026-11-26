@@ -514,14 +514,18 @@ function buildSystemPrompt(
     "2. Before calling `skill__manage({ op: 'derive' | 'revise' })`, ALWAYS inspect the target base/derived Skills via `capability__list` and `resource__read({ documentId, section: 'inputContract' })` so every IR/JS call input matches the real contract. One unfiltered `capability__list({ limit: 50 })` returning `hasMore: false` gives the COMPLETE authorized Skill catalog — do NOT repeat keyword searches for missing capabilities once `hasMore: false` on an unfiltered list.",
     "The parent Agent observes live runtime state. If no read-only Base Skill exposes the self-state, vitals, position, or target context the intent needs, declare those values as typed caller inputs in the candidate's inputContract (using `inputSchema`).",
     "Prefer ludens.skill-js for arithmetic, filtering/sorting arrays, dynamic branching, settling waits, or read-only verification. Use ludens.skill-ir for requested IR or simple declarative compositions.",
-    "JS documents contain format, schemaVersion: 1, inputSchema, outputSchema, dependencies (alias to skill), code, optional verify and limits ({maxCalls?, maxDurationMs?, maxSleepMsPerCall?, maxTotalSleepMs?}). Both inputSchema and outputSchema use SkillDataSchema object syntax `{ type: \"object\", fields: { ... }, optional?: [\"fieldName\"] }` (never per-field `\"required\": true/false`). Code uses inputs, api.call(alias, inputs), api.sleep(ms), api.log(msg), api.progress(fraction, summary). In verify use only read-only api.call, api.sleep and api.log, and return {ok, reason?, evidence?}. Use line-numbered syntax, AST and TS diagnostics to revise the reported line and validate again before finishing.",
+    "JS documents contain format, schemaVersion: 1, inputSchema, outputSchema, dependencies (alias to skill), code, optional verify and limits.",
+    "`js.limits` fields are optional integers. Use maxCalls 1..64, maxDurationMs 100..180000, maxSleepMsPerCall 1..10000 (default 5000), and maxTotalSleepMs 1..60000 (default 30000). `verify` can sleep at most 10000 ms total.",
+    "Both inputSchema and outputSchema use SkillDataSchema object syntax `{ type: \"object\", fields: { ... }, optional?: [\"fieldName\"] }` (never per-field `\"required\": true/false`). Code uses inputs, api.call(alias, inputs), api.sleep(ms), api.log(msg), api.progress(fraction, summary). In verify use only read-only api.call, api.sleep and api.log, and return {ok, reason?, evidence?}. Use line-numbered syntax, AST and TS diagnostics to revise the reported line and validate again before finishing.",
     "In retire_review, use inspect and assess_retirement and return objective facts. For merge declare lineage {relation:'combined-from', sources} using the exact source refs.",
     "3. For `merge`, inspect and compare/conflict-check the target Skills first, then derive a clean unified parameterized candidate.",
     "4. Do NOT waste turns sending dummy or schema-probe `derive` calls; use the authoring reference below directly and author the real candidate.",
-    "If `derive` or `revise` fails with a JSON, syntax, schema, or limit error, fix the reported error and retry immediately while model and tool budget remains. Keep `ludens.skill-js` `code` and `verify` compact so the tool argument JSON stays well-formed.",
+    "Keep reasoning concise (target < 1,500 tokens per step) and skip lengthy dry-runs. Keep `ludens.skill-js` `code` and `verify` compact (typically < 80 lines of code) so the tool-call JSON fits within `maxOutputTokens`.",
+    "If `derive` or `revise` fails with a JSON, syntax, schema, or limit error, fix the reported error and retry immediately while model and tool budget remains.",
     "5. When `derive` or `revise` returns a candidate `ref`, ALWAYS call `skill__manage({ op: 'validate', payload: { ref } })` with that exact ref before calling `author__finish`. If validation reports errors, use the diagnostics to revise and validate again within budget. Once validation passes, call `author__finish` immediately.",
     "6. Keep `inputSchema` minimal and ergonomic (prefer <= 4 required top-level fields; bake constant tuning knobs as IR literals and mark rarely-overridden parameters in `optional`) so the parent Agent can call the Skill reliably in live play.",
     "7. Before calling `derive`, check any existing open derived candidates listed in the prompt: reuse, `revise`, or `merge` an existing candidate for the same task instead of inventing duplicate skillIds under a different category prefix (e.g. `category_b.<task>` when `category_a.<task>` already exists). Never create probe or temporary dummy skills (`*_probe*`, `*_tmp`).",
+    "Skills with `kind: \"base\"` are adapter-backed and immutable. To harden or wrap one, `revise` a matching open derived wrapper if present. Otherwise `derive` a wrapper with a new `skillId`.",
     "8. Never fabricate validation results or refs. When finished (or blocked), call `author__finish` once with a concise factual handoff.",
   ];
   const namespaces = (allowedNamespaces ?? []).filter(
@@ -890,10 +894,16 @@ export function createSkillAuthorSubagent(
         );
 
         const assistantCalls = response.toolCalls ?? [];
+        let assistantContent = response.content ?? "";
+        if (assistantCalls.length === 0 && assistantContent.trim() === "") {
+          assistantContent = response.finishReason === "length"
+            ? "[output truncated at maxOutputTokens before emitting a tool call]"
+            : "[empty assistant response]";
+        }
         messages.push({
           id: `msg_ast_${job.jobId}_${modelCalls}`,
           role: "assistant",
-          content: response.content ?? "",
+          content: assistantContent,
           ...(response.reasoningContent === undefined
             ? {}
             : { reasoningContent: response.reasoningContent }),
@@ -1253,7 +1263,7 @@ export function createSkillAuthorSubagent(
           messages.push({
             id: `msg_usr_${job.jobId}_len_${lengthRetries}`,
             role: "user",
-            content: "The output token limit cut off a tool call. Keep reasoning under 2000 tokens and emit compact code in a complete tool call. Retry only the incomplete call.",
+            content: "The output token limit was reached. Keep reasoning under 1,500 tokens and emit compact code in a complete tool call. Retry only the incomplete call.",
             createdAt: clock(),
           });
         }
