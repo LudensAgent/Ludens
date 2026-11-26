@@ -951,6 +951,14 @@ describe("createSkillAuthorSubagent", () => {
     );
     assert.equal(done.status, "completed");
     assert.match(systemPrompt, /Authorized Skill namespaces for this session: minecraft\.java/);
+    for (const [rule, pattern] of [
+      ["missing state getter", /no read-only Base Skill[^\n]*typed caller inputs[^\n]*inputContract/],
+      ["recoverable authoring errors", /If `derive` or `revise` fails with a JSON, syntax, schema, or limit error[^\n]*retry immediately[^\n]*budget/],
+      ["compact JS payload", /Keep `ludens\.skill-js` `code` and `verify` compact/],
+      ["validation round trip", /When `derive` or `revise` returns a candidate `ref`[^\n]*op: 'validate', payload: \{ ref \}[^\n]*before calling `author__finish`/],
+    ] as const) {
+      assert.match(systemPrompt, pattern, rule);
+    }
     assert.ok(
       systemPrompt.includes("limits ({maxCalls?, maxDurationMs?, maxSleepMsPerCall?, maxTotalSleepMs?})"),
       "the authoring prompt must list all four optional JS runtime limits",

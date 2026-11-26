@@ -641,14 +641,41 @@ export function createReflexTools(
     ...base,
     name: REFLEX_TOOL_NAMES.set,
     description:
-      "Register an Agent-authorized standing response executing one Skill when a matching game event arrives. Conditions support top-level signal fields (type, source, category, urgency, timestamp, coalesceKey, summary) and payload.<field> paths. Enforces expiry, cooldown, and maxTriggers; never chains or selects goals.",
+      "Register an Agent-authorized standing response that runs one Skill on an eligible match at event ingress without waiting for a model turn. Enforces expiry, cooldown, and maxTriggers, and never chains or selects goals.",
     parameters: {
       type: "object",
       properties: {
-        eventType: { type: "string" },
+        eventType: {
+          type: "string",
+          description:
+            "Exact game event type string observed in event signals (for example from trigger=game_event:<type>).",
+        },
         conditions: {
           type: "array",
-          items: { type: "object" },
+          maxItems: 8,
+          description:
+            "Array of 0-8 condition objects { field, op, value } matching top-level signal fields or payload.<path>.",
+          items: {
+            type: "object",
+            properties: {
+              field: {
+                type: "string",
+                description: `One of ${REFLEX_FIELDS.join(", ")} or a payload.<path> field.`,
+              },
+              op: { type: "string", enum: REFLEX_OPERATORS },
+              value: {
+                description:
+                  "String, number, or boolean for eq/ne, number for lt/gt, string array for in, boolean for exists.",
+                oneOf: [
+                  { type: "string" },
+                  { type: "number" },
+                  { type: "boolean" },
+                  { type: "array", items: { type: "string" } },
+                ],
+              },
+            },
+            required: ["field", "op", "value"],
+          },
         },
         skill: {
           description:
@@ -671,7 +698,7 @@ export function createReflexTools(
         inputs: {
           type: "object",
           description:
-            "Static values or { \"$event\": \"payload.<field>\" } bindings (skipped if absent).",
+            'Skill inputs with static values or { "$event": "payload.<field>" } bindings resolved from the triggering event (skipped if the bound field is absent).',
         },
         interruptActive: {
           type: "boolean",

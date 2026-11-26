@@ -392,7 +392,7 @@ export function learningContextSignals(
         ...evidence.slice(0, 3),
         opportunity.kind === "repeated_success_sequence"
           ? "Options: inspect (learning__opportunities read) / skill__sequence / skill__author / skill__manage"
-          : "Options: inspect (learning__opportunities read) / skill__author / skill__manage",
+          : "Options: inspect (learning__opportunities read) / skill__author / skill__manage / reflex__set",
       ].join(" | "),
       opportunity,
       references: evidence,
@@ -491,6 +491,11 @@ export function createLearningEventSource(
           jobId: job.jobId,
           mode: job.mode,
           status: job.status,
+          ...(job.status === "completed"
+            ? {}
+            : {
+                outcomeFact: "No validated candidate was delivered as a completed result. This job is insufficient evidence to mark a related learning opportunity addressed. You may retry skill__author with adjusted scope.",
+              }),
           ...(job.candidateRef === undefined
             ? {}
             : { candidateRef: job.candidateRef }),

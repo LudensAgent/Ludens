@@ -306,6 +306,51 @@ describe("reflex conditions", () => {
 });
 
 describe("reflex tools and engine", () => {
+  it("publishes the event source, condition schema and input bindings for standing orders", async () => {
+    await withDir(async (dataDir) => {
+      const [set] = createReflexTools({
+        store: createReflexStore({ dataDir }),
+        sessionKey: "session-1",
+      });
+      assert.match(set.description, /event ingress without waiting for a model turn/);
+      assert.match(set.description, /expiry, cooldown, and maxTriggers.*never chains/);
+      assert.partialDeepStrictEqual(set.parameters, {
+        properties: {
+          eventType: {
+            type: "string",
+            description:
+              "Exact game event type string observed in event signals (for example from trigger=game_event:<type>).",
+          },
+          conditions: {
+            type: "array",
+            maxItems: 8,
+            items: {
+              type: "object",
+              properties: {
+                field: { type: "string" },
+                op: { type: "string", enum: ["eq", "ne", "lt", "gt", "in", "exists"] },
+                value: {
+                  oneOf: [
+                    { type: "string" },
+                    { type: "number" },
+                    { type: "boolean" },
+                    { type: "array", items: { type: "string" } },
+                  ],
+                },
+              },
+              required: ["field", "op", "value"],
+            },
+          },
+          inputs: {
+            type: "object",
+            description:
+              'Skill inputs with static values or { "$event": "payload.<field>" } bindings resolved from the triggering event (skipped if the bound field is absent).',
+          },
+        },
+      });
+    });
+  });
+
   it("creates, lists and clears orders through the Agent tools", async () => {
     await withDir(async (dataDir) => {
       const store = createReflexStore({ dataDir });
