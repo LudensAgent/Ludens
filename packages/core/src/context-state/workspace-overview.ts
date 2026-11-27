@@ -87,6 +87,8 @@ export interface WorkspaceRuntimeFacts {
   readonly assetCounts?: ReadonlyMap<string, number>;
   /** Fresh adapter-reported carried quantities, with their report provenance preserved. */
   readonly reportedAssetCounts?: ReadonlyMap<string, number>;
+  /** Confirmed placed quantities from active reconciled spatial blueprints. Never inferred. */
+  readonly placedAssetCounts?: ReadonlyMap<string, number>;
   /** Last observed container quantities. Present access and contents are unverified. */
   readonly storageAssetCounts?: ReadonlyMap<string, number>;
   readonly currentPosition?: readonly [number, number, number];
@@ -382,14 +384,24 @@ function lookupAssetCount(
   return matches.length > 1 ? undefined : matches[0]?.[1] ?? 0;
 }
 
-/** Compares declared targets only with the current carried inventory, retaining its provenance. */
+function confirmedPlacedCount(facts: WorkspaceRuntimeFacts | undefined, resource: string): number {
+  const counts = facts?.placedAssetCounts;
+  return counts === undefined ? 0 : Math.max(0, lookupAssetCount(counts, resource) ?? 0);
+}
+
+/** Compares declared targets with carried and confirmed placed quantities, retaining their provenance. */
 export function workspaceCarriedNeeds(workspace: WorkingContext, facts?: WorkspaceRuntimeFacts) {
   const counts = facts?.assetCounts ?? facts?.reportedAssetCounts;
   if (counts === undefined || !workspace.needs?.length) return undefined;
   const reported = facts?.assetCounts === undefined;
   const shortfalls = workspace.needs.flatMap(({ resource, quantity }) => {
     const have = lookupAssetCount(counts, resource);
-    return have !== undefined && have < quantity ? [`${resource} short ${quantity - have}`] : [];
+    if (have === undefined) return [];
+    const placed = confirmedPlacedCount(facts, resource);
+    const short = quantity - have - placed;
+    return short > 0
+      ? [`${resource} short ${short}${placed > 0 ? ` (after ${placed} placed)` : ""}`]
+      : [];
   });
   const shortfallNote = shortfalls.length > 0
     ? `${reported ? "Reported" : "Observed"} carried shortfalls: ${shortfalls.join(", ")}.` : undefined;
@@ -647,20 +659,34 @@ export function renderWorkingContextOverview(
   }
   if (workspace.needs !== undefined && workspace.needs.length > 0) {
     const storageAssetCounts = runtimeFacts?.storageAssetCounts;
-    const basis = carried === undefined
-      ? (storageAssetCounts === undefined ? "budget only, not owned" : "remembered storage vs budget")
-      : storageAssetCounts === undefined
-        ? `${reported ? "reported" : "observed"} vs budget`
-        : `${reported ? "reported carried" : "carried"} and remembered storage vs budget`;
-    const formattedNeeds = workspace.needs.slice(0, 8).map(({ resource, quantity, note }) => {
+    const needs = workspace.needs.slice(0, 8).map((need) => ({
+      ...need,
+      placed: confirmedPlacedCount(runtimeFacts, need.resource),
+    }));
+    const sources = [
+      ...(carried === undefined ? [] : [reported ? "reported carried" : "carried"]),
+      ...(needs.some(({ placed }) => placed > 0) ? ["placed"] : []),
+      ...(storageAssetCounts === undefined ? [] : ["remembered storage"]),
+    ];
+    const basis = sources.length === 0 ? "budget only, not owned"
+      : sources.length === 1 && carried !== undefined ? `${reported ? "reported" : "observed"} vs budget`
+      : `${sources.join(" and ")} vs budget`;
+    const formattedNeeds = needs.map(({ resource, quantity, note, placed }) => {
       const suffix = note === undefined ? "" : ` (${note})`;
       const stored = storageAssetCounts === undefined ? 0 : lookupAssetCount(storageAssetCounts, resource);
+      const have = carried === undefined ? undefined : lookupAssetCount(carried, resource);
+      if (placed > 0) {
+        const storage = stored === 0 ? "" : ` + ${stored ?? "unknown"} remembered (unverified)`;
+        const remaining = quantity - placed - (have ?? 0) - (stored ?? 0);
+        const status = remaining <= 0 ? "met"
+          : have === undefined || stored === undefined ? "unknown" : `short ${remaining}`;
+        return `${resource} ${have ?? "unknown"} carried + ${placed} placed${storage} / ${quantity} [${status}]${suffix}`;
+      }
       if (carried === undefined) {
         return storageAssetCounts === undefined
           ? `${resource} x${quantity}${suffix}`
           : `${resource} ${stored ?? "unknown"} remembered (unverified) / ${quantity}${suffix}`;
       }
-      const have = lookupAssetCount(carried, resource);
       if (have === undefined) return `${resource} [carried quantity unknown for this resource ID] / ${quantity}${suffix}`;
       if (stored === undefined) return `${resource} ${have} carried / ${quantity} [storage quantity unknown]${suffix}`;
       if (stored === 0) {
