@@ -70,6 +70,8 @@ const MAX_MATCHED_COORDS_PER_MATERIAL = 6;
 const MAX_SUMMARY_MATERIALS = 16;
 const MAX_SUMMARY_COORDS_PER_MATERIAL = 3;
 const MAX_FLAT_PLATEAUS = 6;
+const MAX_OPEN_LAYERS = 6;
+const LOWER_ELEVATION_OFFSET = 6;
 
 interface ObservedMaterialGroup {
   readonly material: string;
@@ -147,9 +149,12 @@ function horizontalExtent(points: readonly Pick<OpenCell, "x" | "z">[]) {
   return { x: [minX, maxX], z: [minZ, maxZ] } as const;
 }
 
-function describeOpenCells(cells: OpenCell[], y: number, limit: number, spacing: number) {
+function compareOpenCells(a: OpenCell, b: OpenCell) {
+  return a.distSq - b.distSq || a.x - b.x || a.z - b.z;
+}
+
+function describeOpenCells(cells: readonly OpenCell[], y: number, limit: number, spacing: number) {
   const bounds = horizontalExtent(cells);
-  cells.sort((a, b) => a.distSq - b.distSq || a.x - b.x || a.z - b.z);
   const nearest: OpenCell[] = [];
   for (const cell of cells) {
     if (nearest.every((point) => (cell.x - point.x) ** 2 + (cell.z - point.z) ** 2 >= spacing ** 2)) {
@@ -171,6 +176,7 @@ function summarizeOpenFrontiers(
   const centerX = (min[0] + max[0]) / 2;
   const centerY = (min[1] + max[1]) / 2;
   const centerZ = (min[2] + max[2]) / 2;
+  const lowerMaxY = Math.floor(centerY) - LOWER_ELEVATION_OFFSET;
   const inWindow = (x: number, y: number, z: number) =>
     x >= min[0] && x <= max[0] && y >= min[1] && y <= max[1] && z >= min[2] && z <= max[2];
   const isUnknown = (x: number, y: number, z: number) =>
@@ -181,15 +187,18 @@ function summarizeOpenFrontiers(
     [0, 0, -1, "N"], [1, 0, 0, "E"], [0, 0, 1, "S"], [-1, 0, 0, "W"],
     [0, 1, 0, "UP"], [0, -1, 0, "DOWN"],
   ] as const;
-  const groups = new Map<string, {
+  interface FrontierGroup {
     count: number;
     minY: number;
     maxY: number;
     near: string;
     distSq: number;
     nearHorizontalGap: boolean;
-  }>();
+  }
+  const groups = new Map<string, FrontierGroup>();
+  const lowerGroups = new Map<string, FrontierGroup>();
   for (const [y, cells] of emptyByY) {
+    const layerGroups = y <= lowerMaxY ? [groups, lowerGroups] : [groups];
     for (const { x, z } of cells) {
       if (!inWindow(x, y, z)) continue;
       const face = faces.find(([dx, dy, dz]) => isUnknown(x + dx, y + dy, z + dz));
@@ -201,29 +210,42 @@ function summarizeOpenFrontiers(
         : bearings[(Math.round(Math.atan2(dx, -dz) / (Math.PI / 4)) + 8) % 8]!;
       const distSq = dx * dx + (y - centerY) ** 2 + dz * dz;
       const horizontal = face[1] === 0;
-      const group = groups.get(bearing) ?? {
-        count: 0, minY: y, maxY: y, near: "", distSq: Infinity, nearHorizontalGap: false,
-      };
-      group.count += 1;
-      group.minY = Math.min(group.minY, y);
-      group.maxY = Math.max(group.maxY, y);
-      if (distSq < group.distSq || (distSq === group.distSq && horizontal && !group.nearHorizontalGap)) {
-        group.near = `(${x},${y},${z})`;
-        group.distSq = distSq;
-        group.nearHorizontalGap = horizontal;
+      for (const layerGroup of layerGroups) {
+        const group = layerGroup.get(bearing) ?? {
+          count: 0, minY: y, maxY: y, near: "", distSq: Infinity, nearHorizontalGap: false,
+        };
+        group.count += 1;
+        group.minY = Math.min(group.minY, y);
+        group.maxY = Math.max(group.maxY, y);
+        if (distSq < group.distSq || (distSq === group.distSq && horizontal && !group.nearHorizontalGap)) {
+          group.near = `(${x},${y},${z})`;
+          group.distSq = distSq;
+          group.nearHorizontalGap = horizontal;
+        }
+        layerGroup.set(bearing, group);
       }
-      groups.set(bearing, group);
     }
   }
-  return [...groups.entries()]
-    .sort(([a, left], [b, right]) =>
-      right.count - left.count || left.distSq - right.distSq || a.localeCompare(b))
-    .slice(0, 6)
-    .map(([bearing, { count, minY, maxY, near }]) => {
-      const elevation = minY === maxY ? minY : `${minY}..${maxY}`;
-      return `${bearing}(${count} ${count === 1 ? "cell" : "cells"}, y=${elevation}, near ${near})`;
-    })
-    .join("; ");
+  const rankGroups = (byBearing: ReadonlyMap<string, FrontierGroup>) =>
+    [...byBearing].sort(([a, left], [b, right]) =>
+      right.count - left.count || left.distSq - right.distSq || a.localeCompare(b));
+  const describeGroup = ([bearing, { count, minY, maxY, near }]: [string, FrontierGroup]) => {
+    const elevation = minY === maxY ? minY : `${minY}..${maxY}`;
+    return `${bearing}(${count} ${count === 1 ? "cell" : "cells"}, y=${elevation}, near ${near})`;
+  };
+  const primary = rankGroups(groups).slice(0, 6);
+  const displayed = new Map(primary);
+  const lower = rankGroups(lowerGroups)
+    .filter(([bearing, { near }]) => displayed.get(bearing)?.near !== near)
+    .slice(0, 4);
+  const lines: string[] = [];
+  if (primary.length > 0) {
+    lines.push(`open frontiers (adjacent to unknown): ${primary.map(describeGroup).join("; ")}`);
+  }
+  if (lower.length > 0) {
+    lines.push(`lower open frontiers (y<=${lowerMaxY}): ${lower.map(describeGroup).join("; ")}`);
+  }
+  return lines;
 }
 
 interface ParsedSliceQuery {
@@ -305,7 +327,7 @@ function summarizeObservedOpenSpace(
   const inBounds = (x: number, z: number) =>
     (xBounds === undefined || (x >= xBounds[0] && x <= xBounds[1])) &&
     (zBounds === undefined || (z >= zBounds[0] && z <= zBounds[1]));
-  const centerY = Math.round((min[1]! + max[1]!) / 2);
+  const centerY = (min[1] + max[1]) / 2;
   const emptyByY = new Map<number, OpenCell[]>();
   const observed = new Set<string>();
   const sliceEmptyByY = new Map<number, OpenCell[]>();
@@ -378,7 +400,7 @@ function summarizeObservedOpenSpace(
       if (cells.length === 0 && layer.length === 0 && observedInBounds === 0 && !layerComplete) {
         return `y=${y}: unobserved`;
       }
-      const { extent, nearest } = describeOpenCells(cells, y, 6, 4);
+      const { extent, nearest } = describeOpenCells(cells.sort(compareOpenCells), y, 6, 4);
       if (nearest) sliceSamples.push(nearest);
       return `y=${y}: open=${cells.length}${filter ? `/${layer.length}` : extent}`;
     });
@@ -396,17 +418,35 @@ function summarizeObservedOpenSpace(
     lines.push(`requested elevation slice (${requestedY.join(",")}): ${details}`);
   }
   if (totalEmpty > 0) {
-    const nearLayers = [...emptyByY.entries()]
-      .sort((a, b) => Math.abs(a[0] - centerY) - Math.abs(b[0] - centerY) || a[0] - b[0])
-      .slice(0, 6)
-      .sort((a, b) => a[0] - b[0]);
-    const parts = nearLayers.map(([y, cells]) => {
+    const centerLayer = Math.round(centerY);
+    const layersByDistance = [...emptyByY.entries()]
+      .sort((a, b) => Math.abs(a[0] - centerLayer) - Math.abs(b[0] - centerLayer) || a[0] - b[0]);
+    const closest = layersByDistance.slice(0, MAX_OPEN_LAYERS);
+    // Preserve primary frontier ties by sorting the same layers as the nearest-only summary.
+    for (const [, cells] of closest) cells.sort(compareOpenCells);
+    const frontierLines = summarizeOpenFrontiers(emptyByY, observed, target.bounds);
+    let nearLayers = closest;
+    let elevationSpan = "";
+    if (layersByDistance.length > MAX_OPEN_LAYERS) {
+      const layersByElevation = [...layersByDistance].sort((a, b) => a[0] - b[0]);
+      const lowerEntries = layersByElevation.filter(([y]) => y <= centerY - LOWER_ELEVATION_OFFSET);
+      const lowerQuota = Math.min(3, lowerEntries.length);
+      const stride = (lowerEntries.length - 1) / Math.max(1, lowerQuota - 1);
+      const lowerSamples = Array.from({ length: lowerQuota }, (_, index) =>
+        lowerEntries[Math.floor(index * stride)]!);
+      const nearest = layersByDistance.filter((layer) => !lowerSamples.includes(layer))
+        .slice(0, MAX_OPEN_LAYERS - lowerQuota);
+      nearLayers = [...lowerSamples, ...nearest];
+      elevationSpan = `, y=${layersByElevation[0]![0]}..${layersByElevation.at(-1)![0]}`;
+    }
+    const parts = nearLayers.sort((a, b) => a[0] - b[0]).map((layer) => {
+      const [y, cells] = layer;
+      if (!closest.includes(layer)) cells.sort(compareOpenCells);
       const { extent, nearest } = describeOpenCells(cells, y, 3, 5);
       return `y=${y}(${cells.length} open,${extent}; nearest ${nearest})`;
     });
-    lines.push(`observed open space (empty cells=${totalEmpty}): ${parts.join("; ")}`);
-    const frontiers = summarizeOpenFrontiers(emptyByY, observed, target.bounds);
-    if (frontiers) lines.push(`open frontiers (adjacent to unknown): ${frontiers}`);
+    lines.push(`observed open space (empty cells=${totalEmpty}${elevationSpan}): ${parts.join("; ")}`);
+    lines.push(...frontierLines);
   }
   return lines.join("\n");
 }
