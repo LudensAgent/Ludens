@@ -574,3 +574,89 @@ test("using discovered skills leaves the six newest signatures and the full reca
     assert.equal(summary(), before, `resolving ${skill.skillId}`);
   }
 });
+
+test("unrunnable skills stay excluded after LRU eviction and resource__read re-projection", async () => {
+  const handles = createToolHandleStore({ maxEntriesPerKind: 2 });
+  const dead = ref("move.travel_to_evidence_fallback", "sha256:dead", "1.0.11");
+  const readOnlyDead = ref("entity.dead_direct", "sha256:read-dead", "1.0.2");
+  const liveA = ref("move.travel_to", "sha256:live-a");
+  const liveB = ref("block.mine", "sha256:live-b");
+  const provider = capabilityProvider({
+    async read({ ref: docRef }) {
+      if (docRef.documentId === "read-dead-doc") {
+        return {
+          ref: docRef,
+          entry: capabilityEntry({
+            content: "Contract for direct dead skill",
+            metadata: {
+              skillRef: readOnlyDead,
+              availability: "unknown",
+              availabilityReason: "the game-version requirement matches, but no trusted execution binding proof is available in this session",
+            },
+          }),
+          references: [],
+          truncated: false,
+        };
+      }
+      return {
+        ref: docRef,
+        entry: capabilityEntry({
+          content: "Input contract for dead fallback",
+          metadata: { skillRef: dead, section: "inputContract" },
+        }),
+        references: [],
+        truncated: false,
+      };
+    },
+  });
+
+  // Discover dead skill via capability__list (unproven binding -> marked unavailable).
+  projectCapabilityPage({
+    items: [
+      capabilityDescriptor({
+        skillRef: dead,
+        documentRef: { providerId: provider.id, documentId: "dead-doc" },
+        availability: "unknown",
+        availabilityReason: "the game-version requirement matches, but no trusted execution binding proof is available in this session",
+      }),
+    ],
+    truncated: false,
+  }, handles);
+  assert.equal(activeSkillHandlesSignal(handles, 1_000), undefined);
+
+  // Evict dead skill's sk_ handle from the 2-entry LRU store.
+  handles.projectSkillRef(liveA);
+  handles.projectSkillRef(liveB);
+  assert.equal(
+    activeSkillHandlesSignal(handles, 1_001)?.summary.split("\n").at(-1),
+    "- block.mine; move.travel_to",
+  );
+
+  // Reading the evicted skill's document via resource__read (which calls preferredSkillIdentifier)
+  // must NOT resurrect it into session.active-skill-handles.
+  const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([provider]) });
+  const read = createResourceTools({ service, handles }).find(tool => tool.name === "resource__read");
+  assert.ok(read);
+  const readRes = await read.handler(
+    { documentRef: { providerId: provider.id, documentId: "dead-doc" } },
+    { ...testContext(), sessionId: TEST_ACCESS.sessionId, toolCallId: "read-evicted" },
+  );
+  assert.equal(readRes.status, "completed");
+  assert.ok(!activeSkillHandlesSignal(handles, 1_002)?.summary.includes("travel_to_evidence_fallback"));
+  assert.equal(handles.recentSkillMappings(5, { includeUnavailable: true })[0]?.availability, "unavailable");
+
+  // First-time discovery through resource__read carrying unrunnable metadata also stays excluded.
+  const directRes = await read.handler(
+    { documentRef: { providerId: provider.id, documentId: "read-dead-doc" } },
+    { ...testContext(), sessionId: TEST_ACCESS.sessionId, toolCallId: "read-direct-dead" },
+  );
+  assert.equal(directRes.status, "completed");
+  assert.ok(!activeSkillHandlesSignal(handles, 1_003)?.summary.includes("dead_direct"));
+
+  // An explicit later available observation still restores recall cleanly.
+  projectCapabilityPage({
+    items: [capabilityDescriptor({ skillRef: dead, availability: "available" })],
+    truncated: false,
+  }, handles);
+  assert.ok(activeSkillHandlesSignal(handles, 1_004)?.summary.includes("travel_to_evidence_fallback"));
+});
