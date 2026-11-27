@@ -27,12 +27,13 @@ test("online relaxation follows the supplied activity and progress facts", () =>
 
 test("events change only their specified dimensions", () => {
   const cases: readonly [affect.AffectEvent, boolean, readonly number[]][] = [
-    [{ type: "execution_completed" }, false, [0.5, 0.5, 0.48, 0.5, 0.5]],
+    [{ type: "execution_completed" }, false, [0.5, 0.49, 0.48, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 2 }, false, [0.5, 0.49, 0.48, 0.5, 0.5]],
     [{ type: "execution_completed", sameActionStreak: 2 }, true, [0.5, 0.5, 0.5, 0.5, 0.5]],
-    [{ type: "execution_completed", sameActionStreak: 3 }, false, [0.5, 0.56, 0.48, 0.5, 0.5]],
-    [{ type: "execution_completed", sameActionStreak: 3 }, true, [0.5, 0.58, 0.53, 0.5, 0.5]],
-    [{ type: "execution_failed" }, false, [0.5, 0.5, 0.58, 0.49, 0.5]],
-    [{ type: "repetition_detected" }, false, [0.5, 0.55, 0.56, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 3 }, false, [0.5, 0.52, 0.48, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 3 }, true, [0.5, 0.54, 0.52, 0.5, 0.5]],
+    [{ type: "execution_failed" }, false, [0.5, 0.5, 0.54, 0.49, 0.5]],
+    [{ type: "repetition_detected" }, false, [0.5, 0.53, 0.54, 0.5, 0.5]],
     [{ type: "severe_setback" }, false, [0.4, 0.5, 0.8, 0.3, 0.5]],
     [{ type: "minor_setback" }, false, [0.46, 0.5, 0.58, 0.5, 0.5]],
     [{ type: "novelty" }, false, [0.5, 0.32, 0.5, 0.54, 0.65]],

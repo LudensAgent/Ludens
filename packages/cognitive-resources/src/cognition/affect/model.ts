@@ -68,17 +68,19 @@ export function applyAffectEvent(
     case "execution_completed":
       if (!opts?.stalled) frustration -= 0.02;
       if ((event.sameActionStreak ?? 0) >= 3) {
-        boredom += opts?.stalled ? 0.08 : 0.06;
-        if (opts?.stalled) frustration += 0.03;
+        boredom += opts?.stalled ? 0.04 : 0.02;
+        if (opts?.stalled) frustration += 0.02;
+      } else if (!opts?.stalled) {
+        boredom -= 0.01;
       }
       break;
     case "execution_failed":
-      frustration += 0.08;
+      frustration += 0.04;
       satisfaction -= 0.01;
       break;
     case "repetition_detected":
-      frustration += 0.06;
-      boredom += 0.05;
+      frustration += 0.04;
+      boredom += 0.03;
       break;
     case "severe_setback":
       frustration += 0.30;

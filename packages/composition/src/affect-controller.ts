@@ -23,6 +23,8 @@ import { computeOnlineElapsedMs, type OfflineTimeInterval } from "@ludens/compos
 import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
 import { CompositionStoreError, type SessionAffectConfig } from "@ludens/composition/profiles";
 
+const REPETITION_AFFECT_COOLDOWN_MS = 90_000;
+
 type Intervals = readonly OfflineTimeInterval[];
 interface Observation {
   at: number;
@@ -80,6 +82,7 @@ export class AffectSessionController {
     totalRuns: 0,
   };
   private lastMinorSetbackAt: number | undefined;
+  private lastRepetitionAffectAt: number | undefined;
   private lastReviewAt: number | undefined;
   private sequence = 0;
   private pendingEscalation = false;
@@ -136,6 +139,10 @@ export class AffectSessionController {
       row.lastMinorSetbackAt === undefined
         ? undefined
         : counter(row.lastMinorSetbackAt, "lastMinorSetbackAt");
+    this.lastRepetitionAffectAt =
+      row.lastRepetitionAffectAt === undefined
+        ? undefined
+        : counter(row.lastRepetitionAffectAt, "lastRepetitionAffectAt");
   }
 
   private project(now: number, offline: Intervals, paused: Intervals, mode: AffectMode) {
@@ -191,6 +198,7 @@ export class AffectSessionController {
       sequence: this.sequence,
       lastReviewAt: this.lastReviewAt,
       lastMinorSetbackAt: this.lastMinorSetbackAt,
+      lastRepetitionAffectAt: this.lastRepetitionAffectAt,
       pendingEscalation: this.pendingEscalation,
     };
     const write = () => writeJsonAtomic(this.path, snapshot);
@@ -231,7 +239,16 @@ export class AffectSessionController {
 
   recordExecution(input: Observation & { skillId: string; status: string; repetitionDetected: boolean }) {
     const definitive = input.status === "completed" || input.status === "failed";
-    if (!definitive && !input.repetitionDetected) return;
+    const shouldApplyRepetition =
+      input.repetitionDetected &&
+      input.status !== "completed" &&
+      (this.lastRepetitionAffectAt === undefined ||
+        computeOnlineElapsedMs(
+          this.lastRepetitionAffectAt,
+          input.at,
+          [...input.offlineIntervals, ...input.pausedIntervals],
+        ) >= REPETITION_AFFECT_COOLDOWN_MS);
+    if (!definitive && !shouldApplyRepetition) return;
     const stalled = this.advance(input.at, input.offlineIntervals, input.pausedIntervals, "working");
     if (definitive) {
       const ok = input.status === "completed";
@@ -249,9 +266,10 @@ export class AffectSessionController {
       );
       if (!ok) this.driver("execution_failed", input.skillId, input.at);
     }
-    if (input.repetitionDetected) {
+    if (shouldApplyRepetition) {
       this.vector = applyAffectEvent(this.vector, { type: "repetition_detected" }, { stalled });
       this.driver("repetition_detected", input.skillId, input.at);
+      this.lastRepetitionAffectAt = input.at;
     }
     if (this.stage)
       this.stage = {
