@@ -309,7 +309,7 @@ test("rejects malformed direct inputs at the store boundary", async () => {
       label: "update invalid lifecycle",
       run: () =>
         store.update(
-          updateOf(1, "call", { lifecycle: "closed" as never })
+          updateOf(1, "call", { lifecycle: "archived" as never })
         ),
       code: "invalid_request",
     },

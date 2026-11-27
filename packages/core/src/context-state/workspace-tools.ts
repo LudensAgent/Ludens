@@ -17,6 +17,7 @@ import {
   type WorkingContextMilestoneInput,
   type WorkingContextMilestoneOp,
   type WorkingContextNeedInput,
+  type SetWorkingContextLifecycleInput,
   type WorkingContextStore,
   type WorkingContextSwitchKind,
 } from "@ludens/core/context-state/workspace-types.ts";
@@ -431,6 +432,7 @@ function workspaceParameters(): Record<string, unknown> {
         oneOf: [{ type: "string" }, { type: "null" }],
       },
       select: { type: "boolean" },
+      activateFirst: { type: "boolean", description: "For create: activate chk_1 immediately." },
       reopen: { type: "boolean" },
       summary: { type: "string" },
       goal: {
@@ -489,7 +491,7 @@ function workspaceParameters(): Record<string, unknown> {
       checklistOps: {
         type: "array",
         description:
-          "Activate an id to focus. Replace via add + drop with revisionReason. After a stage, close the workspace and create a new one.",
+          "Activate to focus. Replace via add/drop with revisionReason. Then close the workspace and create a new one.",
         items: {
           type: "object",
           properties: {
@@ -543,7 +545,7 @@ function workspaceParameters(): Record<string, unknown> {
         },
       },
       expectedRevision: { type: "integer" },
-      lifecycle: { type: "string", enum: ["open", "suspended"] },
+      lifecycle: { type: "string", enum: ["open", "suspended", "closed"] },
       limit: { type: "integer" },
       addFindings: {
         type: "array",
@@ -604,6 +606,8 @@ interface WorkspaceWriteReceipt {
   readonly checklistProgress?: string;
   readonly anchorIds?: readonly string[];
   readonly detourActive?: boolean;
+  readonly declaredNeeds?: { resource: string; quantity: number }[];
+  readonly needsNote?: string;
   readonly counts: {
     readonly findings: number;
     readonly constraints: number;
@@ -619,7 +623,8 @@ interface WorkspaceWriteReceipt {
  */
 function workspaceWriteReceipt(
   operation: WorkspaceWriteReceipt["operation"],
-  workspace: WorkingContext
+  workspace: WorkingContext,
+  completion?: { currentFacts?: WorkspaceRuntimeFacts }
 ): WorkspaceWriteReceipt {
   const milestones = workspace.milestones ?? [];
   const activeMilestones = milestones.filter((item) => item.status !== "dropped");
@@ -634,6 +639,11 @@ function workspaceWriteReceipt(
     workspaceId: workspace.workspaceId,
     revision: workspace.revision,
     lifecycle: workspace.lifecycle,
+    ...(completion && workspace.needs?.length ? {
+      declaredNeeds: workspace.needs.map(({ resource, quantity }) => ({ resource, quantity })),
+      needsNote: workspaceCarriedNeeds(workspace, completion.currentFacts)?.shortfallNote ??
+        "Compare these targets with observed or reported carried quantities in the workspace overview.",
+    } : {}),
     ...(workspace.horizon === undefined ? {} : { horizon: workspace.horizon }),
     ...(workspace.parentMilestoneId === undefined ? {} : { parentMilestoneId: workspace.parentMilestoneId }),
     ...(workspace.agendaItemId === undefined ? {} : { agendaItemId: workspace.agendaItemId }),
@@ -691,7 +701,7 @@ export function createWorkspaceTools(
     {
       name: CONTEXT_STATE_TOOL_NAMES.workspace,
       description:
-        "Record long-horizon project milestones or a bounded execution stage under parentWorkspaceId. Activate an item to focus. Update with expectedRevision; replay by call id. Closing never completes a goal.",
+        "Track long-horizon project milestones or a bounded execution stage (parentWorkspaceId). Activate to focus. Use expectedRevision, replay by call id. Close or lifecycle=closed accepts summary/checklistOps. Closing never completes a goal.",
       parameters: workspaceParameters(),
       category: "memory",
       executionMode: "immediate",
@@ -726,6 +736,10 @@ export function createWorkspaceTools(
               const switchReason = optionalString(args, "switchReason");
               const milestones = optionalMilestones(args, "milestones");
               const checklist = optionalStringArray(args, "checklist");
+              const activateFirst = args.activateFirst;
+              if (activateFirst !== undefined && typeof activateFirst !== "boolean") {
+                throw invalid("activateFirst must be a boolean");
+              }
               const parentMilestoneId = optionalString(args, "parentMilestoneId");
               const agendaItemId = optionalString(args, "agendaItemId");
               const currentMethod = optionalString(args, "currentMethod");
@@ -746,6 +760,7 @@ export function createWorkspaceTools(
                 ...(switchReason === undefined ? {} : { switchReason }),
                 ...(milestones === undefined ? {} : { milestones }),
                 ...(checklist === undefined ? {} : { checklist }),
+                ...(activateFirst === undefined ? {} : { activateFirst }),
                 ...(parentMilestoneId === undefined ? {} : { parentMilestoneId }),
                 ...(agendaItemId === undefined ? {} : { agendaItemId }),
                 ...(currentMethod === undefined ? {} : { currentMethod }),
@@ -871,9 +886,10 @@ export function createWorkspaceTools(
               if (
                 lifecycle !== undefined &&
                 lifecycle !== "open" &&
-                lifecycle !== "suspended"
+                lifecycle !== "suspended" &&
+                lifecycle !== "closed"
               ) {
-                throw invalid("lifecycle must be open or suspended");
+                throw invalid("lifecycle must be open, suspended, or closed");
               }
               const addFindings = optionalFindings(args, "addFindings");
               const addConstraints = optionalConstraints(
@@ -931,7 +947,7 @@ export function createWorkspaceTools(
               }
               const markedDone = checklistOps?.some((op) => op.op === "mark_done") ||
                 milestoneOps?.some((op) => op.op === "mark_done");
-              const currentFacts = markedDone ? options.currentFacts?.(context) : undefined;
+              const completion = markedDone ? { currentFacts: options.currentFacts?.(context) } : undefined;
               const workspace = await store.update({
                 sessionId: context.sessionId,
                 workspaceId,
@@ -980,14 +996,7 @@ export function createWorkspaceTools(
               });
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
-                {
-                  ...workspaceWriteReceipt("update", workspace),
-                  ...(markedDone && workspace.needs?.length ? {
-                    declaredNeeds: workspace.needs.map(({ resource, quantity }) => ({ resource, quantity })),
-                    needsNote: workspaceCarriedNeeds(workspace, currentFacts)?.shortfallNote ??
-                      "Compare these targets with observed or reported carried quantities in the workspace overview.",
-                  } : {}),
-                },
+                workspaceWriteReceipt("update", workspace, completion),
                 {
                   operation,
                   workspaceId: workspace.workspaceId,
@@ -1008,7 +1017,11 @@ export function createWorkspaceTools(
               const switchKind = optionalSwitchKind(args, "switchKind");
               const switchReason = optionalString(args, "switchReason");
               const revisionReason = optionalString(args, "revisionReason");
-              const workspace = await store.setLifecycle({
+              const summary = operation === "close" ? optionalString(args, "summary") : undefined;
+              const checklistOps = operation === "close" ? optionalChecklistOps(args, "checklistOps") : undefined;
+              const completion = checklistOps?.some(op => op.op === "mark_done")
+                ? { currentFacts: options.currentFacts?.(context) } : undefined;
+              const transition: SetWorkingContextLifecycleInput = {
                 sessionId: context.sessionId,
                 workspaceId,
                 expectedRevision,
@@ -1017,10 +1030,13 @@ export function createWorkspaceTools(
                 ...(switchKind === undefined ? {} : { switchKind }),
                 ...(switchReason === undefined ? {} : { switchReason }),
                 ...(revisionReason === undefined ? {} : { revisionReason }),
-              });
+              };
+              const workspace = summary !== undefined || checklistOps !== undefined
+                ? await store.update({ ...transition, summary, checklistOps })
+                : await store.setLifecycle(transition);
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
-                workspaceWriteReceipt(operation, workspace),
+                workspaceWriteReceipt(operation, workspace, completion),
                 {
                   operation,
                   workspaceId: workspace.workspaceId,

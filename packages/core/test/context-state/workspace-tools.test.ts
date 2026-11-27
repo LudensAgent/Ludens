@@ -248,6 +248,14 @@ test("rejects invalid operations and arguments with bounded evidence", async () 
     { operation: "create", summary: "ok" },
     contextOf("call_create")
   );
+  for (const [label, input] of [
+    ["invalid lifecycle", { operation: "update", lifecycle: "archived" }],
+    ["invalid close summary", { operation: "close", summary: 3 }],
+    ["invalid close checklist", { operation: "close", checklistOps: [] }],
+  ] as const) {
+    const result = await tool.handler({ workspaceId: "ws_1", expectedRevision: 1, ...input }, contextOf(label));
+    assert.equal(result.metadata?.errorCode, "invalid_request", label);
+  }
   const badFinding = await tool.handler(
     {
       operation: "update",
@@ -463,6 +471,29 @@ test("the workspace tool advertises and applies checklist focus by id", async ()
   ]);
 });
 
+test("create activates only the explicitly requested first checklist item", async () => {
+  for (const [label, args, statuses] of [
+    ["activate", { activateFirst: true, checklist: ["Measure", "Verify"] }, ["active", "pending"]],
+    ["disabled", { activateFirst: false, checklist: ["Measure", "Verify"] }, ["pending", "pending"]],
+    ["default", { checklist: ["Measure", "Verify"] }, ["pending", "pending"]],
+    ["empty", { activateFirst: true, checklist: [] }, []],
+    ["absent", { activateFirst: true }, []],
+  ] as const) {
+    const { tool, store } = toolOf();
+    const input = { operation: "create", ...args };
+    assert.deepEqual(validateToolArguments(tool.parameters, input), [], label);
+    const reply = await tool.handler(input, contextOf("create"));
+    assert.equal(reply.status, "completed", label);
+    const workspace = await store.getActive(SESSION);
+    assert.deepEqual(workspace?.checklist?.map(item => item.status) ?? [], statuses, label);
+  }
+  const { tool, store } = toolOf();
+  const invalid = await tool.handler({ operation: "create", activateFirst: "true" }, contextOf("invalid"));
+  assert.equal(invalid.metadata?.errorCode, "invalid_request");
+  await assert.rejects(store.create({ sessionId: SESSION, activateFirst: 1 as never }), /activateFirst/);
+  assert.deepEqual(await store.list(SESSION), []);
+});
+
 test("the tool schema accepts a representative update", () => {
   const { tool } = toolOf();
   const issues = validateToolArguments(tool.parameters, {
@@ -481,6 +512,58 @@ test("the tool schema accepts a representative update", () => {
     addArtifactRefs: ["ctx-artifact:one"],
   });
   assert.deepEqual(issues, []);
+});
+
+test("update and close commit explicit stage changes together", async () => {
+  const summary = "Measurements recorded";
+  const evidence = "Reading was 12";
+  const checklistOps = [{ op: "mark_done", id: "chk_1", evidence }];
+  for (const [label, changes, expectedSummary, firstStatus] of [
+    ["update", { operation: "update", lifecycle: "closed", checklistOps, summary }, summary, "done"],
+    ["close both", { operation: "close", checklistOps, summary }, summary, "done"],
+    ["close summary", { operation: "close", summary }, summary, "pending"],
+    ["close checklist", { operation: "close", checklistOps }, "Initial", "done"],
+  ] as const) {
+    const { tool, store } = toolOf();
+    const parent = await store.create({ sessionId: SESSION, horizon: "project", milestones: ["Survey"] });
+    const { workspaceId } = await store.create({
+      sessionId: SESSION, horizon: "stage", parentWorkspaceId: parent.workspaceId,
+      parentMilestoneId: "ms_1", goal: "Survey", summary: "Initial", checklist: ["Measure", "Verify"],
+      needs: [{ resource: "sample", quantity: 2 }],
+    });
+    const input = { ...changes, workspaceId, expectedRevision: 1, switchKind: "blocked", switchReason: "Access ended" };
+    assert.deepEqual(validateToolArguments(tool.parameters, input), [], label);
+    const stale = await tool.handler({ ...input, expectedRevision: 2 }, contextOf("stale"));
+    assert.equal(stale.metadata?.errorCode, "revision_conflict", label);
+    const invalid = await tool.handler({
+      ...input, checklistOps: [...checklistOps, { op: "drop", id: "chk_2" }],
+    }, contextOf("invalid"));
+    assert.equal(invalid.metadata?.errorCode, "invalid_request", label);
+    const active = await store.getActive(SESSION);
+    assert.equal(active?.revision, 1, label);
+    assert.equal(active?.summary, "Initial", label);
+    assert.equal(active?.checklist?.[0]?.status, "pending", label);
+
+    const closed = await tool.handler(input, contextOf("finish"));
+    assert.equal(closed.status, "completed", label);
+    const receipt = parsed(closed);
+    assert.equal(receipt.operation, changes.operation, label);
+    assert.equal(receipt.revision, 2, label);
+    assert.equal(receipt.lifecycle, "closed", label);
+    assert.equal(typeof receipt.needsNote, firstStatus === "done" ? "string" : "undefined", label);
+    const saved = await store.get(SESSION, workspaceId);
+    assert.equal(saved?.summary, expectedSummary, label);
+    assert.deepEqual(saved?.checklist?.map(item => item.status), [firstStatus, "pending"], label);
+    assert.equal(saved?.checklist?.[0]?.evidence, firstStatus === "done" ? evidence : undefined, label);
+    assert.equal(saved?.switchKind, "blocked", label);
+    assert.equal(saved?.switchReason, "Access ended", label);
+    assert.equal(await store.getActive(SESSION), null, label);
+    assert.deepEqual(await store.get(SESSION, parent.workspaceId), parent, label);
+    const replay = await tool.handler(input, contextOf("finish"));
+    assert.deepEqual(parsed(replay), receipt, label);
+    const late = await tool.handler({ operation: "update", workspaceId, expectedRevision: 2, summary: "Late" }, contextOf("late"));
+    assert.equal(late.metadata?.errorCode, "workspace_closed", label);
+  }
 });
 
 test("mark_done retains declared supply targets separately from completion evidence", async () => {
