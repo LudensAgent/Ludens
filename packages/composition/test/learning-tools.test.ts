@@ -122,7 +122,6 @@ it("triages in the background with only learning tools and one author start", { 
       },
     },
     clock: () => now,
-    cooldownMs: 100,
     maxModelCalls: 2,
     hasActiveAuthorJob: () => authorActive,
     onMainAgentSignal: (signal) => mainSignals.push(signal.summary),
@@ -157,7 +156,7 @@ it("triages in the background with only learning tools and one author start", { 
     assert.equal((await hub.get("session-1", opportunity.opportunityId))?.status, "snoozed");
     assert.equal(starts, 1);
     assert.equal(triage.isRunning(), false);
-    now += 99;
+    now += 20 * 60_000 - 1;
     assert.equal(triage.canTrigger(), false);
     assert.equal(triage.trigger([opportunity]), false);
     now += 1;
@@ -179,6 +178,97 @@ it("triages in the background with only learning tools and one author start", { 
     await triage.dispose();
   }
 });
+
+it("rejects invalid background author cooldowns during setup", () => {
+  const { opportunities } = toolsFor(createHub());
+  for (const authorJobCooldownMs of [-1, Infinity, NaN]) {
+    assert.throws(() => createLearningTriageSubagent({
+      authorJobCooldownMs, modelName: "unused", sessionId: TOOL_CONTEXT.sessionId,
+      model: { id: "unused", async generate() { throw new Error("unexpected model call"); } },
+      learningOpportunitiesTool: opportunities, skillAuthorTool: opportunities,
+      capabilityListTool: opportunities, hasActiveAuthorJob: () => false,
+    }), /authorJobCooldownMs/, String(authorJobCooldownMs));
+  }
+});
+
+for (const { label, settings, interval, review } of [
+  { label: "default", settings: {}, interval: 1_800_000, review: "snooze" },
+  { label: "custom", settings: { authorJobCooldownMs: 90 }, interval: 90, review: "dismiss" },
+  { label: "disabled", settings: { authorJobCooldownMs: 0 }, interval: 0, review: "snooze" },
+] as const) {
+  it(`paces successful background author starts with the ${label} author cooldown`, async (t) => {
+    const hub = createHub();
+    const { opportunities } = toolsFor(hub);
+    const opportunity = await hub.flag("session-1", {
+      note: "Repeated procedure", evidenceRefs: [{ type: "event", eventId: "observed" }],
+    });
+    let now = START;
+    let attempts = 0;
+    const author = {
+      ...opportunities, name: "skill__author", parameters: { type: "object" },
+      async handler() {
+        attempts++;
+        return attempts === 1
+          ? { status: "failed" as const, content: "Start failed" }
+          : { status: "completed" as const, content: "Job started" };
+      },
+    };
+    let prompt = "";
+    let reply = "";
+    let reviewing = false;
+    let finished!: (status: string) => void;
+    const triage = createLearningTriageSubagent({
+      ...settings, cooldownMs: 0, clock: () => now,
+      sessionId: TOOL_CONTEXT.sessionId, modelName: "fake", hasActiveAuthorJob: () => false,
+      learningOpportunitiesTool: opportunities, skillAuthorTool: author,
+      capabilityListTool: { ...opportunities, name: "capability__list", parameters: { type: "object" },
+        async handler() { return { status: "completed", content: "{}" }; } },
+      model: { id: "fake", async generate(request) {
+        const metadata = { providerId: "fake", model: "fake" };
+        const result = request.messages.find(message => message.toolCallId === "start");
+        if (result) {
+          reply = result.content ?? "";
+          return { metadata, finishReason: "stop" };
+        }
+        prompt = request.messages.find(message => message.role === "user")!.content!;
+        return { metadata, finishReason: "tool_calls", toolCalls: [
+          { id: "list", name: "capability__list", arguments: {} },
+          { id: "start", name: "skill__author", arguments: { mode: "derive", intent: "Measure" } },
+          ...(reviewing ? [{ id: "review", name: "learning__opportunities",
+            arguments: { opportunityId: opportunity.opportunityId, ...(review === "snooze"
+              ? { op: review, until: new Date(now + 60_000).toISOString() }
+              : { op: review, reason: "Obsolete" }) } }] : []),
+        ] };
+      } },
+      onRunFinished: result => finished(result.status),
+    });
+    t.after(() => triage.dispose());
+    const run = async () => {
+      const done = new Promise<string>(resolve => { finished = resolve; });
+      assert.ok(triage.trigger([opportunity]));
+      assert.equal(await done, "completed");
+    };
+    await run();
+    assert.equal(reply, "Start failed");
+    await run();
+    assert.equal(reply, "Job started", "failed start permits immediate retry by the next run");
+    if (interval > 0) {
+      now += interval - 1;
+      reviewing = true;
+      await run();
+      for (const message of [prompt, reply]) assert.match(message, /cooldown.*1 ms remaining/i);
+      assert.equal(attempts, 2, "cooldown blocks dispatch to the underlying author");
+      assert.equal((await hub.get("session-1", opportunity.opportunityId))?.status,
+        review === "snooze" ? "snoozed" : "dismissed");
+      assert.equal((await call(author, { mode: "derive", intent: "Explicit request" })).status, "completed");
+      now++;
+    }
+    reviewing = false;
+    await run();
+    assert.equal(reply, "Job started");
+    assert.doesNotMatch(prompt, /cooldown/i);
+  });
+}
 
 it("enforces triage permission, guard, and model failure paths", { timeout: 5_000 }, async () => {
   const hub = createHub();
@@ -327,7 +417,9 @@ it("enforces triage permission, guard, and model failure paths", { timeout: 5_00
     assert.match(observedToolContents["before-list"] ?? "", /capability__list/i);
     assert.match(observedToolContents["perm-denied"] ?? "", /permission_denied|no additional tool permissions/i);
 
-    now += 10;
+    now += 9;
+    assert.equal(triage.canTrigger(), false);
+    now++;
     const secondDone = waitDone();
     assert.equal(triage.trigger([opportunity]), true);
     await secondDone;
