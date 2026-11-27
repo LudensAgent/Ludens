@@ -14,8 +14,10 @@ import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
 import {
   SPATIAL_DEFAULT_LIMITS,
   createSpatialProviderIdentity,
+  type SpatialBounds3,
   type SpatialCognitionProvider,
   type SpatialElementFact,
+  type SpatialFactsPort,
   type SpatialProjection,
   type SpatialQuery,
   type SpatialReadTarget,
@@ -215,7 +217,18 @@ function fakeProvider(result: SpatialResult): SpatialCognitionProvider & {
   };
 }
 
-function openSpaceQuery(elements: readonly SpatialElementFact[]) {
+function voxelFactsQuery(
+  elements: readonly SpatialElementFact[],
+  {
+    bounds = { min: [-110, -80, 136], max: [-10, -8, 224] },
+    coverageComplete = false, searchAnchors, maxContentChars,
+  }: {
+    bounds?: Pick<SpatialBounds3, "min" | "max">;
+    coverageComplete?: boolean;
+    searchAnchors?: SpatialFactsPort["searchAnchors"];
+    maxContentChars?: number;
+  } = {},
+) {
   const scope = { ...SCOPE, representation: "voxel-3d" } as const;
   const provider = createSpatialResourceProvider({
     provider: fakeProvider(resultFor({ scope, projection: { ...PROJECTION, scope } })),
@@ -226,11 +239,11 @@ function openSpaceQuery(elements: readonly SpatialElementFact[]) {
       bounds: {
         kind: "bounds-3d",
         frameRef: FRAME_REF,
-        min: [-110, -80, 136],
-        max: [-10, -8, 224],
+        ...bounds,
       },
     },
     facts: {
+      searchAnchors,
       async readWindow() {
         return {
           snapshot: {
@@ -240,7 +253,7 @@ function openSpaceQuery(elements: readonly SpatialElementFact[]) {
             elements,
             partitions: [],
             interfaces: [],
-            coverage: PROJECTION.coverage,
+            coverage: { ...PROJECTION.coverage, complete: coverageComplete },
             truncated: false,
           },
           diagnostics: DIAGNOSTICS,
@@ -248,20 +261,152 @@ function openSpaceQuery(elements: readonly SpatialElementFact[]) {
       },
     },
     limits: SPATIAL_DEFAULT_LIMITS,
+    maxContentChars,
   });
   const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([provider]) });
   return async (query: string) => {
     const page = await service.query({ source: "spatial", query }, service.createCallContext());
     const lines = page.entries[0]!.content.split("\n");
     return {
+      lines,
       slice: lines.find((line) => line.startsWith("requested elevation slice")) ?? "",
       overview: lines.find((line) => line.startsWith("observed open space")) ?? "",
     };
   };
 }
 
+test("spatial queries report the six largest open frontiers with unknown face neighbors inside the window", async () => {
+  const bounds = { min: [-1, -1, -1], max: [1, 1, 1] } as const;
+  const axis = [-1, 0, 1];
+  const cube = axis.flatMap((x) => axis.flatMap((y) => axis.map((z) => [x, y, z])));
+  const allCells = cube.map((coords) => coords.join(","));
+  for (const { label, empty, missing = [], unknown = [], text = "open space", coverageComplete, expected } of [
+    {
+      label: "boundary cells adjoining a missing center",
+      empty: ["0,0,-1", "1,0,0", "0,0,1", "-1,0,0"], missing: ["0,0,0"],
+      text: "open space near (1,0,1)",
+      expected: [
+        "E(1 cell, y=0, near (1,0,0))", "N(1 cell, y=0, near (0,0,-1))",
+        "S(1 cell, y=0, near (0,0,1))", "W(1 cell, y=0, near (-1,0,0))",
+      ],
+    },
+    {
+      label: "complete read with an explicit unknown above",
+      empty: ["0,0,0"], unknown: ["0,1,0"], coverageComplete: true, expected: ["UP(1 cell, y=0, near (0,0,0))"],
+    },
+    { label: "vertical missing cell", empty: ["0,0,0"], missing: ["0,-1,0"], expected: ["DOWN(1 cell, y=0, near (0,0,0))"] },
+    {
+      label: "center with horizontal and vertical gaps",
+      empty: ["0,0,0"], missing: ["0,1,0", "-1,0,0"], expected: ["W(1 cell, y=0, near (0,0,0))"],
+    },
+    {
+      label: "equidistant frontiers prefer the cell with a horizontal gap",
+      empty: ["1,-1,0", "1,1,0"], missing: ["1,0,0", "0,1,0"],
+      expected: ["E(2 cells, y=-1..1, near (1,1,0))"],
+    },
+    {
+      label: "eight bearings ranked by count, nearest distance and name",
+      empty: ["1,1,0", "1,0,0", "0,0,-1", "0,0,1", "-1,0,0", "1,0,-1", "-1,0,-1", "1,0,1", "-1,0,1"],
+      unknown: allCells,
+      expected: [
+        "E(2 cells, y=0..1, near (1,0,0))", "N(1 cell, y=0, near (0,0,-1))", "S(1 cell, y=0, near (0,0,1))",
+        "W(1 cell, y=0, near (-1,0,0))", "NE(1 cell, y=0, near (1,0,-1))", "NW(1 cell, y=0, near (-1,0,-1))",
+      ],
+    },
+    {
+      label: "southern diagonal bearings", empty: ["1,0,1", "-1,0,1"], missing: ["0,0,1"],
+      expected: ["SE(1 cell, y=0, near (1,0,1))", "SW(1 cell, y=0, near (-1,0,1))"],
+    },
+    { label: "diagonal gap and out-of-window empty cell", empty: ["0,0,1", "2,0,0"], missing: ["1,0,0"], expected: [] },
+    { label: "fully observed 3 by 3 by 3 cube", empty: allCells, coverageComplete: true, expected: [] },
+  ]) {
+    const elements = [...cube, [2, 0, 0]]
+      .filter((coords) => !missing.includes(coords.join(",")))
+      .map((coordinates): SpatialElementFact => {
+        const key = coordinates.join(",");
+        let state: SpatialElementFact["state"] = coordinates[1] === 0 ? "partial" : "occupied";
+        if (empty.includes(key)) state = "empty";
+        else if (unknown.includes(key)) state = "unknown";
+        return { partitionId: "p0", coordinates, state };
+      });
+    const { lines, overview } = await voxelFactsQuery(elements, { bounds, coverageComplete })(text);
+    const frontierLines = lines.filter((line) => line.startsWith("open frontiers"));
+    const expectedLines = expected.length ? [`open frontiers (adjacent to unknown): ${expected.join("; ")}`] : [];
+    assert.deepEqual(frontierLines, expectedLines, label);
+    if (expected.length) assert.equal(lines[lines.indexOf(overview) + 1], frontierLines[0], label);
+  }
+});
+
+test("spatial material matches use query terms and bound all observed coordinates before sampling", async () => {
+  const bricks = "- pressed_bricks (7, x=-8..2 y=0..5 z=-6..1): (0,0,0), (1,0,0), (1,0,1), (1,1,1), (0,2,0), (2,0,1)";
+  const stairs = "- fired_brick_stairs (1): (0,0,1)";
+  const otherStairs = "- woven_stairs (1): (0,0,2)";
+  const query = voxelFactsQuery([
+    ...[[0, 0, 0], [1, 0, 0], [1, 0, 1], [1, 1, 1], [0, 2, 0], [2, 0, 1], [-8, 5, -6]]
+      .map((coordinates) => ({ partitionId: "p0", coordinates, state: "occupied" as const, material: "pressed_bricks" })),
+    ...["fired_brick_stairs", "woven_stairs", "tin_ore", "water", "stone", "cu_sheet", "矿道_tile", "旧矿道", "cu_ax"]
+      .map((material, index) => ({
+        partitionId: "p0", material, state: "occupied" as const, coordinates: [0, 0, index + 1],
+      })),
+  ], { bounds: { min: [-9, -5, -9], max: [9, 5, 9] } });
+  for (const [text, expected] of [
+    ["BRICK stairs", [bricks, stairs, otherStairs]],
+    ["fired_brick_stairs", [bricks, stairs, otherStairs]],
+    ["cu_ax", ["- cu_ax (1): (0,0,9)"]],
+    ["ore", ["- tin_ore (1): (0,0,3)"]],
+    ["矿道", ["- 矿道_tile (1): (0,0,7)"]],
+    ["CU", ["- cu_sheet (1): (0,0,6)", "- cu_ax (1): (0,0,9)"]],
+    ["in at to", []],
+  ] as const) {
+    const { lines } = await query(text);
+    const start = lines.indexOf("matching materials:");
+    assert.equal(start >= 0, expected.length > 0, text);
+    if (start >= 0) {
+      const end = start + 1 + expected.length;
+      assert.deepEqual(lines.slice(start + 1, end), expected, text);
+      assert.ok(!lines[end]?.startsWith("- "), `${text} unexpectedly matched ${lines[end]}`);
+    }
+  }
+});
+
+test("spatial previews put matching coordinates before remembered anchors and keep flat surfaces visible", async () => {
+  const elements = [0, 1].flatMap((x): SpatialElementFact[] => [
+    { partitionId: "p0", coordinates: [x, 0, 0], state: "occupied", material: "survey_tile" },
+    { partitionId: "p0", coordinates: [x, 1, 0], state: "empty" },
+  ]);
+  const anchors = Array.from({ length: 24 }, (_, index) => ({
+    id: `place-${index}`, category: "place" as const, label: `survey marker ${index}`,
+    coordinates: [100 + index, 0, 0], observedAt: 5, stale: true,
+    note: "last observed on an earlier survey beyond the current window",
+  }));
+  for (const [text, count, maxContentChars] of [["tile", 6, 1_700], ["survey", 12, 4_000], ["", 12, 4_000]] as const) {
+    const query = voxelFactsQuery(elements, {
+      bounds: { min: [-2, -2, -2], max: [2, 2, 2] },
+      maxContentChars,
+      async searchAnchors({ query: filter, limit = anchors.length }) {
+        const hits = anchors.filter(({ label }) => filter === undefined || label.includes(filter));
+        return { anchors: hits.slice(0, limit), truncated: hits.length > limit, diagnostics: DIAGNOSTICS };
+      },
+    });
+    const { lines } = await query(text);
+    const content = lines.join("\n");
+    let previous = -1;
+    for (const header of [
+      "observed open space", "open frontiers",
+      ...(text ? ["matching materials:\n- survey_tile (2, x=0..1 y=0..0 z=0..0): (0,0,0), (1,0,0)"] : []),
+      "remembered anchors", "observed materials", "observed flat surfaces",
+    ]) {
+      const position = content.indexOf(header);
+      assert.ok(position > previous, `query "${text}" missing or out of order: ${header}\n${content}`);
+      previous = position;
+    }
+    assert.equal(lines.filter((line) => line.startsWith("- [place]")).length, count, text || "unfiltered");
+    assert.match(content, /- y=0 x=0\.\.1 z=0\.\.0 \(2 cells, 2x1 100% full/, text);
+  }
+});
+
 test("spatial queries recognize named elevation slices and bound each requested range", async () => {
-  const query = openSpaceQuery([{ partitionId: "p0", coordinates: [-60, -44, 180], state: "empty" }]);
+  const query = voxelFactsQuery([{ partitionId: "p0", coordinates: [-60, -44, 180], state: "empty" }]);
   for (const [text, levels] of [
     ["y=-44", "-44"],
     ["requested elevation slice (-44)", "-44"],
@@ -288,7 +433,7 @@ test("spatial queries show the nearest distinct observed empty cells on every re
     [-59, -44, 181], [-57, -44, 182],
     [-40, -43, 160], [-90, -45, 182], [-90, -45, 178],
   ];
-  const query = openSpaceQuery([
+  const query = voxelFactsQuery([
     ...coordinates.map((point) => ({ partitionId: "p0", coordinates: point, state: "empty" as const })),
     { partitionId: "p0", coordinates: [-60, -16, 180], state: "partial" },
     { partitionId: "p0", coordinates: [-60, -45, 180], state: "unknown" },
@@ -313,7 +458,7 @@ test("spatial slice bounds filter the requested box and rank its cells from the 
     [-14, -44, 223], [-66, -44, 183], [-58, -44, 175], [-62, -44, 179],
     [-59, -44, 180], [-67, -44, 180], [-60, -44, 184],
   ];
-  const query = openSpaceQuery([
+  const query = voxelFactsQuery([
     ...coordinates.map((point) => ({ partitionId: "p0", coordinates: point, state: "empty" as const })),
     { partitionId: "p0", coordinates: [-65, -44, 181], state: "occupied", material: "inner" },
     { partitionId: "p0", coordinates: [-13, -44, 223], state: "occupied", material: "outer" },
@@ -345,7 +490,7 @@ test("spatial slice coordinates set the reference without restricting the observ
   const coordinates = [
     [-60, -44, 180], [-70, -44, 170], [-80, -44, 160], [-90, -44, 150],
   ];
-  const query = openSpaceQuery(coordinates.map((point) => ({
+  const query = voxelFactsQuery(coordinates.map((point) => ({
     partitionId: "p0", coordinates: point, state: "empty",
   })));
   for (const [text, count, nearest] of [
@@ -771,7 +916,7 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
   assert.equal(matched.entries.length, 1);
   const content = matched.entries[0]!.content;
   assert.match(content, /window=\[10,10\]\.\.\[14,14\] observedCells=6 nonEmpty=3/);
-  assert.match(content, /matching materials:\n- timber_pillar \(2\): \(12,12\), \(11,11\)\[stale\]/);
+  assert.match(content, /matching materials:\n- timber_pillar \(2, x=11\.\.12 y=11\.\.12\): \(12,12\), \(11,11\)\[stale\]/);
   assert.match(content, /observed materials \(2 kinds\):/);
   assert.doesNotMatch(content, /\bvoid\b/);
   assert.doesNotMatch(content, /malformed_coord/);

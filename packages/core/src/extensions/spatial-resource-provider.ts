@@ -33,6 +33,7 @@ import {
 import {
   deriveSpatialReadLimits,
   type SpatialAnchorFact,
+  type SpatialBounds3,
   type SpatialCognitionProvider,
   type SpatialElementFact,
   type SpatialFactsPort,
@@ -80,12 +81,12 @@ interface ObservedMaterialGroup {
   }[];
 }
 
-function queryTokens(query: string): readonly string[] {
-  const raw = query
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}_]+/u)
-    .filter((token) => token.length >= 2);
-  return [...new Set(raw)];
+function queryTokens(query: string) {
+  const raw = query.toLowerCase().match(/[\p{L}\p{N}_]{2,}/gu) ?? [];
+  const parts = raw.flatMap((token) => token.split("_").filter((part) => [...part].length >= 4));
+  return [...new Set([...raw, ...parts])].map((token) => ({
+    token, wholeSegment: [...token].length === 2,
+  }));
 }
 
 function parseQueryElevations(query: string, coordinateLevels: readonly number[]): readonly number[] {
@@ -162,6 +163,69 @@ function describeOpenCells(cells: OpenCell[], y: number, limit: number, spacing:
   };
 }
 
+function summarizeOpenFrontiers(
+  emptyByY: ReadonlyMap<number, readonly OpenCell[]>,
+  observed: ReadonlySet<string>,
+  { min, max }: SpatialBounds3,
+) {
+  const centerX = (min[0] + max[0]) / 2;
+  const centerY = (min[1] + max[1]) / 2;
+  const centerZ = (min[2] + max[2]) / 2;
+  const inWindow = (x: number, y: number, z: number) =>
+    x >= min[0] && x <= max[0] && y >= min[1] && y <= max[1] && z >= min[2] && z <= max[2];
+  const isUnknown = (x: number, y: number, z: number) =>
+    inWindow(x, y, z) && !observed.has(`${x},${y},${z}`);
+  const bearings = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const;
+  // At the horizontal center, use an unknown face for the bearing, preferring horizontal faces.
+  const faces = [
+    [0, 0, -1, "N"], [1, 0, 0, "E"], [0, 0, 1, "S"], [-1, 0, 0, "W"],
+    [0, 1, 0, "UP"], [0, -1, 0, "DOWN"],
+  ] as const;
+  const groups = new Map<string, {
+    count: number;
+    minY: number;
+    maxY: number;
+    near: string;
+    distSq: number;
+    nearHorizontalGap: boolean;
+  }>();
+  for (const [y, cells] of emptyByY) {
+    for (const { x, z } of cells) {
+      if (!inWindow(x, y, z)) continue;
+      const face = faces.find(([dx, dy, dz]) => isUnknown(x + dx, y + dy, z + dz));
+      if (!face) continue;
+      const dx = x - centerX;
+      const dz = z - centerZ;
+      const bearing = dx === 0 && dz === 0
+        ? face[3]
+        : bearings[(Math.round(Math.atan2(dx, -dz) / (Math.PI / 4)) + 8) % 8]!;
+      const distSq = dx * dx + (y - centerY) ** 2 + dz * dz;
+      const horizontal = face[1] === 0;
+      const group = groups.get(bearing) ?? {
+        count: 0, minY: y, maxY: y, near: "", distSq: Infinity, nearHorizontalGap: false,
+      };
+      group.count += 1;
+      group.minY = Math.min(group.minY, y);
+      group.maxY = Math.max(group.maxY, y);
+      if (distSq < group.distSq || (distSq === group.distSq && horizontal && !group.nearHorizontalGap)) {
+        group.near = `(${x},${y},${z})`;
+        group.distSq = distSq;
+        group.nearHorizontalGap = horizontal;
+      }
+      groups.set(bearing, group);
+    }
+  }
+  return [...groups.entries()]
+    .sort(([a, left], [b, right]) =>
+      right.count - left.count || left.distSq - right.distSq || a.localeCompare(b))
+    .slice(0, 6)
+    .map(([bearing, { count, minY, maxY, near }]) => {
+      const elevation = minY === maxY ? minY : `${minY}..${maxY}`;
+      return `${bearing}(${count} ${count === 1 ? "cell" : "cells"}, y=${elevation}, near ${near})`;
+    })
+    .join("; ");
+}
+
 function summarizeObservedOpenSpace(
   elements: readonly SpatialElementFact[],
   target: Extract<SpatialReadTarget, { kind: "metric-window" }>,
@@ -187,6 +251,7 @@ function summarizeObservedOpenSpace(
     (zBounds === undefined || (z >= zBounds[0] && z <= zBounds[1]));
   const centerY = Math.round((min[1]! + max[1]!) / 2);
   const emptyByY = new Map<number, OpenCell[]>();
+  const observed = new Set<string>();
   const sliceMaterials = new Map<string, number>();
   const requestedSet = new Set(requestedY);
   let totalEmpty = 0;
@@ -197,6 +262,7 @@ function summarizeObservedOpenSpace(
     const x = coords[0]!;
     const y = coords[1]!;
     const z = coords[2]!;
+    if (element.state !== "unknown") observed.add(`${x},${y},${z}`);
     if (element.state === "empty") {
       totalEmpty += 1;
       const cell = { x, z, distSq: (x - refX) ** 2 + (z - refZ) ** 2 };
@@ -252,6 +318,8 @@ function summarizeObservedOpenSpace(
       return `y=${y}(${cells.length} open,${extent}; nearest ${nearest})`;
     });
     lines.push(`observed open space (empty cells=${totalEmpty}): ${parts.join("; ")}`);
+    const frontiers = summarizeOpenFrontiers(emptyByY, observed, target.bounds);
+    if (frontiers) lines.push(`open frontiers (adjacent to unknown): ${frontiers}`);
   }
   return lines.join("\n");
 }
@@ -262,14 +330,22 @@ function formatCoords(coords: readonly number[], stale: boolean): string {
 
 function formatMaterialGroup(
   group: ObservedMaterialGroup,
-  maxSamples: number,
-  prefix: string,
+  matchedAxes?: readonly string[],
 ): string {
+  const extent = matchedAxes && group.count >= 2 ? matchedAxes.map((axis, index) => {
+    let min = Infinity;
+    let max = -Infinity;
+    for (const { coords } of group.samples) {
+      min = Math.min(min, coords[index]!);
+      max = Math.max(max, coords[index]!);
+    }
+    return `${axis}=${min}..${max}`;
+  }).join(" ") : "";
   const coords = group.samples
-    .slice(0, maxSamples)
+    .slice(0, matchedAxes ? MAX_MATCHED_COORDS_PER_MATERIAL : MAX_SUMMARY_COORDS_PER_MATERIAL)
     .map((sample) => formatCoords(sample.coords, sample.stale))
     .join(", ");
-  return `- ${group.material} (${group.count}): ${prefix}${coords}`;
+  return `- ${group.material} (${group.count}${extent ? `, ${extent}` : ""}): ${matchedAxes ? "" : "nearest "}${coords}`;
 }
 
 function summarizeObservedMaterials(
@@ -277,7 +353,7 @@ function summarizeObservedMaterials(
   target: Extract<SpatialReadTarget, { kind: "metric-window" }>,
   query: string,
   coverageComplete: boolean,
-): string | undefined {
+) {
   if (target.bounds.kind !== "bounds-3d" && target.bounds.kind !== "bounds-2d") {
     return undefined;
   }
@@ -318,7 +394,7 @@ function summarizeObservedMaterials(
   ];
   if (groups.size === 0) {
     lines.push("observed materials: none in current window");
-    return lines.join("\n");
+    return { materialSummary: lines.join("\n") };
   }
 
   for (const group of groups.values()) {
@@ -328,33 +404,25 @@ function summarizeObservedMaterials(
     });
   }
 
-  const tokens = queryTokens(query);
-  if (tokens.length > 0) {
-    const matched = [...groups.values()]
-      .filter((group) => {
-        const lower = group.material.toLowerCase();
-        return tokens.some((token) => lower.includes(token));
-      })
-      .sort((a, b) => (a.samples[0]?.distSq ?? 0) - (b.samples[0]?.distSq ?? 0))
-      .slice(0, MAX_MATCHED_MATERIALS);
-    if (matched.length > 0) {
-      lines.push("matching materials:");
-      for (const group of matched) {
-        lines.push(formatMaterialGroup(group, MAX_MATCHED_COORDS_PER_MATERIAL, ""));
-      }
-    }
-  }
-
   const ranked = [...groups.values()]
-    .sort((a, b) => (a.samples[0]?.distSq ?? 0) - (b.samples[0]?.distSq ?? 0))
-    .slice(0, MAX_SUMMARY_MATERIALS);
+    .sort((a, b) => a.samples[0]!.distSq - b.samples[0]!.distSq);
+  const tokens = queryTokens(query);
+  const matched = tokens.length === 0 ? [] : ranked.filter((group) => {
+    const lower = group.material.toLowerCase();
+    const segments = lower.split("_");
+    return tokens.some(({ token, wholeSegment }) =>
+      wholeSegment ? segments.includes(token) : lower.includes(token));
+  }).slice(0, MAX_MATCHED_MATERIALS);
+  const axes = ["x", "y", "z"].slice(0, dimensions);
+  const matchingMaterialsSummary = matched.length > 0
+    ? ["matching materials:", ...matched.map((group) => formatMaterialGroup(group, axes))].join("\n")
+    : undefined;
+
   lines.push(`observed materials (${groups.size} kinds):`);
-  for (const group of ranked) {
-    lines.push(
-      formatMaterialGroup(group, MAX_SUMMARY_COORDS_PER_MATERIAL, "nearest "),
-    );
+  for (const group of ranked.slice(0, MAX_SUMMARY_MATERIALS)) {
+    lines.push(formatMaterialGroup(group));
   }
-  return lines.join("\n");
+  return { matchingMaterialsSummary, materialSummary: lines.join("\n") };
 }
 
 function summarizeObservedSurfaces(
@@ -691,7 +759,7 @@ export function createSpatialResourceProvider(
         (scope.representation === "voxel-3d" || scope.representation === "grid-2d")
       ) {
         let openSpaceSummary: string | undefined;
-        let materialSummary: string | undefined;
+        let materials: ReturnType<typeof summarizeObservedMaterials>;
         let surfaceSummary: string | undefined;
         try {
           const readLimits = deriveSpatialReadLimits(options.limits);
@@ -712,7 +780,7 @@ export function createSpatialResourceProvider(
             target,
             request.query ?? "",
           );
-          materialSummary = summarizeObservedMaterials(
+          materials = summarizeObservedMaterials(
             snapshotResult.snapshot.elements,
             target,
             request.query ?? "",
@@ -755,7 +823,7 @@ export function createSpatialResourceProvider(
                 scope,
                 ...(trimmedQuery === undefined ? {} : { query: trimmedQuery }),
                 ...(center === undefined ? {} : { center }),
-                limit: 24,
+                limit: 12,
               },
               callContext,
             );
@@ -777,7 +845,7 @@ export function createSpatialResourceProvider(
                 {
                   scope,
                   ...(center === undefined ? {} : { center }),
-                  limit: 12,
+                  limit: 6,
                 },
                 callContext,
               );
@@ -813,8 +881,9 @@ export function createSpatialResourceProvider(
 
         const extraSections = [
           openSpaceSummary,
+          materials?.matchingMaterialsSummary,
           anchorSummary,
-          materialSummary,
+          materials?.materialSummary,
           surfaceSummary,
         ].filter((section): section is string => section !== undefined);
         if (extraSections.length > 0) {
