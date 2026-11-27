@@ -7,6 +7,29 @@ for (const [label, code, expected] of [
   ["host sleep yields", "await api.sleep(10); return 5;", 5],
   ["frozen prototypes", "return Object.isFrozen(Array.prototype);", true],
   [
+    "Date and RegExp work as frozen intrinsics",
+    `return {
+      clockWorks: Number.isFinite(Date.now()),
+      epoch: new Date(0).toISOString(),
+      matches: new RegExp("^item[0-9]+$").test("item42"),
+      locked: ["Date", "RegExp"].map(name => {
+        const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+        return [
+          Object.isFrozen(descriptor.value),
+          Object.isFrozen(descriptor.value.prototype),
+          descriptor.writable,
+          descriptor.configurable,
+        ];
+      }),
+    };`,
+    {
+      clockWorks: true,
+      epoch: "1970-01-01T00:00:00.000Z",
+      matches: true,
+      locked: [[true, true, false, false], [true, true, false, false]],
+    },
+  ],
+  [
     "dynamic compilation blocked",
     "try { new Function('return 1') } catch {return true}",
     true,

@@ -196,6 +196,25 @@ test("types standard string matching, replacement, and RegExp captures", () => {
   });
 });
 
+test("types standard object, number, string, and array operations", () => {
+  const code = [
+    "const keys = inputs.names.flatMap(name => [name.padStart(3, '0').padEnd(4, '!')]);",
+    "const removed = keys.splice(0, 1, 'first');",
+    "keys.unshift('start');",
+    "const first = keys.shift();",
+    "const totals = Object.fromEntries(keys.map(key => [key, key.lastIndexOf('!')]));",
+    "const edited = Object.assign({first}, { removed }, { count: totals.start + 1 });",
+    "const copied = Object.assign({}, { min: Number.MIN_SAFE_INTEGER }, { max: Number.MAX_SAFE_INTEGER }, { nan: Number.NaN });",
+    "const summary = Object.assign({name: edited.first}, { repeat: '!'.repeat(keys.flat().length) });",
+    "return {result: summary.name + summary.repeat + edited.count + Number(copied.nan)};",
+  ].join("\n");
+  validateJsDocument({
+    ...valid,
+    dependencyRefs: [],
+    document: { ...artifact, code },
+  });
+});
+
 test("reports up to five source-located type errors across code and verify", () => {
   const code = ["one", "two", "three"].map((field) => `inputs.${field};`).join("\n");
   assert.throws(() => validateJsDocument({

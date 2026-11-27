@@ -262,7 +262,11 @@ interface String {
   replace(search: string | RegExp, replacement: string): string;
   replace(search: string | RegExp, replacer: (substring: string, ...args: unknown[]) => string): string;
   indexOf(s: string): number;
+  lastIndexOf(s: string, position?: number): number;
   includes(s: string): boolean;
+  padStart(maxLength: number, fillString?: string): string;
+  padEnd(maxLength: number, fillString?: string): string;
+  repeat(count: number): string;
   split(s: string | RegExp): string[];
   toLowerCase(): string;
   toUpperCase(): string;
@@ -281,6 +285,8 @@ interface ReadonlyArray<T> extends Iterable<T> {
   readonly length: number;
   readonly [n: number]: T;
   map<U>(fn: (item: T, index: number) => U): U[];
+  flat<D extends number = 1>(depth?: D): unknown[];
+  flatMap<U>(fn: (item: T, index: number) => U | readonly U[]): U[];
   filter(fn: (item: T, index: number) => unknown): T[];
   find(fn: (item: T) => unknown): T;
   at(index: number): T;
@@ -298,6 +304,9 @@ interface Array<T> extends ReadonlyArray<T> {
   [n: number]: T;
   push(...values: T[]): number;
   pop(): T;
+  shift(): T | undefined;
+  unshift(...items: T[]): number;
+  splice(start: number, deleteCount?: number, ...items: T[]): T[];
   sort(fn?: (a: T, b: T) => number): this;
 }
 declare var Array: {
@@ -305,6 +314,10 @@ declare var Array: {
   isArray(value: unknown): value is unknown[];
 };
 declare var Object: {
+  assign<T extends object, U>(target: T, source: U): T & U;
+  assign<T extends object, U, V>(target: T, source1: U, source2: V): T & U & V;
+  assign<T extends object>(target: T, ...sources: Record<string, unknown>[]): T & Record<string, unknown>;
+  fromEntries<T = unknown>(entries: Iterable<readonly [string, T]>): Record<string, T>;
   keys(value: object): string[];
   values<T>(value: Record<string, T>): T[];
   entries<T>(value: Record<string, T>): [string, T][];
@@ -314,6 +327,9 @@ declare var String: (value?: unknown) => string,
   Boolean: (value?: unknown) => boolean;
 declare var Number: {
   (value?: unknown): number;
+  readonly NaN: number;
+  readonly MAX_SAFE_INTEGER: number;
+  readonly MIN_SAFE_INTEGER: number;
   isFinite(value: unknown): boolean;
   isInteger(value: unknown): boolean;
   isNaN(value: unknown): boolean;
