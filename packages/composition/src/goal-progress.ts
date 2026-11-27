@@ -76,10 +76,10 @@ export interface GoalProgressTracker {
   reset(): void;
 }
 
-const DEFAULT_STAGNATION_RUNS = 8;
+const DEFAULT_STAGNATION_RUNS = 16;
 const DEFAULT_DETOUR_RUNS = 6;
 const DEFAULT_ALL_BLOCKED_RUNS = 3;
-const DEFAULT_SIGNAL_COOLDOWN_RUNS = 4;
+const DEFAULT_SIGNAL_COOLDOWN_RUNS = 6;
 const DEFAULT_ESCALATION_COOLDOWN_RUNS = 8;
 const DEFAULT_SWITCH_WINDOW_RUNS = 30;
 const DEFAULT_THRASHING_SWITCHES = 3;
@@ -477,7 +477,7 @@ export function createGoalProgressTracker(
         ...(staleSummaryLag >= STALE_SUMMARY_REVISION_LAG
           ? { staleSummaryRevisionLag: staleSummaryLag }
           : {}),
-        note: "Factual progress report only; the runtime never changes your goal or strategy.",
+        note: "Factual progress report only; the runtime never changes your goal or strategy. Long-range exploration or multi-stage work can legitimately span many runs before a checklist item completes.",
       };
       return {
         id: `session:${options.sessionKey}:goal-progress-facts:${signalSeq}`,

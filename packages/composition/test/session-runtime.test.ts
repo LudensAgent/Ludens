@@ -215,6 +215,34 @@ async function withRuntime(
   }
 }
 
+async function registerMoveStep(stores: CreateSessionRuntimeInput["stores"]) {
+  const moveSkill = GRIDWORLD_BASE_SKILLS.find((entry) => entry.skillId === "grid.move_step");
+  assert.ok(moveSkill);
+  const definition = gridworldBaseDefinitionFor(moveSkill.skillId);
+  const { ref } = await stores.registry.registerBase(
+    {
+      definition,
+      providerRegistrationRevision: "r1",
+      contract: definition.execution.contract,
+      implementation: {
+        bindingKey: moveSkill.bindingKey,
+        implementationId: moveSkill.implementationId,
+        implementationVersion: moveSkill.implementationVersion,
+      },
+      mutationId: "m-grid-move-step",
+      expectedRevision: 0,
+    },
+    {
+      actorId: "installer",
+      source: "test",
+      providerId: "gridworld-package",
+      permissions: ["registry.read", "registry.base.register"],
+      readableNamespaces: ["gridworld"],
+    }
+  );
+  return ref;
+}
+
 describe("createSessionRuntime", () => {
   it("allows one length retry per Run and persists only complete replies", async () => {
     await withRuntime(async (input) => {
@@ -1396,32 +1424,7 @@ describe("createSessionRuntime", () => {
 
   it("wires startup skill-name fallback and surfaces session.repetition-facts after queued/execution failures without double-counting", async () => {
     await withRuntime(async (input) => {
-      const moveSkill = GRIDWORLD_BASE_SKILLS.find(
-        (entry) => entry.skillId === "grid.move_step"
-      );
-      assert.ok(moveSkill !== undefined);
-      const definition = gridworldBaseDefinitionFor(moveSkill.skillId);
-      await input.stores.registry.registerBase(
-        {
-          definition,
-          providerRegistrationRevision: "r1",
-          contract: definition.execution.contract,
-          implementation: {
-            bindingKey: moveSkill.bindingKey,
-            implementationId: moveSkill.implementationId,
-            implementationVersion: moveSkill.implementationVersion,
-          },
-          mutationId: "m-grid-move-step",
-          expectedRevision: 0,
-        },
-        {
-          actorId: "installer",
-          source: "test",
-          providerId: "gridworld-package",
-          permissions: ["registry.read", "registry.base.register"],
-          readableNamespaces: ["gridworld"],
-        }
-      );
+      await registerMoveStep(input.stores);
       const seenContexts: string[] = [];
       let l4Mode: "fail" | "unknown" | "rejected" | "throw" = "fail";
       const originalStart = input.stores.l4.start.bind(input.stores.l4);
@@ -1583,6 +1586,84 @@ describe("createSessionRuntime", () => {
     });
   });
 
+  it("reports bounded stops to affect and surfaces repeated chunk targets", async () => {
+    await withRuntime(async (input) => {
+      const skill = await registerMoveStep(input.stores);
+      const outcomes: [status: string, repetitionDetected: boolean][] = [];
+      const contexts: string[] = [];
+      let summary = "";
+      const handle = await createSessionRuntime({
+        ...input,
+        stores: {
+          ...input.stores,
+          l4: {
+            ...input.stores.l4,
+            async start({ executionId }) {
+              return { kind: "accepted", executionId, status: "failed", summary };
+            },
+          },
+        },
+        onExecutionOutcome: ({ status, repetitionDetected }) => outcomes.push([status, repetitionDetected]),
+        model: {
+          id: "fake",
+          async generate(request) {
+            contexts.push(JSON.stringify(request.messages));
+            return {
+              finishReason: "stop",
+              content: "observed",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      try {
+        const dispatch = handle.dispatchQueuedSkill;
+        assert.ok(dispatch);
+        const chunks = [
+          "edit_budget_exhausted: chunk ended",
+          "chunk ended; stop=maxSegments",
+          "maxActions: chunk ended",
+          "Skill execution chunk failed: budget_exhausted: caller limit reached.",
+          "Skill execution chunk failed: operation_failed: chunk ended; stop=maxWallTimeMs.",
+          "time_limit: chunk ended",
+          "Skill execution chunk failed: maxFrontierProbes: survey stopped (maxFrontierProbes).",
+          "maxSearchRuns: chunk ended",
+          "maxSearchNodes: chunk ended",
+          "maxSearchEdges: chunk ended",
+          "maxSections: chunk ended",
+          "maxVerifications: chunk ended",
+        ];
+        const distinctTargets = [
+          ["Skill execution chunk failed: invalid_input: maxActions must be positive.", "failed"],
+          ["Skill execution chunk failed: blocked: previous step had stop=time_limit.", "failed"],
+          ["maxSegmentsExceeded: unrecognized reason", "failed"],
+          ...chunks.map((terminalSummary) => [terminalSummary, "budget_stopped"]),
+        ];
+        for (const [i, [terminalSummary, expectedStatus]] of distinctTargets.entries()) {
+          summary = terminalSummary;
+          const result = await dispatch({ id: `chunk-${i}`, skill, inputs: { target: `sector-${i}` } });
+          assert.equal(result.status, "failed", summary);
+          assert.deepEqual(outcomes.splice(0), [[expectedStatus, false]], summary);
+        }
+        await handle.runtime.run({ trigger: { type: "user_input", content: "inspect chunks" } });
+        assert.doesNotMatch(contexts[0], /session\.repetition-facts/);
+
+        summary = "time_limit: chunk ended";
+        for (const [i, repeated] of [false, false, true].entries()) {
+          await dispatch({ id: `revisit-${i}`, skill, inputs: { target: "revisited" } });
+          assert.deepEqual(outcomes.splice(0), [["budget_stopped", repeated]], `visit ${i + 1}`);
+        }
+        await handle.runtime.run({ trigger: { type: "user_input", content: "inspect revisits" } });
+        assert.match(
+          contexts[1],
+          /session\.repetition-facts[\s\S]*0\/12 failed; repeated targets: grid\.move_step@revisited x3/
+        );
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
   it("createExecutionRepetitionTracker stays silent on healthy progress and emits factual signal on failure bursts or target oscillation", () => {
     const cases: ReadonlyArray<{
       readonly label: string;
@@ -1616,6 +1697,42 @@ describe("createSessionRuntime", () => {
           at: 1_000 + i * 1_000,
         })),
         expectSignal: false,
+      },
+      {
+        label: "bounded chunks with distinct or omitted targets stay silent across a full window",
+        samples: Array.from({ length: 12 }, (_, i) => ({
+          skillId: "survey",
+          targetKey: i % 2 === 0 ? `sector-${i}` : undefined,
+          status: "failed",
+          reason: ["edit_budget_exhausted", "maxSegments", "time_limit"][i % 3],
+          at: i + 1,
+        })),
+        expectSignal: false,
+      },
+      {
+        label: "three budget stops at the same target report the target and zero failures",
+        samples: Array.from({ length: 6 }, (_, i) => ({
+          skillId: "survey",
+          targetKey: i < 3 ? "sector-a" : undefined,
+          status: "failed",
+          reason: "maxSegments",
+          at: i + 1,
+        })),
+        expectSignal: true,
+        expectPattern: /0\/6 failed; repeated targets: survey@sector-a x3/,
+      },
+      {
+        label: "hard failures, missing reasons and unknown outcomes count alongside bounded stops",
+        samples: [
+          { skillId: "survey", status: "failed", reason: "time_limit", at: 1 },
+          { skillId: "survey", status: "failed", reason: "blocked", at: 2 },
+          { skillId: "survey", status: "failed", reason: "no_path_geometry", at: 3 },
+          { skillId: "survey", status: "failed", reason: "invalid_input", at: 4 },
+          { skillId: "survey", status: "failed", at: 5 },
+          { skillId: "survey", status: "unknown", reason: "time_limit", at: 6 },
+        ],
+        expectSignal: true,
+        expectPattern: /5\/6 failed \(survey:blocked x1, survey:no_path_geometry x1, survey:invalid_input x1\)/,
       },
       {
         label: "low-diversity 2-skill loop with repeated target and 3 failures emits factual signal",
