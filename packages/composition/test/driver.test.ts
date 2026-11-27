@@ -2906,6 +2906,34 @@ describe("Session Driver", () => {
     }
   });
 
+  it("delivers the factual stage review on one deliberate heartbeat after two active runs", async (t) => {
+    let calls = 0;
+    const fx = await fixture({ model: () => ({
+      id: "probe", async generate() {
+        ++calls;
+        return calls === 1 || calls === 3
+          ? toolCall("agenda-" + calls, "context__agenda", { operation: "list" })
+          : stopResponse();
+      },
+    }) });
+    t.after(() => fx.cleanup());
+    await started(fx, spec({
+      brief: { goal: { description: "Observe the map" } },
+      affect: { enabled: true, stallRuns: 2, boredomReviewThreshold: 0.1 },
+      driver: { idleHeartbeatSeconds: 1, modeDefaults: { first_run: "fast", idle_heartbeat: "fast" } },
+    }));
+    await fx.driver.start("session-1");
+    fx.now.value += 1000;
+    await fx.driver.tick("session-1");
+    assert.equal(fx.requests.at(-1)?.model, "fast-model");
+    fx.now.value += 1000;
+    await fx.driver.tick("session-1");
+    const reviewed = fx.requests.at(-1);
+    assert.equal(reviewed?.model, "deliberate-model");
+    assert.match(reviewed.messages.map(message => message.content).join("\n"), /Factual stage review only/);
+    assert.equal((await fx.service.workspace("session-1"))?.lifecycle, "open");
+  });
+
   it("escalates idle_heartbeat to deliberate mode when goal stagnation escalation is pending", async () => {
     let now = 10_000;
     const triggers: unknown[] = [];

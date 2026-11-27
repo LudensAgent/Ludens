@@ -509,6 +509,114 @@ function offlineProbeFact(
 }
 
 describe("SessionService", () => {
+  for (const enabled of [undefined, false, true]) {
+    it(`isolates affect in the live session when enabled is ${enabled}`, async (t) => {
+      const fx = await fixture();
+      t.after(() => fx.cleanup());
+      await seedProfile(fx);
+      const key = "session-1";
+      let next: "add" | "evaluate" | undefined;
+      const requests: ModelRequest[] = [];
+      fx.setModel(() => ({
+        id: "probe", async generate(request) {
+          requests.push(request);
+          const operation = next;
+          next = undefined;
+          if (!operation) return stopResponse();
+          return {
+            finishReason: "tool_calls",
+            toolCalls: [operation === "add" ? {
+              id: "agenda-add", name: "context__agenda", arguments: { operation, text: "Inspect the map later" },
+            } : {
+              id: "evaluate", name: "cognitive__analyze", arguments: {
+                operation, moduleIds: ["affect"], inputRefs: [], subject: { kind: "project", projectId: "stage" },
+              },
+            }],
+            metadata: { providerId: "fake", model: request.model },
+          };
+        },
+      }));
+      await fx.service.createSession(spec({
+        brief: { goal: { description: "Observe the current area" } },
+        actionThought: { enabled: true }, ...(enabled !== undefined && { affect: { enabled, stallRuns: 2, boredomReviewThreshold: 0.1 } }),
+      }));
+      await fx.service.start(key);
+      const port = await fx.service.driverPort(key);
+      assert.ok(port);
+      for (const op of ["add", "evaluate"] as const) {
+        next = op;
+        await port.runtime.run({ trigger: { type: "user_input", content: "Observe" } });
+        await fx.service.recordRunFinished(key);
+        fx.now.value += 1;
+      }
+      const messages = requests.flatMap(request => request.messages);
+      const system = messages.filter(message => message.role === "system").map(message => message.content).join("\n");
+      const tail = messages.filter(message => message.role === "user").map(message => message.content).join("\n");
+      assert.equal(system.includes("stage_review"), enabled === true);
+      assert.equal(tail.includes("Affect:"), enabled === true);
+      const evaluations = messages.filter(message => message.role === "tool").map(message => message.content).join("\n");
+      assert.match(evaluations, enabled ? /"kind"\s*:\s*"affect"/ : /no selected module is configured/);
+      const thoughts = port.observer.history().filter(event => event.kind === "action:thought");
+      assert.ok(thoughts.length);
+      for (const thought of thoughts) assert.equal(Object.hasOwn(thought.payload as object, "affect"), enabled === true);
+      assert.equal(existsSync(join(fx.dataDir, "sessions", key, "affect-state.json")), enabled === true);
+      assert.equal((await fx.service.affectStatus?.(key))?.enabled ?? false, enabled === true);
+      const review = fx.service.drainSignals(key).find(signal => signal.source === "stage_review");
+      assert.equal(Boolean(review), enabled === true);
+      if (review) assert.equal(JSON.parse(review.summary).candidateAgendas[0].text, "Inspect the map later");
+      assert.equal(fx.service.consumeGoalStagnationEscalation?.(key), enabled === true);
+      assert.equal(fx.service.consumeGoalStagnationEscalation?.(key), false);
+      await fx.service.stop(key);
+      assert.equal((await fx.service.affectStatus?.(key))?.enabled ?? false, enabled === true);
+      assert.equal((await fx.service.agenda(key))[0]?.text, "Inspect the map later");
+    });
+  }
+
+  it("links and releases agenda items through stage create, suspend, select, and close", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    let nextCall: NonNullable<ModelResponse["toolCalls"]>[number] | undefined;
+    fx.setModel(() => ({
+      id: "agenda-probe", async generate() {
+        const call = nextCall;
+        nextCall = undefined;
+        return call ? { finishReason: "tool_calls", toolCalls: [call], metadata: { providerId: "fake", model: "fast" } } : stopResponse();
+      },
+    }));
+    await seedProfile(fx);
+    await fx.service.createSession(spec({ actionThought: { enabled: true } }));
+    await fx.service.start("session-1");
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+    let seq = 0;
+    const call = async (name: string, args: Record<string, unknown>) => {
+      nextCall = { id: "op-" + ++seq, name, arguments: args };
+      await port.runtime.run({ trigger: { type: "user_input", content: "Update the plan" } });
+    };
+    await call("context__agenda", { operation: "add", text: "Study history" });
+    const [item] = await fx.service.agenda("session-1");
+    assert.ok(item);
+    await call("context__workspace", { operation: "create", horizon: "project", goal: "Research" });
+    const project = await fx.service.workspace("session-1");
+    assert.ok(project);
+    await call("context__workspace", { operation: "create", horizon: "stage", goal: "Study history",
+      parentWorkspaceId: project.workspaceId, agendaItemId: item.id, checklist: ["Read records"] });
+    const stage = await fx.service.workspace("session-1");
+    assert.ok(stage && stage.horizon === "stage");
+    const thought = port.observer.history().filter(event => event.kind === "action:thought").at(-1);
+    assert.equal((thought?.payload as { projectGoal?: string })?.projectGoal, "Research");
+    assert.equal((await fx.service.agenda("session-1", { status: "active" }))[0]?.workspaceId, stage.workspaceId);
+    await call("context__workspace", { operation: "suspend", workspaceId: stage.workspaceId,
+      expectedRevision: stage.revision, switchKind: "reprioritize", switchReason: "Agent decision" });
+    assert.equal((await fx.service.agenda("session-1"))[0]?.status, "open");
+    await call("context__workspace", { operation: "select", workspaceId: stage.workspaceId, reopen: true });
+    const resumed = await fx.service.workspace("session-1");
+    assert.equal(resumed?.workspaceId, stage.workspaceId);
+    assert.equal((await fx.service.agenda("session-1"))[0]?.attempts, 2);
+    await call("context__workspace", { operation: "close", workspaceId: stage.workspaceId, expectedRevision: resumed!.revision });
+    assert.equal((await fx.service.agenda("session-1"))[0]?.status, "open");
+  });
+
   it("creates a Session with the resolved partition and world", async () => {
     await fixture().then(async (fx) => {
       try {

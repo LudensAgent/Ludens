@@ -1,0 +1,466 @@
+import { join } from "node:path";
+import {
+  DEFAULT_AFFECT_VECTOR,
+  applyAffectEvent,
+  computeNextReviewCooldownMs,
+  evaluateAffectReview,
+  parseAffectCognitionState,
+  parseAffectVector,
+  relaxAffect,
+  resolveAffectConfig,
+  type AffectCognitionState,
+  type AffectDriver,
+  type AffectMode,
+  type AffectReviewClock,
+  type AffectStageHistoryEntry,
+  type AffectStageSnapshot,
+  type AffectVector,
+} from "@ludens/cognitive-resources/cognition/affect";
+import type { ContextSignal } from "@ludens/core/context";
+import type { AgendaItemSummary, WorkingContext, WorkingContextSummary } from "@ludens/core/context-state";
+import type { GameSignal } from "@ludens/core/events";
+import { computeOnlineElapsedMs, type OfflineTimeInterval } from "@ludens/composition/goal-progress";
+import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
+import { CompositionStoreError, type SessionAffectConfig } from "@ludens/composition/profiles";
+
+type Intervals = readonly OfflineTimeInterval[];
+interface Observation {
+  at: number;
+  offlineIntervals: Intervals;
+  pausedIntervals: Intervals;
+}
+
+export function classifySignalForAffect(signal: GameSignal) {
+  const type = signal.type;
+  const driverKind =
+    signal.urgency === "critical" && /(?:^|\.)(?:death|died|defeated|fatal)$/i.test(type)
+      ? "severe_setback"
+      : /(?:^|\.)(?:hurt|damage|damaged|injured)$/i.test(type)
+        ? "minor_setback"
+        : /(?:^|\.)(?:discovery|discovered|milestone|advancement|dimension_changed)$/i.test(type)
+          ? "novelty"
+          : undefined;
+  if (driverKind === undefined) return undefined;
+  return { event: { type: driverKind }, driverKind, detail: signal.summary } as const;
+}
+
+export interface AffectControllerOptions {
+  readonly sessionKey: string;
+  readonly sessionDir: string;
+  readonly config: SessionAffectConfig;
+  readonly clock?: () => number;
+  readonly rand?: () => number;
+}
+
+function counter(value: unknown, name: string) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+    throw new Error("Invalid affect-state " + name);
+  return value;
+}
+
+/** Session-owned factual model. Workspace and agenda inputs are read-only observations. */
+export class AffectSessionController {
+  private readonly options: AffectControllerOptions;
+  private readonly path: string;
+  private readonly config;
+  private vector: AffectVector = DEFAULT_AFFECT_VECTOR;
+  private updatedAt: number;
+  private stage: AffectStageSnapshot | undefined;
+  private recentStages: readonly AffectStageHistoryEntry[] = [];
+  private recentDrivers: readonly AffectDriver[] = [];
+  private executions: { ok: boolean; skillId: string }[] = [];
+  private stageStartedAt = 0;
+  private lastProgressAt = 0;
+  private milestoneDone = 0;
+  private reviewClock: AffectReviewClock = {
+    lastReviewOnlineMs: 0,
+    lastReviewTotalRuns: 0,
+    cooldownOnlineMs: 0,
+    totalOnlineMs: 0,
+    totalRuns: 0,
+  };
+  private lastMinorSetbackAt: number | undefined;
+  private lastReviewAt: number | undefined;
+  private sequence = 0;
+  private pendingEscalation = false;
+  private pendingWrite = Promise.resolve();
+
+  constructor(options: AffectControllerOptions) {
+    this.options = options;
+    this.path = join(options.sessionDir, "affect-state.json");
+    const { enabled: _enabled, ...overrides } = options.config;
+    this.config = resolveAffectConfig(overrides);
+    this.updatedAt = (options.clock ?? Date.now)();
+  }
+
+  async load(observingSince?: number) {
+    const raw = await readJsonFile(this.path);
+    if (raw === undefined) return;
+    if (!raw || typeof raw !== "object" || !("state" in raw)) throw new Error("Invalid affect-state");
+    const row = raw as Record<string, unknown>;
+    const state = parseAffectCognitionState(row.state);
+    if (
+      !state.reviewClock ||
+      (state.stage && (!state.stage.workspaceId || !state.stage.goal)) ||
+      state.now === undefined ||
+      !Array.isArray(row.executions) ||
+      typeof row.pendingEscalation !== "boolean"
+    )
+      throw new Error("Incomplete affect-state");
+    this.executions = row.executions.slice(-this.config.recentFailureWindow).map((sample: unknown) => {
+      if (
+        !sample ||
+        typeof sample !== "object" ||
+        !("ok" in sample) ||
+        typeof sample.ok !== "boolean" ||
+        !("skillId" in sample) ||
+        typeof sample.skillId !== "string"
+      )
+        throw new Error("Invalid affect-state execution");
+      return { ok: sample.ok, skillId: sample.skillId };
+    });
+    this.vector = state.vector;
+    this.updatedAt = Math.max(state.now, observingSince ?? state.now);
+    this.stage = state.stage;
+    this.recentStages = (state.recentStages ?? []).slice(-12);
+    this.recentDrivers = (state.recentDrivers ?? []).slice(-8);
+    this.reviewClock = state.reviewClock;
+    this.pendingEscalation = row.pendingEscalation;
+    this.stageStartedAt = counter(row.stageStartedAt, "stageStartedAt");
+    this.lastProgressAt = counter(row.lastProgressAt, "lastProgressAt");
+    this.milestoneDone = counter(row.milestoneDone, "milestoneDone");
+    this.sequence = counter(row.sequence, "sequence");
+    this.lastReviewAt =
+      row.lastReviewAt === undefined ? undefined : counter(row.lastReviewAt, "lastReviewAt");
+    this.lastMinorSetbackAt =
+      row.lastMinorSetbackAt === undefined
+        ? undefined
+        : counter(row.lastMinorSetbackAt, "lastMinorSetbackAt");
+  }
+
+  private project(now: number, offline: Intervals, paused: Intervals, mode: AffectMode) {
+    const delta = computeOnlineElapsedMs(this.updatedAt, now, [...offline, ...paused]);
+    const stage = this.stage && {
+      ...this.stage,
+      stageOnlineMs: this.stage.stageOnlineMs + delta,
+      stalledOnlineMs: this.stage.stalledOnlineMs + delta,
+    };
+    const reviewClock = { ...this.reviewClock, totalOnlineMs: this.reviewClock.totalOnlineMs + delta };
+    const state = {
+      vector: this.vector,
+      config: this.config,
+      ...(stage && { stage }),
+      ...(this.lastReviewAt !== undefined && { reviewClock }),
+      recentDrivers: this.recentDrivers,
+      recentStages: this.recentStages,
+      now,
+    };
+    const { stalled } = evaluateAffectReview(state);
+    const vector = relaxAffect(this.vector, delta / 1000, mode, {
+      stalled,
+      allBlocked: !!stage && stage.blockedCount > 0 && !stage.pendingCount,
+    });
+    return { state: { ...state, vector }, stage, reviewClock, stalled };
+  }
+
+  private advance(at: number, offline: Intervals, paused: Intervals, mode: AffectMode, patch?: Partial<AffectVector>) {
+    const projected = this.project(at, offline, paused, mode);
+    this.vector = patch === undefined
+      ? projected.state.vector
+      : parseAffectVector({ ...projected.state.vector, ...patch }, "vector");
+    this.stage = projected.stage;
+    this.reviewClock = projected.reviewClock;
+    this.updatedAt = Math.max(at, this.updatedAt);
+    return projected.stalled;
+  }
+
+  private save() {
+    const snapshot = {
+      state: {
+        vector: this.vector,
+        stage: this.stage,
+        recentStages: this.recentStages,
+        recentDrivers: this.recentDrivers,
+        reviewClock: this.reviewClock,
+        now: this.updatedAt,
+      },
+      executions: this.executions,
+      stageStartedAt: this.stageStartedAt,
+      lastProgressAt: this.lastProgressAt,
+      milestoneDone: this.milestoneDone,
+      sequence: this.sequence,
+      lastReviewAt: this.lastReviewAt,
+      lastMinorSetbackAt: this.lastMinorSetbackAt,
+      pendingEscalation: this.pendingEscalation,
+    };
+    const write = () => writeJsonAtomic(this.path, snapshot);
+    this.pendingWrite = this.pendingWrite.then(write, write);
+    // Synchronous observation hooks cannot await I/O. flush() exposes the write result.
+    void this.pendingWrite.catch(() => undefined);
+    return this.pendingWrite;
+  }
+
+  flush() {
+    return this.pendingWrite;
+  }
+
+  private driver(kind: string, detail: string, at: number) {
+    this.recentDrivers = [
+      ...this.recentDrivers,
+      { kind, detail: detail.trim().slice(0, 240) || kind, at },
+    ].slice(-8);
+  }
+
+  recordSignal(signal: GameSignal, offline: Intervals, paused: Intervals) {
+    const classified = classifySignalForAffect(signal);
+    if (!classified) return;
+    const at = signal.timestamp;
+    if (classified.driverKind === "minor_setback") {
+      if (
+        this.lastMinorSetbackAt !== undefined &&
+        computeOnlineElapsedMs(this.lastMinorSetbackAt, at, [...offline, ...paused]) < 5000
+      )
+        return;
+      this.lastMinorSetbackAt = at;
+    }
+    this.advance(at, offline, paused, "idle");
+    this.vector = applyAffectEvent(this.vector, classified.event);
+    this.driver(classified.driverKind, classified.detail, at);
+    return this.save();
+  }
+
+  recordExecution(input: Observation & { skillId: string; status: string; repetitionDetected: boolean }) {
+    const definitive = input.status === "completed" || input.status === "failed";
+    if (!definitive && !input.repetitionDetected) return;
+    const stalled = this.advance(input.at, input.offlineIntervals, input.pausedIntervals, "working");
+    if (definitive) {
+      const ok = input.status === "completed";
+      this.executions = [...this.executions, { ok, skillId: input.skillId }].slice(
+        -this.config.recentFailureWindow,
+      );
+      const sameActionStreak = this.executions.reduce(
+        (count, sample) => (sample.skillId === input.skillId ? count + 1 : 0),
+        0,
+      );
+      this.vector = applyAffectEvent(
+        this.vector,
+        ok ? { type: "execution_completed", sameActionStreak } : { type: "execution_failed" },
+        { stalled },
+      );
+      if (!ok) this.driver("execution_failed", input.skillId, input.at);
+    }
+    if (input.repetitionDetected) {
+      this.vector = applyAffectEvent(this.vector, { type: "repetition_detected" }, { stalled });
+      this.driver("repetition_detected", input.skillId, input.at);
+    }
+    if (this.stage)
+      this.stage = {
+        ...this.stage,
+        recentExecutionsCount: this.executions.length,
+        recentFailuresCount: this.executions.filter((sample) => !sample.ok).length,
+      };
+    return this.save();
+  }
+
+  async recordRun(
+    input: Observation & {
+      workspace: WorkingContext | null;
+      hasToolCalls: boolean;
+      isWaiting: boolean;
+      openAgendas: readonly AgendaItemSummary[];
+      suspendedStages: readonly WorkingContextSummary[];
+      previousWorkspace?: WorkingContext | null;
+      parentProject?: WorkingContext | null;
+    },
+  ): Promise<ContextSignal | undefined> {
+    const { at, hasToolCalls, offlineIntervals, pausedIntervals } = input;
+    this.advance(
+      at,
+      offlineIntervals,
+      pausedIntervals,
+      input.isWaiting ? "waiting" : hasToolCalls ? "working" : "idle",
+    );
+    this.reviewClock = { ...this.reviewClock, totalRuns: this.reviewClock.totalRuns + Number(hasToolCalls) };
+    const ws = input.workspace?.lifecycle === "open" ? input.workspace : null;
+    const previous = this.stage;
+    const switched = previous?.workspaceId !== ws?.workspaceId;
+    if (switched && previous) {
+      const final = [input.previousWorkspace, input.workspace, ...input.suspendedStages].find(
+        (entry) => entry?.workspaceId === previous.workspaceId,
+      );
+      const checklist =
+        final && "checklist" in final
+          ? final.checklist?.filter((item) => item.status !== "dropped")
+          : undefined;
+      const checklistDone =
+        checklist?.filter((item) => item.status === "done").length ??
+        (final && "checklistDone" in final ? final.checklistDone : undefined) ??
+        previous.checklistDone;
+      const checklistTotal =
+        checklist?.length ??
+        (final && "checklistTotal" in final ? final.checklistTotal : undefined) ??
+        previous.checklistTotal;
+      const outcome: AffectStageHistoryEntry["outcome"] =
+        checklistTotal > 0 && checklistTotal === checklistDone
+          ? "completed"
+          : final?.lifecycle === "suspended"
+            ? "suspended"
+            : final?.lifecycle !== "closed" && input.workspace?.lifecycle === "open"
+              ? "switched"
+              : "abandoned";
+      this.recentStages = [
+        ...this.recentStages,
+        {
+          goal: previous.goal!,
+          ...(previous.horizon && { horizon: previous.horizon }),
+          onlineMinutes: previous.stageOnlineMs / 60000,
+          runs: previous.stageRuns,
+          outcome,
+          checklistDone,
+          checklistTotal,
+          endedAt: at,
+        },
+      ].slice(-12);
+      this.vector = applyAffectEvent(this.vector, {
+        type: outcome === "completed" ? "stage_completed" : "stage_switched",
+      });
+      this.stage = undefined;
+      this.executions = [];
+    }
+    if (ws) {
+      const checklist = (ws.checklist ?? []).filter((item) => item.status !== "dropped");
+      const checklistDone = checklist.filter((item) => item.status === "done").length;
+      const milestones = input.parentProject?.milestones ?? ws.milestones;
+      const milestoneDone = milestones?.filter((item) => item.status === "done").length ?? 0;
+      const blockedCount = checklist.filter((item) => item.status === "blocked").length;
+      const pendingCount = checklist.length - checklistDone - blockedCount;
+      const progress =
+        !switched &&
+        previous !== undefined &&
+        (checklistDone > previous.checklistDone ||
+          milestoneDone > this.milestoneDone ||
+          (ws.lastProgressAt ?? 0) > this.lastProgressAt);
+      if (progress) {
+        this.vector = applyAffectEvent(this.vector, { type: "checklist_progress" });
+        if (milestoneDone > this.milestoneDone)
+          this.vector = applyAffectEvent(this.vector, { type: "milestone_completed" });
+      }
+      if (switched) this.stageStartedAt = at;
+      this.milestoneDone = milestoneDone;
+      this.lastProgressAt = ws.lastProgressAt ?? 0;
+      this.stage = {
+        workspaceId: ws.workspaceId,
+        ...(ws.horizon && { horizon: ws.horizon }),
+        goal: ws.goal?.trim() || ws.summary.trim() || ws.workspaceId,
+        stageOnlineMs: this.stage?.stageOnlineMs ?? 0,
+        stageRuns: (this.stage?.stageRuns ?? 0) + Number(hasToolCalls),
+        stalledOnlineMs: progress ? 0 : (this.stage?.stalledOnlineMs ?? 0),
+        runsSinceLastProgress: progress ? 0 : (this.stage?.runsSinceLastProgress ?? 0) + Number(hasToolCalls),
+        checklistDone,
+        checklistTotal: checklist.length,
+        blockedCount,
+        pendingCount,
+        recentExecutionsCount: this.executions.length,
+        recentFailuresCount: this.executions.filter((sample) => !sample.ok).length,
+      };
+      if (
+        !progress &&
+        hasToolCalls &&
+        evaluateAffectReview(this.readCognitionState(at, offlineIntervals, pausedIntervals)).stalled
+      ) {
+        this.vector = applyAffectEvent(this.vector, {
+          type: "stagnant_run",
+          allBlocked: blockedCount > 0 && !pendingCount,
+        });
+      }
+    }
+    const assessment = evaluateAffectReview(this.readCognitionState(at, offlineIntervals, pausedIntervals));
+    let signal: ContextSignal | undefined;
+    if (assessment.reviewDue) {
+      this.lastReviewAt = at;
+      this.reviewClock = {
+        ...this.reviewClock,
+        lastReviewOnlineMs: this.reviewClock.totalOnlineMs,
+        lastReviewTotalRuns: this.reviewClock.totalRuns,
+        cooldownOnlineMs: computeNextReviewCooldownMs(this.config, this.options.rand),
+      };
+      this.pendingEscalation = true;
+      signal = {
+        id: `session:${this.options.sessionKey}:stage-review:${++this.sequence}`,
+        kind: "event",
+        source: "stage_review",
+        createdAt: at,
+        summary: JSON.stringify({
+          fact: "stage_review",
+          reason: assessment.reason,
+          affect: { labels: assessment.labels, vector: this.vector },
+          currentStage: this.stage,
+          recentStages: this.recentStages.slice(-5),
+          candidateAgendas: input.openAgendas.slice(0, 6),
+          suspendedStages: input.suspendedStages.slice(0, 3),
+          note: "Factual stage review only; you decide whether to adjust your method, suspend this stage and switch to another agenda/stage, or keep going.",
+        }),
+      };
+    }
+    await this.save();
+    return signal;
+  }
+
+  readCognitionState(now: number, offline: Intervals, paused: Intervals): AffectCognitionState {
+    return this.project(now, offline, paused, "idle").state;
+  }
+
+  readStatus(now: number, offline: Intervals, paused: Intervals) {
+    const state = this.readCognitionState(now, offline, paused);
+    const { labels, summary, stalled, reviewDue } = evaluateAffectReview(state);
+    return {
+      enabled: true as const,
+      vector: state.vector,
+      labels,
+      summary,
+      stalled,
+      reviewDue,
+      stageOnlineMinutes: (state.stage?.stageOnlineMs ?? 0) / 60000,
+      stalledOnlineMinutes: (state.stage?.stalledOnlineMs ?? 0) / 60000,
+      runsSinceLastProgress: state.stage?.runsSinceLastProgress ?? 0,
+      ...(this.lastReviewAt !== undefined && { lastReviewAt: this.lastReviewAt }),
+    };
+  }
+
+  async setVector(
+    patch: Partial<AffectVector>,
+    at = (this.options.clock ?? Date.now)(),
+    offline: Intervals = [],
+    paused: Intervals = [],
+  ): Promise<AffectStatusSnapshot> {
+    if (patch === null || typeof patch !== "object" || Array.isArray(patch) || Object.keys(patch).length === 0) {
+      throw new CompositionStoreError("invalid_input", "vector must contain at least one affect field");
+    }
+    this.advance(at, offline, paused, "idle", patch);
+    this.driver("operator_adjusted", "operator adjusted affect values", at);
+    const status = this.readStatus(at, offline, paused);
+    await this.save();
+    return status;
+  }
+
+  readOverviewSummary(now: number, offline: Intervals, paused: Intervals) {
+    return this.readStatus(now, offline, paused).summary;
+  }
+
+  consumeEscalation() {
+    if (!this.pendingEscalation) return false;
+    this.pendingEscalation = false;
+    void this.save();
+    return true;
+  }
+}
+
+export type AffectStatusSnapshot = ReturnType<AffectSessionController["readStatus"]>;
+
+/** Reads a non-observing session at a fixed instant. A missing file is created only by a subsequent mutation. */
+export async function loadStoppedSessionAffect(options: AffectControllerOptions, at: number) {
+  if (!options.config.enabled) return null;
+  const controller = new AffectSessionController({ ...options, clock: () => at });
+  await controller.load(at);
+  return controller;
+}

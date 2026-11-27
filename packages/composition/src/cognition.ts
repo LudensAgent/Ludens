@@ -9,6 +9,7 @@
  * derived from model arguments.
  */
 
+import { createAffectCognitionModule, type AffectCognitionState } from "@ludens/cognitive-resources/cognition/affect";
 import { join } from "node:path";
 import { scheduler } from "node:timers/promises";
 
@@ -160,6 +161,7 @@ export const DEFAULT_WORLD_FRESHNESS_POLICY: WorldFreshnessPolicy = {
 };
 
 export interface CognitionOptions {
+  readonly readAffectState?: () => AffectCognitionState | undefined;
   readonly dataDir: string;
   readonly profileId: string;
   /** Cognitive asset partition (world/<key> or shared). */
@@ -680,6 +682,11 @@ export async function createCognitionLayer(
   const analysisPort = createCognitiveAnalysisPort({
     scope: options.scope,
     moduleFactories: new Map([
+      ...(options.readAffectState === undefined ? [] : [
+        ["affect", (state: unknown) => createAffectCognitionModule({
+          readState: () => state as AffectCognitionState | undefined,
+        })] as const,
+      ]),
       [
         "economics",
         (state: unknown) =>
@@ -705,7 +712,9 @@ export async function createCognitionLayer(
       let holdingReferencesTruncated = false;
       let truncatedEnvironment = false;
       for (const moduleId of moduleIds) {
-        if (states.has(moduleId)) {
+        if (moduleId === "affect" && options.readAffectState) {
+          selected.set(moduleId, options.readAffectState());
+        } else if (states.has(moduleId)) {
           selected.set(moduleId, states.get(moduleId));
         } else if (moduleId === "economics" && worldProvider !== undefined) {
           const liveEconomics = await deriveLiveEconomicState(

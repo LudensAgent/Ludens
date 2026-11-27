@@ -2669,7 +2669,7 @@ describe("createSessionRuntime", () => {
         await workspaceStore.create({
           sessionId: handle.sessionId,
           goal: "Gather baseline resources",
-          horizon: "project",
+          horizon: "stage",
           needs: [{ resource: "ore", quantity: 8, note: "smelt tools" }],
         });
         await handle.runtime.run({

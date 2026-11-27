@@ -7,6 +7,7 @@
  */
 
 export * from "@ludens/composition/action-thought";
+export * from "@ludens/composition/affect-controller";
 export * from "@ludens/composition/adapter-module";
 export * from "@ludens/composition/access-policy";
 export * from "@ludens/composition/base-implementations";

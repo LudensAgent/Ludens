@@ -385,6 +385,50 @@ export interface DriverConfigView {
   readonly reflexCooldownSeconds?: number;
 }
 
+export interface AgendaItemView {
+  readonly id: string;
+  readonly text: string;
+  readonly kind: "goal" | "idea" | "question";
+  readonly horizon: "soon" | "later";
+  readonly status: "open" | "active" | "done" | "dropped";
+  readonly note?: string;
+  readonly workspaceId?: string;
+  readonly attempts: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface AgendaListResponse {
+  readonly items: readonly AgendaItemView[];
+}
+
+export interface SessionAffectConfigView {
+  readonly enabled: boolean;
+  readonly stallOnlineMinutes?: number;
+  readonly stallRuns?: number;
+  readonly frustrationReviewThreshold?: number;
+  readonly boredomReviewThreshold?: number;
+  readonly reviewCooldownMinMinutes?: number;
+  readonly reviewCooldownMaxMinutes?: number;
+  readonly reviewCooldownRuns?: number;
+  readonly overdueStageMinutes?: number;
+}
+
+export type AffectVectorView = Readonly<Record<"energy" | "boredom" | "frustration" | "satisfaction" | "curiosity", number>>;
+
+export interface SessionAffectStatusView {
+  readonly enabled: true;
+  readonly vector: AffectVectorView;
+  readonly labels: readonly string[];
+  readonly summary: string;
+  readonly stalled: boolean;
+  readonly reviewDue: boolean;
+  readonly stageOnlineMinutes: number;
+  readonly stalledOnlineMinutes: number;
+  readonly runsSinceLastProgress: number;
+  readonly lastReviewAt?: number;
+}
+
 export interface SessionActionThoughtConfigView {
   readonly enabled: boolean;
   readonly maxChars?: number;
@@ -476,6 +520,7 @@ export interface SessionSpecView {
     readonly llmTrace?: boolean;
     readonly skillMetrics?: boolean;
   };
+  readonly affect?: SessionAffectConfigView;
   readonly actionThought?: SessionActionThoughtConfigView;
   readonly externalSignals?: SessionExternalSignalsConfigView;
   readonly supervision?: SessionSupervisionConfigView;
@@ -546,6 +591,7 @@ export interface SessionDetailView {
     readonly maxTokensPerHour: number | null;
     readonly maxCostPerDay: number | null;
   } | null;
+  readonly affectStatus?: SessionAffectStatusView;
   readonly externalSignalsStatus?: ExternalSignalSamplerStatusView | null;
   readonly supervision?: SessionSupervisionStatusView | null;
 }
@@ -908,6 +954,8 @@ export interface SessionSupervisionEventView {
 }
 
 export interface AgentThoughtEventView {
+  readonly projectGoal?: string | null;
+  readonly affect?: Pick<SessionAffectStatusView, "labels" | "vector"> | null;
   readonly thought: string;
   readonly goal: string | null;
   readonly nextStep: string | null;

@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { createAgendaStore, createFileAgendaPersistence } from "@ludens/core/context-state";
+import type { AgendaListResponse, SessionDetailView } from "@ludens/control-plane/api-types";
 import type { AgentProfileDraft } from "@ludens/composition/profiles";
 import {
   AUTH,
   errorCodeOf,
   postJson,
+  putJson,
   profileDraft,
   startApp,
   stopApp,
@@ -90,6 +95,92 @@ async function waitForIdle(harness: AppHarness): Promise<void> {
 }
 
 describe("session routes", { timeout: 30_000 }, () => {
+  it("reads and adjusts affect while stopped and live, rejects invalid edits, and replays idempotently", async (t) => {
+    const harness = await startApp({ providerFetch: MODEL_FETCH, clock: () => 1_000 });
+    t.after(() => stopApp(harness));
+    await prepare(harness);
+    await createSession(harness);
+    const path = "/api/v1/sessions/s1";
+    const get = async () => {
+      const response = await fetch(harness.url + path + "/affect", { headers: AUTH });
+      assert.equal(response.status, 200);
+      return (await response.json() as { affect: SessionDetailView["affectStatus"] | null }).affect;
+    };
+    const put = (vector: unknown, key?: string) => putJson(harness.url, path + "/affect", { vector }, key);
+    assert.equal(await get(), null);
+    const disabled = await put({ energy: 0.1 });
+    assert.equal(disabled.status, 409);
+    assert.equal(errorCodeOf(await disabled.json()), "invalid_state");
+    assert.equal(existsSync(join(harness.dataDir, "sessions/s1/affect-state.json")), false);
+    assert.equal((await putJson(harness.url, path, { session: { affect: { enabled: true } } })).status, 200);
+    assert.equal((await get())?.vector.energy, 0.9);
+    for (const vector of [{}, null, [], { energy: 2 }, { boredom: -0.1 }, { curiosity: "0" }, { extra: 0.5 }]) {
+      assert.equal((await put(vector)).status, 400, JSON.stringify(vector));
+    }
+    const updated = await put({ energy: 1, boredom: 0 }, "operator-edit");
+    assert.equal(updated.status, 200);
+    const first = await updated.json();
+    assert.deepEqual((await get())?.vector, { energy: 1, boredom: 0, curiosity: 0.6, frustration: 0, satisfaction: 0.4 });
+    assert.equal((await put({ frustration: 0.4 })).status, 200);
+    assert.deepEqual(await (await put({ energy: 1, boredom: 0 }, "operator-edit")).json(), first);
+    assert.equal((await get())?.vector.frustration, 0.4);
+    assert.equal((await postJson(harness.url, path + "/start", {})).status, 200);
+    await waitForIdle(harness);
+    assert.equal((await put({ frustration: 1 })).status, 200);
+    assert.equal((await get())?.vector.frustration, 1);
+    assert.equal((await postJson(harness.url, path + "/stop", {})).status, 200);
+    assert.equal((await get())?.vector.frustration, 1);
+    assert.match((await get())!.summary, /operator adjusted affect values/);
+    const writes = (await harness.audit.read()).entries.filter(entry =>
+      entry.action === "PUT /api/v1/sessions/:sessionKey/affect" && entry.target === "s1");
+    assert.ok(writes.some(entry => entry.result.ok), "successful operator edits are audited");
+    assert.equal((await putJson(harness.url, path, { session: { affect: { enabled: false } } })).status, 200);
+    assert.equal(await get(), null);
+    assert.equal((await put({ frustration: 0 })).status, 409);
+    assert.equal((await putJson(harness.url, path, { session: { affect: { enabled: true } } })).status, 200);
+    assert.equal((await get())?.vector.frustration, 1);
+  });
+
+  it("reads filtered agenda history while stopped and projects affect only for enabled live sessions", async (t) => {
+    const harness = await startApp({ providerFetch: MODEL_FETCH });
+    t.after(() => stopApp(harness));
+    await prepare(harness);
+    const path = "/api/v1/sessions/s1";
+    const get = (suffix: string) => fetch(harness.url + path + suffix, { headers: AUTH });
+    const create = (affect: unknown) => postJson(harness.url, "/api/v1/sessions", { session: { ...SESSION, affect } });
+    assert.equal((await create({ enabled: "true" })).status, 400);
+    assert.equal((await create({ enabled: false })).status, 201);
+    assert.deepEqual(await (await get("/agenda")).json(), { items: [] });
+    assert.equal(Object.hasOwn(await (await get("")).json() as SessionDetailView, "affectStatus"), false);
+    const store = createAgendaStore({ persistence: createFileAgendaPersistence({
+      filePath: join(harness.dataDir, "sessions", "s1", "agenda.json"),
+    }) });
+    const [item] = await store.add([{ text: "Check the map" }, { text: "Study the sign" }]);
+    await store.setStatus(item!.id, "done");
+    for (const [query, count] of [["", 2], ["?status=all&limit=1", 1], ["?status=done", 1], ["?status=open", 1],
+      ["?status=active", 0], ["?status=dropped", 0]] as const) {
+      const response = await get("/agenda" + query);
+      assert.equal(response.status, 200, query);
+      assert.equal((await response.json() as AgendaListResponse).items.length, count, query);
+    }
+    for (const query of ["?status=closed", "?limit=0", "?limit=-1", "?limit=1.5", "?limit=9007199254740992"]) {
+      assert.equal((await get("/agenda" + query)).status, 400, query);
+    }
+    const invalidUpdate = await fetch(harness.url + path, { method: "PUT",
+      headers: { ...AUTH, "content-type": "application/json", "Idempotency-Key": "invalid-affect" },
+      body: JSON.stringify({ session: { affect: false } }) });
+    assert.equal(invalidUpdate.status, 400);
+    const update = await fetch(harness.url + path, { method: "PUT", headers: { ...AUTH, "content-type": "application/json", "Idempotency-Key": "enable-affect" },
+      body: JSON.stringify({ session: { affect: { enabled: true } } }) });
+    assert.equal(update.status, 200, await update.text());
+    assert.equal((await postJson(harness.url, path + "/start", {})).status, 200);
+    await waitForIdle(harness);
+    const detail = await (await get("")).json() as SessionDetailView;
+    assert.ok(detail.affectStatus);
+    assert.equal(detail.affectStatus.enabled, true);
+    assert.deepEqual(detail.affectStatus.labels, ["steady"]);
+  });
+
   it("creates, starts, pauses, resumes and stops a Session", async () => {
     const harness = await startApp({ providerFetch: MODEL_FETCH });
     try {

@@ -69,6 +69,8 @@ import {
   type ExternalSignalSamplerStatus,
   type ExternalSignalTimerHost,
 } from "@ludens/composition/external-signals";
+import type { AffectVector } from "@ludens/cognitive-resources/cognition/affect";
+import { AffectSessionController, loadStoppedSessionAffect, type AffectStatusSnapshot } from "@ludens/composition/affect-controller";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
 import {
   createFileLearningOpportunityStore,
@@ -166,6 +168,8 @@ import {
 import {
   CONTEXT_MANAGEMENT_PACKAGE_ID,
   CONTEXT_STATE_TOOL_NAMES,
+  createAgendaStore, createFileAgendaPersistence, type AgendaItem, type AgendaItemStatus, type AgendaStore,
+  resolveSuspendedStages,
   createFileWorkingContextPersistence,
   createWorkingContextStore,
   parseAssetCounts,
@@ -183,6 +187,8 @@ import type { ExecutionBindingRef } from "@ludens/execution";
 import type { L3SpatialEnvironmentIdentity } from "@ludens/core/extensions";
 import type { SessionId } from "@ludens/core/protocol";
 
+export type SessionAffectStatus = AffectStatusSnapshot;
+
 export class SessionServiceError extends Error {
   readonly code:
     | "profile_not_found"
@@ -192,6 +198,7 @@ export class SessionServiceError extends Error {
     | "activation_failed"
     | "connection_invalid"
     | "invalid_configuration"
+    | "invalid_state"
     | "invalid_phase"
     | "not_found"
     | "session_not_live"
@@ -244,6 +251,7 @@ export interface SessionServiceOptions {
   /** Reports a reflex execution/matching failure without changing it. */
   readonly onReflexError?: (sessionKey: string, error: unknown) => void;
   /** Injectable Workspace store; tests can force seeding failures. */
+  readonly agendaStoreFor?: (input: { readonly dataDir: string; readonly sessionKey: string }) => AgendaStore;
   readonly workspaceStoreFor?: (input: {
     readonly dataDir: string;
     readonly sessionKey: string;
@@ -296,6 +304,7 @@ export type SessionUpdate = Partial<
     | "grants"
     | "driver"
     | "debug"
+    | "affect"
     | "actionThought"
     | "externalSignals"
     | "supervision"
@@ -387,6 +396,9 @@ export interface SessionService {
   list(): Promise<readonly SessionStateRecord[]>;
   /** Operator read view with adapter-declared secret fields redacted. */
   spec(sessionKey: string): Promise<PersistedSessionSpec | null>;
+  affectStatus(sessionKey: string): Promise<SessionAffectStatus | null>;
+  updateAffect(sessionKey: string, vector: Partial<AffectVector>): Promise<SessionAffectStatus>;
+  agenda(sessionKey: string, options?: { readonly status?: AgendaItemStatus | "all"; readonly limit?: number }): Promise<readonly AgendaItem[]>;
   /** Active Workspace for a live or persisted Session, read-only. */
   workspace(sessionKey: string): Promise<WorkingContext | null>;
   /** Persisted asynchronous `skill__author` subagent jobs for a Session, read-only. */
@@ -587,6 +599,9 @@ interface LiveSession {
   readonly reflexEngine?: ReflexEngine;
   readonly externalSignals?: ExternalSignalSampler;
   readonly skillMetrics?: SkillMetricsRecorder;
+  readonly agendaStore: AgendaStore;
+  readonly affectController?: AffectSessionController;
+  readonly pausedIntervals: { current: readonly OfflineTimeInterval[] };
   readonly goalProgress: GoalProgressTracker;
   readonly workspaceStore: WorkingContextStore;
   readonly offlineIntervals: { current: readonly OfflineTimeInterval[] };
@@ -1066,6 +1081,9 @@ export function createSessionService(
       );
     }
   };
+  const agendaStoreFor = options.agendaStoreFor ?? (({ dataDir, sessionKey }) => createAgendaStore({
+    persistence: createFileAgendaPersistence({ filePath: join(dataDir, "sessions", sessionKey, "agenda.json") }), clock,
+  }));
   const workspaceStoreFor =
     options.workspaceStoreFor ??
     ((input: { readonly dataDir: string; readonly sessionKey: string }) =>
@@ -1093,18 +1111,48 @@ export function createSessionService(
     return record;
   };
 
+  const sessionAffect = async (sessionKey: string, change?: { vector: Partial<AffectVector> }) => {
+    const session = live.get(sessionKey);
+    const at = clock();
+    const offline = session?.offlineIntervals.current ?? [];
+    const paused = session?.pausedIntervals.current ?? [];
+    let controller = session?.affectController;
+    if (!session) {
+      const spec = await options.specs.get(sessionKey);
+      if (!spec) throw new SessionServiceError("not_found", `session ${sessionKey} does not exist`);
+      if (!spec.affect) return null;
+      controller = await loadStoppedSessionAffect({
+        sessionKey,
+        sessionDir: join(options.dataDir, "sessions", sessionKey),
+        config: spec.affect,
+      }, at) ?? undefined;
+    }
+    if (!controller) return null;
+    return change
+      ? controller.setVector(change.vector, at, offline, paused)
+      : controller.readStatus(at, offline, paused);
+  };
+
+  const syncIntervals = (record: SessionStateRecord) => {
+    const session = live.get(record.sessionKey);
+    if (session) {
+      session.pausedIntervals.current = record.pausedIntervals;
+      session.offlineIntervals.current = record.offlineIntervals;
+    }
+    return record;
+  };
   const save = (
     record: SessionStateRecord,
     patch: Partial<SessionStateRecord> = {}
   ): Promise<SessionStateRecord> =>
-    states.save(recordedAt(record, patch, clock()));
+    states.save(recordedAt(record, patch, clock())).then(syncIntervals);
 
   /** A configuration change is not an observation; keep `lastObservedAt`. */
   const saveChange = (
     record: SessionStateRecord,
     patch: Partial<SessionStateRecord> = {}
   ): Promise<SessionStateRecord> =>
-    states.save({ ...record, ...patch, updatedAt: clock() });
+    states.save({ ...record, ...patch, updatedAt: clock() }).then(syncIntervals);
 
   /**
    * Operator edits only apply to a Session without a runtime. The phase check
@@ -1148,6 +1196,7 @@ export function createSessionService(
       readonly grants?: unknown;
       readonly driver?: unknown;
       readonly debug?: unknown;
+      readonly affect?: unknown;
       readonly actionThought?: unknown;
       readonly externalSignals?: unknown;
       readonly supervision?: unknown;
@@ -1162,6 +1211,7 @@ export function createSessionService(
       raw.grants === null ||
       raw.driver === null ||
       raw.debug === null ||
+      raw.affect === null ||
       raw.actionThought === null ||
       raw.externalSignals === null ||
       raw.supervision === null
@@ -1283,6 +1333,7 @@ export function createSessionService(
       grants: spec.grants,
       driver: spec.driver,
       ...(spec.debug === undefined ? {} : { debug: spec.debug }),
+      ...(spec.affect && { affect: spec.affect }),
       ...(spec.actionThought === undefined
         ? {}
         : { actionThought: spec.actionThought }),
@@ -1477,6 +1528,15 @@ export function createSessionService(
       const modeDefaults = resolveModeDefaults(spec.driver);
       const secret = (await options.profiles.getSecret(record.profileId)) ?? {};
       const baseModel = await options.modelFor(profile, secret.apiKey);
+      const agendaStore = agendaStoreFor({ dataDir: options.dataDir, sessionKey: record.sessionKey });
+      const offlineIntervalsRef = { current: record.offlineIntervals };
+      const pausedIntervalsRef = { current: record.pausedIntervals };
+      const affectEnabled = spec.affect?.enabled === true;
+      const affectController = affectEnabled ? new AffectSessionController({
+        sessionDir: join(options.dataDir, "sessions", record.sessionKey), sessionKey: record.sessionKey,
+        config: spec.affect, clock,
+      }) : undefined;
+      await affectController?.load(clock());
       const rawWorkspaceStore: WorkingContextStore = workspaceStoreFor({
         dataDir: options.dataDir,
         sessionKey: record.sessionKey,
@@ -1510,6 +1570,10 @@ export function createSessionService(
           ? wrapModelProviderForActionThought(tracedBaseModel, {
               config: spec.actionThought,
               readGoalSnapshot: goalCachedWorkspace.readGoalSnapshot,
+              ...(affectController && { readAffectSnapshot: () => {
+                const { labels, vector } = affectController.readStatus(clock(), offlineIntervalsRef.current, pausedIntervalsRef.current);
+                return { labels, vector };
+              } }),
               resolveSkillHandle: (rawHandle) =>
                 handle?.resolveSkillHandle?.(rawHandle),
               onThought: (event) => {
@@ -1754,9 +1818,7 @@ export function createSessionService(
       const goalProgress = createGoalProgressTracker({
         sessionKey: record.sessionKey,
       });
-      const offlineIntervalsRef = {
-        current: record.offlineIntervals as readonly OfflineTimeInterval[],
-      };
+
       let storageAssetCounts: ReadonlyMap<string, number> | undefined;
       let refreshStorageAt = -Infinity;
       let readingStorage = false;
@@ -1773,7 +1835,8 @@ export function createSessionService(
             .finally(() => { readingStorage = false; });
         }
         const progress = goalProgress.runtimeFacts(now, offlineIntervalsRef.current);
-        return storageAssetCounts === undefined ? progress : { ...progress, storageAssetCounts };
+        return { ...progress, ...(storageAssetCounts && { storageAssetCounts }),
+          ...(affectController && { affectSummary: affectController.readOverviewSummary(now, offlineIntervalsRef.current, pausedIntervalsRef.current) }) };
       };
       const toolActivity = { seenInRun: false };
       let reflexEngine: ReflexEngine | undefined;
@@ -1837,8 +1900,19 @@ export function createSessionService(
         ...(spec.grants.allowedNamespaces.length === 0
           ? {}
           : { allowedNamespaces: spec.grants.allowedNamespaces }),
+        ...(affectController && {
+          readAffectState: () => affectController.readCognitionState(clock(), offlineIntervalsRef.current, pausedIntervalsRef.current),
+          onExecutionOutcome: (outcome) => {
+            affectController.recordExecution({
+              ...outcome,
+              offlineIntervals: offlineIntervalsRef.current,
+              pausedIntervals: pausedIntervalsRef.current,
+            });
+          },
+        }),
         contextState: {
           enabled: true,
+          agenda: { store: agendaStore },
           workspace: {
             store: workspaceStore,
             readRuntimeFacts: readWorkspaceRuntimeFacts,
@@ -1888,6 +1962,7 @@ export function createSessionService(
           SCHEDULE_WAKEUP_TOOL_NAME,
           SKILL_QUEUE_NEXT_TOOL_NAME,
           CONTEXT_STATE_TOOL_NAMES.workspace,
+          CONTEXT_STATE_TOOL_NAMES.agenda,
           LEARNING_OPPORTUNITY_TOOL_NAMES.opportunities,
         ],
         drainWakeupSignals: () => service.drainSignals(record.sessionKey),
@@ -1927,6 +2002,7 @@ export function createSessionService(
             }
           : {}),
         onSignal: (signal) => {
+          affectController?.recordSignal(signal, offlineIntervalsRef.current, pausedIntervalsRef.current);
           void (async () => {
             const observed = await learning.hub.observe(record.sessionKey, {
               source: "event",
@@ -2004,9 +2080,7 @@ export function createSessionService(
         },
         prompts: createCompositionPrompts(
           profile.persona,
-          spec.actionThought === undefined
-            ? undefined
-            : { actionThought: spec.actionThought }
+          { ...(spec.actionThought && { actionThought: spec.actionThought }), ...(affectEnabled && { affect: spec.affect }) }
         ),
         profiles,
         session:
@@ -2555,6 +2629,9 @@ export function createSessionService(
         continuation,
         learning,
         goalProgress,
+        agendaStore,
+        ...(affectController && { affectController }),
+        pausedIntervals: pausedIntervalsRef,
         workspaceStore,
         offlineIntervals: offlineIntervalsRef,
         toolActivity,
@@ -2667,6 +2744,7 @@ export function createSessionService(
       await session.externalSignals?.close().catch(() => undefined);
       await session.learning?.triage?.dispose();
       await session.handle.close(closeOptions);
+      await session.affectController?.flush();
       await session.learning?.pendingFlush.catch(() => undefined);
       await session.learning?.pendingWorldChanges.catch(() => undefined);
     } finally {
@@ -2795,6 +2873,7 @@ export function createSessionService(
       }
       const brief =
         update.brief === undefined ? persisted.brief : update.brief;
+      const nextAffect = update.affect ?? persisted.affect;
       const nextActionThought =
         update.actionThought === undefined
           ? persisted.actionThought
@@ -2827,6 +2906,7 @@ export function createSessionService(
             ? {}
             : { debug: persisted.debug }
           : { debug: update.debug }),
+        ...(nextAffect === undefined ? {} : { affect: nextAffect }),
         ...(nextActionThought === undefined
           ? {}
           : { actionThought: nextActionThought }),
@@ -3499,7 +3579,9 @@ export function createSessionService(
     },
 
     consumeGoalStagnationEscalation(sessionKey) {
-      return live.get(sessionKey)?.goalProgress.consumeEscalation() ?? false;
+      const session = live.get(sessionKey);
+      const affectEscalation = session?.affectController?.consumeEscalation() ?? false;
+      return (session?.goalProgress.consumeEscalation() ?? false) || affectEscalation;
     },
 
     subscribeReflexTriggers(sessionKey, listener) {
@@ -3589,6 +3671,24 @@ export function createSessionService(
 
     async skillAuthorJobs(sessionKey) {
       return readPersistedSkillAuthorJobs(options.dataDir, sessionKey);
+    },
+
+    affectStatus(sessionKey) {
+      return sessionAffect(sessionKey);
+    },
+
+    updateAffect(sessionKey, vector) {
+      return withStateLock(sessionKey, async () => {
+        const status = await sessionAffect(sessionKey, { vector });
+        if (!status) throw new SessionServiceError("invalid_state", "Enable affect for this session before adjusting its values");
+        return status;
+      });
+    },
+
+    async agenda(sessionKey, listOptions) {
+      await recordFor(sessionKey);
+      const store = live.get(sessionKey)?.agendaStore ?? agendaStoreFor({ dataDir: options.dataDir, sessionKey });
+      return store.list(listOptions);
     },
 
     async workspace(sessionKey) {
@@ -3743,8 +3843,7 @@ export function createSessionService(
     },
 
     async recordRunFinished(sessionKey, runId) {
-      let latestOfflineIntervals: readonly OfflineTimeInterval[] = [];
-      await withStateLock(sessionKey, async () => {
+      const observation = await withStateLock(sessionKey, async () => {
         const record = await recordFor(sessionKey);
         if (record.phase !== "running" && record.phase !== "degraded") {
           return;
@@ -3753,24 +3852,46 @@ export function createSessionService(
         // have been online and observing. Later offline intervals start here,
         // so facts observed during the Run stay current until re-observation.
         const at = clock();
-        latestOfflineIntervals = record.offlineIntervals;
-        await states.save(recordedAt(record, { lastRunEndedAt: at }, at));
+        return states.save(recordedAt(record, { lastRunEndedAt: at }, at));
       });
       const session = live.get(sessionKey);
-      if (session !== undefined) {
-        session.offlineIntervals.current = latestOfflineIntervals;
+      if (session !== undefined && observation !== undefined) {
+        const latestOfflineIntervals = observation.offlineIntervals;
         const hadTools = session.toolActivity.seenInRun;
         session.toolActivity.seenInRun = false;
-        const activeWorkspace = await session.workspaceStore
-          .getActive(session.handle.sessionId)
-          .catch(() => null);
+        const activeWorkspace = await session.workspaceStore.getActive(session.handle.sessionId).catch(() => undefined);
         const now = clock();
         session.goalProgress.recordRun({
-          workspace: activeWorkspace,
+          workspace: activeWorkspace ?? null,
           hasToolCalls: hadTools,
           at: now,
           offlineIntervals: latestOfflineIntervals,
         });
+        if (session.affectController && activeWorkspace !== undefined) {
+          const { pausedIntervals } = observation;
+          const sid = session.handle.sessionId;
+          const previousId = session.affectController.readCognitionState(now, latestOfflineIntervals, pausedIntervals).stage?.workspaceId;
+          const [openAgendas, suspendedStages, wakeup, previousWorkspace, parentProject] = await Promise.all([
+            session.agendaStore.listOpen(6),
+            resolveSuspendedStages(session.workspaceStore, sid),
+            wakeups.read(sessionKey),
+            previousId && previousId !== activeWorkspace?.workspaceId ? session.workspaceStore.get(sid, previousId) : null,
+            activeWorkspace?.parentWorkspaceId ? session.workspaceStore.get(sid, activeWorkspace.parentWorkspaceId) : null,
+          ]);
+          const review = await session.affectController.recordRun({
+            at: now,
+            workspace: activeWorkspace,
+            previousWorkspace,
+            parentProject,
+            hasToolCalls: hadTools,
+            isWaiting: wakeup !== null && wakeup.at > now,
+            offlineIntervals: latestOfflineIntervals,
+            pausedIntervals,
+            openAgendas,
+            suspendedStages,
+          });
+          if (review) session.signals.push(review);
+        }
         const progressSignal = session.goalProgress.signal(
           now,
           latestOfflineIntervals
