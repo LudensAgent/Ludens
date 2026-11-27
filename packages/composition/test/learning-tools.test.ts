@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { createSkillAuthorSubagent } from "@ludens/core/skill-management";
 import type { ModelProvider } from "@ludens/core/providers";
 import { validateGameSignal } from "@ludens/core/events";
 
@@ -341,6 +342,89 @@ it("enforces triage permission, guard, and model failure paths", { timeout: 5_00
     await triage.dispose();
     await midTriage.dispose();
   }
+});
+
+it("surfaces matching validated and active skills without scheduling or executing a skill; explicit intent still starts", async (t) => {
+  const hub = createHub();
+  const { opportunities } = toolsFor(hub);
+  const base = { namespace: "fixture", skillId: "measure", version: "1", contentHash: "sha256:" + "a".repeat(64) };
+  const workflow = { ...base, skillId: "batch", contentHash: "sha256:" + "b".repeat(64) };
+  const released = { ...base, skillId: "process", contentHash: "sha256:" + "c".repeat(64) };
+  hub.registerDetector({
+    id: "observed-error", subscribes: ["execution"],
+    onFact: fact => [{ kind: "recurring_failure", key: String(fact.data), severity: "notable",
+      facts: { errorCode: String(fact.data) }, relatedSkills: [base], evidenceRefs: [],
+      source: "generic_detector", observedAt: new Date(fact.at).toISOString() }],
+  });
+  const [repeated] = await hub.observe("session-1", { source: "execution", at: START, data: "missing-output" });
+  const jobCalls: string[] = [];
+  const author = createSkillAuthorSubagent({
+    modelName: "fake", principalKey: "owner",
+    model: { id: "author", async generate(request) {
+      jobCalls.push(request.messages[1]!.content!);
+      return { finishReason: "stop", content: "Observed.", metadata: { providerId: "author", model: "fake" } };
+    } },
+    managementTool: { ...opportunities, async handler() { throw new Error("unexpected management call"); } },
+    listOpenCandidates: async () => [{ ref: workflow, candidateRevision: 1, validationStatus: "passed", description: "Batch measurement" }],
+    capabilityProvider: {
+      id: "skills", kind: "capability", scope: "general",
+      async search() {
+        return { truncated: false, completeness: "complete", issues: [], references: [], entries: [{
+          id: "release", sourceId: "release", type: "skill", source: "skill", content: "", createdAt: 0,
+          provenance: "source", freshness: "current", metadata: { skillRef: released, skillKind: "derived", release: { status: "active" } },
+        }] };
+      },
+      async read(request) {
+        const active = request.ref.documentId === "release";
+        return { ref: request.ref, references: [], truncated: false, entry: {
+          id: "entry", type: "skill", source: "skill", content: "", createdAt: 0, freshness: "current", provenance: "source",
+          metadata: { skillKind: "derived", skillRef: active ? released : workflow,
+            dependencyRefs: active ? [base, workflow] : [base], release: active ? { status: "active" } : null,
+            candidate: active ? null : { status: "open", candidateRevision: 1 } },
+        } };
+      },
+    },
+    generateId: () => "explicit",
+  });
+  t.after(() => author.dispose());
+  const notes: string[] = [];
+  const briefs: string[] = [];
+  let finish!: () => void;
+  const finished = new Promise<void>(resolve => { finish = resolve; });
+  const triage = createLearningTriageSubagent({
+    sessionId: "ses_1", clock: () => START, hasActiveAuthorJob: () => false,
+    learningOpportunitiesTool: opportunities, skillAuthorTool: author.tool, capabilityListTool: { ...opportunities, name: "capability__list" },
+    modelName: "fake", model: { id: "triage", async generate(request) {
+      const metadata = { providerId: "triage", model: "fake" };
+      if (request.messages.length === 2) {
+        const brief = request.messages[1]!.content!;
+        briefs.push(brief);
+        const { coveredPatternSnoozeUntil } = JSON.parse(brief);
+        return { metadata, finishReason: "tool_calls", toolCalls: [{ id: "snooze", name: "learning__opportunities",
+          arguments: { op: "snooze", opportunityId: repeated!.opportunityId, until: coveredPatternSnoozeUntil } }] };
+      }
+      return { finishReason: "stop", metadata };
+    } },
+    onMainAgentSignal: signal => notes.push(signal.summary), onRunFinished: finish,
+  });
+  t.after(() => triage.dispose());
+  assert.ok(triage.trigger([repeated!, { ...repeated!, kind: "repeated_success_sequence", opportunityId: "workflow-pattern",
+    facts: { sequenceLength: 2, steps: "measure -> batch" }, relatedSkills: [base, workflow] },
+    { ...repeated!, opportunityId: "changed-ref", relatedSkills: [{ ...base, version: "2" }] }]));
+  await finished;
+  assert.deepEqual(jobCalls, []);
+  assert.equal(notes.length, 2);
+  assert.match(notes[0]!, /validated.*batch.*Batch measurement/);
+  assert.match(notes[1]!, /active.*process/);
+  assert.match(briefs[0]!, /changed-ref/);
+  assert.equal((await hub.get("session-1", repeated!.opportunityId))?.snoozedUntil, "2026-11-20T06:00:00.000Z");
+  await hub.observe("session-1", { source: "execution", at: START + 1, data: "missing-output" });
+  assert.deepEqual(await hub.drainPassive("session-1", START + 2), []);
+  const [different] = await hub.observe("session-1", { source: "execution", at: START + 3, data: "different-error" });
+  assert.deepEqual((await hub.drainPassive("session-1", START + 4)).map(item => item.opportunity.key), [different!.key]);
+  assert.deepEqual((await hub.drainPassive("session-1", START + 6 * 60 * 60_000)).map(item => item.opportunity.key), [repeated!.key]);
+  assert.equal((await call(author.tool, { mode: "derive", intent: "Measure with a new requirement", targetSkills: ["measure"] })).status, "completed");
+  assert.ok(author.readJobs("ses_1").some(job => job.intent === "Measure with a new requirement"));
 });
 
 function call(
@@ -850,4 +934,83 @@ describe("learning tools and delivery", () => {
       []
     );
   });
+});
+it("disposes triage while the read-only derived catalog is stalled", { timeout: 2_000 }, async () => {
+  const hub = createHub();
+  const flagged = await hub.flag("session-1", { note: "Observed failure", evidenceRefs: [{ type: "event", eventId: "e" }] });
+  const { opportunities } = toolsFor(hub);
+  let reading!: () => void;
+  const started = new Promise<void>(resolve => { reading = resolve; });
+  const results: string[] = [];
+  const triage = createLearningTriageSubagent({
+    sessionId: "ses_1", modelName: "fake", hasActiveAuthorJob: () => false,
+    model: { id: "unused", async generate() { throw new Error("unexpected model call"); } },
+    learningOpportunitiesTool: opportunities, capabilityListTool: opportunities,
+    skillAuthorTool: { ...opportunities, async listDerivedSkillCoverage() { reading(); return new Promise(() => {}); } },
+    onRunFinished: result => results.push(result.status),
+  });
+  assert.ok(triage.trigger([{ ...flagged, kind: "recurring_failure" }]));
+  await started;
+  await triage.dispose();
+  assert.deepEqual(results, ["aborted"]);
+});
+it("blocks redundant background starts in mixed batches and forwards an explicit coverage gap", async (t) => {
+  const hub = createHub();
+  const { opportunities } = toolsFor(hub);
+  const flagged = await hub.flag("session-1", { note: "failure", evidenceRefs: [{ type: "event", eventId: "failure" }] });
+  const base = { namespace: "fixture", skillId: "inspect", version: "1", contentHash: "hash-1" };
+  const observed = { ...flagged, kind: "recurring_failure" as const, relatedSkills: [base] };
+  let complete!: () => void;
+  const finished = new Promise<void>(resolve => { complete = resolve; });
+  const author = createSkillAuthorSubagent({
+    modelName: "author", principalKey: "owner", managementTool: opportunities,
+    model: { id: "author", async generate() { return { finishReason: "stop", content: "Done.", metadata: { providerId: "author", model: "author" } }; } },
+    capabilityProvider: { id: "catalog", kind: "capability", scope: "general", async search() {
+      return { entries: [], references: [], issues: [], truncated: false, completeness: "complete" };
+    } },
+  });
+  t.after(() => author.dispose());
+  const replies: string[] = [];
+  let turn = 0;
+  const triage = createLearningTriageSubagent({
+    sessionId: "ses_1", modelName: "test", hasActiveAuthorJob: () => false,
+    learningOpportunitiesTool: opportunities,
+    capabilityListTool: { ...opportunities, name: "capability__list", parameters: { type: "object" },
+      async handler() { return { status: "completed", content: "{}" }; } },
+    skillAuthorTool: {
+      ...author.tool,
+      async listDerivedSkillCoverage() { return [{ ref: { ...base, skillId: "summary" }, status: "validated", dependencies: [base] }]; },
+    },
+    model: { id: "test", async generate(request) {
+      const metadata = { providerId: "test", model: "test" };
+      turn++;
+      if (turn === 1) return { metadata, finishReason: "tool_calls", toolCalls: [
+        { id: "discover", name: "capability__list", arguments: {} },
+      ] };
+      const args = { mode: "derive", intent: "Measure again" };
+      const distinct = { ...args, opportunityId: observed.opportunityId, coverageGap: "Include timestamps." };
+      if (turn === 2) return { metadata, finishReason: "tool_calls", toolCalls: [
+        { id: "unspecified", name: "skill__author", arguments: args },
+        { id: "duplicate", name: "skill__author", arguments: { ...args, opportunityId: observed.opportunityId } },
+        { id: "blank", name: "skill__author", arguments: { ...distinct, intent: "   " } },
+        { id: "too-long", name: "skill__author", arguments: { ...distinct, intent: "x".repeat(6000) } },
+      ] };
+      if (turn === 3) {
+        replies.push(...request.messages.slice(-4).map(message => message.content!));
+        return { metadata, finishReason: "tool_calls", toolCalls: [
+          { id: "distinct", name: "skill__author", arguments: { ...args, opportunityId: observed.opportunityId, coverageGap: "Include timestamps." } },
+        ] };
+      }
+      return { metadata, finishReason: "stop" };
+    } },
+    onRunFinished: complete,
+  });
+  t.after(() => triage.dispose());
+  assert.ok(triage.trigger([observed, { ...flagged, opportunityId: "unrelated" }]));
+  await finished;
+  assert.match(replies[0]!, /opportunityId/);
+  assert.match(replies[1]!, /validated.*summary.*coverageGap/);
+  assert.match(replies[2]!, /intent must be a non-empty string/);
+  assert.match(replies[3]!, /6000-character author brief/);
+  assert.deepEqual(author.readJobs("ses_1").map(job => job.intent), ["Measure again\nRequested difference: Include timestamps."]);
 });

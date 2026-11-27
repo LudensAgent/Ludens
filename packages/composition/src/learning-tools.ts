@@ -6,6 +6,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import type { ContextSignal } from "@ludens/core/context";
 import type {
   GameEventNormalizer,
@@ -18,13 +19,14 @@ import type {
   SessionId,
 } from "@ludens/core/protocol";
 import type { ModelProvider } from "@ludens/core/providers";
-import type { SkillAuthorJobRecord } from "@ludens/core/skill-management";
+import type { SkillAuthorJobRecord, SkillAuthorSubagentHandle } from "@ludens/core/skill-management";
 import {
   createToolDispatcher,
   createToolRegistry,
   type RegisteredTool,
 } from "@ludens/core/tools";
 import type { ToolPackageInput } from "@ludens/core/tool-packages";
+import { matchesLearningDependencies } from "@ludens/composition/learning-signals";
 import type {
   EvidenceRef,
   LearningDeliverable,
@@ -377,12 +379,12 @@ type PassiveLearningContextSignal = ContextSignal & { readonly opportunity?: Lea
  * exact references even when the general opportunity tail is full.
  */
 export function learningContextSignals(
-  deliverables: readonly LearningDeliverable[],
+  deliverables: readonly (LearningDeliverable & { readonly matchingDerivedSkill?: string })[],
   clock: () => number
 ): PassiveLearningContextSignal[] {
   const shown = deliverables.filter(({ opportunity }, index) =>
     index < LEARNING_TAIL_LIMIT || opportunity.kind === "untried_candidate");
-  const signals: PassiveLearningContextSignal[] = shown.map(({ opportunity }) => {
+  const signals: PassiveLearningContextSignal[] = shown.map(({ opportunity, matchingDerivedSkill }) => {
     const evidence = opportunity.evidenceRefs.map(({ type, ...ref }) =>
       `${type}:${Object.values(ref)[0]}`
     );
@@ -400,11 +402,11 @@ export function learningContextSignals(
         `${opportunity.severity}, occurrences=${opportunity.occurrences}`,
         ...facts,
         ...skills,
-        opportunity.kind === "untried_candidate"
+        matchingDerivedSkill ?? (opportunity.kind === "untried_candidate"
           ? "Trial option: skill__execute with the exact candidateRef, then skill__manage(promote_after_trial) with ref and executionId."
           : opportunity.kind === "repeated_success_sequence"
           ? "Options: inspect (learning__opportunities read) / skill__sequence / skill__author / skill__manage"
-          : "Options: inspect (learning__opportunities read) / skill__author / skill__manage / reflex__set",
+          : "Options: inspect (learning__opportunities read) / skill__author / skill__manage / reflex__set"),
       ].join(" | "),
       opportunity,
       references: evidence.slice(0, 3),
@@ -429,7 +431,7 @@ export interface LearningTriageSubagentOptions {
   readonly reasoning?: ReasoningRequest;
   readonly sessionId: SessionId;
   readonly learningOpportunitiesTool: RegisteredTool;
-  readonly skillAuthorTool: RegisteredTool;
+  readonly skillAuthorTool: SkillAuthorSubagentHandle["tool"];
   readonly capabilityListTool: RegisteredTool;
   readonly hasActiveAuthorJob: () => boolean;
   readonly onMainAgentSignal?: (signal: ContextSignal) => void;
@@ -485,12 +487,34 @@ export function createLearningTriageSubagent(
       const active = new AbortController();
       controller = active;
       const opportunityIds = background.map((item) => item.opportunityId);
-      const data = background.map(opportunityView);
       worker = Promise.resolve().then(async () => {
         let status: "completed" | "failed" | "aborted" = "completed";
         let modelCalls = 0;
         let toolCalls = 0;
         try {
+          const matchingSkills = new Map<string, string>();
+          const catalog = options.skillAuthorTool.listDerivedSkillCoverage;
+          if (catalog && background.some(item => item.kind === "recurring_failure" || item.kind === "repeated_success_sequence")) {
+            active.signal.throwIfAborted();
+            const lookupSignal = AbortSignal.any([active.signal, AbortSignal.timeout(5_000)]);
+            const coverage = await Promise.race([
+              catalog(options.sessionId, lookupSignal).catch(error => {
+                if (!active.signal.aborted && !lookupSignal.aborted) options.onError?.(error);
+                return [];
+              }),
+              once(lookupSignal, "abort").then(() => []),
+            ]);
+            active.signal.throwIfAborted();
+            for (const opportunity of background) {
+              const match = coverage.find(skill => matchesLearningDependencies(opportunity, skill.dependencies));
+              if (!match) continue;
+              const { ref } = match;
+              const description = `${match.status} derived skill ${ref.namespace}/${ref.skillId}@${ref.version} has matching dependencies.${match.summary ? " " + match.summary : ""}`;
+              matchingSkills.set(opportunity.opportunityId, description);
+              const [signal] = learningContextSignals([{ delivery: "passive", opportunity, matchingDerivedSkill: description }], clock);
+              options.onMainAgentSignal?.(signal);
+            }
+          }
           const runId = `run_triage_${randomUUID()}`;
           const registry = createToolRegistry();
           const learning = options.learningOpportunitiesTool;
@@ -523,6 +547,14 @@ export function createLearningTriageSubagent(
           });
           registry.register({
             ...author,
+            parameters: {
+              ...author.parameters,
+              properties: {
+                ...(isRecord(author.parameters.properties) ? author.parameters.properties : {}),
+                opportunityId: { type: "string", description: "Opportunity that motivated this background job." },
+                coverageGap: { type: "string", description: "Specific requirement the matching derived skill leaves unmet." },
+              },
+            },
             async handler(args, context) {
               if (args.operation !== undefined && args.operation !== "start") {
                 return failed("Triage can only start an authoring job.");
@@ -539,8 +571,29 @@ export function createLearningTriageSubagent(
               if (options.hasActiveAuthorJob()) {
                 return failed("A skill authoring job is already active.");
               }
+              const { opportunityId, coverageGap, ...request } = args;
+              if (matchingSkills.size > 0) {
+                const id = opportunityId ?? (opportunityIds.length === 1 ? opportunityIds[0] : undefined);
+                if (typeof id !== "string" || !opportunityIds.includes(id)) {
+                  return failed("Identify the supplied opportunityId for this authoring request.");
+                }
+                const existing = matchingSkills.get(id);
+                if (existing && (typeof coverageGap !== "string" || !coverageGap.trim())) {
+                  return failed(`${existing} State the specific uncovered requirement in coverageGap to start a distinct authoring job.`);
+                }
+              }
+              if (typeof coverageGap === "string" && coverageGap.trim()) {
+                if (typeof request.intent !== "string" || !request.intent.trim()) {
+                  return failed("intent must be a non-empty string");
+                }
+                const intent = `${request.intent.trim()}\nRequested difference: ${coverageGap.trim()}`;
+                if (author.maxIntentChars !== undefined && intent.length > author.maxIntentChars) {
+                  return failed(`Shorten intent and coverageGap to fit the ${author.maxIntentChars}-character author brief.`);
+                }
+                request.intent = intent;
+              }
               authorStartInvoked = true;
-              return author.handler(args, context);
+              return author.handler(request, context);
             },
           });
           const dispatcher = createToolDispatcher({
@@ -572,12 +625,17 @@ export function createLearningTriageSubagent(
               "You triage learning asynchronously in the background. Your only tools are learning__opportunities, capability__list, and skill__author. You cannot execute game actions or alter the main Agent's goals or workspace.",
               "Review the supplied opportunities as facts. Dismiss transient or obsolete noise with learning__opportunities({ op: 'dismiss', opportunityId, reason }). Snooze items that need more evidence with learning__opportunities({ op: 'snooze', opportunityId, until: ISO timestamp }).",
               "For a reusable multi-step procedure or a recurring failure with a clear workaround, check capability__list for existing base or derived skills first. If coverage is missing, you may start one background job via skill__author({ mode: 'derive' | 'revise' | 'merge', intent, targetSkills?, desiredSkillId? }). After starting it, snooze the opportunity for about 10 minutes. Validated candidates notify the main Agent automatically.",
+              "A matchingDerivedSkill shares the observed dependencies. If it covers this pattern, snooze that opportunity until coveredPatternSnoozeUntil. If a requirement remains unmet, give the opportunityId and specific coverageGap when starting an author job.",
               `Finish within ${maxModelCalls} model turns.`,
             ].join("\n"),
           });
           append({
             role: "user",
-            content: JSON.stringify({ now: new Date(clock()).toISOString(), opportunities: data }),
+            content: JSON.stringify({
+              now: new Date(clock()).toISOString(),
+              opportunities: background.map(item => ({ ...opportunityView(item), matchingDerivedSkill: matchingSkills.get(item.opportunityId) })),
+              ...(matchingSkills.size > 0 && { coveredPatternSnoozeUntil: new Date(clock() + 6 * 60 * 60_000).toISOString() }),
+            }),
           });
           while (modelCalls < maxModelCalls) {
             active.signal.throwIfAborted();
