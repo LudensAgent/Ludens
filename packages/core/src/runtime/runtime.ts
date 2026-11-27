@@ -33,6 +33,9 @@ import {
   createContextArtifactAccess,
   validateContextArtifactLimits,
 } from "@ludens/core/context-state/artifact-access.ts";
+import { createAgendaTools } from "@ludens/core/context-state/agenda-tools.ts";
+import { resolveAgendaLimits } from "@ludens/core/context-state/agenda-store.ts";
+import type { AgendaLimits, AgendaStore } from "@ludens/core/context-state/agenda-types.ts";
 import { createContextStateTools } from "@ludens/core/context-state/tools.ts";
 import {
   CONTEXT_STATE_TOOL_NAMES,
@@ -438,6 +441,7 @@ interface ResolvedContextState {
   access?: ContextArtifactAccess;
   worldBindingKey?: string;
   workspace?: ResolvedWorkspaceState;
+  agenda?: { store: AgendaStore; limits: AgendaLimits };
   projection?: ProjectionRuntimeConfig;
 }
 
@@ -490,6 +494,7 @@ interface CompositionContext {
   ports?: ContextPorts;
   toolPackages?: ResolvedToolPackages;
   artifacts?: ArtifactRuntimeConfig;
+  agenda?: ResolvedContextState["agenda"];
   workspace?: WorkspaceRuntimeConfig;
   projection?: ProjectionRuntimeConfig;
 
@@ -735,7 +740,8 @@ function errorMessageWithCause(error: unknown, depth = 0): string {
 
 function resolveToolPackages(
   value: unknown,
-  includeContextManagement: boolean
+  includeWorkspace: boolean,
+  includeAgenda: boolean
 ): ResolvedToolPackages | undefined {
   if (value === undefined) {
     return undefined;
@@ -795,8 +801,8 @@ function resolveToolPackages(
   }
   const composedPackages = [
     ...packages,
-    ...(includeContextManagement
-      ? [createContextManagementPackage()]
+    ...(includeWorkspace || includeAgenda
+      ? [createContextManagementPackage({ workspace: includeWorkspace, agenda: includeAgenda })]
       : []),
   ];
   let limits: ToolDisclosureLimits | undefined;
@@ -845,6 +851,7 @@ function resolveContextState(
       value.reader !== undefined ||
       value.access !== undefined ||
       value.worldBindingKey !== undefined ||
+      value.agenda !== undefined ||
       value.workspace !== undefined ||
       value.projection !== undefined
     ) {
@@ -968,6 +975,24 @@ function resolveContextState(
       maxEntries,
     };
   }
+  let agenda: ResolvedContextState["agenda"];
+  if (value.agenda !== undefined) {
+    if (!isRecord(value.agenda) || (value.agenda.limits !== undefined && !isRecord(value.agenda.limits))) {
+      throw invalidConfiguration("contextState.agenda and its limits must be objects");
+    }
+    let limits: AgendaLimits;
+    try {
+      limits = resolveAgendaLimits(value.agenda.limits);
+    } catch (error) {
+      throw invalidConfiguration("contextState.agenda.limits is invalid", error);
+    }
+    if (value.agenda.store !== undefined) {
+      assertMethods(value.agenda.store, "contextState.agenda.store", [
+        "add", "update", "setStatus", "activateForWorkspace", "releaseWorkspace", "list", "listOpen", "get",
+      ]);
+      agenda = { store: value.agenda.store as unknown as AgendaStore, limits };
+    }
+  }
   let workspace: ResolvedWorkspaceState | undefined;
   if (value.workspace !== undefined) {
     if (!isRecord(value.workspace)) {
@@ -1043,6 +1068,7 @@ function resolveContextState(
     ...(value.worldBindingKey === undefined
       ? {}
       : { worldBindingKey: value.worldBindingKey }),
+    ...(agenda === undefined ? {} : { agenda }),
     ...(workspace === undefined ? {} : { workspace }),
     ...(projection === undefined ? {} : { projection }),
   };
@@ -1911,6 +1937,14 @@ async function createSessionComposition(
         "context state reader could not be registered",
         error
       );
+    }
+  }
+  if (context.agenda !== undefined) {
+    const fence = context.workspaceFence;
+    if (!fence) throw invalidConfiguration("agenda requires a session ownership fence");
+    for (const tool of createAgendaTools(context.agenda)) {
+      tools.register({ ...tool, handler: (args, call) =>
+        args.operation === "list" ? tool.handler(args, call) : fence(session.id, () => tool.handler(args, call)) });
     }
   }
   let workspace: WorkspaceRuntimeConfig | undefined;
@@ -4025,7 +4059,8 @@ export function createMindRuntimeInst(
 
   const resolvedToolPackages = resolveToolPackages(
     options.toolPackages,
-    resolvedContextState?.workspace !== undefined
+    resolvedContextState?.workspace !== undefined,
+    resolvedContextState?.agenda !== undefined
   );
   const artifactWorldBindingKey =
     resolvedContextState?.worldBindingKey ??
@@ -4083,13 +4118,14 @@ export function createMindRuntimeInst(
       ? {}
       : { toolPackages: resolvedToolPackages }),
     ...(artifacts === undefined ? {} : { artifacts }),
+    ...(resolvedContextState?.agenda === undefined ? {} : { agenda: resolvedContextState.agenda }),
     ...(workspaceConfig === undefined
       ? {}
       : { workspace: workspaceConfig }),
     ...(resolvedContextState?.projection === undefined
       ? {}
       : { projection: resolvedContextState.projection }),
-    ...(workspaceConfig === undefined
+    ...(workspaceConfig === undefined && resolvedContextState?.agenda === undefined
       ? {}
       : {
           workspaceFence: <T,>(
@@ -5982,6 +6018,21 @@ export function createMindRuntimeInst(
                 extraFacts = composition.workspace.readRuntimeFacts(
                   input.sessionId
                 );
+              } catch (error) {
+                reportObservationError(error, input.sessionId);
+              }
+            }
+            const agenda = resolvedContextState?.agenda;
+            if (agenda) {
+              extraFacts = { maxOpenAgendas: agenda.limits.maxOpenItems, ...extraFacts };
+            }
+            if (agenda && extraFacts?.openAgendas === undefined) {
+              try {
+                const openAgendas = await agenda.store.listOpen(6);
+                extraFacts = {
+                  ...extraFacts, openAgendas,
+                  ...(openAgendas.length === 6 ? { openAgendaCount: (await agenda.store.list({ status: "open" })).length } : {}),
+                };
               } catch (error) {
                 reportObservationError(error, input.sessionId);
               }

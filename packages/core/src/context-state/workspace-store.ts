@@ -256,6 +256,9 @@ export function validateWorkingContextLimits(
   ) {
     throw invalidRequest("maxSuspendedStages must be a positive integer");
   }
+  if (limits.maxStageChecklistItems !== undefined && !isPositiveInteger(limits.maxStageChecklistItems)) {
+    throw invalidRequest("maxStageChecklistItems must be a positive integer");
+  }
   return limits;
 }
 
@@ -535,6 +538,32 @@ function parseMilestones(
   });
 }
 
+const PROJECT_WRITE_GUIDANCE =
+  'Project workspaces store a long-horizon goal and milestones. Put checklist, needs, currentMethod, exitCriterion, and detours in a bounded horizon:"stage" workspace linked via parentWorkspaceId.';
+
+function workspaceLinks(value: { parentMilestoneId?: unknown; agendaItemId?: unknown }, persistedId?: string) {
+  const links: Pick<WorkingContext, "parentMilestoneId" | "agendaItemId"> = {};
+  for (const key of ["parentMilestoneId", "agendaItemId"] as const) {
+    const id = value[key];
+    if (id === undefined) continue;
+    if (typeof id !== "string" || !id.trim() || id.length > 80) {
+      throw persistedId === undefined
+        ? invalidRequest(`${key} must be a non-empty string of at most 80 characters`)
+        : corrupt(persistedId);
+    }
+    links[key] = id;
+  }
+  return links;
+}
+
+function checkStageChecklist(workspace: WorkingContext, limits: WorkingContextLimits) {
+  if (workspace.horizon !== "stage") return;
+  const count = workspace.checklist?.filter(item => item.status !== "done" && item.status !== "dropped").length ?? 0;
+  if (count > (limits.maxStageChecklistItems ?? 8)) {
+    throw invalidRequest("Keep one stage bounded to 3–6 steps. Record later work in context__agenda or a future stage.");
+  }
+}
+
 function parseWorkspace(
   value: unknown,
   expectedSessionId: SessionId,
@@ -598,6 +627,7 @@ function parseWorkspace(
     ...(value.parentWorkspaceId === undefined
       ? {}
       : { parentWorkspaceId: value.parentWorkspaceId }),
+    ...workspaceLinks(value, expectedWorkspaceId),
     lifecycle: value.lifecycle,
     summary: value.summary,
     ...(value.summaryRevision === undefined
@@ -1002,6 +1032,8 @@ function summaryOf(workspace: WorkingContext): WorkingContextSummary {
     ...(workspace.horizon === undefined
       ? {}
       : { horizon: workspace.horizon }),
+    ...(workspace.parentMilestoneId === undefined ? {} : { parentMilestoneId: workspace.parentMilestoneId }),
+    ...(workspace.agendaItemId === undefined ? {} : { agendaItemId: workspace.agendaItemId }),
     ...(workspace.parentWorkspaceId === undefined
       ? {}
       : { parentWorkspaceId: workspace.parentWorkspaceId }),
@@ -2077,6 +2109,10 @@ export function createWorkingContextStore(
     ) {
       throw invalidRequest("horizon must be project or stage");
     }
+    if (input.horizon === "project" && (input.checklist !== undefined || input.needs !== undefined ||
+      input.currentMethod !== undefined || input.exitCriterion !== undefined)) {
+      throw invalidRequest(PROJECT_WRITE_GUIDANCE);
+    }
     if (input.parentWorkspaceId !== undefined) {
       await assertOpenParentWorkspace(input.sessionId, input.parentWorkspaceId);
     }
@@ -2248,6 +2284,7 @@ export function createWorkingContextStore(
       sessionId: input.sessionId,
       revision: 1,
       ...(input.taskRef === undefined ? {} : { taskRef: input.taskRef }),
+      ...workspaceLinks(input),
       ...(input.horizon === undefined ? {} : { horizon: input.horizon }),
       ...(input.parentWorkspaceId === undefined
         ? {}
@@ -2296,6 +2333,7 @@ export function createWorkingContextStore(
       createdAt: now,
       updatedAt: now,
     };
+    checkStageChecklist(workspace, limits);
     enforceWorkspaceBounds(workspace, limits);
     if (preemptedActiveRecord !== null) {
       const suspendedActive = cloneWorkspace(preemptedActiveRecord.workspace);
@@ -2493,6 +2531,11 @@ export function createWorkingContextStore(
       }
     }
     return mutateWorkspace(input, (workspace, now) => {
+      if (workspace.horizon === "project" && (input.setNeeds !== undefined || input.setDetour !== undefined ||
+        input.currentMethod !== undefined || input.exitCriterion !== undefined)) {
+        throw invalidRequest(PROJECT_WRITE_GUIDANCE);
+      }
+      Object.assign(workspace, workspaceLinks(input));
       if (input.summary !== undefined) {
         if (typeof input.summary !== "string") {
           throw invalidRequest("summary must be a string");
@@ -2701,6 +2744,9 @@ export function createWorkingContextStore(
           if (!isRecord(op) || typeof op.op !== "string") {
             throw invalidRequest("invalid checklist operation");
           }
+          if (workspace.horizon === "project" && ["add", "activate", "reopen"].includes(op.op)) {
+            throw invalidRequest(PROJECT_WRITE_GUIDANCE);
+          }
           switch (op.op) {
             case "add": {
               if (!isNonEmptyString(op.text)) {
@@ -2822,6 +2868,7 @@ export function createWorkingContextStore(
           MAX_CHECKLIST_ITEMS
         );
       }
+      checkStageChecklist(workspace, limits);
       if (input.addAnchors !== undefined) {
         if (!Array.isArray(input.addAnchors)) {
           throw invalidRequest("addAnchors must be an array");

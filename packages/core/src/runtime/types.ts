@@ -1,3 +1,4 @@
+import type { AgendaLimits, AgendaStore } from "@ludens/core/context-state/agenda-types.ts";
 import type { AgentRunResult } from "@ludens/core/agent/types.ts";
 import type {
   ContextFocus,
@@ -160,6 +161,9 @@ export interface MindRuntimeContextStateOptions {
    * otherwise the runtime owns an in-memory store.
    */
   workspace?: MindRuntimeContextStateWorkspaceOptions;
+
+  /** Borrowed agenda for this logical session/world. Its owner selects its persistence scope. */
+  agenda?: { store?: AgendaStore; limits?: Partial<AgendaLimits> };
 
   /**
    * Bounded request projection. Present means enabled. Large completed tool

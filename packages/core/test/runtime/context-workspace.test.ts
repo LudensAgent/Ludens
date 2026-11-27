@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createAgendaStore } from "@ludens/core/context-state";
 import { createMetricsCollector } from "@ludens/core/metrics/collector.ts";
 import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
 import {
@@ -580,6 +581,14 @@ test("rejects invalid workspace configuration", async (t) => {
   t.after(harness.cleanup);
   const cases: Array<{ label: string; contextState: unknown }> = [
     {
+      label: "agenda requires enabled context state",
+      contextState: { enabled: false, agenda: {} },
+    },
+    { label: "agenda requires a configuration object", contextState: { enabled: true, agenda: 1 } },
+    { label: "agenda store requires all methods", contextState: { enabled: true, agenda: { store: {} } } },
+    { label: "agenda limits must be an object", contextState: { enabled: true, agenda: { limits: 1 } } },
+    { label: "agenda rejects nonpositive limits", contextState: { enabled: true, agenda: { limits: { maxBatchAdd: 0 } } } },
+    {
       label: "workspace without enable",
       contextState: { enabled: false, workspace: {} },
     },
@@ -955,4 +964,39 @@ test("renders linked long-horizon project header and injected runtime progress f
   assert.match(focusText, /Long-horizon project ws_.*Build permanent base/);
   assert.match(focusText, /Progress fact: 8 run\(s\)/);
   await runtime.closeSession(session.id);
+});
+
+test("configured resident agenda tool writes future work into the next stage overview", async (t) => {
+  const store = createWorkspaceStore();
+  const agenda = createAgendaStore();
+  const provider = createFakeProvider([
+    toolResponse([{ id: "call_agenda", name: "context__agenda", arguments: { operation: "add", text: "Explore the ridge", horizon: "soon" } }]),
+    textResponse("recorded"), textResponse("explicit facts"), textResponse("stage closed"),
+  ]);
+  let override = false;
+  const harness = await createRuntimeHarness(provider, profiles, {
+    contextState: {
+      enabled: true,
+      workspace: { store, readRuntimeFacts: () => override ? { openAgendas: [] } : { affectSummary: "curious" } },
+      agenda: { store: agenda },
+    },
+    tools: { accessPolicy: { async check() { return { allowed: true }; } } },
+    toolPackages: { mode: "progressive", residentToolNames: ["context__agenda"] },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+  const session = await runtime.createSession({ worldSessionId: "agenda" });
+  await store.create({ sessionId: session.id, horizon: "project", select: false, goal: "Long project" });
+  const stage = await store.create({ sessionId: session.id, horizon: "stage", agendaItemId: "ag_1" });
+  assert.equal((await runOnce(runtime)).endReason, "final_response");
+  assert.match(dynamicContext(provider.requests[1]), /Next-stage agenda \(open 1\/12\):[\s\S]*ag_1 \[goal, soon\]: Explore the ridge/);
+  assert.match(dynamicContext(provider.requests[1]), /Affect: curious/);
+  override = true;
+  await runOnce(runtime);
+  assert.doesNotMatch(dynamicContext(provider.requests[2]), /Next-stage agenda/);
+  await store.setLifecycle({ sessionId: session.id, workspaceId: stage.workspaceId, expectedRevision: 1, operationId: "close", lifecycle: "closed" });
+  await runOnce(runtime);
+  assert.doesNotMatch(dynamicContext(provider.requests[3]), /Workspace ws_|Long project/);
+  assert.equal((await agenda.get("ag_1"))?.status, "open");
 });

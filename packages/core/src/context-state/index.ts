@@ -1,4 +1,9 @@
 export * from "@ludens/core/context-state/types.ts";
+export * from "@ludens/core/context-state/agenda-types.ts";
+export {
+  createAgendaStore, createInMemoryAgendaPersistence, createFileAgendaPersistence,
+} from "@ludens/core/context-state/agenda-store.ts";
+export { createAgendaTools } from "@ludens/core/context-state/agenda-tools.ts";
 export * from "@ludens/core/context-state/errors.ts";
 export {
   createContextArtifactAccess,

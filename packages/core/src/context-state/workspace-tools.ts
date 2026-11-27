@@ -425,6 +425,8 @@ function workspaceParameters(): Record<string, unknown> {
         type: "string",
         enum: ["project", "stage"],
       },
+      parentMilestoneId: { type: "string", maxLength: 80 },
+      agendaItemId: { type: "string", maxLength: 80 },
       parentWorkspaceId: {
         oneOf: [{ type: "string" }, { type: "null" }],
       },
@@ -434,7 +436,7 @@ function workspaceParameters(): Record<string, unknown> {
       goal: {
         type: "string",
         description:
-          "Focused current-stage objective or project outcome.",
+          "Bounded current-stage objective or project milestone goal.",
       },
       exitCriterion: { type: "string" },
       switchKind: {
@@ -487,7 +489,7 @@ function workspaceParameters(): Record<string, unknown> {
       checklistOps: {
         type: "array",
         description:
-          "Use activate with the item id and optional note to focus it. To replace item text, add the replacement and drop the old item with a revisionReason. When the stage is done, close the workspace and create a new one.",
+          "Activate an id to focus. Replace via add + drop with revisionReason. After a stage, close the workspace and create a new one.",
         items: {
           type: "object",
           properties: {
@@ -529,7 +531,7 @@ function workspaceParameters(): Record<string, unknown> {
       removeAnchorIds: stringArraySchema,
       needs: {
         type: "array",
-        description: "For a supply or preparation stage, declare each resource and target quantity to compare with observed or reported holdings in the overview.",
+        description: "Stage preparation resource and target quantity, compared with holdings.",
         items: {
           type: "object",
           properties: {
@@ -588,6 +590,8 @@ interface WorkspaceWriteReceipt {
   readonly lifecycle: WorkingContext["lifecycle"];
   readonly horizon?: WorkingContext["horizon"];
   readonly parentWorkspaceId?: string;
+  readonly parentMilestoneId?: string;
+  readonly agendaItemId?: string;
   readonly taskRef?: string;
   readonly goal?: string;
   readonly exitCriterion?: string;
@@ -631,6 +635,8 @@ function workspaceWriteReceipt(
     revision: workspace.revision,
     lifecycle: workspace.lifecycle,
     ...(workspace.horizon === undefined ? {} : { horizon: workspace.horizon }),
+    ...(workspace.parentMilestoneId === undefined ? {} : { parentMilestoneId: workspace.parentMilestoneId }),
+    ...(workspace.agendaItemId === undefined ? {} : { agendaItemId: workspace.agendaItemId }),
     ...(workspace.parentWorkspaceId === undefined
       ? {}
       : { parentWorkspaceId: workspace.parentWorkspaceId }),
@@ -685,7 +691,7 @@ export function createWorkspaceTools(
     {
       name: CONTEXT_STATE_TOOL_NAMES.workspace,
       description:
-        "Manage bounded workspaces (create, select, read, update, suspend, close, list) for a current-stage objective or project. checklistOps activate selects one focus item. Updates require expectedRevision and are idempotent by tool call id. Closing never completes a goal.",
+        "Record long-horizon project milestones or a bounded execution stage under parentWorkspaceId. Activate an item to focus. Update with expectedRevision; replay by call id. Closing never completes a goal.",
       parameters: workspaceParameters(),
       category: "memory",
       executionMode: "immediate",
@@ -720,6 +726,8 @@ export function createWorkspaceTools(
               const switchReason = optionalString(args, "switchReason");
               const milestones = optionalMilestones(args, "milestones");
               const checklist = optionalStringArray(args, "checklist");
+              const parentMilestoneId = optionalString(args, "parentMilestoneId");
+              const agendaItemId = optionalString(args, "agendaItemId");
               const currentMethod = optionalString(args, "currentMethod");
               const anchors = optionalAnchors(args, "anchors");
               const needs = optionalNeeds(args, "needs");
@@ -738,6 +746,8 @@ export function createWorkspaceTools(
                 ...(switchReason === undefined ? {} : { switchReason }),
                 ...(milestones === undefined ? {} : { milestones }),
                 ...(checklist === undefined ? {} : { checklist }),
+                ...(parentMilestoneId === undefined ? {} : { parentMilestoneId }),
+                ...(agendaItemId === undefined ? {} : { agendaItemId }),
                 ...(currentMethod === undefined ? {} : { currentMethod }),
                 ...(anchors === undefined ? {} : { anchors }),
                 ...(needs === undefined ? {} : { needs }),
@@ -832,6 +842,8 @@ export function createWorkspaceTools(
               const exitCriterion = optionalString(args, "exitCriterion");
               const switchKind = optionalSwitchKind(args, "switchKind");
               const switchReason = optionalString(args, "switchReason");
+              const parentMilestoneId = optionalString(args, "parentMilestoneId");
+              const agendaItemId = optionalString(args, "agendaItemId");
               const currentMethod = optionalString(args, "currentMethod");
               const revisionReason = optionalString(args, "revisionReason");
               const milestoneOps = optionalMilestoneOps(args, "milestoneOps");
@@ -896,6 +908,7 @@ export function createWorkspaceTools(
                 exitCriterion !== undefined ||
                 switchKind !== undefined ||
                 switchReason !== undefined ||
+                parentMilestoneId !== undefined || agendaItemId !== undefined ||
                 currentMethod !== undefined ||
                 milestoneOps !== undefined ||
                 checklistOps !== undefined ||
@@ -932,6 +945,8 @@ export function createWorkspaceTools(
                 ...(exitCriterion === undefined ? {} : { exitCriterion }),
                 ...(switchKind === undefined ? {} : { switchKind }),
                 ...(switchReason === undefined ? {} : { switchReason }),
+                ...(parentMilestoneId === undefined ? {} : { parentMilestoneId }),
+                ...(agendaItemId === undefined ? {} : { agendaItemId }),
                 ...(currentMethod === undefined ? {} : { currentMethod }),
                 ...(revisionReason === undefined ? {} : { revisionReason }),
                 ...(milestoneOps === undefined ? {} : { milestoneOps }),
@@ -1040,26 +1055,29 @@ export function createWorkspaceTools(
 }
 
 /** Trusted composition package for the workspace management tool. */
-export function createContextManagementPackage(): ToolPackageInput {
+export function createContextManagementPackage({ workspace = true, agenda = false } = {}): ToolPackageInput {
   return {
     manifest: {
       id: CONTEXT_MANAGEMENT_PACKAGE_ID,
       version: "1.0.0",
       title: "Context management",
       description:
-        "Create, select, read, and version a bounded task workspace.",
+        agenda ? "Manage staged work and future agenda items." : "Create, select, read, and version a bounded task workspace.",
       tags: ["context", "workspace"],
       toolNames: [
-        CONTEXT_STATE_TOOL_NAMES.workspace,
-        CONTEXT_STATE_TOOL_NAMES.commit,
+        ...(workspace ? [CONTEXT_STATE_TOOL_NAMES.workspace, CONTEXT_STATE_TOOL_NAMES.commit] : []),
+        ...(agenda ? [CONTEXT_STATE_TOOL_NAMES.agenda] : []),
       ],
       quickGuide: [
-        "context__workspace projects active project/stage goals, milestones, checklist, detour, anchors, needs, and findings into runtime context.",
-        "Horizons: horizon:'project' (select:false if background) holds milestones; horizon:'stage' (parentWorkspaceId, null to unlink) scopes one current-stage objective or project slice to 3-6 steps — close the workspace when that stage finishes and advance the milestone.",
-        "update requires workspaceId + expectedRevision; use milestoneOps/checklistOps (revisionReason required to change goal or drop open items).",
-        "Side work: use anchors + setDetour/clearDetour for brief detours; for multi-step prerequisites, create a horizon:'stage' workspace with switchKind, switchReason, and exitCriterion (suspends up to 3 stages; close when done and select prior workspace with reopen:true).",
-        "Leaving an unfinished stage via create/select/suspend requires switchKind + switchReason; suspend/close never complete a goal.",
-        "context__commit stages findings/constraints with read-verified evidence ranges; on revision_conflict, read and retry.",
+        ...(agenda ? ["context__agenda records future stage goals, ideas, and open questions."] : []),
+        ...(workspace ? [
+          "context__workspace projects active project/stage goals, milestones, checklist, detour, anchors, needs, and findings into runtime context.",
+          "Horizons: horizon:'project' (select:false if background) holds milestones; horizon:'stage' (parentWorkspaceId, null to unlink) scopes one current-stage objective or project slice to 3-6 steps — close the workspace when that stage finishes and advance the milestone.",
+          "update requires workspaceId + expectedRevision; use milestoneOps/checklistOps (revisionReason required to change goal or drop open items).",
+          "Side work: use anchors + setDetour/clearDetour for brief detours; for multi-step prerequisites, create a horizon:'stage' workspace with switchKind, switchReason, and exitCriterion (suspends up to 3 stages; close when done and select prior workspace with reopen:true).",
+          "Leaving an unfinished stage via create/select/suspend requires switchKind + switchReason; suspend/close never complete a goal.",
+          "context__commit stages findings/constraints with read-verified evidence ranges; on revision_conflict, read and retry.",
+        ] : []),
       ].join("\n"),
       documents: [],
     },
