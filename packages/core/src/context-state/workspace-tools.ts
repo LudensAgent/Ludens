@@ -18,9 +18,11 @@ import {
   type WorkingContextMilestoneOp,
   type WorkingContextNeedInput,
   type SetWorkingContextLifecycleInput,
+  type UpdateWorkingContextInput,
   type WorkingContextStore,
   type WorkingContextSwitchKind,
 } from "@ludens/core/context-state/workspace-types.ts";
+import { validateWorkingContextClose } from "@ludens/core/context-state/workspace-store.ts";
 import { WorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
 import type { ToolPackageInput } from "@ludens/core/tool-packages/types.ts";
@@ -400,10 +402,76 @@ function optionalNeeds(
   });
 }
 
+/**
+ * Preflight the stage against the store's close rules, then write the parent first.
+ * If the closing write fails, the same call ID replays the parent update before retrying the stage.
+ */
+async function reconcileCloseParent(
+  { store, limits }: WorkspaceToolsOptions,
+  close: UpdateWorkingContextInput,
+  args: Record<string, unknown>
+): Promise<WorkingContext | undefined> {
+  const milestoneOps = optionalMilestoneOps(args, "milestoneOps");
+  const promote = args.promoteToParent;
+  if (promote !== undefined && typeof promote !== "boolean") {
+    throw invalid("promoteToParent must be a boolean");
+  }
+  const anchors = optionalAnchors(args, "anchors") ?? optionalAnchors(args, "addAnchors");
+  const addFindings = optionalFindings(args, "addFindings");
+  const addConstraints = optionalConstraints(args, "addConstraints");
+  if (!promote && (anchors !== undefined || addFindings !== undefined || addConstraints !== undefined)) {
+    throw invalid("close requires promoteToParent: true for anchors, addFindings or addConstraints");
+  }
+
+  const stage = await store.get(close.sessionId, close.workspaceId);
+  const linked = stage?.horizon === "stage" && stage.parentWorkspaceId !== undefined
+    ? await store.get(close.sessionId, stage.parentWorkspaceId) : null;
+  const parent = linked?.horizon === "project" && linked.lifecycle === "open" ? linked : undefined;
+  if (!promote && milestoneOps === undefined) return parent;
+  if (stage?.lifecycle === "closed" && await store.hasPublishedOperation(close.sessionId, close.workspaceId, close.operationId)) {
+    return parent;
+  }
+  if (!stage || !parent) {
+    throw invalid("milestoneOps and promoteToParent on close require a stage linked to an open project parentWorkspaceId");
+  }
+
+  let promotedAnchors = anchors;
+  if (promote && anchors === undefined) {
+    promotedAnchors = stage.anchors
+      ?.filter(anchor => !parent.anchors?.some(existing =>
+        existing.label.trim() === anchor.label.trim() && existing.location.trim() === anchor.location.trim()
+      ))
+      .map(({ label, location, note }) => ({ label, location, ...(note === undefined ? {} : { note }) }));
+  }
+  if (!milestoneOps && !promotedAnchors?.length && !addFindings?.length && !addConstraints?.length) return parent;
+
+  await validateWorkingContextClose(stage, close, limits);
+  return store.update({
+    sessionId: close.sessionId, workspaceId: parent.workspaceId, expectedRevision: parent.revision,
+    operationId: `${close.operationId}:parent`,
+    ...(milestoneOps ? { milestoneOps, revisionReason: close.revisionReason } : {}),
+    ...(promotedAnchors?.length ? { addAnchors: promotedAnchors } : {}),
+    ...(addFindings?.length ? { addFindings } : {}),
+    ...(addConstraints?.length ? { addConstraints } : {}),
+  });
+}
+
 function workspaceParameters(): Record<string, unknown> {
   const stringArraySchema: Record<string, unknown> = {
     type: "array",
     items: { type: "string" },
+  };
+  const anchors = {
+    type: "array",
+    items: {
+      type: "object",
+      properties: {
+        label: { type: "string" },
+        location: { type: "string" },
+        note: { type: "string" },
+      },
+      required: ["label", "location"],
+    },
   };
   return {
     type: "object",
@@ -432,7 +500,7 @@ function workspaceParameters(): Record<string, unknown> {
         oneOf: [{ type: "string" }, { type: "null" }],
       },
       select: { type: "boolean" },
-      activateFirst: { type: "boolean", description: "For create: activate chk_1 immediately." },
+      activateFirst: { type: "boolean", description: "Activate chk_1 on create (default for stages)." },
       reopen: { type: "boolean" },
       summary: { type: "string" },
       goal: {
@@ -518,18 +586,9 @@ function workspaceParameters(): Record<string, unknown> {
         additionalProperties: false,
       },
       clearDetour: { type: "boolean" },
-      anchors: {
-        type: "array",
-        items: {
-          type: "object",
-          properties: {
-            label: { type: "string" },
-            location: { type: "string" },
-            note: { type: "string" },
-          },
-          required: ["label", "location"],
-        },
-      },
+      anchors,
+      addAnchors: anchors,
+      promoteToParent: { type: "boolean" },
       removeAnchorIds: stringArraySchema,
       needs: {
         type: "array",
@@ -608,6 +667,12 @@ interface WorkspaceWriteReceipt {
   readonly detourActive?: boolean;
   readonly declaredNeeds?: { resource: string; quantity: number }[];
   readonly needsNote?: string;
+  readonly parentProject?: {
+    readonly workspaceId: string;
+    readonly revision: number;
+    readonly milestoneProgress?: string;
+    readonly unfinishedMilestones?: readonly string[];
+  };
   readonly counts: {
     readonly findings: number;
     readonly constraints: number;
@@ -624,7 +689,8 @@ interface WorkspaceWriteReceipt {
 function workspaceWriteReceipt(
   operation: WorkspaceWriteReceipt["operation"],
   workspace: WorkingContext,
-  completion?: { currentFacts?: WorkspaceRuntimeFacts }
+  completion?: { currentFacts?: WorkspaceRuntimeFacts },
+  parent?: WorkingContext
 ): WorkspaceWriteReceipt {
   const milestones = workspace.milestones ?? [];
   const activeMilestones = milestones.filter((item) => item.status !== "dropped");
@@ -633,6 +699,8 @@ function workspaceWriteReceipt(
   const activeItems = checklist.filter((item) => item.status !== "dropped");
   const doneCount = activeItems.filter((item) => item.status === "done").length;
   const anchors = workspace.anchors ?? [];
+  const parentMilestones = parent?.milestones?.filter(item => item.status !== "dropped") ?? [];
+  const unfinished = parentMilestones.filter(item => item.status !== "done");
   return {
     ok: true,
     operation,
@@ -680,6 +748,14 @@ function workspaceWriteReceipt(
       ? {}
       : { anchorIds: anchors.map((anchor) => anchor.id) }),
     ...(workspace.detour === undefined ? {} : { detourActive: true }),
+    ...(parent ? { parentProject: {
+      workspaceId: parent.workspaceId,
+      revision: parent.revision,
+      ...(parent.milestones?.length ? {
+        milestoneProgress: `${parentMilestones.length - unfinished.length}/${parentMilestones.length} done`,
+        unfinishedMilestones: unfinished.slice(0, 6).map(item => `${item.id}: ${item.title}`),
+      } : {}),
+    } } : {}),
     counts: {
       findings: workspace.findings.length,
       constraints: workspace.constraints.length,
@@ -701,7 +777,7 @@ export function createWorkspaceTools(
     {
       name: CONTEXT_STATE_TOOL_NAMES.workspace,
       description:
-        "Track long-horizon project milestones or a bounded execution stage (parentWorkspaceId). Activate to focus. Use expectedRevision, replay by call id. Close or lifecycle=closed accepts summary/checklistOps. Closing never completes a goal.",
+        "Track long-horizon project milestones or a bounded execution stage. Activate to focus. Close accepts summary/checklistOps, plus milestoneOps or promoteToParent (anchors/addAnchors, addFindings, addConstraints) for an open parentWorkspaceId.",
       parameters: workspaceParameters(),
       category: "memory",
       executionMode: "immediate",
@@ -713,6 +789,9 @@ export function createWorkspaceTools(
       handler: async (args, context) => {
         try {
           const operation = requiredString(args, "operation");
+          if (args.promoteToParent !== undefined && operation !== "close") {
+            throw invalid("promoteToParent requires operation: close");
+          }
           switch (operation) {
             case "create": {
               const taskRef = optionalString(args, "taskRef");
@@ -1031,12 +1110,14 @@ export function createWorkspaceTools(
                 ...(switchReason === undefined ? {} : { switchReason }),
                 ...(revisionReason === undefined ? {} : { revisionReason }),
               };
+              const close = { ...transition, summary, checklistOps };
+              const parent = operation === "close" ? await reconcileCloseParent(options, close, args) : undefined;
               const workspace = summary !== undefined || checklistOps !== undefined
-                ? await store.update({ ...transition, summary, checklistOps })
+                ? await store.update(close)
                 : await store.setLifecycle(transition);
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
-                workspaceWriteReceipt(operation, workspace, completion),
+                workspaceWriteReceipt(operation, workspace, completion, parent),
                 {
                   operation,
                   workspaceId: workspace.workspaceId,

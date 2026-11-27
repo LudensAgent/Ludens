@@ -34,11 +34,13 @@ export {
 } from "@ludens/core/context-state/workspace-tools.ts";
 export {
   STALE_SUMMARY_REVISION_LAG,
+  mergeNoActiveWorkspaceFocus,
   mergeWorkingContextFocus,
   parseAssetCounts,
   parsePosition3D,
   renderWorkingContextOverview,
   renderWorkingContextSplit,
+  resolveOpenProject,
   resolveParentProject,
   resolveSuspendedStages,
   type WorkspaceRuntimeFacts,

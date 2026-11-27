@@ -52,7 +52,9 @@ import {
   type ProjectionBoundaryTracker,
 } from "@ludens/core/runtime/projection-plan.ts";
 import {
+  mergeNoActiveWorkspaceFocus,
   mergeWorkingContextFocus,
+  resolveOpenProject,
   resolveParentProject,
   resolveSuspendedStages,
   type WorkspaceRuntimeFacts,
@@ -6023,18 +6025,13 @@ export function createMindRuntimeInst(
             const active = await composition.workspace.store.getActive(
               input.sessionId
             );
-            if (active === null) {
-              return base;
-            }
-            const parentProject = await resolveParentProject(
-              composition.workspace.store,
-              input.sessionId,
-              active
-            );
+            const parentProject = active === null
+              ? await resolveOpenProject(composition.workspace.store, input.sessionId)
+              : await resolveParentProject(composition.workspace.store, input.sessionId, active);
             const suspendedStages = await resolveSuspendedStages(
               composition.workspace.store,
               input.sessionId,
-              active.workspaceId
+              active?.workspaceId
             );
             let extraFacts: Partial<WorkspaceRuntimeFacts> | undefined;
             if (composition.workspace.readRuntimeFacts !== undefined) {
@@ -6084,6 +6081,9 @@ export function createMindRuntimeInst(
                         }),
                   };
             latestWorkspaceRuntimeFacts = mergedRuntimeFacts;
+            if (active === null) {
+              return mergeNoActiveWorkspaceFocus(base, composition.workspace.limits, mergedRuntimeFacts);
+            }
             return mergeWorkingContextFocus(
               base,
               active,

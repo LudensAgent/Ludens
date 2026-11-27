@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  mergeNoActiveWorkspaceFocus,
   mergeWorkingContextFocus,
   parseAssetCounts,
   parsePosition3D,
@@ -266,6 +267,7 @@ test("keeps the project header and stage plan at the start of a truncated overvi
     workspaceId: "ws_proj",
     horizon: "project",
     goal: "Map the region",
+    constraints: [], findings: [],
     milestones: [{ id: "p1", title: "Catalog sites", status: "pending", updatedAt: 1 }],
   });
   const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 375 };
@@ -466,7 +468,7 @@ test("resolveParentProject returns undefined when no open project or linked pare
         workspaceId: "ws_proj",
         horizon: "project",
         goal: "Establish farm",
-        milestones: Array.from({ length: 6 }, (_, i) => ({
+        milestones: Array.from({ length: 7 }, (_, i) => ({
           id: `m_${i + 1}`,
           title: `M${i + 1}`,
           status: i === 0 ? ("done" as const) : ("pending" as const),
@@ -475,7 +477,8 @@ test("resolveParentProject returns undefined when no open project or linked pare
       }),
     }
   );
-  assert.match(withBgProject.stateBody ?? "", /Long-horizon project \(background\) ws_proj.*Establish farm \(milestones 1\/6 done\)/);
+  assert.match(withBgProject.stateBody ?? "", /Long-horizon project \(background\) ws_proj.*Establish farm \(milestones 1\/7 done\)/);
+  assert.match(withBgProject.stateBody!, /\[x\] m_1: M1.*\[ \] m_6: M6 \(\+1 more\)/);
   const withLinkedProject = mergeWorkingContextFocus(
     {},
     workspaceOf({ horizon: "stage", parentWorkspaceId: "ws_proj" }),
@@ -485,7 +488,7 @@ test("resolveParentProject returns undefined when no open project or linked pare
         workspaceId: "ws_proj",
         horizon: "project",
         goal: "Establish farm",
-        milestones: Array.from({ length: 6 }, (_, i) => ({
+        milestones: Array.from({ length: 7 }, (_, i) => ({
           id: `m_${i + 1}`,
           title: `M${i + 1}`,
           status: "pending" as const,
@@ -1013,7 +1016,18 @@ test("stage overview shows the milestone, affect and up to six ordered agenda en
     text: i === 6 ? "x".repeat(180) : "Later", horizon: i === 6 ? "soon" as const : "later" as const,
     ...(i === 6 ? { note: "remember" } : {}),
   }));
-  const overview = renderWorkingContextOverview(workspace, undefined, { openAgendas, maxOpenAgendas: 9, affectSummary: "curious" });
+  const facts = { openAgendas, maxOpenAgendas: 9, affectSummary: "curious" };
+  for (const [label, status, runs, compact] of [
+    ["working", "pending", 5, true], ["stalled", "active", 6, false],
+    ["blocked", "blocked", 0, false], ["complete", "done", 1, false],
+  ] as const) {
+    const stage = { ...workspace, checklist: [{ id: "s", text: "Survey", status, updatedAt: 1 }] };
+    const overview = renderWorkingContextOverview(stage, undefined, { ...facts, runsSinceLastProgress: runs });
+    assert.equal(overview.includes("Next-stage agenda: 7/9 open"), compact, label);
+    assert.equal(overview.includes("ag_7 [idea, soon]"), !compact, label);
+  }
+  const overview = renderWorkingContextOverview({ ...workspace, lifecycle: "suspended" }, undefined, facts);
+  assert.match(overview, /Status fact: this workspace is suspended; resume with context__workspace/);
   assert.match(overview, /Workspace [^\n]*milestone ms_4/);
   assert.match(overview, /^Affect: curious$/m);
   assert.match(overview, /Next-stage agenda \(open 7\/9\):\n- ag_7 \[idea, soon\]: x{100}\.\.\. \(note: remember\)\n- ag_1 /);
@@ -1037,32 +1051,66 @@ test("split workspace retains completed evidence and keeps current work in focus
   });
   const { body, activeFocus } = renderWorkingContextSplit(workspace);
   assert.ok(body);
-  for (const fact of ["Goal: Verify the crossing\nCurrent method: historical note", "Summary: Build a small base",
+  for (const fact of ["Summary: Build a small base",
     "Stay within 10 blocks", "world:site", "Check the north side", "Water source unknown",
     "Milestones (1/2 done):", "Checklist (1/2 done):", "Map the banks", "Survey complete", "Record width", "12 metres", "operation: read"]) {
     assert.ok(body.includes(fact), fact);
     assert.ok(!activeFocus.includes(fact), fact);
   }
-  for (const fact of ["revision 3", "Measure the span", "[>] cross: Inspect route", "[!] depth: Record depth (reading unavailable)"]) {
+  for (const fact of ["Goal: Verify the crossing\nCurrent method: historical note", "revision 3", "Measure the span", "[>] cross: Inspect route", "[!] depth: Record depth (reading unavailable)"]) {
     assert.ok(activeFocus.includes(fact), fact);
     assert.ok(!body.includes(fact), fact);
   }
 });
 
-test("changing live distance preserves the workspace body and a goal revision replaces it", () => {
+test("changing live distance preserves the workspace body across moves and goal changes", () => {
   const ws = workspaceOf({
+    summaryRevision: 3,
     goal: "Survey the crossing",
     anchors: [{ id: "crossing", label: "survey marker", location: "(0, 0, 0)", createdAt: 1 }],
     checklist: [{ id: "mapped", status: "done", text: "Map crossing", evidence: "Survey\nrecorded", updatedAt: 2 }],
   });
-  const first = mergeWorkingContextFocus({}, ws, undefined, { currentPosition: [1, 0, 0] });
-  const next = mergeWorkingContextFocus({}, ws, undefined, { currentPosition: [12, 0, 0] });
+  const parentProject = workspaceOf({
+    workspaceId: "ws_proj", horizon: "project",
+    anchors: [{ id: "anc_1", label: "gate", location: "(4, 0, 0)", note: "route entry", createdAt: 1 }],
+  });
+  const first = mergeWorkingContextFocus({}, ws, undefined, { parentProject, currentPosition: [1, 0, 0] });
+  const next = mergeWorkingContextFocus({}, ws, undefined, { parentProject, currentPosition: [12, 0, 0] });
   assert.equal(next.stateBody, first.stateBody);
+  assert.match(next.stateBody!, /- Project anchors: anc_1 \[gate\] @ \(4, 0, 0\) \(route entry\)/);
+  assert.match(next.stateBody!, /- Project findings: .*The area is flat/);
+  assert.match(next.stateBody!, /- Project constraints: Stay within 10 blocks/);
+  for (const maxOverviewChars of [700, 800, 900]) {
+    const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars };
+    assert.equal(renderWorkingContextSplit(ws, limits, { parentProject }).body,
+      renderWorkingContextSplit(ws, limits, { parentProject, currentPosition: [123456, 1, 1] }).body,
+      'moving near the overview limit ' + maxOverviewChars);
+  }
   assert.match(next.stateBody!, /Map crossing \(evidence: Survey recorded\)/);
   assert.match(next.stateSummary!, /~12m/);
   assert.doesNotMatch(next.stateSummary!, /Checklist:/);
-  const revised = mergeWorkingContextFocus({}, { ...ws, goal: "Inspect the channel", revision: 4 });
+  const revised = mergeWorkingContextFocus({}, { ...ws, goal: "Inspect the channel", revision: 4 }, undefined, { parentProject });
   assert.match(revised.stateSummary!, /revision 4/);
-  assert.match(revised.stateBody!, /Goal: Inspect the channel/);
+  assert.equal(revised.stateBody, first.stateBody);
+  assert.match(revised.stateSummary!, /Goal: Inspect the channel/);
   assert.doesNotMatch(revised.stateBody!, /Goal: Survey the crossing/);
+});
+
+test("a gap between stages preserves the caller focus and shows only available continuity facts", () => {
+  const base = { stateBody: "Caller body", stateSummary: "Caller summary", activeTaskIds: ["t"] };
+  assert.equal(mergeNoActiveWorkspaceFocus(base, undefined, { recentUnfinishedSwitches: 1 }), base);
+  const switched = mergeNoActiveWorkspaceFocus(base, undefined, { recentUnfinishedSwitches: 2 });
+  assert.equal(switched.stateBody, base.stateBody);
+  assert.match(switched.stateSummary!, /Goal switching fact: 2 unfinished stage switch\(es\) in the last 20 run\(s\)/);
+  const parentProject = workspaceOf({ horizon: "project", goal: "Survey region" });
+  const gap = mergeNoActiveWorkspaceFocus(base, undefined, { parentProject,
+    suspendedStages: [{ ...workspaceOf(), workspaceId: "ws_paused", lifecycle: "suspended", goal: "Inspect site" }],
+    openAgendas: [{ id: "ag_1", kind: "idea", status: "open", text: "Return to ridge", horizon: "soon", attempts: 0 }],
+    openAgendaCount: 8, maxOpenAgendas: 10,
+  });
+  assert.match(gap.stateBody!, /^Caller body\n\nLong-horizon project .*Survey region/);
+  assert.match(gap.stateBody!, /Suspended stages \(1\/3\):\n- ws_paused: Inspect site/);
+  assert.match(gap.stateBody!, /Next-stage agenda \(open 8\/10\):\n- ag_1 \[idea, soon\]: Return to ridge/);
+  assert.match(gap.stateSummary!, /^Caller summary\n\nNo active stage workspace/);
+  assert.deepEqual(gap.activeTaskIds, ["t"]);
 });

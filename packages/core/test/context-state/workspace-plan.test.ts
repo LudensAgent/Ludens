@@ -7,6 +7,7 @@ import {
   createWorkspaceTools,
   DEFAULT_WORKING_CONTEXT_LIMITS,
   renderWorkingContextOverview,
+  renderWorkingContextSplit,
   resolveParentProject,
   resolveSuspendedStages,
 } from "@ludens/core/context-state";
@@ -630,12 +631,18 @@ test("stage switching enforces commitment gate, 3-suspended-stage cap, atomic pr
   });
 
   // Create background long-horizon project and an active mining stage with pending steps.
-  const project = await store.create({
+  const initialProject = await store.create({
     sessionId: "ses_switch_test",
     horizon: "project",
     goal: "Main line: mine iron -> diamonds -> nether -> dragon",
     milestones: ["Iron gear", "Diamond pickaxe", "Nether portal"],
+    anchors: ["A", "B", "C", "D", "E"].map(label => ({ label, location: "(1, 2, 3)" })),
     select: false,
+  });
+  const project = await store.update({
+    sessionId: "ses_switch_test", workspaceId: initialProject.workspaceId, expectedRevision: 1, operationId: "record",
+    addConstraints: ["North", "South", "East", "West"].map(text => ({ text })),
+    addFindings: ["First", "Second", "Third"].map(statement => ({ kind: "extracted", statement })),
   });
   const miningStage = await store.create({
     sessionId: "ses_switch_test",
@@ -687,7 +694,7 @@ test("stage switching enforces commitment gate, 3-suspended-stage cap, atomic pr
   const suspendedMining = await store.get("ses_switch_test", miningStage.workspaceId);
   assert.equal(suspendedMining?.lifecycle, "suspended");
 
-  // 3. A one-line background project header precedes the active stage, its scope, and the switch facts.
+  // 3. A compact background project header precedes the active stage, its scope, and the switch facts.
   const suspendedStages = await resolveSuspendedStages(
     store,
     "ses_switch_test",
@@ -706,14 +713,20 @@ test("stage switching enforces commitment gate, 3-suspended-stage cap, atomic pr
       switchWindowRuns: 20,
     }
   );
-  const [projectLine, stageLine] = overview.split("\n");
+  const [projectLine, milestonesLine, anchorsLine, constraintsLine, findingsLine, stageLine] = overview.split("\n");
   assert.ok(projectLine?.startsWith(`Long-horizon project (background) ${project.workspaceId} `));
+  assert.equal(anchorsLine, "- Project anchors: anc_2 [B] @ (1, 2, 3); anc_3 [C] @ (1, 2, 3); anc_4 [D] @ (1, 2, 3); anc_5 [E] @ (1, 2, 3)");
+  assert.equal(constraintsLine, "- Project constraints: North; South; East");
+  assert.equal(findingsLine, "- Project findings: (extracted) Second; (extracted) Third");
+  const before = renderWorkingContextSplit(farmActive, undefined, { parentProject: project, currentPosition: [1, 2, 3] });
+  const after = renderWorkingContextSplit(farmActive, undefined, { parentProject: project, currentPosition: [99, 2, 3] });
+  assert.equal(after.body, before.body);
   assert.ok(stageLine?.startsWith(`Workspace ${farmActive.workspaceId} `));
   assert.match(overview, /Stage scope: mode=prerequisite \| exit when: 12 wheat planted and 16 food items stored \| resume after exit:/);
   assert.match(overview, /Commitment fact: active stage has run 1 run\(s\) with 0 completed steps/);
   assert.match(overview, /Goal switching fact: 2 unfinished stage switch\(es\) in the last 20 run\(s\)/);
   assert.match(overview, /Suspended stages \(1\/3\):/);
-  assert.doesNotMatch(overview, /\[ \] ms_1: Iron gear/);
+  assert.match(milestonesLine, /\[ \] ms_1: Iron gear/);
 
   // 4. Fill up to 3 suspended stages, then verify a 4th suspended stage is rejected with suspended_stage_limit_reached.
   const stage3 = await store.create({
