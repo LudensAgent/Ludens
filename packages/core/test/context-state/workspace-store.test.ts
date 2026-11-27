@@ -349,6 +349,16 @@ test("isolates workspaces and enforces the workspace count", async () => {
     store.create({ sessionId: SESSION, summary: "third" }),
     "budget_exceeded"
   );
+  await store.setLifecycle({
+    sessionId: SESSION,
+    workspaceId: second.workspaceId,
+    expectedRevision: second.revision,
+    operationId: "call_close_second",
+    lifecycle: "closed",
+  });
+  const third = await store.create({ sessionId: SESSION, summary: "third after close" });
+  assert.notEqual(third.workspaceId, first.workspaceId);
+  assert.notEqual(third.workspaceId, second.workspaceId);
   assert.equal(
     await store.get("ses_other", first.workspaceId),
     null
