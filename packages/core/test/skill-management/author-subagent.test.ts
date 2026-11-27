@@ -1999,19 +1999,24 @@ it("shows at most 64 candidate heads and warns about an immutable desired ID in 
   }
 });
 
-it("lists lineage-only replacements and retains direct dependencies for derived coverage", async (t) => {
+it("lists lineage-only replacements, direct dependencies, and compact input signatures for derived coverage", async (t) => {
   const validatedRef = { ...REVISED_REF, skillId: "replacement_candidate" };
+  const contractRef = { ...REVISED_REF, skillId: "contract_candidate" };
   const activeRef = { ...REVISED_REF, skillId: "replacement_active" };
   const dependencyOnlyRef = { ...REVISED_REF, skillId: "direct_dependency" };
   const noCoverageRef = { ...REVISED_REF, skillId: "unrelated" };
   const dependency = { ...BASE_REF, skillId: "inventory.drop" };
   const metadataByDocument = new Map<string, Record<string, unknown>>([
-    [activeRef.skillId, { skillRef: activeRef, release: { status: "active" }, lineage: { sources: [BASE_REF, null] } }],
+    [activeRef.skillId, { skillRef: activeRef, release: { status: "active" }, lineage: { sources: [BASE_REF, null] },
+      signature: `replacement_active(target: string, ${"option?: number, ".repeat(12)}limit: number)` }],
     [dependencyOnlyRef.skillId, { skillRef: dependencyOnlyRef, release: { status: "active" }, dependencyRefs: [dependency] }],
     [noCoverageRef.skillId, { skillRef: noCoverageRef, release: { status: "active" }, dependencyRefs: [], lineage: null }],
     [encodeSkillDocumentId(validatedRef), {
       skillRef: validatedRef, release: null, candidate: { status: "open", candidateRevision: 1 },
       dependencyRefs: [dependency], lineage: { sources: [BASE_REF] },
+    }],
+    [encodeSkillDocumentId(contractRef), {
+      skillRef: contractRef, release: null, candidate: { status: "open", candidateRevision: 1 }, dependencyRefs: [dependency],
     }],
   ]);
   const fixture = makeCapabilityProvider();
@@ -2020,7 +2025,14 @@ it("lists lineage-only replacements and retains direct dependencies for derived 
     modelName: "test",
     principalKey: "agent",
     managementTool: makeManageTool(),
-    listOpenCandidates: async () => [{ ref: validatedRef, description: "Candidate replacement.", candidateRevision: 1, validationStatus: "passed" }],
+    listOpenCandidates: async () => [
+      { ref: validatedRef, description: "Candidate replacement.", candidateRevision: 1, validationStatus: "passed", signature: "target: string, count?: number" },
+      { ref: contractRef, description: "Resolved contract.", candidateRevision: 1, validationStatus: "passed" },
+    ],
+    readCandidateSignature: async ref => {
+      if (ref.skillId === contractRef.skillId) return { signature: "radius: number", requiredInputKeys: ["radius"] };
+      if (ref.skillId === dependencyOnlyRef.skillId) return "scope?: string";
+    },
     capabilityProvider: {
       ...fixture,
       async search(_, context) {
@@ -2044,11 +2056,19 @@ it("lists lineage-only replacements and retains direct dependencies for derived 
   });
   t.after(() => worker.dispose());
   const coverage = await worker.tool.listDerivedSkillCoverage?.(CONTEXT.sessionId, CONTEXT.signal);
-  assert.deepEqual(coverage, [
+  assert.ok(coverage);
+  assert.deepEqual(coverage.map(({ inputHint, ...skill }) => skill), [
     { ref: validatedRef, status: "validated", dependencies: [dependency], lineageSources: [BASE_REF], summary: "Candidate replacement." },
+    { ref: contractRef, status: "validated", dependencies: [dependency], summary: "Resolved contract." },
     { ref: activeRef, status: "active", dependencies: [], lineageSources: [BASE_REF] },
     { ref: dependencyOnlyRef, status: "active", dependencies: [dependency] },
   ]);
+  const [candidateHint, contractHint, activeHint, releaseContractHint] = coverage.map(skill => skill.inputHint);
+  assert.equal(candidateHint, "replacement_candidate(target: string, count?: number)");
+  assert.equal(contractHint, "contract_candidate(radius: number)");
+  assert.ok(activeHint && activeHint.length <= 140);
+  assert.match(activeHint, /^replacement_active\(target: string, option\?: number/);
+  assert.equal(releaseContractHint, "direct_dependency(scope?: string)");
 });
 
 it("keeps validated completed jobs visible for thirty minutes and other terminal jobs for two", () => {

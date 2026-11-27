@@ -18,6 +18,8 @@ export interface DerivedSkillCoverage {
   readonly ref: SkillRef;
   readonly status: "validated" | "active";
   readonly summary?: string;
+  /** Compact input contract signature for this exact Skill reference. */
+  readonly inputHint?: string;
   readonly dependencies: readonly SkillRef[];
   readonly lineageSources?: readonly SkillRef[];
 }
