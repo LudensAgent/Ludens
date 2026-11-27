@@ -80,6 +80,8 @@ function installBridge(send, initial, verified, phase) {
     "Number",
     "String",
     "Boolean",
+    "Date",
+    "RegExp",
     "Math",
     "JSON",
     "Error",

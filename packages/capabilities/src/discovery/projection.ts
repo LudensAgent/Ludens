@@ -24,6 +24,7 @@ import type {
   SkillDiscoveryCandidate,
   SkillDiscoveryDocument,
   SkillDiscoveryExecution,
+  SkillDiscoveryImplementationBinding,
   SkillDiscoveryIssue,
   SkillDiscoveryItem,
   SkillDiscoveryOwner,
@@ -53,6 +54,20 @@ const DOCUMENT_PREFIX = "skill.";
 const MAX_ISSUES = 16;
 const MAX_ISSUE_MESSAGE = 300;
 const TRUNCATION_MARKER = "\n[truncated]";
+const MAX_DEPENDENCY_DEPTH = 16;
+const MAX_DEPENDENCY_NODES = 64;
+
+type CandidateValidationStatus = SkillDiscoveryItem["candidateValidationStatus"];
+type VersionRequirement = SkillDefinition["gameVersionRequirement"];
+type CatalogDependency = {
+  readonly definition: SkillDefinition;
+  readonly implementation?: SkillDiscoveryImplementationBinding;
+};
+
+interface DependencyClosure {
+  readonly requirements: readonly VersionRequirement[];
+  readonly implementations: readonly SkillDiscoveryImplementationBinding[];
+}
 
 export interface CatalogBuildOptions {
   readonly namespaces: readonly string[] | undefined;
@@ -71,6 +86,8 @@ export interface HydratedCatalogEntry {
   readonly release: SkillRelease | null;
   readonly defaultReleaseId: string | null;
   readonly candidate: CandidateView | null;
+  readonly candidateValidationStatus?: CandidateValidationStatus;
+  readonly dependencyClosure?: DependencyClosure;
 }
 
 export interface CatalogBuildResult {
@@ -198,6 +215,7 @@ async function hydrateSummary(
   context: RegistryContext,
   summary: RegistrySkillSummary,
   options: CatalogBuildOptions,
+  views: Map<string, ExactSkillView>,
 ): Promise<
   | {
       readonly kind: "ok";
@@ -208,6 +226,7 @@ async function hydrateSummary(
   | { readonly kind: "hidden" }
 > {
   const ref = summaryRef(summary);
+  const key = skillRefKey(ref);
   let view: ExactSkillView;
   try {
     view = await registry.getExact(ref, context);
@@ -218,7 +237,7 @@ async function hydrateSummary(
     };
   }
 
-  if (skillRefKey(view.definition) !== skillRefKey(ref)) {
+  if (skillRefKey(view.definition) !== key) {
     return {
       kind: "issue",
       issue: discoveryIssue(
@@ -228,6 +247,7 @@ async function hydrateSummary(
       ),
     };
   }
+  views.set(key, view);
 
   if (!matchesKind(view.definition, options.kind)) {
     return { kind: "hidden" };
@@ -246,7 +266,7 @@ async function hydrateSummary(
         context,
       );
       if (
-        skillRefKey(found.candidate.ref) !== skillRefKey(ref) ||
+        skillRefKey(found.candidate.ref) !== key ||
         found.candidate.candidateRevision !== summary.candidateRevision
       ) {
         candidateIssue = discoveryIssue(
@@ -293,6 +313,172 @@ async function hydrateSummary(
   };
 }
 
+async function readDependencyClosure(
+  entry: HydratedCatalogEntry,
+  readDependency: (ref: SkillRef, key: string) => Promise<CatalogDependency | null>,
+): Promise<DependencyClosure | undefined> {
+  const ancestors = new Set([skillRefKey(entry.ref)]);
+  const subtreeDepths = new Map<string, number>();
+  const requirements: VersionRequirement[] = [];
+  const implementations = new Map<string, SkillDiscoveryImplementationBinding>();
+
+  async function visit(ref: SkillRef, depth: number): Promise<number | undefined> {
+    const key = skillRefKey(ref);
+    if (depth > MAX_DEPENDENCY_DEPTH || ancestors.has(key)) {
+      return undefined;
+    }
+    const knownDepth = subtreeDepths.get(key);
+    if (knownDepth !== undefined) {
+      // A shared subtree can be reached later through a longer path.
+      return depth + knownDepth <= MAX_DEPENDENCY_DEPTH ? knownDepth : undefined;
+    }
+    if (requirements.length >= MAX_DEPENDENCY_NODES) {
+      return undefined;
+    }
+    const dependency = await readDependency(ref, key);
+    if (dependency === null) {
+      return undefined;
+    }
+    requirements.push(dependency.definition.gameVersionRequirement);
+    const implementation = dependency.implementation;
+    if (implementation !== undefined) {
+      const { bindingKey, implementationId, implementationVersion } = implementation;
+      implementations.set(
+        `${bindingKey}\0${implementationId}\0${implementationVersion}`,
+        { bindingKey, implementationId, implementationVersion },
+      );
+    }
+
+    ancestors.add(key);
+    let subtreeDepth = 0;
+    for (const child of dependency.definition.dependencyRefs) {
+      const childDepth = await visit(child, depth + 1);
+      if (childDepth === undefined) {
+        return undefined;
+      }
+      subtreeDepth = Math.max(subtreeDepth, childDepth + 1);
+    }
+    ancestors.delete(key);
+    subtreeDepths.set(key, subtreeDepth);
+    return subtreeDepth;
+  }
+
+  for (const ref of entry.definition.dependencyRefs) {
+    if (await visit(ref, 1) === undefined) {
+      return undefined;
+    }
+  }
+  return {
+    requirements,
+    implementations: deepFreeze([...implementations.values()]),
+  };
+}
+
+function createCatalogFactHydrator(
+  registry: SkillRegistry,
+  context: RegistryContext,
+  views: ReadonlyMap<string, ExactSkillView>,
+  entries: readonly HydratedCatalogEntry[],
+) {
+  const catalogEntries = new Map(entries.map((entry) => [skillRefKey(entry.ref), entry]));
+  const validations = new Map<string, Promise<CandidateValidationStatus>>();
+  const candidateSummaries = new Map<string, Promise<readonly RegistrySkillSummary[]>>();
+  const dependencyReads = new Map<string, Promise<CatalogDependency | null>>();
+
+  async function readValidationStatus(
+    candidate: CandidateView | null,
+  ): Promise<CandidateValidationStatus> {
+    if (candidate === null) {
+      return undefined;
+    }
+    const recordId = candidate.validationRecordIds.at(-1);
+    if (recordId === undefined) {
+      return "none";
+    }
+    let status = validations.get(recordId);
+    if (status === undefined) {
+      status = registry.getEvidenceRecord(recordId, context).then(
+        (record) =>
+          record !== null && "validationId" in record ? record.status : undefined,
+        () => undefined,
+      );
+      validations.set(recordId, status);
+    }
+    return status;
+  }
+
+  async function readDependency(
+    ref: SkillRef,
+    key: string,
+  ): Promise<CatalogDependency | null> {
+    const view = views.get(key) ?? (await registry.getExact(ref, context));
+    const { definition, baseRegistration, releases } = view;
+    if (skillRefKey(definition) !== key) {
+      return null;
+    }
+    const active = releases.some((release) => release.status === "active");
+    if (definition.kind === "base") {
+      return baseRegistration?.status === "registered" && (releases.length === 0 || active)
+        ? { definition, implementation: baseRegistration.implementation }
+        : null;
+    }
+    if (active) {
+      return { definition };
+    }
+
+    let candidate = catalogEntries.get(key)?.candidate ?? null;
+    if (candidate === null) {
+      let summaries = candidateSummaries.get(ref.namespace);
+      if (summaries === undefined) {
+        summaries = registry.listAuthorized({
+          namespaces: [ref.namespace],
+          includeCandidates: true,
+        }, context);
+        candidateSummaries.set(ref.namespace, summaries);
+      }
+      const summary = (await summaries).find((summary) => skillRefKey(summary) === key);
+      if (summary?.candidateRevision === undefined) {
+        return null;
+      }
+      candidate = await registry.getCandidate(
+        ref.namespace,
+        ref.skillId,
+        summary.candidateRevision,
+        context,
+      );
+      if (
+        skillRefKey(candidate.candidate.ref) !== key ||
+        candidate.candidate.candidateRevision !== summary.candidateRevision
+      ) {
+        return null;
+      }
+    }
+    return candidate.status === "open" && await readValidationStatus(candidate) === "passed"
+      ? { definition }
+      : null;
+  }
+
+  function readCachedDependency(ref: SkillRef, key: string) {
+    let read = dependencyReads.get(key);
+    if (read === undefined) {
+      read = readDependency(ref, key).catch(() => null);
+      dependencyReads.set(key, read);
+    }
+    return read;
+  }
+
+  return async (entry: HydratedCatalogEntry): Promise<HydratedCatalogEntry> => {
+    const candidateValidationStatus = await readValidationStatus(entry.candidate);
+    const dependencyClosure =
+      entry.kind === "derived" &&
+      (entry.release?.status === "active" ||
+        (entry.candidate?.status === "open" && candidateValidationStatus === "passed"))
+        ? await readDependencyClosure(entry, readCachedDependency)
+        : undefined;
+    return { ...entry, candidateValidationStatus, dependencyClosure };
+  };
+}
+
 /**
  * Build the visible catalog for one query scope. Returns only visible entries;
  * issues explain anything that could not be read. The caller must treat a
@@ -328,10 +514,11 @@ export async function buildCatalog(
     );
   }
 
+  const views = new Map<string, ExactSkillView>();
   const hydrated = await mapConcurrent(
     summaries,
     options.maxHydrationConcurrency,
-    (summary) => hydrateSummary(registry, context, summary, options),
+    (summary) => hydrateSummary(registry, context, summary, options, views),
   );
 
   const entries: HydratedCatalogEntry[] = [];
@@ -349,6 +536,11 @@ export async function buildCatalog(
     }
   }
 
+  const withFacts = await mapConcurrent(
+    entries,
+    options.maxHydrationConcurrency,
+    createCatalogFactHydrator(registry, context, views, entries),
+  );
   let afterRevision: number;
   try {
     afterRevision = await registry.getCatalogRevision(context);
@@ -374,7 +566,7 @@ export async function buildCatalog(
     );
   }
 
-  return { entries, issues };
+  return { entries: withFacts, issues };
 }
 
 /**
@@ -457,7 +649,8 @@ export async function readCatalogEntry(
     candidate = found;
   }
 
-  return {
+  const hydrateFacts = createCatalogFactHydrator(registry, context, new Map(), []);
+  return hydrateFacts({
     ref: exactRef,
     kind: view.definition.kind,
     definition: view.definition,
@@ -465,7 +658,7 @@ export async function readCatalogEntry(
     release,
     defaultReleaseId: view.defaultReleaseId,
     candidate,
-  };
+  });
 }
 
 export function encodeSkillDocumentId(ref: SkillRef): string {
@@ -623,20 +816,36 @@ export function toDiscoveryItem(
 ): SkillDiscoveryItem {
   const createdAt = timestampOf(entry);
   const artifactFacts = derivedArtifactFactsOf(entry);
+  const compatibility = matchGameVersion(
+    entry.definition.gameVersionRequirement,
+    actualGameVersion,
+  );
+  const { candidateValidationStatus, dependencyClosure } = entry;
+  const requiredImplementations =
+    compatibility.status === "compatible" &&
+    dependencyClosure?.requirements.every(
+      (requirement) =>
+        matchGameVersion(requirement, actualGameVersion).status === "compatible",
+    )
+      ? dependencyClosure.implementations
+      : undefined;
   return {
     ref: entry.ref,
     kind: entry.kind,
     gameVersionRequirement: entry.definition.gameVersionRequirement,
-    compatibility: matchGameVersion(
-      entry.definition.gameVersionRequirement,
-      actualGameVersion,
-    ),
+    compatibility,
     description: entry.definition.description,
     release: releaseOf(entry),
     candidate: candidateOf(entry),
     owner: ownerOf(entry),
     documentId: encodeSkillDocumentId(entry.ref),
     inputContract: entry.definition.inputContract,
+    dependencyRefs: entry.definition.dependencyRefs,
+    ...(entry.definition.lineage === null
+      ? {}
+      : { lineageSources: entry.definition.lineage.sources }),
+    ...(candidateValidationStatus === undefined ? {} : { candidateValidationStatus }),
+    ...(requiredImplementations === undefined ? {} : { requiredImplementations }),
     ...artifactFacts,
     ...(createdAt === undefined ? {} : { createdAt }),
   };

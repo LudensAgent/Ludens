@@ -11,7 +11,11 @@ import {
   compareSkillRefs,
   searchRank,
 } from "@ludens/capabilities/discovery/matching";
-import { decodeSkillDocumentId } from "@ludens/capabilities/discovery/projection";
+import {
+  decodeSkillDocumentId,
+  readCatalogEntry,
+  toDiscoveryItem,
+} from "@ludens/capabilities/discovery/projection";
 import {
   RegistryError,
   type RegistryContext,
@@ -24,6 +28,7 @@ import {
   baseDefinition,
   createDiscoveryFixture,
   creatorContext,
+  derivedDefinition,
   discoveryWith,
   expectDiscoveryCode,
   findSummary,
@@ -32,6 +37,7 @@ import {
   providerContext,
   readerContext,
   refKey,
+  refOf,
 } from "./discovery-helpers.ts";
 
 function withOverrides(
@@ -65,6 +71,10 @@ test("default list shows active base and published derived with exact facts", as
   assert.equal(derived.candidate, null, "reader cannot see candidates");
   assert.equal(derived.owner.registration, null);
   assert.equal(derived.owner.candidateOwnerId, null);
+  assert.deepEqual(derived.dependencyRefs, [fixture.refs.base]);
+  assert.deepEqual(derived.lineageSources, [fixture.refs.base]);
+  assert.equal(derived.candidateValidationStatus, undefined);
+  assert.equal(derived.requiredImplementations, undefined);
   assert.deepEqual(
     derived.compatibility,
     { status: "unknown", reason: "actual_version_unavailable" },
@@ -85,6 +95,190 @@ test("default list shows active base and published derived with exact facts", as
     "binding:fixture.move",
   );
   assert.equal(base.release?.status, "active");
+  assert.deepEqual(base.dependencyRefs, []);
+  assert.equal(base.lineageSources, undefined);
+});
+
+test("discovery projects bindings only for compatible and validated dependency closures", async (t) => {
+  const { registry, refs } = await createDiscoveryFixture();
+  t.after(() => registry.close());
+
+  const binding = {
+    bindingKey: "binding:fixture.move",
+    implementationId: "fixture.move.impl",
+    implementationVersion: "1",
+  };
+  const otherBinding = {
+    bindingKey: "binding:other.farm",
+    implementationId: "other.farm.impl",
+    implementationVersion: "1",
+  };
+  const actualGameVersion = { scheme: "fixture-build", value: "r1" };
+  const discovery = discoveryWith(registry, { registryContext: agentContext, actualGameVersion });
+  const create = async (
+    skillId: string,
+    dependencyRefs: readonly SkillRef[],
+    statuses: readonly ("passed" | "failed")[],
+    namespace = "fixture.game",
+  ) => {
+    const definition = derivedDefinition({
+      namespace,
+      skillId,
+      dependencyRefs,
+      lineage: { relation: "derived-from", sources: [refs.base] },
+    });
+    await registry.createCandidate({
+      definition,
+      changeSummary: "discovery dependency fixture",
+      mutationId: `create-${skillId}`,
+      expectedRevision: 0,
+    }, agentContext);
+    const ref = refOf(definition);
+    for (const [index, status] of statuses.entries()) {
+      await registry.recordValidation({
+        ref,
+        validatorId: "validator-1",
+        validatorVersion: "1",
+        status,
+        mutationId: `validation-${skillId}-${index}`,
+        expectedRevision: index + 1,
+      }, providerContext);
+    }
+    return ref;
+  };
+
+  const middle = await create(
+    "middle",
+    [refs.derived, refs.otherNamespaceBase],
+    ["passed"],
+    "other.game",
+  );
+  const rootDependencies = [middle, refs.base];
+  const root = await create("root", rootDependencies, ["failed", "passed"]);
+  const pure = await create("pure", [], ["passed"]);
+  const failed = await create("failed", [], ["passed", "failed"]);
+  const blocked = await create("blocked", [failed], ["passed"]);
+  const revoked = await create("revoked", [refs.revokedBase], ["passed"]);
+  const unvalidated = await create("unvalidated", [refs.travelHead], ["passed"]);
+
+  const query = { kind: "derived", namespaces: ["fixture.game"], includeCandidates: true } as const;
+  const page = await discovery.list(query);
+  for (const [ref, status, implementations] of [
+    [root, "passed", [binding, otherBinding]],
+    [pure, "passed", []],
+    [failed, "failed", undefined],
+    [blocked, "passed", undefined],
+    [revoked, "passed", undefined],
+    [unvalidated, "passed", undefined],
+    [refs.travelHead, "none", undefined],
+    [refs.derived, "passed", [binding]],
+  ] as const) {
+    const item = page.items.find((item) => refKey(item.ref) === refKey(ref));
+    assert.ok(item, ref.skillId);
+    assert.equal(item.candidateValidationStatus, status, ref.skillId);
+    assert.deepEqual(item.requiredImplementations, implementations, ref.skillId);
+  }
+
+  const scopedPage = await discoveryWith(registry, {
+    registryContext: { ...agentContext, readableNamespaces: ["fixture.game"] },
+    actualGameVersion,
+  }).list(query);
+  const scopedRoot = scopedPage.items.find((item) => refKey(item.ref) === refKey(root));
+  assert.ok(scopedRoot);
+  assert.equal(scopedRoot.requiredImplementations, undefined, "the middle dependency is unreadable");
+
+  const hydrated = await readCatalogEntry(registry, agentContext, root);
+  assert.ok(hydrated);
+  const item = toDiscoveryItem(hydrated, actualGameVersion);
+  assert.deepEqual(item.dependencyRefs, rootDependencies);
+  assert.deepEqual(item.lineageSources, [refs.base]);
+  assert.deepEqual(item.requiredImplementations, [binding, otherBinding]);
+  assert.ok(Object.isFrozen(item.requiredImplementations));
+  assert.ok(Object.isFrozen(item.requiredImplementations?.[0]));
+  const incompatible = toDiscoveryItem(hydrated, { ...actualGameVersion, value: "r2" });
+  assert.equal(incompatible.compatibility.status, "compatible", "the root supports r2");
+  assert.equal(incompatible.requiredImplementations, undefined, "the base requires r1");
+
+  const published = await registry.getExact(refs.derived, agentContext);
+  const trial = await registry.getEvidenceRecord(published.releases[0].trialRecordIds[0], agentContext);
+  assert.ok(trial && "trialId" in trial);
+  for (const [label, getEvidenceRecord] of [
+    ["missing", async () => null],
+    ["wrong type", async () => trial],
+    ["unreadable", async () => { throw new Error("evidence store unavailable"); }],
+  ] as const) {
+    const evidenceRegistry = withOverrides(registry, { getEvidenceRecord });
+    const page = await discoveryWith(evidenceRegistry, {
+      registryContext: agentContext,
+      actualGameVersion,
+    }).list(query);
+    const item = page.items.find((item) => refKey(item.ref) === refKey(root));
+    assert.ok(item?.candidate, label);
+    assert.equal(item.candidateValidationStatus, undefined, label);
+    assert.equal(item.requiredImplementations, undefined, label);
+    const released = page.items.find((item) => refKey(item.ref) === refKey(refs.derived));
+    assert.deepEqual(released?.requiredImplementations, [binding], label);
+  }
+
+  await registry.disable({
+    ref: refs.base,
+    reason: "fixture unavailable",
+    mutationId: "disable-base",
+    expectedRevision: 7,
+  }, lifecycleContext);
+  const disabledPage = await discovery.list(query);
+  const disabledRoot = disabledPage.items.find((item) => refKey(item.ref) === refKey(root));
+  assert.ok(disabledRoot);
+  assert.equal(disabledRoot.requiredImplementations, undefined);
+});
+
+test("discovery bounds dependency depth and node count and rejects cycles", async (t) => {
+  const { registry, refs } = await createDiscoveryFixture();
+  t.after(() => registry.close());
+  const derived = await registry.getExact(refs.derived, readerContext);
+  const base = await registry.getExact(refs.base, readerContext);
+  const nodes = Array.from({ length: 65 }, (_, index) => ({
+    ...refs.base,
+    skillId: `node-${index}`,
+  }));
+  const chain = new Map(nodes.slice(0, 16).map(
+    (node, index) => [node.skillId, [nodes[index + 1]]] as const,
+  ));
+  const actualGameVersion = { scheme: "fixture-build", value: "r1" };
+  const cases = [
+    { label: "64 nodes", roots: nodes.slice(0, 64), edges: new Map(), reads: 64, bindings: 1 },
+    { label: "65 nodes", roots: nodes, edges: new Map(), reads: 64 },
+    { label: "16 edges", roots: [nodes[1]], edges: chain, reads: 16, bindings: 1 },
+    { label: "17 edges", roots: [nodes[0]], edges: chain, reads: 16 },
+    { label: "shared subtree beyond depth limit", roots: [nodes[15], nodes[0]], edges: chain, reads: 17 },
+    { label: "cycle", roots: [nodes[0]], edges: new Map([[nodes[0].skillId, [nodes[0]]]]), reads: 1 },
+  ];
+  for (const { label, roots, edges, reads, bindings } of cases) {
+    let dependencyReads = 0;
+    const projected = withOverrides(registry, {
+      async getExact(ref) {
+        if (refKey(ref) === refKey(refs.derived)) {
+          return { ...derived, definition: { ...derived.definition, dependencyRefs: roots } };
+        }
+        dependencyReads += 1;
+        const children = edges.get(ref.skillId);
+        return children === undefined
+          ? {
+              ...base,
+              definition: { ...base.definition, ...ref },
+              releases: [],
+            }
+          : {
+              ...derived,
+              definition: { ...derived.definition, ...ref, dependencyRefs: children },
+            };
+      },
+    });
+    const entry = await readCatalogEntry(projected, readerContext, refs.derived);
+    assert.ok(entry, label);
+    assert.equal(toDiscoveryItem(entry, actualGameVersion).requiredImplementations?.length, bindings, label);
+    assert.equal(dependencyReads, reads, label);
+  }
 });
 
 test("candidate and inactive visibility follow trusted authorization", async (t) => {

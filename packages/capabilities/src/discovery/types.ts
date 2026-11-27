@@ -140,6 +140,12 @@ export interface SkillDiscoveryItem {
   readonly release: SkillDiscoveryRelease | null;
   readonly candidate: SkillDiscoveryCandidate | null;
   readonly owner: SkillDiscoveryOwner;
+  readonly dependencyRefs?: readonly SkillRef[];
+  readonly lineageSources?: readonly SkillRef[];
+  /** Latest readable candidate validation. "none" means no records exist. */
+  readonly candidateValidationStatus?: "passed" | "failed" | "none";
+  /** Complete compatible dependency bindings. An empty list is a valid closure. */
+  readonly requiredImplementations?: readonly SkillDiscoveryImplementationBinding[];
 
   /** Stable provider-local document identity for exact reads. */
   readonly documentId: string;
