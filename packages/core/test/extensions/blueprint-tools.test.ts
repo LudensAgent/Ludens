@@ -4,10 +4,13 @@ import { describe, it } from "node:test";
 import {
   BLUEPRINT_TOOL_NAMES,
   MAX_SPATIAL_BLUEPRINTS,
+  aggregatePlacedBlueprintMaterials,
   createBlueprintTools,
   createInMemorySpatialBlueprintStore,
   formatActiveBlueprintsTail,
   parseSpatialBlueprintRecord,
+  type SpatialBlueprintProgress,
+  type SpatialBlueprintRecord,
 } from "@ludens/core/extensions/blueprint-tools.ts";
 import type { ToolCallContext, ToolHandlerResult } from "@ludens/core/tools/types.ts";
 
@@ -577,6 +580,173 @@ describe("blueprint__plan", () => {
     );
   });
 
+  it("publishes and saves only observed solid matches for a partially built cornerless frame", async () => {
+    const blueprintId = "partial-frame";
+    const observed = [
+      { x: 1, y: 0, z: 0, status: "observed", actual: "obsidian", empty: false },
+      { x: 2, y: 0, z: 0, status: "observed", actual: "obsidian", empty: false },
+      { x: 0, y: 1, z: 0, status: "observed", actual: "obsidian", empty: false },
+      { x: 3, y: 1, z: 0, status: "observed", actual: "obsidian", empty: false },
+      { x: 1, y: 1, z: 0, status: "observed", actual: null, empty: true },
+      { x: 0, y: 2, z: 0, status: "observed", actual: null, empty: true },
+      { x: 3, y: 2, z: 0, status: "observed", actual: "wood", empty: false },
+      { x: 1, y: 4, z: 0, status: "occluded", actual: "obsidian", empty: false },
+    ];
+    const expected = { obsidian: { total: 10, matched: 4, remaining: 6 } };
+    for (const operation of ["reconcile", "resume", "next_batch"]) {
+      const store = createInMemorySpatialBlueprintStore();
+      let published: readonly SpatialBlueprintRecord[] = [];
+      const [tool] = createBlueprintTools({
+        store, readObservedRegion: async () => observed, onChanged: (records) => { published = records; },
+      });
+      assert.ok(tool);
+      parseBody(await tool.handler({
+        operation: "define", blueprintId, title: "Partial frame",
+        shape: {
+          kind: "hollow_frame", origin: { x: 0, y: 0, z: 0 }, plane: "xy",
+          interiorWidth: 2, interiorHeight: 3, material: "obsidian", omitCorners: true,
+        },
+      }, CTX));
+      type Result = Pick<SpatialBlueprintProgress, "materialProgress">;
+      const body = parseBody<Result & { reconciliation?: Result }>(await tool.handler({ operation, blueprintId }, CTX));
+      assert.deepEqual((body.reconciliation ?? body).materialProgress, expected, `${operation} result`);
+      assert.deepEqual((await store.getProgress?.(blueprintId))?.materialProgress, expected, `${operation} checkpoint`);
+      assert.deepEqual(published[0]?.progress?.materialProgress, expected, `${operation} runtime snapshot`);
+      assert.match(formatActiveBlueprintsTail(published) ?? "", /^  materials: obsidian 4\/10 placed \(6 remaining\)$/m, operation);
+      assert.deepEqual(aggregatePlacedBlueprintMaterials(published), new Map([["obsidian", 4]]), operation);
+    }
+  });
+
+  it("bounds material lines and sums confirmed placements across active blueprints only", async () => {
+    const { tool, store } = toolWithClock();
+    const blueprintId = "materials";
+    const materials = ["zinc", "tin", "sand", "quartz", "iron", "clay", "ash"];
+    parseBody(await tool.handler({
+      operation: "define", blueprintId, title: "Materials",
+      cells: materials.map((expect, x) => ({ x, y: 0, z: 0, expect })),
+    }, CTX));
+    parseBody(await tool.handler({
+      operation: "reconcile", blueprintId,
+      observed: [{ x: 6, y: 0, z: 0, actual: "ash" }, { x: 5, y: 0, z: 0, actual: "clay" }],
+    }, CTX));
+    const record = await store.get(blueprintId);
+    assert.ok(record?.progress);
+    const { materialProgress: _omit, ...legacyProgress } = record.progress;
+    const legacy = { ...record, progress: legacyProgress };
+    const paused = { ...record, blueprintId: "paused", status: "paused" } as const;
+    const finished = { ...record, progress: { ...record.progress, status: "completed" } } as const;
+    for (const [label, records, expected] of [
+      ["active and paused", [record, paused, legacy], new Map([["ash", 2], ["clay", 2]])],
+      ["completed checkpoint", [finished], new Map()],
+      ["closed records", [{ ...record, status: "abandoned" }, { ...record, status: "completed" }], new Map()],
+      ["legacy or empty", [legacy, { ...record, progress: { ...legacyProgress, materialProgress: {} } }], new Map()],
+      ["no blueprints", [], new Map()],
+    ] as const) {
+      assert.deepEqual(aggregatePlacedBlueprintMaterials(records), expected, label);
+    }
+    const tail = formatActiveBlueprintsTail([record, paused])!;
+    const line = tail.split("\n").find((entry) => entry.startsWith("  materials:"));
+    assert.equal(line, "  materials: ash 1/1 placed (0 remaining), clay 1/1 placed (0 remaining), iron 0/1 placed (1 remaining), quartz 0/1 placed (1 remaining), sand 0/1 placed (1 remaining), tin 0/1 placed (1 remaining), +1 more");
+    assert.ok(tail.length <= 1_400);
+    const legacyTail = formatActiveBlueprintsTail([legacy]);
+    assert.doesNotMatch(legacyTail ?? "", /materials:/);
+    assert.equal(formatActiveBlueprintsTail([{ ...record, progress: { ...legacyProgress, materialProgress: {} } }]), legacyTail);
+  });
+
+  it("keeps blueprint-wide material totals across scoped batches and replaces observations in the revisited scope", async () => {
+    const { tool, store } = toolWithClock();
+    const blueprintId = "levels";
+    parseBody(await tool.handler({
+      operation: "define", blueprintId, title: "Two levels",
+      cells: [
+        { x: 0, y: 0, z: 0, expect: "panel" }, { x: 1, y: 0, z: 0, expect: "panel" },
+        { x: 0, y: 1, z: 0, expect: "panel" }, { x: 1, y: 1, z: 0, expect: "post" },
+        { x: 2, y: 1, z: 0, expect: "empty" },
+      ],
+    }, CTX));
+    const panel = { x: 0, y: 0, z: 0, actual: "panel" };
+    const upper = [{ ...panel, y: 1 }, { x: 1, y: 1, z: 0, actual: "post" }, { x: 2, y: 1, z: 0, actual: "empty" }];
+    for (const [label, args, overallMatched, expected] of [
+      ["lower", { sliceY: 0, observed: [panel] }, 1,
+        { panel: { total: 3, matched: 1, remaining: 2 }, post: { total: 1, matched: 0, remaining: 1 } }],
+      ["upper", { sliceY: 1, observed: upper }, 4,
+        { panel: { total: 3, matched: 2, remaining: 1 }, post: { total: 1, matched: 1, remaining: 0 } }],
+      ["repeated upper", { sliceY: 1, observed: upper }, 4,
+        { panel: { total: 3, matched: 2, remaining: 1 }, post: { total: 1, matched: 1, remaining: 0 } }],
+      ["revisited lower is occluded", { sliceY: 0, observed: [{ ...panel, status: "occluded" }] }, 3,
+        { panel: { total: 3, matched: 1, remaining: 2 }, post: { total: 1, matched: 1, remaining: 0 } }],
+      ["empty slice", { sliceY: 3 }, 3,
+        { panel: { total: 3, matched: 1, remaining: 2 }, post: { total: 1, matched: 1, remaining: 0 } }],
+      ["completed from both layers", { sliceY: 0, observed: [panel, { ...panel, x: 1 }] }, 5,
+        { panel: { total: 3, matched: 3, remaining: 0 }, post: { total: 1, matched: 1, remaining: 0 } }],
+      ["fresh full observation", { observed: [] }, 0,
+        { panel: { total: 3, matched: 0, remaining: 3 }, post: { total: 1, matched: 0, remaining: 1 } }],
+    ] as const) {
+      const body = parseBody<Pick<SpatialBlueprintProgress, "materialProgress">>(
+        await tool.handler({ operation: "next_batch", blueprintId, ...args }, CTX)
+      );
+      assert.deepEqual(body.materialProgress, expected, `${label} result`);
+      const progress = await store.getProgress?.(blueprintId);
+      assert.deepEqual(progress?.materialProgress, expected, `${label} checkpoint`);
+      assert.equal(progress?.matchedCells, overallMatched, `${label} overall progress`);
+      assert.equal(progress?.status === "completed", overallMatched === 5, `${label} completion`);
+    }
+  });
+
+  it("resumes from the last checkpoint or fresh observations and resets placements on redefinition", async () => {
+    const { tool, store } = toolWithClock();
+    const blueprintId = "editable";
+    const define = (material: string) => tool.handler({
+      operation: "define", blueprintId, title: "Two panels",
+      cells: [0, 1].map((x) => ({ x, y: 0, z: 0, expect: material })),
+    }, CTX);
+    parseBody(await define("slate"));
+    const observed = [{ x: 0, y: 0, z: 0, actual: "slate" }];
+    parseBody(await tool.handler({ operation: "reconcile", blueprintId, observed }, CTX));
+    parseBody(await tool.handler({ operation: "pause", blueprintId }, CTX));
+    const paused = await store.get(blueprintId);
+    const invalid = await tool.handler({ operation: "resume", blueprintId, observed: "unavailable" }, CTX);
+    assert.equal(invalid.metadata?.errorCode, "invalid_arguments");
+    assert.deepEqual(await store.get(blueprintId), paused);
+    type Result = Pick<SpatialBlueprintProgress, "materialProgress">;
+    for (const [label, args, fresh, matched, remaining] of [
+      ["no fresh observations", {}, false, 1, 1],
+      ["fresh empty observation", { observed: [] }, true, 0, 2],
+      ["fresh solid observation", { observed }, true, 1, 1],
+    ] as const) {
+      const body = parseBody<Result & { reconciliation?: Result }>(
+        await tool.handler({ operation: "resume", blueprintId, ...args }, CTX)
+      );
+      assert.equal(body.reconciliation !== undefined, fresh, label);
+      assert.deepEqual((body.reconciliation ?? body).materialProgress, { slate: { total: 2, matched, remaining } }, label);
+    }
+    parseBody(await define("glass"));
+    assert.deepEqual(aggregatePlacedBlueprintMaterials(await store.list()), new Map());
+    const untouched = parseBody<Result>(
+      await tool.handler({ operation: "next_batch", blueprintId, sliceY: 5 }, CTX)
+    );
+    assert.deepEqual(untouched.materialProgress, { glass: { total: 2, matched: 0, remaining: 2 } });
+  });
+
+  it("keeps a partially observed phase active when a single layer is complete", async () => {
+    const { tool, store } = toolWithClock();
+    const blueprintId = "phased";
+    const targets = [0, 1, 2].map((y) => ({ x: 0, y, z: 0, expect: "panel" }));
+    parseBody(await tool.handler({
+      operation: "define", blueprintId, title: "Phased panels", cells: targets,
+      route: { phases: [
+        { phaseId: "first", title: "First two panels", cells: targets.slice(0, 2) },
+        { phaseId: "last", title: "Final panel", cells: targets.slice(2) },
+      ] },
+    }, CTX));
+    parseBody(await tool.handler({
+      operation: "next_batch", blueprintId, sliceY: 0, observed: [{ x: 0, y: 0, z: 0, actual: "panel" }],
+    }, CTX));
+    const progress = await store.getProgress?.(blueprintId);
+    assert.equal(progress?.currentPhaseId, "first");
+    assert.deepEqual(progress?.materialProgress, { panel: { total: 3, matched: 1, remaining: 2 } });
+  });
+
   it("expands declarative hollow_frame shape (omitCorners:true) and reconciles compact observedRegion with per-Y layerGuide", async () => {
     const { tool, store } = toolWithClock();
     const defRes = parseBody<{
@@ -862,7 +1032,7 @@ describe("blueprint__plan", () => {
       { operation: "delete", blueprintId: "null-actual-1" },
       CTX
     );
-    assert.deepEqual(changeLog, [1, 2, 1]);
+    assert.deepEqual(changeLog, [1, 1, 2, 2, 2, 1]);
   });
 
   it("reconcile auto-reads observed spatial memory via readObservedRegion when observed/observedRegion are omitted", async () => {

@@ -3,6 +3,22 @@ import test from "node:test";
 import type { ContextPromptInput } from "@ludens/core/context";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
 
+test("spatial blueprint guidance offers direct and delegated planning while preserving agent choice", () => {
+  const prompts = createCompositionPrompts();
+  const fast = prompts.systemPrompt({ profile: { mode: "fast" } } as ContextPromptInput);
+  const deliberate = prompts.systemPrompt({ profile: { mode: "deliberate" } } as ContextPromptInput);
+  assert.equal(fast, deliberate);
+  for (const [label, pattern] of [
+    ["optional direct definition", /you may .*blueprint__plan\(operation:"define"\)/],
+    ["compact geometry", /hollow_frame.*box.*cells/],
+    ["background design", /delegate layout geometry and phased build planning to blueprint__design in the background/],
+    ["resumable targets", /target coordinates.*placed.*remaining.*interrupt/i],
+    ["agent autonomy", /You choose goals, methods, trade-offs, and when to continue, pause, or change direction\./],
+  ] as const) {
+    assert.match(fast, pattern, label);
+  }
+});
+
 test("parameter reasoning permits precise quantities independently of audience action thoughts", () => {
   const input = { profile: { mode: "fast" } } as ContextPromptInput;
   for (const enabled of [false, true]) {

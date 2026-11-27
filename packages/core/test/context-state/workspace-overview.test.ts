@@ -7,6 +7,7 @@ import {
   parsePosition3D,
   renderWorkingContextOverview,
   resolveParentProject,
+  workspaceCarriedNeeds,
 } from "@ludens/core/context-state/workspace-overview.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
@@ -594,6 +595,37 @@ test("reconciles need budgets with carried and remembered quantities by provenan
     const line = renderWorkingContextOverview(ws, undefined, facts)
       .split("\n").find((entry) => entry.startsWith("Declared needs"));
     assert.ok(line?.endsWith(expected), `${label}: ${line}`);
+  }
+});
+
+test("declared needs credit confirmed placements alongside carried inventory", () => {
+  const workspace = workspaceOf({ needs: [{ resource: "obsidian", quantity: 10 }] });
+  const carried = { assetCounts: new Map([["obsidian", 7]]) };
+  const reported = { reportedAssetCounts: carried.assetCounts };
+  const placed = (quantity: number) => new Map([["material:obsidian", quantity]]);
+  const remembered = { storageAssetCounts: new Map([["obsidian", 1]]) };
+  const legacy = "Declared needs (observed vs budget): obsidian 7/10 [short 3]";
+  const legacyNote = "Observed carried shortfalls: obsidian short 3.";
+  for (const [label, facts, expectedLine, shortfall] of [
+    ["omitted placement", carried, legacy, legacyNote],
+    ["zero placement", { ...carried, placedAssetCounts: placed(0) }, legacy, legacyNote],
+    ["ambiguous material", { ...carried, placedAssetCounts: new Map([...placed(4), ["other:obsidian", 8]]) }, legacy, legacyNote],
+    ["exact target", { ...carried, placedAssetCounts: placed(3) },
+      "obsidian 7 carried + 3 placed / 10 [met]", undefined],
+    ["above target", { ...carried, placedAssetCounts: placed(4) },
+      "obsidian 7 carried + 4 placed / 10 [met]", undefined],
+    ["one still needed", { ...reported, placedAssetCounts: placed(2) },
+      "obsidian 7 carried + 2 placed / 10 [short 1]", "Reported carried shortfalls: obsidian short 1 (after 2 placed)."],
+    ["remembered storage covers the balance", { ...carried, ...remembered, placedAssetCounts: placed(2) },
+      "obsidian 7 carried + 2 placed + 1 remembered (unverified) / 10 [met]", "Observed carried shortfalls: obsidian short 1 (after 2 placed)."],
+    ["unknown carried amount", { placedAssetCounts: placed(4) },
+      "obsidian unknown carried + 4 placed / 10 [unknown]", undefined],
+  ] as const) {
+    const overview = renderWorkingContextOverview(workspace, undefined, facts).split("\n");
+    const line = overview.find((entry) => entry.startsWith("Declared needs"));
+    assert.ok(line?.endsWith(expectedLine), `${label}: ${line}`);
+    assert.equal(workspaceCarriedNeeds(workspace, facts)?.shortfallNote, shortfall, label);
+    assert.equal(overview.find((entry) => entry.includes("carried shortfalls:")), shortfall, label);
   }
 });
 
