@@ -226,19 +226,75 @@ function summarizeOpenFrontiers(
     .join("; ");
 }
 
-function summarizeObservedOpenSpace(
-  elements: readonly SpatialElementFact[],
-  target: Extract<SpatialReadTarget, { kind: "metric-window" }>,
-  query: string,
-): string | undefined {
-  if (target.bounds.kind !== "bounds-3d") return undefined;
-  const { min, max } = target.bounds;
+interface ParsedSliceQuery {
+  readonly coordinates: readonly { readonly x: number; readonly y: number; readonly z: number }[];
+  readonly requestedY: readonly number[];
+  readonly xBounds?: readonly [number, number];
+  readonly zBounds?: readonly [number, number];
+}
+
+interface SliceReadSupplement {
+  readonly coverageComplete?: boolean;
+  readonly sliceElements?: readonly SpatialElementFact[];
+  readonly sliceCompleteByY?: ReadonlySet<number>;
+}
+
+function parseSpatialSliceQuery(query: string): ParsedSliceQuery {
   const coordinates = Array.from(
     query.matchAll(/\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\)/g),
     ([, x, y, z]) => ({ x: Number(x), y: Number(y), z: Number(z) }),
   );
   const requestedY = parseQueryElevations(query, coordinates.map(({ y }) => y));
   const { x: xBounds, z: zBounds } = parseQueryHorizontalBounds(query);
+  return {
+    coordinates,
+    requestedY,
+    ...(xBounds === undefined ? {} : { xBounds }),
+    ...(zBounds === undefined ? {} : { zBounds }),
+  };
+}
+
+function buildSupplementarySliceTargets(
+  target: Extract<SpatialReadTarget, { kind: "metric-window" }>,
+  uncoveredY: readonly number[],
+  parsed: Pick<ParsedSliceQuery, "xBounds" | "zBounds">,
+): readonly Extract<SpatialReadTarget, { kind: "metric-window" }>[] {
+  if (target.bounds.kind !== "bounds-3d" || uncoveredY.length === 0) return [];
+  const { min, max, frameRef } = target.bounds;
+  const minX = parsed.xBounds ? Math.max(min[0]!, parsed.xBounds[0]) : min[0]!;
+  const maxX = parsed.xBounds ? Math.min(max[0]!, parsed.xBounds[1]) : max[0]!;
+  const minZ = parsed.zBounds ? Math.max(min[2]!, parsed.zBounds[0]) : min[2]!;
+  const maxZ = parsed.zBounds ? Math.min(max[2]!, parsed.zBounds[1]) : max[2]!;
+  if (minX > maxX || minZ > maxZ) return [];
+  const bands: [number, number][] = [];
+  for (const y of uncoveredY) {
+    const last = bands.at(-1);
+    if (last !== undefined && y - last[0] <= 15) {
+      last[1] = y;
+    } else if (bands.length < 2) {
+      bands.push([y, y]);
+    }
+  }
+  return bands.map(([lo, hi]) => ({
+    kind: "metric-window" as const,
+    bounds: {
+      kind: "bounds-3d" as const,
+      frameRef,
+      min: [minX, lo, minZ] as const,
+      max: [maxX, hi, maxZ] as const,
+    },
+  }));
+}
+
+function summarizeObservedOpenSpace(
+  elements: readonly SpatialElementFact[],
+  target: Extract<SpatialReadTarget, { kind: "metric-window" }>,
+  parsed: ParsedSliceQuery,
+  supplement: SliceReadSupplement = {},
+): string | undefined {
+  if (target.bounds.kind !== "bounds-3d") return undefined;
+  const { min, max } = target.bounds;
+  const { coordinates, requestedY, xBounds, zBounds } = parsed;
   const coordinateBounds = horizontalExtent(
     coordinates.filter(({ x, z }) => Number.isSafeInteger(x) && Number.isSafeInteger(z)),
   );
@@ -252,16 +308,41 @@ function summarizeObservedOpenSpace(
   const centerY = Math.round((min[1]! + max[1]!) / 2);
   const emptyByY = new Map<number, OpenCell[]>();
   const observed = new Set<string>();
+  const sliceEmptyByY = new Map<number, OpenCell[]>();
+  const sliceObservedInBoundsByY = new Map<number, number>();
+  const sliceSeen = new Set<string>();
   const sliceMaterials = new Map<string, number>();
   const requestedSet = new Set(requestedY);
   let totalEmpty = 0;
 
+  const recordSliceElement = (element: SpatialElementFact) => {
+    if (element.state === "unknown" || element.coordinates.length < 3) return;
+    const [x, y, z] = element.coordinates as readonly [number, number, number];
+    if (!requestedSet.has(y)) return;
+    const key = `${x},${y},${z}`;
+    if (sliceSeen.has(key)) return;
+    sliceSeen.add(key);
+    if (inBounds(x, z)) {
+      sliceObservedInBoundsByY.set(y, (sliceObservedInBoundsByY.get(y) ?? 0) + 1);
+    }
+    if (element.state === "empty") {
+      const cell = { x, z, distSq: (x - refX) ** 2 + (z - refZ) ** 2 };
+      const layer = sliceEmptyByY.get(y);
+      if (layer === undefined) sliceEmptyByY.set(y, [cell]);
+      else layer.push(cell);
+    } else if (
+      inBounds(x, z) &&
+      element.material !== undefined &&
+      element.material.trim().length > 0
+    ) {
+      const mat = element.material.trim();
+      sliceMaterials.set(mat, (sliceMaterials.get(mat) ?? 0) + 1);
+    }
+  };
+
   for (const element of elements) {
-    const coords = element.coordinates;
-    if (coords.length < 3) continue;
-    const x = coords[0]!;
-    const y = coords[1]!;
-    const z = coords[2]!;
+    if (element.coordinates.length < 3) continue;
+    const [x, y, z] = element.coordinates as readonly [number, number, number];
     if (element.state !== "unknown") observed.add(`${x},${y},${z}`);
     if (element.state === "empty") {
       totalEmpty += 1;
@@ -269,14 +350,12 @@ function summarizeObservedOpenSpace(
       const layer = emptyByY.get(y);
       if (layer === undefined) emptyByY.set(y, [cell]);
       else layer.push(cell);
-    } else if (
-      requestedSet.has(y) &&
-      inBounds(x, z) &&
-      element.material !== undefined &&
-      element.material.trim().length > 0
-    ) {
-      const mat = element.material.trim();
-      sliceMaterials.set(mat, (sliceMaterials.get(mat) ?? 0) + 1);
+    }
+    recordSliceElement(element);
+  }
+  if (supplement.sliceElements !== undefined) {
+    for (const element of supplement.sliceElements) {
+      recordSliceElement(element);
     }
   }
 
@@ -289,8 +368,16 @@ function summarizeObservedOpenSpace(
     ].filter(Boolean).join(" ");
     const sliceSamples: string[] = [];
     const sliceLayers = requestedY.map((y) => {
-      const layer = emptyByY.get(y) ?? [];
+      const layer = sliceEmptyByY.get(y) ?? [];
       const cells = filter ? layer.filter(({ x, z }) => inBounds(x, z)) : layer;
+      const observedInBounds = sliceObservedInBoundsByY.get(y) ?? 0;
+      const inPrimaryY = y >= min[1]! && y <= max[1]!;
+      const layerComplete =
+        (inPrimaryY && supplement.coverageComplete === true) ||
+        (supplement.sliceCompleteByY?.has(y) ?? false);
+      if (cells.length === 0 && layer.length === 0 && observedInBounds === 0 && !layerComplete) {
+        return `y=${y}: unobserved`;
+      }
       const { extent, nearest } = describeOpenCells(cells, y, 6, 4);
       if (nearest) sliceSamples.push(nearest);
       return `y=${y}: open=${cells.length}${filter ? `/${layer.length}` : extent}`;
@@ -775,20 +862,117 @@ export function createSpatialResourceProvider(
           if (snapshotResult.snapshot.truncated) {
             factsTruncated = true;
           }
-          openSpaceSummary = summarizeObservedOpenSpace(
-            snapshotResult.snapshot.elements,
-            target,
-            request.query ?? "",
-          );
+          const queryText = request.query ?? "";
+          const parsedSlice = parseSpatialSliceQuery(queryText);
           materials = summarizeObservedMaterials(
             snapshotResult.snapshot.elements,
             target,
-            request.query ?? "",
+            queryText,
             snapshotResult.snapshot.coverage.complete,
           );
           surfaceSummary = summarizeObservedSurfaces(
             snapshotResult.snapshot.elements,
             target,
+          );
+          let sliceElements: SpatialElementFact[] | undefined;
+          let sliceCompleteByY: Set<number> | undefined;
+          if (
+            scope.representation === "voxel-3d" &&
+            target.bounds.kind === "bounds-3d" &&
+            parsedSlice.requestedY.length > 0
+          ) {
+            const inQueryBox = (x: number, z: number) =>
+              (parsedSlice.xBounds === undefined ||
+                (x >= parsedSlice.xBounds[0] && x <= parsedSlice.xBounds[1])) &&
+              (parsedSlice.zBounds === undefined ||
+                (z >= parsedSlice.zBounds[0] && z <= parsedSlice.zBounds[1]));
+            const primaryObservedY = new Set<number>();
+            for (const el of snapshotResult.snapshot.elements) {
+              if (
+                el.coordinates.length >= 3 &&
+                el.state !== "unknown" &&
+                inQueryBox(el.coordinates[0]!, el.coordinates[2]!)
+              ) {
+                primaryObservedY.add(el.coordinates[1]!);
+              }
+            }
+            const minY = target.bounds.min[1]!;
+            const maxY = target.bounds.max[1]!;
+            const uncoveredY = parsedSlice.requestedY.filter(
+              (y) =>
+                y < minY ||
+                y > maxY ||
+                (snapshotResult.snapshot.truncated && !primaryObservedY.has(y)),
+            );
+            const sliceTargets = buildSupplementarySliceTargets(
+              target,
+              uncoveredY,
+              parsedSlice,
+            );
+            if (sliceTargets.length > 0) {
+              sliceElements = [];
+              sliceCompleteByY = new Set<number>();
+              try {
+                for (const sliceTarget of sliceTargets) {
+                  checkCancellation(call);
+                  const sliceRes = await facts.readWindow(
+                    {
+                      scope,
+                      target: sliceTarget,
+                      fields: ["occupancy", "material"],
+                      limits: readLimits,
+                    },
+                    callContext,
+                  );
+                  if (sliceRes.snapshot.truncated) {
+                    factsTruncated = true;
+                  }
+                  sliceElements.push(...sliceRes.snapshot.elements);
+                  if (
+                    sliceRes.snapshot.coverage.complete &&
+                    sliceTarget.bounds.kind === "bounds-3d"
+                  ) {
+                    for (
+                      let y = sliceTarget.bounds.min[1]!;
+                      y <= sliceTarget.bounds.max[1]!;
+                      y += 1
+                    ) {
+                      sliceCompleteByY.add(y);
+                    }
+                  }
+                }
+              } catch (sliceError) {
+                checkCancellation(call);
+                if (
+                  isDomainProviderError(sliceError) &&
+                  (sliceError.code === "permission_denied" ||
+                    sliceError.code === "cancelled")
+                ) {
+                  throw sliceError;
+                }
+                completeness = "partial";
+                extraIssues.push({
+                  providerId,
+                  code: isDomainProviderError(sliceError)
+                    ? sliceError.code
+                    : "spatial.facts_read_failed",
+                  retryable: isDomainProviderError(sliceError)
+                    ? sliceError.retryable
+                    : true,
+                  message: errorMessage(sliceError),
+                });
+              }
+            }
+          }
+          openSpaceSummary = summarizeObservedOpenSpace(
+            snapshotResult.snapshot.elements,
+            target,
+            parsedSlice,
+            {
+              coverageComplete: snapshotResult.snapshot.coverage.complete,
+              ...(sliceElements === undefined ? {} : { sliceElements }),
+              ...(sliceCompleteByY === undefined ? {} : { sliceCompleteByY }),
+            },
           );
         } catch (error) {
           checkCancellation(call);
