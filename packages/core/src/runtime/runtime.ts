@@ -4658,7 +4658,7 @@ export function createMindRuntimeInst(
         });
       }
     },
-    afterToolBatchCommitted: ({ runId, results }) => {
+    afterToolBatchCommitted: ({ runId, calls, results }) => {
       // If the Agent ignores a no-progress guard error (redundant
       // skill__status/skill__result poll, repeated skill__queue_next
       // no_active_execution, repeated session__schedule_wakeup
@@ -4677,6 +4677,30 @@ export function createMindRuntimeInst(
       if (!pureNoProgressGuard) {
         if (redundantPollRunId === runId) {
           consecutiveRedundantPollBatches = 0;
+        }
+        // A sleep or staged continuation can finish the Run alongside write
+        // receipts. Give the model another call for observations and failures.
+        if (
+          results.some((result) => result.metadata?.yieldTurn === true) &&
+          results.every((result, index) => {
+            if (result.status !== "completed") return false;
+            if (result.metadata?.yieldTurn === true) return true;
+            const call = calls[index];
+            const operation = call.arguments.operation;
+            if (typeof operation !== "string") return false;
+            switch (call.name) {
+              case CONTEXT_STATE_TOOL_NAMES.workspace:
+                return ["create", "select", "update", "suspend", "close"].includes(operation);
+              case CONTEXT_STATE_TOOL_NAMES.agenda:
+                return ["add", "update", "done", "drop"].includes(operation);
+              case "skill__queue_next":
+                return operation === "clear";
+              default:
+                return false;
+            }
+          })
+        ) {
+          return { endRun: true };
         }
         return undefined;
       }

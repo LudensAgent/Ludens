@@ -188,13 +188,7 @@ export function createScheduleWakeupTool(
   const generateId = options.generateId ?? (() => randomUUID());
   const maxAfterSeconds =
     options.maxAfterSeconds ?? MAX_SCHEDULE_WAKEUP_SECONDS;
-  let lastTurnState: {
-    readonly turnId: string;
-    readonly afterSeconds: number;
-    readonly mode: ReasoningMode | undefined;
-    readonly note: string | undefined;
-    readonly updates: number;
-  } | null = null;
+  let lastScheduledTurnId: string | null = null;
   return {
     name: SCHEDULE_WAKEUP_TOOL_NAME,
     description:
@@ -257,16 +251,7 @@ export function createScheduleWakeupTool(
           metadata: { errorCode: "invalid_arguments" },
         };
       }
-      const sameTurn =
-        turnId !== null && lastTurnState !== null && lastTurnState.turnId === turnId
-          ? lastTurnState
-          : null;
-      const unchangedInTurn =
-        sameTurn !== null &&
-        sameTurn.afterSeconds === afterSeconds &&
-        sameTurn.mode === mode &&
-        sameTurn.note === note;
-      if (sameTurn !== null && (unchangedInTurn || sameTurn.updates >= 1)) {
+      if (turnId !== null && turnId === lastScheduledTurnId) {
         return {
           status: "failed",
           content:
@@ -298,13 +283,7 @@ export function createScheduleWakeupTool(
         wakeup
       );
       if (turnId !== null) {
-        lastTurnState = {
-          turnId,
-          afterSeconds,
-          mode,
-          note,
-          updates: sameTurn === null ? 0 : sameTurn.updates + 1,
-        };
+        lastScheduledTurnId = turnId;
       }
       return {
         status: "completed",
@@ -318,6 +297,8 @@ export function createScheduleWakeupTool(
         metadata: {
           wakeupId: wakeup.id,
           at: wakeup.at,
+          afterSeconds,
+          ...(afterSeconds > 0 ? { yieldTurn: true } : {}),
           ...(replaced === null ? {} : { replacedId: replaced.id }),
         },
       };

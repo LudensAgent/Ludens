@@ -28,6 +28,7 @@ describe("continuation queue and skill__queue_next", () => {
     const queue = createContinuationQueue();
     const handles = createToolHandleStore();
     handles.projectSkillRef(SAMPLE_SKILL);
+    let active = true;
     const tool = createQueueNextTool({
       queue,
       sessionKey: "s1",
@@ -37,7 +38,7 @@ describe("continuation queue and skill__queue_next", () => {
           ? { ok: false, message: "contract_mismatch at inputs.bad: is not a contract field (allowed fields: dir)" }
           : { ok: true },
       currentScopeEpoch: () => "epoch-1",
-      hasActiveExecution: async () => true,
+      hasActiveExecution: async () => active,
       clock: () => 1_000,
       generateId: (p) => `${p}_1`,
     });
@@ -80,6 +81,20 @@ describe("continuation queue and skill__queue_next", () => {
     const cleared = await tool.handler({ operation: "clear" }, TOOL_CTX);
     assert.equal(cleared.status, "completed");
     assert.equal(queue.peek("s1"), null);
+
+    active = false;
+    const idle = await tool.handler({ skill: "sk_1", inputs: { dir: "S" } }, TOOL_CTX);
+    assert.equal(idle.status, "completed");
+    assert.equal(queue.peek("s1")?.id, "next_1");
+    for (const [operation, result, expected] of [
+      ["set while active", staged, true],
+      ["read", read, undefined],
+      ["clear", cleared, undefined],
+      ["invalid input", rejected, undefined],
+      ["set while idle without a dispatcher", idle, undefined],
+    ] as const) {
+      assert.equal(result.metadata?.yieldTurn, expected, operation);
+    }
   });
 
   it("dispatches immediately when no execution is active to avoid handoff races", async () => {
@@ -103,6 +118,8 @@ describe("continuation queue and skill__queue_next", () => {
     const result = await tool.handler({ skill: "sk_1", inputs: { dir: "E" } }, TOOL_CTX);
     assert.equal(result.status, "completed");
     assert.equal(result.externalExecutionId, undefined);
+    assert.equal(result.metadata?.dispatchedImmediately, true);
+    assert.equal(result.metadata?.yieldTurn, undefined);
     assert.match(result.content, /queued_ses_1_next_1/);
     assert.match(
       result.content,

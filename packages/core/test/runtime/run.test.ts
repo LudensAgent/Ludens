@@ -1595,6 +1595,62 @@ test("failed deliberate run de-escalates to fast without re-escalating on stale 
   await runtime.closeSession(session.id);
 });
 
+test("turn yield preserves co-called observations and failures", async (t) => {
+  const completed = { status: "completed" as const, metadata: {} };
+  const yieldTurn = { ...completed, metadata: { yieldTurn: true } };
+  const sleep = { name: "session__schedule_wakeup", arguments: { afterSeconds: 10 }, result: yieldTurn };
+  const immediate = { ...sleep, arguments: { afterSeconds: 0 }, result: completed };
+  const staged = { name: "skill__queue_next", arguments: { operation: "set" }, result: yieldTurn };
+  const queue = { ...staged, result: completed };
+  const workspace = { name: "context__workspace", arguments: { operation: "update" }, result: completed };
+  const agenda = { name: "context__agenda", arguments: { operation: "add" }, result: completed };
+  for (const [label, batch, expectedRequests] of [
+    ["sleep", [sleep], 1],
+    ["staged with sleep", [staged, sleep], 1],
+    ["workspace update", [workspace, sleep], 1],
+    ["agenda add", [sleep, agenda], 1],
+    ["queue clear", [sleep, { ...queue, arguments: { operation: "clear" } }], 1],
+    ["failed write", [sleep, { ...workspace, result: { status: "failed" } }], 2],
+    ["resource observation", [sleep, { name: "resource__read", arguments: {}, result: completed }], 2],
+    ["skill execution", [sleep, { name: "skill__execute", arguments: { skill: "sk_1" }, result: completed }], 2],
+    ["other tool with a write operation", [sleep, { ...workspace, name: "game__action" }], 2],
+    ["workspace read", [sleep, { ...workspace, arguments: { operation: "read" } }], 2],
+    ["workspace list", [sleep, { ...workspace, arguments: { operation: "list" } }], 2],
+    ["agenda list", [sleep, { ...agenda, arguments: { operation: "list" } }], 2],
+    ["queue read", [sleep, { ...queue, arguments: { operation: "read" } }], 2],
+    ["immediate dispatch", [sleep, { ...queue, result: { ...completed, metadata: { dispatchedImmediately: true } } }], 2],
+    ["zero delay", [immediate], 2],
+    ["zero delay with staged skill", [staged, immediate], 2],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const calls = batch.map(({ name, arguments: args }, index) => ({ name, arguments: args, id: `call_${index}` }));
+      const provider = createFakeProvider([toolResponse(calls), textResponse("done")]);
+      const tools = batch.map((call) => testTool({
+        name: call.name,
+        parameters: { type: "object" },
+        handler: async () => ({
+          ...call.result,
+          content: `receipt for ${call.name}`,
+        }),
+      }));
+      const harness = await createRuntimeHarness(provider, profiles, { tools: { initial: tools } });
+      t.after(harness.cleanup);
+      const runtime = createMindRuntimeInst(harness.options);
+      t.after(() => runtime.shutdown());
+      await runtime.createSession({ worldSessionId: "world_turn_yield" });
+      const run = await runtime.run({ trigger: { type: "user_input", content: label } });
+      assert.equal(run.status, "completed");
+      assert.equal(provider.requests.length, expectedRequests);
+      if (expectedRequests === 2) {
+        const lastCall = calls.at(-1)!;
+        const receipt = provider.requests[1].messages.find((msg) => msg.toolCallId === lastCall.id);
+        assert.equal(receipt?.content, `receipt for ${lastCall.name}`);
+        assert.equal(receipt.metadata?.toolResultStatus, batch.at(-1)!.result.status);
+      }
+    });
+  }
+});
+
 test("repeated consecutive no-progress guard batches end the Run cleanly while allowing one grace pivot", async (t) => {
   const statusTool = testTool({
     name: "skill__status",
