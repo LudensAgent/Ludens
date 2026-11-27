@@ -9,6 +9,7 @@
  */
 
 import type { MemoryWriteInput } from "@ludens/cognitive-resources/memory/contracts";
+import type { AffectDomainResults } from "@ludens/cognitive-resources/cognition/affect/types";
 import type {
   EconomicCandidateComparison,
   EconomicExperience,
@@ -64,12 +65,14 @@ export interface CognitiveDomainResultsEnvelope<TKind extends string, TValue> {
 }
 
 export type CognitiveDomainResults =
+  | CognitiveDomainResultsEnvelope<"affect", AffectDomainResults>
   | CognitiveDomainResultsEnvelope<"economic", EconomicDomainResults>
   | CognitiveDomainResultsEnvelope<"environment", EnvironmentDomainResults>;
 
 export const COGNITIVE_DOMAIN_RESULT_KINDS = [
   "economic",
   "environment",
+  "affect",
 ] as const;
 
 export const COGNITIVE_DOMAIN_RESULTS_KEYS = [
