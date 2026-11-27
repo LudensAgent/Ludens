@@ -1197,6 +1197,89 @@
   gap: 4px;
 }
 
+/* Affect & Agenda Tab */
+.affectList {
+  display: grid;
+  gap: 12px;
+}
+
+.affectRow {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--fill-subtle);
+}
+
+.affectRowHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.affectControls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 84px;
+  align-items: center;
+  gap: 10px;
+}
+
+.affectSlider {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.affectNumber {
+  width: 84px;
+  padding: 4px 8px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  text-align: right;
+}
+
+.agendaList {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agendaItem {
+  display: grid;
+  gap: 6px;
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--fill-subtle);
+}
+
+.agendaItemHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.agendaText {
+  font-size: 13.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.agendaMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
 /* Responsive Breakpoints */
 @media (max-width: 1140px) {
   .traceSplit { grid-template-columns: minmax(0, 1fr); }

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  parseAffectResponse,
+  parseAffectUpdateResponse,
+  parseAgendaList,
   parseCatalogEntry,
   parseHealth,
   parseLlmTraceSummary,
@@ -17,6 +20,8 @@ import {
   ResponseValidationError,
 } from "@ludens/console/api/validate";
 import {
+  affectStatusSample,
+  agendaListSample,
   healthSample,
   packageDetailSample,
   profileSample,
@@ -89,6 +94,24 @@ describe("response validation", () => {
       context: { mode: "fast", budget: { maxInputTokens: 256_000, maxOutputTokens: 4_000 } },
     });
     expect(parseWorkspace({ workspace: null }).workspace).toBeNull();
+    expect(parseAgendaList(agendaListSample).items).toHaveLength(2);
+    expect(parseAffectResponse({ affect: null }).affect).toBeNull();
+    expect(
+      parseAffectUpdateResponse({ affect: affectStatusSample }).affect.vector.curiosity
+    ).toBe(0.7);
+    expect(
+      parseSessionDetail({
+        ...sessionDetailSample,
+        spec: {
+          ...sessionDetailSample.spec,
+          affect: { enabled: true, stallOnlineMinutes: 15, frustrationReviewThreshold: 0.65 },
+        },
+        affectStatus: affectStatusSample,
+      })
+    ).toMatchObject({
+      spec: { affect: { enabled: true, stallOnlineMinutes: 15, frustrationReviewThreshold: 0.65 } },
+      affectStatus: { enabled: true, labels: ["curious"] },
+    });
     expect(
       parseTicket({ ticket: "t", expiresAt: 1, sessions: ["alpha"] }).ticket
     ).toBe("t");
@@ -220,6 +243,30 @@ describe("response validation", () => {
           spec: {
             ...sessionDetailSample.spec,
             debug: { skillMetrics: "yes" },
+          },
+        }),
+    },
+    {
+      name: "agenda item with unknown status",
+      parse: () =>
+        parseAgendaList({
+          items: [{ ...agendaListSample.items[0], status: "archived" }],
+        }),
+    },
+    {
+      name: "affect status with enabled=false",
+      parse: () =>
+        parseAffectUpdateResponse({
+          affect: { ...affectStatusSample, enabled: false },
+        }),
+    },
+    {
+      name: "affect status with non-numeric frustration",
+      parse: () =>
+        parseAffectResponse({
+          affect: {
+            ...affectStatusSample,
+            vector: { ...affectStatusSample.vector, frustration: "high" },
           },
         }),
     },

@@ -237,6 +237,51 @@ export const skillActivitySample = {
   learningTriggers: [],
 };
 
+export const affectStatusSample = {
+  enabled: true as const,
+  vector: {
+    energy: 0.85,
+    boredom: 0.25,
+    frustration: 0.15,
+    satisfaction: 0.5,
+    curiosity: 0.7,
+  },
+  labels: ["curious"],
+  summary: "curious (0.70)",
+  stalled: false,
+  reviewDue: false,
+  stageOnlineMinutes: 12,
+  stalledOnlineMinutes: 0,
+  runsSinceLastProgress: 0,
+};
+
+export const agendaListSample = {
+  items: [
+    {
+      id: "ag_1",
+      text: "Explore the northern valley",
+      kind: "goal" as const,
+      horizon: "soon" as const,
+      status: "active" as const,
+      note: "Linked to current stage",
+      workspaceId: "ws_1",
+      attempts: 1,
+      createdAt: 1_000,
+      updatedAt: 2_000,
+    },
+    {
+      id: "ag_2",
+      text: "Check eastern cave entrance",
+      kind: "question" as const,
+      horizon: "later" as const,
+      status: "open" as const,
+      attempts: 0,
+      createdAt: 1_500,
+      updatedAt: 1_500,
+    },
+  ],
+};
+
 export const skillMetricsSample = {
   enabled: true,
   scope: "all" as const,
@@ -433,6 +478,8 @@ export function sampleBodyFor(url: string, method: string): unknown {
   }
   if (path.endsWith("/world")) return worldSample;
   if (path.endsWith("/workspace")) return { workspace: null };
+  if (path.endsWith("/agenda")) return agendaListSample;
+  if (path.endsWith("/affect")) return { affect: method === "PUT" ? affectStatusSample : null };
   if (path.endsWith("/audit")) return { items: [] };
   if (/\/runs\/[^/]+$/.test(path)) return runDetailSample;
   if (path.endsWith("/runs")) return { items: [] };

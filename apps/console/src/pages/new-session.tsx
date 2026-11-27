@@ -77,6 +77,7 @@ export function NewSessionPage() {
   const [reflex, setReflex] = useState(false);
   const [llmTrace, setLlmTrace] = useState(false);
   const [skillMetrics, setSkillMetrics] = useState(false);
+  const [affectEnabled, setAffectEnabled] = useState(false);
   const [actionThoughtEnabled, setActionThoughtEnabled] = useState(false);
   const [actionThoughtMaxChars, setActionThoughtMaxChars] = useState(
     String(DEFAULT_UI_ACTION_THOUGHT_MAX_CHARS)
@@ -355,6 +356,7 @@ export function NewSessionPage() {
       reflexEnabled: reflex,
       ...(llmTrace ? { llmTrace: true } : {}),
       ...(skillMetrics ? { skillMetrics: true } : {}),
+      ...(affectEnabled ? { affect: { enabled: true } } : {}),
       ...(actionThoughtEnabled && thoughtDraft.value !== undefined
         ? { actionThought: thoughtDraft.value }
         : {}),
@@ -800,6 +802,15 @@ export function NewSessionPage() {
             </label>
             <label className={styles.check}>
               <input
+                name="affectEnabled"
+                type="checkbox"
+                checked={affectEnabled}
+                onChange={(event) => setAffectEnabled(event.currentTarget.checked)}
+              />
+              启用情绪认知模块（Affect，默认关闭；关闭时不计算、不影响目标切换）
+            </label>
+            <label className={styles.check}>
+              <input
                 name="actionThoughtEnabled"
                 type="checkbox"
                 checked={actionThoughtEnabled}
@@ -968,6 +979,7 @@ export function NewSessionPage() {
               <dt>常备响应</dt><dd>{reflex ? "允许登记" : "关闭"}</dd>
               <dt>LLM 调试记录</dt><dd>{llmTrace ? "开启" : "关闭"}</dd>
               <dt>Skill 失败率指标</dt><dd>{skillMetrics ? "开启" : "关闭"}</dd>
+              <dt>情绪认知模块（Affect）</dt><dd>{affectEnabled ? "开启" : "关闭"}</dd>
               <dt>动作前内心想法</dt>
               <dd>
                 {actionThoughtEnabled

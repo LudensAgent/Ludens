@@ -11,8 +11,10 @@
 
 import type {
   AdapterOperationAccepted,
+  AffectVectorView,
   AgentProfileDraftView,
   AgentProfileView,
+  AgendaListResponse,
   AuditPageResponse,
   CatalogEntryView,
   ConnectionSchemaResponse,
@@ -28,6 +30,7 @@ import type {
   ProviderWireView,
   RunDetailView,
   RunView,
+  SessionAffectStatusView,
   SessionDetailView,
   SessionSpecView,
   SessionStateView,
@@ -44,6 +47,9 @@ import type {
 } from "@ludens/control-plane/api-types";
 import { API_PREFIX } from "@ludens/console/api/contract";
 import {
+  parseAffectResponse,
+  parseAffectUpdateResponse,
+  parseAgendaList,
   parseAuditPage,
   parseLlmTraceDetail,
   parseLlmTraceList,
@@ -113,6 +119,11 @@ export interface SkillMetricsQuery {
   readonly failureLimit?: number;
 }
 
+export interface AgendaListQuery {
+  readonly status?: "all" | "open" | "active" | "done" | "dropped";
+  readonly limit?: number;
+}
+
 export interface RequestOptions {
   readonly signal?: AbortSignal;
   /** Overrides the stored credential for this request (used by login). */
@@ -151,6 +162,7 @@ export type SessionUpdateView = Partial<
     | "grants"
     | "driver"
     | "debug"
+    | "affect"
     | "actionThought"
     | "supervision"
   >
@@ -360,6 +372,20 @@ export interface ApiClient {
     sessionKey: string,
     options?: RequestOptions
   ): Promise<{ readonly workspace: WorkingContextView | null }>;
+  getAgenda(
+    sessionKey: string,
+    query?: AgendaListQuery,
+    options?: RequestOptions
+  ): Promise<AgendaListResponse>;
+  getAffect(
+    sessionKey: string,
+    options?: RequestOptions
+  ): Promise<{ readonly affect: SessionAffectStatusView | null }>;
+  updateAffect(
+    sessionKey: string,
+    vector: Partial<AffectVectorView>,
+    options?: WriteOptions
+  ): Promise<{ readonly affect: SessionAffectStatusView }>;
   listReflexes(
     sessionKey: string,
     page?: PageOptions,
@@ -947,6 +973,39 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/workspace`,
         parseWorkspace,
         readOptions(options)
+      );
+    },
+    getAgenda(sessionKey, query, options) {
+      return request<AgendaListResponse>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/agenda`,
+        parseAgendaList,
+        {
+          ...readOptions(options),
+          query: queryString({
+            status: query?.status,
+            limit: query?.limit,
+          }),
+        }
+      );
+    },
+    getAffect(sessionKey, options) {
+      return request<{ affect: SessionAffectStatusView | null }>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/affect`,
+        parseAffectResponse,
+        readOptions(options)
+      );
+    },
+    updateAffect(sessionKey, vector, options) {
+      return request<{ affect: SessionAffectStatusView }>(
+        "PUT",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/affect`,
+        parseAffectUpdateResponse,
+        {
+          ...writeOptions(options),
+          body: { vector },
+        }
       );
     },
     listReflexes(sessionKey, page, options) {

@@ -69,6 +69,10 @@ export function SessionSettingsModal({
   const [skillMetrics, setSkillMetrics] = useState(
     spec?.debug?.skillMetrics ?? false
   );
+  const existingAffect = spec?.affect;
+  const [affectEnabled, setAffectEnabled] = useState(
+    existingAffect?.enabled === true
+  );
   const existingThought = spec?.actionThought;
   const thoughtWasEnabled = existingThought?.enabled === true;
   const [actionThoughtEnabled, setActionThoughtEnabled] = useState(
@@ -238,6 +242,14 @@ export function SessionSettingsModal({
           reflexEnabled,
         },
         debug: { ...spec.debug, llmTrace, skillMetrics },
+        ...(affectEnabled || existingAffect !== undefined
+          ? {
+              affect: {
+                ...(existingAffect ?? {}),
+                enabled: affectEnabled,
+              },
+            }
+          : {}),
         ...(thoughtParsed.value === undefined ||
         (!thoughtParsed.value.enabled && existingThought === undefined)
           ? {}
@@ -313,6 +325,12 @@ export function SessionSettingsModal({
           <dd>
             <Badge tone={spec.debug?.skillMetrics ? "positive" : "neutral"}>
               {spec.debug?.skillMetrics ? "已开启" : "关闭"}
+            </Badge>
+          </dd>
+          <dt>情绪认知模块（Affect）</dt>
+          <dd>
+            <Badge tone={spec.affect?.enabled ? "info" : "neutral"}>
+              {spec.affect?.enabled ? "已开启" : "关闭"}
             </Badge>
           </dd>
           <dt>动作前内心想法</dt>
@@ -453,6 +471,21 @@ export function SessionSettingsModal({
                 onChange={(event) => setSkillMetrics(event.currentTarget.checked)}
               />
               采集 Skill 调用与失败率统计指标（下次启动生效）
+            </label>
+          </div>
+        </div>
+
+        <div className={styles.settingsGroup}>
+          <h3>情绪认知模块（Affect）</h3>
+          <div className="stack-sm">
+            <label className={styles.check}>
+              <input
+                name="affectEnabled"
+                type="checkbox"
+                checked={affectEnabled}
+                onChange={(event) => setAffectEnabled(event.currentTarget.checked)}
+              />
+              启用情绪认知模块（默认关闭；关闭时不计算、不影响目标切换，下次启动生效）
             </label>
           </div>
         </div>

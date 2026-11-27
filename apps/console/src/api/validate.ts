@@ -8,7 +8,10 @@
 
 import type {
   AdapterOperationAccepted,
+  AffectVectorView,
   AgentProfileView,
+  AgendaItemView,
+  AgendaListResponse,
   AuditEntryBody,
   AuditPageResponse,
   CatalogEntryView,
@@ -30,6 +33,8 @@ import type {
   ReasoningTemplateView,
   RunDetailView,
   RunView,
+  SessionAffectConfigView,
+  SessionAffectStatusView,
   SessionDetailView,
   SessionSpecView,
   SessionStateView,
@@ -940,6 +945,170 @@ function parseBrief(
   };
 }
 
+function parseAffectConfig(
+  value: unknown,
+  path: string
+): SessionAffectConfigView {
+  const entry = object(value, path);
+  return {
+    enabled: boolean(entry["enabled"], `${path}.enabled`),
+    ...(entry["stallOnlineMinutes"] === undefined
+      ? {}
+      : {
+          stallOnlineMinutes: number(
+            entry["stallOnlineMinutes"],
+            `${path}.stallOnlineMinutes`
+          ),
+        }),
+    ...(entry["stallRuns"] === undefined
+      ? {}
+      : { stallRuns: number(entry["stallRuns"], `${path}.stallRuns`) }),
+    ...(entry["frustrationReviewThreshold"] === undefined
+      ? {}
+      : {
+          frustrationReviewThreshold: number(
+            entry["frustrationReviewThreshold"],
+            `${path}.frustrationReviewThreshold`
+          ),
+        }),
+    ...(entry["boredomReviewThreshold"] === undefined
+      ? {}
+      : {
+          boredomReviewThreshold: number(
+            entry["boredomReviewThreshold"],
+            `${path}.boredomReviewThreshold`
+          ),
+        }),
+    ...(entry["reviewCooldownMinMinutes"] === undefined
+      ? {}
+      : {
+          reviewCooldownMinMinutes: number(
+            entry["reviewCooldownMinMinutes"],
+            `${path}.reviewCooldownMinMinutes`
+          ),
+        }),
+    ...(entry["reviewCooldownMaxMinutes"] === undefined
+      ? {}
+      : {
+          reviewCooldownMaxMinutes: number(
+            entry["reviewCooldownMaxMinutes"],
+            `${path}.reviewCooldownMaxMinutes`
+          ),
+        }),
+    ...(entry["reviewCooldownRuns"] === undefined
+      ? {}
+      : {
+          reviewCooldownRuns: number(
+            entry["reviewCooldownRuns"],
+            `${path}.reviewCooldownRuns`
+          ),
+        }),
+    ...(entry["overdueStageMinutes"] === undefined
+      ? {}
+      : {
+          overdueStageMinutes: number(
+            entry["overdueStageMinutes"],
+            `${path}.overdueStageMinutes`
+          ),
+        }),
+  };
+}
+
+function parseAffectVector(value: unknown, path: string): AffectVectorView {
+  const entry = object(value, path);
+  return {
+    energy: number(entry["energy"], `${path}.energy`),
+    boredom: number(entry["boredom"], `${path}.boredom`),
+    frustration: number(entry["frustration"], `${path}.frustration`),
+    satisfaction: number(entry["satisfaction"], `${path}.satisfaction`),
+    curiosity: number(entry["curiosity"], `${path}.curiosity`),
+  };
+}
+
+function parseAffectStatus(
+  value: unknown,
+  path: string
+): SessionAffectStatusView {
+  const entry = object(value, path);
+  if (entry["enabled"] !== true) {
+    fail(`${path}.enabled`, "true");
+  }
+  return {
+    enabled: true,
+    vector: parseAffectVector(entry["vector"], `${path}.vector`),
+    labels: parseArray(entry["labels"], `${path}.labels`, text),
+    summary: text(entry["summary"], `${path}.summary`),
+    stalled: boolean(entry["stalled"], `${path}.stalled`),
+    reviewDue: boolean(entry["reviewDue"], `${path}.reviewDue`),
+    stageOnlineMinutes: number(
+      entry["stageOnlineMinutes"],
+      `${path}.stageOnlineMinutes`
+    ),
+    stalledOnlineMinutes: number(
+      entry["stalledOnlineMinutes"],
+      `${path}.stalledOnlineMinutes`
+    ),
+    runsSinceLastProgress: number(
+      entry["runsSinceLastProgress"],
+      `${path}.runsSinceLastProgress`
+    ),
+    ...(entry["lastReviewAt"] === undefined
+      ? {}
+      : {
+          lastReviewAt: number(entry["lastReviewAt"], `${path}.lastReviewAt`),
+        }),
+  };
+}
+
+export function parseAffectResponse(value: unknown): {
+  readonly affect: SessionAffectStatusView | null;
+} {
+  const entry = object(value, "affectResponse");
+  return {
+    affect: nullable(entry["affect"], "affectResponse.affect", parseAffectStatus),
+  };
+}
+
+export function parseAffectUpdateResponse(value: unknown): {
+  readonly affect: SessionAffectStatusView;
+} {
+  const entry = object(value, "affectUpdateResponse");
+  return {
+    affect: parseAffectStatus(entry["affect"], "affectUpdateResponse.affect"),
+  };
+}
+
+const AGENDA_KINDS = ["goal", "idea", "question"] as const;
+const AGENDA_HORIZONS = ["soon", "later"] as const;
+const AGENDA_STATUSES = ["open", "active", "done", "dropped"] as const;
+
+function parseAgendaItem(value: unknown, path: string): AgendaItemView {
+  const entry = object(value, path);
+  return {
+    id: text(entry["id"], `${path}.id`),
+    text: text(entry["text"], `${path}.text`),
+    kind: oneOf(entry["kind"], `${path}.kind`, AGENDA_KINDS),
+    horizon: oneOf(entry["horizon"], `${path}.horizon`, AGENDA_HORIZONS),
+    status: oneOf(entry["status"], `${path}.status`, AGENDA_STATUSES),
+    ...(entry["note"] === undefined
+      ? {}
+      : { note: text(entry["note"], `${path}.note`) }),
+    ...(entry["workspaceId"] === undefined
+      ? {}
+      : { workspaceId: text(entry["workspaceId"], `${path}.workspaceId`) }),
+    attempts: number(entry["attempts"], `${path}.attempts`),
+    createdAt: number(entry["createdAt"], `${path}.createdAt`),
+    updatedAt: number(entry["updatedAt"], `${path}.updatedAt`),
+  };
+}
+
+export function parseAgendaList(value: unknown): AgendaListResponse {
+  const entry = object(value, "agendaResponse");
+  return {
+    items: parseArray(entry["items"], "agendaResponse.items", parseAgendaItem),
+  };
+}
+
 export function parseSessionSpec(
   value: unknown,
   path = "session.spec"
@@ -1085,6 +1254,11 @@ export function parseSessionSpec(
                   }),
             };
           })(),
+        }),
+    ...(entry["affect"] === undefined
+      ? {}
+      : {
+          affect: parseAffectConfig(entry["affect"], `${path}.affect`),
         }),
     ...(entry["supervision"] === undefined
       ? {}
@@ -1247,6 +1421,14 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
                     "session.limits.maxCostPerDay"
                   ),
           },
+    ...(entry["affectStatus"] === undefined
+      ? {}
+      : {
+          affectStatus: parseAffectStatus(
+            entry["affectStatus"],
+            "session.affectStatus"
+          ),
+        }),
     ...(entry["supervision"] === undefined
       ? {}
       : {

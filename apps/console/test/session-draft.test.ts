@@ -75,6 +75,13 @@ describe("session draft", () => {
       buildSessionSpec({ ...base, actionThought: { enabled: false } })
         .actionThought
     ).toBeUndefined();
+    expect(buildSessionSpec(base).affect).toBeUndefined();
+    expect(
+      buildSessionSpec({ ...base, affect: { enabled: false } }).affect
+    ).toBeUndefined();
+    expect(
+      buildSessionSpec({ ...base, affect: { enabled: true } }).affect
+    ).toEqual({ enabled: true });
   });
 
   it("validates actionThought draft bounds and prompt length", () => {

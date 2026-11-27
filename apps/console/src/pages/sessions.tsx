@@ -3,6 +3,7 @@ import type {
   AgentProfileView,
   CatalogEntryView,
   RunDetailView,
+  SessionAffectStatusView,
   SessionStateView,
   SkillActivityResponse,
   SkillSummaryView,
@@ -40,6 +41,7 @@ import {
   type IconProps,
 } from "@ludens/console/icons";
 import { SessionLlmPanel } from "@ludens/console/pages/session-llm-panel";
+import { SessionMindPanel } from "@ludens/console/pages/session-mind-panel";
 import {
   ExecutionJournalView,
   SessionRunDetail,
@@ -87,6 +89,7 @@ const tabs: readonly {
   readonly id:
     | "overview"
     | "workspace"
+    | "mind"
     | "llm"
     | "skills"
     | "skill-metrics"
@@ -97,6 +100,7 @@ const tabs: readonly {
 }[] = [
   { id: "overview", label: "观察台", Icon: IconActivity },
   { id: "workspace", label: "工作区与 Driver", Icon: IconLayers },
+  { id: "mind", label: "情绪与议程", Icon: IconBrain },
   { id: "llm", label: "LLM 追踪", Icon: IconSparkles },
   { id: "skills", label: "技能", Icon: IconWrench },
   { id: "skill-metrics", label: "Skill 异常统计", Icon: IconAlert },
@@ -398,6 +402,12 @@ export function SessionPage({
     (loadedTabsForSession?.has("skill-metrics") ?? false);
   const shouldLoadReflexes =
     activeTab === "workspace" || (loadedTabsForSession?.has("workspace") ?? false);
+  const shouldLoadMind =
+    activeTab === "mind" || (loadedTabsForSession?.has("mind") ?? false);
+  const [affectOverride, setAffectOverride] = useState<{
+    readonly sessionKey: string;
+    readonly value: SessionAffectStatusView;
+  } | null>(null);
 
   const detail = useResource(
     (signal) => api.getSession(sessionKey, { signal }),
@@ -440,14 +450,30 @@ export function SessionPage({
         : Promise.resolve(null),
     [sessionKey, shouldLoadReflexes]
   );
+  const agendaRes = useResource(
+    (signal) =>
+      shouldLoadMind
+        ? api.getAgenda(sessionKey, { status: "all", limit: 50 }, { signal })
+        : Promise.resolve(null),
+    [sessionKey, shouldLoadMind]
+  );
+  const affectRes = useResource(
+    (signal) =>
+      shouldLoadMind
+        ? api.getAffect(sessionKey, { signal })
+        : Promise.resolve(null),
+    [sessionKey, shouldLoadMind]
+  );
 
   const lastFreshFetchAtRef = useRef(Date.now());
   useEffect(() => {
     lastFreshFetchAtRef.current = Date.now();
+    setAffectOverride(null);
   }, [sessionKey]);
 
   const refresh = useCallback(() => {
     lastFreshFetchAtRef.current = Date.now();
+    setAffectOverride(null);
     detail.reload();
     runsRes.reload();
     executionsRes.reload();
@@ -461,6 +487,10 @@ export function SessionPage({
     }
     workspaceRes.reload();
     if (shouldLoadReflexes) reflexesRes.reload();
+    if (shouldLoadMind) {
+      agendaRes.reload();
+      affectRes.reload();
+    }
   }, [
     detail.reload,
     runsRes.reload,
@@ -473,6 +503,9 @@ export function SessionPage({
     workspaceRes.reload,
     shouldLoadReflexes,
     reflexesRes.reload,
+    shouldLoadMind,
+    agendaRes.reload,
+    affectRes.reload,
   ]);
   const handleGapReload = useCallback(() => {
     // Opening a Session with a rolled SSE ring buffer emits an immediate `gap`
@@ -559,6 +592,14 @@ export function SessionPage({
   const workspace = workspaceRes.data?.workspace ?? null;
   const skills = skillsRes.data?.items ?? [];
   const reflexes = reflexesRes.data?.items ?? [];
+  const agenda = agendaRes.data?.items ?? [];
+  const affectEnabled = detail.data?.spec?.affect?.enabled === true;
+  const affectStatus: SessionAffectStatusView | null =
+    affectOverride?.sessionKey === sessionKey
+      ? affectOverride.value
+      : affectRes.data !== undefined && affectRes.data !== null
+        ? affectRes.data.affect
+        : detail.data?.affectStatus ?? null;
   const world = worldRes.data;
   const partition =
     state === undefined
@@ -629,6 +670,7 @@ export function SessionPage({
     const params = new URLSearchParams({ tab: id });
     if (
       selectedRunId !== undefined &&
+      id !== "mind" &&
       id !== "llm" &&
       id !== "skills" &&
       id !== "skill-metrics"
@@ -791,6 +833,9 @@ export function SessionPage({
         {detail.data?.spec?.debug?.skillMetrics === true && (
           <Badge tone="positive">Skill 指标已开</Badge>
         )}
+        {affectEnabled && (
+          <Badge tone="info">情绪认知已开</Badge>
+        )}
         {(() => {
           const sup = live.supervision ?? detail.data?.supervision ?? null;
           if (sup === null || !sup.enabled) return null;
@@ -859,11 +904,13 @@ export function SessionPage({
           const count =
             id === "skills"
               ? skills.length
-              : id === "events"
-                ? liveEventCount
-                : id === "llm"
-                  ? tokens.samples.length
-                  : undefined;
+              : id === "mind"
+                ? agenda.filter((item) => item.status === "open" || item.status === "active").length
+                : id === "events"
+                  ? liveEventCount
+                  : id === "llm"
+                    ? tokens.samples.length
+                    : undefined;
           const hasDriverIssue =
             id === "workspace" &&
             (detail.data?.driver?.lastError !== null &&
@@ -1196,6 +1243,30 @@ export function SessionPage({
           counters={detail.data?.counters}
           heartbeats={live.heartbeats}
           reflexes={reflexes}
+        />
+      ) : activeTab === "mind" ? (
+        <SessionMindPanel
+          sessionKey={sessionKey}
+          affectEnabled={affectEnabled}
+          affect={affectStatus}
+          affectLoading={affectRes.loading}
+          affectError={affectRes.error}
+          agenda={agenda}
+          agendaLoading={agendaRes.loading}
+          agendaError={agendaRes.error}
+          onRefresh={() => {
+            setAffectOverride(null);
+            detail.reload();
+            agendaRes.reload();
+            affectRes.reload();
+          }}
+          onAffectUpdated={(next) => {
+            setAffectOverride({ sessionKey, value: next });
+            detail.reload();
+          }}
+          onOpenSettings={
+            detail.data !== undefined ? () => setSettingsOpen(true) : undefined
+          }
         />
       ) : activeTab === "skills" ? (
         <SkillsTab
