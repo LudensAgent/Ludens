@@ -46,7 +46,10 @@ test("stage guidance is stable and affect guidance follows the session switch", 
     const system = prompts.systemPrompt({ profile: { mode: "fast" } } as ContextPromptInput);
     assert.match(system, /context__agenda/);
     assert.match(system, /parentWorkspaceId/);
+    assert.match(system, /one bounded horizon:'stage' at a time/i);
+    assert.match(system, /inspect the failure facts and try a concrete adjustment before abandoning/i);
     assert.equal(system.includes("stage_review"), affect?.enabled === true);
+    assert.equal(system.includes("stay with the active stage unless a real blocker"), affect?.enabled === true);
     assert.equal(prompts.systemPrompt({ profile: { mode: "deliberate" } } as ContextPromptInput), system);
   }
 });

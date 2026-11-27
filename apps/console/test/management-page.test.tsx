@@ -11,6 +11,7 @@ import {
 import {
   AdaptersPage,
   AuditPage,
+  DEFAULT_DELIBERATE_THINKING_GUIDANCE,
   DEFAULT_FAST_THINKING_GUIDANCE,
   ModelsPage,
   ProfilesPage,
@@ -279,7 +280,7 @@ describe("profile management page", () => {
     ).toBe(DEFAULT_FAST_THINKING_GUIDANCE);
     expect(
       (form.querySelector('textarea[name="deliberate-thinkingGuidance"]') as HTMLTextAreaElement).value
-    ).toBe("");
+    ).toBe(DEFAULT_DELIBERATE_THINKING_GUIDANCE);
     setValue(form.querySelector('input[name="profileId"]')! as HTMLInputElement, "alpha");
     setValue(form.querySelector('input[name="displayName"]')! as HTMLInputElement, "Alpha");
     setValue(form.querySelector('textarea[name="persona"]')! as HTMLTextAreaElement, "Calm.");
@@ -331,7 +332,9 @@ describe("profile management page", () => {
         deliberateTemplate: { maxModelCalls: 6, maxDurationMs: 120_000 },
       },
     });
-    expect(body.profile.models.deliberateTemplate.thinkingGuidance).toBeUndefined();
+    expect(body.profile.models.deliberateTemplate.thinkingGuidance).toBe(
+      DEFAULT_DELIBERATE_THINKING_GUIDANCE
+    );
   });
 
   it("loads, edits, and clears thinkingGuidance on an existing profile while preserving template effort and context", async () => {

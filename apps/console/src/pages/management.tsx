@@ -804,6 +804,9 @@ export const MAX_THINKING_GUIDANCE_CHARS = 1_000;
 export const DEFAULT_FAST_THINKING_GUIDANCE =
   'Keep internal thinking concise (~60-150 words): verify current facts, constraints, prior errors, and exact parameter semantics for this turn—whether acting, querying missing facts, recording key findings in workspace, or ending the turn with plain text. Avoid re-deriving unrelated future plans or repeating "Wait/Actually" loops in thinking.';
 
+export const DEFAULT_DELIBERATE_THINKING_GUIDANCE =
+  'Keep internal thinking focused (~100-220 words): ground decisions in current observations, active stage/checklist state, and prior failure facts; pick one concrete plan or adjustment and commit to the next tool call or plain-text conclusion. Avoid revisiting unrelated agenda items or repeating "Wait/Actually" loops.';
+
 const MIND_DEFAULTS = {
   fast: { reasoning: false, modelCalls: 2, toolCalls: 8, durationMs: 30_000, outputTokens: 2_000 },
   deliberate: { reasoning: true, modelCalls: 6, toolCalls: 24, durationMs: 120_000, outputTokens: 8_000 },
@@ -1023,7 +1026,9 @@ function ProfileForm({
       : (profile?.models.fastTemplate?.thinkingGuidance ?? "")
   );
   const [deepThinkingGuidance, setDeepThinkingGuidance] = useState(
-    profile?.models.deliberateTemplate?.thinkingGuidance ?? ""
+    creating
+      ? DEFAULT_DELIBERATE_THINKING_GUIDANCE
+      : (profile?.models.deliberateTemplate?.thinkingGuidance ?? "")
   );
   const [fast, setFast] = useState({ modelCalls: templateValue(profile, "fast", "maxModelCalls"), toolCalls: templateValue(profile, "fast", "maxToolCalls"), duration: Math.round(templateValue(profile, "fast", "maxDurationMs") / 1_000), output: templateValue(profile, "fast", "maxOutputTokens") });
   const [deep, setDeep] = useState({ modelCalls: templateValue(profile, "deliberate", "maxModelCalls"), toolCalls: templateValue(profile, "deliberate", "maxToolCalls"), duration: Math.round(templateValue(profile, "deliberate", "maxDurationMs") / 1_000), output: templateValue(profile, "deliberate", "maxOutputTokens") });
