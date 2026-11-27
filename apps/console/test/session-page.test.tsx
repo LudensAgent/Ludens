@@ -16,6 +16,8 @@ import {
   type StreamStore,
 } from "@ludens/console/stream/store";
 import {
+  affectStatusSample,
+  agendaListSample,
   runSample,
   sampleBodyFor,
   sessionDetailSample,
@@ -1252,6 +1254,246 @@ describe("session observatory", () => {
     expect(invSection.textContent).toContain("failure_reason_01");
     expect(invSection.textContent).toContain("failure_reason_14");
     expect(invSection.textContent).toContain("第 1 / 1 页");
+  });
+
+  it("shows disabled affect state and agenda queue on the mind tab when affect is off", async () => {
+    const { services } = createServices();
+    await render(<SessionPage sessionKey="alpha" tab="mind" />, services);
+
+    expect(container.textContent).toContain("当前 Session 未启用情绪认知模块");
+    expect(container.querySelector('form[aria-label="控制台情绪数值调节"]')).toBeNull();
+    expect(container.textContent).toContain("Explore the northern valley");
+    expect(container.textContent).toContain("Check eastern cave entrance");
+  });
+
+  it("renders affect state, filters agenda items, and edits affect values on the mind tab", async () => {
+    const puts: Array<{ path: string; body: unknown }> = [];
+    const { services } = createServices({
+      onCall: (path, method, init) => {
+        if (method === "PUT") {
+          puts.push({
+            path,
+            body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+          });
+        }
+      },
+      respond: (path, method) => {
+        if (path.endsWith("/sessions/alpha") && method === "GET") {
+          return {
+            ...sessionDetailSample,
+            spec: { ...sessionDetailSample.spec, affect: { enabled: true } },
+            affectStatus: affectStatusSample,
+          };
+        }
+        if (path.endsWith("/sessions/alpha/affect")) {
+          if (method === "PUT") {
+            return {
+              affect: {
+                ...affectStatusSample,
+                vector: { ...affectStatusSample.vector, frustration: 0.8 },
+                labels: ["frustrated"],
+                summary: "frustrated (0.80)",
+              },
+            };
+          }
+          return { affect: affectStatusSample };
+        }
+        if (path.endsWith("/sessions/alpha/agenda")) {
+          return {
+            items: [
+              ...agendaListSample.items,
+              {
+                id: "ag_3",
+                text: "Finished old milestone",
+                kind: "goal",
+                horizon: "soon",
+                status: "done",
+                attempts: 2,
+                createdAt: 500,
+                updatedAt: 900,
+              },
+            ],
+          };
+        }
+        return sampleBodyFor(path, method);
+      },
+    });
+    await render(<SessionPage sessionKey="alpha" tab="mind" />, services);
+
+    expect(container.textContent).toContain("情绪认知已开");
+    expect(container.textContent).toContain("curious (0.70)");
+    expect(container.textContent).toContain("12 分钟");
+
+    // Filter agenda to closed items only
+    const closedFilter = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("已完成/放弃")
+    )!;
+    act(() => closedFilter.click());
+    await flush();
+    expect(container.textContent).toContain("Finished old milestone");
+    expect(container.textContent).not.toContain("Explore the northern valley");
+
+    // Reject invalid out-of-range affect value before network call
+    const frustrationInput = container.querySelector<HTMLInputElement>(
+      'input[name="affect-frustration"]'
+    )!;
+    const frustrationSlider = container.querySelector<HTMLInputElement>(
+      'input[aria-label="烦躁 (frustration)滑块"]'
+    )!;
+    const form = container.querySelector<HTMLFormElement>(
+      'form[aria-label="控制台情绪数值调节"]'
+    )!;
+    act(() => setValue(frustrationInput, ""));
+    await flush();
+    act(() => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(container.textContent).toContain("请填写");
+
+    act(() => setValue(frustrationInput, "1.5"));
+    await flush();
+    act(() => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(container.textContent).toContain("必须是 0 到 1 之间的有限数字");
+    expect(puts).toHaveLength(0);
+
+    // Exercise default fill, revert, slider change, and pending agenda filter
+    const defaultsBtn = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "填入默认值"
+    )!;
+    const revertBtn = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "撤销改动"
+    )!;
+    act(() => defaultsBtn.click());
+    await flush();
+    expect(frustrationInput.value).toBe("0.00");
+    act(() => revertBtn.click());
+    await flush();
+    expect(frustrationInput.value).toBe("0.15");
+
+    const pendingFilter = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("进行中与待选")
+    )!;
+    act(() => pendingFilter.click());
+    await flush();
+    expect(container.textContent).toContain("Explore the northern valley");
+    expect(container.textContent).not.toContain("Finished old milestone");
+
+    // Save valid affect values via slider + PUT /affect
+    act(() => setValue(frustrationSlider, "0.8"));
+    await flush();
+    act(() => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(puts).toEqual([
+      {
+        path: "/api/v1/sessions/alpha/affect",
+        body: {
+          vector: {
+            energy: 0.85,
+            boredom: 0.25,
+            frustration: 0.8,
+            satisfaction: 0.5,
+            curiosity: 0.7,
+          },
+        },
+      },
+    ]);
+    expect(container.textContent).toContain("frustrated (0.80)");
+  });
+
+  it("displays stalled/reviewDue affect facts and empty agenda state", async () => {
+    const { services } = createServices({
+      respond: (path, method) => {
+        if (path.endsWith("/sessions/alpha") && method === "GET") {
+          return {
+            ...sessionDetailSample,
+            spec: { ...sessionDetailSample.spec, affect: { enabled: true } },
+            affectStatus: {
+              ...affectStatusSample,
+              stalled: true,
+              reviewDue: true,
+              stalledOnlineMinutes: 18,
+              runsSinceLastProgress: 6,
+              lastReviewAt: 1_700_000_000_000,
+              labels: ["steady"],
+              summary: "steady — 18m online / 6 runs without checklist progress",
+            },
+          };
+        }
+        if (path.endsWith("/sessions/alpha/affect")) {
+          return {
+            affect: {
+              ...affectStatusSample,
+              stalled: true,
+              reviewDue: true,
+              stalledOnlineMinutes: 18,
+              runsSinceLastProgress: 6,
+              lastReviewAt: 1_700_000_000_000,
+              labels: ["steady"],
+              summary: "steady — 18m online / 6 runs without checklist progress",
+            },
+          };
+        }
+        if (path.endsWith("/sessions/alpha/agenda")) {
+          return { items: [] };
+        }
+        return sampleBodyFor(path, method);
+      },
+    });
+    await render(<SessionPage sessionKey="alpha" tab="mind" />, services);
+
+    expect(container.textContent).toContain("已停滞");
+    expect(container.textContent).toContain("待阶段复盘");
+    expect(container.textContent).toContain("暂无议程条目");
+  });
+
+  it("toggles affect.enabled in Session settings modal and saves via PUT", async () => {
+    const savedBodies: unknown[] = [];
+    const { services } = createServices({
+      onCall: (path, method, init) => {
+        if (method === "PUT" && path.endsWith("/sessions/alpha")) {
+          savedBodies.push(
+            typeof init?.body === "string" ? JSON.parse(init.body) : undefined
+          );
+        }
+      },
+    });
+    await render(<SessionPage sessionKey="alpha" />, services);
+
+    const openBtn = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "Session 设置"
+    )!;
+    act(() => openBtn.click());
+    await flush();
+
+    const affectCheckbox = container.querySelector<HTMLInputElement>(
+      'input[name="affectEnabled"]'
+    )!;
+    expect(affectCheckbox.checked).toBe(false);
+    act(() => affectCheckbox.click());
+    await flush();
+    expect(affectCheckbox.checked).toBe(true);
+
+    const settingsForm = container.querySelector<HTMLFormElement>(
+      "#session-settings-form"
+    )!;
+    act(() => {
+      settingsForm.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true })
+      );
+    });
+    await flush();
+
+    expect(savedBodies).toHaveLength(1);
+    expect(savedBodies[0]).toMatchObject({
+      revision: 1,
+      session: { affect: { enabled: true } },
+    });
   });
 });
 

@@ -34,6 +34,9 @@ describe("api client endpoint contracts", () => {
       { name: "skill metrics default", call: () => api.getSkillMetrics("alpha"), method: "GET", url: "/api/v1/sessions/alpha/skill-metrics" },
       { name: "skill metrics filtered", call: () => api.getSkillMetrics("alpha", { scope: "current", runId: "run-1", failureLimit: 50 }), method: "GET", url: "/api/v1/sessions/alpha/skill-metrics?scope=current&runId=run-1&failureLimit=50" },
       { name: "workspace", call: () => api.getWorkspace("alpha"), method: "GET", url: "/api/v1/sessions/alpha/workspace" },
+      { name: "agenda default", call: () => api.getAgenda("alpha"), method: "GET", url: "/api/v1/sessions/alpha/agenda" },
+      { name: "agenda filtered", call: () => api.getAgenda("alpha", { status: "open", limit: 10 }), method: "GET", url: "/api/v1/sessions/alpha/agenda?status=open&limit=10" },
+      { name: "affect", call: () => api.getAffect("alpha"), method: "GET", url: "/api/v1/sessions/alpha/affect" },
       { name: "reflexes", call: () => api.listReflexes("alpha"), method: "GET", url: "/api/v1/sessions/alpha/reflexes" },
       { name: "audit", call: () => api.listAudit(), method: "GET", url: "/api/v1/audit" },
     ];
@@ -106,6 +109,7 @@ describe("api client endpoint contracts", () => {
     await api.setNextMode("alpha", "deliberate", "operator");
     await api.interruptSession("alpha");
     await api.interruptSession("alpha", "operator");
+    await api.updateAffect("alpha", { frustration: 0.75, curiosity: 0.5 });
 
     const summary = calls.map((call) => ({
       method: call.init.method,
@@ -138,6 +142,7 @@ describe("api client endpoint contracts", () => {
       { method: "POST", url: "/api/v1/sessions/alpha/next-mode" },
       { method: "POST", url: "/api/v1/sessions/alpha/interrupt" },
       { method: "POST", url: "/api/v1/sessions/alpha/interrupt" },
+      { method: "PUT", url: "/api/v1/sessions/alpha/affect" },
     ]);
     expect(summary.every((entry) => typeof entry.key === "string")).toBe(true);
     expect(summary[0]!.body).toBeUndefined();
@@ -158,6 +163,9 @@ describe("api client endpoint contracts", () => {
     });
     expect(summary[18]!.body).toEqual({});
     expect(summary[19]!.body).toEqual({ reason: "operator" });
+    expect(summary[20]!.body).toEqual({
+      vector: { frustration: 0.75, curiosity: 0.5 },
+    });
   });
 
   it("rejects empty success bodies and malformed error bodies", async () => {

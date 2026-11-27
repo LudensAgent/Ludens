@@ -7,6 +7,7 @@
 import type {
   AgentProfileView,
   SessionActionThoughtConfigView,
+  SessionAffectConfigView,
   SessionSpecView,
   SessionSupervisionConfigView,
 } from "@ludens/control-plane/api-types";
@@ -248,6 +249,8 @@ export interface SessionDraftInput {
   readonly skillMetrics?: boolean;
   /** Optional pre-execution Action Thought observability configuration. */
   readonly actionThought?: SessionActionThoughtConfigView;
+  /** Optional opt-in Affect cognition configuration. */
+  readonly affect?: SessionAffectConfigView;
   /** Optional Session availability supervision (auto-reconnect/restart). */
   readonly supervision?: SessionSupervisionConfigView;
   readonly allowedNamespaces: readonly string[];
@@ -317,6 +320,7 @@ export function buildSessionSpec(input: SessionDraftInput): SessionSpecView {
         }
       : {}),
     ...(actionThought === undefined ? {} : { actionThought }),
+    ...(input.affect?.enabled === true ? { affect: input.affect } : {}),
     ...(input.supervision?.enabled === true
       ? { supervision: input.supervision }
       : {}),
