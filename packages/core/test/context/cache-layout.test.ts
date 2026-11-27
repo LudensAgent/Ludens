@@ -926,9 +926,8 @@ test("multi-step Run pins semi-static context and keeps live state and focus in 
     assert.match(call1Tail, /gather 16 oak_log/);
     const anchor = step1.request.messages[3]?.content ?? "";
     assert.match(anchor, /\[state:workspace-body\][^\n]*\nGoal: inspect east bank/);
-    assert.match(anchor, /\[signal:session.state-inventory\][^\n]*\n[^\n]*inventory: empty/);
     assert.match(anchor, /Chest@\(2,64,2\)/);
-    assert.doesNotMatch(anchor, /state:summary|state-snapshot|trigger:|Active focus/);
+    assert.doesNotMatch(anchor, /state:summary|state-snapshot|state-inventory|trigger:|Active focus/);
 
     // Append intra-Run tool call & result (tagged with runId: "run_multi", matching AgentLoop).
     await harness.manager.appendMessages(harness.session.id, [
@@ -1045,14 +1044,14 @@ test("multi-step Run pins semi-static context and keeps live state and focus in 
       const text = result.request.messages.map((message) => message.content).join("\n");
       assert.equal(text.match(/\[state:summary\]/g)?.length, 1, name);
       assert.equal(text.match(/\[signal:session.state-snapshot\]/g)?.length, 1, name);
+      assert.equal(text.match(/\[signal:session.state-inventory\]/g)?.length, 1, name);
+      assert.ok(tail.includes(inventory), name);
       assert.doesNotMatch(text, /Discarded storage reading|Stale discarded attempt/, name);
       assert.doesNotMatch(tail, /Chest@\(2,64,2\)/, name);
       if (result === step3) {
-        assert.ok(tail.includes(inventory), name);
         assert.match(tail, /Goal: inspect west bank/);
       } else {
-        assert.doesNotMatch(tail, /state:workspace-body|session.state-inventory/, name);
-        assert.ok(anchor.includes(inventory), name);
+        assert.doesNotMatch(tail, /state:workspace-body/, name);
       }
       assert.match(tail, /session.state-snapshot[^\n]*\n[^\n]*position:/, name);
       assert.match(tail, /Active focus [^\n]+\n\n\[state:summary\]/, name);

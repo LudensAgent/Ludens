@@ -321,6 +321,7 @@ function isVolatileAnchorExcluded({ id, origin }: ContextEntry): boolean {
     origin === "focus" ||
     origin === "trigger" ||
     id === "signal:session.state-snapshot" ||
+    id === "signal:session.state-inventory" ||
     id === "signal:session.last-run-handoff" ||
     id === "signal:session.in-flight-execution" ||
     id === "signal:session.repetition-facts" ||
