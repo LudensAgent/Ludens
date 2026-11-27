@@ -1277,6 +1277,8 @@ test("persistent delta pricing counts identical renderings up to sixteen calls o
   assert.match(evidence.get("transient")!, /^\[transient\] \(cleared/);
   assert.ok(evidence.get("reading")!.includes(updated.content));
   const deltaTokens = estimator.estimateMessage(first.request.messages.at(-1)!);
+  const replacement = assembleContext({ ...request, runAnchor: undefined });
+  const newAnchorTokens = estimator.estimateMessage(replacement.request.messages.at(-1)!);
   // Only the tombstone repeats. Sixteen tombstones fit inside 4,000 tokens,
   // while sixteen copies of the whole delta (including 200 digits each) do not.
   const churn = assembleContext({
@@ -1290,10 +1292,12 @@ test("persistent delta pricing counts identical renderings up to sixteen calls o
   for (const [label, calls, historyTokens, maxDeltaRatio, pinned] of [
     ["no runway", 0, 1, 0.65, true],
     ["one call never triggers under-ratio rotation", 1, 1, 0.65, true],
-    ["two calls break even", 2, 2 * deltaTokens, 0.65, true],
-    ["two calls exceed cost by one", 2, 2 * deltaTokens - 1, 0.65, false],
-    ["sixteen-call cap", 30, 16 * deltaTokens, 0.65, true],
-    ["over-ratio path uses persistent cost", 30, 16 * deltaTokens - 1, 0.01, false],
+    ["new anchor alone covers two deltas", 2, 1, 0.65, true],
+    ["eight calls break even", 8, 8 * deltaTokens - newAnchorTokens, 0.65, true],
+    ["eight calls exceed cost by one", 8, 8 * deltaTokens - newAnchorTokens - 1, 0.65, false],
+    ["sixteen-call cap", 30, 16 * deltaTokens - newAnchorTokens, 0.65, true],
+    ["over-ratio persistent cost breaks even", 30, 16 * deltaTokens - newAnchorTokens, 0.01, true],
+    ["over-ratio persistent cost exceeds by one", 30, 16 * deltaTokens - newAnchorTokens - 1, 0.01, false],
     ["same Run leaves persistent entries pinned", 30, 1, undefined, true],
   ] as const) {
     const result = assembleContext({
