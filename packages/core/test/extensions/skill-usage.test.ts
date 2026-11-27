@@ -8,7 +8,10 @@ import {
   createSkillUsageLedger,
   SKILL_USAGE_LIMIT,
 } from "@ludens/core/extensions/skill-usage.ts";
-import { createToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
+import {
+  createToolHandleStore,
+  projectCapabilityPage,
+} from "@ludens/core/extensions/tool-projection.ts";
 
 function ref(
   skillId: string,
@@ -148,7 +151,7 @@ test("projects skill contracts onto readable names and disambiguates hash collis
   const ayeV1 = ref("aye", "sha256:a1");
   const ayeV2 = ref("aye", "sha256:a2");
   const bee = ref("bee", "sha256:b", "2.0.0");
-  const cee = ref("block.mine", "sha256:c");
+  const cee = ref("grid.observe", "sha256:c");
   // Pre-register ayeV1 as sk_1 to verify the ledger reuses existing handles.
   const preProjected = handles.projectSkillRef(ayeV1);
   assert.equal(preProjected, "sk_1");
@@ -162,9 +165,9 @@ test("projects skill contracts onto readable names and disambiguates hash collis
   });
   ledger.record("ses_1", skillEntry(bee));
   ledger.record("ses_1", skillEntry(ayeV2));
-  ledger.record("ses_1", skillEntry(cee, "block.mine(x: int)"), {
+  ledger.record("ses_1", skillEntry(cee, "grid.observe(x: int)"), {
     providerId: "l6-skills",
-    documentId: "doc:mine:1",
+    documentId: "doc:observe:1",
     version: "1.0.0",
     contentHash: "sha256:c",
   });
@@ -175,7 +178,7 @@ test("projects skill contracts onto readable names and disambiguates hash collis
     kind: "observation",
     summary: [
       "Skill contracts read in this Session (use skill name in skill__execute; most recent first):",
-      "- block.mine(x: int) [ref: doc_1]",
+      "- grid.observe(x: int) [ref: doc_1]",
       "- sk_3 (game/aye@1.0.0)",
       "- bee",
       "- sk_1 (game/aye@1.0.0, ref: doc_2)",
@@ -185,7 +188,7 @@ test("projects skill contracts onto readable names and disambiguates hash collis
     createdAt: 2_345,
   });
   assert.equal(signal?.summary.includes("sha256:"), false);
-  assert.deepEqual(handles.resolveSkillRef("block.mine"), cee);
+  assert.deepEqual(handles.resolveSkillRef("grid.observe"), cee);
   assert.deepEqual(handles.resolveSkillRef("bee"), bee);
   assert.deepEqual(handles.resolveSkillRef("sk_1"), ayeV1);
   assert.deepEqual(handles.resolveSkillRef("sk_3"), ayeV2);
@@ -204,7 +207,7 @@ test("activeSkillHandlesSignal renders readable names, skips read contracts, and
 
   const readSkill = ref("observe", "sha256:r1");
   const listedSkill = ref("move.step", "sha256:r2");
-  const secondListed = ref("block.mine", "sha256:r4");
+  const secondListed = ref("grid.observe", "sha256:r4");
   const listedDoc = {
     providerId: "l6-skills",
     documentId: "doc:move",
@@ -223,7 +226,7 @@ test("activeSkillHandlesSignal renders readable names, skips read contracts, and
     kind: "observation",
     summary: [
       "Discovered skills in this Session (skill__execute / resource__read):",
-      "- block.mine; move.step (ref: doc_f00d_1)",
+      "- grid.observe; move.step (ref: doc_f00d_1)",
     ].join("\n"),
     source: "skill",
     createdAt: 2_000,
@@ -270,7 +273,9 @@ test("active skill summaries stay stable across resolutions and retain recently 
     {
       scopeTag: undefined,
       limit: undefined,
-      expected: "- skill11; skill10; skill9; skill8; skill7; skill6; skill5; skill4; skill3; skill1",
+      expected:
+        "- skill19; skill18; skill17; skill16; skill15; skill14; skill13; skill12; skill11; " +
+        "skill10; skill9; skill8; skill7; skill6; skill5; skill4; skill3; skill1",
     },
     {
       scopeTag: "f00d",
@@ -280,7 +285,7 @@ test("active skill summaries stay stable across resolutions and retain recently 
   ];
   for (const { scopeTag, limit, expected } of cases) {
     const handles = createToolHandleStore({ scopeTag });
-    const count = limit ?? 10;
+    const count = limit ?? 18;
     const projected = Array.from({ length: count }, (_, index) =>
       handles.projectSkillRef(ref(`skill${index + 1}`, `hash-${index + 1}`)),
     );
@@ -304,38 +309,35 @@ test("active skill summaries stay stable across resolutions and retain recently 
 
 test("used and newly published skills survive catalog browsing and bounded handle eviction", () => {
   const handles = createToolHandleStore();
-  const mineHandle = handles.projectSkillRef(ref("block.mine", "h-mine"), "block.mine(x: number)");
-  handles.projectSkillRef(ref("block.place", "h-place"), "block.place(item: string)");
-  assert.ok(handles.resolveSkillRef(mineHandle));
-  assert.ok(handles.resolveSkillRef("game/block.place"));
+  const scanHandle = handles.projectSkillRef(ref("grid.scan", "h-scan"), "grid.scan(x: number)");
+  handles.projectSkillRef(ref("grid.mark", "h-mark"), "grid.mark(label: string)");
+  assert.ok(handles.resolveSkillRef(scanHandle));
+  assert.ok(handles.resolveSkillRef("game/grid.mark"));
   handles.projectSkillRef(
-    ref("craft.derived_plank", "h-derived"),
-    "craft.derived_plank(count: number)",
+    ref("grid.survey", "h-survey"),
+    "grid.survey(radius: number)",
     { markUsed: true },
   );
 
-  for (let i = 1; i <= 15; i += 1) {
-    handles.projectSkillRef(ref(`catalog.unused_${i}`, `h-cat-${i}`));
+  const catalog = Array.from({ length: 19 }, (_, index) =>
+    ref(`catalog.unused_${index + 1}`, `h-cat-${index + 1}`),
+  );
+  for (const entry of catalog) {
+    handles.projectSkillRef(entry);
   }
 
   assert.deepEqual(handles.recentSkillMappings(0), []);
   assert.deepEqual(
     handles.recentSkillMappings(2).map((entry) => entry.skillRef.skillId),
-    ["craft.derived_plank", "block.place"],
+    ["grid.survey", "grid.mark"],
   );
   assert.deepEqual(
     handles.recentSkillMappings().map((entry) => entry.skillRef.skillId),
     [
-      "craft.derived_plank",
-      "block.place",
-      "block.mine",
-      "catalog.unused_15",
-      "catalog.unused_14",
-      "catalog.unused_13",
-      "catalog.unused_12",
-      "catalog.unused_11",
-      "catalog.unused_10",
-      "catalog.unused_9",
+      "grid.survey",
+      "grid.mark",
+      "grid.scan",
+      ...catalog.slice(4).reverse().map(({ skillId }) => skillId),
     ],
   );
 
@@ -360,6 +362,83 @@ test("active skill summaries keep unnumbered handles in order after numbered han
   };
   const signal = activeSkillHandlesSignal(handles, 1_000);
   assert.deepEqual(signal?.summary.split("\n").slice(1), ["- observe; survey; map"]);
+});
+
+test("recall keeps a refreshed skill when its older document association expires", () => {
+  const handles = createToolHandleStore({ maxEntriesPerKind: 2 });
+  const first = ref("doc_1", "hash-a");
+  const second = ref("grid.measure", "hash-b");
+  const third = ref("grid.mark", "hash-c");
+  const document = { providerId: "skills", documentId: "inspect" };
+  const docHandle = handles.projectDocumentRef(document);
+  const firstHandle = handles.projectSkillRef(first);
+  handles.rememberSkillDocument(first, document);
+  handles.rememberSkillDocument(first);
+  assert.match(
+    activeSkillHandlesSignal(handles, 1_000)?.summary ?? "",
+    /game\/doc_1 \(ref: doc_1\)$/,
+  );
+
+  handles.projectSkillRef(second);
+  handles.rememberSkillDocument(second, {
+    providerId: "skills",
+    documentId: "measure",
+  });
+  assert.deepEqual(handles.resolveSkillRef(firstHandle), first);
+  handles.projectSkillRef(third);
+  handles.rememberSkillDocument(third, {
+    providerId: "skills",
+    documentId: "mark",
+  });
+  assert.deepEqual(handles.resolveDocumentRef(docHandle), document);
+  assert.equal(
+    activeSkillHandlesSignal(handles, 1_001)?.summary.split("\n").at(-1),
+    "- grid.mark; game/doc_1",
+  );
+});
+
+test("a ten-skill discovery page retains eight previous handles in compact session recall", () => {
+  const handles = createToolHandleStore();
+  const items = Array.from({ length: 19 }, (_, index) => {
+    const name = `grid.inspect.${index + 1}`;
+    return {
+      id: name,
+      name,
+      ownerId: "skills",
+      description: "Inspect the selected area.",
+      kind: "skill" as const,
+      availability: "available" as const,
+      usage: { type: "tool" as const, executionToolName: "skill__execute" },
+      skillRef: ref(name, `sha256:${index + 1}`),
+      documentRef: { providerId: "skills", documentId: name },
+      signature: `${name}(area: string)`,
+    };
+  });
+  projectCapabilityPage({ items: items.slice(0, 8), truncated: false }, handles);
+  projectCapabilityPage({ items: items.slice(8, 18), truncated: false }, handles);
+
+  const mappings = handles.recentSkillMappings();
+  assert.deepEqual(
+    mappings.map(({ skillRef }) => skillRef),
+    items.slice(0, 18).reverse().map(({ skillRef }) => skillRef),
+  );
+  const signal = activeSkillHandlesSignal(handles, 1_000);
+  assert.ok(signal);
+  for (const { skillRef, documentHandle } of mappings) {
+    assert.ok(documentHandle, skillRef.skillId);
+    assert.ok(
+      signal.summary.includes(`${skillRef.skillId} (ref: ${documentHandle})`),
+      skillRef.skillId,
+    );
+  }
+  assert.match(signal.summary, /grid\.inspect\.1 \(ref: doc_1\)$/);
+  assert.equal([...signal.summary.matchAll(/ inputs\(area: string\)/g)].length, 6);
+
+  projectCapabilityPage({ items: items.slice(18), truncated: false }, handles);
+  assert.deepEqual(
+    handles.recentSkillMappings().map(({ skillRef }) => skillRef),
+    items.slice(1).reverse().map(({ skillRef }) => skillRef),
+  );
 });
 
 test("disclosed signatures stay with their exact live handles and fit the recall limit", () => {
