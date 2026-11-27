@@ -197,6 +197,7 @@ export function OverviewPage() {
     () => execsRes.data?.items.map((item) => item.ref),
     [execsRes.data?.items]
   );
+  const persistedSteh = detail.data?.steh;
   const steh = useMemo(
     () =>
       stehSummary({
@@ -206,6 +207,7 @@ export function OverviewPage() {
         executions: execItems,
         pausedIntervals: state?.pausedIntervals,
         offlineIntervals: state?.offlineIntervals,
+        persistedSteh,
       }),
     [
       live.modelCalls,
@@ -214,6 +216,7 @@ export function OverviewPage() {
       execItems,
       state?.pausedIntervals,
       state?.offlineIntervals,
+      persistedSteh,
     ]
   );
   const limits = detail.data?.limits ?? null;
@@ -383,13 +386,17 @@ export function OverviewPage() {
                   ? "—"
                   : `${steh.instantaneousMegaETokPerHour.toFixed(2)} M/h`}
               </strong>
-              {steh.averageMegaETokPerHour !== undefined && (
+              {steh.averageMegaETokPerHour !== undefined ? (
                 <span className="delta-pill" data-tone="positive">
                   平均 {steh.averageMegaETokPerHour.toFixed(2)} M/h
                 </span>
-              )}
+              ) : steh.available ? (
+                <span className="delta-pill" data-tone="neutral">
+                  平均待满窗
+                </span>
+              ) : null}
             </div>
-            <span className="muted">STEH 瞬时 / 平均等效消耗 (M ETok/h)</span>
+            <span className="muted">STEH 瞬时 / 启动至今平均 (M ETok/h)</span>
           </div>
           <div className={styles.metricBlock}>
             <div className={styles.metricInline}>
@@ -700,7 +707,11 @@ export function OverviewPage() {
             )}
           </div>
           <span className="kpi-cell-sub">
-            {tokens.hitRate === undefined ? "缓存命中率未知" : "本次观察缓存统计"}
+            {steh.averageMegaETokPerHour !== undefined
+              ? `启动至今平均 STEH ${steh.averageMegaETokPerHour.toFixed(2)} M/h`
+              : tokens.hitRate === undefined
+                ? "缓存命中率未知"
+                : "本次观察缓存统计"}
           </span>
         </div>
         <div className="kpi-cell">

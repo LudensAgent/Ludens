@@ -31,6 +31,7 @@
     "./server": "./src/server.ts",
     "./session-events": "./src/session-events.ts",
     "./session-routes": "./src/session-routes.ts",
+    "./steh-telemetry": "./src/steh-telemetry.ts",
     "./stream-routes": "./src/stream-routes.ts",
     "./stream-tickets": "./src/stream-tickets.ts",
     "./voxel-map-reader": "./src/voxel-map-reader.ts"

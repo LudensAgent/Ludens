@@ -1531,4 +1531,45 @@ describe("overview", () => {
     expect(container.textContent).toContain("适配器");
     expect(container.textContent).toContain("#1 · run-1");
   });
+
+  it("renders Session-lifetime average STEH across Session observatory, LLM tab, and Overview even without llmTrace or SSE calls", async () => {
+    const persistedSteh = {
+      firstAtMs: 0,
+      latestSegmentStartAt: 0,
+      tailWindowStartAt: 1_440_000,
+      sealedWindows: Array.from({ length: 12 }, (_, idx) => {
+        const tier = idx % 3;
+        return {
+          endAt: (idx + 1) * 120_000 - 1,
+          actionsPerHour: tier === 0 ? 180 : tier === 1 ? 600 : 900,
+          eTokPerHour: tier === 0 ? 480_000 : tier === 1 ? 720_000 : 960_000,
+          eTokPerCall: 6_000,
+        };
+      }),
+      tailCalls: [{ at: 1_450_000, eTok: 6_000, operationId: "mcall_tail" }],
+      tailActions: [{ at: 1_451_000, count: 1, operationId: "tb_tail" }],
+    };
+    const detailWithSteh = { ...sessionDetailSample, steh: persistedSteh };
+    const { services } = createServices({
+      respond: (path) => {
+        if (path.endsWith("/sessions")) return { items: [sessionStateSample] };
+        if (path.endsWith("/sessions/alpha")) return detailWithSteh;
+        if (path.endsWith("/sessions/alpha/runs")) return { items: [] };
+        if (path.endsWith("/adapters")) return { items: [catalogEntry] };
+        return { items: [] };
+      },
+    });
+
+    await render(<SessionPage sessionKey="alpha" />, services);
+    expect(container.textContent).toContain("平均 / 瞬时 STEH");
+    expect(container.textContent).toContain("0.71 M/h");
+    expect(container.textContent).toContain("启动至今 12 活跃窗 (正式)");
+
+    await render(<SessionPage sessionKey="alpha" tab="llm" />, services);
+    expect(container.textContent).toContain("启动至今平均 STEH");
+    expect(container.textContent).toContain("0.71 M/h");
+
+    await render(<OverviewPage />, services);
+    expect(container.textContent).toContain("平均 0.71 M/h");
+  });
 });

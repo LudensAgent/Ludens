@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   LlmTraceSummaryView,
   SessionStateView,
+  SessionStehTelemetryView,
 } from "@ludens/control-plane/api-types";
 import { useResource } from "@ludens/console/api/use-resource";
 import { AreaSparkline, InteractiveAreaChart } from "@ludens/console/charts";
@@ -347,6 +348,7 @@ export function SessionLlmPanel({
   maxTokensPerHour,
   executions,
   state,
+  persistedSteh,
 }: {
   readonly live: SessionLiveModel;
   readonly sessionKey: string;
@@ -354,6 +356,7 @@ export function SessionLlmPanel({
   readonly maxTokensPerHour?: number | null;
   readonly executions?: readonly { readonly startedAt?: number }[];
   readonly state?: SessionStateView;
+  readonly persistedSteh?: SessionStehTelemetryView;
 }) {
   const { api } = useConsole();
   const [subView, setSubView] = useState<"traces" | "live">("traces");
@@ -416,6 +419,7 @@ export function SessionLlmPanel({
         executions,
         pausedIntervals: state?.pausedIntervals,
         offlineIntervals: state?.offlineIntervals,
+        persistedSteh,
       }),
     [
       live.modelCalls,
@@ -424,6 +428,7 @@ export function SessionLlmPanel({
       executions,
       state?.pausedIntervals,
       state?.offlineIntervals,
+      persistedSteh,
     ]
   );
   const activeSummary = filtered.find((item) => item.callId === activeCallId);
@@ -463,7 +468,7 @@ export function SessionLlmPanel({
             </strong>
           </div>
           <div className={styles.kpiItem}>
-            <span className="muted">平均 STEH 预估</span>
+            <span className="muted">启动至今平均 STEH</span>
             <strong className="mono">
               {steh.averageMegaETokPerHour === undefined
                 ? "—"

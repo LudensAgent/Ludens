@@ -576,6 +576,34 @@ export interface LlmTraceDetailView {
   readonly output: unknown;
 }
 
+export interface StehSealedWindowView {
+  readonly endAt: number;
+  readonly actionsPerHour: number;
+  readonly eTokPerHour: number;
+  readonly eTokPerCall: number;
+}
+
+export interface StehTailCallView {
+  readonly at: number;
+  readonly eTok: number;
+  readonly operationId?: string;
+}
+
+export interface StehTailActionView {
+  readonly at: number;
+  readonly count: number;
+  readonly operationId?: string;
+}
+
+export interface SessionStehTelemetryView {
+  readonly firstAtMs?: number;
+  readonly latestSegmentStartAt?: number;
+  readonly tailWindowStartAt?: number;
+  readonly sealedWindows: readonly StehSealedWindowView[];
+  readonly tailCalls: readonly StehTailCallView[];
+  readonly tailActions: readonly StehTailActionView[];
+}
+
 export interface SessionDetailView {
   readonly state: SessionStateView;
   readonly spec: SessionSpecView | null;
@@ -594,6 +622,7 @@ export interface SessionDetailView {
   readonly affectStatus?: SessionAffectStatusView;
   readonly externalSignalsStatus?: ExternalSignalSamplerStatusView | null;
   readonly supervision?: SessionSupervisionStatusView | null;
+  readonly steh?: SessionStehTelemetryView;
 }
 
 export interface RunTriggerView {

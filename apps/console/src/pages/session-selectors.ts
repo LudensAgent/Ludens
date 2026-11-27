@@ -7,6 +7,7 @@ import type {
   RunTriggerView,
   RunView,
   SessionStateView,
+  SessionStehTelemetryView,
   WorldStateView,
 } from "@ludens/control-plane/api-types";
 import type { ChartRow } from "@ludens/console/charts";
@@ -368,6 +369,7 @@ const STEH_STANDBY_FLOOR_PER_HOUR = 90;
 const STEH_CRUISE_MAX_PER_HOUR = 480;
 const STEH_NORMAL_MAX_PER_HOUR = 780;
 const STEH_MIN_REGIME_WINDOWS = 3;
+const MAX_STEH_CHART_ROWS = 120;
 
 export interface StehIntervalInput {
   readonly from: number;
@@ -381,6 +383,7 @@ export interface StehTelemetryInput {
   readonly executions?: readonly { readonly startedAt?: number }[];
   readonly pausedIntervals?: readonly StehIntervalInput[];
   readonly offlineIntervals?: readonly StehIntervalInput[];
+  readonly persistedSteh?: SessionStehTelemetryView;
 }
 
 export interface StehSummary {
@@ -507,6 +510,7 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
     readonly at: number;
     readonly eTok: number;
     readonly trusted: boolean;
+    readonly operationId?: string;
   }
 
   const REPLAY_BURST_SPAN_MS = 250;
@@ -598,6 +602,9 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
             : { cacheMissTokens: call.cacheMissTokens }),
         }),
         trusted,
+        ...(call.operationId === undefined
+          ? {}
+          : { operationId: call.operationId }),
       },
     ];
   });
@@ -610,6 +617,239 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
   const sharedReplayOrigin = callBurst.burstDetected
     ? Math.min(callBurst.originAt, hydratedBurstOrigin)
     : hydratedBurstOrigin;
+
+  const rawBatches = (input.toolBatches ?? []).filter(
+    (batch) => batch.phase === "after" && !isExcluded(batch.at)
+  );
+  const batchBurst = dropInitialUntrustedBurst(
+    rawBatches,
+    (b) => b.serverTimestamp === true,
+    sharedReplayOrigin
+  );
+  const liveBatches = batchBurst.retained;
+
+  const buildStehRows = (
+    allWindows: readonly {
+      readonly endAt: number;
+      readonly actionsPerHour: number;
+      readonly eTokPerHour: number;
+    }[],
+    actionAware: boolean
+  ): ChartRow[] => {
+    const indices =
+      allWindows.length <= MAX_STEH_CHART_ROWS
+        ? allWindows.map((_, idx) => idx)
+        : Array.from({ length: MAX_STEH_CHART_ROWS }, (_, slot) =>
+            Math.round(
+              (slot * (allWindows.length - 1)) / (MAX_STEH_CHART_ROWS - 1)
+            )
+          );
+    return indices.map((sourceIdx) => {
+      const win = allWindows[sourceIdx]!;
+      const prefix = dutyCycleSteh(
+        allWindows.slice(0, sourceIdx + 1),
+        actionAware
+      );
+      return {
+        id: `steh-${sourceIdx + 1}`,
+        label: shortTime(win.endAt),
+        value: Number((win.eTokPerHour / 1_000_000).toFixed(2)),
+        ...(prefix.ratePerHour === undefined
+          ? {}
+          : { secondary: Number((prefix.ratePerHour / 1_000_000).toFixed(2)) }),
+      };
+    });
+  };
+
+  const persisted = input.persistedSteh;
+  if (
+    persisted !== undefined &&
+    persisted.firstAtMs !== undefined &&
+    persisted.latestSegmentStartAt !== undefined &&
+    persisted.tailWindowStartAt !== undefined
+  ) {
+    const tailWindowStartAt = persisted.tailWindowStartAt;
+    const persistedCallOps = new Set(
+      persisted.tailCalls.flatMap((c) =>
+        c.operationId === undefined ? [] : [c.operationId]
+      )
+    );
+    const maxPersistedCallAt =
+      persisted.tailCalls.length > 0
+        ? Math.max(...persisted.tailCalls.map((c) => c.at))
+        : tailWindowStartAt;
+    const validPersistedTailCalls = persisted.tailCalls
+      .filter((c) => !isExcluded(c.at))
+      .map((c) => ({ at: c.at, eTok: c.eTok, fromPersisted: true as const }));
+    const newLiveCalls = liveValid.flatMap((call) => {
+      const opId = call.operationId;
+      const isNew =
+        opId !== undefined
+          ? !persistedCallOps.has(opId) && call.at >= tailWindowStartAt
+          : call.at > maxPersistedCallAt;
+      return isNew
+        ? [{ at: call.at, eTok: call.eTok, fromPersisted: false as const }]
+        : [];
+    });
+
+    const persistedActionOps = new Set(
+      persisted.tailActions.flatMap((a) =>
+        a.operationId === undefined ? [] : [a.operationId]
+      )
+    );
+    const maxPersistedActionAt =
+      persisted.tailActions.length > 0
+        ? Math.max(...persisted.tailActions.map((a) => a.at))
+        : tailWindowStartAt - 1;
+    const tailActionTimestamps = [
+      ...persisted.tailActions.flatMap((a) =>
+        isExcluded(a.at) ? [] : Array.from({ length: a.count }, () => a.at)
+      ),
+      ...liveBatches.flatMap((batch) => {
+        const isNew =
+          batch.operationId !== undefined
+            ? !persistedActionOps.has(batch.operationId) &&
+              batch.at >= tailWindowStartAt
+            : batch.at > maxPersistedActionAt;
+        if (!isNew) return [];
+        return batch.toolNames
+          .filter((name) => STEH_ACTION_TOOLS.has(name))
+          .map(() => batch.at);
+      }),
+    ].sort((a, b) => a - b);
+
+    const mergedTail = [...validPersistedTailCalls, ...newLiveCalls].sort(
+      (a, b) => a.at - b.at
+    );
+    const tailSegments: Array<typeof mergedTail> = [];
+    for (const call of mergedTail) {
+      const current = tailSegments.at(-1);
+      const prev = current?.at(-1);
+      const crossedExcluded =
+        prev !== undefined &&
+        excluded.some((iv) => iv.from > prev.at && iv.from < call.at);
+      if (
+        current === undefined ||
+        prev === undefined ||
+        call.at - prev.at > STEH_MAX_GAP_MS ||
+        crossedExcluded
+      ) {
+        tailSegments.push([call]);
+      } else {
+        current.push(call);
+      }
+    }
+
+    const tailWindows: Array<{
+      readonly endAt: number;
+      readonly actionsPerHour: number;
+      readonly eTokPerHour: number;
+      readonly eTokPerCall: number;
+    }> = [];
+
+    tailSegments.forEach((segment, segIdx) => {
+      const continuesPersisted =
+        segIdx === 0 && segment[0]!.fromPersisted;
+      const startAt = continuesPersisted ? tailWindowStartAt : segment[0]!.at;
+      const endAt = segment.at(-1)!.at;
+      for (
+        let t = startAt;
+        t + STEH_WINDOW_MS <= endAt + STEH_TAIL_SLACK_MS;
+        t += STEH_WINDOW_MS
+      ) {
+        const slice = segment.filter(
+          (c) => c.at >= t && c.at < t + STEH_WINDOW_MS
+        );
+        if (slice.length === 0) continue;
+        const spanMs = Math.min(
+          STEH_WINDOW_MS,
+          Math.max(STEH_WINDOW_MS - STEH_TAIL_SLACK_MS, endAt - t)
+        );
+        const hourScale = 3_600_000 / spanMs;
+        const eTokSum = slice.reduce((sum, item) => sum + item.eTok, 0);
+        const actionCount = tailActionTimestamps.filter(
+          (at) => at >= t && at < t + STEH_WINDOW_MS
+        ).length;
+        tailWindows.push({
+          endAt: Math.min(endAt, t + STEH_WINDOW_MS - 1),
+          actionsPerHour: actionCount * hourScale,
+          eTokPerHour: eTokSum * hourScale,
+          eTokPerCall: eTokSum / slice.length,
+        });
+      }
+    });
+
+    const allWindows = [...persisted.sealedWindows, ...tailWindows];
+    if (allWindows.length === 0 && tailSegments.length === 0) {
+      return {
+        available: false,
+        confidence: "provisional",
+        activeWindows: 0,
+        standbyWindows: 0,
+        rows: [],
+      };
+    }
+
+    const latestTailSeg = tailSegments.at(-1);
+    const instantaneousRate =
+      latestTailSeg === undefined
+        ? undefined
+        : (() => {
+            const segOrigin =
+              tailSegments.length === 1 && latestTailSeg[0]!.fromPersisted
+                ? persisted.latestSegmentStartAt
+                : latestTailSeg[0]!.at;
+            const latestAt = latestTailSeg.at(-1)!.at;
+            const trailingStart = Math.max(segOrigin, latestAt - STEH_WINDOW_MS);
+            const trailingCalls = latestTailSeg.filter(
+              (c) => c.at >= trailingStart
+            );
+            const trailingSpanMs = Math.max(
+              STEH_INSTANT_MIN_SPAN_MS,
+              Math.min(STEH_WINDOW_MS, latestAt - segOrigin)
+            );
+            return (
+              trailingCalls.reduce((sum, c) => sum + c.eTok, 0) *
+              (3_600_000 / trailingSpanMs)
+            );
+          })();
+
+    const overall = dutyCycleSteh(allWindows, true);
+    const activePool = allWindows.filter(
+      (w) => w.actionsPerHour >= STEH_STANDBY_FLOOR_PER_HOUR
+    );
+    return {
+      available: true,
+      ...(instantaneousRate === undefined
+        ? {}
+        : {
+            instantaneousMegaETokPerHour: Number(
+              (instantaneousRate / 1_000_000).toFixed(2)
+            ),
+          }),
+      ...(overall.ratePerHour === undefined
+        ? {}
+        : {
+            averageMegaETokPerHour: Number(
+              (overall.ratePerHour / 1_000_000).toFixed(2)
+            ),
+          }),
+      confidence:
+        overall.activeCount >= 10 && overall.hasAllRegimes
+          ? "standard"
+          : "provisional",
+      activeWindows: overall.activeCount,
+      standbyWindows: overall.standbyCount,
+      ...(activePool.length === 0
+        ? {}
+        : {
+            eTokPerCallIqm: Math.round(
+              iqmValues(activePool.map((w) => w.eTokPerCall))
+            ),
+          }),
+      rows: buildStehRows(allWindows, true),
+    };
+  }
 
   const minLiveAt =
     liveValid.length > 0
@@ -649,15 +889,6 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
     };
   }
 
-  const rawBatches = (input.toolBatches ?? []).filter(
-    (batch) => batch.phase === "after" && !isExcluded(batch.at)
-  );
-  const batchBurst = dropInitialUntrustedBurst(
-    rawBatches,
-    (b) => b.serverTimestamp === true,
-    sharedReplayOrigin
-  );
-  const liveBatches = batchBurst.retained;
   const minBatchAt =
     liveBatches.length > 0
       ? Math.min(...liveBatches.map((b) => b.at))
@@ -740,17 +971,7 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
     }
   }
 
-  const rows: ChartRow[] = windows.map((win, idx) => {
-    const prefix = dutyCycleSteh(windows.slice(0, idx + 1), hasActionTelemetry);
-    return {
-      id: `steh-${idx + 1}`,
-      label: shortTime(win.endAt),
-      value: Number((win.eTokPerHour / 1_000_000).toFixed(2)),
-      ...(prefix.ratePerHour === undefined
-        ? {}
-        : { secondary: Number((prefix.ratePerHour / 1_000_000).toFixed(2)) }),
-    };
-  });
+  const rows = buildStehRows(windows, hasActionTelemetry);
 
   // Compute smooth trailing 2-minute instantaneous rate on the latest segment.
   const latestSeg = segments.at(-1)!;

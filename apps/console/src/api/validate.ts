@@ -1496,6 +1496,90 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
                   };
                 })(),
         }),
+    ...(entry["steh"] === undefined
+      ? {}
+      : {
+          steh: (() => {
+            const steh = object(entry["steh"], "session.steh");
+            return {
+              ...(steh["firstAtMs"] === undefined
+                ? {}
+                : { firstAtMs: number(steh["firstAtMs"], "session.steh.firstAtMs") }),
+              ...(steh["latestSegmentStartAt"] === undefined
+                ? {}
+                : {
+                    latestSegmentStartAt: number(
+                      steh["latestSegmentStartAt"],
+                      "session.steh.latestSegmentStartAt"
+                    ),
+                  }),
+              ...(steh["tailWindowStartAt"] === undefined
+                ? {}
+                : {
+                    tailWindowStartAt: number(
+                      steh["tailWindowStartAt"],
+                      "session.steh.tailWindowStartAt"
+                    ),
+                  }),
+              sealedWindows: array(
+                steh["sealedWindows"],
+                "session.steh.sealedWindows"
+              ).map((win, index) => {
+                const w = object(win, `session.steh.sealedWindows[${index}]`);
+                return {
+                  endAt: number(w["endAt"], `session.steh.sealedWindows[${index}].endAt`),
+                  actionsPerHour: number(
+                    w["actionsPerHour"],
+                    `session.steh.sealedWindows[${index}].actionsPerHour`
+                  ),
+                  eTokPerHour: number(
+                    w["eTokPerHour"],
+                    `session.steh.sealedWindows[${index}].eTokPerHour`
+                  ),
+                  eTokPerCall: number(
+                    w["eTokPerCall"],
+                    `session.steh.sealedWindows[${index}].eTokPerCall`
+                  ),
+                };
+              }),
+              tailCalls: array(steh["tailCalls"], "session.steh.tailCalls").map(
+                (call, index) => {
+                  const c = object(call, `session.steh.tailCalls[${index}]`);
+                  return {
+                    at: number(c["at"], `session.steh.tailCalls[${index}].at`),
+                    eTok: number(c["eTok"], `session.steh.tailCalls[${index}].eTok`),
+                    ...(c["operationId"] === undefined
+                      ? {}
+                      : {
+                          operationId: text(
+                            c["operationId"],
+                            `session.steh.tailCalls[${index}].operationId`
+                          ),
+                        }),
+                  };
+                }
+              ),
+              tailActions: array(
+                steh["tailActions"],
+                "session.steh.tailActions"
+              ).map((act, index) => {
+                const a = object(act, `session.steh.tailActions[${index}]`);
+                return {
+                  at: number(a["at"], `session.steh.tailActions[${index}].at`),
+                  count: number(a["count"], `session.steh.tailActions[${index}].count`),
+                  ...(a["operationId"] === undefined
+                    ? {}
+                    : {
+                        operationId: text(
+                          a["operationId"],
+                          `session.steh.tailActions[${index}].operationId`
+                        ),
+                      }),
+                };
+              }),
+            };
+          })(),
+        }),
   };
 }
 

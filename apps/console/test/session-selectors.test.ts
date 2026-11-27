@@ -1533,4 +1533,121 @@ describe("stehSummary real-time estimation", () => {
     expect(fromServerAt.instantaneousMegaETokPerHour).toBeLessThan(1.2);
     expect(fromServerAt.averageMegaETokPerHour).toBeLessThan(1.0);
   });
+
+  it("combines persisted Session-start sealed windows with open tail + live SSE calls and downsamples >120 chart rows cleanly", () => {
+    // 150 historical 2-minute windows (5h continuous Session):
+    // 50 Cruise @ 480_000 ETok/h, 50 Normal @ 720_000 ETok/h, 50 Burst @ 960_000 ETok/h
+    // Duty-cycle STEH = 0.25 * 0.48 + 0.55 * 0.72 + 0.20 * 0.96 = 0.708 -> 0.71 M ETok/h
+    const sealedWindows = Array.from({ length: 150 }, (_, idx) => {
+      const tier = idx % 3;
+      const actionsPerHour = tier === 0 ? 180 : tier === 1 ? 600 : 900;
+      const eTokPerHour = tier === 0 ? 480_000 : tier === 1 ? 720_000 : 960_000;
+      return {
+        endAt: (idx + 1) * 120_000 - 1,
+        actionsPerHour,
+        eTokPerHour,
+        eTokPerCall: eTokPerHour / 120,
+      };
+    });
+    const tailWindowStartAt = 150 * 120_000; // 18,000,000
+
+    const summary = stehSummary({
+      persistedSteh: {
+        firstAtMs: 0,
+        latestSegmentStartAt: 0,
+        tailWindowStartAt,
+        sealedWindows,
+        tailCalls: [
+          { at: tailWindowStartAt - 30_000, eTok: 6_000, operationId: "mcall_prev" },
+          { at: tailWindowStartAt + 10_000, eTok: 6_000, operationId: "mcall_tail_1" },
+        ],
+        tailActions: [
+          { at: tailWindowStartAt + 12_000, count: 2, operationId: "tb_tail_1" },
+        ],
+      },
+      modelCalls: [
+        // Duplicate of persisted tail call (must be deduped by operationId)
+        {
+          id: 1,
+          at: tailWindowStartAt + 10_000,
+          serverTimestamp: true,
+          operationId: "mcall_tail_1",
+          inputTokens: 6_000,
+          paired: true,
+        },
+        // Live SSE calls completing a new >=105s window [18_000_000 .. 18_115_000] (span = 115s; 4 * 6_000 ETok * 3600 / 115 = 751,304 ETok/h)
+        {
+          id: 2,
+          at: tailWindowStartAt + 45_000,
+          serverTimestamp: true,
+          operationId: "mcall_live_2",
+          inputTokens: 6_000,
+          paired: true,
+        },
+        {
+          id: 3,
+          at: tailWindowStartAt + 80_000,
+          serverTimestamp: true,
+          operationId: "mcall_live_3",
+          inputTokens: 6_000,
+          paired: true,
+        },
+        {
+          id: 4,
+          at: tailWindowStartAt + 115_000,
+          serverTimestamp: true,
+          operationId: "mcall_live_4",
+          inputTokens: 6_000,
+          paired: true,
+        },
+      ],
+      toolBatches: [
+        // Duplicate batch ignored
+        {
+          id: 1,
+          at: tailWindowStartAt + 12_000,
+          serverTimestamp: true,
+          phase: "after",
+          operationId: "tb_tail_1",
+          toolNames: ["skill__execute", "skill__queue_next"],
+          paired: true,
+        },
+        // Live batch adding 2 more actions -> 4 actions in 115s = 125.2 actions/h (Cruise)
+        {
+          id: 2,
+          at: tailWindowStartAt + 85_000,
+          serverTimestamp: true,
+          phase: "after",
+          operationId: "tb_live_2",
+          toolNames: ["skill__execute", "skill__sequence"],
+          paired: true,
+        },
+      ],
+    });
+
+    expect(summary.available).toBe(true);
+    expect(summary.confidence).toBe("standard");
+    expect(summary.activeWindows).toBe(151);
+    expect(summary.averageMegaETokPerHour).toBe(0.71);
+    expect(summary.rows.length).toBeLessThanOrEqual(120);
+    expect(summary.rows.at(-1)?.secondary).toBe(0.71);
+
+    // If a live pause excludes all tail calls, sealed historical average STEH still renders cleanly
+    const pausedTail = stehSummary({
+      persistedSteh: {
+        firstAtMs: 0,
+        latestSegmentStartAt: 0,
+        tailWindowStartAt,
+        sealedWindows,
+        tailCalls: [{ at: tailWindowStartAt + 5_000, eTok: 6_000, operationId: "mcall_p" }],
+        tailActions: [],
+      },
+      modelCalls: [],
+      pausedIntervals: [{ from: tailWindowStartAt, to: null }],
+    });
+    expect(pausedTail.available).toBe(true);
+    expect(pausedTail.activeWindows).toBe(150);
+    expect(pausedTail.averageMegaETokPerHour).toBe(0.71);
+    expect(pausedTail.instantaneousMegaETokPerHour).toBeUndefined();
+  });
 });
