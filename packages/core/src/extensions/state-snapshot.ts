@@ -336,7 +336,6 @@ function sharedObservedAtOf(entries: readonly ContextEntry[]): number | undefine
 function factLine(
   entry: ContextEntry,
   slot?: StateSnapshotField,
-  sharedObservedAt?: number,
 ): string {
   const name =
     (slot === "food" ? "food meter" : slot) ??
@@ -349,12 +348,7 @@ function factLine(
   const empty = counts !== undefined && [...counts.values()].every((quantity) => quantity === 0)
     ? (entry.metadata?.origin === "reported" ? " (0 carried items reported)" : " (0 carried items)")
     : "";
-  const ts = observedTimestamp(entry);
-  const timeSuffix =
-    sharedObservedAt !== undefined && ts === sharedObservedAt
-      ? ""
-      : ` (${observedLabel(entry)})`;
-  return `- ${name === "" ? "fact" : name}: ${value}${empty}${timeSuffix}`;
+  return `- ${name === "" ? "fact" : name}: ${value}${empty}`;
 }
 
 function fieldFact(
@@ -387,10 +381,10 @@ function onlineLabel(online: boolean | undefined): string {
   return online === undefined ? "unknown" : online ? "online" : "offline";
 }
 
-export function createStateSnapshotSignal(
-  input: StateSnapshotInput,
-): ContextSignal | undefined {
+function renderSnapshot(input: StateSnapshotInput, splitInventory: boolean) {
   const lines: string[] = [];
+  const inventory: string[] = [];
+  const timing: string[] = [];
   if (input.unavailable !== undefined) {
     lines.push(
       `- world facts: unavailable (${truncateValue(input.unavailable)})`,
@@ -423,10 +417,22 @@ export function createStateSnapshotSignal(
     selectedFacts.map((item) => item.entry),
   );
   for (const item of selectedFacts) {
-    lines.push(factLine(item.entry, item.slot, sharedObservedAt));
+    const value = factLine(item.entry, item.slot);
+    const sharedTime = sharedObservedAt !== undefined && observedTimestamp(item.entry) === sharedObservedAt;
+    const time = sharedTime ? "" : ` (${observedLabel(item.entry)})`;
+    const asset = splitInventory && (item.slot === "inventory" || item.slot === "dimension");
+    if (asset) {
+      inventory.push(value);
+      timing.push(`${item.slot}${sharedTime ? " (snapshot time)" : time}`);
+    } else {
+      lines.push(value + time);
+    }
     if (item.slot === "inventory" && isFreshInventory(item.entry)) {
       const structure = summarizeInventoryComposition(worldValue(item.entry));
-      if (structure !== undefined) lines.push(`- inventory_structure: ${structure}`);
+      if (structure !== undefined) {
+        const line = `- inventory_structure: ${structure}`;
+        (asset ? inventory : lines).push(line);
+      }
     }
   }
 
@@ -464,33 +470,56 @@ export function createStateSnapshotSignal(
     lines.push("- executions: unavailable");
   }
 
-  if (lines.length === 0) {
-    return undefined;
-  }
+  if (timing.length > 0) lines.unshift(`- Asset observation times: ${timing.join(", ")}`);
+  if (lines.length === 0) return { signal: undefined, inventorySignal: undefined };
   const headerTimestamp =
     sharedObservedAt === undefined ? "" : `; observedAt ${sharedObservedAt}`;
   const header = `Runtime state snapshot (facts only; online: ${onlineLabel(
     input.online,
   )}${headerTimestamp}).`;
   const markerTokens = estimator.estimateText(TRUNCATION_MARKER);
-  let used = estimator.estimateText(header) + ENTRY_OVERHEAD_TOKENS + markerTokens;
-  const kept: string[] = [];
-  for (const line of lines) {
-    const tokens = estimator.estimateText(line);
-    if (used + tokens > STATE_SNAPSHOT_MAX_TOKENS) {
-      kept.push(TRUNCATION_MARKER);
-      break;
+  // Each signal is independently bounded. A long pose or execution history
+  // cannot change which inventory facts appear in the anchor.
+  const boundedSummary = (facts: string[], heading?: string) => {
+    const kept = heading === undefined ? [] : [heading];
+    let used = estimator.estimateText(heading ?? "") + ENTRY_OVERHEAD_TOKENS + markerTokens;
+    for (const line of facts) {
+      const tokens = estimator.estimateText(line);
+      if (used + tokens > STATE_SNAPSHOT_MAX_TOKENS) {
+        kept.push(TRUNCATION_MARKER);
+        break;
+      }
+      kept.push(line);
+      used += tokens;
     }
-    kept.push(line);
-    used += tokens;
-  }
-  return {
+    return kept.join("\n");
+  };
+  const signal: ContextSignal = {
     id: "session.state-snapshot",
     kind: "observation",
-    summary: [header, ...kept].join("\n"),
+    summary: boundedSummary(lines, header),
     source: "world",
     createdAt: input.now,
   };
+  const inventorySignal = inventory.length === 0 ? undefined : {
+    ...signal,
+    id: "session.state-inventory",
+    summary: boundedSummary(inventory),
+  };
+  return { signal, inventorySignal };
+}
+
+export function createStateSnapshotSignal(input: StateSnapshotInput): ContextSignal | undefined {
+  return renderSnapshot(input, false).signal;
+}
+
+export { createStateSnapshotSignal as buildStateSnapshotSignal };
+
+export function buildStateSnapshotSignals(input: StateSnapshotInput): {
+  readonly signal: ContextSignal | undefined;
+  readonly inventorySignal: ContextSignal | undefined;
+} {
+  return renderSnapshot(input, true);
 }
 
 export interface StateSnapshotReadInput {
@@ -581,6 +610,7 @@ export function extractWorkspaceRuntimeFacts(
 }
 
 export interface StateSnapshotReadResult {
+  readonly inventorySignal?: ContextSignal;
   readonly signal: ContextSignal | undefined;
   readonly runtimeFacts: WorkspaceRuntimeFacts | undefined;
 }
@@ -589,8 +619,9 @@ export interface StateSnapshotReadResult {
  * Reads one bounded snapshot and its derived read-only workspace runtime facts
  * in a single world-state query pass.
  */
-export async function readStateSnapshotWithFacts(
+async function readSnapshot(
   input: StateSnapshotReadInput,
+  splitInventory: boolean,
 ): Promise<StateSnapshotReadResult> {
   if (isAborted(input.signal)) {
     return { signal: undefined, runtimeFacts: undefined };
@@ -681,20 +712,24 @@ export async function readStateSnapshotWithFacts(
     return { signal: undefined, runtimeFacts: undefined };
   }
 
+  const { signal, inventorySignal } = renderSnapshot({
+    ...(input.declaration === undefined ? {} : { declaration: input.declaration }),
+    facts,
+    executions,
+    online,
+    ...(unavailable === undefined ? {} : { unavailable }),
+    executionsUnavailable,
+    now: input.now,
+  }, splitInventory);
   return {
-    signal: createStateSnapshotSignal({
-      ...(input.declaration === undefined
-        ? {}
-        : { declaration: input.declaration }),
-      facts,
-      executions,
-      online,
-      ...(unavailable === undefined ? {} : { unavailable }),
-      ...(executionsUnavailable ? { executionsUnavailable: true } : {}),
-      now: input.now,
-    }),
+    signal,
+    ...(inventorySignal === undefined ? {} : { inventorySignal }),
     runtimeFacts: extractWorkspaceRuntimeFacts(facts, input.declaration),
   };
+}
+
+export function readStateSnapshotWithFacts(input: StateSnapshotReadInput): Promise<StateSnapshotReadResult> {
+  return readSnapshot(input, true);
 }
 
 /**
@@ -706,5 +741,5 @@ export async function readStateSnapshotWithFacts(
 export async function readStateSnapshotSignal(
   input: StateSnapshotReadInput,
 ): Promise<ContextSignal | undefined> {
-  return (await readStateSnapshotWithFacts(input)).signal;
+  return (await readSnapshot(input, false)).signal;
 }

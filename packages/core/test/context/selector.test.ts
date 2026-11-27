@@ -1388,6 +1388,10 @@ test("selection validates boundary input", () => {
       },
     },
     {
+      name: "invalid workspace body",
+      value: { ...base, focus: { stateBody: 1 } },
+    },
+    {
       name: "invalid state summary",
       value: { ...base, focus: { stateSummary: 1 } },
     },
@@ -1769,5 +1773,32 @@ test("selection caps detailed unconfirmed executions to the latest two with one 
       result.dynamicEntries.some((item) => item.id === "execution:exec_run_1"),
       entry.name
     );
+  }
+});
+
+test("the snapshot keeps pose, assets, and other signals across entry and token limits", () => {
+  // Each entry costs two units (title and content), including the mandatory trigger.
+  for (const [label, slots, tokens, split] of [
+    ["last available slot", 2, 20, false],
+    ["last available tokens", 3, 6, false],
+    ["both parts fit exactly", 3, 8, true],
+  ] as const) {
+    const { dynamicEntries } = selectContext(request({
+      profile: { ...profile({ maxDynamicEntries: slots, maxInputTokens: tokens }), tailBudgetRatio: 1 },
+      estimator: { ...estimator, estimateText: () => 1 },
+      signals: [
+        { id: "session.state-inventory", kind: "observation", source: "world", summary: "- inventory: cord x4", createdAt: 2 },
+        { id: "session.state-snapshot", kind: "observation", source: "world", summary: "- position: gate", createdAt: 2 },
+        { id: "earlier", kind: "observation", summary: "Bridge observed", createdAt: 1 },
+      ],
+    }));
+    const signals = dynamicEntries.filter((entry) => entry.origin === "signal");
+    assert.equal(signals.length, split ? 3 : 2, label);
+    const pose = signals.find((entry) => entry.id === "signal:session.state-snapshot");
+    const assets = signals.find((entry) => entry.id === "signal:session.state-inventory");
+    assert.match(pose!.content, /position: gate/, label);
+    assert.equal(assets !== undefined, split, label);
+    assert.match((assets ?? pose)!.content, /inventory: cord x4/, label);
+    assert.ok(signals.some((entry) => entry.content.includes("Bridge observed")), label);
   }
 });

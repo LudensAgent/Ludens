@@ -337,6 +337,7 @@ export function createContextValidator(
         }
         if (
           entry.origin !== undefined &&
+          entry.origin !== "runtime" &&
           entry.origin !== "focus" &&
           entry.origin !== "trigger" &&
           entry.origin !== "signal" &&
