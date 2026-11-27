@@ -346,6 +346,13 @@ export function createSessionDriver(
         latestById.set(candidate.id, candidate);
       }
     }
+    const terminalExecutionIds = new Set([...latestById.keys()]
+      .map(id => /^continuation:terminal:(.+):[^:]+$/.exec(id)?.[1])
+      .filter(id => id !== undefined));
+    const signals = [...latestById.values()].filter(({ id }) => {
+      const startedExecutionId = /^continuation:started:(.+):[^:]+$/.exec(id)?.[1];
+      return startedExecutionId === undefined || !terminalExecutionIds.has(startedExecutionId);
+    });
     const seqAtStart = state.wakeupChangeSeq;
     const task = (async () => {
       let result: Awaited<ReturnType<typeof port.runtime.run>>;
@@ -354,7 +361,7 @@ export function createSessionDriver(
       try {
         result = await port.runtime.run({
           ...input,
-          signals: [...latestById.values()],
+          signals,
         });
         signalsDelivered = true;
         state.pendingSignals.length = 0;

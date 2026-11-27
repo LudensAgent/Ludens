@@ -7,6 +7,7 @@
 
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { skillRefKey } from "@ludens/capabilities/registry/identity";
 import type { ContextSignal } from "@ludens/core/context";
 import type {
   GameEventNormalizer,
@@ -26,6 +27,7 @@ import {
   type RegisteredTool,
 } from "@ludens/core/tools";
 import type { ToolPackageInput } from "@ludens/core/tool-packages";
+import { skillKeyOf } from "@ludens/composition/learning-detectors";
 import { coveredLearningSkillRefs, matchesLearningDependencies } from "@ludens/composition/learning-signals";
 import type {
   EvidenceRef,
@@ -373,6 +375,13 @@ export function createLearningToolPackage(): ToolPackageInput {
 
 type PassiveLearningContextSignal = ContextSignal & { readonly opportunity?: LearningOpportunity };
 
+function skillCoverageDetails(summary?: string, inputHint?: string): string {
+  return [
+    summary?.slice(0, 160),
+    inputHint && `Input: ${inputHint.slice(0, 140)}`,
+  ].filter(Boolean).join(" ");
+}
+
 /**
  * Passive opportunities become fact-only ContextSignals for the next Run
  * tail. Candidate trials require the main Agent's tools and retain their
@@ -391,8 +400,14 @@ export function learningContextSignals(
     const facts = Object.entries(opportunity.facts).slice(0, 5).map(([name, value]) =>
       `${name}=${String(value).replace(/\s+/g, " ").slice(0, 100)}`
     );
+    const untried = opportunity.kind === "untried_candidate";
     const skills = opportunity.relatedSkills.map(ref =>
-      `${ref.namespace}/${ref.skillId}@${ref.version}${opportunity.kind === "untried_candidate" ? `#${ref.contentHash}` : ""}`);
+      untried ? skillKeyOf(ref) : `${ref.namespace}/${ref.skillId}@${ref.version}`);
+    const guidance = untried
+      ? "Trial option: skill__execute with the exact candidateRef, then skill__manage(promote_after_trial) with executionId."
+      : opportunity.kind === "repeated_success_sequence"
+        ? "Options: inspect (learning__opportunities read) / skill__sequence / skill__author / skill__manage"
+        : "Options: inspect (learning__opportunities read) / skill__author / skill__manage / reflex__set";
     return {
       id: `learning:${opportunity.opportunityId}`,
       kind: "event",
@@ -402,12 +417,9 @@ export function learningContextSignals(
         `${opportunity.severity}, occurrences=${opportunity.occurrences}`,
         ...facts,
         ...skills,
-        matchingDerivedSkill ?? (opportunity.kind === "untried_candidate"
-          ? "Trial option: skill__execute with the exact candidateRef, then skill__manage(promote_after_trial) with executionId."
-          : opportunity.kind === "repeated_success_sequence"
-          ? "Options: inspect (learning__opportunities read) / skill__sequence / skill__author / skill__manage"
-          : "Options: inspect (learning__opportunities read) / skill__author / skill__manage / reflex__set"),
-      ].join(" | "),
+        matchingDerivedSkill,
+        (untried || matchingDerivedSkill === undefined) && guidance,
+      ].filter(Boolean).join(" | "),
       opportunity,
       references: evidence.slice(0, 3),
       createdAt: clock(),
@@ -465,8 +477,7 @@ export function createLearningTriageSubagent(
     throw new RangeError("authorJobCooldownMs must be finite and non-negative.");
   }
   const maxModelCalls = options.maxModelCalls ?? 4;
-  let disposed = false;
-  let controller: AbortController | undefined;
+  const active = new AbortController();
   let worker: Promise<void> | undefined;
   let lastCompletedAt: number | null = null;
   let lastAuthorJobStartedAt: number | null = null;
@@ -478,27 +489,61 @@ export function createLearningTriageSubagent(
     }
   };
   const canTrigger = (): boolean =>
-    !disposed &&
-    controller === undefined &&
+    !active.signal.aborted &&
+    worker === undefined &&
     (lastCompletedAt === null || clock() - lastCompletedAt >= cooldownMs) &&
     !options.hasActiveAuthorJob();
+
+  const notifyMainAgent = (opportunity: LearningOpportunity, matchingDerivedSkill?: string) => {
+    if (active.signal.aborted || !options.onMainAgentSignal) return;
+    const [signal] = learningContextSignals([{ delivery: "passive", opportunity, matchingDerivedSkill }], clock);
+    options.onMainAgentSignal(signal);
+  };
+  const readCoverage = () => {
+    const catalog = options.skillAuthorTool.listDerivedSkillCoverage;
+    if (!catalog) return;
+    const signal = AbortSignal.any([active.signal, AbortSignal.timeout(5_000)]);
+    return Promise.race([
+      Promise.resolve().then(() => {
+        signal.throwIfAborted();
+        return catalog(options.sessionId, signal);
+      }),
+      once(signal, "abort").then(() => []),
+    ]).catch(error => {
+      if (!signal.aborted) options.onError?.(error);
+      return [];
+    });
+  };
 
   return {
     canTrigger,
     trigger(opportunities) {
-      if (disposed) return false;
+      if (active.signal.aborted) return false;
       const background = opportunities.filter((opportunity) => opportunity.kind !== "untried_candidate");
-      for (const opportunity of opportunities) {
-        if (opportunity.kind === "untried_candidate") {
-          const [signal] = learningContextSignals([{ delivery: "passive", opportunity }], clock);
-          options.onMainAgentSignal?.(signal);
-        }
+      const reminders = opportunities.filter(opportunity => opportunity.kind === "untried_candidate");
+      for (const opportunity of reminders) notifyMainAgent(opportunity);
+      const runBackground = background.length > 0 && canTrigger();
+      const matchBackground = runBackground && background.some(item =>
+        item.kind === "recurring_failure" || item.kind === "repeated_success_sequence");
+      const enrichReminders = reminders.length > 0 && options.onMainAgentSignal !== undefined;
+      const coverage = matchBackground || enrichReminders ? readCoverage() : undefined;
+      if (enrichReminders && coverage) {
+        void coverage.then(skills => {
+          const candidates = new Map(skills
+            .filter(skill => skill.status === "validated")
+            .map(skill => [skillRefKey(skill.ref), skill]));
+          for (const opportunity of reminders) {
+            const match = opportunity.relatedSkills
+              .map(ref => candidates.get(skillRefKey(ref)))
+              .find(skill => skill !== undefined);
+            const details = match && skillCoverageDetails(match.summary, match.inputHint);
+            if (details) notifyMainAgent(opportunity, details);
+          }
+        }).catch(() => {
+          // A reminder observer may fail after the base signal was delivered.
+        });
       }
-      if (!canTrigger() || background.length === 0) {
-        return false;
-      }
-      const active = new AbortController();
-      controller = active;
+      if (!runBackground) return false;
       const opportunityIds = background.map((item) => item.opportunityId);
       worker = Promise.resolve().then(async () => {
         let status: "completed" | "failed" | "aborted" = "completed";
@@ -506,20 +551,11 @@ export function createLearningTriageSubagent(
         let toolCalls = 0;
         try {
           const matchingSkills = new Map<string, string>();
-          const catalog = options.skillAuthorTool.listDerivedSkillCoverage;
-          if (catalog && background.some(item => item.kind === "recurring_failure" || item.kind === "repeated_success_sequence")) {
-            active.signal.throwIfAborted();
-            const lookupSignal = AbortSignal.any([active.signal, AbortSignal.timeout(5_000)]);
-            const coverage = await Promise.race([
-              catalog(options.sessionId, lookupSignal).catch(error => {
-                if (!active.signal.aborted && !lookupSignal.aborted) options.onError?.(error);
-                return [];
-              }),
-              once(lookupSignal, "abort").then(() => []),
-            ]);
+          if (matchBackground && coverage) {
+            const skills = await coverage;
             active.signal.throwIfAborted();
             for (const opportunity of background) {
-              const matches = coverage.filter((skill) =>
+              const matches = skills.filter((skill) =>
                 matchesLearningDependencies(opportunity, skill.dependencies, skill.lineageSources)
               );
               const match = matches.find((skill) =>
@@ -527,10 +563,15 @@ export function createLearningTriageSubagent(
               ) ?? matches.find((skill) => skill.status === "active") ?? matches[0];
               if (!match) continue;
               const { ref } = match;
-              const description = `${match.status} derived skill ${ref.namespace}/${ref.skillId}@${ref.version} covers the observed skill references.${match.summary ? " " + match.summary : ""}`;
+              const candidate = match.status === "validated";
+              const name = candidate ? skillKeyOf(ref) : `${ref.namespace}/${ref.skillId}@${ref.version}`;
+              const description = [
+                `${match.status} derived skill ${name} covers the observed skill references.`,
+                skillCoverageDetails(match.summary, match.inputHint),
+                candidate && "Trial option: skill__execute with exact candidateRef, then skill__manage(promote_after_trial) with executionId.",
+              ].filter(Boolean).join(" ");
               matchingSkills.set(opportunity.opportunityId, description);
-              const [signal] = learningContextSignals([{ delivery: "passive", opportunity, matchingDerivedSkill: description }], clock);
-              options.onMainAgentSignal?.(signal);
+              notifyMainAgent(opportunity, description);
             }
           }
           const runId = `run_triage_${randomUUID()}`;
@@ -723,7 +764,7 @@ export function createLearningTriageSubagent(
           if (status === "failed") options.onError?.(error);
         } finally {
           lastCompletedAt = clock();
-          controller = undefined;
+          worker = undefined;
           options.onRunFinished?.({ status, modelCalls, toolCalls, opportunityIds });
         }
       }).catch(() => {
@@ -731,10 +772,9 @@ export function createLearningTriageSubagent(
       });
       return true;
     },
-    isRunning: () => controller !== undefined,
+    isRunning: () => worker !== undefined,
     async dispose() {
-      disposed = true;
-      controller?.abort();
+      active.abort();
       await worker;
     },
   };

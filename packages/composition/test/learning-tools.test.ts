@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
+import type { ContextSignal } from "@ludens/core/context";
 import { createSkillAuthorSubagent } from "@ludens/core/skill-management";
 import type { ModelProvider } from "@ludens/core/providers";
 import { validateGameSignal } from "@ludens/core/events";
@@ -177,6 +179,69 @@ it("triages in the background with only learning tools and one author start", { 
   } finally {
     release();
     await triage.dispose();
+  }
+});
+
+it("enriches untried reminders by exact candidate ref and retains the base signal when coverage is unavailable", async (t) => {
+  const hub = createHub();
+  const { opportunities } = toolsFor(hub);
+  const flagged = await hub.flag("session-1", { note: "Candidate ready", evidenceRefs: [{ type: "event", eventId: "e" }] });
+  const ref = { namespace: "fixture", skillId: "scan", version: "1", contentHash: "sha256:" + "a".repeat(64) };
+  const candidate = { ref, status: "validated" as const, dependencies: [] };
+  const trial = { ...flagged, kind: "untried_candidate" as const, relatedSkills: [ref] };
+  const trialOption = "Trial option: skill__execute with the exact candidateRef, then skill__manage(promote_after_trial) with executionId.";
+  for (const mode of ["both", "summary", "input", "no details", "no match", "empty", "reject", "disposed", "observer throws"] as const) {
+    await t.test(mode, async (t) => {
+      const signals: ContextSignal[] = [];
+      const errors: unknown[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const triage = createLearningTriageSubagent({
+        sessionId: "ses_1", modelName: "test", hasActiveAuthorJob: () => true,
+        model: { id: "unused", generate: () => assert.fail("Reminder started a model run") },
+        learningOpportunitiesTool: opportunities, capabilityListTool: opportunities,
+        skillAuthorTool: { ...opportunities, async listDerivedSkillCoverage() {
+          await gate;
+          if (mode === "reject") throw new Error("Catalog unavailable");
+          if (mode === "empty") return [];
+          const mismatches = [{ ...candidate, status: "active" as const, summary: "Wrong release" },
+            ...[{ namespace: "elsewhere" }, { skillId: "other" }, { version: "2" }, { contentHash: "sha256:" + "b".repeat(64) }]
+              .map(change => ({ ...candidate, ref: { ...ref, ...change }, summary: "Wrong candidate" }))];
+          if (mode === "no match") return mismatches;
+          return [...mismatches, { ...candidate,
+            ...(mode !== "input" && mode !== "no details" && { summary: "Inspect a target." }),
+            ...(mode !== "summary" && mode !== "no details" && { inputHint: "scan(target: string)" }),
+          }];
+        } },
+        onMainAgentSignal(signal) {
+          signals.push(signal);
+          if (mode === "observer throws" && signals.length === 2) throw new Error("Reminder observer closed");
+        },
+        onError: error => errors.push(error),
+      });
+      t.after(() => triage.dispose());
+      assert.equal(triage.trigger([trial]), false);
+      assert.equal(triage.isRunning(), false);
+      assert.equal(signals.length, 1);
+      await setImmediate();
+      if (mode === "disposed") await triage.dispose();
+      release();
+      await setImmediate();
+
+      const expectSummary = mode === "both" || mode === "summary" || mode === "observer throws";
+      const expectInput = mode === "both" || mode === "input" || mode === "observer throws";
+      assert.equal(signals.length, expectSummary || expectInput ? 2 : 1);
+      for (const signal of signals) {
+        assert.equal(signal.id, `learning:${trial.opportunityId}`);
+        assert.ok(signal.summary.includes(`fixture/scan@1#${ref.contentHash}`));
+        assert.ok(signal.summary.includes(trialOption));
+        assert.doesNotMatch(signal.summary, /Wrong/);
+      }
+      const summary = signals.at(-1)!.summary;
+      assert.equal(summary.includes("Inspect a target."), expectSummary);
+      assert.equal(summary.includes("Input: scan(target: string)"), expectInput);
+      assert.deepEqual(errors.map(String), mode === "reject" ? ["Error: Catalog unavailable"] : []);
+    });
   }
 });
 
@@ -453,6 +518,7 @@ it("surfaces matching validated and active skills without scheduling or executin
   });
   const [repeated] = await hub.observe("session-1", { source: "execution", at: START, data: "missing-output" });
   const jobCalls: string[] = [];
+  let catalogReads = 0;
   const author = createSkillAuthorSubagent({
     modelName: "fake", principalKey: "owner",
     model: { id: "author", async generate(request) {
@@ -467,8 +533,9 @@ it("surfaces matching validated and active skills without scheduling or executin
     capabilityProvider: {
       id: "skills", kind: "capability", scope: "general",
       async search() {
+        catalogReads++;
         return { truncated: false, completeness: "complete", issues: [], references: [], entries: [{
-          id: "release", sourceId: "release", type: "skill", source: "skill", content: "", createdAt: 0,
+          id: "release", sourceId: "release", type: "skill", source: "skill", content: "Status: active\nDescription: Process a batch.", createdAt: 0,
           provenance: "source", freshness: "current", metadata: { skillRef: released, skillKind: "derived", release: { status: "active" } },
         }] };
       },
@@ -478,6 +545,7 @@ it("surfaces matching validated and active skills without scheduling or executin
         return { ref: request.ref, references: [], truncated: false, entry: {
           id: "entry", type: "skill", source: "skill", content: "", createdAt: 0, freshness: "current", provenance: "source",
           metadata: { skillKind: "derived", skillRef: active ? released : isWrapper ? wrapper : workflow,
+            signature: active ? "process(limit: number)" : isWrapper ? undefined : "batch(target: string)",
             dependencyRefs: active ? [base, workflow] : isWrapper ? [workflow] : [base],
             lineage: { sources: active ? [] : isWrapper ? [original] : [base] },
             release: active ? { status: "active" } : null,
@@ -488,7 +556,7 @@ it("surfaces matching validated and active skills without scheduling or executin
     generateId: () => "explicit",
   });
   t.after(() => author.dispose());
-  const notes: string[] = [];
+  const signals: ContextSignal[] = [];
   const briefs: string[] = [];
   let finish!: () => void;
   const finished = new Promise<void>(resolve => { finish = resolve; });
@@ -506,21 +574,32 @@ it("surfaces matching validated and active skills without scheduling or executin
       }
       return { finishReason: "stop", metadata };
     } },
-    onMainAgentSignal: signal => notes.push(signal.summary), onRunFinished: finish,
+    onMainAgentSignal: signal => signals.push(signal), onRunFinished: finish,
   });
   t.after(() => triage.dispose());
   assert.ok(triage.trigger([repeated!, { ...repeated!, kind: "repeated_success_sequence", opportunityId: "workflow-pattern",
     facts: { sequenceLength: 2, steps: "measure -> batch" }, relatedSkills: [base, workflow] },
     { ...repeated!, opportunityId: "superset", relatedSkills: [workflow] },
     { ...repeated!, opportunityId: "lineage", relatedSkills: [original] },
-    { ...repeated!, opportunityId: "changed-ref", relatedSkills: [{ ...base, version: "2" }] }]));
+    { ...repeated!, opportunityId: "changed-ref", relatedSkills: [{ ...base, version: "2" }] },
+    { ...repeated!, kind: "untried_candidate", opportunityId: "untried", relatedSkills: [workflow] }]));
   await finished;
   assert.deepEqual(jobCalls, []);
+  assert.equal(catalogReads, 1, "background matches and untried reminders share one catalog read");
+  const reminder = signals.filter(signal => signal.id === "learning:untried").at(-1);
+  assert.match(reminder?.summary ?? "", /Batch measurement.*Input: batch\(target: string\).*Trial option:/);
+  const notes = signals.filter(signal => signal.id !== "learning:untried").map(signal => signal.summary);
   assert.equal(notes.length, 4);
-  assert.match(notes[0]!, /validated.*batch.*Batch measurement/);
-  assert.match(notes[1]!, /active.*process/);
+  const trialOption = "Trial option: skill__execute with exact candidateRef, then skill__manage(promote_after_trial) with executionId.";
+  assert.ok(notes[0]!.includes(`fixture/batch@1#${workflow.contentHash}`));
+  assert.match(notes[0]!, /validated.*Batch measurement.*Input: batch\(target: string\)/);
+  assert.ok(notes[0]!.includes(trialOption));
+  assert.match(notes[1]!, /active.*fixture\/process@1 .*Process a batch\..*Input: process\(limit: number\)/);
+  assert.doesNotMatch(notes[1]!, /process@1#|Trial option:/);
   assert.match(notes[2]!, /active.*process/);
   assert.match(notes[3]!, /validated.*wrapper/);
+  assert.ok(notes[3]!.includes(trialOption));
+  assert.doesNotMatch(notes[3]!, /Input:/);
   assert.match(briefs[0]!, /changed-ref/);
   assert.equal((await hub.get("session-1", repeated!.opportunityId))?.snoozedUntil, "2026-11-20T06:00:00.000Z");
   await hub.observe("session-1", { source: "execution", at: START + 1, data: "missing-output" });

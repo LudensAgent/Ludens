@@ -594,6 +594,30 @@ describe("Session Driver", () => {
     );
   });
 
+  it("delivers a continuation result in place of its pending start and keeps other starts", async (t) => {
+    const { driver, now, arrivals, runs } = signalDriverFixture(new Error("session already has an active run"));
+    t.after(() => driver.stop("session-1"));
+    await driver.start("session-1");
+    const start = {
+      id: "continuation:started:queued:1:1500", kind: "event" as const,
+      source: "continuation", summary: "Dispatched", createdAt: 1_500,
+    };
+    arrivals.push(start);
+    now.value = 2_000;
+    await driver.tick("session-1");
+
+    const terminal = {
+      ...start, id: "continuation:terminal:queued:1:6",
+      source: "continuation_result", summary: "Finished", createdAt: 3_000,
+    };
+    const active = { ...start, id: "continuation:started:queued:10:3000", createdAt: 3_000 };
+    arrivals.push(terminal, active, { ...start, id: "continuation:started:queued:1:1501" });
+    now.value = 4_000;
+    await driver.tick("session-1");
+
+    assert.deepEqual(runs[1]?.signals, [terminal, active]);
+  });
+
   it("reports a missed wakeup without replaying it", async () => {
     const fx = await fixture();
     try {

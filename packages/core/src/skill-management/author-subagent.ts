@@ -159,8 +159,8 @@ export interface SkillAuthorSubagentOptions {
     readonly SkillAuthorOpenCandidateSummary[]
   >;
   /**
-   * Reads the validated candidate's input signature and, when available,
-   * the required top-level keys for its trial handoff.
+   * Resolves the input signature of an exact derived Skill for catalog
+   * coverage and the required top-level keys for a candidate trial handoff.
    */
   readonly readCandidateSignature?: (
     ref: SkillRef,
@@ -724,6 +724,14 @@ export function createSkillAuthorSubagent(
   const activeWorkers = new Set<Promise<void>>();
   let disposed = false;
 
+  const readSkillInputs = async (ref: SkillRef) => {
+    const contract = await Promise.resolve().then(() => options.readCandidateSignature?.(ref)).catch(() => undefined);
+    return {
+      signature: (typeof contract === "string" ? contract : contract?.signature)?.trim(),
+      requiredInputKeys: typeof contract === "object" ? contract.requiredInputKeys : undefined,
+    };
+  };
+
   const withScopeLock = async <T>(
     scopeKey: string,
     fn: () => Promise<T>,
@@ -933,9 +941,9 @@ export function createSkillAuthorSubagent(
       const artifact = candidateRef && artifacts.get(candidateRef.contentHash);
       const ref = candidateRef;
       const contract = ref && patch.status === "completed" && isPassingValidationStatus(validationStatus)
-        ? await Promise.resolve().then(() => options.readCandidateSignature?.(ref)).catch(() => undefined)
+        ? await readSkillInputs(ref)
         : undefined;
-      const signature = (typeof contract === "string" ? contract : contract?.signature)?.trim();
+      const signature = contract?.signature;
       let inputHint = patch.inputHint;
       if (candidateRef && artifact?.inputSignature !== undefined) {
         inputHint = boundedText(`${candidateRef.skillId}(${artifact.inputSignature})`, MAX_INPUT_HINT_CHARS);
@@ -951,7 +959,7 @@ export function createSkillAuthorSubagent(
         ...(artifact?.artifactFormat ? { artifactFormat: artifact.artifactFormat } : {}),
         ...(artifact?.hasVerify === undefined ? {} : { hasVerify: artifact.hasVerify }),
         ...(inputHint === undefined ? {} : { inputHint }),
-        ...(typeof contract === "object" ? { requiredInputKeys: contract.requiredInputKeys } : {}),
+        ...(contract?.requiredInputKeys === undefined ? {} : { requiredInputKeys: contract.requiredInputKeys }),
         ...(candidateRef && artifact && patch.status === "completed" && isPassingValidationStatus(validationStatus) ? {
           trialSuggestion: `Call skill__execute with the exact candidateRef as skill and inputs matching inputHint. After completion call skill__manage with op "promote_after_trial" and payload {ref: candidateRef, executionId}, or use record_trial followed by publish.`,
         } : {}),
@@ -1443,11 +1451,15 @@ export function createSkillAuthorSubagent(
         access: { sessionId, principalKey: options.principalKey }, signal,
         requestId: `skauth_coverage_${randomUUID()}`, generation: 0, limits: DEFAULT_RESOURCE_QUERY_LIMITS,
       };
-      const documents = new Map<string, { revision?: number; summary?: string }>();
+      const documents = new Map<string, { revision?: number; summary?: string; signature?: string }>();
       const candidates = await options.listOpenCandidates?.() ?? [];
       for (const candidate of candidates) {
         if (isPassingValidationStatus(candidate.validationStatus)) {
-          documents.set(encodeSkillDocumentId(candidate.ref), { revision: candidate.candidateRevision, summary: candidate.description });
+          documents.set(encodeSkillDocumentId(candidate.ref), {
+            revision: candidate.candidateRevision,
+            summary: candidate.description,
+            signature: candidate.signature,
+          });
         }
       }
       let cursor: string | undefined;
@@ -1464,7 +1476,7 @@ export function createSkillAuthorSubagent(
         cursor = page.nextCursor;
       }
       const coverage: DerivedSkillCoverage[] = [];
-      for (const [documentId, { revision, summary }] of documents) {
+      for (const [documentId, { revision, summary, signature }] of documents) {
         signal.throwIfAborted();
         const doc = await provider.read({ ref: { providerId: provider.id, documentId }, mode: "latest" }, context);
         const meta = doc?.entry.metadata;
@@ -1478,9 +1490,15 @@ export function createSkillAuthorSubagent(
         const validated = meta.release === null && revision !== undefined && isPlainRecord(meta.candidate) &&
           meta.candidate.status === "open" && meta.candidate.candidateRevision === revision;
         if (active || validated) {
+          let inputHint = typeof meta.signature === "string" ? meta.signature.trim() : undefined;
+          if (!inputHint) {
+            const parameters = signature ?? (await readSkillInputs(meta.skillRef)).signature;
+            if (parameters !== undefined) inputHint = `${meta.skillRef.skillId}(${parameters})`;
+          }
           coverage.push({ ref: meta.skillRef, status: active ? "active" : "validated", dependencies,
             ...(lineageSources.length > 0 ? { lineageSources } : {}),
-            ...(summary && { summary: boundedText(summary, 160) }) });
+            ...(summary && { summary: boundedText(summary, 160) }),
+            ...(inputHint && { inputHint: boundedText(inputHint, 140) }) });
         }
       }
       return coverage;
