@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { SkillRef } from "@ludens/capabilities/contracts";
+import { parseSkillIr } from "@ludens/capabilities/ir/parser";
+import {
+  computeFixedDescriptionFingerprint,
+  type FixedExecutionDescription,
+} from "@ludens/capabilities/resolution";
 import {
   computeContentHash,
   createSkillRegistry,
@@ -9,7 +14,7 @@ import {
   type SkillRegistry,
 } from "@ludens/capabilities/registry";
 import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
-import { createInMemoryExecutionMaterialStore } from "@ludens/execution";
+import { createExecutionMaterial, createInMemoryExecutionMaterialStore } from "@ludens/execution";
 import {
   createSkillManagementTools,
   SKILL_MANAGE_TOOL_NAME,
@@ -94,6 +99,7 @@ const evidenceContext: RegistryContext = {
     "registry.candidate.read",
     "registry.evidence.validation",
     "registry.evidence.trial",
+    "registry.evidence.usage",
   ],
 };
 
@@ -163,9 +169,10 @@ function refOf(definition: ReturnType<typeof derivedDefinition>): SkillRef {
   };
 }
 
-async function fixture(): Promise<{
+async function fixture(resolveSkillName?: (identifier: string) => Promise<SkillRef | null>): Promise<{
   readonly registry: SkillRegistry;
   readonly tool: ReturnType<typeof createSkillManagementTools>[number];
+  readonly materialStore: ReturnType<typeof createInMemoryExecutionMaterialStore>;
 }> {
   const registry = createSkillRegistry({
     store: createMemoryRegistryStore(),
@@ -229,6 +236,7 @@ async function fixture(): Promise<{
       }),
     },
     materialStore,
+    ...(resolveSkillName === undefined ? {} : { resolveSkillName }),
     resolveOutputContract: async () => ({
       type: "object",
       fields: {},
@@ -241,7 +249,7 @@ async function fixture(): Promise<{
       lifecycle: lifecycleContext,
     },
   });
-  return { registry, tool };
+  return { registry, tool, materialStore };
 }
 
 async function call(
@@ -277,6 +285,35 @@ test("inspect and conflict are read-only and do not advance the catalog", async 
 
   const after = await registry.getCatalogRevision(readContext);
   assert.equal(after, before);
+});
+
+test("derive and revise reject immutable base IDs and accept a distinct wrapper", async () => {
+  const { registry, tool } = await fixture();
+  for (const op of ["derive", "revise"]) {
+    const rejected = await call(tool, op, {
+      definition: { ...derivedDefinition("move"), version: "1.0.1" },
+      changeSummary: "Wrap movement",
+      expectedRevision: 1,
+    });
+    assert.equal(rejected.status, "failed", op);
+    assert.equal(rejected.metadata?.errorCode, "invalid_input", op);
+    assert.equal(rejected.content, `Cannot ${op} "fixture.game/move" because it is an immutable adapter-backed base Skill; choose a distinct derived wrapper skillId (for example "move_verified").`);
+  }
+  assert.equal((await registry.getExact(baseRef, readContext)).aggregateRevision, 1);
+
+  const wrapper = derivedDefinition("move_verified");
+  const derived = await call(tool, "derive", {
+    definition: wrapper,
+    changeSummary: "Wrap movement",
+  });
+  assert.equal(derived.status, "completed", derived.content);
+  const revised = await call(tool, "revise", {
+    namespace: wrapper.namespace,
+    skillId: wrapper.skillId,
+    definition: { ...wrapper, version: "1.0.1", description: "Revised wrapper." },
+    changeSummary: "Clarify movement",
+  });
+  assert.equal(revised.status, "completed", revised.content);
 });
 
 test("derive creates only a candidate and does not validate, trial or publish it", async () => {
@@ -394,6 +431,240 @@ test("publish succeeds only after explicit validation and observed trial evidenc
   const view = await registry.getExact(derived, readContext);
   assert.equal(view.releases.length, 1);
   assert.equal(view.releases[0]?.status, "active");
+});
+
+async function storeCompletedExecution(
+  store: Awaited<ReturnType<typeof fixture>>["materialStore"],
+  ref: SkillRef,
+  executionId: string,
+  sessionId = toolContext.sessionId,
+) {
+  const gameVersion = { scheme: "fixture-build", value: "r1" };
+  const definition = derivedDefinition(ref.skillId);
+  const parsed = parseSkillIr(definition.execution.artifact.content);
+  assert.ok(parsed.ok);
+  const description = {
+    format: "ludens.fixed-execution",
+    schemaVersion: 1,
+    root: ref,
+    closureFingerprint: `sha256:${"a".repeat(64)}`,
+    order: [ref, baseRef],
+    nodes: [
+      {
+        ref, kind: "derived", gameVersionRequirement: definition.gameVersionRequirement,
+        versionMatch: { status: "compatible" },
+        derived: {
+          artifactId: definition.execution.artifact.id,
+          artifactVersion: definition.execution.artifact.version,
+          irSchemaVersion: 1, ir: parsed.document, callSites: parsed.callSites, maxDepth: parsed.maxDepth,
+        },
+      },
+      {
+        ref: baseRef, kind: "base", gameVersionRequirement: baseDefinition.gameVersionRequirement,
+        versionMatch: { status: "compatible" },
+        base: {
+          registrationId: "fixture-registration", providerId: "provider-1", providerRegistrationRevision: "1",
+          contract: baseDefinition.execution.contract, bindingAvailability: "available",
+          implementation: { implementationId: "fixture.move", implementationVersion: "1", bindingKey: "fixture.binding" },
+        },
+      },
+    ],
+    edges: [{ from: ref, to: baseRef }],
+    inputs: {},
+    environment: { actualGameVersion: gameVersion, environmentRevision: "env-1", allowedNamespaces: [ref.namespace] },
+    authorization: { grantRef: "grant-1", requiredNamespaces: [ref.namespace], allowedNamespaces: [ref.namespace] },
+    budget: {
+      request: { closureNodes: 2, maxDepth: 1, maxCalls: 1, maxLoopIterations: 0, runtimeEnforcementRequired: true },
+      granted: { budgetRef: "budget-1", maxClosureNodes: 2, maxDepth: 2, maxCalls: 1, maxLoopIterations: 1 },
+    },
+    validator: { validatorId: "validator-1", validatorVersion: "1" },
+  } satisfies Omit<FixedExecutionDescription, "fingerprint">;
+  const material = createExecutionMaterial({
+    materialRef: `material-${executionId}`,
+    sessionId,
+    origin: { sessionId, turnId: "turn-1", runId: "run-1", toolCallId: "call-1" },
+    description: { ...description, fingerprint: computeFixedDescriptionFingerprint(description) },
+    binding: { portId: "fixture-port", scopeId: "fixture-scope" },
+    environment: { adapterId: "fixture-adapter", gameVersion, environmentRevision: "env-1" },
+    clock: () => Date.parse("2026-11-17T00:01:00.000Z"),
+  });
+  const created = await store.create(material);
+  assert.equal(created.kind, "created");
+  await store.update({
+    ...material,
+    executionId,
+    version: 1,
+    report: { ...material.report, executionId, status: "completed", completeness: "complete", output: { reached: true } },
+  }, 0);
+}
+
+test("records a trial for the executed candidate even when a readable name resolves to an older release", async () => {
+  const olderDefinition = derivedDefinition("travel");
+  const olderRef = refOf(olderDefinition);
+  const { registry, tool, materialStore } = await fixture(async (identifier) => {
+    if (identifier === "travel") return olderRef;
+    return identifier === "scan" ? scanRef : null;
+  });
+  const derived = await call(tool, "derive", { definition: olderDefinition, changeSummary: "Create travel candidate" });
+  assert.equal(derived.status, "completed", derived.content);
+  const validation = await call(tool, "validate", { ref: olderRef });
+  assert.equal(validation.status, "completed", validation.content);
+  await storeCompletedExecution(materialStore, olderRef, "original-trial");
+  const promoted = await call(tool, "promote_after_trial", { executionId: "original-trial" });
+  assert.equal(promoted.status, "completed", promoted.content);
+  assert.equal((await registry.getExact(olderRef, readContext)).releases[0]?.status, "active");
+
+  const definition = { ...olderDefinition, version: "1.0.1", description: "Revised travel." };
+  const ref = refOf(definition);
+  const revised = await call(tool, "revise", { definition, changeSummary: "Revise travel candidate" });
+  assert.equal(revised.status, "completed", revised.content);
+
+  const exact = `fixture.game/travel@1.0.1#${ref.contentHash}`;
+  const identifiers = [undefined, "travel", "fixture.game/travel", "travel@1.0.1", "fixture.game/travel@1.0.1", exact];
+  for (const [index, identifier] of identifiers.entries()) {
+    const executionId = `trial-${index}`;
+    await storeCompletedExecution(materialStore, ref, executionId);
+    const result = await call(tool, "record_trial", {
+      executionId: ` ${executionId} `,
+      ...(identifier === undefined ? {} : { ref: ` ${identifier} ` }),
+    });
+    assert.equal(result.status, "completed", result.content);
+    assert.equal(JSON.parse(result.content).outcome, "observed", result.content);
+  }
+  const candidate = await registry.getCandidate(ref.namespace, ref.skillId, 2, candidateContext);
+  assert.equal(candidate.trialRecordIds.length, 6);
+  assert.equal((await registry.getCandidate(olderRef.namespace, olderRef.skillId, 1, candidateContext)).trialRecordIds.length, 1);
+
+  for (const [identifier, errorCode] of [
+    ["unrelated", "invalid_input"],
+    ["travel@2.0.0", "invalid_input"],
+    ["scan", "binding_mismatch"],
+  ]) {
+    const unrelated = await call(tool, "record_trial", { ref: identifier, executionId: "trial-0" });
+    assert.equal(unrelated.metadata?.errorCode, errorCode, identifier);
+  }
+  const invalidRef = await call(tool, "record_trial", { ref: {}, executionId: "trial-0" });
+  assert.equal(invalidRef.metadata?.errorCode, "invalid_input");
+});
+
+test("evidence operations explain missing execution IDs when the ref is omitted", async () => {
+  const { tool } = await fixture();
+  for (const op of ["record_trial", "promote_after_trial", "record_usage"]) {
+    const missing = await call(tool, op, { executionId: " missing " });
+    assert.equal(missing.metadata?.errorCode, "execution_not_found", op);
+    assert.equal(missing.content, 'execution "missing" was not found in material store; pass an executionId from this session or an exact SkillRef', op);
+    for (const payload of [{}, { executionId: "  " }]) {
+      const invalid = await call(tool, op, payload);
+      assert.equal(invalid.metadata?.errorCode, "invalid_input", op);
+    }
+  }
+});
+
+test("promotion reuses only observed evidence for the exact trial execution", async (t) => {
+  for (const [label, priorOutcome, sameExecution] of [
+    ["automatic observed evidence", "observed", true],
+    ["unobserved evidence for this execution", "inconclusive", true],
+    ["observed evidence for a different execution", "observed", false],
+  ] as const) {
+    await t.test(label, async () => {
+      const { registry, tool, materialStore } = await fixture(async () => null);
+      const definition = derivedDefinition("travel");
+      const ref = refOf(definition);
+      const derived = await call(tool, "derive", { definition, changeSummary: "Create travel candidate" });
+      assert.equal(derived.status, "completed", derived.content);
+      const validation = await call(tool, "validate", { ref });
+      assert.equal(validation.status, "completed", validation.content);
+      const prior = await registry.recordTrial({
+        ref, outcome: priorOutcome, mutationId: "auto-trial", expectedRevision: 2,
+        environment: { gameVersion: { scheme: "fixture-build", value: "r1" }, environmentRevision: "env-1" },
+        evidenceRefs: [sameExecution ? "execution:material-trial" : "execution:material-earlier"],
+      }, evidenceContext);
+      await storeCompletedExecution(materialStore, ref, "trial");
+
+      if (priorOutcome === "observed" && sameExecution) {
+        assert.ok(tool);
+        const unauthorized = await tool.handler({
+          op: "promote_after_trial",
+          payload: { executionId: "trial", sessionId: toolContext.sessionId },
+        }, { ...toolContext, sessionId: "other-session" });
+        assert.equal(unauthorized.metadata?.errorCode, "binding_mismatch");
+        assert.deepEqual((await registry.getExact(ref, readContext)).releases, []);
+      }
+
+      const promoted = await call(tool, "promote_after_trial", {
+        executionId: "trial",
+        ...(sameExecution ? {} : { ref: "travel" }),
+      });
+      assert.equal(promoted.status, "completed", promoted.content);
+      const { promoted: published, trial } = JSON.parse(promoted.content);
+      assert.equal(published, true);
+      assert.equal(trial.outcome, "observed");
+      const candidate = await registry.getCandidate(ref.namespace, ref.skillId, 1, candidateContext);
+      const view = await registry.getExact(ref, readContext);
+      assert.equal(view.releases[0]?.status, "active");
+      if (priorOutcome === "observed" && sameExecution) {
+        assert.equal(trial.recordId, prior.recordIds[0]);
+        assert.deepEqual(candidate.trialRecordIds, prior.recordIds);
+      } else {
+        assert.notEqual(trial.recordId, prior.recordIds[0]);
+        assert.equal(candidate.trialRecordIds.length, 2);
+      }
+    });
+  }
+});
+
+test("records release usage by execution ID alone only for an active release", async () => {
+  const { registry, tool, materialStore } = await fixture(async () => null);
+  const definition = derivedDefinition("travel");
+  const ref = refOf(definition);
+  const derived = await call(tool, "derive", { definition, changeSummary: "Create travel candidate" });
+  assert.equal(derived.status, "completed", derived.content);
+  const validated = await call(tool, "validate", { ref });
+  assert.equal(validated.status, "completed", validated.content);
+  await storeCompletedExecution(materialStore, ref, "trial");
+  const unreleased = await call(tool, "record_usage", { executionId: "trial" });
+  assert.equal(unreleased.metadata?.errorCode, "invalid_input");
+  const promoted = await call(tool, "promote_after_trial", { ref, executionId: "trial" });
+  assert.equal(promoted.status, "completed", promoted.content);
+  const [release] = (await registry.getExact(ref, readContext)).releases;
+  assert.ok(release);
+
+  for (const [index, identifier] of [undefined, "travel"].entries()) {
+    const executionId = `usage-${index}`;
+    await storeCompletedExecution(materialStore, ref, executionId);
+    const result = await call(tool, "record_usage", {
+      executionId,
+      ...(identifier === undefined ? {} : { ref: identifier, releaseId: release.releaseId }),
+    });
+    assert.equal(result.status, "completed", result.content);
+    const usage = JSON.parse(result.content);
+    assert.equal(usage.recorded, true);
+    const evidence = await registry.getEvidenceRecord(usage.recordId, readContext);
+    assert.ok(evidence && "usageId" in evidence);
+    assert.equal(evidence.releaseId, release.releaseId);
+    assert.equal(evidence.executionId, executionId);
+  }
+
+  const deprecated = await call(tool, "deprecate", { ref, reason: "Replaced travel skill." });
+  assert.equal(deprecated.status, "completed", deprecated.content);
+  assert.equal((await registry.getExact(ref, readContext)).releases[0]?.status, "deprecated");
+  await storeCompletedExecution(materialStore, ref, "historical-usage");
+  const omittedRelease = await call(tool, "record_usage", { executionId: "historical-usage" });
+  assert.equal(omittedRelease.metadata?.errorCode, "invalid_input", omittedRelease.content);
+  const explicitRelease = await call(tool, "record_usage", {
+    executionId: "historical-usage", releaseId: release.releaseId,
+  });
+  assert.equal(explicitRelease.status, "completed", explicitRelease.content);
+  assert.equal(JSON.parse(explicitRelease.content).recorded, true);
+});
+
+test("rejects invalid usage release IDs before looking up execution evidence", async () => {
+  const { tool } = await fixture();
+  for (const releaseId of [42, null, "", "  "]) {
+    const result = await call(tool, "record_usage", { executionId: "missing", releaseId });
+    assert.equal(result.metadata?.errorCode, "invalid_input", JSON.stringify(releaseId));
+    assert.match(result.content, /releaseId must be a non-empty string/);
+  }
 });
 
 test("publish and lifecycle assessments are facts, and lifecycle requires a reason", async () => {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import type { SkillRef } from "@ludens/capabilities/contracts";
+import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
 import type { CapabilityProvider } from "@ludens/core/extensions";
 import {
   validateModelRequest,
@@ -320,7 +321,7 @@ describe("createSkillAuthorSubagent", () => {
     assert.equal(
       formatSkillAuthorJobsTail(
         subagent.readJobs(CONTEXT.sessionId),
-        now + 121_000,
+        now + 30 * 60_000 + 1,
       ),
       undefined,
     );
@@ -1945,6 +1946,143 @@ it("prefetches only explicitly named authorized contracts in the initial brief",
   assert.doesNotMatch(block, /scan_fields|extra_fields/);
   assert.match(brief, /reasoning.*contract compliance.*validation errors/i);
 });
+it("shows at most 64 candidate heads and warns about an immutable desired ID in authoring jobs", async (t) => {
+  for (const [mode, desiredSkillId, skillKind, warns] of [
+    ["derive", "inventory.batch_drop", "base", true],
+    ["revise", "minecraft/inventory.batch_drop", "base", true],
+    ["merge", "inventory.batch_drop", "base", true],
+    ["retire_review", "inventory.batch_drop", "base", false],
+    ["derive", "inventory.batch_drop", "derived", false],
+    ["derive", "another/inventory.batch_drop", "base", false],
+  ] as const) {
+    let system = "";
+    let brief = "";
+    const fixture = makeCapabilityProvider();
+    const worker = createSkillAuthorSubagent({
+      model: makeModel(async (request) => {
+        system = request.messages.find(message => message.role === "system")?.content ?? "";
+        brief = request.messages.find(message => message.role === "user")?.content ?? "";
+        return { content: "Observed catalog.", finishReason: "stop" };
+      }),
+      modelName: "test",
+      principalKey: "agent",
+      managementTool: makeManageTool(),
+      capabilityProvider: {
+        ...fixture,
+        async search(_, context) {
+          const doc = await fixture.read!({ ref: { providerId: "skills", documentId: "batch_drop" }, mode: "latest" }, context);
+          assert.ok(doc);
+          return {
+            entries: [{ ...doc.entry, title: BASE_REF.skillId, metadata: { skillKind, skillRef: BASE_REF } }],
+            references: [], truncated: false, completeness: "complete", issues: [],
+          };
+        },
+      },
+      listOpenCandidates: async () => Array.from({ length: 65 }, (_, index) => ({
+        ref: { ...REVISED_REF, skillId: `wrapper_${index + 1}` },
+        candidateRevision: 1,
+        description: "Wrap this action.",
+      })),
+      generateId: () => "catalog-brief",
+    });
+    t.after(() => worker.dispose());
+    const started = await worker.tool.handler({ mode, desiredSkillId, intent: "Wrap item dropping." }, CONTEXT);
+    assert.equal(started.status, "completed", started.content);
+    await waitForTerminal(worker, CONTEXT.sessionId, "catalog-brief");
+    assert.match(system, /skill__manage\(derive\/revise\) rejects.*kind: "base"/);
+    assert.match(system, /optional inputs.*conditional spread.*Object\.assign/);
+    assert.equal(brief.split("\n").filter(line => line.startsWith("- minecraft/wrapper_")).length, 64);
+    assert.match(brief, /wrapper_64@/);
+    assert.doesNotMatch(brief, /wrapper_65@/);
+    assert.match(brief, /Desired skillId:/);
+    assert.equal(/collides with an immutable base Skill.*distinct wrapper skillId/.test(brief), warns, `${mode}: ${desiredSkillId} (${skillKind})`);
+  }
+});
+
+it("lists lineage-only replacements and retains direct dependencies for derived coverage", async (t) => {
+  const validatedRef = { ...REVISED_REF, skillId: "replacement_candidate" };
+  const activeRef = { ...REVISED_REF, skillId: "replacement_active" };
+  const dependencyOnlyRef = { ...REVISED_REF, skillId: "direct_dependency" };
+  const noCoverageRef = { ...REVISED_REF, skillId: "unrelated" };
+  const dependency = { ...BASE_REF, skillId: "inventory.drop" };
+  const metadataByDocument = new Map<string, Record<string, unknown>>([
+    [activeRef.skillId, { skillRef: activeRef, release: { status: "active" }, lineage: { sources: [BASE_REF, null] } }],
+    [dependencyOnlyRef.skillId, { skillRef: dependencyOnlyRef, release: { status: "active" }, dependencyRefs: [dependency] }],
+    [noCoverageRef.skillId, { skillRef: noCoverageRef, release: { status: "active" }, dependencyRefs: [], lineage: null }],
+    [encodeSkillDocumentId(validatedRef), {
+      skillRef: validatedRef, release: null, candidate: { status: "open", candidateRevision: 1 },
+      dependencyRefs: [dependency], lineage: { sources: [BASE_REF] },
+    }],
+  ]);
+  const fixture = makeCapabilityProvider();
+  const worker = createSkillAuthorSubagent({
+    model: makeModel(async () => { throw new Error("unexpected model call"); }),
+    modelName: "test",
+    principalKey: "agent",
+    managementTool: makeManageTool(),
+    listOpenCandidates: async () => [{ ref: validatedRef, description: "Candidate replacement.", candidateRevision: 1, validationStatus: "passed" }],
+    capabilityProvider: {
+      ...fixture,
+      async search(_, context) {
+        const doc = await fixture.read!({ ref: { providerId: "skills", documentId: "any" }, mode: "latest" }, context);
+        assert.ok(doc);
+        return {
+          entries: [activeRef, dependencyOnlyRef, noCoverageRef].map(ref => ({
+            ...doc.entry, sourceId: ref.skillId, metadata: { skillKind: "derived", release: { status: "active" } },
+          })),
+          references: [], truncated: false, completeness: "complete", issues: [],
+        };
+      },
+      async read(request, context) {
+        const doc = await fixture.read!(request, context);
+        assert.ok(doc);
+        const metadata = metadataByDocument.get(request.ref.documentId);
+        assert.ok(metadata);
+        return { ...doc, entry: { ...doc.entry, metadata: { skillKind: "derived", ...metadata } } };
+      },
+    },
+  });
+  t.after(() => worker.dispose());
+  const coverage = await worker.tool.listDerivedSkillCoverage?.(CONTEXT.sessionId, CONTEXT.signal);
+  assert.deepEqual(coverage, [
+    { ref: validatedRef, status: "validated", dependencies: [dependency], lineageSources: [BASE_REF], summary: "Candidate replacement." },
+    { ref: activeRef, status: "active", dependencies: [], lineageSources: [BASE_REF] },
+    { ref: dependencyOnlyRef, status: "active", dependencies: [dependency] },
+  ]);
+});
+
+it("keeps validated completed jobs visible for thirty minutes and other terminal jobs for two", () => {
+  const completed = {
+    jobId: "completed-passed", sessionId: CONTEXT.sessionId, status: "completed", stage: "finished",
+    mode: "derive", intent: "Wrap drop", targetSkills: [], modelCalls: 1, toolCalls: 1,
+    createdAt: 0, updatedAt: 1_000, completedAt: 1_000, candidateRef: REVISED_REF, validationStatus: "passed",
+  } satisfies SkillAuthorJobRecord;
+  const jobs = [
+    completed,
+    { ...completed, jobId: "completed-valid", validationStatus: "valid", completedAt: undefined },
+    { ...completed, jobId: "failed", status: "failed" },
+    { ...completed, jobId: "cancelled", status: "cancelled" },
+    { ...completed, jobId: "unvalidated", validationStatus: "failed" },
+    { ...completed, jobId: "no-candidate", candidateRef: undefined },
+  ] satisfies readonly SkillAuthorJobRecord[];
+  for (const job of jobs.slice(2)) {
+    assert.match(formatSkillAuthorJobsTail([job], 121_000) ?? "", new RegExp(job.jobId));
+  }
+  for (const now of [121_001, 1_801_000]) {
+    const tail = formatSkillAuthorJobsTail(jobs, now);
+    assert.match(tail ?? "", /completed-passed.*completed-valid/s);
+    assert.doesNotMatch(tail ?? "", /failed|cancelled|unvalidated|no-candidate/);
+  }
+  assert.equal(formatSkillAuthorJobsTail(jobs, 1_801_001), undefined);
+
+  const capped = formatSkillAuthorJobsTail(
+    [completed, ...["two", "three", "four"].map(jobId => ({ ...completed, jobId }))],
+    1_201_000,
+  );
+  assert.match(capped ?? "", /two.*three.*four/s);
+  assert.doesNotMatch(capped ?? "", /completed-passed/);
+});
+
 it("cancels an author job while optional capability discovery is stalled", { timeout: 2_000 }, async (t) => {
   let searching!: () => void;
   const started = new Promise<void>(resolve => { searching = resolve; });

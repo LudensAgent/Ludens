@@ -41,17 +41,13 @@ import {
   type RegistryContext,
   type ReleaseLifecycleInput,
   type SkillRegistry,
+  type TrialRecord,
 } from "@ludens/capabilities/registry";
 import type { ContractRef } from "@ludens/capabilities/registry";
-import type { ExecutionMaterialStore } from "@ludens/execution";
+import { resultRefFor, type ExecutionMaterialStore } from "@ludens/execution";
 import { ExecutionError } from "@ludens/core/execution/errors.ts";
-import {
-  createSkillEvidenceRecorder,
-} from "@ludens/core/skill-management/evidence.ts";
-import type {
-  RecordTrialFromExecutionInput,
-  RecordUsageFromExecutionInput,
-} from "@ludens/core/skill-management/types.ts";
+import { createSkillEvidenceRecorder } from "@ludens/core/skill-management/evidence.ts";
+import type { RecordTrialResult } from "@ludens/core/skill-management/types.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
@@ -504,43 +500,19 @@ async function resolveExpectedRevisionForRef(
   return view.aggregateRevision;
 }
 
-async function resolveExpectedRevisionForDerivation(
-  options: SkillManagementToolOptions,
-  namespace: unknown,
-  skillId: unknown,
-  explicitRevision: unknown,
-): Promise<number> {
-  if (explicitRevision !== undefined) {
-    return explicitRevision as number;
-  }
-  if (
-    typeof namespace !== "string" ||
-    namespace.trim().length === 0 ||
-    typeof skillId !== "string" ||
-    skillId.trim().length === 0
-  ) {
-    return 0;
-  }
-  const summaries = await options.registry.listAuthorized(
-    { namespaces: [namespace], includeCandidates: true },
+async function getExactCandidate(options: SkillManagementToolOptions, ref: SkillRef) {
+  const key = skillRefKey(ref);
+  const candidates = await options.registry.listAuthorized(
+    { namespaces: [ref.namespace], includeCandidates: true },
     options.contexts.candidate,
   );
-  const match = summaries.find(
-    (entry) => entry.namespace === namespace && entry.skillId === skillId,
+  const match = candidates.find((item) =>
+    item.candidateRevision !== undefined && skillRefKey(item) === key,
   );
-  if (match === undefined) {
-    return 0;
-  }
-  const view = await options.registry.getExact(
-    {
-      namespace: match.namespace,
-      skillId: match.skillId,
-      version: match.version,
-      contentHash: match.contentHash,
-    },
-    options.contexts.candidate,
+  if (match?.candidateRevision === undefined) return undefined;
+  return options.registry.getCandidate(
+    ref.namespace, ref.skillId, match.candidateRevision, options.contexts.candidate,
   );
-  return view.aggregateRevision;
 }
 
 function mutatedRefOf(value: unknown): SkillRef | undefined {
@@ -612,45 +584,18 @@ async function runOperation(
         ...(payload as unknown as SkillComparisonInput),
         ...(options.limits === undefined ? {} : { limits: options.limits }),
       });
-    case "derive": {
-      const normalized = await normalizeDerivedPayload(payload, options);
-      const mutationId = ensureMutationId(normalized, operation);
-      const def = isPlainRecord(normalized.definition)
-        ? normalized.definition
-        : undefined;
-      const expectedRevision = await resolveExpectedRevisionForDerivation(
-        options,
-        def?.namespace,
-        def?.skillId,
-        normalized.expectedRevision,
-      );
-      const result = await createDerivedCandidate(
-        options.registry,
-        {
-          ...normalized,
-          mutationId,
-          expectedRevision,
-        } as unknown as DerivationRequest,
-        options.contexts.candidate,
-      );
-      const ref = mutatedRefOf(result);
-      if (ref === undefined) return result;
-      const view = await options.registry.getExact(ref, options.contexts.candidate);
-      const details = artifactDetails(view.definition);
-      options.onSkillRefMutated?.(ref, "candidate", details);
-      return { ...result, ...details };
-    }
+    case "derive":
     case "revise": {
       const normalized = await normalizeDerivedPayload(payload, options);
       const mutationId = ensureMutationId(normalized, operation);
       const def = isPlainRecord(normalized.definition)
         ? normalized.definition
         : undefined;
-      const namespace = normalized.namespace ?? def?.namespace;
-      const skillId = normalized.skillId ?? def?.skillId;
+      const namespace = operation === "derive" ? def?.namespace : normalized.namespace ?? def?.namespace;
+      const skillId = operation === "derive" ? def?.skillId : normalized.skillId ?? def?.skillId;
       let candidateRevision = normalized.candidateRevision;
+      let expectedRevision = normalized.expectedRevision;
       if (
-        candidateRevision === undefined &&
         typeof namespace === "string" &&
         namespace.trim().length > 0 &&
         typeof skillId === "string" &&
@@ -660,38 +605,36 @@ async function runOperation(
           { namespaces: [namespace], includeCandidates: true },
           options.contexts.candidate,
         );
-        let headRevision: number | undefined;
-        for (const entry of summaries) {
-          if (
-            entry.namespace === namespace &&
-            entry.skillId === skillId &&
-            entry.candidateRevision !== undefined &&
-            (headRevision === undefined ||
-              entry.candidateRevision > headRevision)
-          ) {
-            headRevision = entry.candidateRevision;
-          }
+        const matches = summaries.filter((entry) => entry.namespace === namespace && entry.skillId === skillId);
+        if (matches.some((entry) => entry.kind === "base")) {
+          throw new ExecutionError(
+            "invalid_input",
+            `Cannot ${operation} "${namespace}/${skillId}" because it is an immutable adapter-backed base Skill; choose a distinct derived wrapper skillId (for example "${skillId}_verified").`,
+          );
         }
-        candidateRevision = headRevision;
+        const [match] = matches;
+        if (match !== undefined && expectedRevision === undefined) {
+          const { version, contentHash } = match;
+          expectedRevision = await resolveExpectedRevisionForRef(
+            options, {}, { namespace, skillId, version, contentHash }, options.contexts.candidate,
+          );
+        }
+        if (operation === "revise" && candidateRevision === undefined) {
+          candidateRevision = matches.reduce<number | undefined>((highest, entry) => {
+            const revision = entry.candidateRevision;
+            return revision !== undefined && (highest === undefined || revision > highest) ? revision : highest;
+          }, undefined);
+        }
       }
-      const expectedRevision = await resolveExpectedRevisionForDerivation(
-        options,
-        namespace,
-        skillId,
-        normalized.expectedRevision,
-      );
-      const result = await reviseDerivedCandidate(
-        options.registry,
-        {
-          ...normalized,
+      const request = { ...normalized, mutationId, expectedRevision: expectedRevision === undefined ? 0 : expectedRevision };
+      const result = operation === "derive"
+        ? await createDerivedCandidate(options.registry, request as unknown as DerivationRequest, options.contexts.candidate)
+        : await reviseDerivedCandidate(options.registry, {
+          ...request,
           ...(namespace === undefined ? {} : { namespace }),
           ...(skillId === undefined ? {} : { skillId }),
           ...(candidateRevision === undefined ? {} : { candidateRevision }),
-          mutationId,
-          expectedRevision,
-        } as unknown as CandidateRevisionRequest,
-        options.contexts.candidate,
-      );
+        } as unknown as CandidateRevisionRequest, options.contexts.candidate);
       const ref = mutatedRefOf(result);
       if (ref === undefined) return result;
       const view = await options.registry.getExact(ref, options.contexts.candidate);
@@ -729,62 +672,111 @@ async function runOperation(
       return { ...validation, ref };
     }
     case "record_trial":
-    case "promote_after_trial": {
-      const ref = await resolveSkillRefValue(
-        payload.ref,
-        "payload.ref",
-        options.resolveSkillName,
-      );
+    case "promote_after_trial":
+    case "record_usage": {
+      const executionId = typeof payload.executionId === "string" ? payload.executionId.trim() : "";
+      if (executionId.length === 0) {
+        throw new ExecutionError("invalid_input", "executionId must be a non-empty string");
+      }
+      const releaseId = operation === "record_usage" ? payload.releaseId : undefined;
+      if (releaseId !== undefined && (typeof releaseId !== "string" || releaseId.trim().length === 0)) {
+        throw new ExecutionError("invalid_input", "releaseId must be a non-empty string");
+      }
+      const material = await options.materialStore.findByExecutionId(executionId);
+      if (material === null && payload.ref === undefined) {
+        throw new ExecutionError(
+          "execution_not_found",
+          `execution "${executionId}" was not found in material store; pass an executionId from this session or an exact SkillRef`,
+        );
+      }
+      if (material !== null && material.sessionId !== trustedSessionId) {
+        throw new ExecutionError("binding_mismatch", "the execution material belongs to a different session");
+      }
+      const root = material?.report.root;
+      const resolveSkillName = root === undefined
+        ? options.resolveSkillName
+        : async (identifier: string) => {
+            const qualified = `${root.namespace}/${root.skillId}`;
+            const versioned = `${qualified}@${root.version}`;
+            const aliases = [
+              root.skillId, qualified, `${root.skillId}@${root.version}`,
+              versioned, `${versioned}#${root.contentHash}`,
+            ];
+            return aliases.includes(identifier) ? root : options.resolveSkillName?.(identifier) ?? null;
+          };
+      const ref = payload.ref === undefined && root !== undefined
+        ? root
+        : await resolveSkillRefValue(payload.ref, "payload.ref", resolveSkillName);
+      if (!isSkillRefObject(ref)) {
+        throw new ExecutionError("invalid_input", "ref must be an exact SkillRef object");
+      }
+      if (material !== null) {
+        const key = skillRefKey(ref);
+        if (skillRefKey(material.report.root) !== key || skillRefKey(material.description.root) !== key) {
+          throw new ExecutionError("binding_mismatch", "the execution did not run the requested exact SkillRef");
+        }
+        if (material.report.executionId !== executionId) {
+          throw new ExecutionError("binding_mismatch", "the execution report does not belong to the requested execution");
+        }
+      }
       const mutationId = ensureMutationId(payload, operation);
-      const expectedRevision =
-        payload.expectedRevision !== undefined
-          ? (payload.expectedRevision as number)
-          : typeof payload.executionId === "string" &&
-              payload.executionId.length > 0 &&
-              (await options.materialStore.findByExecutionId(
-                payload.executionId,
-              )) !== null
-            ? await resolveExpectedRevisionForRef(
-                options,
-                payload,
-                ref,
-                options.contexts.evidence,
-              )
-            : 0;
-      const recorder = createSkillEvidenceRecorder({
-        registry: options.registry,
-        materialStore: options.materialStore,
-        resolveOutputContract: options.resolveOutputContract,
-      });
-      const trial = await recorder.recordTrial(
-        {
-          ...(payload as unknown as RecordTrialFromExecutionInput),
-          mutationId: operation === "promote_after_trial" ? `${mutationId}:trial` : mutationId,
-          expectedRevision,
-          ref,
-          sessionId: trustedSessionId,
-          binding: undefined,
-        },
-        options.contexts.evidence,
-      );
+      let candidate = operation === "promote_after_trial" && material !== null
+        ? await getExactCandidate(options, ref)
+        : undefined;
+      let existingTrial: TrialRecord | undefined;
+      if (candidate?.status === "open" && material !== null) {
+        const evidenceRef = resultRefFor(material.materialRef);
+        for (const id of candidate.trialRecordIds) {
+          const record = await options.registry.getEvidenceRecord(id, options.contexts.evidence);
+          if (record !== null && "trialId" in record && record.outcome === "observed" &&
+              record.contentHash === ref.contentHash && record.evidenceRefs.includes(evidenceRef)) {
+            existingTrial = record;
+            break;
+          }
+        }
+      }
+      let trial: RecordTrialResult | { recorded: true; outcome: "observed"; recordId: string };
+      if (existingTrial !== undefined) {
+        trial = { recorded: true, outcome: "observed", recordId: existingTrial.trialId };
+      } else {
+        const recorder = createSkillEvidenceRecorder({
+          registry: options.registry,
+          materialStore: options.materialStore,
+          resolveOutputContract: options.resolveOutputContract,
+        });
+        const usageView = operation === "record_usage" && material !== null && releaseId === undefined
+          ? await options.registry.getExact(ref, options.contexts.evidence)
+          : undefined;
+        const expectedRevision = payload.expectedRevision !== undefined
+          ? payload.expectedRevision as number
+          : usageView?.aggregateRevision ?? (material === null
+            ? 0
+            : await resolveExpectedRevisionForRef(options, payload, ref, options.contexts.evidence));
+        const evidenceInput = { executionId, expectedRevision, ref, sessionId: trustedSessionId, mutationId };
+        if (operation === "record_usage") {
+          let usageReleaseId = releaseId;
+          if (usageReleaseId === undefined) {
+            const activeReleases = usageView?.releases.filter((entry) => entry.status === "active");
+            if (activeReleases?.length !== 1) {
+              throw new ExecutionError("invalid_input", "pass an exact releaseId when the execution's Skill lacks a unique active release");
+            }
+            usageReleaseId = activeReleases[0]!.releaseId;
+          }
+          return recorder.recordUsage({ ...evidenceInput, releaseId: usageReleaseId }, options.contexts.evidence);
+        }
+        trial = await recorder.recordTrial({
+          ...evidenceInput,
+          mutationId: operation === "record_trial" ? mutationId : `${mutationId}:trial`,
+        }, options.contexts.evidence);
+      }
       if (operation === "record_trial") return trial;
       if (!trial.recorded || trial.outcome !== "observed") {
         return { promoted: false, trial, reason: "trial_not_observed" };
       }
-      const candidates = await options.registry.listAuthorized(
-        { namespaces: [ref.namespace], includeCandidates: true },
-        options.contexts.candidate,
-      );
-      const match = candidates.find((item) =>
-        item.skillId === ref.skillId && item.version === ref.version &&
-        item.contentHash === ref.contentHash && item.candidateRevision !== undefined,
-      );
-      if (match?.candidateRevision === undefined) {
+      if (existingTrial === undefined) candidate = await getExactCandidate(options, ref);
+      if (candidate === undefined) {
         throw new ExecutionError("invalid_input", "Expected an exact candidate");
       }
-      const candidate = await options.registry.getCandidate(
-        ref.namespace, ref.skillId, match.candidateRevision, options.contexts.candidate,
-      );
       if (!candidate.validationRecordIds.length || !trial.recordId || !candidate.trialRecordIds.includes(trial.recordId)) {
         throw new ExecutionError("invalid_input", "Candidate lacks validation or exact trial evidence");
       }
@@ -794,7 +786,7 @@ async function runOperation(
             type: "candidate",
             namespace: ref.namespace,
             skillId: ref.skillId,
-            candidateRevision: match.candidateRevision,
+            candidateRevision: candidate.candidate.candidateRevision,
           },
           expectedRevision: await resolveExpectedRevisionForRef(options, {}, ref, options.contexts.candidate),
           mutationId: `${mutationId}:publish`,
@@ -808,45 +800,6 @@ async function runOperation(
         artifactDetails(candidate.definition),
       );
       return { promoted: true, trial, publish };
-    }
-    case "record_usage": {
-      const ref = await resolveSkillRefValue(
-        payload.ref,
-        "payload.ref",
-        options.resolveSkillName,
-      );
-      const mutationId = ensureMutationId(payload, operation);
-      const expectedRevision =
-        payload.expectedRevision !== undefined
-          ? (payload.expectedRevision as number)
-          : typeof payload.executionId === "string" &&
-              payload.executionId.length > 0 &&
-              (await options.materialStore.findByExecutionId(
-                payload.executionId,
-              )) !== null
-            ? await resolveExpectedRevisionForRef(
-                options,
-                payload,
-                ref,
-                options.contexts.evidence,
-              )
-            : 0;
-      const recorder = createSkillEvidenceRecorder({
-        registry: options.registry,
-        materialStore: options.materialStore,
-        resolveOutputContract: options.resolveOutputContract,
-      });
-      return recorder.recordUsage(
-        {
-          ...(payload as unknown as RecordUsageFromExecutionInput),
-          mutationId,
-          expectedRevision,
-          ref,
-          sessionId: trustedSessionId,
-          binding: undefined,
-        },
-        options.contexts.evidence,
-      );
     }
     case "publish": {
       const mutationId = ensureMutationId(payload, operation);
@@ -1023,7 +976,7 @@ export function createSkillManagementTools(
   const tool: RegisteredTool = {
     name: SKILL_MANAGE_TOOL_NAME,
     description:
-      `Manage derived Skills (one explicit operation per call). Lifecycle: derive/revise -> validate ({ref}) -> skill__execute trial -> promote_after_trial ({ref, executionId}), or record_trial then publish. Accepts readable skill names or SkillRef for refs, IR call targets and JS dependencies; mutationId and expectedRevision auto-resolve when omitted.${guideSuffix} Truncated output returns {truncated, preview}.`,
+      `Manage derived Skills (one explicit operation per call). Lifecycle: derive/revise -> validate ({ref}) -> skill__execute trial -> promote_after_trial ({executionId} or {ref, executionId}), or record_trial then publish. Accepts readable skill names or SkillRef for refs, IR call targets and JS dependencies; mutationId and expectedRevision auto-resolve when omitted.${guideSuffix} Truncated output returns {truncated, preview}.`,
     parameters: {
       type: "object",
       properties: {
