@@ -11,7 +11,10 @@ import {
 } from "@ludens/composition/adapter-module";
 import { createLeaseManager } from "@ludens/composition/lease";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
-import { createDeploymentLockedClosureValidator } from "@ludens/composition/skills";
+import {
+  createDeploymentLockedClosureValidator,
+  DERIVED_SKILL_CONTRACT_REF,
+} from "@ludens/composition/skills";
 import {
   buildInstalledSkillResolver,
   createExecutionRepetitionTracker,
@@ -34,6 +37,7 @@ import {
 import type {
   AdapterInputValidationRequest,
   BaseImplementationIdentity,
+  SkillExecutionLifecycleEvent,
 } from "@ludens/execution";
 import type { ModelProvider } from "@ludens/core/providers";
 import type {
@@ -1320,6 +1324,7 @@ describe("createSessionRuntime", () => {
           `call 1 missing preloaded extra__note in ${seenByCall[0]?.join(",")}`
         );
         for (const preloadedTool of [
+          "skill__manage",
           "memory__record",
           "cognitive__analyze",
           "blueprint__design",
@@ -1421,6 +1426,215 @@ describe("createSessionRuntime", () => {
     assert.equal(resolveWithShadowed("game.a/move.descend@1.1.0"), undefined);
     assert.deepEqual(resolveWithShadowed("game.a/move.descend@1.1.0#sha256:bbb"), shadowedCandidate);
   });
+
+  for (const [root, delivery, status, expectedHint] of [
+    ["candidate", "start", "completed", "exact"],
+    ["candidate", "notice", "completed", "exact"],
+    ["candidate", "short wait", "completed", "exact"],
+    ["candidate", "live trial", "completed", "exact"],
+    ["candidate", "start and notice", "completed", "exact"],
+    ["candidate", "already hinted", "completed", "exact"],
+    ["long display name", "start", "completed", "call"],
+    ["long skill ID", "start", "completed", "compact"],
+    ["base", "start", "completed", "none"],
+    ["release", "start", "completed", "none"],
+    ["published during trial", "notice", "completed", "none"],
+    ["superseded during trial", "notice", "completed", "none"],
+    ["unavailable registry", "start", "completed", "none"],
+    ["sequence", "notice", "completed", "none"],
+    ["candidate", "start", "failed", "none"],
+    ["candidate", "rejected start", "failed", "none"],
+    ["candidate", "start error", "failed", "none"],
+    ["candidate", "short wait", "failed", "none"],
+    ["candidate", "notice", "cancelled", "none"],
+    ["candidate", "start", "unknown", "none"],
+  ] as const) {
+    it(`trial promotion hint (${expectedHint}) for ${root} / ${delivery} / ${status}`, async (t) => {
+      await withRuntime(async (input) => {
+        const { registry } = input.stores;
+        const base = await registerMoveStep(input.stores);
+        const skillId = root === "long skill ID" ? "trial_step".repeat(32)
+          : root === "long display name" ? "trial_step".repeat(10) : "grid.trial_step";
+        const context = {
+          actorId: "agent", source: "test", readableNamespaces: [base.namespace],
+          permissions: [
+            "registry.read", "registry.candidate.read", "registry.candidate.write",
+            "registry.evidence.validation", "registry.evidence.trial", "registry.publish",
+          ] as const,
+        };
+        const definition = {
+          kind: "derived" as const, namespace: base.namespace, skillId, version: "1.0.0",
+          description: "A single step for a live trial.",
+          gameVersionRequirement: gridworldBaseDefinitionFor(base.skillId).gameVersionRequirement,
+          inputContract: DERIVED_SKILL_CONTRACT_REF, outputContract: DERIVED_SKILL_CONTRACT_REF,
+          dependencyRefs: [base], lineage: { relation: "derived-from" as const, sources: [base] },
+          execution: {
+            type: "derived" as const,
+            artifact: {
+              id: skillId, version: "1",
+              content: JSON.stringify({
+                format: "ludens.skill-ir", schemaVersion: 1,
+                root: { type: "call", callId: "step", target: base, inputs: { target: { type: "literal", value: "east" } } },
+                outputs: { skill: { type: "literal", value: skillId } },
+              }),
+            },
+          },
+        };
+        const { ref } = await registry.createCandidate({
+          definition, mutationId: "derive", expectedRevision: 0, changeSummary: "Create a step candidate.",
+        }, context);
+        const publish = async () => {
+          await registry.recordValidation({
+            ref, validatorId: "fixture", validatorVersion: "1", status: "passed", mutationId: "validate", expectedRevision: 1,
+          }, context);
+          await registry.recordTrial({
+            ref, outcome: "observed", environment: { gameVersion: { scheme: "gridworld.semver", value: "1.0.0" } },
+            mutationId: "previous-trial", expectedRevision: 2,
+          }, context);
+          await registry.publish({
+            target: { type: "candidate", namespace: ref.namespace, skillId, candidateRevision: 1 },
+            mutationId: "publish", expectedRevision: 3,
+          }, context);
+        };
+        if (root === "release") await publish();
+        const call: ToolCall = root === "sequence"
+          ? { id: "run", name: "skill__sequence", arguments: { steps: [{ id: "step", skill: ref, inputs: {} }] } }
+          : { id: "run", name: "skill__execute", arguments: {
+              skill: root === "base" ? base : ref, inputs: root === "base" ? { target: "east" } : {},
+            } };
+        const hintFor = (id: string) =>
+          `Candidate trial completed for grid.trial_step@1.0.0. To promote it to an active release, call skill__manage({ op: "promote_after_trial", payload: { ref: ${JSON.stringify(ref)}, executionId: "${id}" } }).`;
+        const evidence = {
+          completed: "Observed step.", failed: "Adapter reported failure.",
+          cancelled: "Adapter confirmed cancellation.", unknown: "State unavailable.",
+        }[status];
+        const summary = expectedHint === "exact" && delivery !== "short wait" ? "Observed step. ".repeat(132) : evidence;
+        const events = new EventEmitter<{ lifecycle: [SkillExecutionLifecycleEvent]; wakeup: [] }>();
+        let liveAdapter;
+        if (delivery === "live trial") {
+          const { baseRegistration } = await registry.getExact(base, context);
+          assert.ok(baseRegistration);
+          const baseImplementations = {
+            entries: input.baseImplementations.entries.map((entry) =>
+              entry.identity.bindingKey === baseRegistration.implementation.bindingKey
+                ? { ...entry, identity: { ...entry.identity, registrationId: baseRegistration.registrationId } } : entry
+            ),
+          };
+          const host = await input.module.createHost({
+            connection: { seed: 0, tokenCount: 2 }, dataDir: join(input.stores.dataDir, "trial-adapter"),
+            worldIdentity: input.world, baseImplementations,
+          });
+          liveAdapter = { host, leaseManager: createLeaseManager(host), baseImplementations };
+        }
+        let firstStatusRead = true;
+        const handle = await createSessionRuntime({
+          ...input,
+          ...liveAdapter,
+          shortActionWaitMs: delivery === "short wait" || delivery === "live trial" ? 3_000 : 0,
+          stores: {
+            ...input.stores,
+            l4: delivery === "live trial" ? input.stores.l4 : {
+              ...input.stores.l4,
+              subscribe(listener) {
+                events.on("lifecycle", listener);
+                return () => events.off("lifecycle", listener);
+              },
+              async start({ executionId }) {
+                if (root === "unavailable registry") {
+                  t.mock.method(registry, "getExact", async () => { throw new Error("registry unavailable"); }, { times: 1 });
+                }
+                if (delivery === "start error") throw new Error(summary);
+                if (delivery === "rejected start") return { kind: "rejected", executionId, code: "busy", reason: summary };
+                if (delivery === "already hinted") return { kind: "accepted", executionId, status, summary: hintFor(executionId) };
+                if (delivery === "notice" || delivery === "short wait") {
+                  return { kind: "accepted", executionId, status: "running", summary: "Trial started." };
+                }
+                if (delivery === "start and notice") {
+                  const alreadyHinted = `Observed step. ${hintFor(executionId)}`;
+                  events.emit("lifecycle", {
+                    executionId, eventId: "step-done", revision: 1, occurredAt: 1_000,
+                    type: "completed", status: "completed", summary: "Observed step.", resultRefs: ["test:report"],
+                  });
+                  return { kind: "accepted", executionId, status, summary: alreadyHinted };
+                }
+                return { kind: "accepted", executionId, status, summary };
+              },
+              async getStatus(executionId) {
+                if (delivery !== "short wait") return input.stores.l4.getStatus(executionId);
+                if (firstStatusRead) {
+                  firstStatusRead = false;
+                  return { executionId, status: "running", summary: "Trial in progress.", updatedAt: 1_000, completeness: "partial", resultRefs: [] };
+                }
+                return { executionId, status, summary, updatedAt: 1_000, completeness: "complete", resultRefs: ["test:report"] };
+              },
+            },
+          },
+          model: modelProvider(call),
+        });
+        try {
+          await handle.runtime.run({ trigger: { type: "user_input", content: "Execute this Skill." } });
+          const readTranscript = () => input.stores.sessionStorage.read((stores) => stores.transcript.read(handle.sessionId));
+          const reply = (await readTranscript()).find(({ message }) => message.metadata?.toolName === call.name)?.message;
+          let content = reply?.content ?? "";
+          const toolStatus = delivery === "notice" ? "running" : status === "unknown" ? "failed" : status;
+          assert.equal(reply?.metadata?.toolResultStatus, toolStatus, content);
+          const executionId = reply?.metadata?.externalExecutionId;
+          assert.ok(typeof executionId === "string", content);
+          if (delivery === "notice") {
+            assert.doesNotMatch(content, /promote_after_trial/);
+            if (root === "published during trial") await publish();
+            if (root === "superseded during trial") {
+              await registry.reviseCandidate({
+                namespace: ref.namespace, skillId, candidateRevision: 1, definition: { ...definition, version: "1.1.0" },
+                mutationId: "revise", expectedRevision: 1, changeSummary: "Revise the running candidate.",
+              }, context);
+            }
+            handle.observer.subscribe((event) => {
+              if (event.kind === "wakeup_run_finished") events.emit("wakeup");
+            });
+            const finished = once(events, "wakeup", { signal: AbortSignal.timeout(5_000) });
+            const terminal = {
+              executionId, eventId: "trial-ended", revision: 2, occurredAt: 1_001,
+              type: status, status, summary, resultRefs: ["test:report"],
+            };
+            events.emit("lifecycle", terminal);
+            // The first confirmed terminal snapshot wins even if L4 replays the same event.
+            events.emit("lifecycle", terminal);
+            await finished;
+            content = (await readTranscript()).find(({ message }) =>
+              message.content?.includes(`type: execution_${status}`)
+            )?.message.content ?? "";
+          }
+          if (delivery === "live trial") {
+            const report = await input.stores.l4.readResult({ executionId, sessionId: handle.sessionId });
+            assert.equal(report.status, "completed");
+            assert.match(report.content, /"summary":\s*"moved east"/);
+          } else if (delivery !== "already hinted") {
+            assert.ok(content.includes(status === "unknown" ? "state is unknown" : evidence), content);
+          }
+          if (expectedHint === "none") {
+            assert.doesNotMatch(content, /promote_after_trial/);
+          } else {
+            const hint = {
+              exact: hintFor(executionId),
+              call: `To promote this completed candidate, call skill__manage({ op: "promote_after_trial", payload: { ref: ${JSON.stringify(ref)}, executionId: "${executionId}" } }).`,
+              compact: `Candidate trial completed. To promote it to an active release, call skill__manage with op "promote_after_trial", the root SkillRef from skill__result, and executionId "${executionId}".`,
+            }[expectedHint];
+            assert.ok(content.includes(hint), content);
+            assert.equal(content.match(/promote_after_trial/g)?.length, 1, content);
+            assert.match(content, /Read full report with skill__result/);
+          }
+          const exact = await registry.getExact(ref, context);
+          const published = root === "release" || root === "published during trial";
+          assert.equal(exact.releases.length, published ? 1 : 0);
+          assert.equal(exact.aggregateRevision, published ? 4 : root === "superseded during trial" ? 2 : 1);
+        } finally {
+          await handle.close();
+          await liveAdapter?.host.shutdown();
+        }
+      });
+    });
+  }
 
   it("wires startup skill-name fallback and surfaces session.repetition-facts after queued/execution failures without double-counting", async () => {
     await withRuntime(async (input) => {
