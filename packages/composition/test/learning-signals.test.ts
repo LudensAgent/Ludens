@@ -8,6 +8,7 @@ import {
   createFileLearningOpportunityStore,
   createInMemoryLearningOpportunityStore,
   createLearningSignalHub,
+  matchesLearningDependencies,
   LearningHubError,
   type EvidenceRef,
   type LearningDetector,
@@ -19,6 +20,7 @@ import {
   type LearningSignalKind,
   type LearningSeverity,
 } from "@ludens/composition/learning-signals";
+import { createUntriedCandidateDetector } from "@ludens/composition/skill-lifecycle";
 
 const START = Date.parse("2026-11-20T00:00:00.000Z");
 const MINUTE = 60_000;
@@ -100,6 +102,51 @@ async function expectCode(
 }
 
 describe("learning signal hub", () => {
+  it("matches exact opportunity refs covered by dependencies or lineage", async () => {
+    const ref = { namespace: "test", skillId: "observe", version: "1", contentHash: "sha256:" + "a".repeat(64) };
+    const extra = { ...ref, skillId: "recover" };
+    const hub = passiveBatchHub();
+    for (const kind of ["recurring_failure", "repeated_success_sequence"] as const) {
+      const [opportunity] = await hub.observe("matching", fact(START, [
+        { ...signal({ key: kind, kind, at: START }), relatedSkills: [ref] },
+      ]));
+      const scenarios = [
+        { label: "dependency superset", dependencies: [ref, extra], lineage: undefined, expected: true },
+        { label: "lineage only", dependencies: [], lineage: [ref], expected: true },
+        { label: "different content", dependencies: [{ ...ref, contentHash: "sha256:other" }], lineage: [extra], expected: false },
+        { label: "uncovered refs", dependencies: [], lineage: undefined, expected: false },
+      ];
+      for (const { label, dependencies, lineage, expected } of scenarios) {
+        assert.equal(matchesLearningDependencies(opportunity!, dependencies, lineage), expected, `${kind}: ${label}`);
+      }
+      assert.equal(matchesLearningDependencies({ ...opportunity!, relatedSkills: [] }, [ref]), false);
+      assert.equal(matchesLearningDependencies({ ...opportunity!, relatedSkills: [ref, extra] }, [ref], [extra]), true);
+      assert.equal(matchesLearningDependencies({ ...opportunity!, relatedSkills: [ref, extra] }, [ref]), false);
+      assert.equal(matchesLearningDependencies({ ...opportunity!, kind: "setback" }, [ref]), false);
+    }
+  });
+
+  it("passively redelivers the same untried candidate after the stepped Run milestones", async () => {
+    const hub = createLearningSignalHub({ clock: () => START });
+    hub.registerDetector({ id: "untried-candidate", create: createUntriedCandidateDetector });
+    const ref = { namespace: "test", skillId: "observe", version: "1", contentHash: "sha256:" + "a".repeat(64) };
+    const session = "untried";
+    await hub.observe(session, { source: "registry", at: START, data: {
+      kind: "candidate", ref, candidateRevision: 1, createdAt: new Date(START).toISOString(),
+      hasTrial: false, hasValidation: true, readyForTrial: true,
+    } });
+    const deliveries = [];
+    for (let run = 1; run <= 103; run += 1) {
+      const at = START + run * MINUTE;
+      await hub.observe(session, fact(at, { kind: "run_finished", runId: `run-${run}` }));
+      deliveries.push(...await hub.drainPassive(session, at));
+    }
+    assert.deepEqual(deliveries.map(({ delivery, opportunity }) => [
+      delivery, opportunity.facts.runsSinceCandidate, opportunity.deliveryCount, opportunity.occurrencesSinceDelivery,
+    ]), [["passive", 10, 1, 0], ["passive", 40, 2, 0], ["passive", 100, 3, 0]]);
+    assert.equal(new Set(deliveries.map(({ opportunity }) => opportunity.opportunityId)).size, 1);
+  });
+
   it("merges duplicate keys and caps evidence without losing the newest refs", async () => {
     const hub = createLearningSignalHub({
       clock: () => START,

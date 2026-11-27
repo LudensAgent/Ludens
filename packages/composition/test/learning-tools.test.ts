@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
 import { createSkillAuthorSubagent } from "@ludens/core/skill-management";
 import type { ModelProvider } from "@ludens/core/providers";
 import { validateGameSignal } from "@ludens/core/events";
@@ -442,6 +443,8 @@ it("surfaces matching validated and active skills without scheduling or executin
   const base = { namespace: "fixture", skillId: "measure", version: "1", contentHash: "sha256:" + "a".repeat(64) };
   const workflow = { ...base, skillId: "batch", contentHash: "sha256:" + "b".repeat(64) };
   const released = { ...base, skillId: "process", contentHash: "sha256:" + "c".repeat(64) };
+  const wrapper = { ...base, skillId: "wrapper", contentHash: "sha256:" + "d".repeat(64) };
+  const original = { ...base, skillId: "original", contentHash: "sha256:" + "e".repeat(64) };
   hub.registerDetector({
     id: "observed-error", subscribes: ["execution"],
     onFact: fact => [{ kind: "recurring_failure", key: String(fact.data), severity: "notable",
@@ -457,7 +460,10 @@ it("surfaces matching validated and active skills without scheduling or executin
       return { finishReason: "stop", content: "Observed.", metadata: { providerId: "author", model: "fake" } };
     } },
     managementTool: { ...opportunities, async handler() { throw new Error("unexpected management call"); } },
-    listOpenCandidates: async () => [{ ref: workflow, candidateRevision: 1, validationStatus: "passed", description: "Batch measurement" }],
+    listOpenCandidates: async () => [
+      { ref: workflow, candidateRevision: 1, validationStatus: "passed", description: "Batch measurement" },
+      { ref: wrapper, candidateRevision: 1, validationStatus: "passed", description: "Wrap batch" },
+    ],
     capabilityProvider: {
       id: "skills", kind: "capability", scope: "general",
       async search() {
@@ -468,10 +474,13 @@ it("surfaces matching validated and active skills without scheduling or executin
       },
       async read(request) {
         const active = request.ref.documentId === "release";
+        const isWrapper = request.ref.documentId === encodeSkillDocumentId(wrapper);
         return { ref: request.ref, references: [], truncated: false, entry: {
           id: "entry", type: "skill", source: "skill", content: "", createdAt: 0, freshness: "current", provenance: "source",
-          metadata: { skillKind: "derived", skillRef: active ? released : workflow,
-            dependencyRefs: active ? [base, workflow] : [base], release: active ? { status: "active" } : null,
+          metadata: { skillKind: "derived", skillRef: active ? released : isWrapper ? wrapper : workflow,
+            dependencyRefs: active ? [base, workflow] : isWrapper ? [workflow] : [base],
+            lineage: { sources: active ? [] : isWrapper ? [original] : [base] },
+            release: active ? { status: "active" } : null,
             candidate: active ? null : { status: "open", candidateRevision: 1 } },
         } };
       },
@@ -502,12 +511,16 @@ it("surfaces matching validated and active skills without scheduling or executin
   t.after(() => triage.dispose());
   assert.ok(triage.trigger([repeated!, { ...repeated!, kind: "repeated_success_sequence", opportunityId: "workflow-pattern",
     facts: { sequenceLength: 2, steps: "measure -> batch" }, relatedSkills: [base, workflow] },
+    { ...repeated!, opportunityId: "superset", relatedSkills: [workflow] },
+    { ...repeated!, opportunityId: "lineage", relatedSkills: [original] },
     { ...repeated!, opportunityId: "changed-ref", relatedSkills: [{ ...base, version: "2" }] }]));
   await finished;
   assert.deepEqual(jobCalls, []);
-  assert.equal(notes.length, 2);
+  assert.equal(notes.length, 4);
   assert.match(notes[0]!, /validated.*batch.*Batch measurement/);
   assert.match(notes[1]!, /active.*process/);
+  assert.match(notes[2]!, /active.*process/);
+  assert.match(notes[3]!, /validated.*wrapper/);
   assert.match(briefs[0]!, /changed-ref/);
   assert.equal((await hub.get("session-1", repeated!.opportunityId))?.snoozedUntil, "2026-11-20T06:00:00.000Z");
   await hub.observe("session-1", { source: "execution", at: START + 1, data: "missing-output" });

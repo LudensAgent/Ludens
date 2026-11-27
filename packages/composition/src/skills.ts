@@ -16,12 +16,14 @@ import {
   createSkillResolver,
 } from "@ludens/capabilities/resolution";
 import {
+  RegistryError,
   type LockedClosureValidator,
   type RegistryContext,
   type SkillRegistry,
 } from "@ludens/capabilities/registry";
+import { skillRefKey } from "@ludens/capabilities/registry/identity";
 import type { GameVersion, SkillRef } from "@ludens/capabilities/contracts";
-import type { ExecutionMaterialStore } from "@ludens/execution";
+import { resultRefFor, type ExecutionMaterialStore } from "@ludens/execution";
 import type {
   SkillAuthorJobRecord,
   SkillAuthorJobStore,
@@ -30,6 +32,7 @@ import type {
 } from "@ludens/core/skill-management";
 import {
   createSkillAuthorSubagent,
+  createSkillEvidenceRecorder,
   createSkillManagementTools,
   SKILL_MANAGE_TOOL_NAME,
 } from "@ludens/core/skill-management";
@@ -84,7 +87,7 @@ const SKILL_AUTHORING_GUIDE_CONTENT = [
   "## Lifecycle",
   "1. Use skill__author to derive, revise or merge a candidate and validate its exact revision. For direct authoring use skill__manage derive/revise followed by validate.",
   "2. Run skill__execute with the candidateRef and inputs matching its compact signature. Wait for the trial execution to finish.",
-  "3. To release it, explicitly call skill__manage with op promote_after_trial and payload {ref, executionId}. Separate record_trial and publish operations are also available.",
+  "3. To release it, explicitly call skill__manage with op promote_after_trial and payload {executionId}. Separate record_trial and publish operations are also available.",
   "",
   "Use ludens.skill-js for computations, array filtering/sorting, branching, settling waits or a read-only verify post-check. Use ludens.skill-ir for simple declarative compositions.",
   "Example JS artifact (substitute a discovered read-only dependency with matching contracts):",
@@ -310,6 +313,7 @@ export interface SkillLayer {
   readonly managementTools: readonly RegisteredTool[];
   readonly skillAuthor?: SkillAuthorSubagentHandle;
   readonly readerContext: RegistryContext;
+  readonly recordExecutionEvidence: (executionId: string, sessionId: string) => Promise<void>;
 }
 
 export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
@@ -354,6 +358,76 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
     async resolve(ref: { readonly id: string; readonly version: string }) {
       return contracts.get(`${ref.id}@${ref.version}`) ?? null;
     },
+  };
+  const resolveOutputContract = async (contract: ContractDefinition["ref"]) =>
+    (await contractResolver.resolve(contract))?.output ?? null;
+  const recorder = createSkillEvidenceRecorder({
+    registry: options.registry,
+    materialStore: options.materialStore,
+    resolveOutputContract,
+  });
+  const evidenceWrites = new Map<string, Promise<void>>();
+  const recordExecutionEvidence: SkillLayer["recordExecutionEvidence"] = async (executionId, sessionId) => {
+    const material = await options.materialStore.findByExecutionId(executionId);
+    if (material === null || material.sessionId !== sessionId) return;
+    const { status, root: ref } = material.report;
+    if (status !== "completed" && status !== "failed" && status !== "cancelled") return;
+    if (!options.namespaces.includes(ref.namespace)) return;
+
+    const identity = `${ref.namespace}/${ref.skillId}`;
+    const previous = evidenceWrites.get(identity);
+    const write = (previous?.catch(() => undefined) ?? Promise.resolve()).then(async () => {
+      let trialWriteAttempted = false;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          const view = await options.registry.getExact(ref, evidenceContext).catch(() => null);
+          if (view === null || view.definition.kind !== "derived") return;
+
+          const evidence = { executionId, sessionId, ref, expectedRevision: view.aggregateRevision };
+          const activeRelease = view.releases.find((release) => release.status === "active");
+          if (activeRelease !== undefined) {
+            // Promotion may have won the race with the trial write.
+            if (trialWriteAttempted) return;
+            const mutationId = `auto_usage:${executionId}`;
+            if (await options.registry.getMutation(mutationId, evidenceContext) === null) {
+              await recorder.recordUsage({ ...evidence, mutationId, releaseId: activeRelease.releaseId }, evidenceContext);
+            }
+            return;
+          }
+          if (
+            view.releases.length > 0 ||
+            view.lifecycle.filter((entry) => entry.objectType === "candidate").at(-1)?.toStatus !== "open"
+          ) return;
+
+          const candidates = await options.registry.listAuthorized(
+            { namespaces: [ref.namespace], includeCandidates: true },
+            readerContext,
+          );
+          const exactKey = skillRefKey(ref);
+          const head = candidates.find((item) => item.candidateRevision !== undefined && skillRefKey(item) === exactKey);
+          if (head?.candidateRevision === undefined) return;
+          const candidate = await options.registry.getCandidate(ref.namespace, ref.skillId, head.candidateRevision, readerContext);
+          if (candidate.status !== "open") return;
+
+          const resultRef = resultRefFor(material.materialRef);
+          for (const id of candidate.trialRecordIds) {
+            const record = await options.registry.getEvidenceRecord(id, readerContext);
+            if (record !== null && "trialId" in record && record.evidenceRefs.includes(resultRef)) return;
+          }
+          trialWriteAttempted = true;
+          await recorder.recordTrial({ ...evidence, mutationId: `auto_trial:${executionId}` }, evidenceContext);
+          return;
+        } catch (error) {
+          if (attempt === 3 || !(error instanceof RegistryError && error.code === "revision_conflict")) {
+            throw error;
+          }
+        }
+      }
+    }).finally(() => {
+      if (evidenceWrites.get(identity) === write) evidenceWrites.delete(identity);
+    });
+    evidenceWrites.set(identity, write);
+    await write;
   };
 
   const discovery = createSkillDiscovery({
@@ -466,10 +540,7 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
     },
     validator,
     materialStore: options.materialStore,
-    resolveOutputContract: async (contract) => {
-      const definition = await contractResolver.resolve(contract);
-      return definition?.output ?? null;
-    },
+    resolveOutputContract,
     contexts: {
       candidate: candidateContext,
       evidence: evidenceContext,
@@ -543,7 +614,7 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
       if (page.nextCursor === undefined) break;
       cursor = page.nextCursor;
     }
-    const heads = [...headByKey.values()].slice(0, 24);
+    const heads = [...headByKey.values()].slice(0, 64);
     const out: {
       readonly ref: SkillRef;
       readonly candidateRevision: number;
@@ -626,5 +697,6 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
         : [...managementTools, skillAuthor.tool],
     ...(skillAuthor === undefined ? {} : { skillAuthor }),
     readerContext,
+    recordExecutionEvidence,
   };
 }

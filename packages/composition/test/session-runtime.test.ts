@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -40,6 +41,7 @@ import type {
   SkillExecutionLifecycleEvent,
 } from "@ludens/execution";
 import type { ModelProvider } from "@ludens/core/providers";
+import { createInMemoryExecutionJournal } from "@ludens/core/execution";
 import type {
   ModelRequest,
   ModelResponse,
@@ -1435,7 +1437,8 @@ describe("createSessionRuntime", () => {
     ["candidate", "start and notice", "completed", "exact"],
     ["candidate", "already hinted", "completed", "exact"],
     ["long display name", "start", "completed", "call"],
-    ["long skill ID", "start", "completed", "compact"],
+    ["long execution ID", "start", "completed", "compact"],
+    ["execution ID exceeds hint budget", "start", "completed", "reference"],
     ["base", "start", "completed", "none"],
     ["release", "start", "completed", "none"],
     ["published during trial", "notice", "completed", "none"],
@@ -1446,6 +1449,7 @@ describe("createSessionRuntime", () => {
     ["candidate", "rejected start", "failed", "none"],
     ["candidate", "start error", "failed", "none"],
     ["candidate", "short wait", "failed", "none"],
+    ["candidate", "short wait", "cancelled", "none"],
     ["candidate", "notice", "cancelled", "none"],
     ["candidate", "start", "unknown", "none"],
   ] as const) {
@@ -1453,8 +1457,10 @@ describe("createSessionRuntime", () => {
       await withRuntime(async (input) => {
         const { registry } = input.stores;
         const base = await registerMoveStep(input.stores);
-        const skillId = root === "long skill ID" ? "trial_step".repeat(32)
-          : root === "long display name" ? "trial_step".repeat(10) : "grid.trial_step";
+        const skillId = root === "long display name" ? "trial_step".repeat(36) : "grid.trial_step";
+        // JSON escaping makes these valid execution IDs exceed the hint budget.
+        const executionIdOverride = root === "long execution ID" ? `exec_${'"'.repeat(195)}`
+          : root === "execution ID exceeds hint budget" ? `exec_${'"'.repeat(240)}` : undefined;
         const context = {
           actorId: "agent", source: "test", readableNamespaces: [base.namespace],
           permissions: [
@@ -1502,8 +1508,12 @@ describe("createSessionRuntime", () => {
           : { id: "run", name: "skill__execute", arguments: {
               skill: root === "base" ? base : ref, inputs: root === "base" ? { target: "east" } : {},
             } };
-        const hintFor = (id: string) =>
-          `Candidate trial completed for grid.trial_step@1.0.0. To promote it to an active release, call skill__manage({ op: "promote_after_trial", payload: { ref: ${JSON.stringify(ref)}, executionId: "${id}" } }).`;
+        const hintsFor = (id: string) => ({
+          exact: `Candidate trial completed for ${skillId}@1.0.0. To promote it to an active release, call skill__manage({ op: "promote_after_trial", payload: { executionId: ${JSON.stringify(id)} } }).`,
+          call: `To promote this completed candidate, call skill__manage({ op: "promote_after_trial", payload: { executionId: ${JSON.stringify(id)} } }).`,
+          compact: `Call skill__manage with op "promote_after_trial" and executionId ${JSON.stringify(id)}.`,
+          reference: 'Call skill__manage with op "promote_after_trial" and the executionId from this result.',
+        });
         const evidence = {
           completed: "Observed step.", failed: "Adapter reported failure.",
           cancelled: "Adapter confirmed cancellation.", unknown: "State unavailable.",
@@ -1527,30 +1537,40 @@ describe("createSessionRuntime", () => {
           liveAdapter = { host, leaseManager: createLeaseManager(host), baseImplementations };
         }
         let firstStatusRead = true;
+        let materialRefForStatus: string | undefined;
+        const statusOnlyTrial = delivery === "short wait" && (status === "failed" || status === "cancelled");
         const handle = await createSessionRuntime({
           ...input,
           ...liveAdapter,
+          ...(executionIdOverride !== undefined ? {
+            generateId: (prefix: string) => prefix === "exec" ? executionIdOverride : `${prefix}_${randomUUID()}`,
+          } : {}),
           shortActionWaitMs: delivery === "short wait" || delivery === "live trial" ? 3_000 : 0,
           stores: {
             ...input.stores,
+            ...(executionIdOverride !== undefined ? { journal: createInMemoryExecutionJournal() } : {}),
             l4: delivery === "live trial" ? input.stores.l4 : {
               ...input.stores.l4,
               subscribe(listener) {
                 events.on("lifecycle", listener);
                 return () => events.off("lifecycle", listener);
               },
-              async start({ executionId }) {
+              async start({ executionId, materialRef }) {
                 if (root === "unavailable registry") {
                   t.mock.method(registry, "getExact", async () => { throw new Error("registry unavailable"); }, { times: 1 });
                 }
                 if (delivery === "start error") throw new Error(summary);
                 if (delivery === "rejected start") return { kind: "rejected", executionId, code: "busy", reason: summary };
-                if (delivery === "already hinted") return { kind: "accepted", executionId, status, summary: hintFor(executionId) };
+                if (delivery === "already hinted") {
+                  const alreadyHinted = [evidence, ...Object.values(hintsFor(executionId))].join(" ");
+                  return { kind: "accepted", executionId, status, summary: alreadyHinted };
+                }
                 if (delivery === "notice" || delivery === "short wait") {
+                  materialRefForStatus = materialRef;
                   return { kind: "accepted", executionId, status: "running", summary: "Trial started." };
                 }
                 if (delivery === "start and notice") {
-                  const alreadyHinted = `Observed step. ${hintFor(executionId)}`;
+                  const alreadyHinted = `Observed step. ${hintsFor(executionId).call}`;
                   events.emit("lifecycle", {
                     executionId, eventId: "step-done", revision: 1, occurredAt: 1_000,
                     type: "completed", status: "completed", summary: "Observed step.", resultRefs: ["test:report"],
@@ -1564,6 +1584,18 @@ describe("createSessionRuntime", () => {
                 if (firstStatusRead) {
                   firstStatusRead = false;
                   return { executionId, status: "running", summary: "Trial in progress.", updatedAt: 1_000, completeness: "partial", resultRefs: [] };
+                }
+                if (statusOnlyTrial && materialRefForStatus !== undefined) {
+                  const { materialStore } = input.stores;
+                  const material = await materialStore.get(materialRefForStatus);
+                  assert.ok(material);
+                  await materialStore.update({
+                    ...material,
+                    executionId,
+                    version: material.version + 1,
+                    report: { ...material.report, executionId, status, completeness: "complete", endedAt: 1_000 },
+                  }, material.version);
+                  materialRefForStatus = undefined;
                 }
                 return { executionId, status, summary, updatedAt: 1_000, completeness: "complete", resultRefs: ["test:report"] };
               },
@@ -1609,25 +1641,37 @@ describe("createSessionRuntime", () => {
             const report = await input.stores.l4.readResult({ executionId, sessionId: handle.sessionId });
             assert.equal(report.status, "completed");
             assert.match(report.content, /"summary":\s*"moved east"/);
-          } else if (delivery !== "already hinted") {
+          } else {
             assert.ok(content.includes(status === "unknown" ? "state is unknown" : evidence), content);
           }
           if (expectedHint === "none") {
             assert.doesNotMatch(content, /promote_after_trial/);
           } else {
-            const hint = {
-              exact: hintFor(executionId),
-              call: `To promote this completed candidate, call skill__manage({ op: "promote_after_trial", payload: { ref: ${JSON.stringify(ref)}, executionId: "${executionId}" } }).`,
-              compact: `Candidate trial completed. To promote it to an active release, call skill__manage with op "promote_after_trial", the root SkillRef from skill__result, and executionId "${executionId}".`,
-            }[expectedHint];
+            const hints = hintsFor(executionId);
+            const hint = hints[expectedHint];
+            if (expectedHint !== "exact") assert.ok(hints.exact.length > 500);
+            if (expectedHint === "compact" || expectedHint === "reference") assert.ok(hints.call.length > 500);
+            if (expectedHint === "reference") assert.ok(hints.compact.length > 500);
+            assert.ok(hint.length <= 500);
             assert.ok(content.includes(hint), content);
             assert.equal(content.match(/promote_after_trial/g)?.length, 1, content);
             assert.match(content, /Read full report with skill__result/);
           }
+          await handle.flushSkillMetrics?.();
           const exact = await registry.getExact(ref, context);
           const published = root === "release" || root === "published during trial";
           assert.equal(exact.releases.length, published ? 1 : 0);
-          assert.equal(exact.aggregateRevision, published ? 4 : root === "superseded during trial" ? 2 : 1);
+          const recordedTrial = delivery === "live trial" || statusOnlyTrial;
+          assert.equal(exact.aggregateRevision, published ? 4 : recordedTrial || root === "superseded during trial" ? 2 : 1);
+          if (recordedTrial) {
+            const candidate = await registry.getCandidate(ref.namespace, ref.skillId, 1, context);
+            assert.equal(candidate.status, "open");
+            assert.equal(candidate.trialRecordIds.length, 1);
+            const trial = await registry.getEvidenceRecord(candidate.trialRecordIds[0]!, context);
+            assert.ok(trial !== null && "trialId" in trial);
+            const outcome = status === "completed" ? "observed" : status === "cancelled" ? "inconclusive" : "failed";
+            assert.equal(trial.outcome, outcome);
+          }
         } finally {
           await handle.close();
           await liveAdapter?.host.shutdown();

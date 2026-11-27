@@ -26,7 +26,7 @@ import {
   type RegisteredTool,
 } from "@ludens/core/tools";
 import type { ToolPackageInput } from "@ludens/core/tool-packages";
-import { matchesLearningDependencies } from "@ludens/composition/learning-signals";
+import { coveredLearningSkillRefs, matchesLearningDependencies } from "@ludens/composition/learning-signals";
 import type {
   EvidenceRef,
   LearningDeliverable,
@@ -403,7 +403,7 @@ export function learningContextSignals(
         ...facts,
         ...skills,
         matchingDerivedSkill ?? (opportunity.kind === "untried_candidate"
-          ? "Trial option: skill__execute with the exact candidateRef, then skill__manage(promote_after_trial) with ref and executionId."
+          ? "Trial option: skill__execute with the exact candidateRef, then skill__manage(promote_after_trial) with executionId."
           : opportunity.kind === "repeated_success_sequence"
           ? "Options: inspect (learning__opportunities read) / skill__sequence / skill__author / skill__manage"
           : "Options: inspect (learning__opportunities read) / skill__author / skill__manage / reflex__set"),
@@ -519,10 +519,15 @@ export function createLearningTriageSubagent(
             ]);
             active.signal.throwIfAborted();
             for (const opportunity of background) {
-              const match = coverage.find(skill => matchesLearningDependencies(opportunity, skill.dependencies));
+              const matches = coverage.filter((skill) =>
+                matchesLearningDependencies(opportunity, skill.dependencies, skill.lineageSources)
+              );
+              const match = matches.find((skill) =>
+                coveredLearningSkillRefs(skill.dependencies, skill.lineageSources).size === opportunity.relatedSkills.length
+              ) ?? matches.find((skill) => skill.status === "active") ?? matches[0];
               if (!match) continue;
               const { ref } = match;
-              const description = `${match.status} derived skill ${ref.namespace}/${ref.skillId}@${ref.version} has matching dependencies.${match.summary ? " " + match.summary : ""}`;
+              const description = `${match.status} derived skill ${ref.namespace}/${ref.skillId}@${ref.version} covers the observed skill references.${match.summary ? " " + match.summary : ""}`;
               matchingSkills.set(opportunity.opportunityId, description);
               const [signal] = learningContextSignals([{ delivery: "passive", opportunity, matchingDerivedSkill: description }], clock);
               options.onMainAgentSignal?.(signal);

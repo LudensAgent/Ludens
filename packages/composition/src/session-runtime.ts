@@ -268,7 +268,7 @@ export interface SessionRuntimeHandle {
   queuedExecutionResults?: {
     subscribe(listener: (event: StandingOrderResultEvent) => void): () => void;
   };
-  /** Flushes any pending operator-debug Skill metrics writes for this Session. */
+  /** Flushes pending Skill evidence and operator-debug metrics writes for this Session. */
   flushSkillMetrics?: () => Promise<void>;
   close(options?: { readonly timeoutMs?: number }): Promise<void>;
 }
@@ -1011,7 +1011,8 @@ export async function createSessionRuntime(
     string,
     { readonly runId?: string; readonly turnId?: string }
   >();
-  const pendingMetricReads = new Set<Promise<void>>();
+  const pendingMetricReads = new Map<string, Promise<void>>();
+  const recordedEvidenceExecutions = new Set<string>();
   const markMetricExecutionRecorded = (
     executionId: string,
     phase: "terminal" | "unknown" = "terminal"
@@ -1592,6 +1593,7 @@ export async function createSessionRuntime(
     terminal: T,
     ref: SkillRef
   ) => {
+    const evidence = recordTerminalExecution(terminal.executionId);
     // Publication or revision may have changed the exact candidate during the trial.
     const view = await input.stores.registry.getExact(ref, skills.readerContext).catch(() => null);
     if (
@@ -1600,14 +1602,19 @@ export async function createSessionRuntime(
     ) {
       return terminal;
     }
+    // Make trial evidence available before the Agent can act on the hint.
+    await evidence;
     const id = JSON.stringify(terminal.executionId);
-    const call = `skill__manage({ op: "promote_after_trial", payload: { ref: ${JSON.stringify(ref)}, executionId: ${id} } })`;
-    const hint = [
-      `Candidate trial completed for ${ref.skillId}@${ref.version}. To promote it to an active release, call ${call}.`,
-      `To promote this completed candidate, call ${call}.`,
-    ].find((text) => text.length <= TRIAL_SUMMARY_CHARS) ??
-      `Candidate trial completed. To promote it to an active release, call skill__manage with op "promote_after_trial", the root SkillRef from skill__result, and executionId ${id}.`;
-    const detail = terminal.summary.replaceAll(hint, "").trimEnd();
+    const call = `skill__manage({ op: "promote_after_trial", payload: { executionId: ${id} } })`;
+    const fullHint = `Candidate trial completed for ${ref.skillId}@${ref.version}. To promote it to an active release, call ${call}.`;
+    const shortCallHint = `To promote this completed candidate, call ${call}.`;
+    const compactHint = `Call skill__manage with op "promote_after_trial" and executionId ${id}.`;
+    const fallbackHint = 'Call skill__manage with op "promote_after_trial" and the executionId from this result.';
+    const hints = [fullHint, shortCallHint, compactHint];
+    const hint = hints.find((text) => text.length <= TRIAL_SUMMARY_CHARS) ?? fallbackHint;
+    const detail = [...hints, fallbackHint]
+      .reduce((summary, prior) => summary.replaceAll(prior, ""), terminal.summary)
+      .trimEnd();
     const available = TRIAL_SUMMARY_CHARS - hint.length - 1;
     if (available <= 0 || detail.length === 0) return { ...terminal, summary: hint };
     const prefix = detail.length <= available ? detail : `${detail.slice(0, available - 1).trimEnd()}…`;
@@ -1707,8 +1714,9 @@ export async function createSessionRuntime(
         return reply;
       }
       if (runningSkill?.executionId === executionId) runningSkill = undefined;
-      if (root !== undefined && reply.kind === "known") {
-        if (reply.snapshot.status === "completed") {
+      if (reply.kind === "known") {
+        recordTerminalExecution(executionId);
+        if (root !== undefined && reply.snapshot.status === "completed") {
           reply = { ...reply, snapshot: await withTrialHint(reply.snapshot, root) };
         }
         trialRoots.delete(executionId);
@@ -1971,23 +1979,38 @@ export async function createSessionRuntime(
         drained?: readonly ContextSignal[];
       }
     | undefined;
-  const recordTerminalExecution = (executionId: string): void => {
+  const recordTerminalExecution = (executionId: string): Promise<void> | undefined => {
     const metrics = input.skillMetrics;
-    if (
-      metrics === undefined ||
-      recordedMetricExecutions.get(executionId) === "terminal"
-    ) {
-      return;
-    }
-    const task = input.stores.materialStore
-      .findByExecutionId(executionId)
-      .then((material) => {
-        if (material === null || material.sessionId !== activeSessionIdForTail) {
+    const sessionId = activeSessionIdForTail;
+    if (sessionId === undefined) return;
+
+    const pending = pendingMetricReads.get(executionId);
+    const task = (pending ?? Promise.resolve())
+      .then(async () => {
+        if (
+          recordedEvidenceExecutions.has(executionId) &&
+          (metrics === undefined || recordedMetricExecutions.get(executionId) === "terminal")
+        ) return;
+        const material = await input.stores.materialStore.findByExecutionId(executionId);
+        if (material === null || material.sessionId !== sessionId) {
           return;
         }
+        const { status } = material.report;
+        if (
+          (status === "completed" || status === "failed" || status === "cancelled") &&
+          !recordedEvidenceExecutions.has(executionId)
+        ) {
+          await skills.recordExecutionEvidence(executionId, sessionId).then(() => {
+            if (recordedEvidenceExecutions.size >= 512) {
+              const oldest = recordedEvidenceExecutions.values().next().value!;
+              recordedEvidenceExecutions.delete(oldest);
+            }
+            recordedEvidenceExecutions.add(executionId);
+          }, () => undefined);
+        }
         const phase =
-          material.report.status === "unknown" ? "unknown" : "terminal";
-        if (!markMetricExecutionRecorded(executionId, phase)) {
+          status === "unknown" ? "unknown" : "terminal";
+        if (metrics === undefined || !markMetricExecutionRecorded(executionId, phase)) {
           return;
         }
         const queuedOrigin = queuedExecSource.get(executionId);
@@ -2005,11 +2028,12 @@ export async function createSessionRuntime(
             : { turnId: queuedOrigin.turnId }),
         });
       })
-      .catch(() => undefined);
-    pendingMetricReads.add(task);
-    void task.finally(() => {
-      pendingMetricReads.delete(task);
-    });
+      .catch(() => undefined)
+      .finally(() => {
+        if (pendingMetricReads.get(executionId) === task) pendingMetricReads.delete(executionId);
+      });
+    pendingMetricReads.set(executionId, task);
+    return task;
   };
   const runtimeOptions = {
     model: input.model,
@@ -2165,7 +2189,7 @@ export async function createSessionRuntime(
             out.push(signal);
           }
         }
-        out.push(...candidateReminders.splice(0));
+        out.push(...(inFlight === undefined ? candidateReminders.splice(0) : candidateReminders));
         return out;
       },
     },
@@ -2932,7 +2956,12 @@ export async function createSessionRuntime(
             learningTriageTools: {
               skillAuthorTool: skillAuthor.tool,
               capabilityListTool,
-              onMainAgentSignal: (signal: ContextSignal) => candidateReminders.push(signal),
+              onMainAgentSignal: (signal: ContextSignal) => {
+                const previous = candidateReminders.findIndex((entry) => entry.id === signal.id);
+                if (previous !== -1) candidateReminders.splice(previous, 1);
+                if (candidateReminders.length >= 8) candidateReminders.shift();
+                candidateReminders.push(signal);
+              },
               hasActiveAuthorJob: () =>
                 skillAuthor.readJobs(sessionId).some((job) => job.status === "running"),
             },
@@ -2966,7 +2995,7 @@ export async function createSessionRuntime(
       },
       flushSkillMetrics: async () => {
         if (pendingMetricReads.size > 0) {
-          await Promise.allSettled([...pendingMetricReads]);
+          await Promise.allSettled([...pendingMetricReads.values()]);
         }
         await input.skillMetrics?.flush().catch(() => undefined);
       },
@@ -2988,10 +3017,12 @@ export async function createSessionRuntime(
           activeExecMeta.clear();
           trialRoots.clear();
           if (pendingMetricReads.size > 0) {
-            await Promise.allSettled([...pendingMetricReads]);
+            await Promise.allSettled([...pendingMetricReads.values()]);
           }
           await input.skillMetrics?.flush().catch(() => undefined);
           recordedMetricExecutions.clear();
+          recordedEvidenceExecutions.clear();
+          candidateReminders.length = 0;
           queuedExecSource.clear();
           await observer.dispose();
         }
