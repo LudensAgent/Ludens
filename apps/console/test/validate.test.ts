@@ -321,4 +321,51 @@ describe("response validation", () => {
       })
     ).toThrow();
   });
+
+  it("parses optional Session-lifetime steh telemetry on session detail and rejects malformed fields", () => {
+    const parsed = parseSessionDetail({
+      ...sessionDetailSample,
+      steh: {
+        firstAtMs: 1_000,
+        latestSegmentStartAt: 121_000,
+        tailWindowStartAt: 241_000,
+        sealedWindows: [
+          {
+            endAt: 120_999,
+            actionsPerHour: 180,
+            eTokPerHour: 5_400_000,
+            eTokPerCall: 6_800,
+          },
+        ],
+        tailCalls: [{ at: 245_000, eTok: 6_400, operationId: "mcall_9" }],
+        tailActions: [{ at: 246_000, count: 1, operationId: "tb_9" }],
+      },
+    });
+    expect(parsed.steh).toEqual({
+      firstAtMs: 1_000,
+      latestSegmentStartAt: 121_000,
+      tailWindowStartAt: 241_000,
+      sealedWindows: [
+        {
+          endAt: 120_999,
+          actionsPerHour: 180,
+          eTokPerHour: 5_400_000,
+          eTokPerCall: 6_800,
+        },
+      ],
+      tailCalls: [{ at: 245_000, eTok: 6_400, operationId: "mcall_9" }],
+      tailActions: [{ at: 246_000, count: 1, operationId: "tb_9" }],
+    });
+
+    expect(() =>
+      parseSessionDetail({
+        ...sessionDetailSample,
+        steh: {
+          sealedWindows: [{ endAt: "bad", actionsPerHour: 0, eTokPerHour: 0, eTokPerCall: 0 }],
+          tailCalls: [],
+          tailActions: [],
+        },
+      })
+    ).toThrow(ResponseValidationError);
+  });
 });

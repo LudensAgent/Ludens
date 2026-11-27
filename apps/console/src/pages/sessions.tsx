@@ -51,6 +51,7 @@ import { SessionSkillMetricsPanel } from "@ludens/console/pages/session-skill-me
 import {
   MODE_LABELS,
   SOURCE_LABELS,
+  stehSummary,
   compactRunId,
   extractExecutionSummary,
   formatDuration,
@@ -575,6 +576,26 @@ export function SessionPage({
       : live.phase === undefined
         ? detail.data.state
         : { ...detail.data.state, phase: live.phase };
+  const persistedSteh = detail.data?.steh;
+  const steh = useMemo(
+    () =>
+      stehSummary({
+        modelCalls: live.modelCalls,
+        toolBatches: live.toolBatches,
+        executions,
+        pausedIntervals: state?.pausedIntervals,
+        offlineIntervals: state?.offlineIntervals,
+        persistedSteh,
+      }),
+    [
+      live.modelCalls,
+      live.toolBatches,
+      executions,
+      state?.pausedIntervals,
+      state?.offlineIntervals,
+      persistedSteh,
+    ]
+  );
   const phaseValue = state?.phase ?? "unknown";
   const phase = sessionPhase(phaseValue);
   const settingsEditable =
@@ -945,22 +966,30 @@ export function SessionPage({
             <div className="kpi-cell">
               <div className="kpi-cell-head">
                 <IconSparkles size={14} />
-                <span>本次观察输入 token</span>
+                <span>平均 / 瞬时 STEH</span>
               </div>
               <div className="kpi-cell-val">
                 <strong className="mono">
-                  {tokens.observedInput.toLocaleString("zh-CN")}
+                  {steh.averageMegaETokPerHour === undefined
+                    ? "—"
+                    : `${steh.averageMegaETokPerHour.toFixed(2)} M/h`}
                 </strong>
-                {tokens.cacheKnown && tokens.hitRate !== undefined && (
-                  <span className="delta-pill" data-tone="positive">
-                    命中 {(tokens.hitRate * 100).toFixed(1)}%
+                {steh.instantaneousMegaETokPerHour !== undefined && (
+                  <span
+                    className="delta-pill"
+                    data-tone={steh.confidence === "standard" ? "positive" : "info"}
+                  >
+                    瞬时 {steh.instantaneousMegaETokPerHour.toFixed(2)} M/h
                   </span>
                 )}
               </div>
               <small className="kpi-cell-sub">
+                {steh.available
+                  ? `启动至今 ${steh.activeWindows} 活跃窗 (${steh.confidence === "standard" ? "正式" : "收敛中"})`
+                  : `本次观察输入 ${tokens.observedInput.toLocaleString("zh-CN")}`}
                 {tokens.cacheKnown && tokens.hitRate !== undefined
-                  ? `缓存命中 ${(tokens.hitRate * 100).toFixed(1)}%`
-                  : "缓存命中率未知"}
+                  ? ` · 命中 ${(tokens.hitRate * 100).toFixed(1)}%`
+                  : ""}
                 {" · "}
                 <a className={styles.inline} href={tabHref("llm")}>
                   <span>LLM 追踪</span>
@@ -1302,6 +1331,7 @@ export function SessionPage({
           maxTokensPerHour={detail.data?.limits?.maxTokensPerHour}
           executions={executions}
           state={state}
+          persistedSteh={persistedSteh}
         />
       ) : (
         <TimelineTab state={state} />

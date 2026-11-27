@@ -7,6 +7,7 @@
 
 import type { EventHub } from "@ludens/control-plane/event-hub";
 import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
+import type { SessionStehStore } from "@ludens/control-plane/steh-telemetry";
 import type { SessionObserver } from "@ludens/composition/session-runtime";
 import type { SessionObserverEvent } from "@ludens/composition/session-runtime";
 
@@ -17,6 +18,7 @@ export interface SessionStateFact {
 
 export interface SessionEventProjectorOptions {
   readonly hub: EventHub;
+  readonly steh?: SessionStehStore;
   readonly adapterHealth?: (
     sessionKey: string
   ) =>
@@ -26,7 +28,11 @@ export interface SessionEventProjectorOptions {
 }
 
 export interface SessionEventProjector {
-  observe(sessionKey: string, observer: SessionObserver): void;
+  observe(
+    sessionKey: string,
+    observer: SessionObserver,
+    options?: { readonly coreSessionId?: string }
+  ): void;
   /** Removes the subscription for a runtime that has stopped. */
   detach(sessionKey: string): void;
   publishState(
@@ -79,7 +85,16 @@ export function createSessionEventProjector(
     { readonly observer: SessionObserver; readonly unsubscribe: () => void }
   >();
 
-  const project = (sessionKey: string, event: SessionObserverEvent): void => {
+  const project = (
+    sessionKey: string,
+    event: SessionObserverEvent,
+    coreSessionId?: string
+  ): void => {
+    options.steh?.recordObserverEvent({
+      sessionKey,
+      ...(coreSessionId === undefined ? {} : { coreSessionId }),
+      event,
+    });
     const payload = recordOf(event.payload);
     const correlation = correlationOf(event);
     if (event.kind.startsWith("execution:")) {
@@ -210,7 +225,7 @@ export function createSessionEventProjector(
   };
 
   return {
-    observe(sessionKey, observer) {
+    observe(sessionKey, observer, observeOptions) {
       const current = observed.get(sessionKey);
       if (current?.observer === observer) {
         return;
@@ -218,6 +233,7 @@ export function createSessionEventProjector(
       // A stopped/restarted Session gets a fresh runtime and observer. Replace
       // the old subscription instead of keeping a dead one forever.
       current?.unsubscribe();
+      const coreSessionId = observeOptions?.coreSessionId;
       // The runtime starts ingesting the first observation while it is being
       // assembled, before this control plane can attach. Replay its retained
       // history once; live events arriving during the replay are buffered and
@@ -233,7 +249,7 @@ export function createSessionEventProjector(
           }
           lastSequence = event.sequence;
         }
-        project(sessionKey, event);
+        project(sessionKey, event, coreSessionId);
       };
       const unsubscribe = observer.subscribe((event) => {
         if (replaying) {

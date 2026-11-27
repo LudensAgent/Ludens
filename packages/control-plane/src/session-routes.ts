@@ -44,11 +44,16 @@ import {
   resolveSessionVoxelDbPath,
   VoxelMapReaderError,
 } from "@ludens/control-plane/voxel-map-reader";
+import {
+  createSessionStehStore,
+  type SessionStehStore,
+} from "@ludens/control-plane/steh-telemetry";
 
 export interface SessionRoutesOptions {
   readonly service: SessionService;
   readonly driver: SessionDriver;
   readonly supervisor?: SessionSupervisor;
+  readonly steh?: SessionStehStore;
   /** Shared per-Session lifecycle lock so routes and supervision never race. */
   readonly serialize?: <T>(
     sessionKey: string,
@@ -154,6 +159,9 @@ export function createSessionRoutes(
 ): readonly ControlRoute[] {
   const { service, driver, supervisor, stores, catalog, dataDir } = options;
   const clock = options.clock ?? Date.now;
+  const stehStore =
+    options.steh ??
+    (dataDir.trim().length > 0 ? createSessionStehStore({ dataDir }) : undefined);
   const lifecycleLocks = new Map<string, Promise<unknown>>();
   const skillViews = new Map<string, { stamp: string; result: HttpResult }>();
 
@@ -402,6 +410,17 @@ export function createSessionRoutes(
         const externalSignalsStatus =
           (await service.externalSignalsStatus?.(sessionKey)) ?? null;
         const affectStatus = spec?.affect?.enabled ? await service.affectStatus(sessionKey) : null;
+        const steh =
+          stehStore === undefined
+            ? undefined
+            : await stehStore.readSummary({
+                sessionKey,
+                ...(state.coreSessionId === undefined
+                  ? {}
+                  : { coreSessionId: state.coreSessionId }),
+                pausedIntervals: state.pausedIntervals,
+                offlineIntervals: state.offlineIntervals,
+              });
         const rawSupervision = supervisor?.status(sessionKey) ?? null;
         const supervision =
           rawSupervision !== null
@@ -455,6 +474,7 @@ export function createSessionRoutes(
               ? {}
               : { externalSignalsStatus }),
             ...(supervision === null ? {} : { supervision }),
+            ...(steh === undefined || steh.firstAtMs === undefined ? {} : { steh }),
           },
         };
       },
@@ -511,6 +531,7 @@ export function createSessionRoutes(
           // The service validates phase/live state first; a refused delete
           // must not stop the Driver or detach observers as a side effect.
           await service.deleteSession(sessionKey);
+          stehStore?.clear(sessionKey);
           supervisor?.disarm(sessionKey);
           await driver.stop(sessionKey).catch(() => undefined);
           await Promise.resolve(

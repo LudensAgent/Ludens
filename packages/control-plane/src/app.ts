@@ -80,6 +80,7 @@ import {
 } from "@ludens/control-plane/providers";
 import { createSessionEventProjector } from "@ludens/control-plane/session-events";
 import { createSessionRoutes } from "@ludens/control-plane/session-routes";
+import { createSessionStehStore } from "@ludens/control-plane/steh-telemetry";
 import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
 import { createRunEventProjector } from "@ludens/control-plane/run-events";
 import { createStreamRoutes } from "@ludens/control-plane/stream-routes";
@@ -363,8 +364,10 @@ export async function createControlPlaneApp(
       wakeups,
       clock,
     });
+    const steh = createSessionStehStore({ dataDir: options.config.dataDir });
     const projector = createSessionEventProjector({
       hub: events,
+      steh,
       adapterHealth: (sessionKey) => sessions.adapterHealth(sessionKey),
     });
     const attachSession = async (sessionKey: string): Promise<void> => {
@@ -375,7 +378,9 @@ export async function createControlPlaneApp(
         // console can never observe.
         throw new Error(`session ${sessionKey} has no runtime observer`);
       }
-      projector.observe(sessionKey, port.observer);
+      projector.observe(sessionKey, port.observer, {
+        coreSessionId: port.sessionId,
+      });
     };
     const runEvents = createRunEventProjector({
       hub: events,
@@ -539,6 +544,7 @@ export async function createControlPlaneApp(
         service: sessions,
         driver,
         supervisor,
+        steh,
         serialize: serializeSession,
         stores,
         catalog,
