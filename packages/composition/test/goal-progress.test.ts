@@ -94,6 +94,34 @@ describe("computeOnlineElapsedMs", () => {
 });
 
 describe("createGoalProgressTracker", () => {
+  it("reports stagnation at run 16 and every six active runs thereafter, with a configurable threshold", () => {
+    const ws = workspace();
+    for (const { label, options, signalRuns } of [
+      { label: "defaults", options: {}, signalRuns: [16, 22] },
+      { label: "threshold override", options: { stagnationRunsThreshold: 3 }, signalRuns: [3, 9] },
+    ]) {
+      const tracker = createGoalProgressTracker({ sessionKey: label, ...options });
+      assert.equal(tracker.signal(0), undefined, label);
+      for (let run = 1; run <= signalRuns[1]; run++) {
+        const at = run * 1_000;
+        tracker.recordRun({ workspace: ws, hasToolCalls: true, at });
+        const signal = tracker.signal(at);
+        const context = `${label}, run ${run}`;
+        assert.equal(signal !== undefined, signalRuns.includes(run), context);
+        if (signal !== undefined) {
+          const facts = JSON.parse(signal.summary);
+          assert.equal(facts.fact, "goal_progress_stagnation", context);
+          assert.equal(facts.runsSinceLastProgress, run, context);
+          assert.equal(
+            facts.note,
+            "Factual progress report only; the runtime never changes your goal or strategy. Long-range exploration or multi-stage work can legitimately span many runs before a checklist item completes.",
+            context
+          );
+        }
+      }
+    }
+  });
+
   it("keeps the stage ledger without stagnation or escalation after its checklist ends", () => {
     for (const terminal of ["done", "dropped"] as const) {
       const tracker = createGoalProgressTracker({

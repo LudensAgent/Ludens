@@ -514,6 +514,20 @@ function createObserver(): {
 
 const REPETITION_WINDOW_SIZE = 12;
 const REPETITION_MIN_SAMPLES = 6;
+const BOUNDED_BUDGET_STOP_REASONS = new Set([
+  "edit_budget_exhausted",
+  "budget_exhausted",
+  "maxSegments",
+  "maxActions",
+  "maxWallTimeMs",
+  "time_limit",
+  "maxFrontierProbes",
+  "maxSearchRuns",
+  "maxSearchNodes",
+  "maxSearchEdges",
+  "maxSections",
+  "maxVerifications",
+]);
 const AMBIGUOUS_SKILL_KEY = Symbol("ambiguous_skill_key");
 
 function skillRefIdentityKey(ref: SkillRef): string {
@@ -612,18 +626,14 @@ function extractGenericTargetKey(inputs: unknown): string | undefined {
 }
 
 function extractFailureReasonCode(summary: string): string {
-  const colonIdx = summary.indexOf(":");
-  if (colonIdx > 0 && colonIdx <= 40) {
-    const prefix = summary.slice(0, colonIdx).trim();
-    if (/^[a-z][a-z0-9_.-]{1,39}$/.test(prefix)) {
-      return prefix;
-    }
+  const detail = summary.replace(/^Skill execution \S* failed:\s*/, "").trimStart();
+  const prefix = /^([a-z][\w.-]{1,39}?)(?:\s*:|\.(?=\s|$)|$)/.exec(detail)?.[1];
+  // L4 uses operation_failed when the adapter supplies only a diagnostic summary.
+  if (prefix !== undefined && prefix !== "operation_failed") {
+    return prefix;
   }
-  const stopMatch = /stop=([a-z][a-z0-9_.-]{1,39})/.exec(summary);
-  if (stopMatch?.[1] !== undefined) {
-    return stopMatch[1];
-  }
-  return "failed";
+  const stop = /\bstop=([a-z][\w.-]{0,38}\w)\b/.exec(detail)?.[1];
+  return stop ?? prefix ?? "failed";
 }
 
 const TRAILING_OBSERVATION_EPOCH_RE = /:\d{10,}$/;
@@ -694,6 +704,11 @@ export interface ExecutionRepetitionSample {
   readonly at: number;
 }
 
+function isHardFailureSample(entry: ExecutionRepetitionSample): boolean {
+  if (entry.status !== "failed") return entry.status === "unknown";
+  return entry.reason === undefined || !BOUNDED_BUDGET_STOP_REASONS.has(entry.reason);
+}
+
 /**
  * Game-agnostic sliding-window tracker that surfaces purely factual repetition
  * and failure-burst counts into `<runtime_context>` when recent executions
@@ -717,13 +732,9 @@ export function createExecutionRepetitionTracker(
       if (samples.length < REPETITION_MIN_SAMPLES) {
         return undefined;
       }
-      const recent10 = samples.slice(-10);
-      const failureCount10 = recent10.filter(
-        (entry) => entry.status === "failed" || entry.status === "unknown"
-      ).length;
+      const recentFailures = samples.slice(-10).filter(isHardFailureSample);
       const failurePairs = new Map<string, number>();
-      for (const entry of recent10) {
-        if (entry.status !== "failed" && entry.status !== "unknown") continue;
+      for (const entry of recentFailures) {
         const key = `${entry.skillId}:${entry.reason ?? entry.status}`;
         failurePairs.set(key, (failurePairs.get(key) ?? 0) + 1);
       }
@@ -731,7 +742,7 @@ export function createExecutionRepetitionTracker(
       const skillCounts = new Map<string, number>();
       let totalFailures = 0;
       for (const entry of samples) {
-        if (entry.status === "failed" || entry.status === "unknown") {
+        if (isHardFailureSample(entry)) {
           totalFailures += 1;
         }
         skillCounts.set(entry.skillId, (skillCounts.get(entry.skillId) ?? 0) + 1);
@@ -752,7 +763,7 @@ export function createExecutionRepetitionTracker(
         (totalFailures >= 5 || (totalFailures >= 3 && maxSameTarget >= 2));
       if (
         maxSameFailure < 3 &&
-        failureCount10 < 5 &&
+        recentFailures.length < 5 &&
         maxSameTarget < 3 &&
         !lowDiversityLoop
       ) {
@@ -1526,14 +1537,19 @@ export async function createSessionRuntime(
     const meta = activeExecMeta.get(executionId);
     if (meta === undefined) return;
     activeExecMeta.delete(executionId);
-    repetitionTracker.record({
-      skillId: meta.skillId,
-      ...(meta.targetKey === undefined ? {} : { targetKey: meta.targetKey }),
+    const sample = {
+      ...meta,
       status,
       ...(failureReason === undefined ? {} : { reason: failureReason }),
       at,
+    };
+    repetitionTracker.record(sample);
+    input.onExecutionOutcome?.({
+      skillId: meta.skillId,
+      status: status === "failed" && !isHardFailureSample(sample) ? "budget_stopped" : status,
+      at,
+      repetitionDetected: repetitionTracker.signal(at) !== undefined,
     });
-    input.onExecutionOutcome?.({ skillId: meta.skillId, status, at, repetitionDetected: repetitionTracker.signal(at) !== undefined });
   };
   const executionPort: typeof rawExecutionPort = {
     binding: rawExecutionPort.binding,
