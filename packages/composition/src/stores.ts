@@ -29,8 +29,7 @@ import type {
   WorldFreshnessPolicy,
   WorldModelProvider,
 } from "@ludens/cognitive-resources/world";
-import { createWorldModelProvider } from "@ludens/cognitive-resources/world";
-import { createSqliteWorldStore } from "@ludens/cognitive-resources/world-sqlite";
+import { createWorkerSqliteWorldModelProvider } from "@ludens/cognitive-resources/world-sqlite";
 import {
   createSkillRegistry,
   type LockedClosureValidator,
@@ -483,7 +482,11 @@ export async function createDeploymentStores(
       string,
       Promise<{ readonly provider: MemoryProvider; readonly owned: boolean }>
     >();
-    const worldProviders = new Map<string, WorldModelProvider>();
+    const worldProviders = new Map<string, {
+      readonly provider: ReturnType<typeof createWorkerSqliteWorldModelProvider>;
+      readonly closeStep: CloseStep;
+    }>();
+    const worldCloseSteps = new Set<CloseStep>();
     const closeOrder: string[] = [];
     let closed = false;
     let closedComplete = false;
@@ -513,15 +516,9 @@ export async function createDeploymentStores(
           },
         });
       }
-      for (const worldKey of [...worldProviders.keys()].sort()) {
-        const provider = worldProviders.get(worldKey)!;
-        steps.push({
-          name: `world:${worldKey}`,
-          close: async () => {
-            await provider.close?.();
-          },
-        });
-      }
+      steps.push(...[...worldCloseSteps].sort((left, right) =>
+        left.name < right.name ? -1 : left.name > right.name ? 1 : 0
+      ));
       for (const [key, entry] of [...memoryProviders.entries()].sort(
         ([left], [right]) => left.localeCompare(right)
       )) {
@@ -633,14 +630,19 @@ export async function createDeploymentStores(
         assertNoCaseCollision(worldsDir, key, "worldKey", ".sqlite");
         rememberSegment(worldsDir, key, "worldKey");
         const existing = worldProviders.get(key);
-        if (existing !== undefined) {
-          return existing;
+        if (existing !== undefined && !existing.provider.hasFailed) {
+          return existing.provider;
         }
-        const store = createSqliteWorldStore({
+        if (existing !== undefined) {
+          void existing.closeStep.close().then(
+            () => worldCloseSteps.delete(existing.closeStep),
+            () => {
+              // Deployment shutdown still owns the failed closer.
+            }
+          );
+        }
+        const provider = createWorkerSqliteWorldModelProvider({
           filePath: join(worldsDir, `${key}.sqlite`),
-        });
-        const provider = createWorldModelProvider({
-          store,
           clock: options?.clock ?? clock,
           ...(options?.trustedSourceIds === undefined
             ? {}
@@ -649,7 +651,9 @@ export async function createDeploymentStores(
             ? {}
             : { freshnessPolicy: options.freshnessPolicy }),
         });
-        worldProviders.set(key, provider);
+        const closeStep = { name: `world:${key}`, close: () => provider.close() };
+        worldProviders.set(key, { provider, closeStep });
+        worldCloseSteps.add(closeStep);
         return provider;
       },
       async close() {

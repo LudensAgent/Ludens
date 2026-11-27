@@ -98,7 +98,7 @@ import {
 import { worldObservationSemanticHash } from "@ludens/cognitive-resources/world/acceptance";
 import { applyWorldStoreSchema } from "@ludens/cognitive-resources/world/sqlite/schema";
 
-const DEFAULT_PROVIDER_ID = "world:sqlite";
+export const DEFAULT_SQLITE_WORLD_PROVIDER_ID = "world:sqlite";
 const DEFAULT_MAX_TRANSACTION_DURATION_MS = 15_000;
 const BUSY_TIMEOUT_MS = 5_000;
 
@@ -1167,6 +1167,8 @@ function isConstraintError(error: unknown): boolean {
 export interface SqliteWorldStoreOptions {
   readonly filePath: string;
   readonly providerId?: string;
+  /** Override SQLite's automatic WAL checkpoint threshold. Zero disables it. */
+  readonly walAutoCheckpointPages?: number;
 
   /**
    * Maximum accepted duration of one write transaction. The checkpoint runs
@@ -1178,7 +1180,27 @@ export interface SqliteWorldStoreOptions {
 export function createSqliteWorldStore(
   options: SqliteWorldStoreOptions,
 ): WorldStore {
-  const providerId = options.providerId ?? DEFAULT_PROVIDER_ID;
+  return openSqliteWorldStore(options).store;
+}
+
+export function openSqliteWorldStore(
+  options: SqliteWorldStoreOptions,
+  beforeCommit?: () => void,
+) {
+  const providerId = options.providerId ?? DEFAULT_SQLITE_WORLD_PROVIDER_ID;
+  const { walAutoCheckpointPages } = options;
+  if (
+    walAutoCheckpointPages !== undefined &&
+    (!Number.isInteger(walAutoCheckpointPages) ||
+      walAutoCheckpointPages < 0 ||
+      walAutoCheckpointPages > 2_147_483_647)
+  ) {
+    throw new DomainProviderError(
+      "invalid_input",
+      "walAutoCheckpointPages must be a nonnegative 32-bit integer",
+      { details: { field: "walAutoCheckpointPages" } },
+    );
+  }
   const maxTransactionDurationMs =
     options.maxTransactionDurationMs ??
     DEFAULT_MAX_TRANSACTION_DURATION_MS;
@@ -1200,6 +1222,9 @@ export function createSqliteWorldStore(
     database.exec("PRAGMA journal_mode = WAL");
     database.exec("PRAGMA synchronous = NORMAL");
     database.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    if (walAutoCheckpointPages !== undefined) {
+      database.exec(`PRAGMA wal_autocheckpoint = ${walAutoCheckpointPages}`);
+    }
     applyWorldStoreSchema(database, providerId);
     statements = createPreparedStatements(database);
   } catch (error) {
@@ -1216,7 +1241,7 @@ export function createSqliteWorldStore(
   let tail: Promise<void> = Promise.resolve();
   let closePromise: Promise<void> | undefined;
 
-  return {
+  const store: WorldStore = {
     providerId,
 
     async health(): Promise<ProviderHealth> {
@@ -1261,6 +1286,7 @@ export function createSqliteWorldStore(
               },
             );
           }
+          beforeCommit?.();
           database.exec("COMMIT");
           return result;
         } catch (error) {
@@ -1296,6 +1322,13 @@ export function createSqliteWorldStore(
         })();
       }
       return closePromise;
+    },
+  };
+  return {
+    store,
+    checkpointWal() {
+      const result = database.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+      return result?.log === result?.checkpointed;
     },
   };
 }

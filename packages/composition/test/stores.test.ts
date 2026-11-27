@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { rmdirSync } from "node:fs";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -186,18 +187,40 @@ describe("createDeploymentStores", () => {
         profileId: "p",
         worldKey: "w",
       });
-      stores.openWorldProvider("w");
-      for (const path of [
-        ["deployment"],
-        ["deployment", "knowledge.sqlite"],
-        ["profiles", "p", "memory", "shared.sqlite"],
-        ["profiles", "p", "memory", "world", "w.sqlite"],
-        ["deployment", "worlds", "w.sqlite"],
-        ["sessions"],
-      ]) {
-        await access(join(dir, ...path));
+      try {
+        const world = stores.openWorldProvider("w");
+        assert.deepEqual(await world.health(), { status: "healthy" });
+        for (const path of [
+          ["deployment"],
+          ["deployment", "knowledge.sqlite"],
+          ["profiles", "p", "memory", "shared.sqlite"],
+          ["profiles", "p", "memory", "world", "w.sqlite"],
+          ["deployment", "worlds", "w.sqlite"],
+          ["sessions"],
+        ]) {
+          await access(join(dir, ...path));
+        }
+      } finally {
+        await stores.close();
       }
-      await stores.close();
+    });
+  });
+
+  it("can reopen a world after its SQLite provider fails to start", async () => {
+    await withTempDir(async (dir) => {
+      const stores = await createDeploymentStores({ dataDir: dir });
+      try {
+        const path = join(dir, "deployment", "worlds", "w.sqlite");
+        await mkdir(path, { recursive: true });
+        const failed = stores.openWorldProvider("w");
+        assert.equal((await failed.health()).status, "unavailable");
+        rmdirSync(path);
+        const reopened = stores.openWorldProvider("w");
+        assert.notEqual(reopened, failed);
+        assert.deepEqual(await reopened.health(), { status: "healthy" });
+      } finally {
+        await stores.close();
+      }
     });
   });
 
