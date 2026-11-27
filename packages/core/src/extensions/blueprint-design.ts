@@ -961,33 +961,24 @@ const BLUEPRINT_DESIGN_PARAMETERS: Record<string, unknown> = {
     operation: {
       type: "string",
       enum: ["design", "status", "list_jobs"],
-      description:
-        'Operation to perform (defaults to "design"). Use "status" with jobId or blueprintId to inspect an existing or recently failed/disconnected design subagent without launching a duplicate request, or "list_jobs" to inspect recent subagent jobs.',
     },
     jobId: {
       type: "string",
       minLength: 1,
       maxLength: 120,
-      description: 'Specific design job id for operation:"status".',
     },
     blueprintId: {
       type: "string",
       minLength: 1,
       maxLength: 80,
-      description:
-        'Stable identifier for the blueprint to design (operation:"design") or query latest job for (operation:"status").',
     },
     intent: {
       type: "string",
       minLength: 1,
       maxLength: 1_000,
-      description:
-        'Required for operation:"design": clear description of what you want designed (function, layout, scale, or maintenance goal).',
     },
     siteBounds: {
       type: "object",
-      description:
-        "Required for operation:\"design\": integer 3D bounding box { min, max } for the candidate build site (volume <= 32768, supporting up to 16x16+ multi-story builds). Every designed cell must fall inside these bounds.",
       properties: {
         min: {
           type: "object",
@@ -1017,20 +1008,14 @@ const BLUEPRINT_DESIGN_PARAMETERS: Record<string, unknown> = {
       type: "array",
       maxItems: 32,
       items: { type: "string", minLength: 1, maxLength: 80 },
-      description:
-        "Optional list of materials/tools currently available or intended for this build.",
     },
     constraints: {
       type: "array",
       maxItems: 16,
       items: { type: "string", minLength: 1, maxLength: 240 },
-      description:
-        "Optional design constraints you want the architect subagent to satisfy.",
     },
     actorPosition: {
       type: "object",
-      description:
-        "Optional current actor position {x,y,z} for vantage and distance context.",
       properties: {
         x: { type: "number" },
         y: { type: "number" },
@@ -1179,7 +1164,7 @@ export function createBlueprintDesignTool(
   return {
     name: BLUEPRINT_TOOL_NAMES.design,
     description:
-      'Invoke an isolated L5 spatial blueprint-design subagent (operation:"design", default) with read-only observed site terrain and game-adapter architectural rules to generate a validated 3D blueprint and ordered, resumable construction route; or inspect tracked subagent jobs via operation:"status" (by jobId or blueprintId) / operation:"list_jobs" to check running, completed, failed, cancelled, or disconnected state without submitting duplicate requests. Never executes actions or mutates the world.',
+      "design (default) requires blueprintId, intent and inclusive siteBounds (volume <=32768). An isolated subagent uses site observations, adapter rules, availableMaterials (materials/tools), constraints and actorPosition to save a validated blueprint and resumable phases. status reads a job by jobId, latest for blueprintId, or latest overall. list_jobs lists recent jobs.",
     parameters: BLUEPRINT_DESIGN_PARAMETERS,
     category: "cognition",
     executionMode: "immediate",

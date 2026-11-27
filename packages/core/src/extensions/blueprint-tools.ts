@@ -18,6 +18,7 @@ import {
   failureResult,
   isRecord,
 } from "@ludens/core/extensions/l5-tool-support.ts";
+import { validateToolArguments } from "@ludens/core/tools/validation.ts";
 import { errorMessage } from "@ludens/core/protocol/errors.ts";
 import type {
   RegisteredTool,
@@ -942,51 +943,6 @@ function computeDistance(
   return Math.round(Math.hypot(dx, dy, dz) * 100) / 100;
 }
 
-const COORD_SCHEMA: Record<string, unknown> = {
-  type: "object",
-  properties: {
-    x: { type: "integer" },
-    y: { type: "integer" },
-    z: { type: "integer" },
-  },
-  required: ["x", "y", "z"],
-  additionalProperties: false,
-};
-
-const SHAPE_SCHEMA: Record<string, unknown> = {
-  type: "object",
-  description:
-    "Optional declarative 3D voxel geometry for operation:\"define\" (alternative to enumerating cells[] manually). Expands deterministically into exact integer cells.",
-  properties: {
-    kind: { type: "string", enum: ["hollow_frame", "box"] },
-    origin: COORD_SCHEMA,
-    plane: {
-      type: "string",
-      enum: ["xy", "zy", "xz"],
-      description:
-        "For hollow_frame: xy (spans +x width, +y height at fixed z), zy (spans +z width, +y height at fixed x), or xz (horizontal, spans +x width, +z depth at fixed y).",
-    },
-    interiorWidth: { type: "integer", minimum: 1, maximum: 21 },
-    interiorHeight: { type: "integer", minimum: 1, maximum: 21 },
-    material: { type: "string", minLength: 1, maxLength: 80 },
-    omitCorners: {
-      type: "boolean",
-      description:
-        "For hollow_frame: when true, omits the 4 outer corner cells (e.g. interior 2x3 with omitCorners:true produces exactly 10 solid frame cells + 6 required-empty interior cells).",
-    },
-    includeInteriorEmpty: {
-      type: "boolean",
-      description:
-        "For hollow_frame (default true) or hollow box (default true): marks interior cells as expect:\"empty\".",
-    },
-    min: COORD_SCHEMA,
-    max: COORD_SCHEMA,
-    hollow: { type: "boolean" },
-  },
-  required: ["kind", "material"],
-  additionalProperties: false,
-};
-
 function expandShapeToCells(raw: unknown): readonly SpatialBlueprintCell[] {
   if (!isRecord(raw)) {
     throw new BlueprintInputError("shape must be an object");
@@ -1164,221 +1120,102 @@ function readObservedRegion(
   return map;
 }
 
-const BLUEPRINT_PLAN_PARAMETERS: Record<string, unknown> = {
-  type: "object",
-  properties: {
+// The dispatcher validates its JSON Schema subset inline. The model can share
+// named coordinate/observation types and read a single type for related fields.
+function planParameters(compact: boolean): Record<string, unknown> {
+  type Schema = Record<string, unknown>;
+  const integer = { type: "integer" };
+  const number = { type: "number" };
+  const string = { type: "string" };
+  const boolean = { type: "boolean" };
+  const array = (items: Schema) => ({ type: "array", items });
+  const strings = array(string);
+  const reference = (pointer: string, schema: Schema) => compact ? { $ref: pointer } : schema;
+  const stringList = reference("#/$defs/strings", strings);
+  const object = (fields: Record<string, Schema>, required: string[], open = false) => {
+    const properties: Record<string, Schema> = {};
+    const patternProperties: Record<string, Schema> = {};
+    for (const [names, schema] of Object.entries(fields)) {
+      if (compact && names.includes("|")) {
+        patternProperties[`^(${names})$`] = schema;
+      } else {
+        for (const name of names.split("|")) properties[name] = schema;
+      }
+    }
+    const grouped = Object.keys(patternProperties).length > 0;
+    return {
+      type: "object",
+      properties,
+      ...(grouped ? { patternProperties } : {}),
+      ...(required.length ? { required } : {}),
+      ...(open || compact ? {} : { additionalProperties: false }),
+    };
+  };
+  const point = (type: Schema) => object({ x: type, y: type, z: type }, ["x", "y", "z"]);
+  const cell = point(integer);
+  const xyz = reference("#/$defs/xyz", cell);
+  const position = point(number);
+  const observed = array(object({
+    "x|y|z": integer,
+    position: xyz,
+    "actual|label|block": { type: ["string", "null"] },
+    empty: boolean,
+    status: compact ? string : { type: "string", maxLength: 40 },
+  }, [], true));
+  const shape = object({
+    kind: { type: "string", enum: ["hollow_frame", "box"] },
+    material: string,
+    "origin|min|max": xyz,
+    plane: { type: "string", enum: ["xy", "zy", "xz"] },
+    "interiorWidth|interiorHeight": integer,
+    "omitCorners|includeInteriorEmpty|hollow": boolean,
+  }, ["kind", "material"]);
+  const parameters = object({
     operation: {
       type: "string",
-      enum: [
-        "define",
-        "reconcile",
-        "next_batch",
-        "get_phase",
-        "get",
-        "list",
-        "delete",
-        "pause",
-        "resume",
-        "abandon",
-      ],
+      enum: ["define", "reconcile", "next_batch", "get_phase", "get", "list", "delete", "pause", "resume", "abandon"],
     },
-    blueprintId: { type: "string", minLength: 1, maxLength: 80 },
-    phaseId: {
-      type: "string",
-      minLength: 1,
-      maxLength: 64,
-      description:
-        'Optional construction phase id for operation:"get_phase", operation:"next_batch", or scoped operation:"reconcile".',
-    },
-    sliceY: {
-      type: "integer",
-      description: 'Optional Y-layer filter for scoped operation:"reconcile" or operation:"next_batch".',
-    },
-    offset: {
-      type: "integer",
-      minimum: 0,
-      description: 'Pagination offset for operation:"get_phase" (default 0).',
-    },
-    limit: {
-      type: "integer",
-      minimum: 1,
-      maximum: 64,
-      description: 'Pagination limit for operation:"get_phase" (default 24, max 64).',
-    },
-    maxCells: {
-      type: "integer",
-      minimum: 1,
-      maximum: 16,
-      description:
-        'Max actionable cells to return for operation:"next_batch" (default 8, max 16) so large builds execute smoothly in small reachable batches without context bloat.',
-    },
-    title: { type: "string", minLength: 1, maxLength: 160 },
-    note: { type: "string", minLength: 1, maxLength: 500 },
-    reason: {
-      type: "string",
-      minLength: 1,
-      maxLength: 300,
-      description: "Optional factual reason for operation:\"pause\" or operation:\"abandon\".",
-    },
-    route: {
-      type: "object",
-      description:
-        "Optional ordered construction route for operation:\"define\" (phases with phaseId, title, dependsOn[], cells[], optional suggestedVantage/note; plus optional prerequisites[] and warnings[]).",
-      properties: {
-        phases: {
-          type: "array",
-          minItems: 1,
-          maxItems: MAX_ROUTE_PHASES,
-          items: {
-            type: "object",
-            properties: {
-              phaseId: { type: "string", minLength: 1, maxLength: 64 },
-              title: { type: "string", minLength: 1, maxLength: 120 },
-              goal: { type: "string", minLength: 1, maxLength: 300 },
-              dependsOn: {
-                type: "array",
-                maxItems: MAX_ROUTE_PHASES,
-                items: { type: "string", minLength: 1, maxLength: 64 },
-              },
-              cells: {
-                type: "array",
-                minItems: 1,
-                maxItems: MAX_BLUEPRINT_CELLS,
-                items: COORD_SCHEMA,
-              },
-              suggestedVantage: COORD_SCHEMA,
-              note: { type: "string", minLength: 1, maxLength: 300 },
-            },
-            required: ["phaseId", "title", "cells"],
-            additionalProperties: false,
-          },
-        },
-        prerequisites: {
-          type: "array",
-          maxItems: 24,
-          items: { type: "string", minLength: 1, maxLength: 200 },
-        },
-        warnings: {
-          type: "array",
-          maxItems: 24,
-          items: { type: "string", minLength: 1, maxLength: 300 },
-        },
-      },
-      required: ["phases"],
-      additionalProperties: false,
-    },
-    shape: SHAPE_SCHEMA,
-    cells: {
-      type: "array",
-      minItems: 1,
-      maxItems: MAX_BLUEPRINT_CELLS,
-      description:
-        "Unique target cells (provide either shape or cells for operation:\"define\"). Use expect:\"empty\" for required-empty interior/opening cells and a material name for solid targets.",
-      items: {
-        type: "object",
-        properties: {
-          x: { type: "integer" },
-          y: { type: "integer" },
-          z: { type: "integer" },
-          expect: { type: "string", minLength: 1, maxLength: 80 },
-        },
-        required: ["x", "y", "z", "expect"],
-        additionalProperties: false,
-      },
-    },
-    observed: {
-      type: "array",
-      maxItems: MAX_OBSERVED_CELLS,
-      description:
-        "Observed world cells for define, resume, reconcile, or next_batch (either {x,y,z,actual,empty?,status?} or {position:{x,y,z},actual|label|block,empty?,status?}). Omit both observation inputs to use available spatial memory.",
-      items: {
-        type: "object",
-        properties: {
-          x: { type: "integer" },
-          y: { type: "integer" },
-          z: { type: "integer" },
-          position: COORD_SCHEMA,
-          actual: { type: ["string", "null"] },
-          label: { type: ["string", "null"] },
-          block: { type: ["string", "null"] },
-          empty: { type: "boolean" },
-          status: { type: "string", maxLength: 40 },
-        },
-        additionalProperties: true,
-      },
-    },
-    observedRegion: {
-      type: "object",
-      description:
-        "Compact alternative to observed[]. Declare an inspected bounding box { min, max } where every cell is observed-empty except listed solidCells and occludedCells. Include observed supporting surfaces when known.",
-      properties: {
-        min: COORD_SCHEMA,
-        max: COORD_SCHEMA,
-        solidCells: {
-          type: "array",
-          maxItems: MAX_OBSERVED_CELLS,
-          items: {
-            type: "object",
-            properties: {
-              x: { type: "integer" },
-              y: { type: "integer" },
-              z: { type: "integer" },
-              position: COORD_SCHEMA,
-              actual: { type: ["string", "null"] },
-              label: { type: ["string", "null"] },
-              block: { type: ["string", "null"] },
-              empty: { type: "boolean" },
-              status: { type: "string", maxLength: 40 },
-            },
-            additionalProperties: true,
-          },
-        },
-        occludedCells: {
-          type: "array",
-          maxItems: MAX_OBSERVED_CELLS,
-          items: COORD_SCHEMA,
-        },
-      },
-      required: ["min", "max"],
-      additionalProperties: false,
-    },
-    emptyLabels: {
-      type: "array",
-      maxItems: 16,
-      items: { type: "string", minLength: 1, maxLength: 80 },
-      description:
-        "Optional labels treated as empty during reconcile in addition to \"empty\" and entry.empty===true.",
-    },
-    actorPosition: {
-      type: "object",
-      description:
-        "Reference 3D origin used to compute Euclidean distance to each cell center (x+0.5, y+0.5, z+0.5) and optional withinReach.",
-      properties: {
-        x: { type: "number" },
-        y: { type: "number" },
-        z: { type: "number" },
-      },
-      required: ["x", "y", "z"],
-      additionalProperties: false,
-    },
-    actorEyePosition: {
-      type: "object",
-      description:
-        "Optional 3D eye/camera origin used to evaluate half-space face visibility for observed support faces (e.g. an upward support face at y=support.y+1 is only visible when eye.y > support.y+1).",
-      properties: {
-        x: { type: "number" },
-        y: { type: "number" },
-        z: { type: "number" },
-      },
-      required: ["x", "y", "z"],
-      additionalProperties: false,
-    },
-    reachLimit: { type: "number", minimum: 0.5, maximum: 64 },
-    maxItems: { type: "integer", minimum: 1, maximum: MAX_RECONCILE_ITEMS },
-  },
-  required: ["operation"],
-  additionalProperties: false,
-};
+    blueprintId: string,
+    phaseId: string,
+    sliceY: integer,
+    offset: integer,
+    limit: integer,
+    maxCells: integer,
+    title: string,
+    note: string,
+    reason: string,
+    route: object({
+      phases: array(object({
+        "phaseId|title|goal|note": string,
+        dependsOn: stringList,
+        cells: compact ? array(xyz) : { ...array(xyz), minItems: 1, maxItems: MAX_BLUEPRINT_CELLS },
+        suggestedVantage: xyz,
+      }, ["phaseId", "title", "cells"])),
+      prerequisites: stringList,
+      warnings: stringList,
+    }, ["phases"]),
+    // P0 ignores patternProperties. Defer the closed shape's field checks
+    // to the expanded schema used by the dispatcher's validateArguments hook.
+    shape: compact ? { allOf: [shape] } : shape,
+    cells: array(object({ "x|y|z": integer, expect: string }, ["x", "y", "z", "expect"])),
+    observed,
+    observedRegion: object({
+      min: xyz,
+      max: xyz,
+      solidCells: reference("#/properties/observed", observed),
+      occludedCells: array(xyz),
+    }, ["min", "max"]),
+    emptyLabels: stringList,
+    actorPosition: position,
+    actorEyePosition: reference("#/properties/actorPosition", position),
+    reachLimit: number,
+    maxItems: integer,
+  }, ["operation"]);
+  return compact ? { ...parameters, $defs: { xyz: cell, strings } } : parameters;
+}
+
+const BLUEPRINT_PLAN_PARAMETERS = planParameters(true);
+const BLUEPRINT_DISPATCH_PARAMETERS = planParameters(false);
 
 type OrthogonalFace = "up" | "down" | "east" | "west" | "south" | "north";
 
@@ -2274,8 +2111,9 @@ export function createBlueprintTools(
   const tool: RegisteredTool = {
     name: BLUEPRINT_TOOL_NAMES.plan,
     description:
-      'Fast, single-call local 3D placement and build-route calculator (no subagent). Use operation:"define" with a hollow_frame (omitCorners), box, or explicit cells. From supplied observations or observed spatial memory it immediately returns readyNow {support, face} (visibility checked with actorEyePosition), needsVantage eye-height and reach conditions, ordered waitingOnBlueprint build waves, corner/scaffold temporarySupportCandidates, and materialProgress placed/remaining. Saves session targets and progress without changing the world or queuing actions.',
+      'Fast, single-call local 3D placement (no subagent); blueprintId except list. define: title+cells(material/"empty") or shape(hollow_frame:origin,plane,interiorWidth/Height,omitCorners?,includeInteriorEmpty?; box:min,max,hollow?), route(phases,dependsOn),note. reconcile: phaseId/sliceY,observed/observedRegion(unlisted=empty),emptyLabels,maxItems. next_batch: actorPosition/actorEyePosition,reachLimit,maxCells. get_phase: phaseId,offset/limit. get/list: inspect. pause/resume/abandon(reason); delete.',
     parameters: BLUEPRINT_PLAN_PARAMETERS,
+    validateArguments: (args) => validateToolArguments(BLUEPRINT_DISPATCH_PARAMETERS, args),
     category: "cognition",
     executionMode: "immediate",
     sideEffect: "session",

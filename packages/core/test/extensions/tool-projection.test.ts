@@ -852,3 +852,37 @@ test("preferredSkillIdentifier chooses shortest unambiguous readable identifier,
   const afterOrder = store.recentSkillMappings(10).map((m) => m.skillHandle);
   assert.deepEqual(afterOrder, beforeOrder);
 });
+
+test("skill listings bound readable previews and preserve candidate discovery and pagination", () => {
+  const handles = createToolHandleStore();
+  const items = Array.from({ length: 7 }, (_, index) => {
+    const name = `scan.${index}`;
+    return {
+      id: name, name, ownerId: "skills",
+      description: (index === 0 ? "[candidate / untried — trial via skill__execute then promote_after_trial] " : "") +
+        "Inspect the selected area. " + "More details about this capability. ".repeat(10),
+      kind: "skill" as const, availability: "unknown" as const,
+      version: "2", tags: index === 0 ? ["derived"] : [],
+      signature: `${name}(area: string)`,
+      usage: { type: "tool" as const, executionToolName: "skill__execute" },
+      skillRef: { ...SAMPLE_SKILL_REF, skillId: name, version: "2" },
+      documentRef: { providerId: "skills", documentId: name, version: "2" },
+    };
+  });
+  const page = projectCapabilityPage({ items, truncated: true, nextCursor: "ccur_page2" }, handles);
+  const chars = JSON.stringify(page).length;
+  assert.ok(chars <= 2000, `seven-skill projection is ${chars} characters`);
+  assert.equal(page.truncated, true);
+  assert.equal(handles.resolveCursor(String(page.nextCursor)), "ccur_page2");
+  assert.deepEqual(page.usage, { type: "tool", executionToolName: "skill__execute" });
+  const rows = page.items as Array<Record<string, unknown>>;
+  assert.equal(rows.length, items.length);
+  rows.forEach((row, index) => {
+    assert.deepEqual(handles.resolveSkillRef(String(row.skill)), items[index]!.skillRef);
+    assert.deepEqual(handles.resolveDocumentRef(String(row.ref)), items[index]!.documentRef);
+    assert.equal(row.signature, items[index]!.signature);
+    assert.match(String(row.description), /Inspect the selected area/);
+  });
+  assert.match(String(rows[0]?.description), /candidate \/ untried.*promote_after_trial/);
+  assert.deepEqual(rows[0]?.tags, ["derived"]);
+});

@@ -840,7 +840,13 @@ export function projectCapabilityPage(
       }
     }
   }
+  const firstUsage = page.items[0]?.usage;
+  const sharedUsage = firstUsage?.type === "tool" && page.items.length > 1 &&
+    page.items.every(({ usage }) =>
+      usage.type === "tool" && usage.executionToolName === firstUsage.executionToolName)
+    ? firstUsage : undefined;
   return {
+    ...(sharedUsage === undefined ? {} : { usage: sharedUsage }),
     items: page.items.map((item) => {
       const ref =
         item.documentRef === undefined
@@ -850,9 +856,22 @@ export function projectCapabilityPage(
         item.skillRef === undefined
           ? undefined
           : handles.preferredSkillIdentifier(item.skillRef);
+      let description = item.description;
+      if (ref !== undefined) {
+        const line = description.replace(/\s+/gu, " ").trim();
+        // Candidate trial instructions precede the skill's own description.
+        const prefix = line.match(/^\[candidate \/ [^\]]+\]\s*/u)?.[0] ?? "";
+        const detail = line.slice(prefix.length);
+        const preview = Array.from(detail).slice(0, 95).join("");
+        description = line;
+        if (preview !== detail) {
+          const sentence = preview.match(/^.*?[.!?](?=\s)/u)?.[0];
+          description = prefix + (sentence ?? `${preview.replace(/\s+\S*$/u, "")}…`);
+        }
+      }
       return {
         name: item.name,
-        description: item.description,
+        description,
         ...(item.signature === undefined ? {} : { signature: item.signature }),
         kind: item.kind,
         availability: item.availability,
@@ -862,7 +881,7 @@ export function projectCapabilityPage(
           : { tags: [...item.tags] }),
         ...(ref === undefined ? {} : { ref }),
         ...(skill === undefined ? {} : { skill }),
-        usage: item.usage,
+        ...(sharedUsage === undefined ? { usage: item.usage } : {}),
         ...(item.unavailableReason === undefined
           ? {}
           : { unavailableReason: item.unavailableReason }),

@@ -14,6 +14,8 @@ import {
   type SpatialBlueprintRecord,
 } from "@ludens/core/extensions/blueprint-tools.ts";
 import type { ToolCallContext, ToolHandlerResult } from "@ludens/core/tools/types.ts";
+import { createToolDispatcher, createToolRegistry } from "@ludens/core/tools";
+import { toolCall } from "../tools/helpers.ts";
 
 const CTX: ToolCallContext = {
   sessionId: "ses_bp" as ToolCallContext["sessionId"],
@@ -47,6 +49,51 @@ function parseBody<T>(result: ToolHandlerResult): T {
 }
 
 describe("blueprint__plan", () => {
+  it("exposes all operations and inputs within the prefix budget", () => {
+    const { tool } = toolWithClock();
+    const properties = tool.parameters.properties as Record<string, { enum?: string[] }>;
+    assert.deepEqual(properties.operation?.enum, [
+      "define", "reconcile", "next_batch", "get_phase", "get", "list", "delete", "pause", "resume", "abandon",
+    ]);
+    assert.deepEqual(tool.parameters.required, ["operation"]);
+    assert.deepEqual(Object.keys(properties).sort(), [
+      "operation", "blueprintId", "phaseId", "sliceY", "offset", "limit", "maxCells", "title",
+      "note", "reason", "route", "shape", "cells", "observed", "observedRegion", "emptyLabels",
+      "actorPosition", "actorEyePosition", "reachLimit", "maxItems",
+    ].sort());
+    const chars = JSON.stringify(tool).length;
+    assert.ok(chars <= 3200, `tool definition is ${chars} characters`);
+  });
+
+  it("dispatches compact geometry and reports invalid nested parameters even on read operations", async () => {
+    const { tool } = toolWithClock();
+    const registry = createToolRegistry();
+    registry.register(tool);
+    const dispatcher = createToolDispatcher({ registry, accessPolicy: { check: async () => ({ allowed: true }) } });
+    const origin = { x: 2, y: 3, z: 4 };
+    const [defined] = await dispatcher.dispatch([toolCall("define", tool.name, {
+      operation: "define", blueprintId: "sample", title: "single cell",
+      shape: { kind: "box", material: "panel", min: origin, max: origin },
+      route: { phases: [{ phaseId: "p", title: "target", cells: [origin] }] },
+      observedRegion: { min: origin, max: origin, solidCells: [], occludedCells: [] },
+      actorEyePosition: { x: 1.5, y: 4, z: 4 },
+    })], CTX);
+    assert.equal(defined?.status, "completed", defined?.content);
+    for (const [extra, path] of [
+      [{ shape: { kind: "box", material: "panel", hollow: 1 } }, "/shape/hollow"],
+      [{ shape: { kind: "box", material: "panel", extra: true } }, "/shape/extra"],
+      [{ actorEyePosition: { x: 1, y: 2 } }, "/actorEyePosition/z"],
+      [{ actorPosition: { ...origin, x: "2" } }, "/actorPosition/x"],
+      [{ route: { phases: [], warnings: "unknown" } }, "/route/warnings"],
+      [{ observed: [0] }, "/observed/0"],
+      [{ observedRegion: { min: origin } }, "/observedRegion/max"],
+    ] as const) {
+      const [result] = await dispatcher.dispatch([toolCall("invalid", tool.name, { operation: "list", ...extra })], CTX);
+      assert.equal(result?.metadata?.errorCode, "invalid_arguments", path);
+      assert.ok(result?.content.includes(path), `${path}: ${result?.content}`);
+    }
+  });
+
   it("declares session sideEffect, enforces session binding, abort signal, and invalid_arguments errorCode", async () => {
     const { tool } = toolWithClock();
     assert.equal(tool.name, BLUEPRINT_TOOL_NAMES.plan);
