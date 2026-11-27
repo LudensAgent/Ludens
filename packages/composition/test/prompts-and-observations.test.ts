@@ -47,6 +47,11 @@ test("stage guidance is stable and affect guidance follows the session switch", 
     assert.match(system, /context__agenda/);
     assert.match(system, /parentWorkspaceId/);
     assert.match(system, /one bounded horizon:'stage' at a time/i);
+    assert.match(system, /running executions notify you automatically on completion/i);
+    assert.match(system, /end the turn or stage a follow-up with skill__queue_next/i);
+    assert.match(system, /session__schedule_wakeup only when no execution is running/i);
+    assert.match(system, /when closing a stage.*completed milestones.*reusable route or location anchors.*parent project/i);
+    assert.match(system, /update or drop obsolete context__agenda items as appropriate/i);
     assert.match(system, /inspect the failure facts and try a concrete adjustment before abandoning/i);
     assert.equal(system.includes("stage_review"), affect?.enabled === true);
     assert.equal(system.includes("stay with the active stage unless a real blocker"), affect?.enabled === true);

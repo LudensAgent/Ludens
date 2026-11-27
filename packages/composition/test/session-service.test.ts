@@ -572,12 +572,12 @@ describe("SessionService", () => {
     });
   }
 
-  it("links and releases agenda items through stage create, suspend, select, and close", async (t) => {
-    const fx = await fixture();
-    t.after(() => fx.cleanup());
+  async function startAgendaSession(fx: Fixture) {
     let nextCall: NonNullable<ModelResponse["toolCalls"]>[number] | undefined;
+    let response: ModelRequest | undefined;
     fx.setModel(() => ({
-      id: "agenda-probe", async generate() {
+      id: "agenda-probe", async generate(request) {
+        response = request;
         const call = nextCall;
         nextCall = undefined;
         return call ? { finishReason: "tool_calls", toolCalls: [call], metadata: { providerId: "fake", model: "fast" } } : stopResponse();
@@ -590,9 +590,19 @@ describe("SessionService", () => {
     assert.ok(port);
     let seq = 0;
     const call = async (name: string, args: Record<string, unknown>) => {
-      nextCall = { id: "op-" + ++seq, name, arguments: args };
+      const id = "op-" + ++seq;
+      nextCall = { id, name, arguments: args };
       await port.runtime.run({ trigger: { type: "user_input", content: "Update the plan" } });
+      const receipt = response?.messages.find(message => message.toolCallId === id);
+      assert.equal(receipt?.metadata?.toolResultStatus, "completed", receipt?.content ?? id);
     };
+    return { call, port };
+  }
+
+  it("links and releases agenda items through stage create, suspend, select, and close", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    const { call, port } = await startAgendaSession(fx);
     await call("context__agenda", { operation: "add", text: "Study history" });
     const [item] = await fx.service.agenda("session-1");
     assert.ok(item);
@@ -615,6 +625,124 @@ describe("SessionService", () => {
     assert.equal((await fx.service.agenda("session-1"))[0]?.attempts, 2);
     await call("context__workspace", { operation: "close", workspaceId: stage.workspaceId, expectedRevision: resumed!.revision });
     assert.equal((await fx.service.agenda("session-1"))[0]?.status, "open");
+  });
+
+  it("keeps the completed agenda item done when the next stage starts", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    const { call } = await startAgendaSession(fx);
+    await call("context__agenda", { operation: "add", items: [{ text: "Read records" }, { text: "Visit archive" }] });
+    const items = await fx.service.agenda("session-1");
+    const first = items.find(item => item.text === "Read records");
+    const next = items.find(item => item.text === "Visit archive");
+    assert.ok(first && next);
+    await call("context__workspace", { operation: "create", horizon: "stage", goal: first.text,
+      agendaItemId: first.id, checklist: ["Read records", "Read duplicate"] });
+    const stage = await fx.service.workspace("session-1");
+    assert.ok(stage?.checklist);
+    await call("context__workspace", { operation: "close", workspaceId: stage.workspaceId,
+      expectedRevision: stage.revision, summary: "x".repeat(100) + " extra", revisionReason: "Duplicate record",
+      checklistOps: [{ op: "mark_done", id: stage.checklist[0].id }, { op: "drop", id: stage.checklist[1].id }] });
+    const completed = (await fx.service.agenda("session-1")).find(item => item.id === first.id);
+    assert.equal(completed?.status, "done");
+    assert.equal(completed.note, "x".repeat(100));
+    await call("context__workspace", { operation: "create", horizon: "stage", goal: next.text, agendaItemId: next.id });
+    const after = await fx.service.agenda("session-1");
+    assert.equal(after.find(item => item.id === first.id)?.status, "done");
+    assert.equal(after.find(item => item.id === next.id)?.status, "active");
+  });
+
+  const done = { op: "mark_done", id: "chk_1" };
+  for (const example of [
+    { label: "already finished before a lifecycle-only close", checklist: ["Read"], beforeClose: [done], close: {}, status: "done" },
+    { label: "finished with an empty summary", checklist: ["Read"], close: { summary: "", checklistOps: [done] }, status: "done" },
+    { label: "finished with a blank summary", checklist: ["Read"], close: { summary: "  ", checklistOps: [done] }, status: "done" },
+    { label: "no checklist", checklist: [], close: { summary: "Abandoned" }, status: "open" },
+    { label: "every item dropped", checklist: ["Read"], close: { revisionReason: "Duplicate",
+      checklistOps: [{ op: "drop", id: "chk_1" }] }, status: "open" },
+    { label: "one item still blocked", checklist: ["Read", "Compare"],
+      close: { checklistOps: [done, { op: "mark_blocked", id: "chk_2" }] }, status: "open" },
+  ]) {
+    it("reconciles the agenda on stage close with " + example.label, async (t) => {
+      const fx = await fixture();
+      t.after(() => fx.cleanup());
+      const { call } = await startAgendaSession(fx);
+      await call("context__agenda", { operation: "add", text: "Review records", note: "Original note" });
+      const [item] = await fx.service.agenda("session-1");
+      await call("context__workspace", { operation: "create", horizon: "stage", goal: item.text,
+        agendaItemId: item.id, checklist: example.checklist });
+      const stage = await fx.service.workspace("session-1");
+      assert.ok(stage);
+      assert.equal((await fx.service.agenda("session-1"))[0].workspaceId, stage.workspaceId);
+      if (example.beforeClose) {
+        await call("context__workspace", { operation: "update", workspaceId: stage.workspaceId,
+          expectedRevision: stage.revision, checklistOps: example.beforeClose });
+      }
+      const current = await fx.service.workspace("session-1");
+      assert.ok(current);
+      await call("context__workspace", { operation: "close", workspaceId: current.workspaceId,
+        expectedRevision: current.revision, ...example.close });
+      const [closed] = await fx.service.agenda("session-1");
+      assert.equal(closed.status, example.status);
+      assert.equal(closed.workspaceId, undefined);
+      assert.equal(closed.note, "Original note");
+    });
+  }
+
+  it("rebinds, releases and reactivates the linked agenda through workspace updates", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    const { call } = await startAgendaSession(fx);
+    await call("context__agenda", { operation: "add", items: [{ text: "Read" }, { text: "Compare" }] });
+    const items = await fx.service.agenda("session-1");
+    const first = items.find(item => item.text === "Read");
+    const second = items.find(item => item.text === "Compare");
+    assert.ok(first && second);
+    await call("context__workspace", { operation: "create", horizon: "stage", goal: "Study records", agendaItemId: first.id });
+    const stage = await fx.service.workspace("session-1");
+    assert.ok(stage);
+    let revision = stage.revision;
+    const update = (fields: Record<string, unknown>) => call("context__workspace", {
+      operation: "update", workspaceId: stage.workspaceId, expectedRevision: revision++, ...fields,
+    });
+    await update({ agendaItemId: second.id });
+    const rebound = await fx.service.agenda("session-1");
+    assert.equal(rebound.find(item => item.id === first.id)?.status, "open");
+    assert.equal(rebound.find(item => item.id === second.id)?.workspaceId, stage.workspaceId);
+    await update({ agendaItemId: second.id });
+    assert.equal((await fx.service.agenda("session-1", { status: "active" }))[0]?.attempts, 1);
+    await update({ lifecycle: "suspended", switchReason: "Waiting for records" });
+    assert.equal((await fx.service.agenda("session-1")).find(item => item.id === second.id)?.status, "open");
+    await update({ lifecycle: "open" });
+    const [resumed] = await fx.service.agenda("session-1", { status: "active" });
+    assert.equal(resumed.id, second.id);
+    assert.equal(resumed.workspaceId, stage.workspaceId);
+    assert.equal(resumed.attempts, 2);
+  });
+
+  it("preserves reassigned or explicitly dropped agenda items when linked stages close", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    const { call } = await startAgendaSession(fx);
+    await call("context__agenda", { operation: "add", text: "Review records" });
+    const [item] = await fx.service.agenda("session-1");
+    const stageInput = { operation: "create", horizon: "stage", agendaItemId: item.id, checklist: ["Read"] };
+    await call("context__workspace", { ...stageInput, goal: "Review original" });
+    const original = await fx.service.workspace("session-1");
+    assert.ok(original);
+    await call("context__workspace", { operation: "update", workspaceId: original.workspaceId,
+      expectedRevision: original.revision, checklistOps: [done] });
+    await call("context__workspace", { ...stageInput, goal: "Review correction" });
+    const correction = await fx.service.workspace("session-1");
+    assert.ok(correction);
+    await call("context__workspace", { operation: "close", workspaceId: original.workspaceId,
+      expectedRevision: original.revision + 1 });
+    const [active] = await fx.service.agenda("session-1", { status: "active" });
+    assert.equal(active?.workspaceId, correction.workspaceId);
+    await call("context__agenda", { operation: "drop", id: item.id });
+    await call("context__workspace", { operation: "close", workspaceId: correction.workspaceId,
+      expectedRevision: correction.revision, checklistOps: [done] });
+    assert.equal((await fx.service.agenda("session-1"))[0].status, "dropped");
   });
 
   it("creates a Session with the resolved partition and world", async () => {
