@@ -124,7 +124,8 @@ test("stalled runs and repeated actions accumulate affect, bounded reviews leave
     });
   }
   const beforeTime = controller.readStatus(0, [], []);
-  assert.ok(beforeTime.vector.frustration > 0.5, "repetition and failure while stalled");
+  assert.ok(Math.abs(beforeTime.vector.frustration - 0.47) < 1e-9,
+    "failure, repetition and two stalled streak completions");
   assert.ok(beforeTime.vector.boredom > 0.3);
   assert.match(controller.readOverviewSummary(0, [], []), /recent failures/);
   assert.equal(
@@ -145,6 +146,99 @@ test("stalled runs and repeated actions accumulate affect, bounded reviews leave
   assert.equal(restored.consumeEscalation(), true);
   assert.equal(restored.readStatus(600_000, [], []).lastReviewAt, 600_000);
   await restored.flush();
+});
+
+test("completed executions retain their normal affect while the repetition signal stays active", async (t) => {
+  const sessionDir = await mkdtemp(join(tmpdir(), "affect-completed-"));
+  t.after(() => rm(sessionDir, { recursive: true, force: true }));
+  const controller = new AffectSessionController({
+    sessionDir, sessionKey: "s", clock: () => 0, config: { enabled: true },
+  });
+  const input = { at: 0, offlineIntervals: [], pausedIntervals: [], repetitionDetected: true };
+  for (const skillId of ["survey", "measure", "measure", "measure"]) {
+    await controller.recordExecution({ ...input, skillId, status: "completed" });
+  }
+  const state = controller.readCognitionState(0, [], []);
+  assert.deepEqual(state.recentDrivers, []);
+  assert.equal(state.vector.frustration, 0);
+  assert.ok(Math.abs(state.vector.boredom - 0.19) < 1e-9, "only the third consecutive measure raises boredom");
+
+  await controller.recordExecution({ ...input, skillId: "measure", status: "failed" });
+  assert.deepEqual(
+    controller.readCognitionState(0, [], []).recentDrivers?.map(({ kind }) => kind),
+    ["execution_failed", "repetition_detected"],
+  );
+});
+
+test("repetition affects non-completed executions once per 90 online seconds", async (t) => {
+  const sessionDir = await mkdtemp(join(tmpdir(), "affect-repetition-"));
+  t.after(() => rm(sessionDir, { recursive: true, force: true }));
+  const controller = new AffectSessionController({
+    sessionDir, sessionKey: "s", clock: () => 0, config: { enabled: true },
+  });
+  const workspace = await createWorkingContextStore({
+    persistence: createInMemoryWorkingContextPersistence(),
+  }).create({ sessionId: "s", summary: "Measure" });
+  const offlineIntervals = [{ from: 20_000, to: 50_000 }];
+  const pausedIntervals = [{ from: 40_000, to: 70_000 }];
+  const input = { skillId: "measure", repetitionDetected: true, offlineIntervals, pausedIntervals };
+  await controller.recordRun({
+    at: 0, workspace, hasToolCalls: false, isWaiting: false,
+    openAgendas: [], suspendedStages: [], offlineIntervals, pausedIntervals,
+  });
+  for (const status of ["failed", "failed", "completed"]) {
+    await controller.recordExecution({ ...input, at: 0, status });
+  }
+  const initial = controller.readCognitionState(0, [], []);
+  assert.ok(Math.abs(initial.vector.frustration - 0.10) < 1e-9, "two failures, one repetition and one completion");
+  assert.ok(Math.abs(initial.vector.boredom - 0.25) < 1e-9, "one repetition and one streak completion");
+
+  const before = controller.readCognitionState(139_999, offlineIntervals, pausedIntervals);
+  await controller.recordExecution({ ...input, at: 139_999, status: "budget_stopped" });
+  assert.deepEqual(
+    controller.readCognitionState(139_999, offlineIntervals, pausedIntervals), before,
+    "89,999 online milliseconds is still inside the cooldown",
+  );
+  await controller.recordExecution({ ...input, at: 140_000, status: "cancelled" });
+  await controller.recordExecution({ ...input, at: 140_001, status: "failed" });
+  const state = controller.readCognitionState(140_001, offlineIntervals, pausedIntervals);
+  assert.deepEqual(state.recentDrivers?.map(({ kind, at }) => [kind, at]), [
+    ["execution_failed", 0], ["repetition_detected", 0], ["execution_failed", 0],
+    ["repetition_detected", 140_000], ["execution_failed", 140_001],
+  ]);
+  assert.equal(state.stage?.recentExecutionsCount, 4);
+  assert.equal(state.stage?.recentFailuresCount, 3);
+});
+
+test("restart preserves the repetition cooldown and legacy snapshots can start one", async (t) => {
+  const sessionDir = await mkdtemp(join(tmpdir(), "affect-repetition-restart-"));
+  t.after(() => rm(sessionDir, { recursive: true, force: true }));
+  const options = { sessionDir, sessionKey: "s", clock: () => 0, config: { enabled: true } };
+  const offlineIntervals = [{ from: 10_000, to: 30_000 }];
+  const input = {
+    skillId: "measure", status: "budget_stopped", repetitionDetected: true, offlineIntervals, pausedIntervals: [],
+  };
+  const first = new AffectSessionController(options);
+  await first.recordExecution({ ...input, at: 0 });
+  const file = join(sessionDir, "affect-state.json");
+  const saved = await readFile(file, "utf8");
+
+  const restored = new AffectSessionController(options);
+  await restored.load(30_000);
+  await restored.recordExecution({ ...input, at: 109_999 });
+  assert.equal(await readFile(file, "utf8"), saved, "a throttled outcome leaves the persisted state intact");
+  await restored.recordExecution({ ...input, at: 110_000 });
+  const restarted = restored.readCognitionState(110_000, offlineIntervals, []);
+  assert.deepEqual(restarted.recentDrivers?.map(({ at }) => at), [0, 110_000]);
+
+  const { lastRepetitionAffectAt, ...legacy } = JSON.parse(saved);
+  assert.equal(lastRepetitionAffectAt, 0);
+  await writeFile(file, JSON.stringify(legacy));
+  const fromLegacy = new AffectSessionController(options);
+  await fromLegacy.load(30_000);
+  await fromLegacy.recordExecution({ ...input, at: 30_000 });
+  const loaded = fromLegacy.readCognitionState(30_000, offlineIntervals, []);
+  assert.deepEqual(loaded.recentDrivers?.map(({ at }) => at), [0, 30_000]);
 });
 
 test("signal throttle and recent execution history survive restart", async (t) => {
@@ -271,6 +365,7 @@ test("corrupt persisted affect fails closed and leaves the file intact", async (
     { ...good, state: { vector: good.state.vector } },
     { ...good, executions: [{}] },
     { ...good, sequence: -1 },
+    { ...good, lastRepetitionAffectAt: -1 },
     { ...good, pendingEscalation: "true" },
   ]) {
     const text = JSON.stringify(raw);
