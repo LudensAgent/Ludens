@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  MAX_SCHEDULE_WAKEUP_SECONDS,
   SCHEDULE_WAKEUP_TOOL_NAME,
   WakeupStoreError,
   createScheduleWakeupTool,
@@ -181,7 +182,7 @@ describe("wakeup store and tool", () => {
         clock: () => 0,
       });
       const cases: readonly Record<string, unknown>[] = [
-        { afterSeconds: 3_601 },
+        { afterSeconds: MAX_SCHEDULE_WAKEUP_SECONDS + 1 },
         { afterSeconds: 1.5 },
         { afterSeconds: "1" },
         { afterSeconds: 1, mode: "deep" },
@@ -194,6 +195,11 @@ describe("wakeup store and tool", () => {
         } as never);
         assert.equal(result.status, "failed", `case ${index}`);
       }
+      const atBound = await tool.handler(
+        { afterSeconds: MAX_SCHEDULE_WAKEUP_SECONDS },
+        { signal: new AbortController().signal } as never
+      );
+      assert.equal(atBound.status, "completed");
     });
   });
 

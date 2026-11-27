@@ -19,6 +19,7 @@ import { assertSafePathSegment } from "@ludens/composition/path-segments";
 import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
 
 export const SCHEDULE_WAKEUP_TOOL_NAME = "session__schedule_wakeup";
+export const MAX_SCHEDULE_WAKEUP_SECONDS = 120;
 
 export interface ScheduledWakeup {
   readonly id: string;
@@ -172,6 +173,8 @@ export interface ScheduleWakeupToolOptions {
   readonly generateId?: (prefix: string) => string;
   /** Optional check preventing 0-second wakeup spins while an execution is already active. */
   readonly hasActiveExecution?: () => Promise<boolean>;
+  /** Maximum single-wakeup delay in seconds; defaults to MAX_SCHEDULE_WAKEUP_SECONDS (120). */
+  readonly maxAfterSeconds?: number;
 }
 
 /**
@@ -183,6 +186,8 @@ export function createScheduleWakeupTool(
 ): RegisteredTool {
   const clock = options.clock ?? Date.now;
   const generateId = options.generateId ?? (() => randomUUID());
+  const maxAfterSeconds =
+    options.maxAfterSeconds ?? MAX_SCHEDULE_WAKEUP_SECONDS;
   let lastTurnState: {
     readonly turnId: string;
     readonly afterSeconds: number;
@@ -197,7 +202,7 @@ export function createScheduleWakeupTool(
     parameters: {
       type: "object",
       properties: {
-        afterSeconds: { type: "integer", minimum: 0, maximum: 3_600 },
+        afterSeconds: { type: "integer", minimum: 0, maximum: maxAfterSeconds },
         mode: { type: "string", enum: ["fast", "deliberate"] },
         note: {
           type: "string",
@@ -225,11 +230,11 @@ export function createScheduleWakeupTool(
         typeof afterSeconds !== "number" ||
         !Number.isSafeInteger(afterSeconds) ||
         afterSeconds < 0 ||
-        afterSeconds > 3_600
+        afterSeconds > maxAfterSeconds
       ) {
         return {
           status: "failed",
-          content: "afterSeconds must be an integer between 0 and 3600.",
+          content: `afterSeconds must be an integer between 0 and ${maxAfterSeconds}.`,
           metadata: { errorCode: "invalid_arguments" },
         };
       }
