@@ -171,7 +171,7 @@ export interface ScheduleWakeupToolOptions {
   readonly sessionKey: string;
   readonly clock?: () => number;
   readonly generateId?: (prefix: string) => string;
-  /** Optional check preventing 0-second wakeup spins while an execution is already active. */
+  /** A running execution delivers its own completion notification. */
   readonly hasActiveExecution?: () => Promise<boolean>;
   /** Maximum single-wakeup delay in seconds; defaults to MAX_SCHEDULE_WAKEUP_SECONDS (120). */
   readonly maxAfterSeconds?: number;
@@ -192,7 +192,7 @@ export function createScheduleWakeupTool(
   return {
     name: SCHEDULE_WAKEUP_TOOL_NAME,
     description:
-      "Schedule your own next thinking opportunity. Records a wakeup for this Session; it does not act in the game, create a Run, or change your goal. While waiting for a scheduled wakeup, the character stays idle until the wakeup time or an external game event arrives (background world timers continue advancing even if you do other nearby work instead of sleeping). afterSeconds=0 means continue as soon as possible. A later wakeup replaces the previous one. After calling this, end your turn with plain text (no further tool calls) to wait; do not call it merely to wait for a running execution, which notifies you automatically.",
+      "Schedule your next thinking opportunity when no execution is running. Running executions notify you automatically on completion. Use afterSeconds=0 to continue as soon as possible. A new wakeup replaces the previous one. After scheduling, end your turn with plain text. The character stays idle until the wakeup or an external event. Background world timers also advance while you do other work.",
     parameters: {
       type: "object",
       properties: {
@@ -259,14 +259,11 @@ export function createScheduleWakeupTool(
           metadata: { errorCode: "duplicate_wakeup_in_turn" },
         };
       }
-      const activeExecution =
-        options.hasActiveExecution !== undefined &&
-        (await options.hasActiveExecution());
-      if (afterSeconds === 0 && activeExecution) {
+      if (await options.hasActiveExecution?.()) {
         return {
           status: "failed",
           content:
-            "An execution is already running and will notify you automatically upon completion. End your turn with plain text instead of scheduling a 0-second wakeup.",
+            "An execution is already running and will notify you automatically upon completion. End your turn with plain text.",
           metadata: { errorCode: "execution_in_progress" },
         };
       }
@@ -290,9 +287,7 @@ export function createScheduleWakeupTool(
         content: JSON.stringify({
           scheduled: wakeup,
           replaced,
-          hint: activeExecution
-            ? "Wakeup scheduled (active execution also auto-notifies on completion; do not poll skill__status). End your turn now with plain text."
-            : "Wakeup scheduled. End your turn now with plain text (no further tool calls) to wait.",
+          hint: "Wakeup scheduled. End your turn now with plain text (no further tool calls) to wait.",
         }),
         metadata: {
           wakeupId: wakeup.id,
