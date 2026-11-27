@@ -72,6 +72,11 @@ export interface SkillLifecycleObservation {
 }
 
 export const UNTRIED_CANDIDATE_RUNS = 10;
+const UNTRIED_CANDIDATE_THRESHOLDS: readonly number[] = [
+  UNTRIED_CANDIDATE_RUNS,
+  UNTRIED_CANDIDATE_RUNS * 4,
+  UNTRIED_CANDIDATE_RUNS * 10,
+];
 export const UNDERPERFORMING_TRIALS = 4;
 export const UNDERPERFORMING_SUCCESS_RATE = 0.25;
 export const CATALOG_CANDIDATE_THRESHOLD = 8;
@@ -195,17 +200,37 @@ function capMap<K, V>(map: Map<K, V>, max = MAX_READER_KEYS): void {
   }
 }
 
-function boundedRefs(
+function orderCatalog(
   summaries: readonly RegistrySkillSummary[],
-  max: number
-): readonly RegistrySkillSummary[] {
-  return [...summaries]
-    .sort((left, right) => {
-      const a = refKey(left);
-      const b = refKey(right);
-      return a < b ? -1 : a > b ? 1 : 0;
+  deadSupersededRefKeys: ReadonlySet<string>
+) {
+  const heads = new Map<string, number>();
+  for (const { namespace, skillId, candidateRevision } of summaries) {
+    if (candidateRevision !== undefined) {
+      const identity = `${namespace}/${skillId}`;
+      heads.set(identity, Math.max(heads.get(identity) ?? 0, candidateRevision));
+    }
+  }
+  return summaries
+    .map((summary) => {
+      const { namespace, skillId, candidateRevision } = summary;
+      const superseded =
+        candidateRevision !== undefined &&
+        candidateRevision < heads.get(`${namespace}/${skillId}`)!;
+      return {
+        summary,
+        key: refKey(summary),
+        superseded,
+        priority: superseded ? 2 : summary.kind === "derived" ? 0 : 1,
+      };
     })
-    .slice(0, max);
+    .filter((entry) => !entry.superseded || !deadSupersededRefKeys.has(entry.key))
+    .sort((left, right) => {
+      if (left.priority !== right.priority) {
+        return left.priority - right.priority;
+      }
+      return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
+    });
 }
 
 interface CandidateState {
@@ -220,6 +245,17 @@ interface CandidateState {
 
 interface LifecycleReaderState {
   lastRevision: number | null;
+  scanOffset: number;
+  fullyScannedRevision: number | null;
+  scan: {
+    readonly ordered: ReturnType<typeof orderCatalog>;
+    readonly candidates: readonly {
+      readonly ref: SkillRef;
+      readonly view: CandidateView;
+    }[];
+    readonly releases: readonly SkillRelease[];
+  } | null;
+  readonly deadSupersededRefKeys: Set<string>;
   readonly seenLifecycle: Set<string>;
   readonly candidates: Map<string, CandidateState>;
   readonly releases: Map<string, ReleaseStatus>;
@@ -230,6 +266,10 @@ interface LifecycleReaderState {
 function cloneReaderState(state: LifecycleReaderState): LifecycleReaderState {
   return {
     lastRevision: state.lastRevision,
+    scanOffset: state.scanOffset,
+    fullyScannedRevision: state.fullyScannedRevision,
+    scan: state.scan,
+    deadSupersededRefKeys: new Set(state.deadSupersededRefKeys),
     seenLifecycle: new Set(state.seenLifecycle),
     candidates: new Map(
       [...state.candidates.entries()].map(([key, value]) => [
@@ -253,6 +293,13 @@ function restoreReaderState(
   backup: LifecycleReaderState
 ): void {
   state.lastRevision = backup.lastRevision;
+  state.scanOffset = backup.scanOffset;
+  state.fullyScannedRevision = backup.fullyScannedRevision;
+  state.scan = backup.scan;
+  state.deadSupersededRefKeys.clear();
+  for (const key of backup.deadSupersededRefKeys) {
+    state.deadSupersededRefKeys.add(key);
+  }
   state.seenLifecycle.clear();
   for (const id of backup.seenLifecycle) {
     state.seenLifecycle.add(id);
@@ -489,6 +536,10 @@ export function createSkillLifecycleReader(
   }
   const state: LifecycleReaderState = {
     lastRevision: null,
+    scanOffset: 0,
+    fullyScannedRevision: null,
+    scan: null,
+    deadSupersededRefKeys: new Set(),
     seenLifecycle: new Set(),
     candidates: new Map(),
     releases: new Map(),
@@ -542,7 +593,7 @@ export function createSkillLifecycleReader(
       const before = await options.registry.getCatalogRevision(
         options.context
       );
-      if (state.lastRevision !== null && before === state.lastRevision) {
+      if (before === state.fullyScannedRevision) {
         return { observations: [], facts: [] };
       }
       const backup = cloneReaderState(state);
@@ -551,10 +602,20 @@ export function createSkillLifecycleReader(
         namespaces: [...options.namespaces],
         includeCandidates: true,
       };
-      const summaries = boundedRefs(
-        await options.registry.listAuthorized(scope, options.context),
-        maxRefs
-      );
+      const continuing = before === state.lastRevision;
+      // Keep the order fixed across windows as newly inspected drafts are cached.
+      const scan = (continuing ? state.scan : null) ?? {
+        ordered: orderCatalog(
+          await options.registry.listAuthorized(scope, options.context),
+          state.deadSupersededRefKeys
+        ),
+        candidates: [],
+        releases: [],
+      };
+      const offset = continuing ? state.scanOffset : 0;
+      const batch = scan.ordered.slice(offset, offset + maxRefs);
+      const nextOffset = offset + batch.length;
+      const complete = nextOffset >= scan.ordered.length;
       const observations: SkillLifecycleObservation[] = [];
       const facts: RegistryFact[] = [];
       const pushObservation = (
@@ -572,7 +633,7 @@ export function createSkillLifecycleReader(
       }[] = [];
       const releases: SkillRelease[] = [];
 
-      for (const summary of summaries) {
+      for (const { summary, key: exactKey, superseded } of batch) {
         const summaryRef: SkillRef = {
           namespace: summary.namespace,
           skillId: summary.skillId,
@@ -624,13 +685,19 @@ export function createSkillLifecycleReader(
         if (summary.candidateRevision === undefined) {
           continue;
         }
+        if (superseded && view.releases.length === 0) {
+          // Only the current head can be published. Keep releases from older heads.
+          state.deadSupersededRefKeys.add(exactKey);
+        }
         const candidate = await options.registry.getCandidate(
           summary.namespace,
           summary.skillId,
           summary.candidateRevision,
           options.context
         );
-        candidateEntries.push({ ref: summaryRef, view: candidate });
+        if (!superseded) {
+          candidateEntries.push({ ref: summaryRef, view: candidate });
+        }
         const key = candidateKey(summaryRef, summary.candidateRevision);
         const existing = state.candidates.get(key);
         const createMutation = view.lifecycle.find(
@@ -687,27 +754,31 @@ export function createSkillLifecycleReader(
         }
       }
 
-      const catalog = await analyzeCatalog({
-        port: options.registry,
-        context: options.context,
-        candidates: candidateEntries,
-        releases,
-        ...(options.gameVersion === undefined
-          ? {}
-          : { gameVersion: options.gameVersion }),
-        ...(options.environmentRevision === undefined
-          ? {}
-          : { environmentRevision: options.environmentRevision }),
-      });
-      facts.push({
-        kind: "catalog",
-        candidateCount: candidateEntries.length,
-        conflictCount: catalog.conflictCount,
-        comparisonDifferenceCount: catalog.comparisonDifferenceCount,
-        retirableCount: catalog.retirableCount,
-        retirementBlockerCount: catalog.retirementBlockerCount,
-        signature: catalog.signature,
-      });
+      const candidates = [...scan.candidates, ...candidateEntries];
+      const catalogReleases = [...scan.releases, ...releases];
+      if (complete) {
+        const catalog = await analyzeCatalog({
+          port: options.registry,
+          context: options.context,
+          candidates,
+          releases: catalogReleases,
+          ...(options.gameVersion === undefined
+            ? {}
+            : { gameVersion: options.gameVersion }),
+          ...(options.environmentRevision === undefined
+            ? {}
+            : { environmentRevision: options.environmentRevision }),
+        });
+        facts.push({
+          kind: "catalog",
+          candidateCount: candidates.length,
+          conflictCount: catalog.conflictCount,
+          comparisonDifferenceCount: catalog.comparisonDifferenceCount,
+          retirableCount: catalog.retirableCount,
+          retirementBlockerCount: catalog.retirementBlockerCount,
+          signature: catalog.signature,
+        });
+      }
 
       const after = await options.registry.getCatalogRevision(
         options.context
@@ -719,6 +790,12 @@ export function createSkillLifecycleReader(
         return { observations: [], facts: [] };
       }
       state.lastRevision = after;
+      state.scanOffset = complete ? 0 : nextOffset;
+      state.fullyScannedRevision = complete ? after : null;
+      state.scan = complete
+        ? null
+        : { ordered: scan.ordered, candidates, releases: catalogReleases };
+      capSet(state.deadSupersededRefKeys);
       capSet(state.seenLifecycle);
       capSet(state.emittedTrials);
       capMap(state.candidates);
@@ -750,32 +827,36 @@ interface UntriedCandidateState {
       readonly candidateRevision: number;
       readonly atRun: number;
       hasTrial: boolean;
-      reported: boolean;
+      readyForTrial: boolean;
+      reportCount: number;
       mutationId?: string;
     }
   >;
 }
 
-/** A candidate received no trial within ten Runs after it was first seen. */
+/** Remind at bounded Run intervals while a candidate is ready and untried. */
 export function createUntriedCandidateDetector(): LearningDetector {
   const state: UntriedCandidateState = { runs: 0, candidates: new Map() };
   const evaluate = (context: LearningDetectorContext): LearningSignal[] => {
     const signals: LearningSignal[] = [];
     for (const entry of state.candidates.values()) {
+      const threshold = UNTRIED_CANDIDATE_THRESHOLDS[entry.reportCount];
+      const runsSinceCandidate = state.runs - entry.atRun;
       if (
+        !entry.readyForTrial ||
         entry.hasTrial ||
-        entry.reported ||
-        state.runs - entry.atRun < UNTRIED_CANDIDATE_RUNS
+        threshold === undefined ||
+        runsSinceCandidate < threshold
       ) {
         continue;
       }
-      entry.reported = true;
+      entry.reportCount += 1;
       signals.push({
         kind: "untried_candidate",
         key: `untried:${refKey(entry.ref)}:${entry.candidateRevision}`,
         severity: "info",
         facts: {
-          runsSinceCandidate: state.runs - entry.atRun,
+          runsSinceCandidate,
           candidateRevision: entry.candidateRevision,
         },
         evidenceRefs:
@@ -812,17 +893,17 @@ export function createUntriedCandidateDetector(): LearningDetector {
       const data = fact.data as RegistryFact;
       if (data.kind === "candidate") {
         const key = candidateKey(data.ref, data.candidateRevision);
-        if (!data.readyForTrial) {
-          state.candidates.delete(key);
+        const existing = state.candidates.get(key);
+        if (!data.readyForTrial && existing === undefined) {
           return [];
         }
-        const existing = state.candidates.get(key);
         state.candidates.set(key, {
           ref: data.ref,
           candidateRevision: data.candidateRevision,
           atRun: existing?.atRun ?? state.runs,
-          hasTrial: data.hasTrial,
-          reported: existing?.reported ?? false,
+          hasTrial: data.hasTrial || existing?.hasTrial === true,
+          readyForTrial: data.readyForTrial,
+          reportCount: existing?.reportCount ?? 0,
           ...(data.mutationId === undefined
             ? {}
             : { mutationId: data.mutationId }),
@@ -840,7 +921,7 @@ export function createUntriedCandidateDetector(): LearningDetector {
             state.candidates.delete(oldestKey);
           }
         }
-        return evaluate(context);
+        return data.readyForTrial ? evaluate(context) : [];
       }
       if (data.kind === "trial") {
         for (const entry of state.candidates.values()) {
@@ -856,8 +937,8 @@ export function createUntriedCandidateDetector(): LearningDetector {
         runs: state.runs,
         candidates: [...state.candidates.entries()].map(([key, value]) => ({
           key,
-          readyForTrial: true,
           ...value,
+          reported: value.reportCount > 0,
         })),
       };
     },
@@ -887,14 +968,24 @@ export function createUntriedCandidateDetector(): LearningDetector {
         ) {
           throw new Error("untried candidate entry is invalid");
         }
-        // Older snapshots predate validation gating. The next catalog poll confirms eligibility.
-        if (entry.readyForTrial !== true) continue;
+        const reportCount = typeof entry.reportCount === "number"
+          ? entry.reportCount
+          : entry.reported === true ? 1 : 0;
+        if (
+          !Number.isInteger(reportCount) ||
+          reportCount < 0 ||
+          reportCount > UNTRIED_CANDIDATE_THRESHOLDS.length
+        ) {
+          throw new Error("untried candidate report count is invalid");
+        }
         state.candidates.set(entry.key, {
           ref: entry.ref,
           candidateRevision: entry.candidateRevision,
           atRun: entry.atRun,
           hasTrial: entry.hasTrial === true,
-          reported: entry.reported === true,
+          // Older snapshots may need a catalog poll to confirm eligibility.
+          readyForTrial: entry.readyForTrial === true,
+          reportCount,
           ...(typeof entry.mutationId === "string"
             ? { mutationId: entry.mutationId }
             : {}),

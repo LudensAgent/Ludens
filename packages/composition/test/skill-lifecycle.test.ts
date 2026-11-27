@@ -7,6 +7,7 @@ import type {
   ExactSkillView,
   RegistryContext,
   RegistryEvidenceRecord,
+  RegistrySkillSummary,
   SkillDefinition,
   TrialRecord,
 } from "@ludens/capabilities/registry";
@@ -17,8 +18,8 @@ import {
   createSkillLifecycleReader,
   createSkillUnderperformingDetector,
   createUntriedCandidateDetector,
-  UNTRIED_CANDIDATE_RUNS,
   type RegistryFact,
+  type SkillLifecycleRegistryPort,
 } from "@ludens/composition/skill-lifecycle";
 import type {
   LearningDetector,
@@ -308,6 +309,89 @@ function createPort(): {
   };
 }
 
+function createPagedPort() {
+  const summaries: RegistrySkillSummary[] = [
+    ...["a", "b", "c", "d", "e", "f"].map((skillId) => ({
+      ...REF_A,
+      kind: "base" as const,
+      skillId,
+      contentHash: fakeHash(skillId),
+    })),
+    ...[1, 2, 3, 4, 5].map((candidateRevision) => ({
+      ...REF_A,
+      kind: "derived" as const,
+      skillId: "z_cand",
+      version: String(candidateRevision),
+      contentHash: fakeHash(`z-${candidateRevision}`),
+      candidateRevision,
+    })),
+  ];
+  const reads: string[] = [];
+  let revision = 1;
+  let releaseStatus: SkillRelease["status"] = "active";
+  const registry: SkillLifecycleRegistryPort = {
+    async getCatalogRevision() {
+      reads.push("revision");
+      return revision;
+    },
+    async listAuthorized() {
+      reads.push("list");
+      return summaries;
+    },
+    async getExact(ref) {
+      const label = `${ref.skillId}@${ref.version}`;
+      reads.push(label);
+      return exactView({
+        lifecycle: [lifecycleRecord({ ref, lifecycleId: label, objectId: label })],
+        releases:
+          label === "z_cand@1"
+            ? [releaseRecord({
+                ref,
+                status: releaseStatus,
+                validationRecordIds: [],
+                trialRecordIds: [],
+              })]
+            : [],
+      });
+    },
+    async getCandidate(namespace, skillId, candidateRevision) {
+      const ref = {
+        namespace,
+        skillId,
+        version: String(candidateRevision),
+        contentHash: fakeHash(`z-${candidateRevision}`),
+      };
+      return candidateView({
+        candidate: {
+          ...candidateView().candidate,
+          namespace,
+          skillId,
+          candidateRevision,
+          ref,
+        },
+        status: candidateRevision === 5 ? "open" : "superseded",
+        lineage: null,
+        validationRecordIds: [],
+        trialRecordIds: [],
+      });
+    },
+    async getEvidenceRecord() {
+      return null;
+    },
+  };
+  return {
+    registry,
+    reads,
+    bump() {
+      revision += 1;
+    },
+    deprecateRelease() {
+      releaseStatus = "deprecated";
+      revision += 1;
+    },
+  };
+}
+
 describe("skill lifecycle", () => {
   it("projects lifecycle events and registry facts from read-only calls", async () => {
     const port = createPort();
@@ -404,6 +488,56 @@ describe("skill lifecycle", () => {
     await reader.poll();
   });
 
+  it("scans derived heads first and rotates through the same revision", async () => {
+    const port = createPagedPort();
+    const reader = createSkillLifecycleReader({
+      registry: port.registry,
+      context: CONTEXT,
+      namespaces: ["n"],
+      maxRefs: 4,
+    });
+    const batches = [
+      ["z_cand@5", "a@1", "b@1", "c@1"],
+      ["d@1", "e@1", "f@1", "z_cand@1"],
+      ["z_cand@2", "z_cand@3", "z_cand@4"],
+    ];
+    let signature: string | undefined;
+    for (const [index, expected] of batches.entries()) {
+      const result = await reader.poll();
+      assert.deepEqual(result.observations.map((entry) => entry.objectId), expected);
+      assert.deepEqual(
+        port.reads.splice(0).filter((read) => read.includes("@")),
+        expected
+      );
+      const facts = result.facts.map((fact) => fact.data as RegistryFact);
+      const catalog = facts.filter((fact) => fact.kind === "catalog");
+      assert.deepEqual(
+        facts.filter((fact) => fact.kind === "release").map((fact) => fact.releaseId),
+        index === 1 ? ["rel-1"] : []
+      );
+      assert.deepEqual(
+        catalog.map((fact) => fact.candidateCount),
+        index === 2 ? [1] : []
+      );
+      signature = catalog[0]?.signature;
+    }
+
+    assert.deepEqual(await reader.poll(), { observations: [], facts: [] });
+    assert.deepEqual(port.reads.splice(0), ["revision"]);
+    port.deprecateRelease();
+    await reader.poll();
+    const completed = await reader.poll();
+    assert.deepEqual(port.reads.filter((read) => read.includes("@")), [
+      "z_cand@5", "a@1", "b@1", "c@1", "d@1", "e@1", "f@1", "z_cand@1",
+    ]);
+    const facts = completed.facts.map((fact) => fact.data as RegistryFact);
+    const release = facts.find((fact) => fact.kind === "release");
+    assert.equal(release?.status, "deprecated");
+    const catalog = facts.find((fact) => fact.kind === "catalog");
+    assert.ok(catalog);
+    assert.notEqual(catalog.signature, signature);
+  });
+
   it("requires a passed latest validation for an open, unpublished candidate", async () => {
     const port = createPort();
     const passed = await port.registry.getEvidenceRecord("validation-1", CONTEXT);
@@ -436,9 +570,8 @@ describe("skill lifecycle", () => {
     }
   });
 
-  it("reports an untried candidate after ten Runs", () => {
-    const detector = createUntriedCandidateDetector();
-    const candidate = registryFact(0, {
+  it("reminds at Runs 10, 40 and 100 while the revision remains eligible", () => {
+    const candidate = {
       kind: "candidate",
       ref: REF_A,
       candidateRevision: 1,
@@ -447,45 +580,86 @@ describe("skill lifecycle", () => {
       hasValidation: true,
       readyForTrial: true,
       mutationId: "m-1",
-    });
-    assert.deepEqual(detector.onFact(candidate, context(0)), []);
-    let signals: readonly LearningSignal[] = [];
-    for (let run = 1; run <= UNTRIED_CANDIDATE_RUNS; run += 1) {
-      signals = detector.onFact(sessionRun(run), context(run));
+    } satisfies RegistryFact;
+    const unready = { ...candidate, readyForTrial: false };
+    const trial = {
+      kind: "trial",
+      ref: REF_A,
+      trialId: "trial-1",
+      outcome: "observed",
+      recordedAt: new Date(START).toISOString(),
+      mutationId: "trial-m",
+    } satisfies RegistryFact;
+    const scenarios = [
+      { label: "eligible throughout", initial: candidate, updates: [], reminders: [10, 40, 100] },
+      { label: "initially ineligible", initial: unready, updates: [], reminders: [] },
+      { label: "trial received", initial: candidate, updates: [[11, trial]], reminders: [10] },
+      { label: "became ineligible", initial: candidate, updates: [[11, unready]], reminders: [10] },
+      {
+        label: "revalidated",
+        initial: candidate,
+        updates: [[11, unready], [25, candidate]],
+        reminders: [10, 40, 100],
+      },
+    ] satisfies {
+      label: string;
+      initial: RegistryFact;
+      updates: [number, RegistryFact][];
+      reminders: number[];
+    }[];
+    for (const { label, initial, updates, reminders } of scenarios) {
+      const detector = createUntriedCandidateDetector();
+      assert.deepEqual(detector.onFact(registryFact(0, initial), context(0)), []);
+      const pendingUpdates = new Map<number, RegistryFact>(updates);
+      for (let run = 1; run <= 120; run += 1) {
+        const update = pendingUpdates.get(run);
+        if (update !== undefined) {
+          assert.deepEqual(detector.onFact(registryFact(run, update), context(run)), []);
+        }
+        const signals = detector.onFact(sessionRun(run), context(run));
+        assert.deepEqual(
+          signals.map((signal) => [signal.kind, signal.facts.runsSinceCandidate, signal.evidenceRefs]),
+          reminders.some((threshold) => threshold === run)
+            ? [["untried_candidate", run, [{ type: "registry_mutation", mutationId: "m-1" }]]]
+            : [],
+          `${label} at Run ${run}`
+        );
+      }
     }
-    assert.equal(signals.length, 1);
-    assert.equal(signals[0]!.kind, "untried_candidate");
-    assert.equal(
-      signals[0]!.facts.runsSinceCandidate,
-      UNTRIED_CANDIDATE_RUNS
-    );
-    assert.deepEqual(signals[0]!.evidenceRefs, [
-      { type: "registry_mutation", mutationId: "m-1" },
-    ]);
+  });
 
-    const trialed = createUntriedCandidateDetector();
-    trialed.onFact(candidate, context(0));
-    trialed.onFact(
-      registryFact(5, {
-        kind: "trial",
-        ref: REF_A,
-        trialId: "trial-1",
-        outcome: "observed",
-        recordedAt: new Date(START).toISOString(),
-        mutationId: "trial-m",
-      }),
-      context(5)
-    );
-    let none: readonly LearningSignal[] = [];
-    for (let run = 1; run <= UNTRIED_CANDIDATE_RUNS; run += 1) {
-      none = trialed.onFact(sessionRun(run), context(run));
+  it("resumes the remaining reminders from legacy and current snapshots", () => {
+    const candidate = {
+      key: `n/a@1#${HASH_A}:1`,
+      ref: REF_A,
+      candidateRevision: 1,
+      atRun: 0,
+      readyForTrial: true,
+      hasTrial: false,
+    };
+    const scenarios = [
+      { label: "legacy reported", runs: 10, saved: { reported: true }, expected: [40, 100] },
+      { label: "legacy unreported", runs: 0, saved: { reported: false }, expected: [10, 40, 100] },
+      { label: "current reported twice", runs: 40, saved: { reportCount: 2 }, expected: [100] },
+      { label: "current ineligible", runs: 10, saved: { readyForTrial: false, reportCount: 1 }, expected: [] },
+    ];
+    for (const { label, runs, saved, expected } of scenarios) {
+      const detector = createUntriedCandidateDetector();
+      detector.restore!({ runs, candidates: [{ ...candidate, ...saved }] });
+      for (let run = runs + 1; run <= 120; run += 1) {
+        assert.deepEqual(
+          detector.onFact(sessionRun(run), context(run)).map((signal) => signal.facts.runsSinceCandidate),
+          expected.some((threshold) => threshold === run) ? [run] : [],
+          `${label} at Run ${run}`
+        );
+      }
     }
-    assert.deepEqual(none, []);
-    const failed = createUntriedCandidateDetector();
-    failed.onFact(candidate, context(0));
-    failed.onFact({ ...candidate, data: { ...candidate.data as object, readyForTrial: false } }, context(1));
-    for (let run = 1; run <= UNTRIED_CANDIDATE_RUNS; run++) {
-      assert.deepEqual(failed.onFact(sessionRun(run), context(run)), [], `latest validation failed at run ${run}`);
+    for (const reportCount of [-1, 1.5, 4]) {
+      const detector = createUntriedCandidateDetector();
+      assert.throws(
+        () => detector.restore!({ runs: 10, candidates: [{ ...candidate, reportCount }] }),
+        /report count is invalid/
+      );
     }
   });
 
@@ -1083,6 +1257,62 @@ describe("skill lifecycle", () => {
     const second = await reader.poll();
     assert.ok(second.observations.length > 0);
     assert.ok(second.facts.length > 0);
+  });
+
+  it("restarts an interleaved scan and retries discarded historical reads", async () => {
+    const port = createPagedPort();
+    let interleaveVersion: string | undefined = "4";
+    const reader = createSkillLifecycleReader({
+      registry: {
+        ...port.registry,
+        async getExact(ref, ctx) {
+          const result = await port.registry.getExact(ref, ctx);
+          if (ref.skillId === "z_cand" && ref.version === interleaveVersion) {
+            interleaveVersion = undefined;
+            port.bump();
+          }
+          return result;
+        },
+      },
+      context: CONTEXT,
+      namespaces: ["n"],
+      maxRefs: 4,
+    });
+    await reader.poll();
+    await reader.poll();
+    assert.deepEqual(await reader.poll(), { observations: [], facts: [] });
+
+    port.reads.length = 0;
+    const restarted = await reader.poll();
+    assert.deepEqual(port.reads.filter((read) => read.includes("@")), [
+      "z_cand@5", "a@1", "b@1", "c@1",
+    ]);
+    assert.deepEqual(restarted.observations, []);
+    await reader.poll();
+    const completed = await reader.poll();
+    assert.deepEqual(completed.observations.map((entry) => entry.objectId), [
+      "z_cand@2", "z_cand@3", "z_cand@4",
+    ]);
+    assert.deepEqual(
+      completed.facts
+        .map((fact) => fact.data as RegistryFact)
+        .filter((fact) => fact.kind === "catalog")
+        .map((fact) => fact.candidateCount),
+      [1]
+    );
+    assert.deepEqual(await reader.poll(), { observations: [], facts: [] });
+
+    port.bump();
+    interleaveVersion = "1";
+    await reader.poll();
+    assert.deepEqual(await reader.poll(), { observations: [], facts: [] });
+    port.reads.length = 0;
+    await reader.poll();
+    await reader.poll();
+    assert.deepEqual(port.reads.filter((read) => read.includes("@")), [
+      "z_cand@5", "a@1", "b@1", "c@1", "d@1", "e@1", "f@1", "z_cand@1",
+    ]);
+    assert.deepEqual(await reader.poll(), { observations: [], facts: [] });
   });
 
   it("restores populated state when a later projection fails", async () => {
