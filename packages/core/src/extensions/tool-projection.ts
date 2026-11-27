@@ -41,7 +41,7 @@ import {
 import { isRecord } from "@ludens/core/protocol/guards.ts";
 
 export const DEFAULT_MAX_HANDLES_PER_KIND = 512;
-export const DEFAULT_RECENT_SKILL_MAPPINGS = 10;
+export const DEFAULT_RECENT_SKILL_MAPPINGS = 18;
 /** Maximum length of a provider or resolver signature retained for later model calls. */
 export const MAX_USAGE_SIGNATURE_CHARS = 240;
 
