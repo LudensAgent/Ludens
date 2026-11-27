@@ -9,9 +9,12 @@ test("spatial blueprint guidance offers direct and delegated planning while pres
   const deliberate = prompts.systemPrompt({ profile: { mode: "deliberate" } } as ContextPromptInput);
   assert.equal(fast, deliberate);
   for (const [label, pattern] of [
-    ["optional direct definition", /you may .*blueprint__plan\(operation:"define"\)/],
+    ["small optional build", /small multi-cell frame.*you may .*blueprint__plan\(operation:"define"\)/i],
+    ["local calculation", /blueprint__plan\(operation:"define"\).*single-call local placement calculator \(no subagent\)/],
     ["compact geometry", /hollow_frame.*box.*cells/],
-    ["background design", /delegate layout geometry and phased build planning to blueprint__design in the background/],
+    ["observed build steps", /observations.*ordered build steps.*visible \{support, face\}.*actorEyePosition/i],
+    ["vantage and temporary supports", /needsVantage.*eye heights.*temporarySupportCandidates/],
+    ["optional background architect", /complex layouts.*you may delegate layout geometry and phased build planning to blueprint__design in the background.*architect subagent/i],
     ["resumable targets", /target coordinates.*placed.*remaining.*interrupt/i],
     ["agent autonomy", /You choose goals, methods, trade-offs, and when to continue, pause, or change direction\./],
   ] as const) {

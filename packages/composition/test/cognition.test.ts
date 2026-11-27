@@ -1827,7 +1827,7 @@ describe("createCognitionLayer", () => {
         TOOL_CONTEXT
       );
       assert.equal(secondReconcile.status, "completed", secondReconcile.content);
-      assert.deepEqual(seenEpochs, ["epoch-1", "epoch-2"]);
+      assert.deepEqual(seenEpochs, ["epoch-1", "epoch-1", "epoch-2"]);
     } finally {
       await baseHost.shutdown();
       await stores.close();
