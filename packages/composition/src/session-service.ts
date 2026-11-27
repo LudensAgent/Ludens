@@ -1547,6 +1547,8 @@ export function createSessionService(
               clock,
               resolveSkill: (identifier) =>
                 handle?.resolveSkillHandle?.(identifier),
+              validateStaticInputs: (skill, inputs) =>
+                handle?.validateSkillInputs?.(skill, inputs) ?? { ok: true },
               ...(spec.driver.reflexCooldownSeconds === undefined
                 ? {}
                 : {

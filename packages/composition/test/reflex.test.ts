@@ -308,6 +308,72 @@ describe("reflex conditions", () => {
 });
 
 describe("reflex tools and engine", () => {
+  const entityBinding = { $event: "payload.entityId" };
+  for (const [label, inputs, checks, status] of [
+    ["missing a static target", { distance: 8 }, 1, "failed"],
+    ["valid static target", { target: "entity-1", tags: [null, "$event"] }, 1, "completed"],
+    ["event-bound target", { target: entityBinding }, 0, "completed"],
+    ["nested object binding", { options: { target: entityBinding } }, 0, "completed"],
+    ["nested array binding", { targets: ["entity-1", [entityBinding]] }, 0, "completed"],
+    ["binding at the nesting limit", { path: [[[[[entityBinding]]]]] }, 0, "completed"],
+    ["static object at the nesting limit", { target: "entity-1", path: [[[[[{}]]]]] }, 1, "completed"],
+    ["whole input record binding", { $event: "payload.inputs" }, 0, "completed"],
+  ] as const) {
+    it(`checks standing-order inputs before storing them: ${label}`, async () => {
+      await withDir(async (dataDir) => {
+        const store = createReflexStore({ dataDir });
+        let validationCalls = 0;
+        const [set] = createReflexTools({
+          store,
+          sessionKey: "session-1",
+          resolveSkill: () => SKILL,
+          async validateStaticInputs(skill, values) {
+            validationCalls++;
+            assert.deepEqual(skill, SKILL);
+            assert.deepEqual(values, inputs);
+            return typeof values.target === "string"
+              ? { ok: true }
+              : { ok: false, message: "target is required" };
+          },
+        });
+        const result = await set.handler(
+          { eventType: "entity.approached", conditions: [], skill: SKILL.skillId, inputs },
+          { signal: new AbortController().signal } as never
+        );
+        assert.equal(result.status, status);
+        assert.equal(validationCalls, checks);
+        const orders = await store.list("session-1");
+        assert.deepEqual(orders.map((entry) => entry.inputs), status === "completed" ? [inputs] : []);
+        if (status === "failed") {
+          assert.equal(result.metadata?.errorCode, "invalid_arguments");
+          assert.equal(
+            result.content,
+            `invalid static inputs for ${SKILL.skillId}: target is required (if a required input comes from the triggering event, bind it with { "$event": "payload.<field>" })`
+          );
+        }
+      });
+    });
+  }
+
+  it("reports a validator exception before storing the order", async () => {
+    await withDir(async (dataDir) => {
+      const store = createReflexStore({ dataDir });
+      const [set] = createReflexTools({
+        store,
+        sessionKey: "session-1",
+        validateStaticInputs() { throw new Error("validation interrupted"); },
+      });
+      const result = await set.handler(
+        { eventType: "entity.approached", conditions: [], skill: SKILL, inputs: {} },
+        { signal: new AbortController().signal } as never
+      );
+      assert.equal(result.status, "failed");
+      assert.equal(result.metadata?.errorCode, "handler_error");
+      assert.match(result.content, /validation interrupted/);
+      assert.deepEqual(await store.list("session-1"), []);
+    });
+  });
+
   it("publishes the event source, condition schema and input bindings for standing orders", async () => {
     await withDir(async (dataDir) => {
       const [set] = createReflexTools({

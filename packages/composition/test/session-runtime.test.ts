@@ -31,7 +31,10 @@ import {
   GRIDWORLD_SPATIAL_SPACE,
   gridworldBaseDefinitionFor,
 } from "@ludens/gridworld-adapter";
-import type { BaseImplementationIdentity } from "@ludens/execution";
+import type {
+  AdapterInputValidationRequest,
+  BaseImplementationIdentity,
+} from "@ludens/execution";
 import type { ModelProvider } from "@ludens/core/providers";
 import type {
   ModelRequest,
@@ -213,6 +216,116 @@ async function withRuntime(
 }
 
 describe("createSessionRuntime", () => {
+  for (const adapterValidation of [true, false]) {
+    it(`checks static skill inputs ${adapterValidation ? "with" : "without"} an adapter validator before any execution`, async (t) => {
+      await withRuntime(async (input) => {
+        const [{ skillId, bindingKey, implementationId, implementationVersion }] = GRIDWORLD_BASE_SKILLS;
+        const definition = gridworldBaseDefinitionFor(skillId);
+        const { ref } = await input.stores.registry.registerBase(
+          {
+            definition,
+            providerRegistrationRevision: "r1",
+            contract: definition.execution.contract,
+            implementation: { bindingKey, implementationId, implementationVersion },
+            mutationId: "register-static-input-test",
+            expectedRevision: 0,
+          },
+          {
+            actorId: "installer",
+            source: "test",
+            providerId: "gridworld-package",
+            permissions: ["registry.read", "registry.base.register"],
+            readableNamespaces: ["gridworld"],
+          }
+        );
+        const check = t.mock.fn(async ({ inputs }: AdapterInputValidationRequest) => {
+          switch (inputs.target) {
+            case "interrupted":
+              throw new Error("adapter validation interrupted");
+            case "unspecified":
+              return { valid: false, issues: [] };
+            case "blocked":
+              return { valid: false, issues: [{ path: "inputs.target", message: "blocked target" }] };
+            default:
+              return { valid: true, issues: [] };
+          }
+        });
+        const start = t.mock.method(input.stores.l4, "start");
+        const material = t.mock.method(input.stores.materialStore, "create");
+        const reserve = t.mock.method(input.stores.journal, "reserve");
+        let bindingAvailable = true;
+        const handle = await createSessionRuntime({
+          ...input,
+          leaseManager: {
+            ...input.leaseManager,
+            acquire(binding) {
+              const lease = input.leaseManager.acquire(binding);
+              return {
+                ...lease,
+                skillAdapterPort: {
+                  ...lease.skillAdapterPort,
+                  getBaseImplementation: (identity) => bindingAvailable
+                    ? lease.skillAdapterPort.getBaseImplementation(identity)
+                    : Promise.resolve(null),
+                  validateInputs: adapterValidation ? check : undefined,
+                },
+              };
+            },
+          },
+        });
+        try {
+          assert.ok(handle.validateSkillInputs);
+          for (const [label, skill, inputs, error] of [
+            ["contract mismatch", ref, {}, /inputs\.target.*required/],
+            ["adapter rejection", ref, { target: "blocked" }, adapterValidation ? /inputs\.target: blocked target/ : null],
+            ["adapter rejection without details", ref, { target: "unspecified" }, adapterValidation ? /adapter rejected inputs for/ : null],
+            ["accepted inputs", ref, { target: "east" }, null],
+            ["missing definition", { ...ref, skillId: "unregistered" }, {}, null],
+            ["unreadable definition", { ...ref, namespace: "private" }, {}, null],
+            ["invalid pinned reference", { ...ref, version: "latest" }, {}, /exact identity is required/],
+            ["validator exception", ref, { target: "interrupted" }, adapterValidation ? /adapter validation interrupted/ : null],
+          ] as const) {
+            const verdict = await handle.validateSkillInputs(skill, inputs);
+            if (error === null) {
+              assert.deepEqual(verdict, { ok: true }, label);
+            } else {
+              assert.ok(!verdict.ok, label);
+              assert.match(verdict.message, error, label);
+            }
+          }
+          bindingAvailable = false;
+          const missing = await handle.validateSkillInputs(ref, {});
+          assert.ok(!missing.ok, "the registered input contract is available without a live binding");
+          assert.match(missing.message, /inputs\.target.*required/);
+          const staticCheck = await handle.validateSkillInputs(ref, { target: "blocked" });
+          if (adapterValidation) {
+            assert.ok(!staticCheck.ok);
+            assert.match(staticCheck.message, /inputs\.target: blocked target/);
+          } else {
+            assert.deepEqual(staticCheck, { ok: true });
+          }
+          const queued = await handle.validateQueuedSkill?.(ref, { target: "east" });
+          assert.ok(queued && !queued.ok, "static checks must not cache availability for execution");
+          assert.match(queued.message, /unavailable/);
+          assert.deepEqual(
+            check.mock.calls.map(({ arguments: [request] }) =>
+              [request.implementation.bindingKey, request.inputs.target]
+            ),
+            adapterValidation ? [
+              [bindingKey, "blocked"], [bindingKey, "unspecified"], [bindingKey, "east"],
+              [bindingKey, "interrupted"], [bindingKey, "blocked"],
+            ] : []
+          );
+          assert.equal(start.mock.callCount(), 0);
+          assert.equal(material.mock.callCount(), 0);
+          assert.equal(reserve.mock.callCount(), 0);
+        } finally {
+          await handle.close();
+        }
+      });
+    });
+  }
+
   for (const [label, reasoning, expectedEffort] of [
     ["deliberate reasoning is disabled", { enabled: false }, "low"],
     ["deliberate reasoning uses medium effort", { enabled: true, effort: "medium" }, "medium"],
