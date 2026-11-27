@@ -21,6 +21,7 @@ import type {
 import {
   mapDomainProviderError,
 } from "@ludens/core/extensions/cognitive-resource-mapping.ts";
+import { ExtensionError } from "@ludens/core/extensions/errors.ts";
 import {
   spatialOverviewEntry,
 } from "@ludens/core/extensions/spatial-context-adapter.ts";
@@ -41,15 +42,21 @@ import {
   type SpatialWorkLimits,
 } from "@ludens/cognitive-resources/spatial";
 
-export interface SpatialResourceProviderOptions {
+export interface ResolvedSpatialResourceContext {
   readonly provider: SpatialCognitionProvider;
   readonly scope: SpatialScope;
+  readonly target?: SpatialReadTarget;
+  /** Read-only facts for bounded observed material, coordinate and anchor lookup. */
+  readonly facts?: Pick<SpatialFactsPort, "readWindow" | "searchAnchors">;
+}
+
+export interface SpatialResourceProviderOptions extends ResolvedSpatialResourceContext {
   readonly resourceScope: ResourceScope;
   readonly target: SpatialReadTarget;
+  /** Trusted provider and scope for this call, with optional live window and facts. */
+  readonly resolveContext?: () => ResolvedSpatialResourceContext | Promise<ResolvedSpatialResourceContext>;
   /** Optional dynamic target resolver (e.g. following the actor's live position). */
   readonly resolveTarget?: () => SpatialReadTarget;
-  /** Optional read-only facts port for bounded observed material/coordinate/anchor lookup. */
-  readonly facts?: Pick<SpatialFactsPort, "readWindow" | "searchAnchors">;
   readonly limits: SpatialWorkLimits;
   readonly actorId?: string;
   readonly clock?: () => number;
@@ -592,9 +599,40 @@ export function createSpatialResourceProvider(
   options: SpatialResourceProviderOptions,
 ): CoreSpatialProvider {
   const clock = options.clock ?? Date.now;
+  // P7 document references must route back through the registered resource provider.
+  const resourceProviderId = options.provider.identity.providerId;
+  const checkCancellation = (call: ResourceCallContext) => {
+    if (call.signal?.aborted) {
+      throw new ExtensionError("cancelled", "spatial resource call was cancelled");
+    }
+  };
+  const bindCall = (call: ResourceCallContext, live?: ResolvedSpatialResourceContext) => {
+    const { provider, scope } = live ?? options;
+    return {
+      provider,
+      target: live?.target,
+      facts: live?.facts ?? options.facts,
+      callContext: {
+        scope: options.resourceScope,
+        spatialScope: scope,
+        ...(options.actorId === undefined ? {} : { actorId: options.actorId }),
+        signal: call.signal,
+      },
+    };
+  };
+  const resolve = options.resolveContext;
+  const resolveLiveCall = resolve && (async (call: ResourceCallContext) => {
+    checkCancellation(call);
+    try {
+      return bindCall(call, await resolve());
+    } catch (error) {
+      checkCancellation(call);
+      throw mapDomainProviderError(error, resourceProviderId);
+    }
+  });
 
   return {
-    id: options.provider.identity.providerId,
+    id: resourceProviderId,
     kind: "spatial",
     scope: "general",
     version: options.provider.identity.implementationVersion,
@@ -603,41 +641,38 @@ export function createSpatialResourceProvider(
       request: ResourceSearchRequest,
       call: ResourceCallContext,
     ): Promise<ResourceQueryResult> {
+      const { provider, target: liveTarget, facts, callContext } =
+        resolveLiveCall ? await resolveLiveCall(call) : bindCall(call);
+      const scope = callContext.spatialScope;
+      const providerId = provider.identity.providerId;
       let target: SpatialReadTarget;
       let result: SpatialResult;
+      checkCancellation(call);
       try {
-        target = options.resolveTarget?.() ?? options.target;
-        result = await options.provider.query(
+        target = liveTarget ?? options.resolveTarget?.() ?? options.target;
+        result = await provider.query(
           {
             operation: "overview",
-            scope: options.scope,
+            scope,
             target,
             views: ["geometry", "topology", "organization"],
             evidenceUse: "current-assessment",
             detail: "summary",
             limits: options.limits,
           },
-          {
-            scope: options.resourceScope,
-            spatialScope: options.scope,
-            ...(options.actorId === undefined
-              ? {}
-              : { actorId: options.actorId }),
-            signal: call.signal,
-          },
+          callContext,
         );
       } catch (error) {
-        throw mapDomainProviderError(
-          error,
-          options.provider.identity.providerId,
-        );
+        checkCancellation(call);
+        throw mapDomainProviderError(error, providerId);
       }
+      checkCancellation(call);
       const maxChars =
         options.maxContentChars ??
-        (options.facts !== undefined ? DEFAULT_FACTS_MAX_CHARS : undefined);
+        (facts !== undefined ? DEFAULT_FACTS_MAX_CHARS : undefined);
       let entry = spatialOverviewEntry(
         result,
-        options.provider.identity.providerId,
+        resourceProviderId,
         clock(),
         maxChars,
       );
@@ -651,32 +686,23 @@ export function createSpatialResourceProvider(
       }[] = [];
       if (
         entry !== undefined &&
-        options.facts !== undefined &&
+        facts !== undefined &&
         target.kind === "metric-window" &&
-        (options.scope.representation === "voxel-3d" ||
-          options.scope.representation === "grid-2d")
+        (scope.representation === "voxel-3d" || scope.representation === "grid-2d")
       ) {
-        const factsCallContext = {
-          scope: options.resourceScope,
-          spatialScope: options.scope,
-          ...(options.actorId === undefined
-            ? {}
-            : { actorId: options.actorId }),
-          signal: call.signal,
-        };
         let openSpaceSummary: string | undefined;
         let materialSummary: string | undefined;
         let surfaceSummary: string | undefined;
         try {
           const readLimits = deriveSpatialReadLimits(options.limits);
-          const snapshotResult = await options.facts.readWindow(
+          const snapshotResult = await facts.readWindow(
             {
-              scope: options.scope,
+              scope,
               target,
               fields: ["occupancy", "material"],
               limits: readLimits,
             },
-            factsCallContext,
+            callContext,
           );
           if (snapshotResult.snapshot.truncated) {
             factsTruncated = true;
@@ -697,19 +723,16 @@ export function createSpatialResourceProvider(
             target,
           );
         } catch (error) {
+          checkCancellation(call);
           if (
-            call.signal?.aborted ||
-            (isDomainProviderError(error) &&
-              (error.code === "permission_denied" || error.code === "cancelled"))
+            isDomainProviderError(error) &&
+            (error.code === "permission_denied" || error.code === "cancelled")
           ) {
-            throw mapDomainProviderError(
-              error,
-              options.provider.identity.providerId,
-            );
+            throw mapDomainProviderError(error, providerId);
           }
           completeness = "partial";
           extraIssues.push({
-            providerId: options.provider.identity.providerId,
+            providerId,
             code: isDomainProviderError(error)
               ? error.code
               : "spatial.facts_read_failed",
@@ -719,21 +742,22 @@ export function createSpatialResourceProvider(
         }
 
         let anchorSummary: string | undefined;
-        if (options.facts.searchAnchors !== undefined) {
+        if (facts.searchAnchors !== undefined) {
+          checkCancellation(call);
           try {
             const center = targetCenterOf(target);
             const trimmedQuery =
               request.query !== undefined && request.query.trim().length > 0
                 ? request.query.trim()
                 : undefined;
-            const anchorResult = await options.facts.searchAnchors(
+            const anchorResult = await facts.searchAnchors(
               {
-                scope: options.scope,
+                scope,
                 ...(trimmedQuery === undefined ? {} : { query: trimmedQuery }),
                 ...(center === undefined ? {} : { center }),
                 limit: 24,
               },
-              factsCallContext,
+              callContext,
             );
             if (anchorResult.truncated) {
               factsTruncated = true;
@@ -748,13 +772,14 @@ export function createSpatialResourceProvider(
               // No anchor matched the query tokens; surface a clearly labeled
               // unfiltered sample of remembered anchors so general queries
               // still reveal known landmarks.
-              const fallbackResult = await options.facts.searchAnchors(
+              checkCancellation(call);
+              const fallbackResult = await facts.searchAnchors(
                 {
-                  scope: options.scope,
+                  scope,
                   ...(center === undefined ? {} : { center }),
                   limit: 12,
                 },
-                factsCallContext,
+                callContext,
               );
               if (fallbackResult.truncated) {
                 factsTruncated = true;
@@ -767,19 +792,16 @@ export function createSpatialResourceProvider(
               );
             }
           } catch (error) {
+            checkCancellation(call);
             if (
-              call.signal?.aborted ||
-              (isDomainProviderError(error) &&
-                (error.code === "permission_denied" || error.code === "cancelled"))
+              isDomainProviderError(error) &&
+              (error.code === "permission_denied" || error.code === "cancelled")
             ) {
-              throw mapDomainProviderError(
-                error,
-                options.provider.identity.providerId,
-              );
+              throw mapDomainProviderError(error, providerId);
             }
             completeness = "partial";
             extraIssues.push({
-              providerId: options.provider.identity.providerId,
+              providerId,
               code: isDomainProviderError(error)
                 ? error.code
                 : "spatial.anchors_read_failed",
@@ -807,6 +829,7 @@ export function createSpatialResourceProvider(
           entry = { ...entry, content: bounded.content };
         }
       }
+      checkCancellation(call);
       return {
         entries: entry === undefined ? [] : [entry],
         references: [],
@@ -831,6 +854,7 @@ export function createSpatialResourceProvider(
       request: ResourceReadRequest,
       call: ResourceCallContext,
     ): Promise<ResourceReadResult | null> {
+      checkCancellation(call);
       if (!request.ref.documentId.startsWith("spatial:")) {
         return null;
       }
@@ -838,12 +862,15 @@ export function createSpatialResourceProvider(
       if (resourceId.length === 0) {
         return null;
       }
+      const { provider, callContext } = resolveLiveCall ? await resolveLiveCall(call) : bindCall(call);
+      const providerId = provider.identity.providerId;
       let value: Awaited<ReturnType<SpatialCognitionProvider["read"]>>;
       const exact = request.mode === "exact";
+      checkCancellation(call);
       try {
-        value = await options.provider.read(
+        value = await provider.read(
           {
-            providerId: options.provider.identity.providerId,
+            providerId,
             resourceType: "spatial-projection",
             resourceId,
             ...(!exact || request.ref.version === undefined
@@ -853,21 +880,13 @@ export function createSpatialResourceProvider(
               ? {}
               : { contentHash: request.ref.contentHash }),
           },
-          {
-            scope: options.resourceScope,
-            spatialScope: options.scope,
-            ...(options.actorId === undefined
-              ? {}
-              : { actorId: options.actorId }),
-            signal: call.signal,
-          },
+          callContext,
         );
       } catch (error) {
-        throw mapDomainProviderError(
-          error,
-          options.provider.identity.providerId,
-        );
+        checkCancellation(call);
+        throw mapDomainProviderError(error, providerId);
       }
+      checkCancellation(call);
       if (value.value === null) {
         return null;
       }
@@ -881,7 +900,7 @@ export function createSpatialResourceProvider(
         // Report the version actually served; ResourceService compares it
         // against an exact request and rejects a changed document.
         ref: {
-          providerId: options.provider.identity.providerId,
+          providerId: resourceProviderId,
           documentId: `spatial:${ref.resourceId}`,
           ...(ref.revision === undefined
             ? {}
@@ -891,11 +910,11 @@ export function createSpatialResourceProvider(
             : { contentHash: ref.contentHash }),
         },
         entry: {
-          id: `spatial:detail:${options.provider.identity.providerId}:${ref.resourceId}:${ref.revision ?? ""}:${ref.contentHash ?? ""}`,
+          id: `spatial:detail:${providerId}:${ref.resourceId}:${ref.revision ?? ""}:${ref.contentHash ?? ""}`,
           type: "state",
           source: "spatial",
-          sourceId: options.provider.identity.providerId,
-          sourceVersion: ref.revision ?? options.provider.identity.implementationVersion,
+          sourceId: providerId,
+          sourceVersion: ref.revision ?? provider.identity.implementationVersion,
           title: `Spatial detail: ${ref.resourceId}`,
           content: bounded.content,
           createdAt: clock(),

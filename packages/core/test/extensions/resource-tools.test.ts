@@ -1246,6 +1246,50 @@ test("resource tools declare bounded read-only contracts", () => {
   );
 });
 
+test("resource__query reports the spatial provider timeout inside an aggregate failure", async () => {
+  const { dispatcher } = setup([{
+    id: "spatial_test",
+    kind: "spatial",
+    scope: "general",
+    version: "1",
+    async query() {
+      throw new ExtensionError("provider_timeout", "spatial window read timed out");
+    },
+  }]);
+  const [result] = await dispatcher.dispatch(
+    [toolCall("call_timeout", "resource__query", { source: "spatial", query: "shaft" })],
+    testContext()
+  );
+  assert.equal(result.status, "failed");
+  assert.equal(result.content, "Resource call failed: provider_unavailable: all spatial providers failed (provider_timeout: spatial window read timed out)");
+  assert.equal(result.metadata?.errorCode, "provider_unavailable");
+  assert.equal(result.metadata?.retryable, true);
+});
+
+test("resource__query reports the first valid issue once and bounds its text", async () => {
+  const timeout = { code: "provider_timeout", message: "window expired" };
+  for (const [message, issues, expected] of [
+    ["failed", [null, { code: 5 }, timeout, { code: "later", message: "unused" }], "failed (provider_timeout: window expired)"],
+    ["window expired", [timeout], "window expired"],
+    ["provider_timeout: window expired", [timeout], "provider_timeout: window expired"],
+    ["failed", [{}], "failed"],
+    ["failed", [{ ...timeout, message: "x".repeat(2_000) }], /failed \(provider_timeout: x+\.\.\.\)$/],
+  ] as const) {
+    const service = {
+      ...serviceFor([]),
+      async query() { throw new ExtensionError("provider_unavailable", message, { details: { issues } }); },
+    };
+    const query = createResourceTools({ service }).find((tool) => tool.name === "resource__query")!;
+    const result = await query.handler({ source: "spatial", query: "scan" }, { ...testContext(), toolCallId: "call" });
+    if (typeof expected === "string") {
+      assert.equal(result.content, `Resource call failed: provider_unavailable: ${expected}`);
+    } else {
+      assert.match(result.content, expected);
+      assert.ok(result.content.length < 512);
+    }
+  }
+});
+
 test("handler failures become failed or cancelled tool results", async () => {
   const cancelled = memoryProvider({
     async search() {

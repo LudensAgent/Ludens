@@ -914,15 +914,29 @@ export async function createSessionRuntime(
     sourceEpoch:
       environmentFacts.spatialSourceEpoch ?? environmentFacts.sourceEpoch,
   };
-  const resolveDynamicSpatialOptions = () =>
+  let lastDimension = environmentFacts.dimension;
+  let lastSpatialEpoch = spatialEnvironment.sourceEpoch;
+  const resolveSpaceId = async () => {
+    try {
+      const live = await input.host.readEnvironmentIdentity();
+      const dimension = live.dimension?.trim();
+      if (dimension && dimension !== "unknown") lastDimension = dimension;
+      lastSpatialEpoch = live.spatialSourceEpoch ?? live.sourceEpoch;
+    } catch {
+      // The host can lose observation during reconnect. Retain its last spatial identity.
+    }
+    return lastDimension;
+  };
+  const resolveDynamicSpatialOptions = (
+    dimension = lastDimension,
+    sourceEpoch = lastSpatialEpoch
+  ) =>
     resolveAdapterSpatialOptions({
       module: input.module,
       host: input.host,
-      environment: spatialEnvironment,
+      environment: { ...spatialEnvironment, sourceEpoch },
       world: input.world,
-      ...(environmentFacts.dimension === undefined
-        ? {}
-        : { dimension: environmentFacts.dimension }),
+      ...(dimension === undefined ? {} : { dimension }),
     });
   const spatial =
     input.spatial ??
@@ -1238,8 +1252,10 @@ export async function createSessionRuntime(
             ...spatial,
             ...(hasAdapterSpatialHooks
               ? {
-                  resolveTarget: () =>
-                    resolveDynamicSpatialOptions()?.target ?? spatial.target,
+                  resolveSpaceId,
+                  readSourceEpoch: () => lastSpatialEpoch,
+                  resolveTarget: (_spaceId, sourceEpoch) =>
+                    resolveDynamicSpatialOptions(lastDimension, sourceEpoch)?.target ?? spatial.target,
                 }
               : {}),
             ...(spatialIdentity === undefined

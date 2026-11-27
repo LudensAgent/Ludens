@@ -478,7 +478,7 @@ export const SPATIAL_DEFAULT_LIMITS: SpatialWorkLimits = Object.freeze({
   maxScratchBytes: 32 * 1024 * 1024,
   maxResultBytes: 8 * 1024 * 1024,
   maxModelCalls: 0,
-  remainingWallTimeMs: 500,
+  remainingWallTimeMs: 4_000,
 });
 
 /** Parser ceiling for an explicitly enlarged query. */
