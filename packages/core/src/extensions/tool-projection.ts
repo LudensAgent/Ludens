@@ -138,6 +138,17 @@ export function isSkillUnavailable(availability: unknown): availability is "unav
   return availability === "unavailable" || availability === "unsupported";
 }
 
+export function isSkillDescriptorUnrunnable(descriptor: {
+  readonly availability?: unknown;
+  readonly availabilityReason?: unknown;
+}): boolean {
+  return isSkillUnavailable(descriptor.availability) || (
+    descriptor.availability === "unknown" &&
+    typeof descriptor.availabilityReason === "string" &&
+    /no trusted execution binding proof|latest validation failed/i.test(descriptor.availabilityReason)
+  );
+}
+
 export function baseDocumentRef(
   ref: ResourceRef | undefined,
 ): ResourceRef | undefined {
@@ -873,7 +884,9 @@ export function projectCapabilityPage(
       let skill: string | undefined;
       if (item.skillRef !== undefined) {
         // A page can exceed store capacity. Attach the observation to the handle live at rendering time.
-        handles.projectSkillRef(item.skillRef, item.signature, { availability: item.availability });
+        handles.projectSkillRef(item.skillRef, item.signature, {
+          availability: isSkillDescriptorUnrunnable(item) ? "unavailable" : item.availability,
+        });
         handles.rememberSkillDocument(item.skillRef, item.documentRef);
         skill = handles.preferredSkillIdentifier(item.skillRef);
       }

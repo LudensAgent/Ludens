@@ -243,16 +243,17 @@ describe("createSkillLayer", () => {
     await registry.open();
     try {
       const base = definition();
+      const workBinding = {
+        implementationId: "test.work.impl",
+        implementationVersion: "1",
+        bindingKey: "test/base/work",
+      };
       await registry.registerBase(
         {
           definition: base,
           providerRegistrationRevision: "1",
           contract: { id: "test.exec", version: "1" },
-          implementation: {
-            implementationId: "test.work.impl",
-            implementationVersion: "1",
-            bindingKey: "test/base/work",
-          },
+          implementation: workBinding,
           mutationId: "m-base",
           expectedRevision: 0,
         },
@@ -266,6 +267,7 @@ describe("createSkillLayer", () => {
         contracts: CONTRACTS,
         materialStore,
         gameVersion: { scheme: "test.semver", value: "1.0.0" },
+        executionBindings: [workBinding],
         onSkillRefMutated: (ref) => mutatedRefs.push(ref),
         clock: () => 1_000,
       });
@@ -385,6 +387,7 @@ describe("createSkillLayer", () => {
       for (const query of [undefined, "work_twice"]) {
         const item = (await list(query)).items.find((entry) => entry.name === "work_twice");
         assert.deepEqual(item?.skillRef, candidateRef, String(query));
+        assert.equal(item.availability, "available", String(query));
         assert.match(item.description, /candidate.*untried.*skill__execute.*promote_after_trial/i);
       }
 
@@ -396,14 +399,7 @@ describe("createSkillLayer", () => {
           actualGameVersion: { scheme: "test.semver", value: "1.0.0" },
           environmentRevision: "env-1",
           allowedNamespaces: ["test"],
-          bindings: [
-            {
-              implementationId: "test.work.impl",
-              implementationVersion: "1",
-              bindingKey: "test/base/work",
-              available: true,
-            },
-          ],
+          bindings: [{ ...workBinding, available: true }],
           authorization: {
             grantRef: "grant-1",
             allowedNamespaces: ["test"],

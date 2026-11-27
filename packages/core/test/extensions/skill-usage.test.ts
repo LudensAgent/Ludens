@@ -3,6 +3,8 @@ import test from "node:test";
 
 import type { SkillRef } from "@ludens/capabilities/contracts";
 import type { ContextEntry } from "@ludens/core/context/types.ts";
+import { createResourceTools } from "@ludens/core/extensions/resource-tools.ts";
+import { createResourceService } from "@ludens/core/extensions/resources.ts";
 import {
   activeSkillHandlesSignal,
   createSkillUsageLedger,
@@ -12,7 +14,9 @@ import {
   createToolHandleStore,
   projectCapabilityPage,
 } from "@ludens/core/extensions/tool-projection.ts";
-import { capabilityDescriptor } from "./helpers.ts";
+import { testContext } from "../tools/helpers.ts";
+import { capabilityDescriptor, capabilityEntry, capabilityProvider, TEST_ACCESS } from "./helpers.ts";
+import { resourceView } from "./resource-helpers.ts";
 
 function ref(
   skillId: string,
@@ -447,6 +451,47 @@ test("discovered skill availability applies before the recall limit and follows 
   assert.deepEqual(bounded.resolveDocumentRef("doc_2"), { providerId: "skills", documentId: "blocked" });
 });
 
+test("unknown binding and validation blockers leave documents readable and eligible skills in recall", async () => {
+  const handles = createToolHandleStore();
+  const provider = capabilityProvider({
+    async read({ ref }) {
+      return { ref, entry: capabilityEntry({ content: `Contract for ${ref.documentId}` }), references: [], truncated: false };
+    },
+  });
+  const cases = [
+    ["undetermined", undefined],
+    ["pending", "the candidate has not been validated yet"],
+    ["unbound", "the game-version requirement matches, but no trusted execution binding proof is available in this session"],
+    ["invalid", "the candidate's LATEST VALIDATION FAILED"],
+  ] as const;
+  const page = projectCapabilityPage({
+    items: cases.map(([skillId, availabilityReason]) => capabilityDescriptor({
+      skillRef: ref(skillId, skillId),
+      documentRef: { providerId: provider.id, documentId: skillId },
+      availability: "unknown", availabilityReason,
+    })),
+    truncated: false,
+  }, handles);
+
+  const summary = activeSkillHandlesSignal(handles, 1_000, [], 2)?.summary;
+  assert.equal(summary?.split("\n").at(-1), "- pending (ref: doc_2); undetermined (ref: doc_1)");
+
+  const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([provider]) });
+  const read = createResourceTools({ service, handles }).find(tool => tool.name === "resource__read");
+  assert.ok(read);
+  const context = { ...testContext(), sessionId: TEST_ACCESS.sessionId, toolCallId: "read" };
+  const items = page.items as Array<{ skill: string; ref: string; availability: string }>;
+  for (const skill of ["unbound", "invalid"]) {
+    const item = items.find(item => item.skill === skill);
+    assert.ok(item, skill);
+    assert.equal(item.availability, "unknown", skill);
+    assert.match(item.ref, /^doc_/, skill);
+    const result = await read.handler({ ref: item.ref }, context);
+    assert.equal(result.status, "completed", skill);
+    assert.ok(result.content.includes(`Contract for ${skill}`), skill);
+  }
+});
+
 test("a ten-skill discovery page retains eight previous handles in compact session recall", () => {
   const handles = createToolHandleStore();
   const items = Array.from({ length: 19 }, (_, index) => {
@@ -491,7 +536,7 @@ test("a ten-skill discovery page retains eight previous handles in compact sessi
   );
 });
 
-test("disclosed signatures stay with their exact live handles and fit the recall limit", () => {
+test("disclosed signatures stay with their exact live handles", () => {
   const handles = createToolHandleStore({ maxEntriesPerKind: 2 });
   const first = ref("sample", "hash-a");
   const second = ref("sample", "hash-b");
@@ -508,29 +553,24 @@ test("disclosed signatures stay with their exact live handles and fit the recall
   handles.projectSkillRef(ref("other", "hash-c"));
   handles.projectSkillRef(first);
   assert.ok(!activeSkillHandlesSignal(handles, 1001)?.summary.includes("target: string"));
+});
 
-  // Beyond 6 signature slots, used skills keep their signatures while extra
-  // catalog-browsed handles render compact bare names without schema bloat.
-  const capped = createToolHandleStore();
-  for (let i = 1; i <= 6; i += 1) {
-    capped.projectSkillRef(
-      ref(`used.s${i}`, `hu-${i}`),
-      `used.s${i}(slot: number)`,
-      { markUsed: true },
-    );
+test("using discovered skills leaves the six newest signatures and the full recall summary unchanged", () => {
+  const handles = createToolHandleStore();
+  const skills = Array.from({ length: 8 }, (_, i) => ref(`skill${i + 1}`, `hash-${i + 1}`));
+  for (const skill of skills) {
+    handles.projectSkillRef(skill, `${skill.skillId}(slot: number)`);
   }
-  for (let i = 1; i <= 4; i += 1) {
-    capped.projectSkillRef(
-      ref(`browsed.c${i}`, `hc-${i}`),
-      `browsed.c${i}(verbose: string)`,
-    );
-  }
-  const cappedSummary = activeSkillHandlesSignal(capped, 1002)?.summary ?? "";
-  for (let i = 1; i <= 6; i += 1) {
-    assert.match(cappedSummary, new RegExp(`used\\.s${i} inputs\\(slot: number\\)`));
-  }
-  for (let i = 1; i <= 4; i += 1) {
-    assert.match(cappedSummary, new RegExp(`browsed\\.c${i}(?:;|$)`));
-    assert.doesNotMatch(cappedSummary, new RegExp(`browsed\\.c${i} inputs`));
+  const summary = () => activeSkillHandlesSignal(handles, 1_000)?.summary;
+  const before = summary();
+  assert.equal(before?.split("\n").at(-1),
+    "- skill8 inputs(slot: number); skill7 inputs(slot: number); skill6 inputs(slot: number); " +
+    "skill5 inputs(slot: number); skill4 inputs(slot: number); skill3 inputs(slot: number); skill2; skill1");
+
+  handles.projectSkillRef(skills[1], undefined, { markUsed: true });
+  assert.equal(summary(), before, "marking skill2 used");
+  for (const skill of skills) {
+    assert.deepEqual(handles.resolveSkillRef(skill.skillId), skill);
+    assert.equal(summary(), before, `resolving ${skill.skillId}`);
   }
 });

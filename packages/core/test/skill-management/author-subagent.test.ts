@@ -2072,15 +2072,21 @@ it("lists lineage-only replacements, direct dependencies, and compact input sign
 });
 
 it("excludes unavailable releases and candidates from derived coverage using paged descriptors and read metadata", async (t) => {
+  const unbound = { availability: "unknown", availabilityReason: "no trusted execution binding proof for a dependency" } as const;
+  const failed = { availability: "unknown", availabilityReason: "the candidate's latest validation failed" } as const;
   const cases = [
-    { status: "validated", listed: "available", read: undefined, included: true },
-    { status: "validated", listed: "unavailable", read: undefined, included: false },
-    { status: "active", listed: "unavailable", read: undefined, included: false },
-    { status: "active", listed: "unknown", read: undefined, included: true },
-    { status: "validated", listed: "unknown", read: "unsupported", included: false },
-    { status: "active", listed: "limited", read: "unavailable", included: false },
-    { status: "active", listed: undefined, read: undefined, search: "unsupported", included: false },
+    { status: "validated", listed: { availability: "available" }, read: undefined, included: true },
+    { status: "validated", listed: { availability: "unavailable" }, read: undefined, included: false },
+    { status: "active", listed: { availability: "unavailable" }, read: undefined, included: false },
+    { status: "active", listed: { availability: "unknown" }, read: undefined, included: true },
+    { status: "validated", listed: { availability: "unknown" }, read: { availability: "unsupported" }, included: false },
+    { status: "active", listed: { availability: "limited" }, read: { availability: "unavailable" }, included: false },
+    { status: "active", listed: undefined, read: undefined, search: { availability: "unsupported" }, included: false },
     { status: "validated", listed: undefined, read: undefined, compatibility: "incompatible", included: false },
+    { status: "active", listed: unbound, read: undefined, included: false },
+    { status: "validated", listed: failed, read: undefined, included: false },
+    { status: "active", listed: undefined, read: undefined, search: unbound, included: false },
+    { status: "validated", listed: undefined, read: failed, included: false },
   ] as const;
   // Different versions of one name must keep their own binding evidence.
   const skills = cases.map((row, i) => {
@@ -2102,7 +2108,7 @@ it("excludes unavailable releases and candidates from derived coverage using pag
         return {
           entries: skills.filter(skill => skill.status === "active").map(skill => ({
             ...doc.entry, sourceId: skill.documentId, metadata: {
-              skillKind: "derived", release: { status: "active" }, availability: "search" in skill ? skill.search : undefined,
+              skillKind: "derived", release: { status: "active" }, ...("search" in skill && skill.search),
             },
           })),
           references: [], truncated: false, completeness: "complete", issues: [],
@@ -2114,7 +2120,7 @@ it("excludes unavailable releases and candidates from derived coverage using pag
         return {
           items: page.flatMap(({ ref, documentId, listed, status }) => listed === undefined ? [] : [{
             ...base!, ...(status === "validated" ? { skillRef: ref } : { documentRef: { providerId: "skills", documentId } }),
-            availability: listed,
+            ...listed,
           }]),
           truncated: request.cursor === undefined,
           ...(request.cursor === undefined ? { nextCursor: "more" } : {}),
@@ -2125,7 +2131,7 @@ it("excludes unavailable releases and candidates from derived coverage using pag
         const skill = skills.find(item => item.documentId === request.ref.documentId);
         assert.ok(doc && skill);
         return { ...doc, entry: { ...doc.entry, metadata: {
-          skillKind: "derived", skillRef: skill.ref, dependencyRefs: [BASE_REF], availability: skill.read,
+          skillKind: "derived", skillRef: skill.ref, dependencyRefs: [BASE_REF], ...skill.read,
           compatibility: { status: "compatibility" in skill ? skill.compatibility : "unknown" },
           release: skill.status === "active" ? { status: "active" } : null,
           candidate: { status: "open", candidateRevision: 1 },
@@ -2135,9 +2141,9 @@ it("excludes unavailable releases and candidates from derived coverage using pag
   });
   t.after(() => worker.dispose());
   const coverage = await worker.tool.listDerivedSkillCoverage!(CONTEXT.sessionId, CONTEXT.signal);
-  for (const skill of skills) {
+  for (const [index, skill] of skills.entries()) {
     assert.equal(coverage.some(entry => entry.ref.version === skill.ref.version && entry.status === skill.status),
-      skill.included, `${skill.status} ${skill.ref.version} listed=${skill.listed} read=${skill.read}`);
+      skill.included, JSON.stringify(cases[index]));
   }
 });
 

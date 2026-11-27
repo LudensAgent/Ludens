@@ -572,17 +572,18 @@ function descriptorOf(
   trialStatus?: "untried" | "tried",
 ): CapabilityDescriptor {
   const availability = availabilityOf(item, options);
+  let description = item.description;
+  if (trialStatus === "untried" && availability.availability === "available") {
+    description = `[candidate / untried — trial via ${toolName} then promote_after_trial] ${description}`;
+  } else if (trialStatus === "tried") {
+    description = `[candidate / trial recorded — inspect trial evidence] ${description}`;
+  }
   return {
     id: descriptorId(item.ref),
     ownerId: options.id,
     providerId: options.id,
     name: bounded(item.ref.skillId, MAX_PROVIDER_NAME_CHARS).text,
-    description: bounded(
-      trialStatus === undefined ? item.description : trialStatus === "untried"
-        ? `[candidate / untried — trial via ${toolName} then promote_after_trial] ${item.description}`
-        : `[candidate / trial recorded — inspect trial evidence] ${item.description}`,
-      options.maxDescriptionChars,
-    ).text,
+    description: bounded(description, options.maxDescriptionChars).text,
     kind: "skill",
     ...(signature === undefined ? {} : { signature }),
     // Exact identity for `skill__execute`; the opaque document id alone is
