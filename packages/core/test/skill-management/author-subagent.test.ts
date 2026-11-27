@@ -9,6 +9,7 @@ import {
   type ModelResponse,
 } from "@ludens/core/protocol";
 import type { ModelProvider } from "@ludens/core/providers";
+import { toOpenAiChatRequest } from "@ludens/core/providers/openai-chat-mapper.ts";
 import {
   createMemorySkillAuthorJobStore,
   createSkillAuthorSubagent,
@@ -841,13 +842,14 @@ describe("createSkillAuthorSubagent", () => {
               finishReason: "length",
             };
           }
-          const assistant = request.messages.at(-2);
-          const retry = request.messages.at(-1);
+          const [assistant, retry, budget] = request.messages.slice(-3);
           assert.equal(assistant?.role, "assistant");
           assert.equal(assistant.content, "[output truncated at maxOutputTokens before emitting a tool call]");
           assert.equal(assistant.reasoningContent, "Drafting the candidate.");
           assert.equal(retry?.role, "user");
           assert.match(retry.content ?? "", /retry only the incomplete call/i);
+          assert.equal(budget?.role, "user");
+          assert.match(budget.content ?? "", /^Budget notice: 1 model call remaining\./);
           return {
             content: "",
             finishReason: "tool_calls",
@@ -862,6 +864,7 @@ describe("createSkillAuthorSubagent", () => {
         capabilityProvider: makeCapabilityProvider(),
         managementTool: makeManageTool(),
         principalKey: "agent-1",
+        limits: { maxModelCalls: 2 },
         generateId: () => "skauth_reasoning",
       });
       t.after(() => subagent.dispose());
@@ -941,15 +944,11 @@ describe("createSkillAuthorSubagent", () => {
   });
 
   it("reports invalid_arguments on malformed tool JSON, surfaces allowedNamespaces, and nudges author__finish on the final model turn", async () => {
-    let systemPrompt = "";
-    let retryPrompt = "";
-    const seenToolErrors: string[] = [];
-    const seenBudgetNotices: string[] = [];
+    const turns: ModelRequest["messages"][] = [];
     const subagent = createSkillAuthorSubagent({
       model: makeModel(async (req, _sig, callIndex) => {
+        turns.push([...req.messages]);
         if (callIndex === 1) {
-          const system = req.messages.find((message) => message.role === "system");
-          systemPrompt = String(system?.content ?? "");
           return {
             content: "",
             toolCalls: [
@@ -968,8 +967,6 @@ describe("createSkillAuthorSubagent", () => {
           };
         }
         if (callIndex === 2) {
-          seenToolErrors.push(...req.messages.filter((m) => m.role === "tool").map((m) => String(m.content)));
-          retryPrompt = req.messages.at(-1)?.content ?? "";
           return {
             content: "",
             toolCalls: [
@@ -991,10 +988,6 @@ describe("createSkillAuthorSubagent", () => {
             ],
             finishReason: "tool_calls",
           };
-        }
-        const lastMsg = req.messages[req.messages.length - 1];
-        if (lastMsg?.role === "user") {
-          seenBudgetNotices.push(String(lastMsg.content));
         }
         return {
           content: "",
@@ -1039,7 +1032,9 @@ describe("createSkillAuthorSubagent", () => {
       CONTEXT.sessionId,
       "skauth_json_recover",
     );
-    assert.equal(done.status, "completed");
+    assert.equal(done.status, "completed", done.errorMessage);
+    const [initial, retryTurn, finalTurn] = turns;
+    const systemPrompt = initial.find((message) => message.role === "system")?.content ?? "";
     assert.match(systemPrompt, /Authorized Skill namespaces for this session: minecraft\.java/);
     for (const [rule, pattern] of [
       ["missing state getter", /no read-only Base Skill[^\n]*typed caller inputs[^\n]*inputContract/],
@@ -1056,7 +1051,11 @@ describe("createSkillAuthorSubagent", () => {
     ] as const) {
       assert.match(systemPrompt, pattern, rule);
     }
-    assert.match(retryPrompt, /1,500.*tokens.*compact code/i);
+    const retry = retryTurn.at(-1);
+    assert.equal(retry?.role, "tool");
+    assert.equal(retry.toolCallId, "tc_incomplete_finish");
+    assert.match(retry.content ?? "", /\n\nThe output token limit was reached\..*1,500.*tokens.*compact code/i);
+    const seenToolErrors = retryTurn.filter((m) => m.role === "tool").map((m) => m.content ?? "");
     assert.match(seenToolErrors[0] ?? "", /"error":"invalid_arguments"/);
     assert.doesNotMatch(seenToolErrors[0] ?? "", /permission_denied/);
     assert.match(seenToolErrors[0] ?? "", /Unexpected non-whitespace character after JSON/);
@@ -1065,11 +1064,75 @@ describe("createSkillAuthorSubagent", () => {
       assert.match(error, /top-level.*op.*arguments/i);
     }
     assert.match(seenToolErrors[3], /invalid_input.*Missing required author__finish argument: summary/);
+    assert.equal(finalTurn.slice(2).some((message) => message.role === "user"), false);
+    const budget = finalTurn.at(-1);
+    assert.equal(budget?.role, "tool");
+    assert.equal(budget.toolCallId, "tc_wrapped_finish");
     assert.match(
-      seenBudgetNotices[0] ?? "",
-      /Budget notice: 1 model call remaining.*minecraft\/inventory\.batch_drop@1\.0\.0/,
+      budget.content ?? "",
+      /\n\nBudget notice: 1 model call remaining.*minecraft\/inventory\.batch_drop@1\.0\.0/,
     );
     await subagent.dispose();
+  });
+
+  it("preserves the DeepSeek request prefix when a tool result carries both retry and final budget notices", async (t) => {
+    const turns: ReturnType<typeof toOpenAiChatRequest>["messages"][] = [];
+    const subagent = createSkillAuthorSubagent({
+      model: makeModel(async (request, _signal, round) => {
+        validateModelRequest(request);
+        turns.push(toOpenAiChatRequest(request, undefined, "deepseek").messages);
+        if (round === 1) {
+          return {
+            reasoningContent: "Inspect the available skills.",
+            toolCalls: [{ id: "list", name: "capability__list", arguments: {} }],
+            finishReason: "tool_calls",
+          };
+        }
+        if (round === 2) {
+          return {
+            reasoningContent: "Report the missing candidate.",
+            toolCalls: [{ id: "partial", name: "author__finish", arguments: { status: "cannot_complete" } }],
+            finishReason: "length",
+          };
+        }
+        return {
+          toolCalls: [{
+            id: "finish",
+            name: "author__finish",
+            arguments: { status: "cannot_complete", summary: "No validated candidate." },
+          }],
+          finishReason: "tool_calls",
+        };
+      }),
+      modelName: "test-model",
+      reasoning: { enabled: true },
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool(),
+      principalKey: "agent-1",
+      limits: { maxModelCalls: 3 },
+      generateId: () => "skauth_cache",
+    });
+    t.after(() => subagent.dispose());
+    await subagent.tool.handler({ mode: "derive", intent: "Inspect available skills" }, CONTEXT);
+    const job = await waitForTerminal(subagent, CONTEXT.sessionId, "skauth_cache");
+    assert.equal(job.errorCode, "cannot_complete", job.errorMessage);
+
+    const [, previous, final] = turns;
+    assert.deepEqual(final.filter((m) => m.role === "assistant").map((m) => m.reasoning_content), [
+      "Inspect the available skills.",
+      "Report the missing candidate.",
+    ]);
+    assert.deepEqual(final.slice(0, previous.length), previous);
+    assert.deepEqual(final.map((m) => m.role), ["system", "user", "assistant", "tool", "assistant", "tool"]);
+    const last = final.at(-1);
+    assert.equal(last?.role, "tool");
+    assert.equal(last.tool_call_id, "partial");
+    const [result, ...notices] = last.content.split("\n\n");
+    assert.match(result, /Missing required author__finish argument: summary/);
+    assert.deepEqual(notices, [
+      "The output token limit was reached. Keep reasoning under 1,500 tokens and emit compact code in a complete tool call. Retry only the incomplete call.",
+      "Budget notice: 1 model call remaining. Call author__finish now (status: 'completed' only if you have a validated candidate, otherwise 'cannot_complete' with factual blockers).",
+    ]);
   });
 
   it("injects open candidate summaries into prompt, enriches authoritative signature on completion, and degrades safely on lookup failure", async () => {
