@@ -1355,6 +1355,54 @@ test("persistent delta pricing counts identical renderings up to sixteen calls o
   }
 });
 
+test("same-Run rotation requires repeated anchorable entries and a strict token saving", () => {
+  const catalog = entry("catalog", { origin: "signal", content: "5".repeat(50) });
+  const readings = [
+    entry("state:workspace-body", { origin: "runtime" }),
+    entry("signal:session.active-skill-handles", { origin: "signal" }),
+    entry("signal:session.skill-contracts-read", { origin: "signal" }),
+    entry("signal:world:remembered_storage:region", { origin: "signal" }),
+  ];
+  const live = entry("signal:session.state-snapshot", { origin: "signal", content: "9".repeat(300) });
+  const updated = readings.map(reading => ({ ...reading, content: `Updated ${reading.id} 22222` }));
+  const input = assemblyRequest({
+    splitVolatileTail: true,
+    // Each digit costs one token. The four five-token facts cost 80 across four future calls.
+    estimator: { ...estimator, estimateMessage: message => message.content?.match(/[0-9]/g)?.length ?? 0 },
+    dynamicEntries: [catalog, ...readings, live],
+  });
+  const opening = assembleContext(input);
+  assert.ok(opening.tailSnapshot);
+  const anchor = { ...opening.tailSnapshot, splitHistoryAt: 1 };
+  const first = assembleContext({ ...input, dynamicEntries: [catalog, ...updated, live], runAnchor: anchor });
+  assert.equal(first.request.messages[3]?.content, anchor.content, "first observation keeps the prefix");
+  const previousDeltaRenderedById = first.reusedAnchorDeltaById;
+  assert.deepEqual([...previousDeltaRenderedById!.keys()], readings.map(reading => reading.id));
+
+  // The new anchor costs 70. The 300-token live observation never contributes to either price.
+  for (const [label, historyTokens, workspaceChanged, rotates] of [
+    ["equal costs keep the prefix", 10, false, false],
+    ["one token saved rotates", 9, false, true],
+    ["one token lost keeps the prefix", 11, false, false],
+    ["a same-size workspace change leaves only fifteen persistent tokens", 9, true, false],
+  ] as const) {
+    const current = updated.map(reading => workspaceChanged && reading.id === "state:workspace-body"
+      ? { ...reading, content: "Workspace changed 33333" } : reading);
+    const result = assembleContext({
+      ...input, history: [user(), assistant("after", "1".repeat(historyTokens))],
+      dynamicEntries: [catalog, ...current, live],
+      runAnchor: { ...anchor, previousDeltaRenderedById },
+    });
+    assert.equal(result.layout.runAnchor, rotates ? 4 : 3, label);
+    const tail = result.request.messages.at(-1)!.content!;
+    for (const reading of current) {
+      assert.equal(result.tailSnapshot?.content.includes(reading.content) ?? false, rotates, `${label}: ${reading.id}`);
+      assert.equal(tail.includes(reading.content), !rotates, `${label}: ${reading.id}`);
+    }
+    assert.ok(tail.includes(live.content), label);
+  }
+});
+
 test("cross-Run anchors price changed context only until the next history trim", () => {
   const previous = entry("status", { content: "1".repeat(1_000) });
   const drifted = { ...previous, content: "2".repeat(1_000) };

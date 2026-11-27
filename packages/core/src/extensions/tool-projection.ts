@@ -25,6 +25,7 @@ import type {
   DocumentReference,
 } from "@ludens/core/context/types.ts";
 import type {
+  CapabilityDescriptor,
   CapabilityPage,
   ResourceQueryResult,
   ResourceReadResult,
@@ -94,6 +95,8 @@ export interface ActiveSkillHandleMapping {
   readonly documentHandle?: string;
   readonly signature?: string;
   readonly skillRef: SkillRef;
+  /** Last observed execution blocker when including unavailable mappings. */
+  readonly availability?: "unavailable" | "unsupported";
 }
 
 export interface ToolHandleStore {
@@ -105,7 +108,10 @@ export interface ToolHandleStore {
   projectSkillRef(
     ref: SkillRef,
     signature?: string,
-    options?: { readonly markUsed?: boolean },
+    options?: {
+      readonly markUsed?: boolean;
+      readonly availability?: CapabilityDescriptor["availability"] | "unsupported";
+    },
   ): string;
   /**
    * Registers `ref` and returns the shortest unambiguous model-facing
@@ -124,8 +130,12 @@ export interface ToolHandleStore {
   resolveSkillRef(handle: string, refreshRecency?: boolean): SkillRef | undefined;
   /** Associates an already-projected Skill with its base document ref for compact recall. */
   rememberSkillDocument(skillRef: SkillRef, documentRef?: ResourceRef): void;
-  /** Most recently active Skill handle mappings still live in this store. */
-  recentSkillMappings(limit?: number): readonly ActiveSkillHandleMapping[];
+  /** Recent skill mappings. Known execution blockers are excluded before the limit unless requested. */
+  recentSkillMappings(limit?: number, options?: { readonly includeUnavailable?: boolean }): readonly ActiveSkillHandleMapping[];
+}
+
+export function isSkillUnavailable(availability: unknown): availability is "unavailable" | "unsupported" {
+  return availability === "unavailable" || availability === "unsupported";
 }
 
 export function baseDocumentRef(
@@ -374,6 +384,7 @@ export function createToolHandleStore(
     (value) => value,
   );
   const signatures = new Map<string, string>();
+  const unavailableHandles = new Map<string, "unavailable" | "unsupported">();
   const usedEntries = new Map<
     string,
     { readonly key: string; readonly value: SkillRef }
@@ -384,6 +395,7 @@ export function createToolHandleStore(
     cloneSkillRef,
     (handle) => {
       signatures.delete(handle);
+      unavailableHandles.delete(handle);
       usedEntries.delete(handle);
     },
   );
@@ -413,6 +425,13 @@ export function createToolHandleStore(
     projectSkillRef(ref, signature, projectOptions) {
       const key = skillRefKey(ref);
       const handle = skills.project(key, ref);
+      if (projectOptions?.availability !== undefined) {
+        if (isSkillUnavailable(projectOptions.availability)) {
+          unavailableHandles.set(handle, projectOptions.availability);
+        } else {
+          unavailableHandles.delete(handle);
+        }
+      }
       if (
         signature !== undefined &&
         signature.trim().length > 0 &&
@@ -508,6 +527,7 @@ export function createToolHandleStore(
     },
     recentSkillMappings(
       limit = DEFAULT_RECENT_SKILL_MAPPINGS,
+      options,
     ): readonly ActiveSkillHandleMapping[] {
       if (limit <= 0) {
         return [];
@@ -517,7 +537,7 @@ export function createToolHandleStore(
         readonly key: string;
         readonly value: SkillRef;
       }[] = [];
-      const seenHandles = new Set<string>();
+      const seenHandles = new Set(options?.includeUnavailable ? [] : unavailableHandles.keys());
       const usedList = [...usedEntries.entries()];
       for (
         let index = usedList.length - 1;
@@ -525,6 +545,7 @@ export function createToolHandleStore(
         index -= 1
       ) {
         const [handle, record] = usedList[index]!;
+        if (seenHandles.has(handle)) continue;
         seenHandles.add(handle);
         selected.push({
           handle,
@@ -550,8 +571,10 @@ export function createToolHandleStore(
         const documentHandle =
           docKey === undefined ? undefined : documents.peekHandleByKey(docKey);
         const signature = signatures.get(entry.handle);
+        const availability = unavailableHandles.get(entry.handle);
         return {
           skillHandle: entry.handle,
+          ...(availability === undefined ? {} : { availability }),
           ...(signature === undefined ? {} : { signature }),
           ...(documentHandle === undefined ? {} : { documentHandle }),
           skillRef: entry.value,
@@ -833,12 +856,7 @@ export function projectCapabilityPage(
   // Register every Skill on the page first so intra-page name or version
   // collisions disambiguate symmetrically when selecting display identifiers.
   for (const item of page.items) {
-    if (item.skillRef !== undefined) {
-      handles.projectSkillRef(item.skillRef, item.signature);
-      if (item.documentRef !== undefined) {
-        handles.rememberSkillDocument(item.skillRef, item.documentRef);
-      }
-    }
+    if (item.skillRef !== undefined) handles.projectSkillRef(item.skillRef);
   }
   const firstUsage = page.items[0]?.usage;
   const sharedUsage = firstUsage?.type === "tool" && page.items.length > 1 &&
@@ -852,10 +870,13 @@ export function projectCapabilityPage(
         item.documentRef === undefined
           ? undefined
           : handles.projectDocumentRef(item.documentRef);
-      const skill =
-        item.skillRef === undefined
-          ? undefined
-          : handles.preferredSkillIdentifier(item.skillRef);
+      let skill: string | undefined;
+      if (item.skillRef !== undefined) {
+        // A page can exceed store capacity. Attach the observation to the handle live at rendering time.
+        handles.projectSkillRef(item.skillRef, item.signature, { availability: item.availability });
+        handles.rememberSkillDocument(item.skillRef, item.documentRef);
+        skill = handles.preferredSkillIdentifier(item.skillRef);
+      }
       let description = item.description;
       if (ref !== undefined) {
         const line = description.replace(/\s+/gu, " ").trim();

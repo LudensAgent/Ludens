@@ -199,7 +199,7 @@ export function activeSkillHandlesSignal(
   }
   const excluded = new Set(excludedRefs.map(skillRefKey));
   const selectedMappings = handles
-    .recentSkillMappings(limit + excluded.size)
+    .recentSkillMappings(limit + excluded.size, { includeUnavailable: false })
     .filter((mapping) => !excluded.has(skillRefKey(mapping.skillRef)))
     .slice(0, limit);
   if (selectedMappings.length === 0) {

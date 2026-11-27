@@ -456,6 +456,25 @@ test("token hysteresis trims to the low watermark and holds the boundary", () =>
   }
 });
 
+test("a terminal continuation supersedes only starts for the same execution before signal admission", () => {
+  const start = "continuation:started:job:1:100";
+  const terminal = "continuation:terminal:job:1:2";
+  const running = "continuation:started:job:10:200";
+  for (const [label, ids, limit, expected] of [
+    ["terminal arrives last", [start, running, terminal], 3, [terminal, running]],
+    ["replayed starts cannot use a slot", [terminal, running, start, "continuation:started:job:1:101"], 2, [running, terminal]],
+    ["no terminal", [start, running], 2, [running, start]],
+    ["similar signal is not terminal evidence", [start, "continuation:terminal:job:1:"], 2, ["continuation:terminal:job:1:", start]],
+  ] as const) {
+    const result = selectContext(request({
+      profile: profile({ maxDynamicEntries: limit }),
+      signals: ids.map((id, createdAt) => ({ id, kind: "event", summary: id, createdAt })),
+    }));
+    assert.deepEqual(result.dynamicEntries.filter(entry => entry.origin === "signal").map(entry => entry.sourceId),
+      expected, label);
+  }
+});
+
 test("signals are selected newest-first within the optional cap", () => {
   const result = selectContext(
     request({

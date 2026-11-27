@@ -534,6 +534,7 @@ export function assembleContext(
 
   const { runAnchor } = input;
   let reuseAnchor = runAnchor !== undefined;
+  let captureSnapshot = runAnchor === undefined || runAnchor.captureSnapshotOnFallback === true;
   const anchorableById = new Map<string, ContextRunTailEntrySnapshot>();
   const anchorableSnapshots: ContextRunTailEntrySnapshot[] = [];
   const volatileSnapshots: ContextRunTailEntrySnapshot[] = [];
@@ -633,9 +634,11 @@ export function assembleContext(
     const persistentAmortizationCalls = Math.min(
       PERSISTENT_DELTA_AMORTIZATION_CALLS, remainingCallsBeforeTrim
     );
-    const previousDelta = runAnchor.previousDeltaRenderedById;
+    // Within a Run, only price deltas from the layout that separates volatile observations.
+    const previousDelta = isCrossRunAnchor || input.splitVolatileTail === true
+      ? runAnchor.previousDeltaRenderedById : undefined;
     const persistentDelta =
-      isCrossRunAnchor && previousDelta !== undefined && persistentAmortizationCalls >= 2
+      previousDelta !== undefined && persistentAmortizationCalls >= 2
         ? anchorableDelta.filter(({ id, rendered }) => previousDelta.get(id) === rendered)
         : [];
     const persistentDeltaTokens = persistentDelta.length === 0
@@ -711,6 +714,8 @@ export function assembleContext(
       });
       reuseAnchor = anchorableSnapshots.length > 0 &&
         postAnchorHistoryTokens() + newAnchorTokens >= persistentCost;
+      // A deliberate mid-Run rotation opens a new Epoch. A temporary budget fallback keeps the old one.
+      if (!reuseAnchor && !isCrossRunAnchor) captureSnapshot = true;
     }
     if (reuseAnchor) {
       const tailContent = !hasVolatileTail
@@ -746,7 +751,7 @@ export function assembleContext(
     if (
       anchorableSnapshots.length > 0 &&
       (split !== undefined || !hasVolatileTail) &&
-      (runAnchor === undefined || runAnchor.captureSnapshotOnFallback === true)
+      captureSnapshot
     ) {
       tailSnapshot = { content: getAnchorableContent(), entriesById: anchorableById };
     }

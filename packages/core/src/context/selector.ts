@@ -794,10 +794,13 @@ export function selectContext(
   const selectedSignals: ContextEntry[] = [];
   const seenDynamicIds = new Set(requiredDynamic.map((entry) => entry.id));
   let signalTokens = 0;
+  const orderedSignals = sortSignals(signals);
+  const terminalExecutionIds = new Set(orderedSignals
+    .map(({ id }) => /^continuation:terminal:(.+):[^:]+$/.exec(id)?.[1])
+    .filter(id => id !== undefined));
   // Admit the two parts as one observation at the original snapshot's
   // priority. Split it only with spare capacity, so it cannot displace pose,
   // another signal, or a retrieved fact merely by consuming a second slot.
-  const orderedSignals = sortSignals(signals);
   const pose = orderedSignals.find((item) => item.id === "session.state-snapshot" && item.kind === "observation" && item.source === "world");
   const assets = orderedSignals.find((item) => item.id === "session.state-inventory" && item.kind === "observation" && item.source === "world");
   const snapshot = pose && assets ? {
@@ -810,6 +813,8 @@ export function selectContext(
     }),
   } : undefined;
   for (const signal of orderedSignals) {
+    const startedExecutionId = /^continuation:started:(.+):[^:]+$/.exec(signal.id)?.[1];
+    if (startedExecutionId !== undefined && terminalExecutionIds.has(startedExecutionId)) continue;
     if (snapshot && signal === assets) continue;
     const entry = snapshot && signal === pose ? snapshot.combined : signalEntry(signal);
     if (seenDynamicIds.has(entry.id)) {
