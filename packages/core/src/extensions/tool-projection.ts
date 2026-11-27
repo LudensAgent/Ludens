@@ -395,7 +395,8 @@ export function createToolHandleStore(
     (value) => value,
   );
   const signatures = new Map<string, string>();
-  const unavailableHandles = new Map<string, "unavailable" | "unsupported">();
+  const maxUnavailableEntries = Math.max(maxEntries * 4, 256);
+  const unavailableByKey = new Map<string, "unavailable" | "unsupported">();
   const usedEntries = new Map<
     string,
     { readonly key: string; readonly value: SkillRef }
@@ -406,7 +407,6 @@ export function createToolHandleStore(
     cloneSkillRef,
     (handle) => {
       signatures.delete(handle);
-      unavailableHandles.delete(handle);
       usedEntries.delete(handle);
     },
   );
@@ -438,9 +438,16 @@ export function createToolHandleStore(
       const handle = skills.project(key, ref);
       if (projectOptions?.availability !== undefined) {
         if (isSkillUnavailable(projectOptions.availability)) {
-          unavailableHandles.set(handle, projectOptions.availability);
+          unavailableByKey.delete(key);
+          unavailableByKey.set(key, projectOptions.availability);
+          if (unavailableByKey.size > maxUnavailableEntries) {
+            const oldestKey = unavailableByKey.keys().next().value;
+            if (oldestKey !== undefined) {
+              unavailableByKey.delete(oldestKey);
+            }
+          }
         } else {
-          unavailableHandles.delete(handle);
+          unavailableByKey.delete(key);
         }
       }
       if (
@@ -548,7 +555,8 @@ export function createToolHandleStore(
         readonly key: string;
         readonly value: SkillRef;
       }[] = [];
-      const seenHandles = new Set(options?.includeUnavailable ? [] : unavailableHandles.keys());
+      const includeUnavailable = options?.includeUnavailable === true;
+      const seenHandles = new Set<string>();
       const usedList = [...usedEntries.entries()];
       for (
         let index = usedList.length - 1;
@@ -557,6 +565,7 @@ export function createToolHandleStore(
       ) {
         const [handle, record] = usedList[index]!;
         if (seenHandles.has(handle)) continue;
+        if (!includeUnavailable && unavailableByKey.has(record.key)) continue;
         seenHandles.add(handle);
         selected.push({
           handle,
@@ -564,7 +573,9 @@ export function createToolHandleStore(
           value: cloneSkillRef(record.value),
         });
       }
-      const candidates = skills.recentEntries(limit + seenHandles.size);
+      const candidates = skills.recentEntries(
+        includeUnavailable ? limit + seenHandles.size : maxEntries,
+      );
       for (
         let index = 0;
         index < candidates.length && selected.length < limit;
@@ -572,6 +583,9 @@ export function createToolHandleStore(
       ) {
         const entry = candidates[index]!;
         if (seenHandles.has(entry.handle)) {
+          continue;
+        }
+        if (!includeUnavailable && unavailableByKey.has(entry.key)) {
           continue;
         }
         seenHandles.add(entry.handle);
@@ -582,7 +596,7 @@ export function createToolHandleStore(
         const documentHandle =
           docKey === undefined ? undefined : documents.peekHandleByKey(docKey);
         const signature = signatures.get(entry.handle);
-        const availability = unavailableHandles.get(entry.handle);
+        const availability = unavailableByKey.get(entry.key);
         return {
           skillHandle: entry.handle,
           ...(availability === undefined ? {} : { availability }),
@@ -762,6 +776,18 @@ function projectContextEntry(
     readableRef === undefined
       ? undefined
       : handles.projectDocumentRef(readableRef);
+  if (
+    skillRef !== undefined &&
+    isRecord(entry.metadata) &&
+    isSkillDescriptorUnrunnable(entry.metadata)
+  ) {
+    handles.projectSkillRef(skillRef, undefined, {
+      availability:
+        entry.metadata.availability === "unsupported"
+          ? "unsupported"
+          : "unavailable",
+    });
+  }
   const projectedSkill =
     skillRef === undefined
       ? undefined
