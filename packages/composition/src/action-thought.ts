@@ -13,6 +13,7 @@
  *   oversized text is cleanly truncated at the projection seam.
  */
 
+import type { AffectVector } from "@ludens/cognitive-resources/cognition/affect";
 import type { SkillRef } from "@ludens/capabilities/contracts";
 import type {
   WorkingContext,
@@ -34,14 +35,14 @@ export const ACTION_THOUGHT_TOOL_NAMES: ReadonlySet<string> = new Set([
 export type AgentThoughtSource = "tool_thought" | "assistant_content";
 
 export interface AgentThoughtGoalSnapshot {
+  readonly projectGoal?: string | null;
+  readonly affect?: { readonly labels: readonly string[]; readonly vector: AffectVector } | null;
   readonly goal: string | null;
   readonly nextStep: string | null;
 }
 
-export interface AgentThoughtEventData {
+export interface AgentThoughtEventData extends AgentThoughtGoalSnapshot {
   readonly thought: string;
-  readonly goal: string | null;
-  readonly nextStep: string | null;
   readonly action: string | null;
   readonly source: AgentThoughtSource;
   readonly runId?: string;
@@ -57,6 +58,7 @@ export interface ExtractedActionThought {
 export interface ActionThoughtObserverOptions {
   readonly config: SessionActionThoughtConfig;
   readonly onThought: (event: AgentThoughtEventData) => void;
+  readonly readAffectSnapshot?: () => AgentThoughtGoalSnapshot["affect"];
   /** Synchronous read-only goal/nextStep snapshot; never blocks or throws. */
   readonly readGoalSnapshot?: () => AgentThoughtGoalSnapshot | null;
   /** Optional handle resolver to format `sk_...` handles as readable skill labels. */
@@ -275,22 +277,39 @@ export function createGoalSnapshotWorkingContextStore(
   readonly readGoalSnapshot: () => AgentThoughtGoalSnapshot;
 } {
   let cachedActive: WorkingContext | null = null;
+  const projectGoals = new Map<string, string>();
+  const rememberProject = (ws: WorkingContext | null) => {
+    if (ws?.horizon === "project") {
+      if (ws.lifecycle === "closed") projectGoals.delete(ws.workspaceId);
+      else projectGoals.set(ws.workspaceId, ws.goal ?? ws.summary);
+    }
+  };
   const syncIfActive = (updated: WorkingContext): void => {
+    rememberProject(updated);
     if (cachedActive?.workspaceId === updated.workspaceId) {
       cachedActive = updated.lifecycle === "open" ? updated : null;
     }
   };
   return {
-    readGoalSnapshot: () => goalSnapshotFromWorkingContext(cachedActive),
+    readGoalSnapshot: () => {
+      const projectGoal = cachedActive?.horizon === "stage" && cachedActive.parentWorkspaceId
+        ? projectGoals.get(cachedActive.parentWorkspaceId) : undefined;
+      return { ...goalSnapshotFromWorkingContext(cachedActive), ...(projectGoal !== undefined && { projectGoal }) };
+    },
     store: {
       async create(input) {
         const created = await inner.create(input);
+        rememberProject(created);
         if (input.select !== false) {
           cachedActive = created.lifecycle === "open" ? created : null;
         }
         return created;
       },
-      get: (sessionId, workspaceId) => inner.get(sessionId, workspaceId),
+      async get(sessionId, workspaceId) {
+        const workspace = await inner.get(sessionId, workspaceId);
+        rememberProject(workspace);
+        return workspace;
+      },
       list: (sessionId, listOptions) => inner.list(sessionId, listOptions),
       async update(input) {
         const updated = await inner.update(input);
@@ -302,8 +321,9 @@ export function createGoalSnapshotWorkingContextStore(
         syncIfActive(updated);
         return updated;
       },
-      async select(sessionId, workspaceId) {
-        const selected = await inner.select(sessionId, workspaceId);
+      async select(sessionId, workspaceId, options) {
+        const selected = await inner.select(sessionId, workspaceId, options);
+        rememberProject(selected);
         cachedActive = selected.lifecycle === "open" ? selected : null;
         return selected;
       },
@@ -398,7 +418,10 @@ export function wrapModelProviderForActionThought(
           }
           const runId = metadataString(request, "runId");
           const turnId = metadataString(request, "turnId");
+          const affect = options.readAffectSnapshot ? options.readAffectSnapshot() : snapshot.affect;
           options.onThought({
+            ...(affect !== undefined && { affect }),
+            ...(snapshot.projectGoal !== undefined && { projectGoal: snapshot.projectGoal }),
             thought: extracted.thought,
             goal: snapshot.goal,
             nextStep: snapshot.nextStep,

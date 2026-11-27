@@ -6,6 +6,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./affect-controller": "./src/affect-controller.ts",
     "./action-thought": "./src/action-thought.ts",
     "./adapter-module": "./src/adapter-module.ts",
     "./access-policy": "./src/access-policy.ts",

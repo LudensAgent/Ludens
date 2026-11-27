@@ -6,6 +6,7 @@
  * handle exposes the runtime plus a read-only observer stream for F4.
  */
 
+import type { AffectCognitionState } from "@ludens/cognitive-resources/cognition/affect";
 import type {
   AdapterEnvironmentFacts,
   AdapterWorldIdentity,
@@ -432,6 +433,8 @@ export interface CreateSessionRuntimeInput {
   /** Optional per-Session wakeup rate limit; defaults to 30 wakeups per 60s. */
   readonly wakeupRateLimit?: WakeupRateLimitOptions;
   readonly toolPackages?: MindRuntimeToolPackageOptions;
+  readonly readAffectState?: () => AffectCognitionState | undefined;
+  readonly onExecutionOutcome?: (outcome: { skillId: string; status: string; repetitionDetected: boolean; at: number }) => void;
   readonly contextState?: MindRuntimeContextStateOptions;
   readonly reasoning?: MindRuntimeReasoningOptions;
   readonly lease?: MindRuntimeLeaseOptions;
@@ -1235,6 +1238,7 @@ export async function createSessionRuntime(
       ? undefined
       : input.contextState?.workspace?.store;
   const cognition = await createCognitionLayer({
+    ...(input.readAffectState && { readAffectState: input.readAffectState }),
     dataDir: input.stores.dataDir,
     profileId: input.profileId,
     partition: input.partition,
@@ -1333,13 +1337,23 @@ export async function createSessionRuntime(
       (item) => item.status === "active"
     )?.id;
   };
+  const agenda = input.contextState?.enabled === false ? undefined : input.contextState?.agenda?.store;
   const observedWorkspaceStore: WorkingContextStore | undefined =
     workspaceStore === undefined
       ? undefined
       : {
           ...workspaceStore,
           async create(createInput) {
+            const previous = agenda && createInput.select !== false
+              ? await workspaceStore.getActive(createInput.sessionId)
+              : null;
             const created = await workspaceStore.create(createInput);
+            if (previous && previous.horizon !== "project") {
+              await agenda?.releaseWorkspace(previous.workspaceId).catch(() => undefined);
+            }
+            if (created.horizon !== "project" && created.agendaItemId) {
+              await agenda?.activateForWorkspace(created.agendaItemId, created.workspaceId).catch(() => undefined);
+            }
             if (createInput.select !== false) {
               syncActiveChecklistItem(created, true);
             }
@@ -1352,11 +1366,19 @@ export async function createSessionRuntime(
           },
           async setLifecycle(lifecycleInput) {
             const updated = await workspaceStore.setLifecycle(lifecycleInput);
+            await agenda?.releaseWorkspace(updated.workspaceId).catch(() => undefined);
             syncActiveChecklistItem(updated, false);
             return updated;
           },
-          async select(sid, wid) {
-            const selected = await workspaceStore.select(sid, wid);
+          async select(sid, wid, options) {
+            const previous = agenda && await workspaceStore.getActive(sid);
+            const selected = await workspaceStore.select(sid, wid, options);
+            if (previous && previous.workspaceId !== wid && previous.horizon !== "project") {
+              await agenda?.releaseWorkspace(previous.workspaceId).catch(() => undefined);
+            }
+            if (selected.lifecycle === "open" && selected.agendaItemId && previous?.workspaceId !== wid) {
+              await agenda?.activateForWorkspace(selected.agendaItemId, wid).catch(() => undefined);
+            }
             syncActiveChecklistItem(selected, true);
             return selected;
           },
@@ -1511,6 +1533,7 @@ export async function createSessionRuntime(
       ...(failureReason === undefined ? {} : { reason: failureReason }),
       at,
     });
+    input.onExecutionOutcome?.({ skillId: meta.skillId, status, at, repetitionDetected: repetitionTracker.signal(at) !== undefined });
   };
   const executionPort: typeof rawExecutionPort = {
     binding: rawExecutionPort.binding,

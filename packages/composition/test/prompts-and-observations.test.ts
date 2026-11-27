@@ -39,3 +39,14 @@ test("parameter reasoning permits precise quantities independently of audience a
   }).systemPrompt(input);
   assert.match(defaultPrompt, /audience-facing sentence.*at most 50 characters/);
 });
+
+test("stage guidance is stable and affect guidance follows the session switch", () => {
+  for (const affect of [undefined, { enabled: false }, { enabled: true }]) {
+    const prompts = createCompositionPrompts(undefined, affect ? { affect } : {});
+    const system = prompts.systemPrompt({ profile: { mode: "fast" } } as ContextPromptInput);
+    assert.match(system, /context__agenda/);
+    assert.match(system, /parentWorkspaceId/);
+    assert.equal(system.includes("stage_review"), affect?.enabled === true);
+    assert.equal(prompts.systemPrompt({ profile: { mode: "deliberate" } } as ContextPromptInput), system);
+  }
+});

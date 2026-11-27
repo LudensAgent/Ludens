@@ -55,6 +55,26 @@ function sessionSpec(overrides: Partial<SessionSpec> = {}): SessionSpec {
   };
 }
 
+it("validates affect configuration including effective cooldown defaults", () => {
+  for (const [field, min, max] of [
+    ["stallOnlineMinutes", 1, 240], ["stallRuns", 2, 50], ["frustrationReviewThreshold", 0.1, 1],
+    ["boredomReviewThreshold", 0.1, 1], ["reviewCooldownMinMinutes", 5, 240],
+    ["reviewCooldownMaxMinutes", 5, 240], ["reviewCooldownRuns", 1, 50], ["overdueStageMinutes", 5, 480],
+  ] as const) {
+    for (const value of [min, max]) {
+      const affect = { enabled: true, reviewCooldownMinMinutes: 5, reviewCooldownMaxMinutes: 240, [field]: value };
+      assert.deepEqual(validateSessionSpec({ ...sessionSpec(), affect }).affect, affect, field);
+    }
+    for (const value of [min - 1, max + 1, Infinity, NaN, "1", null]) {
+      assert.throws(() => validateSessionSpec({ ...sessionSpec(), affect: { enabled: false, [field]: value } }), /affect/, field);
+    }
+  }
+  for (const affect of [null, [], {}, { enabled: 1 }, { enabled: true, extra: 1 }, { enabled: true, stallRuns: 2.5 },
+    { enabled: true, reviewCooldownMinMinutes: 36 }, { enabled: true, reviewCooldownMaxMinutes: 19 }]) {
+    assert.throws(() => validateSessionSpec({ ...sessionSpec(), affect }), /affect/);
+  }
+});
+
 async function withDataDir(
   run: (dataDir: string) => Promise<void>
 ): Promise<void> {

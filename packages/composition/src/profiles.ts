@@ -11,6 +11,7 @@
  * separate directory and are never part of a Profile read model.
  */
 
+import { resolveAffectConfig } from "@ludens/cognitive-resources/cognition/affect";
 import type { Dirent } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -187,6 +188,8 @@ export interface SessionSpec {
    * pre-execution thoughts over the read-only observer stream.
    */
   readonly actionThought?: SessionActionThoughtConfig;
+  /** Enables factual session affect projections and stage reviews. */
+  readonly affect?: SessionAffectConfig;
   /**
    * Optional per-Session untrusted external ambient signals. Disabled by
    * default; never wakes a Run or writes to persistent memory/workspace.
@@ -222,6 +225,27 @@ export interface SessionDebugConfig {
   readonly llmTrace?: boolean;
   /** Record per-Session Skill invocation and failure-rate metrics under the Session directory. */
   readonly skillMetrics?: boolean;
+}
+
+export interface SessionAffectConfig {
+  /** Enables affect observations and review signals. Defaults to false. */
+  readonly enabled: boolean;
+  /** Online minutes without progress, 1..240. Defaults to 15. */
+  readonly stallOnlineMinutes?: number;
+  /** Active runs without progress, 2..50. Defaults to 6. */
+  readonly stallRuns?: number;
+  /** Frustration threshold when stalled, 0.1..1. Defaults to 0.65. */
+  readonly frustrationReviewThreshold?: number;
+  /** Boredom threshold when stalled, 0.1..1. Defaults to 0.75. */
+  readonly boredomReviewThreshold?: number;
+  /** Minimum online cooldown in minutes, 5..240. Defaults to 20. */
+  readonly reviewCooldownMinMinutes?: number;
+  /** Maximum online cooldown in minutes, 5..240 and at least the minimum. Defaults to 35. */
+  readonly reviewCooldownMaxMinutes?: number;
+  /** Minimum active runs between reviews, 1..50. Defaults to 8. */
+  readonly reviewCooldownRuns?: number;
+  /** Online minutes before an overdue stage review, 5..480. Defaults to 45. */
+  readonly overdueStageMinutes?: number;
 }
 
 export interface SessionActionThoughtConfig {
@@ -884,6 +908,32 @@ function assertBoundedInteger(
   return value;
 }
 
+export function validateAffectConfig(value: unknown): SessionAffectConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || typeof value.enabled !== "boolean") invalid("affect.enabled must be a boolean");
+  const bounds = {
+    stallOnlineMinutes: [1, 240], stallRuns: [2, 50],
+    frustrationReviewThreshold: [0.1, 1], boredomReviewThreshold: [0.1, 1],
+    reviewCooldownMinMinutes: [5, 240], reviewCooldownMaxMinutes: [5, 240],
+    reviewCooldownRuns: [1, 50], overdueStageMinutes: [5, 480],
+  } as const;
+  const numbers: Partial<Record<keyof typeof bounds, number>> = {};
+  for (const [field, n] of Object.entries(value)) {
+    if (field === "enabled") continue;
+    if (!Object.hasOwn(bounds, field)) invalid(`affect.${field} is not supported`);
+    const key = field as keyof typeof bounds;
+    const [min, max] = bounds[key];
+    if (typeof n !== "number" || !Number.isFinite(n) || n < min || n > max ||
+        (field.endsWith("Runs") && !Number.isInteger(n))) {
+      invalid(`affect.${field} must be in range ${min}..${max}`);
+    }
+    numbers[key] = n;
+  }
+  const resolved = resolveAffectConfig(numbers);
+  if (resolved.reviewCooldownMinMinutes > resolved.reviewCooldownMaxMinutes) invalid("affect cooldown minimum exceeds maximum");
+  return { enabled: value.enabled, ...numbers };
+}
+
 function validateSessionActionThought(
   value: unknown
 ): SessionActionThoughtConfig | undefined {
@@ -1150,6 +1200,7 @@ export function validateSessionSpec(input: unknown): SessionSpec {
   const connection = assertJsonConnection(input.connection);
   const brief = validateBrief(input.brief);
   const debug = validateSessionDebug(input.debug);
+  const affect = validateAffectConfig(input.affect);
   const actionThought = validateSessionActionThought(input.actionThought);
   const externalSignals = validateSessionExternalSignals(input.externalSignals);
   const supervision = validateSessionSupervision(input.supervision);
@@ -1162,6 +1213,7 @@ export function validateSessionSpec(input: unknown): SessionSpec {
     worldKey,
     ...(brief === undefined ? {} : { brief }),
     ...(debug === undefined ? {} : { debug }),
+    ...(affect === undefined ? {} : { affect }),
     ...(actionThought === undefined ? {} : { actionThought }),
     ...(externalSignals === undefined ? {} : { externalSignals }),
     ...(supervision === undefined ? {} : { supervision }),

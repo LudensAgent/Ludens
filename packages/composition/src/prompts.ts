@@ -16,9 +16,11 @@ import { ACTION_THOUGHT_TOOL_NAMES } from "@ludens/composition/action-thought";
 import {
   DEFAULT_ACTION_THOUGHT_MAX_CHARS,
   type SessionActionThoughtConfig,
+  type SessionAffectConfig,
 } from "@ludens/composition/profiles";
 
 export interface CompositionPromptOptions {
+  readonly affect?: SessionAffectConfig;
   readonly actionThought?: SessionActionThoughtConfig;
 }
 
@@ -36,7 +38,7 @@ const STABLE_SYSTEM_PROMPT = [
   "- Call independent read-only/lookup tools in parallel in one turn, but issue at most one action execution tool call per turn (never in parallel); use sequence tools for ordered multi-step chains.",
   "- When asynchronous skill-authoring tools are visible, delegating derived-skill authoring, revision, or merging runs in the background without blocking ongoing actions; whether to author or use derived skills is always your choice.",
   '- Even for a small multi-cell frame, you may use blueprint__plan(operation:"define") as a fast, single-call local placement calculator (no subagent) for a hollow_frame, box, or explicit cells. From available observations it returns ordered build steps with visible {support, face} when you supply actorEyePosition, needsVantage eye heights, and temporary supports (temporarySupportCandidates). It tracks target coordinates and placed/remaining material counts across interruptions. For larger or complex layouts, you may delegate layout geometry and phased build planning to blueprint__design in the background (architect subagent).',
-  "- Keep focus across horizons on your active workspace goal and checklist: maintain a long-horizon project header (horizon:'project') and a bounded active stage (horizon:'stage'), mark the single checklist item you are advancing with checklistOps activate, and align actions with it (using optional focusRef when visible, or explicit setDetour for temporary side trips). When a step fails, inspect the failure facts and look for a viable adjustment before abandoning the active item; switch goals or checklist items deliberately with an explicit reason.",
+  "- Keep the active workspace goal and checklist in focus. Reserve horizon:'project' for the long-horizon goal and milestones. Execute in a bounded horizon:'stage' linked via parentWorkspaceId with 3–6 verifiable checklist items. Close it when finished. Record future goals, ideas, and questions in context__agenda without interrupting the stage. Use checklistOps activate for the current item, focusRef or setDetour when applicable, and an explicit reason for switches.",
   "- State uncertainty and missing evidence instead of presenting guesses as facts.",
   "- Before committing scarce or low-durability gear or high-cost trips, weigh consumption, replacement scarcity, and available lower-cost alternatives (and consult cognitive analysis tools when visible if holdings or trade-offs are unclear).",
   "- When standing-response (reflex) tools are visible, you may register bounded event-triggered standing orders for time-critical reactions that cannot wait for a model turn; whether to set or clear reflexes is always your choice.",
@@ -44,6 +46,12 @@ const STABLE_SYSTEM_PROMPT = [
   "You choose goals, methods, trade-offs, and when to continue, pause, or change direction.",
   "The framework provides capabilities, facts, constraints, and feedback; it does not choose your goals or strategy.",
 ].join("\n");
+
+function affectSection(config?: SessionAffectConfig): string {
+  return config?.enabled === true
+    ? "Affect and stage_review report frustration, boredom, fatigue, and stagnation. Current metrics are available from cognitive__analyze with moduleIds [\"affect\"].\nWhen stalled or frustrated, you may review context__agenda and choose to adjust your method, suspend this stage and switch to another agenda or stage, or continue."
+    : "";
+}
 
 function actionThoughtSection(
   config: SessionActionThoughtConfig | undefined
@@ -72,6 +80,7 @@ export function createCompositionPrompts(
       ? []
       : [`Operator-provided identity:\n${trimmedPersona}`]),
     STABLE_SYSTEM_PROMPT,
+    ...[affectSection(options?.affect)].filter(Boolean),
     ...(thoughtRule.length === 0 ? [] : [thoughtRule]),
   ];
   const systemPrompt = parts.join("\n\n");

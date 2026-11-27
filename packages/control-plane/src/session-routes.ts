@@ -25,7 +25,7 @@ import {
   MAX_EXTERNAL_SIGNAL_INGEST_BATCH,
   type ExternalSignalInput,
 } from "@ludens/composition/external-signals";
-import { API_PREFIX } from "@ludens/control-plane/api-types";
+import { API_PREFIX, type AffectVectorView } from "@ludens/control-plane/api-types";
 import { HttpError, type ControlRoute } from "@ludens/control-plane/http";
 import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
 import { paginate } from "@ludens/control-plane/pagination";
@@ -83,6 +83,7 @@ const SESSION_UPDATE_FIELDS = new Set([
   "grants",
   "driver",
   "debug",
+  "affect",
   "actionThought",
   "externalSignals",
   "supervision",
@@ -363,6 +364,7 @@ export function createSessionRoutes(
         const driverStatus = driver.status(sessionKey);
         const externalSignalsStatus =
           (await service.externalSignalsStatus?.(sessionKey)) ?? null;
+        const affectStatus = spec?.affect?.enabled ? await service.affectStatus(sessionKey) : null;
         const rawSupervision = supervisor?.status(sessionKey) ?? null;
         const supervision =
           rawSupervision !== null
@@ -411,6 +413,7 @@ export function createSessionRoutes(
                     maxTokensPerHour: spec.limits.maxTokensPerHour ?? null,
                     maxCostPerDay: spec.limits.maxCostPerDay ?? null,
                   },
+            ...(affectStatus && { affectStatus }),
             ...(externalSignalsStatus === null
               ? {}
               : { externalSignalsStatus }),
@@ -1265,6 +1268,42 @@ export function createSessionRoutes(
             failures,
           },
         };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/affect`,
+      handler: async (context) => ({
+        status: 200,
+        body: { affect: await service.affectStatus(context.params["sessionKey"]!) },
+      }),
+    },
+    {
+      method: "PUT",
+      path: `${API_PREFIX}/sessions/:sessionKey/affect`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        const body = objectBody(context.body);
+        const affect = await serializeSession(sessionKey, () =>
+          service.updateAffect(sessionKey, body["vector"] as Partial<AffectVectorView>)
+        );
+        return { status: 200, body: { affect } };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/agenda`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        await requireSession(sessionKey);
+        const params = context.url.searchParams;
+        const status = params.get("status") ?? "all";
+        if (status !== "all" && status !== "open" && status !== "active" && status !== "done" && status !== "dropped") {
+          throw new HttpError(400, "invalid_input", "unknown agenda status");
+        }
+        const limit = params.has("limit") ? requiredIntegerParam(params, "limit") : 50;
+        if (limit < 1) throw new HttpError(400, "invalid_limit", "limit must be positive");
+        return { status: 200, body: { items: await service.agenda(sessionKey, { status, limit }) } };
       },
     },
     {
