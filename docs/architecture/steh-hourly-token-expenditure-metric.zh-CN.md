@@ -32,7 +32,7 @@
 flowchart LR
     U["Provider 实报 usage\n(Hit / Miss / Output)"] --> S1["Step 1: 计费等价折算\nETok = 0.10·Hit + 1.00·Miss + 1.50·Out"]
     S1 --> S2["Step 2: 在线切窗与死谷门限\n剔除 paused/offline/>120s 断档\n过滤 <90 actions/h 纯挂机窗"]
-    S2 --> S3["Step 3: 分档中四分位去极值\n各档独立计算 IQM (25%–75% 均值)\n截除偶发波峰与短时波谷"]
+    S2 --> S3["Step 3: 分档中四分位去极值\n每档满 3 窗取本档 IQM\n不足 3 窗取全局有效窗口 IQM"]
     S3 --> S4["Step 4: 标准工况固定权重合成\n0.25·Cruise + 0.55·Normal + 0.20·Burst"]
     S4 --> OUT["唯一总指标 STEH\n(M ETok / h)"]
 ```
@@ -98,12 +98,12 @@ $$\text{ETok}_i = w_{\text{hit}} \cdot T_{\text{hit}, i} + w_{\text{miss}} \cdot
 $$\mathbf{STEH} = 0.25 \cdot \widehat{R}_{\text{cruise}} + 0.55 \cdot \widehat{R}_{\text{normal}} + 0.20 \cdot \widehat{R}_{\text{burst}}$$
 
 其中各档代表值 $\widehat{R}_g$ 按如下完备性规则取值：
-- 若档位样本数 $|G_g| > 0$，$\widehat{R}_g = \operatorname{IQM}(G_g)$；
-- 若某次短时冒烟测试缺少某档样本（$|G_g| = 0$），回退取全局有效窗口 $\widehat{R}_g = \operatorname{IQM}(G_{\text{active}})$。
+- 若该档至少有 3 个有效窗口，取本档速率的中四分位均值 $\widehat{R}_g = \operatorname{IQM}(G_g)$。恰好 3 个窗口时，按第 3.3 节取三者的算术平均。
+- 若该档只有 0、1 或 2 个有效窗口，取全局有效窗口速率的中四分位均值 $\widehat{R}_g = \operatorname{IQM}(G_{\text{active}})$，仍使用该档的标准权重。
 
 **数据置信度分级（Confidence Tier）**：
-- **`standard`（正式验收级）**：$|G_{\text{active}}| \ge 10$（约 $\ge 20\text{ min}$ 有效在线作业）且三档工况均有样本（$|G_{\text{cruise}}| \ge 1, |G_{\text{normal}}| \ge 1, |G_{\text{burst}}| \ge 1$）。版本性能对比结论应以 `standard` 级为准。
-- **`provisional`（快速冒烟级）**：$|G_{\text{active}}| < 10$ 或存在空档回退，仅作开发期快速方向参考。
+- **`standard`（正式验收级）**：有效窗口总数至少为 10（约 20 分钟有效在线作业），且巡航、常规、突发三档各至少有 3 个窗口。版本性能对比结论应以 `standard` 级为准。
+- **`provisional`（快速冒烟级）**：有效窗口总数少于 10，或任一档少于 3 个窗口，仅作开发期快速方向参考。
 
 > [!NOTE]
 > **跨品类游戏扩展约定（对齐 `AGENTS.md` §4）**：上述 $(90, 480, 780)\text{ actions/h}$ 分档阈值对应实时自治游戏工况集 `STEH-RT-v1`；未来接入纯回合制或慢速策略类适配器时，可在适配器评测配置中声明专属分档阈值向量（如 `STEH-TB-v1`），四步数学框架与 `M ETok/h` 量纲完全共用。
@@ -141,7 +141,9 @@ $$\text{STEH 变化归因} \;\propto\; \underbrace{\operatorname{IQM}\!\left(\fr
 
 后续每次上下文、缓存、工具契约或调度策略迭代后，均按下表格式更新并对比 **`STEH`**。
 
-### 6.1 `STEH` 标准总分与分档演进表（由第 7 节 `computeSteh` 实测回算）
+### 6.1 `STEH` 标准总分与分档演进表
+
+本节保留实测时的历史分数与置信度，当时每档有 1 个窗口即可使用本档 IQM。与新会话比较时，应按第 7 节的 3 窗门限重新计算历史样本。
 
 | 版本 / 会话标识 | 有效窗口数 (置信度) | $\widehat{R}_{\text{cruise}}$ | $\widehat{R}_{\text{normal}}$ | $\widehat{R}_{\text{burst}}$ | `ETok/Call` (IQM) | `Calls/Action` (IQM) | **`STEH` 总分 (`M ETok/h`)** | 参考时薪 (`@¥2/M`) |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -225,6 +227,7 @@ const TAIL_SLACK_MS = 15_000;
 const STANDBY_FLOOR_ACTIONS_PER_HOUR = 90;
 const CRUISE_MAX_ACTIONS_PER_HOUR = 480;
 const NORMAL_MAX_ACTIONS_PER_HOUR = 780;
+const STEH_MIN_REGIME_WINDOWS = 3;
 
 /** Computes the interquartile mean (25%..75% slice) of a numeric sample array. */
 export function interquartileMean(values: readonly number[]): number {
@@ -336,12 +339,19 @@ export function computeSteh(
   );
   const burst = active.filter((w) => w.actionsPerHour > NORMAL_MAX_ACTIONS_PER_HOUR);
 
-  const cruiseRate = cruise.length > 0 ? interquartileMean(cruise.map((w) => w.eTokPerHour)) : fallbackRate;
-  const normalRate = normal.length > 0 ? interquartileMean(normal.map((w) => w.eTokPerHour)) : fallbackRate;
-  const burstRate = burst.length > 0 ? interquartileMean(burst.map((w) => w.eTokPerHour)) : fallbackRate;
+  const regimeRate = (regime: typeof active) =>
+    regime.length >= STEH_MIN_REGIME_WINDOWS
+      ? interquartileMean(regime.map((w) => w.eTokPerHour))
+      : fallbackRate;
+  const cruiseRate = regimeRate(cruise);
+  const normalRate = regimeRate(normal);
+  const burstRate = regimeRate(burst);
 
   const stehRate = 0.25 * cruiseRate + 0.55 * normalRate + 0.20 * burstRate;
-  const hasAllRegimes = cruise.length > 0 && normal.length > 0 && burst.length > 0;
+  const hasAllRegimes =
+    cruise.length >= STEH_MIN_REGIME_WINDOWS &&
+    normal.length >= STEH_MIN_REGIME_WINDOWS &&
+    burst.length >= STEH_MIN_REGIME_WINDOWS;
 
   return {
     stehMegaETokPerHour: Number((stehRate / 1_000_000).toFixed(3)),

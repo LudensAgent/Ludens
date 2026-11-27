@@ -1290,6 +1290,37 @@ describe("stehSummary real-time estimation", () => {
     expect(noActionTelemetry.averageMegaETokPerHour).toBe(0.76);
   });
 
+  it.each([
+    // Window rates are 0.6, 1.2, and 6 M ETok/h. With ten windows the global IQM averages the middle six.
+    { cruise: 5, normal: 4, burst: 1, rate: 0.99, confidence: "provisional" }, // Burst uses 0.9.
+    { cruise: 4, normal: 4, burst: 2, rate: 1.01, confidence: "provisional" }, // Burst uses 1.0.
+    { cruise: 1, normal: 5, burst: 4, rate: 2.56, confidence: "provisional" }, // Cruise uses 2.8.
+    { cruise: 4, normal: 2, burst: 4, rate: 2.78, confidence: "provisional" }, // Normal uses 2.6.
+    { cruise: 3, normal: 3, burst: 3, rate: 2.01, confidence: "provisional" },
+    { cruise: 4, normal: 3, burst: 3, rate: 2.01, confidence: "standard" },
+  ])("reports $rate and $confidence for cruise=$cruise, normal=$normal, burst=$burst", ({
+    cruise, normal, burst, rate, confidence,
+  }) => {
+    const windows = [
+      { count: cruise, actions: 4, inputTokens: 20_000 },
+      { count: normal, actions: 20, inputTokens: 40_000 },
+      { count: burst, actions: 30, inputTokens: 200_000 },
+    ].flatMap((regime) => Array.from({ length: regime.count }, () => regime));
+    const modelCalls = windows.map(({ inputTokens }, i) => ({
+      id: i + 1, at: i * 120_000, inputTokens, paired: true,
+    }));
+    // A call on the next boundary completes the last full window.
+    modelCalls.push({ id: windows.length + 1, at: windows.length * 120_000, inputTokens: 1, paired: true });
+    const toolBatches = windows.map(({ actions }, i) => ({
+      id: i + 1, at: i * 120_000, phase: "after" as const, paired: true,
+      toolNames: Array.from({ length: actions }, () => "skill__execute"),
+    }));
+    const summary = stehSummary({ modelCalls, toolBatches });
+    expect(summary.activeWindows).toBe(windows.length);
+    expect(summary.averageMegaETokPerHour).toBe(rate);
+    expect(summary.confidence).toBe(confidence);
+  });
+
   it("reaches standard confidence across >=10 active windows covering cruise, normal, and burst with IQM outlier trimming", () => {
     // 12 contiguous 2-minute windows (0 .. 1,430,000 ms):
     // - Windows 0..3: Cruise (4 actions/2m = 120/h), with extreme outliers in w0 (low) and w3 (high) trimmed by IQM!
