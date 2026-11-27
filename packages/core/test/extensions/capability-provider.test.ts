@@ -50,6 +50,16 @@ import { resourceView, TEST_LIMITS } from "./resource-helpers.ts";
 
 const PROVIDER_ID = "fixture.skills";
 const TOOL_NAME = "fixture.skill.execute";
+const MOVE_BINDING = {
+  implementationId: "fixture.move.impl",
+  implementationVersion: "1",
+  bindingKey: "binding:fixture.move",
+};
+const CRAFT_BINDING = {
+  implementationId: "fixture.craft.impl",
+  implementationVersion: "1",
+  bindingKey: "binding:fixture.craft",
+};
 
 const MOVE_INPUT_CONTRACT: ContractDefinition = {
   ref: { id: "fixture.move.input", version: "1" },
@@ -145,6 +155,7 @@ interface Fixture {
   readonly refs: {
     readonly base: SkillRef;
     readonly derived: SkillRef;
+    readonly candidate: SkillRef;
   };
 }
 
@@ -227,11 +238,7 @@ async function createFixture(
       definition: base,
       providerRegistrationRevision: "1",
       contract: { id: "fixture.move.exec", version: "1" },
-      implementation: {
-        implementationId: "fixture.move.impl",
-        implementationVersion: "1",
-        bindingKey: "binding:fixture.move",
-      },
+      implementation: MOVE_BINDING,
       mutationId: "p7-base-register",
       expectedRevision: 0,
     },
@@ -305,14 +312,14 @@ async function createFixture(
     publisherContext,
   );
 
-  const privateCandidate = derivedDefinition(baseRef);
+  const privateCandidate = {
+    ...derivedDefinition(baseRef),
+    skillId: "build",
+    version: "0.1.0",
+  };
   await registry.createCandidate(
     {
-      definition: {
-        ...privateCandidate,
-        skillId: "build",
-        version: "0.1.0",
-      } as SkillDefinitionInput,
+      definition: privateCandidate,
       changeSummary: "private build draft",
       mutationId: "p7-private-candidate",
       expectedRevision: 0,
@@ -331,11 +338,7 @@ async function createFixture(
         definition: craft,
         providerRegistrationRevision: "1",
         contract: { id: "fixture.craft.exec", version: "1" },
-        implementation: {
-          implementationId: "fixture.craft.impl",
-          implementationVersion: "1",
-          bindingKey: "binding:fixture.craft",
-        },
+        implementation: CRAFT_BINDING,
         mutationId: "p7-craft-register",
         expectedRevision: 0,
       },
@@ -348,6 +351,7 @@ async function createFixture(
     refs: {
       base: baseRef,
       derived: derivedRef,
+      candidate: refOf(privateCandidate),
     },
   };
 }
@@ -506,6 +510,10 @@ test("P7 search returns skill entries, namespaced identities, and references", a
   assert.deepEqual(entry.metadata?.skillRef, fixture.refs.derived);
   assert.equal(entry.metadata?.skillKind, "derived");
   assert.deepEqual(entry.metadata?.compatibility, { status: "compatible" });
+  assert.deepEqual(entry.metadata?.dependencyRefs, [fixture.refs.base]);
+  assert.deepEqual(entry.metadata?.lineageSources, [fixture.refs.base]);
+  assert.ok(entry.metadata);
+  assert.equal(Object.hasOwn(entry.metadata, "candidateValidationStatus"), false);
   assert.equal(entry.metadata?.createdAtProjected, false);
   assert.ok(entry.sourceId !== undefined);
   assert.match(entry.sourceId!, /^res_/);
@@ -1447,99 +1455,59 @@ test("P7 availability reflects compatibility and registered tool state", async (
   const fixture = await createFixture();
   t.after(() => fixture.registry.close());
 
-  const compatible = serviceFor(
-    providerFor(
-      discoveryFor(fixture.registry, readerContext, {
-        scheme: "fixture-build",
-        value: "r1",
-      }),
-    ),
-  );
-  const compatiblePage = await compatible.listCapabilities(
-    {},
-    compatible.createCallContext(),
-  );
-  assert.deepEqual(
-    compatiblePage.items.map((item) => item.availability),
-    ["unknown", "unknown"],
-    "compatible does not become executable",
-  );
-  assert.ok(
-    compatiblePage.items.every(
-      (item) =>
-        item.availabilityReason?.includes(
-          "no trusted execution binding proof",
-        ) === true,
-    ),
-    "compatible descriptors explain why availability is unknown",
-  );
-  assert.ok(
-    compatiblePage.items.every(
-      (item) => item.unavailableReason === undefined,
-    ),
-    "compatible descriptors do not claim unavailability",
-  );
-
+  const discovery = discoveryFor(fixture.registry, readerContext, {
+    scheme: "fixture-build",
+    value: "r1",
+  });
   const bound = serviceFor(
-    providerFor(
-      discoveryFor(fixture.registry, readerContext, {
-        scheme: "fixture-build",
-        value: "r1",
-      }),
-      {
-        executionBindings: [
-          {
-            implementationId: "fixture.move.impl",
-            implementationVersion: "1",
-            bindingKey: "binding:fixture.move",
-          },
-        ],
-      },
-    ),
+    providerFor(discovery, { executionBindings: [MOVE_BINDING] }),
   );
   const boundPage = await bound.listCapabilities(
     {},
     bound.createCallContext(),
   );
-  const boundMove = descriptorNamed(boundPage.items, "move");
-  assert.equal(
-    boundMove.availability,
-    "available",
-    "a matching live execution binding proves availability",
-  );
-  assert.equal(boundMove.availabilityReason, undefined);
-  assert.equal(
-    descriptorNamed(boundPage.items, "harvest").availability,
-    "unknown",
-    "an unbound Skill stays unknown",
-  );
+  for (const name of ["move", "harvest"]) {
+    const item = descriptorNamed(boundPage.items, name);
+    assert.equal(
+      item.availability,
+      "available",
+      `${name}: matching live binding`,
+    );
+    assert.equal(item.availabilityReason, undefined, name);
+  }
 
-  const staleBinding = serviceFor(
-    providerFor(
-      discoveryFor(fixture.registry, readerContext, {
-        scheme: "fixture-build",
-        value: "r1",
-      }),
-      {
-        executionBindings: [
-          {
-            implementationId: "fixture.move.impl",
-            implementationVersion: "2",
-            bindingKey: "binding:fixture.move",
-          },
-        ],
-      },
-    ),
-  );
-  const stalePage = await staleBinding.listCapabilities(
-    {},
-    staleBinding.createCallContext(),
-  );
-  assert.equal(
-    descriptorNamed(stalePage.items, "move").availability,
-    "unknown",
-    "a binding with a different implementation version is not proof",
-  );
+  const unprovenBindings = [
+    { label: "omitted bindings", binding: undefined },
+    {
+      label: "stale version",
+      binding: { ...MOVE_BINDING, implementationVersion: "2" },
+    },
+    {
+      label: "different implementation",
+      binding: { ...MOVE_BINDING, implementationId: "other.impl" },
+    },
+    { label: "different key", binding: { ...MOVE_BINDING, bindingKey: "binding:other" } },
+  ];
+  for (const { label, binding } of unprovenBindings) {
+    const service = serviceFor(
+      providerFor(
+        discovery,
+        binding === undefined ? {} : { executionBindings: [binding] },
+      ),
+    );
+    const page = await service.listCapabilities({}, service.createCallContext());
+    for (const name of ["move", "harvest"]) {
+      const item = descriptorNamed(page.items, name);
+      const context = `${name}: ${label}`;
+      assert.equal(item.availability, "unknown", context);
+      assert.match(
+        item.availabilityReason ?? "",
+        /no trusted execution binding proof/,
+        context,
+      );
+      assert.equal(item.unavailableReason, undefined, context);
+    }
+  }
 
   const mismatchedProvider = providerFor(
     discoveryFor(fixture.registry, readerContext, {
@@ -1696,6 +1664,200 @@ test("P7 availability reflects compatibility and registered tool state", async (
     ),
     "a resolver downgrade replaces the unknown-availability reason",
   );
+});
+
+test("P7 availability reports the latest validation of open candidates", async (t) => {
+  const fixture = await createFixture();
+  t.after(() => fixture.registry.close());
+  const service = serviceFor(
+    providerFor(
+      discoveryFor(fixture.registry, agentContext, {
+        scheme: "fixture-build",
+        value: "r1",
+      }),
+      {
+        executionBindings: [MOVE_BINDING],
+        candidateTrialStatus: async () => "untried",
+      },
+    ),
+  );
+  const call = service.createCallContext();
+  const cases = [
+    {
+      status: "none",
+      availability: "unknown",
+      reason: "the game-version requirement matches, but the candidate has not been validated yet",
+    },
+    { status: "passed", availability: "available", reason: undefined },
+    {
+      status: "failed",
+      availability: "unknown",
+      reason: "the game-version requirement matches, but the candidate's latest validation failed",
+    },
+  ] as const;
+  for (const [index, { status, availability, reason }] of cases.entries()) {
+    if (status !== "none") {
+      await fixture.registry.recordValidation(
+        {
+          ref: fixture.refs.candidate,
+          validatorId: "validator-1",
+          validatorVersion: "1",
+          status,
+          mutationId: `p7-build-validation-${status}`,
+          expectedRevision: index,
+        },
+        providerContext,
+      );
+    }
+    const page = await service.listCapabilities({ query: "build" }, call);
+    const candidate = descriptorNamed(page.items, "build");
+    assert.equal(candidate.availability, availability, status);
+    assert.equal(candidate.availabilityReason, reason, status);
+  }
+});
+
+test("P7 derived availability requires live proof for the entire dependency closure", async (t) => {
+  const { registry, refs } = await createFixture({ undatedBase: true });
+  t.after(() => registry.close());
+  const discovery = discoveryFor(registry, agentContext, {
+    scheme: "fixture-build",
+    value: "r1",
+  });
+  const { items } = await discovery.list({});
+  const craft = items.find((item) => item.ref.skillId === "craft");
+  assert.ok(craft);
+
+  const candidates = [
+    { skillId: "workshop", dependencyRefs: [refs.derived, craft.ref] },
+    { skillId: "pure", dependencyRefs: [] },
+  ];
+  for (const candidate of candidates) {
+    const definition = { ...derivedDefinition(refs.base), ...candidate };
+    await registry.createCandidate(
+      {
+        definition,
+        changeSummary: "add a dependency closure fixture",
+        mutationId: `p7-${candidate.skillId}-candidate`,
+        expectedRevision: 0,
+      },
+      agentContext,
+    );
+    await registry.recordValidation(
+      {
+        ref: refOf(definition),
+        validatorId: "validator-1",
+        validatorVersion: "1",
+        status: "passed",
+        mutationId: `p7-${candidate.skillId}-validation`,
+        expectedRevision: 1,
+      },
+      providerContext,
+    );
+  }
+
+  const cases = [
+    {
+      label: "unbound craft",
+      name: "workshop",
+      bindings: [MOVE_BINDING],
+      availability: "unknown",
+    },
+    {
+      label: "unbound transitive move",
+      name: "workshop",
+      bindings: [CRAFT_BINDING],
+      availability: "unknown",
+    },
+    {
+      label: "complete closure",
+      name: "workshop",
+      bindings: [MOVE_BINDING, CRAFT_BINDING],
+      availability: "available",
+    },
+    {
+      label: "empty live binding set",
+      name: "pure",
+      bindings: [],
+      availability: "available",
+    },
+    {
+      label: "omitted live binding set",
+      name: "pure",
+      bindings: undefined,
+      availability: "unknown",
+    },
+  ] as const;
+  for (const { label, name, bindings, availability } of cases) {
+    const service = serviceFor(
+      providerFor(discovery, {
+        candidateTrialStatus: async () => "untried",
+        ...(bindings === undefined ? {} : { executionBindings: bindings }),
+      }),
+    );
+    const page = await service.listCapabilities(
+      { query: name },
+      service.createCallContext(),
+    );
+    const item = descriptorNamed(page.items, name);
+    assert.equal(item.availability, availability, label);
+    assert.equal(
+      item.availabilityReason,
+      availability === "available"
+        ? undefined
+        : "the game-version requirement matches, but no trusted execution binding proof is available in this session",
+      label,
+    );
+  }
+});
+
+test("P7 availability requires an active base registration even with a matching live binding", async (t) => {
+  const { registry } = await createFixture({ undatedBase: true });
+  t.after(() => registry.close());
+  const discovery = discoveryFor(registry, readerContext, {
+    scheme: "fixture-build",
+    value: "r1",
+  });
+  const { items } = await discovery.list({});
+  const craft = items.find((item) => item.ref.skillId === "craft");
+  assert.ok(craft);
+  const service = serviceFor(
+    providerFor(
+      {
+        ...discovery,
+        list: (input) => discovery.list({ ...input, includeInactive: true }),
+      },
+      { executionBindings: [CRAFT_BINDING] },
+    ),
+  );
+  const call = service.createCallContext();
+  const lifecycleContext = {
+    ...providerContext,
+    permissions: ["registry.lifecycle"],
+  } satisfies RegistryContext;
+
+  const cases = [
+    ["disabled", registry.disable],
+    ["revoked", registry.revokeRegistration],
+  ] as const;
+  for (const [index, [status, operation]] of cases.entries()) {
+    await operation(
+      {
+        ref: craft.ref,
+        reason: "fixture maintenance",
+        mutationId: `p7-craft-${status}`,
+        expectedRevision: index + 1,
+      },
+      lifecycleContext,
+    );
+    const page = await service.listCapabilities({}, call);
+    const descriptor = descriptorNamed(page.items, "craft");
+    assert.equal(descriptor.availability, "unknown", status);
+    assert.match(
+      descriptor.availabilityReason ?? "",
+      /no trusted execution binding proof/,
+      status,
+    );
+  }
 });
 
 test("unmapped execution tools are bounded partial results, not invented names", async (t) => {
@@ -1973,6 +2135,7 @@ test("provider maps discovery failures, issues, and candidate summaries", async 
       source: "fixture",
       createdAt: "2026-11-17T00:00:00.000Z",
     },
+    candidateValidationStatus: "none",
     owner: {
       registration: null,
       candidateOwnerId: "agent-1",
@@ -1995,6 +2158,11 @@ test("provider maps discovery failures, issues, and candidate summaries", async 
   );
   const draftResult = await draftProvider.search({ query: "draft" }, call);
   assert.match(draftResult.entries[0].content, /candidate revision 1 \(open\)/);
+  const metadata = draftResult.entries[0].metadata;
+  assert.ok(metadata);
+  assert.equal(metadata.candidateValidationStatus, "none");
+  assert.equal(Object.hasOwn(metadata, "dependencyRefs"), false);
+  assert.equal(Object.hasOwn(metadata, "lineageSources"), false);
 
   const undatedProvider = providerFor(
     fake({

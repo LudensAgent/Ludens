@@ -106,9 +106,11 @@ export interface SkillCapabilityProviderOptions {
   readonly candidateTrialStatus?: (ref: SkillRef, revision: number) => Promise<"untried" | "tried" | undefined>;
 
   /**
-   * Live base implementations this Session's adapter has bound. A base Skill
-   * whose registration matches one of these entries is reported `available`;
-   * without one, its availability stays `unknown`.
+   * Live base implementations this Session's adapter has bound. Compatible
+   * base Skills require a matching registered implementation. Compatible
+   * derived Skills require a matching binding for every implementation in
+   * the dependency closure reported by discovery. An explicit empty binding
+   * set can prove an empty dependency closure.
    */
   readonly executionBindings?: readonly TrustedExecutionBinding[];
 
@@ -351,6 +353,15 @@ function itemMetadata(
     gameVersionRequirement: item.gameVersionRequirement,
     release: item.release,
     candidate: item.candidate,
+    ...(item.dependencyRefs === undefined
+      ? {}
+      : { dependencyRefs: item.dependencyRefs }),
+    ...(item.lineageSources === undefined
+      ? {}
+      : { lineageSources: item.lineageSources }),
+    ...(item.candidateValidationStatus === undefined
+      ? {}
+      : { candidateValidationStatus: item.candidateValidationStatus }),
     owner: item.owner,
     documentId: item.documentId,
     createdAtProjected,
@@ -436,8 +447,23 @@ function entryOf(
   };
 }
 
-function availabilityReasonOf(match: KnownCompatibility): string {
+function availabilityReasonOf(
+  match: KnownCompatibility,
+  item: SkillDiscoveryItem,
+): string {
   if (match.status === "compatible") {
+    if (
+      item.kind === "derived" &&
+      item.release === null &&
+      item.candidate !== null
+    ) {
+      if (item.candidateValidationStatus === "failed") {
+        return "the game-version requirement matches, but the candidate's latest validation failed";
+      }
+      if (item.candidateValidationStatus === "none") {
+        return "the game-version requirement matches, but the candidate has not been validated yet";
+      }
+    }
     return `the game-version requirement matches, but ${NO_BINDING_PROOF}`;
   }
   return match.reason === "version_scheme_mismatch"
@@ -449,18 +475,28 @@ function hasTrustedBinding(
   item: SkillDiscoveryItem,
   bindings: readonly TrustedExecutionBinding[] | undefined,
 ): boolean {
-  if (item.kind !== "base" || bindings === undefined) {
+  if (bindings === undefined) {
     return false;
   }
-  const implementation = item.owner.registration?.implementation;
-  if (implementation === undefined) {
-    return false;
+
+  const isBound = (implementation: TrustedExecutionBinding) =>
+    bindings.some(
+      (binding) =>
+        binding.bindingKey === implementation.bindingKey &&
+        binding.implementationId === implementation.implementationId &&
+        binding.implementationVersion === implementation.implementationVersion,
+    );
+
+  if (item.kind === "base") {
+    const registration = item.owner.registration;
+    return (
+      registration?.status === "registered" &&
+      isBound(registration.implementation)
+    );
   }
-  return bindings.some(
-    (binding) =>
-      binding.bindingKey === implementation.bindingKey &&
-      binding.implementationId === implementation.implementationId &&
-      binding.implementationVersion === implementation.implementationVersion,
+  return (
+    item.requiredImplementations !== undefined &&
+    item.requiredImplementations.every(isBound)
   );
 }
 
@@ -479,10 +515,9 @@ function availabilityOf(
         "the Skill's game-version requirement does not match the trusted actual game version",
     };
   }
-  // Available requires the game version to match and the Session's adapter to
-  // hold a live binding for this exact implementation. Callers already skip
-  // items without a trusted execution tool. Anything less stays unknown with
-  // the missing evidence stated; it suggests no next step.
+  // Available requires compatible game versions and live bindings for all
+  // required implementations. Callers already skip items without a trusted
+  // execution tool.
   if (
     compatibility.status === "compatible" &&
     hasTrustedBinding(item, options.executionBindings)
@@ -492,7 +527,7 @@ function availabilityOf(
   return {
     availability: "unknown",
     availabilityReason: bounded(
-      availabilityReasonOf(compatibility),
+      availabilityReasonOf(compatibility, item),
       MAX_AVAILABILITY_REASON_CHARS,
     ).text,
   };
