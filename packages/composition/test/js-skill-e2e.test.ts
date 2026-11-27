@@ -96,7 +96,7 @@ async function waitForTerminal(
 }
 
 describe("ludens.skill-js end-to-end across L6, L4, Core, and Composition", () => {
-  it("derives, validates, executes in Worker+VM with read-only verify, promotes after trial, and projects inputSignature", async () => {
+  it("derives, validates, executes in Worker+VM with read-only verify, promotes after trial, and projects inputSignature", async (t) => {
     const store = createMemoryRegistryStore();
     let registryRef!: ReturnType<typeof createSkillRegistry>;
     const lockedClosureValidator = createDeploymentLockedClosureValidator({
@@ -382,31 +382,28 @@ describe("ludens.skill-js end-to-end across L6, L4, Core, and Composition", () =
         allowedNamespaces: ["test"],
       }),
     };
+    const sessionId = toolContext.sessionId;
+    const candidateTrials = () =>
+      registry.getCandidate(candidateRef.namespace, candidateRef.skillId, 1, layer.readerContext);
+    const runTrial = async (label: string) => {
+      const executionId = `exec-e2e-${label}`;
+      const materialRef = `mat-e2e-${label}`;
+      await materialStore.create(createExecutionMaterial({
+        materialRef,
+        sessionId,
+        origin: { sessionId, turnId: `turn-${label}`, runId: `run-${label}`, toolCallId: `tc-${label}` },
+        description: resolved.description,
+        binding: BINDING,
+        environment: await adapter.getEnvironment(),
+        clock: () => 10_000,
+      }));
+      const started = await runtime.start({ executionId, materialRef, adapter, grantAuthority });
+      assert.equal(started.kind, "accepted");
+      return { executionId, materialRef, status: await waitForTerminal(runtime, executionId) };
+    };
 
     // Run 1: bounceBack = true -> verify rejects, promote_after_trial refuses to publish!
-    const matFail = createExecutionMaterial({
-      materialRef: "mat-e2e-fail",
-      sessionId: "ses-e2e",
-      origin: {
-        sessionId: "ses-e2e",
-        turnId: "turn-1",
-        runId: "run-1",
-        toolCallId: "tc-run-1",
-      },
-      description: resolved.description,
-      binding: BINDING,
-      environment: await adapter.getEnvironment(),
-      clock: () => 10_000,
-    });
-    await materialStore.create(matFail);
-    const startFail = await runtime.start({
-      executionId: "exec-e2e-fail",
-      materialRef: "mat-e2e-fail",
-      adapter,
-      grantAuthority,
-    });
-    assert.equal(startFail.kind, "accepted");
-    const statusFail = await waitForTerminal(runtime, "exec-e2e-fail");
+    const { status: statusFail } = await runTrial("fail");
     assert.equal(statusFail.status, "failed");
     assert.equal(statusFail.error?.code, "verify_failed");
 
@@ -427,35 +424,56 @@ describe("ludens.skill-js end-to-end across L6, L4, Core, and Composition", () =
 
     // Run 2: bounceBack = false -> verify passes, promote_after_trial publishes!
     bounceBack = false;
-    const matOk = createExecutionMaterial({
-      materialRef: "mat-e2e-ok",
-      sessionId: "ses-e2e",
-      origin: {
-        sessionId: "ses-e2e",
-        turnId: "turn-2",
-        runId: "run-2",
-        toolCallId: "tc-run-2",
-      },
-      description: resolved.description,
-      binding: BINDING,
-      environment: await adapter.getEnvironment(),
-      clock: () => 10_000,
+    const succeeded = await runTrial("ok");
+    assert.equal(succeeded.status.status, "completed");
+
+    bounceBack = true;
+    const failed = await runTrial("auto-fail");
+    assert.equal(failed.status.status, "failed");
+    const previousTrials = (await candidateTrials()).trialRecordIds;
+    await layer.recordExecutionEvidence(succeeded.executionId, "other-session");
+    await layer.recordExecutionEvidence("missing-execution", sessionId);
+    assert.deepEqual((await candidateTrials()).trialRecordIds, previousTrials);
+
+    const recordTrial = registry.recordTrial;
+    let observedTrialAttempts = 0;
+    t.mock.method(registry, "recordTrial", async (...args: Parameters<typeof recordTrial>) => {
+      const [trial, context] = args;
+      if (trial.mutationId === `auto_trial:${succeeded.executionId}` && ++observedTrialAttempts === 1) {
+        await registry.recordValidation({
+          ref: candidateRef,
+          validatorId: "e2e-concurrent-validator",
+          validatorVersion: "1",
+          status: "passed",
+          mutationId: "m-concurrent-validation",
+          expectedRevision: trial.expectedRevision,
+        }, context);
+      }
+      return recordTrial(...args);
     });
-    await materialStore.create(matOk);
-    const startOk = await runtime.start({
-      executionId: "exec-e2e-ok",
-      materialRef: "mat-e2e-ok",
-      adapter,
-      grantAuthority,
-    });
-    assert.equal(startOk.kind, "accepted");
-    const statusOk = await waitForTerminal(runtime, "exec-e2e-ok");
-    assert.equal(statusOk.status, "completed");
+    await Promise.all([
+      layer.recordExecutionEvidence(succeeded.executionId, sessionId),
+      layer.recordExecutionEvidence(failed.executionId, sessionId),
+      layer.recordExecutionEvidence(succeeded.executionId, sessionId),
+    ]);
+    const candidate = await candidateTrials();
+    assert.equal(observedTrialAttempts, 2, "a validation mutation made the first trial write stale");
+    assert.equal(candidate.status, "open");
+    const trialRecords = await Promise.all(candidate.trialRecordIds
+      .filter((id) => !previousTrials.includes(id))
+      .map((id) => registry.getEvidenceRecord(id, layer.readerContext)));
+    const trials = trialRecords.filter((record) => record !== null && "trialId" in record);
+    assert.equal(trials.length, 2);
+    for (const [execution, outcome] of [[succeeded, "observed"], [failed, "failed"]] as const) {
+      const ref = `execution:${execution.materialRef}`;
+      const matching = trials.filter((record) => record.evidenceRefs.includes(ref));
+      assert.deepEqual(matching.map((record) => record.outcome), [outcome], execution.executionId);
+    }
 
     const promoteOkRes = await manageTool.handler(
       {
         op: "promote_after_trial",
-        payload: { ref: candidateRef, executionId: "exec-e2e-ok" },
+        payload: { executionId: succeeded.executionId },
       },
       toolContext,
     );
@@ -466,6 +484,7 @@ describe("ludens.skill-js end-to-end across L6, L4, Core, and Composition", () =
     };
     assert.equal(promoteOkPayload.promoted, true);
     assert.equal(promoteOkPayload.trial.outcome, "observed");
+    assert.deepEqual((await candidateTrials()).trialRecordIds, candidate.trialRecordIds);
 
     await runtime.shutdown();
   });

@@ -549,16 +549,30 @@ function addUniqueRefs(
   );
 }
 
-/** Match registered dependency identities only when the opportunity's bounded refs cover all observed steps. */
-export function matchesLearningDependencies(opportunity: LearningOpportunity, dependencies: readonly SkillRef[]): boolean {
-  if (opportunity.kind !== "repeated_success_sequence" && opportunity.kind !== "recurring_failure") return false;
-  const refs = opportunity.relatedSkills;
-  if (!refs.length || refs.length !== dependencies.length ||
-    !refs.every(ref => dependencies.some(dependency => sameSkillRef(ref, dependency)))) return false;
-  if (opportunity.kind === "recurring_failure" || opportunity.facts.sequenceLength === 1) return true;
-  const steps = typeof opportunity.facts.steps === "string" ? opportunity.facts.steps.split(" -> ") : [];
-  return steps.length > 0 && steps.length === opportunity.facts.sequenceLength &&
-    steps.every(id => refs.some(ref => ref.skillId === id));
+function learningSkillRefKey(ref: SkillRef): string {
+  return `${ref.namespace}/${ref.skillId}@${ref.version}#${ref.contentHash}`;
+}
+
+export function coveredLearningSkillRefs(
+  dependencies: readonly SkillRef[],
+  lineageSources?: readonly SkillRef[],
+): ReadonlySet<string> {
+  return new Set([...dependencies, ...(lineageSources ?? [])].map(learningSkillRefKey));
+}
+
+/** Match opportunities whose exact refs are all covered by dependencies or lineage. */
+export function matchesLearningDependencies(
+  opportunity: LearningOpportunity,
+  dependencies: readonly SkillRef[],
+  lineageSources?: readonly SkillRef[],
+): boolean {
+  if (
+    (opportunity.kind !== "repeated_success_sequence" && opportunity.kind !== "recurring_failure") ||
+    opportunity.relatedSkills.length === 0
+  ) return false;
+  const covered = coveredLearningSkillRefs(dependencies, lineageSources);
+  return covered.size > 0 &&
+    opportunity.relatedSkills.every((ref) => covered.has(learningSkillRefKey(ref)));
 }
 
 function addUniqueSkills(
