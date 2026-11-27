@@ -437,6 +437,7 @@ export interface LearningTriageSubagentOptions {
   readonly onMainAgentSignal?: (signal: ContextSignal) => void;
   readonly clock?: () => number;
   readonly cooldownMs?: number;
+  readonly authorJobCooldownMs?: number;
   readonly maxModelCalls?: number;
   readonly onError?: (error: unknown) => void;
   readonly onRunFinished?: (result: {
@@ -458,12 +459,24 @@ export function createLearningTriageSubagent(
   options: LearningTriageSubagentOptions
 ): LearningTriageSubagent {
   const clock = options.clock ?? Date.now;
-  const cooldownMs = options.cooldownMs ?? 10 * 60_000;
+  const cooldownMs = options.cooldownMs ?? 20 * 60_000;
+  const authorJobCooldownMs = options.authorJobCooldownMs ?? 30 * 60_000;
+  if (!Number.isFinite(authorJobCooldownMs) || authorJobCooldownMs < 0) {
+    throw new RangeError("authorJobCooldownMs must be finite and non-negative.");
+  }
   const maxModelCalls = options.maxModelCalls ?? 4;
   let disposed = false;
   let controller: AbortController | undefined;
   let worker: Promise<void> | undefined;
   let lastCompletedAt: number | null = null;
+  let lastAuthorJobStartedAt: number | null = null;
+  const authorCooldownNotice = () => {
+    if (lastAuthorJobStartedAt === null) return undefined;
+    const remaining = authorJobCooldownMs - (clock() - lastAuthorJobStartedAt);
+    if (remaining > 0) {
+      return `Background skill authoring cooldown is active (${remaining} ms remaining). Opportunity review and explicit main-Agent skill__author requests remain available.`;
+    }
+  };
   const canTrigger = (): boolean =>
     !disposed &&
     controller === undefined &&
@@ -562,6 +575,8 @@ export function createLearningTriageSubagent(
               if (authorStartInvoked) {
                 return failed("This triage run already invoked its one authoring job start.");
               }
+              const cooldown = authorCooldownNotice();
+              if (cooldown) return failed(cooldown);
               if (args.mode !== "derive" && args.mode !== "revise" && args.mode !== "merge") {
                 return failed("Triage can only derive, revise, or merge skills.");
               }
@@ -593,7 +608,9 @@ export function createLearningTriageSubagent(
                 request.intent = intent;
               }
               authorStartInvoked = true;
-              return author.handler(request, context);
+              const result = await author.handler(request, context);
+              if (result.status === "completed") lastAuthorJobStartedAt = clock();
+              return result;
             },
           });
           const dispatcher = createToolDispatcher({
@@ -633,6 +650,7 @@ export function createLearningTriageSubagent(
             role: "user",
             content: JSON.stringify({
               now: new Date(clock()).toISOString(),
+              backgroundAuthorCooldown: authorCooldownNotice(),
               opportunities: background.map(item => ({ ...opportunityView(item), matchingDerivedSkill: matchingSkills.get(item.opportunityId) })),
               ...(matchingSkills.size > 0 && { coveredPatternSnoozeUntil: new Date(clock() + 6 * 60 * 60_000).toISOString() }),
             }),
