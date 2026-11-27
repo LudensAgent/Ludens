@@ -471,11 +471,13 @@ test("the workspace tool advertises and applies checklist focus by id", async ()
   ]);
 });
 
-test("create activates only the explicitly requested first checklist item", async () => {
+test("create focuses the first stage step by default and respects explicit activation", async () => {
   for (const [label, args, statuses] of [
     ["activate", { activateFirst: true, checklist: ["Measure", "Verify"] }, ["active", "pending"]],
     ["disabled", { activateFirst: false, checklist: ["Measure", "Verify"] }, ["pending", "pending"]],
     ["default", { checklist: ["Measure", "Verify"] }, ["pending", "pending"]],
+    ["stage default", { horizon: "stage", checklist: ["Measure", "Verify"] }, ["active", "pending"]],
+    ["stage opt-out", { horizon: "stage", activateFirst: false, checklist: ["Measure", "Verify"] }, ["pending", "pending"]],
     ["empty", { activateFirst: true, checklist: [] }, []],
     ["absent", { activateFirst: true }, []],
   ] as const) {
@@ -521,7 +523,7 @@ test("update and close commit explicit stage changes together", async () => {
   for (const [label, changes, expectedSummary, firstStatus] of [
     ["update", { operation: "update", lifecycle: "closed", checklistOps, summary }, summary, "done"],
     ["close both", { operation: "close", checklistOps, summary }, summary, "done"],
-    ["close summary", { operation: "close", summary }, summary, "pending"],
+    ["close summary", { operation: "close", summary }, summary, "active"],
     ["close checklist", { operation: "close", checklistOps }, "Initial", "done"],
   ] as const) {
     const { tool, store } = toolOf();
@@ -542,7 +544,7 @@ test("update and close commit explicit stage changes together", async () => {
     const active = await store.getActive(SESSION);
     assert.equal(active?.revision, 1, label);
     assert.equal(active?.summary, "Initial", label);
-    assert.equal(active?.checklist?.[0]?.status, "pending", label);
+    assert.equal(active?.checklist?.[0]?.status, "active", label);
 
     const closed = await tool.handler(input, contextOf("finish"));
     assert.equal(closed.status, "completed", label);

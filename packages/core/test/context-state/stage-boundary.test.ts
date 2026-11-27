@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createWorkspaceTools } from "@ludens/core/context-state";
+import { createInMemoryWorkingContextPersistence, createWorkspaceTools } from "@ludens/core/context-state";
+import { validateToolArguments } from "@ludens/core/tools/validation.ts";
 import { testContext } from "../tools/helpers.ts";
 import { createTestStore, SESSION, updateOf } from "./workspace-test-helpers.ts";
 
@@ -83,4 +84,99 @@ test("default stage capacity and link lengths apply through store writes", async
   for (const invalid of [{ agendaItemId: " " }, { parentMilestoneId: "m".repeat(81) }, { checklistOps: [{ op: "add" as const, text: "9" }] }]) {
     await assert.rejects(store.update({ ...updateOf(1, "invalid", invalid), workspaceId: stage.workspaceId }), { code: "invalid_request" });
   }
+});
+
+test("stage closure reconciles the open parent only with explicit inputs", async () => {
+  for (const [label, fields, labels, revision, progress] of [
+    ["receipt only", {}, ["start"], 1, "0/2 done"],
+    ["milestone only", { milestoneOps: [{ op: "mark_done", id: "ms_1" }] }, ["start"], 2, "1/2 done"],
+    ["promote saved anchors", { promoteToParent: true }, ["start", "finish"], 2, "0/2 done"],
+    ["empty explicit anchors", { promoteToParent: true, anchors: [] }, ["start"], 1, "0/2 done"],
+    ["explicit alias", { promoteToParent: true, addAnchors: [{ label: "marker", location: "east" }] }, ["start", "marker"], 2, "0/2 done"],
+    ["explicit facts", { promoteToParent: true, anchors: [], addFindings: [{ kind: "extracted", statement: "Gate open" }],
+      addConstraints: [{ text: "Observe once" }] }, ["start"], 2, "0/2 done"],
+  ] as const) {
+    const { store, limits } = createTestStore();
+    const [tool] = createWorkspaceTools({ store, limits });
+    const parent = await store.create({ sessionId: SESSION, horizon: "project", milestones: ["Survey", "Verify"],
+      anchors: [{ label: "start", location: "west" }], select: false });
+    const stage = await store.create({ sessionId: SESSION, horizon: "stage", parentWorkspaceId: parent.workspaceId,
+      parentMilestoneId: "ms_1", anchors: [{ label: " start ", location: "west" }, { label: "finish", location: "east", note: "Gate" }] });
+    const input = { operation: "close", workspaceId: stage.workspaceId, expectedRevision: 1, ...fields };
+    assert.deepEqual(validateToolArguments(tool.parameters, input), [], label);
+    const context = { ...testContext(), sessionId: SESSION, toolCallId: "close" };
+    const first = await tool.handler(input, context);
+    assert.equal(first.status, "completed", label + first.content);
+    const receipt = JSON.parse(first.content);
+    assert.equal(receipt.lifecycle, "closed", label);
+    assert.deepEqual(receipt.parentProject, { workspaceId: parent.workspaceId, revision, milestoneProgress: progress,
+      unfinishedMilestones: label === "milestone only" ? ["ms_2: Verify"] : ["ms_1: Survey", "ms_2: Verify"] }, label);
+    assert.deepEqual(JSON.parse((await tool.handler(input, context)).content), receipt, label);
+    const saved = await store.get(SESSION, parent.workspaceId);
+    assert.equal(saved?.revision, revision, label);
+    assert.deepEqual(saved?.anchors?.map(anchor => anchor.label), labels, label);
+    assert.equal(saved?.anchors?.find(anchor => anchor.label === "finish")?.note, label === "promote saved anchors" ? "Gate" : undefined, label);
+    assert.deepEqual(saved?.findings.map(f => f.statement), label === "explicit facts" ? ["Gate open"] : [], label);
+    assert.deepEqual(saved?.constraints.map(c => c.text), label === "explicit facts" ? ["Observe once"] : [], label);
+  }
+});
+
+test("retrying a stage close after a failed stage write applies the parent update once", async () => {
+  const backing = createInMemoryWorkingContextPersistence();
+  let interrupt = true;
+  const { store, limits } = createTestStore({ persistence: { ...backing, async save(sessionId, record) {
+    if (interrupt && record.workspace.lifecycle === "closed") {
+      interrupt = false;
+      throw new Error("Stage write interrupted");
+    }
+    await backing.save(sessionId, record);
+  } } });
+  const parent = await store.create({ sessionId: SESSION, horizon: "project", select: false });
+  const stage = await store.create({ sessionId: SESSION, horizon: "stage", parentWorkspaceId: parent.workspaceId });
+  const [tool] = createWorkspaceTools({ store, limits });
+  const input = { operation: "close", workspaceId: stage.workspaceId, expectedRevision: 1, summary: "Checked",
+    promoteToParent: true, addConstraints: [{ text: "Keep route marked" }] };
+  const context = { ...testContext(), sessionId: SESSION, toolCallId: "retry_close" };
+  assert.equal((await tool.handler(input, context)).status, "failed");
+  const written = await store.get(SESSION, parent.workspaceId);
+  assert.deepEqual(written?.constraints.map(item => item.text), ["Keep route marked"]);
+  assert.deepEqual(await store.get(SESSION, stage.workspaceId), stage);
+  const replay = await tool.handler(input, context);
+  assert.equal(replay.status, "completed", replay.content);
+  assert.deepEqual(JSON.parse(replay.content).parentProject, { workspaceId: parent.workspaceId, revision: 2 });
+  assert.deepEqual(await store.get(SESSION, parent.workspaceId), written);
+  assert.equal((await store.get(SESSION, stage.workspaceId))?.lifecycle, "closed");
+});
+
+test("invalid cross-horizon close requests preserve both revisions and selection", async () => {
+  const { store, limits } = createTestStore({ limits: { maxConstraints: 1 } });
+  const [tool] = createWorkspaceTools({ store, limits });
+  const parent = await store.create({ sessionId: SESSION, select: false, horizon: "project", milestones: ["Survey"] });
+  const stage = await store.create({ sessionId: SESSION, horizon: "stage", parentWorkspaceId: parent.workspaceId, checklist: ["Measure"] });
+  const context = { ...testContext(), sessionId: SESSION, toolCallId: "rejected" };
+  const input = { operation: "close", workspaceId: stage.workspaceId, expectedRevision: 1 };
+  const milestoneOps = [{ op: "mark_done", id: "ms_1" }];
+  for (const [label, fields, error] of [
+    ["missing opt-in", { anchors: [] }, "invalid_request"],
+    ["invalid opt-in", { promoteToParent: "true" }, "invalid_request"],
+    ["promotion on update", { operation: "update", lifecycle: "closed", promoteToParent: true, addConstraints: [{ text: "Parent only" }] }, "invalid_request"],
+    ["invalid stage operation", { milestoneOps, checklistOps: [{ op: "mark_done", id: "missing" }] }, "invalid_request"],
+    ["invalid milestone", { milestoneOps: [{ op: "mark_done", id: "missing" }] }, "invalid_request"],
+    ["stage budget", { milestoneOps, summary: "s".repeat(limits.maxSummaryChars + 1) }, "budget_exceeded"],
+    ["parent budget", { promoteToParent: true, addConstraints: [{ text: "A" }, { text: "B" }] }, "budget_exceeded"],
+    ["stale stage revision", { expectedRevision: 2, milestoneOps }, "revision_conflict"],
+    ["project target", { workspaceId: parent.workspaceId, promoteToParent: true }, "invalid_request"],
+  ] as const) {
+    const result = await tool.handler({ ...input, ...fields }, context);
+    assert.equal(result.metadata?.errorCode, error, label + result.content);
+    assert.deepEqual(await store.getActive(SESSION), stage, label);
+    assert.deepEqual(await store.get(SESSION, parent.workspaceId), parent, label);
+  }
+  await store.setLifecycle({ ...updateOf(1, "close_parent"), workspaceId: parent.workspaceId, lifecycle: "closed" });
+  const result = await tool.handler({ ...input, milestoneOps }, context);
+  assert.match(result.content, /require a stage linked to an open project parentWorkspaceId/);
+  assert.deepEqual(await store.getActive(SESSION), stage);
+  const ordinary = await tool.handler(input, context);
+  assert.equal(ordinary.status, "completed");
+  assert.equal(JSON.parse(ordinary.content).parentProject, undefined);
 });

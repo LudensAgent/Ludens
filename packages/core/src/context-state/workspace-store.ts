@@ -2214,7 +2214,7 @@ export function createWorkingContextStore(
               return {
                 id: `chk_${index + 1}`,
                 text,
-                status: input.activateFirst === true && index === 0 ? "active" : "pending",
+                status: index === 0 && (input.activateFirst ?? (input.horizon === "stage")) ? "active" : "pending",
                 updatedAt: now,
               };
             });
@@ -3687,6 +3687,17 @@ export function createFencedWorkingContextStore(
       );
     },
   };
+}
+
+/** Check a proposed stage close against the same mutation rules before writing to its parent. */
+export async function validateWorkingContextClose(
+  stage: WorkingContext,
+  close: UpdateWorkingContextInput,
+  limits: WorkingContextLimits
+): Promise<void> {
+  const persistence = createInMemoryWorkingContextPersistence();
+  await persistence.save(close.sessionId, { formatVersion: FORMAT_VERSION, workspace: stage, operations: [] });
+  await createWorkingContextStore({ persistence, limits }).update(close);
 }
 
 export function createInMemoryWorkingContextPersistence(): WorkingContextPersistence {

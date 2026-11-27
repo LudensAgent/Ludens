@@ -19,7 +19,9 @@ const MAX_OVERVIEW_EVIDENCE_CHARS = 80;
 const MAX_OVERVIEW_SUMMARY_CHARS = 240;
 const MAX_OVERVIEW_CHECKLIST_ITEMS = 10;
 const MAX_OVERVIEW_BLOCKED_ITEMS = 2;
-const MAX_PROJECT_HEADER_CHARS = 420;
+const MAX_PROJECT_HEADER_CHARS = 900;
+// Space for the distance and signed height delta, including numeric notation and labels.
+const ANCHOR_DISTANCE_BUDGET = 64;
 export const STALE_SUMMARY_REVISION_LAG = 3;
 const STALE_SUMMARY_NEWER_FINDINGS = 2;
 const PROGRESS_FACT_RUN_THRESHOLD = 6;
@@ -162,12 +164,18 @@ export async function resolveParentProject(
       ? linked
       : undefined;
   }
+  return resolveOpenProject(store, sessionId);
+}
+
+export async function resolveOpenProject(
+  store: WorkingContextStore,
+  sessionId: SessionId
+): Promise<WorkingContext | undefined> {
   const listed = await store.list(sessionId, { limit: 16 });
   const openProject = listed.find(
     (entry) =>
       entry.horizon === "project" &&
-      entry.lifecycle === "open" &&
-      entry.workspaceId !== active.workspaceId
+      entry.lifecycle === "open"
   );
   if (openProject === undefined) {
     return undefined;
@@ -178,7 +186,8 @@ export async function resolveParentProject(
 
 function renderProjectHeader(
   project: WorkingContext,
-  backgroundOnly = false
+  backgroundOnly = false,
+  maxChars = MAX_PROJECT_HEADER_CHARS
 ): string {
   const heading = truncateOverviewText(
     project.goal ?? project.summary ?? project.taskRef ?? "(untitled)",
@@ -198,22 +207,89 @@ function renderProjectHeader(
   const lines = [
     `${label} (rev ${project.revision}, ${project.lifecycle}): ${heading}${progressSuffix}`,
   ];
-  if (!backgroundOnly && milestones.length > 0) {
+  if (milestones.length > 0) {
     const compact = milestones
-      .slice(0, 5)
+      .slice(0, 6)
       .map(
         (item) =>
           `${progressStatusGlyph(item.status)} ${item.id}: ${truncateOverviewText(item.title, 48)}`
       )
       .join(" | ");
     const overflow =
-      milestones.length > 5 ? ` (+${milestones.length - 5} more)` : "";
+      milestones.length > 6 ? ` (+${milestones.length - 6} more)` : "";
     lines.push(`- ${compact}${overflow}`);
   }
+  if (project.anchors?.length) {
+    const anchors = project.anchors.slice(-4).map(({ id, label, location, note }) =>
+      `${id} [${label}] @ ${location}${note ? ` (${truncateOverviewText(note, 48)})` : ""}`
+    );
+    lines.push(`- Project anchors: ${anchors.join("; ")}`);
+  }
+  if (project.constraints.length) {
+    const constraints = project.constraints.slice(0, 3).map(({ text }) => truncateOverviewText(text, 100));
+    lines.push(`- Project constraints: ${constraints.join("; ")}`);
+  }
+  if (project.findings.length) {
+    const findings = project.findings.slice(-2).map(({ kind, statement }) => `(${kind}) ${truncateOverviewText(statement, 120)}`);
+    lines.push(`- Project findings: ${findings.join("; ")}`);
+  }
   const header = lines.join("\n");
-  return header.length <= MAX_PROJECT_HEADER_CHARS
+  return header.length <= maxChars
     ? header
-    : `${header.slice(0, MAX_PROJECT_HEADER_CHARS - 3)}...`;
+    : `${header.slice(0, Math.max(0, maxChars - 3))}...`;
+}
+
+function goalSwitchingFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
+  if (
+    runtimeFacts?.recentUnfinishedSwitches !== undefined &&
+    runtimeFacts.recentUnfinishedSwitches >= SWITCH_FACT_MIN_COUNT
+  ) {
+    const windowRuns = runtimeFacts.switchWindowRuns ?? DEFAULT_SWITCH_WINDOW_RUNS;
+    return `Goal switching fact: ${runtimeFacts.recentUnfinishedSwitches} unfinished stage switch(es) in the last ${windowRuns} run(s).`;
+  }
+  return undefined;
+}
+
+function continuityBody(limits: WorkingContextLimits, runtimeFacts?: WorkspaceRuntimeFacts, compactAgenda = false) {
+  const lines: string[] = [];
+  if (
+    runtimeFacts?.suspendedStages !== undefined &&
+    runtimeFacts.suspendedStages.length > 0
+  ) {
+    const maxSuspended =
+      runtimeFacts.maxSuspendedStages ??
+      limits.maxSuspendedStages ??
+      DEFAULT_WORKING_CONTEXT_LIMITS.maxSuspendedStages!;
+    lines.push(
+      `Suspended stages (${runtimeFacts.suspendedStages.length}/${maxSuspended}):`
+    );
+    for (const suspended of runtimeFacts.suspendedStages.slice(0, maxSuspended)) {
+      const label = truncateOverviewText(
+        suspended.goal ?? suspended.summary ?? suspended.taskRef ?? "(untitled)",
+        80
+      );
+      const progress =
+        suspended.checklistTotal !== undefined && suspended.checklistTotal > 0
+          ? ` (${suspended.checklistDone ?? 0}/${suspended.checklistTotal} done)`
+          : "";
+      lines.push(`- ${suspended.workspaceId}: ${label}${progress}`);
+    }
+  }
+  if (runtimeFacts?.openAgendas?.length) {
+    const agendas = runtimeFacts.openAgendas;
+    const occupancy = `${runtimeFacts.openAgendaCount ?? agendas.length}/${runtimeFacts.maxOpenAgendas ?? DEFAULT_AGENDA_LIMITS.maxOpenItems}`;
+    if (compactAgenda) {
+      lines.push(`Next-stage agenda: ${occupancy} open (query context__agenda when choosing the next stage).`);
+      return lines;
+    }
+    lines.push(`Next-stage agenda (open ${occupancy}):`);
+    for (const item of [...agendas].sort((a, b) => Number(b.horizon === "soon") - Number(a.horizon === "soon")).slice(0, 6)) {
+      const text = truncateOverviewText(item.text.replace(/\s+/g, " "), 100);
+      const note = item.note ? ` (note: ${truncateOverviewText(item.note.replace(/\s+/g, " "), 60)})` : "";
+      lines.push(`- ${item.id} [${item.kind}, ${item.horizon}]: ${text}${note}`);
+    }
+  }
+  return lines;
 }
 
 const LABELED_COORD_RE =
@@ -414,14 +490,10 @@ export function workspaceCarriedNeeds(workspace: WorkingContext, facts?: Workspa
 }
 
 function formatAnchorDistance(
-  location: string,
+  anchorPos: readonly [number, number, number] | undefined,
   currentPosition: readonly [number, number, number] | undefined
 ): string {
-  if (currentPosition === undefined) {
-    return "";
-  }
-  const anchorPos = parsePosition3D(location);
-  if (anchorPos === undefined) {
+  if (currentPosition === undefined || anchorPos === undefined) {
     return "";
   }
   const dx = anchorPos[0] - currentPosition[0];
@@ -446,7 +518,7 @@ function workingContextLines(
   limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
   runtimeFacts?: WorkspaceRuntimeFacts
 ) {
-  const lines: { text: string; section: "body" | "focus" | "milestones" | "checklist" | "completed" }[] = [];
+  const lines: { text: string; budgetChars?: number; section: "body" | "focus" | "milestones" | "checklist" | "completed" }[] = [];
   const focus = (text: string) => lines.push({ text, section: "focus" });
   const body = (text: string) => lines.push({ text, section: "body" });
   const completed = (text: string) => lines.push({ text, section: "completed" });
@@ -458,7 +530,9 @@ function workingContextLines(
       workspace.horizon !== "project" &&
       (workspace.switchKind !== undefined ||
         workspace.resumeWorkspaceId !== undefined);
-    body(renderProjectHeader(runtimeFacts.parentProject, isPreemptiveSideStage));
+    // Reserve room for the active stage even with a small overview budget.
+    const headerBudget = Math.min(MAX_PROJECT_HEADER_CHARS, Math.floor(limits.maxOverviewChars * 2 / 3));
+    body(renderProjectHeader(runtimeFacts.parentProject, isPreemptiveSideStage, headerBudget));
   }
   const horizonTag =
     workspace.horizon === undefined ? "" : `, ${workspace.horizon}`;
@@ -469,6 +543,9 @@ function workingContextLines(
   focus(
     `Workspace ${workspace.workspaceId} (revision ${workspace.revision}, ${workspace.lifecycle}${horizonTag}${parentTag}${workspace.parentMilestoneId ? `, milestone ${workspace.parentMilestoneId}` : ""})`
   );
+  if (workspace.lifecycle === "suspended") {
+    focus('Status fact: this workspace is suspended; resume with context__workspace (operation: select, reopen: true) or update lifecycle:"open".');
+  }
   if (runtimeFacts?.affectSummary?.trim()) focus(`Affect: ${truncateOverviewText(runtimeFacts.affectSummary.trim().replace(/\s+/g, " "), MAX_OVERVIEW_LINE_CHARS)}`);
   const checklist = workspace.checklist ?? [];
   const checklistComplete = workspace.lifecycle === "open" && workspace.horizon !== "project" &&
@@ -486,7 +563,7 @@ function workingContextLines(
     body(`Task: ${workspace.taskRef}`);
   }
   if (workspace.goal !== undefined && workspace.goal.length > 0) {
-    body(`Goal: ${workspace.goal}`);
+    focus(`Goal: ${workspace.goal}`);
   }
   if (
     workspace.switchKind !== undefined ||
@@ -664,14 +741,13 @@ function workingContextLines(
   if (workspace.anchors !== undefined && workspace.anchors.length > 0) {
     focus("Anchors (reusable checkpoints/routes):");
     for (const anchor of workspace.anchors.slice(-6)) {
-      const distance = formatAnchorDistance(
-        anchor.location,
-        runtimeFacts?.currentPosition
-      );
+      const position = parsePosition3D(anchor.location);
+      const distance = formatAnchorDistance(position, runtimeFacts?.currentPosition);
       const note = anchor.note === undefined ? "" : ` — ${anchor.note}`;
-      focus(
-        `- ${anchor.id} [${anchor.label}]: ${anchor.location}${distance}${note}`
-      );
+      const text = `- ${anchor.id} [${anchor.label}]: ${anchor.location}${distance}${note}`;
+      // Moving the observer must never change which later body lines fit the epoch anchor.
+      lines.push({ section: "focus", text,
+        budgetChars: text.length - distance.length + (position ? ANCHOR_DISTANCE_BUDGET : 0) });
     }
   }
   if (workspace.needs !== undefined && workspace.needs.length > 0) {
@@ -836,47 +912,13 @@ function workingContextLines(
       );
     }
   }
-  if (
-    runtimeFacts?.recentUnfinishedSwitches !== undefined &&
-    runtimeFacts.recentUnfinishedSwitches >= SWITCH_FACT_MIN_COUNT
-  ) {
-    const windowRuns = runtimeFacts.switchWindowRuns ?? DEFAULT_SWITCH_WINDOW_RUNS;
-    focus(
-      `Goal switching fact: ${runtimeFacts.recentUnfinishedSwitches} unfinished stage switch(es) in the last ${windowRuns} run(s).`
-    );
-  }
-  if (
-    runtimeFacts?.suspendedStages !== undefined &&
-    runtimeFacts.suspendedStages.length > 0
-  ) {
-    const maxSuspended =
-      runtimeFacts.maxSuspendedStages ??
-      limits.maxSuspendedStages ??
-      DEFAULT_WORKING_CONTEXT_LIMITS.maxSuspendedStages!;
-    body(
-      `Suspended stages (${runtimeFacts.suspendedStages.length}/${maxSuspended}):`
-    );
-    for (const suspended of runtimeFacts.suspendedStages.slice(0, maxSuspended)) {
-      const label = truncateOverviewText(
-        suspended.goal ?? suspended.summary ?? suspended.taskRef ?? "(untitled)",
-        80
-      );
-      const progress =
-        suspended.checklistTotal !== undefined && suspended.checklistTotal > 0
-          ? ` (${suspended.checklistDone ?? 0}/${suspended.checklistTotal} done)`
-          : "";
-      body(`- ${suspended.workspaceId}: ${label}${progress}`);
-    }
-  }
-  if (runtimeFacts?.openAgendas?.length) {
-    const agendas = runtimeFacts.openAgendas;
-    body(`Next-stage agenda (open ${runtimeFacts.openAgendaCount ?? agendas.length}/${runtimeFacts.maxOpenAgendas ?? DEFAULT_AGENDA_LIMITS.maxOpenItems}):`);
-    for (const item of [...agendas].sort((a, b) => Number(b.horizon === "soon") - Number(a.horizon === "soon")).slice(0, 6)) {
-      const text = truncateOverviewText(item.text.replace(/\s+/g, " "), 100);
-      const note = item.note ? ` (note: ${truncateOverviewText(item.note.replace(/\s+/g, " "), 60)})` : "";
-      body(`- ${item.id} [${item.kind}, ${item.horizon}]: ${text}${note}`);
-    }
-  }
+  const switchFact = goalSwitchingFact(runtimeFacts);
+  if (switchFact) focus(switchFact);
+  const allBlocked = checklist.some(item => item.status === "blocked") &&
+    checklist.every(item => item.status === "blocked" || item.status === "done" || item.status === "dropped");
+  const compactAgenda = workspace.lifecycle === "open" && workspace.horizon === "stage" &&
+    !checklistComplete && !allBlocked && (stageFacts?.runsSinceLastProgress ?? 0) < PROGRESS_FACT_RUN_THRESHOLD;
+  continuityBody(limits, runtimeFacts, compactAgenda).forEach(body);
   body(
     `Findings: ${workspace.findings.length}; Uncertainties: ${workspace.uncertainties.length}; Conflicts: ${workspace.conflicts.length}; Pending queries: ${workspace.pendingQueries.length}.`
   );
@@ -884,7 +926,7 @@ function workingContextLines(
     `Read details with ${CONTEXT_STATE_TOOL_NAMES.workspace} (operation: read, workspaceId: ${workspace.workspaceId}).`
   );
   // Clip in the original presentation order so both views retain the same facts.
-  const length = lines.reduce((sum, line) => sum + line.text.length + 1, -1);
+  const length = lines.reduce((sum, line) => sum + (line.budgetChars ?? line.text.length) + 1, -1);
   if (length <= limits.maxOverviewChars) return lines;
   const marker = `...[workspace overview truncated; read ${workspace.workspaceId} for details]`;
   let remaining = Math.max(0, limits.maxOverviewChars - marker.length - 1);
@@ -895,7 +937,7 @@ function workingContextLines(
     } else if (remaining > 0) {
       kept.push({ text: line.text.slice(0, remaining), section: line.section });
     }
-    remaining -= line.text.length + 1;
+    remaining -= (line.budgetChars ?? line.text.length) + 1;
     if (remaining <= 0) break;
   }
   kept.push({ text: marker, section: "focus" });
@@ -928,6 +970,28 @@ export function renderWorkingContextSplit(
   return {
     body: body || undefined,
     activeFocus,
+  };
+}
+
+export function mergeNoActiveWorkspaceFocus(
+  base: ContextFocus,
+  limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
+  runtimeFacts?: WorkspaceRuntimeFacts
+): ContextFocus {
+  const parent = runtimeFacts?.parentProject;
+  const switchFact = goalSwitchingFact(runtimeFacts);
+  if (!parent && !runtimeFacts?.suspendedStages?.length && !runtimeFacts?.openAgendas?.length && !switchFact) {
+    return base;
+  }
+  const body = [
+    ...(parent ? [renderProjectHeader(parent)] : []),
+    ...continuityBody(limits, runtimeFacts),
+  ].join("\n");
+  const guidance = 'No active stage workspace. Use context__workspace to resume a suspended stage (operation: select, reopen: true) or create a bounded horizon:"stage" workspace.';
+  return {
+    ...base,
+    ...(body ? { stateBody: [base.stateBody, body.slice(0, limits.maxOverviewChars)].filter(Boolean).join("\n\n") } : {}),
+    stateSummary: [base.stateSummary, [guidance, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
   };
 }
 

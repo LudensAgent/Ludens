@@ -320,7 +320,7 @@ test("an external handoff keeps the workspace", async (t) => {
   );
 });
 
-test("progressive mode exposes the context-management package for discovery", async (t) => {
+test("progressive mode discovers and admits the context-management package", async (t) => {
   const provider = createFakeProvider([
     toolResponse([
       {
@@ -328,6 +328,7 @@ test("progressive mode exposes the context-management package for discovery", as
         name: "system_tools__discover",
         arguments: { query: "context" },
       },
+      { id: "call_load", name: "system_tools__load", arguments: { packageId: "context-management" } },
     ]),
     textResponse("done"),
   ]);
@@ -349,6 +350,9 @@ test("progressive mode exposes the context-management package for discovery", as
   const firstTools = provider.requests[0].tools.map((tool) => tool.name);
   assert.equal(firstTools.includes("context__workspace"), false);
   assert.equal(firstTools.includes("context__read"), true);
+  const admitted = provider.requests[1]?.tools.find(tool => tool.name === "context__workspace");
+  assert.ok(admitted, "the workspace definition fits the progressive disclosure budget");
+  assert.match(admitted.description, /promoteToParent/);
 
   const transcript = await harness.storage.read((stores) =>
     stores.transcript.read(session.id)
@@ -990,13 +994,19 @@ test("configured resident agenda tool writes future work into the next stage ove
   await store.create({ sessionId: session.id, horizon: "project", select: false, goal: "Long project" });
   const stage = await store.create({ sessionId: session.id, horizon: "stage", agendaItemId: "ag_1" });
   assert.equal((await runOnce(runtime)).endReason, "final_response");
-  assert.match(dynamicContext(provider.requests[1]), /Next-stage agenda \(open 1\/12\):[\s\S]*ag_1 \[goal, soon\]: Explore the ridge/);
+  assert.match(dynamicContext(provider.requests[1]), /Next-stage agenda: 1\/12 open/);
+  assert.doesNotMatch(dynamicContext(provider.requests[1]), /ag_1 \[goal, soon\]/);
   assert.match(dynamicContext(provider.requests[1]), /Affect: curious/);
   override = true;
   await runOnce(runtime);
   assert.doesNotMatch(dynamicContext(provider.requests[2]), /Next-stage agenda/);
   await store.setLifecycle({ sessionId: session.id, workspaceId: stage.workspaceId, expectedRevision: 1, operationId: "close", lifecycle: "closed" });
+  override = false;
   await runOnce(runtime);
-  assert.doesNotMatch(dynamicContext(provider.requests[3]), /Workspace ws_|Long project/);
+  const gap = dynamicContext(provider.requests[3]);
+  assert.match(gap, /No active stage workspace/);
+  assert.match(gap, /Long-horizon project ws_.*Long project/);
+  assert.match(gap, /Next-stage agenda \(open 1\/12\):[\s\S]*ag_1 \[goal, soon\]: Explore the ridge/);
+  assert.equal(await store.getActive(session.id), null);
   assert.equal((await agenda.get("ag_1"))?.status, "open");
 });
