@@ -193,7 +193,7 @@ export function createScheduleWakeupTool(
   return {
     name: SCHEDULE_WAKEUP_TOOL_NAME,
     description:
-      "Schedule your own next thinking opportunity. Records a wakeup for this Session; it does not act in the game, create a Run, or change your goal. afterSeconds=0 means continue as soon as possible. A later wakeup replaces the previous one. After calling this, end your turn with plain text (no further tool calls) to wait; do not call it merely to wait for a running execution, which notifies you automatically.",
+      "Schedule your own next thinking opportunity. Records a wakeup for this Session; it does not act in the game, create a Run, or change your goal. While waiting for a scheduled wakeup, the character stays idle until the wakeup time or an external game event arrives (background world timers continue advancing even if you do other nearby work instead of sleeping). afterSeconds=0 means continue as soon as possible. A later wakeup replaces the previous one. After calling this, end your turn with plain text (no further tool calls) to wait; do not call it merely to wait for a running execution, which notifies you automatically.",
     parameters: {
       type: "object",
       properties: {

@@ -2120,13 +2120,21 @@ export function createWorkingContextStore(
       throw invalidRequest("select must be a boolean");
     }
     const summaries = await persistence.listWorkspaceIds(input.sessionId);
-    if (summaries.length >= limits.maxWorkspacesPerSession) {
+    let activeCount = 0;
+    for (const id of summaries) {
+      assertWorkspaceId(id);
+      const record = await loadRecord(input.sessionId, id);
+      if (record !== null && record.workspace.lifecycle !== "closed") {
+        activeCount += 1;
+      }
+    }
+    if (activeCount >= limits.maxWorkspacesPerSession) {
       throw workspaceError(
         "budget_exceeded",
         `workspace count exceeds ${limits.maxWorkspacesPerSession}`,
         {
           limit: limits.maxWorkspacesPerSession,
-          actual: summaries.length,
+          actual: activeCount,
         }
       );
     }
