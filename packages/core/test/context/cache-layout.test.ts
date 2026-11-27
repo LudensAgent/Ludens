@@ -1378,9 +1378,65 @@ test("cross-Run retention prices the selected tool result while live executions 
   }
 });
 
+test("the Epoch Anchor pins unconfirmed executions and reports changes in the tail", async (t) => {
+  let fourthUnconfirmed = false;
+  const harness = await createHarness(undefined, [], {
+    resolveExecutionStatus: async (id) =>
+      id === "live" || (id === "fourth" && !fourthUnconfirmed) ? "running" : "unknown",
+  });
+  t.after(harness.cleanup);
+  const { manager, session } = harness;
+  const turn = await manager.createTurn(session.id, { type: "scheduled", reason: "tick" });
+  const run = await manager.createRun(session.id, turn.id, "fast");
+  const owner = { metadata: { turnId: turn.id, runId: run.id } };
+  for (const [index, id] of ["first", "second", "third", "fourth", "live"].entries()) {
+    const toolCallId = `call_${id}`;
+    await manager.appendMessages(session.id, [
+      assistantToolCall(`start_${id}`, toolCallId, undefined, owner),
+      toolResultMessage(`receipt_${id}`, toolCallId, undefined, owner),
+    ]);
+    await manager.recordExecutionRef({
+      externalExecutionId: id, sessionId: session.id, ...owner.metadata, toolCallId,
+      capability: "inspect", status: "running", startedAt: index + 1, updatedAt: index + 1,
+    });
+  }
+  const opening = await harness.build({ runId: run.id });
+  const anchorIndex = opening.request.messages.length - 2;
+  const anchor = opening.request.messages[anchorIndex]!.content!;
+  assert.match(anchor, /External execution second is unknown/);
+  assert.match(anchor, /External execution third is unknown/);
+  assert.match(anchor, /1 older unconfirmed execution.*latest: first/);
+  assert.doesNotMatch(anchor, /External execution (live|fourth) is running/);
+  await manager.appendMessages(session.id, [
+    assistantToolCall("refresh", "call_refresh", undefined, owner),
+    toolResultMessage("refresh_result", "call_refresh", undefined, owner),
+  ]);
+  const unchanged = await harness.build({ runId: run.id });
+  assert.equal(unchanged.request.messages[anchorIndex]?.content, anchor);
+  for (const result of [opening, unchanged]) {
+    const tail = result.request.messages.at(-1)!.content!;
+    assert.match(tail, /External execution live is running/);
+    assert.match(tail, /External execution fourth is running/);
+    assert.doesNotMatch(tail, /unconfirmed|is unknown/i);
+  }
+  fourthUnconfirmed = true;
+  const changed = await harness.build({ runId: run.id });
+  assert.equal(changed.request.messages[anchorIndex]?.content, anchor);
+  const tail = changed.request.messages.at(-1)!.content!;
+  assert.match(tail, /External execution fourth is unknown/);
+  assert.match(tail, /2 older unconfirmed execution.*latest: first, second/);
+  assert.match(tail, /\[execution:second\] \(cleared/);
+  assert.match(tail, /External execution live is running/);
+  assert.doesNotMatch(tail, /External execution third is unknown/);
+});
+
 test("cross-Run Epoch rotation follows byte-identical signal deltas", async (t) => {
-  for (const persistent of [true, false]) {
-    await t.test(persistent ? "stable drift moves into the anchor" : "per-call churn stays in the tail", async (t) => {
+  for (const [label, persistent, maxHistoryMessages, rotates] of [
+    ["stable drift moves into the anchor", true, 80, true],
+    ["stable drift stays in the tail with eight calls before trim", true, 20, false],
+    ["per-call churn stays in the tail", false, 80, false],
+  ] as const) {
+    await t.test(label, async (t) => {
       const harness = await createHarness(undefined, []);
       t.after(harness.cleanup);
       const catalog = "known locations ".repeat(200);
@@ -1395,19 +1451,19 @@ test("cross-Run Epoch rotation follows byte-identical signal deltas", async (t) 
         ];
         const { request } = await harness.build({
           runId,
-          profile: { ...profile, maxHistoryMessages: 80 },
+          profile: { ...profile, maxHistoryMessages },
           signals: [{ id: "catalog", summary: catalog }, ...readings].map((reading) => ({
             ...reading, kind: "observation", createdAt: 1,
           })),
         });
         const tail = request.messages.at(-1)!.content!;
-        if (call === 1 || (persistent && call === 3)) {
+        if (call === 1 || (rotates && call === 3)) {
           anchorIndex = request.messages.length - 2;
           anchor = request.messages[anchorIndex]!.content!;
         }
         assert.equal(request.messages[anchorIndex]?.content, anchor, `call ${call} anchor position`);
         assert.ok(anchor.includes(catalog.trimEnd()), `call ${call} catalog`);
-        const readingsPinned = call === 1 || (persistent && call >= 3);
+        const readingsPinned = call === 1 || (rotates && call >= 3);
         for (const { id, summary } of readings) {
           assert.equal(anchor.includes(summary), readingsPinned, `call ${call} anchor ${id}`);
           assert.equal(tail.includes(summary), !readingsPinned, `call ${call} tail ${id}`);
@@ -1418,7 +1474,7 @@ test("cross-Run Epoch rotation follows byte-identical signal deltas", async (t) 
           await harness.manager.appendMessages(harness.session.id, [
             assistantToolCall(`assistant_${call}`, `tool_${call}`, undefined, owner),
             toolResultMessage(`result_${call}`, `tool_${call}`, undefined, {
-              ...owner, content: "3".repeat(1_500),
+              ...owner, content: "3".repeat(1_900),
             }),
           ]);
         }

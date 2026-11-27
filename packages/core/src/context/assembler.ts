@@ -307,9 +307,8 @@ const DELTA_TAIL_OPENING =
   "Updated runtime context for this Model Call (supersedes matching [id] entries in the earlier <runtime_context> snapshot above; entries marked cleared are no longer active; unchanged earlier entries remain in effect. Not part of the conversation history.)";
 const TAIL_CLOSING = "</runtime_context>";
 const CROSS_RUN_DELTA_AMORTIZATION_CALLS = 4;
-// Rotation costs 0.9 * postAnchorHistoryTokens once. Keeping a persistent delta
-// costs 0.9 * persistentDeltaTokens per call, so rotate when
-// persistentDeltaTokens * K > postAnchorHistoryTokens over the remaining K calls.
+// The cache discount cancels on both sides: rotate for a persistent delta when
+// persistentDeltaTokens * K > postAnchorHistoryTokens + newAnchorTokens.
 const PERSISTENT_DELTA_AMORTIZATION_CALLS = 16;
 
 function isUntrustedEntry(entry: ContextEntry): boolean {
@@ -660,7 +659,7 @@ export function assembleContext(
       const deltaAmortizationCalls = isCrossRunAnchor
         ? Math.min(CROSS_RUN_DELTA_AMORTIZATION_CALLS, remainingCallsBeforeTrim)
         : 0;
-      const anchorEstimatedTokens = input.estimator.estimateMessage({
+      const oldAnchorTokens = input.estimator.estimateMessage({
         id: "ctx_anchor_probe",
         role: "user",
         content: runAnchor.content,
@@ -682,7 +681,7 @@ export function assembleContext(
             });
       const netGrowthTokens = Math.max(
         0,
-        growthProbeTokens - anchorEstimatedTokens
+        growthProbeTokens - oldAnchorTokens
       );
       // Replacing existing entries can leave net growth at zero while the
       // whole delta, including cleared entries, is sent uncached on every call.
@@ -695,15 +694,22 @@ export function assembleContext(
           })
         : 0;
       const retentionThresholdTokens = Math.max(
-        anchorEstimatedTokens + netGrowthTokens * growthAmortizationCalls,
-        deltaEstimatedTokens * deltaAmortizationCalls,
-        persistentCost
+        oldAnchorTokens + netGrowthTokens * growthAmortizationCalls,
+        deltaEstimatedTokens * deltaAmortizationCalls
       );
       reuseAnchor =
         anchorableSnapshots.length > 0 &&
         postAnchorHistoryTokens() >= retentionThresholdTokens;
-    } else if (persistentCost > 0) {
-      reuseAnchor = postAnchorHistoryTokens() >= persistentCost;
+    }
+    if (reuseAnchor && persistentCost > 0) {
+      const newAnchorTokens = input.estimator.estimateMessage({
+        id: "ctx_anchor_probe",
+        role: "user",
+        content: getAnchorableContent(),
+        createdAt: input.now,
+      });
+      reuseAnchor = anchorableSnapshots.length > 0 &&
+        postAnchorHistoryTokens() + newAnchorTokens >= persistentCost;
     }
     if (reuseAnchor) {
       const tailContent = !hasVolatileTail

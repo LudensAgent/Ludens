@@ -1720,9 +1720,11 @@ test("selection distinguishes running executions from unconfirmed unknown execut
   );
   assert.ok(runningEntry !== undefined);
   assert.equal(runningEntry.title, "External execution");
+  assert.equal(runningEntry.origin, "focus");
   assert.match(runningEntry.content, /External execution exec_live is running\./);
   assert.ok(unknownEntry !== undefined);
   assert.equal(unknownEntry.title, "Unconfirmed execution (not active)");
+  assert.equal(unknownEntry.origin, "runtime");
   assert.match(unknownEntry.content, /is unknown \(not confirmed running/);
 });
 
@@ -1768,6 +1770,7 @@ test("selection caps detailed unconfirmed executions to the latest two with one 
       (item) => item.id === "execution:unconfirmed-overflow"
     );
     assert.ok(overflow !== undefined, entry.name);
+    assert.equal(overflow.origin, "runtime", entry.name);
     assert.match(overflow.content, entry.expectedOverflow, entry.name);
     assert.ok(
       result.dynamicEntries.some((item) => item.id === "execution:exec_run_1"),

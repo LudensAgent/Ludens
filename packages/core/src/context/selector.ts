@@ -413,9 +413,7 @@ function focusEntries(
     );
   }
 
-  // Keep only the most recent unconfirmed executions detailed in the uncached
-  // tail so repeated unconfirmed outcomes cannot grow the tail unboundedly,
-  // while preserving a compact count + ID summary for any older ones.
+  // Keep recent unconfirmed executions in detail and summarize older ones.
   const MAX_UNCONFIRMED_EXECUTIONS = 2;
   const recentUnconfirmed = unconfirmedExecutions.slice(
     -MAX_UNCONFIRMED_EXECUTIONS
@@ -442,7 +440,7 @@ function focusEntries(
         createdAt: now,
         importance: 2,
         references: [`execution:${execution.externalExecutionId}`],
-      }, "focus")
+      }, "runtime")
     );
   }
 
@@ -464,7 +462,7 @@ function focusEntries(
         createdAt: now,
         importance: 1,
         references: sampleIds.map((id) => `execution:${id}`),
-      }, "focus")
+      }, "runtime")
     );
   }
 
