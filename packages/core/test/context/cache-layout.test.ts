@@ -1378,6 +1378,55 @@ test("cross-Run retention prices the selected tool result while live executions 
   }
 });
 
+test("cross-Run Epoch rotation follows byte-identical signal deltas", async (t) => {
+  for (const persistent of [true, false]) {
+    await t.test(persistent ? "stable drift moves into the anchor" : "per-call churn stays in the tail", async (t) => {
+      const harness = await createHarness(undefined, []);
+      t.after(harness.cleanup);
+      const catalog = "known locations ".repeat(200);
+      let anchor = "";
+      let anchorIndex = 2;
+      for (const call of [1, 2, 3, 4]) {
+        const version = persistent ? Math.min(call, 2) : call;
+        const runId = `run_${call}`;
+        const readings = [
+          { id: "remembered_storage", summary: `storage ${version}: ${"1".repeat(200)}` },
+          { id: "spatial_memory", summary: `location ${version}: ${"2".repeat(200)}` },
+        ];
+        const { request } = await harness.build({
+          runId,
+          profile: { ...profile, maxHistoryMessages: 80 },
+          signals: [{ id: "catalog", summary: catalog }, ...readings].map((reading) => ({
+            ...reading, kind: "observation", createdAt: 1,
+          })),
+        });
+        const tail = request.messages.at(-1)!.content!;
+        if (call === 1 || (persistent && call === 3)) {
+          anchorIndex = request.messages.length - 2;
+          anchor = request.messages[anchorIndex]!.content!;
+        }
+        assert.equal(request.messages[anchorIndex]?.content, anchor, `call ${call} anchor position`);
+        assert.ok(anchor.includes(catalog.trimEnd()), `call ${call} catalog`);
+        const readingsPinned = call === 1 || (persistent && call >= 3);
+        for (const { id, summary } of readings) {
+          assert.equal(anchor.includes(summary), readingsPinned, `call ${call} anchor ${id}`);
+          assert.equal(tail.includes(summary), !readingsPinned, `call ${call} tail ${id}`);
+          assert.equal(tail.includes(`[signal:${id}]`), !readingsPinned, `call ${call} delta ${id}`);
+        }
+        if (call < 4) {
+          const owner = { metadata: { runId } };
+          await harness.manager.appendMessages(harness.session.id, [
+            assistantToolCall(`assistant_${call}`, `tool_${call}`, undefined, owner),
+            toolResultMessage(`result_${call}`, `tool_${call}`, undefined, {
+              ...owner, content: "3".repeat(1_500),
+            }),
+          ]);
+        }
+      }
+    });
+  }
+});
+
 test("an Epoch opened with empty history survives a temporary mid-Run budget fallback", async (t) => {
   const harness = await createHarness(undefined, []);
   t.after(harness.cleanup);
@@ -1394,6 +1443,12 @@ test("an Epoch opened with empty history survives a temporary mid-Run budget fal
     toolResultMessage("first_tool", "call_1", undefined, run),
   ]);
 
+  const changedSignals = [...signals, {
+    id: "reading", kind: "observation" as const, summary: "A new reading", createdAt: 2,
+  }];
+  const changed = await harness.build({ focus, signals: changedSignals });
+  assert.equal(changed.request.messages[2]?.content, anchor);
+  assert.match(changed.request.messages.at(-1)?.content ?? "", /A new reading/);
   const fallback = await harness.build({
     focus: { stateSummary: "Temporary change" },
     signals,
@@ -1406,6 +1461,9 @@ test("an Epoch opened with empty history survives a temporary mid-Run budget fal
   assert.equal(fallback.request.messages[2]?.id, "first_reply");
   assert.match(fallback.request.messages.at(-1)?.content ?? "", /Original observation/);
   assert.match(fallback.request.messages.at(-1)?.content ?? "", /Temporary change/);
+  const nextRun = await harness.build({ runId: "run_2", focus, signals: changedSignals });
+  assert.equal(nextRun.request.messages[2]?.content, anchor, "a fallback breaks consecutive delta observations");
+  assert.match(nextRun.request.messages.at(-1)?.content ?? "", /A new reading/);
   const resumed = await harness.build({ focus, signals });
   assert.equal(resumed.request.messages[2]?.content, anchor, "the original anchor still precedes history");
   assert.equal(resumed.request.messages.at(-2)?.id, "first_tool");

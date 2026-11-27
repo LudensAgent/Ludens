@@ -1245,6 +1245,69 @@ test("cross-Run retention prices four calls of a large delta even when the ancho
   }
 });
 
+test("assembly validates previous delta evidence at the request boundary", () => {
+  const snapshot = snapshotRenderedRuntimeTail([entry("status")]);
+  for (const [label, invalid] of [
+    ["plain object", {}],
+    ["empty id", new Map([["", "value"]])],
+    ["non-string id", new Map([[1, "value"]])],
+    ["non-string rendering", new Map([["status", 1]])],
+  ] as const) {
+    expectContextError(() => assembleContext(assemblyRequest({
+      runAnchor: {
+        ...snapshot,
+        splitHistoryAt: 1,
+        previousDeltaRenderedById: invalid as unknown as ReadonlyMap<string, string>,
+      },
+    })), "invalid_request", label);
+  }
+});
+
+test("persistent delta pricing counts identical renderings up to sixteen calls or history trim", () => {
+  const stable = entry("catalog", { content: "a".repeat(4_000) });
+  const old = entry("reading", { content: "old reading" });
+  const updated = { ...old, content: "2".repeat(200) };
+  const snapshot = snapshotRenderedRuntimeTail([stable, old, entry("transient")]);
+  const anchor = { ...snapshot, splitHistoryAt: 1, captureSnapshotOnFallback: true };
+  const request = assemblyRequest({ dynamicEntries: [stable, updated], runAnchor: anchor });
+  const first = assembleContext(request);
+  const evidence = first.reusedAnchorDeltaById;
+  assert.ok(evidence);
+  assert.deepEqual([...evidence.keys()].sort(), ["reading", "transient"]);
+  assert.match(evidence.get("transient")!, /^\[transient\] \(cleared/);
+  assert.ok(evidence.get("reading")!.includes(updated.content));
+  const deltaTokens = estimator.estimateMessage(first.request.messages.at(-1)!);
+  // Only the tombstone repeats. Sixteen tombstones fit inside 4,000 tokens,
+  // while sixteen copies of the whole delta (including 200 digits each) do not.
+  const churn = assembleContext({
+    ...request,
+    history: [user(), assistant("after", "3".repeat(4_000))],
+    profile: { ...profile(), maxHistoryMessages: 80 },
+    dynamicEntries: [stable, { ...updated, content: "4".repeat(200) }],
+    runAnchor: { ...anchor, maxDeltaRatio: 0.65, previousDeltaRenderedById: evidence },
+  });
+  assert.equal(churn.layout.runAnchor, 3, "a persistent tombstone does not extend pricing for a changing reading");
+  for (const [label, calls, historyTokens, maxDeltaRatio, pinned] of [
+    ["no runway", 0, 1, 0.65, true],
+    ["one call never triggers under-ratio rotation", 1, 1, 0.65, true],
+    ["two calls break even", 2, 2 * deltaTokens, 0.65, true],
+    ["two calls exceed cost by one", 2, 2 * deltaTokens - 1, 0.65, false],
+    ["sixteen-call cap", 30, 16 * deltaTokens, 0.65, true],
+    ["over-ratio path uses persistent cost", 30, 16 * deltaTokens - 1, 0.01, false],
+    ["same Run leaves persistent entries pinned", 30, 1, undefined, true],
+  ] as const) {
+    const result = assembleContext({
+      ...request,
+      history: [user(), assistant("after", "3".repeat(historyTokens))],
+      profile: { ...profile(20_000), maxHistoryMessages: 2 + 2 * calls },
+      runAnchor: { ...anchor, maxDeltaRatio, previousDeltaRenderedById: evidence },
+    });
+    assert.equal(result.layout.runAnchor, pinned ? 3 : undefined, label);
+    assert.deepEqual(result.reusedAnchorDeltaById, pinned ? evidence : undefined, label);
+    assert.ok(result.request.messages.at(-1)?.content?.includes(updated.content), label);
+  }
+});
+
 test("cross-Run anchors price changed context only until the next history trim", () => {
   const previous = entry("status", { content: "1".repeat(1_000) });
   const drifted = { ...previous, content: "2".repeat(1_000) };

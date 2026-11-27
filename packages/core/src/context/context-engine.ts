@@ -382,6 +382,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
     readonly anchorAfterMessageId?: string;
     readonly content: string;
     readonly entriesById: ReadonlyMap<string, ContextRunTailEntrySnapshot>;
+    readonly lastDeltaRenderedById?: ReadonlyMap<string, string>;
     readonly retrievedEntries: readonly ContextEntry[];
     readonly retrievedReferences: readonly DocumentReference[];
   }
@@ -814,6 +815,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
                   ...(isCrossRunBoundary
                     ? {
                         maxDeltaRatio: MAX_EPOCH_DELTA_RATIO,
+                        previousDeltaRenderedById: cachedEpoch.lastDeltaRenderedById,
                         captureSnapshotOnFallback: true,
                       }
                     : {}),
@@ -1163,22 +1165,24 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         rememberBounded(
           epochAnchors,
           sessionId,
-          hasRetrievalSources
-            ? {
-                ...cachedEpoch,
-                retrievedEntries: extraction.entries.map((entry) => ({
-                  ...entry,
-                })),
-                retrievedReferences: mergeDocumentRefs(
-                  retrieval.references,
-                  extraction.references
-                ),
-              }
-            : cachedEpoch,
+          {
+            ...cachedEpoch,
+            lastDeltaRenderedById: assembled.reusedAnchorDeltaById,
+            ...(hasRetrievalSources ? {
+              retrievedEntries: extraction.entries.map((entry) => ({ ...entry })),
+              retrievedReferences: mergeDocumentRefs(
+                retrieval.references,
+                extraction.references
+              ),
+            } : {}),
+          },
           MAX_TRACKED_EPOCH_ANCHORS
         );
       } else if (isCall1OfRun || isMidRunEpochReset || isMidRunAnchorRetry) {
         epochAnchors.delete(sessionId);
+      } else if (cachedEpoch?.lastDeltaRenderedById !== undefined) {
+        // A temporary fallback keeps the anchor but breaks consecutive delta observations.
+        epochAnchors.set(sessionId, { ...cachedEpoch, lastDeltaRenderedById: undefined });
       }
       // The token boundary is in-memory. After a restart the first build
       // recomputes it from the full candidates by trimming to the low
