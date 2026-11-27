@@ -514,6 +514,9 @@ export interface MindRuntimeInstOptions {
   /** Borrowed model provider used by the single AgentLoop. */
   model: ModelProvider;
 
+  /** Output-token-limit retries per main Run, within its model call budget. Defaults to zero. */
+  maxLengthRetries?: number;
+
   /**
    * Caller-owned Session storage. It must be initialized before use and is
    * closed by its owner, not by runtime shutdown.

@@ -4611,6 +4611,7 @@ export function createMindRuntimeInst(
     dispatcher: routedDispatcher,
     provider: modelProvider,
     requestBuilder: routedBuilder,
+    maxLengthRetries: options.maxLengthRetries,
     onToolBatchCommitted: (input) => {
       if (active?.session.id === input.sessionId) {
         active.disclosure?.commitBatch({
