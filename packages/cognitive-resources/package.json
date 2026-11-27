@@ -29,6 +29,7 @@
     "./cognition/blueprint": "./src/cognition/blueprint/index.ts",
     "./cognition/construction": "./src/cognition/construction/index.ts",
     "./cognition/assessment": "./src/cognition/assessment/index.ts",
+    "./cognition/affect": "./src/cognition/affect/index.ts",
     "./cognition/economics": "./src/cognition/economics/index.ts",
     "./cognition/environment": "./src/cognition/environment/index.ts",
     "./cognition/learning": "./src/cognition/learning/index.ts",
