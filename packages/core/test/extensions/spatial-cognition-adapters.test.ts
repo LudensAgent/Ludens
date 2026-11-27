@@ -337,6 +337,73 @@ test("spatial queries report the six largest open frontiers with unknown face ne
   }
 });
 
+test("spatial overviews add up to four bearings with lower frontiers missing from the primary line", async () => {
+  const bounds = { min: [-4, 40, -4], max: [4, 105, 4] } as const;
+  for (const { label, coordinates, primary, lower } of [
+    {
+      label: "shared bearing adds a lower coordinate and visible lower bearings are omitted",
+      coordinates: [[1, 72, 0], [1, 66, 0], [1, 40, 0], [0, 60, -1], [0, 67, 1]],
+      primary: "E(3 cells, y=40..72, near (1,72,0)); S(1 cell, y=67, near (0,67,1)); N(1 cell, y=60, near (0,60,-1))",
+      lower: "E(2 cells, y=40..66, near (1,66,0))",
+    },
+    {
+      label: "every lower representative is already visible",
+      coordinates: [[1, 66, 0], [1, 40, 0], [0, 72, -1]],
+      primary: "E(2 cells, y=40..66, near (1,66,0)); N(1 cell, y=72, near (0,72,-1))",
+    },
+    {
+      label: "lower bearings are capped by count, distance and name",
+      coordinates: [
+        [1, 72, 0], [0, 72, -1], [0, 72, 1], [-1, 72, 0], [1, 72, -1], [-1, 72, -1],
+        [1, 66, 0], [1, 65, 0], [0, 66, -1], [0, 65, 1], [-1, 65, 0], [1, 66, 1], [1, 40, 1], [1, 65, -1],
+      ],
+      primary: [
+        "E(3 cells, y=65..72, near (1,72,0))", "N(2 cells, y=66..72, near (0,72,-1))",
+        "S(2 cells, y=65..72, near (0,72,1))", "W(2 cells, y=65..72, near (-1,72,0))",
+        "NE(2 cells, y=65..72, near (1,72,-1))", "SE(2 cells, y=40..66, near (1,66,1))",
+      ].join("; "),
+      lower: [
+        "E(2 cells, y=65..66, near (1,66,0))", "N(1 cell, y=66, near (0,66,-1))",
+        "S(1 cell, y=65, near (0,65,1))", "W(1 cell, y=65, near (-1,65,0))",
+      ].join("; "),
+    },
+    {
+      label: "a lower coordinate in a bearing outside the primary limit is still visible",
+      coordinates: [
+        [1, 72, 0], [0, 72, -1], [0, 72, 1], [-1, 72, 0], [1, 72, -1], [-1, 72, -1], [1, 66, 1],
+      ],
+      primary: [
+        "E(1 cell, y=72, near (1,72,0))", "N(1 cell, y=72, near (0,72,-1))",
+        "S(1 cell, y=72, near (0,72,1))", "W(1 cell, y=72, near (-1,72,0))",
+        "NE(1 cell, y=72, near (1,72,-1))", "NW(1 cell, y=72, near (-1,72,-1))",
+      ].join("; "),
+      lower: "SE(1 cell, y=66, near (1,66,1))",
+    },
+    {
+      label: "sampling different layers preserves primary representatives when distances tie",
+      coordinates: [
+        [3, 70, 1], [3, 70, -1],
+        ...[72, 73, 74, 75, 76, 40, 45, 66].map((y) => [0, y, -1]),
+      ],
+      primary: "N(8 cells, y=40..76, near (0,72,-1)); E(2 cells, y=70, near (3,70,-1))",
+      lower: "N(3 cells, y=40..66, near (0,66,-1))",
+    },
+  ]) {
+    const elements = coordinates.map((point): SpatialElementFact => ({
+      partitionId: "p0", coordinates: point, state: "empty",
+    }));
+    const { lines } = await voxelFactsQuery(elements, { bounds })("open space");
+    assert.deepEqual(
+      lines.filter((line) => /^(?:lower )?open frontiers/.test(line)),
+      [
+        `open frontiers (adjacent to unknown): ${primary}`,
+        ...(lower === undefined ? [] : [`lower open frontiers (y<=66): ${lower}`]),
+      ],
+      label,
+    );
+  }
+});
+
 test("spatial material matches use query terms and bound all observed coordinates before sampling", async () => {
   const bricks = "- pressed_bricks (7, x=-8..2 y=0..5 z=-6..1): (0,0,0), (1,0,0), (1,0,1), (1,1,1), (0,2,0), (2,0,1)";
   const stairs = "- fired_brick_stairs (1): (0,0,1)";
@@ -344,7 +411,7 @@ test("spatial material matches use query terms and bound all observed coordinate
   const query = voxelFactsQuery([
     ...[[0, 0, 0], [1, 0, 0], [1, 0, 1], [1, 1, 1], [0, 2, 0], [2, 0, 1], [-8, 5, -6]]
       .map((coordinates) => ({ partitionId: "p0", coordinates, state: "occupied" as const, material: "pressed_bricks" })),
-    ...["fired_brick_stairs", "woven_stairs", "tin_ore", "water", "stone", "cu_sheet", "矿道_tile", "旧矿道", "cu_ax"]
+    ...["fired_brick_stairs", "woven_stairs", "tin_rib", "water", "stone", "cu_sheet", "走廊_tile", "旧走廊", "cu_ax"]
       .map((material, index) => ({
         partitionId: "p0", material, state: "occupied" as const, coordinates: [0, 0, index + 1],
       })),
@@ -353,8 +420,8 @@ test("spatial material matches use query terms and bound all observed coordinate
     ["BRICK stairs", [bricks, stairs, otherStairs]],
     ["fired_brick_stairs", [bricks, stairs, otherStairs]],
     ["cu_ax", ["- cu_ax (1): (0,0,9)"]],
-    ["ore", ["- tin_ore (1): (0,0,3)"]],
-    ["矿道", ["- 矿道_tile (1): (0,0,7)"]],
+    ["rib", ["- tin_rib (1): (0,0,3)"]],
+    ["走廊", ["- 走廊_tile (1): (0,0,7)"]],
     ["CU", ["- cu_sheet (1): (0,0,6)", "- cu_ax (1): (0,0,9)"]],
     ["in at to", []],
   ] as const) {
@@ -422,6 +489,30 @@ test("spatial queries recognize named elevation slices and bound each requested 
     const { slice } = await query(text);
     assert.ok(slice.startsWith(`requested elevation slice (${levels}):`), `${text}\n${slice}`);
     assert.match(slice, /y=-44: open=1\b/, text);
+  }
+});
+
+test("spatial overviews report the elevation span and sample lower and near-center open layers", async () => {
+  const bounds = { min: [-4, 40, -4], max: [4, 104, 4] } as const;
+  const nearCenter = [77, 70, 72, 75, 71, 74, 73, 76];
+  for (const { label, lower, other = nearCenter, span, sampled } of [
+    { label: "all layers fit", lower: [40], other: [70, 71, 72, 73, 74], span: "", sampled: [40, 70, 71, 72, 73, 74] },
+    { label: "no lower layers", lower: [], span: ", y=70..77", sampled: [70, 71, 72, 73, 74, 75] },
+    { label: "one lower layer", lower: [40], span: ", y=40..77", sampled: [40, 70, 71, 72, 73, 74] },
+    { label: "two lower layers", lower: [61, 40], span: ", y=40..77", sampled: [40, 61, 70, 71, 72, 73] },
+    { label: "four lower layers", lower: [55, 40, 66, 46], span: ", y=40..77", sampled: [40, 46, 66, 71, 72, 73] },
+    { label: "only lower layers", lower: [40, 42, 45, 49, 54, 62, 66], other: [], span: ", y=40..66", sampled: [40, 45, 49, 54, 62, 66] },
+  ]) {
+    const elements = [...other, ...lower].map((y): SpatialElementFact => ({
+      partitionId: "p0", coordinates: [1, y, 0], state: "empty",
+    }));
+    const { overview } = await voxelFactsQuery(elements, { bounds })("open space");
+    assert.equal(
+      overview.match(/^observed open space \([^)]+\):/)?.[0],
+      `observed open space (empty cells=${elements.length}${span}):`,
+      label,
+    );
+    assert.deepEqual([...overview.matchAll(/y=(-?\d+)\(/g)].map(([, y]) => Number(y)), sampled, label);
   }
 });
 
@@ -1003,8 +1094,8 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
             revision: "r1",
             sourceEpoch: "epoch-1",
             elements: [
-              { partitionId: "p0", coordinates: [2, 12, 2], state: "occupied" as const, material: "ore_vein" },
-              { partitionId: "p0", coordinates: [3, 2, 2], state: "occupied" as const, material: "ore_vein" },
+              { partitionId: "p0", coordinates: [2, 12, 2], state: "occupied" as const, material: "grid_rib" },
+              { partitionId: "p0", coordinates: [3, 2, 2], state: "occupied" as const, material: "grid_rib" },
               { partitionId: "p0", coordinates: [2, 2], state: "occupied" as const, material: "short_coord" },
             ],
             partitions: [],
@@ -1021,7 +1112,7 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
     clock: () => 60,
   });
   const res3d = await provider3d.query(
-    { query: "ore", limit: 4 },
+    { query: "rib", limit: 4 },
     service.createCallContext(),
   );
   assert.equal(res3d.truncated, true);
@@ -1051,14 +1142,14 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
         };
       },
       async searchAnchors(query) {
-        assert.equal(query.query, "workbench");
+        assert.equal(query.query, "survey_datum");
         assert.deepEqual(query.center, [2, 2, 2]);
         return {
           anchors: [
             {
               id: "station:0,64,0",
               category: "station",
-              label: "workbench",
+              label: "survey_datum",
               coordinates: [2, 64, 2],
               observedAt: 10,
               stale: false,
@@ -1073,7 +1164,7 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
     clock: () => 70,
   });
   const anchorRes = await providerWithAnchors.query(
-    { query: "workbench", limit: 4 },
+    { query: "survey_datum", limit: 4 },
     service.createCallContext(),
   );
   assert.match(
@@ -1082,7 +1173,7 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
   );
   assert.match(
     anchorRes.entries[0]!.content,
-    /\[station\] workbench @\(2,64,2\) 62m/,
+    /\[station\] survey_datum @\(2,64,2\) 62m/,
   );
 
   // Verify observed 3D flat-surface plateau + elevation summary & unmatched anchor fallback.
@@ -1099,9 +1190,9 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
             revision: "r2",
             sourceEpoch: "epoch-1",
             elements: [
-              { partitionId: "p0", coordinates: [0, 1, 0], state: "occupied", material: "grass_block", version: "v1" },
-              { partitionId: "p0", coordinates: [1, 1, 0], state: "occupied", material: "grass_block", version: "v1" },
-              { partitionId: "p0", coordinates: [0, 1, 1], state: "occupied", material: "grass_block", version: "v1" },
+              { partitionId: "p0", coordinates: [0, 1, 0], state: "occupied", material: "field_tile", version: "v1" },
+              { partitionId: "p0", coordinates: [1, 1, 0], state: "occupied", material: "field_tile", version: "v1" },
+              { partitionId: "p0", coordinates: [0, 1, 1], state: "occupied", material: "field_tile", version: "v1" },
               { partitionId: "p0", coordinates: [1, 1, 1], state: "occupied", material: "dirt", version: "v1" },
               { partitionId: "p0", coordinates: [0, 2, 0], state: "empty", version: "v1" },
               { partitionId: "p0", coordinates: [1, 2, 0], state: "empty", version: "v1" },
@@ -1127,7 +1218,7 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
             {
               id: "station:0,64,0",
               category: "station",
-              label: "crafting_table",
+              label: "survey_marker",
               coordinates: [0, 64, 0],
               observedAt: 10,
               stale: false,
@@ -1150,12 +1241,12 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
   assert.match(surfaceContent, /observed flat surfaces \(occupied with empty above\):/);
   assert.match(surfaceContent, /y=1 x=0\.\.1 z=0\.\.1 \(4 cells, 2x2 100% full/);
   assert.match(surfaceContent, /no anchors matched "surface"; other remembered anchors/);
-  assert.match(surfaceContent, /\[station\] crafting_table @\(0,64,0\)/);
+  assert.match(surfaceContent, /\[station\] survey_marker @\(0,64,0\)/);
   assert.match(surfaceContent, /observed open space \(empty cells=5\):/);
 
   // Verify elevation slice summary, Unicode query preservation, and anchor isolation when readWindow fails.
   const sliceRes = await surfaceProvider.query(
-    { query: "矿道 y=2 通道", limit: 4 },
+    { query: "走廊 y=2 通道", limit: 4 },
     service.createCallContext(),
   );
   const sliceContent = sliceRes.entries[0]!.content;
@@ -1180,7 +1271,7 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
             {
               id: "container:1,64,1",
               category: "container",
-              label: "chest",
+              label: "marker_case",
               coordinates: [1, 64, 1],
               observedAt: 10,
               stale: false,
@@ -1195,13 +1286,13 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
     clock: () => 90,
   });
   const degradedRes = await degradedFactsProvider.query(
-    { query: "chest", limit: 4 },
+    { query: "marker_case", limit: 4 },
     service.createCallContext(),
   );
   assert.equal(degradedRes.completeness, "partial");
   assert.match(
     degradedRes.entries[0]!.content,
-    /\[container\] chest @\(1,64,1\)/,
+    /\[container\] marker_case @\(1,64,1\)/,
     "searchAnchors must still run when readWindow fails",
   );
 
@@ -1238,7 +1329,7 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
     clock: () => 95,
   });
   const transientAnchorRes = await anchorErrProvider.query(
-    { query: "chest", limit: 4 },
+    { query: "marker_case", limit: 4 },
     service.createCallContext(),
   );
   assert.equal(transientAnchorRes.completeness, "partial");
@@ -1284,24 +1375,24 @@ test("spatial queries read thin supplementary elevation slices for out-of-window
     readonly expectedSlice: string;
   }[] = [
     {
-      label: "out-of-window deep query fetches clamped thin slice and reports open tunnel coords",
+      label: "out-of-window deep query fetches clamped thin slice and reports open coordinates",
       primaryTruncated: true,
-      query: "deepest mine y=-61 y=-58 deepslate tunnel",
+      query: "lower passage y=-61 y=-58 slate",
       sliceElements: [
         { partitionId: "p-deep", coordinates: [-126, -61, -116], state: "empty" as const },
         { partitionId: "p-deep", coordinates: [-127, -61, -117], state: "empty" as const },
         { partitionId: "p-deep", coordinates: [-127, -58, -101], state: "empty" as const },
-        { partitionId: "p-deep", coordinates: [-127, -58, -100], state: "occupied" as const, material: "deepslate" },
+        { partitionId: "p-deep", coordinates: [-127, -58, -100], state: "occupied" as const, material: "slate" },
       ],
       sliceComplete: false,
       expectedTargets: [[-165, 6, -118, -36, 166, 11], [-165, -61, -118, -36, -58, 11]],
       expectedSlice:
-        "requested elevation slice (-61,-58): y=-61: open=2 x=-127..-126 z=-117..-116; y=-58: open=1 x=-127..-127 z=-101..-101 | occupied: deepslate(1) | nearest: (-126,-61,-116); (-127,-58,-101)",
+        "requested elevation slice (-61,-58): y=-61: open=2 x=-127..-126 z=-117..-116; y=-58: open=1 x=-127..-127 z=-101..-101 | occupied: slate(1) | nearest: (-126,-61,-116); (-127,-58,-101)",
     },
     {
       label: "in-window truncated query missing deep layer fetches slice with clamped x/z filter",
       primaryTruncated: true,
-      query: "tunnel y=12 x=-120..-80 z=-90..-40",
+      query: "passage y=12 x=-120..-80 z=-90..-40",
       sliceElements: [
         { partitionId: "p-mid", coordinates: [-100, 12, -60], state: "empty" as const },
       ],
@@ -1311,19 +1402,19 @@ test("spatial queries read thin supplementary elevation slices for out-of-window
         "requested elevation slice (12): filter x=-120..-80 z=-90..-40 (open=matched/layer) | y=12: open=1/1 | nearest: (-100,12,-60)",
     },
     {
-      label: "unobserved vs solid-rock elevation slices are distinguished without false open=0",
+      label: "unobserved vs occupied elevation slices are distinguished without false open=0",
       primaryTruncated: false,
       query: "y=-63 y=-60",
       primaryElements: [{ partitionId: "p-top", coordinates: [-101, 83, -54], state: "empty" as const }],
       sliceElements: [
-        { partitionId: "p-deep", coordinates: [-100, -60, -54], state: "occupied" as const, material: "deepslate" },
+        { partitionId: "p-deep", coordinates: [-100, -60, -54], state: "occupied" as const, material: "slate" },
       ],
       sliceComplete: false,
       sliceTruncated: false,
       expectedTruncated: false,
       expectedTargets: [[-165, 6, -118, -36, 166, 11], [-165, -63, -118, -36, -60, 11]],
       expectedSlice:
-        "requested elevation slice (-63,-60): y=-63: unobserved; y=-60: open=0 | occupied: deepslate(1)",
+        "requested elevation slice (-63,-60): y=-63: unobserved; y=-60: open=0 | occupied: slate(1)",
     },
     {
       label: "complete empty slice reports open=0, unknown primary does not shadow observed slice, and distant bands cap at 2",
@@ -1445,7 +1536,7 @@ test("spatial queries read thin supplementary elevation slices for out-of-window
               revision: "r1",
               sourceEpoch: "epoch-1",
               elements: [
-                { partitionId: "p-top", coordinates: [-101, 70, -54], state: "occupied" as const, material: "grass_block" },
+                { partitionId: "p-top", coordinates: [-101, 70, -54], state: "occupied" as const, material: "field_tile" },
                 { partitionId: "p-top", coordinates: [-101, 71, -54], state: "empty" as const },
               ],
               partitions: [],
@@ -1469,7 +1560,7 @@ test("spatial queries read thin supplementary elevation slices for out-of-window
       assert.equal(res.completeness, "partial");
       assert.ok(res.issues.some((i) => i.code === "spatial.facts_read_failed"));
       assert.match(res.entries[0]!.content, /observed open space \(empty cells=1\)/);
-      assert.match(res.entries[0]!.content, /grass_block/);
+      assert.match(res.entries[0]!.content, /field_tile/);
       assert.match(res.entries[0]!.content, /requested elevation slice \(-60\): y=-60: unobserved/);
     }
   }

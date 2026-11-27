@@ -15,8 +15,8 @@
  * defaults every sampler to off; other games and deployments are unaffected.
  *
  * The P7 spatial resource binds to the Session's world generation (including
- * `default`) once the adapter reports an observed dimension. The wider read
- * window covers nearby terrain and trees around the player's live feet.
+ * `default`) once the adapter reports an observed dimension. The read
+ * window extends 48 blocks in each direction from the player's live feet.
  *
  * Optional CurioObserver / read-only Mineflayer observer integration:
  * Configure per-Session `connection.observerEnabled: true` (and optional
@@ -41,8 +41,8 @@ export default defineAdapterCatalog([
     entities: {},
     sound: {},
     spatialReadWindow: {
-      min: [-64, -64, -64],
-      max: [64, 96, 64],
+      min: [-48, -48, -48],
+      max: [48, 48, 48],
     },
   }),
 ]);
