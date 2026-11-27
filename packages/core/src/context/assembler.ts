@@ -132,6 +132,16 @@ function validateInput(
     ) {
       throw invalidRequest("assembly request.runAnchor is invalid");
     }
+    const previousDelta = request.runAnchor.previousDeltaRenderedById;
+    if (
+      previousDelta !== undefined &&
+      (!(previousDelta instanceof Map) ||
+        [...previousDelta].some(([id, rendered]) =>
+          !isNonEmptyString(id) || typeof rendered !== "string"
+        ))
+    ) {
+      throw invalidRequest("assembly request.runAnchor.previousDeltaRenderedById is invalid");
+    }
     for (const [entryId, snap] of request.runAnchor.entriesById.entries()) {
       if (
         !isNonEmptyString(entryId) ||
@@ -297,6 +307,10 @@ const DELTA_TAIL_OPENING =
   "Updated runtime context for this Model Call (supersedes matching [id] entries in the earlier <runtime_context> snapshot above; entries marked cleared are no longer active; unchanged earlier entries remain in effect. Not part of the conversation history.)";
 const TAIL_CLOSING = "</runtime_context>";
 const CROSS_RUN_DELTA_AMORTIZATION_CALLS = 4;
+// Rotation costs 0.9 * postAnchorHistoryTokens once. Keeping a persistent delta
+// costs 0.9 * persistentDeltaTokens per call, so rotate when
+// persistentDeltaTokens * K > postAnchorHistoryTokens over the remaining K calls.
+const PERSISTENT_DELTA_AMORTIZATION_CALLS = 16;
 
 function isUntrustedEntry(entry: ContextEntry): boolean {
   // External sources stay untrusted even if a caller marks another origin.
@@ -573,6 +587,7 @@ export function assembleContext(
     volatileSnapshots.length > 0 || activeThinkingGuidance !== undefined;
 
   let split: ReturnType<typeof splitWithinBudget>;
+  let reusedAnchorDeltaById: ContextAssemblyResult["reusedAnchorDeltaById"];
   if (reuseAnchor && runAnchor !== undefined) {
     const clearedSnapshots = [...runAnchor.entriesById].flatMap(
       ([entryId, anchored]) => {
@@ -586,6 +601,7 @@ export function assembleContext(
             : `[${isOpaqueMachineToken(entryId) ? "entry" : entryId}]`;
         return [
           {
+            id: entryId,
             untrusted: anchored.untrusted,
             rendered: `${header} (cleared — no longer active in this Model Call)`,
           },
@@ -594,7 +610,7 @@ export function assembleContext(
     );
     const changedSnapshots = [...anchorableById].flatMap(([id, current]) => {
       const anchored = runAnchor.entriesById.get(id);
-      return anchored?.rendered === current.rendered ? [] : [current];
+      return anchored?.rendered === current.rendered ? [] : [{ id, ...current }];
     });
     const anchorableDelta = [...clearedSnapshots, ...changedSnapshots];
     const deltaContent = renderTailFromSnapshots(anchorableDelta, DELTA_TAIL_OPENING);
@@ -609,23 +625,41 @@ export function assembleContext(
       (anchorableSnapshots.length > 0 &&
         deltaContent.length < getAnchorableContent().length);
 
+    const isCrossRunAnchor = runAnchor.maxDeltaRatio !== undefined;
+    // Each assistant/tool-result pair consumes two slots before the history prefix resets.
+    const remainingCallsBeforeTrim = Math.floor(
+      Math.max(0, input.profile.maxHistoryMessages - input.history.length) / 2
+    );
+    const persistentAmortizationCalls = Math.min(
+      PERSISTENT_DELTA_AMORTIZATION_CALLS, remainingCallsBeforeTrim
+    );
+    const previousDelta = runAnchor.previousDeltaRenderedById;
+    const persistentDelta =
+      isCrossRunAnchor && previousDelta !== undefined && persistentAmortizationCalls >= 2
+        ? anchorableDelta.filter(({ id, rendered }) => previousDelta.get(id) === rendered)
+        : [];
+    const persistentDeltaTokens = persistentDelta.length === 0
+      ? 0
+      : input.estimator.estimateMessage({
+          id: "ctx_persistent_delta_probe",
+          role: "user",
+          content: renderTailFromSnapshots(persistentDelta, DELTA_TAIL_OPENING),
+          createdAt: input.now,
+        });
+    const persistentCost = persistentDeltaTokens * persistentAmortizationCalls;
+    const postAnchorHistoryTokens = () => historyMessageTokens
+      .slice(runAnchor.splitHistoryAt)
+      .reduce((total, tokens) => total + tokens, 0);
+
     if (!withinDeltaRatio || !tombstonesWorthPinning) {
       // Rotation loses cache hits on the history after the anchor. Cross-Run growth
       // includes changed entries. Within a Run only new slots count as growth.
-      const isCrossRunAnchor = runAnchor.maxDeltaRatio !== undefined;
-      // Each assistant/tool-result pair consumes two slots before the history prefix resets.
-      const remainingCallsBeforeTrim = Math.floor(
-        Math.max(0, input.profile.maxHistoryMessages - input.history.length) / 2
-      );
       const growthAmortizationCalls = isCrossRunAnchor
         ? Math.min(24, remainingCallsBeforeTrim)
         : 8;
       const deltaAmortizationCalls = isCrossRunAnchor
         ? Math.min(CROSS_RUN_DELTA_AMORTIZATION_CALLS, remainingCallsBeforeTrim)
         : 0;
-      const postAnchorHistoryTokens = historyMessageTokens
-        .slice(runAnchor.splitHistoryAt)
-        .reduce((total, tokens) => total + tokens, 0);
       const anchorEstimatedTokens = input.estimator.estimateMessage({
         id: "ctx_anchor_probe",
         role: "user",
@@ -662,17 +696,23 @@ export function assembleContext(
         : 0;
       const retentionThresholdTokens = Math.max(
         anchorEstimatedTokens + netGrowthTokens * growthAmortizationCalls,
-        deltaEstimatedTokens * deltaAmortizationCalls
+        deltaEstimatedTokens * deltaAmortizationCalls,
+        persistentCost
       );
       reuseAnchor =
         anchorableSnapshots.length > 0 &&
-        postAnchorHistoryTokens >= retentionThresholdTokens;
+        postAnchorHistoryTokens() >= retentionThresholdTokens;
+    } else if (persistentCost > 0) {
+      reuseAnchor = postAnchorHistoryTokens() >= persistentCost;
     }
     if (reuseAnchor) {
       const tailContent = !hasVolatileTail
         ? deltaContent
         : renderLiveTail([...anchorableDelta, ...volatileSnapshots], DELTA_TAIL_OPENING);
       split = splitWithinBudget(runAnchor.content, tailContent, runAnchor.splitHistoryAt);
+      if (split !== undefined) {
+        reusedAnchorDeltaById = new Map(anchorableDelta.map(({ id, rendered }) => [id, rendered]));
+      }
     }
   }
 
@@ -785,5 +825,6 @@ export function assembleContext(
     breakdown,
     layout,
     ...(tailSnapshot === undefined ? {} : { tailSnapshot }),
+    ...(reusedAnchorDeltaById === undefined ? {} : { reusedAnchorDeltaById }),
   };
 }

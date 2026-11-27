@@ -596,6 +596,9 @@ export interface ContextRunTailAnchor {
   /** Rendered entries and their sections keyed by `entry.id` when the Epoch opened. */
   readonly entriesById: ReadonlyMap<string, ContextRunTailEntrySnapshot>;
 
+  /** Anchorable delta entries emitted on the preceding call that reused this anchor. */
+  readonly previousDeltaRenderedById?: ReadonlyMap<string, string>;
+
   /**
    * Optional upper bound (`0 < maxDeltaRatio <= 1`) on `deltaContent.length /
    * mergedTailContent.length` for anchorable entries at cross-Run boundaries.
@@ -667,6 +670,9 @@ export interface ContextAssemblyResult {
 
   /** Segment boundaries of the assembled request, used for cache attribution. */
   layout: ContextRequestLayout;
+
+  /** Anchorable delta entries emitted when the supplied anchor was reused. */
+  readonly reusedAnchorDeltaById?: ReadonlyMap<string, string>;
 
   /**
    * Exact message eligible for pinning in a new Epoch. With a split tail,
