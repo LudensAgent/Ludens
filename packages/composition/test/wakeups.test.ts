@@ -129,6 +129,7 @@ describe("wakeup store and tool", () => {
         { signal: new AbortController().signal } as never
       );
       assert.equal(result.status, "completed");
+      assert.equal(result.metadata?.yieldTurn, true);
       const scheduled = await store.read("session-1");
       assert.deepEqual(scheduled, {
         id: "wakeup-1",
@@ -151,6 +152,7 @@ describe("wakeup store and tool", () => {
         { signal: new AbortController().signal } as never
       );
       assert.equal(continued.status, "completed");
+      assert.equal(continued.metadata?.yieldTurn, undefined);
       assert.equal((await store.read("session-1"))?.at, 20_000);
     });
   });
@@ -216,34 +218,33 @@ describe("wakeup store and tool", () => {
         hasActiveExecution: async () => active,
       });
 
-      const zeroWhileActive = await tool.handler(
-        { afterSeconds: 0, note: "spin" },
-        { turnId: "turn-1", signal: new AbortController().signal } as never
-      );
-      assert.equal(zeroWhileActive.status, "failed");
-      assert.equal(zeroWhileActive.metadata?.errorCode, "execution_in_progress");
+      const context = { turnId: "turn-1", signal: new AbortController().signal };
+      for (const afterSeconds of [0, 30, 120]) {
+        const label = `active execution, afterSeconds=${afterSeconds}`;
+        const result = await tool.handler({ afterSeconds }, context as never);
+        assert.equal(result.status, "failed", label);
+        assert.equal(result.metadata?.errorCode, "execution_in_progress", label);
+        assert.equal(result.metadata?.yieldTurn, undefined, label);
+        assert.equal(await store.read("session-1"), null, label);
+      }
 
-      const delayedWhileActive = await tool.handler(
+      active = false;
+      const delayed = await tool.handler(
         { afterSeconds: 10, note: "check later" },
-        { turnId: "turn-1", signal: new AbortController().signal } as never
+        context as never
       );
-      assert.equal(delayedWhileActive.status, "completed");
-      assert.match(String(delayedWhileActive.content), /auto-notifies on completion/);
-
-      assert.equal(delayedWhileActive.metadata?.yieldTurn, true);
+      assert.equal(delayed.status, "completed");
+      assert.equal(delayed.metadata?.yieldTurn, true);
       for (const [label, args] of [
         ["revised", { afterSeconds: 20, note: "revised reminder" }],
         ["identical", { afterSeconds: 10, note: "check later" }],
       ] as const) {
-        const duplicate = await tool.handler(args, {
-          turnId: "turn-1", signal: new AbortController().signal,
-        } as never);
+        const duplicate = await tool.handler(args, context as never);
         assert.equal(duplicate.status, "failed", label);
         assert.equal(duplicate.metadata?.errorCode, "duplicate_wakeup_in_turn", label);
         assert.equal((await store.read("session-1"))?.at, 60_000, label);
       }
 
-      active = false;
       const nextTurnZero = await tool.handler(
         { afterSeconds: 0, note: "continue now" },
         { turnId: "turn-2", signal: new AbortController().signal } as never
