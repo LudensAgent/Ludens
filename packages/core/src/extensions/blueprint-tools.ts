@@ -4,7 +4,7 @@
  *
  * A blueprint is an Agent-authored target-state table mapping integer 3D cells
  * to an expected material label or `"empty"` (required-empty opening/clearance).
- * Reconciliation compares declared cells against Agent-supplied observations
+ * Reconciliation compares declared cells against supplied or stored observations
  * without guessing unobserved cells, creating action queues, or mutating world
  * state.
  */
@@ -223,7 +223,7 @@ export interface BlueprintToolsOptions {
   readonly onChanged?: (records: readonly SpatialBlueprintRecord[]) => void;
   /**
    * Optional read-only provider callback that reads already-observed spatial
-   * cells covering a blueprint's bounds (plus 1-cell border) when `reconcile`
+   * cells covering a blueprint's bounds (plus 1-cell border) when a calculation
    * omits both `observed` and `observedRegion`. Never guesses unobserved cells.
    */
   readonly readObservedRegion?: (
@@ -1290,7 +1290,7 @@ const BLUEPRINT_PLAN_PARAMETERS: Record<string, unknown> = {
       type: "array",
       maxItems: MAX_OBSERVED_CELLS,
       description:
-        "Observed world cells for operation:\"reconcile\" (either {x,y,z,actual,empty?,status?} or {position:{x,y,z},actual|label|block,empty?,status?}). May be omitted if observedRegion is provided.",
+        "Observed world cells for define, resume, reconcile, or next_batch (either {x,y,z,actual,empty?,status?} or {position:{x,y,z},actual|label|block,empty?,status?}). Omit both observation inputs to use available spatial memory.",
       items: {
         type: "object",
         properties: {
@@ -1310,7 +1310,7 @@ const BLUEPRINT_PLAN_PARAMETERS: Record<string, unknown> = {
     observedRegion: {
       type: "object",
       description:
-        "Compact alternative to observed[] for operation:\"reconcile\": declare an inspected bounding box { min, max } where every cell is observed-empty EXCEPT listed solidCells and occludedCells. Include supporting floor/wall layer (e.g. min.y = blueprint.min.y - 1) so ground supports are known.",
+        "Compact alternative to observed[]. Declare an inspected bounding box { min, max } where every cell is observed-empty except listed solidCells and occludedCells. Include observed supporting surfaces when known.",
       properties: {
         min: COORD_SCHEMA,
         max: COORD_SCHEMA,
@@ -2201,13 +2201,12 @@ export function createBlueprintTools(
   const clock = options.clock ?? Date.now;
   const boundSessionId = options.sessionId;
 
-  const saveReconciliation = async (
+  const reconciliationProgress = (
     record: SpatialBlueprintRecord,
     { data, observedCellStatuses }: ReturnType<typeof reconcileBlueprint>
-  ) => {
-    if (options.store.saveProgress === undefined) return;
+  ): SpatialBlueprintProgress => {
     const now = clock();
-    await options.store.saveProgress({
+    return {
       blueprintId: record.blueprintId,
       revision: record.revision,
       status: data.complete ? "completed" : record.status ?? "in_progress",
@@ -2223,14 +2222,59 @@ export function createBlueprintTools(
       observedCellStatuses,
       ...(data.phaseProgress === undefined ? {} : { phases: data.phaseProgress }),
       updatedAt: now,
-    });
+    };
+  };
+
+  const saveReconciliation = async (
+    record: SpatialBlueprintRecord,
+    reconciliation: ReturnType<typeof reconcileBlueprint>
+  ) => {
+    if (options.store.saveProgress === undefined) return;
+    await options.store.saveProgress(reconciliationProgress(record, reconciliation));
     if (options.onChanged !== undefined) options.onChanged(await options.store.list());
+  };
+
+  const saveBlueprint = async (
+    record: SpatialBlueprintRecord,
+    args: Record<string, unknown>,
+    signal: AbortSignal
+  ) => {
+    const checkProgress = args.operation === "define" || args.operation === "resume";
+    const explicitObservation = args.observed !== undefined || args.observedRegion !== undefined;
+    const autoObserved = checkProgress && !explicitObservation
+      ? await options.readObservedRegion?.(record.bounds, signal) : undefined;
+    const reconciliation = checkProgress && (explicitObservation || autoObserved !== undefined)
+      ? reconcileBlueprint(record, args, autoObserved) : undefined;
+
+    const recordToSave =
+      args.operation === "define" && reconciliation !== undefined && options.store.saveProgress === undefined
+        ? { ...record, progress: reconciliationProgress(record, reconciliation) }
+        : record;
+    await options.store.save(recordToSave);
+    if (reconciliation !== undefined && options.store.saveProgress !== undefined) {
+      await saveReconciliation(record, reconciliation);
+    } else if (options.onChanged !== undefined) {
+      options.onChanged(await options.store.list());
+    }
+    if (reconciliation === undefined) return;
+    const { data } = reconciliation;
+    return {
+      complete: data.complete,
+      counts: data.counts,
+      materialProgress: data.materialProgress,
+      phaseProgress: data.phaseProgress,
+      resumePhase: data.resumePhase,
+      constructionAnalysis: data.constructionAnalysis,
+      missing: data.missing,
+      misplaced: data.misplaced,
+      unobserved: data.unobserved,
+    };
   };
 
   const tool: RegisteredTool = {
     name: BLUEPRINT_TOOL_NAMES.plan,
     description:
-      "Declare a versioned 3D spatial target blueprint (level platforms/pads, terraced or irrigated plots, structures, frames, enclosures, or ongoing site maintenance, distinguishing expected materials from required-\"empty\" clearances) and reconcile it read-only against observed world cells (omit observed/observedRegion to auto-read observed spatial memory when available, or supply fresh observed cells). Returns matched/missing/misplaced/unobserved plus constructionAnalysis (readyNow, needsVantage, waitingOnBlueprint build waves, and temporarySupportCandidates). Never mutates the world or queues actions.",
+      'Fast, single-call local 3D placement and build-route calculator (no subagent). Use operation:"define" with a hollow_frame (omitCorners), box, or explicit cells. From supplied observations or observed spatial memory it immediately returns readyNow {support, face} (visibility checked with actorEyePosition), needsVantage eye-height and reach conditions, ordered waitingOnBlueprint build waves, corner/scaffold temporarySupportCandidates, and materialProgress placed/remaining. Saves session targets and progress without changing the world or queuing actions.',
     parameters: BLUEPRINT_PLAN_PARAMETERS,
     category: "cognition",
     executionMode: "immediate",
@@ -2816,46 +2860,17 @@ export function createBlueprintTools(
                   return rest;
                 })()
               : updated;
-          const explicitObservation = args.observed !== undefined || args.observedRegion !== undefined;
-          const autoObserved = operation === "resume" && !explicitObservation
-            ? await options.readObservedRegion?.(cleanUpdated.bounds, context.signal) : undefined;
-          const resumed = operation === "resume" && (explicitObservation || autoObserved !== undefined)
-            ? reconcileBlueprint(cleanUpdated, args, autoObserved) : undefined;
-          await options.store.save(cleanUpdated);
-          if (resumed !== undefined && options.store.saveProgress !== undefined) {
-            await saveReconciliation(cleanUpdated, resumed);
-          } else if (options.onChanged !== undefined) {
-            options.onChanged(await options.store.list());
-          }
-          const resumeReconcile = resumed?.data;
+          const reconciliation = await saveBlueprint(cleanUpdated, args, context.signal);
           return boundedResponse(
             BLUEPRINT_TOOL_NAMES.plan,
             {
               operation,
               blueprint: summarizeBlueprint(cleanUpdated),
-              ...(operation === "resume" && resumed === undefined ? {
+              ...(operation === "resume" && reconciliation === undefined ? {
                 materialProgress: lastMaterialProgress(cleanUpdated),
                 lastReconciledAt: cleanUpdated.progress?.lastReconciledAt,
               } : {}),
-              ...(resumeReconcile === undefined
-                ? {}
-                : {
-                    reconciliation: {
-                      complete: resumeReconcile.complete,
-                      counts: resumeReconcile.counts,
-                      materialProgress: resumeReconcile.materialProgress,
-                      ...(resumeReconcile.phaseProgress === undefined
-                        ? {}
-                        : { phaseProgress: resumeReconcile.phaseProgress }),
-                      ...(resumeReconcile.resumePhase === undefined
-                        ? {}
-                        : { resumePhase: resumeReconcile.resumePhase }),
-                      constructionAnalysis: resumeReconcile.constructionAnalysis,
-                      missing: resumeReconcile.missing,
-                      misplaced: resumeReconcile.misplaced,
-                      unobserved: resumeReconcile.unobserved,
-                    },
-                  }),
+              reconciliation,
             },
             maxResponseBytes,
             {
@@ -2926,10 +2941,7 @@ export function createBlueprintTools(
             }),
             updatedAt,
           };
-          await options.store.save(record);
-          if (options.onChanged !== undefined) {
-            options.onChanged(await options.store.list());
-          }
+          const reconciliation = await saveBlueprint(record, args, context.signal);
           return boundedResponse(
             BLUEPRINT_TOOL_NAMES.plan,
             {
@@ -2938,6 +2950,7 @@ export function createBlueprintTools(
                 ...summarizeBlueprint(record),
                 ...(args.shape !== undefined ? { cells: record.cells } : {}),
               },
+              reconciliation,
             },
             maxResponseBytes,
             {
