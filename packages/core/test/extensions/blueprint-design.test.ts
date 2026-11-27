@@ -51,6 +51,20 @@ function fakeModel(responses: readonly string[]): {
   return { provider, requests };
 }
 
+test("exposes all operations and inputs within the prefix budget", () => {
+  const tool = createBlueprintDesignTool({
+    store: createInMemorySpatialBlueprintStore(), model: fakeModel([]).provider, modelName: "test",
+  });
+  const properties = tool.parameters.properties as Record<string, { enum?: string[] }>;
+  assert.deepEqual(properties.operation?.enum, ["design", "status", "list_jobs"]);
+  assert.deepEqual(Object.keys(properties).sort(), [
+    "operation", "jobId", "blueprintId", "intent", "siteBounds", "availableMaterials",
+    "constraints", "actorPosition",
+  ].sort());
+  const chars = JSON.stringify(tool).length;
+  assert.ok(chars <= 1800, `tool definition is ${chars} characters`);
+});
+
 test("blueprint__design invokes isolated subagent with domainPrompt, repairs domain errors once, and saves resumable route", async () => {
   const store = createInMemorySpatialBlueprintStore();
   let changedCalls = 0;
