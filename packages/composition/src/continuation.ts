@@ -374,6 +374,7 @@ export function createQueueNextTool(
         metadata: {
           queuedId: item.id,
           skillId: resolved.skillId,
+          ...(activeNow ? { yieldTurn: true } : {}),
         },
       };
     },
