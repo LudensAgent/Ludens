@@ -897,44 +897,53 @@ describe("createSkillAuthorSubagent", () => {
     });
   }
 
-  it("forwards configured low reasoning effort to authoring model calls", async () => {
-    const seenReasoning: Array<ModelRequest["reasoning"]> = [];
-    const subagent = createSkillAuthorSubagent({
-      model: makeModel(async (req) => {
-        seenReasoning.push(req.reasoning);
-        return {
-          content: "",
-          toolCalls: [
-            {
-              id: "tc_fin",
-              name: "author__finish",
-              arguments: { status: "completed", summary: "done" },
-            },
-          ],
-          finishReason: "tool_calls",
-        };
-      }),
-      modelName: "test-model",
-      reasoning: { enabled: true, effort: "low" },
-      capabilityProvider: makeCapabilityProvider(),
-      managementTool: makeManageTool(),
-      principalKey: "agent-1",
-      generateId: () => "skauth_low_reasoning",
-    });
+  for (const [label, reasoning, expected] of [
+    ["enabled without effort", { enabled: true }, { enabled: true, effort: "low" }],
+    ["explicit low", { enabled: true, effort: "low" }, { enabled: true, effort: "low" }],
+    ["explicit medium", { enabled: true, effort: "medium" }, { enabled: true, effort: "medium" }],
+    ["explicit high", { enabled: true, effort: "high" }, { enabled: true, effort: "high" }],
+    ["disabled", { enabled: false }, { enabled: false }],
+    ["unspecified", undefined, undefined],
+  ] as const) {
+    it(`sends the expected authoring model reasoning for ${label}`, async () => {
+      const seenReasoning: Array<ModelRequest["reasoning"]> = [];
+      const subagent = createSkillAuthorSubagent({
+        model: makeModel(async (req) => {
+          seenReasoning.push(req.reasoning);
+          return {
+            content: "",
+            toolCalls: [
+              {
+                id: "tc_fin",
+                name: "author__finish",
+                arguments: { status: "completed", summary: "done" },
+              },
+            ],
+            finishReason: "tool_calls",
+          };
+        }),
+        modelName: "test-model",
+        ...(reasoning === undefined ? {} : { reasoning }),
+        capabilityProvider: makeCapabilityProvider(),
+        managementTool: makeManageTool(),
+        principalKey: "agent-1",
+        generateId: () => "skauth_reasoning",
+      });
 
-    await subagent.tool.handler(
-      { mode: "retire_review", intent: "Review with low reasoning" },
-      CONTEXT,
-    );
-    const done = await waitForTerminal(
-      subagent,
-      CONTEXT.sessionId,
-      "skauth_low_reasoning",
-    );
-    assert.equal(done.status, "completed");
-    assert.deepEqual(seenReasoning, [{ enabled: true, effort: "low" }]);
-    await subagent.dispose();
-  });
+      await subagent.tool.handler(
+        { mode: "retire_review", intent: "Review candidate" },
+        CONTEXT,
+      );
+      const done = await waitForTerminal(
+        subagent,
+        CONTEXT.sessionId,
+        "skauth_reasoning",
+      );
+      assert.equal(done.status, "completed");
+      assert.deepEqual(seenReasoning, [expected]);
+      await subagent.dispose();
+    });
+  }
 
   it("reports invalid_arguments on malformed tool JSON, surfaces allowedNamespaces, and nudges author__finish on the final model turn", async () => {
     const turns: ModelRequest["messages"][] = [];
@@ -1038,7 +1047,9 @@ describe("createSkillAuthorSubagent", () => {
       ["total and verification sleep limits", /maxTotalSleepMs 1\.\.60000 \(default 30000\).*`verify`.*10000 ms total/],
       ["immutable base skills", /`kind: "base"`.*adapter-backed.*immutable/],
       ["derived wrappers", /`revise` a matching open derived wrapper.*`derive` a wrapper with a new `skillId`/],
-      ["concise reasoning", /reasoning concise.*< 1,500 tokens per step.*dry-runs/i],
+      ["inspection budget", /<= 450 tokens.*inspection.*validation.*finish/i],
+      ["authoring budget", /<= 900 tokens.*derive.*revise/i],
+      ["redundant reasoning", /skip.*contract summaries.*context.*line-by-line dry-runs/i],
       ["compact JS payload", /Keep `ludens\.skill-js` `code` and `verify` compact.*< 80 lines.*`maxOutputTokens`/],
       ["validation round trip", /When `derive` or `revise` returns a candidate `ref`[^\n]*op: 'validate', payload: \{ ref \}[^\n]*before calling `author__finish`/],
     ] as const) {
@@ -1047,7 +1058,7 @@ describe("createSkillAuthorSubagent", () => {
     const retry = retryTurn.at(-1);
     assert.equal(retry?.role, "tool");
     assert.equal(retry.toolCallId, "tc_incomplete_finish");
-    assert.match(retry.content ?? "", /\n\nThe output token limit was reached\..*1,500.*tokens.*compact code/i);
+    assert.match(retry.content ?? "", /\n\nThe output token limit was reached\..*reasoning target for this step.*compact code/i);
     const seenToolErrors = retryTurn.filter((m) => m.role === "tool").map((m) => m.content ?? "");
     assert.match(seenToolErrors[0] ?? "", /"error":"invalid_arguments"/);
     assert.doesNotMatch(seenToolErrors[0] ?? "", /permission_denied/);
@@ -1123,7 +1134,7 @@ describe("createSkillAuthorSubagent", () => {
     const [result, ...notices] = last.content.split("\n\n");
     assert.match(result, /Missing required author__finish argument: summary/);
     assert.deepEqual(notices, [
-      "The output token limit was reached. Keep reasoning under 1,500 tokens and emit compact code in a complete tool call. Retry only the incomplete call.",
+      "The output token limit was reached. Use the reasoning target for this step and emit compact code in a complete tool call. Retry only the incomplete call.",
       "Budget notice: 1 model call remaining. Call author__finish now (status: 'completed' only if you have a validated candidate, otherwise 'cannot_complete' with factual blockers).",
     ]);
   });

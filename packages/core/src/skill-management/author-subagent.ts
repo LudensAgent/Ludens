@@ -599,7 +599,7 @@ function buildSystemPrompt(
     "In retire_review, use inspect and assess_retirement and return objective facts. For merge declare lineage {relation:'combined-from', sources} using the exact source refs.",
     "3. For `merge`, inspect and compare/conflict-check the target Skills first, then derive a clean unified parameterized candidate.",
     "4. Do NOT waste turns sending dummy or schema-probe `derive` calls; use the authoring reference below directly and author the real candidate.",
-    "Keep reasoning concise (target < 1,500 tokens per step) and skip lengthy dry-runs. Keep `ludens.skill-js` `code` and `verify` compact (typically < 80 lines of code) so the tool-call JSON fits within `maxOutputTokens`.",
+    "Target <= 450 tokens of reasoning for inspection, validation, and finish steps and <= 900 tokens for derive and revise steps. Skip repeated contract summaries when the contracts are already in context and omit line-by-line dry-runs. Keep `ludens.skill-js` `code` and `verify` compact (typically < 80 lines of code) so the tool-call JSON fits within `maxOutputTokens`.",
     "If `derive` or `revise` fails with a JSON, syntax, schema, or limit error, fix the reported error and retry immediately while model and tool budget remains.",
     "5. When `derive` or `revise` returns a candidate `ref`, ALWAYS call `skill__manage({ op: 'validate', payload: { ref } })` with that exact ref before calling `author__finish`. If validation reports errors, use the diagnostics to revise and validate again within budget. Once validation passes, call `author__finish` immediately.",
     "6. Keep `inputSchema` minimal and ergonomic (prefer <= 4 required top-level fields; bake constant tuning knobs as IR literals and mark rarely-overridden parameters in `optional`) so the parent Agent can call the Skill reliably in live play.",
@@ -703,6 +703,10 @@ export function createSkillAuthorSubagent(
     1_000,
     Math.floor(options.limits?.maxDurationMs ?? DEFAULT_MAX_DURATION_MS),
   );
+  const reasoning: ReasoningRequest | undefined =
+    options.reasoning?.enabled && options.reasoning.effort === undefined
+      ? { ...options.reasoning, effort: "low" }
+      : options.reasoning;
   const maxOutputTokens = Math.max(
     256,
     Math.floor(options.limits?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS),
@@ -980,9 +984,7 @@ export function createSkillAuthorSubagent(
             messages,
             tools,
             maxOutputTokens,
-            ...(options.reasoning === undefined
-              ? {}
-              : { reasoning: options.reasoning }),
+            ...(reasoning === undefined ? {} : { reasoning }),
             metadata: {
               subagent: SKILL_AUTHOR_TOOL_NAME,
               jobId: job.jobId,
@@ -1367,7 +1369,7 @@ export function createSkillAuthorSubagent(
         if (canRecoverLength && incomplete) {
           lengthRetries += 1;
           if (assistantCalls.length > 0) appendTurnNotice(
-            "The output token limit was reached. Keep reasoning under 1,500 tokens and emit compact code in a complete tool call. Retry only the incomplete call.",
+            "The output token limit was reached. Use the reasoning target for this step and emit compact code in a complete tool call. Retry only the incomplete call.",
           );
         }
         if (assistantCalls.length > 0 && maxModelCalls >= 2 && modelCalls === maxModelCalls - 1) {

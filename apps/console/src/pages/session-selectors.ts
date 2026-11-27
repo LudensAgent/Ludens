@@ -367,6 +367,7 @@ const STEH_MAX_GAP_MS = 120_000;
 const STEH_STANDBY_FLOOR_PER_HOUR = 90;
 const STEH_CRUISE_MAX_PER_HOUR = 480;
 const STEH_NORMAL_MAX_PER_HOUR = 780;
+const STEH_MIN_REGIME_WINDOWS = 3;
 
 export interface StehIntervalInput {
   readonly from: number;
@@ -471,18 +472,18 @@ function dutyCycleSteh(
   const burst = active.filter(
     (w) => w.actionsPerHour > STEH_NORMAL_MAX_PER_HOUR
   );
-  const cruiseRate =
-    cruise.length > 0 ? iqmValues(cruise.map((w) => w.eTokPerHour)) : fallback;
-  const normalRate =
-    normal.length > 0 ? iqmValues(normal.map((w) => w.eTokPerHour)) : fallback;
-  const burstRate =
-    burst.length > 0 ? iqmValues(burst.map((w) => w.eTokPerHour)) : fallback;
+  const regimeRate = (regime: typeof active) =>
+    regime.length >= STEH_MIN_REGIME_WINDOWS
+      ? iqmValues(regime.map((w) => w.eTokPerHour))
+      : fallback;
   return {
-    ratePerHour: 0.25 * cruiseRate + 0.55 * normalRate + 0.2 * burstRate,
+    ratePerHour: 0.25 * regimeRate(cruise) + 0.55 * regimeRate(normal) + 0.2 * regimeRate(burst),
     activeCount: active.length,
     standbyCount,
     hasAllRegimes:
-      cruise.length > 0 && normal.length > 0 && burst.length > 0,
+      cruise.length >= STEH_MIN_REGIME_WINDOWS &&
+      normal.length >= STEH_MIN_REGIME_WINDOWS &&
+      burst.length >= STEH_MIN_REGIME_WINDOWS,
   };
 }
 
