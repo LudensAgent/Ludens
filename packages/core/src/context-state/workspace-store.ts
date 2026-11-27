@@ -2119,6 +2119,9 @@ export function createWorkingContextStore(
     if (input.select !== undefined && typeof input.select !== "boolean") {
       throw invalidRequest("select must be a boolean");
     }
+    if (input.activateFirst !== undefined && typeof input.activateFirst !== "boolean") {
+      throw invalidRequest("activateFirst must be a boolean");
+    }
     const summaries = await persistence.listWorkspaceIds(input.sessionId);
     let activeCount = 0;
     for (const id of summaries) {
@@ -2204,14 +2207,14 @@ export function createWorkingContextStore(
             if (!Array.isArray(input.checklist)) {
               throw invalidRequest("checklist must be an array of non-empty strings");
             }
-            return input.checklist.map((text, index) => {
+            return input.checklist.map((text, index): WorkingContextChecklistItem => {
               if (!isNonEmptyString(text)) {
                 throw invalidRequest(`checklist[${index}] must be a non-empty string`);
               }
               return {
                 id: `chk_${index + 1}`,
                 text,
-                status: "pending" as const,
+                status: input.activateFirst === true && index === 0 ? "active" : "pending",
                 updatedAt: now,
               };
             });
@@ -2423,7 +2426,7 @@ export function createWorkingContextStore(
       operationId: string;
     },
     mutate: (workspace: WorkingContext, now: number) => void,
-    options: { enforceBounds?: boolean; clearCandidates?: boolean } = {}
+    options: { enforceBounds?: boolean } = {}
   ): Promise<WorkingContext> => {
     const record = await loadRecord(input.sessionId, input.workspaceId);
     if (record === null) {
@@ -2485,7 +2488,7 @@ export function createWorkingContextStore(
       formatVersion: 1,
       workspace,
       operations,
-      candidates: options.clearCandidates ? [] : (record.candidates ?? []),
+      candidates: workspace.lifecycle === "closed" ? [] : (record.candidates ?? []),
     });
     return cloneWorkspace(workspace);
   };
@@ -2496,6 +2499,15 @@ export function createWorkingContextStore(
     if (!isRecord(input)) {
       throw invalidRequest("update input is invalid");
     }
+    if (input.lifecycle === "closed") {
+      // A lifecycle-only close stays available even when existing content exceeds today's limits.
+      const { sessionId, workspaceId, expectedRevision, operationId, lifecycle,
+        switchKind, switchReason, revisionReason, ...content } = input;
+      if (Object.values(content).every(value => value === undefined)) {
+        return setLifecycle({ sessionId, workspaceId, expectedRevision, operationId,
+          lifecycle, switchKind, switchReason, revisionReason });
+      }
+    }
     assertSessionId(input.sessionId);
     assertWorkspaceId(input.workspaceId);
     assertOperationId(input.operationId);
@@ -2505,9 +2517,10 @@ export function createWorkingContextStore(
     if (
       input.lifecycle !== undefined &&
       input.lifecycle !== "open" &&
-      input.lifecycle !== "suspended"
+      input.lifecycle !== "suspended" &&
+      input.lifecycle !== "closed"
     ) {
-      throw invalidRequest("lifecycle must be open or suspended");
+      throw invalidRequest("lifecycle must be open, suspended, or closed");
     }
     if (
       input.parentWorkspaceId !== undefined &&
@@ -3080,7 +3093,6 @@ export function createWorkingContextStore(
       },
       {
         enforceBounds: false,
-        clearCandidates: input.lifecycle === "closed",
       }
     );
   };

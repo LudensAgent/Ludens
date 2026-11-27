@@ -649,6 +649,19 @@ test("allows lifecycle changes when current content limits are lower", async () 
   assert.equal(closed.lifecycle, "closed");
 });
 
+test("update can close over-budget content only when leaving it untouched", async () => {
+  const { store, persistence } = createTestStore();
+  await store.create({ sessionId: SESSION, summary: "Original summary" });
+  const { store: narrow } = createTestStore({ persistence, limits: { maxSummaryChars: 4 } });
+  const close = { ...updateOf(1, "finish"), lifecycle: "closed" } as const;
+  await expectWorkspaceError(narrow.update({ ...close, summary: "Still too long" }), "budget_exceeded");
+  assert.equal((await narrow.getActive(SESSION))?.summary, "Original summary");
+  const closed = await narrow.update({ ...close, switchKind: "blocked", switchReason: "No access" });
+  assert.equal(closed.lifecycle, "closed");
+  assert.equal(closed.summary, "Original summary");
+  assert.equal(closed.revision, 2);
+});
+
 test("validates construction and limits", async () => {
   assert.throws(
     () =>
@@ -1879,32 +1892,26 @@ test("rejects an invalid generated candidate id and missing publish targets", as
   );
 });
 
-test("settles a pending candidate when the workspace closes", async () => {
-  const { store } = createTestStore();
-  await store.create({ sessionId: SESSION });
-  await store.submitCandidate({
-    sessionId: SESSION,
-    workspaceId: "ws_1",
-    expectedRevision: 1,
-    operationId: "call_pending",
-    draft: draftOf() as never,
+for (const method of ["update", "setLifecycle"] as const) {
+  test(`${method} clears candidates only after committing a close`, async () => {
+    const { store } = createTestStore();
+    await store.create({ sessionId: SESSION });
+    await store.submitCandidate({
+      ...updateOf(1, "call_pending"),
+      draft: draftOf() as never,
+    });
+    const close = {
+      ...updateOf(1, "call_close"),
+      lifecycle: "closed" as const,
+      ...(method === "update" ? { summary: "Final report" } : {}),
+    };
+    await expectWorkspaceError(store[method]({ ...close, expectedRevision: 2 }), "revision_conflict");
+    assert.ok(await store.getCandidate(SESSION, "ws_1", "call_pending"));
+    await store[method](close);
+    assert.equal(await store.getCandidate(SESSION, "ws_1", "call_pending"), null);
+    await expectWorkspaceError(publishOf(store, SESSION, "ws_1", "call_pending"), "candidate_not_found");
   });
-  await store.setLifecycle({
-    sessionId: SESSION,
-    workspaceId: "ws_1",
-    expectedRevision: 1,
-    operationId: "call_close",
-    lifecycle: "closed",
-  });
-  assert.equal(
-    await store.getCandidate(SESSION, "ws_1", "call_pending"),
-    null
-  );
-  await expectWorkspaceError(
-    publishOf(store, SESSION, "ws_1", "call_pending"),
-    "candidate_not_found"
-  );
-});
+}
 
 test("preserves structured finding and constraint evidence through publish", async () => {
   const { store } = createTestStore();

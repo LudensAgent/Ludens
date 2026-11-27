@@ -267,6 +267,7 @@ export interface CreateWorkingContextInput {
   switchReason?: string;
   milestones?: Array<string | WorkingContextMilestoneInput>;
   checklist?: string[];
+  activateFirst?: boolean;
   currentMethod?: string;
   anchors?: WorkingContextAnchorInput[];
   needs?: WorkingContextNeedInput[];
@@ -291,7 +292,7 @@ export interface UpdateWorkingContextInput {
   operationId: string;
 
   summary?: string;
-  lifecycle?: "open" | "suspended";
+  lifecycle?: WorkingContextLifecycle;
   parentWorkspaceId?: string | null;
   parentMilestoneId?: string;
   agendaItemId?: string;
