@@ -8,6 +8,8 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
 
 import type { RegistryContext } from "@ludens/capabilities/registry";
 import type { AdapterCatalog } from "@ludens/composition/packages";
@@ -26,7 +28,8 @@ import {
   type ExternalSignalInput,
 } from "@ludens/composition/external-signals";
 import { API_PREFIX, type AffectVectorView } from "@ludens/control-plane/api-types";
-import { HttpError, type ControlRoute } from "@ludens/control-plane/http";
+import { isMissingFileError } from "@ludens/control-plane/fs-errors";
+import { HttpError, type ControlRoute, type HttpResult } from "@ludens/control-plane/http";
 import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
 import { paginate } from "@ludens/control-plane/pagination";
 import {
@@ -152,6 +155,40 @@ export function createSessionRoutes(
   const { service, driver, supervisor, stores, catalog, dataDir } = options;
   const clock = options.clock ?? Date.now;
   const lifecycleLocks = new Map<string, Promise<unknown>>();
+  const skillViews = new Map<string, { stamp: string; result: HttpResult }>();
+
+  const skillViewStamp = async (primary: string, ...dependencies: string[]) => {
+    const stamps = await Promise.all([primary, ...dependencies].map((path) =>
+      stat(path).then(
+        (info) => info.isFile() ? [info.mtimeMs, info.size, info.ctimeMs, info.ino] : undefined,
+        (error: unknown) => isMissingFileError(error) ? null : undefined
+      )
+    ));
+    // Missing dependencies are part of the snapshot. The primary file must
+    // exist, and unexpected stat failures always bypass the cache.
+    if (stamps[0] == null || stamps.includes(undefined)) return undefined;
+    return JSON.stringify(stamps);
+  };
+
+  const getSkillView = (key: string, stamp: string | undefined) => {
+    const cached = skillViews.get(key);
+    if (cached === undefined) return undefined;
+    skillViews.delete(key);
+    if (cached.stamp !== stamp) return undefined;
+    skillViews.set(key, cached);
+    return cached.result;
+  };
+
+  const cacheSkillView = (key: string, stamp: string | undefined, result: HttpResult) => {
+    if (stamp !== undefined) {
+      skillViews.delete(key);
+      skillViews.set(key, { stamp, result });
+      if (skillViews.size > 32) {
+        skillViews.delete(skillViews.keys().next().value!);
+      }
+    }
+    return result;
+  };
 
   /** Serializes lifecycle actions per Session; a double start cannot race. */
   const serializeSession =
@@ -921,7 +958,22 @@ export function createSessionRoutes(
       handler: async (context) => {
         const sessionKey = context.params["sessionKey"]!;
         const state = await requireSession(sessionKey);
+        const coreSessionId = state.coreSessionId;
         const rawJobs = (await service.skillAuthorJobs?.(sessionKey)) ?? [];
+        const cacheKey = JSON.stringify(["activity", sessionKey, coreSessionId]);
+        const coreDir = coreSessionId === undefined || stores.dataDir === undefined
+          ? undefined
+          : join(stores.dataDir, "sessions", coreSessionId);
+        const files = coreDir === undefined
+          ? undefined
+          : await skillViewStamp(
+              join(coreDir, "transcript.jsonl"),
+              join(coreDir, "runs.jsonl"),
+              join(coreDir, "turns.jsonl")
+            );
+        const stamp = files === undefined ? undefined : JSON.stringify([files, rawJobs]);
+        const cached = getSkillView(cacheKey, stamp);
+        if (cached !== undefined) return cached;
         const authorJobs = [...rawJobs]
           .sort((left, right) => right.updatedAt - left.updatedAt)
           .map((job) => {
@@ -1182,14 +1234,14 @@ export function createSessionRoutes(
             learningTriggers,
           };
         });
-        return {
+        return cacheSkillView(cacheKey, stamp, {
           status: 200,
           body: {
             authorJobs,
             manageCalls: extracted.manageCalls,
             learningTriggers: extracted.learningTriggers,
           },
-        };
+        });
       },
     },
     {
@@ -1237,6 +1289,15 @@ export function createSessionRoutes(
           );
         }
         await service.flushSkillMetrics?.(sessionKey).catch(() => undefined);
+        const enabled = spec?.debug?.skillMetrics === true;
+        const cacheKey = JSON.stringify([
+          "metrics", sessionKey, scope, state.coreSessionId, runId, failureLimit, enabled,
+        ]);
+        const stamp = await skillViewStamp(
+          join(dataDir, "sessions", sessionKey, "skill-metrics", "invocations.jsonl")
+        );
+        const cached = getSkillView(cacheKey, stamp);
+        if (cached !== undefined) return cached;
         const recorder = createSkillMetricsRecorder({
           dataDir: options.dataDir,
           sessionKey,
@@ -1260,14 +1321,14 @@ export function createSessionRoutes(
             ...(safeSummary === undefined ? {} : { summary: safeSummary }),
           };
         });
-        return {
+        return cacheSkillView(cacheKey, stamp, {
           status: 200,
           body: {
-            enabled: spec?.debug?.skillMetrics === true,
+            enabled,
             ...snapshot,
             failures,
           },
-        };
+        });
       },
     },
     {
