@@ -701,7 +701,7 @@ test("reports planning scope for open workspaces with multiple milestones and th
       "project",
     ],
     [
-      "done and dropped checklist items do not count toward the >=3 threshold",
+      "done and dropped checklist items still permit the project stage scope fact",
       workspaceOf({
         workspaceId: "ws_proj_done",
         horizon: "project",
@@ -713,20 +713,20 @@ test("reports planning scope for open workspaces with multiple milestones and th
           { id: "chk_4", text: "Step D", status: "dropped" as const, updatedAt: 4 },
         ],
       }),
-      false,
+      "project",
     ],
     [
-      "project with only 2 unfinished checklist items stays quiet",
+      "project with only 2 unfinished checklist items emits the stage scope fact",
       workspaceOf({
         workspaceId: "ws_proj_small",
         horizon: "project",
         milestones: twoOpenMilestones,
         checklist: threeUnfinishedChecklist.slice(0, 2),
       }),
-      false,
+      "project",
     ],
     [
-      "project with only 1 open milestone (other done/dropped) stays quiet",
+      "project with only 1 open milestone (other done/dropped) emits the stage scope fact",
       workspaceOf({
         workspaceId: "ws_proj_one_ms",
         horizon: "project",
@@ -737,7 +737,7 @@ test("reports planning scope for open workspaces with multiple milestones and th
         ],
         checklist: threeUnfinishedChecklist,
       }),
-      false,
+      "project",
     ],
     [
       "an open stage describes its actual scope",
@@ -768,8 +768,8 @@ test("reports planning scope for open workspaces with multiple milestones and th
   for (const [label, ws, expectedHorizon] of cases) {
     const overview = renderWorkingContextOverview(ws);
     if (expectedHorizon === "project") {
-      assert.match(overview, /Planning scope fact: active workspace is a multi-milestone project/, label);
-      assert.match(overview, /parentWorkspaceId:"ws_proj_big"/, label);
+      assert.match(overview, /Stage scope fact:.*long-horizon project/, label);
+      assert.ok(overview.includes(`parentWorkspaceId:"${ws.workspaceId}"`), label);
       assert.doesNotMatch(overview, /with no focused stage child/, label);
     } else if (expectedHorizon !== false) {
       const line = overview.split("\n").find((entry) => entry.startsWith("Planning scope fact:"));
@@ -778,7 +778,7 @@ test("reports planning scope for open workspaces with multiple milestones and th
       assert.match(line, /2 open milestones and 3 unfinished checklist items/, label);
       assert.match(line, /horizon:"project".*horizon:"stage".*needs.*anchors/, label);
     } else {
-      assert.doesNotMatch(overview, /Planning scope fact:/, label);
+      assert.doesNotMatch(overview, /(?:Planning|Stage) scope fact:/, label);
     }
   }
   const crowded = workspaceOf({
@@ -1003,4 +1003,20 @@ test("prioritizes unfinished checklist items and milestones over earlier complet
       assert.doesNotMatch(rendered, pattern, `${row.label} (unexpected ${pattern})`);
     }
   }
+});
+
+test("stage overview shows the milestone, affect and up to six ordered agenda entries", () => {
+  const workspace = workspaceOf({ horizon: "stage", parentMilestoneId: "ms_4" });
+  const openAgendas = Array.from({ length: 7 }, (_, i) => ({
+    id: "ag_" + (i + 1), kind: "idea" as const, status: "open" as const, attempts: 0,
+    text: i === 6 ? "x".repeat(180) : "Later", horizon: i === 6 ? "soon" as const : "later" as const,
+    ...(i === 6 ? { note: "remember" } : {}),
+  }));
+  const overview = renderWorkingContextOverview(workspace, undefined, { openAgendas, maxOpenAgendas: 9, affectSummary: "curious" });
+  assert.match(overview, /Workspace [^\n]*milestone ms_4/);
+  assert.match(overview, /^Affect: curious$/m);
+  assert.match(overview, /Next-stage agenda \(open 7\/9\):\n- ag_7 \[idea, soon\]: x{100}\.\.\. \(note: remember\)\n- ag_1 /);
+  assert.doesNotMatch(overview, /ag_6 /);
+  assert.equal(overview.split("\n").filter(line => line.startsWith("- ag_")).length, 6);
+  assert.doesNotMatch(renderWorkingContextOverview(workspace, undefined, { openAgendas: [], affectSummary: "  " }), /Affect:|Next-stage agenda/);
 });

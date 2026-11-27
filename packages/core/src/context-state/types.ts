@@ -15,6 +15,7 @@ import type {
 /** Stable provider-facing tool name for reading persisted result artifacts. */
 export const CONTEXT_STATE_TOOL_NAMES = {
   read: "context__read",
+  agenda: "context__agenda",
   workspace: "context__workspace",
   commit: "context__commit",
 } as const;

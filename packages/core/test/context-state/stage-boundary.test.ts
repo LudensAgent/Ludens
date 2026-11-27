@@ -1,0 +1,86 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createWorkspaceTools } from "@ludens/core/context-state";
+import { testContext } from "../tools/helpers.ts";
+import { createTestStore, SESSION, updateOf } from "./workspace-test-helpers.ts";
+
+test("project rejects execution writes and preserves its revision", async () => {
+  const { store } = createTestStore();
+  for (const field of [{ checklist: [] }, { needs: [] }, { currentMethod: "method" }, { exitCriterion: "exit" }]) {
+    await assert.rejects(store.create({ sessionId: SESSION, horizon: "project", ...field }), /parentWorkspaceId/, JSON.stringify(field));
+  }
+  await store.create({ sessionId: SESSION, horizon: "project" });
+  for (const field of [
+    { setNeeds: [] }, { setDetour: { reason: "detour" } }, { currentMethod: "method" }, { exitCriterion: "exit" },
+    ...(["add", "activate", "reopen"] as const).map(op => ({ checklistOps: [{ op, id: "chk_1", text: "new" }] })),
+  ]) {
+    await assert.rejects(store.update(updateOf(1, "op_bad", field)), /parentWorkspaceId/, JSON.stringify(field));
+  }
+  assert.equal((await store.getActive(SESSION))?.revision, 1);
+});
+
+test("stage checklist budget applies to the final unfinished count", async () => {
+  const { store } = createTestStore({ limits: { maxStageChecklistItems: 1 } });
+  await assert.rejects(store.create({ sessionId: SESSION, horizon: "stage", checklist: ["A", "B"] }), /context__agenda/);
+  const stage = await store.create({ sessionId: SESSION, horizon: "stage", checklist: ["A"] });
+  const update = (ops: Parameters<typeof store.update>[0]["checklistOps"]) =>
+    store.update({ ...updateOf(1, "op_stage"), workspaceId: stage.workspaceId, checklistOps: ops! });
+  await assert.rejects(update([{ op: "add", text: "B" }]), /context__agenda/);
+  const result = await update([{ op: "add", text: "B" }, { op: "mark_done", id: "chk_1" }]);
+  assert.deepEqual(result.checklist?.map(item => item.status), ["done", "pending"]);
+});
+
+test("legacy project records remain readable and accept cleanup in place", async () => {
+  const { store, persistence } = createTestStore();
+  const stage = await store.create({ sessionId: SESSION, checklist: ["one", "two"], currentMethod: "original",
+    needs: [{ resource: "supply", quantity: 2 }], switchKind: "blocked" });
+  const legacy = { ...stage, horizon: "project" as const, detour: { reason: "pause", startedAt: 1 } };
+  await persistence.save(SESSION, { formatVersion: 1, workspace: legacy, operations: [] });
+  assert.deepEqual(await store.get(SESSION, stage.workspaceId), legacy);
+  const updated = await store.update(updateOf(1, "cleanup", {
+    checklistOps: [{ op: "mark_done", id: "chk_1" }, { op: "drop", id: "chk_2" }],
+    revisionReason: "clean up", clearDetour: true, summary: "cleaned", goal: "long term",
+    milestoneOps: [{ op: "add", title: "phase" }], addFindings: [{ statement: "fact", kind: "extracted" }],
+    addConstraints: [{ text: "limit" }], addUncertainties: ["unknown"], addConflicts: ["conflict"], addPendingQueries: ["query"],
+    addAnchors: [{ label: "site", location: "point" }],
+  }));
+  assert.deepEqual(updated.checklist?.map(item => item.status), ["done", "dropped"]);
+  assert.equal(updated.currentMethod, "original");
+  assert.equal(updated.detour, undefined);
+  assert.equal(updated.milestones?.[0].title, "phase");
+  const cleaned = await store.update(updateOf(2, "remove", { removeAnchorIds: ["anc_1"] }));
+  assert.equal(cleaned.anchors?.length ?? 0, 0);
+});
+
+test("stage ties persist through update, summary and close receipt", async () => {
+  const { store, limits } = createTestStore();
+  const [tool] = createWorkspaceTools({ store, limits });
+  const call = (args: Record<string, unknown>, id: string) => tool.handler(args, { ...testContext(), sessionId: SESSION, toolCallId: id });
+  const properties = tool.parameters.properties as Record<string, { maxLength?: number }>;
+  for (const key of ["parentMilestoneId", "agendaItemId"]) {
+    assert.equal(properties[key].maxLength, 80, key);
+    for (const bad of ["", " ", "x".repeat(81), 10]) {
+      assert.equal((await call({ operation: "create", horizon: "stage", [key]: bad }, "bad")).metadata?.errorCode, "invalid_request", key);
+    }
+  }
+  const created = await call({ operation: "create", horizon: "stage", parentMilestoneId: "ms_1", agendaItemId: "ag_2" }, "create");
+  const { workspaceId } = JSON.parse(created.content);
+  assert.equal(JSON.parse(created.content).agendaItemId, "ag_2");
+  const changed = await call({ operation: "update", workspaceId, expectedRevision: 1, parentMilestoneId: "ms_4", agendaItemId: "ag_1" }, "link");
+  assert.equal(changed.status, "completed", changed.content);
+  const [summary] = await store.list(SESSION);
+  assert.equal(summary.parentMilestoneId, "ms_4");
+  assert.equal(summary.agendaItemId, "ag_1");
+  const result = await call({ operation: "close", workspaceId, expectedRevision: 2 }, "close");
+  assert.equal(JSON.parse(result.content).agendaItemId, "ag_1");
+});
+
+test("default stage capacity and link lengths apply through store writes", async () => {
+  for (const maxStageChecklistItems of [0, -1, 1.5]) assert.throws(() => createTestStore({ limits: { maxStageChecklistItems } }), /positive integer/);
+  const { store } = createTestStore();
+  const stage = await store.create({ sessionId: SESSION, horizon: "stage",
+    checklist: Array.from({ length: 8 }, (_, i) => String(i)), agendaItemId: "a".repeat(80) });
+  for (const invalid of [{ agendaItemId: " " }, { parentMilestoneId: "m".repeat(81) }, { checklistOps: [{ op: "add" as const, text: "9" }] }]) {
+    await assert.rejects(store.update({ ...updateOf(1, "invalid", invalid), workspaceId: stage.workspaceId }), { code: "invalid_request" });
+  }
+});

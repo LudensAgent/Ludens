@@ -503,7 +503,7 @@ test("mark_done retains declared supply targets separately from completion evide
 test("workspace tools declare session side effects and no permissions", () => {
   const { tool } = toolOf();
   assert.equal(tool.name, "context__workspace");
-  assert.match(tool.description, /current-stage objective or project/);
+  assert.match(tool.description, /long-horizon project milestones.*bounded execution stage/);
   const properties = tool.parameters.properties as Record<
     string,
     { description?: string }

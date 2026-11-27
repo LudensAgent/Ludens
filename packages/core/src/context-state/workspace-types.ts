@@ -177,6 +177,8 @@ export interface WorkingContext {
   taskRef?: string;
   horizon?: WorkingContextHorizon;
   parentWorkspaceId?: string;
+  parentMilestoneId?: string;
+  agendaItemId?: string;
   lifecycle: WorkingContextLifecycle;
   summary: string;
   summaryRevision?: number;
@@ -225,6 +227,8 @@ export interface WorkingContextSummary {
   taskRef?: string;
   horizon?: WorkingContextHorizon;
   parentWorkspaceId?: string;
+  parentMilestoneId?: string;
+  agendaItemId?: string;
   goal?: string;
   exitCriterion?: string;
   resumeWorkspaceId?: string;
@@ -254,6 +258,8 @@ export interface CreateWorkingContextInput {
   taskRef?: string;
   horizon?: WorkingContextHorizon;
   parentWorkspaceId?: string;
+  parentMilestoneId?: string;
+  agendaItemId?: string;
   summary?: string;
   goal?: string;
   exitCriterion?: string;
@@ -287,6 +293,8 @@ export interface UpdateWorkingContextInput {
   summary?: string;
   lifecycle?: "open" | "suspended";
   parentWorkspaceId?: string | null;
+  parentMilestoneId?: string;
+  agendaItemId?: string;
   goal?: string;
   exitCriterion?: string;
   switchKind?: WorkingContextSwitchKind;
@@ -397,6 +405,7 @@ export interface WorkingContextStore {
 
 export interface WorkingContextLimits {
   maxWorkspacesPerSession: number;
+  maxStageChecklistItems?: number;
   maxSuspendedStages?: number;
   maxFindings: number;
   maxConstraints: number;
@@ -420,6 +429,7 @@ export interface WorkingContextLimits {
 
 export const DEFAULT_WORKING_CONTEXT_LIMITS: WorkingContextLimits = {
   maxWorkspacesPerSession: 32,
+  maxStageChecklistItems: 8,
   maxSuspendedStages: 3,
   maxFindings: 64,
   maxConstraints: 32,

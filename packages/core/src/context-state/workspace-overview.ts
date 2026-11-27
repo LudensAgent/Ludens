@@ -1,3 +1,4 @@
+import { DEFAULT_AGENDA_LIMITS, type AgendaItemSummary } from "@ludens/core/context-state/agenda-types.ts";
 import type { ContextFocus } from "@ludens/core/context/types.ts";
 import type { SessionId } from "@ludens/core/protocol/ids.ts";
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
@@ -83,6 +84,10 @@ function truncateOverviewText(text: string, maxChars: number): string {
  * online duration; never creates goals, tasks, or strategies.
  */
 export interface WorkspaceRuntimeFacts {
+  readonly affectSummary?: string;
+  readonly openAgendas?: readonly AgendaItemSummary[];
+  readonly maxOpenAgendas?: number;
+  readonly openAgendaCount?: number;
   /** Observed carried quantities from the adapter's inventory field. */
   readonly assetCounts?: ReadonlyMap<string, number>;
   /** Fresh adapter-reported carried quantities, with their report provenance preserved. */
@@ -459,8 +464,9 @@ export function renderWorkingContextOverview(
       ? ""
       : `, parent ${workspace.parentWorkspaceId}`;
   lines.push(
-    `Workspace ${workspace.workspaceId} (revision ${workspace.revision}, ${workspace.lifecycle}${horizonTag}${parentTag})`
+    `Workspace ${workspace.workspaceId} (revision ${workspace.revision}, ${workspace.lifecycle}${horizonTag}${parentTag}${workspace.parentMilestoneId ? `, milestone ${workspace.parentMilestoneId}` : ""})`
   );
+  if (runtimeFacts?.affectSummary?.trim()) lines.push(`Affect: ${truncateOverviewText(runtimeFacts.affectSummary.trim().replace(/\s+/g, " "), MAX_OVERVIEW_LINE_CHARS)}`);
   const checklist = workspace.checklist ?? [];
   const checklistComplete = workspace.lifecycle === "open" && workspace.horizon !== "project" &&
     checklist.length > 0 && checklist.every((item) => item.status === "done" || item.status === "dropped");
@@ -513,7 +519,9 @@ export function renderWorkingContextOverview(
       : `${stageRuns} ${stageRuns === 1 ? "run" : "runs"} with tool activity`;
     lines.push(`Stage duration fact: ${[duration, runs].filter(Boolean).join(" across ")} in this workspace.`);
   }
-  if (workspace.lifecycle === "open") {
+  if (workspace.lifecycle === "open" && workspace.horizon === "project") {
+    lines.push(`Stage scope fact: active workspace is a long-horizon project. Create a bounded horizon:"stage" workspace for the active phase linked via parentWorkspaceId:"${workspace.workspaceId}". This project remains pinned as the header.`);
+  } else if (workspace.lifecycle === "open") {
     const openMilestones = (workspace.milestones ?? []).filter(
       (item) => item.status !== "dropped" && item.status !== "done"
     );
@@ -522,9 +530,7 @@ export function renderWorkingContextOverview(
     );
     if (openMilestones.length >= 2 && activeChecklist.length >= 3) {
       lines.push(
-        workspace.horizon === "project"
-          ? `Planning scope fact: active workspace is a multi-milestone project (${openMilestones.length} open milestones, ${activeChecklist.length} unfinished checklist items); if focusing on one near-term milestone, a bounded horizon:"stage" workspace can be linked via parentWorkspaceId:"${workspace.workspaceId}" while keeping this project pinned as the long-horizon header.`
-          : `Planning scope fact: this single workspace (horizon:"${workspace.horizon ?? "unspecified"}") holds ${openMilestones.length} open milestones and ${activeChecklist.length} unfinished checklist items. Multi-stage initiatives can keep a horizon:"project" parent header with bounded horizon:"stage" children, needs budgets, and anchors.`
+        `Planning scope fact: this single workspace (horizon:"${workspace.horizon ?? "unspecified"}") holds ${openMilestones.length} open milestones and ${activeChecklist.length} unfinished checklist items. Multi-stage initiatives can keep a horizon:"project" parent header with bounded horizon:"stage" children, needs budgets, and anchors.`
       );
     }
   }
@@ -849,6 +855,15 @@ export function renderWorkingContextOverview(
           ? ` (${suspended.checklistDone ?? 0}/${suspended.checklistTotal} done)`
           : "";
       lines.push(`- ${suspended.workspaceId}: ${label}${progress}`);
+    }
+  }
+  if (runtimeFacts?.openAgendas?.length) {
+    const agendas = runtimeFacts.openAgendas;
+    lines.push(`Next-stage agenda (open ${runtimeFacts.openAgendaCount ?? agendas.length}/${runtimeFacts.maxOpenAgendas ?? DEFAULT_AGENDA_LIMITS.maxOpenItems}):`);
+    for (const item of [...agendas].sort((a, b) => Number(b.horizon === "soon") - Number(a.horizon === "soon")).slice(0, 6)) {
+      const text = truncateOverviewText(item.text.replace(/\s+/g, " "), 100);
+      const note = item.note ? ` (note: ${truncateOverviewText(item.note.replace(/\s+/g, " "), 60)})` : "";
+      lines.push(`- ${item.id} [${item.kind}, ${item.horizon}]: ${text}${note}`);
     }
   }
   lines.push(
