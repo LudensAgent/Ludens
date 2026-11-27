@@ -605,11 +605,14 @@ interface SessionState {
   detectors: LearningDetector[];
   loading: Promise<void> | undefined;
   dirty: boolean;
+  persistTimer?: NodeJS.Timeout;
 }
 
 export interface LearningSignalHubOptions {
   readonly clock?: () => number;
   readonly store?: LearningOpportunityStore;
+  /** Detector-only observe write delay, default 0. Flush pending saves before closing. */
+  readonly persistDebounceMs?: number;
   readonly limits?: Partial<LearningHubLimits>;
   readonly generateId?: (prefix: string) => string;
   /** Reports a detector failure without stopping other detectors. */
@@ -649,6 +652,8 @@ export interface LearningSignalHub {
     fact: LearningFact
   ): Promise<readonly LearningOpportunity[]>;
   tick(sessionKey: string): Promise<readonly LearningOpportunity[]>;
+  /** Persists pending changes for one Session or all Sessions known to this hub. */
+  flush(sessionKey?: string): Promise<void>;
   /** Marks the Session online/offline; offline spans are not counted. */
   setOnline(sessionKey: string, online: boolean, at?: number): Promise<void>;
   /** Passive opportunities ready for the next Run tail. */
@@ -923,6 +928,14 @@ function validateOptions(options: LearningSignalHubOptions): void {
   if (options.onDetectorError !== undefined && typeof options.onDetectorError !== "function") {
     invalid("onDetectorError must be a function");
   }
+  if (
+    options.persistDebounceMs !== undefined &&
+    (!Number.isInteger(options.persistDebounceMs) ||
+      options.persistDebounceMs < 0 ||
+      options.persistDebounceMs > 2_147_483_647)
+  ) {
+    invalid("persistDebounceMs must be an integer between 0 and 2147483647");
+  }
   if (options.skillUsage !== undefined && typeof options.skillUsage !== "function") {
     invalid("skillUsage must be a function");
   }
@@ -985,6 +998,7 @@ export function createLearningSignalHub(
   validateOptions(options);
   const clock = options.clock ?? Date.now;
   const store = options.store ?? createInMemoryLearningOpportunityStore();
+  const persistDebounceMs = options.persistDebounceMs ?? 0;
   const limits: LearningHubLimits = {
     ...DEFAULT_LEARNING_HUB_LIMITS,
     ...(options.limits ?? {}),
@@ -1179,6 +1193,8 @@ export function createLearningSignalHub(
     sessionKey: string,
     state: SessionState
   ): Promise<void> => {
+    clearTimeout(state.persistTimer);
+    state.persistTimer = undefined;
     evict(state);
     const detectorState: Record<string, unknown> = {};
     for (const detector of state.detectors) {
@@ -1594,16 +1610,37 @@ export function createLearningSignalHub(
         ) {
           state.dirty = true;
         }
-        // Coalesce burst disk writes across queued operations while keeping
-        // single awaited calls and newly-created signals immediately durable.
-        if (
-          state.dirty &&
-          (touched.length > 0 || !hasQueuedFollowup(sessionKey))
-        ) {
+        if (touched.length > 0) {
+          await save(sessionKey, state);
+        } else if (state.dirty && persistDebounceMs > 0) {
+          if (state.persistTimer === undefined) {
+            // Keep the first deadline so a steady stream of observations still saves.
+            const timer = setTimeout(() => {
+              void serialize(sessionKey, async () => {
+                if (state.persistTimer === timer) await save(sessionKey, state);
+              }).catch((error: unknown) => {
+                // A failed save leaves the Session dirty for the next save or flush.
+                const message = error instanceof Error ? error.message : String(error);
+                process.emitWarning(`Could not persist learning signals for ${sessionKey}: ${message}`);
+              });
+            }, persistDebounceMs).unref();
+            state.persistTimer = timer;
+          }
+        } else if (state.dirty && !hasQueuedFollowup(sessionKey)) {
           await save(sessionKey, state);
         }
         return touched;
       });
+    },
+
+    async flush(sessionKey) {
+      const keys = sessionKey === undefined
+        ? new Set([...sessions.keys(), ...queues.keys()])
+        : [assertSafePathSegment(sessionKey, "sessionKey")];
+      await Promise.all(Array.from(keys, (key) => serialize(key, async () => {
+        const state = sessions.get(key);
+        if (state?.dirty) await save(key, state);
+      })));
     },
 
     async tick(sessionKey) {
