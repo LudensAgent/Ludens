@@ -1251,3 +1251,226 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
     (err: unknown) => err instanceof ExtensionError && err.code === "resource_access_denied",
   );
 });
+
+test("spatial queries read thin supplementary elevation slices for out-of-window or truncated deep layers and report unobserved slices honestly", async () => {
+  const scope = { ...SCOPE, representation: "voxel-3d" } as const;
+  const surfaceTarget: Extract<SpatialReadTarget, { kind: "metric-window" }> = {
+    kind: "metric-window",
+    bounds: {
+      kind: "bounds-3d",
+      frameRef: FRAME_REF,
+      min: [-165, 6, -118],
+      max: [-36, 166, 11],
+    },
+  };
+  const service = createResourceService({
+    access: TEST_ACCESS,
+    view: () => resourceView([]),
+  });
+
+  const defaultPrimaryElements: readonly SpatialElementFact[] = [
+    { partitionId: "p-top", coordinates: [-101, 83, -54], state: "empty" },
+  ];
+  const cases: readonly {
+    readonly label: string;
+    readonly primaryTruncated: boolean;
+    readonly query: string;
+    readonly primaryElements?: readonly SpatialElementFact[];
+    readonly sliceElements: readonly SpatialElementFact[];
+    readonly sliceComplete: boolean;
+    readonly sliceTruncated?: boolean;
+    readonly expectedTruncated?: boolean;
+    readonly expectedTargets: readonly (readonly number[])[];
+    readonly expectedSlice: string;
+  }[] = [
+    {
+      label: "out-of-window deep query fetches clamped thin slice and reports open tunnel coords",
+      primaryTruncated: true,
+      query: "deepest mine y=-61 y=-58 deepslate tunnel",
+      sliceElements: [
+        { partitionId: "p-deep", coordinates: [-126, -61, -116], state: "empty" as const },
+        { partitionId: "p-deep", coordinates: [-127, -61, -117], state: "empty" as const },
+        { partitionId: "p-deep", coordinates: [-127, -58, -101], state: "empty" as const },
+        { partitionId: "p-deep", coordinates: [-127, -58, -100], state: "occupied" as const, material: "deepslate" },
+      ],
+      sliceComplete: false,
+      expectedTargets: [[-165, 6, -118, -36, 166, 11], [-165, -61, -118, -36, -58, 11]],
+      expectedSlice:
+        "requested elevation slice (-61,-58): y=-61: open=2 x=-127..-126 z=-117..-116; y=-58: open=1 x=-127..-127 z=-101..-101 | occupied: deepslate(1) | nearest: (-126,-61,-116); (-127,-58,-101)",
+    },
+    {
+      label: "in-window truncated query missing deep layer fetches slice with clamped x/z filter",
+      primaryTruncated: true,
+      query: "tunnel y=12 x=-120..-80 z=-90..-40",
+      sliceElements: [
+        { partitionId: "p-mid", coordinates: [-100, 12, -60], state: "empty" as const },
+      ],
+      sliceComplete: false,
+      expectedTargets: [[-165, 6, -118, -36, 166, 11], [-120, 12, -90, -80, 12, -40]],
+      expectedSlice:
+        "requested elevation slice (12): filter x=-120..-80 z=-90..-40 (open=matched/layer) | y=12: open=1/1 | nearest: (-100,12,-60)",
+    },
+    {
+      label: "unobserved vs solid-rock elevation slices are distinguished without false open=0",
+      primaryTruncated: false,
+      query: "y=-63 y=-60",
+      primaryElements: [{ partitionId: "p-top", coordinates: [-101, 83, -54], state: "empty" as const }],
+      sliceElements: [
+        { partitionId: "p-deep", coordinates: [-100, -60, -54], state: "occupied" as const, material: "deepslate" },
+      ],
+      sliceComplete: false,
+      sliceTruncated: false,
+      expectedTruncated: false,
+      expectedTargets: [[-165, 6, -118, -36, 166, 11], [-165, -63, -118, -36, -60, 11]],
+      expectedSlice:
+        "requested elevation slice (-63,-60): y=-63: unobserved; y=-60: open=0 | occupied: deepslate(1)",
+    },
+    {
+      label: "complete empty slice reports open=0, unknown primary does not shadow observed slice, and distant bands cap at 2",
+      primaryTruncated: true,
+      query: "y=-61 y=-40 y=-20",
+      primaryElements: [
+        { partitionId: "p-unk", coordinates: [-100, 12, -54], state: "unknown" as const },
+        { partitionId: "p-out", coordinates: [-40, 12, -54], state: "occupied" as const, material: "stone" },
+      ],
+      sliceElements: [
+        { partitionId: "p-s1", coordinates: [-100, -40, -54], state: "empty" as const },
+      ],
+      sliceComplete: true,
+      sliceTruncated: true,
+      expectedTruncated: true,
+      expectedTargets: [
+        [-165, 6, -118, -36, 166, 11],
+        [-165, -61, -118, -36, -61, 11],
+        [-165, -40, -118, -36, -40, 11],
+      ],
+      expectedSlice:
+        "requested elevation slice (-61,-40,-20): y=-61: open=0; y=-40: open=1 x=-100..-100 z=-54..-54; y=-20: unobserved | nearest: (-100,-40,-54)",
+    },
+    {
+      label: "filtered truncated sub-box fetches slice when primary only observed outside box, and out-of-window x filter skips slice read",
+      primaryTruncated: true,
+      query: "y=12 x=500..600",
+      primaryElements: [
+        { partitionId: "p-out", coordinates: [-40, 12, -54], state: "occupied" as const, material: "stone" },
+      ],
+      sliceElements: [],
+      sliceComplete: false,
+      sliceTruncated: false,
+      expectedTruncated: true,
+      expectedTargets: [[-165, 6, -118, -36, 166, 11]],
+      expectedSlice:
+        "requested elevation slice (12): filter x=500..600 (open=matched/layer) | y=12: unobserved",
+    },
+    {
+      label: "unknown primary cell at same coordinates does not shadow supplementary observed empty cell",
+      primaryTruncated: true,
+      query: "y=12 x=-110..-90",
+      primaryElements: [
+        { partitionId: "p-unk", coordinates: [-100, 12, -54], state: "unknown" as const },
+        { partitionId: "p-out", coordinates: [-40, 12, -54], state: "occupied" as const, material: "stone" },
+      ],
+      sliceElements: [
+        { partitionId: "p-obs", coordinates: [-100, 12, -54], state: "empty" as const },
+      ],
+      sliceComplete: false,
+      sliceTruncated: false,
+      expectedTruncated: true,
+      expectedTargets: [[-165, 6, -118, -36, 166, 11], [-110, 12, -118, -90, 12, 11]],
+      expectedSlice:
+        "requested elevation slice (12): filter x=-110..-90 (open=matched/layer) | y=12: open=1/1 | nearest: (-100,12,-54)",
+    },
+  ];
+  for (const tc of cases) {
+    const readTargets: number[][] = [];
+    const provider = createSpatialResourceProvider({
+      provider: fakeProvider(resultFor({ scope, projection: { ...PROJECTION, scope } })),
+      scope,
+      resourceScope: RESOURCE_SCOPE,
+      target: surfaceTarget,
+      facts: {
+        async readWindow({ target }) {
+          if (target.kind === "metric-window" && target.bounds.kind === "bounds-3d") {
+            readTargets.push([...target.bounds.min, ...target.bounds.max]);
+          }
+          const isPrimary = readTargets.length === 1;
+          const primaryElements = tc.primaryElements ?? defaultPrimaryElements;
+          return {
+            snapshot: {
+              scope,
+              revision: "r1",
+              sourceEpoch: "epoch-1",
+              elements: isPrimary ? primaryElements : tc.sliceElements,
+              partitions: [],
+              interfaces: [],
+              coverage: { ...PROJECTION.coverage, complete: isPrimary ? false : tc.sliceComplete },
+              truncated: isPrimary ? tc.primaryTruncated : (tc.sliceTruncated ?? false),
+            },
+            diagnostics: DIAGNOSTICS,
+          };
+        },
+      },
+      limits: SPATIAL_DEFAULT_LIMITS,
+    });
+    const res = await provider.query({ query: tc.query, limit: 4 }, service.createCallContext());
+    const lines = res.entries[0]!.content.split("\n");
+    const slice = lines.find((line) => line.startsWith("requested elevation slice")) ?? "";
+    assert.deepEqual(readTargets, tc.expectedTargets, tc.label);
+    assert.equal(slice, tc.expectedSlice, tc.label);
+    if (tc.expectedTruncated !== undefined) {
+      assert.equal(res.truncated, tc.expectedTruncated, `${tc.label}: truncated`);
+    }
+  }
+
+  // Supplementary slice transient error preserves primary summaries; permission_denied rejects.
+  for (const mode of ["transient", "denied"] as const) {
+    let calls = 0;
+    const provider = createSpatialResourceProvider({
+      provider: fakeProvider(resultFor({ scope, projection: { ...PROJECTION, scope } })),
+      scope,
+      resourceScope: RESOURCE_SCOPE,
+      target: surfaceTarget,
+      facts: {
+        async readWindow() {
+          calls += 1;
+          if (calls > 1) {
+            if (mode === "denied") {
+              throw new DomainProviderError("permission_denied", "slice forbidden");
+            }
+            throw new Error("slice read failed");
+          }
+          return {
+            snapshot: {
+              scope,
+              revision: "r1",
+              sourceEpoch: "epoch-1",
+              elements: [
+                { partitionId: "p-top", coordinates: [-101, 70, -54], state: "occupied" as const, material: "grass_block" },
+                { partitionId: "p-top", coordinates: [-101, 71, -54], state: "empty" as const },
+              ],
+              partitions: [],
+              interfaces: [],
+              coverage: { ...PROJECTION.coverage, complete: false },
+              truncated: false,
+            },
+            diagnostics: DIAGNOSTICS,
+          };
+        },
+      },
+      limits: SPATIAL_DEFAULT_LIMITS,
+    });
+    if (mode === "denied") {
+      await assert.rejects(
+        () => provider.query({ query: "y=-60", limit: 4 }, service.createCallContext()),
+        (err: unknown) => err instanceof ExtensionError && err.code === "resource_access_denied",
+      );
+    } else {
+      const res = await provider.query({ query: "y=-60", limit: 4 }, service.createCallContext());
+      assert.equal(res.completeness, "partial");
+      assert.ok(res.issues.some((i) => i.code === "spatial.facts_read_failed"));
+      assert.match(res.entries[0]!.content, /observed open space \(empty cells=1\)/);
+      assert.match(res.entries[0]!.content, /grass_block/);
+      assert.match(res.entries[0]!.content, /requested elevation slice \(-60\): y=-60: unobserved/);
+    }
+  }
+});
