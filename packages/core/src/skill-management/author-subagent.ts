@@ -802,6 +802,21 @@ export function createSkillAuthorSubagent(
     ];
     const tools = buildSubagentTools();
 
+    const appendTurnNotice = (idSuffix: string, notice: string) => {
+      const last = messages.at(-1);
+      if (last?.role === "tool") {
+        // Starting a new user turn would drop prior tool-call reasoning from the DeepSeek request.
+        messages[messages.length - 1] = { ...last, content: `${last.content}\n\n${notice}` };
+      } else {
+        messages.push({
+          id: `msg_usr_${job.jobId}_${idSuffix}`,
+          role: "user",
+          content: notice,
+          createdAt: clock(),
+        });
+      }
+    };
+
     const finishJob = async (
       patch: Partial<SkillAuthorJobRecord> & {
         readonly status: SkillAuthorJobStatus;
@@ -1260,24 +1275,18 @@ export function createSkillAuthorSubagent(
 
         if (canRecoverLength && incomplete) {
           lengthRetries += 1;
-          messages.push({
-            id: `msg_usr_${job.jobId}_len_${lengthRetries}`,
-            role: "user",
-            content: "The output token limit was reached. Keep reasoning under 1,500 tokens and emit compact code in a complete tool call. Retry only the incomplete call.",
-            createdAt: clock(),
-          });
+          appendTurnNotice(
+            `len_${lengthRetries}`,
+            "The output token limit was reached. Keep reasoning under 1,500 tokens and emit compact code in a complete tool call. Retry only the incomplete call.",
+          );
         }
         if (maxModelCalls >= 2 && modelCalls === maxModelCalls - 1) {
-          messages.push({
-            id: `msg_usr_${job.jobId}_budget_final`,
-            role: "user",
-            content:
-              candidateRef !== undefined &&
-              isPassingValidationStatus(validationStatus)
-                ? `Budget notice: 1 model call remaining. You already have a validated candidate (${candidateRef.namespace}/${candidateRef.skillId}@${candidateRef.version}). Call author__finish(status: 'completed', ...) now.`
-                : "Budget notice: 1 model call remaining. Call author__finish now (status: 'completed' only if you have a validated candidate, otherwise 'cannot_complete' with factual blockers).",
-            createdAt: clock(),
-          });
+          appendTurnNotice(
+            "budget_final",
+            candidateRef !== undefined && isPassingValidationStatus(validationStatus)
+              ? `Budget notice: 1 model call remaining. You already have a validated candidate (${candidateRef.namespace}/${candidateRef.skillId}@${candidateRef.version}). Call author__finish(status: 'completed', ...) now.`
+              : "Budget notice: 1 model call remaining. Call author__finish now (status: 'completed' only if you have a validated candidate, otherwise 'cannot_complete' with factual blockers).",
+          );
         }
       }
 
