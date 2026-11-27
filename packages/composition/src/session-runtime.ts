@@ -124,6 +124,7 @@ import {
   createFocusAlignmentTracker,
   createSkillExecutionPort,
   createSkillExecutionTools,
+  SKILL_EXECUTE_TOOL_NAME,
 } from "@ludens/core/skill-execution";
 import { errorMessage, type SessionId } from "@ludens/core/protocol";
 import type { GameSignal, WakeupRateLimitOptions } from "@ludens/core/events";
@@ -529,6 +530,9 @@ const BOUNDED_BUDGET_STOP_REASONS = new Set([
   "maxVerifications",
 ]);
 const AMBIGUOUS_SKILL_KEY = Symbol("ambiguous_skill_key");
+const MAX_TRACKED_EXECUTIONS = 64;
+// The execution tool renders the first 500 characters of the snapshot summary.
+const TRIAL_SUMMARY_CHARS = 500;
 
 function skillRefIdentityKey(ref: SkillRef): string {
   return `${ref.namespace}/${ref.skillId}@${ref.version}#${ref.contentHash}`;
@@ -998,6 +1002,8 @@ export async function createSessionRuntime(
     string,
     { readonly skillId: string; readonly targetKey?: string }
   >();
+  // The L4 observer consumes repetition metadata independently of P6 completion delivery.
+  const trialRoots = new Map<string, SkillRef>();
   let runningSkill: { executionId: string; skillLabel: string } | undefined;
   const recordedMetricExecutions = new Map<string, "terminal" | "unknown">();
   const queuedExecSource = new Map<
@@ -1483,7 +1489,7 @@ export async function createSessionRuntime(
     executionId: string,
     meta: { readonly skillId: string; readonly targetKey?: string }
   ): void => {
-    if (activeExecMeta.size >= 64) {
+    if (activeExecMeta.size >= MAX_TRACKED_EXECUTIONS) {
       const oldest = activeExecMeta.keys().next().value;
       if (oldest !== undefined) activeExecMeta.delete(oldest);
     }
@@ -1551,6 +1557,31 @@ export async function createSessionRuntime(
       repetitionDetected: repetitionTracker.signal(at) !== undefined,
     });
   };
+  const withTrialHint = async <T extends { executionId: string; summary: string }>(
+    terminal: T,
+    ref: SkillRef
+  ) => {
+    // Publication or revision may have changed the exact candidate during the trial.
+    const view = await input.stores.registry.getExact(ref, skills.readerContext).catch(() => null);
+    if (
+      view === null || view.releases.length > 0 ||
+      view.lifecycle.filter((entry) => entry.objectType === "candidate").at(-1)?.toStatus !== "open"
+    ) {
+      return terminal;
+    }
+    const id = JSON.stringify(terminal.executionId);
+    const call = `skill__manage({ op: "promote_after_trial", payload: { ref: ${JSON.stringify(ref)}, executionId: ${id} } })`;
+    const hint = [
+      `Candidate trial completed for ${ref.skillId}@${ref.version}. To promote it to an active release, call ${call}.`,
+      `To promote this completed candidate, call ${call}.`,
+    ].find((text) => text.length <= TRIAL_SUMMARY_CHARS) ??
+      `Candidate trial completed. To promote it to an active release, call skill__manage with op "promote_after_trial", the root SkillRef from skill__result, and executionId ${id}.`;
+    const detail = terminal.summary.replaceAll(hint, "").trimEnd();
+    const available = TRIAL_SUMMARY_CHARS - hint.length - 1;
+    if (available <= 0 || detail.length === 0) return { ...terminal, summary: hint };
+    const prefix = detail.length <= available ? detail : `${detail.slice(0, available - 1).trimEnd()}…`;
+    return { ...terminal, summary: `${prefix} ${hint}` };
+  };
   const executionPort: typeof rawExecutionPort = {
     binding: rawExecutionPort.binding,
     async start(request, signal) {
@@ -1559,6 +1590,18 @@ export async function createSessionRuntime(
         idempotencyKey: request.idempotencyKey,
       });
       const material = await input.stores.materialStore.get(materialRef);
+      const derivedRoot = request.capability === SKILL_EXECUTE_TOOL_NAME
+        ? material?.description.nodes.find((node) =>
+            node.kind === "derived" && skillRefIdentityKey(node.ref) === skillRefIdentityKey(material.description.root)
+          )?.ref
+        : undefined;
+      if (derivedRoot !== undefined) {
+        if (trialRoots.size >= MAX_TRACKED_EXECUTIONS) {
+          const oldest = trialRoots.keys().next().value;
+          if (oldest !== undefined) trialRoots.delete(oldest);
+        }
+        trialRoots.set(request.executionId, derivedRoot);
+      }
       const targetKey =
         material === null
           ? undefined
@@ -1578,11 +1621,13 @@ export async function createSessionRuntime(
         reply = await rawExecutionPort.start(request, signal);
       } catch (error) {
         activeExecMeta.delete(request.executionId);
+        trialRoots.delete(request.executionId);
         discardRunActionSample(request.executionId);
         throw error;
       }
       if (reply.kind === "rejected") {
         activeExecMeta.delete(request.executionId);
+        trialRoots.delete(request.executionId);
         discardRunActionSample(request.executionId);
         if (
           input.skillMetrics !== undefined &&
@@ -1617,23 +1662,41 @@ export async function createSessionRuntime(
         reply.snapshot.status === "unknown"
       ) {
         recordTerminalExecution(request.executionId);
+        if (reply.snapshot.status === "completed" && derivedRoot !== undefined) {
+          reply = { ...reply, snapshot: await withTrialHint(reply.snapshot, derivedRoot) };
+        }
+        trialRoots.delete(request.executionId);
       }
       return reply;
     },
     async getStatus(executionId, signal) {
-      const reply = await rawExecutionPort.getStatus(executionId, signal);
-      if (
-        runningSkill?.executionId === executionId &&
-        (reply.kind !== "known" ||
-          (reply.snapshot.status !== "running" && reply.snapshot.status !== "queued"))
-      ) {
-        runningSkill = undefined;
+      const root = trialRoots.get(executionId);
+      let reply = await rawExecutionPort.getStatus(executionId, signal);
+      if (reply.kind === "known" && (reply.snapshot.status === "running" || reply.snapshot.status === "queued")) {
+        return reply;
+      }
+      if (runningSkill?.executionId === executionId) runningSkill = undefined;
+      if (root !== undefined && reply.kind === "known") {
+        if (reply.snapshot.status === "completed") {
+          reply = { ...reply, snapshot: await withTrialHint(reply.snapshot, root) };
+        }
+        trialRoots.delete(executionId);
       }
       return reply;
     },
     cancel: (executionId, request, signal) =>
       rawExecutionPort.cancel(executionId, request, signal),
-    subscribe: (listener) => rawExecutionPort.subscribe(listener),
+    subscribe: (listener) => rawExecutionPort.subscribe((event) => {
+      const root = trialRoots.get(event.executionId);
+      if (root !== undefined && (event.snapshot?.status ?? event.type) === "completed") {
+        void withTrialHint(event, root).then((terminal) => {
+          listener(terminal);
+          trialRoots.delete(event.executionId);
+        });
+      } else {
+        listener(event);
+      }
+    }),
   };
 
   const bindingReadOnlyCache = new Map<string, boolean>();
@@ -1726,6 +1789,7 @@ export async function createSessionRuntime(
       event.type === "cancelled" ||
       event.status === "unknown"
     ) {
+      if (event.status !== "completed") trialRoots.delete(event.executionId);
       consumeTerminalExecMeta(
         event.executionId,
         event.status,
@@ -2891,6 +2955,7 @@ export async function createSessionRuntime(
           standingOrderListeners.clear();
           queuedResultListeners.clear();
           activeExecMeta.clear();
+          trialRoots.clear();
           if (pendingMetricReads.size > 0) {
             await Promise.allSettled([...pendingMetricReads]);
           }
@@ -2906,6 +2971,7 @@ export async function createSessionRuntime(
     stopObservations?.();
     stopExecution?.();
     activeExecMeta.clear();
+    trialRoots.clear();
     if (runtime !== undefined) {
       await runtime.shutdown().catch(() => undefined);
     }
