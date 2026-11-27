@@ -181,12 +181,10 @@ function handleSequenceNumber(handle: string): number {
 
 /**
  * Bounded runtime fact preserving recent discovered Skills and `ref: doc_...`
- * handles from this Session across context compaction. Compact parameter
- * signatures are rendered for at most `MAX_RENDERED_SIGNATURES` entries
- * (prioritizing used/published Skills first via `recentSkillMappings`), keeping
- * extra catalog-browsed handles lightweight so discovery pages do not bloat the
- * runtime tail. It excludes Skills already listed in
- * `session.skill-contracts-read` and never implies a contract was read.
+ * handles from this Session across context compaction. Used/published Skills
+ * have priority in the recall set. Within that set, discovery order determines
+ * which `MAX_RENDERED_SIGNATURES` input signatures appear. It excludes Skills
+ * already listed in `session.skill-contracts-read` and never implies a contract was read.
  */
 export function activeSkillHandlesSignal(
   handles: ToolHandleStore,
@@ -198,24 +196,20 @@ export function activeSkillHandlesSignal(
     return undefined;
   }
   const excluded = new Set(excludedRefs.map(skillRefKey));
-  const selectedMappings = handles
+  const mappings = handles
     .recentSkillMappings(limit + excluded.size, { includeUnavailable: false })
     .filter((mapping) => !excluded.has(skillRefKey(mapping.skillRef)))
-    .slice(0, limit);
-  if (selectedMappings.length === 0) {
+    .slice(0, limit)
+    .sort((left, right) =>
+      handleSequenceNumber(right.skillHandle) - handleSequenceNumber(left.skillHandle));
+  if (mappings.length === 0) {
     return undefined;
   }
   const signatureAllowedHandles = new Set(
-    selectedMappings
+    mappings
       .filter((mapping) => mapping.signature !== undefined)
       .slice(0, MAX_RENDERED_SIGNATURES)
       .map((mapping) => mapping.skillHandle),
-  );
-  // Render by discovery order so resolving an active handle keeps the summary stable.
-  const mappings = [...selectedMappings].sort(
-    (left, right) =>
-      handleSequenceNumber(right.skillHandle) -
-      handleSequenceNumber(left.skillHandle),
   );
   const readableItems: string[] = [];
   const collidedLines: string[] = [];

@@ -1713,6 +1713,7 @@ test("P7 availability reports the latest validation of open candidates", async (
     const candidate = descriptorNamed(page.items, "build");
     assert.equal(candidate.availability, availability, status);
     assert.equal(candidate.availabilityReason, reason, status);
+    assert.equal(candidate.description.startsWith("[candidate / untried"), availability === "available", status);
   }
 });
 
@@ -1755,6 +1756,7 @@ test("P7 derived availability requires live proof for the entire dependency clos
     );
   }
 
+  const trialHint = `[candidate / untried — trial via ${TOOL_NAME} then promote_after_trial] `;
   const cases = [
     {
       label: "unbound craft",
@@ -1773,12 +1775,14 @@ test("P7 derived availability requires live proof for the entire dependency clos
       name: "workshop",
       bindings: [MOVE_BINDING, CRAFT_BINDING],
       availability: "available",
+      prefix: trialHint,
     },
     {
       label: "empty live binding set",
       name: "pure",
       bindings: [],
       availability: "available",
+      prefix: trialHint,
     },
     {
       label: "omitted live binding set",
@@ -1786,11 +1790,31 @@ test("P7 derived availability requires live proof for the entire dependency clos
       bindings: undefined,
       availability: "unknown",
     },
+    {
+      label: "incompatible game version",
+      name: "workshop",
+      bindings: [MOVE_BINDING, CRAFT_BINDING],
+      availability: "unavailable",
+      gameVersion: "r9",
+    },
+    {
+      label: "recorded trial with a missing binding",
+      name: "workshop",
+      bindings: [],
+      availability: "unknown",
+      trialStatus: "tried",
+      prefix: "[candidate / trial recorded — inspect trial evidence] ",
+    },
   ] as const;
-  for (const { label, name, bindings, availability } of cases) {
+  for (const scenario of cases) {
+    const { label, name, bindings, availability } = scenario;
+    const catalog = "gameVersion" in scenario
+      ? discoveryFor(registry, agentContext, { scheme: "fixture-build", value: scenario.gameVersion })
+      : discovery;
     const service = serviceFor(
-      providerFor(discovery, {
-        candidateTrialStatus: async () => "untried",
+      providerFor(catalog, {
+        compatibility: "all",
+        candidateTrialStatus: async () => "trialStatus" in scenario ? scenario.trialStatus : "untried",
         ...(bindings === undefined ? {} : { executionBindings: bindings }),
       }),
     );
@@ -1802,11 +1826,13 @@ test("P7 derived availability requires live proof for the entire dependency clos
     assert.equal(item.availability, availability, label);
     assert.equal(
       item.availabilityReason,
-      availability === "available"
-        ? undefined
-        : "the game-version requirement matches, but no trusted execution binding proof is available in this session",
+      availability === "unknown"
+        ? "the game-version requirement matches, but no trusted execution binding proof is available in this session"
+        : undefined,
       label,
     );
+    const prefix = "prefix" in scenario ? scenario.prefix : "";
+    assert.equal(item.description, `${prefix}Harvest a mature crop near the base.`, label);
   }
 });
 
