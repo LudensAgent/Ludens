@@ -21,8 +21,10 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 
 import type { SkillRef } from "@ludens/capabilities/contracts";
+import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
 import {
   DEFAULT_RESOURCE_QUERY_LIMITS,
   type CapabilityPage,
@@ -179,8 +181,20 @@ export interface SkillAuthorSubagentOptions {
   readonly generateId?: () => string;
 }
 
+interface DerivedSkillCoverage {
+  readonly ref: SkillRef;
+  readonly status: "validated" | "active";
+  readonly summary?: string;
+  readonly dependencies: readonly SkillRef[];
+}
+
 export interface SkillAuthorSubagentHandle {
-  readonly tool: RegisteredTool;
+  readonly tool: RegisteredTool & {
+    /** Stored intent budget for composition tools that assemble a job brief. */
+    readonly maxIntentChars?: number;
+    /** Read-only session catalog for background triage. Outside the model's tool schema. */
+    readonly listDerivedSkillCoverage?: (sessionId: SessionId, signal: AbortSignal) => Promise<readonly DerivedSkillCoverage[]>;
+  };
   reconcileDisconnected(
     sessionId: string,
   ): Promise<readonly SkillAuthorJobRecord[]>;
@@ -350,6 +364,71 @@ function formatCapabilityListPage(
   return best;
 }
 
+/** Read only contracts whose identifiers occur in the delegated request. */
+async function prefetchContracts(
+  provider: CapabilityProvider,
+  job: SkillAuthorJobRecord,
+  constraints: string | undefined,
+  context: ResourceCallContext,
+): Promise<string[]> {
+  if (!provider.read) return [];
+  const prose = [...job.targetSkills, job.intent, constraints, job.desiredSkillId].join(" ");
+  const mentions = new Set([...job.targetSkills, ...(prose.match(/[\w-]+(?:[./@:#][\w-]+)*/g) ?? [])]);
+  const matches = new Map<string, { name: string; priority: number }>();
+  let cursor: string | undefined;
+  let pages = 0;
+  do {
+    pages += 1;
+    context.signal.throwIfAborted();
+    const request = { limit: 50, ...(cursor && { cursor }) };
+    const page: CapabilityPage | ResourceQueryResult = provider.list
+      ? await provider.list(request, context)
+      : await provider.search({ ...request, query: "" }, context);
+    const entries = "items" in page
+      ? page.items.filter(item => item.kind === "skill").map(item => ({
+          name: item.name, id: item.id, ref: item.skillRef, documentId: item.documentRef?.documentId,
+        }))
+      : page.entries.filter(entry => entry.type === "skill").map(entry => ({
+          name: entry.title ?? entry.id, id: entry.id, ref: undefined, documentId: entry.sourceId,
+        }));
+    for (const { name, id, ref, documentId } of entries) {
+      if (!documentId) continue;
+      const qualified = ref && `${ref.namespace}/${ref.skillId}`;
+      const versioned = ref && `${qualified}@${ref.version}`;
+      const aliases = [name, id, documentId, ref?.skillId, qualified, versioned, ref && `${ref.skillId}@${ref.version}`,
+        ref && `${versioned}#${ref.contentHash}`];
+      if (aliases.some(alias => alias && mentions.has(alias))) {
+        const target = job.targetSkills.findIndex(skill => aliases.includes(skill));
+        matches.set(documentId, { name: versioned ?? name, priority: target < 0 ? Infinity : target });
+      }
+    }
+    cursor = page.nextCursor;
+  } while (cursor && pages < 4 && (matches.size < 5 || job.targetSkills.length > 0));
+  const selected = [...matches].sort(([, left], [, right]) => left.priority - right.priority).slice(0, 5);
+  const lineBudget = Math.floor(2900 / Math.max(1, selected.length));
+  const lines = await Promise.all(selected.map(async ([documentId, { name }]) => {
+    const ref = { providerId: provider.id, documentId };
+    const [read, document] = await Promise.all([
+      provider.read!({ ref: { ...ref, section: "inputContract" }, mode: "latest" }, context).catch(() => undefined),
+      provider.read!({ ref, mode: "latest" }, context).catch(() => undefined),
+    ]);
+    if (!read?.entry.content) return;
+    const line = `${name}: ${read.entry.content}`;
+    // The Skill provider exposes output contract identity on the whole document.
+    const output = document?.entry.metadata?.outputContract;
+    const outputRef = isPlainRecord(output) && typeof output.id === "string" && typeof output.version === "string"
+      ? `\noutputContract ref: ${output.id}@${output.version}` : "";
+    if (!read.truncated && line.length <= lineBudget) {
+      return line.length + outputRef.length <= lineBudget ? line + outputRef : line;
+    }
+    const lookup = documentId.length < lineBudget / 2 ? ` documentId=${documentId}` : "";
+    const suffix = ` [partial; read inputContract${lookup}]`;
+    return boundedText(line, lineBudget - suffix.length) + suffix;
+  }));
+  const contracts = lines.filter(line => line !== undefined);
+  return contracts.length ? ["", "Pre-fetched authoritative input contracts", ...contracts] : [];
+}
+
 function failTool(code: string, message: string): ToolHandlerResult {
   return {
     status: "failed",
@@ -511,7 +590,7 @@ function buildSystemPrompt(
     "Your job is to inspect existing Skills/contracts and author, revise, merge, or review derived Skills WITHOUT blocking the parent Agent's live gameplay.",
     "Hard rules:",
     "1. You CANNOT execute game actions, publish Skills, record trials, or retire releases. Only produce and validate a candidate (or produce an analysis report for `retire_review`).",
-    "2. Before calling `skill__manage({ op: 'derive' | 'revise' })`, ALWAYS inspect the target base/derived Skills via `capability__list` and `resource__read({ documentId, section: 'inputContract' })` so every IR/JS call input matches the real contract. One unfiltered `capability__list({ limit: 50 })` returning `hasMore: false` gives the COMPLETE authorized Skill catalog — do NOT repeat keyword searches for missing capabilities once `hasMore: false` on an unfiltered list.",
+    "2. Before calling `skill__manage({ op: 'derive' | 'revise' })`, use the pre-fetched authoritative input contracts when complete. Inspect missing or partial contracts via `capability__list` and `resource__read({ documentId, section: 'inputContract' })` so every IR/JS call input matches the real contract. One unfiltered `capability__list({ limit: 50 })` returning `hasMore: false` gives the COMPLETE authorized Skill catalog — do NOT repeat keyword searches for missing capabilities once `hasMore: false` on an unfiltered list.",
     "The parent Agent observes live runtime state. If no read-only Base Skill exposes the self-state, vitals, position, or target context the intent needs, declare those values as typed caller inputs in the candidate's inputContract (using `inputSchema`).",
     "Prefer ludens.skill-js for arithmetic, filtering/sorting arrays, dynamic branching, settling waits, or read-only verification. Use ludens.skill-ir for requested IR or simple declarative compositions.",
     "JS documents contain format, schemaVersion: 1, inputSchema, outputSchema, dependencies (alias to skill), code, optional verify and limits.",
@@ -720,6 +799,10 @@ export function createSkillAuthorSubagent(
     let modelCalls = 0;
     let toolCalls = 0;
     let lengthRetries = 0;
+    const explorationLimit = maxModelCalls >= 10 && job.mode !== "retire_review"
+      ? Math.floor(maxModelCalls * 0.6) : Infinity;
+    let warnedAt: number | undefined;
+    let attemptedCandidate = false;
     let candidateRef: SkillRef | undefined;
     const artifacts = new Map<string, ReturnType<typeof extractManageFacts>>();
     let validationStatus: string | undefined;
@@ -741,14 +824,20 @@ export function createSkillAuthorSubagent(
       limits: DEFAULT_RESOURCE_QUERY_LIMITS,
     });
 
-    let existingCandidates: readonly SkillAuthorOpenCandidateSummary[] = [];
-    if (options.listOpenCandidates !== undefined) {
-      try {
-        existingCandidates = (await options.listOpenCandidates()).slice(0, 24);
-      } catch {
-        existingCandidates = [];
-      }
-    }
+    const briefSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]);
+    const interrupted = briefSignal.aborted ? Promise.resolve() : once(briefSignal, "abort");
+    const [existingCandidates, contractLines] = await Promise.all([
+      Promise.race([
+        Promise.resolve().then(() => options.listOpenCandidates?.()).then(heads => heads?.slice(0, 24) ?? []).catch(() => []),
+        interrupted.then(() => []),
+      ]),
+      Promise.race([
+        prefetchContracts(options.capabilityProvider, job, constraints, {
+          ...resourceContextFor(`skauth_prefetch_${job.jobId}`), signal: briefSignal,
+        }).catch(() => []),
+        interrupted.then(() => []),
+      ]),
+    ]);
     const existingCandidateLines =
       existingCandidates.length === 0
         ? []
@@ -778,9 +867,11 @@ export function createSkillAuthorSubagent(
         ? []
         : [`Target Skills: ${job.targetSkills.join(", ")}`]),
       ...(constraints === undefined ? [] : [`Constraints: ${constraints}`]),
+      ...contractLines,
       ...existingCandidateLines,
       "",
-      "Begin by inspecting relevant existing Skills/contracts, then perform the requested non-publishing operation and call `author__finish`.",
+      ...(options.reasoning?.enabled ? ["Keep reasoning focused on exact contract compliance and reported validation errors."] : []),
+      "Use the supplied contracts and inspect additional contracts as needed. Finish with `author__finish`.",
     ];
 
     const messages: MindMessage[] = [
@@ -802,18 +893,11 @@ export function createSkillAuthorSubagent(
     ];
     const tools = buildSubagentTools();
 
-    const appendTurnNotice = (idSuffix: string, notice: string) => {
+    const appendTurnNotice = (notice: string) => {
       const last = messages.at(-1);
       if (last?.role === "tool") {
         // Starting a new user turn would drop prior tool-call reasoning from the DeepSeek request.
         messages[messages.length - 1] = { ...last, content: `${last.content}\n\n${notice}` };
-      } else {
-        messages.push({
-          id: `msg_usr_${job.jobId}_${idSuffix}`,
-          role: "user",
-          content: notice,
-          createdAt: clock(),
-        });
       }
     };
 
@@ -909,20 +993,15 @@ export function createSkillAuthorSubagent(
         );
 
         const assistantCalls = response.toolCalls ?? [];
-        let assistantContent = response.content ?? "";
-        if (assistantCalls.length === 0 && assistantContent.trim() === "") {
-          assistantContent = response.finishReason === "length"
-            ? "[output truncated at maxOutputTokens before emitting a tool call]"
-            : "[empty assistant response]";
-        }
-        messages.push({
+        // Retry a truncated, tool-less response against the same cached transcript.
+        if (assistantCalls.length > 0) messages.push({
           id: `msg_ast_${job.jobId}_${modelCalls}`,
           role: "assistant",
-          content: assistantContent,
+          content: response.content ?? "",
           ...(response.reasoningContent === undefined
             ? {}
             : { reasoningContent: response.reasoningContent }),
-          ...(assistantCalls.length === 0 ? {} : { toolCalls: assistantCalls }),
+          toolCalls: assistantCalls,
           createdAt: clock(),
         });
 
@@ -1205,6 +1284,7 @@ export function createSkillAuthorSubagent(
                       : "inspecting";
                 job = { ...job, stage: nextStage, modelCalls, toolCalls, updatedAt: clock() };
                 await persistJob(scopeKey, job);
+                attemptedCandidate ||= op === "derive" || op === "revise";
                 const manageResult = await options.managementTool.handler(
                   {
                     op,
@@ -1273,16 +1353,25 @@ export function createSkillAuthorSubagent(
           });
         }
 
+        if (!attemptedCandidate && !controller.signal.aborted) {
+          if (warnedAt !== undefined && modelCalls >= warnedAt + 2) {
+            const summary = `No derive or revise attempt after ${modelCalls} model calls, including two calls following the exploration notice.`;
+            await finishJob({ status: "failed", stage: "finished", errorCode: "exploration_budget_exhausted", summary, errorMessage: summary });
+            return;
+          }
+          if (warnedAt === undefined && modelCalls >= explorationLimit && messages.at(-1)?.role === "tool") {
+            warnedAt = modelCalls;
+            appendTurnNotice("Exploration budget exhausted. Submit a candidate with derive or revise on the next call, or finish with the specific missing contract facts.");
+          }
+        }
         if (canRecoverLength && incomplete) {
           lengthRetries += 1;
-          appendTurnNotice(
-            `len_${lengthRetries}`,
+          if (assistantCalls.length > 0) appendTurnNotice(
             "The output token limit was reached. Keep reasoning under 1,500 tokens and emit compact code in a complete tool call. Retry only the incomplete call.",
           );
         }
-        if (maxModelCalls >= 2 && modelCalls === maxModelCalls - 1) {
+        if (assistantCalls.length > 0 && maxModelCalls >= 2 && modelCalls === maxModelCalls - 1) {
           appendTurnNotice(
-            "budget_final",
             candidateRef !== undefined && isPassingValidationStatus(validationStatus)
               ? `Budget notice: 1 model call remaining. You already have a validated candidate (${candidateRef.namespace}/${candidateRef.skillId}@${candidateRef.version}). Call author__finish(status: 'completed', ...) now.`
               : "Budget notice: 1 model call remaining. Call author__finish now (status: 'completed' only if you have a validated candidate, otherwise 'cannot_complete' with factual blockers).",
@@ -1325,7 +1414,52 @@ export function createSkillAuthorSubagent(
     }
   };
 
-  const tool: RegisteredTool = {
+  const tool: SkillAuthorSubagentHandle["tool"] = {
+    maxIntentChars: MAX_INTENT_CHARS,
+    async listDerivedSkillCoverage(sessionId, signal) {
+      const provider = options.capabilityProvider;
+      if (!provider.read || disposed) return [];
+      const context = {
+        access: { sessionId, principalKey: options.principalKey }, signal,
+        requestId: `skauth_coverage_${randomUUID()}`, generation: 0, limits: DEFAULT_RESOURCE_QUERY_LIMITS,
+      };
+      const documents = new Map<string, { revision?: number; summary?: string }>();
+      const candidates = await options.listOpenCandidates?.() ?? [];
+      for (const candidate of candidates) {
+        if (isPassingValidationStatus(candidate.validationStatus)) {
+          documents.set(encodeSkillDocumentId(candidate.ref), { revision: candidate.candidateRevision, summary: candidate.description });
+        }
+      }
+      let cursor: string | undefined;
+      for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
+        signal.throwIfAborted();
+        const page: ResourceQueryResult = await provider.search({ query: "", limit: 50, ...(cursor && { cursor }) }, context);
+        for (const entry of page.entries) {
+          const meta = entry.metadata;
+          if (entry.sourceId && meta?.skillKind === "derived" && isPlainRecord(meta.release) && meta.release.status === "active") {
+            documents.set(entry.sourceId, { summary: entry.content.split("\nDescription: ").at(1) });
+          }
+        }
+        if (!page.nextCursor) break;
+        cursor = page.nextCursor;
+      }
+      const coverage: DerivedSkillCoverage[] = [];
+      for (const [documentId, { revision, summary }] of documents) {
+        signal.throwIfAborted();
+        const doc = await provider.read({ ref: { providerId: provider.id, documentId }, mode: "latest" }, context);
+        const meta = doc?.entry.metadata;
+        if (meta?.skillKind !== "derived" || !isSkillRefObject(meta.skillRef) ||
+          !Array.isArray(meta.dependencyRefs) || !meta.dependencyRefs.length || !meta.dependencyRefs.every(isSkillRefObject)) continue;
+        const active = isPlainRecord(meta.release) && meta.release.status === "active";
+        const validated = meta.release === null && revision !== undefined && isPlainRecord(meta.candidate) &&
+          meta.candidate.status === "open" && meta.candidate.candidateRevision === revision;
+        if (active || validated) {
+          coverage.push({ ref: meta.skillRef, status: active ? "active" : "validated", dependencies: meta.dependencyRefs,
+            ...(summary && { summary: boundedText(summary, 160) }) });
+        }
+      }
+      return coverage;
+    },
     name: SKILL_AUTHOR_TOOL_NAME,
     description:
       "Run derived Skill authoring, revision, merging, or retirement review in an async background subagent without blocking gameplay. Start returns {status:'running', jobId} and notifies on completion with any validated candidateRef; never executes game actions or publishes (trial via skill__execute, then promote_after_trial via skill__manage). Use operation:'status'|'list'|'cancel' to inspect or stop jobs.",

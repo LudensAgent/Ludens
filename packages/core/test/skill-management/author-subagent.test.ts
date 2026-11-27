@@ -842,14 +842,7 @@ describe("createSkillAuthorSubagent", () => {
               finishReason: "length",
             };
           }
-          const [assistant, retry, budget] = request.messages.slice(-3);
-          assert.equal(assistant?.role, "assistant");
-          assert.equal(assistant.content, "[output truncated at maxOutputTokens before emitting a tool call]");
-          assert.equal(assistant.reasoningContent, "Drafting the candidate.");
-          assert.equal(retry?.role, "user");
-          assert.match(retry.content ?? "", /retry only the incomplete call/i);
-          assert.equal(budget?.role, "user");
-          assert.match(budget.content ?? "", /^Budget notice: 1 model call remaining\./);
+          assert.deepEqual(request.messages.map(message => message.role), ["system", "user"]);
           return {
             content: "",
             finishReason: "tool_calls",
@@ -1780,7 +1773,7 @@ describe("createSkillAuthorSubagent", () => {
       });
 
       await subagent.tool.handler(
-        { mode: "derive", intent: tc.label },
+        { mode: "retire_review", intent: tc.label },
         CONTEXT,
       );
       const done = await waitForTerminal(
@@ -1863,4 +1856,101 @@ describe("createSkillAuthorSubagent", () => {
     assert.match(overflowToolResult, /tool call budget \(44\) exhausted/);
     await toolBudgetSubagent.dispose();
   });
+});
+
+for (const op of ["explore", "truncated", "derive", "revise"] as const) {
+  it(`ends prolonged exploration unless a candidate is attempted: ${op}`, async (t) => {
+    const worker = createSkillAuthorSubagent({
+      model: makeModel(async (request, _signal, turn) => {
+        assert.equal(request.messages.filter(message => message.role === "user").length, 1);
+        const tail = request.messages.at(-1)!;
+        if (turn === 12 && op === "truncated") return { content: "", finishReason: "length" };
+        if (turn === 13) {
+          assert.equal(tail.role, "tool");
+          assert.equal(tail.toolCallId, op === "truncated" ? "lookup-11" : "lookup-12");
+          assert.match(tail.content!, /exploration budget.*exhausted/i);
+        }
+        if (turn === 14 && (op === "derive" || op === "revise")) return {
+          finishReason: "tool_calls",
+          toolCalls: [{ id: "attempt", name: "skill__manage", arguments: { op, payload: {} } }],
+        };
+        if (turn === 15) return {
+          finishReason: "tool_calls",
+          toolCalls: [{ id: "finish", name: "author__finish", arguments: { status: "cannot_complete", summary: "Missing field X." } }],
+        };
+        return { finishReason: "tool_calls", toolCalls: [{ id: `lookup-${turn}`, name: "capability__list", arguments: {} }] };
+      }),
+      modelName: "test", principalKey: "agent", managementTool: makeManageTool(() => ({ status: "failed", content: "Missing field X." })),
+      capabilityProvider: makeCapabilityProvider(), generateId: () => "phase",
+    });
+    t.after(() => worker.dispose());
+    await worker.tool.handler({ mode: "derive", intent: "Draft a procedure." }, CONTEXT);
+    const job = await waitForTerminal(worker, CONTEXT.sessionId, "phase");
+    assert.equal(job.status, "failed");
+    assert.equal(job.modelCalls, op === "explore" || op === "truncated" ? 14 : 15, job.errorMessage);
+    assert.match(job.summary!, op === "explore" || op === "truncated" ? /no derive or revise attempt/i : /Missing field X/);
+  });
+}
+
+it("prefetches only explicitly named authorized contracts in the initial brief", async (t) => {
+  let brief = "";
+  const fixture = makeCapabilityProvider();
+  const worker = createSkillAuthorSubagent({
+    model: makeModel(async (request) => {
+      brief = request.messages.find(message => message.role === "user")!.content!;
+      return { content: "Observed contracts.", finishReason: "stop" };
+    }),
+    modelName: "test", principalKey: "agent-1", managementTool: makeManageTool(),
+    reasoning: { enabled: true },
+    capabilityProvider: {
+      ...fixture,
+      async list(request, context) {
+        const base = (await fixture.list!(request, context)).items[0]!;
+        return {
+          items: ["scan", "scan.fast", "inspect", "measure", "report", "record", "extra"].map(name => ({
+            ...base, name, documentRef: { providerId: "skills", documentId: name },
+          })), truncated: false,
+        };
+      },
+      async read(request, context) {
+        assert.equal(context.access.principalKey, "agent-1");
+        const read = (await fixture.read!(request, context))!;
+        if (!request.ref.section) return {
+          ...read, entry: { ...read.entry, metadata: { outputContract: { id: "sample.result", version: "1" } } },
+        };
+        assert.equal(request.ref.section, "inputContract");
+        return { ...read, entry: { ...read.entry, content: request.ref.documentId + "_fields " + (request.ref.documentId === "scan.fast" ? "" : "x".repeat(3000)) } };
+      },
+    },
+    generateId: () => "prefetch",
+  });
+  t.after(() => worker.dispose());
+  await worker.tool.handler({ mode: "derive", intent: "Combine scan.fast, inspect, measure, report, record and extra." }, CONTEXT);
+  await waitForTerminal(worker, CONTEXT.sessionId, "prefetch");
+  const block = brief.split("Pre-fetched authoritative input contracts")[1]?.split("\n\n")[0] ?? "";
+  assert.ok(block.length > 0 && block.length <= 3000);
+  for (const id of ["scan.fast", "inspect", "measure", "report", "record"]) assert.ok(block.includes(id + "_fields"), id);
+  assert.match(block, /outputContract ref: sample\.result@1/);
+  assert.doesNotMatch(block, /scan_fields|extra_fields/);
+  assert.match(brief, /reasoning.*contract compliance.*validation errors/i);
+});
+it("cancels an author job while optional capability discovery is stalled", { timeout: 2_000 }, async (t) => {
+  let searching!: () => void;
+  const started = new Promise<void>(resolve => { searching = resolve; });
+  const worker = createSkillAuthorSubagent({
+    modelName: "test", principalKey: "agent", generateId: () => "stalled",
+    model: makeModel(async () => { throw new Error("unexpected model call"); }),
+    managementTool: makeManageTool(),
+    capabilityProvider: {
+      ...makeCapabilityProvider(),
+      async list() { searching(); return new Promise(() => {}); },
+    },
+  });
+  t.after(() => worker.dispose());
+  await worker.tool.handler({ mode: "derive", intent: "Check contracts" }, CONTEXT);
+  await started;
+  await worker.tool.handler({ operation: "cancel", jobId: "stalled" }, CONTEXT);
+  const job = await waitForTerminal(worker, CONTEXT.sessionId, "stalled");
+  assert.equal(job.status, "cancelled");
+  assert.equal(job.modelCalls, 0);
 });
