@@ -216,6 +216,61 @@ async function withRuntime(
 }
 
 describe("createSessionRuntime", () => {
+  it("allows one length retry per Run and persists only complete replies", async () => {
+    await withRuntime(async (input) => {
+      const requests: ModelRequest[] = [];
+      const finishes = ["length", "stop", "length", "length"] as const;
+      const handle = await createSessionRuntime({
+        ...input,
+        profiles: {
+          fast: { ...input.profiles.fast, maxModelCalls: 3 },
+          deliberate: { ...input.profiles.deliberate, maxModelCalls: 3 },
+        },
+        model: {
+          id: "fake",
+          async generate(request) {
+            const finishReason = finishes[requests.length] ?? "stop";
+            requests.push(request);
+            return {
+              finishReason,
+              content: finishReason === "length" ? "partial reply" : "complete reply",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      try {
+        for (const [question, endReason] of [
+          ["first question", "final_response"],
+          ["second question", "provider_error"],
+        ] as const) {
+          const run = await handle.runtime.run({
+            trigger: { type: "user_input", content: question },
+          });
+          assert.equal(run.endReason, endReason, question);
+          assert.equal(run.modelCallCount, 2, question);
+        }
+        const contents = requests.map(({ messages }) => messages.map(({ content }) => content ?? ""));
+        assert.deepEqual(
+          contents.map((messages) => messages.some((text) => text.includes("Previous response in this Run hit the output token limit"))),
+          [false, true, false, true]
+        );
+        assert.deepEqual(contents[1].slice(0, -1), contents[0].slice(0, -1));
+        assert.doesNotMatch(contents[2].join("\n"), /\[[^\]\n]*(?:retry|truncat)[^\]\n]*\] \(cleared/i);
+        const transcript = await input.stores.sessionStorage.read((stores) =>
+          stores.transcript.read(handle.sessionId)
+        );
+        assert.deepEqual(transcript.map(({ message }) => [message.role, message.content]), [
+          ["user", "first question"],
+          ["assistant", "complete reply"],
+          ["user", "second question"],
+        ]);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
   for (const adapterValidation of [true, false]) {
     it(`checks static skill inputs ${adapterValidation ? "with" : "without"} an adapter validator before any execution`, async (t) => {
       await withRuntime(async (input) => {

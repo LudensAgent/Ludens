@@ -61,6 +61,38 @@ function invalidInput(message: string): AgentLoopError {
   return new AgentLoopError("invalid_input", message);
 }
 
+const LENGTH_RETRY_NOTICE =
+  "[Runtime notice] Previous response in this Run hit the output token limit before emitting a complete tool call or final reply. " +
+  "Keep internal reasoning brief and emit one concrete tool call or concise response now.";
+
+function withLengthRetryNotice(
+  request: ModelRequest,
+  clock: () => number
+): ModelRequest {
+  // Copy after assembly so the notice never enters the transcript or Epoch Anchor.
+  const messages = [...request.messages];
+  let noticeIndex = messages.map(({ role }) => role).lastIndexOf("user");
+  if (noticeIndex < 0 && messages.at(-1)?.role === "tool") {
+    // A new user turn here would drop the reasoning paired with the tool call.
+    noticeIndex = messages.length - 1;
+  }
+  if (noticeIndex >= 0) {
+    const message = messages[noticeIndex];
+    messages[noticeIndex] = {
+      ...message,
+      content: `${message.content}\n\n${LENGTH_RETRY_NOTICE}`,
+    };
+  } else {
+    messages.push({
+      id: `msg_length_retry_${request.requestId}`,
+      role: "user",
+      content: LENGTH_RETRY_NOTICE,
+      createdAt: clock(),
+    });
+  }
+  return { ...request, messages };
+}
+
 /**
  * Validates dispatcher output before any result reaches the Session.
  *
@@ -431,6 +463,10 @@ function mapRunStatus(outcome: RunOutcome): RunStatus {
 export function createAgentLoop(
   deps: AgentLoopDependencies
 ): AgentLoop {
+  const { maxLengthRetries = 0 } = deps;
+  if (!isNonNegativeInteger(maxLengthRetries)) {
+    throw invalidInput("maxLengthRetries must be a non-negative integer");
+  }
   if (
     deps.clock !== undefined &&
     typeof deps.clock !== "function"
@@ -459,6 +495,8 @@ export function createAgentLoop(
       const budget = input.budget;
 
       let modelCallCount = 0;
+      let lengthRetries = 0;
+      let lengthRetryPending = false;
       let toolCallCount = 0;
       let unresolvedCalls = false;
 
@@ -678,8 +716,6 @@ export function createAgentLoop(
               outcome = failedOutcome("internal_error", buildResult.error);
               break;
             }
-            const request: ModelRequest = buildResult.value;
-
             const abortedBeforeCall = abortOutcome();
             if (abortedBeforeCall !== undefined) {
               outcome = abortedBeforeCall;
@@ -696,6 +732,10 @@ export function createAgentLoop(
               break;
             }
 
+            const request = lengthRetryPending
+              ? withLengthRetryNotice(buildResult.value, clock)
+              : buildResult.value;
+            lengthRetryPending = false;
             const generation = deps.provider
               .generate(request, runSignal)
               .then(
@@ -725,6 +765,15 @@ export function createAgentLoop(
 
             const finishFailure = finishReasonFailure(raced.value);
             if (finishFailure !== undefined) {
+              if (
+                raced.value.finishReason === "length" &&
+                lengthRetries < maxLengthRetries &&
+                modelCallCount < budget.maxModelCalls
+              ) {
+                lengthRetries += 1;
+                lengthRetryPending = true;
+                continue;
+              }
               outcome = finishFailure;
               break;
             }

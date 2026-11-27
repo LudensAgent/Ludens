@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import {
+  createAgentLoop,
+  createSimpleAgentRequestBuilder,
+} from "@ludens/core/agent";
 import { ProviderError } from "@ludens/core/protocol/errors.ts";
+import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
 import {
   AgentLoopError,
   isAgentLoopError,
@@ -14,6 +19,7 @@ import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
 import { assistantToolCall } from "../session/helpers.ts";
 import { testTool } from "../tools/helpers.ts";
 import {
+  type AgentHarness,
   createAgentHarness,
   metadataOf,
   runInputOf,
@@ -23,6 +29,41 @@ import {
 
 function signal(): AbortSignal {
   return new AbortController().signal;
+}
+
+const truncatedResponses = [
+  ["text", textResponse("partial answer", "length"), "provider_error", "output_truncated"],
+  [
+    "tool call",
+    toolResponse(
+      [{ id: "partial", name: "example__echo", arguments: { text: "discard" } }],
+      "partial answer",
+      "length"
+    ),
+    "tool_protocol_error",
+    "incomplete_tool_calls",
+  ],
+] as const;
+
+function createRetryLoop(
+  harness: AgentHarness,
+  maxLengthRetries: number,
+  maxHistoryMessages?: number
+) {
+  return createAgentLoop({
+    sessions: harness.manager,
+    tools: harness.registry,
+    dispatcher: harness.dispatcher,
+    provider: harness.provider,
+    requestBuilder: createSimpleAgentRequestBuilder({
+      sessions: harness.manager,
+      systemPrompt: "Stable instructions",
+      model: "fake-model",
+      maxOutputTokens: 256,
+      maxHistoryMessages,
+    }),
+    maxLengthRetries,
+  });
 }
 
 test("runs model, multiple tools, results, and final response in one session", async () => {
@@ -465,6 +506,163 @@ test("classifies terminal finish reasons without persisting partial responses", 
       }
     });
   }
+});
+
+test("recovers from truncated output with a notice on just the retry call", async (t) => {
+  const completeCall = { id: "complete", name: "example__echo", arguments: { text: "ok" } };
+  for (const [label, truncated] of truncatedResponses) {
+    await t.test(label, async (t) => {
+      const harness = await createAgentHarness({
+        tools: [createEchoTool()],
+        responses: [truncated, toolResponse([completeCall]), textResponse("recovered")],
+      });
+      t.after(harness.cleanup);
+      const result = await createRetryLoop(harness, 1).run(runInputOf(harness), signal());
+
+      assert.equal(result.endReason, "final_response");
+      assert.equal(result.modelCallCount, 3);
+      assert.equal(result.toolCallCount, 1);
+      assert.equal(harness.provider.requests.length, 3);
+      const [first, retry, after] = harness.provider.requests;
+      validateModelRequest(retry);
+      assert.deepEqual(first.messages.map(({ content }) => content), ["Stable instructions", "hello"]);
+      assert.equal(retry.messages[0].content, "Stable instructions");
+      const retryText = retry.messages.at(-1)?.content ?? "";
+      assert.match(retryText, /^hello\n\n\[Runtime notice\] /);
+      assert.match(
+        retryText,
+        /Keep internal reasoning brief and emit one concrete tool call or concise response now/
+      );
+      assert.doesNotMatch(JSON.stringify(after.messages), /output token limit|partial/);
+
+      const transcript = await harness.manager.getTranscript(harness.session.id);
+      assert.deepEqual(transcript.map(({ role, content }) => [role, content]), [
+        ["user", "hello"],
+        ["assistant", undefined],
+        ["tool", "echo: ok"],
+        ["assistant", "recovered"],
+      ]);
+      assert.deepEqual(transcript[1].toolCalls, [completeCall]);
+    });
+  }
+});
+
+test("returns the last truncation when retries or model calls run out", async (t) => {
+  for (const [label, truncated, endReason, code] of truncatedResponses) {
+    const earlierTruncation = textResponse("first partial", "length");
+    for (const [limit, maxRetries, maxModelCalls, earlierResponses] of [
+      ["retries disabled", 0, 3, []],
+      ["one model call", 1, 1, []],
+      ["retry exhausted", 1, 3, [earlierTruncation]],
+      ["two retries exhausted", 2, 4, [earlierTruncation, earlierTruncation]],
+    ] as const) {
+      await t.test(`${label}, ${limit}`, async (t) => {
+        const harness = await createAgentHarness({
+          budget: { maxModelCalls },
+          responses: [...earlierResponses, truncated],
+        });
+        t.after(harness.cleanup);
+        const result = await createRetryLoop(harness, maxRetries).run(runInputOf(harness), signal());
+        const attempts = earlierResponses.length + 1;
+        assert.equal(result.status, "failed");
+        assert.equal(result.endReason, endReason);
+        assert.equal(result.modelCallCount, attempts);
+        assert.equal(result.toolCallCount, 0);
+        assert.equal(harness.provider.requests.length, attempts);
+        const stored = await harness.manager.getRun(harness.session.id, result.runId);
+        assert.equal(stored?.modelCallCount, attempts);
+        assert.equal(stored?.failure?.code, code);
+        const transcript = await harness.manager.getTranscript(harness.session.id);
+        assert.deepEqual(transcript.map(({ role, content }) => [role, content]), [["user", "hello"]]);
+      });
+    }
+  }
+});
+
+test("preserves tool history on retry and spends the retry only once per Run", async (t) => {
+  for (const [label, historyLimit, noticeRole] of [
+    ["user in history", 3, "user"],
+    ["user trimmed from history", 2, "tool"],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const call = { id: "first", name: "example__echo", arguments: { text: "ok" } };
+      const harness = await createAgentHarness({
+        tools: [createEchoTool()],
+        budget: { maxModelCalls: 5 },
+        responses: [
+          { ...toolResponse([call]), reasoningContent: "Use the echo tool." },
+          textResponse("partial", "length"),
+          toolResponse([{ ...call, id: "second" }]),
+          textResponse("partial again", "length"),
+        ],
+      });
+      t.after(harness.cleanup);
+      const result = await createRetryLoop(harness, 1, historyLimit).run(runInputOf(harness), signal());
+      assert.equal(result.endReason, "provider_error");
+      assert.equal(result.modelCallCount, 4);
+      assert.equal(result.toolCallCount, 2);
+      const [, before, retry, after] = harness.provider.requests;
+      validateModelRequest(retry);
+      assert.deepEqual(
+        retry.messages.map(({ role }) => role),
+        before.messages.map(({ role }) => role)
+      );
+      const notice = retry.messages.find(({ content }) => content?.includes("output token limit"));
+      assert.equal(notice?.role, noticeRole);
+      const assistant = retry.messages.find(({ role }) => role === "assistant");
+      assert.deepEqual(assistant?.toolCalls, [call]);
+      assert.equal(assistant?.reasoningContent, "Use the echo tool.");
+      assert.equal(retry.messages.find(({ role }) => role === "tool")?.toolCallId, call.id);
+      assert.doesNotMatch(JSON.stringify(after.messages), /output token limit|partial/);
+    });
+  }
+});
+
+test("supplies a request-only user notice for a scheduled Run with only prior assistant text", async (t) => {
+  const harness = await createAgentHarness({
+    trigger: { type: "scheduled", reason: "resume" },
+    userMessage: { id: "previous", role: "assistant", content: "earlier reply", createdAt: 1 },
+    responses: [textResponse("partial", "length"), textResponse("complete")],
+  });
+  t.after(harness.cleanup);
+  const result = await createRetryLoop(harness, 1).run(runInputOf(harness), signal());
+  assert.equal(result.endReason, "final_response");
+  assert.equal(result.modelCallCount, 2);
+  const [, retry] = harness.provider.requests;
+  validateModelRequest(retry);
+  assert.deepEqual(retry.messages.map(({ role }) => role), ["system", "assistant", "user"]);
+  assert.match(retry.messages.at(-1)?.content ?? "", /output token limit/);
+  const transcript = await harness.manager.getTranscript(harness.session.id);
+  assert.deepEqual(transcript.map(({ content }) => content), ["earlier reply", "complete"]);
+});
+
+test("rejects invalid length retry limits", async (t) => {
+  const harness = await createAgentHarness({ responses: [] });
+  t.after(harness.cleanup);
+  for (const invalid of [-1, 0.5, Infinity]) {
+    assert.throws(
+      () => createRetryLoop(harness, invalid),
+      /maxLengthRetries must be a non-negative integer/,
+      String(invalid)
+    );
+  }
+});
+
+test("honors cancellation on truncation even with retries available", async (t) => {
+  const controller = new AbortController();
+  const harness = await createAgentHarness({
+    responses: [
+      () => {
+        controller.abort();
+        return textResponse("partial", "length");
+      },
+    ],
+  });
+  t.after(harness.cleanup);
+  const result = await createRetryLoop(harness, 1).run(runInputOf(harness), controller.signal);
+  assert.equal(result.endReason, "cancelled");
+  assert.equal(result.modelCallCount, 1);
+  assert.equal(harness.provider.requests.length, 1);
 });
 
 test("distinguishes unknown normalized finish reasons from an explicit other", async (t) => {

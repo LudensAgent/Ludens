@@ -1730,7 +1730,7 @@ export async function createSessionRuntime(
       ],
       toolNames: ["blueprint__design", "blueprint__plan"],
       quickGuide:
-        "blueprint__design delegates geometry and build phases for your chosen site (up to 16,384 cells), using observed terrain and game rules. It persists validated geometry, phases, and progress. Use status or list_jobs to inspect design jobs. blueprint__plan supports direct layouts via define, reachable slices via next_batch (default 8, max 16 cells), phase inspection via get_phase, and progress updates via reconcile. pause and resume track interruptions and recompute remaining work; abandon and delete let you drop a plan.",
+        "blueprint__plan is an instant single-call local 3D build-route calculator (no subagent): operation:'define' (hollow_frame, box, or cells) immediately reconciles observed spatial memory and returns readyNow (visible {support, face}), needsVantage eye heights, temporarySupportCandidates, build waves, and placed/remaining materialProgress; next_batch slices reachable work (default 8, max 16), get_phase inspects phases, reconcile/pause/resume track progress across interruptions, and abandon/delete drop a plan. blueprint__design optionally delegates large/complex multi-phase layouts (up to 16,384 cells) to an isolated background architect subagent (inspect via status/list_jobs).",
       documents: [],
     },
     documents: [],
@@ -1863,6 +1863,7 @@ export async function createSessionRuntime(
   };
   const runtimeOptions = {
     model: input.model,
+    maxLengthRetries: 1,
     storage: input.stores.sessionStorage,
     prompts: input.prompts,
     profiles: input.profiles,

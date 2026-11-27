@@ -150,6 +150,9 @@ export interface AgentLoopDependencies {
 
   requestBuilder: AgentRequestBuilder;
 
+  /** Maximum retries per Run for output truncated by the token limit. Defaults to zero. */
+  maxLengthRetries?: number;
+
   afterToolBatchCommitted?: (
     input: ToolBatchCompletionInput
   ) => ToolBatchCompletion | undefined;
