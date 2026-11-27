@@ -903,12 +903,14 @@ test("multi-step Run pins semi-static context and keeps live state and focus in 
       model: "fake-model",
       profile,
       trigger: { type: "user_input", content: "mine oak" },
-      focus: { stateSummary: stableWorkspace },
+      focus: { stateBody: "Goal: inspect east bank", stateSummary: stableWorkspace },
       signals: [
+        { id: "session.state-inventory", kind: "observation", source: "world", summary: "inventory: empty", createdAt: 10 },
         {
           id: "session.state-snapshot",
           kind: "observation",
-          summary: "position: 0,64,0 | inventory: empty",
+          source: "world",
+          summary: "position: 0,64,0",
           createdAt: 10,
         },
         {
@@ -923,6 +925,8 @@ test("multi-step Run pins semi-static context and keeps live state and focus in 
     const call1Tail = step1.request.messages.at(-1)?.content ?? "";
     assert.match(call1Tail, /gather 16 oak_log/);
     const anchor = step1.request.messages[3]?.content ?? "";
+    assert.match(anchor, /\[state:workspace-body\][^\n]*\nGoal: inspect east bank/);
+    assert.match(anchor, /\[signal:session.state-inventory\][^\n]*\n[^\n]*inventory: empty/);
     assert.match(anchor, /Chest@\(2,64,2\)/);
     assert.doesNotMatch(anchor, /state:summary|state-snapshot|trigger:|Active focus/);
 
@@ -954,12 +958,14 @@ test("multi-step Run pins semi-static context and keeps live state and focus in 
       model: "fake-model",
       profile,
       trigger: { type: "user_input", content: "mine oak" },
-      focus: { stateSummary: stableWorkspace },
+      focus: { stateBody: "Goal: inspect east bank", stateSummary: stableWorkspace },
       signals: [
+        { id: "session.state-inventory", kind: "observation", source: "world", summary: "inventory: empty", createdAt: 11 },
         {
           id: "session.state-snapshot",
           kind: "observation",
-          summary: "position: 0,64,0 | inventory: empty",
+          source: "world",
+          summary: "position: 0,64,0",
           createdAt: 10,
         },
         {
@@ -979,7 +985,7 @@ test("multi-step Run pins semi-static context and keeps live state and focus in 
       trigger: { type: "user_input", content: "mine oak" },
       focus: { stateSummary: stableWorkspace },
       profile,
-      dynamicEntries: [],
+      dynamicEntries: [{ id: "state:workspace-body", type: "state", source: "runtime", origin: "runtime", content: "Goal: inspect east bank", createdAt: 1, freshness: "current", provenance: "source" }],
     });
     assert.deepEqual(step2Validation, { valid: true, issues: [] });
 
@@ -1010,12 +1016,14 @@ test("multi-step Run pins semi-static context and keeps live state and focus in 
       model: "fake-model",
       profile,
       trigger: { type: "user_input", content: "mine oak" },
-      focus: { stateSummary: stableWorkspace },
+      focus: { stateBody: "Goal: inspect west bank", stateSummary: stableWorkspace },
       signals: [
+        { id: "session.state-inventory", kind: "observation", source: "world", summary: "inventory: oak_log x4", createdAt: 12 },
         {
           id: "session.state-snapshot",
           kind: "observation",
-          summary: "position: 8,64,3 | inventory: oak_log x4",
+          source: "world",
+          summary: "position: 8,64,3",
           createdAt: 15,
         },
         {
@@ -1039,7 +1047,14 @@ test("multi-step Run pins semi-static context and keeps live state and focus in 
       assert.equal(text.match(/\[signal:session.state-snapshot\]/g)?.length, 1, name);
       assert.doesNotMatch(text, /Discarded storage reading|Stale discarded attempt/, name);
       assert.doesNotMatch(tail, /Chest@\(2,64,2\)/, name);
-      assert.ok(tail.includes(inventory), name);
+      if (result === step3) {
+        assert.ok(tail.includes(inventory), name);
+        assert.match(tail, /Goal: inspect west bank/);
+      } else {
+        assert.doesNotMatch(tail, /state:workspace-body|session.state-inventory/, name);
+        assert.ok(anchor.includes(inventory), name);
+      }
+      assert.match(tail, /session.state-snapshot[^\n]*\n[^\n]*position:/, name);
       assert.match(tail, /Active focus [^\n]+\n\n\[state:summary\]/, name);
       assert.ok(tail.endsWith(stableWorkspace + "\n</runtime_context>"), name);
     }

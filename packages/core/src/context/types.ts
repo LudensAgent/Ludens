@@ -107,6 +107,8 @@ export interface ContextDecision {
 export interface ContextFocus {
   goal?: ContextGoal;
   stateSummary?: string;
+  /** Slow-changing workspace facts eligible for the epoch anchor. */
+  stateBody?: string;
   activeTaskIds?: string[];
   activeExternalExecutionIds?: ExternalExecutionId[];
   importantDecisions?: ContextDecision[];
@@ -188,6 +190,7 @@ export type ContextProvenance =
  * retrieved external content in an explicitly untrusted section.
  */
 export type ContextEntryOrigin =
+  | "runtime"
   | "focus"
   | "trigger"
   | "signal"
@@ -498,8 +501,8 @@ export interface ContextProjectionTrace extends ContextProjectionCost {
  * `protocol` is the selected role/call/status skeleton; `readBodies` covers
  * selected tool results and projected views; `recent` is other selected
  * conversation. `workspace` is the focus-origin share of the ephemeral tail
- * (workspace overview and caller focus); `otherDynamic` is the remaining tail
- * share: trigger/signal/retrieval entries and tool guidance. `total` is the
+ * (active workspace focus and caller focus); `otherDynamic` includes the
+ * anchorable workspace body, trigger/signal/retrieval entries, and tool guidance. `total` is the
  * same estimator total used by budget preflight and assembly. Auxiliary model
  * calls are measured by provider-reported model metric facts, not estimated
  * here.

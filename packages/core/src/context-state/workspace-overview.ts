@@ -441,12 +441,15 @@ function formatAnchorDistance(
  * release candidate are shown first so a dropped distilled group's committed
  * conclusions are still represented in the mandatory focus.
  */
-export function renderWorkingContextOverview(
+function workingContextLines(
   workspace: WorkingContext,
   limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
   runtimeFacts?: WorkspaceRuntimeFacts
-): string {
-  const lines: string[] = [];
+) {
+  const lines: { text: string; section: "body" | "focus" | "milestones" | "checklist" | "completed" }[] = [];
+  const focus = (text: string) => lines.push({ text, section: "focus" });
+  const body = (text: string) => lines.push({ text, section: "body" });
+  const completed = (text: string) => lines.push({ text, section: "completed" });
   if (
     runtimeFacts?.parentProject !== undefined &&
     runtimeFacts.parentProject.workspaceId !== workspace.workspaceId
@@ -455,7 +458,7 @@ export function renderWorkingContextOverview(
       workspace.horizon !== "project" &&
       (workspace.switchKind !== undefined ||
         workspace.resumeWorkspaceId !== undefined);
-    lines.push(renderProjectHeader(runtimeFacts.parentProject, isPreemptiveSideStage));
+    body(renderProjectHeader(runtimeFacts.parentProject, isPreemptiveSideStage));
   }
   const horizonTag =
     workspace.horizon === undefined ? "" : `, ${workspace.horizon}`;
@@ -463,27 +466,27 @@ export function renderWorkingContextOverview(
     workspace.parentWorkspaceId === undefined
       ? ""
       : `, parent ${workspace.parentWorkspaceId}`;
-  lines.push(
+  focus(
     `Workspace ${workspace.workspaceId} (revision ${workspace.revision}, ${workspace.lifecycle}${horizonTag}${parentTag}${workspace.parentMilestoneId ? `, milestone ${workspace.parentMilestoneId}` : ""})`
   );
-  if (runtimeFacts?.affectSummary?.trim()) lines.push(`Affect: ${truncateOverviewText(runtimeFacts.affectSummary.trim().replace(/\s+/g, " "), MAX_OVERVIEW_LINE_CHARS)}`);
+  if (runtimeFacts?.affectSummary?.trim()) focus(`Affect: ${truncateOverviewText(runtimeFacts.affectSummary.trim().replace(/\s+/g, " "), MAX_OVERVIEW_LINE_CHARS)}`);
   const checklist = workspace.checklist ?? [];
   const checklistComplete = workspace.lifecycle === "open" && workspace.horizon !== "project" &&
     checklist.length > 0 && checklist.every((item) => item.status === "done" || item.status === "dropped");
   if (checklistComplete) {
     const dropped = checklist.filter((item) => item.status === "dropped").length;
     const outcome = dropped > 0 ? ` (${checklist.length - dropped} done, ${dropped} dropped)` : "";
-    lines.push(`[all checklist items completed — close or update this workspace]${outcome}`);
+    focus(`[all checklist items completed — close or update this workspace]${outcome}`);
   }
   const carriedNeeds = workspaceCarriedNeeds(workspace, runtimeFacts);
   const carried = carriedNeeds?.counts;
   const reported = carriedNeeds?.reported;
-  if (carriedNeeds?.shortfallNote !== undefined) lines.push(carriedNeeds.shortfallNote);
+  if (carriedNeeds?.shortfallNote !== undefined) focus(carriedNeeds.shortfallNote);
   if (workspace.taskRef !== undefined) {
-    lines.push(`Task: ${workspace.taskRef}`);
+    body(`Task: ${workspace.taskRef}`);
   }
   if (workspace.goal !== undefined && workspace.goal.length > 0) {
-    lines.push(`Goal: ${workspace.goal}`);
+    body(`Goal: ${workspace.goal}`);
   }
   if (
     workspace.switchKind !== undefined ||
@@ -500,7 +503,7 @@ export function renderWorkingContextOverview(
     if (workspace.resumeWorkspaceId !== undefined) {
       parts.push(`resume after exit: ${workspace.resumeWorkspaceId}`);
     }
-    lines.push(`Stage scope: ${parts.join(" | ")}`);
+    focus(`Stage scope: ${parts.join(" | ")}`);
   }
   const stageFacts =
     runtimeFacts?.stageWorkspaceId === undefined || runtimeFacts.stageWorkspaceId === workspace.workspaceId
@@ -517,10 +520,10 @@ export function renderWorkingContextOverview(
     const runs = stageRuns === undefined || stageRuns === 0
       ? undefined
       : `${stageRuns} ${stageRuns === 1 ? "run" : "runs"} with tool activity`;
-    lines.push(`Stage duration fact: ${[duration, runs].filter(Boolean).join(" across ")} in this workspace.`);
+    focus(`Stage duration fact: ${[duration, runs].filter(Boolean).join(" across ")} in this workspace.`);
   }
   if (workspace.lifecycle === "open" && workspace.horizon === "project") {
-    lines.push(`Stage scope fact: active workspace is a long-horizon project. Create a bounded horizon:"stage" workspace for the active phase linked via parentWorkspaceId:"${workspace.workspaceId}". This project remains pinned as the header.`);
+    focus(`Stage scope fact: active workspace is a long-horizon project. Create a bounded horizon:"stage" workspace for the active phase linked via parentWorkspaceId:"${workspace.workspaceId}". This project remains pinned as the header.`);
   } else if (workspace.lifecycle === "open") {
     const openMilestones = (workspace.milestones ?? []).filter(
       (item) => item.status !== "dropped" && item.status !== "done"
@@ -529,7 +532,7 @@ export function renderWorkingContextOverview(
       (item) => item.status !== "dropped" && item.status !== "done"
     );
     if (openMilestones.length >= 2 && activeChecklist.length >= 3) {
-      lines.push(
+      focus(
         `Planning scope fact: this single workspace (horizon:"${workspace.horizon ?? "unspecified"}") holds ${openMilestones.length} open milestones and ${activeChecklist.length} unfinished checklist items. Multi-stage initiatives can keep a horizon:"project" parent header with bounded horizon:"stage" children, needs budgets, and anchors.`
       );
     }
@@ -541,13 +544,13 @@ export function renderWorkingContextOverview(
         : ` (resume anchor: ${workspace.detour.resumeAnchorId})`;
     const note =
       workspace.detour.note === undefined ? "" : ` — ${workspace.detour.note}`;
-    lines.push(`Active detour: ${workspace.detour.reason}${resume}${note}`);
+    focus(`Active detour: ${workspace.detour.reason}${resume}${note}`);
     if (
       stageFacts?.detourOnlineMs !== undefined &&
       stageFacts.detourOnlineMs >= DETOUR_AGE_FACT_MIN_MS
     ) {
       const minutes = Math.max(1, Math.round(stageFacts.detourOnlineMs / 60_000));
-      lines.push(
+      focus(
         `Detour age fact: active detour has remained open for ~${minutes}m online.`
       );
     }
@@ -560,9 +563,12 @@ export function renderWorkingContextOverview(
       (item) => item.status === "done"
     ).length;
     const selection = selectVisibleProgressItems(activeMilestones, 8);
-    lines.push(`Milestones (${doneCount}/${activeMilestones.length} done):`);
+    lines.push({
+      text: `Milestones (${doneCount}/${activeMilestones.length} done):`,
+      section: doneCount < activeMilestones.length ? "milestones" : "body",
+    });
     if (selection.omittedEarlierDoneCount > 0) {
-      lines.push(
+      body(
         `- [x] ... ${selection.omittedEarlierDoneCount} earlier completed ${selection.omittedEarlierDoneCount === 1 ? "milestone" : "milestones"}`
       );
     }
@@ -578,10 +584,11 @@ export function renderWorkingContextOverview(
           : item.note !== undefined
             ? ` (${truncateOverviewText(item.note, MAX_OVERVIEW_EVIDENCE_CHARS)})`
             : "";
-      lines.push(`- ${box} ${item.id}: ${item.title}${criterion}${detail}`);
+      const progress = item.status === "done" ? completed : focus;
+      progress(`- ${box} ${item.id}: ${item.title}${criterion}${detail}`);
     }
     if (selection.omittedTrailingCount > 0) {
-      lines.push(`- ... ${selection.omittedTrailingCount} more milestones`);
+      focus(`- ... ${selection.omittedTrailingCount} more milestones`);
     }
   }
   if (workspace.checklist !== undefined && workspace.checklist.length > 0) {
@@ -607,11 +614,14 @@ export function renderWorkingContextOverview(
     const firstActionable = actionable[0];
     if (firstActionable?.status === "active") {
       const text = truncateOverviewText(firstActionable.text, MAX_OVERVIEW_LINE_CHARS);
-      lines.push(
+      focus(
         `Current focus item: ${progressStatusGlyph(firstActionable.status)} ${firstActionable.id}: ${text}`
       );
     }
-    lines.push(`Checklist (${done.length}/${activeItems.length} done):`);
+    lines.push({
+      text: `Checklist (${done.length}/${activeItems.length} done):`,
+      section: done.length < activeItems.length ? "checklist" : "body",
+    });
     for (const item of selection.visible) {
       const box = progressStatusGlyph(item.status);
       const detail =
@@ -620,18 +630,19 @@ export function renderWorkingContextOverview(
           : item.note !== undefined
             ? ` (${truncateOverviewText(item.note, MAX_OVERVIEW_EVIDENCE_CHARS)})`
             : "";
-      lines.push(`- ${box} ${item.id}: ${item.text}${detail}`);
+      const progress = item.status === "done" ? completed : focus;
+      progress(`- ${box} ${item.id}: ${item.text}${detail}`);
     }
     if (selection.omittedTrailingCount > 0) {
-      lines.push(`- ... ${selection.omittedTrailingCount} more checklist items`);
+      focus(`- ... ${selection.omittedTrailingCount} more checklist items`);
     }
     if (omittedBlockedCount > 0) {
-      lines.push(
+      focus(
         `- [!] ... ${omittedBlockedCount} earlier blocked checklist ${omittedBlockedCount === 1 ? "item" : "items"}`
       );
     }
     if (selection.omittedEarlierDoneCount > 0) {
-      lines.push(
+      body(
         `- [x] ... ${selection.omittedEarlierDoneCount} earlier completed checklist ${selection.omittedEarlierDoneCount === 1 ? "item" : "items"}`
       );
     }
@@ -648,17 +659,17 @@ export function renderWorkingContextOverview(
       methodLag >= STALE_SUMMARY_REVISION_LAG
         ? ` (stale: rev ${methodRev}, ${methodLag} newer revision(s) — verify or update with ${CONTEXT_STATE_TOOL_NAMES.workspace})`
         : "";
-    lines.push(`Current method${staleMethodTag}: ${workspace.currentMethod}`);
+    focus(`Current method${staleMethodTag}: ${workspace.currentMethod}`);
   }
   if (workspace.anchors !== undefined && workspace.anchors.length > 0) {
-    lines.push("Anchors (reusable checkpoints/routes):");
+    focus("Anchors (reusable checkpoints/routes):");
     for (const anchor of workspace.anchors.slice(-6)) {
       const distance = formatAnchorDistance(
         anchor.location,
         runtimeFacts?.currentPosition
       );
       const note = anchor.note === undefined ? "" : ` — ${anchor.note}`;
-      lines.push(
+      focus(
         `- ${anchor.id} [${anchor.label}]: ${anchor.location}${distance}${note}`
       );
     }
@@ -705,12 +716,12 @@ export function renderWorkingContextOverview(
         : remaining <= 0 ? "covered with remembered" : `short ${remaining}`;
       return `${resource} ${have} carried + ${stored} remembered (unverified) / ${quantity} [${status}]${suffix}`;
     });
-    lines.push(`Declared needs (${basis}): ${formattedNeeds.join(", ")}`);
+    focus(`Declared needs (${basis}): ${formattedNeeds.join(", ")}`);
   } else if (workspace.lifecycle === "open" && workspace.horizon === "stage" && !checklistComplete) {
-    lines.push("For supply targets, needs can record each resource and quantity.");
+    focus("For supply targets, needs can record each resource and quantity.");
   }
   if ((workspace.unfinishedRevisions ?? 0) >= 2) {
-    lines.push(
+    focus(
       `Plan stability fact: ${workspace.unfinishedRevisions} unfinished goal/checklist revision(s) since last completed item; consider setDetour + anchors to reuse reached progress instead of rewriting the plan.`
     );
   }
@@ -737,14 +748,14 @@ export function renderWorkingContextOverview(
     ).length;
     const blockedSuffix =
       blockedCount > 0 ? `, ${blockedCount} blocked` : "";
-    lines.push(
+    focus(
       `Progress fact: ${stageFacts.runsSinceLastProgress} run(s)${elapsedSuffix} since last checklist/milestone completion${blockedSuffix}.`
     );
   }
   if (workspace.constraints.length > 0) {
-    lines.push("Constraints:");
+    body("Constraints:");
     for (const constraint of workspace.constraints) {
-      lines.push(`- ${constraint.text}`);
+      body(`- ${constraint.text}`);
     }
   }
   if (workspace.findings.length > 0) {
@@ -760,21 +771,21 @@ export function renderWorkingContextOverview(
             left.evidenceRefs.some((ref) => releaseCandidates.has(ref))
           )
       );
-    lines.push("Findings:");
+    body("Findings:");
     for (const finding of prioritized.slice(0, MAX_OVERVIEW_FINDINGS)) {
       const statement = truncateOverviewText(
         finding.statement,
         MAX_OVERVIEW_FINDING_CHARS
       );
       const evidence = finding.evidenceRefs[0];
-      lines.push(
+      body(
         `- (${finding.kind}) ${statement}${
           evidence === undefined ? "" : ` [${evidence}]`
         }`
       );
     }
     if (workspace.findings.length > MAX_OVERVIEW_FINDINGS) {
-      lines.push(
+      body(
         `- ... ${workspace.findings.length - MAX_OVERVIEW_FINDINGS} more findings`
       );
     }
@@ -793,20 +804,20 @@ export function renderWorkingContextOverview(
       newerFindings >= STALE_SUMMARY_NEWER_FINDINGS
         ? ` (stale: rev ${summaryRev}, ${revLag} newer revision(s)${newerFindings > 0 ? `, ${newerFindings} newer finding(s)` : ""} — verify against live observations)`
         : "";
-    lines.push(
+    body(
       `Summary${staleTag}: ${truncateOverviewText(workspace.summary, MAX_OVERVIEW_SUMMARY_CHARS)}`
     );
   }
   if (workspace.pendingQueries.length > 0) {
-    lines.push("Pending next steps / queries:");
+    body("Pending next steps / queries:");
     for (const item of workspace.pendingQueries.slice(0, 4)) {
-      lines.push(`- ${truncateOverviewText(item, MAX_OVERVIEW_LINE_CHARS)}`);
+      body(`- ${truncateOverviewText(item, MAX_OVERVIEW_LINE_CHARS)}`);
     }
   }
   if (workspace.uncertainties.length > 0) {
-    lines.push("Uncertainties:");
+    body("Uncertainties:");
     for (const item of workspace.uncertainties.slice(0, 4)) {
-      lines.push(`- ${truncateOverviewText(item, MAX_OVERVIEW_LINE_CHARS)}`);
+      body(`- ${truncateOverviewText(item, MAX_OVERVIEW_LINE_CHARS)}`);
     }
   }
   if (
@@ -820,7 +831,7 @@ export function renderWorkingContextOverview(
       checklist.some((item) => item.status === "pending" || item.status === "active") &&
       !checklist.some((item) => item.status === "done")
     ) {
-      lines.push(
+      focus(
         `Commitment fact: active stage has run ${stageFacts.activeStageRuns} run(s) with 0 completed steps.`
       );
     }
@@ -830,7 +841,7 @@ export function renderWorkingContextOverview(
     runtimeFacts.recentUnfinishedSwitches >= SWITCH_FACT_MIN_COUNT
   ) {
     const windowRuns = runtimeFacts.switchWindowRuns ?? DEFAULT_SWITCH_WINDOW_RUNS;
-    lines.push(
+    focus(
       `Goal switching fact: ${runtimeFacts.recentUnfinishedSwitches} unfinished stage switch(es) in the last ${windowRuns} run(s).`
     );
   }
@@ -842,7 +853,7 @@ export function renderWorkingContextOverview(
       runtimeFacts.maxSuspendedStages ??
       limits.maxSuspendedStages ??
       DEFAULT_WORKING_CONTEXT_LIMITS.maxSuspendedStages!;
-    lines.push(
+    body(
       `Suspended stages (${runtimeFacts.suspendedStages.length}/${maxSuspended}):`
     );
     for (const suspended of runtimeFacts.suspendedStages.slice(0, maxSuspended)) {
@@ -854,50 +865,85 @@ export function renderWorkingContextOverview(
         suspended.checklistTotal !== undefined && suspended.checklistTotal > 0
           ? ` (${suspended.checklistDone ?? 0}/${suspended.checklistTotal} done)`
           : "";
-      lines.push(`- ${suspended.workspaceId}: ${label}${progress}`);
+      body(`- ${suspended.workspaceId}: ${label}${progress}`);
     }
   }
   if (runtimeFacts?.openAgendas?.length) {
     const agendas = runtimeFacts.openAgendas;
-    lines.push(`Next-stage agenda (open ${runtimeFacts.openAgendaCount ?? agendas.length}/${runtimeFacts.maxOpenAgendas ?? DEFAULT_AGENDA_LIMITS.maxOpenItems}):`);
+    body(`Next-stage agenda (open ${runtimeFacts.openAgendaCount ?? agendas.length}/${runtimeFacts.maxOpenAgendas ?? DEFAULT_AGENDA_LIMITS.maxOpenItems}):`);
     for (const item of [...agendas].sort((a, b) => Number(b.horizon === "soon") - Number(a.horizon === "soon")).slice(0, 6)) {
       const text = truncateOverviewText(item.text.replace(/\s+/g, " "), 100);
       const note = item.note ? ` (note: ${truncateOverviewText(item.note.replace(/\s+/g, " "), 60)})` : "";
-      lines.push(`- ${item.id} [${item.kind}, ${item.horizon}]: ${text}${note}`);
+      body(`- ${item.id} [${item.kind}, ${item.horizon}]: ${text}${note}`);
     }
   }
-  lines.push(
+  body(
     `Findings: ${workspace.findings.length}; Uncertainties: ${workspace.uncertainties.length}; Conflicts: ${workspace.conflicts.length}; Pending queries: ${workspace.pendingQueries.length}.`
   );
-  lines.push(
+  body(
     `Read details with ${CONTEXT_STATE_TOOL_NAMES.workspace} (operation: read, workspaceId: ${workspace.workspaceId}).`
   );
-  const text = lines.join("\n");
-  if (text.length <= limits.maxOverviewChars) {
-    return text;
+  // Clip in the original presentation order so both views retain the same facts.
+  const length = lines.reduce((sum, line) => sum + line.text.length + 1, -1);
+  if (length <= limits.maxOverviewChars) return lines;
+  const marker = `...[workspace overview truncated; read ${workspace.workspaceId} for details]`;
+  let remaining = Math.max(0, limits.maxOverviewChars - marker.length - 1);
+  const kept: typeof lines = [];
+  for (const line of lines) {
+    if (line.text.length <= remaining) {
+      kept.push(line);
+    } else if (remaining > 0) {
+      kept.push({ text: line.text.slice(0, remaining), section: line.section });
+    }
+    remaining -= line.text.length + 1;
+    if (remaining <= 0) break;
   }
-  const marker = `\n...[workspace overview truncated; read ${workspace.workspaceId} for details]`;
-  const keep = Math.max(0, limits.maxOverviewChars - marker.length);
-  return `${text.slice(0, keep)}${marker}`;
+  kept.push({ text: marker, section: "focus" });
+  return kept;
 }
 
-/**
- * Merges the selected workspace overview into the caller's focus. The
- * overview becomes part of the mandatory focus entry, so P3 preserves it or
- * fails the build explicitly. No other workspace is included.
- */
+export function renderWorkingContextOverview(
+  workspace: WorkingContext,
+  limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
+  runtimeFacts?: WorkspaceRuntimeFacts
+): string {
+  return workingContextLines(workspace, limits, runtimeFacts).map((line) => line.text).join("\n");
+}
+
+/** Keeps the live workspace facts at the end of the current Model Call. */
+export function renderWorkingContextSplit(
+  workspace: WorkingContext,
+  limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
+  runtimeFacts?: WorkspaceRuntimeFacts
+): { body: string | undefined; activeFocus: string } {
+  const lines = workingContextLines(workspace, limits, runtimeFacts);
+  const body = lines.filter((line) => line.section !== "focus")
+    .map(({ section, text }) => section === "completed" ? text.replace(/\s+/g, " ") : text)
+    .join("\n");
+  const activeFocus = lines.flatMap(({ section, text }) => {
+    if (section === "milestones") return ["Milestones:"];
+    if (section === "checklist") return ["Checklist:"];
+    return section === "focus" ? [text] : [];
+  }).join("\n");
+  return {
+    body: body || undefined,
+    activeFocus,
+  };
+}
+
+/** Merges the selected workspace into the caller's mandatory context entries. */
 export function mergeWorkingContextFocus(
   base: ContextFocus,
   workspace: WorkingContext,
   limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
   runtimeFacts?: WorkspaceRuntimeFacts
 ): ContextFocus {
-  const overview = renderWorkingContextOverview(workspace, limits, runtimeFacts);
+  const { body, activeFocus } = renderWorkingContextSplit(workspace, limits, runtimeFacts);
   const baseSummary = base.stateSummary;
   const stateSummary =
     baseSummary === undefined || baseSummary.length === 0
-      ? overview
-      : `${baseSummary}\n\n${overview}`;
+      ? activeFocus
+      : `${baseSummary}\n\n${activeFocus}`;
   const activeTaskIds = [
     ...new Set([
       ...(base.activeTaskIds ?? []),
@@ -906,6 +952,7 @@ export function mergeWorkingContextFocus(
   ];
   return {
     ...base,
+    ...(body === undefined ? {} : { stateBody: [base.stateBody, body].filter(Boolean).join("\n\n") }),
     stateSummary,
     ...(activeTaskIds.length === 0 ? {} : { activeTaskIds }),
   };

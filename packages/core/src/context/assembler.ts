@@ -232,6 +232,7 @@ function parseAssemblerEntry(
   const origin = value.origin;
   if (
     origin !== undefined &&
+    origin !== "runtime" &&
     origin !== "focus" &&
     origin !== "trigger" &&
     origin !== "signal" &&
@@ -332,7 +333,8 @@ function snapshotEntry(entry: ContextEntry) {
 function renderTailFromSnapshots(
   snapshots: ReadonlyArray<ContextRunTailEntrySnapshot>,
   opening: string,
-  thinkingGuidance?: string
+  thinkingGuidance?: string,
+  workspaceFocusLast = false
 ): string {
   const runtimeRendered: string[] = [];
   const retrievedRendered: string[] = [];
@@ -373,7 +375,8 @@ function renderTailFromSnapshots(
     );
   }
   if (thinkingGuidance !== undefined) {
-    sections.push(`${THINKING_GUIDANCE_HEADER}\n\n${thinkingGuidance}`);
+    const index = workspaceFocusLast && focusRendered.length > 0 ? sections.length - 1 : sections.length;
+    sections.splice(index, 0, `${THINKING_GUIDANCE_HEADER}\n\n${thinkingGuidance}`);
   }
   if (sections.length === 0) {
     return "";
@@ -564,6 +567,8 @@ export function assembleContext(
     input.reasoning,
     input.thinkingGuidance
   );
+  const renderLiveTail = (snapshots: ContextRunTailEntrySnapshot[], opening: string) =>
+    renderTailFromSnapshots(snapshots, opening, activeThinkingGuidance, anchorableById.has("state:workspace-body"));
   const hasVolatileTail =
     volatileSnapshots.length > 0 || activeThinkingGuidance !== undefined;
 
@@ -666,11 +671,7 @@ export function assembleContext(
     if (reuseAnchor) {
       const tailContent = !hasVolatileTail
         ? deltaContent
-        : renderTailFromSnapshots(
-            [...anchorableDelta, ...volatileSnapshots],
-            DELTA_TAIL_OPENING,
-            activeThinkingGuidance
-          );
+        : renderLiveTail([...anchorableDelta, ...volatileSnapshots], DELTA_TAIL_OPENING);
       split = splitWithinBudget(runAnchor.content, tailContent, runAnchor.splitHistoryAt);
     }
   }
@@ -685,22 +686,14 @@ export function assembleContext(
     ) {
       split = splitWithinBudget(
         getAnchorableContent(),
-        renderTailFromSnapshots(
-          volatileSnapshots,
-          TAIL_OPENING,
-          activeThinkingGuidance
-        ),
+        renderLiveTail(volatileSnapshots, TAIL_OPENING),
         input.history.length
       );
     }
     if (split === undefined) {
       const tailContent = !hasVolatileTail
         ? getAnchorableContent()
-        : renderTailFromSnapshots(
-            orderedSnapshots,
-            TAIL_OPENING,
-            activeThinkingGuidance
-          );
+        : renderLiveTail(orderedSnapshots, TAIL_OPENING);
       mergedTail = syntheticMessage(tailContent, "user");
     }
     if (

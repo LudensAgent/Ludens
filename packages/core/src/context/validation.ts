@@ -95,11 +95,10 @@ export function validateContextFocus(
       throw invalidRequest("focus.goal.constraints is invalid");
     }
   }
-  if (
-    value.stateSummary !== undefined &&
-    typeof value.stateSummary !== "string"
-  ) {
-    throw invalidRequest("focus.stateSummary is invalid");
+  for (const field of ["stateSummary", "stateBody"] as const) {
+    if (value[field] !== undefined && typeof value[field] !== "string") {
+      throw invalidRequest(`focus.${field} is invalid`);
+    }
   }
   for (const field of [
     "activeTaskIds",

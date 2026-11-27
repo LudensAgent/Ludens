@@ -57,6 +57,7 @@ function worldStateWith(read: () => string): WorldModelProvider {
         entries: [
           worldFact("self.position", read()),
           worldFact("self.health", "20"),
+          worldFact("pack.contents", "rope x4"),
         ],
         references: [],
         completeness: "complete",
@@ -81,6 +82,7 @@ test("each Model Call carries the declared state snapshot", async () => {
         fields: {
           position: "self.position",
           health: "self.health",
+          inventory: "pack.contents",
         },
       },
       online: () => true,
@@ -98,6 +100,7 @@ test("each Model Call carries the declared state snapshot", async () => {
     );
     assert.match(context, /- position: \{x: 1, y: 64, z: 2\}/);
     assert.match(context, /- health: 20/);
+    assert.match(context, /\[signal:session.state-inventory\][^\n]*\n[^\n]*- inventory: rope x4/);
     // The snapshot omits undeclared fields instead of fabricating them.
     assert.equal(context.includes("- food:"), false);
   } finally {

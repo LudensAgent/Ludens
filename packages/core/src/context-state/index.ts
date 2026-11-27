@@ -38,6 +38,7 @@ export {
   parseAssetCounts,
   parsePosition3D,
   renderWorkingContextOverview,
+  renderWorkingContextSplit,
   resolveParentProject,
   resolveSuspendedStages,
   type WorkspaceRuntimeFacts,

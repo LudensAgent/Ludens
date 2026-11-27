@@ -1645,6 +1645,26 @@ test("assembly pins Run-start anchor before intra-Run history, emits only change
   }
 });
 
+test("split workspace focus closes the volatile tail even with reasoning guidance", () => {
+  const input = assemblyRequest({
+    dynamicEntries: [
+      entry("state:workspace-body", { origin: "runtime", content: "Previously verified" }),
+      entry("state:summary", { content: "Inspect the crossing" }),
+    ],
+    splitVolatileTail: true,
+    reasoning: { enabled: true, effort: "low" },
+    thinkingGuidance: "Check the latest readings",
+  });
+  const opening = assembleContext({ ...input, history: [user()] });
+  assert.ok(opening.tailSnapshot);
+  const next = assembleContext({ ...input, runAnchor: { ...opening.tailSnapshot, splitHistoryAt: 1 } });
+  for (const call of [opening, next]) {
+    const tail = call.request.messages.at(-1)!.content!;
+    assert.match(tail, /Check the latest readings[\s\S]*Active focus/);
+    assert.ok(tail.endsWith("Inspect the crossing\n</runtime_context>"));
+  }
+});
+
 test("thinkingGuidance renders at the end of volatile runtime_context only when reasoning is enabled", () => {
   const guidance =
     "Keep internal thinking concise (~60-150 words): verify current facts.";

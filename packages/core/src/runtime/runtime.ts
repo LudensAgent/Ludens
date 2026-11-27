@@ -6175,11 +6175,12 @@ export function createMindRuntimeInst(
                 : { signal: resolution.signal }),
             });
             latestWorkspaceRuntimeFacts = snapshotResult.runtimeFacts;
-            const snapshot = snapshotResult.signal;
+            const { signal: snapshot, inventorySignal } = snapshotResult;
             return [
               ...mergedSignals,
               ...(usage === undefined ? [] : [usage]),
               ...(activeHandles === undefined ? [] : [activeHandles]),
+              ...(inventorySignal === undefined ? [] : [inventorySignal]),
               ...(snapshot === undefined ? [] : [snapshot]),
             ];
           },

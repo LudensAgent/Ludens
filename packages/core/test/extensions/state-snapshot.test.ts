@@ -12,6 +12,7 @@ import type { ResourceQueryResult } from "@ludens/core/extensions/types.ts";
 import {
   STATE_SNAPSHOT_MAX_TOKENS,
   STATE_SNAPSHOT_MAX_VALUE_CHARS,
+  buildStateSnapshotSignals,
   createStateSnapshotSignal,
   extractWorkspaceRuntimeFacts,
   readStateSnapshotSignal,
@@ -985,4 +986,42 @@ test("only complete projected inventories supply workspace counts for exact reso
       assert.equal(counts?.get("lab:part_alpha"), 3);
     }
   }
+});
+
+test("asset values remain anchorable across fresh observations while pose carries their times", () => {
+  const read = (time: number, quantity: number) => buildStateSnapshotSignals({
+    declaration: DECLARATION,
+    facts: [
+      fact(SELF, "self.position", "at gate", time),
+      fact(SELF, "environment.dimension", "upper", time),
+      fact(SELF, "inventory.slots", `rope x${quantity} [s1], rope x2 [s2] (1 empty)`, time - 1),
+    ],
+    executions: [execution("scan", "running", 5, 10)],
+    online: true, now: time + 100,
+  });
+  const first = read(200, 3);
+  const next = read(300, 3);
+  assert.equal(next.inventorySignal?.id, "session.state-inventory");
+  assert.equal(first.inventorySignal?.summary, next.inventorySignal?.summary);
+  assert.match(next.inventorySignal!.summary, /dimension: upper/);
+  assert.match(next.inventorySignal!.summary, /inventory: rope x5/);
+  assert.match(next.inventorySignal!.summary, /inventory_structure:/);
+  assert.doesNotMatch(next.inventorySignal!.summary, /position:|running:|observedAt/);
+  assert.match(next.signal!.summary, /online: online; observedAt 300/);
+  assert.match(next.signal!.summary, /inventory.*observedAt 299/);
+  assert.match(next.signal!.summary, /position: at gate/);
+  assert.match(next.signal!.summary, /running: scan/);
+  assert.doesNotMatch(next.signal!.summary, /rope x|dimension: upper/);
+  assert.match(read(400, 4).inventorySignal!.summary, /rope x6/);
+});
+
+test("a large live status cannot evict unchanged assets from their snapshot", () => {
+  const read = (status: string) => buildStateSnapshotSignals({
+    declaration: { fields: { status: "status", held: "held", inventory: "pack" } },
+    facts: [fact(SELF, "status", status), fact(SELF, "held", "9".repeat(600)), fact(SELF, "pack", "8".repeat(900))],
+    executions: [], online: true, now: 42,
+  });
+  const short = read("ready");
+  assert.ok(short.inventorySignal);
+  assert.equal(read("6".repeat(1000)).inventorySignal?.summary, short.inventorySignal.summary);
 });

@@ -322,19 +322,31 @@ function focusEntries(
     );
   }
 
-  if (focus.stateSummary !== undefined) {
-    entries.push(
-      runtimeEntry({
-        id: "state:summary",
-        type: "state",
-        source: "runtime",
-        title: "Current state",
-        content: focus.stateSummary,
-        createdAt: now,
-        importance: 2,
-      }, "focus")
-    );
+  const workspaceBody = focus.stateBody ?? "";
+  const hasWorkspaceBody = workspaceBody.trim().length > 0;
+  if (hasWorkspaceBody) {
+    entries.push(runtimeEntry({
+      id: "state:workspace-body",
+      type: "state",
+      source: "runtime",
+      title: "Workspace context",
+      content: workspaceBody,
+      createdAt: now,
+      importance: 2,
+    }, "runtime"));
   }
+
+  const summary = focus.stateSummary === undefined ? undefined :
+    runtimeEntry({
+      id: "state:summary",
+      type: "state",
+      source: "runtime",
+      title: "Current state",
+      content: focus.stateSummary,
+      createdAt: now,
+      importance: 2,
+    }, "focus");
+  if (summary && !hasWorkspaceBody) entries.push(summary);
 
   if (
     focus.activeTaskIds !== undefined &&
@@ -456,6 +468,7 @@ function focusEntries(
     );
   }
 
+  if (summary && hasWorkspaceBody) entries.push(summary);
   return entries;
 }
 
@@ -783,22 +796,61 @@ export function selectContext(
   const selectedSignals: ContextEntry[] = [];
   const seenDynamicIds = new Set(requiredDynamic.map((entry) => entry.id));
   let signalTokens = 0;
-  for (const signal of sortSignals(signals)) {
-    const entry = signalEntry(signal);
+  // Admit the two parts as one observation at the original snapshot's
+  // priority. Split it only with spare capacity, so it cannot displace pose,
+  // another signal, or a retrieved fact merely by consuming a second slot.
+  const orderedSignals = sortSignals(signals);
+  const pose = orderedSignals.find((item) => item.id === "session.state-snapshot" && item.kind === "observation" && item.source === "world");
+  const assets = orderedSignals.find((item) => item.id === "session.state-inventory" && item.kind === "observation" && item.source === "world");
+  const snapshot = pose && assets ? {
+    pose: signalEntry(pose),
+    assets: signalEntry(assets),
+    combined: signalEntry({
+      ...pose,
+      summary: `${pose.summary}\n${assets.summary}`,
+      references: [...(pose.references ?? []), ...(assets.references ?? [])],
+    }),
+  } : undefined;
+  for (const signal of orderedSignals) {
+    if (snapshot && signal === assets) continue;
+    const entry = snapshot && signal === pose ? snapshot.combined : signalEntry(signal);
     if (seenDynamicIds.has(entry.id)) {
       droppedEntries.push({ entry, reason: "duplicate" });
       continue;
     }
     const tokens = estimateEntryTokens(entry, estimator);
     if (selectedSignals.length >= optionalSignalCap) {
-      droppedEntries.push({ entry, reason: "max_dynamic_entries" });
+      if (snapshot && entry === snapshot.combined) {
+        droppedEntries.push(
+          { entry: snapshot.pose, reason: "max_dynamic_entries" },
+          { entry: snapshot.assets, reason: "max_dynamic_entries" }
+        );
+      } else {
+        droppedEntries.push({ entry, reason: "max_dynamic_entries" });
+      }
       continue;
     }
     if (signalTokens + tokens > optionalTailLimit) {
-      droppedEntries.push({ entry, reason: "over_limit" });
+      if (snapshot && entry === snapshot.combined) {
+        const poseTokens = estimateEntryTokens(snapshot.pose, estimator);
+        if (signalTokens + poseTokens <= optionalTailLimit) {
+          selectedSignals.push(snapshot.pose);
+          seenDynamicIds.add(snapshot.pose.id);
+          signalTokens += poseTokens;
+          droppedEntries.push({ entry: snapshot.assets, reason: "over_limit" });
+        } else {
+          droppedEntries.push(
+            { entry: snapshot.pose, reason: "over_limit" },
+            { entry: snapshot.assets, reason: "over_limit" }
+          );
+        }
+      } else {
+        droppedEntries.push({ entry, reason: "over_limit" });
+      }
       continue;
     }
     selectedSignals.push(entry);
+    if (snapshot && entry === snapshot.combined) seenDynamicIds.add(snapshot.assets.id);
     seenDynamicIds.add(entry.id);
     signalTokens += tokens;
   }
@@ -828,6 +880,17 @@ export function selectContext(
     seenDynamicIds.add(entry.id);
     retrievedTokens += tokens;
     retrievedCount += 1;
+  }
+
+  if (snapshot && selectedSignals.length + retrievedCount < optionalSignalCap) {
+    const index = selectedSignals.indexOf(snapshot.combined);
+    if (index >= 0) {
+      const extra = estimateEntryTokens(snapshot.pose, estimator) + estimateEntryTokens(snapshot.assets, estimator)
+        - estimateEntryTokens(snapshot.combined, estimator);
+      if (signalTokens + retrievedTokens + extra <= optionalTailLimit) {
+        selectedSignals.splice(index, 1, snapshot.pose, snapshot.assets);
+      }
+    }
   }
 
   const pinnedCount = pinnedGroups.reduce(

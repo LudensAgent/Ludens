@@ -6,6 +6,7 @@ import {
   parseAssetCounts,
   parsePosition3D,
   renderWorkingContextOverview,
+  renderWorkingContextSplit,
   resolveParentProject,
   workspaceCarriedNeeds,
 } from "@ludens/core/context-state/workspace-overview.ts";
@@ -474,7 +475,7 @@ test("resolveParentProject returns undefined when no open project or linked pare
       }),
     }
   );
-  assert.match(withBgProject.stateSummary ?? "", /Long-horizon project \(background\) ws_proj.*Establish farm \(milestones 1\/6 done\)/);
+  assert.match(withBgProject.stateBody ?? "", /Long-horizon project \(background\) ws_proj.*Establish farm \(milestones 1\/6 done\)/);
   const withLinkedProject = mergeWorkingContextFocus(
     {},
     workspaceOf({ horizon: "stage", parentWorkspaceId: "ws_proj" }),
@@ -493,7 +494,7 @@ test("resolveParentProject returns undefined when no open project or linked pare
       }),
     }
   );
-  assert.match(withLinkedProject.stateSummary ?? "", /Long-horizon project ws_proj.*Establish farm.*\(\+1 more\)/s);
+  assert.match(withLinkedProject.stateBody ?? "", /Long-horizon project ws_proj.*Establish farm.*\(\+1 more\)/s);
 });
 
 test("reconciles declared needs and annotates anchor distances when runtime facts are provided", () => {
@@ -1019,4 +1020,49 @@ test("stage overview shows the milestone, affect and up to six ordered agenda en
   assert.doesNotMatch(overview, /ag_6 /);
   assert.equal(overview.split("\n").filter(line => line.startsWith("- ag_")).length, 6);
   assert.doesNotMatch(renderWorkingContextOverview(workspace, undefined, { openAgendas: [], affectSummary: "  " }), /Affect:|Next-stage agenda/);
+});
+
+test("split workspace retains completed evidence and keeps current work in focus", () => {
+  const workspace = workspaceOf({
+    goal: "Verify the crossing\nCurrent method: historical note",
+    currentMethod: "Measure the span",
+    milestones: [
+      { id: "mapped", title: "Map the banks", status: "done", evidence: "Survey complete", updatedAt: 1 },
+      { id: "cross", title: "Inspect route", status: "active", updatedAt: 1 },
+    ],
+    checklist: [
+      { id: "width", text: "Record width", status: "done", evidence: "12 metres", updatedAt: 1 },
+      { id: "depth", text: "Record depth", status: "blocked", note: "reading unavailable", updatedAt: 1 },
+    ],
+  });
+  const { body, activeFocus } = renderWorkingContextSplit(workspace);
+  assert.ok(body);
+  for (const fact of ["Goal: Verify the crossing\nCurrent method: historical note", "Summary: Build a small base",
+    "Stay within 10 blocks", "world:site", "Check the north side", "Water source unknown",
+    "Milestones (1/2 done):", "Checklist (1/2 done):", "Map the banks", "Survey complete", "Record width", "12 metres", "operation: read"]) {
+    assert.ok(body.includes(fact), fact);
+    assert.ok(!activeFocus.includes(fact), fact);
+  }
+  for (const fact of ["revision 3", "Measure the span", "[>] cross: Inspect route", "[!] depth: Record depth (reading unavailable)"]) {
+    assert.ok(activeFocus.includes(fact), fact);
+    assert.ok(!body.includes(fact), fact);
+  }
+});
+
+test("changing live distance preserves the workspace body and a goal revision replaces it", () => {
+  const ws = workspaceOf({
+    goal: "Survey the crossing",
+    anchors: [{ id: "crossing", label: "survey marker", location: "(0, 0, 0)", createdAt: 1 }],
+    checklist: [{ id: "mapped", status: "done", text: "Map crossing", evidence: "Survey\nrecorded", updatedAt: 2 }],
+  });
+  const first = mergeWorkingContextFocus({}, ws, undefined, { currentPosition: [1, 0, 0] });
+  const next = mergeWorkingContextFocus({}, ws, undefined, { currentPosition: [12, 0, 0] });
+  assert.equal(next.stateBody, first.stateBody);
+  assert.match(next.stateBody!, /Map crossing \(evidence: Survey recorded\)/);
+  assert.match(next.stateSummary!, /~12m/);
+  assert.doesNotMatch(next.stateSummary!, /Checklist:/);
+  const revised = mergeWorkingContextFocus({}, { ...ws, goal: "Inspect the channel", revision: 4 });
+  assert.match(revised.stateSummary!, /revision 4/);
+  assert.match(revised.stateBody!, /Goal: Inspect the channel/);
+  assert.doesNotMatch(revised.stateBody!, /Goal: Survey the crossing/);
 });
