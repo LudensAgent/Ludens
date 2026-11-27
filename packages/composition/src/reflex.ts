@@ -13,6 +13,7 @@ import { join } from "node:path";
 
 import type { SkillRef } from "@ludens/capabilities/contracts";
 import type { GameSignal } from "@ludens/core/events";
+import { errorMessage } from "@ludens/core/protocol";
 import type { RegisteredTool } from "@ludens/core/tools";
 
 import { createSerialQueue } from "@ludens/composition/packages/serialize";
@@ -128,6 +129,17 @@ function isEventBinding(
     keys[0] === "$event" &&
     typeof value.$event === "string" &&
     isAllowedSignalField(value.$event)
+  );
+}
+
+function hasEventBinding(value: unknown, depth = 0): boolean {
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  return (
+    isEventBinding(value) ||
+    (depth < MAX_INPUT_DEPTH &&
+      Object.values(value).some((child) => hasEventBinding(child, depth + 1)))
   );
 }
 
@@ -578,6 +590,10 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
   };
 }
 
+type StaticInputVerdict =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly message: string };
+
 export interface ReflexToolOptions {
   readonly store: ReflexStore;
   readonly sessionKey: string;
@@ -589,6 +605,11 @@ export interface ReflexToolOptions {
   readonly resolveSkill?: (
     identifier: string
   ) => SkillRef | undefined | Promise<SkillRef | undefined>;
+  /** Read-only check for inputs that do not depend on the triggering event. */
+  readonly validateStaticInputs?: (
+    skill: SkillRef,
+    inputs: Readonly<Record<string, unknown>>
+  ) => StaticInputVerdict | Promise<StaticInputVerdict>;
 }
 
 function skillRefOf(value: unknown): SkillRef {
@@ -777,6 +798,25 @@ export function createReflexTools(
           cooldownSeconds > 3_600
         ) {
           invalid("cooldownSeconds must be an integer between 0 and 3600");
+        }
+        if (options.validateStaticInputs !== undefined && !hasEventBinding(inputs)) {
+          let verdict: StaticInputVerdict;
+          try {
+            verdict = await options.validateStaticInputs(skill, inputs);
+          } catch (error) {
+            return {
+              status: "failed",
+              content: `could not validate static inputs for ${skill.skillId}: ${errorMessage(error)}`,
+              metadata: { errorCode: "handler_error" },
+            };
+          }
+          if (!verdict.ok) {
+            return {
+              status: "failed",
+              content: `invalid static inputs for ${skill.skillId}: ${verdict.message} (if a required input comes from the triggering event, bind it with { "$event": "payload.<field>" })`,
+              metadata: { errorCode: "invalid_arguments" },
+            };
+          }
         }
         const now = clock();
         const order: StandingOrder = {

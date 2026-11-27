@@ -46,7 +46,11 @@ import {
   createCognitiveLearningToolPackages,
   createReferenceToolPackages,
 } from "@ludens/core/tool-packages";
-import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
+import {
+  validateDataValue,
+  type ContractDefinition,
+} from "@ludens/capabilities/validation/contracts";
+import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
 import type { GameVersion, SkillRef } from "@ludens/capabilities/contracts";
 import type {
   BaseImplementationCatalogInput,
@@ -64,7 +68,10 @@ import type {
   WorldIngestionResult,
   WorldObservationBatch,
 } from "@ludens/cognitive-resources/world";
-import type { TrustedResolveEnvironment } from "@ludens/capabilities/resolution";
+import type {
+  FixedBaseExecution,
+  TrustedResolveEnvironment,
+} from "@ludens/capabilities/resolution";
 import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
 import type {
   ContextPromptSource,
@@ -92,6 +99,7 @@ import type {
   ToolAccessPolicy,
 } from "@ludens/core/tools";
 import {
+  aggregatePlacedBlueprintMaterials,
   createResourceService,
   createResourceTools,
   deriveExecutionBindingKey,
@@ -116,7 +124,7 @@ import {
   createSkillExecutionPort,
   createSkillExecutionTools,
 } from "@ludens/core/skill-execution";
-import type { SessionId } from "@ludens/core/protocol";
+import { errorMessage, type SessionId } from "@ludens/core/protocol";
 import type { GameSignal, WakeupRateLimitOptions } from "@ludens/core/events";
 import type {
   ActivationOutcome,
@@ -207,6 +215,13 @@ export interface StandingOrderExecutionResult {
   readonly summary?: string;
 }
 
+type SkillInputValidator = (
+  skill: SkillRef,
+  inputs: Readonly<Record<string, unknown>>
+) => Promise<
+  { readonly ok: true } | { readonly ok: false; readonly message: string }
+>;
+
 export interface SessionRuntimeHandle {
   readonly runtime: MindRuntimeInst;
   readonly sessionId: SessionId;
@@ -234,13 +249,10 @@ export interface SessionRuntimeHandle {
   };
   /** Resolves a Session-scoped `sk_...` handle to its pinned SkillRef. */
   resolveSkillHandle?: (handle: string) => SkillRef | undefined;
+  /** Checks static inputs against the readable pinned contract and optional base adapter. */
+  readonly validateSkillInputs?: SkillInputValidator;
   /** Validates a SkillRef and inputs against its pinned contract without dispatching. */
-  validateQueuedSkill?: (
-    skill: SkillRef,
-    inputs: Readonly<Record<string, unknown>>
-  ) => Promise<
-    { readonly ok: true } | { readonly ok: false; readonly message: string }
-  >;
+  validateQueuedSkill?: SkillInputValidator;
   /** Dispatches one Agent-queued follow-up Skill through L4 immediately. */
   dispatchQueuedSkill?: (request: {
     readonly id: string;
@@ -1572,6 +1584,7 @@ export async function createSessionRuntime(
   const bindingReadOnlyCache = new Map<string, boolean>();
   const inspectBindingEntry = async (
     identity: BaseImplementationCatalogInput["entries"][number]["identity"],
+    cacheBindings: boolean,
   ): Promise<{ readonly available: boolean; readonly readOnly?: boolean }> => {
     const key = `${identity.registrationId}\u0000${identity.bindingKey}`;
     const cached = bindingReadOnlyCache.get(key);
@@ -1584,18 +1597,20 @@ export async function createSessionRuntime(
         return { available: false };
       }
       const readOnly = impl.readOnly === true;
-      bindingReadOnlyCache.set(key, readOnly);
+      if (cacheBindings) {
+        bindingReadOnlyCache.set(key, readOnly);
+      }
       return { available: true, readOnly };
     } catch {
       return { available: false };
     }
   };
 
-  const envFor = async (): Promise<TrustedResolveEnvironment> => {
+  const envFor = async (cacheBindings = true): Promise<TrustedResolveEnvironment> => {
     const snapshot = await lease.skillAdapterPort.getEnvironment();
     const bindings = await Promise.all(
       input.baseImplementations.entries.map(async (entry) => {
-        const state = await inspectBindingEntry(entry.identity);
+        const state = await inspectBindingEntry(entry.identity, cacheBindings);
         return {
           implementationId: entry.identity.implementationId,
           implementationVersion: entry.identity.implementationVersion,
@@ -2122,7 +2137,7 @@ export async function createSessionRuntime(
             resolveSequence: (plan, env) =>
               skills.resolver.resolveSequence(plan, env),
           },
-          environmentFor: envFor,
+          environmentFor: () => envFor(),
           ...(input.shortActionWaitMs === undefined
             ? {}
             : { terminalWaitMs: input.shortActionWaitMs }),
@@ -2183,22 +2198,42 @@ export async function createSessionRuntime(
     },
     toolPackages,
     context: { ports: cognition.contextPorts },
-    contextState:
-      input.contextState === undefined
-        ? {
-            enabled: true,
-            workspace: {},
-            projection: { minProjectedChars: 100 },
-          }
-        : observedWorkspaceStore === undefined
-          ? input.contextState
-          : {
-              ...input.contextState,
-              workspace: {
-                ...input.contextState.workspace,
-                store: observedWorkspaceStore,
-              },
-            },
+    contextState: (() => {
+      const baseReadRuntimeFacts = input.contextState?.workspace?.readRuntimeFacts;
+      const readRuntimeFacts = (sid: string) => {
+        const baseFacts = baseReadRuntimeFacts?.(sid);
+        const placed = aggregatePlacedBlueprintMaterials(
+          cognition.readActiveBlueprints()
+        );
+        if (placed.size === 0) {
+          return baseFacts;
+        }
+        return {
+          ...baseFacts,
+          placedAssetCounts: baseFacts?.placedAssetCounts ?? placed,
+        };
+      };
+      if (input.contextState === undefined) {
+        return {
+          enabled: true,
+          workspace: { readRuntimeFacts },
+          projection: { minProjectedChars: 100 },
+        };
+      }
+      if (input.contextState.enabled === false) {
+        return input.contextState;
+      }
+      return {
+        ...input.contextState,
+        workspace: {
+          ...input.contextState.workspace,
+          ...(observedWorkspaceStore === undefined
+            ? {}
+            : { store: observedWorkspaceStore }),
+          readRuntimeFacts,
+        },
+      };
+    })(),
     ...(input.reasoning === undefined
       ? {}
       : { reasoning: input.reasoning }),
@@ -2376,32 +2411,20 @@ export async function createSessionRuntime(
     const queuedResultListeners = new Set<
       (event: StandingOrderResultEvent) => void
     >();
-    const validateQueuedSkill = async (
+    const validateSkillInputs = async (
       skill: SkillRef,
-      inputs: Readonly<Record<string, unknown>>
-    ): Promise<
-      { readonly ok: true } | { readonly ok: false; readonly message: string }
-    > => {
-      const environment = await envFor();
+      inputs: Readonly<Record<string, unknown>>,
+      purpose: "reflex" | "queue"
+    ): ReturnType<SkillInputValidator> => {
+      const environment = await envFor(purpose === "queue");
       const resolved = await skills.resolver.resolve(skill, inputs, environment);
-      if (resolved.status !== "resolved") {
-        const first =
-          resolved.diagnostics.find(
-            (d) => d.path === "inputs" || d.path.startsWith("inputs.")
-          ) ?? resolved.diagnostics[0];
-        const detail =
-          first === undefined ? "" : ` at ${first.path}: ${first.message}`;
-        const sigHint =
-          resolved.inputSignature === undefined ||
-          resolved.inputSignature.length === 0
-            ? ""
-            : `; expected inputContract: ${resolved.inputSignature}`;
-        return {
-          ok: false,
-          message: `skill resolution ${resolved.status}${detail} (skill: ${skill.namespace}/${skill.skillId}@${skill.version})${sigHint}`,
-        };
-      }
-      if (lease.skillAdapterPort.validateInputs !== undefined) {
+      const sigHint = resolved.inputSignature
+        ? `; expected inputContract: ${resolved.inputSignature}`
+        : "";
+      let base: Pick<
+        FixedBaseExecution, "registrationId" | "providerRegistrationRevision" | "implementation"
+      > | undefined;
+      if (resolved.status === "resolved") {
         const root = resolved.description.root;
         const rootNode = resolved.description.nodes.find(
           (node) =>
@@ -2411,36 +2434,49 @@ export async function createSessionRuntime(
             node.ref.contentHash === root.contentHash
         );
         if (rootNode?.kind === "base") {
-          const check = await lease.skillAdapterPort.validateInputs({
-            implementation: {
-              registrationId: rootNode.base.registrationId,
-              providerRegistrationRevision:
-                rootNode.base.providerRegistrationRevision,
-              bindingKey: rootNode.base.implementation.bindingKey,
-              implementationId: rootNode.base.implementation.implementationId,
-              implementationVersion:
-                rootNode.base.implementation.implementationVersion,
-            },
-            inputs,
-          });
-          if (!check.valid) {
-            const issue = check.issues[0];
-            const sigHint =
-              resolved.inputSignature === undefined ||
-              resolved.inputSignature.length === 0
-                ? ""
-                : `; expected inputContract: ${resolved.inputSignature}`;
-            return {
-              ok: false,
-              message:
-                issue === undefined
-                  ? `adapter rejected inputs for ${skill.namespace}/${skill.skillId}@${skill.version}${sigHint}`
-                  : `adapter rejected inputs at ${issue.path}: ${issue.message}${sigHint}`,
-            };
-          }
+          base = rootNode.base;
         }
+      } else {
+        const inputIssue = resolved.diagnostics.find(
+          (d) => d.path === "inputs" || d.path.startsWith("inputs.")
+        );
+        if (purpose === "queue" || inputIssue !== undefined || resolved.code === "invalid_skill_ref") {
+          const first = inputIssue ?? resolved.diagnostics[0];
+          const detail = first === undefined ? "" : ` at ${first.path}: ${first.message}`;
+          return {
+            ok: false,
+            message: `skill resolution ${resolved.status}${detail} (skill: ${skill.namespace}/${skill.skillId}@${skill.version})${sigHint}`,
+          };
+        }
+        // Execution readiness can fail before the resolver checks the pinned input contract.
+        const definition = await skills.validator.validate(skill);
+        if (definition.status !== "valid") {
+          return { ok: true };
+        }
+        validateDataValue(definition.analysis.inputContract.input, inputs, "inputs");
+        base = definition.analysis.view.baseRegistration ?? undefined;
       }
-      return { ok: true };
+      if (base === undefined || lease.skillAdapterPort.validateInputs === undefined) {
+        return { ok: true };
+      }
+      const check = await lease.skillAdapterPort.validateInputs({
+        implementation: {
+          registrationId: base.registrationId,
+          providerRegistrationRevision: base.providerRegistrationRevision,
+          ...base.implementation,
+        },
+        inputs,
+      });
+      if (check.valid) {
+        return { ok: true };
+      }
+      const issue = check.issues[0];
+      return {
+        ok: false,
+        message: issue === undefined
+          ? `adapter rejected inputs for ${skill.namespace}/${skill.skillId}@${skill.version}${sigHint}`
+          : `adapter rejected inputs at ${issue.path}: ${issue.message}${sigHint}`,
+      };
     };
     const dispatchQueuedSkill = async (request: {
       readonly id: string;
@@ -2760,7 +2796,14 @@ export async function createSessionRuntime(
         },
       },
       resolveSkillHandle: (handle) => activeHandles?.resolveSkillRef(handle),
-      validateQueuedSkill,
+      validateSkillInputs: (skill, inputs) =>
+        validateSkillInputs(skill, inputs, "reflex").catch((error: unknown) => ({
+          ok: false,
+          message: error instanceof SkillValidationFailure
+            ? `${error.path}: ${error.message}`
+            : `input validation failed: ${errorMessage(error)}`,
+        })),
+      validateQueuedSkill: (skill, inputs) => validateSkillInputs(skill, inputs, "queue"),
       dispatchQueuedSkill,
       queuedExecutionResults: {
         subscribe(listener) {
