@@ -399,6 +399,49 @@ test("one-shot runtime signals leave the volatile tail without clearing the Epoc
   }
 });
 
+test("a legacy inventory anchor is replaced once and subsequent inventory readings stay in the live tail", () => {
+  const workspace = entry("state:workspace-body", { origin: "runtime", content: "Survey the route." });
+  const inventory = entry("signal:session.state-inventory", { origin: "signal", content: "Carried count: 8" });
+  const input = assemblyRequest({
+    splitVolatileTail: true,
+    dynamicEntries: [workspace, inventory],
+    profile: { ...profile(), maxHistoryMessages: 40 },
+  });
+  const legacy = snapshotRenderedRuntimeTail([workspace, inventory]);
+  const replacement = assembleContext({
+    ...input,
+    runAnchor: { ...legacy, splitHistoryAt: 1, captureSnapshotOnFallback: true },
+  });
+  const anchor = replacement.tailSnapshot;
+  assert.ok(anchor, "replace the legacy anchor even when its inventory is still current");
+  assert.deepEqual([...anchor.entriesById.keys()], [workspace.id]);
+  assert.doesNotMatch(anchor.content, /signal:session\.state-inventory/);
+  assert.ok(replacement.request.messages.at(-1)?.content?.includes(inventory.content));
+
+  const history = [...input.history];
+  let previousDelta = replacement.reusedAnchorDeltaById;
+  for (const [call, count] of [7, 6, 5, 5].entries()) {
+    const content = `Carried count: ${count}`;
+    const label = `call ${call + 1}, ${content}`;
+    history.push(user(`ask_${call}`), assistant(`reply_${call}`));
+    const result = assembleContext({
+      ...input,
+      history,
+      dynamicEntries: [workspace, { ...inventory, content }],
+      runAnchor: {
+        ...anchor, splitHistoryAt: input.history.length, maxDeltaRatio: 0.65,
+        previousDeltaRenderedById: previousDelta, captureSnapshotOnFallback: true,
+      },
+    });
+    assert.equal(result.tailSnapshot, undefined, label);
+    assert.equal(result.layout.runAnchor, replacement.layout.runAnchor, label);
+    assert.equal(result.request.messages[result.layout.runAnchor!]?.content, anchor.content, label);
+    assert.equal(result.reusedAnchorDeltaById?.size, 0, label);
+    assert.ok(result.request.messages.at(-1)?.content?.includes(content), label);
+    previousDelta = result.reusedAnchorDeltaById;
+  }
+});
+
 test("an entry changing sections cannot keep its old classification in a pinned anchor", () => {
   const stable = entry("catalog", { origin: "signal", content: "Stable catalog. ".repeat(90) });
   const previous = entry("reading", { origin: "signal" });
