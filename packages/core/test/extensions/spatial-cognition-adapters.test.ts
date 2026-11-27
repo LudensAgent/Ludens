@@ -6,7 +6,10 @@ import { ExtensionError } from "@ludens/core/extensions/errors.ts";
 import { createResourceService } from "@ludens/core/extensions/resources.ts";
 import { createContextPorts } from "@ludens/core/extensions/context-router.ts";
 import { createSpatialContextPort } from "@ludens/core/extensions/spatial-context-adapter.ts";
-import { createSpatialResourceProvider } from "@ludens/core/extensions/spatial-resource-provider.ts";
+import {
+  createSpatialResourceProvider,
+  type ResolvedSpatialResourceContext,
+} from "@ludens/core/extensions/spatial-resource-provider.ts";
 import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
 import {
   SPATIAL_DEFAULT_LIMITS,
@@ -460,6 +463,97 @@ test("P7 spatial provider reuses the resource service with one entry", async () 
   assert.equal(latest?.entry.source, "spatial");
 });
 
+test("legacy spatial queries capture their window at dispatch and reads do not resolve a window", async () => {
+  let window: SpatialReadTarget = TARGET;
+  let targetReads = 0;
+  const provider = fakeProvider(resultFor());
+  const spatial = createSpatialResourceProvider({
+    provider, scope: SCOPE, resourceScope: RESOURCE_SCOPE, target: TARGET, limits: SPATIAL_DEFAULT_LIMITS,
+    resolveTarget: () => { targetReads++; return window; },
+  });
+  const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([spatial]) });
+  const call = service.createCallContext();
+  const pending = spatial.query({ query: "overview" }, call);
+  window = { ...TARGET, bounds: { ...TARGET.bounds, min: [5, 5], max: [6, 6] } };
+  await pending;
+  const dispatched = provider.calls[0];
+  assert.ok(dispatched.operation === "overview");
+  assert.deepEqual(dispatched.target, TARGET);
+  await spatial.read!({ ref: { providerId: spatial.id, documentId: "spatial:projection-1" }, mode: "latest" }, call);
+  assert.equal(targetReads, 1);
+});
+
+test("spatial queries and exact reads use the provider and facts for the current scope and window", async () => {
+  const contexts = [
+    ["upper", "epoch-1", 0, "slate"],
+    ["lower", "epoch-2", 10, "basalt"],
+  ] as const;
+  const live = contexts.map(([spaceId, sourceEpoch, x, material]): ResolvedSpatialResourceContext => {
+    const scope = { ...SCOPE, spaceId, sourceEpoch };
+    const target: SpatialReadTarget = {
+      kind: "metric-window",
+      bounds: { kind: "bounds-2d", frameRef: FRAME_REF, min: [x, 0], max: [x + 1, 1] },
+    };
+    const providerId = `spatial:${spaceId}`;
+    const ref = { ...PROJECTION.ref, providerId, revision: sourceEpoch };
+    const projection = { ...PROJECTION, ref, scope };
+    return {
+      scope, target,
+      provider: {
+        ...fakeProvider(resultFor()),
+        identity: createSpatialProviderIdentity(providerId, "1", "0.2.0"),
+        async query(query, call) {
+          assert.deepEqual(query.scope, scope);
+          assert.deepEqual(call.spatialScope, scope);
+          assert.ok("target" in query);
+          assert.deepEqual(query.target, target);
+          return resultFor({ scope, projection, refs: [ref] });
+        },
+        async read(requested, call) {
+          assert.deepEqual(call.spatialScope, scope);
+          assert.deepEqual(requested, ref);
+          return { ref, value: projection, diagnostics: DIAGNOSTICS };
+        },
+      },
+      facts: {
+        async readWindow(query, call) {
+          assert.deepEqual(call.spatialScope, scope);
+          assert.deepEqual(query.scope, scope);
+          assert.deepEqual(query.target, target);
+          return {
+            snapshot: {
+              scope, sourceEpoch, revision: "r1", partitions: [], interfaces: [],
+              elements: [{ partitionId: "p0", coordinates: [x, 0], state: "occupied", material }],
+              coverage: PROJECTION.coverage, truncated: false,
+            },
+            diagnostics: DIAGNOSTICS,
+          };
+        },
+      },
+    };
+  });
+  let current = live[0]!;
+  const spatial = createSpatialResourceProvider({
+    provider: fakeProvider(resultFor()), scope: SCOPE, target: TARGET,
+    resolveContext: async () => current,
+    resourceScope: RESOURCE_SCOPE, limits: SPATIAL_DEFAULT_LIMITS,
+  });
+  const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([spatial]) });
+  const call = service.createCallContext();
+  for (const [index, [spaceId, epoch, , material]] of contexts.entries()) {
+    current = live[index]!;
+    const page = await service.query({ source: "spatial", query: "overview" }, call);
+    const entry = page.entries[0]!;
+    assert.equal(entry.title, `Spatial overview: ${spaceId}`);
+    assert.ok(entry.content.includes(material), entry.content);
+    const ref = { providerId: spatial.id, documentId: "spatial:projection-1", version: epoch };
+    assert.deepEqual(entry.metadata?.spatialReadRef, ref);
+    const detail = await service.read({ ref, mode: "exact" }, call);
+    assert.equal(detail?.ref.version, epoch);
+    assert.equal(JSON.parse(detail!.entry.content).scope.spaceId, spaceId);
+  }
+});
+
 test("an exact spatial read rejects a different served revision", async () => {
   const provider = fakeProvider(resultFor());
   const mismatched = {
@@ -502,6 +596,52 @@ test("an exact spatial read rejects a different served revision", async () => {
       error instanceof ExtensionError &&
       error.code === "resource_version_changed",
   );
+});
+
+test("spatial queries and reads preserve cancellation and identify the provider that failed", async () => {
+  const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([]) });
+  const fallback = fakeProvider(resultFor());
+  for (const operation of ["query", "read"] as const) {
+    for (const failure of ["pre-aborted", "abort resolving", "abort in provider", "resolver timeout", "provider timeout"] as const) {
+      const label = `${operation}: ${failure}`;
+      const controller = new AbortController();
+      const call = service.createCallContext(controller.signal);
+      const fail = async (): Promise<never> => {
+        if (failure === "abort in provider") controller.abort();
+        throw new DomainProviderError("timeout", "read timed out");
+      };
+      const spatial = createSpatialResourceProvider({
+        provider: fallback, scope: SCOPE, target: TARGET,
+        resourceScope: RESOURCE_SCOPE, limits: SPATIAL_DEFAULT_LIMITS,
+        async resolveContext() {
+          assert.notEqual(failure, "pre-aborted", label);
+          if (failure === "resolver timeout") throw new DomainProviderError("timeout", "identity timed out");
+          if (failure === "abort resolving") controller.abort();
+          return {
+            provider: {
+              ...fallback, identity: createSpatialProviderIdentity("spatial:live", "1", "0.2.0"),
+              query: fail, read: fail,
+            },
+            scope: SCOPE,
+          };
+        },
+      });
+      if (failure === "pre-aborted") controller.abort();
+      const result = operation === "query"
+        ? spatial.query({ query: "overview" }, call)
+        : spatial.read!({ ref: { providerId: spatial.id, documentId: "spatial:p" }, mode: "latest" }, call);
+      await assert.rejects(result, (error: unknown) => {
+        assert.ok(error instanceof ExtensionError, label);
+        if (failure === "resolver timeout" || failure === "provider timeout") {
+          assert.equal(error.code, "provider_timeout", label);
+          assert.equal(error.details?.providerId, failure === "resolver timeout" ? "spatial:fixture" : "spatial:live", label);
+        } else {
+          assert.equal(error.code, "cancelled", label);
+        }
+        return true;
+      });
+    }
+  }
 });
 
 test("unsupported spatial results become an empty summary with diagnostics", async () => {

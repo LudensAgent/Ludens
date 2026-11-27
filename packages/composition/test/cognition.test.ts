@@ -18,12 +18,15 @@ import {
   GRIDWORLD_SPATIAL_SPACE,
 } from "@ludens/gridworld-adapter";
 import {
+  createResourceService,
+  createResourceTools,
   DEFAULT_RESOURCE_QUERY_LIMITS,
   type CognitiveAnalysisResult,
   type L3SpatialEnvironmentIdentity,
 } from "@ludens/core/extensions";
 import type { ToolCallContext } from "@ludens/core/tools/types.ts";
 import type { EconomicDomainResults } from "@ludens/cognitive-resources/cognition";
+import { SPATIAL_DEFAULT_LIMITS, type SpatialFactsPort } from "@ludens/cognitive-resources/spatial";
 import type { WorldObservationInput } from "@ludens/cognitive-resources/world";
 
 const WORLD = { worldKey: "world-1", worldId: "world-1", generation: "gen-1" };
@@ -1633,7 +1636,11 @@ describe("createCognitionLayer", () => {
     }
   });
 
-  it("re-binds spatialBlueprintReader bridge and scope when host sourceEpoch rotates", async () => {
+  it("allows four seconds for a default spatial query", () => {
+    assert.equal(SPATIAL_DEFAULT_LIMITS.remainingWallTimeMs, 4_000);
+  });
+
+  it("rebinds spatial resource queries and blueprint observations across epochs and spaces", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-bp-epoch-"));
     const stores = await createDeploymentStores({ dataDir, clock: () => 1_000 });
     const module = createGridworldAdapterModule();
@@ -1650,8 +1657,10 @@ describe("createCognitionLayer", () => {
       revision: "f1",
     };
     let currentEpoch = "epoch-1";
+    let dimension = "overworld";
     const seenEpochs: string[] = [];
-    const makeIdentity = (epoch: string) => ({
+    const seenSpaces: string[] = [];
+    const makeIdentity = (epoch: string, spaceId: string) => ({
       scope: {
         worldId: WORLD.worldId,
         worldKey: WORLD.worldKey,
@@ -1661,7 +1670,7 @@ describe("createCognitionLayer", () => {
         gameId: "gridworld",
         environmentBindingId: "envbind:test",
         sourceId: "gridworld:source",
-        spaceId: "overworld",
+        spaceId,
         representation: "voxel-3d" as const,
         frameRef,
         sourceProviderId: "test:voxel",
@@ -1680,16 +1689,16 @@ describe("createCognitionLayer", () => {
         sourceEpoch: epoch,
       },
     });
-    const host = {
-      ...baseHost,
-      readSpatialIdentity: () => makeIdentity(currentEpoch),
-      spatialFacts: {
-        providerId: "test:voxel",
+    const host: CognitionOptions["host"] = Object.create(baseHost);
+    host.readSpatialIdentity = (spaceId) => makeIdentity(currentEpoch, spaceId);
+    Object.defineProperty(host, "spatialFacts", {
+      value: {
         async describe() {
           return {
+            providerId: "test:voxel",
             spaces: [
               {
-                spaceId: "overworld",
+                spaceId: dimension,
                 representation: "voxel-3d" as const,
                 frame: {
                   kind: "metric-3d" as const,
@@ -1703,6 +1712,12 @@ describe("createCognitionLayer", () => {
                   up: "+y",
                   revision: "f1",
                 },
+                capabilities: [{
+                  operationId: "spatial.read.voxel-window/v1", contractVersion: "1",
+                  representations: ["voxel-3d"], fields: ["occupancy", "material"],
+                  supportsSnapshotConsistency: true, supportsVersionValidation: true,
+                }],
+                limitations: [],
                 changeSubscription: false,
               },
             ],
@@ -1715,8 +1730,9 @@ describe("createCognitionLayer", () => {
             },
           };
         },
-        async readWindow(query: { readonly scope: { readonly sourceEpoch: string } }) {
+        async readWindow(query) {
           seenEpochs.push(query.scope.sourceEpoch);
+          seenSpaces.push(query.scope.spaceId);
           return {
             snapshot: {
               scope: query.scope,
@@ -1759,9 +1775,10 @@ describe("createCognitionLayer", () => {
             },
           };
         },
-        async validateRefs() {
+        async validateRefs(query) {
           return {
-            statuses: [],
+            referenceEpoch: currentEpoch,
+            results: query.dependencies.map((dependency) => ({ dependency, status: "unchanged" })),
             diagnostics: {
               completeness: "complete" as const,
               failedProviderIds: [],
@@ -1774,16 +1791,16 @@ describe("createCognitionLayer", () => {
         async subscribeChanges() {
           return { async close() {} };
         },
-      },
-    };
+      } satisfies SpatialFactsPort,
+    });
     try {
-      const initial = makeIdentity("epoch-1");
+      const initial = makeIdentity("epoch-1", "overworld");
       const layer = await createCognitionLayer({
         dataDir,
         profileId: "profile-bp",
         partition: "shared",
         stores,
-        host: host as never,
+        host,
         scope: { type: "agent", agentId: "agent-1" },
         memoryScope: { kind: "shared", profileId: "profile-bp" },
         world: WORLD,
@@ -1795,11 +1812,39 @@ describe("createCognitionLayer", () => {
             kind: "metric-window",
             bounds: { kind: "bounds-3d", frameRef, min: [0, 0, 0], max: [2, 2, 2] },
           },
+          resolveSpaceId: async () => dimension,
+          resolveTarget: (spaceId) => ({
+            kind: "metric-window",
+            bounds: { kind: "bounds-3d", frameRef, min: [spaceId === "the_nether" ? -2 : 0, 0, 0], max: [2, 2, 2] },
+          }),
           scope: initial.scope,
           binding: initial.binding,
         },
         clock: () => 1_000,
       });
+      const service = createResourceService({
+        access: { sessionId: "session-1", principalKey: "agent-1" },
+        view: () => ({
+          generation: 0, providers: layer.providers,
+          info: { generation: 0, sessionId: "session-1", providerIds: ["test:voxel"], toolNames: [], catalogRevision: "1" },
+        }),
+      });
+      const resourceTools = createResourceTools({ service });
+      const query = resourceTools.find((tool) => tool.name === "resource__query")!;
+      const read = resourceTools.find((tool) => tool.name === "resource__read")!;
+      const checkQuery = async (expectedSpace: string, expectedEpoch: string, expectedMin: number) => {
+        const start = seenEpochs.length;
+        const result = await query.handler({ source: "spatial", query: "stone" }, TOOL_CONTEXT);
+        assert.equal(result.status, "completed", result.content);
+        assert.ok(result.content.includes(`Spatial overview: ${expectedSpace}`), result.content);
+        assert.ok(result.content.includes(`window=[${expectedMin},0,0]`), result.content);
+        assert.deepEqual([...new Set(seenEpochs.slice(start))], [expectedEpoch]);
+        assert.deepEqual([...new Set(seenSpaces.slice(start))], [expectedSpace]);
+        const { ref } = JSON.parse(result.content).entries[0];
+        const detail = await read.handler({ ref, mode: "exact" }, TOOL_CONTEXT);
+        assert.equal(detail.status, "completed", detail.content);
+        return ref as string;
+      };
       const planTool = layer.tools.find((tool) => tool.name === "blueprint__plan");
       assert.ok(planTool !== undefined);
       const saved = await planTool.handler(
@@ -1819,6 +1864,8 @@ describe("createCognitionLayer", () => {
         TOOL_CONTEXT
       );
       assert.equal(firstReconcile.status, "completed", firstReconcile.content);
+      assert.deepEqual(seenEpochs, ["epoch-1", "epoch-1"]);
+      await checkQuery("overworld", "epoch-1", 0);
 
       // Rotate sourceEpoch (simulating adapter reconnect) and verify reconcile still succeeds.
       currentEpoch = "epoch-2";
@@ -1827,7 +1874,16 @@ describe("createCognitionLayer", () => {
         TOOL_CONTEXT
       );
       assert.equal(secondReconcile.status, "completed", secondReconcile.content);
-      assert.deepEqual(seenEpochs, ["epoch-1", "epoch-1", "epoch-2"]);
+      assert.equal(seenEpochs.at(-1), "epoch-2");
+      const previousRef = await checkQuery("overworld", "epoch-2", 0);
+
+      dimension = "the_nether";
+      const previous = await read.handler({ ref: previousRef, mode: "exact" }, TOOL_CONTEXT);
+      assert.equal(previous.metadata?.errorCode, "resource_not_found", previous.content);
+      await checkQuery("the_nether", "epoch-2", -2);
+      const thirdReconcile = await planTool.handler({ operation: "reconcile", blueprintId: "bp-epoch" }, TOOL_CONTEXT);
+      assert.equal(thirdReconcile.status, "completed", thirdReconcile.content);
+      assert.equal(seenSpaces.at(-1), "the_nether");
     } finally {
       await baseHost.shutdown();
       await stores.close();

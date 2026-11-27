@@ -1019,13 +1019,22 @@ describe("createSessionRuntime", () => {
     }
   });
 
-  it("re-evaluates module.spatialFor dynamically on each spatial query", async () => {
+  it("resolves each spatial window with the live dimension and spatial epoch, retaining the last known identity on failure", async () => {
     await withRuntime(
       async (input) => {
         let step = 0;
-        const readMins: number[][] = [];
+        const targets: Array<[string | undefined, string]> = [];
+        const windows = new Set<string>();
         const baseFacts = input.host.spatialFacts!;
         const host: GameAdapterHost = Object.create(input.host);
+        host.readEnvironmentIdentity = async () => {
+          if (step === 4) throw new Error("identity temporarily unavailable");
+          const facts = await input.host.readEnvironmentIdentity();
+          return {
+            ...facts, sourceEpoch: "event-epoch", spatialSourceEpoch: facts.sourceEpoch,
+            dimension: step === 3 ? "unknown" : step >= 2 ? "the_nether" : "overworld",
+          };
+        };
         Object.defineProperty(host, "spatialFacts", {
           value: {
             describe: baseFacts.describe.bind(baseFacts),
@@ -1035,7 +1044,7 @@ describe("createSessionRuntime", () => {
               context: Parameters<typeof baseFacts.readWindow>[1],
             ) {
               if (request.target.kind === "metric-window") {
-                readMins.push([...request.target.bounds.min]);
+                windows.add(`${request.target.bounds.min[0]} ${request.scope.spaceId} ${request.scope.sourceEpoch}`);
               }
               return baseFacts.readWindow(request, context);
             },
@@ -1054,7 +1063,7 @@ describe("createSessionRuntime", () => {
             },
           },
         };
-        let turn = 0;
+        let queriedStep = 0;
         const handle = await createSessionRuntime({
           ...input,
           spatial: initialSpatial,
@@ -1062,40 +1071,30 @@ describe("createSessionRuntime", () => {
           leaseManager: createLeaseManager(host),
           module: {
             ...input.module,
-            spatialFor: () => ({
-              sourceProviderId: "gridworld.spatial",
-              space: GRIDWORLD_SPATIAL_SPACE,
-              target: {
-                kind: "metric-window" as const,
-                bounds: {
-                  kind: "bounds-3d" as const,
-                  frameRef: GRIDWORLD_SPATIAL_FRAME,
-                  min: [step, 0, 0] as const,
-                  max: [step + 2, 0, 2] as const,
+            spatialFor: ({ dimension, environment }) => {
+              targets.push([dimension, environment.sourceEpoch]);
+              return {
+                ...initialSpatial,
+                target: {
+                  kind: "metric-window",
+                  bounds: {
+                    kind: "bounds-3d", frameRef: GRIDWORLD_SPATIAL_FRAME,
+                    min: [step, 0, 0], max: [step + 2, 0, 2],
+                  },
                 },
-              },
-            }),
-          },
-          profiles: buildReasoningProfiles({
-            provider: "fake",
-            models: { fast: "fast-model", deliberate: "deliberate-model" },
-            fast: { ...DEFAULT_FAST_REASONING_TEMPLATE, maxModelCalls: 4 },
-            deliberate: {
-              ...DEFAULT_DELIBERATE_REASONING_TEMPLATE,
-              maxModelCalls: 4,
+              };
             },
-          }),
+          },
           model: {
             id: "fake",
             async generate() {
-              turn += 1;
-              if (turn <= 2) {
-                step = turn;
+              if (queriedStep !== step) {
+                queriedStep = step;
                 return {
                   finishReason: "tool_calls",
                   toolCalls: [
                     {
-                      id: `spatial-q-${turn}`,
+                      id: `spatial-q-${step}`,
                       name: "resource__query",
                       arguments: { source: "spatial", query: "scan" },
                     },
@@ -1105,24 +1104,26 @@ describe("createSessionRuntime", () => {
               }
               return {
                 finishReason: "stop",
-                content: "scanned twice",
+                content: "done",
                 metadata: { providerId: "fake", model: "fast-model" },
               };
             },
           },
         });
         try {
-          await handle.runtime.run({
-            trigger: { type: "user_input", content: "scan twice" },
-          });
-          assert.ok(
-            readMins.some((min) => min[0] === 1),
-            `expected first dynamic window min[0]=1, got ${JSON.stringify(readMins)}`
-          );
-          assert.ok(
-            readMins.some((min) => min[0] === 2),
-            `expected second dynamic window min[0]=2, got ${JSON.stringify(readMins)}`
-          );
+          for (const next of [1, 2, 3, 4]) {
+            step = next;
+            if (step === 2) await input.host.reconnect!();
+            await handle.runtime.run({ trigger: { type: "user_input", content: "scan the current window" } });
+          }
+          assert.deepEqual(targets, [
+            ["overworld", "epoch-gridworld-1"], ["the_nether", "epoch-gridworld-1+reconnect"],
+            ["the_nether", "epoch-gridworld-1+reconnect"], ["the_nether", "epoch-gridworld-1+reconnect"],
+          ]);
+          assert.deepEqual([...windows], [
+            "1 overworld epoch-gridworld-1", "2 the_nether epoch-gridworld-1+reconnect",
+            "3 the_nether epoch-gridworld-1+reconnect", "4 the_nether epoch-gridworld-1+reconnect",
+          ]);
         } finally {
           await handle.close();
         }

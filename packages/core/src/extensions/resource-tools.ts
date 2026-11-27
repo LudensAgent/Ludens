@@ -135,9 +135,21 @@ function failureResult(
         metadata: { toolName, errorCode: "cancelled" },
       };
     }
+    const issues = error.details?.issues;
+    const issue = Array.isArray(issues)
+      ? issues.find(
+          (item: unknown): item is { code: string; message: string } =>
+            isRecord(item) && typeof item.code === "string" && typeof item.message === "string"
+        )
+      : undefined;
+    let message = bounded(error.message);
+    if (issue && issue.message !== error.message) {
+      const detail = `${issue.code}: ${issue.message}`;
+      if (detail !== error.message) message += ` (${bounded(detail)})`;
+    }
     return {
       status: "failed",
-      content: `Resource call failed: ${error.code}: ${bounded(error.message)}`,
+      content: `Resource call failed: ${error.code}: ${message}`,
       metadata: {
         toolName,
         errorCode: error.code,
