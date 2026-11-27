@@ -115,9 +115,10 @@ import {
   type ResourceBinding,
   type ToolHandleStore,
 } from "@ludens/core/extensions";
-import type {
-  WorkingContext,
-  WorkingContextStore,
+import {
+  DEFAULT_AGENDA_LIMITS,
+  type WorkingContext,
+  type WorkingContextStore,
 } from "@ludens/core/context-state";
 import { createHookManager, HOOK_EVENT_NAMES } from "@ludens/core/hooks";
 import {
@@ -1355,6 +1356,31 @@ export async function createSessionRuntime(
     )?.id;
   };
   const agenda = input.contextState?.enabled === false ? undefined : input.contextState?.agenda?.store;
+  async function syncWorkspaceAgenda(updated: WorkingContext, previous: WorkingContext | null = null) {
+    if (!agenda || updated.horizon === "project") return;
+    const { agendaItemId, workspaceId } = updated;
+    if (updated.lifecycle === "open") {
+      if (previous?.agendaItemId && previous.agendaItemId !== agendaItemId) {
+        await agenda.releaseWorkspace(workspaceId);
+      }
+      if (agendaItemId && (previous?.lifecycle !== "open" || previous.agendaItemId !== agendaItemId)) {
+        await agenda.activateForWorkspace(agendaItemId, workspaceId);
+      }
+      return;
+    }
+    if (updated.lifecycle === "closed" && agendaItemId) {
+      const nonDropped = (updated.checklist ?? []).filter(item => item.status !== "dropped");
+      if (nonDropped.length > 0 && nonDropped.every(item => item.status === "done")) {
+        const linked = await agenda.get(agendaItemId);
+        if (linked?.status === "active" && linked.workspaceId === workspaceId) {
+          const maxNoteChars = input.contextState?.agenda?.limits?.maxNoteChars ?? DEFAULT_AGENDA_LIMITS.maxNoteChars;
+          const note = updated.summary.trim().slice(0, maxNoteChars);
+          await agenda.setStatus(agendaItemId, "done", note ? { note } : undefined);
+        }
+      }
+    }
+    await agenda.releaseWorkspace(workspaceId);
+  }
   const observedWorkspaceStore: WorkingContextStore | undefined =
     workspaceStore === undefined
       ? undefined
@@ -1377,13 +1403,17 @@ export async function createSessionRuntime(
             return created;
           },
           async update(updateInput) {
+            const syncAgenda = agenda !== undefined &&
+              (updateInput.lifecycle !== undefined || updateInput.agendaItemId !== undefined);
+            const previous = syncAgenda ? await workspaceStore.get(updateInput.sessionId, updateInput.workspaceId) : null;
             const updated = await workspaceStore.update(updateInput);
+            if (syncAgenda) await syncWorkspaceAgenda(updated, previous).catch(() => undefined);
             syncActiveChecklistItem(updated, false);
             return updated;
           },
           async setLifecycle(lifecycleInput) {
             const updated = await workspaceStore.setLifecycle(lifecycleInput);
-            await agenda?.releaseWorkspace(updated.workspaceId).catch(() => undefined);
+            await syncWorkspaceAgenda(updated).catch(() => undefined);
             syncActiveChecklistItem(updated, false);
             return updated;
           },
@@ -1393,7 +1423,8 @@ export async function createSessionRuntime(
             if (previous && previous.workspaceId !== wid && previous.horizon !== "project") {
               await agenda?.releaseWorkspace(previous.workspaceId).catch(() => undefined);
             }
-            if (selected.lifecycle === "open" && selected.agendaItemId && previous?.workspaceId !== wid) {
+            if (selected.horizon !== "project" && selected.lifecycle === "open" &&
+                selected.agendaItemId && previous?.workspaceId !== wid) {
               await agenda?.activateForWorkspace(selected.agendaItemId, wid).catch(() => undefined);
             }
             syncActiveChecklistItem(selected, true);
