@@ -41,6 +41,7 @@ import {
   type ToolDefinition,
 } from "@ludens/core/protocol";
 import type { ModelProvider } from "@ludens/core/providers";
+import type { DerivedSkillCoverage } from "@ludens/core/skill-management/types.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
@@ -181,13 +182,6 @@ export interface SkillAuthorSubagentOptions {
   readonly generateId?: () => string;
 }
 
-interface DerivedSkillCoverage {
-  readonly ref: SkillRef;
-  readonly status: "validated" | "active";
-  readonly summary?: string;
-  readonly dependencies: readonly SkillRef[];
-}
-
 export interface SkillAuthorSubagentHandle {
   readonly tool: RegisteredTool & {
     /** Stored intent budget for composition tools that assemble a job brief. */
@@ -220,6 +214,7 @@ const MAX_LIMITATIONS_CHARS = 1_000;
 const MAX_TAIL_SUMMARY_CHARS = 120;
 const MAX_LENGTH_RECOVERY_RETRIES = 2;
 const RECENT_TAIL_WINDOW_MS = 2 * 60_000;
+const UNTRIED_VALIDATED_TAIL_WINDOW_MS = 30 * 60_000;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -466,11 +461,14 @@ export function formatSkillAuthorJobsTail(
   jobs: readonly SkillAuthorJobRecord[],
   now: number,
 ): string | undefined {
-  const relevant = jobs.filter(
-    (job) =>
-      job.status === "running" ||
-      now - (job.completedAt ?? job.updatedAt) <= RECENT_TAIL_WINDOW_MS,
-  );
+  const relevant = jobs.filter((job) => {
+    if (job.status === "running") return true;
+    const windowMs = job.status === "completed" && job.candidateRef !== undefined &&
+      isPassingValidationStatus(job.validationStatus)
+      ? UNTRIED_VALIDATED_TAIL_WINDOW_MS
+      : RECENT_TAIL_WINDOW_MS;
+    return now - (job.completedAt ?? job.updatedAt) <= windowMs;
+  });
   if (relevant.length === 0) {
     return undefined;
   }
@@ -596,6 +594,7 @@ function buildSystemPrompt(
     "JS documents contain format, schemaVersion: 1, inputSchema, outputSchema, dependencies (alias to skill), code, optional verify and limits.",
     "`js.limits` fields are optional integers. Use maxCalls 1..64, maxDurationMs 100..180000, maxSleepMsPerCall 1..10000 (default 5000), and maxTotalSleepMs 1..60000 (default 30000). `verify` can sleep at most 10000 ms total.",
     "Both inputSchema and outputSchema use SkillDataSchema object syntax `{ type: \"object\", fields: { ... }, optional?: [\"fieldName\"] }` (never per-field `\"required\": true/false`). Code uses inputs, api.call(alias, inputs), api.sleep(ms), api.log(msg), api.progress(fraction, summary). In verify use only read-only api.call, api.sleep and api.log, and return {ok, reason?, evidence?}. Use line-numbered syntax, AST and TS diagnostics to revise the reported line and validate again before finishing.",
+    "When passing optional inputs to api.call in ludens.skill-js, construct the object with conditional spread (e.g. { req: inputs.req, ...(inputs.opt !== undefined ? { opt: inputs.opt } : {}) }) or Object.assign instead of mutating a narrow object literal.",
     "In retire_review, use inspect and assess_retirement and return objective facts. For merge declare lineage {relation:'combined-from', sources} using the exact source refs.",
     "3. For `merge`, inspect and compare/conflict-check the target Skills first, then derive a clean unified parameterized candidate.",
     "4. Do NOT waste turns sending dummy or schema-probe `derive` calls; use the authoring reference below directly and author the real candidate.",
@@ -603,8 +602,8 @@ function buildSystemPrompt(
     "If `derive` or `revise` fails with a JSON, syntax, schema, or limit error, fix the reported error and retry immediately while model and tool budget remains.",
     "5. When `derive` or `revise` returns a candidate `ref`, ALWAYS call `skill__manage({ op: 'validate', payload: { ref } })` with that exact ref before calling `author__finish`. If validation reports errors, use the diagnostics to revise and validate again within budget. Once validation passes, call `author__finish` immediately.",
     "6. Keep `inputSchema` minimal and ergonomic (prefer <= 4 required top-level fields; bake constant tuning knobs as IR literals and mark rarely-overridden parameters in `optional`) so the parent Agent can call the Skill reliably in live play.",
-    "7. Before calling `derive`, check any existing open derived candidates listed in the prompt: reuse, `revise`, or `merge` an existing candidate for the same task instead of inventing duplicate skillIds under a different category prefix (e.g. `category_b.<task>` when `category_a.<task>` already exists). Never create probe or temporary dummy skills (`*_probe*`, `*_tmp`).",
-    "Skills with `kind: \"base\"` are adapter-backed and immutable. To harden or wrap one, `revise` a matching open derived wrapper if present. Otherwise `derive` a wrapper with a new `skillId`.",
+    "7. skill__manage(derive/revise) rejects a skillId matching a `kind: \"base\"` Skill in its namespace. These Skills are adapter-backed and immutable. Use a distinct wrapper skillId. Either `revise` a matching open derived wrapper or `derive` a wrapper with a new `skillId`.",
+    "Before calling `derive`, check any existing open derived candidates listed in the prompt: reuse, `revise`, or `merge` an existing candidate for the same task instead of inventing duplicate skillIds under a different category prefix (e.g. `category_b.<task>` when `category_a.<task>` already exists). Never create probe or temporary dummy skills (`*_probe*`, `*_tmp`).",
     "8. Never fabricate validation results or refs. When finished (or blocked), call `author__finish` once with a concise factual handoff.",
   ];
   const namespaces = (allowedNamespaces ?? []).filter(
@@ -830,9 +829,11 @@ export function createSkillAuthorSubagent(
 
     const briefSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]);
     const interrupted = briefSignal.aborted ? Promise.resolve() : once(briefSignal, "abort");
-    const [existingCandidates, contractLines] = await Promise.all([
+    const desiredSkillId = job.desiredSkillId;
+    const bareDesiredSkillId = desiredSkillId?.split("/").at(-1);
+    const [existingCandidates, contractLines, baseCollision] = await Promise.all([
       Promise.race([
-        Promise.resolve().then(() => options.listOpenCandidates?.()).then(heads => heads?.slice(0, 24) ?? []).catch(() => []),
+        Promise.resolve().then(() => options.listOpenCandidates?.()).then(heads => heads?.slice(0, 64) ?? []).catch(() => []),
         interrupted.then(() => []),
       ]),
       Promise.race([
@@ -841,6 +842,20 @@ export function createSkillAuthorSubagent(
         }).catch(() => []),
         interrupted.then(() => []),
       ]),
+      job.mode !== "retire_review" && bareDesiredSkillId
+        ? Promise.race([
+            Promise.resolve().then(() => options.capabilityProvider.search({ query: bareDesiredSkillId, limit: 50 }, {
+              ...resourceContextFor(`skauth_base_check_${job.jobId}`), signal: briefSignal,
+            })).then((page) => page.entries.some((entry) => {
+              const meta = entry.metadata;
+              if (entry.type !== "skill" || meta?.skillKind !== "base") return false;
+              const ref = meta.skillRef;
+              return isSkillRefObject(ref) && ref.skillId === bareDesiredSkillId &&
+                (desiredSkillId === ref.skillId || desiredSkillId === `${ref.namespace}/${ref.skillId}`);
+            })).catch(() => false),
+            interrupted.then(() => false),
+          ])
+        : false,
     ]);
     const existingCandidateLines =
       existingCandidates.length === 0
@@ -864,9 +879,12 @@ export function createSkillAuthorSubagent(
     const userPromptLines = [
       `Mode: ${job.mode}`,
       `Intent: ${job.intent}`,
-      ...(job.desiredSkillId === undefined
+      ...(desiredSkillId === undefined
         ? []
-        : [`Desired skillId: ${job.desiredSkillId}`]),
+        : [`Desired skillId: ${desiredSkillId}`]),
+      ...(baseCollision ? [
+        `Desired skillId "${desiredSkillId}" collides with an immutable base Skill. Use a distinct wrapper skillId.`,
+      ] : []),
       ...(job.targetSkills.length === 0
         ? []
         : [`Target Skills: ${job.targetSkills.join(", ")}`]),
@@ -1450,13 +1468,18 @@ export function createSkillAuthorSubagent(
         signal.throwIfAborted();
         const doc = await provider.read({ ref: { providerId: provider.id, documentId }, mode: "latest" }, context);
         const meta = doc?.entry.metadata;
-        if (meta?.skillKind !== "derived" || !isSkillRefObject(meta.skillRef) ||
-          !Array.isArray(meta.dependencyRefs) || !meta.dependencyRefs.length || !meta.dependencyRefs.every(isSkillRefObject)) continue;
+        if (meta?.skillKind !== "derived" || !isSkillRefObject(meta.skillRef)) continue;
+        const dependencies = Array.isArray(meta.dependencyRefs) ? meta.dependencyRefs.filter(isSkillRefObject) : [];
+        const lineageSources = isPlainRecord(meta.lineage) && Array.isArray(meta.lineage.sources)
+          ? meta.lineage.sources.filter(isSkillRefObject)
+          : [];
+        if (dependencies.length === 0 && lineageSources.length === 0) continue;
         const active = isPlainRecord(meta.release) && meta.release.status === "active";
         const validated = meta.release === null && revision !== undefined && isPlainRecord(meta.candidate) &&
           meta.candidate.status === "open" && meta.candidate.candidateRevision === revision;
         if (active || validated) {
-          coverage.push({ ref: meta.skillRef, status: active ? "active" : "validated", dependencies: meta.dependencyRefs,
+          coverage.push({ ref: meta.skillRef, status: active ? "active" : "validated", dependencies,
+            ...(lineageSources.length > 0 ? { lineageSources } : {}),
             ...(summary && { summary: boundedText(summary, 160) }) });
         }
       }

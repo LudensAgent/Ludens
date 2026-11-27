@@ -14,6 +14,14 @@ import type {
   ExecutionMaterialStore,
 } from "@ludens/execution";
 
+export interface DerivedSkillCoverage {
+  readonly ref: SkillRef;
+  readonly status: "validated" | "active";
+  readonly summary?: string;
+  readonly dependencies: readonly SkillRef[];
+  readonly lineageSources?: readonly SkillRef[];
+}
+
 export interface SkillEvidenceRecorderOptions {
   /** Registry remains the only evidence writer. */
   readonly registry: SkillRegistry;
