@@ -812,10 +812,10 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
                   splitHistoryAt: anchorSplitAt,
                   content: cachedEpoch.content,
                   entriesById: cachedEpoch.entriesById,
+                  previousDeltaRenderedById: cachedEpoch.lastDeltaRenderedById,
                   ...(isCrossRunBoundary
                     ? {
                         maxDeltaRatio: MAX_EPOCH_DELTA_RATIO,
-                        previousDeltaRenderedById: cachedEpoch.lastDeltaRenderedById,
                         captureSnapshotOnFallback: true,
                       }
                     : {}),

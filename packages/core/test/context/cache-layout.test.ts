@@ -1429,11 +1429,14 @@ test("the Epoch Anchor pins unconfirmed executions and reports changes in the ta
   assert.doesNotMatch(tail, /External execution third is unknown/);
 });
 
-test("cross-Run Epoch rotation follows byte-identical signal deltas", async (t) => {
-  for (const [label, persistent, maxHistoryMessages, rotates] of [
-    ["stable drift moves into the anchor", true, 80, true],
-    ["stable drift stays in the tail with eight calls before trim", true, 20, false],
-    ["per-call churn stays in the tail", false, 80, false],
+test("Epoch rotation follows consecutive byte-identical signal deltas within and across Runs", async (t) => {
+  for (const [label, sameRun, versions, maxHistoryMessages, rotates] of [
+    ["cross-Run stable drift moves into the anchor", false, [1, 2, 2, 2], 80, true],
+    ["cross-Run stable drift stays in the tail with eight calls before trim", false, [1, 2, 2, 2], 20, false],
+    ["cross-Run per-call churn stays in the tail", false, [1, 2, 3, 4], 80, false],
+    ["same-Run stable drift moves into a new reusable anchor", true, [1, 2, 2, 2], 80, true],
+    ["same-Run stable drift stays in the tail when history costs more", true, [1, 2, 2, 2], 20, false],
+    ["same-Run nonconsecutive repeats keep the prefix", true, [1, 2, 3, 2], 80, false],
   ] as const) {
     await t.test(label, async (t) => {
       const harness = await createHarness(undefined, []);
@@ -1441,9 +1444,9 @@ test("cross-Run Epoch rotation follows byte-identical signal deltas", async (t) 
       const catalog = "known locations ".repeat(200);
       let anchor = "";
       let anchorIndex = 2;
-      for (const call of [1, 2, 3, 4]) {
-        const version = persistent ? Math.min(call, 2) : call;
-        const runId = `run_${call}`;
+      for (const [step, version] of versions.entries()) {
+        const call = step + 1;
+        const runId = sameRun ? "run_1" : `run_${call}`;
         const readings = [
           { id: "remembered_storage", summary: `storage ${version}: ${"1".repeat(200)}` },
           { id: "spatial_memory", summary: `location ${version}: ${"2".repeat(200)}` },

@@ -32,6 +32,7 @@ import {
   type ResourceCallContext,
   type ResourceQueryResult,
 } from "@ludens/core/extensions";
+import { isSkillUnavailable } from "@ludens/core/extensions/tool-projection.ts";
 import {
   errorMessage,
   type MindMessage,
@@ -1452,6 +1453,7 @@ export function createSkillAuthorSubagent(
         requestId: `skauth_coverage_${randomUUID()}`, generation: 0, limits: DEFAULT_RESOURCE_QUERY_LIMITS,
       };
       const documents = new Map<string, { revision?: number; summary?: string; signature?: string }>();
+      const unavailable = new Set<string>();
       const candidates = await options.listOpenCandidates?.() ?? [];
       for (const candidate of candidates) {
         if (isPassingValidationStatus(candidate.validationStatus)) {
@@ -1468,6 +1470,7 @@ export function createSkillAuthorSubagent(
         const page: ResourceQueryResult = await provider.search({ query: "", limit: 50, ...(cursor && { cursor }) }, context);
         for (const entry of page.entries) {
           const meta = entry.metadata;
+          if (entry.sourceId && isSkillUnavailable(meta?.availability)) unavailable.add(entry.sourceId);
           if (entry.sourceId && meta?.skillKind === "derived" && isPlainRecord(meta.release) && meta.release.status === "active") {
             documents.set(entry.sourceId, { summary: entry.content.split("\nDescription: ").at(1) });
           }
@@ -1475,12 +1478,37 @@ export function createSkillAuthorSubagent(
         if (!page.nextCursor) break;
         cursor = page.nextCursor;
       }
+      if (provider.list && documents.size > 0) {
+        // The skill provider reports execution availability on descriptors, separately from document lifecycle metadata.
+        const pending = new Set(documents.keys());
+        let listCursor: string | undefined;
+        do {
+          signal.throwIfAborted();
+          const page: CapabilityPage = await provider.list({ limit: 50, ...(listCursor && { cursor: listCursor }) }, context);
+          for (const item of page.items) {
+            const ids = [
+              item.documentRef?.providerId === provider.id ? item.documentRef.documentId : undefined,
+              item.skillRef && encodeSkillDocumentId(item.skillRef),
+            ];
+            for (const id of ids) {
+              if (id === undefined) continue;
+              pending.delete(id);
+              if (isSkillUnavailable(item.availability)) unavailable.add(id);
+            }
+          }
+          listCursor = page.nextCursor;
+        } while (listCursor && pending.size > 0);
+      }
       const coverage: DerivedSkillCoverage[] = [];
       for (const [documentId, { revision, summary, signature }] of documents) {
         signal.throwIfAborted();
+        if (unavailable.has(documentId)) continue;
         const doc = await provider.read({ ref: { providerId: provider.id, documentId }, mode: "latest" }, context);
         const meta = doc?.entry.metadata;
         if (meta?.skillKind !== "derived" || !isSkillRefObject(meta.skillRef)) continue;
+        if (isSkillUnavailable(meta.availability) || unavailable.has(encodeSkillDocumentId(meta.skillRef))) continue;
+        // A compatibility-filtered list omits this exact document even when management still lists its candidate.
+        if (isPlainRecord(meta.compatibility) && meta.compatibility.status === "incompatible") continue;
         const dependencies = Array.isArray(meta.dependencyRefs) ? meta.dependencyRefs.filter(isSkillRefObject) : [];
         const lineageSources = isPlainRecord(meta.lineage) && Array.isArray(meta.lineage.sources)
           ? meta.lineage.sources.filter(isSkillRefObject)

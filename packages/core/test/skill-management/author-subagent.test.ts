@@ -2071,6 +2071,76 @@ it("lists lineage-only replacements, direct dependencies, and compact input sign
   assert.equal(releaseContractHint, "direct_dependency(scope?: string)");
 });
 
+it("excludes unavailable releases and candidates from derived coverage using paged descriptors and read metadata", async (t) => {
+  const cases = [
+    { status: "validated", listed: "available", read: undefined, included: true },
+    { status: "validated", listed: "unavailable", read: undefined, included: false },
+    { status: "active", listed: "unavailable", read: undefined, included: false },
+    { status: "active", listed: "unknown", read: undefined, included: true },
+    { status: "validated", listed: "unknown", read: "unsupported", included: false },
+    { status: "active", listed: "limited", read: "unavailable", included: false },
+    { status: "active", listed: undefined, read: undefined, search: "unsupported", included: false },
+    { status: "validated", listed: undefined, read: undefined, compatibility: "incompatible", included: false },
+  ] as const;
+  // Different versions of one name must keep their own binding evidence.
+  const skills = cases.map((row, i) => {
+    const ref = { ...REVISED_REF, version: `1.0.${i}` };
+    return { ...row, ref, documentId: encodeSkillDocumentId(ref) };
+  });
+  const fixture = makeCapabilityProvider();
+  const worker = createSkillAuthorSubagent({
+    model: makeModel(async () => { throw new Error("unexpected model call"); }),
+    modelName: "test", principalKey: "agent", managementTool: makeManageTool(),
+    listOpenCandidates: async () => skills.filter(skill => skill.status === "validated").map(({ ref }) => ({
+      ref, candidateRevision: 1, validationStatus: "passed", description: "Candidate",
+    })),
+    capabilityProvider: {
+      ...fixture,
+      async search(_, context) {
+        const doc = await fixture.read!({ ref: { providerId: "skills", documentId: "example" }, mode: "latest" }, context);
+        assert.ok(doc);
+        return {
+          entries: skills.filter(skill => skill.status === "active").map(skill => ({
+            ...doc.entry, sourceId: skill.documentId, metadata: {
+              skillKind: "derived", release: { status: "active" }, availability: "search" in skill ? skill.search : undefined,
+            },
+          })),
+          references: [], truncated: false, completeness: "complete", issues: [],
+        };
+      },
+      async list(request, context) {
+        const [base] = (await fixture.list!(request, context)).items;
+        const page = request.cursor === undefined ? skills.slice(0, 1) : skills.slice(1);
+        return {
+          items: page.flatMap(({ ref, documentId, listed, status }) => listed === undefined ? [] : [{
+            ...base!, ...(status === "validated" ? { skillRef: ref } : { documentRef: { providerId: "skills", documentId } }),
+            availability: listed,
+          }]),
+          truncated: request.cursor === undefined,
+          ...(request.cursor === undefined ? { nextCursor: "more" } : {}),
+        };
+      },
+      async read(request, context) {
+        const doc = await fixture.read!(request, context);
+        const skill = skills.find(item => item.documentId === request.ref.documentId);
+        assert.ok(doc && skill);
+        return { ...doc, entry: { ...doc.entry, metadata: {
+          skillKind: "derived", skillRef: skill.ref, dependencyRefs: [BASE_REF], availability: skill.read,
+          compatibility: { status: "compatibility" in skill ? skill.compatibility : "unknown" },
+          release: skill.status === "active" ? { status: "active" } : null,
+          candidate: { status: "open", candidateRevision: 1 },
+        } } };
+      },
+    },
+  });
+  t.after(() => worker.dispose());
+  const coverage = await worker.tool.listDerivedSkillCoverage!(CONTEXT.sessionId, CONTEXT.signal);
+  for (const skill of skills) {
+    assert.equal(coverage.some(entry => entry.ref.version === skill.ref.version && entry.status === skill.status),
+      skill.included, `${skill.status} ${skill.ref.version} listed=${skill.listed} read=${skill.read}`);
+  }
+});
+
 it("keeps validated completed jobs visible for thirty minutes and other terminal jobs for two", () => {
   const completed = {
     jobId: "completed-passed", sessionId: CONTEXT.sessionId, status: "completed", stage: "finished",

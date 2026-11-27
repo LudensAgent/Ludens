@@ -13,6 +13,7 @@ import {
   WORLD_STATUS_TOOL_NAME,
 } from "@ludens/core/extensions/resource-tools.ts";
 import {
+  activeSkillHandlesSignal,
   createSkillUsageLedger,
   type SkillUsageLedger,
 } from "@ludens/core/extensions/skill-usage.ts";
@@ -1784,6 +1785,7 @@ test("non-canonical read identities serialize without a ref", async () => {
 
 test("short handles round-trip across capability__list and resource__read, and unknown/cross-kind handles fail closed", async () => {
   const handles = createToolHandleStore();
+  let availability: "available" | "unavailable" = "available";
   let providerCalls = 0;
   const skillRef = {
     namespace: "minecraft.java",
@@ -1801,6 +1803,8 @@ test("short handles round-trip across capability__list and resource__read, and u
             id: "skill:explore",
             name: "move.explore_toward",
             description: "Explore along a bearing.",
+            availability,
+            usage: { type: "tool", executionToolName: "skill__execute" },
             kind: "skill",
             version: "1.0.0",
             documentRef: {
@@ -1859,10 +1863,19 @@ test("short handles round-trip across capability__list and resource__read, and u
   assert.deepEqual(handles.resolveSkillRef("move.explore_toward"), skillRef);
   assert.deepEqual(handles.resolveSkillRef("sk_1"), skillRef);
 
+  availability = "unavailable";
+  const [relisted] = await dispatcher.dispatch(
+    [toolCall("relist", "capability__list", { query: "explore" })], testContext(),
+  );
+  assert.equal(relisted.status, "completed");
+  const [unavailable] = json(relisted.content).items as Array<Record<string, unknown>>;
+  assert.equal(unavailable?.availability, "unavailable");
+  assert.equal(unavailable.ref, "doc_1");
+  assert.equal(activeSkillHandlesSignal(handles, 1000), undefined);
   const [readByRef] = await dispatcher.dispatch(
     [
       toolCall("c2", "resource__read", {
-        ref: "doc_1",
+        ref: unavailable.ref,
         section: "inputContract",
       }),
     ],

@@ -12,6 +12,7 @@ import {
   createToolHandleStore,
   projectCapabilityPage,
 } from "@ludens/core/extensions/tool-projection.ts";
+import { capabilityDescriptor } from "./helpers.ts";
 
 function ref(
   skillId: string,
@@ -395,6 +396,55 @@ test("recall keeps a refreshed skill when its older document association expires
     activeSkillHandlesSignal(handles, 1_001)?.summary.split("\n").at(-1),
     "- grid.mark; game/doc_1",
   );
+});
+
+test("discovered skill availability applies before the recall limit and follows the exact ref", () => {
+  const handles = createToolHandleStore();
+  const older = ref("survey", "old");
+  const newer = ref("survey", "new", "2.0.0");
+  const blocked = ref("inspect", "blocked");
+  for (const [skill, availability] of [
+    [older, "available"], [newer, "unavailable"], [blocked, "unavailable"],
+  ] as const) {
+    projectCapabilityPage({ items: [capabilityDescriptor({
+      skillRef: skill, availability, documentRef: { providerId: "skills", documentId: skill.contentHash },
+    })], truncated: false }, handles);
+  }
+  // Resolving a used skill and projecting it again without an availability observation preserve its status.
+  assert.deepEqual(handles.resolveSkillRef("inspect"), blocked);
+  handles.projectSkillRef(blocked);
+  assert.deepEqual(handles.recentSkillMappings(1).map(mapping => mapping.skillRef), [older]);
+  assert.equal(handles.recentSkillMappings(1, { includeUnavailable: true })[0]?.availability, "unavailable");
+  const recall = () => activeSkillHandlesSignal(handles, 1000, [], 1)?.summary.split("\n").at(-1);
+  assert.equal(recall(), "- game/survey@1.0.0 (ref: doc_1)");
+  assert.equal(activeSkillHandlesSignal(handles, 1000, [older], 1), undefined);
+  assert.equal(activeSkillHandlesSignal(handles, 1000, [ref("undiscovered", "other")], 0.5), undefined);
+  for (const [availability, expected] of [
+    ["unknown", "- inspect (ref: doc_3)"],
+    ["unavailable", "- game/survey@1.0.0 (ref: doc_1)"],
+    ["available", "- inspect (ref: doc_3)"],
+    ["unavailable", "- game/survey@1.0.0 (ref: doc_1)"],
+    ["limited", "- inspect (ref: doc_3)"],
+  ] as const) {
+    projectCapabilityPage({ items: [capabilityDescriptor({ skillRef: blocked, availability })], truncated: false }, handles);
+    assert.equal(recall(), expected, availability);
+  }
+  handles.projectSkillRef(blocked, undefined, { availability: "unsupported" });
+  assert.equal(handles.recentSkillMappings(1, { includeUnavailable: true })[0]?.availability, "unsupported");
+  assert.equal(recall(), "- game/survey@1.0.0 (ref: doc_1)");
+  assert.deepEqual(handles.resolveDocumentRef("doc_3"), { providerId: "skills", documentId: "blocked" });
+
+  const bounded = createToolHandleStore({ maxEntriesPerKind: 1 });
+  projectCapabilityPage({
+    items: [newer, blocked].map(skill => capabilityDescriptor({
+      skillRef: skill, availability: "unavailable", documentRef: { providerId: "skills", documentId: skill.contentHash },
+    })),
+    truncated: false,
+  }, bounded);
+  assert.deepEqual(bounded.recentSkillMappings(2, { includeUnavailable: true }).map(mapping => [mapping.skillRef, mapping.availability]),
+    [[blocked, "unavailable"]], "last live handle on an oversized page");
+  assert.equal(activeSkillHandlesSignal(bounded, 1000), undefined);
+  assert.deepEqual(bounded.resolveDocumentRef("doc_2"), { providerId: "skills", documentId: "blocked" });
 });
 
 test("a ten-skill discovery page retains eight previous handles in compact session recall", () => {
