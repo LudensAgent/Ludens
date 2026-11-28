@@ -401,6 +401,17 @@ test("short stages accumulate boredom and retain milestone review evidence acros
   await controller.recordRun({ ...input, workspace: done });
   assert.equal(controller.readStatus(0, [], []).vector.satisfaction, 0.25, "rapid checklist progress");
 
+  const boredomBeforeExec = controller.readStatus(0, [], []).vector.boredom;
+  for (const skillId of ["move.explore_toward", "world.inspect_box", "entity.observe", "move.travel_to"]) {
+    await controller.recordExecution({
+      at: 0, offlineIntervals: [], pausedIntervals: [], skillId, status: "completed", repetitionDetected: false,
+    });
+  }
+  assert.ok(
+    Math.abs(controller.readStatus(0, [], []).vector.boredom - boredomBeforeExec) < 1e-9,
+    "completed varied executions do not erode accumulated boredom while milestone-stalled",
+  );
+
   const advanced = { ...project, milestones: project.milestones!.map((item, i) =>
     i === 0 ? { ...item, status: "done" as const } : item) };
   await controller.setVector({ satisfaction: 0.25 });

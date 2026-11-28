@@ -62,7 +62,9 @@ export function relaxAffect(
 }
 
 export function applyAffectEvent(
-  vector: AffectVector, event: AffectEvent, opts?: { readonly stalled?: boolean },
+  vector: AffectVector,
+  event: AffectEvent,
+  opts?: { readonly stalled?: boolean; readonly milestoneStalled?: boolean },
 ): AffectVector {
   let { energy, boredom, frustration, satisfaction, curiosity } = vector;
   switch (event.type) {
@@ -71,7 +73,7 @@ export function applyAffectEvent(
       if ((event.sameActionStreak ?? 0) >= 6) {
         boredom += opts?.stalled ? 0.03 : 0.01;
         if (opts?.stalled) frustration += 0.02;
-      } else if (!opts?.stalled) {
+      } else if (!opts?.stalled && !opts?.milestoneStalled) {
         boredom -= 0.01;
       }
       break;
