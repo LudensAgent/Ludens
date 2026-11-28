@@ -12,33 +12,65 @@ function installBridge(send, initial, verified, phase) {
   "use strict";
   const pending = new Map();
   let sequence = 0;
-  const encode = (value) =>
-    JSON.stringify(value, (_, item) => {
-      if (
-        item === undefined ||
-        typeof item === "function" ||
-        typeof item === "symbol" ||
-        (typeof item === "number" && !Number.isFinite(item))
-      )
-        throw Error("Expected JSON data");
-      return item;
-    });
+  const encodeJson = (value, maxLength, prefix, limitLabel) => {
+    let reason = null;
+    let rootVisited = false;
+    try {
+      const payload = JSON.stringify(value, (key, item) => {
+        const isRoot = !rootVisited;
+        rootVisited = true;
+        const label = isRoot
+          ? "value"
+          : `property ${JSON.stringify(key.slice(0, 64))}`;
+        if (item === undefined) {
+          reason = isRoot
+            ? "root value is undefined"
+            : `${label} is undefined (omit optional keys instead of setting undefined)`;
+          throw Error(reason);
+        }
+        if (typeof item === "function" || typeof item === "symbol") {
+          reason = `${label} is ${typeof item}`;
+          throw Error(reason);
+        }
+        if (typeof item === "number" && !Number.isFinite(item)) {
+          reason = `${label} is non-finite number`;
+          throw Error(reason);
+        }
+        return item;
+      });
+      if (maxLength !== undefined && payload.length > maxLength) {
+        reason = `exceeds ${maxLength}-character ${limitLabel} limit`;
+        throw Error(reason);
+      }
+      return { ok: true, payload };
+    } catch (error) {
+      const detail =
+        reason ??
+        (error instanceof TypeError ? "cyclic or non-serializable value" : null);
+      return {
+        ok: false,
+        message: detail ? `${prefix}: ${detail}` : prefix,
+      };
+    }
+  };
   let queue = Promise.resolve();
   const request = (method, args) => {
-    let payload;
-    try {
-      payload = encode(args);
-      if (payload.length > 64512) throw Error("API input exceeds size limit");
-    } catch (error) {
-      if (method !== "call") return Promise.reject(error);
-      const message = "Expected bounded JSON inputs";
+    const encoded = encodeJson(
+      args,
+      64512,
+      "Expected bounded JSON inputs",
+      "input",
+    );
+    if (!encoded.ok) {
+      if (method !== "call") return Promise.reject(Error(encoded.message));
       return Promise.resolve({
         ok: false,
         status: "rejected",
-        summary: message,
-        error: { code: "invalid_input", message },
+        summary: encoded.message,
+        error: { code: "invalid_input", message: encoded.message },
       });
     }
+    const payload = encoded.payload;
     const operation = queue.then(
       () =>
         new Promise((resolve, reject) => {
@@ -67,8 +99,15 @@ function installBridge(send, initial, verified, phase) {
         fraction >= 0 &&
         fraction <= 1 &&
         typeof summary === "string"
-      )
-        send("progress", 0, encode([fraction, summary.slice(0, 256)]));
+      ) {
+        const encoded = encodeJson(
+          [fraction, summary.slice(0, 256)],
+          undefined,
+          "Expected bounded JSON progress",
+          "progress",
+        );
+        if (encoded.ok) send("progress", 0, encoded.payload);
+      }
     };
   const allowed = new Set([
     "Object",
@@ -147,9 +186,17 @@ function installBridge(send, initial, verified, phase) {
             return;
           }
         }
-        const encoded = encode(result);
-        if (encoded.length > 32768) throw Error("Output exceeds size limit");
-        send("done", 0, encoded);
+        const encoded = encodeJson(
+          result,
+          32768,
+          "Expected bounded JSON output",
+          "output",
+        );
+        if (!encoded.ok) {
+          send("invalid", 0, encoded.message);
+          return;
+        }
+        send("done", 0, encoded.payload);
       } catch {
         send("invalid", 0, "Expected bounded JSON output");
       }
