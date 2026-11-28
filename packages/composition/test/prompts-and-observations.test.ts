@@ -3,6 +3,14 @@ import test from "node:test";
 import type { ContextPromptInput } from "@ludens/core/context";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
 
+test("output rules allow parallel read-only Skill calls and limit mutating calls per turn", () => {
+  const prompt = createCompositionPrompts().systemPrompt({
+    profile: { mode: "fast" },
+  } as ContextPromptInput);
+  assert.match(prompt, /independent read-only\/lookup tools, including read-only skill__execute calls, in parallel in one turn/i);
+  assert.match(prompt, /at most one mutating action execution call \(skill__execute or skill__sequence\) per turn/i);
+});
+
 test("spatial blueprint guidance offers direct and delegated planning while preserving agent choice", () => {
   const prompts = createCompositionPrompts();
   const fast = prompts.systemPrompt({ profile: { mode: "fast" } } as ContextPromptInput);

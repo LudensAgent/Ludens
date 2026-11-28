@@ -10,7 +10,6 @@ import { createSkillRegistry } from "@ludens/capabilities/registry";
 import { withContentHash } from "@ludens/capabilities/registry/content-hash";
 import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
 import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
-import { createCompositionPrompts } from "@ludens/composition/prompts";
 import {
   createDeploymentLockedClosureValidator,
   createSkillLayer,
@@ -200,18 +199,13 @@ describe("createSkillLayer", () => {
     );
   });
 
-  it("guides readable skill names and forbids parallel action execution calls", () => {
+  it("guides readable Skill names, parallel reads, and ordered sequences", () => {
     const pkg = createSkillToolPackage();
     const guide = pkg.manifest.quickGuide ?? "";
     assert.match(guide, /readable skill name from capability__list/);
-    assert.match(guide, /Issue at most one skill__execute or skill__sequence per turn/);
-
-    const prompt = createCompositionPrompts().systemPrompt({
-      sessionId: "ses_1",
-      mode: "fast",
-    } as never);
-    assert.match(prompt, /at most one action execution tool call per turn/);
-    assert.match(prompt, /independent read-only\/lookup tools in parallel/);
+    assert.match(guide, /at most one mutating skill__execute or skill__sequence call per turn/i);
+    assert.match(guide, /independent read-only skill__execute calls in parallel in one turn/i);
+    assert.match(guide, /skill__sequence runs 1 to 16 ordered steps/i);
     assert.ok(
       pkg.documents.some((doc) => doc.id === "skill-authoring-guide"),
       "skill-access must expose on-demand skill-authoring-guide document"

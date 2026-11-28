@@ -745,7 +745,7 @@ describe("createSessionRuntime", () => {
           running = active;
           await handle.runtime.run({ trigger: { type: "user_input", content: "observe" } });
         }
-        assert.match(tails[0]!, /session\.in-flight-execution[^]*queued-47[^]*sample\/observe@1[^]*skill__execute[^]*busy/);
+        assert.match(tails[0]!, /session\.in-flight-execution[^]*queued-47[^]*sample\/observe@1[^]*Mutating skill__execute and skill__sequence calls are busy until completion\. Read-only Skills remain available\./);
         assert.doesNotMatch(tails[1]!, /session\.in-flight-execution/);
       } finally {
         await handle.close();
