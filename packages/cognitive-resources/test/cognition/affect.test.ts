@@ -51,6 +51,16 @@ test("events change only their specified dimensions", () => {
   for (const [event, stalled, expected] of cases) {
     expectVector(affect.applyAffectEvent(middle, event, stalled ? { stalled } : undefined), expected, JSON.stringify({ event, stalled }));
   }
+  expectVector(
+    affect.applyAffectEvent(middle, { type: "execution_completed", sameActionStreak: 1 }, { milestoneStalled: true }),
+    [0.5, 0.5, 0.48, 0.5, 0.5],
+    "execution_completed preserves boredom while milestone-stalled",
+  );
+  expectVector(
+    affect.applyAffectEvent(middle, { type: "execution_completed", sameActionStreak: 6 }, { milestoneStalled: true }),
+    [0.5, 0.51, 0.48, 0.5, 0.5],
+    "sameActionStreak still raises boredom while milestone-stalled",
+  );
 });
 
 const vector = affect.DEFAULT_AFFECT_VECTOR;

@@ -269,10 +269,12 @@ export class AffectSessionController {
         (count, sample) => (sample.skillId === input.skillId ? count + 1 : 0),
         0,
       );
+      const milestoneStalled =
+        this.stagesCompletedSinceMilestoneProgress >= this.config.milestoneStallStagesThreshold - 1;
       this.vector = applyAffectEvent(
         this.vector,
         ok ? { type: "execution_completed", sameActionStreak } : { type: "execution_failed" },
-        { stalled },
+        { stalled, ...(milestoneStalled ? { milestoneStalled: true } : {}) },
       );
       if (!ok) this.driver("execution_failed", input.skillId, input.at);
     }
