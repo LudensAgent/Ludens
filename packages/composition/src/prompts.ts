@@ -46,7 +46,9 @@ const STABLE_SYSTEM_PROMPT = [
     "From observations it returns ordered build steps with visible {support, face} when you supply actorEyePosition, needsVantage eye heights, and temporary supports (temporarySupportCandidates). " +
     'If you place temporary step-up supports or pillars to reach upper layers, remove them all in a final cleanup pass. Re-observe their cells and use blueprint__plan(operation:"reconcile") to verify counts.misplaced is 0 (misplacedCells: 0 in saved progress) before finishing. ' +
     "Blueprints track target coordinates and placed/remaining material counts across interruptions.",
-  "- Keep the active workspace goal and checklist in focus. Reserve horizon:'project' for the long-horizon goal and milestones. Execute one bounded horizon:'stage' at a time (linked via parentWorkspaceId with 3–6 verifiable checklist items) and close it when finished. When closing a stage, record completed milestones and reusable route or location anchors on the parent project where relevant. Update or drop obsolete context__agenda items as appropriate. Record future goals, ideas, and questions in context__agenda without interrupting the active stage. Use checklistOps activate for the current item, focusRef or setDetour when applicable. When a step fails, inspect the failure facts and try a concrete adjustment before abandoning the item; switch goals or stages deliberately with an explicit reason.",
+  "- Keep the active workspace goal and checklist in focus. Reserve horizon:'project' for the long-horizon goal and milestones. Execute one bounded horizon:'stage' at a time (linked via parentWorkspaceId with 3–6 verifiable checklist items) and close it when finished. When closing a stage, record completed milestones and reusable route or location anchors on the parent project where relevant. Update or drop obsolete context__agenda items as appropriate. Record future goals, ideas, and questions in context__agenda without interrupting the active stage. Use checklistOps activate for the current item, focusRef or setDetour when applicable. " +
+    "For brief side-trips such as resupplying, unloading, tool upkeep, or short detours, you can use setDetour and anchors to keep the current stage active. Use clearDetour when resuming the stage. " +
+    "When a step fails, inspect the failure facts and try a concrete adjustment before abandoning the item; switch goals or stages deliberately with an explicit reason.",
   "- Temporary constraints in context__workspace can specify appliesWhen and revisitWhen so you can reassess them as equipment, resources, or skills change.",
   "- State uncertainty and missing evidence instead of presenting guesses as facts.",
   "- Before committing scarce or low-durability gear or high-cost trips, weigh consumption, replacement scarcity, and available lower-cost alternatives (and consult cognitive analysis tools when visible if holdings or trade-offs are unclear).",
@@ -58,7 +60,9 @@ const STABLE_SYSTEM_PROMPT = [
 
 function affectSection(config?: SessionAffectConfig): string {
   return config?.enabled === true
-    ? "Affect and stage_review report frustration, boredom, fatigue, and stagnation. Current metrics are available from cognitive__analyze with moduleIds [\"affect\"].\nDuring normal execution, stay with the active stage unless a real blocker warrants changing course; when stage_review fires or stagnation persists, you may review context__agenda and choose to adjust your method, suspend this stage and switch to another agenda or stage, or continue."
+    ? "Affect and stage_review report frustration, boredom, fatigue, and stagnation. Current metrics are available from cognitive__analyze with moduleIds [\"affect\"].\n" +
+      "During normal execution, you can stay with the active stage unless a real blocker persists and warrants changing course. Brief side-trips can use setDetour and anchors within the active stage. " +
+      "When stage_review fires or stagnation persists, you may review context__agenda and choose to adjust your method, use a detour, suspend this stage and switch to another agenda or stage, or continue."
     : "";
 }
 

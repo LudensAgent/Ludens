@@ -94,20 +94,21 @@ describe("computeOnlineElapsedMs", () => {
 });
 
 describe("createGoalProgressTracker", () => {
-  it("reports stagnation at run 16 and every six active runs thereafter, with a configurable threshold", () => {
+  it("reports stagnation and deliberate escalation on independent run cooldowns", () => {
     const ws = workspace();
-    for (const { label, options, signalRuns } of [
-      { label: "defaults", options: {}, signalRuns: [16, 22] },
-      { label: "threshold override", options: { stagnationRunsThreshold: 3 }, signalRuns: [3, 9] },
+    for (const { label, options, signalRuns, escalationRuns, lastRun } of [
+      { label: "defaults", options: {}, signalRuns: [30, 40], escalationRuns: [30, 42], lastRun: 42 },
+      { label: "threshold override", options: { stagnationRunsThreshold: 3 }, signalRuns: [3, 13], escalationRuns: [3, 15], lastRun: 15 },
     ]) {
       const tracker = createGoalProgressTracker({ sessionKey: label, ...options });
       assert.equal(tracker.signal(0), undefined, label);
-      for (let run = 1; run <= signalRuns[1]; run++) {
+      for (let run = 1; run <= lastRun; run++) {
         const at = run * 1_000;
         tracker.recordRun({ workspace: ws, hasToolCalls: true, at });
         const signal = tracker.signal(at);
         const context = `${label}, run ${run}`;
         assert.equal(signal !== undefined, signalRuns.includes(run), context);
+        assert.equal(tracker.consumeEscalation(), escalationRuns.includes(run), context);
         if (signal !== undefined) {
           const facts = JSON.parse(signal.summary);
           assert.equal(facts.fact, "goal_progress_stagnation", context);
@@ -118,6 +119,50 @@ describe("createGoalProgressTracker", () => {
             context
           );
         }
+      }
+    }
+  });
+
+  it("reports prolonged detours and all-blocked stages at their default thresholds", () => {
+    for (const { label, ws, threshold, escalates, expectedFacts } of [
+      {
+        label: "detour",
+        ws: workspace({ detour: { reason: "Resupply", startedAt: 1_000 } }),
+        threshold: 10,
+        escalates: false,
+        expectedFacts: { activeDetour: "Resupply", runsInDetour: 10 },
+      },
+      {
+        label: "all blocked",
+        ws: workspace({
+          lastProgressAt: undefined,
+          checklist: [{ id: "chk_1", text: "Step 1", status: "blocked", updatedAt: 1_000 }],
+        }),
+        threshold: 4,
+        escalates: true,
+        expectedFacts: { blockedChecklistItems: 1, pendingChecklistItems: 0 },
+      },
+    ]) {
+      const tracker = createGoalProgressTracker({ sessionKey: label });
+      tracker.recordRun({ workspace: ws, hasToolCalls: false, at: 1_000 });
+      assert.equal(tracker.signal(1_000), undefined, `${label}, before any tool run`);
+      assert.equal(tracker.consumeEscalation(), false, `${label}, before any tool run`);
+      for (let run = 1; run <= threshold; run++) {
+        const at = (run + 1) * 1_000;
+        tracker.recordRun({ workspace: ws, hasToolCalls: true, at });
+        const context = `${label}, run ${run}`;
+        const signal = tracker.signal(at);
+        assert.equal(tracker.consumeEscalation(), run === threshold && escalates, context);
+        if (run < threshold) {
+          assert.equal(signal, undefined, context);
+          continue;
+        }
+        assert.ok(signal, context);
+        assert.partialDeepStrictEqual(JSON.parse(signal.summary), {
+          fact: "goal_progress_stagnation",
+          runsSinceLastProgress: threshold,
+          ...expectedFacts,
+        }, context);
       }
     }
   });
@@ -351,7 +396,6 @@ describe("createGoalProgressTracker", () => {
   it("tracks activeStageRuns and detects unfinished stage-switching thrashing within the default 30-run window while exempting survival_urgent and blocked stages", () => {
     const tracker = createGoalProgressTracker({
       sessionKey: "session-switch",
-      thrashingSwitchesThreshold: 3,
       signalCooldownRuns: 4,
       escalationCooldownRuns: 8,
     });
@@ -410,6 +454,10 @@ describe("createGoalProgressTracker", () => {
     assert.equal(parsed.fact, "goal_switching_thrashing");
     assert.equal(parsed.recentUnfinishedSwitches, 3);
     assert.equal(parsed.switchWindowRuns, 30);
+    assert.equal(
+      parsed.note,
+      "Factual switching report only. The runtime never changes your goal or strategy. Brief side-trips (such as resupplying, clearing inventory, or short detours) can be tracked with setDetour and anchors while keeping the unfinished stage active."
+    );
 
     // Switching away from an all-blocked stage does NOT add to thrashing count.
     const blockedStage = stage("ws_e", {

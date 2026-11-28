@@ -50,9 +50,16 @@ test("parameter reasoning permits precise quantities independently of audience a
 });
 
 test("stage guidance is stable and affect guidance follows the session switch", () => {
-  for (const affect of [undefined, { enabled: false }, { enabled: true }]) {
-    const prompts = createCompositionPrompts(undefined, affect ? { affect } : {});
-    const system = prompts.systemPrompt({ profile: { mode: "fast" } } as ContextPromptInput);
+  const fast = { profile: { mode: "fast" } } as ContextPromptInput;
+  const deliberate = { profile: { mode: "deliberate" } } as ContextPromptInput;
+  for (const [label, affect, persona] of [
+    ["unset", undefined],
+    ["disabled", { enabled: false }],
+    ["enabled", { enabled: true }],
+    ["enabled with identity", { enabled: true }, "  You are a field researcher.  "],
+  ] as const) {
+    const prompts = createCompositionPrompts(persona, affect ? { affect } : {});
+    const system = prompts.systemPrompt(fast);
     assert.match(system, /context__agenda/);
     assert.match(system, /parentWorkspaceId/);
     assert.match(system, /context__workspace.*appliesWhen.*revisitWhen.*equipment, resources, or skills change/i);
@@ -64,8 +71,18 @@ test("stage guidance is stable and affect guidance follows the session switch", 
     assert.match(system, /update or drop obsolete context__agenda items as appropriate/i);
     assert.match(system, /inspect the failure facts and try a concrete adjustment before abandoning/i);
     assert.match(system, /promote_after_trial.*active release.*reflex__set/i);
-    assert.equal(system.includes("stage_review"), affect?.enabled === true);
-    assert.equal(system.includes("stay with the active stage unless a real blocker"), affect?.enabled === true);
-    assert.equal(prompts.systemPrompt({ profile: { mode: "deliberate" } } as ContextPromptInput), system);
+    for (const [guidance, pattern, expected] of [
+      ["side-trips within a stage", /brief side-trips.*resupplying, unloading, tool upkeep, or short detours.*setDetour and anchors.*keep the current stage active.*clearDetour when resuming/i, true],
+      ["autonomy", /You choose goals, methods, trade-offs, and when to continue, pause, or change direction\./, true],
+      ["operator identity", /^Operator-provided identity:\nYou are a field researcher\.$/m, persona !== undefined],
+      ["affect report", /\bstage_review\b/, affect?.enabled === true],
+      ["affect detours and blockers", /During normal execution.*stay with the active stage unless a real blocker persists and warrants changing course.*brief side-trips can use setDetour and anchors within the active stage/i, affect?.enabled === true],
+      ["review choices", /when stage_review fires or stagnation persists.*may review context__agenda.*adjust your method, use a detour, suspend this stage and switch to another agenda or stage, or continue/i, affect?.enabled === true],
+    ] as const) {
+      assert.equal(pattern.test(system), expected, `${label}: ${guidance}`);
+    }
+    assert.equal(prompts.systemPrompt(deliberate), system, label);
+    assert.equal(prompts.runtimeInstructions(fast), "", `${label}: fast runtime instructions`);
+    assert.equal(prompts.runtimeInstructions(deliberate), "", `${label}: deliberate runtime instructions`);
   }
 });
