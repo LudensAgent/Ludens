@@ -25,11 +25,11 @@ const MAX_PROJECT_HEADER_CHARS = 900;
 const ANCHOR_DISTANCE_BUDGET = 64;
 export const STALE_SUMMARY_REVISION_LAG = 3;
 const STALE_SUMMARY_NEWER_FINDINGS = 2;
-const PROGRESS_FACT_RUN_THRESHOLD = 6;
+const PROGRESS_FACT_RUN_THRESHOLD = 30;
 const DETOUR_AGE_FACT_MIN_MS = 5 * 60_000;
 const COMMITMENT_DWELL_HINT_RUNS = 3;
 const SWITCH_FACT_MIN_COUNT = 2;
-const DEFAULT_SWITCH_WINDOW_RUNS = 20;
+const DEFAULT_SWITCH_WINDOW_RUNS = 30;
 
 function progressStatusGlyph(
   status: WorkingContextChecklistStatus | WorkingContextMilestoneStatus
@@ -265,7 +265,7 @@ function goalSwitchingFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undef
     runtimeFacts.recentUnfinishedSwitches >= SWITCH_FACT_MIN_COUNT
   ) {
     const windowRuns = runtimeFacts.switchWindowRuns ?? DEFAULT_SWITCH_WINDOW_RUNS;
-    return `Goal switching fact: ${runtimeFacts.recentUnfinishedSwitches} unfinished stage switch(es) in the last ${windowRuns} run(s).`;
+    return `Goal switching fact: ${runtimeFacts.recentUnfinishedSwitches} unfinished stage switch(es) in the last ${windowRuns} run(s). Brief side-trips can use setDetour and anchors within the active stage without abandoning unfinished steps.`;
   }
   return undefined;
 }
