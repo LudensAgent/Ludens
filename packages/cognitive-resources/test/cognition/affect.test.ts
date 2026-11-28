@@ -12,10 +12,10 @@ function expectVector(actual: affect.AffectVector, expected: readonly number[], 
 
 test("online relaxation follows the supplied activity and progress facts", () => {
   for (const [mode, opts, expected] of [
-    ["working", {}, [0.49, 0.505, 0.464, 0.47975, 0.5]],
-    ["working", { stalled: true }, [0.49, 0.515, 0.5225, 0.47975, 0.5]],
-    ["working", { stalled: true, allBlocked: true }, [0.49, 0.515, 0.545, 0.47975, 0.5]],
-    ["waiting", {}, [0.56, 0.65, 0.464, 0.47975, 0.5]],
+    ["working", {}, [0.495, 0.50375, 0.464, 0.47975, 0.5]],
+    ["working", { stalled: true }, [0.495, 0.51125, 0.5225, 0.47975, 0.5]],
+    ["working", { stalled: true, allBlocked: true }, [0.495, 0.51125, 0.545, 0.47975, 0.5]],
+    ["waiting", {}, [0.56, 0.545, 0.464, 0.47975, 0.5]],
     ["idle", {}, [0.56, 0.455, 0.464, 0.47975, 0.5]],
   ] as const) expectVector(affect.relaxAffect(middle, 54, mode, opts), expected, mode + JSON.stringify(opts));
   for (const dt of [0, -1, NaN, Infinity]) {
@@ -28,10 +28,10 @@ test("online relaxation follows the supplied activity and progress facts", () =>
 test("events change only their specified dimensions", () => {
   const cases: readonly [affect.AffectEvent, boolean, readonly number[]][] = [
     [{ type: "execution_completed" }, false, [0.5, 0.49, 0.48, 0.5, 0.5]],
-    [{ type: "execution_completed", sameActionStreak: 2 }, false, [0.5, 0.49, 0.48, 0.5, 0.5]],
-    [{ type: "execution_completed", sameActionStreak: 2 }, true, [0.5, 0.5, 0.5, 0.5, 0.5]],
-    [{ type: "execution_completed", sameActionStreak: 3 }, false, [0.5, 0.52, 0.48, 0.5, 0.5]],
-    [{ type: "execution_completed", sameActionStreak: 3 }, true, [0.5, 0.54, 0.52, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 5 }, false, [0.5, 0.49, 0.48, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 5 }, true, [0.5, 0.5, 0.5, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 6 }, false, [0.5, 0.51, 0.48, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 6 }, true, [0.5, 0.53, 0.52, 0.5, 0.5]],
     [{ type: "execution_failed" }, false, [0.5, 0.5, 0.54, 0.49, 0.5]],
     [{ type: "repetition_detected" }, false, [0.5, 0.53, 0.54, 0.5, 0.5]],
     [{ type: "severe_setback" }, false, [0.4, 0.5, 0.8, 0.3, 0.5]],
@@ -41,10 +41,12 @@ test("events change only their specified dimensions", () => {
     [{ type: "novelty", strength: -1 }, false, [0.5, 0.5, 0.5, 0.5, 0.5]],
     [{ type: "stagnant_run" }, true, [0.5, 0.54, 0.55, 0.5, 0.5]],
     [{ type: "stagnant_run", allBlocked: true }, true, [0.5, 0.54, 0.6, 0.5, 0.5]],
-    [{ type: "checklist_progress" }, false, [0.5, 0.38, 0.3, 0.65, 0.5]],
-    [{ type: "stage_completed" }, false, [0.5, 0.35, 0.25, 0.75, 0.5]],
-    [{ type: "milestone_completed" }, false, [0.5, 0.25, 0.5, 0.8, 0.6]],
-    [{ type: "stage_switched" }, true, [0.5, 0.3, 0.25, 0.5, 0.58]],
+    [{ type: "checklist_progress" }, false, [0.58, 0.38, 0.3, 0.65, 0.5]],
+    [{ type: "checklist_progress", microStageChurn: true }, false, [0.52, 0.47, 0.45, 0.5375, 0.5]],
+    [{ type: "stage_completed" }, false, [0.65, 0.30, 0.25, 0.75, 0.5]],
+    [{ type: "stage_completed", microStageChurn: true }, false, [0.5375, 0.45, 0.4375, 0.5625, 0.5]],
+    [{ type: "milestone_completed" }, false, [0.70, 0.25, 0.5, 0.8, 0.6]],
+    [{ type: "stage_switched" }, true, [0.5, 0.52, 0.45, 0.5, 0.5]],
   ];
   for (const [event, stalled, expected] of cases) {
     expectVector(affect.applyAffectEvent(middle, event, stalled ? { stalled } : undefined), expected, JSON.stringify({ event, stalled }));
@@ -79,8 +81,8 @@ test("review triggers use supplied stage facts at exact thresholds", () => {
   const high = { ...vector, frustration: 0.65, boredom: 0.75 };
   const cases: readonly [string, Partial<affect.AffectStageSnapshot> | undefined, readonly affect.AffectReviewTrigger[]][] = [
     ["no stage", undefined, []],
-    ["below thresholds", { stageRuns: 24, runsSinceLastProgress: 5, recentFailuresCount: 4, recentExecutionsCount: 10 }, []],
-    ["legacy project stalls in runs", { horizon: "project", runsSinceLastProgress: 6 }, ["frustration_stalled", "boredom_stalled"]],
+    ["below thresholds", { stageRuns: 24, runsSinceLastProgress: 11, recentFailuresCount: 4, recentExecutionsCount: 10 }, []],
+    ["legacy project stalls in runs", { horizon: "project", runsSinceLastProgress: 12 }, ["frustration_stalled", "boredom_stalled"]],
     ["stage stalls online", { horizon: "stage", stalledOnlineMs: 900000 }, ["frustration_stalled", "boredom_stalled"]],
     ["unresolved pending", { stageOnlineMs: 2700000 }, ["stage_overdue"]],
     ["unresolved blocked", { stageRuns: 25, pendingCount: 0, blockedCount: 1 }, ["stage_overdue"]],
@@ -213,7 +215,7 @@ test("unexpired review signals and driver attribution stay factual", async () =>
     id: "session-affect", version: "2.0",
     readState: () => ({
       vector: { ...vector, frustration: 0.9 },
-      stage: { ...stage, runsSinceLastProgress: 6 },
+      stage: { ...stage, runsSinceLastProgress: 12 },
       recentDrivers: [{ ...driver, at: 10, detail: "earlier" }, { ...driver, at: 20, detail: "latest" }, { ...driver, at: 5, detail: "oldest" }],
       reviewClock: { ...clock, totalRuns: 17 },
     }),
@@ -227,7 +229,7 @@ test("unexpired review signals and driver attribution stay factual", async () =>
 });
 
 test("omitted overrides retain defaults, including an explicitly undefined optional field", () => {
-  assert.equal(affect.resolveAffectConfig({ stallRuns: undefined }).stallRuns, 6);
+  assert.equal(affect.resolveAffectConfig({ stallRuns: undefined }).stallRuns, 12);
   assert.deepEqual(affect.DEFAULT_AFFECT_VECTOR, { energy: 0.9, boredom: 0.2, frustration: 0, satisfaction: 0.4, curiosity: 0.6 });
   assert.ok(Object.isFrozen(affect.DEFAULT_AFFECT_VECTOR));
   assert.ok(Object.isFrozen(affect.DEFAULT_AFFECT_CONFIG));

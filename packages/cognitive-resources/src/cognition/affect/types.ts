@@ -32,8 +32,8 @@ export type AffectEvent =
   | { readonly type: "minor_setback" }
   | { readonly type: "novelty"; readonly strength?: number }
   | { readonly type: "stagnant_run"; readonly allBlocked?: boolean }
-  | { readonly type: "checklist_progress" }
-  | { readonly type: "stage_completed" }
+  | { readonly type: "checklist_progress"; readonly microStageChurn?: boolean }
+  | { readonly type: "stage_completed"; readonly microStageChurn?: boolean }
   | { readonly type: "milestone_completed" }
   | { readonly type: "stage_switched" };
 
