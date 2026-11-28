@@ -22,6 +22,8 @@ import {
   parseSpatialScope,
   parseSpatialWorkLimits,
   spatialScopeKey,
+  type SpatialAnchorSearchQuery,
+  type SpatialAnchorSearchResult,
   type SpatialChangeListener,
   type SpatialCoverage,
   type SpatialFactsPort,
@@ -750,6 +752,101 @@ test("bridge rejects invalid backend snapshots and never widens budgets", async 
     "provider_degraded",
     "snapshot byte budget",
   );
+});
+
+test("anchor search forwards the scoped request and validates the returned evidence", async () => {
+  const { providerId, port, scope } = gridFixture();
+  const context = makeContext(scope);
+  const result = {
+    anchors: [
+      { id: "station-1", category: "station", label: "survey_datum", coordinates: [2, 3], observedAt: 0, origin: "self_placed" },
+      { id: "station-2", category: "station", label: "survey_marker", coordinates: [4, 3], observedAt: 5, origin: "observed" },
+      { id: "station-3", category: "station", label: "survey_station", coordinates: [6, 3], observedAt: 10 },
+    ],
+    truncated: false,
+    diagnostics: emptyDiagnostics(),
+  } satisfies SpatialAnchorSearchResult;
+  const requests: SpatialAnchorSearchQuery[] = [];
+  const bridge = createSpatialFactsBridge({
+    binding: makeBinding({ providerId }),
+    port: {
+      ...port,
+      async searchAnchors(query, call) {
+        requests.push(query);
+        assert.deepEqual(call.spatialScope, scope);
+        if (query.query === "invalid evidence") {
+          return { ...result, anchors: [{ ...result.anchors[0]!, origin: "inferred" }] } as unknown as SpatialAnchorSearchResult;
+        }
+        return result;
+      },
+    },
+  });
+  const query = { scope, query: "survey", center: [0, 1], limit: 100, timeoutMs: 10_000 };
+  const returned = await bridge.searchAnchors!(query, context);
+  assert.deepEqual(requests, [{ ...query, limit: 64, timeoutMs: 5_000 }]);
+  assert.deepEqual(returned, result);
+  assert.notEqual(returned, result);
+  assert.ok(Object.isFrozen(returned.anchors));
+  assert.equal(Object.isFrozen(result.anchors), false);
+
+  await assert.rejects(
+    bridge.searchAnchors!({ scope, query: "invalid evidence" }, context),
+    {
+      code: "provider_degraded",
+      details: { kind: "provider_invalid_result", field: "result.anchors[0].origin" },
+    },
+  );
+  for (const [label, input] of [
+    ["missing scope", {}],
+    ["non-string query", { scope, query: 42 }],
+    ["non-array center", { scope, center: "0,1" }],
+    ["non-finite center", { scope, center: [0, NaN] }],
+    ["sparse center", { scope, center: [0, , 1] }],
+    ["non-finite limit", { scope, limit: NaN }],
+    ["non-finite timeout", { scope, timeoutMs: Infinity }],
+    ["zero timeout", { scope, timeoutMs: 0 }],
+    ["unknown field", { scope, unexpected: true }],
+  ] as const) {
+    await rejectsWithCode(
+      bridge.searchAnchors!(input as SpatialAnchorSearchQuery, context),
+      "invalid_input",
+      label,
+    );
+  }
+  assert.equal(requests.length, 2, "invalid requests must stay at the bridge");
+});
+
+test("anchor search cancels before or during the backend call and releases admission", async () => {
+  const { providerId, port, scope } = gridFixture();
+  const result = { anchors: [], truncated: false, diagnostics: emptyDiagnostics() };
+  for (const preAborted of [true, false]) {
+    const controller = new AbortController();
+    const label = preAborted ? "pre-aborted" : "in flight";
+    let backendSignal: AbortSignal | undefined;
+    const bridge = createSpatialFactsBridge({
+      binding: makeBinding({ providerId }),
+      maxConcurrentReads: 1,
+      maxQueuedReads: 0,
+      port: {
+        ...port,
+        async searchAnchors({ query }, { signal }) {
+          if (query !== "pending") return result;
+          backendSignal = signal;
+          controller.abort();
+          return new Promise<SpatialAnchorSearchResult>(() => {});
+        },
+      },
+    });
+    if (preAborted) controller.abort();
+    await rejectsWithCode(
+      bridge.searchAnchors!({ scope, query: "pending" }, makeContext(scope, controller.signal)),
+      "cancelled",
+      label,
+    );
+    assert.equal(backendSignal?.aborted, preAborted ? undefined : true, label);
+    assert.equal(bridge.stats().cancelled, 1, label);
+    assert.deepEqual(await bridge.searchAnchors!({ scope }, makeContext(scope)), result, label);
+  }
 });
 
 test("bridge maps cancellation and deadlines, and releases admission", async () => {

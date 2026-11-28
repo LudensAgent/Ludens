@@ -472,6 +472,47 @@ test("spatial previews put matching coordinates before remembered anchors and ke
   }
 });
 
+test("spatial anchor previews label verified self-placement in filtered and fallback results", async () => {
+  for (const [label, evidence, expected] of [
+    ["origin omitted", {}, "- [station] survey_datum @(2,64,2) 62m"],
+    ["observed", { origin: "observed" }, "- [station] survey_datum @(2,64,2) 62m"],
+    ["self-placed", { origin: "self_placed" }, "- [station] survey_datum @(2,64,2) 62m[self-placed]"],
+    [
+      "stale self-placement",
+      { origin: "self_placed", stale: true, note: "last survey" },
+      "- [station] survey_datum @(2,64,2) 62m[self-placed][stale] (last survey)",
+    ],
+  ] as const) {
+    const query = voxelFactsQuery([], {
+      bounds: { min: [0, 0, 0], max: [4, 4, 4] },
+      async searchAnchors({ query: filter }) {
+        const anchors = filter === undefined || filter === "survey_datum"
+          ? [{
+              id: "station-1",
+              category: "station" as const,
+              label: "survey_datum",
+              coordinates: [2, 64, 2],
+              observedAt: 10,
+              ...evidence,
+            }]
+          : [];
+        return { anchors, truncated: false, diagnostics: DIAGNOSTICS };
+      },
+    });
+    for (const filter of ["survey_datum", "unknown_marker"]) {
+      const { lines } = await query(filter);
+      const context = `${label} with filter "${filter}"`;
+      assert.deepEqual(lines.filter((line) => line.startsWith("- [station]")), [expected], context);
+      if (filter === "unknown_marker") {
+        assert.ok(
+          lines.some((line) => line.startsWith('no anchors matched "unknown_marker"; other remembered anchors')),
+          context,
+        );
+      }
+    }
+  }
+});
+
 test("spatial queries recognize named elevation slices and bound each requested range", async () => {
   const query = voxelFactsQuery([{ partitionId: "p0", coordinates: [-60, -44, 180], state: "empty" }]);
   for (const [text, levels] of [

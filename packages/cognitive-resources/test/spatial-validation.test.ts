@@ -34,6 +34,8 @@ import {
   type SpatialWindowSnapshot,
 } from "@ludens/cognitive-resources/spatial";
 import {
+  parseSpatialAnchorFact,
+  parseSpatialAnchorSearchResult,
   parseSpatialBoundarySpan,
   parseSpatialChangeBatch,
   parseSpatialDescribeResult,
@@ -515,6 +517,83 @@ test("all spatial query operations parse with discriminated parameters", () => {
       }),
     invalid,
   );
+});
+
+test("anchor result parsing preserves reported origins and freezes copied facts", () => {
+  const anchors = [
+    { id: "station-1", category: "station", label: "survey_datum", coordinates: [2, 64, 2], observedAt: 0, origin: "self_placed", stale: false },
+    { id: "container-1", category: "container", label: "storage_unit", coordinates: [3, 64, 1], observedAt: 5, origin: "observed", stale: true, note: "last survey" },
+    { id: "place-1", category: "place", label: "survey_marker", coordinates: [0, 64, -2], observedAt: 10 },
+  ];
+  const result = parseSpatialAnchorSearchResult({
+    anchors,
+    truncated: true,
+    diagnostics: emptySpatialDiagnostics(),
+  });
+  assert.equal(result.truncated, true);
+  assert.deepEqual(result.diagnostics, emptySpatialDiagnostics());
+  assert.ok(Object.isFrozen(result));
+  assert.ok(Object.isFrozen(result.anchors));
+  assert.ok(Object.isFrozen(result.diagnostics.issues));
+  for (const [index, expected] of anchors.entries()) {
+    const parsed = result.anchors[index]!;
+    assert.deepEqual(parsed, expected, expected.id);
+    assert.notEqual(parsed, expected, expected.id);
+    assert.notEqual(parsed.coordinates, expected.coordinates, expected.id);
+    assert.ok(Object.isFrozen(parsed), expected.id);
+    assert.ok(Object.isFrozen(parsed.coordinates), expected.id);
+  }
+});
+
+test("anchor parsers report malformed provider fields with their paths", () => {
+  const anchor = {
+    id: "station-1",
+    category: "station",
+    label: "survey_datum",
+    coordinates: [2, 64, 2],
+    observedAt: 0,
+  };
+  const result = { anchors: [anchor], truncated: false, diagnostics: emptySpatialDiagnostics() };
+  for (const [overrides, field] of [
+    [{ id: "" }, "id"],
+    [{ category: "unknown" }, "category"],
+    [{ label: 1 }, "label"],
+    [{ coordinates: null }, "coordinates"],
+    [{ coordinates: [1, Infinity, 3] }, "coordinates[1]"],
+    [{ observedAt: -1 }, "observedAt"],
+    [{ observedAt: Infinity }, "observedAt"],
+    [{ stale: 1 }, "stale"],
+    [{ origin: "inferred" }, "origin"],
+    [{ origin: null }, "origin"],
+    [{ note: 1 }, "note"],
+    [{ unexpected: true }, "unexpected"],
+  ] as const) {
+    assert.throws(
+      () => parseSpatialAnchorFact({ ...anchor, ...overrides }, "fact"),
+      {
+        code: "provider_degraded",
+        details: { kind: "provider_invalid_result", field: `fact.${field}` },
+      },
+      `${field} = ${Object.values(overrides)[0]}`,
+    );
+  }
+  for (const [field, input] of [
+    ["result", null],
+    ["result.anchors", { ...result, anchors: null }],
+    ["result.anchors[0].origin", { ...result, anchors: [{ ...anchor, origin: "inferred" }] }],
+    ["result.truncated", { ...result, truncated: undefined }],
+    ["result.diagnostics.truncated", { ...result, diagnostics: { ...result.diagnostics, truncated: "no" } }],
+    ["result.unexpected", { ...result, unexpected: true }],
+  ] as const) {
+    assert.throws(
+      () => parseSpatialAnchorSearchResult(input),
+      {
+        code: "provider_degraded",
+        details: { kind: "provider_invalid_result", field },
+      },
+      field,
+    );
+  }
 });
 
 test("provider output parsers accept complete snapshots and reject malformed ones", () => {

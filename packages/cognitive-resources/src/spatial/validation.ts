@@ -54,6 +54,10 @@ import {
   type SpatialWorldBinding,
 } from "@ludens/cognitive-resources/spatial/contracts/identity";
 import {
+  SPATIAL_ANCHOR_CATEGORIES,
+  SPATIAL_ANCHOR_FACT_KEYS,
+  SPATIAL_ANCHOR_ORIGINS,
+  SPATIAL_ANCHOR_SEARCH_RESULT_KEYS,
   SPATIAL_BOUNDARY_SPAN_KEYS,
   SPATIAL_CHANGE_KINDS,
   SPATIAL_CHANGE_BATCH_KEYS,
@@ -78,6 +82,9 @@ import {
   SPATIAL_VALIDATE_REFS_QUERY_KEYS,
   SPATIAL_VALIDATE_REFS_RESULT_KEYS,
   SPATIAL_WINDOW_SNAPSHOT_KEYS,
+  type SpatialAnchorFact,
+  type SpatialAnchorSearchQuery,
+  type SpatialAnchorSearchResult,
   type SpatialBoundarySpan,
   type SpatialChangeBatch,
   type SpatialDescribeQuery,
@@ -1053,6 +1060,39 @@ export function parseSpatialDescribeQuery(
   });
 }
 
+export function parseSpatialAnchorSearchQuery(
+  value: unknown,
+): SpatialAnchorSearchQuery {
+  const path = "query";
+  const record = readRecord(value, path);
+  assertKnownKeys(record, ["scope", "query", "center", "limit", "timeoutMs"], path);
+  const query = record.query;
+  if (query !== undefined && typeof query !== "string") {
+    throw invalid(`${path}.query`, "must be a string");
+  }
+  const center =
+    record.center === undefined
+      ? undefined
+      : readArray(record.center, `${path}.center`).map((entry, index) =>
+          readFiniteNumber(entry, `${path}.center[${index}]`),
+        );
+  const limit =
+    record.limit === undefined
+      ? undefined
+      : readFiniteNumber(record.limit, `${path}.limit`);
+  const timeoutMs =
+    record.timeoutMs === undefined
+      ? undefined
+      : readPositiveInteger(record.timeoutMs, `${path}.timeoutMs`);
+  return deepFreeze({
+    scope: parseSpatialScope(record.scope, `${path}.scope`),
+    ...(query === undefined ? {} : { query }),
+    ...(center === undefined ? {} : { center }),
+    ...(limit === undefined ? {} : { limit }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+  });
+}
+
 export function parseSpatialReadWindowQuery(
   value: unknown,
   path = "query",
@@ -1408,6 +1448,48 @@ export function parseSpatialElementFact(
     ...(bounds === undefined ? {} : { bounds }),
     ...(nativeRef === undefined ? {} : { nativeRef }),
     ...(nativeKind === undefined ? {} : { nativeKind }),
+  });
+}
+
+export function parseSpatialAnchorFact(
+  value: unknown,
+  path = "anchor",
+): SpatialAnchorFact {
+  const record = readRecord(value, path, invalidResult);
+  assertKnownKeys(record, SPATIAL_ANCHOR_FACT_KEYS, path, invalidResult);
+  const coordinates = readArray(
+    record.coordinates,
+    `${path}.coordinates`,
+    invalidResult,
+  ).map((entry, index) =>
+    readFiniteNumber(entry, `${path}.coordinates[${index}]`, invalidResult),
+  );
+  const stale =
+    record.stale === undefined
+      ? undefined
+      : readBoolean(record.stale, `${path}.stale`, invalidResult);
+  const origin =
+    record.origin === undefined
+      ? undefined
+      : readOneOf(record.origin, SPATIAL_ANCHOR_ORIGINS, `${path}.origin`, invalidResult);
+  const note = record.note;
+  if (note !== undefined && typeof note !== "string") {
+    throw invalidResult(`${path}.note`, "must be a string");
+  }
+  return deepFreeze({
+    id: readNonEmptyString(record.id, `${path}.id`, invalidResult),
+    category: readOneOf(
+      record.category,
+      SPATIAL_ANCHOR_CATEGORIES,
+      `${path}.category`,
+      invalidResult,
+    ),
+    label: readNonEmptyString(record.label, `${path}.label`, invalidResult),
+    coordinates,
+    observedAt: readNonNegativeInteger(record.observedAt, `${path}.observedAt`, invalidResult),
+    ...(stale === undefined ? {} : { stale }),
+    ...(origin === undefined ? {} : { origin }),
+    ...(note === undefined ? {} : { note }),
   });
 }
 
@@ -1987,6 +2069,21 @@ export function parseSpatialReadWindowResult(
       `${path}.snapshot`,
       limits,
     ),
+    diagnostics: parseDiagnostics(record.diagnostics, `${path}.diagnostics`),
+  });
+}
+
+export function parseSpatialAnchorSearchResult(
+  value: unknown,
+): SpatialAnchorSearchResult {
+  const path = "result";
+  const record = readRecord(value, path, invalidResult);
+  assertKnownKeys(record, SPATIAL_ANCHOR_SEARCH_RESULT_KEYS, path, invalidResult);
+  return deepFreeze({
+    anchors: readArray(record.anchors, `${path}.anchors`, invalidResult).map((entry, index) =>
+      parseSpatialAnchorFact(entry, `${path}.anchors[${index}]`),
+    ),
+    truncated: readBoolean(record.truncated, `${path}.truncated`, invalidResult),
     diagnostics: parseDiagnostics(record.diagnostics, `${path}.diagnostics`),
   });
 }
