@@ -106,7 +106,7 @@ describe("learning signal hub", () => {
     const ref = { namespace: "test", skillId: "observe", version: "1", contentHash: "sha256:" + "a".repeat(64) };
     const extra = { ...ref, skillId: "recover" };
     const hub = passiveBatchHub();
-    for (const kind of ["recurring_failure", "repeated_success_sequence"] as const) {
+    for (const kind of ["recurring_failure", "repeated_success_sequence", "repeated_preemption"] as const) {
       const [opportunity] = await hub.observe("matching", fact(START, [
         { ...signal({ key: kind, kind, at: START }), relatedSkills: [ref] },
       ]));
@@ -2469,6 +2469,7 @@ describe("learning signal hub", () => {
     hub.registerDetector(emittingDetector("echo", data => data as LearningSignal[]));
     const kinds = [
       "untried_candidate", "agent_flagged", "repeated_success_sequence", "skill_thrash", "setback",
+      "repeated_preemption",
       "effect_reverted", "effect_reverted", "effect_reverted",
     ] as const;
     for (const [index, kind] of kinds.entries()) {
@@ -2477,7 +2478,7 @@ describe("learning signal hub", () => {
     }
     for (const expected of [
       ["repeated_success_sequence", "agent_flagged", "untried_candidate"],
-      ["setback", "effect_reverted", "effect_reverted"],
+      ["repeated_preemption", "setback", "effect_reverted"],
     ]) {
       const batch = await hub.drainPassive("tail", START + kinds.length, 3);
       assert.deepEqual(batch.map(entry => entry.opportunity.kind), expected);

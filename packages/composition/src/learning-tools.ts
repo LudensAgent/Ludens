@@ -28,7 +28,11 @@ import {
 } from "@ludens/core/tools";
 import type { ToolPackageInput } from "@ludens/core/tool-packages";
 import { skillKeyOf } from "@ludens/composition/learning-detectors";
-import { coveredLearningSkillRefs, matchesLearningDependencies } from "@ludens/composition/learning-signals";
+import {
+  coveredLearningSkillRefs,
+  matchesLearningDependencies,
+  supportsLearningDependencyMatching,
+} from "@ludens/composition/learning-signals";
 import type {
   EvidenceRef,
   LearningDeliverable,
@@ -375,6 +379,12 @@ export function createLearningToolPackage(): ToolPackageInput {
 
 type PassiveLearningContextSignal = ContextSignal & { readonly opportunity?: LearningOpportunity };
 
+const OPPORTUNITY_GUIDANCE: Partial<Record<LearningOpportunity["kind"], string>> = {
+  untried_candidate: "Trial option: skill__execute with the exact candidateRef, then skill__manage(promote_after_trial) with executionId.",
+  repeated_success_sequence: "Options: inspect (learning__opportunities read) / skill__sequence / skill__author / skill__manage",
+  repeated_preemption: "Options: inspect (learning__opportunities read) / reflex__list / reflex__clear / skill__author / skill__manage",
+};
+
 function skillCoverageDetails(summary?: string, inputHint?: string): string {
   return [
     summary?.slice(0, 160),
@@ -403,11 +413,8 @@ export function learningContextSignals(
     const untried = opportunity.kind === "untried_candidate";
     const skills = opportunity.relatedSkills.map(ref =>
       untried ? skillKeyOf(ref) : `${ref.namespace}/${ref.skillId}@${ref.version}`);
-    const guidance = untried
-      ? "Trial option: skill__execute with the exact candidateRef, then skill__manage(promote_after_trial) with executionId."
-      : opportunity.kind === "repeated_success_sequence"
-        ? "Options: inspect (learning__opportunities read) / skill__sequence / skill__author / skill__manage"
-        : "Options: inspect (learning__opportunities read) / skill__author / skill__manage / reflex__set";
+    const guidance = OPPORTUNITY_GUIDANCE[opportunity.kind] ??
+      "Options: inspect (learning__opportunities read) / skill__author / skill__manage / reflex__set";
     return {
       id: `learning:${opportunity.opportunityId}`,
       kind: "event",
@@ -418,7 +425,7 @@ export function learningContextSignals(
         ...facts,
         ...skills,
         matchingDerivedSkill,
-        (untried || matchingDerivedSkill === undefined) && guidance,
+        (untried || opportunity.kind === "repeated_preemption" || matchingDerivedSkill === undefined) && guidance,
       ].filter(Boolean).join(" | "),
       opportunity,
       references: evidence.slice(0, 3),
@@ -523,8 +530,7 @@ export function createLearningTriageSubagent(
       const reminders = opportunities.filter(opportunity => opportunity.kind === "untried_candidate");
       for (const opportunity of reminders) notifyMainAgent(opportunity);
       const runBackground = background.length > 0 && canTrigger();
-      const matchBackground = runBackground && background.some(item =>
-        item.kind === "recurring_failure" || item.kind === "repeated_success_sequence");
+      const matchBackground = runBackground && background.some(item => supportsLearningDependencyMatching(item.kind));
       const enrichReminders = reminders.length > 0 && options.onMainAgentSignal !== undefined;
       const coverage = matchBackground || enrichReminders ? readCoverage() : undefined;
       if (enrichReminders && coverage) {
@@ -687,6 +693,7 @@ export function createLearningTriageSubagent(
             content: [
               "You triage learning asynchronously in the background. Your only tools are learning__opportunities, capability__list, and skill__author. You cannot execute game actions or alter the main Agent's goals or workspace.",
               "Review the supplied opportunities as facts. Dismiss transient or obsolete noise with learning__opportunities({ op: 'dismiss', opportunityId, reason }). Snooze items that need more evidence with learning__opportunities({ op: 'snooze', opportunityId, until: ISO timestamp }).",
+              "A repeated_preemption opportunity reports how many standing-order triggers interrupted active work and how many executions they cancelled. The main Agent decides whether to change its standing orders.",
               "For a reusable multi-step procedure or a recurring failure with a clear workaround, check capability__list for existing base or derived skills first. If coverage is missing, you may start one background job via skill__author({ mode: 'derive' | 'revise' | 'merge', intent, targetSkills?, desiredSkillId? }). After starting it, snooze the opportunity for about 10 minutes. Validated candidates notify the main Agent automatically.",
               "A matchingDerivedSkill shares the observed dependencies. If it covers this pattern, snooze that opportunity until coveredPatternSnoozeUntil. If a requirement remains unmet, give the opportunityId and specific coverageGap when starting an author job.",
               `Finish within ${maxModelCalls} model turns.`,

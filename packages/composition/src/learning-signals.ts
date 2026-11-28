@@ -18,6 +18,7 @@ import { assertSafePathSegment } from "@ludens/composition/path-segments";
 export const LEARNING_SIGNAL_KINDS = [
   "repeated_success_sequence",
   "recurring_failure",
+  "repeated_preemption",
   "effect_reverted",
   "setback",
   "skill_thrash",
@@ -173,6 +174,7 @@ const KIND_PRIORITY: Readonly<Record<LearningSignalKind, number>> = {
   effect_reverted: NOISY_ALARM_TIER,
   catalog_hygiene: 1,
   setback: 1,
+  repeated_preemption: 1,
   skill_underperforming: NOISY_ALARM_TIER,
   skill_thrash: NOISY_ALARM_TIER,
   recurring_failure: NOISY_ALARM_TIER,
@@ -560,16 +562,17 @@ export function coveredLearningSkillRefs(
   return new Set([...dependencies, ...(lineageSources ?? [])].map(learningSkillRefKey));
 }
 
+export function supportsLearningDependencyMatching(kind: LearningSignalKind): boolean {
+  return kind === "repeated_success_sequence" || kind === "recurring_failure" || kind === "repeated_preemption";
+}
+
 /** Match opportunities whose exact refs are all covered by dependencies or lineage. */
 export function matchesLearningDependencies(
   opportunity: LearningOpportunity,
   dependencies: readonly SkillRef[],
   lineageSources?: readonly SkillRef[],
 ): boolean {
-  if (
-    (opportunity.kind !== "repeated_success_sequence" && opportunity.kind !== "recurring_failure") ||
-    opportunity.relatedSkills.length === 0
-  ) return false;
+  if (!supportsLearningDependencyMatching(opportunity.kind) || opportunity.relatedSkills.length === 0) return false;
   const covered = coveredLearningSkillRefs(dependencies, lineageSources);
   return covered.size > 0 &&
     opportunity.relatedSkills.every((ref) => covered.has(learningSkillRefKey(ref)));

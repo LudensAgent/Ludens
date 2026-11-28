@@ -66,6 +66,9 @@ export interface StandingOrder {
   readonly maxTriggers: number;
   readonly cooldownSeconds: number;
   readonly triggerCount: number;
+  /** Accepted triggers that preempted at least one active execution. */
+  readonly preemptedCount?: number;
+  readonly lastPreemptedAt?: number;
   readonly rejectedCount?: number;
   readonly expiryNotifiedAt?: number;
   readonly lastTriggeredAt?: number;
@@ -396,7 +399,8 @@ export interface ReflexStore {
     sessionKey: string,
     orderId: string,
     at: number,
-    outcome?: ReflexExecutionResult["kind"]
+    outcome?: ReflexExecutionResult["kind"],
+    preempted?: boolean
   ): Promise<StandingOrder | null>;
   markExpired(sessionKey: string, orderId: string, at: number): Promise<StandingOrder | null>;
   remove(sessionKey: string, orderId: string): Promise<boolean>;
@@ -438,18 +442,21 @@ function parseOrder(value: unknown): StandingOrder {
   if (typeof eventType !== "string" || eventType.length === 0) {
     throw new ReflexError("corrupt", "standing order eventType is invalid");
   }
-  const triggerCount = numeric("triggerCount");
-  if (!Number.isSafeInteger(triggerCount) || triggerCount < 0) {
-    throw new ReflexError("corrupt", "standing order triggerCount is invalid");
-  }
+  const count = (field: string) => {
+    const entry = numeric(field);
+    if (!Number.isSafeInteger(entry) || entry < 0) {
+      throw new ReflexError("corrupt", `standing order ${field} is invalid`);
+    }
+    return entry;
+  };
   const lastTriggeredAt =
     value.lastTriggeredAt === undefined
       ? undefined
       : numeric("lastTriggeredAt");
-  const rejectedCount = value.rejectedCount === undefined ? undefined : numeric("rejectedCount");
-  if (rejectedCount !== undefined && (!Number.isSafeInteger(rejectedCount) || rejectedCount < 0)) {
-    throw new ReflexError("corrupt", "standing order rejectedCount is invalid");
-  }
+  const lastPreemptedAt =
+    value.lastPreemptedAt === undefined
+      ? undefined
+      : numeric("lastPreemptedAt");
   const interruptActive = value.interruptActive;
   return {
     id,
@@ -462,8 +469,10 @@ function parseOrder(value: unknown): StandingOrder {
     expiresAt: numeric("expiresAt"),
     maxTriggers: numeric("maxTriggers"),
     cooldownSeconds: numeric("cooldownSeconds"),
-    triggerCount,
-    ...(rejectedCount === undefined ? {} : { rejectedCount }),
+    triggerCount: count("triggerCount"),
+    ...(value.preemptedCount === undefined ? {} : { preemptedCount: count("preemptedCount") }),
+    ...(lastPreemptedAt === undefined ? {} : { lastPreemptedAt }),
+    ...(value.rejectedCount === undefined ? {} : { rejectedCount: count("rejectedCount") }),
     ...(value.expiryNotifiedAt === undefined ? {} : { expiryNotifiedAt: numeric("expiryNotifiedAt") }),
     ...(lastTriggeredAt === undefined ? {} : { lastTriggeredAt }),
   };
@@ -564,9 +573,14 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
         return updated;
       });
     },
-    recordTrigger(sessionKey, orderId, at, outcome = "accepted") {
+    recordTrigger(sessionKey, orderId, at, outcome = "accepted", preempted = false) {
       return changeOrder(sessionKey, orderId, (order) => outcome === "accepted"
-        ? { ...order, triggerCount: order.triggerCount + 1, lastTriggeredAt: at }
+        ? {
+            ...order,
+            triggerCount: order.triggerCount + 1,
+            lastTriggeredAt: at,
+            ...(preempted ? { preemptedCount: (order.preemptedCount ?? 0) + 1, lastPreemptedAt: at } : {}),
+          }
         : { ...order, rejectedCount: (order.rejectedCount ?? 0) + 1 });
     },
     markExpired(sessionKey, orderId, at) {
@@ -890,7 +904,7 @@ export function createReflexTools(
   const list: RegisteredTool = {
     ...base,
     name: REFLEX_TOOL_NAMES.list,
-    description: "List your standing responses and their trigger counts.",
+    description: "List your standing responses and their trigger and preemption counts.",
     parameters: {
       type: "object",
       properties: {},
@@ -900,7 +914,9 @@ export function createReflexTools(
       const orders = await options.store.list(options.sessionKey);
       return {
         status: "completed",
-        content: JSON.stringify({ orders }),
+        content: JSON.stringify({
+          orders: orders.map(order => ({ ...order, preemptedCount: order.preemptedCount ?? 0 })),
+        }),
       };
     },
   };
@@ -910,6 +926,8 @@ export function createReflexTools(
 export type ReflexExecutionResult =
   | {
       readonly kind: "accepted";
+      /** The dispatcher confirmed a preemption of active work for this start. */
+      readonly preempted?: boolean;
       readonly executionId?: string;
       readonly status?: string;
       readonly summary?: string;
@@ -921,24 +939,29 @@ export type ReflexExecutionResult =
       readonly reason: string;
     };
 
+export interface StandingOrderTriggerNotice {
+  readonly id: string;
+  readonly kind: "event";
+  readonly source: "reflex_result";
+  readonly summary: string;
+  readonly createdAt: number;
+  /** Typed control fact; never inferred from `summary`. */
+  readonly outcome: "started" | "not_started" | "expired";
+  readonly preempted?: true;
+  readonly preemptedCount?: number;
+}
+
 export interface ReflexEngineOptions {
   readonly sessionKey: string;
   readonly store: ReflexStore;
   readonly execute: (
     order: StandingOrder,
     triggerIndex: number,
-    resolvedInputs: Readonly<Record<string, unknown>>
+    resolvedInputs: Readonly<Record<string, unknown>>,
+    signal: GameSignal
   ) => Promise<ReflexExecutionResult>;
   /** Factual notice for the Agent (the Driver decides when to think). */
-  readonly onNotice: (notice: {
-    readonly id: string;
-    readonly kind: "event";
-    readonly source: "reflex_result";
-    readonly summary: string;
-    readonly createdAt: number;
-    /** Typed control fact; never inferred from `summary`. */
-    readonly outcome: "started" | "not_started" | "expired";
-  }) => void;
+  readonly onNotice: (notice: StandingOrderTriggerNotice) => void;
   readonly clock?: () => number;
   /** True while a standing-order execution is still running. */
   readonly isExecutionInFlight?: () => boolean;
@@ -1007,7 +1030,7 @@ export function createReflexEngine(
           } else {
             executing += 1;
             try {
-              result = await options.execute(order, triggerIndex, bound.inputs);
+              result = await options.execute(order, triggerIndex, bound.inputs, signal);
             } catch (error) {
               result = {
                 kind: "rejected",
@@ -1028,16 +1051,25 @@ export function createReflexEngine(
             };
           }
           const at = clock();
+          const preempted = result.kind === "accepted" && result.preempted === true;
           const updated = await options.store.recordTrigger(
             options.sessionKey,
             order.id,
             at,
-            result.kind
+            result.kind,
+            preempted
           );
+          const preemption = preempted
+            ? {
+                preempted: true as const,
+                preemptedCount: updated?.preemptedCount ?? (order.preemptedCount ?? 0) + 1,
+              }
+            : {};
           options.onNotice({
             id: `reflex:${order.id}:${triggerIndex}`,
             kind: "event",
             source: "reflex_result",
+            ...preemption,
             summary: JSON.stringify(
               result.kind === "accepted"
                 ? {
@@ -1045,6 +1077,7 @@ export function createReflexEngine(
                     actor: "agent_standing_order",
                     orderId: order.id,
                     triggerCount: updated?.triggerCount ?? order.triggerCount + 1,
+                    ...preemption,
                     executionId: result.executionId ?? null,
                     status: result.status ?? null,
                     summary: result.summary ?? null,
