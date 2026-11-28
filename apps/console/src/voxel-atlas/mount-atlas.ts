@@ -297,12 +297,10 @@ export function mountVoxelAtlas(
     el<HTMLCanvasElement>("region-map"),
     (rectangle) => {
       if (!scope || fileBusy) return;
-      const minY = minYInput.valueAsNumber;
-      const maxY = maxYInput.valueAsNumber;
-      if (!Number.isInteger(minY) || !Number.isInteger(maxY) || minY > maxY) {
-        showError(new Error("请填写有效的 Y 高度范围。"));
-        return;
-      }
+      const minY = scope.bounds.minY;
+      const maxY = scope.bounds.maxY;
+      minYInput.value = String(minY);
+      maxYInput.value = String(maxY);
       pendingBounds = { ...rectangle, minY, maxY };
       boxSelected = true;
       xInput.value = String(Math.floor((rectangle.minX + rectangle.maxX) / 2));
@@ -471,19 +469,19 @@ export function mountVoxelAtlas(
       xInput.value = String(Math.floor(p.x));
       zInput.value = String(Math.floor(p.z));
       radiusInput.value = "24";
-      minYInput.value = String(Math.max(scope.bounds.minY, Math.floor(p.y) - 16));
-      maxYInput.value = String(Math.min(scope.bounds.maxY, Math.floor(p.y) + 16));
+      minYInput.value = String(scope.bounds.minY);
+      maxYInput.value = String(scope.bounds.maxY);
       pendingBounds = {
         minX: Math.floor(p.x) - 24,
         maxX: Math.floor(p.x) + 24,
         minZ: Math.floor(p.z) - 24,
         maxZ: Math.floor(p.z) + 24,
-        minY: minYInput.valueAsNumber,
-        maxY: maxYInput.valueAsNumber,
+        minY: scope.bounds.minY,
+        maxY: scope.bounds.maxY,
       };
-      directoryMetaLabel.textContent = `${num(scope.chunks.length)} 个区块位置 · ${num(scope.sections)} 个 Section · ${num(scope.observedCells)} 格记录`;
+      directoryMetaLabel.textContent = `${num(scope.chunks.length)} 个区块位置 · ${num(scope.sections)} 个 Section · ${num(scope.observedCells)} 格记录 · 最新定位 (${Math.floor(p.x)}, ${Math.floor(p.y)}, ${Math.floor(p.z)})`;
       statusEl.textContent = autoLoadRegion
-        ? "目录已就绪 · 正在加载默认选区…"
+        ? "目录已就绪 · 正在加载最新定位区域…"
         : "目录已就绪 · 框选区域或点击“加载选区”";
     }
     updateBounds();

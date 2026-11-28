@@ -136,6 +136,12 @@ export function createRegionMap(
         ctx.fillRect(x! - 3, y! - 3, 6, 6);
       }
     }
+    const focus = pointAt(scope.suggestedCenter.x + 0.5, scope.suggestedCenter.z + 0.5);
+    ctx.strokeStyle = dark ? "#fbbf24" : "#d97706";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(focus.x - 4, focus.y - 4, 8, 8);
+    ctx.fillStyle = dark ? "#fbbf24" : "#d97706";
+    ctx.fillRect(focus.x - 1.5, focus.y - 1.5, 3, 3);
     ctx.restore();
     const step = Math.max(16, 16 * 2 ** Math.ceil(Math.log2(58 / (16 * scale))));
     const start = worldAt(pad, pad);

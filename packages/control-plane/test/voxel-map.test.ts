@@ -369,6 +369,68 @@ describe("voxel-map-reader", () => {
     }
   });
 
+  it("centers summary on the most recently observed section or committed footprint instead of older denser spawn chunks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-voxel-recent-center-"));
+    const dbPath = join(dir, "spatial.sqlite");
+    const writerDb = createSampleSpatialDb(dbPath, true);
+    try {
+      // Old spawn section (0, 0, 4) has 3 observed cells up to t = 1_700_000_010_000.
+      // Add a newer underground section (6, -13, -4) with only 1 observed cell at a newer timestamp.
+      const recentUndergroundPayload = buildModernV2SectionPayload({
+        dim: "overworld",
+        cx: 6,
+        cz: -13,
+        sy: -4,
+        entries: [
+          {
+            lx: 6,
+            ly: 5,
+            lz: 3,
+            state: "minecraft:deepslate",
+            observedAt: 1_700_000_099_000,
+          },
+        ],
+      });
+      writerDb
+        .prepare(
+          "INSERT INTO spatial_sections (world_id, dimension, cx, cz, sy, payload, observed_cells) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        )
+        .run("world-1", "overworld", 6, -13, -4, recentUndergroundPayload, 1);
+
+      const summaryFromPayload = await readSessionVoxelSummary(dbPath, "sess-1 · spatial.sqlite");
+      assert.deepEqual(summaryFromPayload.scopes[0]!.suggestedCenter, {
+        x: 6 * 16 + 8,
+        y: -4 * 16 + 8,
+        z: -13 * 16 + 8,
+      });
+
+      // When visited-footprints.json exists alongside spatial.sqlite, pick the newest
+      // footprint whose section is actually committed in spatial_sections (skipping uncommitted ones).
+      await writeFile(
+        join(dir, "visited-footprints.json"),
+        JSON.stringify({
+          version: 1,
+          worldIdentity: "world-1",
+          worldGeneration: "default",
+          buckets: [
+            { dimension: "overworld", x: 2, y: 64, z: 3, visitedAt: 1_700_000_050_000 },
+            { dimension: "overworld", x: 102, y: -59, z: -205, visitedAt: 1_700_000_120_000 },
+            { dimension: "overworld", x: 999, y: -59, z: 999, visitedAt: 1_700_000_200_000 },
+          ],
+        })
+      );
+      const summaryFromFootprint = await readSessionVoxelSummary(dbPath, "sess-1 · spatial.sqlite");
+      assert.deepEqual(summaryFromFootprint.scopes[0]!.suggestedCenter, {
+        x: 102,
+        y: -59,
+        z: -205,
+      });
+    } finally {
+      writerDb.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("rejects missing, empty, and unsupported schema databases with typed errors", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ludens-voxel-errors-"));
     try {

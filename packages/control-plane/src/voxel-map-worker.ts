@@ -7,7 +7,8 @@
  * active writes. Unknown cells are never fabricated as air.
  */
 
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { parentPort } from "node:worker_threads";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
@@ -636,6 +637,162 @@ function openReadOnlyDatabase(
   return { db, fileBytes: info.size };
 }
 
+interface VisitedFootprintBucket {
+  readonly dimension: string;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly visitedAt: number;
+}
+
+function readVisitedFootprintBuckets(dbPath: string): readonly VisitedFootprintBucket[] {
+  let rawText: string;
+  try {
+    rawText = readFileSync(join(dirname(dbPath), "visited-footprints.json"), "utf8");
+  } catch {
+    return [];
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return [];
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed["buckets"])) return [];
+  return parsed["buckets"]
+    .flatMap((entry): VisitedFootprintBucket[] => {
+      if (!isRecord(entry)) return [];
+      const { dimension, x, y, z, visitedAt } = entry;
+      if (
+        typeof dimension !== "string" ||
+        dimension.length === 0 ||
+        typeof x !== "number" ||
+        !Number.isFinite(x) ||
+        typeof y !== "number" ||
+        !Number.isFinite(y) ||
+        typeof z !== "number" ||
+        !Number.isFinite(z) ||
+        typeof visitedAt !== "number" ||
+        !Number.isFinite(visitedAt)
+      ) {
+        return [];
+      }
+      return [{ dimension, x, y, z, visitedAt }];
+    })
+    .sort((a, b) => b.visitedAt - a.visitedAt);
+}
+
+const PAYLOAD_TIMESTAMP_RE = /"(?:at|observedAt)":(-?\d+(?:\.\d+)?)/g;
+
+function maxObservedAtInPayload(payload: unknown): number {
+  if (typeof payload !== "string" || payload.length === 0) return -Infinity;
+  let maxAt = -Infinity;
+  PAYLOAD_TIMESTAMP_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PAYLOAD_TIMESTAMP_RE.exec(payload)) !== null) {
+    const ts = Number(match[1]);
+    if (Number.isFinite(ts) && ts > maxAt) maxAt = ts;
+  }
+  return maxAt;
+}
+
+function sectionColumnsOf(db: DatabaseSync): Set<string> {
+  const rows = db.prepare('PRAGMA table_info("spatial_sections")').all() as {
+    name?: unknown;
+  }[];
+  return new Set(
+    rows.flatMap((row) => (typeof row.name === "string" ? [row.name] : []))
+  );
+}
+
+function selectSuggestedCenter(
+  db: DatabaseSync,
+  sectionColumns: ReadonlySet<string>,
+  footprints: readonly VisitedFootprintBucket[],
+  hasSectionStmt: ReturnType<DatabaseSync["prepare"]>,
+  fallbackCenterStmt: ReturnType<DatabaseSync["prepare"]>,
+  worldId: string,
+  dimension: string
+): VoxelVec3View {
+  for (const bucket of footprints) {
+    if (bucket.dimension !== dimension) continue;
+    const x = Math.floor(bucket.x);
+    const y = Math.floor(bucket.y);
+    const z = Math.floor(bucket.z);
+    const cx = Math.floor(x / SECTION_SIZE);
+    const cz = Math.floor(z / SECTION_SIZE);
+    const sy = Math.floor(y / SECTION_SIZE);
+    if (hasSectionStmt.get(worldId, dimension, cx, cz, sy) !== undefined) {
+      return { x, y, z };
+    }
+  }
+
+  const candidateSql =
+    sectionColumns.has("seq") && sectionColumns.has("revision")
+      ? "SELECT cx, cz, sy, observed_cells, payload FROM (" +
+        "SELECT cx, cz, sy, observed_cells, payload FROM spatial_sections " +
+        "WHERE world_id = ? AND dimension = ? ORDER BY seq DESC LIMIT 128" +
+        ") UNION " +
+        "SELECT cx, cz, sy, observed_cells, payload FROM (" +
+        "SELECT cx, cz, sy, observed_cells, payload FROM spatial_sections " +
+        "WHERE world_id = ? AND dimension = ? ORDER BY revision DESC LIMIT 128" +
+        ")"
+      : "SELECT cx, cz, sy, observed_cells, payload FROM spatial_sections " +
+        "WHERE world_id = ? AND dimension = ? ORDER BY rowid DESC LIMIT 256";
+  const bind: SQLInputValue[] =
+    sectionColumns.has("seq") && sectionColumns.has("revision")
+      ? [worldId, dimension, worldId, dimension]
+      : [worldId, dimension];
+  const candidates = db.prepare(candidateSql).all(...bind) as Record<string, unknown>[];
+
+  let best: { cx: number; cz: number; sy: number; cells: number; maxAt: number } | null = null;
+  for (const row of candidates) {
+    const cx = readDbInteger(row["cx"], "spatial_sections.cx");
+    const cz = readDbInteger(row["cz"], "spatial_sections.cz");
+    const sy = readDbInteger(row["sy"], "spatial_sections.sy");
+    const cells = readDbCount(row["observed_cells"], "spatial_sections.observed_cells");
+    const maxAt = maxObservedAtInPayload(row["payload"]);
+    if (!Number.isFinite(maxAt)) continue;
+    if (
+      best === null ||
+      maxAt > best.maxAt ||
+      (maxAt === best.maxAt &&
+        (cells > best.cells ||
+          (cells === best.cells &&
+            (cx < best.cx || (cx === best.cx && (cz < best.cz || (cz === best.cz && sy < best.sy)))))))
+    ) {
+      best = { cx, cz, sy, cells, maxAt };
+    }
+  }
+
+  if (best !== null) {
+    return {
+      x: best.cx * SECTION_SIZE + SECTION_SIZE / 2,
+      y: best.sy * SECTION_SIZE + SECTION_SIZE / 2,
+      z: best.cz * SECTION_SIZE + SECTION_SIZE / 2,
+    };
+  }
+
+  const centerRow = fallbackCenterStmt.get(worldId, dimension) as
+    | Record<string, unknown>
+    | undefined;
+  if (centerRow === undefined) {
+    throw new VoxelMapReaderError(
+      500,
+      "read_failed",
+      `cannot determine suggested center for ${worldId}/${dimension}`
+    );
+  }
+  const centerCx = readDbInteger(centerRow["cx"], "spatial_sections.cx");
+  const centerCz = readDbInteger(centerRow["cz"], "spatial_sections.cz");
+  const centerSy = readDbInteger(centerRow["sy"], "spatial_sections.sy");
+  return {
+    x: centerCx * SECTION_SIZE + SECTION_SIZE / 2,
+    y: centerSy * SECTION_SIZE + SECTION_SIZE / 2,
+    z: centerCz * SECTION_SIZE + SECTION_SIZE / 2,
+  };
+}
+
 /** Reads directory metadata and chunk tiles from a Session's spatial database. */
 function readSessionVoxelSummary(
   dbPath: string,
@@ -644,6 +801,8 @@ function readSessionVoxelSummary(
   const { db, fileBytes } = openReadOnlyDatabase(dbPath);
   try {
     const schemaVersion = inspectSchema(db);
+    const sectionColumns = sectionColumnsOf(db);
+    const footprints = readVisitedFootprintBuckets(dbPath);
     const scopeRows = db
       .prepare(
         "SELECT world_id, dimension, COUNT(*) AS sections, SUM(observed_cells) AS observed_cells, " +
@@ -656,6 +815,9 @@ function readSessionVoxelSummary(
     const chunkStmt = db.prepare(
       "SELECT cx, cz, COUNT(*) AS sections, SUM(observed_cells) AS observed_cells " +
         "FROM spatial_sections WHERE world_id = ? AND dimension = ? GROUP BY cx, cz ORDER BY cx, cz"
+    );
+    const hasSectionStmt = db.prepare(
+      "SELECT 1 FROM spatial_sections WHERE world_id = ? AND dimension = ? AND cx = ? AND cz = ? AND sy = ? LIMIT 1"
     );
     const centerStmt = db.prepare(
       "SELECT cx, cz, sy FROM spatial_sections WHERE world_id = ? AND dimension = ? " +
@@ -688,19 +850,15 @@ function readSessionVoxelSummary(
         ),
       }));
 
-      const centerRow = centerStmt.get(worldId, dimension) as
-        | Record<string, unknown>
-        | undefined;
-      if (centerRow === undefined) {
-        throw new VoxelMapReaderError(
-          500,
-          "read_failed",
-          `cannot determine suggested center for ${worldId}/${dimension}`
-        );
-      }
-      const centerCx = readDbInteger(centerRow["cx"], "spatial_sections.cx");
-      const centerCz = readDbInteger(centerRow["cz"], "spatial_sections.cz");
-      const centerSy = readDbInteger(centerRow["sy"], "spatial_sections.sy");
+      const suggestedCenter = selectSuggestedCenter(
+        db,
+        sectionColumns,
+        footprints,
+        hasSectionStmt,
+        centerStmt,
+        worldId,
+        dimension
+      );
 
       return {
         worldId,
@@ -715,11 +873,7 @@ function readSessionVoxelSummary(
           minZ: minCz * SECTION_SIZE,
           maxZ: maxCz * SECTION_SIZE + SECTION_SIZE - 1,
         },
-        suggestedCenter: {
-          x: centerCx * SECTION_SIZE + SECTION_SIZE / 2,
-          y: centerSy * SECTION_SIZE + SECTION_SIZE / 2,
-          z: centerCz * SECTION_SIZE + SECTION_SIZE / 2,
-        },
+        suggestedCenter,
         chunks,
       };
     });

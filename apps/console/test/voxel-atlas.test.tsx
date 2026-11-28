@@ -164,6 +164,109 @@ describe("Voxel Atlas integration in Ludens Console", () => {
     expect(container.textContent).toContain("iron_ore");
   });
 
+  it("loads the full scope Y range initially and on 2D chunk box-selection so underground tunnels are not clipped", async () => {
+    const requestedUrls: string[] = [];
+    const deepSummary = {
+      ...voxelSummarySample,
+      scopes: [
+        {
+          ...voxelSummarySample.scopes[0]!,
+          bounds: { minX: -128, maxX: 191, minY: -64, maxY: 111, minZ: -496, maxZ: -49 },
+          suggestedCenter: { x: 25, y: 21, z: -242 },
+          chunks: [
+            { cx: 1, cz: -16, sections: 2, observedCells: 29 },
+            { cx: 5, cz: -18, sections: 3, observedCells: 1800 },
+          ],
+        },
+      ],
+    };
+    window.location.hash = "#/voxel-atlas?session=alpha";
+    const backend = createBackend((url) => {
+      requestedUrls.push(url);
+      if (url.endsWith("/health")) return json(healthSample);
+      if (url.includes("/api/v1/sessions") && !url.includes("/sessions/")) {
+        return json({ items: [sessionStateSample] });
+      }
+      if (url.endsWith("/voxel-map/summary")) return json(deepSummary);
+      if (url.includes("/voxel-map/region")) return json(voxelRegionSample);
+      return json(sampleBodyFor(url, "GET"));
+    });
+
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = ((contextId: string) => {
+      if (contextId !== "2d") return null;
+      return {
+        setTransform() {},
+        fillRect() {},
+        strokeRect() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+        save() {},
+        restore() {},
+        rect() {},
+        clip() {},
+        fillText() {},
+      } as unknown as CanvasRenderingContext2D;
+    }) as typeof HTMLCanvasElement.prototype.getContext;
+
+    try {
+      await act(async () => {
+        root.render(<ConsoleApp backend={backend} />);
+      });
+      await flush();
+
+      const initialRegionUrl = requestedUrls.find((url) =>
+        url.includes("/api/v1/sessions/alpha/voxel-map/region?")
+      )!;
+      expect(initialRegionUrl).toBeDefined();
+      const initialParams = new URL(initialRegionUrl, "http://localhost").searchParams;
+      expect(initialParams.get("minX")).toBe("1");
+      expect(initialParams.get("maxX")).toBe("49");
+      expect(initialParams.get("minZ")).toBe("-266");
+      expect(initialParams.get("maxZ")).toBe("-218");
+      expect(initialParams.get("minY")).toBe("-64");
+      expect(initialParams.get("maxY")).toBe("111");
+
+      // Narrow Y inputs manually to surface 56..88, then click/drag on the 2D region map:
+      // 2D map selection must expand minY..maxY back to full scope Y (-64..111).
+      const minYInput = container.querySelector<HTMLInputElement>('[data-role="min-y"]')!;
+      const maxYInput = container.querySelector<HTMLInputElement>('[data-role="max-y"]')!;
+      await act(async () => {
+        minYInput.value = "56";
+        minYInput.dispatchEvent(new Event("input", { bubbles: true }));
+        maxYInput.value = "88";
+        maxYInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      const regionCanvas = container.querySelector<HTMLCanvasElement>('[data-role="region-map"]')!;
+      regionCanvas.getBoundingClientRect = () =>
+        ({ left: 0, top: 0, width: 300, height: 270, right: 300, bottom: 270, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+      regionCanvas.setPointerCapture = () => {};
+      requestedUrls.length = 0;
+
+      await act(async () => {
+        regionCanvas.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0, clientX: 120, clientY: 120 }));
+        regionCanvas.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, button: 0, clientX: 160, clientY: 160 }));
+        regionCanvas.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0, clientX: 160, clientY: 160 }));
+      });
+      await flush();
+
+      const boxedRegionUrl = requestedUrls.find((url) =>
+        url.includes("/api/v1/sessions/alpha/voxel-map/region?")
+      )!;
+      expect(boxedRegionUrl).toBeDefined();
+      const boxedParams = new URL(boxedRegionUrl, "http://localhost").searchParams;
+      expect(boxedParams.get("minY")).toBe("-64");
+      expect(boxedParams.get("maxY")).toBe("111");
+      expect(minYInput.value).toBe("-64");
+      expect(maxYInput.value).toBe("111");
+    } finally {
+      HTMLCanvasElement.prototype.getContext = originalGetContext;
+    }
+  });
+
   it("displays a clear message when the selected Session has no voxel map yet", async () => {
     window.location.hash = "#/voxel-atlas?session=alpha";
     const backend = createBackend((url) => {
