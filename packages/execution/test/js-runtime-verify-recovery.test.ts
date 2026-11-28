@@ -254,6 +254,45 @@ const ir = (target: SkillRef) =>
     root: { type: "call", callId: "child", target, inputs: {} },
     outputs: {},
   }) as const;
+
+const factualSummary =
+  "interact returned without an observed change at (4,64,0) (hostile mob within 8m of bed)";
+const genericMessage = "Operation effects remain unconfirmed";
+const detailedMessage = `Operation effects remain unconfirmed: ${factualSummary}`;
+for (const [label, nested, summary, errorMessage, expected] of [
+  ["base summary", false, `  ${factualSummary}  `, "operation unknown", detailedMessage],
+  ["blank summary", false, "  ", undefined, genericMessage],
+  ["generic summary with detail in error", false, genericMessage, factualSummary, detailedMessage],
+  ["nested summary", true, factualSummary, undefined, detailedMessage],
+] as const) {
+  test(`unknown effect boundary preserves the diagnostic (${label})`, async () => {
+    const code = "await api.call('dep'); return {}";
+    const description = nested
+      ? withJs(
+          nestedIrFixedDescription(ir(BASE_REF), ir(NESTED_CHILD_REF)),
+          NESTED_CHILD_REF.skillId,
+          code,
+        )
+      : base;
+    const adapter = createFakeAdapter({
+      invoke: async ({ operationId }) => ({
+        ...completedResult(operationId),
+        status: "unknown",
+        summary,
+        ...(errorMessage === undefined
+          ? {}
+          : { error: { code: "operation_unknown", message: errorMessage } }),
+      }),
+    });
+    const report = await fixture(withJs(description, root, code), adapter)
+      .run("unknown");
+    assert.deepEqual(report.error, {
+      code: "effect_boundary_unknown",
+      message: expected,
+    });
+  });
+}
+
 for (const [label, rootJs, childJs, budget, expected] of [
   ["JS to IR", true, false, 3, "completed"],
   ["IR to JS", false, true, 3, "completed"],
