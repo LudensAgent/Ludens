@@ -412,6 +412,15 @@ export function IconChevronDown(props: IconProps) {
   );
 }
 
+export function IconBlueprint(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4 18.5V5a2 2 0 0 1 2-2h14v14H6.5a2 2 0 1 0 0 4H20" />
+      <path d="M8 7h8v6h-4v-3H8Z" />
+    </Svg>
+  );
+}
+
 export function IconCube(props: IconProps) {
   return (
     <Svg {...props}>

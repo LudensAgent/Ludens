@@ -11,6 +11,7 @@ import type { SessionStateView } from "@ludens/control-plane/api-types";
 import { useConsole } from "@ludens/console/console-context";
 import {
   IconActivity,
+  IconBlueprint,
   IconArrowUpRight,
   IconCpu,
   IconCube,
@@ -131,6 +132,15 @@ function CommandPaletteDialog({
         keywords: "voxel atlas map 3d spatial tools 体素 地图 空间 工具",
         icon: <IconCube size={15} />,
         run: () => navigate("#/voxel-atlas"),
+      },
+      {
+        id: "nav-blueprints",
+        group: "页面",
+        title: "空间蓝图",
+        subtitle: "查看三维蓝图、施工对账与设计任务",
+        keywords: "blueprints spatial studio schematic tools 空间 蓝图 施工 阶段 工具",
+        icon: <IconBlueprint size={15} />,
+        run: () => navigate("#/blueprints"),
       },
       {
         id: "nav-adapters",

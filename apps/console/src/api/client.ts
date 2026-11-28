@@ -31,6 +31,8 @@ import type {
   RunDetailView,
   RunView,
   SessionAffectStatusView,
+  SessionBlueprintDetailView,
+  SessionBlueprintsListView,
   SessionDetailView,
   SessionSpecView,
   SessionStateView,
@@ -71,6 +73,8 @@ import {
   parseRemoved,
   parseRun,
   parseRunDetail,
+  parseSessionBlueprintDetail,
+  parseSessionBlueprintsList,
   parseSessionDetail,
   parseSessionState,
   parseSkill,
@@ -134,6 +138,8 @@ export interface WriteOptions extends RequestOptions {
   /** Reused when retrying the same logical operation. */
   readonly idempotencyKey?: string;
 }
+
+export type RequestCallOptions = RequestOptions;
 
 export interface ApiClientOptions {
   readonly baseUrl?: string;
@@ -395,6 +401,8 @@ export interface ApiClient {
     sessionKey: string,
     options?: RequestOptions
   ): Promise<VoxelDatabaseSummaryView>;
+  listSessionBlueprints(sessionKey: string, options?: RequestCallOptions): Promise<SessionBlueprintsListView>;
+  getSessionBlueprint(sessionKey: string, blueprintId: string, options?: RequestCallOptions): Promise<SessionBlueprintDetailView>;
   getSessionVoxelRegion(
     sessionKey: string,
     query: VoxelRegionQueryView,
@@ -1023,6 +1031,14 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         parseVoxelDatabaseSummary,
         readOptions(options)
       );
+    },
+    listSessionBlueprints(sessionKey, options) {
+      return request("GET", `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/blueprints`,
+        parseSessionBlueprintsList, readOptions(options));
+    },
+    getSessionBlueprint(sessionKey, blueprintId, options) {
+      return request("GET", `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/blueprints/${encodeURIComponent(blueprintId)}`,
+        parseSessionBlueprintDetail, readOptions(options));
     },
     getSessionVoxelRegion(sessionKey, query, options) {
       return request<VoxelRegionDataView>(
