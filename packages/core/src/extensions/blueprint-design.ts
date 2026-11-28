@@ -67,6 +67,9 @@ export const DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS = 360_000;
 /** Model request timeout cap in milliseconds for each design attempt. */
 export const DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS = 210_000;
 const MAX_STORED_DESIGN_JOBS = 32;
+const RECENT_DESIGN_FAILURE_MS = 2 * 60_000;
+const DESIGN_NOTIFICATION_GUIDANCE =
+  'You are automatically notified on completion or failure. Do not poll blueprint__design(operation:"status") to check progress. Use status for details after a notice or to diagnose a specific issue.';
 const MAX_DESIGN_REGIONS = 64;
 
 /** Canonical game-agnostic 3D voxel blueprint payload exchanged with codecs. */
@@ -1122,7 +1125,7 @@ export function formatBlueprintDesignJobsTail(
     .slice(0, 3);
   if (notable.length === 0) return undefined;
   const lines = [
-    "Blueprint design subagent status (facts only; query blueprint__design(operation:\"status\", jobId) before retrying):",
+    `Blueprint design subagent status. ${DESIGN_NOTIFICATION_GUIDANCE}`,
   ];
   for (const job of notable) {
     const detail =
@@ -1268,9 +1271,9 @@ export function createBlueprintDesignSubagent(
   const tool: RegisteredTool = {
     name: BLUEPRINT_TOOL_NAMES.design,
     description:
-      `design (default) starts an asynchronous background architect subagent without blocking gameplay. Requires blueprintId, intent and siteBounds (volume <=${MAX_DESIGN_SITE_VOLUME}). ` +
-      `Validates and saves multi-material 3D blueprints (<=${MAX_LARGE_BLUEPRINT_CELLS} cells, optional properties) and ordered resumable route.phases. ` +
-      "Use status, list_jobs or cancel to inspect or stop background jobs.",
+      `design starts an asynchronous background architect without blocking gameplay. Requires blueprintId, intent and siteBounds (volume <=${MAX_DESIGN_SITE_VOLUME}). ` +
+      `Saves validated multi-material blueprints (<=${MAX_LARGE_BLUEPRINT_CELLS} cells) with resumable route.phases. ` +
+      "Completion and failure are auto-notified. Do not poll status. Use status for details or diagnosis, list_jobs for history, or cancel to stop.",
     parameters: BLUEPRINT_DESIGN_PARAMETERS,
     category: "cognition",
     executionMode: "immediate",
@@ -1439,7 +1442,7 @@ export function createBlueprintDesignSubagent(
         designed: false,
         errorCode: "design_already_running",
         activeJob: summarizeJob(live),
-        note: `A blueprint design subagent (${live.jobId} for "${live.blueprintId}") is already running in stage "${live.stage}". Do not submit duplicate requests; query blueprint__design(operation:"status", jobId:"${live.jobId}") instead.`,
+        note: `A blueprint design subagent (${live.jobId} for "${live.blueprintId}") is already running in stage "${live.stage}". ${DESIGN_NOTIFICATION_GUIDANCE}`,
       });
       return {
         status: "failed",
@@ -1447,7 +1450,7 @@ export function createBlueprintDesignSubagent(
           Buffer.byteLength(busyPayload, "utf8") <= maxResponseBytes
             ? busyPayload
             : boundedMessage(
-                `Blueprint design job ${live.jobId} is already running`
+                `Blueprint design job ${live.jobId} is already running. ${DESIGN_NOTIFICATION_GUIDANCE}`
               ),
         metadata: {
           toolName: BLUEPRINT_TOOL_NAMES.design,
@@ -1466,17 +1469,42 @@ export function createBlueprintDesignSubagent(
       };
     }
 
+    const startedAt = clock();
+    const latestMatch = allJobs.find((job) =>
+      job.blueprintId === blueprintId && job.intent === intent &&
+      (["x", "y", "z"] as const).every((axis) =>
+        job.siteBounds.min[axis] === siteBounds.min[axis] &&
+        job.siteBounds.max[axis] === siteBounds.max[axis]
+      )
+    );
+    const previousFailure = latestMatch?.status === "failed" &&
+      startedAt - (latestMatch.endedAt ?? latestMatch.updatedAt) <= RECENT_DESIGN_FAILURE_MS
+      ? {
+          jobId: latestMatch.jobId,
+          stage: latestMatch.stage,
+          errorCode: latestMatch.errorCode,
+          errorMessage: latestMatch.errorMessage?.slice(0, 240),
+        }
+      : undefined;
     const jobId = `bpd_${randomUUID()}`;
-    const launch = boundedResponse(
+    const launchPayload = {
+      accepted: true, designed: false, jobId, blueprintId, status: "running", stage: "reading_site",
+      note: `Blueprint design subagent started in the background. ${DESIGN_NOTIFICATION_GUIDANCE}`,
+    };
+    const launchMetadata = { operation: "design", jobId, blueprintId, jobStatus: "running" };
+    const launchWithEvidence = previousFailure === undefined ? undefined : boundedResponse(
       BLUEPRINT_TOOL_NAMES.design,
       {
-        accepted: true, designed: false, jobId, blueprintId, status: "running", stage: "reading_site",
-        note: 'Blueprint design subagent started asynchronously in the background without blocking gameplay. Continue gathering, survival, or site prep; you will be notified when it finishes, or inspect with blueprint__design(operation:"status", jobId).',
+        ...launchPayload,
+        previousFailure,
+        note: `${launchPayload.note} A recent design with the same blueprint ID, site bounds, and intent failed.`,
       },
-      maxResponseBytes, { operation: "design", jobId, blueprintId, jobStatus: "running" }
+      maxResponseBytes, launchMetadata
+    );
+    const launch = launchWithEvidence?.status === "completed" ? launchWithEvidence : boundedResponse(
+      BLUEPRINT_TOOL_NAMES.design, launchPayload, maxResponseBytes, launchMetadata
     );
     if (launch.status !== "completed") return launch;
-    const startedAt = clock();
     const initial = await saveJobUnlocked({
       jobId,
       blueprintId,

@@ -1068,10 +1068,14 @@ test("blueprint__design tracks job status, blocks duplicate concurrent requests,
 
   const bounds = { min: { x: 0, y: 70, z: 0 }, max: { x: 2, y: 71, z: 2 } };
   const request = { blueprintId: "farm_live", intent: "Build farm", siteBounds: bounds };
-  const [firstId, dup] = await Promise.all([
-    startDesign(tool, request),
+  const [first, dup] = await Promise.all([
+    tool.handler(request, makeContext()),
     tool.handler(request, makeContext()),
   ]);
+  assert.equal(first.status, "completed");
+  const { jobId: firstId, note } = JSON.parse(first.content);
+  assert.match(note, /automatically notified on completion or failure/);
+  assert.match(note, /Do not poll blueprint__design\(operation:"status"\)/);
   await firstEntered.promise;
 
   // Query status while running — must show status:"running" without starting a second call.
@@ -1085,10 +1089,12 @@ test("blueprint__design tracks job status, blocks duplicate concurrent requests,
   assert.equal(midBody.job.stage, "generating");
   const runningTail = formatBlueprintDesignJobsTail(await jobStore.list()) ?? "";
   assert.match(runningTail, /status=running \(stage=generating/);
+  assert.match(runningTail, /Do not poll blueprint__design\(operation:"status"\)/);
 
   assert.equal(dup.status, "failed");
   assert.equal(dup.metadata?.errorCode, "design_already_running");
   assert.equal(dup.metadata?.jobId, firstId);
+  assert.match(JSON.parse(dup.content).note, /Do not poll blueprint__design\(operation:"status"\)/);
   assert.equal(callCount, 1);
 
   // Release first call -> disconnects with ECONNRESET.
@@ -1120,7 +1126,21 @@ test("blueprint__design tracks job status, blocks duplicate concurrent requests,
   assert.equal(failure.stage, "generating");
   assert.match(failure.errorMessage ?? "", /internal parser crash/);
   terminal = deferred<BlueprintDesignJobRecord>();
-  await startDesign(tool, request);
+  const identicalRetry = await tool.handler({ ...request, intent: "Retry" }, makeContext());
+  assert.equal(identicalRetry.status, "completed");
+  const retryBody = JSON.parse(identicalRetry.content);
+  assert.equal(retryBody.status, "running");
+  assert.deepEqual(retryBody.previousFailure, {
+    jobId: retryId,
+    stage: "generating",
+    errorCode: "subagent_exception",
+    errorMessage: "internal parser crash",
+  });
+  await terminal.promise;
+  terminal = deferred<BlueprintDesignJobRecord>();
+  const differentRequest = await tool.handler(request, makeContext());
+  assert.equal(differentRequest.status, "completed");
+  assert.equal(JSON.parse(differentRequest.content).previousFailure, undefined);
   const providerAbort = await terminal.promise;
   assert.equal(providerAbort.status, "cancelled");
   assert.equal(providerAbort.errorMessage, "provider aborted the request");

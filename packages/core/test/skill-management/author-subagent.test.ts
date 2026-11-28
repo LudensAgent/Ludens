@@ -261,20 +261,15 @@ describe("createSkillAuthorSubagent", () => {
     });
 
     // Two concurrent starts must be serialized so only one worker spawns.
+    const request = {
+      mode: "derive",
+      intent: "Batch drop a list of item names",
+      targetSkills: ["inventory.drop"],
+      desiredSkillId: "inventory.batch_drop",
+    };
     const [first, second] = await Promise.all([
-      subagent.tool.handler(
-        {
-          mode: "derive",
-          intent: "Batch drop a list of item names",
-          targetSkills: ["inventory.drop"],
-          desiredSkillId: "inventory.batch_drop",
-        },
-        CONTEXT,
-      ),
-      subagent.tool.handler(
-        { mode: "derive", intent: "Duplicate concurrent start" },
-        CONTEXT,
-      ),
+      subagent.tool.handler(request, CONTEXT),
+      subagent.tool.handler(request, CONTEXT),
     ]);
     assert.equal(first.status, "completed");
     assert.equal(second.status, "completed");
@@ -322,6 +317,10 @@ describe("createSkillAuthorSubagent", () => {
     assert.ok(tail !== undefined);
     assert.match(tail, /skauth_job_1/);
     assert.match(tail, /validation=passed/);
+    for (const signal of [firstBody.message, secondBody.message, tail]) {
+      assert.match(String(signal), /automatically notified on completion or failure/);
+      assert.match(String(signal), /Do not poll skill__author\(operation:"status"\)/);
+    }
     assert.equal(
       formatSkillAuthorJobsTail(
         subagent.readJobs(CONTEXT.sessionId),
@@ -513,6 +512,7 @@ describe("createSkillAuthorSubagent", () => {
             arguments: {
               status: "cannot_complete",
               summary: "Blocked by permissions.",
+              limitations: "Publishing requires permissions unavailable to the author.",
             },
           },
         ],
@@ -537,6 +537,7 @@ describe("createSkillAuthorSubagent", () => {
       },
     ]);
 
+    let jobCount = 0;
     const subagent = createSkillAuthorSubagent({
       model,
       modelName: "test-model",
@@ -548,7 +549,7 @@ describe("createSkillAuthorSubagent", () => {
       principalKey: "agent-1",
       store,
       storeScopeKey: "session-key-1",
-      generateId: () => "skauth_perm",
+      generateId: () => `skauth_perm_${++jobCount}`,
     });
 
     const reconciled = await subagent.reconcileDisconnected(CONTEXT.sessionId);
@@ -561,7 +562,7 @@ describe("createSkillAuthorSubagent", () => {
     const terminal = await waitForTerminal(
       subagent,
       CONTEXT.sessionId,
-      "skauth_perm",
+      "skauth_perm_1",
     );
     assert.equal(terminal.status, "failed");
     assert.equal(terminal.errorCode, "cannot_complete");
@@ -573,6 +574,21 @@ describe("createSkillAuthorSubagent", () => {
         .every((text) => text.includes("permission_denied")),
     );
     assert.ok(observedToolResults[forbiddenOps.length]?.includes("unknown_tool"));
+    const tail = formatSkillAuthorJobsTail([terminal], terminal.updatedAt) ?? "";
+    assert.match(tail, /stage=finished.*errorCode=cannot_complete.*errorMessage=Publishing requires permissions unavailable to the author\./);
+    const retry = await subagent.tool.handler(
+      { mode: "derive", intent: "Test permission denials" },
+      CONTEXT,
+    );
+    assert.equal(retry.status, "completed");
+    const retryBody = JSON.parse(retry.content);
+    assert.equal(retryBody.status, "running");
+    assert.deepEqual(retryBody.previousFailure, {
+      jobId: "skauth_perm_1",
+      stage: "finished",
+      errorCode: "cannot_complete",
+      errorMessage: "Publishing requires permissions unavailable to the author.",
+    });
     await subagent.dispose();
   });
 
