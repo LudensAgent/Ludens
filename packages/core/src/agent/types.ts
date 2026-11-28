@@ -153,6 +153,14 @@ export interface AgentLoopDependencies {
   /** Maximum retries per Run for output truncated by the token limit. Defaults to zero. */
   maxLengthRetries?: number;
 
+  /**
+   * Yield the Run once remaining wall-clock time reaches this threshold after
+   * a persisted tool batch. Zero disables the guard. Defaults to 15% of the
+   * Run duration (capped at 20 seconds) for budgets of at least 30 seconds,
+   * and zero for shorter budgets.
+   */
+  minCallHeadroomMs?: number;
+
   afterToolBatchCommitted?: (
     input: ToolBatchCompletionInput
   ) => ToolBatchCompletion | undefined;
