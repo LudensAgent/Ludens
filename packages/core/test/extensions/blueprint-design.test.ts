@@ -1430,3 +1430,116 @@ test("supports 16x16 large blueprints (512 cells) with properties, codec round-t
   assert.equal(batchBody.batch.length, 6);
   assert.equal(batchBody.phaseComplete, false);
 });
+
+test("blueprint__design recovers JSON emitted in reasoningContent and preserves validation repair after length truncation", async (t) => {
+  const domainRejectingDesign = JSON.stringify({
+    title: "Panel",
+    cells: [[0, 0, 0, "bad_material", "assembly"]],
+    route: { phases: [{ phaseId: "assembly", title: "Assemble" }] },
+  });
+  const cases = [
+    {
+      label: "valid JSON in reasoningContent with empty content completes on attempt 1",
+      responses: [{ content: "", reasoningContent: panelDesign, finishReason: "stop" as const }],
+      domainCheck: false,
+      expectedStatus: "completed" as const,
+      expectedAttempts: 1,
+      expectedRepairMatch: null as RegExp | null,
+      expectedErrorMatch: null as RegExp | null,
+    },
+    {
+      label: "invalid JSON in reasoningContent with empty content triggers repair with empty-content guidance",
+      responses: [
+        { content: "", reasoningContent: '{"title":"Panel","cells":[[0,0,0,"panel","assembly"]],"route":{"phases":[]}}', finishReason: "stop" as const },
+        panelDesign,
+      ],
+      domainCheck: false,
+      expectedStatus: "completed" as const,
+      expectedAttempts: 2,
+      expectedRepairMatch: /left final content empty.*internal reasoning/i,
+      expectedErrorMatch: null as RegExp | null,
+    },
+    {
+      label: "length truncation on attempt 1 still grants a validation repair pass on attempt 3",
+      responses: [
+        { content: '{"title":"truncated', finishReason: "length" as const },
+        domainRejectingDesign,
+        panelDesign,
+      ],
+      domainCheck: true,
+      expectedStatus: "completed" as const,
+      expectedAttempts: 3,
+      expectedRepairMatch: /forbidden_material/,
+      expectedErrorMatch: null as RegExp | null,
+    },
+    {
+      label: "domain error from reasoningContent with empty content asks for JSON in final content",
+      responses: [
+        { content: "", reasoningContent: domainRejectingDesign, finishReason: "stop" as const },
+        panelDesign,
+      ],
+      domainCheck: true,
+      expectedStatus: "completed" as const,
+      expectedAttempts: 2,
+      expectedRepairMatch: /forbidden_material[\s\S]*final response content/i,
+      expectedErrorMatch: null as RegExp | null,
+    },
+    {
+      label: "repeated length truncation stops cleanly at 3 bounded attempts",
+      responses: [
+        { content: "", reasoningContent: "thinking...", finishReason: "length" as const },
+        { content: '{"title":"still truncated', finishReason: "length" as const },
+        { content: '{"title":"truncated again', finishReason: "length" as const },
+      ],
+      domainCheck: false,
+      expectedStatus: "failed" as const,
+      expectedAttempts: 3,
+      expectedRepairMatch: null as RegExp | null,
+      expectedErrorMatch: /output_truncated/,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      const { provider, requests } = fakeModel(row.responses);
+      const { tool, completed } = makeDesigner({
+        store,
+        model: provider,
+        modelName: "test",
+        ...(row.domainCheck
+          ? {
+              domainSpec: {
+                domainId: "test.voxel-3d",
+                representation: "voxel-3d",
+                designPrompt: "Avoid bad_material.",
+                validateDesign: ({ cells }) =>
+                  cells
+                    .filter((cell) => cell.expect === "bad_material")
+                    .map((cell) => ({
+                      severity: "error" as const,
+                      code: "forbidden_material",
+                      message: "bad_material is not allowed",
+                      cell: { x: cell.x, y: cell.y, z: cell.z },
+                    })),
+              },
+            }
+          : {}),
+      });
+      await startDesign(tool, panelRequest);
+      const { job } = await completed;
+      assert.equal(job.status, row.expectedStatus, job.errorMessage);
+      assert.equal(job.attemptsUsed, row.expectedAttempts);
+      assert.equal(requests.length, row.expectedAttempts);
+      if (row.expectedRepairMatch !== null) {
+        assert.match(requests.at(-1)!.messages.at(-1)!.content ?? "", row.expectedRepairMatch);
+      }
+      if (row.expectedErrorMatch !== null) {
+        assert.equal(job.errorCode, "design_validation_failed");
+        assert.match(job.errors?.[0] ?? "", row.expectedErrorMatch);
+      } else {
+        assert.equal((await store.get("panel"))?.title, "Panel");
+      }
+    });
+  }
+});

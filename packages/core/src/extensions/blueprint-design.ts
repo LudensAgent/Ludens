@@ -60,8 +60,9 @@ import type {
 
 const MAX_DESIGN_SITE_VOLUME = 32_768;
 const MAX_DESIGN_SUBAGENT_ATTEMPTS = 2;
+const MAX_TRUNCATION_RECOVERY_ATTEMPTS = 1;
 export const DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS = 16_384;
-/** Total worker deadline in milliseconds across generation and one validation repair. */
+/** Total worker deadline in milliseconds across generation, truncation recovery, and validation repair. */
 export const DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS = 360_000;
 /** Model request timeout cap in milliseconds for each design attempt. */
 export const DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS = 210_000;
@@ -1582,8 +1583,10 @@ export function createBlueprintDesignSubagent(
       let finalWarnings: string[] = [];
       let lastErrors: string[] = [];
       let attemptsUsed = 0;
+      let truncationRecoveries = 0;
+      let maxAttempts = MAX_DESIGN_SUBAGENT_ATTEMPTS;
 
-      for (let attempt = 1; attempt <= MAX_DESIGN_SUBAGENT_ATTEMPTS; attempt += 1) {
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         const remainingMs = Math.min(
           2_147_483_647,
           Math.ceil(maxDurationMs - Math.max(0, clock() - workerStartedAt))
@@ -1621,10 +1624,14 @@ export function createBlueprintDesignSubagent(
           updatedAt: clock(),
         });
 
-        const rawOutput = response.content?.trim() ?? "";
+        const contentOutput = response.content?.trim() ?? "";
+        const reasoningOutput = response.reasoningContent?.trim() ?? "";
         const truncated = response.finishReason === "length";
+        const usedReasoningFallback =
+          !truncated && contentOutput.length === 0 && reasoningOutput.length > 0;
+        const rawOutput = usedReasoningFallback ? reasoningOutput : contentOutput;
         const requestRepair = (instruction: string) => {
-          if (attempt === MAX_DESIGN_SUBAGENT_ATTEMPTS) return;
+          if (attempt >= maxAttempts) return;
           const excerpt = rawOutput.slice(0, truncated ? 2_000 : 6_000);
           messages.push(
             {
@@ -1639,6 +1646,10 @@ export function createBlueprintDesignSubagent(
           );
         };
         if (truncated) {
+          if (truncationRecoveries < MAX_TRUNCATION_RECOVERY_ATTEMPTS) {
+            truncationRecoveries += 1;
+            maxAttempts = MAX_DESIGN_SUBAGENT_ATTEMPTS + truncationRecoveries;
+          }
           lastErrors = [
             "output_truncated: subagent hit maxOutputTokens before completing JSON; use compact regions[] + phaseId tags instead of listing every cell individually",
           ];
@@ -1653,7 +1664,11 @@ export function createBlueprintDesignSubagent(
         } catch (parseError) {
           const msg = errorMessage(parseError);
           lastErrors = [`schema_error: ${msg}`];
-          requestRepair(`Your JSON output failed validation:\n- ${msg}\nReturn ONLY a corrected valid JSON object matching the exact schema and siteBounds.`);
+          requestRepair(
+            usedReasoningFallback
+              ? `Your previous response left final content empty and emitted text only in internal reasoning, which failed validation:\n- ${msg}\nReturn ONLY a corrected valid JSON object in the final response content matching the exact schema and siteBounds.`
+              : `Your JSON output failed validation:\n- ${msg}\nReturn ONLY a corrected valid JSON object matching the exact schema and siteBounds.`
+          );
           continue;
         }
 
@@ -1684,7 +1699,9 @@ export function createBlueprintDesignSubagent(
           requestRepair([
             "Domain feasibility validation rejected this blueprint with the following errors:",
             ...lastErrors.map((line) => `- ${line}`),
-            "Revise the blueprint and route to resolve every error and return ONLY the corrected JSON object.",
+            usedReasoningFallback
+              ? "Revise the blueprint and route to resolve every error and return ONLY the corrected JSON object in the final response content."
+              : "Revise the blueprint and route to resolve every error and return ONLY the corrected JSON object.",
           ].join("\n"));
           continue;
         }
