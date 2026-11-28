@@ -2218,7 +2218,10 @@ export function createBlueprintTools(
   const tool: RegisteredTool = {
     name: BLUEPRINT_TOOL_NAMES.plan,
     description:
-      'Fast, single-call local 3D placement (no subagent); blueprintId except list. define: title+cells(material/"empty") or shape(hollow_frame:origin,plane,interiorWidth/Height,omitCorners?,includeInteriorEmpty?; box:min,max,hollow?), route(phases,dependsOn),note. reconcile: phaseId/sliceY,observed/observedRegion(unlisted=empty),emptyLabels,maxItems. next_batch: actorPosition/actorEyePosition,reachLimit,maxCells. get_phase: phaseId,offset/limit. get/list: inspect. pause/resume/abandon(reason); delete.',
+      `Fast, single-call local 3D placement calculator for define (<=${MAX_BLUEPRINT_CELLS} cells, no subagent). ` +
+      "Small frames/patches use title, explicit cells or single-material shape(hollow_frame/box), route(phases,dependsOn),note. " +
+      "For define or blueprint__design use blueprintId except list. next_batch gives reachable steps (actorPosition/actorEyePosition,reachLimit,maxCells). " +
+      "reconcile tracks progress (phaseId/sliceY,observed/observedRegion,emptyLabels,maxItems). get_phase(phaseId,offset/limit), get/list, pause/resume/abandon(reason), delete.",
     parameters: BLUEPRINT_PLAN_PARAMETERS,
     validateArguments: (args) => validateToolArguments(BLUEPRINT_DISPATCH_PARAMETERS, args),
     category: "cognition",
