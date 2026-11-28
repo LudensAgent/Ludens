@@ -28,6 +28,11 @@ import {
   type ExternalSignalInput,
 } from "@ludens/composition/external-signals";
 import { API_PREFIX, type AffectVectorView } from "@ludens/control-plane/api-types";
+import {
+  BlueprintReaderError,
+  readSessionBlueprintDetail,
+  readSessionBlueprintsList,
+} from "@ludens/control-plane/blueprint-reader";
 import { isMissingFileError } from "@ludens/control-plane/fs-errors";
 import { HttpError, type ControlRoute, type HttpResult } from "@ludens/control-plane/http";
 import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
@@ -237,6 +242,31 @@ export function createSessionRoutes(
       );
     }
     return port;
+  };
+
+  const readBlueprints: ControlRoute["handler"] = async ({ params }) => {
+    const state = await requireSession(params["sessionKey"]!);
+    const entry = catalog.get(state.packageId);
+    if (entry === undefined) {
+      throw new HttpError(404, "package_not_found", "the Session package is no longer in the catalog");
+    }
+    const input = {
+      dataDir,
+      sessionKey: state.sessionKey,
+      profileId: state.profileId,
+      memoryPartition: state.memoryPartition,
+      codec: entry.module.blueprintDesign?.codec,
+    };
+    const blueprintId = params["blueprintId"];
+    try {
+      const body = blueprintId === undefined
+        ? await readSessionBlueprintsList(input)
+        : await readSessionBlueprintDetail({ ...input, blueprintId });
+      return { status: 200, body };
+    } catch (error) {
+      if (error instanceof BlueprintReaderError) throw error.toHttpError();
+      throw error;
+    }
   };
 
   const requireCoreId = (record: SessionStateRecord): string => {
@@ -1522,6 +1552,16 @@ export function createSessionRoutes(
           ),
         };
       },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/blueprints`,
+      handler: readBlueprints,
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/blueprints/:blueprintId`,
+      handler: readBlueprints,
     },
     {
       method: "GET",

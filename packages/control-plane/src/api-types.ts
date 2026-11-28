@@ -1282,3 +1282,157 @@ export interface VoxelRegionDataView {
   readonly markers: readonly VoxelFactMarkerView[];
   readonly stats: VoxelRegionStatsView;
 }
+
+export interface BlueprintCellCoordView {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+export interface BlueprintBoundsView {
+  readonly min: BlueprintCellCoordView;
+  readonly max: BlueprintCellCoordView;
+}
+
+export interface BlueprintCellView extends BlueprintCellCoordView {
+  readonly expect: string;
+  readonly properties?: Readonly<Record<string, string | number | boolean>>;
+}
+
+export interface BlueprintPhaseView {
+  readonly phaseId: string;
+  readonly title: string;
+  readonly goal?: string;
+  readonly dependsOn?: readonly string[];
+  readonly cells: readonly BlueprintCellCoordView[];
+  readonly suggestedVantage?: BlueprintCellCoordView;
+  readonly note?: string;
+}
+
+export interface BlueprintRouteView {
+  readonly phases: readonly BlueprintPhaseView[];
+  readonly prerequisites?: readonly string[];
+  readonly warnings?: readonly string[];
+  readonly designedBy?: string;
+}
+
+export interface BlueprintPhaseProgressView {
+  readonly phaseId: string;
+  readonly title: string;
+  readonly status: "pending" | "in_progress" | "completed";
+  readonly total: number;
+  readonly matched: number;
+  readonly missing: number;
+  readonly misplaced: number;
+  readonly unobserved: number;
+}
+
+export interface BlueprintMaterialProgressEntryView {
+  readonly total: number;
+  readonly matched: number;
+  readonly remaining: number;
+}
+
+export type BlueprintCellObservedStatusView =
+  | "matched"
+  | "missing"
+  | "misplaced"
+  | "unobserved";
+
+export interface BlueprintProgressView {
+  readonly blueprintId: string;
+  readonly revision: number;
+  readonly status: string;
+  readonly currentPhaseId?: string;
+  readonly lastReconciledAt?: number;
+  readonly totalCells: number;
+  readonly matchedCells: number;
+  readonly missingCells: number;
+  readonly misplacedCells: number;
+  readonly unobservedCells: number;
+  readonly phases?: readonly BlueprintPhaseProgressView[];
+  readonly materialProgress?: Readonly<Record<string, BlueprintMaterialProgressEntryView>>;
+  readonly observedCellStatuses?: Readonly<Record<string, BlueprintCellObservedStatusView>>;
+  readonly updatedAt: number;
+}
+
+export type BlueprintLifecycleStatusView =
+  | "planned"
+  | "in_progress"
+  | "paused"
+  | "completed"
+  | "abandoned";
+
+export interface BlueprintSummaryItemView {
+  readonly blueprintId: string;
+  readonly revision: number;
+  readonly title: string;
+  readonly note?: string;
+  readonly status: BlueprintLifecycleStatusView;
+  readonly statusReason?: string;
+  readonly bounds: BlueprintBoundsView;
+  readonly totalCells: number;
+  readonly solidCount: number;
+  readonly emptyCount: number;
+  readonly countsByExpect: Readonly<Record<string, number>>;
+  readonly hasRoute: boolean;
+  readonly phaseCount: number;
+  readonly designedBy?: string;
+  readonly currentPhaseId?: string;
+  readonly matchedCells: number;
+  readonly missingCells: number;
+  readonly misplacedCells: number;
+  readonly unobservedCells: number;
+  readonly updatedAt: number;
+}
+
+export interface BlueprintDesignJobView {
+  readonly jobId: string;
+  readonly blueprintId: string;
+  readonly intent: string;
+  readonly siteBounds: BlueprintBoundsView;
+  readonly status:
+    | "running"
+    | "completed"
+    | "failed"
+    | "disconnected"
+    | "cancelled"
+    | "unknown";
+  readonly stage:
+    | "reading_site"
+    | "generating"
+    | "validating"
+    | "repairing"
+    | "persisting"
+    | "finished";
+  readonly attemptsUsed: number;
+  readonly startedAt: number;
+  readonly updatedAt: number;
+  readonly endedAt?: number;
+  readonly blueprintRevision?: number;
+  readonly errorCode?: string;
+  readonly errorMessage?: string;
+  readonly errors?: readonly string[];
+  readonly warnings?: readonly string[];
+  readonly disconnected?: boolean;
+  readonly recoveryNote?: string;
+}
+
+export interface SessionBlueprintsListView {
+  readonly sessionKey: string;
+  readonly profileId: string;
+  readonly partition: string;
+  readonly blueprints: readonly BlueprintSummaryItemView[];
+  readonly designJobs: readonly BlueprintDesignJobView[];
+}
+
+export interface SessionBlueprintDetailView {
+  readonly sessionKey: string;
+  readonly profileId: string;
+  readonly partition: string;
+  readonly blueprint: BlueprintSummaryItemView & {
+    readonly cells: readonly BlueprintCellView[];
+    readonly route?: BlueprintRouteView;
+    readonly progress?: BlueprintProgressView;
+  };
+}
