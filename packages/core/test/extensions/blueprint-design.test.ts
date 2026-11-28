@@ -61,8 +61,91 @@ test("exposes all operations and inputs within the prefix budget", () => {
     "operation", "jobId", "blueprintId", "intent", "siteBounds", "availableMaterials",
     "constraints", "actorPosition",
   ].sort());
+  assert.match(tool.description, /one synchronous call/i);
+  assert.match(tool.description, /16384 cells/);
+  assert.match(tool.description, /route\.phases/);
   const chars = JSON.stringify(tool).length;
   assert.ok(chars <= 1800, `tool definition is ${chars} characters`);
+});
+
+test("blueprint__design preserves reasoning and the output budget on initial and repair requests", async () => {
+  const validDesign = JSON.stringify({
+    title: "Panel",
+    cells: [[0, 0, 0, "panel", "assembly"]],
+    route: { phases: [{ phaseId: "assembly", title: "Place panel" }] },
+  });
+  for (const [label, reasoning] of [
+    ["explicit effort", { enabled: true, effort: "high" }],
+    ["disabled", { enabled: false }],
+    ["provider default", undefined],
+  ] as const) {
+    const { provider, requests } = fakeModel(["{}", validDesign]);
+    const tool = createBlueprintDesignTool({
+      store: createInMemorySpatialBlueprintStore(), model: provider, modelName: "test", reasoning,
+    });
+    const result = await tool.handler({
+      blueprintId: "panel",
+      intent: "Design one panel",
+      siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 0, y: 0, z: 0 } },
+    }, makeContext());
+    assert.equal(result.status, "completed", `${label}: ${result.content}`);
+    assert.equal(requests.length, 2, label);
+    requests.forEach((request, index) => {
+      const attempt = `${label}, attempt ${index + 1}`;
+      if (reasoning === undefined) {
+        assert.equal(Object.hasOwn(request, "reasoning"), false, attempt);
+      } else {
+        assert.deepEqual(request.reasoning, reasoning, attempt);
+      }
+      assert.equal(request.maxOutputTokens, 12_288, attempt);
+    });
+  }
+});
+
+test("the architect's compact example saves a multi-material layout with clear standing space in every phase", async () => {
+  const store = createInMemorySpatialBlueprintStore();
+  const tool = createBlueprintDesignTool({
+    store,
+    modelName: "test",
+    model: {
+      id: "example-reader",
+      async generate(request) {
+        const prompt = request.messages.find((message) => message.role === "system")?.content;
+        const example = prompt?.split("\n").find((line) => line.startsWith("{"));
+        assert.ok(example, "expected a compact JSON example in the system prompt");
+        return {
+          content: example,
+          finishReason: "stop",
+          metadata: { providerId: "example-reader", model: request.model },
+        };
+      },
+    },
+  });
+  const result = await tool.handler({
+    blueprintId: "example",
+    intent: "Verify the illustrated construction route",
+    siteBounds: { min: { x: 0, y: 64, z: 0 }, max: { x: 20, y: 76, z: 30 } },
+  }, makeContext());
+  assert.equal(result.status, "completed", result.content);
+  const saved = await store.get("example");
+  assert.ok(saved?.route);
+  const solids = saved.cells.filter((cell) => cell.expect !== "empty");
+  assert.ok(new Set(solids.map((cell) => cell.y)).size >= 3, "the example should span multiple structural levels");
+  const materials = new Set(solids.map((cell) => cell.expect));
+  assert.ok(materials.size >= 3, "the example should distinguish structural materials and details");
+  for (const material of materials) assert.match(material, /^<.+>$/);
+  for (const phase of saved.route.phases) {
+    assert.ok(phase.suggestedVantage, phase.phaseId);
+    const { x, y, z } = phase.suggestedVantage;
+    assert.ok(
+      !phase.cells.some((cell) => cell.x === x && cell.y === y && cell.z === z),
+      `${phase.phaseId} needs standing space outside its targets`
+    );
+    assert.ok(
+      !solids.some((cell) => cell.x === x && cell.z === z && (cell.y === y || cell.y === y + 1)),
+      `${phase.phaseId} needs clear standing space and headroom`
+    );
+  }
 });
 
 test("blueprint__design invokes isolated subagent with domainPrompt, repairs domain errors once, and saves resumable route", async () => {
@@ -505,6 +588,37 @@ test("blueprint__design expands compact regions[] + point overrides with phaseId
   assert.equal(body.route.phases[0].cellCount, 9);
   assert.equal(body.route.phases[1].cellCount, 1);
   assert.equal(body.route.phases[2].cellCount, 8);
+});
+
+test("blueprint__design preserves region properties and replaces them at an explicit point override", async () => {
+  const store = createInMemorySpatialBlueprintStore();
+  const design = {
+    title: "Panel with a fixture",
+    regions: [{
+      min: [0, 0, 0], max: [1, 0, 0], expect: "panel", phaseId: "assembly",
+      properties: { facing: "west", sealed: false },
+    }],
+    cells: [{
+      x: 1, y: 0, z: 0, expect: "fixture", phaseId: "assembly",
+      properties: { facing: "north", slots: 2 },
+    }],
+    route: { phases: [{ phaseId: "assembly", title: "Fit panels" }] },
+  };
+  const tool = createBlueprintDesignTool({
+    store, model: fakeModel([JSON.stringify(design)]).provider, modelName: "test",
+  });
+  const result = await tool.handler({
+    blueprintId: "panels",
+    intent: "Design a panel and fixture",
+    siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 1, y: 0, z: 0 } },
+  }, makeContext());
+  assert.equal(result.status, "completed", result.content);
+  const saved = await store.get("panels");
+  assert.ok(saved);
+  assert.deepEqual([...saved.cells].sort((a, b) => a.x - b.x), [
+    { x: 0, y: 0, z: 0, expect: "panel", properties: { facing: "west", sealed: false } },
+    { x: 1, y: 0, z: 0, expect: "fixture", properties: { facing: "north", slots: 2 } },
+  ]);
 });
 
 test("supports 16x16 large blueprints (512 cells) with properties, codec round-trip, get_phase pagination, next_batch slicing, and compact tail", async () => {

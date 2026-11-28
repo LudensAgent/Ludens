@@ -49,6 +49,7 @@ import {
   type SpatialConstructionRoute,
 } from "@ludens/core/extensions/blueprint-tools.ts";
 import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import type { ReasoningRequest } from "@ludens/core/protocol/model.ts";
 import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
 import type {
   RegisteredTool,
@@ -58,7 +59,7 @@ import type {
 
 const MAX_DESIGN_SITE_VOLUME = 32_768;
 const MAX_DESIGN_SUBAGENT_ATTEMPTS = 2;
-const DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS = 8_192;
+export const DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS = 12_288;
 const MAX_STORED_DESIGN_JOBS = 32;
 const MAX_DESIGN_REGIONS = 64;
 
@@ -476,6 +477,7 @@ export interface BlueprintDesignToolOptions {
   readonly jobStore?: BlueprintDesignJobStore;
   readonly model: ModelProvider;
   readonly modelName: string;
+  readonly reasoning?: ReasoningRequest;
   readonly domainSpec?: BlueprintDesignDomainSpec;
   readonly readObservedRegion?: (
     bounds: SpatialBlueprintBounds,
@@ -906,45 +908,54 @@ function buildDesignSystemPrompt(
 ): string {
   const generic = [
     "You are an isolated L5 Spatial Blueprint Architect subagent.",
-    "Your sole job is to design a concrete, physically sound 3D integer-cell blueprint and an ordered, resumable construction route matching the parent Agent's brief and the observed site facts.",
+    "Design a structurally complete 3D integer-cell layout within siteBounds. Match the footprint, height, functional spaces and multi-material composition requested in Design intent. Size each space for its intended use and assign available materials to their roles within the Agent's constraints.",
     "You cannot execute game actions, mutate the world, or alter the Agent's goal.",
-    "Never invent unobserved terrain: rely only on the observed site facts (and top-surface heightmap) provided in the prompt, and flag any unobserved assumptions in route.warnings.",
-    `Strict limits: every cell must stay inside siteBounds; total expanded unique cells must be between 1 and ${MAX_LARGE_BLUEPRINT_CELLS} (inclusive, supporting large multi-story builds such as 16x16x16).`,
-    'Use expect: "empty" for required-empty clearance/opening cells, and exact material/block labels for solid/fluid/feature cells.',
-    "KEEP JSON COMPACT: use box `regions[]` (min/max `[x,y,z]` + `expect` + `phaseId`) for flat pads, clearances, or walls, and point `cells[]` (`[x,y,z,expect,phaseId]`) ONLY for individual overrides/features (later regions/cells override earlier ones at the same coordinate). Tag `phaseId` on each region/cell instead of repeating coordinates inside `route.phases[]`!",
-    "Partition construction into 1..8 ordered phases in route.phases with explicit dependsOn DAG edges so the Main Agent can pause, resume via live world reconciliation, or abandon cleanly.",
-    "Output ONLY one valid JSON object (no surrounding prose) matching this compact schema:",
+    "Rely on observed terrain and the top-surface heightmap. Flag assumptions about unobserved terrain in route.warnings.",
+    `Keep all 1..${MAX_LARGE_BLUEPRINT_CELLS} expanded unique cells inside siteBounds. Use exact domain labels for solids, fluids and features, and "empty" for required clearance and openings.`,
+    "Use compact inclusive box regions[] and point cells[] for details. A hollow box includes all six faces. Later regions, then cells, replace earlier entries at the same coordinate. Both regions and object cells accept optional properties. A point without properties can use [x,y,z,expect,phaseId].",
+    "Tag each region and cell with phaseId. In route.phases give 1..8 ordered, resumable phases with explicit dependsOn edges. The tags supply each phase's cells.",
+    'Plan bottom-up support. Where needed, clear obstructions with expect: "empty" and fill uneven foundation gaps from supported ground. For an obstructed future solid, describe clearing it in phase.note. Place lower shells and features before their upper layers. Finish with any requested roof, coverings and interior details, preserving access until the cells behind them are complete.',
+    "Give each phase a suggestedVantage outside its target cells, with unobstructed standing space, headroom and footing on observed terrain or a completed support. In phase.note identify where upper layers require stepping onto an elevated vantage or temporary support. Flag unverified access or support in route.warnings.",
+    "Return only one JSON object. The example illustrates the format. Choose dimensions, coordinates and material IDs for the actual brief.",
     JSON.stringify({
-      title: "short descriptive title",
-      note: "optional concise architectural summary",
+      title: "Shell with an open doorway",
+      note: "The covering leaves the east wall top available for roof access.",
       regions: [
-        { min: [0, 70, 0], max: [4, 70, 4], expect: "<domain_block_id>", phaseId: "p2_main" },
-        { min: [0, 71, 0], max: [4, 71, 4], expect: "empty", phaseId: "p1_clear" },
+        { min: [10, 70, 20], max: [18, 70, 28], expect: "<foundation_id>", phaseId: "p1_clear_level" },
+        { min: [10, 71, 20], max: [18, 73, 28], expect: "<wall_id>", hollow: true, phaseId: "p2_shell" },
+        { min: [11, 71, 21], max: [17, 73, 27], expect: "empty", phaseId: "p1_clear_level" },
+        { min: [10, 74, 20], max: [17, 74, 28], expect: "<roof_id>", properties: { facing: "north" }, phaseId: "p3_roof_and_openings" },
+        { min: [14, 71, 20], max: [14, 72, 20], expect: "empty", phaseId: "p3_roof_and_openings" },
       ],
-      cells: [[2, 70, 2, "<override_block_id>", "p1_feature"]],
+      cells: [
+        { x: 12, y: 71, z: 22, expect: "<feature_id>", phaseId: "p3_roof_and_openings" },
+      ],
       route: {
         phases: [
           {
-            phaseId: "p1_clear",
-            title: "short phase title",
-            goal: "what this phase accomplishes",
+            phaseId: "p1_clear_level",
+            title: "Clear and level",
+            goal: "Establish a supported floor and clear interior.",
             dependsOn: [],
-            suggestedVantage: [0, 71, -1],
-            note: "optional tool/material/order note",
+            suggestedVantage: [14, 71, 20],
           },
           {
-            phaseId: "p1_feature",
-            title: "feature placement",
-            dependsOn: ["p1_clear"],
+            phaseId: "p2_shell",
+            title: "Raise the shell",
+            dependsOn: ["p1_clear_level"],
+            suggestedVantage: [14, 71, 21],
+            note: "Work from lower walls up and keep the doorway clear.",
           },
           {
-            phaseId: "p2_main",
-            title: "main surface",
-            dependsOn: ["p1_feature"],
+            phaseId: "p3_roof_and_openings",
+            title: "Fit the interior and cover the shell",
+            dependsOn: ["p2_shell"],
+            suggestedVantage: [18, 74, 24],
+            note: "Fit the interior detail while access is open. Step onto the finished east wall for the roof edge. Reaching it may require temporary support.",
           },
         ],
-        prerequisites: ["optional required tools or materials"],
-        warnings: ["optional trade-offs or site caveats"],
+        prerequisites: ["Stable ground beneath the foundation"],
+        warnings: ["Verify doorway footing and headroom before using the initial stance."],
       },
     }),
   ].join("\n");
@@ -1164,7 +1175,9 @@ export function createBlueprintDesignTool(
   return {
     name: BLUEPRINT_TOOL_NAMES.design,
     description:
-      "design (default) requires blueprintId, intent and inclusive siteBounds (volume <=32768). An isolated subagent uses site observations, adapter rules, availableMaterials (materials/tools), constraints and actorPosition to save a validated blueprint and resumable phases. status reads a job by jobId, latest for blueprintId, or latest overall. list_jobs lists recent jobs.",
+      `design (default) needs blueprintId, intent, siteBounds (volume <=${MAX_DESIGN_SITE_VOLUME}). ` +
+      `In one synchronous call an isolated architect subagent validates/saves multi-material 3D blueprints (<=${MAX_LARGE_BLUEPRINT_CELLS} cells, optional properties) and ordered resumable route.phases using observed terrain, adapter rules, availableMaterials, constraints and actorPosition. ` +
+      "For shelters/buildings, irrigated/terraced plots, enclosures or site leveling. On disconnect read status (jobId/blueprintId/latest) or list_jobs.",
     parameters: BLUEPRINT_DESIGN_PARAMETERS,
     category: "cognition",
     executionMode: "immediate",
@@ -1458,6 +1471,7 @@ export function createBlueprintDesignTool(
                 messages: [...messages],
                 tools: [],
                 maxOutputTokens: DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS,
+                ...(options.reasoning === undefined ? {} : { reasoning: options.reasoning }),
               },
               context.signal
             );

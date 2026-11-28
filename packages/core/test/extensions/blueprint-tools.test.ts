@@ -61,6 +61,9 @@ describe("blueprint__plan", () => {
       "note", "reason", "route", "shape", "cells", "observed", "observedRegion", "emptyLabels",
       "actorPosition", "actorEyePosition", "reachLimit", "maxItems",
     ].sort());
+    assert.match(tool.description, /define.*<=128 cells/);
+    assert.match(tool.description, /single-material shape/);
+    assert.match(tool.description, /blueprint__design/);
     const chars = JSON.stringify(tool).length;
     assert.ok(chars <= 3200, `tool definition is ${chars} characters`);
   });
