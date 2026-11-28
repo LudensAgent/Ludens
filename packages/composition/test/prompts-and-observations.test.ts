@@ -31,6 +31,7 @@ test("spatial blueprint guidance offers direct and delegated planning while pres
     ["post-build cleanup", /if you place temporary step-up supports or pillars.*upper layers.*remove them all in a final cleanup pass/i],
     ["verify cleanup", /re-observe their cells.*blueprint__plan\(operation:"reconcile"\).*counts\.misplaced.*misplacedCells: 0.*before finishing/i],
     ["resumable targets", /target coordinates.*placed.*remaining.*interrupt/i],
+    ["verified completion", /verifying the build.*you may call blueprint__plan\(operation:"complete"\).*permanently occluded or hand-adjusted cells/i],
     ["agent autonomy", /You choose goals, methods, trade-offs, and when to continue, pause, or change direction\./],
   ] as const) {
     assert.match(fast, pattern, label);

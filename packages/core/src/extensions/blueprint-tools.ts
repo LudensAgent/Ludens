@@ -1297,7 +1297,7 @@ function planParameters(compact: boolean): Record<string, unknown> {
   const parameters = object({
     operation: {
       type: "string",
-      enum: ["define", "reconcile", "next_batch", "get_phase", "get", "list", "delete", "pause", "resume", "abandon"],
+      enum: ["define", "reconcile", "next_batch", "get_phase", "get", "list", "delete", "pause", "resume", "abandon", "complete"],
     },
     blueprintId: string,
     phaseId: string,
@@ -1577,11 +1577,17 @@ function readOptionalSliceY(value: unknown): number | undefined {
 
 function findIncompletePhase(
   phases: readonly SpatialConstructionPhase[],
-  completedIds: ReadonlySet<string>
+  progress: readonly SpatialPhaseProgressSnapshot[] = []
 ): SpatialConstructionPhase | undefined {
-  const incomplete = phases.filter((phase) => !completedIds.has(phase.phaseId));
-  return incomplete.find((phase) => phase.dependsOn?.every((id) => completedIds.has(id)) ?? true) ??
-    incomplete[0];
+  const statuses = new Map(progress.map(({ phaseId, status }) => [phaseId, status]));
+  const isActionable = (phaseId: string) => {
+    const status = statuses.get(phaseId);
+    return status !== "completed" && status !== "blocked_unobserved";
+  };
+  return phases.find(({ phaseId, dependsOn = [] }) => isActionable(phaseId) && !dependsOn.some(isActionable)) ??
+    phases.find(({ phaseId, dependsOn = [] }) =>
+      statuses.get(phaseId) === "blocked_unobserved" && dependsOn.every((id) => statuses.get(id) === "completed")
+    );
 }
 
 function computeSolidComponents(
@@ -2143,8 +2149,7 @@ function reconcileBlueprint(
   const complete = scopedCounts.matched === record.cells.length;
   const phases = wholeBlueprint.route?.phases ?? [];
   const phaseProgress = computeAllPhaseProgress(phases, observedCellStatuses);
-  const completedPhaseIds = new Set(phaseProgress.filter((phase) => phase.status === "completed").map((phase) => phase.phaseId));
-  const nextPhase = findIncompletePhase(phases, completedPhaseIds);
+  const nextPhase = findIncompletePhase(phases, phaseProgress);
   const nextSnapshot = phaseProgress.find((phase) => phase.phaseId === nextPhase?.phaseId);
   let resumePhase;
   if (nextPhase !== undefined && nextSnapshot !== undefined) {
@@ -2375,14 +2380,7 @@ export function createBlueprintTools(
       ? reconcileBlueprint(record, args, autoObserved, record, nonSupportingLabels, inPlaceTransformations) : undefined;
 
     const progress = reconciliation === undefined ? undefined : reconciliationProgress(record, reconciliation);
-    const saved = progress !== undefined
-      ? withBlueprintProgress(record, progress)
-      : args.operation === "resume" && progress === undefined && record.progress?.status === "completed"
-        ? {
-            ...record,
-            progress: { ...record.progress, status: "in_progress" as const, revision: record.revision, updatedAt: record.updatedAt },
-          }
-        : record;
+    const saved = progress === undefined ? record : withBlueprintProgress(record, progress);
     await options.store.save(progress !== undefined && options.store.saveProgress !== undefined ? record : saved);
     if (progress !== undefined && options.store.saveProgress !== undefined) {
       await persistProgress(record, progress);
@@ -2410,10 +2408,9 @@ export function createBlueprintTools(
   const tool: RegisteredTool = {
     name: BLUEPRINT_TOOL_NAMES.plan,
     description:
-      `Fast, single-call local 3D placement calculator for define (<=${MAX_BLUEPRINT_CELLS} cells, no subagent). ` +
-      "Small frames/patches use title, explicit cells or single-material shape(hollow_frame/box), route(phases,dependsOn),note. " +
+      `Fast, single-call local 3D placement calculator. define (<=${MAX_BLUEPRINT_CELLS} cells, no subagent) uses title, cells or single-material shape(hollow_frame/box), route,note. ` +
       "Use blueprintId except list (see blueprint__design). next_batch gives reachable steps (actorPosition/actorEyePosition,reachLimit,maxCells). " +
-      "reconcile tracks progress (phaseId/sliceY,observed/observedRegion,emptyLabels,maxItems). get_phase(phaseId,sliceY,offset/limit), get/list, pause/resume/abandon(reason), delete.",
+      "reconcile(phaseId/sliceY,observed/observedRegion,emptyLabels,maxItems), get_phase(phaseId,sliceY,offset/limit), get/list/delete, pause/resume/abandon(reason). complete verified builds (optional reason, 1–300 chars).",
     parameters: BLUEPRINT_PLAN_PARAMETERS,
     validateArguments: (args) => validateToolArguments(BLUEPRINT_DISPATCH_PARAMETERS, args),
     category: "cognition",
@@ -2630,13 +2627,10 @@ export function createBlueprintTools(
           // Scope observation reads to the active phase bounds when possible so
           // huge 16x16x16 blueprints reconcile fast without scanning the whole structure.
           const phases = record.route?.phases ?? [];
-          const completedIds = new Set(
-            record.progress?.phases?.filter((phase) => phase.status === "completed").map((phase) => phase.phaseId)
-          );
           let activePhase =
             requestedPhaseId !== undefined
               ? phases.find((p) => p.phaseId === requestedPhaseId)
-              : findIncompletePhase(phases, completedIds);
+              : findIncompletePhase(phases, record.progress?.phases);
           if (requestedPhaseId !== undefined && activePhase === undefined) {
             return {
               status: "failed",
@@ -2886,13 +2880,21 @@ export function createBlueprintTools(
           let served = await evaluatePhase(scopedCells, record);
           let progress = reconciliationProgress(record, served.reconciliation);
           let deferredUnobservedPhases: string[] | undefined;
+          const { counts, resumePhase } = served.reconciliation.data;
           if (requestedPhaseId === undefined && sliceY === undefined && phases.length > 1 &&
-            activePhase !== undefined && isDeferredUnobserved(served)) {
+            activePhase !== undefined && counts.unobserved > 0 && counts.missing === 0 && counts.misplaced === 0) {
+            // Fresh observations can reveal actionable work outside the phase selected from the saved checkpoint.
+            const preferred = resumePhase?.status === "pending" || resumePhase?.status === "in_progress"
+              ? phases.find((phase) => phase.phaseId === resumePhase.phaseId) : undefined;
+            const candidates = isDeferredUnobserved(served) ? phases.slice(phases.indexOf(activePhase) + 1) : [];
+            if (preferred !== undefined) candidates.unshift(preferred);
             const deferred = [activePhase.phaseId];
-            for (const candidate of phases.slice(phases.indexOf(activePhase) + 1)) {
-              const completed = new Set(progress.phases?.filter((phase) => phase.status === "completed").map((phase) => phase.phaseId));
-              if (completed.has(candidate.phaseId) ||
-                candidate.dependsOn?.some((dependency) => !completed.has(dependency) && !deferred.includes(dependency))) continue;
+            for (const candidate of new Set(candidates)) {
+              if (candidate !== preferred) {
+                const completed = new Set(progress.phases?.filter((phase) => phase.status === "completed").map((phase) => phase.phaseId));
+                if (completed.has(candidate.phaseId) ||
+                  candidate.dependsOn?.some((dependency) => !completed.has(dependency) && !deferred.includes(dependency))) continue;
+              }
 
               const evaluated = await evaluatePhase(cellsForPhase(candidate), { ...record, progress });
               progress = reconciliationProgress(record, evaluated.reconciliation);
@@ -3001,7 +3003,7 @@ export function createBlueprintTools(
           );
         }
 
-        if (operation === "pause" || operation === "abandon" || operation === "resume") {
+        if (operation === "pause" || operation === "abandon" || operation === "resume" || operation === "complete") {
           const existing = await options.store.get(blueprintId);
           if (existing === null) {
             return {
@@ -3017,37 +3019,28 @@ export function createBlueprintTools(
             args.reason === undefined
               ? undefined
               : readNonEmptyString(args.reason, "reason", 300);
-          const nextStatus: SpatialBlueprintLifecycleStatus =
-            operation === "pause"
-              ? "paused"
-              : operation === "abandon"
-                ? "abandoned"
-                : "in_progress";
-          const updated: SpatialBlueprintRecord = {
-            ...existing,
+          const lifecycle = {
             revision: existing.revision + 1,
-            status: nextStatus,
-            ...(operation === "resume" || reason === undefined
-              ? { statusReason: undefined }
-              : { statusReason: reason }),
+            status: ({ pause: "paused", abandon: "abandoned", resume: "in_progress", complete: "completed" } as const)[operation],
+            ...(operation === "resume" || reason === undefined ? {} : { statusReason: reason }),
             updatedAt: clock(),
           };
-          const cleanUpdated: SpatialBlueprintRecord =
-            updated.statusReason === undefined
-              ? (() => {
-                  const { statusReason: _omit, ...rest } = updated;
-                  return rest;
-                })()
-              : updated;
-          const { saved, reconciliation } = await saveBlueprint(cleanUpdated, args, context.signal);
+          const { statusReason: _oldReason, ...record } = existing;
+          let updated = { ...record, ...lifecycle };
+          if (record.progress !== undefined &&
+            (operation === "complete" || (operation === "resume" && record.progress.status === "completed"))) {
+            const { statusReason: _oldProgressReason, ...checkpoint } = record.progress;
+            updated = { ...updated, progress: { ...checkpoint, ...lifecycle } };
+          }
+          const { saved, reconciliation } = await saveBlueprint(updated, args, context.signal);
           return boundedResponse(
             BLUEPRINT_TOOL_NAMES.plan,
             {
               operation,
               blueprint: summarizeBlueprint(saved),
               ...(operation === "resume" && reconciliation === undefined ? {
-                materialProgress: lastMaterialProgress(cleanUpdated),
-                lastReconciledAt: cleanUpdated.progress?.lastReconciledAt,
+                materialProgress: lastMaterialProgress(updated),
+                lastReconciledAt: updated.progress?.lastReconciledAt,
               } : {}),
               reconciliation,
             },
@@ -3055,7 +3048,7 @@ export function createBlueprintTools(
             {
               operation,
               blueprintId,
-              revision: cleanUpdated.revision,
+              revision: updated.revision,
               status: saved.status,
             }
           );
@@ -3256,9 +3249,10 @@ export function aggregatePlacedBlueprintMaterials(
 export function formatActiveBlueprintsTail(
   records: readonly SpatialBlueprintRecord[]
 ): string | undefined {
-  const visible = records.filter(
-    (record) => record.status !== "abandoned" && record.status !== "completed" && record.progress?.status !== "completed"
-  );
+  const visible = records.filter((record) => {
+    const status = record.status ?? "planned";
+    return (status === "planned" || status === "in_progress") && record.progress?.status !== "completed";
+  });
   if (visible.length === 0) {
     return undefined;
   }
@@ -3343,12 +3337,11 @@ export function formatActiveBlueprintsTail(
       getLayer(bridge.y).bridges.push(`(${bridge.x},${bridge.y},${bridge.z})`);
     }
 
-    const statusBadge =
-      record.status === "paused"
-        ? ` [PAUSED${record.statusReason === undefined ? "" : `: ${record.statusReason}`}]`
-        : record.status === "in_progress"
-          ? " [IN_PROGRESS]"
-          : "";
+    const statusBadge = record.status === "in_progress" ? " [IN_PROGRESS]" : "";
+    const remainingPhases = record.progress?.phases?.filter((phase) => phase.status !== "completed") ?? [];
+    const occlusionNote = remainingPhases.length > 0 && remainingPhases.every((phase) => phase.status === "blocked_unobserved")
+      ? " [all remaining cells occluded/unobserved — verify and complete or abandon]"
+      : "";
     const progressBadge =
       record.progress !== undefined
         ? `, progress=${record.progress.matchedCells}/${record.progress.totalCells}${
@@ -3358,7 +3351,7 @@ export function formatActiveBlueprintsTail(
           }`
         : "";
     lines.push(
-      `${record.blueprintId} "${record.title}"${statusBadge} [(${record.bounds.min.x},${record.bounds.min.y},${record.bounds.min.z})..(${record.bounds.max.x},${record.bounds.max.y},${record.bounds.max.z}), ${record.solidCount} solid, ${record.emptyCount} empty${progressBadge}]:`
+      `${record.blueprintId} "${record.title}"${statusBadge} [(${record.bounds.min.x},${record.bounds.min.y},${record.bounds.min.z})..(${record.bounds.max.x},${record.bounds.max.y},${record.bounds.max.z}), ${record.solidCount} solid, ${record.emptyCount} empty${progressBadge}]${occlusionNote}:`
     );
     const materialProgress = record.progress?.materialProgress;
     if (materialProgress !== undefined) {

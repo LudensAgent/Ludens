@@ -993,15 +993,14 @@ test("blueprint__plan supports resumable phased routes with pause, live-truth re
   );
   assert.equal(def.status, "completed", def.content);
 
-  // Pause mid-build (e.g. nightfall detour) and verify tail reflects PAUSED + route.
+  // A paused build keeps its reason in the record and leaves the active tail.
   const paused = await planTool!.handler(
     { operation: "pause", blueprintId: "route_bp", reason: "need bucket" },
     makeContext()
   );
   assert.equal(paused.status, "completed");
-  const pausedTail = formatActiveBlueprintsTail(await store.list()) ?? "";
-  assert.match(pausedTail, /\[PAUSED: need bucket\]/);
-  assert.match(pausedTail, /route: p1_water\(1\) -> p2_till\(1\)/);
+  assert.equal((await store.get("route_bp"))?.statusReason, "need bucket");
+  assert.equal(formatActiveBlueprintsTail(await store.list()), undefined);
 
   // World advances: phase 1 water is now observed in place. Resuming auto-reconciles to p2_till!
   worldObserved = [
@@ -1018,6 +1017,7 @@ test("blueprint__plan supports resumable phased routes with pause, live-truth re
   assert.equal(resumeBody.reconciliation.resumePhase.phaseId, "p2_till");
   assert.equal(resumeBody.reconciliation.phaseProgress[0].status, "completed");
   assert.equal(resumeBody.reconciliation.phaseProgress[1].status, "pending");
+  assert.match(formatActiveBlueprintsTail(await store.list()) ?? "", /route: p1_water\(1\) -> p2_till\(1\)/);
 
   // Agent chooses to abandon: record persists for audit, but vanishes from active tail.
   const abandoned = await planTool!.handler(

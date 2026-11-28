@@ -284,7 +284,7 @@ describe("blueprint__plan", () => {
         served === "p2" ? [{ action: "place_or_set", x: 9 }]
           : served === "p3" ? [{ action: "clear_then_place", x: 16 }] : [], label);
       const progress = await store.getProgress?.(blueprintId);
-      assert.equal(progress?.currentPhaseId, "p1", label);
+      assert.equal(progress?.currentPhaseId, served, label);
       assert.equal(progress?.matchedCells, matched, label);
       assert.deepEqual(progress?.phases?.map(({ phaseId, matched, unobserved, status }) => (
         { phaseId, matched, unobserved, status }
@@ -354,6 +354,78 @@ describe("blueprint__plan", () => {
       assert.equal(formatActiveBlueprintsTail([{ ...finished, status: "planned" }]), undefined, "legacy progress-only completion");
     }
   });
+
+  it("completes a verified blueprint and publishes its original observation evidence", async (t) => {
+    const cells = [0, 1, 2, 3].map((x) => ({ x, y: 0, z: 0, expect: "panel" }));
+    const observed = [
+      { ...cells[0], actual: "panel" },
+      { ...cells[1], actual: "empty" },
+      { ...cells[2], actual: "trim" },
+    ];
+    for (const [label, evidence, reason, expectedReason] of [
+      ["reconciled with a reason", { observed }, { reason: "  verified on site  " }, "verified on site"],
+      ["reconciled without a reason", { observed }, {}, undefined],
+      ["no recorded observations", {}, {}, undefined],
+    ] as const) {
+      await t.test(label, async () => {
+        const store = createInMemorySpatialBlueprintStore();
+        let now = 100;
+        let published: readonly SpatialBlueprintRecord[] = [];
+        const [tool] = createBlueprintTools({
+          store, clock: () => now, onChanged: (records) => { published = records; },
+        });
+        assert.ok(tool);
+        const blueprintId = "panels";
+        parseBody(await tool.handler({ operation: "define", blueprintId, title: "Panels", cells, ...evidence }, CTX));
+        assert.ok(formatActiveBlueprintsTail(published));
+        const checkpoint = published[0]?.progress;
+        if ("observed" in evidence) {
+          assert.partialDeepStrictEqual(checkpoint, {
+            totalCells: 4, matchedCells: 1, missingCells: 1, misplacedCells: 1, unobservedCells: 1, lastReconciledAt: 100,
+          });
+        } else {
+          assert.equal(checkpoint, undefined);
+        }
+
+        now = 200;
+        const registry = createToolRegistry();
+        registry.register(tool);
+        const dispatcher = createToolDispatcher({ registry, accessPolicy: { check: async () => ({ allowed: true }) } });
+        const [result] = await dispatcher.dispatch([toolCall("close", tool.name, { operation: "complete", blueprintId, ...reason })], CTX);
+        assert.equal(result?.status, "completed", result?.content);
+        const finished = await store.get(blueprintId);
+        assert.ok(finished);
+        assert.partialDeepStrictEqual(finished, { status: "completed", revision: 2, updatedAt: 200 });
+        assert.equal(finished.statusReason, expectedReason);
+        assert.deepEqual(finished.progress, checkpoint === undefined ? undefined : {
+          ...checkpoint, status: "completed", revision: 2, updatedAt: 200,
+          ...(expectedReason === undefined ? {} : { statusReason: expectedReason }),
+        });
+        assert.deepEqual(published, [finished]);
+        assert.equal(formatActiveBlueprintsTail(published), undefined);
+      });
+    }
+  });
+
+  it("rejects unknown blueprints and invalid completion reasons without changing the record", async () => {
+    const { tool, store } = toolWithClock();
+    const blueprintId = "panels";
+    parseBody(await tool.handler({
+      operation: "define", blueprintId, title: "Panels", cells: [{ x: 0, y: 0, z: 0, expect: "panel" }],
+    }, CTX));
+    const original = await store.list();
+    for (const [label, args, errorCode] of [
+      ["unknown blueprint", { blueprintId: "absent" }, "not_found"],
+      ["blank reason", { blueprintId, reason: " " }, "invalid_arguments"],
+      ["overlong reason", { blueprintId, reason: "x".repeat(301) }, "invalid_arguments"],
+    ] as const) {
+      const result = await tool.handler({ operation: "complete", ...args }, CTX);
+      assert.equal(result.status, "failed", label);
+      assert.equal(result.metadata?.errorCode, errorCode, label);
+      assert.deepEqual(await store.list(), original, label);
+    }
+  });
+
   it("keeps fully matched abandoned blueprints abandoned", async (t) => {
     for (const operation of ["reconcile", "next_batch"] as const) {
       await t.test(operation, async () => {
@@ -854,6 +926,46 @@ describe("blueprint__plan", () => {
       assert.deepEqual(result.batch.map(({ action }) => action), expected, label);
     }
   });
+
+  it("selects actionable phases past occluded dependencies for reconciliation and default batches", async () => {
+    const blueprintId = "phased-panels";
+    const cells = [0, 1, 2, 3].map((x) => ({ x, y: 0, z: 0, expect: "panel" }));
+    const route = { phases: [
+      { phaseId: "roof", title: "Roof", dependsOn: ["foundation", "walls"], cells: cells.slice(3) },
+      { phaseId: "foundation", title: "Foundation", cells: cells.slice(0, 1) },
+      { phaseId: "walls", title: "Walls", dependsOn: ["foundation"], cells: cells.slice(1, 3) },
+    ] };
+    for (const [label, wallA, wallB, roof, expectedId, expectedStatus] of [
+      ["pending walls before their dependent roof", "empty", "empty", "trim", "walls", "pending"],
+      ["partly matched walls", "panel", "empty", "trim", "walls", "in_progress"],
+      ["roof with completed and occluded dependencies", "panel", "panel", "trim", "roof", "pending"],
+      ["only occluded phases remain", "panel", "panel", undefined, "foundation", "blocked_unobserved"],
+    ] as const) {
+      const { tool, store } = toolWithClock();
+      parseBody(await tool.handler({ operation: "define", blueprintId, title: "Panels", cells, route }, CTX));
+      const observed = [wallA, wallB, roof].flatMap((actual, i) =>
+        actual === undefined ? [] : [{ x: i + 1, y: 0, z: 0, actual }]
+      );
+      const fresh = parseBody<{ phase: { phaseId: string } }>(
+        await tool.handler({ operation: "next_batch", blueprintId, observed }, CTX)
+      );
+      assert.equal(fresh.phase.phaseId, expectedId, `${label}, first observations`);
+      const reconciliation = parseBody<ReturnType<typeof reconcileBlueprintData>>(
+        await tool.handler({ operation: "reconcile", blueprintId, observed }, CTX)
+      );
+      assert.equal(reconciliation.resumePhase?.phaseId, expectedId, label);
+      assert.equal(reconciliation.resumePhase?.status, expectedStatus, label);
+      const batch = parseBody<{ phase: { phaseId: string } }>(
+        await tool.handler({ operation: "next_batch", blueprintId, observed }, CTX)
+      );
+      assert.equal(batch.phase.phaseId, expectedId, label);
+      assert.equal((await store.get(blueprintId))?.progress?.currentPhaseId, expectedId, label);
+      const explicit = parseBody<{ phase: { phaseId: string } }>(
+        await tool.handler({ operation: "next_batch", blueprintId, phaseId: "foundation", observed }, CTX)
+      );
+      assert.equal(explicit.phase.phaseId, "foundation", label);
+    }
+  });
   it("measures elevated placement reach from the eye when supplied", async () => {
     const { tool } = toolWithClock();
     const target = { x: 3, y: 70, z: 0, expect: "panel" };
@@ -882,7 +994,7 @@ describe("blueprint__plan", () => {
     const { tool } = toolWithClock();
     const properties = tool.parameters.properties as Record<string, { enum?: string[] }>;
     assert.deepEqual(properties.operation?.enum, [
-      "define", "reconcile", "next_batch", "get_phase", "get", "list", "delete", "pause", "resume", "abandon",
+      "define", "reconcile", "next_batch", "get_phase", "get", "list", "delete", "pause", "resume", "abandon", "complete",
     ]);
     assert.deepEqual(tool.parameters.required, ["operation"]);
     assert.deepEqual(Object.keys(properties).sort(), [
@@ -893,6 +1005,7 @@ describe("blueprint__plan", () => {
     assert.match(tool.description, /define.*<=128 cells/);
     assert.match(tool.description, /single-material shape/);
     assert.match(tool.description, /blueprint__design/);
+    assert.match(tool.description, /complete.*verif/i);
     const chars = JSON.stringify(tool).length;
     assert.ok(chars <= 3200, `tool definition is ${chars} characters`);
   });
@@ -1577,7 +1690,7 @@ describe("blueprint__plan", () => {
     const record = await store.get(blueprintId);
     assert.ok(record?.progress);
     const { materialProgress: _omit, ...legacyProgress } = record.progress;
-    const legacy = { ...record, progress: legacyProgress };
+    const { status: _status, ...legacy } = { ...record, progress: legacyProgress };
     const paused = { ...record, blueprintId: "paused", status: "paused" } as const;
     const finished = { ...record, progress: { ...record.progress, status: "completed" } } as const;
     for (const [label, records, expected] of [
@@ -1590,12 +1703,45 @@ describe("blueprint__plan", () => {
       assert.deepEqual(aggregatePlacedBlueprintMaterials(records), expected, label);
     }
     const tail = formatActiveBlueprintsTail([record, paused])!;
+    assert.doesNotMatch(tail, /^paused /m);
     const line = tail.split("\n").find((entry) => entry.startsWith("  materials:"));
     assert.equal(line, "  materials: ash 1/1 placed (0 remaining), clay 1/1 placed (0 remaining), iron 0/1 placed (1 remaining), quartz 0/1 placed (1 remaining), sand 0/1 placed (1 remaining), tin 0/1 placed (1 remaining), +1 more");
     assert.ok(tail.length <= 1_400);
     const legacyTail = formatActiveBlueprintsTail([legacy]);
+    assert.match(legacyTail ?? "", /^materials "Materials"/m);
     assert.doesNotMatch(legacyTail ?? "", /materials:/);
     assert.equal(formatActiveBlueprintsTail([{ ...record, progress: { ...legacyProgress, materialProgress: {} } }]), legacyTail);
+  });
+
+  it("marks active blueprints only when every remaining phase is blocked by unobserved cells", async () => {
+    const blueprintId = "panels";
+    const cells = [0, 1, 2].map((x) => ({ x, y: 0, z: 0, expect: "panel" }));
+    const route = { phases: cells.slice(0, 2).map((cell) => ({
+      phaseId: `p${cell.x}`, title: `Panel ${cell.x}`, cells: [cell],
+    })) };
+    const matched = cells.map((cell) => ({ ...cell, actual: "panel" }));
+    const note = "[all remaining cells occluded/unobserved — verify and complete or abandon]";
+    for (const [label, args, operation, expectedNote] of [
+      ["no checkpoint", { route }, undefined, false],
+      ["unphased blueprint", { observed: [] }, undefined, false],
+      ["all phases occluded", { route, observed: [] }, undefined, true],
+      ["completed and occluded phases", { route, observed: matched.slice(0, 1) }, "resume", true],
+      ["actionable phase remains", { route, observed: [{ ...cells[1], actual: "trim" }] }, undefined, false],
+      ["every routed phase completed", { route, observed: matched.slice(0, 2) }, undefined, false],
+      ["paused blueprint", { route, observed: [] }, "pause", undefined],
+    ] as const) {
+      const { tool, store } = toolWithClock();
+      parseBody(await tool.handler({ operation: "define", blueprintId, title: "Panels", cells, ...args }, CTX));
+      if (operation !== undefined) parseBody(await tool.handler({ operation, blueprintId }, CTX));
+      const tail = formatActiveBlueprintsTail(await store.list());
+      if (expectedNote === undefined) {
+        assert.equal(tail, undefined, label);
+      } else {
+        const header = tail?.split("\n").find((line) => line.startsWith(`${blueprintId} "`));
+        assert.ok(header, label);
+        assert.equal(header.includes(note), expectedNote, label);
+      }
+    }
   });
 
   it("keeps blueprint-wide material totals across scoped batches and replaces observations in the revisited scope", async () => {
