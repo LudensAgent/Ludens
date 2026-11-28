@@ -53,6 +53,7 @@ test("stage guidance is stable and affect guidance follows the session switch", 
     assert.match(system, /when closing a stage.*completed milestones.*reusable route or location anchors.*parent project/i);
     assert.match(system, /update or drop obsolete context__agenda items as appropriate/i);
     assert.match(system, /inspect the failure facts and try a concrete adjustment before abandoning/i);
+    assert.match(system, /promote_after_trial.*active release.*reflex__set/i);
     assert.equal(system.includes("stage_review"), affect?.enabled === true);
     assert.equal(system.includes("stay with the active stage unless a real blocker"), affect?.enabled === true);
     assert.equal(prompts.systemPrompt({ profile: { mode: "deliberate" } } as ContextPromptInput), system);

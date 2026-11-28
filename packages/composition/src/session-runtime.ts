@@ -127,7 +127,15 @@ import {
   createSkillExecutionTools,
   SKILL_EXECUTE_TOOL_NAME,
 } from "@ludens/core/skill-execution";
-import { errorMessage, type SessionId } from "@ludens/core/protocol";
+import {
+  errorMessage,
+  type RunId,
+  type SessionId,
+  type ToolCallId,
+  type TurnId,
+} from "@ludens/core/protocol";
+import { REFLEX_TOOL_NAMES } from "@ludens/composition/reflex";
+import { SCHEDULE_WAKEUP_TOOL_NAME } from "@ludens/composition/wakeups";
 import type { GameSignal, WakeupRateLimitOptions } from "@ludens/core/events";
 import type {
   ActivationOutcome,
@@ -1589,6 +1597,16 @@ export async function createSessionRuntime(
       repetitionDetected: repetitionTracker.signal(at) !== undefined,
     });
   };
+  const READ_ONLY_PROBE_SKILL_PATTERN =
+    /(?:^|[._-])(?:status|observe|inspect|query|list|read|find|facts)$/i;
+  const isReadOnlyProbeSkillId = (skillId: string): boolean =>
+    READ_ONLY_PROBE_SKILL_PATTERN.test(skillId);
+  let consecutiveIdleWakeups = 0;
+  let idleWaitScheduledSeconds = 0;
+  const resetIdleWaitStreak = (): void => {
+    consecutiveIdleWakeups = 0;
+    idleWaitScheduledSeconds = 0;
+  };
   const withTrialHint = async <T extends { executionId: string; summary: string }>(
     terminal: T,
     ref: SkillRef
@@ -1604,6 +1622,23 @@ export async function createSessionRuntime(
     }
     // Make trial evidence available before the Agent can act on the hint.
     await evidence;
+    const material = await input.stores.materialStore
+      .findByExecutionId(terminal.executionId)
+      .catch(() => null);
+    const output = material?.report.output;
+    const reportedNotOk =
+      typeof output === "object" &&
+      output !== null &&
+      !Array.isArray(output) &&
+      (output as Record<string, unknown>).ok === false;
+    if (reportedNotOk) {
+      const notOkNote = `Candidate ${ref.skillId}@${ref.version} returned ok=false; inspect output/stopReason before promoting or revise via skill__author.`;
+      const detail = terminal.summary.replaceAll(notOkNote, "").trimEnd();
+      const available = TRIAL_SUMMARY_CHARS - notOkNote.length - 1;
+      if (available <= 0 || detail.length === 0) return { ...terminal, summary: notOkNote };
+      const prefix = detail.length <= available ? detail : `${detail.slice(0, available - 1).trimEnd()}…`;
+      return { ...terminal, summary: `${prefix} ${notOkNote}` };
+    }
     const id = JSON.stringify(terminal.executionId);
     const call = `skill__manage({ op: "promote_after_trial", payload: { executionId: ${id} } })`;
     const fullHint = `Candidate trial completed for ${ref.skillId}@${ref.version}. To promote it to an active release, call ${call}.`;
@@ -1679,6 +1714,12 @@ export async function createSessionRuntime(
           });
         }
         return reply;
+      }
+      if (
+        meta !== undefined &&
+        !isReadOnlyProbeSkillId(meta.skillId)
+      ) {
+        resetIdleWaitStreak();
       }
       if (
         (reply.snapshot.status === "running" || reply.snapshot.status === "queued") &&
@@ -1970,6 +2011,134 @@ export async function createSessionRuntime(
     input.host.readRunObservations?.bind(input.host);
   const readProgression = input.host.readProgression?.bind(input.host);
   const hasQueueNext = input.additionalTools?.some((tool) => tool.name === "skill__queue_next");
+  interface CachedStandingReflex {
+    readonly id: string;
+    readonly eventType: string;
+    readonly skillId: string;
+    readonly expiresAt: number;
+    readonly maxTriggers: number;
+    readonly triggerCount: number;
+  }
+  const parseReflexOrders = (content: string | undefined): readonly CachedStandingReflex[] | undefined => {
+    if (typeof content !== "string" || content.length === 0) return undefined;
+    try {
+      const parsed: unknown = JSON.parse(content);
+      if (typeof parsed !== "object" || parsed === null || !Array.isArray((parsed as { orders?: unknown }).orders)) {
+        return undefined;
+      }
+      const orders: CachedStandingReflex[] = [];
+      for (const entry of (parsed as { orders: unknown[] }).orders) {
+        if (typeof entry !== "object" || entry === null) continue;
+        const record = entry as Record<string, unknown>;
+        const skill = record.skill;
+        const skillId =
+          typeof skill === "object" && skill !== null && typeof (skill as Record<string, unknown>).skillId === "string"
+            ? ((skill as Record<string, unknown>).skillId as string)
+            : undefined;
+        if (
+          typeof record.id === "string" &&
+          typeof record.eventType === "string" &&
+          skillId !== undefined &&
+          typeof record.expiresAt === "number" &&
+          typeof record.maxTriggers === "number" &&
+          typeof record.triggerCount === "number"
+        ) {
+          orders.push({
+            id: record.id,
+            eventType: record.eventType,
+            skillId,
+            expiresAt: record.expiresAt,
+            maxTriggers: record.maxTriggers,
+            triggerCount: record.triggerCount,
+          });
+        }
+      }
+      return orders;
+    } catch {
+      return undefined;
+    }
+  };
+  const reflexListTool = input.additionalTools?.find(
+    (tool) => tool.name === REFLEX_TOOL_NAMES.list
+  );
+  let cachedReflexOrders: readonly CachedStandingReflex[] | undefined;
+  const refreshReflexCache = async (): Promise<void> => {
+    if (reflexListTool === undefined || activeSessionIdForTail === undefined) return;
+    try {
+      const res = await reflexListTool.handler(
+        {},
+        {
+          sessionId: activeSessionIdForTail,
+          runId: "reflex-cache" as RunId,
+          turnId: "reflex-cache" as TurnId,
+          toolCallId: "reflex-cache" as ToolCallId,
+          signal: new AbortController().signal,
+        }
+      );
+      const parsed = parseReflexOrders(res.content);
+      if (parsed !== undefined) {
+        cachedReflexOrders = parsed;
+      }
+    } catch {
+      // Cache refresh is best-effort and must never disrupt runtime execution.
+    }
+  };
+  const hasScheduleWakeupTool =
+    input.additionalTools?.some((tool) => tool.name === SCHEDULE_WAKEUP_TOOL_NAME) === true;
+  const wrappedAdditionalTools: readonly RegisteredTool[] =
+    input.additionalTools === undefined
+      ? []
+      : input.additionalTools.map((tool) => {
+          if (tool.name === REFLEX_TOOL_NAMES.list) {
+            return {
+              ...tool,
+              async handler(args, context) {
+                const res = await tool.handler(args, context);
+                const parsed = parseReflexOrders(res.content);
+                if (parsed !== undefined) cachedReflexOrders = parsed;
+                return res;
+              },
+            };
+          }
+          if (
+            tool.name === REFLEX_TOOL_NAMES.set ||
+            tool.name === REFLEX_TOOL_NAMES.clear
+          ) {
+            return {
+              ...tool,
+              async handler(args, context) {
+                const res = await tool.handler(args, context);
+                if (res.status === "completed") {
+                  await refreshReflexCache();
+                }
+                return res;
+              },
+            };
+          }
+          if (tool.name === SCHEDULE_WAKEUP_TOOL_NAME) {
+            return {
+              ...tool,
+              async handler(args, context) {
+                const res = await tool.handler(args, context);
+                const rawAfter =
+                  typeof args === "object" && args !== null && !Array.isArray(args)
+                    ? (args as Record<string, unknown>).afterSeconds
+                    : undefined;
+                if (
+                  res.status === "completed" &&
+                  typeof rawAfter === "number" &&
+                  Number.isFinite(rawAfter) &&
+                  rawAfter > 0
+                ) {
+                  consecutiveIdleWakeups += 1;
+                  idleWaitScheduledSeconds += Math.round(rawAfter);
+                }
+                return res;
+              },
+            };
+          }
+          return tool;
+        });
   let activeHandles: Pick<ToolHandleStore, "resolveSkillRef"> | undefined;
   const candidateReminders: ContextSignal[] = [];
   const resolveMetricSkill = (id: string) => activeHandles?.resolveSkillRef(id, false);
@@ -1994,6 +2163,15 @@ export async function createSessionRuntime(
         const material = await input.stores.materialStore.findByExecutionId(executionId);
         if (material === null || material.sessionId !== sessionId) {
           return;
+        }
+        const hasWorldEffectOrAction =
+          material.report.expectedEffects.length > 0 ||
+          material.report.observedEffects.length > 0 ||
+          Object.keys(material.report.budgetConsumed.effects).length > 0 ||
+          material.report.evidenceRefs.some((ref) => ref.startsWith("action:")) ||
+          !isReadOnlyProbeSkillId(material.report.root.skillId);
+        if (hasWorldEffectOrAction) {
+          resetIdleWaitStreak();
         }
         const { status } = material.report;
         if (
@@ -2167,6 +2345,46 @@ export async function createSessionRuntime(
         const repetitionSignal = repetitionTracker.signal(clock());
         if (repetitionSignal !== undefined) {
           out.push(repetitionSignal);
+        }
+        if (reflexListTool !== undefined && cachedReflexOrders !== undefined) {
+          const now = clock();
+          const activeOrders = cachedReflexOrders.filter(
+            (order) => now < order.expiresAt && order.triggerCount < order.maxTriggers
+          );
+          const summary =
+            activeOrders.length === 0
+              ? "Standing reflexes: none active (use reflex__set to register bounded event-triggered reactions when needed)."
+              : `Standing reflexes (${activeOrders.length} active): ${activeOrders
+                  .slice(0, 4)
+                  .map((order) => `${order.eventType}->${order.skillId}`)
+                  .join(", ")}${
+                  activeOrders.length > 4
+                    ? ` (+${activeOrders.length - 4} more)`
+                    : ""
+                }`;
+          out.push({
+            id: "session:reflexes",
+            kind: "observation",
+            source: "reflex",
+            summary,
+            createdAt: now,
+          });
+        }
+        if (
+          hasScheduleWakeupTool &&
+          consecutiveIdleWakeups >= 2 &&
+          idleWaitScheduledSeconds >= 120
+        ) {
+          const minutes = Math.round(idleWaitScheduledSeconds / 60);
+          const durationText =
+            minutes >= 1 ? `~${minutes}m` : `${idleWaitScheduledSeconds}s`;
+          out.push({
+            id: "session:idle-wait",
+            kind: "observation",
+            source: "runtime",
+            summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled wakeups (${durationText} scheduled) with no non-read-only skill execution in between. Continuing to wait or choosing other non-conflicting work is your choice; background world timers also advance while you act.`,
+            createdAt: clock(),
+          });
         }
         if (activeSessionIdForTail !== undefined) {
           const focusAlignmentSignal = focusAlignmentTracker.signal(
@@ -2358,11 +2576,11 @@ export async function createSessionRuntime(
       initial: [
         ...skills.managementTools,
         ...cognition.tools,
-        ...(input.additionalTools === undefined
+        ...(wrappedAdditionalTools.length === 0
           ? []
           : input.skillMetrics === undefined
-            ? input.additionalTools
-            : input.skillMetrics.wrapTools(input.additionalTools, resolveMetricSkill)),
+            ? wrappedAdditionalTools
+            : input.skillMetrics.wrapTools(wrappedAdditionalTools, resolveMetricSkill)),
       ],
       accessPolicy:
         input.accessPolicy ?? createToolAccessPolicy(),
@@ -2438,6 +2656,7 @@ export async function createSessionRuntime(
             })
           ).id;
     activeSessionIdForTail = sessionId;
+    await refreshReflexCache();
     await skills.skillAuthor?.reconcileDisconnected(sessionId);
     activeGrantAuthority = createSessionGrantAuthority(
       input.grants,
@@ -2867,6 +3086,7 @@ export async function createSessionRuntime(
         return;
       }
       if (event.executionId.startsWith(`standing_${sessionId}_`)) {
+        void refreshReflexCache();
         for (const listener of standingOrderListeners) {
           listener({
             executionId: event.executionId,

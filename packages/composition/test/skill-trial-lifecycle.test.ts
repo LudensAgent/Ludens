@@ -4,12 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
 
+import { createToolAccessPolicy, DEFAULT_ALLOWED_TOOLS } from "@ludens/composition/access-policy";
 import { deriveEnvironmentBindingId } from "@ludens/composition/events";
 import { createLeaseManager } from "@ludens/composition/lease";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
+import { createReflexStore, createReflexTools, REFLEX_TOOL_NAMES } from "@ludens/composition/reflex";
 import { createSessionRuntime, type CreateSessionRuntimeInput } from "@ludens/composition/session-runtime";
 import { createDeploymentLockedClosureValidator, DERIVED_SKILL_CONTRACT_REF } from "@ludens/composition/skills";
 import { createDeploymentStores } from "@ludens/composition/stores";
+import { createScheduleWakeupTool, createWakeupStore } from "@ludens/composition/wakeups";
 import type { ToolCall } from "@ludens/core/protocol";
 import {
   buildReasoningProfiles,
@@ -248,6 +251,209 @@ it("records trial and release usage with metrics disabled and promotes only on t
       assert.match(usageRecord.summary, /completed, completeness complete/);
     } finally {
       await handle.close();
+    }
+  });
+});
+
+it("suppresses promote_after_trial hint when a derived trial returns ok=false", async () => {
+  await withRuntimeFixture(async (input) => {
+    const { registry, sessionStorage } = input.stores;
+    const context = {
+      actorId: "composition-agent", source: "test", readableNamespaces: ["gridworld"],
+      permissions: ["registry.read", "registry.candidate.read", "registry.candidate.write", "registry.evidence.validation"] as const,
+    };
+    const move = GRIDWORLD_BASE_SKILLS[0];
+    const base = gridworldBaseDefinitionFor(move.skillId);
+    const { ref: source } = await registry.registerBase({
+      definition: base, contract: base.execution.contract,
+      implementation: { bindingKey: move.bindingKey, implementationId: move.implementationId, implementationVersion: move.implementationVersion },
+      providerRegistrationRevision: "1", mutationId: "register-not-ok", expectedRevision: 0,
+    }, { actorId: "installer", source: "test", providerId: "gridworld", permissions: ["registry.base.register"] });
+    const { ref } = await registry.createCandidate({
+      definition: {
+        kind: "derived", namespace: "gridworld", skillId: "grid.trial_not_ok", version: "1.0.0",
+        description: "Return ok=false when precondition fails.",
+        gameVersionRequirement: { type: "exact", scheme: "gridworld.semver", value: "1.0.0" },
+        inputContract: DERIVED_SKILL_CONTRACT_REF, outputContract: DERIVED_SKILL_CONTRACT_REF,
+        dependencyRefs: [], lineage: { relation: "derived-from", sources: [source] },
+        execution: { type: "derived", artifact: { id: "grid.trial_not_ok", version: "1", content: JSON.stringify({
+          format: "ludens.skill-js", schemaVersion: 1,
+          inputSchema: { type: "object", fields: {} },
+          outputSchema: { type: "object", fields: { ok: { type: "boolean" }, stopReason: { type: "string" } } },
+          dependencies: {},
+          code: "return { ok: false, stopReason: 'health_below_min' };",
+          verify: "return { ok: true, reason: 'Checked.' };",
+        }) } },
+      },
+      mutationId: "derive-not-ok", expectedRevision: 0, changeSummary: "Create ok=false candidate.",
+    }, context);
+    await registry.recordValidation({
+      ref, validatorId: "fixture", validatorVersion: "1", status: "passed", mutationId: "validate-not-ok", expectedRevision: 1,
+    }, context);
+    let nextCall: ToolCall | undefined;
+    const handle = await createSessionRuntime({
+      ...input,
+      shortActionWaitMs: 3_000,
+      model: { id: "fake", async generate(request) {
+        const metadata = { providerId: "fake", model: request.model };
+        const call = nextCall;
+        nextCall = undefined;
+        return call === undefined
+          ? { finishReason: "stop", content: "Done.", metadata }
+          : { finishReason: "tool_calls", toolCalls: [call], metadata };
+      } },
+    });
+    try {
+      nextCall = { id: "Trial not-ok", name: "skill__execute", arguments: { skill: ref, inputs: {} } };
+      await handle.runtime.run({ trigger: { type: "user_input", content: "Run candidate" } });
+      const transcript = await sessionStorage.read((stores) => stores.transcript.read(handle.sessionId));
+      const result = transcript.filter(({ message }) => message.metadata?.toolName === "skill__execute").at(-1)?.message;
+      assert.ok(result);
+      const summary = result.content ?? "";
+      assert.doesNotMatch(summary, /promote_after_trial/, summary);
+      assert.match(summary, /returned ok=false; inspect output\/stopReason before promoting or revise via skill__author/, summary);
+    } finally {
+      await handle.close();
+    }
+  });
+});
+
+it("surfaces cache-stable standing reflexes and idle-wait streak facts in runtime context", async () => {
+  await withRuntimeFixture(async (input) => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-reflex-idle-"));
+    try {
+      const { registry } = input.stores;
+      const move = GRIDWORLD_BASE_SKILLS[0];
+      const observe = GRIDWORLD_BASE_SKILLS.find((entry) => entry.skillId.includes("observe")) ?? GRIDWORLD_BASE_SKILLS[1]!;
+      let moveRef!: Awaited<ReturnType<typeof registry.registerBase>>["ref"];
+      for (const [index, entry] of [move, observe].entries()) {
+        const base = gridworldBaseDefinitionFor(entry.skillId);
+        const registered = await registry.registerBase({
+          definition: base, contract: base.execution.contract,
+          implementation: { bindingKey: entry.bindingKey, implementationId: entry.implementationId, implementationVersion: entry.implementationVersion },
+          providerRegistrationRevision: "1", mutationId: `register-${index}`, expectedRevision: 0,
+        }, { actorId: "installer", source: "test", providerId: "gridworld", permissions: ["registry.base.register"] });
+        if (index === 0) moveRef = registered.ref;
+      }
+      let now = Date.now();
+      const clock = () => now;
+      const reflexStore = createReflexStore({ dataDir });
+      const wakeupStore = createWakeupStore({ dataDir });
+      const reflexTools = createReflexTools({
+        sessionKey: "session-test",
+        store: reflexStore,
+        clock,
+        resolveSkill: async (skill) => (skill === moveRef.skillId ? moveRef : undefined),
+      });
+      const wakeupTool = createScheduleWakeupTool({
+        sessionKey: "session-test",
+        store: wakeupStore,
+        clock,
+      });
+      const tails: string[] = [];
+      let nextCall: ToolCall | undefined;
+      const handle = await createSessionRuntime({
+        ...input,
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            context: {
+              ...input.profiles.fast.context,
+              maxDynamicEntries: 16,
+              budget: { maxInputTokens: 64_000, maxOutputTokens: 2_000 },
+            },
+          },
+        },
+        clock,
+        shortActionWaitMs: 3_000,
+        additionalTools: [...reflexTools, wakeupTool],
+        additionalToolPackages: [
+          {
+            manifest: {
+              id: "test-reflex-wakeup",
+              version: "1.0.0",
+              title: "Test reflex and wakeup",
+              description: "Reflex and wakeup tools for lifecycle test.",
+              tags: ["reflex", "wakeup"],
+              toolNames: [...Object.values(REFLEX_TOOL_NAMES), wakeupTool.name],
+              quickGuide: "Test reflex and wakeup tools.",
+              documents: [],
+            },
+            documents: [],
+          },
+        ],
+        additionalPreloadedPackageIds: ["test-reflex-wakeup"],
+        accessPolicy: createToolAccessPolicy({
+          allowedTools: [...DEFAULT_ALLOWED_TOOLS, ...Object.values(REFLEX_TOOL_NAMES)],
+        }),
+        model: { id: "fake", async generate(request) {
+          tails.push(request.messages.filter((m) => m.content?.includes("<runtime_context>")).map((m) => m.content).join("\n"));
+          const metadata = { providerId: "fake", model: request.model };
+          const call = nextCall;
+          nextCall = undefined;
+          return call === undefined
+            ? { finishReason: "stop", content: "Done.", metadata }
+            : { finishReason: "tool_calls", toolCalls: [call], metadata };
+        } },
+      });
+      try {
+        await handle.runtime.run({ trigger: { type: "user_input", content: "check-init" } });
+        assert.match(tails.at(-1)!, /Standing reflexes: none active/);
+        assert.doesNotMatch(tails.at(-1)!, /Idle wait fact/);
+
+        nextCall = {
+          id: "set-reflex",
+          name: "reflex__set",
+          arguments: {
+            eventType: "entity.hostile_nearby",
+            conditions: [],
+            skill: moveRef.skillId,
+            inputs: { direction: "north" },
+            expiresInSeconds: 5,
+            maxTriggers: 2,
+            cooldownSeconds: 5,
+          },
+        };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "set-reflex" } });
+        const setTranscript = await input.stores.sessionStorage.read((stores) => stores.transcript.read(handle.sessionId));
+        const setResult = setTranscript.filter(({ message }) => message.metadata?.toolName === "reflex__set").at(-1)?.message;
+        assert.equal(setResult?.metadata?.toolResultStatus, "completed", setResult?.content ?? "missing reflex__set result");
+        now += 1_000;
+        await handle.runtime.run({ trigger: { type: "user_input", content: "verify-reflex-1" } });
+        const afterSet = tails.at(-1)!;
+        assert.match(afterSet, /Standing reflexes \(1 active\): entity\.hostile_nearby->/);
+
+        // Expire reflex: effective prompt context returns to none active (anchored prefix reused)
+        now += 6_000;
+        await handle.runtime.run({ trigger: { type: "user_input", content: "verify-reflex-expired" } });
+        assert.match(tails.at(-1)!, /Standing reflexes: none active/);
+        assert.doesNotMatch(tails.at(-1)!, /Standing reflexes \(1 active\)/);
+
+        // Idle wait streak: 1st wakeup does not trigger, read-only probe does not reset, 2nd wakeup triggers
+        nextCall = { id: "w1", name: "session__schedule_wakeup", arguments: { afterSeconds: 70, note: "wait 1" } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "wait-1" } });
+        await handle.runtime.run({ trigger: { type: "user_input", content: "after-w1" } });
+        assert.doesNotMatch(tails.at(-1)!, /Idle wait fact/);
+
+        nextCall = { id: "probe", name: "skill__execute", arguments: { skill: observe.skillId, inputs: {} } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "probe" } });
+        nextCall = { id: "w2", name: "session__schedule_wakeup", arguments: { afterSeconds: 70, note: "wait 2" } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "wait-2" } });
+        await handle.runtime.run({ trigger: { type: "user_input", content: "after-w2" } });
+        assert.match(tails.at(-1)!, /Idle wait fact: 2 consecutive scheduled wakeups \(~2m scheduled\)/);
+
+        // Non-read-only skill clears the idle wait streak
+        nextCall = { id: "act", name: "skill__execute", arguments: { skill: move.skillId, inputs: { direction: "north" } } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "act" } });
+        await handle.runtime.run({ trigger: { type: "user_input", content: "after-act" } });
+        const afterActTail = tails.at(-1)!.split("<runtime_context>").at(-1)!;
+        assert.doesNotMatch(afterActTail, /Idle wait fact: 2 consecutive/);
+      } finally {
+        await handle.close();
+      }
+    } finally {
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });
