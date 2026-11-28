@@ -573,6 +573,20 @@ function workspaceLinks(value: { parentMilestoneId?: unknown; agendaItemId?: unk
   return links;
 }
 
+function assertParentMilestone(parent: WorkingContext | undefined, parentMilestoneId: string) {
+  if (parent?.horizon !== "project" || parent.lifecycle !== "open") return;
+  const milestone = parent.milestones?.find(item => item.id === parentMilestoneId);
+  if (milestone === undefined) {
+    throw invalidRequest(`parentMilestoneId "${parentMilestoneId}" was not found on parent project ${parent.workspaceId}`);
+  }
+  if (milestone.status === "done" || milestone.status === "dropped") {
+    throw invalidRequest(
+      `parentMilestoneId "${parentMilestoneId}" is already ${milestone.status} on parent project ${parent.workspaceId}; ` +
+      "link to an open/active milestone, omit parentMilestoneId, or reopen it on the parent project first"
+    );
+  }
+}
+
 function checkStageChecklist(workspace: WorkingContext, limits: WorkingContextLimits) {
   if (workspace.horizon !== "stage") return;
   const count = workspace.checklist?.filter(item => item.status !== "done" && item.status !== "dropped").length ?? 0;
@@ -2030,11 +2044,11 @@ export function createWorkingContextStore(
     }
   };
 
-  const assertOpenParentWorkspace = async (
+  const loadParentWorkspace = async (
     sessionId: SessionId,
     parentWorkspaceId: string,
     selfWorkspaceId?: string
-  ): Promise<void> => {
+  ) => {
     assertWorkspaceId(parentWorkspaceId);
     if (selfWorkspaceId !== undefined && parentWorkspaceId === selfWorkspaceId) {
       throw invalidRequest("parentWorkspaceId cannot reference itself");
@@ -2052,6 +2066,7 @@ export function createWorkingContextStore(
         `parent workspace ${parentWorkspaceId} is closed`
       );
     }
+    return parent.workspace;
   };
 
   function hasActionableStageItems(workspace: WorkingContext): boolean {
@@ -2135,8 +2150,12 @@ export function createWorkingContextStore(
       input.currentMethod !== undefined || input.exitCriterion !== undefined)) {
       throw invalidRequest(PROJECT_WRITE_GUIDANCE);
     }
+    const links = workspaceLinks(input);
     if (input.parentWorkspaceId !== undefined) {
-      await assertOpenParentWorkspace(input.sessionId, input.parentWorkspaceId);
+      const parent = await loadParentWorkspace(input.sessionId, input.parentWorkspaceId);
+      if (input.horizon === "stage" && links.parentMilestoneId !== undefined) {
+        assertParentMilestone(parent, links.parentMilestoneId);
+      }
     }
     if (input.select !== undefined && typeof input.select !== "boolean") {
       throw invalidRequest("select must be a boolean");
@@ -2320,7 +2339,7 @@ export function createWorkingContextStore(
       sessionId: input.sessionId,
       revision: 1,
       ...(input.taskRef === undefined ? {} : { taskRef: input.taskRef }),
-      ...workspaceLinks(input),
+      ...links,
       ...(input.horizon === undefined ? {} : { horizon: input.horizon }),
       ...(input.parentWorkspaceId === undefined
         ? {}
@@ -2450,7 +2469,7 @@ export function createWorkingContextStore(
       expectedRevision: number;
       operationId: string;
     },
-    mutate: (workspace: WorkingContext, now: number) => void,
+    mutate: (workspace: WorkingContext, now: number) => void | Promise<void>,
     options: { enforceBounds?: boolean } = {}
   ): Promise<WorkingContext> => {
     const record = await loadRecord(input.sessionId, input.workspaceId);
@@ -2486,7 +2505,7 @@ export function createWorkingContextStore(
 
     const now = clock();
     const workspace = cloneWorkspace(record.workspace);
-    mutate(workspace, now);
+    await mutate(workspace, now);
     workspace.revision += 1;
     workspace.updatedAt = now;
     // Content updates must respect current budgets. Lifecycle changes may
@@ -2547,16 +2566,9 @@ export function createWorkingContextStore(
     ) {
       throw invalidRequest("lifecycle must be open, suspended, or closed");
     }
-    if (
-      input.parentWorkspaceId !== undefined &&
-      input.parentWorkspaceId !== null
-    ) {
-      await assertOpenParentWorkspace(
-        input.sessionId,
-        input.parentWorkspaceId,
-        input.workspaceId
-      );
-    }
+    const requestedParent = input.parentWorkspaceId == null
+      ? undefined
+      : await loadParentWorkspace(input.sessionId, input.parentWorkspaceId, input.workspaceId);
     if (input.lifecycle === "suspended") {
       const existing = await loadRecord(input.sessionId, input.workspaceId);
       if (
@@ -2576,7 +2588,7 @@ export function createWorkingContextStore(
         await assertSuspendedStageCapacity(input.sessionId, input.workspaceId);
       }
     }
-    return mutateWorkspace(input, (workspace, now) => {
+    return mutateWorkspace(input, async (workspace, now) => {
       if (workspace.horizon === "project" && (input.setNeeds !== undefined || input.setDetour !== undefined ||
         input.currentMethod !== undefined || input.exitCriterion !== undefined)) {
         throw invalidRequest(PROJECT_WRITE_GUIDANCE);
@@ -2599,6 +2611,16 @@ export function createWorkingContextStore(
         delete workspace.parentWorkspaceId;
       } else if (input.parentWorkspaceId !== undefined) {
         workspace.parentWorkspaceId = input.parentWorkspaceId;
+      }
+      if (
+        (input.parentMilestoneId !== undefined || requestedParent !== undefined) &&
+        workspace.horizon === "stage" &&
+        workspace.parentWorkspaceId !== undefined &&
+        workspace.parentMilestoneId !== undefined
+      ) {
+        const parent = requestedParent ??
+          (await loadRecord(input.sessionId, workspace.parentWorkspaceId))?.workspace;
+        assertParentMilestone(parent, workspace.parentMilestoneId);
       }
       const hasReason = isNonEmptyString(input.revisionReason);
       if (input.milestoneOps !== undefined) {

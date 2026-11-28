@@ -76,6 +76,105 @@ test("stage ties persist through update, summary and close receipt", async () =>
   assert.equal(JSON.parse(result.content).agendaItemId, "ag_1");
 });
 
+test("stage milestone links require an unfinished milestone on the specified parent project", async (t) => {
+  const { store } = createTestStore();
+  const parent = await store.create({
+    sessionId: SESSION, horizon: "project", milestones: ["Survey", "Record", "Measure", "Compare", "Archive"],
+  });
+  const project = await store.update(updateOf(parent.revision, "prepare_milestones", {
+    workspaceId: parent.workspaceId,
+    milestoneOps: [
+      { op: "mark_done", id: "ms_2" }, { op: "activate", id: "ms_3" },
+      { op: "defer", id: "ms_4" }, { op: "drop", id: "ms_5" },
+    ],
+    revisionReason: "Archive is outside the project scope",
+  }));
+  const stageInput = { sessionId: SESSION, horizon: "stage" as const, parentWorkspaceId: project.workspaceId };
+  const onParent = `on parent project ${project.workspaceId}`;
+  const guidance = "link to an open/active milestone, omit parentMilestoneId, or reopen it on the parent project first";
+  for (const [parentMilestoneId, status, problem] of [
+    ["ms_1", "pending", undefined],
+    ["ms_2", "done", `is already done ${onParent}; ${guidance}`],
+    ["ms_3", "active", undefined],
+    ["ms_4", "deferred", undefined],
+    ["ms_5", "dropped", `is already dropped ${onParent}; ${guidance}`],
+    ["ms_missing", "missing", `was not found ${onParent}`],
+  ] as const) {
+    await t.test(status, async () => {
+      const stage = await store.create(stageInput);
+      const before = await store.list(SESSION);
+      for (const operation of ["create", "update"] as const) {
+        const write = operation === "create"
+          ? store.create({ ...stageInput, parentMilestoneId })
+          : store.update(updateOf(stage.revision, "link", { workspaceId: stage.workspaceId, parentMilestoneId }));
+        if (problem) {
+          const message = `parentMilestoneId "${parentMilestoneId}" ${problem}`;
+          await assert.rejects(write, { code: "invalid_request", message }, operation);
+        } else {
+          assert.equal((await write).parentMilestoneId, parentMilestoneId, operation);
+        }
+      }
+      if (problem) assert.deepEqual(await store.list(SESSION), before);
+    });
+  }
+  assert.deepEqual(await store.get(SESSION, project.workspaceId), project);
+});
+
+test("stage milestone lookup is limited to open project parents", async () => {
+  const { store } = createTestStore();
+  for (const [horizon, lifecycle] of [["stage", "open"], ["project", "suspended"]] as const) {
+    const parent = await store.create({ sessionId: SESSION, horizon, select: false });
+    if (lifecycle === "suspended") {
+      await store.setLifecycle({ ...updateOf(parent.revision, "suspend"), workspaceId: parent.workspaceId, lifecycle });
+    }
+    const stage = await store.create({
+      sessionId: SESSION, horizon: "stage", parentWorkspaceId: parent.workspaceId, parentMilestoneId: "ms_1",
+    });
+    assert.equal(stage.parentMilestoneId, "ms_1", `${lifecycle} ${horizon} parent`);
+  }
+});
+
+test("moving a linked stage checks the milestone on the new parent project", async () => {
+  const { store } = createTestStore();
+  const original = await store.create({ sessionId: SESSION, horizon: "project", milestones: ["Survey"] });
+  const target = await store.create({ sessionId: SESSION, horizon: "project" });
+  const stage = await store.create({
+    sessionId: SESSION, horizon: "stage", parentWorkspaceId: original.workspaceId, parentMilestoneId: "ms_1",
+  });
+  const move = updateOf(stage.revision, "move", { workspaceId: stage.workspaceId, parentWorkspaceId: target.workspaceId });
+  await assert.rejects(store.update(move), {
+    code: "invalid_request", message: `parentMilestoneId "ms_1" was not found on parent project ${target.workspaceId}`,
+  });
+  assert.deepEqual(await store.get(SESSION, stage.workspaceId), stage);
+
+  await store.update(updateOf(target.revision, "add_milestones", {
+    workspaceId: target.workspaceId, milestoneOps: [{ op: "add", title: "Measure" }, { op: "add", title: "Compare" }],
+  }));
+  const moved = await store.update({ ...move, parentMilestoneId: "ms_2" });
+  assert.equal(moved.parentWorkspaceId, target.workspaceId);
+  assert.equal(moved.parentMilestoneId, "ms_2");
+});
+
+test("a persisted stage still loads after its parent milestone is done", async () => {
+  const { store, persistence } = createTestStore();
+  const parent = await store.create({ sessionId: SESSION, horizon: "project", milestones: ["Survey"] });
+  const stage = await store.create({ sessionId: SESSION, horizon: "stage", parentWorkspaceId: parent.workspaceId });
+  const link = updateOf(stage.revision, "link", { workspaceId: stage.workspaceId, parentMilestoneId: "ms_1" });
+  const linked = await store.update(link);
+  const completed = await store.update(updateOf(parent.revision, "complete", {
+    workspaceId: parent.workspaceId, milestoneOps: [{ op: "mark_done", id: "ms_1" }],
+  }));
+  assert.equal(completed.milestones?.[0].status, "done");
+
+  const { store: reloaded } = createTestStore({ persistence });
+  assert.deepEqual(await reloaded.get(SESSION, stage.workspaceId), linked);
+  assert.deepEqual(await reloaded.update(link), linked);
+  const noted = await reloaded.update(updateOf(linked.revision, "add_summary", {
+    workspaceId: stage.workspaceId, summary: "Survey recorded",
+  }));
+  assert.equal(noted.parentMilestoneId, "ms_1");
+});
+
 test("default stage capacity and link lengths apply through store writes", async () => {
   for (const maxStageChecklistItems of [0, -1, 1.5]) assert.throws(() => createTestStore({ limits: { maxStageChecklistItems } }), /positive integer/);
   const { store } = createTestStore();
