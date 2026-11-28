@@ -51,6 +51,7 @@ test("stage guidance is stable and affect guidance follows the session switch", 
     const system = prompts.systemPrompt({ profile: { mode: "fast" } } as ContextPromptInput);
     assert.match(system, /context__agenda/);
     assert.match(system, /parentWorkspaceId/);
+    assert.match(system, /context__workspace.*appliesWhen.*revisitWhen.*equipment, resources, or skills change/i);
     assert.match(system, /one bounded horizon:'stage' at a time/i);
     assert.match(system, /running executions notify you automatically on completion/i);
     assert.match(system, /end the turn or stage a follow-up with skill__queue_next/i);

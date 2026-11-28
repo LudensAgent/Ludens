@@ -36,6 +36,8 @@ test("signal classification uses complete event suffixes and urgency", () => {
   ])
     assert.equal(classifySignalForAffect(signal(type!))?.driverKind, expected, type);
   assert.equal(classifySignalForAffect(signal("actor.death", "normal")), undefined);
+  assert.equal(classifySignalForAffect(signal("player.death", "high"))?.driverKind, "severe_setback");
+  assert.equal(classifySignalForAffect(signal("player.near_death", "high")), undefined);
 });
 
 test("progress clocks exclude overlapping paused and offline intervals across restart", async (t) => {
@@ -115,7 +117,7 @@ test("stalled runs and repeated actions accumulate affect, bounded reviews leave
   assert.equal(controller.readStatus(0, [], []).vector.frustration, 0.35);
   assert.equal(controller.consumeEscalation(), true);
   assert.equal(controller.consumeEscalation(), false);
-  for (const status of ["cancelled", "unknown", "failed", "completed", "completed", "completed"]) {
+  for (const status of ["cancelled", "unknown", "failed", ...Array<string>(6).fill("completed")]) {
     await controller.recordExecution({
       ...input,
       skillId: "observe",
@@ -155,13 +157,13 @@ test("completed executions retain their normal affect while the repetition signa
     sessionDir, sessionKey: "s", clock: () => 0, config: { enabled: true },
   });
   const input = { at: 0, offlineIntervals: [], pausedIntervals: [], repetitionDetected: true };
-  for (const skillId of ["survey", "measure", "measure", "measure"]) {
+  for (const skillId of ["survey", ...Array<string>(6).fill("measure")]) {
     await controller.recordExecution({ ...input, skillId, status: "completed" });
   }
   const state = controller.readCognitionState(0, [], []);
   assert.deepEqual(state.recentDrivers, []);
   assert.equal(state.vector.frustration, 0);
-  assert.ok(Math.abs(state.vector.boredom - 0.19) < 1e-9, "only the third consecutive measure raises boredom");
+  assert.ok(Math.abs(state.vector.boredom - 0.15) < 1e-9, "only the sixth consecutive measure raises boredom");
 
   await controller.recordExecution({ ...input, skillId: "measure", status: "failed" });
   assert.deepEqual(
@@ -191,7 +193,7 @@ test("repetition affects non-completed executions once per 90 online seconds", a
   }
   const initial = controller.readCognitionState(0, [], []);
   assert.ok(Math.abs(initial.vector.frustration - 0.10) < 1e-9, "two failures, one repetition and one completion");
-  assert.ok(Math.abs(initial.vector.boredom - 0.25) < 1e-9, "one repetition and one streak completion");
+  assert.ok(Math.abs(initial.vector.boredom - 0.22) < 1e-9, "one repetition and one short-streak completion");
 
   const before = controller.readCognitionState(139_999, offlineIntervals, pausedIntervals);
   await controller.recordExecution({ ...input, at: 139_999, status: "budget_stopped" });
@@ -231,8 +233,9 @@ test("restart preserves the repetition cooldown and legacy snapshots can start o
   const restarted = restored.readCognitionState(110_000, offlineIntervals, []);
   assert.deepEqual(restarted.recentDrivers?.map(({ at }) => at), [0, 110_000]);
 
-  const { lastRepetitionAffectAt, ...legacy } = JSON.parse(saved);
+  const { lastRepetitionAffectAt, stagesCompletedSinceMilestoneProgress, ...legacy } = JSON.parse(saved);
   assert.equal(lastRepetitionAffectAt, 0);
+  assert.equal(stagesCompletedSinceMilestoneProgress, 0);
   await writeFile(file, JSON.stringify(legacy));
   const fromLegacy = new AffectSessionController(options);
   await fromLegacy.load(30_000);
@@ -351,6 +354,84 @@ test("stage history records transitions and progress is independent of tool comp
   assert.equal(controller.readCognitionState(1100, [], []).recentStages?.length, 12);
 });
 
+test("short stages earn reduced affect after two completions until their parent milestone advances", async (t) => {
+  const sessionDir = await mkdtemp(join(tmpdir(), "affect-milestones-"));
+  t.after(() => rm(sessionDir, { recursive: true, force: true }));
+  const options = { sessionDir, sessionKey: "s", clock: () => 0, config: { enabled: true } };
+  let controller = new AffectSessionController(options);
+  const store = createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence() });
+  const project = await store.create({ sessionId: "s", horizon: "project", summary: "Survey", milestones: ["Survey", "Verify"] });
+  const stage = await store.create({ sessionId: "s", horizon: "stage", parentWorkspaceId: project.workspaceId,
+    summary: "Measure", checklist: ["Measure"] });
+  const done = { ...stage, checklist: stage.checklist!.map(item => ({ ...item, status: "done" as const })) };
+  const input = { at: 0, hasToolCalls: true, isWaiting: false, offlineIntervals: [], pausedIntervals: [],
+    openAgendas: [], suspendedStages: [], parentProject: project };
+  for (const [index, expected] of [0.5, 0.5, 0.3125].entries()) {
+    const workspaceId = `short-${index}`;
+    await controller.recordRun({ ...input, workspace: { ...stage, workspaceId } });
+    await controller.setVector({ satisfaction: 0.25 });
+    await controller.recordRun({ ...input, workspace: null, previousWorkspace: { ...done, workspaceId, lifecycle: "closed" } });
+    assert.equal(controller.readStatus(0, [], []).vector.satisfaction, expected);
+    controller = new AffectSessionController(options);
+    await controller.load();
+  }
+  await controller.recordRun({ ...input, workspace: stage });
+  await controller.setVector({ satisfaction: 0.25 });
+  await controller.recordRun({ ...input, workspace: done });
+  assert.equal(controller.readStatus(0, [], []).vector.satisfaction, 0.2875, "rapid checklist progress");
+
+  const advanced = { ...project, milestones: project.milestones!.map((item, i) =>
+    i === 0 ? { ...item, status: "done" as const } : item) };
+  await controller.setVector({ satisfaction: 0.25 });
+  await controller.recordRun({ ...input, workspace: null, previousWorkspace: { ...done, lifecycle: "closed" }, parentProject: advanced });
+  assert.equal(controller.readStatus(0, [], []).vector.satisfaction, 0.8, "closure and observed milestone progress");
+  const nextStage = { ...stage, workspaceId: "next-stage" };
+  await controller.recordRun({ ...input, workspace: nextStage, parentProject: advanced });
+  await controller.setVector({ satisfaction: 0.25 });
+  await controller.recordRun({ ...input, workspace: { ...done, workspaceId: nextStage.workspaceId }, parentProject: advanced });
+  assert.equal(controller.readStatus(0, [], []).vector.satisfaction, 0.4, "ordinary checklist reward resumes");
+
+  const file = join(sessionDir, "affect-state.json");
+  const { stagesCompletedSinceMilestoneProgress, milestoneWorkspaceId, ...legacy } = JSON.parse(await readFile(file, "utf8"));
+  assert.equal(stagesCompletedSinceMilestoneProgress, 0);
+  assert.equal(milestoneWorkspaceId, project.workspaceId);
+  await writeFile(file, JSON.stringify(legacy));
+  controller = new AffectSessionController(options);
+  await controller.load();
+  await controller.setVector({ satisfaction: 0.25 });
+  await controller.recordRun({ ...input, workspace: null, previousWorkspace: { ...done, workspaceId: nextStage.workspaceId, lifecycle: "closed" },
+    parentProject: { ...project, milestones: project.milestones!.map(m => ({ ...m, status: "done" })) } });
+  assert.equal(controller.readStatus(0, [], []).vector.satisfaction, 0.8, "legacy stage closure retains its parent milestone baseline");
+});
+
+test("micro-stage relief uses both short duration and few runs for checklist progress, and either for closure", async (t) => {
+  const sessionDir = await mkdtemp(join(tmpdir(), "affect-stage-length-"));
+  t.after(() => rm(sessionDir, { recursive: true, force: true }));
+  const controller = new AffectSessionController({ sessionDir, sessionKey: "s", clock: () => 0, config: { enabled: true } });
+  const store = createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence() });
+  const parentProject = await store.create({ sessionId: "s", horizon: "project", summary: "Survey", milestones: ["Verify"] });
+  const template = await store.create({ sessionId: "s", horizon: "stage", parentWorkspaceId: parentProject.workspaceId,
+    summary: "Measure", checklist: ["Measure"] });
+  const input = { parentProject, hasToolCalls: false, isWaiting: false, offlineIntervals: [], pausedIntervals: [], openAgendas: [], suspendedStages: [] };
+  let at = 0;
+  for (const [workspaceId, elapsed, runs, checklistReward, closureReward] of [
+    ["first", 0, 1, 0.15, 0.25], ["second", 0, 1, 0.15, 0.25],
+    ["brief with two runs", 179_999, 2, 0.0375, 0.0625], ["brief with three runs", 179_999, 3, 0.15, 0.0625],
+    ["three minutes with two runs", 180_000, 2, 0.15, 0.0625], ["three minutes with three runs", 180_000, 3, 0.15, 0.25],
+  ] as const) {
+    const workspace = { ...template, workspaceId };
+    for (let i = 0; i < runs; i++) await controller.recordRun({ ...input, workspace, hasToolCalls: true, at });
+    at += elapsed;
+    await controller.setVector({ satisfaction: 0 }, at);
+    const done = { ...workspace, checklist: workspace.checklist!.map(item => ({ ...item, status: "done" as const })) };
+    await controller.recordRun({ ...input, workspace: done, at });
+    assert.equal(controller.readStatus(at, [], []).vector.satisfaction, checklistReward, workspaceId);
+    await controller.setVector({ satisfaction: 0 }, at);
+    await controller.recordRun({ ...input, workspace: null, previousWorkspace: { ...done, lifecycle: "closed" }, at });
+    assert.equal(controller.readStatus(at, [], []).vector.satisfaction, closureReward, workspaceId);
+  }
+});
+
 test("corrupt persisted affect fails closed and leaves the file intact", async (t) => {
   const sessionDir = await mkdtemp(join(tmpdir(), "affect-corrupt-"));
   t.after(() => rm(sessionDir, { recursive: true, force: true }));
@@ -366,6 +447,8 @@ test("corrupt persisted affect fails closed and leaves the file intact", async (
     { ...good, executions: [{}] },
     { ...good, sequence: -1 },
     { ...good, lastRepetitionAffectAt: -1 },
+    { ...good, stagesCompletedSinceMilestoneProgress: -1 },
+    { ...good, milestoneWorkspaceId: 3 },
     { ...good, pendingEscalation: "true" },
   ]) {
     const text = JSON.stringify(raw);

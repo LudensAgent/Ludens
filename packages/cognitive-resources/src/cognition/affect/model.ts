@@ -9,7 +9,7 @@ export const DEFAULT_AFFECT_VECTOR = Object.freeze({
 
 export const DEFAULT_AFFECT_CONFIG: AffectConfig = Object.freeze({
   stallOnlineMinutes: 15,
-  stallRuns: 6,
+  stallRuns: 12,
   frustrationReviewThreshold: 0.65,
   boredomReviewThreshold: 0.75,
   reviewCooldownMinMinutes: 20,
@@ -47,10 +47,10 @@ export function relaxAffect(
 ): AffectVector {
   if (!Number.isFinite(onlineSeconds) || onlineSeconds <= 0) return clampVector(vector);
   const k = Math.min(1, onlineSeconds / 600);
-  const boredomRate = mode === "waiting" ? 1 / 360
-    : mode === "idle" ? -1 / 1200 : 1 / (opts?.stalled ? 3600 : 10800);
+  const boredomRate = mode === "waiting" ? 1 / 1200
+    : mode === "idle" ? -1 / 1200 : 1 / (opts?.stalled ? 4800 : 14400);
   return clampVector({
-    energy: vector.energy + onlineSeconds / (mode === "working" ? -5400 : 900),
+    energy: vector.energy + onlineSeconds / (mode === "working" ? -10800 : 900),
     boredom: vector.boredom + onlineSeconds * boredomRate,
     frustration: opts?.stalled
       ? vector.frustration + onlineSeconds / (opts.allBlocked ? 1200 : 2400)
@@ -67,8 +67,8 @@ export function applyAffectEvent(
   switch (event.type) {
     case "execution_completed":
       if (!opts?.stalled) frustration -= 0.02;
-      if ((event.sameActionStreak ?? 0) >= 3) {
-        boredom += opts?.stalled ? 0.04 : 0.02;
+      if ((event.sameActionStreak ?? 0) >= 6) {
+        boredom += opts?.stalled ? 0.03 : 0.01;
         if (opts?.stalled) frustration += 0.02;
       } else if (!opts?.stalled) {
         boredom -= 0.01;
@@ -102,25 +102,31 @@ export function applyAffectEvent(
       frustration += event.allBlocked ? 0.10 : 0.05;
       boredom += 0.04;
       break;
-    case "checklist_progress":
-      satisfaction += 0.15;
-      frustration -= 0.20;
-      boredom -= 0.12;
+    case "checklist_progress": {
+      const scale = event.microStageChurn ? 0.25 : 1;
+      energy += 0.08 * scale;
+      satisfaction += 0.15 * scale;
+      frustration -= 0.20 * scale;
+      boredom -= 0.12 * scale;
       break;
-    case "stage_completed":
-      satisfaction += 0.25;
-      frustration -= 0.25;
-      boredom -= 0.15;
+    }
+    case "stage_completed": {
+      const scale = event.microStageChurn ? 0.25 : 1;
+      energy += 0.15 * scale;
+      satisfaction += 0.25 * scale;
+      frustration -= 0.25 * scale;
+      boredom -= 0.20 * scale;
       break;
+    }
     case "milestone_completed":
+      energy += 0.20;
       satisfaction += 0.30;
       boredom -= 0.25;
       curiosity += 0.10;
       break;
     case "stage_switched":
-      boredom -= 0.20;
-      frustration *= 0.50;
-      curiosity += 0.08;
+      frustration *= 0.90;
+      boredom += 0.02;
       break;
   }
   return clampVector({ energy, boredom, frustration, satisfaction, curiosity });

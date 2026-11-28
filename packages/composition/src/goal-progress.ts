@@ -39,12 +39,19 @@ export interface GoalProgressTrackerOptions {
 
 export interface GoalProgressRunObservation {
   readonly workspace: WorkingContext | null;
+  readonly previousWorkspace?: WorkingContext | null;
+  readonly parentProject?: WorkingContext | null;
   readonly hasToolCalls: boolean;
   readonly at: number;
   readonly offlineIntervals?: readonly OfflineTimeInterval[];
 }
 
-export interface GoalProgressSnapshot {
+interface ProjectMilestoneFacts {
+  readonly stagesCompletedSinceMilestoneProgress?: number;
+  readonly pendingProjectMilestones?: number;
+}
+
+export interface GoalProgressSnapshot extends ProjectMilestoneFacts {
   readonly workspaceId: string;
   readonly runsSinceLastProgress: number;
   readonly onlineMsSinceLastProgress?: number;
@@ -67,7 +74,7 @@ export interface GoalProgressTracker {
   runtimeFacts(
     now: number,
     offlineIntervals?: readonly OfflineTimeInterval[]
-  ): Partial<WorkspaceRuntimeFacts> | undefined;
+  ): (Partial<WorkspaceRuntimeFacts> & ProjectMilestoneFacts) | undefined;
   signal(
     now: number,
     offlineIntervals?: readonly OfflineTimeInterval[]
@@ -172,7 +179,7 @@ export function createGoalProgressTracker(
   let trackedWorkspaceId: string | null = null;
   let trackedHorizon: WorkingContext["horizon"];
   let trackedChecklistComplete = false;
-  let trackedPendingCount = 0;
+  let lastUnfinishedStageId: string | null = null;
   let lastDoneCount = 0;
   let lastProgressAt: number | undefined;
   let runsSinceLastProgress = 0;
@@ -180,6 +187,12 @@ export function createGoalProgressTracker(
   let stageRuns = 0;
   let totalRuns = 0;
   let unfinishedSwitchRuns: number[] = [];
+  let survivalUrgentExemptionRuns: number[] = [];
+  let projectWorkspaceId: string | undefined;
+  let milestoneDone = 0;
+  let pendingProjectMilestones = 0;
+  let stagesCompletedSinceMilestoneProgress = 0;
+  let lastProjectSignalAtRun = -Infinity;
   let lastThrashingSignalAtRun = -Infinity;
   let lastThrashingEscalationAtRun = -Infinity;
   let trackedDetourStartedAt: number | undefined;
@@ -197,18 +210,10 @@ export function createGoalProgressTracker(
   let escalatedProjectWorkspaceId: string | null = null;
   let signalSeq = 0;
 
-  const pruneSwitchWindow = (): void => {
-    const cutoff = totalRuns - switchWindowRuns;
-    if (unfinishedSwitchRuns.length > 0) {
-      unfinishedSwitchRuns = unfinishedSwitchRuns.filter((run) => run > cutoff);
-    }
-  };
-
   const clearStagnation = (): void => {
     trackedWorkspaceId = null;
     trackedHorizon = undefined;
     trackedChecklistComplete = false;
-    trackedPendingCount = 0;
     lastDoneCount = 0;
     lastProgressAt = undefined;
     runsSinceLastProgress = 0;
@@ -227,6 +232,13 @@ export function createGoalProgressTracker(
     clearStagnation();
     totalRuns = 0;
     unfinishedSwitchRuns = [];
+    survivalUrgentExemptionRuns = [];
+    lastUnfinishedStageId = null;
+    projectWorkspaceId = undefined;
+    milestoneDone = 0;
+    pendingProjectMilestones = 0;
+    stagesCompletedSinceMilestoneProgress = 0;
+    lastProjectSignalAtRun = -Infinity;
     lastThrashingSignalAtRun = -Infinity;
     lastThrashingEscalationAtRun = -Infinity;
     pendingPlanningEscalation = false;
@@ -245,13 +257,42 @@ export function createGoalProgressTracker(
     );
   };
 
+  const projectFacts = () => stagesCompletedSinceMilestoneProgress > 0 && pendingProjectMilestones > 0
+    ? { stagesCompletedSinceMilestoneProgress, pendingProjectMilestones } : undefined;
+
   return {
     recordRun(observation) {
       if (observation.hasToolCalls) {
         totalRuns += 1;
-        pruneSwitchWindow();
+        const cutoff = totalRuns - switchWindowRuns;
+        unfinishedSwitchRuns = unfinishedSwitchRuns.filter(run => run > cutoff);
+        survivalUrgentExemptionRuns = survivalUrgentExemptionRuns.filter(run => run > cutoff);
       }
       const ws = observation.workspace;
+      const activeId = ws?.lifecycle === "open" ? ws.workspaceId : null;
+      let completedStage = false;
+      if (trackedWorkspaceId !== null && trackedHorizon !== "project" && trackedWorkspaceId !== activeId) {
+        const final = observation.previousWorkspace?.workspaceId === trackedWorkspaceId
+          ? observation.previousWorkspace : ws?.workspaceId === trackedWorkspaceId ? ws : undefined;
+        const outgoing = final ? progressSignature(final) : { pendingCount, blockedCount };
+        lastUnfinishedStageId = outgoing.pendingCount > 0 ? trackedWorkspaceId : null;
+        completedStage = outgoing.pendingCount === 0 && outgoing.blockedCount === 0 &&
+          (final ? final.lifecycle === "closed" : trackedChecklistComplete);
+      }
+      const project = observation.parentProject ?? (ws?.horizon === "project" ? ws : undefined);
+      if (project || activeId !== null) {
+        const milestones = project?.milestones ?? [];
+        const done = milestones.filter(item => item.status === "done").length;
+        pendingProjectMilestones = milestones.filter(item => item.status !== "done" && item.status !== "dropped").length;
+        if (project?.workspaceId !== projectWorkspaceId || done > milestoneDone) {
+          stagesCompletedSinceMilestoneProgress = 0;
+          lastProjectSignalAtRun = -Infinity;
+        } else if (completedStage && pendingProjectMilestones > 0) {
+          stagesCompletedSinceMilestoneProgress += 1;
+        }
+        projectWorkspaceId = project?.workspaceId;
+        milestoneDone = done;
+      }
       if (ws === null || ws.lifecycle !== "open") {
         clearStagnation();
         escalatedProjectWorkspaceId = null;
@@ -277,19 +318,15 @@ export function createGoalProgressTracker(
         sig.pendingCount === 0 && sig.blockedCount === 0;
       const checklistStateChanged = trackedChecklistComplete !== checklistComplete;
       trackedChecklistComplete = checklistComplete;
-      if (
-        switchedWorkspace &&
-        trackedWorkspaceId !== null &&
-        trackedHorizon !== "project" &&
-        ws.horizon !== "project" &&
-        trackedPendingCount > 0 &&
-        ws.switchKind !== "survival_urgent"
-      ) {
-        // Outgoing unfinished non-blocked stage switched away without survival urgency.
+      if (ws.horizon !== "project" && lastUnfinishedStageId !== null && lastUnfinishedStageId !== ws.workspaceId) {
         const switchRunMark = totalRuns === 0 ? 1 : totalRuns;
-        unfinishedSwitchRuns.push(switchRunMark);
-        pruneSwitchWindow();
+        if (ws.switchKind === "survival_urgent" && survivalUrgentExemptionRuns.length === 0) {
+          survivalUrgentExemptionRuns.push(switchRunMark);
+        } else {
+          unfinishedSwitchRuns.push(switchRunMark);
+        }
       }
+      lastUnfinishedStageId = null;
       const progressed =
         !switchedWorkspace &&
         (sig.doneCount > lastDoneCount ||
@@ -333,7 +370,6 @@ export function createGoalProgressTracker(
 
       blockedCount = sig.blockedCount;
       pendingCount = sig.pendingCount;
-      trackedPendingCount = sig.pendingCount;
       staleSummaryLag =
         ws.summary.length === 0
           ? 0
@@ -361,7 +397,6 @@ export function createGoalProgressTracker(
       if (trackedWorkspaceId === null) {
         return undefined;
       }
-      pruneSwitchWindow();
       const onlineMsSinceLastProgress =
         lastProgressAt === undefined
           ? undefined
@@ -384,13 +419,16 @@ export function createGoalProgressTracker(
         activeStageRuns: trackedHorizon === "project" ? 0 : stageRuns,
         recentUnfinishedSwitches: unfinishedSwitchRuns.length,
         switchWindowRuns,
+        ...projectFacts(),
       };
     },
 
     runtimeFacts(now, offlineIntervals) {
       const snap = this.snapshot(now, offlineIntervals);
       if (snap === undefined) {
-        return undefined;
+        const project = projectFacts();
+        return unfinishedSwitchRuns.length > 0
+          ? { recentUnfinishedSwitches: unfinishedSwitchRuns.length, switchWindowRuns, ...project } : project;
       }
       return {
         onlineNowMs:
@@ -405,6 +443,7 @@ export function createGoalProgressTracker(
         stageOnlineMs: computeOnlineElapsedMs(stageStartedAt, now, offlineIntervals),
         recentUnfinishedSwitches: snap.recentUnfinishedSwitches,
         switchWindowRuns: snap.switchWindowRuns,
+        ...projectFacts(),
         ...(snap.detourOnlineMs === undefined
           ? {}
           : { detourOnlineMs: snap.detourOnlineMs }),
@@ -412,11 +451,8 @@ export function createGoalProgressTracker(
     },
 
     signal(now, offlineIntervals) {
-      if (trackedWorkspaceId === null) {
-        return undefined;
-      }
-      pruneSwitchWindow();
       if (
+        trackedWorkspaceId !== null &&
         unfinishedSwitchRuns.length >= thrashingThreshold &&
         totalRuns - lastThrashingSignalAtRun >= signalCooldown
       ) {
@@ -438,7 +474,18 @@ export function createGoalProgressTracker(
           createdAt: now,
         };
       }
-      if (!meetsStagnationCondition()) {
+      if (pendingProjectMilestones > 0 && stagesCompletedSinceMilestoneProgress >= 3 && totalRuns - lastProjectSignalAtRun >= signalCooldown) {
+        lastProjectSignalAtRun = totalRuns;
+        const fact = "project_milestone_stagnation";
+        return {
+          id: `session:${options.sessionKey}:goal-progress-facts:${++signalSeq}`,
+          kind: "event",
+          source: "goal_progress_facts",
+          summary: JSON.stringify({ fact, kind: fact, projectWorkspaceId, stagesCompletedSinceMilestoneProgress, pendingProjectMilestones }),
+          createdAt: now,
+        };
+      }
+      if (trackedWorkspaceId === null || !meetsStagnationCondition()) {
         return undefined;
       }
       const currentProgressCount = Math.max(runsSinceLastProgress, runsInDetour);

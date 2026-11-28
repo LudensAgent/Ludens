@@ -2039,6 +2039,7 @@ export async function createSessionRuntime(
     readonly expiresAt: number;
     readonly maxTriggers: number;
     readonly triggerCount: number;
+    readonly preemptedCount: number;
   }
   const parseReflexOrders = (content: string | undefined): readonly CachedStandingReflex[] | undefined => {
     if (typeof content !== "string" || content.length === 0) return undefined;
@@ -2071,6 +2072,7 @@ export async function createSessionRuntime(
             expiresAt: record.expiresAt,
             maxTriggers: record.maxTriggers,
             triggerCount: record.triggerCount,
+            preemptedCount: typeof record.preemptedCount === "number" ? record.preemptedCount : 0,
           });
         }
       }
@@ -2377,7 +2379,7 @@ export async function createSessionRuntime(
               ? "Standing reflexes: none active (use reflex__set to register bounded event-triggered reactions when needed)."
               : `Standing reflexes (${activeOrders.length} active): ${activeOrders
                   .slice(0, 4)
-                  .map((order) => `${order.eventType}->${order.skillId}`)
+                  .map((order) => `${order.eventType}->${order.skillId}${order.preemptedCount > 0 ? `, preempted=${order.preemptedCount}` : ""}`)
                   .join(", ")}${
                   activeOrders.length > 4
                     ? ` (+${activeOrders.length - 4} more)`

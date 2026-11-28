@@ -534,6 +534,34 @@ describe("createSessionRuntime", () => {
     });
   }
 
+  it("shows positive preemption counts beside the corresponding active standing orders", async () => {
+    await withRuntime(async (input) => {
+      const order = { id: "a", eventType: "alarm", skill: { skillId: "inspect" }, expiresAt: 10_000, maxTriggers: 8, triggerCount: 3 };
+      const orders = [{ ...order, preemptedCount: 3 }, { ...order, id: "b", eventType: "arrival" },
+        { ...order, id: "c", eventType: "change", preemptedCount: 0 }, { ...order, expiresAt: 1_000, preemptedCount: 7 }];
+      let context = "";
+      const handle = await createSessionRuntime({
+        ...input,
+        additionalTools: [{
+          name: "reflex__list", description: "List standing orders", parameters: { type: "object" },
+          category: "information", executionMode: "immediate", sideEffect: "none", availability: "available", version: "1", permissions: [],
+          async handler() { return { status: "completed", content: JSON.stringify({ orders }) }; },
+        }],
+        model: { id: "probe", async generate(request) {
+          context = request.messages.filter(message => message.role === "user").map(message => message.content).join("\n");
+          return { finishReason: "stop", content: "observed", metadata: { providerId: "probe", model: request.model } };
+        } },
+      });
+      try {
+        await handle.runtime.run({ trigger: { type: "user_input", content: "Inspect standing orders" } });
+        assert.match(context, /\[signal:session:reflexes\][\s\S]*3 active\): alarm->inspect, preempted=3, arrival->inspect, change->inspect/);
+        assert.doesNotMatch(context, /preempted=[07]/);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
   it("delivers candidate reminders from learning triage to the main model", async () => {
     await withRuntime(async (input) => {
       const received: string[] = [];

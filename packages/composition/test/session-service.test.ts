@@ -16,6 +16,8 @@ import {
 import type { AdapterHostInput, GameAdapterHost, GameAdapterModule } from "@ludens/composition/adapter-module";
 import type { MemoryPartitionScope } from "@ludens/composition/stores";
 import { createDeploymentStores } from "@ludens/composition/stores";
+import { createFileLearningOpportunityStore } from "@ludens/composition/learning-signals";
+import { createWakeupStore } from "@ludens/composition/wakeups";
 import {
   createProfileStore,
   createSessionSpecStore,
@@ -571,6 +573,65 @@ describe("SessionService", () => {
       assert.equal((await fx.service.agenda(key))[0]?.text, "Inspect the map later");
     });
   }
+
+  for (const enabled of [false, true]) {
+    it(`records a final checklist and its parent project after stage closure with affect enabled=${enabled}`, async (t) => {
+      const fx = await fixture();
+      t.after(() => fx.cleanup());
+      await seedProfile(fx);
+      const key = "session-1";
+      await fx.service.createSession(spec({ affect: { enabled } }));
+      const { coreSessionId: sessionId } = await fx.service.start(key);
+      assert.ok(sessionId);
+      const store = createWorkingContextStore({ persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", key, "workspace"),
+      }) });
+      const parent = await store.create({ sessionId, horizon: "project", summary: "Survey", milestones: ["Verify measurements"] });
+      for (const index of [1, 2, 3]) {
+        const stage = await store.create({ sessionId, horizon: "stage", parentWorkspaceId: parent.workspaceId,
+          summary: `Measurement ${index}`, checklist: ["Record"] });
+        await fx.service.recordRunFinished(key);
+        if (enabled) await fx.service.updateAffect(key, { satisfaction: 0.25 });
+        await store.update({ sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision,
+          lifecycle: "closed", checklistOps: [{ op: "mark_done", id: stage.checklist![0]!.id }], operationId: `close-${index}` });
+        assert.equal(await fx.service.workspace(key), null);
+        await fx.service.recordRunFinished(key);
+        if (enabled) assert.equal((await fx.service.affectStatus(key))?.vector.satisfaction, index < 3 ? 0.5 : 0.3125);
+        const fact = fx.service.drainSignals(key).filter(item => item.source === "goal_progress_facts")
+          .map(item => JSON.parse(item.summary)).find(item => item.fact === "project_milestone_stagnation");
+        assert.equal(fact?.stagesCompletedSinceMilestoneProgress, index === 3 ? 3 : undefined);
+      }
+      assert.deepEqual((await store.get(sessionId, parent.workspaceId))?.milestones, parent.milestones);
+    });
+  }
+
+  it("only counts a future wakeup as waiting during a tool-free run without active execution", async (t) => {
+    const fx = await fixture({ modelFor: () => alternatingWorldStatusModel({ calls: 0 }) });
+    t.after(() => fx.cleanup());
+    await seedProfile(fx);
+    const key = "session-1";
+    await fx.service.createSession(spec({ affect: { enabled: true } }));
+    await fx.service.start(key);
+    const port = await fx.service.driverPort(key);
+    assert.ok(port);
+    const wakeups = createWakeupStore({ dataDir: fx.dataDir });
+    await wakeups.schedule(key, { id: "later", at: fx.now.value + 600_000, scheduledAt: fx.now.value });
+    const status = await port.runtime.getSessionStatus(port.sessionId);
+    for (const [label, running, open, expected] of [
+      ["idle with scheduled wakeup", [], [], 0.501],
+      ["still running", ["exec"], [], 0.499],
+      ["still open", [], ["exec"], 0.499],
+      ["used tools", [], [], 0.5000833333],
+    ] as const) {
+      port.runtime.getSessionStatus = async () => ({ ...status, runningExecutionIds: running, openExecutionIds: open });
+      await fx.service.updateAffect(key, { boredom: 0.5 });
+      fx.now.value += 1_200;
+      if (label === "used tools") await port.runtime.run({ trigger: { type: "user_input", content: "Observe" } });
+      await fx.service.recordRunFinished(key);
+      const affect = await fx.service.affectStatus(key);
+      assert.ok(affect && Math.abs(affect.vector.boredom - expected) < 1e-9, `${label}: ${affect?.vector.boredom}`);
+    }
+  });
 
   async function startAgendaSession(fx: Fixture) {
     let nextCall: NonNullable<ModelResponse["toolCalls"]>[number] | undefined;
@@ -3941,7 +4002,7 @@ describe("SessionService", () => {
     });
   });
 
-  it("preempts an active non-reflex execution when interruptActive is true without cancelling standing executions", async () => {
+  it("counts accepted standing-order preemptions and publishes their evidence to the learning hub", async () => {
     const skill = GRIDWORLD_BASE_SKILLS.find(
       (entry) => entry.skillId === "grid.move_step"
     );
@@ -3972,11 +4033,13 @@ describe("SessionService", () => {
       moveResponse("move-2"),
       stopResponse(),
     ];
+    let modelContext = "";
     await fixture({
       modelFor: () =>
         ({
           id: "fake",
-          async generate(): Promise<ModelResponse> {
+          async generate(request): Promise<ModelResponse> {
+            modelContext = request.messages.filter(m => m.role === "user").map(m => m.content).join("\n");
             return responses.shift() ?? stopResponse();
           },
         }) as ModelProvider,
@@ -4000,11 +4063,11 @@ describe("SessionService", () => {
             eventType: "entity_entered",
             conditions: [],
             skill: skillRef,
-            inputs: { target: "east" },
+            inputs: { target: "west" },
             interruptActive: true,
             createdAt: fx.now.value,
             expiresAt: fx.now.value + 60_000,
-            maxTriggers: 2,
+            maxTriggers: 5,
             cooldownSeconds: 0,
             triggerCount: 0,
           },
@@ -4020,8 +4083,12 @@ describe("SessionService", () => {
 
         let nextPreemptTarget: string | null = "exec-non-reflex-1";
         let activePreemptTarget: string | null = null;
+        let rejectStanding = false;
         const origStart = fx.stores.l4.start.bind(fx.stores.l4);
         fx.stores.l4.start = async (req) => {
+          if (rejectStanding && req.executionId.startsWith(`standing_${port.sessionId}_`)) {
+            return { kind: "rejected", executionId: req.executionId, code: "unavailable", reason: "fixture unavailable" };
+          }
           if (
             !req.executionId.startsWith(`standing_${port.sessionId}_`) &&
             nextPreemptTarget !== null
@@ -4043,31 +4110,28 @@ describe("SessionService", () => {
           };
         };
 
-        const waitForTriggerCount = async (expected: number): Promise<void> => {
+        const triggeredEvents = new Set<string>();
+        fx.service.subscribeSignals("session-1", signal => {
+          if (signal.type === "entity_entered") triggeredEvents.add(signal.id);
+        });
+        const waitForNotice = async (expected: number) => {
           const deadline = Date.now() + 3_000;
           let notices: ReturnType<typeof fx.service.drainSignals> = [];
           while (Date.now() < deadline) {
-            const orders = await reflexStore.list("session-1");
             notices = [...notices, ...fx.service.drainSignals("session-1")];
-            if (
-              orders[0]?.triggerCount === expected &&
-              notices.some((s) =>
-                String(s.summary).includes("standing_order_finished")
-              )
-            ) {
-              return;
-            }
+            const notice = notices.find(s => s.id === `reflex:order-preempt:${expected}`);
+            if (notice && (notice.summary.includes("standing_order_not_started") || notices.some(s => s.summary.includes("standing_order_finished"))))
+              return JSON.parse(notice.summary);
             await new Promise((resolve) => setTimeout(resolve, 10));
           }
-          const orders = await reflexStore.list("session-1");
-          assert.equal(orders[0]?.triggerCount, expected);
+          assert.fail(`Missing standing-order notices for trigger ${expected}: ${JSON.stringify(notices)}`);
         };
 
         // 1. Active non-reflex execution must be cancelled before starting the standing order.
         await port.runtime.run({
           trigger: { type: "user_input", content: "trigger move 1" },
         });
-        await waitForTriggerCount(1);
+        assert.equal((await waitForNotice(1)).preempted, true);
         assert.deepEqual(cancelCalls, [
           {
             executionId: "exec-non-reflex-1",
@@ -4081,8 +4145,44 @@ describe("SessionService", () => {
         await port.runtime.run({
           trigger: { type: "user_input", content: "trigger move 2" },
         });
-        await waitForTriggerCount(2);
+        assert.equal((await waitForNotice(2)).preempted, undefined);
         assert.equal(cancelCalls.length, 1);
+        const learningStore = createFileLearningOpportunityStore({ dataDir: fx.dataDir });
+        for (const trigger of [3, 4]) {
+          activePreemptTarget = null;
+          nextPreemptTarget = `exec-non-reflex-${trigger}`;
+          responses.push(moveResponse(`move-${trigger}`), stopResponse());
+          await port.runtime.run({ trigger: { type: "user_input", content: `trigger move ${trigger}` } });
+          const notice = await waitForNotice(trigger);
+          assert.equal(notice.preemptedCount, trigger - 1);
+          const snapshot = await learningStore.load("session-1");
+          const opportunity = snapshot?.opportunities.find(item => item.kind === "repeated_preemption");
+          if (trigger === 3) {
+            assert.equal(opportunity, undefined, "two accepted preemptions");
+          } else {
+            assert.deepEqual(opportunity?.facts, { eventType: "entity_entered", reflexSkillId: skill.skillId,
+              preemptions: 3, cancelledExecutions: 3, lastOrderId: "order-preempt" });
+            assert.deepEqual(opportunity.relatedSkills, [skillRef]);
+            assert.ok(opportunity.evidenceRefs.some(ref => ref.type === "event" && triggeredEvents.has(ref.eventId)));
+            assert.ok(opportunity.evidenceRefs.some(ref => ref.type === "execution" && ref.executionId === "exec-non-reflex-4"));
+          }
+        }
+        assert.equal((await reflexStore.list("session-1"))[0]?.preemptedCount, 3);
+        await port.runtime.run({ trigger: { type: "user_input", content: "Check standing orders" } });
+        assert.match(modelContext, /\[signal:session:reflexes\][\s\S]*entity_entered->grid\.move_step, preempted=3/);
+
+        activePreemptTarget = null;
+        nextPreemptTarget = "exec-non-reflex-5";
+        rejectStanding = true;
+        responses.push(moveResponse("move-5"), stopResponse());
+        await port.runtime.run({ trigger: { type: "user_input", content: "trigger move 5" } });
+        const rejected = await waitForNotice(5);
+        assert.equal(rejected.fact, "standing_order_not_started");
+        assert.equal(rejected.preempted, undefined);
+        assert.equal(cancelCalls.at(-1)?.executionId, "exec-non-reflex-5");
+        assert.equal((await reflexStore.list("session-1"))[0]?.preemptedCount, 3);
+        const snapshot = await learningStore.load("session-1");
+        assert.equal(snapshot?.opportunities.find(item => item.kind === "repeated_preemption")?.facts.preemptions, 3);
       } finally {
         await fx.cleanup();
       }

@@ -35,7 +35,7 @@ interface Observation {
 export function classifySignalForAffect(signal: GameSignal) {
   const type = signal.type;
   const driverKind =
-    signal.urgency === "critical" && /(?:^|\.)(?:death|died|defeated|fatal)$/i.test(type)
+    (signal.urgency === "critical" || signal.urgency === "high") && /(?:^|\.)(?:death|died|defeated|fatal)$/i.test(type)
       ? "severe_setback"
       : /(?:^|\.)(?:hurt|damage|damaged|injured)$/i.test(type)
         ? "minor_setback"
@@ -74,6 +74,8 @@ export class AffectSessionController {
   private stageStartedAt = 0;
   private lastProgressAt = 0;
   private milestoneDone = 0;
+  private milestoneWorkspaceId?: string;
+  private stagesCompletedSinceMilestoneProgress = 0;
   private reviewClock: AffectReviewClock = {
     lastReviewOnlineMs: 0,
     lastReviewTotalRuns: 0,
@@ -132,6 +134,11 @@ export class AffectSessionController {
     this.stageStartedAt = counter(row.stageStartedAt, "stageStartedAt");
     this.lastProgressAt = counter(row.lastProgressAt, "lastProgressAt");
     this.milestoneDone = counter(row.milestoneDone, "milestoneDone");
+    if (row.milestoneWorkspaceId !== undefined && typeof row.milestoneWorkspaceId !== "string")
+      throw new Error("Invalid affect-state milestoneWorkspaceId");
+    this.milestoneWorkspaceId = row.milestoneWorkspaceId;
+    this.stagesCompletedSinceMilestoneProgress = row.stagesCompletedSinceMilestoneProgress === undefined
+      ? 0 : counter(row.stagesCompletedSinceMilestoneProgress, "stagesCompletedSinceMilestoneProgress");
     this.sequence = counter(row.sequence, "sequence");
     this.lastReviewAt =
       row.lastReviewAt === undefined ? undefined : counter(row.lastReviewAt, "lastReviewAt");
@@ -195,6 +202,8 @@ export class AffectSessionController {
       stageStartedAt: this.stageStartedAt,
       lastProgressAt: this.lastProgressAt,
       milestoneDone: this.milestoneDone,
+      milestoneWorkspaceId: this.milestoneWorkspaceId,
+      stagesCompletedSinceMilestoneProgress: this.stagesCompletedSinceMilestoneProgress,
       sequence: this.sequence,
       lastReviewAt: this.lastReviewAt,
       lastMinorSetbackAt: this.lastMinorSetbackAt,
@@ -302,6 +311,19 @@ export class AffectSessionController {
     const ws = input.workspace?.lifecycle === "open" ? input.workspace : null;
     const previous = this.stage;
     const switched = previous?.workspaceId !== ws?.workspaceId;
+    const milestoneWorkspace = input.parentProject ?? ws;
+    const milestoneDone = milestoneWorkspace?.milestones?.filter(item => item.status === "done").length ?? 0;
+    // Recover the milestone owner from the observed stage when loading a legacy snapshot.
+    const previousWorkspace = switched ? input.previousWorkspace : ws;
+    const previousMilestoneWorkspaceId = this.milestoneWorkspaceId ??
+      (previousWorkspace && previousWorkspace.workspaceId === previous?.workspaceId
+        ? previousWorkspace.parentWorkspaceId ?? previousWorkspace.workspaceId : undefined);
+    const sameProject = milestoneWorkspace !== null && milestoneWorkspace.workspaceId === previousMilestoneWorkspaceId;
+    const progressedMilestoneNow = sameProject && milestoneDone > this.milestoneDone;
+    if (milestoneWorkspace && (!sameProject || progressedMilestoneNow))
+      this.stagesCompletedSinceMilestoneProgress = 0;
+    const hasPendingMilestones = input.parentProject?.milestones?.some(item => item.status !== "done" && item.status !== "dropped");
+    const withoutMilestoneProgress = hasPendingMilestones && sameProject && !progressedMilestoneNow;
     if (switched && previous) {
       const final = [input.previousWorkspace, input.workspace, ...input.suspendedStages].find(
         (entry) => entry?.workspaceId === previous.workspaceId,
@@ -339,32 +361,39 @@ export class AffectSessionController {
           endedAt: at,
         },
       ].slice(-12);
-      this.vector = applyAffectEvent(this.vector, {
-        type: outcome === "completed" ? "stage_completed" : "stage_switched",
-      });
+      if (outcome === "completed") {
+        const countStage = previous.horizon !== "project" && withoutMilestoneProgress;
+        const microStageChurn = countStage && this.stagesCompletedSinceMilestoneProgress >= 2 &&
+          (previous.stageOnlineMs < 180_000 || previous.stageRuns <= 2);
+        this.vector = applyAffectEvent(this.vector, {
+          type: "stage_completed", ...(microStageChurn ? { microStageChurn: true } : {}),
+        });
+        if (countStage) this.stagesCompletedSinceMilestoneProgress += 1;
+      } else {
+        this.vector = applyAffectEvent(this.vector, { type: "stage_switched" });
+      }
       this.stage = undefined;
       this.executions = [];
     }
     if (ws) {
       const checklist = (ws.checklist ?? []).filter((item) => item.status !== "dropped");
       const checklistDone = checklist.filter((item) => item.status === "done").length;
-      const milestones = input.parentProject?.milestones ?? ws.milestones;
-      const milestoneDone = milestones?.filter((item) => item.status === "done").length ?? 0;
       const blockedCount = checklist.filter((item) => item.status === "blocked").length;
       const pendingCount = checklist.length - checklistDone - blockedCount;
       const progress =
         !switched &&
         previous !== undefined &&
         (checklistDone > previous.checklistDone ||
-          milestoneDone > this.milestoneDone ||
+          progressedMilestoneNow ||
           (ws.lastProgressAt ?? 0) > this.lastProgressAt);
       if (progress) {
-        this.vector = applyAffectEvent(this.vector, { type: "checklist_progress" });
-        if (milestoneDone > this.milestoneDone)
-          this.vector = applyAffectEvent(this.vector, { type: "milestone_completed" });
+        const microStageChurn = withoutMilestoneProgress && this.stagesCompletedSinceMilestoneProgress >= 2 &&
+          previous.stageOnlineMs < 180_000 && previous.stageRuns <= 2;
+        this.vector = applyAffectEvent(this.vector, {
+          type: "checklist_progress", ...(microStageChurn ? { microStageChurn: true } : {}),
+        });
       }
       if (switched) this.stageStartedAt = at;
-      this.milestoneDone = milestoneDone;
       this.lastProgressAt = ws.lastProgressAt ?? 0;
       this.stage = {
         workspaceId: ws.workspaceId,
@@ -391,6 +420,12 @@ export class AffectSessionController {
           allBlocked: blockedCount > 0 && !pendingCount,
         });
       }
+    }
+    if (progressedMilestoneNow)
+      this.vector = applyAffectEvent(this.vector, { type: "milestone_completed" });
+    if (milestoneWorkspace) {
+      this.milestoneWorkspaceId = milestoneWorkspace.workspaceId;
+      this.milestoneDone = milestoneDone;
     }
     const assessment = evaluateAffectReview(this.readCognitionState(at, offlineIntervals, pausedIntervals));
     let signal: ContextSignal | undefined;

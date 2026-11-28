@@ -80,6 +80,7 @@ import {
 } from "@ludens/composition/learning-signals";
 import {
   createGenericLearningDetectorRegistrations,
+  type ReflexPreemptionFactData,
   type SetbackDeclaration,
 } from "@ludens/composition/learning-detectors";
 import {
@@ -2136,6 +2137,9 @@ export function createSessionService(
         releaseStandingExecution(activeStandingExecutions, executionId);
       const standingInFlight = (): boolean =>
         standingExecutionInFlight(activeStandingExecutions, clock());
+      const reportLearningError = (error: unknown): void => {
+        options.onLearningError?.(record.sessionKey, error);
+      };
       if (
         reflexStore !== undefined &&
         handle.standingOrderExecutor !== undefined
@@ -2146,10 +2150,11 @@ export function createSessionService(
           store: reflexStore,
           clock,
           isExecutionInFlight: standingInFlight,
-          execute: async (order, triggerIndex, resolvedInputs) => {
+          execute: async (order, triggerIndex, resolvedInputs, signal) => {
             const pendingId = `pending:${order.id}:${triggerIndex}`;
             trackStanding(pendingId);
             let result: StandingOrderExecutionResult;
+            const cancelledIds: string[] = [];
             try {
               if (order.interruptActive === true && handle !== undefined) {
                 const standingPrefix = `standing_${handle.sessionId}_`;
@@ -2174,9 +2179,14 @@ export function createSessionService(
                       requestId: `reflex-preempt:${order.id}:${triggerIndex}:${executionId}:${clock()}`,
                       reason: "preempted_by_agent_standing_order",
                     })
-                    .catch((error: unknown) => {
-                      options.onReflexError?.(record.sessionKey, error);
-                    });
+                    .then(
+                      () => {
+                        cancelledIds.push(executionId);
+                      },
+                      (error: unknown) => {
+                        options.onReflexError?.(record.sessionKey, error);
+                      },
+                    );
                 }
               }
               result = await executor({
@@ -2194,9 +2204,30 @@ export function createSessionService(
             if (result.ok && result.executionId !== undefined) {
               trackStanding(result.executionId);
             }
+            const preempted =
+              result.ok &&
+              result.status !== "rejected" &&
+              cancelledIds.length > 0;
+            if (preempted) {
+              await learning.hub
+                .observe(record.sessionKey, {
+                  source: "session",
+                  at: clock(),
+                  data: {
+                    kind: "reflex_preemption",
+                    orderId: order.id,
+                    eventType: order.eventType,
+                    skill: order.skill,
+                    triggeredEventId: signal.id,
+                    cancelledExecutionIds: cancelledIds,
+                  } satisfies ReflexPreemptionFactData,
+                })
+                .catch(reportLearningError);
+            }
             return result.ok
               ? {
                   kind: "accepted" as const,
+                  ...(preempted ? { preempted: true } : {}),
                   ...(result.executionId === undefined
                     ? {}
                     : { executionId: result.executionId }),
@@ -2252,9 +2283,6 @@ export function createSessionService(
           }
         });
       }
-      const reportLearningError = (error: unknown): void => {
-        options.onLearningError?.(record.sessionKey, error);
-      };
       let recentCompletions: {
         executionId: string;
         completedAt: number;
@@ -3856,48 +3884,43 @@ export function createSessionService(
       });
       const session = live.get(sessionKey);
       if (session !== undefined && observation !== undefined) {
-        const latestOfflineIntervals = observation.offlineIntervals;
+        const { offlineIntervals, pausedIntervals } = observation;
         const hadTools = session.toolActivity.seenInRun;
         session.toolActivity.seenInRun = false;
-        const activeWorkspace = await session.workspaceStore.getActive(session.handle.sessionId).catch(() => undefined);
+        const sid = session.handle.sessionId;
+        const activeWorkspace = await session.workspaceStore.getActive(sid).catch(() => undefined);
         const now = clock();
-        session.goalProgress.recordRun({
-          workspace: activeWorkspace ?? null,
-          hasToolCalls: hadTools,
-          at: now,
-          offlineIntervals: latestOfflineIntervals,
-        });
-        if (session.affectController && activeWorkspace !== undefined) {
-          const { pausedIntervals } = observation;
-          const sid = session.handle.sessionId;
-          const previousId = session.affectController.readCognitionState(now, latestOfflineIntervals, pausedIntervals).stage?.workspaceId;
-          const [openAgendas, suspendedStages, wakeup, previousWorkspace, parentProject] = await Promise.all([
-            session.agendaStore.listOpen(6),
-            resolveSuspendedStages(session.workspaceStore, sid),
-            wakeups.read(sessionKey),
-            previousId && previousId !== activeWorkspace?.workspaceId ? session.workspaceStore.get(sid, previousId) : null,
-            activeWorkspace?.parentWorkspaceId ? session.workspaceStore.get(sid, activeWorkspace.parentWorkspaceId) : null,
-          ]);
-          const review = await session.affectController.recordRun({
-            at: now,
-            workspace: activeWorkspace,
-            previousWorkspace,
-            parentProject,
-            hasToolCalls: hadTools,
-            isWaiting: wakeup !== null && wakeup.at > now,
-            offlineIntervals: latestOfflineIntervals,
-            pausedIntervals,
-            openAgendas,
-            suspendedStages,
-          });
-          if (review) session.signals.push(review);
-        }
-        const progressSignal = session.goalProgress.signal(
-          now,
-          latestOfflineIntervals
-        );
-        if (progressSignal !== undefined) {
-          session.signals.push(progressSignal);
+        const previousId = session.goalProgress.snapshot(now, offlineIntervals)?.workspaceId ??
+          session.affectController?.readCognitionState(now, offlineIntervals, pausedIntervals).stage?.workspaceId;
+        const previousWorkspace = previousId && previousId !== activeWorkspace?.workspaceId
+          ? await session.workspaceStore.get(sid, previousId).catch(() => null) : null;
+        // An unavailable active workspace read can still confirm a closure through the outgoing workspace.
+        if (activeWorkspace !== undefined || (previousWorkspace && previousWorkspace.lifecycle !== "open")) {
+          const parentId = (activeWorkspace ?? previousWorkspace)?.parentWorkspaceId;
+          const parentProject = activeWorkspace?.horizon === "project" ? activeWorkspace
+            : parentId ? await session.workspaceStore.get(sid, parentId).catch(() => null) : null;
+          const run = {
+            at: now, workspace: activeWorkspace ?? null, previousWorkspace, parentProject,
+            hasToolCalls: hadTools, offlineIntervals,
+          };
+          session.goalProgress.recordRun(run);
+          if (session.affectController) {
+            const [openAgendas, suspendedStages, wakeup] = await Promise.all([
+              session.agendaStore.listOpen(6),
+              resolveSuspendedStages(session.workspaceStore, sid),
+              wakeups.read(sessionKey),
+            ]);
+            const scheduledWait = !hadTools && wakeup !== null && wakeup.at > now;
+            const runtimeStatus = scheduledWait ? await session.handle.runtime.getSessionStatus(sid) : undefined;
+            const hasActiveExecution = (runtimeStatus?.runningExecutionIds?.length ?? 0) > 0 ||
+              (runtimeStatus?.openExecutionIds?.length ?? 0) > 0 || session.continuation.inFlight !== null;
+            const review = await session.affectController.recordRun({
+              ...run, pausedIntervals, openAgendas, suspendedStages, isWaiting: scheduledWait && !hasActiveExecution,
+            });
+            if (review) session.signals.push(review);
+          }
+          const progressSignal = session.goalProgress.signal(now, offlineIntervals);
+          if (progressSignal) session.signals.push(progressSignal);
         }
       }
       if (session?.learning !== undefined) {

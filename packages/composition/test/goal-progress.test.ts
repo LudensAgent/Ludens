@@ -273,7 +273,7 @@ describe("createGoalProgressTracker", () => {
       at: 50_000,
     });
     assert.equal(tracker.snapshot(50_000), undefined);
-    assert.equal(tracker.runtimeFacts(50_000), undefined);
+    assert.deepEqual(tracker.runtimeFacts(50_000), { recentUnfinishedSwitches: 1, switchWindowRuns: 30 });
 
     // Explicit reset() clears active tracked state.
     tracker.recordRun({ workspace: wsB, hasToolCalls: true, at: 60_000 });
@@ -454,6 +454,112 @@ describe("createGoalProgressTracker", () => {
     tracker.recordRun({ workspace: stage("ws_g"), hasToolCalls: true, at: 43_000 });
     assert.equal(tracker.runtimeFacts(44_000)?.activeStageRuns, 1);
     assert.equal(tracker.runtimeFacts(44_000)?.recentUnfinishedSwitches, 0);
+  });
+
+  it("counts switches across suspension and allows one urgent exemption per sliding window", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "switches", switchWindowRuns: 5, thrashingSwitchesThreshold: 2 });
+    const a = workspace({ workspaceId: "a" });
+    const urgent = (workspaceId: string) => workspace({ workspaceId, switchKind: "survival_urgent" });
+    const run = (at: number, current: WorkingContext | null, previousWorkspace?: WorkingContext) =>
+      tracker.recordRun({ at, hasToolCalls: true, workspace: current, previousWorkspace });
+    run(1, a);
+    run(2, null, { ...a, lifecycle: "suspended" });
+    tracker.consumeEscalation();
+    run(3, urgent("b"));
+    assert.equal(tracker.snapshot(3)?.recentUnfinishedSwitches, 0, "first urgent switch across a gap");
+    run(4, { ...urgent("b"), lifecycle: "suspended" });
+    run(5, urgent("b"));
+    assert.equal(tracker.snapshot(5)?.recentUnfinishedSwitches, 0, "resuming the same stage");
+    tracker.consumeEscalation();
+    tracker.recordRun({ at: 5, workspace: null, hasToolCalls: false, previousWorkspace: { ...urgent("b"), lifecycle: "suspended" } });
+    assert.equal(tracker.consumeEscalation(), true, "empty workspace planning hint");
+    run(6, urgent("c"));
+    assert.equal(tracker.snapshot(6)?.recentUnfinishedSwitches, 1, "second urgent switch");
+    assert.equal(tracker.consumeEscalation(), false);
+    run(7, urgent("d"));
+    assert.equal(tracker.consumeEscalation(), true);
+    assert.equal(JSON.parse(tracker.signal(7)!.summary).fact, "goal_switching_thrashing");
+    run(8, urgent("e"));
+    assert.equal(tracker.snapshot(8)?.recentUnfinishedSwitches, 2, "exemption becomes available at the window boundary");
+    run(9, null, { ...urgent("e"), lifecycle: "closed",
+      checklist: [{ id: "step", text: "Measure", status: "done", updatedAt: 9 }] });
+    assert.deepEqual(tracker.runtimeFacts(9), { recentUnfinishedSwitches: 2, switchWindowRuns: 5 });
+    run(10, workspace({ workspaceId: "f" }));
+    assert.equal(tracker.snapshot(10)?.recentUnfinishedSwitches, 2, "final checklist closed in the outgoing run");
+    run(11, null);
+    run(12, workspace({ workspaceId: "g" }));
+    assert.equal(tracker.snapshot(12)?.recentUnfinishedSwitches, 1, "ordinary switch after a gap");
+    tracker.reset();
+    assert.equal(tracker.runtimeFacts(12), undefined);
+  });
+
+  it("reports completed stages against their parent milestones across empty runs, with a separate signal cooldown", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "milestones", signalCooldownRuns: 2 });
+    const project = workspace({ workspaceId: "project", horizon: "project", milestones: [
+      { id: "m1", title: "Measure", status: "pending", updatedAt: 0 },
+      { id: "m2", title: "Verify", status: "pending", updatedAt: 0 },
+      { id: "m3", title: "Archived", status: "dropped", updatedAt: 0 },
+    ] });
+    const stage = (id: string) => workspace({ workspaceId: id, parentWorkspaceId: "project" });
+    const closed = (id: string) => workspace({ ...stage(id), lifecycle: "closed",
+      checklist: [{ id: "c", text: "Record", status: "done", updatedAt: 0 }] });
+    const run = (at: number, current: WorkingContext | null, previousWorkspace?: WorkingContext, parentProject = project) =>
+      tracker.recordRun({ at, hasToolCalls: true, workspace: current, previousWorkspace, parentProject });
+    run(1, stage("a"));
+    run(2, null, closed("a"));
+    assert.deepEqual(tracker.runtimeFacts(2), { stagesCompletedSinceMilestoneProgress: 1, pendingProjectMilestones: 2 });
+    tracker.recordRun({ at: 3, workspace: null, hasToolCalls: false });
+    run(4, stage("b"));
+    run(5, stage("c"), closed("b"));
+    assert.equal(tracker.snapshot(5)?.stagesCompletedSinceMilestoneProgress, 2);
+    assert.equal(tracker.signal(5), undefined);
+    run(6, null, closed("c"));
+    const signal = tracker.signal(6);
+    assert.equal(signal?.source, "goal_progress_facts");
+    const facts = JSON.parse(signal!.summary);
+    assert.equal(facts.fact, "project_milestone_stagnation");
+    assert.equal(facts.projectWorkspaceId, "project");
+    assert.equal(facts.stagesCompletedSinceMilestoneProgress, 3);
+    assert.equal(facts.pendingProjectMilestones, 2);
+    assert.equal(tracker.signal(6), undefined, "no duplicate on another read");
+    run(7, stage("d"));
+    assert.equal(tracker.signal(7), undefined, "cooldown survives a stage switch");
+    run(8, stage("e"), closed("d"));
+    assert.equal(JSON.parse(tracker.signal(8)!.summary).stagesCompletedSinceMilestoneProgress, 4);
+
+    const advanced = { ...project, milestones: project.milestones!.map((m, i) => i === 0 ? { ...m, status: "done" as const } : m) };
+    run(9, null, closed("e"), advanced);
+    assert.equal(tracker.runtimeFacts(9), undefined, "milestone progress on closure resets the count");
+    assert.equal(tracker.signal(9), undefined);
+    run(10, stage("f"), undefined, advanced);
+    run(11, stage("g"), closed("f"), advanced);
+    assert.equal(tracker.snapshot(11)?.pendingProjectMilestones, 1);
+    run(12, workspace({ workspaceId: "other-stage", parentWorkspaceId: "other" }), closed("g"), { ...project, workspaceId: "other" });
+    assert.equal(tracker.snapshot(12)?.stagesCompletedSinceMilestoneProgress, undefined, "new parent starts at zero");
+    tracker.reset();
+    assert.equal(tracker.runtimeFacts(12), undefined);
+  });
+
+  it("counts only stage closures with no pending or blocked work while a parent milestone is pending", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "closure-evidence" });
+    const project = workspace({ workspaceId: "project", horizon: "project", milestones: [
+      { id: "m", title: "Verify", status: "pending", updatedAt: 0 },
+    ] });
+    const stage = (workspaceId: string) => workspace({ workspaceId, parentWorkspaceId: "project" });
+    let at = 0;
+    for (const [id, lifecycle, status, pending, count] of [
+      ["still open", "open", "done", true, undefined], ["suspended", "suspended", "done", true, undefined],
+      ["blocked", "closed", "blocked", true, undefined], ["unfinished", "closed", "pending", true, undefined],
+      ["first completed", "closed", "done", true, 1], ["milestone dropped", "closed", "done", false, undefined],
+      ["pending again", "closed", "done", true, 2],
+    ] as const) {
+      const parentProject = pending ? project : { ...project, milestones: project.milestones!.map(m => ({ ...m, status: "dropped" as const })) };
+      const current = stage(id);
+      tracker.recordRun({ at: ++at, workspace: current, parentProject, hasToolCalls: true });
+      tracker.recordRun({ at: ++at, workspace: null, parentProject, hasToolCalls: true,
+        previousWorkspace: { ...current, lifecycle, checklist: [{ id: "step", text: "Measure", status, updatedAt: at }] } });
+      assert.equal(tracker.runtimeFacts(at)?.stagesCompletedSinceMilestoneProgress, count, id);
+    }
   });
 
   it("treats active checklist items as actionable unfinished work (not allBlocked)", () => {
