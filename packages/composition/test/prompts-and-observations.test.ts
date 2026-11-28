@@ -8,18 +8,23 @@ test("spatial blueprint guidance offers direct and delegated planning while pres
   const fast = prompts.systemPrompt({ profile: { mode: "fast" } } as ContextPromptInput);
   const deliberate = prompts.systemPrompt({ profile: { mode: "deliberate" } } as ContextPromptInput);
   assert.equal(fast, deliberate);
+  assert.equal(fast.match(/blueprint__\w+/)?.[0], "blueprint__design", "lead with delegated design");
   for (const [label, pattern] of [
-    ["small optional build", /small multi-cell frame.*you may .*blueprint__plan\(operation:"define"\)/i],
+    ["optional architect", /you may delegate layout geometry and phased build planning to blueprint__design.*architect subagent/i],
+    ["validated design", /validates and saves a multi-material 3D blueprint.*16,384 cells.*properties.*ordered resumable route\.phases/i],
+    ["synchronous handoff", /one synchronous call.*blueprint__plan\(operation:"next_batch"\)/i],
+    ["small optional build", /small single-material frame or patch.*<=128 cells.*you may .*blueprint__plan\(operation:"define"\)/i],
     ["local calculation", /blueprint__plan\(operation:"define"\).*single-call local placement calculator \(no subagent\)/],
     ["compact geometry", /hollow_frame.*box.*cells/],
     ["observed build steps", /observations.*ordered build steps.*visible \{support, face\}.*actorEyePosition/i],
     ["vantage and temporary supports", /needsVantage.*eye heights.*temporarySupportCandidates/],
-    ["optional background architect", /complex layouts.*you may delegate layout geometry and phased build planning to blueprint__design in the background.*architect subagent/i],
     ["resumable targets", /target coordinates.*placed.*remaining.*interrupt/i],
     ["agent autonomy", /You choose goals, methods, trade-offs, and when to continue, pause, or change direction\./],
   ] as const) {
     assert.match(fast, pattern, label);
   }
+  const designGuidance = fast.split("\n").filter((line) => line.includes("blueprint__design"));
+  assert.doesNotMatch(designGuidance.join("\n"), /\bbackground\b/i);
 });
 
 test("parameter reasoning permits precise quantities independently of audience action thoughts", () => {

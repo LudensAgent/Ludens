@@ -129,6 +129,7 @@ import {
 } from "@ludens/core/skill-execution";
 import {
   errorMessage,
+  type ReasoningRequest,
   type RunId,
   type SessionId,
   type ToolCallId,
@@ -357,6 +358,8 @@ export interface CreateSessionRuntimeInput {
    * observe subagent JSON/text outputs. Defaults to `model`.
    */
   readonly blueprintModel?: ModelProvider;
+  /** Overrides architect reasoning. By default the deliberate profile controls enablement with a medium effort floor. */
+  readonly blueprintReasoning?: ReasoningRequest;
   /** Optional durable job store for the asynchronous `skill__author` subagent. */
   readonly skillAuthorStore?: SkillAuthorJobStore;
   /** Optional stable persistence scope key (e.g. sessionKey) for `skill__author`. */
@@ -849,6 +852,18 @@ export function assertAdapterEnvironment(
   }
 }
 
+function resolveBlueprintDesignerReasoning(
+  explicit: ReasoningRequest | undefined,
+  deliberate: ReasoningRequest | undefined
+): ReasoningRequest {
+  if (explicit !== undefined) return explicit;
+  if (deliberate?.enabled === false) return { enabled: false };
+  return {
+    enabled: true,
+    effort: deliberate?.effort === "high" || deliberate?.effort === "max" ? deliberate.effort : "medium",
+  };
+}
+
 export async function createSessionRuntime(
   input: CreateSessionRuntimeInput
 ): Promise<SessionRuntimeHandle> {
@@ -1322,6 +1337,7 @@ export async function createSessionRuntime(
     blueprintDesigner: {
       model: input.blueprintModel ?? input.model,
       modelName: input.profiles.deliberate.model,
+      reasoning: resolveBlueprintDesignerReasoning(input.blueprintReasoning, input.profiles.deliberate.reasoning),
       ...(input.module.blueprintDesign === undefined
         ? {}
         : { domainSpec: input.module.blueprintDesign }),
@@ -1929,7 +1945,12 @@ export async function createSessionRuntime(
       ],
       toolNames: ["blueprint__design", "blueprint__plan"],
       quickGuide:
-        "blueprint__plan is an instant single-call local 3D build-route calculator (no subagent): operation:'define' (hollow_frame, box, or cells) immediately reconciles observed spatial memory and returns readyNow (visible {support, face}), needsVantage eye heights, temporarySupportCandidates, build waves, and placed/remaining materialProgress; next_batch slices reachable work (default 8, max 16), get_phase inspects phases, reconcile/pause/resume track progress across interruptions, and abandon/delete drop a plan. blueprint__design optionally delegates large/complex multi-phase layouts (up to 16,384 cells) to an isolated background architect subagent (inspect via status/list_jobs).",
+        "blueprint__design delegates layout planning for shelters, buildings, irrigated or terraced plots, enclosures, or site clearing/leveling. " +
+        "In one synchronous call an isolated architect subagent uses observed site terrain and game rules to validate and save a multi-material 3D blueprint (up to 16,384 cells, optional properties) and ordered resumable route.phases. " +
+        "status/list_jobs inspect prior or interrupted jobs. " +
+        'blueprint__plan(operation:"next_batch") slices reachable work (default 8, max 16) with visible {support, face} given actorEyePosition, needsVantageSample, and materialProgress. ' +
+        "get_phase inspects phases, reconcile/pause/resume track progress across interruptions, and abandon/delete drop a plan. " +
+        "define calculates ordered local placements for a small frame or patch (<=128 cells, single-material hollow_frame/box or explicit cells, no subagent).",
       documents: [],
     },
     documents: [],

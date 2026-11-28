@@ -24,6 +24,7 @@ import {
   type CognitiveAnalysisResult,
   type L3SpatialEnvironmentIdentity,
 } from "@ludens/core/extensions";
+import type { ModelRequest } from "@ludens/core/protocol";
 import type { ToolCallContext } from "@ludens/core/tools/types.ts";
 import type { EconomicDomainResults } from "@ludens/cognitive-resources/cognition";
 import { SPATIAL_DEFAULT_LIMITS, type SpatialFactsPort } from "@ludens/cognitive-resources/spatial";
@@ -55,7 +56,7 @@ async function withCognition(
     layer: Awaited<ReturnType<typeof createCognitionLayer>>,
     stores: Awaited<ReturnType<typeof createDeploymentStores>>
   ) => Promise<void>,
-  options: Pick<CognitionOptions, "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "offlineSince" | "worldFreshnessPolicy" | "maxLiveWorldPages"> = {},
+  options: Pick<CognitionOptions, "blueprintDesigner" | "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "offlineSince" | "worldFreshnessPolicy" | "maxLiveWorldPages"> = {},
 ): Promise<void> {
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-"));
   const stores = await createDeploymentStores({ dataDir });
@@ -1560,6 +1561,51 @@ describe("createCognitionLayer", () => {
       await host.shutdown();
       await stores.close();
       await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("forwards optional blueprint designer reasoning to the architect model", async () => {
+    for (const [label, reasoning] of [
+      ["explicit effort", { enabled: true, effort: "high" }],
+      ["provider default", undefined],
+    ] as const) {
+      const requests: ModelRequest[] = [];
+      await withCognition(async (layer) => {
+        const design = layer.tools.find((tool) => tool.name === "blueprint__design");
+        assert.ok(design, label);
+        const result = await design.handler({
+          blueprintId: "panel",
+          intent: "Design a panel",
+          siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 0, y: 0, z: 0 } },
+        }, TOOL_CONTEXT);
+        assert.equal(result.status, "completed", `${label}: ${result.content}`);
+      }, {
+        blueprintDesigner: {
+          modelName: "architect",
+          reasoning,
+          model: {
+            id: "test-architect",
+            async generate(request) {
+              requests.push(request);
+              return {
+                finishReason: "stop",
+                content: JSON.stringify({
+                  title: "Panel",
+                  cells: [[0, 0, 0, "panel", "assembly"]],
+                  route: { phases: [{ phaseId: "assembly", title: "Place panel" }] },
+                }),
+                metadata: { providerId: "test-architect", model: request.model },
+              };
+            },
+          },
+        },
+      });
+      assert.equal(requests.length, 1, label);
+      if (reasoning === undefined) {
+        assert.equal(Object.hasOwn(requests[0], "reasoning"), false, label);
+      } else {
+        assert.deepEqual(requests[0].reasoning, reasoning, label);
+      }
     }
   });
 

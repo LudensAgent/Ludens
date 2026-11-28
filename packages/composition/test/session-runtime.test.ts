@@ -415,6 +415,70 @@ describe("createSessionRuntime", () => {
     });
   }
 
+  it("applies deliberate reasoning and explicit overrides to blueprint__design model requests", async () => {
+    const medium = { enabled: true, effort: "medium" } as const;
+    for (const [label, deliberate, blueprintReasoning, expected] of [
+      ["unspecified profile reasoning", undefined, undefined, medium],
+      ["unspecified effort", { enabled: true }, undefined, medium],
+      ["low effort", { enabled: true, effort: "low" }, undefined, medium],
+      ["medium effort", { enabled: true, effort: "medium" }, undefined, medium],
+      ["high effort", { enabled: true, effort: "high" }, undefined, { enabled: true, effort: "high" }],
+      ["max effort", { enabled: true, effort: "max" }, undefined, { enabled: true, effort: "max" }],
+      ["disabled reasoning", { enabled: false }, undefined, { enabled: false }],
+      ["explicit low effort", { enabled: false }, { enabled: true, effort: "low" }, { enabled: true, effort: "low" }],
+      ["explicit disable", { enabled: true, effort: "max" }, { enabled: false }, { enabled: false }],
+    ] as const) {
+      await withRuntime(async (input) => {
+        const requests: ModelRequest["reasoning"][] = [];
+        const fast = input.profiles.fast;
+        const handle = await createSessionRuntime({
+          ...input,
+          profiles: {
+            fast: {
+              ...fast,
+              context: { ...fast.context, budget: { ...fast.context.budget, maxInputTokens: 40_000 } },
+            },
+            deliberate: { ...input.profiles.deliberate, reasoning: deliberate },
+          },
+          model: modelProvider({
+            id: "design-panel",
+            name: "blueprint__design",
+            arguments: {
+              blueprintId: "panel",
+              intent: "Design a panel",
+              siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 0, y: 0, z: 0 } },
+            },
+          }),
+          blueprintReasoning,
+          blueprintModel: {
+            id: "test-architect",
+            async generate(request) {
+              requests.push(request.reasoning);
+              return {
+                finishReason: "stop",
+                content: JSON.stringify({
+                  title: "Panel",
+                  cells: [[0, 0, 0, "panel", "assembly"]],
+                  route: { phases: [{ phaseId: "assembly", title: "Place panel" }] },
+                }),
+                metadata: { providerId: "test-architect", model: request.model },
+              };
+            },
+          },
+        });
+        try {
+          const run = await handle.runtime.run({ trigger: { type: "user_input", content: "Design a panel." } });
+          const transcript = await input.stores.sessionStorage.read((stores) => stores.transcript.read(handle.sessionId));
+          const result = transcript.find(({ message }) => message.toolCallId === "design-panel")?.message;
+          assert.equal(result?.metadata?.toolResultStatus, "completed", `${label}: ${result?.content ?? run.endReason}`);
+          assert.deepEqual(requests, [expected], label);
+        } finally {
+          await handle.close();
+        }
+      });
+    }
+  });
+
   for (const [label, reasoning, expectedEffort] of [
     ["deliberate reasoning is disabled", { enabled: false }, "low"],
     ["deliberate reasoning uses medium effort", { enabled: true, effort: "medium" }, "medium"],
@@ -1280,7 +1344,7 @@ describe("createSessionRuntime", () => {
               systemPrompt = request.messages.find((message) => message.role === "system")?.content ?? "";
               for (const message of request.messages) {
                 if (typeof message.content === "string") {
-                  guides.push(...message.content.split("\n").filter((line) => /^\[(workspace-planning|memory-access)@/.test(line)));
+                  guides.push(...message.content.split("\n").filter((line) => /^\[(workspace-planning|memory-access|spatial-blueprint)@/.test(line)));
                 }
               }
               return {
@@ -1318,9 +1382,17 @@ describe("createSessionRuntime", () => {
         assert.ok(seenByCall[0]!.length <= 48);
         const planning = guides.find((line) => line.startsWith("[workspace-planning@")) ?? "";
         const memory = guides.find((line) => line.startsWith("[memory-access@")) ?? "";
+        const blueprint = guides.find((line) => line.startsWith("[spatial-blueprint@")) ?? "";
         assert.match(planning, /workspace\.needs.*carried.*remembered.*unverified/i);
         assert.match(planning, /anchors.*(?:route.*junction|junction.*route)/i);
         assert.match(memory, /<runtime_context>.*remembered.*unverified/i);
+        assert.match(blueprint, /^\[spatial-blueprint@[^\]]+\] blueprint__design\b/);
+        assert.match(blueprint, /one synchronous call.*observed site terrain.*game rules/i);
+        assert.match(blueprint, /multi-material 3D blueprint.*16,384 cells.*properties.*route\.phases/);
+        assert.match(blueprint, /status.*list_jobs.*interrupted jobs/);
+        assert.match(blueprint, /blueprint__plan.*next_batch.*default 8.*max 16.*\{support, face\}.*needsVantage.*materialProgress/);
+        assert.match(blueprint, /get_phase.*reconcile.*pause.*resume.*abandon.*delete.*define.*<=128 cells.*no subagent/);
+        assert.doesNotMatch(blueprint, /\bbackground\b/i);
         assert.ok(
           seenByCall[0]?.includes("extra__note"),
           `call 1 missing preloaded extra__note in ${seenByCall[0]?.join(",")}`

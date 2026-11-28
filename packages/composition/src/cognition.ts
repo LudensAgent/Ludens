@@ -108,6 +108,7 @@ import { createDirectorySpatialBlueprintStore } from "@ludens/composition/bluepr
 import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
 import type { ContextPorts } from "@ludens/core/context";
 import type { WorkingContextNeed } from "@ludens/core/context-state";
+import type { ReasoningRequest } from "@ludens/core/protocol";
 import type { ModelProvider } from "@ludens/core/providers";
 import type {
   OfflineSinceResolver,
@@ -198,6 +199,7 @@ export interface CognitionOptions {
   readonly blueprintDesigner?: {
     readonly model: ModelProvider;
     readonly modelName: string;
+    readonly reasoning?: ReasoningRequest;
     readonly domainSpec?: BlueprintDesignDomainSpec;
   };
   /** Optional finite page cap override for live object-projection scans. */
@@ -959,6 +961,9 @@ export async function createCognitionLayer(
             jobStore: designJobStore,
             model: options.blueprintDesigner.model,
             modelName: options.blueprintDesigner.modelName,
+            ...(options.blueprintDesigner.reasoning === undefined
+              ? {}
+              : { reasoning: options.blueprintDesigner.reasoning }),
             ...(options.blueprintDesigner.domainSpec === undefined
               ? {}
               : { domainSpec: options.blueprintDesigner.domainSpec }),
