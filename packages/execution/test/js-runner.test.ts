@@ -79,6 +79,120 @@ for (const [label, source, expected] of [
   });
 }
 
+test("invalid JSON output and api.call input diagnostics name the offending property and reason", async () => {
+  const outputCases = [
+    [
+      "undefined optional property",
+      "return { ok: true, block: undefined }",
+      'Expected bounded JSON output: property "block" is undefined (omit optional keys instead of setting undefined)',
+    ],
+    [
+      "undefined root return",
+      "return undefined",
+      "Expected bounded JSON output: root value is undefined",
+    ],
+    [
+      "non-finite number property",
+      "return { score: Number.NaN }",
+      'Expected bounded JSON output: property "score" is non-finite number',
+    ],
+    [
+      "function property",
+      "return { fn: () => 1 }",
+      'Expected bounded JSON output: property "fn" is function',
+    ],
+    [
+      "symbol property",
+      "return { sym: Symbol('s') }",
+      'Expected bounded JSON output: property "sym" is symbol',
+    ],
+    [
+      "empty-string key undefined",
+      "return { '': undefined }",
+      'Expected bounded JSON output: property "" is undefined (omit optional keys instead of setting undefined)',
+    ],
+    [
+      "cyclic output",
+      "const x = {}; x.self = x; return x",
+      "Expected bounded JSON output: cyclic or non-serializable value",
+    ],
+    [
+      "oversize character output",
+      "return 'a'.repeat(33000)",
+      "Expected bounded JSON output: exceeds 32768-character output limit",
+    ],
+    [
+      "throwing getter stays sanitized",
+      "return { get bad() { throw new Error('secret-getter-boom'); } }",
+      "Expected bounded JSON output",
+    ],
+    [
+      "re-entrant toJSON calling api.call cannot corrupt outer output reason",
+      "return { toJSON() { api.call('use', { bad: undefined }); throw new Error('inner'); } }",
+      "Expected bounded JSON output",
+    ],
+  ] as const;
+
+  for (const [label, source, expectedMessage] of outputCases) {
+    const result = await runJsPhase({
+      phase: "code",
+      source,
+      inputs: {},
+      signal: new AbortController().signal,
+      maxDurationMs: 3000,
+      call: async () => ({}),
+    });
+    assert.equal(result.status, "failed", label);
+    assert.equal(result.code, "invalid_output", label);
+    assert.equal(result.message, expectedMessage, label);
+  }
+
+  const inputCases = [
+    [
+      "undefined optional input property",
+      "return await api.call('use', { item: 'bread', inventorySlot: undefined });",
+      'Expected bounded JSON inputs: property "inventorySlot" is undefined (omit optional keys instead of setting undefined)',
+    ],
+    [
+      "oversize input payload",
+      "return await api.call('use', { blob: 'a'.repeat(65000) });",
+      "Expected bounded JSON inputs: exceeds 64512-character input limit",
+    ],
+    [
+      "cyclic input payload",
+      "const c = {}; c.self = c; return await api.call('use', c);",
+      "Expected bounded JSON inputs: cyclic or non-serializable value",
+    ],
+    [
+      "throwing getter in input stays sanitized",
+      "return await api.call('use', { get bad() { throw new Error('secret'); } });",
+      "Expected bounded JSON inputs",
+    ],
+  ] as const;
+
+  for (const [label, source, expectedMessage] of inputCases) {
+    const inputDiag = await runJsPhase({
+      phase: "code",
+      source,
+      inputs: {},
+      signal: new AbortController().signal,
+      maxDurationMs: 3000,
+      call: async () => ({ ok: true }),
+    });
+    assert.equal(inputDiag.status, "completed", label);
+    assert.deepEqual(
+      inputDiag.output,
+      {
+        ok: false,
+        status: "rejected",
+        summary: expectedMessage,
+        error: { code: "invalid_input", message: expectedMessage },
+      },
+      label,
+    );
+  }
+});
+
 test("bounded logs and throttled progress accompany filtered data", async () => {
   const logs: string[] = [];
   const progress: number[] = [];
