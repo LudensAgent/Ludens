@@ -69,6 +69,16 @@ export interface RunFinishedFactData {
   readonly runId: string;
 }
 
+/** Session evidence of active executions cancelled by one standing-order trigger. */
+export interface ReflexPreemptionFactData {
+  readonly kind: "reflex_preemption";
+  readonly orderId: string;
+  readonly eventType: string;
+  readonly skill: SkillRef;
+  readonly triggeredEventId?: string;
+  readonly cancelledExecutionIds: readonly string[];
+}
+
 /** One accepted World change, optionally correlated to an execution. */
 export interface WorldChangeFactData {
   readonly subjectKey: string;
@@ -191,14 +201,14 @@ function pruneBoundedKeys<V>(
   map: Map<string, V>,
   now: number,
   latestAt: (value: V) => number,
-  max = MAX_TRACKED_KEYS
+  windowMs = LEARNING_WINDOW_MS
 ): void {
   for (const [key, value] of map) {
-    if (now - latestAt(value) >= LEARNING_WINDOW_MS) {
+    if (now - latestAt(value) >= windowMs) {
       map.delete(key);
     }
   }
-  while (map.size > max) {
+  while (map.size > MAX_TRACKED_KEYS) {
     let oldestKey: string | undefined;
     let oldest = Number.POSITIVE_INFINITY;
     for (const [key, value] of map) {
@@ -929,6 +939,135 @@ export function createRecurringFailureDetector(): LearningDetector {
   };
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isReflexPreemption(data: unknown): data is ReflexPreemptionFactData {
+  return (
+    isRecord(data) && data.kind === "reflex_preemption" &&
+    isNonEmptyString(data.orderId) && isNonEmptyString(data.eventType) &&
+    isSkillRef(data.skill) &&
+    (data.triggeredEventId === undefined || isNonEmptyString(data.triggeredEventId)) &&
+    Array.isArray(data.cancelledExecutionIds) && data.cancelledExecutionIds.length > 0 &&
+    Array.from(data.cancelledExecutionIds).every(isNonEmptyString)
+  );
+}
+
+type PreemptionEvidence = Extract<EvidenceRef, { type: "execution" | "event" }>;
+interface PreemptionWindow {
+  readonly eventType: string;
+  readonly skill: SkillRef;
+  readonly counts: readonly { readonly at: number; readonly starts: number; readonly cancelled: number }[];
+  readonly evidenceRefs: readonly PreemptionEvidence[];
+}
+
+function isIntegerAtLeast(value: unknown, minimum: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= minimum;
+}
+
+/** Counts confirmed preemptions for each event type and pinned skill in online time. */
+export function createRepeatedPreemptionDetector(
+  { windowMs = 15 * 60_000 }: { readonly windowMs?: number } = {}
+): LearningDetector {
+  if (!isIntegerAtLeast(windowMs, 1)) {
+    throw new RangeError("preemption windowMs must be a positive safe integer");
+  }
+  let entries = new Map<string, PreemptionWindow>();
+  const keyOf = (eventType: string, skill: SkillRef) => `preemption:${eventType}:${skillKeyOf(skill)}`;
+  return {
+    id: "repeated-preemption",
+    subscribes: ["session"],
+    onFact({ source, data }, context) {
+      if (source !== "session" || !isReflexPreemption(data)) return [];
+      const { onlineAt } = context;
+      const key = keyOf(data.eventType, data.skill);
+      const existing = entries.get(key);
+      const cancelled = [...new Set(data.cancelledExecutionIds)];
+      const counts = existing?.counts.filter(sample => onlineAt - sample.at < windowMs) ?? [];
+      // One counter per observed millisecond keeps burst totals exact within the bounded window.
+      const sameTime = counts.at(-1)?.at === onlineAt ? counts.pop() : undefined;
+      counts.push({
+        at: onlineAt,
+        starts: (sameTime?.starts ?? 0) + 1,
+        cancelled: (sameTime?.cancelled ?? 0) + cancelled.length,
+      });
+      const evidenceRefs: PreemptionEvidence[] = [
+        ...(data.triggeredEventId === undefined ? [] : [{ type: "event" as const, eventId: data.triggeredEventId }]),
+        ...cancelled.slice(-3).reverse().map(executionId => ({ type: "execution" as const, executionId })),
+        ...(existing?.evidenceRefs ?? []),
+      ].slice(0, 3);
+      entries.set(key, { eventType: data.eventType, skill: data.skill, counts, evidenceRefs });
+      pruneBoundedKeys(entries, onlineAt, entry => entry.counts.at(-1)!.at, windowMs);
+      const preemptions = counts.reduce((sum, sample) => sum + sample.starts, 0);
+      if (preemptions < 3) return [];
+      return [{
+        kind: "repeated_preemption",
+        key,
+        severity: "notable",
+        facts: {
+          eventType: factText(data.eventType),
+          reflexSkillId: factText(data.skill.skillId),
+          preemptions,
+          cancelledExecutions: counts.reduce((sum, sample) => sum + sample.cancelled, 0),
+          lastOrderId: factText(data.orderId),
+        },
+        evidenceRefs,
+        relatedSkills: [data.skill],
+        observedAt: observedAt(context),
+        source: "generic_detector",
+      }];
+    },
+    snapshot() {
+      return { entries: structuredClone([...entries.values()]) };
+    },
+    restore(value) {
+      if (!isRecord(value) || !Array.isArray(value.entries)) throw new Error("preemption state is invalid");
+      const restored = new Map<string, PreemptionWindow>();
+      for (const entry of value.entries.slice(-MAX_TRACKED_KEYS)) {
+        if (
+          !isRecord(entry) || !isNonEmptyString(entry.eventType) || !isSkillRef(entry.skill) ||
+          !Array.isArray(entry.counts) || entry.counts.length === 0 ||
+          !Array.isArray(entry.evidenceRefs) || entry.evidenceRefs.length === 0 || entry.evidenceRefs.length > 3
+        ) {
+          throw new Error("preemption entry is invalid");
+        }
+        let lastAt = -1;
+        const counts = Array.from(entry.counts.slice(-windowMs), (sample: unknown) => {
+          if (
+            !isRecord(sample) || !isIntegerAtLeast(sample.at, lastAt + 1) ||
+            !isIntegerAtLeast(sample.starts, 1) || !isIntegerAtLeast(sample.cancelled, sample.starts)
+          ) {
+            throw new Error("preemption counts are invalid");
+          }
+          lastAt = sample.at;
+          return { at: sample.at, starts: sample.starts, cancelled: sample.cancelled };
+        });
+        const evidenceRefs = Array.from(entry.evidenceRefs, (ref: unknown): PreemptionEvidence => {
+          if (isRecord(ref)) {
+            if (ref.type === "execution" && isNonEmptyString(ref.executionId)) {
+              return { type: "execution", executionId: ref.executionId };
+            }
+            if (ref.type === "event" && isNonEmptyString(ref.eventId)) {
+              return { type: "event", eventId: ref.eventId };
+            }
+          }
+          throw new Error("preemption evidence is invalid");
+        });
+        const key = keyOf(entry.eventType, entry.skill);
+        if (restored.has(key)) throw new Error("duplicate preemption entry");
+        restored.set(key, {
+          eventType: entry.eventType,
+          skill: entry.skill,
+          counts: counts.filter(sample => lastAt - sample.at < windowMs),
+          evidenceRefs,
+        });
+      }
+      entries = restored;
+    },
+  };
+}
+
 interface RevertedEntry {
   readonly values: {
     readonly value: unknown;
@@ -1435,6 +1574,10 @@ export function createGenericLearningDetectorRegistrations(
     {
       id: "recurring-failure",
       create: () => createRecurringFailureDetector(),
+    },
+    {
+      id: "repeated-preemption",
+      create: () => createRepeatedPreemptionDetector(),
     },
     ...(options.worldCapable === true
       ? [

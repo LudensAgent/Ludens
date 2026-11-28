@@ -5,14 +5,17 @@ import {
   createEffectRevertedDetector,
   createGenericLearningDetectorRegistrations,
   createRecurringFailureDetector,
+  createRepeatedPreemptionDetector,
   createRepeatedSuccessSequenceDetector,
   createSetbackDetector,
   createSkillThrashDetector,
   LEARNING_WINDOW_MS,
+  MAX_TRACKED_KEYS,
   type ExecutionFactData,
   type ExecutionPerformer,
   type ExecutionStatus,
   type GameEventFactData,
+  type ReflexPreemptionFactData,
   type SetbackDeclaration,
   type WorldChangeFactData,
 } from "@ludens/composition/learning-detectors";
@@ -66,6 +69,17 @@ function executionFact(
 
 function sessionFact(at: number, runId: string): LearningFact {
   return { source: "session", at, data: { kind: "run_finished", runId } };
+}
+
+function preemption(
+  detector: LearningDetector, onlineAt: number, overrides: Partial<ReflexPreemptionFactData> = {},
+  wallAt = START + onlineAt
+) {
+  const data: ReflexPreemptionFactData = {
+    kind: "reflex_preemption", orderId: "order-a", eventType: "state.changed", skill: REF_A,
+    cancelledExecutionIds: [`exec-${onlineAt}`], ...overrides,
+  };
+  return detector.onFact({ source: "session", at: wallAt, data }, { ...context(onlineAt), wallAt });
 }
 
 function worldFact(at: number, data: WorldChangeFactData): LearningFact {
@@ -620,6 +634,129 @@ describe("learning detectors", () => {
       failure(second, { executionId: "e3", at: 2 * MINUTE }).length,
       1
     );
+  });
+
+  it("reports confirmed interruptions for the same event and pinned skill across orders in one session", () => {
+    const registration = createGenericLearningDetectorRegistrations().find(entry => entry.id === "repeated-preemption");
+    assert.ok(registration);
+    const detector = registration.create("s");
+    assert.deepEqual(detector.subscribes, ["session"]);
+    assert.deepEqual(preemption(detector, 0, { cancelledExecutionIds: ["first", "second"] }), []);
+    assert.deepEqual(preemption(detector, 1, { eventType: "state.other" }), []);
+    assert.deepEqual(preemption(detector, 2, { skill: { ...REF_A, contentHash: "updated" } }), []);
+    assert.deepEqual(preemption(registration.create("another"), 3), []);
+    assert.deepEqual(preemption(detector, 4), []);
+    const wallAt = START + 24 * 60 * MINUTE;
+    assert.deepEqual(preemption(detector, 5, {
+      orderId: "order-b", triggeredEventId: "latest-event", cancelledExecutionIds: ["latest"],
+    }, wallAt), [{
+      kind: "repeated_preemption", key: "preemption:state.changed:n/a@1#ha", severity: "notable",
+      facts: { eventType: "state.changed", reflexSkillId: "a", preemptions: 3, cancelledExecutions: 4, lastOrderId: "order-b" },
+      evidenceRefs: [
+        { type: "event", eventId: "latest-event" }, { type: "execution", executionId: "latest" },
+        { type: "execution", executionId: "exec-4" },
+      ],
+      relatedSkills: [REF_A], source: "generic_detector", observedAt: "2026-11-21T00:00:00.000Z",
+    }]);
+    assert.deepEqual(preemption(detector, 15 * MINUTE + 4, {}, wallAt + 15 * MINUTE), [],
+      "the second interruption is exactly one window old");
+  });
+
+  it("restores the online window, cancellation totals and newest evidence across a burst", () => {
+    const original = createRepeatedPreemptionDetector({ windowMs: 100 });
+    preemption(original, 0, { cancelledExecutionIds: ["old"] });
+    for (let index = 1; index <= 70; index++) {
+      preemption(original, 10, { cancelledExecutionIds: [`a${index}`, `b${index}`] });
+    }
+    const restored = createRepeatedPreemptionDetector({ windowMs: 100 });
+    restored.restore!(JSON.parse(JSON.stringify(original.snapshot!())));
+    const [signal] = preemption(restored, 100, { cancelledExecutionIds: ["latest", "latest"] });
+    assert.deepEqual(signal?.facts, {
+      eventType: "state.changed", reflexSkillId: "a", preemptions: 71, cancelledExecutions: 141, lastOrderId: "order-a",
+    });
+    assert.deepEqual(signal.evidenceRefs, [
+      { type: "execution", executionId: "latest" }, { type: "execution", executionId: "b70" },
+      { type: "execution", executionId: "a70" },
+    ]);
+    assert.deepEqual(preemption(restored, 110), [], "all 70 simultaneous interruptions expire together");
+  });
+
+  it("ignores unrelated and malformed preemption facts without advancing the window", () => {
+    const detector = createRepeatedPreemptionDetector();
+    const valid = {
+      kind: "reflex_preemption", orderId: "order-a", eventType: "state.changed", skill: REF_A, cancelledExecutionIds: ["c"],
+    };
+    preemption(detector, 0);
+    preemption(detector, 1);
+    assert.deepEqual(detector.onFact({ source: "execution", at: 2, data: valid }, context(2)), []);
+    for (const [label, data] of [
+      ["non-record", null], ["other session fact", { kind: "run_finished", runId: "r" }],
+      ["empty order", { ...valid, orderId: "" }], ["missing event type", { ...valid, eventType: null }],
+      ["unversioned skill", { ...valid, skill: { skillId: "a" } }],
+      ["empty event id", { ...valid, triggeredEventId: "" }],
+      ["missing cancellations", { ...valid, cancelledExecutionIds: undefined }],
+      ["zero cancellations", { ...valid, cancelledExecutionIds: [] }],
+      ["absent execution id", { ...valid, cancelledExecutionIds: Array<string>(1) }],
+      ["invalid execution id", { ...valid, cancelledExecutionIds: ["c", 1] }],
+    ] as const) {
+      assert.deepEqual(detector.onFact({ source: "session", at: 2, data }, context(2)), [], label);
+    }
+    const [signal] = preemption(detector, 3, { triggeredEventId: "event", cancelledExecutionIds: ["a", "b", "c", "d"] });
+    assert.equal(signal.facts.preemptions, 3);
+    assert.equal(signal.facts.cancelledExecutions, 6);
+    assert.deepEqual(signal.evidenceRefs, [
+      { type: "event", eventId: "event" }, { type: "execution", executionId: "d" }, { type: "execution", executionId: "c" },
+    ]);
+  });
+
+  it("evicts the least recently observed preemption keys at capacity and expires keys on online time", () => {
+    const detector = createRepeatedPreemptionDetector();
+    preemption(detector, 0, { eventType: "oldest" });
+    preemption(detector, 1, { eventType: "retained" });
+    for (let index = 0; index < MAX_TRACKED_KEYS - 2; index++) {
+      preemption(detector, index + 2, { eventType: `new-${index}` });
+    }
+    const fullAt = MAX_TRACKED_KEYS;
+    preemption(detector, fullAt, { eventType: "retained" });
+    preemption(detector, fullAt + 1, { eventType: "extra" });
+    assert.equal(preemption(detector, fullAt + 2, { eventType: "retained" })[0]?.facts.preemptions, 3);
+    assert.deepEqual(preemption(detector, fullAt + 3, { eventType: "oldest" }), []);
+    assert.deepEqual(preemption(detector, fullAt + 4, { eventType: "oldest" }), [], "oldest history was evicted");
+    preemption(detector, 15 * MINUTE + fullAt + 4);
+    assert.equal((detector.snapshot!() as { entries: unknown[] }).entries.length, 1);
+  });
+
+  it("rejects corrupt preemption snapshots without replacing valid history", () => {
+    const detector = createRepeatedPreemptionDetector();
+    const counts = [{ at: 0, starts: 1, cancelled: 1 }];
+    const entry = { eventType: "state.changed", skill: REF_A, counts, evidenceRefs: [{ type: "event", eventId: "e" }, { type: "execution", executionId: "c" }] };
+    detector.restore!({ entries: [entry] });
+    for (const [label, snapshot] of [
+      ["missing snapshot", null], ["missing entries", {}], ["invalid entry", { entries: [null] }],
+      ["repeated key", { entries: [entry, entry] }],
+      ...Object.entries({
+        "missing event type": { eventType: "" }, "invalid skill": { skill: { skillId: "a" } },
+        "missing counts": { counts: null }, "empty window": { counts: [] }, "malformed sample": { counts: [null] },
+        "absent sample": { counts: Array<unknown>(1) },
+        "negative online time": { counts: [{ ...counts[0], at: -1 }] },
+        "unordered samples": { counts: [...counts, ...counts] },
+        "invalid preemptions": { counts: [{ ...counts[0], starts: 0.5 }] },
+        "fewer cancellations than preemptions": { counts: [{ at: 0, starts: 2, cancelled: 1 }] },
+        "missing evidence": { evidenceRefs: null }, "empty evidence": { evidenceRefs: [] },
+        "absent evidence ref": { evidenceRefs: Array<unknown>(1) },
+        "too many refs": { evidenceRefs: [...entry.evidenceRefs, ...entry.evidenceRefs] },
+        "malformed ref": { evidenceRefs: [null] }, "wrong ref type": { evidenceRefs: [{ type: "world_revision", revision: "r" }] },
+        "empty execution ref": { evidenceRefs: [{ type: "execution", executionId: "" }] },
+        "empty event ref": { evidenceRefs: [{ type: "event", eventId: "" }] },
+      }).map(([label, change]) => [label, { entries: [{ ...entry, ...change }] }] as const),
+    ] as const) {
+      assert.throws(() => detector.restore!(snapshot), /preemption/, label);
+    }
+    assert.deepEqual(preemption(detector, 1), []);
+    assert.equal(preemption(detector, 2)[0]?.facts.preemptions, 3);
+    for (const windowMs of [0, 0.5, Number.POSITIVE_INFINITY]) {
+      assert.throws(() => createRepeatedPreemptionDetector({ windowMs }), /windowMs/);
+    }
   });
 
   it("emits effect_reverted starting with the third execution-correlated revert", () => {
@@ -1664,7 +1801,7 @@ describe("learning detectors", () => {
     const registrations = createGenericLearningDetectorRegistrations();
     assert.deepEqual(
       registrations.map((entry) => entry.id),
-      ["repeated-success-sequence", "recurring-failure", "skill-thrash"]
+      ["repeated-success-sequence", "recurring-failure", "repeated-preemption", "skill-thrash"]
     );
     const withWorld = createGenericLearningDetectorRegistrations({
       worldCapable: true,
@@ -1674,6 +1811,7 @@ describe("learning detectors", () => {
       [
         "repeated-success-sequence",
         "recurring-failure",
+        "repeated-preemption",
         "effect-reverted",
         "skill-thrash",
       ]
@@ -1689,6 +1827,7 @@ describe("learning detectors", () => {
       [
         "repeated-success-sequence",
         "recurring-failure",
+        "repeated-preemption",
         "effect-reverted",
         "skill-thrash",
         "setback",

@@ -6,6 +6,7 @@ import type { ContextSignal } from "@ludens/core/context";
 import { createSkillAuthorSubagent } from "@ludens/core/skill-management";
 import type { ModelProvider } from "@ludens/core/providers";
 import { validateGameSignal } from "@ludens/core/events";
+import { createGenericLearningDetectorRegistrations } from "@ludens/composition/learning-detectors";
 
 import {
   createInMemoryLearningOpportunityStore,
@@ -502,6 +503,45 @@ it("enforces triage permission, guard, and model failure paths", { timeout: 5_00
   }
 });
 
+it("triages a preemption opportunity with the observed costs and matching skill references", async (t) => {
+  const hub = createHub();
+  createGenericLearningDetectorRegistrations().forEach(registration => hub.registerDetector(registration));
+  const skill = { namespace: "test", skillId: "respond", version: "1", contentHash: "response-v1" };
+  for (const id of ["a", "b", "c"]) {
+    await hub.observe("session-1", { source: "session", at: START, data: {
+      kind: "reflex_preemption", eventType: "state.changed", orderId: "standing", skill, cancelledExecutionIds: [id],
+    } });
+  }
+  const [deliverable] = await hub.drainPassive("session-1", START);
+  const { opportunities } = toolsFor(hub);
+  let finish!: (status: string) => void;
+  let fail!: (error: unknown) => void;
+  const finished = new Promise<string>((resolve, reject) => { finish = resolve; fail = reject; });
+  const triage = createLearningTriageSubagent({
+    sessionId: "ses_1", modelName: "test", hasActiveAuthorJob: () => false,
+    learningOpportunitiesTool: opportunities, capabilityListTool: { ...opportunities, name: "capability__list" },
+    skillAuthorTool: {
+      ...opportunities, name: "skill__author",
+      listDerivedSkillCoverage: async () => [{ ref: { ...skill, skillId: "record" }, status: "active", dependencies: [skill] }],
+      handler: async () => assert.fail("A preemption report started an authoring job"),
+    },
+    model: { id: "test", async generate(request) {
+      assert.deepEqual(request.tools.map(tool => tool.name), ["learning__opportunities", "capability__list", "skill__author"]);
+      assert.match(request.messages[0]!.content!, /repeated_preemption/);
+      const [opportunity] = JSON.parse(request.messages[1]!.content!).opportunities;
+      assert.equal(opportunity.kind, "repeated_preemption");
+      assert.equal(opportunity.facts.cancelledExecutions, 3);
+      assert.match(opportunity.matchingDerivedSkill, /active derived skill test\/record@1/);
+      return { finishReason: "stop", metadata: { providerId: "test", model: "test" } };
+    } },
+    onRunFinished: ({ status }) => finish(status), onError: fail,
+  });
+  t.after(() => triage.dispose());
+  assert.ok(triage.trigger([deliverable.opportunity]));
+  assert.equal(await finished, "completed");
+  assert.equal((await hub.get("session-1", deliverable.opportunity.opportunityId))?.status, "delivered");
+});
+
 it("surfaces matching validated and active skills without scheduling or executing a skill; explicit intent still starts", async (t) => {
   const hub = createHub();
   const { opportunities } = toolsFor(hub);
@@ -857,6 +897,14 @@ describe("learning tools and delivery", () => {
     assertFactOnly(seqSignal!.summary);
 
     const [example] = delivered;
+    for (const matchingDerivedSkill of [undefined, "active derived skill"]) {
+      const [notice] = learningContextSignals([{
+        ...example!, opportunity: { ...example!.opportunity, kind: "repeated_preemption" }, matchingDerivedSkill,
+      }], () => START);
+      assert.equal(notice.summary.split(" | ").at(-1),
+        "Options: inspect (learning__opportunities read) / reflex__list / reflex__clear / skill__author / skill__manage");
+      assertFactOnly(notice.summary);
+    }
     for (const kind of [
       "setback", "recurring_failure", "skill_thrash", "skill_underperforming",
       "effect_reverted", "agent_flagged",

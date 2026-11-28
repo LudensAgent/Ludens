@@ -18,6 +18,7 @@ import {
   validateConditions,
   validateOrderInputs,
   type StandingOrder,
+  type StandingOrderTriggerNotice,
 } from "@ludens/composition/reflex";
 
 const SKILL = {
@@ -131,6 +132,11 @@ describe("reflex store", () => {
         { ...order(), id: "" },
         { ...order(), eventType: "" },
         { ...order(), triggerCount: -1 },
+        { ...order(), preemptedCount: -1 },
+        { ...order(), preemptedCount: 0.5 },
+        { ...order(), preemptedCount: Number.MAX_SAFE_INTEGER + 1 },
+        { ...order(), preemptedCount: "1" },
+        { ...order(), lastPreemptedAt: "now" },
         { ...order(), rejectedCount: -1 },
         { ...order(), expiryNotifiedAt: "now" },
         { ...order(), createdAt: "now" },
@@ -565,6 +571,80 @@ describe("reflex tools and engine", () => {
       assert.equal(stored.triggerCount, 1);
       assert.equal(stored.lastTriggeredAt, now);
       assert.equal(await store.list("session-1").then((x) => x.length), 1);
+    });
+  });
+
+  it("lists confirmed preemptions per order and reports their cumulative count on each preempting start", async () => {
+    await withDir(async (dataDir) => {
+      const store = createReflexStore({ dataDir });
+      const sessionDir = join(dataDir, "sessions", "s");
+      await mkdir(sessionDir, { recursive: true });
+      await writeFile(join(sessionDir, "reflex.json"), JSON.stringify([
+        order({ interruptActive: true, cooldownSeconds: 0, maxTriggers: 10 }),
+        order({ id: "other", eventType: "other-event", triggerCount: 2, maxTriggers: 4 }),
+      ]));
+      const [, , list] = createReflexTools({ store: createReflexStore({ dataDir }), sessionKey: "s" });
+      const notices: StandingOrderTriggerNotice[] = [];
+      const cases = [
+        { label: "idle start", at: 2_000, result: { kind: "accepted" }, triggers: 1, preemptions: 0, lastPreemptedAt: undefined, confirmed: false },
+        { label: "confirmed interruption", at: 3_000, result: { kind: "accepted", preempted: true }, triggers: 2, preemptions: 1, lastPreemptedAt: 3_000, confirmed: true },
+        { label: "rejected start", at: 4_000, result: { kind: "accepted", status: "rejected", preempted: true }, triggers: 2, preemptions: 1, lastPreemptedAt: 3_000, confirmed: false },
+        { label: "uninterrupted start", at: 5_000, result: { kind: "accepted", preempted: false }, triggers: 3, preemptions: 1, lastPreemptedAt: 3_000, confirmed: false },
+        { label: "second interruption", at: 6_000, result: { kind: "accepted", preempted: true }, triggers: 4, preemptions: 2, lastPreemptedAt: 6_000, confirmed: true },
+      ] as const;
+      let now = 2_000;
+      const engine = createReflexEngine({
+        sessionKey: "s", store, clock: () => now,
+        execute: async (_order, index, _inputs, sig) => {
+          assert.equal(sig.id, cases[index - 1]!.label);
+          return cases[index - 1]!.result;
+        },
+        onNotice: notice => notices.push(notice),
+      });
+      for (const { label, at, triggers, preemptions, lastPreemptedAt, confirmed } of cases) {
+        now = at;
+        await engine.handleSignal(signal({ id: label }));
+        const [listed, other] = JSON.parse((await list.handler({}, {} as never)).content).orders as StandingOrder[];
+        assert.equal(listed.triggerCount, triggers, label);
+        assert.equal(listed.preemptedCount, preemptions, label);
+        assert.equal(listed.lastPreemptedAt, lastPreemptedAt, label);
+        assert.equal(other.preemptedCount, 0, label);
+        assert.equal(other.lastPreemptedAt, undefined, label);
+        const notice = notices.at(-1)!;
+        const summary = JSON.parse(notice.summary);
+        if (confirmed) {
+          assert.equal(notice.outcome, "started", label);
+          assert.deepEqual([notice.preempted, notice.preemptedCount], [true, preemptions], label);
+          assert.deepEqual([summary.preempted, summary.preemptedCount], [true, preemptions], label);
+        } else {
+          assert.notEqual(notice.preempted, true, label);
+          assert.notEqual(summary.preempted, true, label);
+        }
+      }
+    });
+  });
+
+  it("reports a confirmed interruption if the Agent clears the order during dispatch", async () => {
+    await withDir(async dataDir => {
+      const store = createReflexStore({ dataDir });
+      const [, clear] = createReflexTools({ store, sessionKey: "s" });
+      const notices: StandingOrderTriggerNotice[] = [];
+      const engine = createReflexEngine({
+        sessionKey: "s", store, clock: () => 2_000,
+        async execute(current) {
+          await clear.handler({ orderId: current.id }, {} as never);
+          return { kind: "accepted", preempted: true };
+        },
+        onNotice: notice => notices.push(notice),
+      });
+      for (const [id, prior, expected] of [["legacy", undefined, 1], ["counted", 2, 3]] as const) {
+        await store.create("s", order({ id, interruptActive: true, triggerCount: prior ?? 0, maxTriggers: 5, preemptedCount: prior }), "agent_tool");
+        await engine.handleSignal(signal({ id }));
+        const notice = notices.at(-1)!;
+        assert.equal(notice.preemptedCount, expected, id);
+        assert.equal(JSON.parse(notice.summary).preemptedCount, expected, id);
+        assert.deepEqual(await store.list("s"), [], id);
+      }
     });
   });
 
