@@ -373,6 +373,33 @@ test("a stalled model times out or disconnects on shutdown even if it ignores it
   }
 });
 
+test("non-finite worker deadlines use the default timeout", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const maxDurationMs of [NaN, Infinity, -Infinity]) {
+    const entered = deferred<AbortSignal | undefined>();
+    const designer = makeDesigner({
+      store: createInMemorySpatialBlueprintStore(), modelName: "test", maxDurationMs,
+      model: {
+        id: "stalled",
+        generate(_request, signal) { entered.resolve(signal); return new Promise<ModelResponse>(() => {}); },
+      },
+    });
+    try {
+      await startDesign(designer.tool, panelRequest);
+      const signal = await entered.promise;
+      t.mock.timers.tick(179_999);
+      assert.equal(signal?.aborted, false, String(maxDurationMs));
+      t.mock.timers.tick(1);
+      assert.equal(signal?.aborted, true, String(maxDurationMs));
+      const { job } = await designer.completed;
+      assert.equal(job.errorCode, "design_timeout");
+      assert.match(job.errorMessage ?? "", /180000ms/);
+    } finally {
+      await designer.dispose();
+    }
+  }
+});
+
 test("shutdown drains in-flight admission and its terminal write without starting generation", async () => {
   const jobs = createInMemoryBlueprintDesignJobStore();
   const writingInitial = deferred<void>();
@@ -621,6 +648,28 @@ test("the architect's compact example saves a multi-material layout with clear s
       `${phase.phaseId} needs clear standing space and headroom`
     );
   }
+  const roof = saved.route.phases.find(phase => phase.cells.some(cell => cell.x === 14 && cell.y === 74 && cell.z === 24));
+  const cleanup = saved.route.phases.at(-1)!;
+  assert.ok(roof && cleanup.dependsOn?.includes(roof.phaseId), "final cleanup must depend on the roof");
+  const supportSites = [
+    { x: 9, y: 72, z: 24 }, { x: 19, y: 72, z: 24 }, // Exterior west and east.
+    { x: 14, y: 72, z: 19 }, { x: 14, y: 72, z: 29 }, // Exterior north and south.
+    { x: 17, y: 72, z: 24 }, // Interior access beside the upper-layer vantage.
+  ];
+  for (const { x, y, z } of supportSites) {
+    assert.ok(cleanup.cells.some(cell => cell.x === x && cell.y === y && cell.z === z), `cleanup at (${x},${y},${z})`);
+  }
+  const [plan] = createBlueprintTools({ store });
+  for (const [material, expected] of [["temporary_support", 5], ["empty", 0]] as const) {
+    const result = await plan!.handler({
+      operation: "reconcile", blueprintId: "example",
+      observed: supportSites.map(site => ({ ...site, actual: material })),
+      maxItems: 5,
+    }, makeContext());
+    assert.equal(result.status, "completed", result.content);
+    assert.equal(JSON.parse(result.content).counts.misplaced, expected, material);
+    assert.equal((await store.get("example"))?.progress?.misplacedCells, expected, material);
+  }
 });
 
 test("blueprint__design invokes isolated subagent with domainPrompt, repairs domain errors once, and saves resumable route", async () => {
@@ -630,6 +679,7 @@ test("blueprint__design invokes isolated subagent with domainPrompt, repairs dom
     domainId: "test.voxel-3d",
     representation: "voxel-3d",
     designPrompt: "RULE: Every plot cell must include at least one water source cell.",
+    nonSupportingLabels: ["leaves", "grass"],
     validateDesign: ({ cells }) => {
       const hasWater = cells.some((c) => c.expect === "water");
       if (!hasWater) {
@@ -708,6 +758,10 @@ test("blueprint__design invokes isolated subagent with domainPrompt, repairs dom
     { x: 1, y: 70, z: 0, status: "observed", actual: "dirt", empty: false },
     { x: 0, y: 71, z: 0, status: "observed", actual: "empty", empty: true },
     { x: 1, y: 71, z: 0, status: "observed", actual: "empty", empty: true },
+    { x: 2, y: 71, z: 0, status: "observed", actual: "leaves", empty: false },
+    { x: 2, y: 69, z: 0, status: "observed", actual: "grass", empty: false },
+    { x: 2, y: 68, z: 0, status: "observed", actual: "clay", empty: false },
+    { x: 20, y: 67, z: 0, status: "observed", actual: "rock", empty: false },
   ];
   const { provider, requests } = fakeModel([firstBadDesign, secondValidDesign]);
 
@@ -727,7 +781,7 @@ test("blueprint__design invokes isolated subagent with domainPrompt, repairs dom
     {
       blueprintId: "farm_1",
       intent: "Design a tiny hydrated plot",
-      siteBounds: { min: { x: 0, y: 70, z: 0 }, max: { x: 2, y: 71, z: 1 } },
+      siteBounds: { min: { x: 0, y: 70, z: 0 }, max: { x: 18, y: 71, z: 20 } },
       availableMaterials: ["water_bucket", "hoe"],
       constraints: ["compact"],
       actorPosition: { x: 0.5, y: 71, z: 1 },
@@ -740,7 +794,17 @@ test("blueprint__design invokes isolated subagent with domainPrompt, repairs dom
   assert.equal(job.status, "completed", job.errorMessage);
   assert.equal(requests.length, 2, "expected 1 initial attempt + 1 repair attempt");
   assert.match(requests[0]!.messages[0]!.content ?? "", /RULE: Every plot cell/);
-  assert.match(requests[0]!.messages[1]!.content ?? "", /Observed materials: dirt:2/);
+  const system = requests[0]!.messages[0]!.content ?? "";
+  assert.match(system, /perimeter.*route\.warnings/i);
+  assert.match(system, /p1_clear_level.*backfill.*foundation.*floor.*threshold.*observed solid ground/i);
+  assert.match(system, /upper layers or roofs.*temporary step-up supports.*final cleanup phase.*dependsOn/i);
+  assert.match(system, /expect: "empty".*1-cell exterior perimeter collar.*siteBounds.*interior.*access.*misplaced/i);
+  const terrain = requests[0]!.messages[1]!.content ?? "";
+  assert.match(terrain, /Observed materials: dirt:2/);
+  assert.match(terrain, /Depressions \/ pits below ground y=70 .*\(2,68,0:clay\)/);
+  assert.match(terrain, /Clearable cover \/ non-supporting cells: .*leaves/);
+  assert.match(terrain, /Observed perimeter apron .*\(20,67,0:rock\)/);
+  assert.match(terrain, /z=20: \?(?: \?){18}$/m);
   assert.match(requests[0]!.messages[1]!.content ?? "", /Actor position: \(0.5,71.0,1.0\)/);
   assert.match(requests[1]!.messages.at(-1)!.content ?? "", /missing_water/);
   assert.equal(changedCalls, 1);

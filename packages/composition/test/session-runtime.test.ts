@@ -52,7 +52,7 @@ import {
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
 } from "@ludens/core/reasoning";
-import type { L3SpatialEnvironmentIdentity } from "@ludens/core/extensions";
+import type { BlueprintDesignJobRecord, L3SpatialEnvironmentIdentity } from "@ludens/core/extensions";
 import {
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
@@ -249,6 +249,29 @@ async function registerMoveStep(stores: CreateSessionRuntimeInput["stores"]) {
   return ref;
 }
 
+const panelDesign = JSON.stringify({
+  title: "Panel", cells: [[0, 0, 0, "panel", "assembly"]],
+  route: { phases: [{ phaseId: "assembly", title: "Place panel" }] },
+});
+
+function panelDesignSession(input: CreateSessionRuntimeInput) {
+  const fast = input.profiles.fast;
+  return {
+    ...input,
+    profiles: {
+      ...input.profiles,
+      fast: { ...fast, context: { ...fast.context, budget: { ...fast.context.budget, maxInputTokens: 40_000 } } },
+    },
+    model: modelProvider({
+      id: "design-panel", name: "blueprint__design",
+      arguments: {
+        blueprintId: "panel", intent: "Design a panel",
+        siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 0, y: 0, z: 0 } },
+      },
+    }),
+  };
+}
+
 describe("createSessionRuntime", () => {
   it("allows one length retry per Run and persists only complete replies", async () => {
     await withRuntime(async (input) => {
@@ -415,66 +438,180 @@ describe("createSessionRuntime", () => {
     });
   }
 
-  it("applies deliberate reasoning and explicit overrides to blueprint__design model requests", async () => {
-    const medium = { enabled: true, effort: "medium" } as const;
+  it("defaults the background architect to low reasoning and honors explicit overrides", async () => {
+    const low = { enabled: true, effort: "low" } as const;
     for (const [label, deliberate, blueprintReasoning, expected] of [
-      ["unspecified profile reasoning", undefined, undefined, medium],
-      ["unspecified effort", { enabled: true }, undefined, medium],
-      ["low effort", { enabled: true, effort: "low" }, undefined, medium],
-      ["medium effort", { enabled: true, effort: "medium" }, undefined, medium],
-      ["high effort", { enabled: true, effort: "high" }, undefined, { enabled: true, effort: "high" }],
-      ["max effort", { enabled: true, effort: "max" }, undefined, { enabled: true, effort: "max" }],
+      ["unspecified profile reasoning", undefined, undefined, low],
+      ["unspecified effort", { enabled: true }, undefined, low],
+      ["low effort", low, undefined, low],
+      ["medium effort", { enabled: true, effort: "medium" }, undefined, low],
+      ["high effort", { enabled: true, effort: "high" }, undefined, low],
+      ["max effort", { enabled: true, effort: "max" }, undefined, low],
       ["disabled reasoning", { enabled: false }, undefined, { enabled: false }],
-      ["explicit low effort", { enabled: false }, { enabled: true, effort: "low" }, { enabled: true, effort: "low" }],
+      ["explicit low effort", { enabled: false }, low, low],
+      ["explicit high effort", low, { enabled: true, effort: "high" }, { enabled: true, effort: "high" }],
       ["explicit disable", { enabled: true, effort: "max" }, { enabled: false }, { enabled: false }],
     ] as const) {
       await withRuntime(async (input) => {
         const requests: ModelRequest["reasoning"][] = [];
-        const fast = input.profiles.fast;
+        const jobs = new EventEmitter();
+        const session = panelDesignSession(input);
         const handle = await createSessionRuntime({
-          ...input,
+          ...session,
           profiles: {
-            fast: {
-              ...fast,
-              context: { ...fast.context, budget: { ...fast.context.budget, maxInputTokens: 40_000 } },
-            },
+            ...session.profiles,
             deliberate: { ...input.profiles.deliberate, reasoning: deliberate },
           },
-          model: modelProvider({
-            id: "design-panel",
-            name: "blueprint__design",
-            arguments: {
-              blueprintId: "panel",
-              intent: "Design a panel",
-              siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 0, y: 0, z: 0 } },
-            },
-          }),
           blueprintReasoning,
+          onBlueprintDesignCompleted: job => jobs.emit("completed", job),
           blueprintModel: {
             id: "test-architect",
             async generate(request) {
               requests.push(request.reasoning);
               return {
                 finishReason: "stop",
-                content: JSON.stringify({
-                  title: "Panel",
-                  cells: [[0, 0, 0, "panel", "assembly"]],
-                  route: { phases: [{ phaseId: "assembly", title: "Place panel" }] },
-                }),
+                content: panelDesign,
                 metadata: { providerId: "test-architect", model: request.model },
               };
             },
           },
         });
         try {
-          const run = await handle.runtime.run({ trigger: { type: "user_input", content: "Design a panel." } });
+          const [[job], run] = await Promise.all([
+            once(jobs, "completed", { signal: AbortSignal.timeout(5_000) }),
+            handle.runtime.run({ trigger: { type: "user_input", content: "Design a panel." } }),
+          ]);
           const transcript = await input.stores.sessionStorage.read((stores) => stores.transcript.read(handle.sessionId));
           const result = transcript.find(({ message }) => message.toolCallId === "design-panel")?.message;
           assert.equal(result?.metadata?.toolResultStatus, "completed", `${label}: ${result?.content ?? run.endReason}`);
+          assert.equal(job.status, "completed", `${label}: ${job.errorMessage}`);
           assert.deepEqual(requests, [expected], label);
         } finally {
           await handle.close();
         }
+      });
+    }
+  });
+
+  for (const [outcome, error, errorCode] of [
+    ["completed", undefined, undefined],
+    ["failed", `Invalid design: ${"long detail ".repeat(75)}`, "subagent_exception"],
+    ["disconnected", "Connection closed", "provider_disconnected"],
+  ] as const) {
+    it(`finishes the calling turn while blueprint design is running and wakes the session when ${outcome}`, async () => {
+      await withRuntime(async (input) => {
+        const events = new EventEmitter();
+        const release = once(events, "release");
+        const notifications: BlueprintDesignJobRecord[] = [];
+        const handle = await createSessionRuntime({
+          ...panelDesignSession(input),
+          blueprintModel: {
+            id: "gated-architect",
+            async generate(request) {
+              await release;
+              if (error) throw new Error(error);
+              return {
+                finishReason: "stop",
+                content: panelDesign,
+                metadata: { providerId: "gated-architect", model: request.model },
+              };
+            },
+          },
+          onBlueprintDesignCompleted(job) {
+            notifications.push(job);
+            if (outcome === "disconnected") return Promise.reject(new Error("Async observer failed"));
+            throw new Error("External observer failed");
+          },
+        });
+        const transcript = () => input.stores.sessionStorage.read(stores => stores.transcript.read(handle.sessionId));
+        const unsubscribe = handle.observer.subscribe(event => {
+          if (event.kind === "wakeup_run_finished") events.emit("woke");
+        });
+        try {
+          const run = await handle.runtime.run({ trigger: { type: "user_input", content: "Design a panel." } });
+          assert.equal(run.status, "completed", run.endReason);
+          const launch = (await transcript()).find(entry => entry.message.toolCallId === "design-panel")?.message;
+          assert.equal(launch?.metadata?.toolResultStatus, "completed", launch?.content);
+          const { jobId, status, designed } = JSON.parse(launch!.content!);
+          assert.equal(status, "running");
+          assert.equal(designed, false);
+          assert.equal(notifications.length, 0);
+          const wakeup = once(events, "woke", { signal: AbortSignal.timeout(5_000) });
+          events.emit("release");
+          await wakeup;
+          assert.deepEqual(notifications.map(job => [job.jobId, job.status]), [[jobId, outcome]]);
+          const observations = (await transcript()).filter(({ message }) => message.metadata?.source === "event");
+          assert.equal(observations.length, 1);
+          const notice = observations[0]!.message;
+          assert.deepEqual(notice.metadata?.contextRefs, [`blueprint_design:${jobId}:1`]);
+          assert.equal(notice.metadata?.sessionId, handle.sessionId);
+          assert.match(notice.content!, /source: composition:blueprint_design \| game: gridworld \| category: cognition/);
+          const eventType = outcome === "completed" ? "completed" : "failed";
+          assert.ok(notice.content!.includes(`type: ludens.blueprint_design.${eventType} | urgency: normal`));
+          const summary = notice.content!.split("\n").find(line => line.startsWith("summary: "))!.slice(9).split(" | payload=")[0]!;
+          assert.ok(summary.length <= 500, summary);
+          assert.ok(summary.includes(jobId) && summary.includes("panel"), summary);
+          if (outcome === "completed") {
+            assert.match(summary, /rev=1.*cells=1.*phases=1.*nextPhase=assembly/);
+            assert.match(summary, /Blueprint saved; call blueprint__plan\(\{ operation: "next_batch", blueprintId \}\)/);
+          } else {
+            assert.ok(summary.includes(`status=${outcome}`) && summary.includes(`errorCode=${errorCode}`), summary);
+            assert.match(summary, /stage=generating/);
+            assert.ok(summary.includes(error!.slice(0, 16)), summary);
+            assert.match(summary, /blueprint__design\(\{ operation: "status", jobId \}\).*before retrying/);
+          }
+          assert.equal(handle.observer.history().filter(event => event.kind === "wakeup_run_accepted").length, 1);
+        } finally {
+          events.emit("release");
+          unsubscribe();
+          await handle.close();
+        }
+      });
+    });
+  }
+
+  it("aborts in-flight designs on cancellation or close and suppresses wakeups for both", async () => {
+    for (const operation of ["cancel", "close"] as const) {
+      await withRuntime(async (input) => {
+        const session = panelDesignSession(input);
+        const events = new EventEmitter();
+        const release = once(events, "release");
+        const terminal: string[] = [];
+        let mind = session.model;
+        let workerSignal: AbortSignal | undefined;
+        const handle = await createSessionRuntime({
+          ...session,
+          model: { id: mind.id, generate: (request, signal) => mind.generate(request, signal) },
+          blueprintModel: {
+            id: "stalled",
+            async generate(request, signal) {
+              workerSignal = signal;
+              events.emit("started");
+              await release;
+              return { finishReason: "stop", content: panelDesign, metadata: { providerId: "stalled", model: request.model } };
+            },
+          },
+          onBlueprintDesignCompleted: job => terminal.push(job.status),
+        });
+        try {
+          await Promise.all([
+            once(events, "started", { signal: AbortSignal.timeout(5_000) }),
+            handle.runtime.run({ trigger: { type: "user_input", content: "Design a panel." } }),
+          ]);
+          assert.equal(workerSignal?.aborted, false, operation);
+          if (operation === "cancel") {
+            mind = modelProvider({ id: "cancel-panel", name: "blueprint__design", arguments: { operation, blueprintId: "panel" } });
+            await handle.runtime.run({ trigger: { type: "user_input", content: "Cancel that design." } });
+            assert.deepEqual(terminal, ["cancelled"]);
+            assert.equal(await handle.runtime.getPendingEventCount(handle.sessionId), 0);
+          }
+        } finally {
+          await handle.close();
+          events.emit("release");
+        }
+        assert.equal(workerSignal?.aborted, true, operation);
+        assert.deepEqual(terminal, operation === "close" ? [] : ["cancelled"]);
+        assert.equal(handle.observer.history().some(event => event.kind === "wakeup_run_accepted"), false, operation);
       });
     }
   });
@@ -1415,12 +1552,15 @@ describe("createSessionRuntime", () => {
         assert.match(planning, /anchors.*(?:route.*junction|junction.*route)/i);
         assert.match(memory, /<runtime_context>.*remembered.*unverified/i);
         assert.match(blueprint, /^\[spatial-blueprint@[^\]]+\] blueprint__design\b/);
-        assert.match(blueprint, /one synchronous call.*observed site terrain.*game rules/i);
+        assert.match(blueprint, /background without blocking ongoing actions.*notif\w*.*automatically.*completion/i);
+        assert.match(blueprint, /observed site terrain.*game rules/i);
+        assert.match(blueprint, /1[–-]2 cell margin.*pit depth.*siteBounds.*foundations.*doorways/i);
         assert.match(blueprint, /multi-material 3D blueprint.*16,384 cells.*properties.*route\.phases/);
         assert.match(blueprint, /status.*list_jobs.*interrupted jobs/);
         assert.match(blueprint, /blueprint__plan.*next_batch.*default 8.*max 16.*\{support, face\}.*needsVantage.*materialProgress/);
+        assert.match(blueprint, /temporary step-up supports or pillars.*remove them all in a final cleanup pass.*blueprint__plan\(operation:"reconcile"\).*misplacedCells: 0.*before finishing/i);
         assert.match(blueprint, /get_phase.*reconcile.*pause.*resume.*abandon.*delete.*define.*<=128 cells.*no subagent/);
-        assert.doesNotMatch(blueprint, /\bbackground\b/i);
+        assert.doesNotMatch(blueprint, /synchronous call/i);
         assert.ok(
           seenByCall[0]?.includes("extra__note"),
           `call 1 missing preloaded extra__note in ${seenByCall[0]?.join(",")}`

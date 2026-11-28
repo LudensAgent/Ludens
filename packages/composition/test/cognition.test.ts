@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1570,19 +1571,28 @@ describe("createCognitionLayer", () => {
       ["provider default", undefined],
     ] as const) {
       const requests: ModelRequest[] = [];
+      const events = new EventEmitter();
       await withCognition(async (layer) => {
         const design = layer.tools.find((tool) => tool.name === "blueprint__design");
         assert.ok(design, label);
+        const completed = once(events, "completed", { signal: AbortSignal.timeout(5_000) });
         const result = await design.handler({
           blueprintId: "panel",
           intent: "Design a panel",
           siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 0, y: 0, z: 0 } },
         }, TOOL_CONTEXT);
         assert.equal(result.status, "completed", `${label}: ${result.content}`);
+        const [job, blueprint] = await completed;
+        assert.equal(job.status, "completed", job.errorMessage);
+        assert.equal(blueprint.blueprintId, "panel");
+        await layer.disposeBlueprintDesigner();
+        const closed = await design.handler({ operation: "list_jobs" }, TOOL_CONTEXT);
+        assert.equal(closed.metadata?.errorCode, "unavailable");
       }, {
         blueprintDesigner: {
           modelName: "architect",
           reasoning,
+          onJobCompleted: (job, blueprint) => events.emit("completed", job, blueprint),
           model: {
             id: "test-architect",
             async generate(request) {
@@ -1606,6 +1616,39 @@ describe("createCognitionLayer", () => {
       } else {
         assert.deepEqual(requests[0].reasoning, reasoning, label);
       }
+    }
+  });
+
+  it("drains a stalled blueprint worker on disposal or its configured deadline", async () => {
+    for (const operation of ["dispose", "timeout"] as const) {
+      const events = new EventEmitter();
+      await withCognition(async (layer) => {
+        const design = layer.tools.find(tool => tool.name === "blueprint__design")!;
+        const started = once(events, "generating", { signal: AbortSignal.timeout(5_000) });
+        const terminal = operation === "timeout" ? once(events, "terminal", { signal: AbortSignal.timeout(5_000) }) : undefined;
+        const result = await design.handler({
+          blueprintId: "stalled", intent: "Design a panel",
+          siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 0, y: 0, z: 0 } },
+        }, TOOL_CONTEXT);
+        assert.equal(JSON.parse(result.content).status, "running");
+        const [signal] = await started;
+        if (terminal) await terminal;
+        await layer.disposeBlueprintDesigner();
+        assert.equal(signal.aborted, true, operation);
+        const [job] = layer.readBlueprintDesignJobs();
+        assert.equal(job?.errorCode, operation === "dispose" ? "runtime_disconnected" : "design_timeout");
+        assert.deepEqual(layer.readActiveBlueprints(), []);
+      }, {
+        blueprintDesigner: {
+          modelName: "architect",
+          maxDurationMs: operation === "timeout" ? 100 : undefined,
+          onJobCompleted: () => events.emit("terminal"),
+          model: {
+            id: "stalled",
+            generate(_request, signal) { events.emit("generating", signal); return new Promise(() => {}); },
+          },
+        },
+      });
     }
   });
 
@@ -1706,6 +1749,7 @@ describe("createCognitionLayer", () => {
     let dimension = "overworld";
     const seenEpochs: string[] = [];
     const seenSpaces: string[] = [];
+    const windows: { min: readonly number[]; max: readonly number[] }[] = [];
     const makeIdentity = (epoch: string, spaceId: string) => ({
       scope: {
         worldId: WORLD.worldId,
@@ -1779,6 +1823,9 @@ describe("createCognitionLayer", () => {
         async readWindow(query) {
           seenEpochs.push(query.scope.sourceEpoch);
           seenSpaces.push(query.scope.spaceId);
+          if (query.target.kind === "metric-window" && query.target.bounds.kind === "bounds-3d") {
+            windows.push(query.target.bounds);
+          }
           return {
             snapshot: {
               scope: query.scope,
@@ -1910,6 +1957,8 @@ describe("createCognitionLayer", () => {
         TOOL_CONTEXT
       );
       assert.equal(firstReconcile.status, "completed", firstReconcile.content);
+      assert.deepEqual(windows.at(-1)?.min, [-2, -3, -2]);
+      assert.deepEqual(windows.at(-1)?.max, [2, 1, 2]);
       assert.deepEqual(seenEpochs, ["epoch-1", "epoch-1"]);
       await checkQuery("overworld", "epoch-1", 0);
 
@@ -1930,6 +1979,7 @@ describe("createCognitionLayer", () => {
       const thirdReconcile = await planTool.handler({ operation: "reconcile", blueprintId: "bp-epoch" }, TOOL_CONTEXT);
       assert.equal(thirdReconcile.status, "completed", thirdReconcile.content);
       assert.equal(seenSpaces.at(-1), "the_nether");
+      await layer.disposeBlueprintDesigner();
     } finally {
       await baseHost.shutdown();
       await stores.close();

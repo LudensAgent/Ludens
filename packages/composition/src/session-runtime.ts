@@ -110,9 +110,11 @@ import {
   isDocumentHandle,
   isSkillHandle,
   WORLD_STATUS_TOOL_NAME,
+  type BlueprintDesignJobRecord,
   type L3SpatialEnvironmentIdentity,
   type OfflineSinceResolver,
   type ResourceBinding,
+  type SpatialBlueprintRecord,
   type ToolHandleStore,
 } from "@ludens/core/extensions";
 import {
@@ -137,7 +139,7 @@ import {
 } from "@ludens/core/protocol";
 import { REFLEX_TOOL_NAMES } from "@ludens/composition/reflex";
 import { SCHEDULE_WAKEUP_TOOL_NAME } from "@ludens/composition/wakeups";
-import type { GameSignal, WakeupRateLimitOptions } from "@ludens/core/events";
+import { validateGameSignal, type GameSignal, type WakeupRateLimitOptions } from "@ludens/core/events";
 import type {
   ActivationOutcome,
   PackageActivationInput,
@@ -358,8 +360,10 @@ export interface CreateSessionRuntimeInput {
    * observe subagent JSON/text outputs. Defaults to `model`.
    */
   readonly blueprintModel?: ModelProvider;
-  /** Overrides architect reasoning. By default the deliberate profile controls enablement with a medium effort floor. */
+  /** Overrides the architect's low reasoning effort or the deliberate profile's explicit disablement. */
   readonly blueprintReasoning?: ReasoningRequest;
+  /** Receives a persisted terminal job and its blueprint on success. Shutdown suppresses delivery. */
+  readonly onBlueprintDesignCompleted?: (record: BlueprintDesignJobRecord, blueprint?: SpatialBlueprintRecord) => void;
   /** Optional durable job store for the asynchronous `skill__author` subagent. */
   readonly skillAuthorStore?: SkillAuthorJobStore;
   /** Optional stable persistence scope key (e.g. sessionKey) for `skill__author`. */
@@ -858,10 +862,7 @@ function resolveBlueprintDesignerReasoning(
 ): ReasoningRequest {
   if (explicit !== undefined) return explicit;
   if (deliberate?.enabled === false) return { enabled: false };
-  return {
-    enabled: true,
-    effort: deliberate?.effort === "high" || deliberate?.effort === "max" ? deliberate.effort : "medium",
-  };
+  return { enabled: true, effort: "low" };
 }
 
 export async function createSessionRuntime(
@@ -1021,6 +1022,8 @@ export async function createSessionRuntime(
   let stopObservations: (() => void) | undefined;
   let stopExecution: (() => void) | undefined;
   let disposeSkillAuthor: (() => Promise<void>) | undefined;
+  let disposeBlueprintDesigner: (() => Promise<void>) | undefined;
+  const blueprintDesignListeners = new Set<(signal: GameSignal) => void>();
   let runtime: MindRuntimeInst | undefined;
   const activeExecMeta = new Map<
     string,
@@ -1275,6 +1278,18 @@ export async function createSessionRuntime(
     rebuildInstalledSkillResolver();
   }
   let activeSessionIdForTail: SessionId | undefined;
+  let blueprintDesignSequence = 0;
+  const blueprintDesignEvents = {
+    source: {
+      id: "composition:blueprint_design",
+      capabilities: { sourceEpoch: "1", supportsReplay: false },
+      async subscribe(listener) {
+        blueprintDesignListeners.add(listener);
+        return () => { blueprintDesignListeners.delete(listener); };
+      },
+    },
+    normalizer: { normalize: validateGameSignal },
+  } satisfies MindRuntimeSessionEventSource;
   const workspaceStore =
     input.contextState?.enabled === false
       ? undefined
@@ -1341,9 +1356,56 @@ export async function createSessionRuntime(
       ...(input.module.blueprintDesign === undefined
         ? {}
         : { domainSpec: input.module.blueprintDesign }),
+      onJobCompleted(job, blueprint) {
+        try {
+          void Promise.resolve(input.onBlueprintDesignCompleted?.(job, blueprint)).catch(() => undefined);
+        } catch {
+          // An external observer cannot suppress the session's terminal notification.
+        }
+        const completed = job.status === "completed";
+        if (activeSessionIdForTail === undefined || (!completed && job.status !== "failed" && job.status !== "disconnected")) {
+          return;
+        }
+        const blueprintRevision = blueprint?.revision ?? job.blueprintRevision ?? (completed ? 1 : null);
+        const totalCells = blueprint?.cells.length ?? 0;
+        const phaseCount = blueprint?.route?.phases.length ?? 0;
+        const currentPhaseId = blueprint?.progress?.currentPhaseId ?? blueprint?.route?.phases[0]?.phaseId ?? "none";
+        const errorCode = job.errorCode ?? (completed ? null : "unknown");
+        const errorMessage = job.errorMessage?.slice(0, 240) ?? null;
+        const identity = `job=${job.jobId} blueprint=${job.blueprintId}`;
+        const details = completed
+          ? `${identity} rev=${blueprintRevision} cells=${totalCells} phases=${phaseCount} nextPhase=${currentPhaseId}`
+          : `${identity} status=${job.status} stage=${job.stage} errorCode=${errorCode}${errorMessage ? ` ${errorMessage}` : ""}`;
+        const hint = completed
+          ? 'Blueprint saved; call blueprint__plan({ operation: "next_batch", blueprintId }) to inspect/execute reachable phase steps.'
+          : 'Inspect via blueprint__design({ operation: "status", jobId }) before retrying with adjusted siteBounds/constraints.';
+        const seq = ++blueprintDesignSequence;
+        const signal: GameSignal = {
+          id: `blueprint_design:${job.jobId}:${seq}`,
+          sessionId: activeSessionIdForTail,
+          gameId: environmentFacts.gameId,
+          source: blueprintDesignEvents.source.id,
+          category: "cognition",
+          type: completed ? "ludens.blueprint_design.completed" : "ludens.blueprint_design.failed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+          timestamp: clock(),
+          sourceEpoch: blueprintDesignEvents.source.capabilities.sourceEpoch,
+          sourceEventId: String(seq),
+          sequence: seq,
+          summary: `${details.slice(0, 498 - hint.length)}. ${hint}`,
+          payload: {
+            jobId: job.jobId, blueprintId: job.blueprintId, status: job.status, stage: job.stage,
+            blueprintRevision, totalCells, phaseCount, currentPhaseId, errorCode, errorMessage,
+            warnings: (job.warnings ?? []).slice(0, 8).map(warning => warning.slice(0, 160)),
+          },
+        };
+        for (const listener of blueprintDesignListeners) listener(signal);
+      },
     },
     clock,
   });
+  disposeBlueprintDesigner = cognition.disposeBlueprintDesigner;
 
   const rawExecutionPort = createSkillExecutionPort({
     runtime: input.stores.l4,
@@ -1927,7 +1989,7 @@ export async function createSessionRuntime(
       version: "1.0.0",
       title: "Spatial blueprint planning",
       description:
-        "Design, build, resume, and maintain multi-cell 3D spatial layouts (level pads/platforms, terraced or irrigated plots, enclosures, paths, structures, and frames): invoke blueprint__design to generate a validated 3D blueprint and ordered construction route via an isolated architect subagent, and use blueprint__plan to define, auto-reconcile against observed spatial memory, pause/resume across interruptions, or abandon.",
+        "Design 3D pads, terraces, irrigated plots, enclosures, paths, structures and frames. blueprint__design runs in the background without blocking ongoing actions and notifies you automatically on completion. Include a 1–2 cell margin and pit depth in siteBounds for grading near foundations or doorways. blueprint__plan defines layouts, reconciles observations, and tracks resumable construction.",
       tags: [
         "blueprint",
         "design",
@@ -1946,9 +2008,11 @@ export async function createSessionRuntime(
       toolNames: ["blueprint__design", "blueprint__plan"],
       quickGuide:
         "blueprint__design delegates layout planning for shelters, buildings, irrigated or terraced plots, enclosures, or site clearing/leveling. " +
-        "In one synchronous call an isolated architect subagent uses observed site terrain and game rules to validate and save a multi-material 3D blueprint (up to 16,384 cells, optional properties) and ordered resumable route.phases. " +
+        "The architect runs in the background without blocking ongoing actions and notifies you automatically on completion. It uses observed site terrain and game rules to validate and save a multi-material 3D blueprint (up to 16,384 cells, optional properties) and ordered resumable route.phases. " +
+        "Include a 1–2 cell margin and the observed pit depth in siteBounds to level mounds, clear obstructions or backfill depressions around foundations and doorways. " +
         "status/list_jobs inspect prior or interrupted jobs. " +
         'blueprint__plan(operation:"next_batch") slices reachable work (default 8, max 16) with visible {support, face} given actorEyePosition, needsVantageSample, and materialProgress. ' +
+        'If you place temporary step-up supports or pillars for upper layers, remove them all in a final cleanup pass. Re-observe their cells and verify blueprint__plan(operation:"reconcile") reports counts.misplaced = 0 (misplacedCells: 0 in saved progress) before finishing. ' +
         "get_phase inspects phases, reconcile/pause/resume track progress across interruptions, and abandon/delete drop a plan. " +
         "define calculates ordered local placements for a small frame or patch (<=128 cells, single-material hollow_frame/box or explicit cells, no subagent).",
       documents: [],
@@ -2480,6 +2544,7 @@ export async function createSessionRuntime(
             ? {}
             : { onSignal: input.onSignal }),
         })(context),
+        blueprintDesignEvents,
         ...(input.additionalSources?.(context) ?? []),
       ],
       wakeupDelivery: input.stores.wakeupDelivery,
@@ -3244,6 +3309,8 @@ export async function createSessionRuntime(
       },
       ...(restored === undefined ? {} : { restore: restored }),
       async close(closeOptions?: { readonly timeoutMs?: number }) {
+        blueprintDesignListeners.clear();
+        await cognition.disposeBlueprintDesigner();
         await skills.skillAuthor?.dispose();
         stopObservations?.();
         try {
@@ -3272,6 +3339,8 @@ export async function createSessionRuntime(
       },
     };
   } catch (error) {
+    blueprintDesignListeners.clear();
+    await disposeBlueprintDesigner?.();
     await disposeSkillAuthor?.();
     stopObservations?.();
     stopExecution?.();

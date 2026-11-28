@@ -9,8 +9,10 @@ import {
   createInMemorySpatialBlueprintStore,
   formatActiveBlueprintsTail,
   parseSpatialBlueprintRecord,
+  summarizeObservedSiteForDesign,
   type reconcileBlueprintData,
   type SpatialBlueprintProgress,
+  type SpatialBlueprintObservedCell,
   type SpatialBlueprintRecord,
 } from "@ludens/core/extensions/blueprint-tools.ts";
 import type { ToolCallContext, ToolHandlerResult } from "@ludens/core/tools/types.ts";
@@ -47,6 +49,97 @@ function parseBody<T>(result: ToolHandlerResult): T {
   );
   return JSON.parse(result.content) as T;
 }
+
+describe("summarizeObservedSiteForDesign", () => {
+  it("maps all 399 compound-site columns and distinguishes solid bottoms, open pits, cover and apron drops", () => {
+    const observed = (x: number, y: number, z: number, actual: string | null): SpatialBlueprintObservedCell =>
+      ({ x, y, z, status: "observed", actual, empty: actual === "empty" });
+    const summary = summarizeObservedSiteForDesign(
+      { min: { x: 0, y: 65, z: 0 }, max: { x: 18, y: 68, z: 20 } },
+      [
+        ...[0, 1, 2].map(x => observed(x, 66, 0, "granite")),
+        observed(3, 64, 0, "clay"), observed(3, 65, 0, "grass"), observed(3, 67, 0, "leaves"),
+        observed(4, 65, 0, "empty"), observed(4, 63, 0, "empty"),
+        { ...observed(5, 66, 0, "clay"), status: "stale" },
+        observed(6, 67, 0, "leaves"), observed(18, 68, 20, "pillar"),
+        observed(-1, 64, 0, "slate"), observed(-1, 67, 0, "leaves"),
+        observed(20, 66, 20, "empty"), observed(20, 65, 20, "empty"), observed(20, 62, 20, "empty"),
+        observed(0, 65, -2, "slate"), observed(0, 63, 22, "empty"),
+        observed(-3, 63, 0, "outside"), observed(4, 61, 0, "too_deep"),
+      ],
+      { nonSupportingLabels: ["leaves", "grass"] },
+    );
+    assert.match(summary, /Observed 8\/1596 cells \(7 non-empty, 1 empty, 1 stale\)/);
+    assert.match(summary, /Clearable cover \/ non-supporting cells: .*leaves.*\(3,67,0\)/);
+    assert.match(summary, /Clearable cover \/ non-supporting cells: .*grass.*\(3,65,0\)/);
+    assert.match(summary, /Depressions \/ pits below ground y=66 \(2 col\(s\)\): .*\(3,64,0:clay\).*\(4,<63,0:open_pit\)/);
+    assert.match(summary, /Elevated mounds \/ structures above y=66 \(1 col\(s\)\): \(18,68,20:pillar\)/);
+    assert.match(summary, /Observed perimeter apron \(1\.\.2 cells outside siteBounds\): 2 adjacent pit\/drop col\(s\) below y=65 at .*\(-1,64,0:slate\).*\(20,<62,20:open_pit\)/);
+    assert.doesNotMatch(summary, /outside@|too_deep|slate@/);
+    const rows = summary.split("\n").filter(line => line.startsWith("  z="));
+    assert.equal(rows.length, 21);
+    assert.ok(rows.every(row => row.split(": ")[1]!.split(" ").length === 19));
+    assert.match(rows[0]!, /^  z=0: 66:gran 66:gran 66:gran 64:clay pit<63 \? [^? ]+ \?/);
+    assert.match(rows[20]!, /68:pill$/);
+  });
+
+  it("reports high-altitude air as unresolved when ground-level observations are missing or stale", () => {
+    const summary = summarizeObservedSiteForDesign(
+      { min: { x: 0, y: 64, z: 0 }, max: { x: 5, y: 68, z: 0 } },
+      [
+        { x: 0, y: 65, z: 0, status: "observed", actual: "rock", empty: false },
+        { x: 1, y: 68, z: 0, status: "observed", actual: "empty", empty: true },
+        { x: 2, y: 65, z: 0, status: "observed", actual: "empty", empty: true },
+        { x: 3, y: 64, z: 0, status: "observed", actual: "empty", empty: true },
+        { x: 4, y: 68, z: 0, status: "observed", actual: "empty", empty: true },
+        { x: 4, y: 65, z: 0, status: "stale", actual: "empty", empty: true },
+      ],
+    );
+    const lines = summary.split("\n");
+    assert.ok(lines.includes("  z=0: 65:rock ~ pit<65 pit<64 ~ ?"), summary);
+    assert.equal(lines.find(line => line.startsWith("Depressions / pits")),
+      "Depressions / pits below ground y=65 (2 col(s)): (2,<65,0:open_pit), (3,<64,0:open_pit)");
+  });
+
+  it("reports the lower tied ground level and distinguishes measured apron elevations from unresolved support", () => {
+    const bounds = { min: { x: 0, y: 64, z: 0 }, max: { x: 1, y: 66, z: 0 } };
+    const cells = [
+      { x: 0, y: 66, z: 0, status: "observed", actual: "slate", empty: false },
+      { x: 1, y: 64, z: 0, status: "observed", actual: "clay", empty: false },
+      { x: 1, y: 65, z: 0, status: "stale", actual: "pillar", empty: false },
+      { x: -1, y: 63, z: 0, status: "observed", actual: "shale", empty: false },
+      { x: 2, y: 67, z: 0, status: "observed", actual: "shale", empty: false },
+      { x: 3, y: 64, z: 0, status: "observed", actual: "empty", empty: true },
+    ];
+    const summary = summarizeObservedSiteForDesign(bounds, cells);
+    assert.match(summary, /Elevated mounds \/ structures above y=64 .*\(0,66,0:slate\)/);
+    assert.doesNotMatch(summary, /Depressions \/ pits|adjacent pit\/drop/);
+    assert.match(summary, /Observed perimeter apron .*3 cols.*y=63\.\.67.*1.*unresolved/);
+
+    const noGround = summarizeObservedSiteForDesign(bounds, cells.slice(-1));
+    assert.match(noGround, /1 cols? with no observed supporting surface/);
+    assert.match(noGround, /z=0: \? \?/);
+    assert.doesNotMatch(noGround, /below ground|adjacent pit\/drop|Infinity|NaN/);
+    for (const [width, hasMap] of [[1024, true], [1025, false]] as const) {
+      const line = summarizeObservedSiteForDesign({ min: bounds.min, max: { ...bounds.max, x: width - 1 } }, cells);
+      assert.equal(line.includes("Top-surface heightmap"), hasMap, `${width} columns`);
+    }
+  });
+
+  it("caps coordinate lists while retaining the full counts of pits, mounds and adjacent drops", () => {
+    const row = (startX: number, count: number, y: number, z: number) =>
+      Array.from({ length: count }, (_, i) => ({ x: startX + i, y, z, actual: "slate", status: "observed", empty: false }));
+    const summary = summarizeObservedSiteForDesign(
+      { min: { x: 0, y: 5, z: 0 }, max: { x: 69, y: 6, z: 0 } },
+      [...row(0, 27, 5, 0), ...row(27, 25, 4, 0), ...row(52, 18, 6, 0), ...row(0, 17, 3, -1)],
+    );
+    for (const [label, pattern] of [
+      ["25 pits", /Depressions \/ pits .*25 col\(s\).*\(50,4,0:slate\),\+1 more$/m],
+      ["18 mounds", /Elevated mounds .*18 col\(s\).*\(67,6,0:slate\),\+2 more$/m],
+      ["17 apron drops", /Observed perimeter apron .*17 adjacent pit\/drop col\(s\).*\(15,3,-1:slate\),\+1 more$/m],
+    ] as const) assert.match(summary, pattern, label);
+  });
+});
 
 describe("blueprint__plan", () => {
   it("exposes all operations and inputs within the prefix budget", () => {
