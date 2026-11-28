@@ -960,15 +960,19 @@ export async function createCognitionLayer(
         onChanged: onBlueprintChanged,
         onJobChanged: onDesignJobChanged,
       });
+  const domainSpec = options.blueprintDesigner?.domainSpec;
   const blueprintTools = [
     ...createBlueprintTools({
       store: blueprintStore,
       clock,
       onChanged: onBlueprintChanged,
       ...(readObservedRegion === undefined ? {} : { readObservedRegion }),
-      ...(options.blueprintDesigner?.domainSpec?.nonSupportingLabels === undefined
+      ...(domainSpec?.nonSupportingLabels === undefined
         ? {}
-        : { nonSupportingLabels: options.blueprintDesigner.domainSpec.nonSupportingLabels }),
+        : { nonSupportingLabels: domainSpec.nonSupportingLabels }),
+      ...(domainSpec?.inPlaceTransformations === undefined
+        ? {}
+        : { inPlaceTransformations: domainSpec.inPlaceTransformations }),
     }),
     ...(designSubagent === undefined ? [] : [designSubagent.tool]),
   ];

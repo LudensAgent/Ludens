@@ -11,6 +11,7 @@ import {
   formatActiveBlueprintsTail,
   parseSpatialBlueprintRecord,
   summarizeObservedSiteForDesign,
+  type BlueprintInPlaceTransformation,
   type reconcileBlueprintData,
   type SpatialBlueprintProgress,
   type SpatialBlueprintObservedCell,
@@ -320,6 +321,109 @@ describe("blueprint__plan", () => {
       assert.deepEqual(result.batch.map(({ action }) => action), actions, expect);
       if (expect === "panel") {
         assert.partialDeepStrictEqual(result.batch[1], { chainedFromBatch: true, support: { x: 3, y: 3, z: 0 } });
+      }
+    }
+  });
+
+  it("rejects malformed in-place transformation declarations", () => {
+    const cases: Array<[string, unknown]> = [
+      ["invalid list", null],
+      ["invalid entry", [null]],
+      ["target is not a string", [{ from: ["soil"], to: 5 }]],
+      ["blank target", [{ from: ["soil"], to: " " }]],
+      ["empty target", [{ from: ["soil"], to: " empty " }]],
+      ["source is not an array", [{ from: "soil", to: "tilled_soil" }]],
+      ["empty source list", [{ from: [], to: "tilled_soil" }]],
+      ["source is not a string", [{ from: ["soil", 5], to: "tilled_soil" }]],
+      ["blank source", [{ from: [" "], to: "tilled_soil" }]],
+      ["empty source", [{ from: [" empty "], to: "tilled_soil" }]],
+      ["source equals target", [{ from: ["soil", " tilled_soil "], to: "tilled_soil" }]],
+    ];
+    for (const [label, inPlaceTransformations] of cases) {
+      assert.throws(() => createBlueprintTools({
+        store: createInMemorySpatialBlueprintStore(),
+        inPlaceTransformations: inPlaceTransformations as readonly BlueprintInPlaceTransformation[],
+      }), { name: "BlueprintInputError" }, label);
+    }
+  });
+
+  it("classifies direct transformations and uses the resulting material for placement support", async () => {
+    const [tool] = createBlueprintTools({
+      store: createInMemorySpatialBlueprintStore(),
+      nonSupportingLabels: ["cover", "fixture", "fluid"],
+      inPlaceTransformations: [
+        { from: [" soil ", "turf"], to: " tilled_soil " },
+        { from: ["fixture"], to: "tilled_soil" },
+        { from: ["soil"], to: "cover" },
+      ],
+    });
+    for (const [actual, expect, inPlace, actions] of [
+      ["soil", "tilled_soil", true, ["transform_in_place", "place_or_set"]],
+      ["turf", "tilled_soil", true, ["transform_in_place", "place_or_set"]],
+      ["fixture", "tilled_soil", true, ["transform_in_place", "place_or_set"]],
+      ["soil", "cover", true, ["transform_in_place"]],
+      ["soil", "fluid", false, ["clear_then_place"]],
+      ["coarse_soil", "tilled_soil", false, ["clear_then_place", "place_or_set"]],
+    ] as const) {
+      const label = `${actual} to ${expect}`;
+      const blueprintId = "conversion";
+      const target = { x: 3, y: 3, z: 0, expect };
+      const missing = { x: 2, y: 3, z: 0, expect: "panel" };
+      parseBody(await tool!.handler({
+        operation: "define", blueprintId, title: "Conversion", cells: [target, missing],
+      }, CTX));
+      const args = {
+        blueprintId,
+        actorEyePosition: { x: 0.5, y: 2.62, z: 0.5 },
+        observed: [{ ...target, actual }, { ...missing, actual: "empty" }],
+      };
+      const reconciled = parseBody<ReturnType<typeof reconcileBlueprintData>>(
+        await tool!.handler({ operation: "reconcile", ...args }, CTX)
+      );
+      assert.partialDeepStrictEqual(reconciled.misplaced, [{ ...target, actual, reason: "wrong_material" }], label);
+      assert.equal(reconciled.misplaced[0]?.inPlaceTransform, inPlace ? true : undefined, label);
+      const { batch, hint } = parseBody<{ batch: Array<{ action: string; support?: unknown }>; hint: string }>(
+        await tool!.handler({ operation: "next_batch", ...args }, CTX)
+      );
+      assert.deepEqual(batch.map(({ action }) => action), actions, label);
+      if (actions.length === 2) {
+        assert.partialDeepStrictEqual(batch[1], { ...missing, support: { x: 3, y: 3, z: 0 } }, label);
+      }
+      assert.match(hint, /convert transform_in_place cells directly without clearing them to empty first/, label);
+    }
+  });
+
+  it("waits for required overhead clearance before transforming a cell", async () => {
+    const overhead = { x: 0, y: 71, z: 0, expect: "empty" };
+    const surface = { x: 0, y: 70, z: 0, expect: "tilled_soil" };
+    const above = { x: 0.5, y: 73.5, z: 0.5 };
+    const beside = { x: -1.5, y: 70.5, z: 0.5 };
+    for (const nonSupportingLabels of [[], ["cover"]]) {
+      const [tool] = createBlueprintTools({
+        store: createInMemorySpatialBlueprintStore(), nonSupportingLabels,
+        inPlaceTransformations: [{ from: ["turf"], to: "tilled_soil" }],
+      });
+      const blueprintId = "covered-surface";
+      parseBody(await tool!.handler({
+        operation: "define", blueprintId, title: "Covered surface", cells: [overhead, surface],
+      }, CTX));
+      for (const [label, actorEyePosition, reachLimit, actual, expected] of [
+        ["both reachable", above, 4.2, "cover", [[71, "clear", true], [70, "transform_in_place", true]]],
+        ["only surface reachable", beside, 2.1, "cover", [[71, "clear", false]]],
+        ["both out of reach", beside, 1, "cover", [[71, "clear", false]]],
+        ["overhead already empty", above, 4.2, "empty", [[70, "transform_in_place", true]]],
+      ] as const) {
+        const { batch } = parseBody<{ batch: Array<{ y: number; action: string; withinReach?: boolean }> }>(
+          await tool!.handler({
+            operation: "next_batch", blueprintId, actorEyePosition, reachLimit,
+            observed: [{ ...overhead, actual }, { ...surface, actual: "turf" }],
+          }, CTX)
+        );
+        assert.deepEqual(
+          batch.map(({ y, action, withinReach }) => [y, action, withinReach]),
+          expected,
+          `${nonSupportingLabels.length === 0 ? "solid" : "non-supporting"} cover, ${label}`
+        );
       }
     }
   });

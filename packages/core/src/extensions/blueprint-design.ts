@@ -34,9 +34,11 @@ import {
   MAX_LARGE_BLUEPRINT_CELLS,
   MAX_SPATIAL_BLUEPRINTS,
   buildBlueprintMetadata,
+  compileBlueprintInPlaceTransformations,
   parseSpatialConstructionRoute,
   reconcileBlueprintData,
   summarizeObservedSiteForDesign,
+  type BlueprintInPlaceTransformation,
   type SpatialBlueprintBounds,
   type SpatialBlueprintCell,
   type SpatialBlueprintObservedCell,
@@ -455,6 +457,7 @@ export interface BlueprintDesignDomainSpec {
   readonly designPrompt: string;
   /** Observed domain labels for cover that provides no structural support. */
   readonly nonSupportingLabels?: readonly string[];
+  readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   /**
    * Optional domain-specific static feasibility validator executed on every
    * Subagent design before persistence. Errors trigger one bounded repair pass
@@ -1163,6 +1166,7 @@ export function createBlueprintDesignSubagent(
     : DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS;
   const boundSessionId = options.sessionId;
   const systemPrompt = buildDesignSystemPrompt(options.domainSpec);
+  const inPlaceTransformations = compileBlueprintInPlaceTransformations(options.domainSpec?.inPlaceTransformations);
   const jobStore = options.jobStore ?? createInMemoryBlueprintDesignJobStore();
   const blueprintLimitMessage = `blueprint limit (${MAX_SPATIAL_BLUEPRINTS}) reached; delete an unused blueprint first`;
   const activeControllers = new Map<string, ActiveDesignJob>();
@@ -1749,7 +1753,8 @@ export function createBlueprintDesignSubagent(
               observedCells,
               options.domainSpec?.nonSupportingLabels === undefined
                 ? undefined
-                : new Set(options.domainSpec.nonSupportingLabels)
+                : new Set(options.domainSpec.nonSupportingLabels),
+              inPlaceTransformations
             )
           : undefined;
       const initialProgress: SpatialBlueprintProgress = {
