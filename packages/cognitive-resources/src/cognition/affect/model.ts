@@ -8,19 +8,19 @@ export const DEFAULT_AFFECT_VECTOR = Object.freeze({
 });
 
 export const DEFAULT_AFFECT_CONFIG: AffectConfig = Object.freeze({
-  stallOnlineMinutes: 15,
-  stallRuns: 12,
-  frustrationReviewThreshold: 0.65,
-  boredomReviewThreshold: 0.75,
-  reviewCooldownMinMinutes: 20,
-  reviewCooldownMaxMinutes: 35,
-  reviewCooldownRuns: 8,
-  overdueStageMinutes: 45,
-  overdueStageRuns: 25,
-  allBlockedRunsThreshold: 2,
-  recentFailureWindow: 10,
-  recentFailureThreshold: 5,
-  recentFailureMinStallRuns: 4,
+  stallOnlineMinutes: 25,
+  stallRuns: 30,
+  frustrationReviewThreshold: 0.75,
+  boredomReviewThreshold: 0.80,
+  reviewCooldownMinMinutes: 30,
+  reviewCooldownMaxMinutes: 45,
+  reviewCooldownRuns: 15,
+  overdueStageMinutes: 60,
+  overdueStageRuns: 45,
+  allBlockedRunsThreshold: 3,
+  recentFailureWindow: 12,
+  recentFailureThreshold: 8,
+  recentFailureMinStallRuns: 8,
 });
 
 export function resolveAffectConfig(partial?: Partial<AffectConfig>): AffectConfig {
@@ -75,12 +75,12 @@ export function applyAffectEvent(
       }
       break;
     case "execution_failed":
-      frustration += 0.04;
+      frustration += 0.025;
       satisfaction -= 0.01;
       break;
     case "repetition_detected":
-      frustration += 0.04;
-      boredom += 0.03;
+      frustration += 0.03;
+      boredom += 0.02;
       break;
     case "severe_setback":
       frustration += 0.30;
@@ -99,8 +99,8 @@ export function applyAffectEvent(
       break;
     }
     case "stagnant_run":
-      frustration += event.allBlocked ? 0.10 : 0.05;
-      boredom += 0.04;
+      frustration += event.allBlocked ? 0.08 : 0.03;
+      boredom += 0.03;
       break;
     case "checklist_progress": {
       const scale = event.microStageChurn ? 0.25 : 1;
@@ -149,15 +149,26 @@ export function affectLabels(vector: AffectVector): readonly string[] {
 }
 
 export function describeAffect(
-  vector: AffectVector, context?: { readonly stage?: AffectStageSnapshot; readonly recentDrivers?: readonly AffectDriver[] },
+  vector: AffectVector,
+  context?: {
+    readonly stage?: AffectStageSnapshot;
+    readonly recentDrivers?: readonly AffectDriver[];
+    readonly stalled?: boolean;
+  },
 ): string {
   const mood = affectSignals(vector).map(({ label, value }) => `${label} (${value.toFixed(2)})`).join(", ") || "steady";
   const facts: string[] = [];
   const stage = context?.stage;
-  if (stage && (stage.stalledOnlineMs > 0 || stage.runsSinceLastProgress > 0)) {
-    facts.push(`${Math.floor(stage.stalledOnlineMs / 60000)}m online / ${stage.runsSinceLastProgress} runs without checklist progress`);
+  if (stage) {
+    const stalled = context?.stalled ?? (
+      stage.runsSinceLastProgress >= DEFAULT_AFFECT_CONFIG.stallRuns ||
+      stage.stalledOnlineMs >= DEFAULT_AFFECT_CONFIG.stallOnlineMinutes * 60000
+    );
+    if (stalled || (stage.blockedCount > 0 && stage.pendingCount === 0)) {
+      facts.push(`${Math.floor(stage.stalledOnlineMs / 60000)}m online / ${stage.runsSinceLastProgress} runs without checklist progress`);
+    }
+    if (stage.recentFailuresCount > 0) facts.push(`${stage.recentFailuresCount} recent failures`);
   }
-  if (stage && stage.recentFailuresCount > 0) facts.push(`${stage.recentFailuresCount} recent failures`);
   const latest = context?.recentDrivers?.reduce<AffectDriver | undefined>(
     (previous, driver) => !previous || driver.at >= previous.at ? driver : previous, undefined,
   );
@@ -207,7 +218,7 @@ export function evaluateAffectReview(state: AffectCognitionState): AffectReviewA
   }
   return {
     stalled, cooldownElapsed, reviewDue: cooldownElapsed && triggers.length > 0, triggers,
-    labels: affectLabels(vector), summary: describeAffect(vector, state),
+    labels: affectLabels(vector), summary: describeAffect(vector, { ...state, stalled }),
     ...(reasons.length ? { reason: reasons.join(", ") } : {}),
   };
 }
