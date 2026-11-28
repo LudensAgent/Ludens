@@ -1420,4 +1420,152 @@ describe("blueprint__plan", () => {
     assert.equal(largeBatch.needsSupportCount, 5);
     assert.match(largeBatch.hint, /^35 missing cell\(s\) have solid supports/);
   });
+
+  it("orders next_batch placements bottom-up and back-to-front to prevent intra-batch self-occlusion", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const [tool] = createBlueprintTools({ store, clock: () => 1_700_000_000_000 });
+    await tool.handler(
+      {
+        operation: "define",
+        blueprintId: "wall-row",
+        title: "East wall row with lower layer and misplaced cell",
+        observed: [],
+        cells: [
+          // Misplaced cell off to the side (must clear before placements without occluding x=82)
+          { x: 84, y: 67, z: -236, expect: "empty" },
+          // Lower layer (y=66) off to the side with clear sightline — must precede y=67
+          { x: 83, y: 66, z: -237, expect: "cobblestone" },
+          { x: 83, y: 66, z: -238, expect: "cobblestone" },
+          // Upper wall row (y=67) along -z from actor at (82.6, 67, -234.5)
+          { x: 82, y: 67, z: -237, expect: "cobblestone" },
+          { x: 82, y: 67, z: -238, expect: "cobblestone" },
+          { x: 82, y: 67, z: -239, expect: "cobblestone" },
+          { x: 82, y: 67, z: -240, expect: "cobblestone" },
+        ],
+      },
+      CTX
+    );
+    const observed = [
+      { x: 84, y: 67, z: -236, actual: "dirt" },
+      // Solid supports underneath all targets
+      { x: 83, y: 65, z: -237, actual: "stone" },
+      { x: 83, y: 65, z: -238, actual: "stone" },
+      { x: 82, y: 66, z: -237, actual: "cobblestone" },
+      { x: 82, y: 66, z: -238, actual: "cobblestone" },
+      { x: 82, y: 66, z: -239, actual: "cobblestone" },
+      { x: 82, y: 66, z: -240, actual: "cobblestone" },
+      // Empty target cells
+      { x: 83, y: 66, z: -237, actual: "empty" },
+      { x: 83, y: 66, z: -238, actual: "empty" },
+      { x: 82, y: 67, z: -237, actual: "empty" },
+      { x: 82, y: 67, z: -238, actual: "empty" },
+      { x: 82, y: 67, z: -239, actual: "empty" },
+      { x: 82, y: 67, z: -240, actual: "empty" },
+    ];
+    const res = parseBody<{
+      batch: Array<{ x: number; y: number; z: number; action: string }>;
+    }>(
+      await tool.handler(
+        {
+          operation: "next_batch",
+          blueprintId: "wall-row",
+          observed,
+          actorPosition: { x: 82.6, y: 67, z: -234.5 },
+          actorEyePosition: { x: 82.6, y: 68.62, z: -234.5 },
+          reachLimit: 7,
+          maxCells: 10,
+        },
+        CTX
+      )
+    );
+    assert.deepEqual(
+      res.batch.map((c) => `${c.action}@${c.x},${c.y},${c.z}`),
+      [
+        "clear@84,67,-236",
+        "place_or_set@83,66,-238",
+        "place_or_set@83,66,-237",
+        "place_or_set@82,67,-240",
+        "place_or_set@82,67,-239",
+        "place_or_set@82,67,-238",
+        "place_or_set@82,67,-237",
+      ],
+      "clear stays first; placements run y-ascending and farthest-to-nearest per layer"
+    );
+
+    // When maxCells caps the batch, select the nearest reachable cells first, then order them back-to-front.
+    const wallOnlyObserved = observed.filter(
+      (o) => !(o.x === 84 && o.y === 67 && o.z === -236) && o.y !== 65 && !(o.x === 83 && o.y === 66)
+    );
+    const capped = parseBody<{
+      batch: Array<{ x: number; y: number; z: number; action: string }>;
+    }>(
+      await tool.handler(
+        {
+          operation: "next_batch",
+          blueprintId: "wall-row",
+          observed: wallOnlyObserved,
+          sliceY: 67,
+          actorPosition: { x: 82.6, y: 67, z: -234.5 },
+          actorEyePosition: { x: 82.6, y: 68.62, z: -234.5 },
+          reachLimit: 7,
+          maxCells: 2,
+        },
+        CTX
+      )
+    );
+    assert.deepEqual(
+      capped.batch.map((c) => `${c.x},${c.y},${c.z}`),
+      ["82,67,-238", "82,67,-237"],
+      "maxCells selects the 2 nearest cells (-237, -238) and orders them back-to-front"
+    );
+
+    // When all cells are out of reach, needsVantageSample stays nearest-first so the actor walks to the closest cell.
+    const far = parseBody<{
+      batch: Array<{ x: number; y: number; z: number }>;
+      needsVantageCount?: number;
+      needsVantageSample?: Array<{ x: number; y: number; z: number }>;
+    }>(
+      await tool.handler(
+        {
+          operation: "next_batch",
+          blueprintId: "wall-row",
+          observed: wallOnlyObserved,
+          sliceY: 67,
+          actorPosition: { x: 82.6, y: 67, z: -220 },
+          actorEyePosition: { x: 82.6, y: 68.62, z: -220 },
+          reachLimit: 4.5,
+          maxCells: 2,
+        },
+        CTX
+      )
+    );
+    assert.equal(far.batch.length, 0);
+    assert.equal(far.needsVantageCount, 4);
+    assert.deepEqual(
+      far.needsVantageSample?.slice(0, 2).map((c) => `${c.x},${c.y},${c.z}`),
+      ["82,67,-237", "82,67,-238"],
+      "out-of-reach needsVantageSample remains nearest-first"
+    );
+
+    // Without actor coordinates (no distance), placement order remains deterministic coordinate order.
+    const noActor = parseBody<{
+      batch: Array<{ x: number; y: number; z: number }>;
+    }>(
+      await tool.handler(
+        {
+          operation: "next_batch",
+          blueprintId: "wall-row",
+          observed: wallOnlyObserved,
+          sliceY: 67,
+          maxCells: 4,
+        },
+        CTX
+      )
+    );
+    assert.deepEqual(
+      noActor.batch.map((c) => `${c.x},${c.y},${c.z}`),
+      ["82,67,-240", "82,67,-239", "82,67,-238", "82,67,-237"],
+      "deterministic coordinate order when actor position is omitted"
+    );
+  });
 });

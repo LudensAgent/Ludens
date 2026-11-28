@@ -2607,6 +2607,7 @@ export function createBlueprintTools(
               cellKey(b.x as number, b.y as number, b.z as number)
             )
           );
+          const placeStart = batch.length;
           for (const item of readyNowItems) {
             if (batch.length >= maxCells) break;
             const k = cellKey(item.x as number, item.y as number, item.z as number);
@@ -2634,6 +2635,27 @@ export function createBlueprintTools(
               item.z as number,
               typeof item.withinReach === "boolean" ? item.withinReach : undefined
             );
+          }
+          // Order selected placements bottom-up (y ascending) and back-to-front
+          // (distance descending) so earlier placements in a batch do not occlude
+          // the support faces of farther cells on the same layer.
+          if (batch.length - placeStart > 1) {
+            const placements = batch.slice(placeStart);
+            placements.sort((left, right) => {
+              const ly = left.y as number;
+              const ry = right.y as number;
+              if (ly !== ry) return ly - ry;
+              const ld = typeof left.distance === "number" ? left.distance : undefined;
+              const rd = typeof right.distance === "number" ? right.distance : undefined;
+              if (ld !== undefined && rd !== undefined && ld !== rd) {
+                return rd - ld;
+              }
+              const lx = left.x as number;
+              const rx = right.x as number;
+              if (lx !== rx) return lx - rx;
+              return (left.z as number) - (right.z as number);
+            });
+            batch.splice(placeStart, placements.length, ...placements);
           }
           const reachableNowCount = batch.length;
           // If no cells are currently within reach, surface the nearest out-of-reach
