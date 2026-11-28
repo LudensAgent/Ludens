@@ -430,12 +430,43 @@ interface CenterRow {
   sy: unknown;
 }
 
+interface CandidateCenterRow extends CenterRow {
+  observed_cells: unknown;
+  payload: unknown;
+}
+
+const PAYLOAD_TIMESTAMP_RE = /"(?:at|observedAt)":(-?\d+(?:\.\d+)?)/g;
+
+function maxObservedAtInPayload(payload: unknown): number {
+  if (typeof payload !== "string" || payload.length === 0) return -Infinity;
+  let maxAt = -Infinity;
+  PAYLOAD_TIMESTAMP_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PAYLOAD_TIMESTAMP_RE.exec(payload)) !== null) {
+    const ts = Number(match[1]);
+    if (Number.isFinite(ts) && ts > maxAt) maxAt = ts;
+  }
+  return maxAt;
+}
+
+function sectionColumnsOf(db: OpfsDatabase): Set<string> {
+  const rows = db.selectObjects('PRAGMA table_info("spatial_sections")') as unknown as {
+    name: unknown;
+  }[];
+  return new Set(
+    rows.flatMap((row) => (typeof row.name === "string" ? [row.name] : []))
+  );
+}
+
 function readSummary(
   db: OpfsDatabase,
   schemaVersion: number,
   fileName: string,
   fileBytes: number
 ): DatabaseSummary {
+  const sectionColumns = sectionColumnsOf(db);
+  const hasSeqAndRevision =
+    sectionColumns.has("seq") && sectionColumns.has("revision");
   const scopeRows = db.selectObjects(
     "SELECT world_id, dimension, COUNT(*) AS sections, SUM(observed_cells) AS observed_cells, " +
       "MIN(cx) AS min_cx, MAX(cx) AS max_cx, MIN(cz) AS min_cz, MAX(cz) AS max_cz, " +
@@ -475,20 +506,67 @@ function readSummary(
       })
     );
 
-    const centerRow = db.selectObject(
-      "SELECT cx, cz, sy FROM spatial_sections WHERE world_id = ? AND dimension = ? " +
-        "ORDER BY observed_cells DESC, cx ASC, cz ASC, sy ASC LIMIT 1",
-      [worldId, dimension]
-    ) as unknown as CenterRow | undefined;
-    if (centerRow === undefined) {
-      throw new ReaderError(
-        "read_failed",
-        `无法为 ${worldId}/${dimension} 确定建议中心：该范围没有任何区块记录。`
-      );
+    const candidateRows = db.selectObjects(
+      hasSeqAndRevision
+        ? "SELECT cx, cz, sy, observed_cells, payload FROM (" +
+            "SELECT cx, cz, sy, observed_cells, payload FROM spatial_sections " +
+            "WHERE world_id = ? AND dimension = ? ORDER BY seq DESC LIMIT 128" +
+            ") UNION " +
+            "SELECT cx, cz, sy, observed_cells, payload FROM (" +
+            "SELECT cx, cz, sy, observed_cells, payload FROM spatial_sections " +
+            "WHERE world_id = ? AND dimension = ? ORDER BY revision DESC LIMIT 128" +
+            ")"
+        : "SELECT cx, cz, sy, observed_cells, payload FROM spatial_sections " +
+            "WHERE world_id = ? AND dimension = ? ORDER BY rowid DESC LIMIT 256",
+      hasSeqAndRevision
+        ? [worldId, dimension, worldId, dimension]
+        : [worldId, dimension]
+    ) as unknown as CandidateCenterRow[];
+
+    let best: { cx: number; cz: number; sy: number; cells: number; maxAt: number } | null = null;
+    for (const candidate of candidateRows) {
+      const cx = readDbInteger(candidate.cx, "spatial_sections.cx");
+      const cz = readDbInteger(candidate.cz, "spatial_sections.cz");
+      const sy = readDbInteger(candidate.sy, "spatial_sections.sy");
+      const cells = readDbCount(candidate.observed_cells, "spatial_sections.observed_cells");
+      const maxAt = maxObservedAtInPayload(candidate.payload);
+      if (!Number.isFinite(maxAt)) continue;
+      if (
+        best === null ||
+        maxAt > best.maxAt ||
+        (maxAt === best.maxAt &&
+          (cells > best.cells ||
+            (cells === best.cells &&
+              (cx < best.cx ||
+                (cx === best.cx && (cz < best.cz || (cz === best.cz && sy < best.sy)))))))
+      ) {
+        best = { cx, cz, sy, cells, maxAt };
+      }
     }
-    const centerCx = readDbInteger(centerRow.cx, "spatial_sections.cx");
-    const centerCz = readDbInteger(centerRow.cz, "spatial_sections.cz");
-    const centerSy = readDbInteger(centerRow.sy, "spatial_sections.sy");
+
+    let centerCx: number;
+    let centerCz: number;
+    let centerSy: number;
+    if (best !== null) {
+      centerCx = best.cx;
+      centerCz = best.cz;
+      centerSy = best.sy;
+    } else {
+      const centerRow = db.selectObject(
+        "SELECT cx, cz, sy FROM spatial_sections WHERE world_id = ? AND dimension = ? " +
+          "ORDER BY observed_cells DESC, cx ASC, cz ASC, sy ASC LIMIT 1",
+        [worldId, dimension]
+      ) as unknown as CenterRow | undefined;
+      if (centerRow === undefined) {
+        throw new ReaderError(
+          "read_failed",
+          `无法为 ${worldId}/${dimension} 确定建议中心：该范围没有任何区块记录。`
+        );
+      }
+      centerCx = readDbInteger(centerRow.cx, "spatial_sections.cx");
+      centerCz = readDbInteger(centerRow.cz, "spatial_sections.cz");
+      centerSy = readDbInteger(centerRow.sy, "spatial_sections.sy");
+    }
 
     return {
       worldId,
