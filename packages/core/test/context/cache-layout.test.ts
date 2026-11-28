@@ -744,6 +744,67 @@ test("history window advances in blocks and holds its start between blocks", asy
   }
 });
 
+test("block advancement preserves current scheduled-turn tool evidence", async (t) => {
+  const turnId = "turn_active";
+  const activeToolPairs = Array.from({ length: 11 }, (_, index) => [
+    assistantToolCall(`msg_call_${index}`, `call_${index}`, undefined, {
+      metadata: { turnId },
+    }),
+    toolResultMessage(`msg_result_${index}`, `call_${index}`, undefined, {
+      content: "observation: [123,-456,789]",
+      metadata: { turnId },
+    }),
+  ]).flat();
+  const harness = await createHarness(undefined, [
+    ...Array.from({ length: 27 }, (_, index) => assistant(`msg_old_${index}`)),
+    ...activeToolPairs.slice(0, -2),
+  ]);
+  t.after(harness.cleanup);
+  const sharedProfile = {
+    ...profile,
+    maxHistoryMessages: 48,
+    historyRetainMessages: 16,
+  };
+  const persistedPairs = activeToolPairs.map((message) => ({
+    ...message,
+    metadata: { ...message.metadata, sessionId: harness.session.id },
+  }));
+  const before = await harness.build({ turnId, profile: sharedProfile });
+  assert.deepEqual(
+    before.request.messages.slice(-21, -1),
+    persistedPairs.slice(0, -2)
+  );
+
+  await harness.manager.appendMessages(harness.session.id, activeToolPairs.slice(-2));
+  const after = await harness.build({
+    turnId,
+    profile: { ...sharedProfile, mode: "deliberate" },
+  });
+  assert.deepEqual(after.request.messages.slice(2, -1), persistedPairs);
+  assert.deepEqual(after.trace.unreadHistory, {
+    fromSequence: 1,
+    toSequence: 27,
+  });
+
+  const again = await harness.build({ turnId, profile: sharedProfile });
+  assert.deepEqual(
+    again.trace.cache?.segments.history,
+    after.trace.cache?.segments.history
+  );
+  assert.equal(again.trace.cache?.previous?.firstDivergent, "none");
+
+  await assert.rejects(
+    harness.build({
+      turnId,
+      profile: {
+        ...sharedProfile,
+        budget: { ...sharedProfile.budget, maxInputTokens: 200 },
+      },
+    }),
+    { code: "budget_exhausted", message: /current turn/ }
+  );
+});
+
 test("context profiles reject an inverted watermark and an invalid tail ratio", async () => {
   const harness = await createHarness();
   try {
@@ -1612,7 +1673,7 @@ test("a mid-Run history reset pins its fresh anchor on the next call and across 
         runId: "run_A",
         turnId: "turn_A",
         profile: trim
-          ? { ...profile, maxHistoryMessages: 8, historyRetainMessages: 2 }
+          ? { ...profile, maxHistoryMessages: 8, historyRetainMessages: 4 }
           : profile,
         focus: { stateSummary },
         retrievalPlan: { sources: [] },
@@ -1657,10 +1718,10 @@ test("a mid-Run history reset pins its fresh anchor on the next call and across 
       }
       const call3 = retry ? await build("New state") : firstAttempt;
       if (trim) {
-        assert.deepEqual(call3.trace.unreadHistory, { fromSequence: 1, toSequence: 7 });
+        assert.deepEqual(call3.trace.unreadHistory, { fromSequence: 1, toSequence: 5 });
         assert.deepEqual(
           call3.request.messages.slice(2, -2).map((message) => message.id),
-          ["assistant_2", "tool_2"]
+          ["assistant_1", "tool_1", "assistant_2", "tool_2"]
         );
       } else {
         assert.equal(call3.trace.activeContextVersion, 1);

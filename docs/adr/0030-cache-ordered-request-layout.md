@@ -111,7 +111,9 @@ F1 的组合层测试将验证同一 Session 中两种心智得到相同的 syst
   起点还会钳制到最后一条，避免空窗口。Active Context 的条目计入同一水位；
   请求构建与投影计划使用同一个 `resolveWatermarks`。
 - **组完整性与当前 turn。** 起点落在工具组中间时只向前回退到该组的 assistant
-  消息；缺少当前 user 输入时按窗口大小回退。两者都以 anchor 为下界。
+  消息；缺少当前 user 输入时按窗口大小回退。如果窗口起点落在当前 Turn 的连续
+  消息中，读取延伸至该段起点，以保留当前 Turn 的工具证据（也适用于定时和事件
+  触发的 Turn）。回退均以 anchor 为下界；当前 Turn 仍受 token 预算约束。
 - **独立 tail 预算。** `tailBudgetRatio`（默认 0.35）把 tail 的动态条目
   （focus、trigger、signals、retrieval）与历史分开预算；工具 guidance 位于
   `system2` 并计入 fixed 预算（不再占用 tail 预算）。历史预算固定为

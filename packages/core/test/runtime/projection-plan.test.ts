@@ -1280,3 +1280,89 @@ test("boundary projection keeps medium tool results inline mid-window and folds 
     10
   );
 });
+
+test("buildProjectionPlan forwards currentTurnId so tail rewind keeps current-turn tool results", async () => {
+  const turnId = "turn_active";
+  const activeTool = toolMessage("active_tool_1", LARGE, {
+    toolName: "test__bulk",
+  });
+  const entries: TranscriptEntry[] = [
+    entry(1, { id: "old_1", role: "assistant", content: "old 1", createdAt: 1 }),
+    entry(2, { id: "old_2", role: "assistant", content: "old 2", createdAt: 2 }),
+    entry(3, {
+      id: "active_call_1",
+      role: "assistant",
+      content: "step 1",
+      createdAt: 3,
+      metadata: { turnId },
+    }),
+    entry(4, {
+      ...activeTool,
+      createdAt: 4,
+      metadata: { ...activeTool.metadata, turnId },
+    }),
+    entry(5, {
+      id: "active_call_2",
+      role: "assistant",
+      content: "step 2",
+      createdAt: 5,
+      metadata: { turnId },
+    }),
+    entry(6, {
+      id: "active_call_3",
+      role: "assistant",
+      content: "step 3",
+      createdAt: 6,
+      metadata: { turnId },
+    }),
+    entry(7, {
+      id: "active_call_4",
+      role: "assistant",
+      content: "step 4",
+      createdAt: 7,
+      metadata: { turnId },
+    }),
+  ];
+  const rangedSessions: Pick<
+    SessionManager,
+    "get" | "getTranscriptEntries" | "getActiveContext"
+  > = {
+    ...sessionsOf(entries),
+    async getTranscriptEntries(_sessionId, options) {
+      const from = options?.fromSequence ?? 1;
+      const to = options?.toSequence ?? entries.length;
+      return entries.filter(
+        (item) => item.sequence >= from && item.sequence <= to
+      );
+    },
+  };
+  const withTurn = await buildProjectionPlan(
+    {
+      sessions: rangedSessions,
+      options: { minProjectedChars: 10, maxEntries: 8 },
+      window: {
+        maxHistoryMessages: 6,
+        historyRetainMessages: 2,
+        currentTurnId: turnId,
+      },
+    },
+    SESSION
+  );
+  assert.deepEqual(
+    withTurn?.entries.map((item) => item.sourceMessageId),
+    ["active_tool_1"]
+  );
+
+  const withoutTurn = await buildProjectionPlan(
+    {
+      sessions: rangedSessions,
+      options: { minProjectedChars: 10, maxEntries: 8 },
+      window: {
+        maxHistoryMessages: 6,
+        historyRetainMessages: 2,
+      },
+    },
+    SESSION
+  );
+  assert.equal(withoutTurn, undefined);
+});

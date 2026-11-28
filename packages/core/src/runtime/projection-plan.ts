@@ -1,4 +1,4 @@
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+import type { SessionId, TurnId } from "@ludens/core/protocol/ids.ts";
 import type { MindMessage } from "@ludens/core/protocol/message.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
 import type { TranscriptEntry } from "@ludens/core/session/types.ts";
@@ -148,6 +148,7 @@ export interface ProjectionPlanDeps {
     maxHistoryMessages?: number;
     historyRetainMessages?: number;
     requireUserMessage?: boolean;
+    currentTurnId?: TurnId;
   };
 }
 
@@ -455,6 +456,7 @@ export async function buildProjectionPlan(
     windowStartSequence,
     maxHistoryMessages: requestedHigh,
     requireUserMessage: deps.window?.requireUserMessage ?? false,
+    currentTurnId: deps.window?.currentTurnId,
   });
   const tail = tailRead.entries;
   const byMessageId = new Map<string, TranscriptEntry>();

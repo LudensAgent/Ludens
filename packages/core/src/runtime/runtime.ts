@@ -6221,7 +6221,7 @@ export function createMindRuntimeInst(
           composition.artifacts === undefined
             ? {}
             : {
-                projection: () =>
+                projection: ({ turnId }) =>
                   buildProjectionPlan(
                     {
                       sessions,
@@ -6269,6 +6269,7 @@ export function createMindRuntimeInst(
                             }),
                         requireUserMessage:
                           input.trigger.type === "user_input",
+                        currentTurnId: turnId,
                       },
                     },
                     input.sessionId
