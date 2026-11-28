@@ -83,11 +83,11 @@ export interface GoalProgressTracker {
   reset(): void;
 }
 
-const DEFAULT_STAGNATION_RUNS = 16;
-const DEFAULT_DETOUR_RUNS = 6;
-const DEFAULT_ALL_BLOCKED_RUNS = 3;
-const DEFAULT_SIGNAL_COOLDOWN_RUNS = 6;
-const DEFAULT_ESCALATION_COOLDOWN_RUNS = 8;
+const DEFAULT_STAGNATION_RUNS = 30;
+const DEFAULT_DETOUR_RUNS = 10;
+const DEFAULT_ALL_BLOCKED_RUNS = 4;
+const DEFAULT_SIGNAL_COOLDOWN_RUNS = 10;
+const DEFAULT_ESCALATION_COOLDOWN_RUNS = 12;
 const DEFAULT_SWITCH_WINDOW_RUNS = 30;
 const DEFAULT_THRASHING_SWITCHES = 3;
 
@@ -464,7 +464,7 @@ export function createGoalProgressTracker(
           recentUnfinishedSwitches: unfinishedSwitchRuns.length,
           switchWindowRuns,
           activeStageRuns: trackedHorizon === "project" ? 0 : stageRuns,
-          note: "Factual switching report only; the runtime never changes your goal or strategy.",
+          note: "Factual switching report only. The runtime never changes your goal or strategy. Brief side-trips (such as resupplying, clearing inventory, or short detours) can be tracked with setDetour and anchors while keeping the unfinished stage active.",
         };
         return {
           id: `session:${options.sessionKey}:goal-progress-facts:${signalSeq}`,
