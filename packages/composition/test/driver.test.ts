@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,11 +7,14 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import type {
+  AdapterEventSource,
   AdapterProgressionSummary,
   AdapterRunObservation,
   GameAdapterHost,
   GameAdapterModule,
 } from "@ludens/composition/adapter-module";
+import { withContentHash } from "@ludens/capabilities/registry/content-hash";
+import { gridworldBaseDefinitionFor } from "@ludens/gridworld-adapter";
 import {
   createAdapterCatalog,
   createPackageLifecycle,
@@ -85,7 +89,9 @@ function observableModule(
   hosts: GameAdapterHost[],
   skillCalls: { count: number },
   observations?: () => readonly AdapterRunObservation[],
-  progression?: () => AdapterProgressionSummary | undefined
+  progression?: () => AdapterProgressionSummary | undefined,
+  eventSource?: AdapterEventSource,
+  beforeInvoke?: () => Promise<void>
 ): GameAdapterModule {
   return {
     ...REFERENCE,
@@ -94,6 +100,9 @@ function observableModule(
       hosts.push(host);
       return new Proxy(host, {
         get(target, property, receiver) {
+          if (property === "eventSource" && eventSource !== undefined) {
+            return eventSource;
+          }
           if (property === "readRunObservations" && observations !== undefined) {
             return observations;
           }
@@ -119,6 +128,7 @@ function observableModule(
                       ...implementation,
                       async invoke(request: never) {
                         skillCalls.count += 1;
+                        if (beforeInvoke !== undefined) await beforeInvoke();
                         return implementation.invoke(request);
                       },
                     };
@@ -156,6 +166,8 @@ async function fixture(
     readonly useDefaultTimer?: boolean;
     readonly observations?: () => readonly AdapterRunObservation[];
     readonly progression?: () => AdapterProgressionSummary | undefined;
+    readonly eventSource?: AdapterEventSource;
+    readonly beforeInvoke?: () => Promise<void>;
   } = {}
 ): Promise<Fixture> {
   const dir = await mkdtemp(join(tmpdir(), "ludens-driver-"));
@@ -164,7 +176,9 @@ async function fixture(
   const hosts: GameAdapterHost[] = [];
   const skillCalls = { count: 0 };
   const catalog = await createAdapterCatalog([
-    observableModule(hosts, skillCalls, options.observations, options.progression),
+    observableModule(
+      hosts, skillCalls, options.observations, options.progression, options.eventSource, options.beforeInvoke
+    ),
   ]);
   const stateStore = createPackageStateStore({
     path: join(dataDir, "deployment", "packages.json"),
@@ -406,10 +420,162 @@ function signalDriverFixture(firstRunError?: Error) {
     clock: () => now.value,
     timer: { schedule: () => () => undefined },
   });
-  return { driver, now, executionIds, arrivals, runs };
+  return { driver, now, executionIds, arrivals, runs, service };
 }
 
 describe("Session Driver", () => {
+  for (const busy of [false, true]) {
+    it(busy
+      ? "defers peer chat during execution and skips a redundant wakeup after completion delivers it"
+      : "wakes an idle Session on peer chat in fast mode before its heartbeat", async () => {
+      const events = new EventEmitter();
+      let receive: Parameters<AdapterEventSource["source"]["subscribe"]>[0] | undefined;
+      let release = () => {};
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const move = withContentHash(gridworldBaseDefinitionFor("grid.move_step"));
+      let modelCalls = 0;
+      const fx = await fixture({
+        eventSource: {
+          source: {
+            id: "test-chat",
+            async subscribe(listener) {
+              receive = listener;
+              return () => { receive = undefined; };
+            },
+          },
+          createNormalizer: (sessionId) => ({
+            normalize: (payload) => ({
+              id: "chat-1",
+              sessionId,
+              gameId: "gridworld",
+              source: "test-chat",
+              category: "chat",
+              type: "chat.message",
+              urgency: "low",
+              summary: "A player spoke.",
+              timestamp: 1_000,
+              handlingHint: "passive",
+              payload,
+            }),
+          }),
+        },
+        beforeInvoke: async () => { await held; },
+        model: () => ({
+          id: "fake",
+          async generate() {
+            modelCalls += 1;
+            events.emit("model");
+            if (busy && modelCalls === 1) {
+              return toolCall("c1", "skill__execute", {
+                skill: { namespace: move.namespace, skillId: move.skillId, version: move.version, contentHash: move.contentHash },
+                inputs: { target: "east" },
+              });
+            }
+            return stopResponse();
+          },
+        }),
+      });
+      try {
+        await started(fx);
+        await fx.driver.start("session-1", { triggerInitialRun: busy });
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        assert.equal((await port.runtime.getSessionStatus(port.sessionId)).runningExecutionIds?.length, busy ? 1 : 0);
+        assert.ok(receive, "the game event source is subscribed");
+        const beforeChat = fx.requests.length;
+
+        if (busy) {
+          await receive({ username: "Ada", text: "A bridge is open." });
+          await fx.driver.tick("session-1");
+          assert.equal(fx.requests.length, beforeChat, "peer chat cannot wake during execution");
+
+          const finished = once(events, "finished", { signal: AbortSignal.timeout(5_000) });
+          const unsubscribe = port.observer.subscribe((event) => {
+            if (event.kind === "wakeup_run_finished") events.emit("finished");
+          });
+          try {
+            release();
+            await finished;
+            await fx.driver.tick("session-1");
+          } finally {
+            unsubscribe();
+          }
+          assert.match(requestText(fx, beforeChat), /execution_completed/);
+          assert.match(requestText(fx, beforeChat), /Untrusted external & peer messages.*Ada: A bridge is open\./);
+          assert.equal(fx.requests.length, beforeChat + 1);
+        } else {
+          fx.now.value += 1_000;
+          const called = once(events, "model", { signal: AbortSignal.timeout(5_000) });
+          await receive({ username: "Ada", text: "A bridge is open." });
+          await called;
+          await fx.driver.tick("session-1");
+          assert.equal(fx.requests.length, beforeChat + 1, "peer chat resets the due idle heartbeat");
+          assert.equal(fx.requests[beforeChat]?.model, "fast-model");
+          assert.match(requestText(fx, beforeChat), /Scheduled trigger: peer_chat/);
+          assert.match(requestText(fx, beforeChat), /Untrusted external & peer messages.*Ada: A bridge is open\./);
+        }
+      } finally {
+        release();
+        await fx.cleanup();
+      }
+    });
+  }
+
+  for (const reason of ["active Run race", "hourly Run limit"] as const) {
+    it(`restores the peer chat wakeup after an ${reason}`, async (t) => {
+      const race = reason === "active Run race";
+      const { driver, now, runs, service } = signalDriverFixture(
+        race ? new Error("session already has an active run") : undefined
+      );
+      const readSpec = service.spec;
+      if (!race) {
+        service.spec = async (sessionKey) => {
+          const session = await readSpec(sessionKey);
+          assert.ok(session);
+          return { ...session, limits: { maxRunsPerHour: 1 } };
+        };
+      }
+      let notify: ((sessionKey: string) => void) | undefined;
+      let pending = true;
+      let restored = 0;
+      service.subscribePeerChatTriggers = (_sessionKey, listener) => {
+        notify = listener;
+        return () => { notify = undefined; };
+      };
+      service.consumePeerChatWakeup = () => {
+        const eligible = pending;
+        pending = false;
+        return {
+          eligible,
+          restore() {
+            pending = true;
+            restored += 1;
+          },
+        };
+      };
+
+      const sessionKey = "session-1";
+      t.after(() => driver.stop(sessionKey));
+      await driver.start(sessionKey, { triggerInitialRun: !race });
+      assert.ok(notify);
+      notify(sessionKey);
+      // Drain the notification tick and give a skipped Run a chance to retry.
+      await driver.tick(sessionKey);
+      if (!race) {
+        assert.equal(runs.length, 1, "peer chat must respect the hourly limit");
+        assert.ok(pending);
+        now.value += 3_600_000;
+        await driver.tick(sessionKey);
+      }
+      assert.ok(restored >= 1);
+      assert.equal(runs.length, 2);
+      assert.deepEqual(runs[1]?.trigger, { type: "scheduled", reason: "peer_chat" });
+      assert.equal(pending, false);
+      await driver.stop(sessionKey);
+      assert.equal(notify, undefined);
+    });
+  }
+
   it("starts with the opening input exactly once", async () => {
     const fx = await fixture();
     try {

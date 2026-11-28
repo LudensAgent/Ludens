@@ -57,6 +57,7 @@ import {
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
 } from "@ludens/core/context-state";
+import type { ContextSignal } from "@ludens/core/context";
 
 const IDENTITIES = new Map<string, BaseImplementationIdentity>(
   GRIDWORLD_BASE_SKILLS.map((skill, index) => [
@@ -746,6 +747,51 @@ describe("createSessionRuntime", () => {
         }
         assert.match(tails[0]!, /session\.in-flight-execution[^]*queued-47[^]*sample\/observe@1[^]*skill__execute[^]*busy/);
         assert.doesNotMatch(tails[1]!, /session\.in-flight-execution/);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
+  it("preserves deliver-once external messages during an in-flight pre-plan", async () => {
+    await withRuntime(async (input) => {
+      let running = true;
+      let reads = 0;
+      const tails: string[] = [];
+      const pending: ContextSignal[] = [
+        { id: "audience", kind: "external", source: "http_inbox", summary: "Audience clue", createdAt: 1_000 },
+        { id: "peer", kind: "external", source: "peer_chat", summary: "Peer clue", createdAt: 1_000 },
+      ];
+      const handle = await createSessionRuntime({
+        ...input,
+        getActiveContinuation: () => running
+          ? { executionId: "queued-47", skillLabel: "sample/observe@1" }
+          : null,
+        readExternalSignals: () => {
+          reads += 1;
+          return pending.splice(0);
+        },
+        model: {
+          id: "fake",
+          async generate(request) {
+            tails.push(request.messages.filter((m) => m.content?.includes("<runtime_context>")).at(-1)?.content ?? "");
+            return { finishReason: "stop", content: "done", metadata: { providerId: "fake", model: request.model } };
+          },
+        },
+      });
+      try {
+        await handle.runtime.run({ trigger: { type: "scheduled", reason: "pre_plan" } });
+        assert.equal(reads, 0);
+        assert.doesNotMatch(tails[0]!, /Audience clue|Peer clue/);
+
+        running = false;
+        await handle.runtime.run({ trigger: { type: "user_input", content: "observe" } });
+        assert.equal(reads, 1);
+        assert.match(tails[1]!, /Untrusted external & peer messages[^]*Audience clue/);
+        assert.match(tails[1]!, /Untrusted external & peer messages[^]*Peer clue/);
+
+        await handle.runtime.run({ trigger: { type: "user_input", content: "observe again" } });
+        assert.doesNotMatch(tails[2]!, /Audience clue|Peer clue/);
       } finally {
         await handle.close();
       }

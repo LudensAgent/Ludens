@@ -49,6 +49,7 @@ import {
 } from "@ludens/composition/mode-defaults";
 import { createLeaseManager } from "@ludens/composition/lease";
 import { createLlmTraceRecorder } from "@ludens/composition/llm-trace";
+import { createPeerChatCoordinator } from "@ludens/composition/peer-chat";
 import {
   createSkillMetricsRecorder,
   type SkillMetricsRecorder,
@@ -388,6 +389,16 @@ export interface SessionService {
     sessionKey: string,
     listener: (sessionKey: string) => void
   ): () => void;
+  /** Notifies the Driver when buffered peer chat can wake an idle Session. */
+  subscribePeerChatTriggers(
+    sessionKey: string,
+    listener: (sessionKey: string) => void
+  ): () => void;
+  /** Claims a peer-chat wakeup and provides a rollback if no Run starts. */
+  consumePeerChatWakeup(sessionKey: string): {
+    readonly eligible: boolean;
+    readonly restore: () => void;
+  };
   /** Read-only normalized adapter signals for reflex/host observers. */
   subscribeSignals(
     sessionKey: string,
@@ -592,6 +603,8 @@ interface LiveSession {
   readonly signalListeners: Set<(signal: GameSignal) => void>;
   readonly reflexTriggerListeners: Set<(sessionKey: string) => void>;
   readonly continuationTriggerListeners: Set<(sessionKey: string) => void>;
+  readonly peerChatTriggerListeners: Set<(sessionKey: string) => void>;
+  readonly peerChat: ReturnType<typeof createPeerChatCoordinator>;
   readonly activeStandingExecutions: Map<string, number>;
   readonly continuation: {
     inFlight: ContinuationInFlight | null;
@@ -1482,6 +1495,16 @@ export function createSessionService(
           ].join("\n");
     let handle: SessionRuntimeHandle | undefined;
     let externalSignals: ExternalSignalSampler | undefined;
+    const peerChatTriggerListeners = new Set<(sessionKey: string) => void>();
+    const peerChat = createPeerChatCoordinator({
+      sessionKey: record.sessionKey,
+      clock,
+      onWakeupAvailable: () => {
+        for (const listener of peerChatTriggerListeners) {
+          listener(record.sessionKey);
+        }
+      },
+    });
     try {
       if (spec.externalSignals?.enabled === true) {
         externalSignals = createExternalSignalSampler({
@@ -1903,14 +1926,15 @@ export function createSessionService(
           : { allowedNamespaces: spec.grants.allowedNamespaces }),
         ...(affectController && {
           readAffectState: () => affectController.readCognitionState(clock(), offlineIntervalsRef.current, pausedIntervalsRef.current),
-          onExecutionOutcome: (outcome) => {
-            affectController.recordExecution({
-              ...outcome,
-              offlineIntervals: offlineIntervalsRef.current,
-              pausedIntervals: pausedIntervalsRef.current,
-            });
-          },
         }),
+        onExecutionOutcome: (outcome) => {
+          peerChat.recordExecutionOutcome(outcome);
+          affectController?.recordExecution({
+            ...outcome,
+            offlineIntervals: offlineIntervalsRef.current,
+            pausedIntervals: pausedIntervalsRef.current,
+          });
+        },
         contextState: {
           enabled: true,
           agenda: { store: agendaStore },
@@ -1981,17 +2005,9 @@ export function createSessionService(
             normalizer: learning.eventSource.normalizerFor(context.sessionId),
           },
         ],
-        ...(externalSignals === undefined
-          ? {}
-          : (() => {
-              const sampler = externalSignals;
-              return {
-                readExternalSignals: () => {
-                  const signal = sampler.consumeForContext();
-                  return signal === undefined ? [] : [signal];
-                },
-              };
-            })()),
+        readExternalSignals: () =>
+          [externalSignals?.consumeForContext(), peerChat.consumeForContext()]
+            .filter((signal): signal is ContextSignal => signal !== undefined),
         ...(reflexEnabled
           ? {
               accessPolicy: createToolAccessPolicy({
@@ -2003,6 +2019,7 @@ export function createSessionService(
             }
           : {}),
         onSignal: (signal) => {
+          peerChat.recordSignal(signal);
           affectController?.recordSignal(signal, offlineIntervalsRef.current, pausedIntervalsRef.current);
           void (async () => {
             const observed = await learning.hub.observe(record.sessionKey, {
@@ -2653,6 +2670,8 @@ export function createSessionService(
         signalListeners,
         reflexTriggerListeners,
         continuationTriggerListeners,
+        peerChatTriggerListeners,
+        peerChat,
         activeStandingExecutions,
         continuation,
         learning,
@@ -2669,6 +2688,7 @@ export function createSessionService(
         ...(skillMetrics === undefined ? {} : { skillMetrics }),
       };
     } catch (error) {
+      peerChat.close();
       await externalSignals?.close().catch(() => undefined);
       await handle?.close().catch(() => undefined);
       await host.shutdown().catch(() => undefined);
@@ -2769,6 +2789,7 @@ export function createSessionService(
       session.learning.closing = true;
     }
     try {
+      session.peerChat.close();
       await session.externalSignals?.close().catch(() => undefined);
       await session.learning?.triage?.dispose();
       await session.handle.close(closeOptions);
@@ -3079,6 +3100,7 @@ export function createSessionService(
       }
       const session = requireLive(sessionKey);
       await waitForRunToFinish(session, pauseOptions.interrupt === true);
+      session.peerChat.pause();
       session.externalSignals?.pause();
       await suspendRuntime(session);
       return withStateLock(sessionKey, async () => {
@@ -3145,6 +3167,7 @@ export function createSessionService(
         await restoreRuntime(session);
       }
       session.offlineIntervals.current = offlineIntervals;
+      session.peerChat.resume();
       session.externalSignals?.resume();
       const pausedIntervals = intervalEnd(record.pausedIntervals, now);
       const last = pausedIntervals[pausedIntervals.length - 1];
@@ -3345,6 +3368,7 @@ export function createSessionService(
       );
       const phase = record.phase === "paused" ? "paused" : "running";
       if (phase === "paused") {
+        session.peerChat.pause();
         await suspendRuntime(session);
       } else {
         session.externalSignals?.start();
@@ -3643,6 +3667,25 @@ export function createSessionService(
       return () => {
         session.continuationTriggerListeners.delete(listener);
       };
+    },
+
+    subscribePeerChatTriggers(sessionKey, listener) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return () => undefined;
+      }
+      session.peerChatTriggerListeners.add(listener);
+      return () => {
+        session.peerChatTriggerListeners.delete(listener);
+      };
+    },
+
+    consumePeerChatWakeup(sessionKey) {
+      const peerChat = live.get(sessionKey)?.peerChat;
+      if (peerChat?.consumeWakeupEligibility() === true) {
+        return { eligible: true, restore: peerChat.restoreWakeupPending };
+      }
+      return { eligible: false, restore: () => undefined };
     },
 
     subscribeSignals(sessionKey, listener) {

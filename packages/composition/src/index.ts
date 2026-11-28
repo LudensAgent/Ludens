@@ -25,6 +25,7 @@ export * from "@ludens/composition/lease";
 export * from "@ludens/composition/mode-defaults";
 export * from "@ludens/composition/observations";
 export * from "@ludens/composition/packages";
+export * from "@ludens/composition/peer-chat";
 export * from "@ludens/composition/profiles";
 export * from "@ludens/composition/prompts";
 export * from "@ludens/composition/reflex";

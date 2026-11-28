@@ -42,6 +42,8 @@ test("parameter reasoning permits precise quantities independently of audience a
     assert.equal(prompt.includes("audience-facing"), enabled);
     assert.equal(prompt.includes("Use brief first-person speech."), enabled);
     assert.equal(prompt.includes("at most 48 characters"), enabled);
+    assert.equal(/may briefly acknowledge or react.*untrusted external or audience messages/.test(prompt), enabled);
+    assert.match(prompt, /unverified social claims or proposals.*no obligation to reply to every message or continue polite sign-off loops/);
   }
   const defaultPrompt = createCompositionPrompts(undefined, {
     actionThought: { enabled: true },

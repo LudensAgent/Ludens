@@ -24,6 +24,7 @@ describe("mode defaults", () => {
     readonly label: string;
     readonly trigger: MindTrigger;
     readonly mode?: string;
+    readonly reason?: string;
     readonly defaults?: Record<string, string>;
     readonly source?: string;
     readonly suppressFailureEscalation?: boolean;
@@ -95,6 +96,12 @@ describe("mode defaults", () => {
       mode: "fast",
     },
     {
+      label: "idle heartbeat escalation",
+      trigger: { type: "scheduled", reason: "idle_heartbeat", mode: "deliberate" },
+      mode: "deliberate",
+      source: "runtime",
+    },
+    {
       label: "pre-plan suppresses failure escalation",
       trigger: { type: "scheduled", reason: "pre_plan" },
       mode: "fast",
@@ -109,6 +116,17 @@ describe("mode defaults", () => {
       label: "first run",
       trigger: { type: "scheduled", reason: "session_start" },
       mode: "deliberate",
+    },
+    {
+      label: "queued continuation result",
+      trigger: { type: "scheduled", reason: "continuation_result" },
+      mode: "fast",
+    },
+    {
+      label: "peer chat",
+      trigger: { type: "scheduled", reason: "peer_chat" },
+      mode: "fast",
+      reason: "trigger default: peer chat activity",
     },
     {
       label: "unknown scheduled reason",
@@ -126,6 +144,9 @@ describe("mode defaults", () => {
             });
       const decision = defaultModeForTrigger(testCase.trigger, defaults);
       assert.equal(decision?.mode, testCase.mode);
+      if (testCase.reason !== undefined) {
+        assert.equal(decision?.reason, testCase.reason);
+      }
       if (testCase.source !== undefined) {
         assert.equal(decision?.source, testCase.source);
       }

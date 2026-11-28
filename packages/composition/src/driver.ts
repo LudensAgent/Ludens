@@ -50,7 +50,13 @@ export type DriverServicePort = Pick<
   | "flushLearning"
 > &
   Partial<
-    Pick<SessionService, "workspace" | "consumeGoalStagnationEscalation">
+    Pick<
+      SessionService,
+      | "workspace"
+      | "consumeGoalStagnationEscalation"
+      | "subscribePeerChatTriggers"
+      | "consumePeerChatWakeup"
+    >
   > & {
     readonly continuationState?: (
       sessionKey: string
@@ -117,6 +123,7 @@ interface DriverSession {
   unsubscribeObserver?: () => void;
   unsubscribeReflex?: () => void;
   unsubscribeContinuation?: () => void;
+  unsubscribePeerChat?: () => void;
   tickChain: Promise<void> | undefined;
   lastError: string | null;
   consecutiveFailures: number;
@@ -131,6 +138,7 @@ interface DriverSession {
   prePlannedExecutionId: string | null;
   pendingInitialRun: boolean;
   pendingContinuationWakeup: boolean;
+  pendingPeerChatWakeup: boolean;
   pendingReflexWakeup: boolean;
   consecutiveIdleHeartbeats: number;
   lastRunBudgetExhausted: boolean;
@@ -283,6 +291,7 @@ export function createSessionDriver(
       prePlannedExecutionId: null,
       pendingInitialRun: false,
       pendingContinuationWakeup: false,
+      pendingPeerChatWakeup: false,
       pendingReflexWakeup: false,
       consecutiveIdleHeartbeats: 0,
       lastRunBudgetExhausted: false,
@@ -596,6 +605,35 @@ export function createSessionDriver(
         state.nextHeartbeatAt = clock() + state.heartbeatIntervalMs;
       }
       return;
+    }
+
+    if (activeExecId === undefined && state.pendingPeerChatWakeup) {
+      const wakeup = options.service.consumePeerChatWakeup?.(sessionKey);
+      if (wakeup?.eligible !== true) {
+        state.pendingPeerChatWakeup = false;
+      } else {
+        if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
+          wakeup.restore();
+          state.limited = true;
+          return;
+        }
+        state.pendingPeerChatWakeup = false;
+        state.limited = false;
+        state.consecutiveIdleHeartbeats = 0;
+        const peerChatStatus = await runOnce(sessionKey, {
+          trigger: { type: "scheduled", reason: "peer_chat" },
+        });
+        if (peerChatStatus === "skipped_active_run") {
+          wakeup.restore();
+          state.pendingPeerChatWakeup = true;
+        } else {
+          const baseSeconds =
+            spec?.driver.idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
+          state.heartbeatIntervalMs = baseSeconds * 1_000;
+          state.nextHeartbeatAt = clock() + state.heartbeatIntervalMs;
+        }
+        return;
+      }
     }
 
     const wakeup = await options.wakeups.read(sessionKey);
@@ -988,6 +1026,7 @@ export function createSessionDriver(
       state.executionFirstSeen.clear();
       state.prePlannedExecutionId = null;
       state.pendingContinuationWakeup = false;
+      state.pendingPeerChatWakeup = false;
       state.pendingReflexWakeup = false;
       state.wakeupChangeSeq += 1;
       state.wakeupSeqAtRunStart = null;
@@ -1028,6 +1067,16 @@ export function createSessionDriver(
             state.lastError =
               error instanceof Error ? error.message : String(error);
           });
+        });
+      state.unsubscribePeerChat =
+        options.service.subscribePeerChatTriggers?.(sessionKey, () => {
+          state.pendingPeerChatWakeup = true;
+          if (state.active && state.running === undefined) {
+            void tick(sessionKey).catch((error: unknown) => {
+              state.lastError =
+                error instanceof Error ? error.message : String(error);
+            });
+          }
         });
       state.unsubscribeObserver = port?.observer.subscribe((event) => {
         if (event.kind === "tool:batch_after") {
@@ -1152,6 +1201,7 @@ export function createSessionDriver(
       state.active = false;
       state.pendingInitialRun = false;
       state.pendingContinuationWakeup = false;
+      state.pendingPeerChatWakeup = false;
       state.pendingReflexWakeup = false;
       state.lastRunBudgetExhausted = false;
       state.consecutiveBudgetFollowups = 0;
@@ -1169,6 +1219,8 @@ export function createSessionDriver(
       state.unsubscribeReflex = undefined;
       state.unsubscribeContinuation?.();
       state.unsubscribeContinuation = undefined;
+      state.unsubscribePeerChat?.();
+      state.unsubscribePeerChat = undefined;
       if (state.running === undefined) {
         return;
       }
