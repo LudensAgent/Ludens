@@ -1565,6 +1565,44 @@ describe("createCognitionLayer", () => {
     }
   });
 
+  it("forwards the blueprint design domain's non-supporting labels to the planning tool", async () => {
+    await withCognition(async (layer) => {
+      const plan = layer.tools.find((tool) => tool.name === "blueprint__plan");
+      assert.ok(plan);
+      const blueprintId = "domain-panel";
+      const defined = await plan.handler({
+        operation: "define", blueprintId, title: "Panel", observed: [],
+        cells: [{ x: 0, y: 1, z: 0, expect: "panel" }],
+      }, TOOL_CONTEXT);
+      assert.equal(defined.status, "completed", defined.content);
+      for (const [actual, expected] of [["cover", 0], ["footing", 1]] as const) {
+        const result = await plan.handler({
+          operation: "next_batch", blueprintId, observed: [
+            { x: 0, y: 1, z: 0, actual: "empty" },
+            { x: 0, y: 0, z: 0, actual },
+          ],
+        }, TOOL_CONTEXT);
+        assert.equal(result.status, "completed", result.content);
+        assert.equal(JSON.parse(result.content).batch.length, expected, actual);
+      }
+      await layer.disposeBlueprintDesigner();
+    }, {
+      blueprintDesigner: {
+        modelName: "architect",
+        domainSpec: {
+          domainId: "test.geometry",
+          representation: "voxel-3d",
+          designPrompt: "Cover does not support neighboring cells.",
+          nonSupportingLabels: ["cover"],
+        },
+        model: {
+          id: "test-architect",
+          async generate() { throw new Error("Planning must not invoke the architect"); },
+        },
+      },
+    });
+  });
+
   it("forwards optional blueprint designer reasoning to the architect model", async () => {
     for (const [label, reasoning] of [
       ["explicit effort", { enabled: true, effort: "high" }],

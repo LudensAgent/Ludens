@@ -966,6 +966,9 @@ export async function createCognitionLayer(
       clock,
       onChanged: onBlueprintChanged,
       ...(readObservedRegion === undefined ? {} : { readObservedRegion }),
+      ...(options.blueprintDesigner?.domainSpec?.nonSupportingLabels === undefined
+        ? {}
+        : { nonSupportingLabels: options.blueprintDesigner.domainSpec.nonSupportingLabels }),
     }),
     ...(designSubagent === undefined ? [] : [designSubagent.tool]),
   ];

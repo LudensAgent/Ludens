@@ -163,9 +163,21 @@ export interface SpatialBlueprintStore {
   list(): Promise<readonly SpatialBlueprintRecord[]>;
   save(record: SpatialBlueprintRecord): Promise<void>;
   delete(blueprintId: string): Promise<boolean>;
-  /** Optional incremental progress update (writes only progress.json in directory stores). */
+  /** Optional incremental progress update, including lifecycle promotion on completion. */
   saveProgress?(progress: SpatialBlueprintProgress): Promise<void>;
   getProgress?(blueprintId: string): Promise<SpatialBlueprintProgress | null>;
+}
+
+function withBlueprintProgress(
+  record: SpatialBlueprintRecord,
+  progress: SpatialBlueprintProgress
+): SpatialBlueprintRecord {
+  const promote = progress.status === "completed" && record.status !== "completed" && record.status !== "abandoned";
+  return {
+    ...record,
+    progress,
+    ...(promote ? { status: "completed", updatedAt: progress.updatedAt } : {}),
+  };
 }
 
 export function createInMemorySpatialBlueprintStore(): SpatialBlueprintStore {
@@ -200,7 +212,7 @@ export function createInMemorySpatialBlueprintStore(): SpatialBlueprintStore {
       progresses.set(progress.blueprintId, progress);
       const existing = records.get(progress.blueprintId);
       if (existing !== undefined) {
-        records.set(progress.blueprintId, { ...existing, progress });
+        records.set(progress.blueprintId, withBlueprintProgress(existing, progress));
       }
     },
     async getProgress(blueprintId) {
@@ -220,6 +232,10 @@ export interface BlueprintToolsOptions {
   readonly sessionId?: string;
   readonly maxResponseBytes?: number;
   readonly clock?: () => number;
+  /** Occupied labels that do not provide solid support or occlude sightlines. */
+  readonly nonSupportingLabels?: readonly string[];
+  /** Horizontal half-width of the actor's hitbox in cell units. Defaults to 0.3. */
+  readonly actorHorizontalRadius?: number;
   /** Receives the latest records after blueprint or progress changes. */
   readonly onChanged?: (records: readonly SpatialBlueprintRecord[]) => void;
   /**
@@ -1001,14 +1017,12 @@ function summarizeBlueprint(record: SpatialBlueprintRecord): Record<string, unkn
   };
 }
 
-function computeDistance(
-  actor: SpatialCellCoord,
-  cell: SpatialCellCoord
-): number {
-  const dx = cell.x + 0.5 - actor.x;
-  const dy = cell.y + 0.5 - actor.y;
-  const dz = cell.z + 0.5 - actor.z;
-  return Math.round(Math.hypot(dx, dy, dz) * 100) / 100;
+function pointDistance(left: SpatialCellCoord, right: SpatialCellCoord): number {
+  return Math.hypot(right.x - left.x, right.y - left.y, right.z - left.z);
+}
+
+function computeDistance(actor: SpatialCellCoord, cell: SpatialCellCoord): number {
+  return Math.round(pointDistance(actor, { x: cell.x + 0.5, y: cell.y + 0.5, z: cell.z + 0.5 }) * 100) / 100;
 }
 
 function expandShapeToCells(raw: unknown): readonly SpatialBlueprintCell[] {
@@ -1478,6 +1492,48 @@ function evaluateSupportFaceVisibility(
   return { visible: true };
 }
 
+function findPlacementSupport(
+  target: SpatialCellCoord,
+  solidKeys: ReadonlySet<string>,
+  eye?: SpatialCellCoord,
+  reachLimit?: number
+): Pick<ObservedSupportFact, "support" | "face"> | undefined {
+  const targetKey = cellKey(target.x, target.y, target.z);
+  for (const { dx, dy, dz, face } of ORTHOGONAL_DIRECTIONS) {
+    const support = { x: target.x - dx, y: target.y - dy, z: target.z - dz };
+    if (!solidKeys.has(cellKey(support.x, support.y, support.z))) continue;
+    if (eye !== undefined && (
+      (reachLimit !== undefined && pointDistance(eye, supportFaceSamplePoint(support, face)) > reachLimit) ||
+      !evaluateSupportFaceVisibility(eye, support, face, targetKey, solidKeys).visible
+    )) continue;
+    return { support, face };
+  }
+  return undefined;
+}
+
+function canSeeClearFace(
+  cell: SpatialCellCoord,
+  eye: SpatialCellCoord,
+  solidKeys: ReadonlySet<string>,
+  reachLimit?: number
+): boolean {
+  return ORTHOGONAL_DIRECTIONS.some(({ dx, dy, dz, face }) => {
+    const adjacentKey = cellKey(cell.x + dx, cell.y + dy, cell.z + dz);
+    return !solidKeys.has(adjacentKey) &&
+      (reachLimit === undefined || pointDistance(eye, supportFaceSamplePoint(cell, face)) <= reachLimit) &&
+      evaluateSupportFaceVisibility(eye, cell, face, adjacentKey, solidKeys).visible;
+  });
+}
+
+function findIncompletePhase(
+  phases: readonly SpatialConstructionPhase[],
+  completedIds: ReadonlySet<string>
+): SpatialConstructionPhase | undefined {
+  const incomplete = phases.filter((phase) => !completedIds.has(phase.phaseId));
+  return incomplete.find((phase) => phase.dependsOn?.every((id) => completedIds.has(id)) ?? true) ??
+    incomplete[0];
+}
+
 function computeSolidComponents(
   solidMap: ReadonlyMap<string, SpatialBlueprintCell>
 ): { readonly componentByKey: Map<string, number>; readonly componentCount: number } {
@@ -1507,16 +1563,18 @@ function computeSolidComponents(
 export function reconcileBlueprintData(
   record: SpatialBlueprintRecord,
   args: Record<string, unknown>,
-  autoObserved?: readonly SpatialBlueprintObservedCell[]
+  autoObserved?: readonly SpatialBlueprintObservedCell[],
+  nonSupportingLabels?: ReadonlySet<string>
 ) {
-  return reconcileBlueprint(record, args, autoObserved).data;
+  return reconcileBlueprint(record, args, autoObserved, record, nonSupportingLabels).data;
 }
 
 function reconcileBlueprint(
   record: SpatialBlueprintRecord,
   args: Record<string, unknown>,
   autoObserved?: readonly SpatialBlueprintObservedCell[],
-  wholeBlueprint = record
+  wholeBlueprint = record,
+  nonSupportingLabels?: ReadonlySet<string>
 ) {
   const emptyLabels = new Set<string>(["empty"]);
   if (args.emptyLabels !== undefined) {
@@ -1589,13 +1647,16 @@ function reconcileBlueprint(
     args.actorEyePosition === undefined
       ? undefined
       : readFinitePoint(args.actorEyePosition, "actorEyePosition");
-  const distanceOrigin = actorPosition ?? actorEyePosition;
+  const distanceOrigin = actorEyePosition ?? actorPosition;
   const reachLimit = readOptionalReachLimit(args.reachLimit);
   const maxItems = readOptionalMaxItems(args.maxItems);
 
   const observedSolidKeys = new Set<string>();
   for (const [key, obs] of observedMap.entries()) {
-    if (obs.status === "observed" && !obs.empty && obs.actual !== null) {
+    if (
+      obs.status === "observed" && !obs.empty && obs.actual !== null &&
+      !nonSupportingLabels?.has(obs.actual)
+    ) {
       observedSolidKeys.add(key);
     }
   }
@@ -1615,13 +1676,7 @@ function reconcileBlueprint(
   const buildWaveByKey = new Map<string, number>();
   const bfsQueue: SpatialBlueprintCell[] = [];
   for (const [key, cell] of solidTargetMap.entries()) {
-    const obs = observedMap.get(key);
-    if (
-      obs !== undefined &&
-      obs.status === "observed" &&
-      !obs.empty &&
-      obs.actual !== null
-    ) {
+    if (observedSolidKeys.has(key)) {
       buildWaveByKey.set(key, 0);
       bfsQueue.push(cell);
       continue;
@@ -1826,8 +1881,13 @@ function reconcileBlueprint(
   });
 
   // Partition missing cells into actionable factual geometry buckets.
-  const readyNow: Array<Record<string, unknown>> = [];
-  const needsVantage: Array<Record<string, unknown>> = [];
+  const readyNow: Array<SpatialBlueprintCell & Pick<ObservedSupportFact, "support" | "face"> & { distance?: number }> = [];
+  const needsVantage: Array<SpatialBlueprintCell & {
+    distance?: number;
+    outOfReach?: boolean;
+    reachLimit?: number;
+    requiredEyeConditions?: readonly string[];
+  }> = [];
   const waitingOnBlueprint: Array<Record<string, unknown>> = [];
   const disconnectedMissing: typeof missing = [];
 
@@ -2118,12 +2178,8 @@ function reconcileBlueprint(
         : { suggestedVantage: item.phase.suggestedVantage }),
       ...(item.phase.note === undefined ? {} : { note: item.phase.note }),
     }));
-    const nextCandidate =
-      rawProgress.find(
-        (item) =>
-          item.status !== "completed" &&
-          (item.phase.dependsOn ?? []).every((dep) => completedPhaseIds.has(dep))
-      ) ?? rawProgress.find((item) => item.status !== "completed");
+    const nextPhase = findIncompletePhase(record.route.phases, completedPhaseIds);
+    const nextCandidate = rawProgress.find((item) => item.phase === nextPhase);
     if (nextCandidate !== undefined) {
       resumePhase = {
         phaseId: nextCandidate.phase.phaseId,
@@ -2147,14 +2203,14 @@ function reconcileBlueprint(
     operation: "reconcile",
     blueprintId: record.blueprintId,
     revision: record.revision,
-    status: record.status ?? "planned",
+    status: complete && record.status !== "abandoned" ? "completed" : record.status ?? "planned",
     ...(record.statusReason === undefined ? {} : { statusReason: record.statusReason }),
     title: record.title,
     bounds: record.bounds,
     complete,
     ...(complete
       ? {
-          note: 'All blueprint cells matched; call blueprint__plan(operation:"delete") when done to clear it from the active runtime tail.',
+          note: "All blueprint cells matched.",
         }
       : {}),
     counts: {
@@ -2193,7 +2249,81 @@ function reconcileBlueprint(
       misplaced.length > maxItems ||
       unobserved.length > maxItems,
   };
-  return { data, observedCellStatuses, overall };
+  return {
+    data, observedCellStatuses, overall,
+    geometry: {
+      actorPosition, actorEyePosition, reachLimit, observedMap, observedSolidKeys,
+      missing, misplaced, unobserved, readyNow, needsVantage,
+    },
+  };
+}
+
+function findCandidateVantages(
+  geometry: ReturnType<typeof reconcileBlueprint>["geometry"],
+  cellByKey: ReadonlyMap<string, SpatialBlueprintCell>
+) {
+  const { actorPosition, observedMap, observedSolidKeys, missing, misplaced, unobserved } = geometry;
+  const candidateVantages = [];
+  const remaining = [
+    ...missing.map((cell) => ({ ...cell, kind: "missing" as const })),
+    ...misplaced.map((cell) => ({ ...cell, kind: "misplaced" as const })),
+    ...unobserved.map((cell) => ({ ...cell, kind: "unobserved" as const })),
+  ];
+  const remainingByKey = new Map(remaining.map((cell) => [cellKey(cell.x, cell.y, cell.z), cell]));
+  const vantageReach = geometry.reachLimit ?? 4.2;
+  // Include the neighborhood for stance eligibility and any cell
+  // whose center or face can be reached from the candidate eye.
+  const searchReach = Math.max(vantageReach, 4.2);
+  const horizontal = Math.max(4, Math.floor(searchReach + 0.5));
+  const minY = Math.min(-3, Math.ceil(1.62 - searchReach - 1));
+  const maxY = Math.max(3, Math.floor(1.62 + searchReach));
+  const searchVolume = (2 * horizontal + 1) ** 2 * (maxY - minY + 1);
+  const isClear = (key: string) => {
+    const observation = observedMap.get(key);
+    return observation?.status === "observed" && observation.empty &&
+      (cellByKey.get(key)?.expect ?? "empty") === "empty";
+  };
+  for (const [key, { x, y, z }] of observedMap) {
+    if (!isClear(key) || !isClear(cellKey(x, y + 1, z)) ||
+      !observedSolidKeys.has(cellKey(x, y - 1, z))) continue;
+    let nearby = remaining;
+    if (searchVolume < remaining.length) {
+      nearby = [];
+      for (let dx = -horizontal; dx <= horizontal; dx += 1) {
+        for (let dy = minY; dy <= maxY; dy += 1) {
+          for (let dz = -horizontal; dz <= horizontal; dz += 1) {
+            const target = remainingByKey.get(cellKey(x + dx, y + dy, z + dz));
+            if (target !== undefined) nearby.push(target);
+          }
+        }
+      }
+    }
+    if (!nearby.some((target) =>
+      Math.abs(target.x - x) <= horizontal && Math.abs(target.z - z) <= horizontal &&
+      target.y - y >= minY && target.y - y <= maxY
+    )) continue;
+    const eye = { x: x + 0.5, y: y + 1.62, z: z + 0.5 };
+    const reachableTargets = nearby.filter((target) => {
+      if (target.kind === "unobserved") {
+        return pointDistance(eye, { x: target.x + 0.5, y: target.y + 0.5, z: target.z + 0.5 }) <= vantageReach;
+      }
+      if (target.kind === "misplaced") return canSeeClearFace(target, eye, observedSolidKeys, vantageReach);
+      return findPlacementSupport(target, observedSolidKeys, eye, vantageReach) !== undefined;
+    }).length;
+    if (reachableTargets === 0) continue;
+    candidateVantages.push({
+      x, y, z, reachableTargets,
+      ...(actorPosition === undefined ? {} : {
+        distanceFromActor: pointDistance(actorPosition, { x: x + 0.5, y, z: z + 0.5 }),
+      }),
+    });
+  }
+  candidateVantages.sort((left, right) =>
+    right.reachableTargets - left.reachableTargets ||
+    (left.distanceFromActor ?? 0) - (right.distanceFromActor ?? 0) ||
+    left.y - right.y || left.x - right.x || left.z - right.z
+  );
+  return candidateVantages.slice(0, 3);
 }
 
 function lastMaterialProgress(record: SpatialBlueprintRecord): Readonly<Record<string, SpatialMaterialProgress>> {
@@ -2212,6 +2342,11 @@ export function createBlueprintTools(
   );
   const clock = options.clock ?? Date.now;
   const boundSessionId = options.sessionId;
+  const nonSupportingLabels = new Set(options.nonSupportingLabels);
+  const actorHorizontalRadius = options.actorHorizontalRadius ?? 0.3;
+  if (!Number.isFinite(actorHorizontalRadius) || actorHorizontalRadius < 0 || actorHorizontalRadius > 2) {
+    throw new BlueprintInputError("actorHorizontalRadius must be finite and between 0 and 2");
+  }
 
   const reconciliationProgress = (
     record: SpatialBlueprintRecord,
@@ -2221,7 +2356,9 @@ export function createBlueprintTools(
     return {
       blueprintId: record.blueprintId,
       revision: record.revision,
-      status: data.complete ? "completed" : record.status ?? "in_progress",
+      status: record.status === "abandoned" ? "abandoned"
+        : data.complete ? "completed"
+        : record.status === "completed" ? "in_progress" : record.status ?? "in_progress",
       ...(record.statusReason === undefined ? {} : { statusReason: record.statusReason }),
       ...(data.resumePhase === undefined ? {} : { currentPhaseId: data.resumePhase.phaseId }),
       lastReconciledAt: now,
@@ -2237,12 +2374,15 @@ export function createBlueprintTools(
     };
   };
 
-  const saveReconciliation = async (
+  const persistProgress = async (
     record: SpatialBlueprintRecord,
-    reconciliation: ReturnType<typeof reconcileBlueprint>
+    progress: SpatialBlueprintProgress
   ) => {
-    if (options.store.saveProgress === undefined) return;
-    await options.store.saveProgress(reconciliationProgress(record, reconciliation));
+    if (options.store.saveProgress === undefined) {
+      await options.store.save(withBlueprintProgress(record, progress));
+    } else {
+      await options.store.saveProgress(progress);
+    }
     if (options.onChanged !== undefined) options.onChanged(await options.store.list());
   };
 
@@ -2256,30 +2396,38 @@ export function createBlueprintTools(
     const autoObserved = checkProgress && !explicitObservation
       ? await options.readObservedRegion?.(expandBoundsForEye(record.bounds, args), signal) : undefined;
     const reconciliation = checkProgress && (explicitObservation || autoObserved !== undefined)
-      ? reconcileBlueprint(record, args, autoObserved) : undefined;
+      ? reconcileBlueprint(record, args, autoObserved, record, nonSupportingLabels) : undefined;
 
-    const recordToSave =
-      args.operation === "define" && reconciliation !== undefined && options.store.saveProgress === undefined
-        ? { ...record, progress: reconciliationProgress(record, reconciliation) }
+    const progress = reconciliation === undefined ? undefined : reconciliationProgress(record, reconciliation);
+    const saved = progress !== undefined
+      ? withBlueprintProgress(record, progress)
+      : args.operation === "resume" && progress === undefined && record.progress?.status === "completed"
+        ? {
+            ...record,
+            progress: { ...record.progress, status: "in_progress" as const, revision: record.revision, updatedAt: record.updatedAt },
+          }
         : record;
-    await options.store.save(recordToSave);
-    if (reconciliation !== undefined && options.store.saveProgress !== undefined) {
-      await saveReconciliation(record, reconciliation);
+    await options.store.save(progress !== undefined && options.store.saveProgress !== undefined ? record : saved);
+    if (progress !== undefined && options.store.saveProgress !== undefined) {
+      await persistProgress(record, progress);
     } else if (options.onChanged !== undefined) {
       options.onChanged(await options.store.list());
     }
-    if (reconciliation === undefined) return;
+    if (reconciliation === undefined) return { saved, reconciliation: undefined };
     const { data } = reconciliation;
     return {
-      complete: data.complete,
-      counts: data.counts,
-      materialProgress: data.materialProgress,
-      phaseProgress: data.phaseProgress,
-      resumePhase: data.resumePhase,
-      constructionAnalysis: data.constructionAnalysis,
-      missing: data.missing,
-      misplaced: data.misplaced,
-      unobserved: data.unobserved,
+      saved,
+      reconciliation: {
+        complete: data.complete,
+        counts: data.counts,
+        materialProgress: data.materialProgress,
+        phaseProgress: data.phaseProgress,
+        resumePhase: data.resumePhase,
+        constructionAnalysis: data.constructionAnalysis,
+        missing: data.missing,
+        misplaced: data.misplaced,
+        unobserved: data.unobserved,
+      },
     };
   };
 
@@ -2507,15 +2655,13 @@ export function createBlueprintTools(
           // Scope observation reads to the active phase bounds when possible so
           // huge 16x16x16 blueprints reconcile fast without scanning the whole structure.
           const phases = record.route?.phases ?? [];
+          const completedIds = new Set(
+            record.progress?.phases?.filter((phase) => phase.status === "completed").map((phase) => phase.phaseId)
+          );
           const activePhase =
             requestedPhaseId !== undefined
               ? phases.find((p) => p.phaseId === requestedPhaseId)
-              : phases.find((p) => {
-                  const prev = record.progress?.phases?.find(
-                    (pp) => pp.phaseId === p.phaseId
-                  );
-                  return prev === undefined || prev.status !== "completed";
-                }) ?? phases[0];
+              : findIncompletePhase(phases, completedIds);
           if (requestedPhaseId !== undefined && activePhase === undefined) {
             return {
               status: "failed",
@@ -2583,149 +2729,176 @@ export function createBlueprintTools(
                   context.signal
                 )
               : undefined;
-          const { data: reconciled, observedCellStatuses, overall } = reconcileBlueprint(
+          const { data: reconciled, observedCellStatuses, overall, geometry } = reconcileBlueprint(
             scopedRecord,
             {
               ...args,
-              ...(args.actorPosition !== undefined && args.reachLimit === undefined
+              ...((args.actorPosition !== undefined || args.actorEyePosition !== undefined) && args.reachLimit === undefined
                 ? { reachLimit: 4.2 }
                 : {}),
               maxItems: Math.max(maxCells * 3, 32),
             },
             autoObserved,
-            record
+            record,
+            nonSupportingLabels
           );
-          const phaseProgress = reconciled.phaseProgress?.[0];
+          const phaseProgress = reconciled.phaseProgress?.find((phase) => phase.phaseId === activePhase?.phaseId);
           const phaseComplete = phaseProgress === undefined ? reconciled.complete : phaseProgress.status === "completed";
+          const complete = overall.matched === record.cells.length &&
+            overall.missing === 0 && overall.misplaced === 0 && overall.unobserved === 0;
 
-          // Build directly executable batch steps: clear/mine misplaced first,
-          // then ONLY ready-now placements/tills that have an observed solid
-          // support (never emit floating unsupported cells into batch[]). Also
-          // flag cells overlapping actorPosition so the Agent never places
-          // inside its own standing column.
-          const actorCol =
-            args.actorPosition !== undefined &&
-            typeof args.actorPosition === "object" &&
-            args.actorPosition !== null &&
-            typeof (args.actorPosition as { x?: unknown }).x === "number" &&
-            typeof (args.actorPosition as { y?: unknown }).y === "number" &&
-            typeof (args.actorPosition as { z?: unknown }).z === "number"
-              ? {
-                  x: Math.floor((args.actorPosition as { x: number }).x),
-                  y: Math.floor((args.actorPosition as { y: number }).y),
-                  z: Math.floor((args.actorPosition as { z: number }).z),
-                }
-              : undefined;
-          const overlapsActor = (x: number, y: number, z: number): boolean =>
-            actorCol !== undefined &&
-            x === actorCol.x &&
-            z === actorCol.z &&
-            (y === actorCol.y || y === actorCol.y + 1);
+          const { actorPosition, actorEyePosition, observedSolidKeys, misplaced, readyNow, missing } = geometry;
+          const overlapsHorizontally = ({ x, z }: SpatialCellCoord) =>
+            actorPosition !== undefined &&
+            actorPosition.x - actorHorizontalRadius < x + 1 - 1e-6 &&
+            actorPosition.x + actorHorizontalRadius > x + 1e-6 &&
+            actorPosition.z - actorHorizontalRadius < z + 1 - 1e-6 &&
+            actorPosition.z + actorHorizontalRadius > z + 1e-6;
+          const overlapsActor = (cell: SpatialCellCoord) =>
+            actorPosition !== undefined && overlapsHorizontally(cell) &&
+            actorPosition.y < cell.y + 1 - 1e-6 && actorPosition.y + 1.8 - 1e-6 > cell.y;
+          const isStandingSupport = (cell: SpatialCellCoord) =>
+            actorPosition !== undefined && cell.y === Math.floor(actorPosition.y - 1e-4) &&
+            overlapsHorizontally(cell);
 
           const batch: Array<Record<string, unknown>> = [];
           const deferredOutOfReach: Array<Record<string, unknown>> = [];
           const deferredOverlap: Array<Record<string, unknown>> = [];
-          const pushCandidate = (
-            entry: Record<string, unknown>,
-            x: number,
-            y: number,
-            z: number,
-            withinReach?: boolean
-          ) => {
-            if (overlapsActor(x, y, z)) {
-              deferredOverlap.push({ ...entry, overlapsActor: true });
-            } else if (withinReach === false) {
-              deferredOutOfReach.push(entry);
-            } else if (batch.length < maxCells) {
-              batch.push(entry);
+          const deferredUnderfoot: Array<Record<string, unknown>> = [];
+          const deferredOccludedClear = [];
+          const deferredPlacements = [];
+          const simulatedSolidKeys = new Set(observedSolidKeys);
+          const placedKeys = new Set<string>();
+          const plannedPlacementKeys = new Set<string>();
+          const recordPlacement = (key: string, expect: string) => {
+            plannedPlacementKeys.add(key);
+            if (!nonSupportingLabels.has(expect)) {
+              placedKeys.add(key);
+              simulatedSolidKeys.add(key);
             }
           };
 
-          for (const item of reconciled.misplaced) {
-            if (batch.length >= maxCells) break;
-            const fullCell = cellByKey.get(cellKey(item.x, item.y, item.z));
-            pushCandidate(
-              {
-                x: item.x,
-                y: item.y,
-                z: item.z,
-                action: item.expect === "empty" ? "clear" : "clear_then_place",
-                expect: item.expect,
-                actual: item.actual,
-                ...(fullCell?.properties === undefined
-                  ? {}
-                  : { properties: fullCell.properties }),
-                ...(item.distance === undefined ? {} : { distance: item.distance }),
-                ...(item.withinReach === undefined ? {} : { withinReach: item.withinReach }),
-              },
-              item.x,
-              item.y,
-              item.z,
-              item.withinReach
-            );
+          const cleanup = [...misplaced].sort((left, right) =>
+            Number(isStandingSupport(left)) - Number(isStandingSupport(right)) ||
+            right.y - left.y || (left.distance ?? 0) - (right.distance ?? 0) ||
+            left.x - right.x || left.z - right.z
+          );
+          const pendingSolidClears = new Set(cleanup.flatMap(({ x, y, z, expect }) => {
+            const key = cellKey(x, y, z);
+            return expect === "empty" && observedSolidKeys.has(key) ? [key] : [];
+          }));
+          for (const item of cleanup) {
+            const { x, y, z, expect, actual, distance, withinReach } = item;
+            const key = cellKey(x, y, z);
+            const properties = cellByKey.get(key)?.properties;
+            const entry = {
+              x, y, z, expect, actual,
+              action: expect === "empty" ? "clear" : "clear_then_place",
+              ...(properties === undefined ? {} : { properties }),
+              ...(distance === undefined ? {} : { distance }),
+              ...(withinReach === undefined ? {} : { withinReach }),
+            };
+            if (actorEyePosition !== undefined && !canSeeClearFace(item, actorEyePosition, simulatedSolidKeys)) {
+              deferredOccludedClear.push({ ...entry, reason: "occluded" });
+            } else if (overlapsActor(item)) {
+              deferredOverlap.push({ ...entry, overlapsActor: true });
+            } else if (withinReach === false) {
+              deferredOutOfReach.push(entry);
+            } else if (pendingSolidClears.has(key) && pendingSolidClears.has(cellKey(x, y + 1, z))) {
+              // A higher cell in this stack still needs to be cleared first.
+              continue;
+            } else if (expect === "empty" && isStandingSupport(item)) {
+              deferredUnderfoot.push(entry);
+            } else if (batch.length < maxCells) {
+              batch.push(entry);
+              pendingSolidClears.delete(key);
+              simulatedSolidKeys.delete(key);
+              if (expect !== "empty") recordPlacement(key, expect);
+            }
           }
-          const readyNowItems = reconciled.constructionAnalysis.readyNow;
-          const needsVantageItems = reconciled.constructionAnalysis.needsVantage;
-          const needsVantageCount = reconciled.constructionAnalysis.counts.needsVantage;
+
+          const placements = [];
+          for (const item of readyNow) {
+            const properties = cellByKey.get(cellKey(item.x, item.y, item.z))?.properties;
+            const entry = {
+              ...item,
+              action: "place_or_set",
+              actual: "empty",
+              ...(properties === undefined ? {} : { properties }),
+            };
+            if (overlapsActor(item)) {
+              deferredOverlap.push({ ...entry, overlapsActor: true });
+            } else if (placements.length < maxCells - batch.length) {
+              placements.push(entry);
+            }
+          }
+          const comparePlacementOrder = (
+            left: SpatialCellCoord & { distance?: number },
+            right: SpatialCellCoord & { distance?: number }
+          ) =>
+            left.y - right.y || (right.distance ?? 0) - (left.distance ?? 0) ||
+            left.x - right.x || left.z - right.z;
+          // Keep the nearest eligible slice, then check its faces in execution order.
+          placements.sort(comparePlacementOrder);
+          for (const item of placements) {
+            const { x, y, z, expect, distance, support, face } = item;
+            const key = cellKey(x, y, z);
+            const originalVisible = simulatedSolidKeys.has(cellKey(support.x, support.y, support.z)) &&
+              (actorEyePosition === undefined ||
+                evaluateSupportFaceVisibility(actorEyePosition, support, face, key, simulatedSolidKeys).visible);
+            const placement = originalVisible ? { support, face }
+              : findPlacementSupport(item, simulatedSolidKeys, actorEyePosition);
+            if (placement === undefined) {
+              deferredPlacements.push({ x, y, z, expect, distance, reason: "occluded" });
+              continue;
+            }
+            batch.push({ ...item, ...placement });
+            recordPlacement(key, expect);
+          }
+
+          // Recheck adjacent cells each wave. A placement changes only the
+          // sightlines and solid supports available to steps that follow it.
+          const chainCandidates = missing.filter((item) =>
+            item.withinReach !== false && !overlapsActor(item) &&
+            !plannedPlacementKeys.has(cellKey(item.x, item.y, item.z))
+          ).sort(comparePlacementOrder);
+          let chainedWithoutObservedSupport = 0;
+          while (placedKeys.size > 0 && batch.length < maxCells) {
+            const waveSupports = new Set(placedKeys);
+            const beforeWave = batch.length;
+            for (const item of chainCandidates) {
+              if (batch.length >= maxCells) break;
+              const { x, y, z, expect, distance, withinReach } = item;
+              const key = cellKey(x, y, z);
+              if (plannedPlacementKeys.has(key) || !ORTHOGONAL_DIRECTIONS.some(({ dx, dy, dz }) =>
+                waveSupports.has(cellKey(x - dx, y - dy, z - dz))
+              )) continue;
+              const placement = findPlacementSupport(item, simulatedSolidKeys, actorEyePosition);
+              if (placement === undefined) continue;
+              const properties = cellByKey.get(key)?.properties;
+              batch.push({
+                x, y, z, expect, actual: "empty", action: "place_or_set", ...placement, chainedFromBatch: true,
+                ...(properties === undefined ? {} : { properties }),
+                ...(distance === undefined ? {} : { distance }),
+                ...(withinReach === undefined ? {} : { withinReach }),
+              });
+              recordPlacement(key, expect);
+              if (item.observedSupports === undefined) chainedWithoutObservedSupport += 1;
+            }
+            if (batch.length === beforeWave) break;
+          }
+          const needsVantageItems = [...deferredOccludedClear, ...geometry.needsVantage, ...deferredPlacements]
+            .filter(({ x, y, z }) => !plannedPlacementKeys.has(cellKey(x, y, z)));
+          const needsVantageCount = needsVantageItems.length;
           const needsSupportCount =
             reconciled.constructionAnalysis.counts.waitingOnBlueprint +
-            reconciled.constructionAnalysis.counts.needsTemporarySupport;
-          const seenBatch = new Set(
-            [...batch, ...deferredOutOfReach, ...deferredOverlap].map((b) =>
-              cellKey(b.x as number, b.y as number, b.z as number)
-            )
-          );
-          const placeStart = batch.length;
-          for (const item of readyNowItems) {
-            if (batch.length >= maxCells) break;
-            const k = cellKey(item.x as number, item.y as number, item.z as number);
-            if (seenBatch.has(k)) continue;
-            seenBatch.add(k);
-            const fullCell = cellByKey.get(k);
-            pushCandidate(
-              {
-                x: item.x,
-                y: item.y,
-                z: item.z,
-                action: "place_or_set",
-                expect: item.expect,
-                actual: item.actual ?? "empty",
-                ...(item.support === undefined ? {} : { support: item.support }),
-                ...(item.face === undefined ? {} : { face: item.face }),
-                ...(fullCell?.properties === undefined
-                  ? {}
-                  : { properties: fullCell.properties }),
-                ...(item.distance === undefined ? {} : { distance: item.distance }),
-                ...(item.withinReach === undefined ? {} : { withinReach: item.withinReach }),
-              },
-              item.x as number,
-              item.y as number,
-              item.z as number,
-              typeof item.withinReach === "boolean" ? item.withinReach : undefined
-            );
-          }
-          // Order selected placements bottom-up (y ascending) and back-to-front
-          // (distance descending) so earlier placements in a batch do not occlude
-          // the support faces of farther cells on the same layer.
-          if (batch.length - placeStart > 1) {
-            const placements = batch.slice(placeStart);
-            placements.sort((left, right) => {
-              const ly = left.y as number;
-              const ry = right.y as number;
-              if (ly !== ry) return ly - ry;
-              const ld = typeof left.distance === "number" ? left.distance : undefined;
-              const rd = typeof right.distance === "number" ? right.distance : undefined;
-              if (ld !== undefined && rd !== undefined && ld !== rd) {
-                return rd - ld;
-              }
-              const lx = left.x as number;
-              const rx = right.x as number;
-              if (lx !== rx) return lx - rx;
-              return (left.z as number) - (right.z as number);
-            });
-            batch.splice(placeStart, placements.length, ...placements);
-          }
+            reconciled.constructionAnalysis.counts.needsTemporarySupport - chainedWithoutObservedSupport;
+          // Leave standing supports in place while another step uses this vantage.
+          if (batch.length === 0 && deferredUnderfoot.length > 0) batch.push(deferredUnderfoot[0]!);
           const reachableNowCount = batch.length;
+          const candidateVantages = reachableNowCount === 0 && !reconciled.complete
+            ? findCandidateVantages(geometry, cellByKey)
+            : [];
           // If no cells are currently within reach, surface the nearest out-of-reach
           // cells so the Agent knows where to move next.
           if (batch.length === 0 && deferredOutOfReach.length > 0) {
@@ -2743,52 +2916,57 @@ export function createBlueprintTools(
             }
           }
 
-          // Persist incremental progress for the reconciled phase in progress.json.
-          if (options.store.saveProgress !== undefined) {
-            const now = clock();
-            const existingProg =
-              (await options.store.getProgress?.(blueprintId)) ?? record.progress;
-            const phaseSnaps: SpatialPhaseProgressSnapshot[] = phases.map((p) => {
-              if (p.phaseId === phaseProgress?.phaseId) return phaseProgress;
-              const prior = existingProg?.phases?.find((pp) => pp.phaseId === p.phaseId);
-              return (
-                prior ?? {
-                  phaseId: p.phaseId,
-                  title: p.title,
-                  status: "pending",
-                  total: p.cells.length,
-                  matched: 0,
-                  missing: 0,
-                  misplaced: 0,
-                  unobserved: p.cells.length,
-                }
-              );
-            });
-            const nextPhase = phaseSnaps.find((p) => p.status !== "completed");
-            await options.store.saveProgress({
-              blueprintId,
-              revision: record.revision,
-              status: overall.matched === record.cells.length
-                ? "completed" : record.status ?? "in_progress",
-              ...(record.statusReason === undefined
-                ? {}
-                : { statusReason: record.statusReason }),
-              ...(nextPhase === undefined ? {} : { currentPhaseId: nextPhase.phaseId }),
-              lastReconciledAt: now,
-              totalCells: record.cells.length,
-              matchedCells: overall.matched,
-              missingCells: overall.missing,
-              misplacedCells: overall.misplaced,
-              unobservedCells: overall.unobserved,
-              materialProgress: reconciled.materialProgress,
-              observedCellStatuses,
-              ...(phaseSnaps.length === 0 ? {} : { phases: phaseSnaps }),
-              updatedAt: now,
-            });
-            if (options.onChanged !== undefined) {
-              options.onChanged(await options.store.list());
+          const now = clock();
+          const existingProg =
+            (await options.store.getProgress?.(blueprintId)) ?? record.progress;
+          const phaseSnaps: SpatialPhaseProgressSnapshot[] = phases.map((p) => {
+            const snapshot = reconciled.phaseProgress?.find((phase) => phase.phaseId === p.phaseId);
+            if (snapshot !== undefined) return snapshot;
+            if (complete) {
+              return {
+                phaseId: p.phaseId, title: p.title, status: "completed",
+                total: p.cells.length, matched: p.cells.length, missing: 0, misplaced: 0, unobserved: 0,
+              };
             }
-          }
+            const prior = existingProg?.phases?.find((pp) => pp.phaseId === p.phaseId);
+            return (
+              prior ?? {
+                phaseId: p.phaseId,
+                title: p.title,
+                status: "pending",
+                total: p.cells.length,
+                matched: 0,
+                missing: 0,
+                misplaced: 0,
+                unobserved: p.cells.length,
+              }
+            );
+          });
+          const nextPhase = findIncompletePhase(
+            phases,
+            new Set(phaseSnaps.filter((phase) => phase.status === "completed").map((phase) => phase.phaseId))
+          );
+          await persistProgress(record, {
+            blueprintId,
+            revision: record.revision,
+            status: record.status === "abandoned" ? "abandoned"
+              : complete ? "completed"
+              : record.status === "completed" ? "in_progress" : record.status ?? "in_progress",
+            ...(record.statusReason === undefined
+              ? {}
+              : { statusReason: record.statusReason }),
+            ...(nextPhase === undefined ? {} : { currentPhaseId: nextPhase.phaseId }),
+            lastReconciledAt: now,
+            totalCells: record.cells.length,
+            matchedCells: overall.matched,
+            missingCells: overall.missing,
+            misplacedCells: overall.misplaced,
+            unobservedCells: overall.unobserved,
+            materialProgress: reconciled.materialProgress,
+            observedCellStatuses,
+            ...(phaseSnaps.length === 0 ? {} : { phases: phaseSnaps }),
+            updatedAt: now,
+          });
 
           return boundedResponse(
             BLUEPRINT_TOOL_NAMES.plan,
@@ -2796,7 +2974,7 @@ export function createBlueprintTools(
               operation: "next_batch",
               blueprintId,
               revision: record.revision,
-              status: record.status ?? "planned",
+              status: complete && record.status !== "abandoned" ? "completed" : record.status ?? "planned",
               ...(activePhase === undefined
                 ? {}
                 : {
@@ -2821,6 +2999,7 @@ export function createBlueprintTools(
                   }
                 : {}),
               ...(needsSupportCount > 0 ? { needsSupportCount } : {}),
+              ...(candidateVantages.length > 0 ? { candidateVantages } : {}),
               ...(actorOverlapSkipped > 0 ? { actorOverlapSkipped } : {}),
               unobservedCount: reconciled.counts.unobserved,
               ...(reconciled.counts.unobserved > 0
@@ -2831,12 +3010,14 @@ export function createBlueprintTools(
                   ? batch.every((b) => b.overlapsActor === true)
                     ? "Remaining ready cells overlap your current standing position — step aside first before placing/editing them."
                     : reachableNowCount === 0
-                      ? "All listed cells are currently out of reach (>4.2 blocks) — move closer to the nearest cell or suggestedVantage first, then execute them in one continuous batch."
-                      : "Call capability__list(query:\"batch build\") if you do not yet hold a batch-editing skill handle, then submit ALL reachable cells in this batch in ONE continuous batch call (avoid placing 1 cell per turn); for clear_then_place, put the clear/mine step before the place step in the same batch, then call operation:\"next_batch\" again."
+                      ? `All listed cells are outside the ${geometry.reachLimit} block reach limit.`
+                      : "If you need a batch-editing skill, look it up with capability__list({ query: \"batch\" }). Submit the listed steps in order in one batch call, clearing before placing for clear_then_place. Orientation-independent placements may omit support and face hints if the skill resolves visible adjacent supports."
                   : phaseComplete
                     ? "This phase is complete! Call operation:\"next_batch\" (without phaseId) to advance to the next incomplete phase."
                     : reconciled.complete
                       ? "This layer matches its targets. Other targets in this phase still lack a confirmed match."
+                      : deferredOccludedClear.length > 0
+                        ? `${deferredOccludedClear.length} cleanup cell(s) have no face visible from your current eye position. See needsVantageSample.`
                       : needsVantageCount > 0
                         ? `${needsVantageCount} missing cell(s) have solid supports that are out of reach or not visible from your current eye position (see needsVantageSample); reposition before placing.`
                         : needsSupportCount > 0
@@ -2909,12 +3090,12 @@ export function createBlueprintTools(
                   return rest;
                 })()
               : updated;
-          const reconciliation = await saveBlueprint(cleanUpdated, args, context.signal);
+          const { saved, reconciliation } = await saveBlueprint(cleanUpdated, args, context.signal);
           return boundedResponse(
             BLUEPRINT_TOOL_NAMES.plan,
             {
               operation,
-              blueprint: summarizeBlueprint(cleanUpdated),
+              blueprint: summarizeBlueprint(saved),
               ...(operation === "resume" && reconciliation === undefined ? {
                 materialProgress: lastMaterialProgress(cleanUpdated),
                 lastReconciledAt: cleanUpdated.progress?.lastReconciledAt,
@@ -2926,7 +3107,7 @@ export function createBlueprintTools(
               operation,
               blueprintId,
               revision: cleanUpdated.revision,
-              status: nextStatus,
+              status: saved.status,
             }
           );
         }
@@ -2990,13 +3171,13 @@ export function createBlueprintTools(
             }),
             updatedAt,
           };
-          const reconciliation = await saveBlueprint(record, args, context.signal);
+          const { saved, reconciliation } = await saveBlueprint(record, args, context.signal);
           return boundedResponse(
             BLUEPRINT_TOOL_NAMES.plan,
             {
               operation: "define",
               blueprint: {
-                ...summarizeBlueprint(record),
+                ...summarizeBlueprint(saved),
                 ...(args.shape !== undefined ? { cells: record.cells } : {}),
               },
               reconciliation,
@@ -3032,8 +3213,8 @@ export function createBlueprintTools(
                   context.signal
                 )
               : undefined;
-          const reconciliation = reconcileBlueprint(record, args, autoObserved);
-          await saveReconciliation(record, reconciliation);
+          const reconciliation = reconcileBlueprint(record, args, autoObserved, record, nonSupportingLabels);
+          await persistProgress(record, reconciliationProgress(record, reconciliation));
           const reconciled = reconciliation.data;
           return boundedResponse(BLUEPRINT_TOOL_NAMES.plan, reconciled, maxResponseBytes, {
             operation, blueprintId, complete: reconciled.complete,
@@ -3102,7 +3283,7 @@ export function formatActiveBlueprintsTail(
   records: readonly SpatialBlueprintRecord[]
 ): string | undefined {
   const visible = records.filter(
-    (record) => record.status !== "abandoned" && record.status !== "completed"
+    (record) => record.status !== "abandoned" && record.status !== "completed" && record.progress?.status !== "completed"
   );
   if (visible.length === 0) {
     return undefined;

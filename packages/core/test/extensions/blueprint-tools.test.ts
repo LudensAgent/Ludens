@@ -5,6 +5,7 @@ import {
   BLUEPRINT_TOOL_NAMES,
   MAX_SPATIAL_BLUEPRINTS,
   aggregatePlacedBlueprintMaterials,
+  buildBlueprintMetadata,
   createBlueprintTools,
   createInMemorySpatialBlueprintStore,
   formatActiveBlueprintsTail,
@@ -142,6 +143,448 @@ describe("summarizeObservedSiteForDesign", () => {
 });
 
 describe("blueprint__plan", () => {
+  it("promotes whole-blueprint matches and removes them from the active tail", async () => {
+    const cell = { x: 0, y: 0, z: 0, expect: "panel" };
+    const observed = [{ ...cell, actual: "panel" }];
+    for (const operation of ["define", "reconcile", "resume", "next_batch"] as const) {
+      const { tool, store } = toolWithClock();
+      const blueprintId = "completed-panel";
+      const definition = { operation: "define", blueprintId, title: "Panel", cells: [cell] };
+      parseBody(await tool.handler(operation === "define" ? { ...definition, observed } : definition, CTX));
+      if (operation !== "define") {
+        parseBody(await tool.handler({ operation, blueprintId, observed }, CTX));
+      }
+      const records = await store.list();
+      const [finished] = records;
+      assert.ok(finished?.progress, operation);
+      assert.equal(finished.status, "completed", operation);
+      assert.equal(finished.progress.status, "completed", operation);
+      assert.equal(finished.updatedAt, finished.progress.updatedAt, operation);
+      assert.equal(formatActiveBlueprintsTail(records), undefined, operation);
+      assert.equal(formatActiveBlueprintsTail([{ ...finished, status: "planned" }]), undefined, "legacy progress-only completion");
+    }
+  });
+  it("keeps fully matched abandoned blueprints abandoned", async (t) => {
+    for (const operation of ["reconcile", "next_batch"] as const) {
+      await t.test(operation, async () => {
+        const { tool, store } = toolWithClock();
+        const blueprintId = "abandoned-panel";
+        const cell = { x: 0, y: 0, z: 0, expect: "panel" };
+        parseBody(await tool.handler({ operation: "define", blueprintId, title: "Panel", cells: [cell] }, CTX));
+        parseBody(await tool.handler({ operation: "abandon", blueprintId }, CTX));
+        parseBody(await tool.handler({ operation, blueprintId, observed: [{ ...cell, actual: "panel" }] }, CTX));
+        assert.partialDeepStrictEqual(await store.get(blueprintId), {
+          status: "abandoned",
+          progress: { status: "abandoned", matchedCells: 1 },
+        });
+      });
+    }
+  });
+
+  it("uses the fractional actor hitbox for clearance", async () => {
+    const cells = [67, 68, 69].map((y) => ({ x: 72, y, z: 0, expect: "panel" }));
+    for (const [label, radius, x, expected, skipped] of [
+      ["centered in adjacent cell", undefined, 71.5, [67, 68, 69], 0],
+      ["hitbox crosses cell boundary", undefined, 71.84, [69], 2],
+      ["hitbox touches boundary", undefined, 71.7, [67, 68, 69], 0],
+      ["configured narrower hitbox", 0.1, 71.84, [67, 68, 69], 0],
+    ] as const) {
+      const [tool] = createBlueprintTools({
+        store: createInMemorySpatialBlueprintStore(),
+        ...(radius === undefined ? {} : { actorHorizontalRadius: radius }),
+      });
+      const blueprintId = "hitbox";
+      parseBody(await tool!.handler({ operation: "define", blueprintId, title: "Hitbox", cells }, CTX));
+      const result = parseBody<{ batch: Array<{ y: number }>; actorOverlapSkipped?: number }>(
+        await tool!.handler({
+          operation: "next_batch", blueprintId, actorPosition: { x, y: 67, z: 0.5 },
+          observed: [
+            ...cells.map((cell) => ({ ...cell, actual: "empty" })),
+            ...cells.map((cell) => ({ ...cell, x: 73, actual: "beam" })),
+          ],
+        }, CTX)
+      );
+      assert.deepEqual(result.batch.map((cell) => cell.y), expected, label);
+      assert.equal(result.actorOverlapSkipped ?? 0, skipped, label);
+    }
+    for (const actorHorizontalRadius of [-0.01, 2.01, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(() => createBlueprintTools({
+        store: createInMemorySpatialBlueprintStore(), actorHorizontalRadius,
+      }), /actorHorizontalRadius/, String(actorHorizontalRadius));
+    }
+  });
+
+  it("chains three waves from a far anchor toward the eye within the requested batch size", async () => {
+    const { tool } = toolWithClock();
+    const blueprintId = "suspended-row";
+    const cells = [1, 2, 3].map((x) => ({ x, y: 3, z: 0, expect: "panel" }));
+    parseBody(await tool.handler({
+      operation: "define", blueprintId, title: "Suspended row", cells,
+    }, CTX));
+    for (const [label, maxCells, eye, expected] of [
+      ["three visible waves", 3, { actorEyePosition: { x: 0.5, y: 2.62, z: 0.5 } }, [3, 2, 1]],
+      ["capped batch", 2, { actorEyePosition: { x: 0.5, y: 2.62, z: 0.5 } }, [3, 2]],
+      ["connectivity alone", 3, {}, [3, 2, 1]],
+      ["chained faces face away", 3, { actorEyePosition: { x: 4.5, y: 2.62, z: 0.5 } }, []],
+    ] as const) {
+      const result = parseBody<{
+        batch: Array<{ x: number; support: { x: number }; face: string; chainedFromBatch?: boolean }>;
+        hint: string;
+      }>(await tool.handler({
+        operation: "next_batch", blueprintId, maxCells, ...eye,
+        observed: [{ x: 4, y: 3, z: 0, actual: "beam" }, ...cells.map((cell) => ({ ...cell, actual: "empty" }))],
+      }, CTX));
+      assert.deepEqual(result.batch.map((cell) => cell.x), expected, label);
+      assert.deepEqual(result.batch.map((cell) => cell.support.x), [4, 3, 2].slice(0, expected.length), label);
+      assert.deepEqual(result.batch.map((cell) => cell.chainedFromBatch), [undefined, true, true].slice(0, expected.length), label);
+      assert.ok(result.batch.every((cell) => cell.face === "west"), label);
+      if (expected.length > 0) {
+        assert.match(result.hint, /capability__list.*in order in one batch call.*may omit support and face hints/, label);
+      }
+    }
+  });
+
+  it("places farther cells first when a nearer placement in the same chained wave would block them", async () => {
+    const { tool } = toolWithClock();
+    const blueprintId = "chained-sightlines";
+    const cells = ([[4, 1], [2, 2], [3, 1], [2, 1]] as const)
+      .map(([x, z]) => ({ x, y: 3, z, expect: "panel" }));
+    parseBody(await tool.handler({
+      operation: "define", blueprintId, title: "Chained sightlines", cells,
+    }, CTX));
+    const result = parseBody<{ batch: Array<{ x: number; z: number; chainedFromBatch?: boolean }> }>(
+      await tool.handler({
+        operation: "next_batch", blueprintId, reachLimit: 7,
+        actorEyePosition: { x: 0.5, y: 3.5, z: 0.5 },
+        observed: [
+          { x: 5, y: 3, z: 1, actual: "beam" },
+          { x: 2, y: 3, z: 3, actual: "beam" },
+          ...cells.map((cell) => ({ ...cell, actual: "empty" })),
+        ],
+      }, CTX)
+    );
+    assert.deepEqual(result.batch.map(({ x, z, chainedFromBatch }) => [x, z, chainedFromBatch]), [
+      [4, 1, undefined], [2, 2, undefined], [3, 1, true], [2, 1, true],
+    ]);
+  });
+
+  it("rechecks ordered Wave-1 sightlines and uses an alternate visible face if available", async () => {
+    const { tool } = toolWithClock();
+    const blueprintId = "stepped-row";
+    const cells = [{ x: 0, y: 1, z: 0, expect: "panel" }, { x: 0, y: 2, z: 1, expect: "panel" }];
+    parseBody(await tool.handler({ operation: "define", blueprintId, title: "Stepped row", cells }, CTX));
+    for (const [label, alternative, faces, needsVantageCount] of [
+      ["first placement blocks the only support", [], ["up"], 1],
+      ["upper face is still visible", [{ x: 0, y: 3, z: 1, actual: "beam" }], ["up", "down"], undefined],
+    ] as const) {
+      const result = parseBody<{ batch: Array<{ face: string }>; needsVantageCount?: number }>(
+        await tool.handler({
+          operation: "next_batch", blueprintId, reachLimit: 5, actorEyePosition: { x: 0.5, y: 1.2, z: -2.5 },
+          observed: [
+            ...cells.map((cell) => ({ ...cell, actual: "empty" })),
+            { x: 0, y: 0, z: 0, actual: "beam" },
+            { x: 0, y: 2, z: 2, actual: "beam" },
+            ...alternative,
+          ],
+        }, CTX)
+      );
+      assert.deepEqual(result.batch.map((cell) => cell.face), faces, label);
+      assert.equal(result.needsVantageCount, needsVantageCount, label);
+    }
+  });
+
+  it("chains from an earlier replacement only when its expected label provides support", async () => {
+    for (const [expect, actions] of [
+      ["panel", ["clear_then_place", "place_or_set"]],
+      ["cover", ["clear_then_place"]],
+    ] as const) {
+      const [tool] = createBlueprintTools({
+        store: createInMemorySpatialBlueprintStore(), nonSupportingLabels: ["cover", "fixture"],
+      });
+      const blueprintId = "replacement";
+      const replacement = { x: 3, y: 3, z: 0, expect };
+      const missing = { x: 2, y: 3, z: 0, expect: "panel" };
+      parseBody(await tool!.handler({
+        operation: "define", blueprintId, title: "Replacement", cells: [replacement, missing],
+      }, CTX));
+      const result = parseBody<{ batch: Array<{ action: string; chainedFromBatch?: boolean; support?: unknown }> }>(
+        await tool!.handler({
+          operation: "next_batch", blueprintId,
+          actorEyePosition: { x: 0.5, y: 2.62, z: 0.5 },
+          observed: [
+            { ...replacement, actual: "fixture" }, { ...missing, actual: "empty" },
+            { x: 4, y: 3, z: 0, actual: "beam" },
+          ],
+        }, CTX)
+      );
+      assert.deepEqual(result.batch.map(({ action }) => action), actions, expect);
+      if (expect === "panel") {
+        assert.partialDeepStrictEqual(result.batch[1], { chainedFromBatch: true, support: { x: 3, y: 3, z: 0 } });
+      }
+    }
+  });
+
+  it("keeps non-supporting labels in reconciliation without using them as supports or occluders", async () => {
+    for (const [label, labels, expected, hint] of [
+      ["default solids", [], [1], 1],
+      ["injected cover", ["cover"], [4], 0],
+    ] as const) {
+      const [tool] = createBlueprintTools({
+        store: createInMemorySpatialBlueprintStore(), nonSupportingLabels: labels,
+      });
+      const blueprintId = "cover";
+      parseBody(await tool!.handler({
+        operation: "define", blueprintId, title: "Cover",
+        cells: [
+          { x: 0, y: 0, z: 3, expect: "empty" },
+          { x: 1, y: 1, z: 0, expect: "panel" },
+          { x: 4, y: 1, z: 0, expect: "panel" },
+        ],
+      }, CTX));
+      const args = {
+        blueprintId, actorEyePosition: { x: 4.5, y: 3.5, z: 0.5 }, reachLimit: 5,
+        observed: [
+          { x: 0, y: 0, z: 3, actual: "cover" },
+          { x: 1, y: 1, z: 0, actual: "empty" },
+          { x: 1, y: 0, z: 0, actual: "cover" },
+          { x: 4, y: 1, z: 0, actual: "empty" },
+          { x: 4, y: 0, z: 0, actual: "base" },
+          { x: 4, y: 2, z: 0, actual: "cover" },
+        ],
+      };
+      const result = parseBody<ReturnType<typeof reconcileBlueprintData>>(
+        await tool!.handler({ operation: "reconcile", ...args }, CTX)
+      );
+      assert.equal(result.misplaced[0]?.actual, "cover", label);
+      assert.deepEqual(result.constructionAnalysis.readyNow.map((cell) => cell.x), expected, label);
+      const batch = parseBody<{ batch: Array<{ x: number; action: string }>; needsVantageCount?: number }>(
+        await tool!.handler({ operation: "next_batch", ...args }, CTX)
+      );
+      assert.deepEqual(batch.batch.filter((cell) => cell.action === "place_or_set").map((cell) => cell.x), expected, label);
+      assert.equal(batch.needsVantageCount ?? 0, hint, label);
+    }
+  });
+
+  it("lists cleanup from the top down and defers the overlapping standing support", async () => {
+    const { tool } = toolWithClock();
+    const blueprintId = "scaffolding";
+    const footing = { x: 72, y: 66, z: 0, expect: "empty" };
+    const pillar = [66, 67, 68, 69, 70, 71].map((y) => ({ x: 74, y, z: 0, expect: "empty" }));
+    const cells = [footing, ...pillar];
+    const observed = cells.map((cell) => ({ ...cell, actual: "temporary" }));
+    parseBody(await tool.handler({ operation: "define", blueprintId, title: "Scaffolding", cells }, CTX));
+    const reconciled = parseBody<ReturnType<typeof reconcileBlueprintData>>(
+      await tool.handler({ operation: "reconcile", blueprintId, observed }, CTX)
+    );
+    assert.deepEqual(reconciled.misplaced.map(({ x, y }) => [x, y]), [
+      [72, 66], [74, 66], [74, 67], [74, 68], [74, 69], [74, 70], [74, 71],
+    ]);
+    for (const [label, snapshot, reachLimit, expected] of [
+      ["pillar stands", observed, 8, [[74, 71], [74, 70], [74, 69], [74, 68], [74, 67], [74, 66]]],
+      ["top outside reach", observed.slice(1), 4, [[74, 71], [74, 70]]],
+      ["footing only", [{ ...footing, actual: "temporary" }], 8, [[72, 66]]],
+    ] as const) {
+      const result = parseBody<{ batch: Array<{ x: number; y: number; action: string; withinReach?: boolean }> }>(
+        await tool.handler({
+          operation: "next_batch", blueprintId, observed: snapshot,
+          actorPosition: { x: 71.84, y: 67, z: 0.5 }, reachLimit,
+        }, CTX)
+      );
+      assert.deepEqual(result.batch.map(({ x, y }) => [x, y]), expected, label);
+      assert.ok(result.batch.every(({ action }) => action === "clear"), label);
+      if (label === "top outside reach") {
+        assert.ok(result.batch.every((cell) => cell.withinReach === false), label);
+      }
+    }
+  });
+
+  it("uses the sightlines left by earlier cleanup steps", async (t) => {
+    for (const [label, frontExpected, frontActual, actions, occluded] of [
+      ["clearing the front exposes the rear", "empty", "temporary", ["clear", "clear"], false],
+      ["replacing a fixture blocks the rear", "panel", "fixture", ["clear_then_place"], true],
+    ] as const) {
+      await t.test(label, async () => {
+        const [tool] = createBlueprintTools({
+          store: createInMemorySpatialBlueprintStore(),
+          nonSupportingLabels: ["fixture"],
+        });
+        const blueprintId = "layered-cleanup";
+        const front = { x: 1, y: 70, z: 0, expect: frontExpected };
+        const rear = { x: 2, y: 70, z: 0, expect: "empty" };
+        parseBody(await tool!.handler({
+          operation: "define", blueprintId, title: "Layered cleanup", cells: [front, rear],
+        }, CTX));
+        const result = parseBody<{
+          batch: Array<{ x: number; action: string }>;
+          needsVantageSample?: Array<{ x: number; reason: string }>;
+        }>(await tool!.handler({
+          operation: "next_batch", blueprintId,
+          actorEyePosition: { x: 0.5, y: 70.5, z: 0.5 },
+          observed: [{ ...front, actual: frontActual }, { ...rear, actual: "temporary" }],
+        }, CTX));
+        assert.deepEqual(result.batch.map(({ x, action }) => [x, action]),
+          actions.map((action, index) => [index + 1, action]));
+        assert.deepEqual(result.needsVantageSample?.map(({ x, reason }) => [x, reason]),
+          occluded ? [[2, "occluded"]] : undefined);
+      });
+    }
+  });
+
+  it("routes hidden cleanup to needsVantage and ranks only confirmed standing cells", async () => {
+    const { tool } = toolWithClock();
+    const blueprintId = "behind-wall";
+    const target = { x: 0, y: 2, z: 0, expect: "empty" };
+    const unknown = { x: 0, y: 3, z: 0, expect: "empty" };
+    const missing = { x: 0, y: 2, z: -1, expect: "panel" };
+    const wall = { x: 1, y: 2, z: 0, actual: "wall" };
+    const stances = [-1, -2, -3, -4].flatMap((x) => [
+      { x, y: 0, z: 0, actual: "floor" },
+      { x, y: 1, z: 0, actual: "empty" },
+      { x, y: 2, z: 0, actual: "empty" },
+    ]);
+    parseBody(await tool.handler({
+      operation: "define", blueprintId, title: "Behind wall",
+      cells: [target, unknown, missing, { x: -2, y: 2, z: 0, expect: "panel" }],
+      route: { phases: [{ phaseId: "cleanup", title: "Cleanup", cells: [target, unknown, missing] }] },
+    }, CTX));
+    for (const [label, actorX, batch, vantages] of [
+      ["adjacent wall blocks the only front face", 3.5, [], [
+        { x: -3, y: 1, z: 0, reachableTargets: 3, distanceFromActor: 6 },
+        { x: -1, y: 1, z: 0, reachableTargets: 2, distanceFromActor: 4 },
+        { x: -4, y: 1, z: 0, reachableTargets: 2, distanceFromActor: 7 },
+      ]],
+      ["opposite side has visible faces", -2.5, ["clear", "place_or_set"], undefined],
+    ] as const) {
+      const result = parseBody<{
+        batch: Array<{ action: string }>;
+        needsVantageSample?: Array<{ reason: string }>;
+        needsVantageCount?: number;
+        candidateVantages?: unknown[];
+      }>(await tool.handler({
+        operation: "next_batch", blueprintId,
+        observed: [
+          { ...target, actual: "temporary" }, wall,
+          { ...missing, actual: "empty" }, { x: 1, y: 2, z: -1, actual: "beam" }, ...stances,
+        ],
+        actorPosition: { x: actorX, y: 1, z: 0.5 },
+        actorEyePosition: { x: actorX, y: 2.62, z: 0.5 },
+      }, CTX));
+      assert.deepEqual(result.batch.map(({ action }) => action), batch, label);
+      assert.equal(result.needsVantageCount, batch.length === 0 ? 2 : undefined, label);
+      assert.equal(result.needsVantageSample?.[0]?.reason, batch.length === 0 ? "occluded" : undefined, label);
+      assert.deepEqual(result.candidateVantages, vantages, label);
+    }
+  });
+
+  it("suggests standing positions for overhead and farther targets within reach", async (t) => {
+    const stance = [
+      { x: 0, y: 67, z: 0, actual: "floor" },
+      { x: 0, y: 68, z: 0, actual: "empty" },
+      { x: 0, y: 69, z: 0, actual: "empty" },
+    ];
+    for (const [label, target, observations, reachLimit, reachable] of [
+      ["overhead cleanup", { x: 0, y: 72, z: 0 }, [
+        { x: 0, y: 72, z: 0, actual: "temporary" },
+        { x: 0, y: 73, z: 0, actual: "ceiling" },
+      ], undefined, true],
+      ["far unobserved target at default reach", { x: 5, y: 68, z: 0 }, [], undefined, false],
+      ["far unobserved target at custom reach", { x: 5, y: 68, z: 0 }, [], 6, true],
+    ] as const) {
+      await t.test(label, async () => {
+        const { tool } = toolWithClock();
+        const blueprintId = "vantage-reach";
+        parseBody(await tool.handler({
+          operation: "define", blueprintId, title: "Vantage reach", cells: [{ ...target, expect: "empty" }],
+        }, CTX));
+        const result = parseBody<{ batch: unknown[]; candidateVantages?: unknown[] }>(
+          await tool.handler({
+            operation: "next_batch", blueprintId, reachLimit,
+            actorEyePosition: { x: 0.5, y: 75.62, z: 0.5 },
+            observed: [...stance, ...observations],
+          }, CTX)
+        );
+        assert.deepEqual(result.batch, []);
+        assert.deepEqual(result.candidateVantages, reachable ? [{ x: 0, y: 68, z: 0, reachableTargets: 1 }] : undefined);
+      });
+    }
+  });
+
+  it("finds a confirmed nearby vantage even when most phase cells are far away", async () => {
+    const { tool, store } = toolWithClock();
+    const blueprintId = "large-cleanup";
+    const cells = [
+      { x: 0, y: 2, z: 0, expect: "empty" },
+      ...Array.from({ length: 800 }, (_, index) => ({ x: 20 + index, y: 2, z: 0, expect: "empty" })),
+    ];
+    await store.save({
+      blueprintId, revision: 1, title: "Large cleanup", cells, ...buildBlueprintMetadata(cells), updatedAt: 1_000,
+    });
+    const result = parseBody<{ batch: unknown[]; candidateVantages: unknown[] }>(
+      await tool.handler({
+        operation: "next_batch", blueprintId,
+        observed: [
+          { x: -1, y: 0, z: 0, actual: "ground" },
+          { x: -1, y: 1, z: 0, actual: "empty" },
+          { x: -1, y: 2, z: 0, actual: "empty" },
+        ],
+      }, CTX)
+    );
+    assert.deepEqual(result.batch, []);
+    assert.deepEqual(result.candidateVantages, [{ x: -1, y: 1, z: 0, reachableTargets: 1 }]);
+  });
+
+  it("defaults to phases with completed dependencies and honors an explicit phase request", async () => {
+    const { tool } = toolWithClock();
+    const blueprintId = "phase-dependencies";
+    const roof = { x: 0, y: 3, z: 0, expect: "panel" };
+    const temporary = { x: 0, y: 2, z: 0, expect: "empty" };
+    parseBody(await tool.handler({
+      operation: "define", blueprintId, title: "Dependent phases", cells: [roof, temporary],
+      route: { phases: [
+        { phaseId: "cleanup", title: "Cleanup", dependsOn: ["roof"], cells: [temporary] },
+        { phaseId: "roof", title: "Roof", cells: [roof] },
+      ] },
+    }, CTX));
+    for (const [label, extra, actual, phaseId, expected] of [
+      ["default before roof", {}, "empty", "roof", ["place_or_set"]],
+      ["explicit cleanup", { phaseId: "cleanup" }, "empty", "cleanup", ["clear"]],
+      ["observe roof complete", {}, "panel", "roof", []],
+      ["default after roof", {}, "panel", "cleanup", ["clear"]],
+    ] as const) {
+      const result = parseBody<{ phase: { phaseId: string }; batch: Array<{ action: string }> }>(
+        await tool.handler({
+          operation: "next_batch", blueprintId, ...extra,
+          observed: [{ ...roof, actual }, { ...temporary, actual: "temporary" }],
+        }, CTX)
+      );
+      assert.equal(result.phase.phaseId, phaseId, label);
+      assert.deepEqual(result.batch.map(({ action }) => action), expected, label);
+    }
+  });
+  it("measures elevated placement reach from the eye when supplied", async () => {
+    const { tool } = toolWithClock();
+    const target = { x: 3, y: 70, z: 0, expect: "panel" };
+    const blueprintId = "elevated-panel";
+    parseBody(await tool.handler({
+      operation: "define", blueprintId, title: "Elevated panel", cells: [target],
+    }, CTX));
+    const observed = [
+      { ...target, actual: "empty" },
+      { x: 3, y: 71, z: 0, actual: "beam" },
+    ];
+    for (const [label, eye, expected] of [
+      ["feet are too far", {}, false],
+      ["eye reaches the underside", { actorEyePosition: { x: 0.5, y: 68.62, z: 0.5 } }, true],
+    ] as const) {
+      const args = { blueprintId, observed, actorPosition: { x: 0.5, y: 67, z: 0.5 }, reachLimit: 4.2, ...eye };
+      const result = parseBody<ReturnType<typeof reconcileBlueprintData>>(
+        await tool.handler({ operation: "reconcile", ...args }, CTX)
+      );
+      assert.equal(result.missing[0]?.withinReach, expected, label);
+      const batch = parseBody<{ batch: unknown[] }>(await tool.handler({ operation: "next_batch", ...args }, CTX));
+      assert.equal(batch.batch.length, Number(expected), label);
+    }
+  });
   it("exposes all operations and inputs within the prefix budget", () => {
     const { tool } = toolWithClock();
     const properties = tool.parameters.properties as Record<string, { enum?: string[] }>;
@@ -809,10 +1252,10 @@ describe("blueprint__plan", () => {
       assert.deepEqual(reconciliation.unobserved, [{ x: 2, y: 4, z: 0, expect: "panel", status: "not_provided" }], source);
       const route = reconciliation.constructionAnalysis;
       assert.deepEqual(route.readyNow, [{
-        x: 1, y: 0, z: 0, expect: "panel", support: { x: 2, y: 0, z: 0 }, face: "west", distance: 1,
+        x: 1, y: 0, z: 0, expect: "panel", support: { x: 2, y: 0, z: 0 }, face: "west", distance: 1.5,
       }], source);
       assert.deepEqual(route.needsVantage, [{
-        x: 0, y: 2, z: 0, expect: "panel", distance: 2.45, outOfReach: true, reachLimit: 2,
+        x: 0, y: 2, z: 0, expect: "panel", distance: 1.67,
         requiredEyeConditions: ["eye.y > 2.00 (current 1.62)"],
       }], source);
       assert.deepEqual(route.waitingOnBlueprint, [{ x: 0, y: 3, z: 0, expect: "panel", buildWave: 2 }], source);
@@ -1286,7 +1729,7 @@ describe("blueprint__plan", () => {
       )
     );
     assert.equal(completeRec.complete, true);
-    assert.match(completeRec.note ?? "", /operation:"delete"/);
+    assert.match(completeRec.note ?? "", /All blueprint cells matched/);
 
     await tool.handler(
       { operation: "delete", blueprintId: "null-actual-1" },
