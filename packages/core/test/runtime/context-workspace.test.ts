@@ -925,17 +925,23 @@ test("reconciles a pending commit on the next Run", async (t) => {
 });
 
 test("renders linked long-horizon project header and injected runtime progress facts in model focus", async (t) => {
-  const provider = createFakeProvider([textResponse("ready")]);
+  const provider = createFakeProvider([textResponse("working"), textResponse("stalled")]);
   const store = createWorkspaceStore();
+  let runsSinceLastProgress = 29;
   const harness = await createRuntimeHarness(provider, profiles, {
     contextState: {
       enabled: true,
       workspace: {
         store,
         readRuntimeFacts: () => ({
-          runsSinceLastProgress: 8,
+          runsSinceLastProgress,
           onlineNowMs: 1_000_000,
           detourOnlineMs: 6 * 60_000,
+          recentUnfinishedSwitches: 2,
+          openAgendas: [{
+            id: "ag_1", kind: "idea", status: "open", text: "Survey the ridge", horizon: "soon", attempts: 0,
+          }],
+          maxOpenAgendas: 12,
         }),
       },
     },
@@ -962,11 +968,22 @@ test("renders linked long-horizon project header and injected runtime progress f
     checklist: ["Flatten ground"],
     summary: "Stage note",
   });
-  const result = await runOnce(runtime);
-  assert.equal(result.endReason, "final_response");
-  const focusText = dynamicContext(provider.requests[0]);
-  assert.match(focusText, /Long-horizon project ws_.*Build permanent base/);
-  assert.match(focusText, /Progress fact: 8 run\(s\)/);
+  for (const [requestIndex, row] of [
+    { runs: 29, agenda: /^Next-stage agenda: 1\/12 open/m, absent: /Progress fact:|ag_1 \[idea, soon\]/ },
+    { runs: 30, agenda: /^Next-stage agenda \(open 1\/12\):\n- ag_1 \[idea, soon\]: Survey the ridge/m,
+      progress: /^Progress fact: 30 run\(s\) /m,
+      absent: /^Next-stage agenda:/m },
+  ].entries()) {
+    runsSinceLastProgress = row.runs;
+    const label = `${row.runs} runs since progress`;
+    assert.equal((await runOnce(runtime)).endReason, "final_response", label);
+    const focusText = dynamicContext(provider.requests[requestIndex]);
+    assert.match(focusText, /Long-horizon project ws_.*Build permanent base/, label);
+    assert.match(focusText, row.agenda, label);
+    assert.doesNotMatch(focusText, row.absent, label);
+    if (row.progress) assert.match(focusText, row.progress, label);
+    assert.match(focusText, /^Goal switching fact: 2 unfinished stage switch\(es\) in the last 30 run\(s\)\. Brief side-trips can use setDetour and anchors within the active stage without abandoning unfinished steps\.$/m, label);
+  }
   await runtime.closeSession(session.id);
 });
 

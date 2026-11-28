@@ -117,7 +117,7 @@ test("an open stage shows its terminal checklist and observed supply shortfalls 
   ];
   const assetCounts = new Map(needs.slice(0, 8).map((need) => [need.resource.replace("-", "_"), 1]));
   assetCounts.set("ration", 2);
-  const facts = { assetCounts, storageAssetCounts: new Map([["ration", 8]]), runsSinceLastProgress: 20 };
+  const facts = { assetCounts, storageAssetCounts: new Map([["ration", 8]]), runsSinceLastProgress: 30 };
   const item = { id: "step", text: "Verify", updatedAt: 1 } as const;
   for (const [label, statuses, terminal] of [
     ["done", ["done"], true], ["all dropped", ["dropped"], true], ["mixed terminal", ["done", "dropped"], true],
@@ -685,7 +685,7 @@ test("shows stage duration at one online minute or two tool-active runs for the 
     detour: { reason: "survey", startedAt: 1 },
   }), undefined, {
     stageWorkspaceId: "ws_previous", stageRuns: 2, activeStageRuns: 2,
-    runsSinceLastProgress: 8, detourOnlineMs: 600_000,
+    runsSinceLastProgress: 30, detourOnlineMs: 600_000,
   });
   assert.doesNotMatch(switched, /Stage duration fact:|Commitment fact:|Progress fact:|Detour age fact:/);
 });
@@ -1049,15 +1049,33 @@ test("stage overview shows the milestone, affect and up to six ordered agenda en
     ...(i === 6 ? { note: "remember" } : {}),
   }));
   const facts = { openAgendas, maxOpenAgendas: 9, affectSummary: "curious" };
-  for (const [label, status, runs, compact] of [
-    ["working", "pending", 5, true], ["stalled", "active", 6, false],
-    ["blocked", "blocked", 0, false], ["complete", "done", 1, false],
+  for (const [label, statuses, runs, compact, progress] of [
+    ["working below threshold", ["active", "blocked"], 29, true, undefined],
+    ["stalled at threshold", ["active"], 30, false,
+      "Progress fact: 30 run(s) (~2m online) since last checklist/milestone completion."],
+    ["stalled above threshold with a blocker", ["pending", "blocked"], 31, false,
+      "Progress fact: 31 run(s) (~2m online) since last checklist/milestone completion, 1 blocked."],
+    ["all blocked below threshold", ["blocked"], 0, false, undefined],
+    ["complete below threshold", ["done"], 1, false, undefined],
+    ["complete at threshold", ["done"], 30, false, undefined],
   ] as const) {
-    const stage = { ...workspace, checklist: [{ id: "s", text: "Survey", status, updatedAt: 1 }] };
-    const overview = renderWorkingContextOverview(stage, undefined, { ...facts, runsSinceLastProgress: runs });
-    assert.equal(overview.includes("Next-stage agenda: 7/9 open"), compact, label);
-    assert.equal(overview.includes("ag_7 [idea, soon]"), !compact, label);
+    const stage = {
+      ...workspace,
+      lastProgressAt: 60_000,
+      checklist: statuses.map((status, i) => ({ id: `step_${i}`, text: "Survey", status, updatedAt: 1 })),
+    };
+    const overview = renderWorkingContextOverview(stage, undefined, {
+      ...facts, runsSinceLastProgress: runs, onlineNowMs: 180_000,
+    });
+    const lines = overview.split("\n");
+    assert.equal(lines.find((line) => line.startsWith("Next-stage agenda")), compact
+      ? "Next-stage agenda: 7/9 open (query context__agenda when choosing the next stage)."
+      : "Next-stage agenda (open 7/9):", label);
+    assert.equal(lines.filter((line) => line.startsWith("- ag_")).length, compact ? 0 : 6, label);
+    assert.equal(lines.find((line) => line.startsWith("Progress fact:")), progress, label);
   }
+  assert.match(renderWorkingContextOverview({ ...workspace, horizon: "project" }, undefined, facts),
+    /Next-stage agenda \(open 7\/9\):\n- ag_7 /);
   const overview = renderWorkingContextOverview({ ...workspace, lifecycle: "suspended" }, undefined, facts);
   assert.match(overview, /Status fact: this workspace is suspended; resume with context__workspace/);
   assert.match(overview, /Workspace [^\n]*milestone ms_4/);
@@ -1131,9 +1149,16 @@ test("changing live distance preserves the workspace body across moves and goal 
 test("a gap between stages preserves the caller focus and shows only available continuity facts", () => {
   const base = { stateBody: "Caller body", stateSummary: "Caller summary", activeTaskIds: ["t"] };
   assert.equal(mergeNoActiveWorkspaceFocus(base, undefined, { recentUnfinishedSwitches: 1 }), base);
-  const switched = mergeNoActiveWorkspaceFocus(base, undefined, { recentUnfinishedSwitches: 2 });
-  assert.equal(switched.stateBody, base.stateBody);
-  assert.match(switched.stateSummary!, /Goal switching fact: 2 unfinished stage switch\(es\) in the last 20 run\(s\)/);
+  for (const [label, facts, expectedCount] of [
+    ["default window", { recentUnfinishedSwitches: 2 }, "2 unfinished stage switch(es) in the last 30 run(s)"],
+    ["explicit window", { recentUnfinishedSwitches: 3, switchWindowRuns: 12 }, "3 unfinished stage switch(es) in the last 12 run(s)"],
+  ] as const) {
+    const switched = mergeNoActiveWorkspaceFocus(base, undefined, facts);
+    assert.equal(switched.stateBody, base.stateBody, label);
+    const note = switched.stateSummary?.split("\n").find((line) => line.startsWith("Goal switching fact:")) ?? "";
+    assert.equal(note, `Goal switching fact: ${expectedCount}. Brief side-trips can use setDetour and anchors within the active stage without abandoning unfinished steps.`, label);
+    assert.doesNotMatch(note, /\b(?:must|should|need to)\b|(?:^|[.!?]\s+)(?:keep|abandon|switch|continue|use)\b/i, label);
+  }
   const parentProject = workspaceOf({ horizon: "project", goal: "Survey region" });
   const gap = mergeNoActiveWorkspaceFocus(base, undefined, { parentProject,
     suspendedStages: [{ ...workspaceOf(), workspaceId: "ws_paused", lifecycle: "suspended", goal: "Inspect site" }],
