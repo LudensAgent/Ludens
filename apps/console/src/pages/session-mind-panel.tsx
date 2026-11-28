@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import type {
   AffectVectorView,
   AgendaItemView,
   SessionAffectStatusView,
+  WorkingContextView,
 } from "@ludens/control-plane/api-types";
 import { useConsole } from "@ludens/console/console-context";
 import { formatTime, shortTime } from "@ludens/console/format";
@@ -94,6 +95,10 @@ export function SessionMindPanel({
   agenda,
   agendaLoading,
   agendaError,
+  activeWorkspaceId,
+  workspaces,
+  workspaceLoading,
+  workspaceError,
   onRefresh,
   onAffectUpdated,
   onOpenSettings,
@@ -109,7 +114,7 @@ export function SessionMindPanel({
   readonly onRefresh: () => void;
   readonly onAffectUpdated: (next: SessionAffectStatusView) => void;
   readonly onOpenSettings?: () => void;
-}) {
+} & WorkspacePanelProps) {
   const { api } = useConsole();
   const toast = useToast();
   const saveAction = useAction();
@@ -178,8 +183,8 @@ export function SessionMindPanel({
     }
   };
 
-  return (
-    <div className={`${styles.bottomGrid} view-enter`}>
+  const affectAndAgenda = (
+    <div className={styles.bottomGrid}>
       <section className="panel stack" aria-label="情绪状态与调节">
         <div className={styles.sectionHead}>
           <div className={styles.traceRow}>
@@ -193,7 +198,7 @@ export function SessionMindPanel({
             className="button sm"
             type="button"
             onClick={onRefresh}
-            disabled={affectLoading || agendaLoading}
+            disabled={affectLoading || agendaLoading || workspaceLoading}
           >
             <IconRefresh size={13} />
             <span>刷新</span>
@@ -442,5 +447,204 @@ export function SessionMindPanel({
         )}
       </section>
     </div>
+  );
+
+  return (
+    <div className="stack view-enter">
+      {affectAndAgenda}
+      <WorkspacePanel
+        activeWorkspaceId={activeWorkspaceId}
+        workspaces={workspaces}
+        workspaceLoading={workspaceLoading}
+        workspaceError={workspaceError}
+      />
+    </div>
+  );
+}
+
+interface WorkspacePanelProps {
+  readonly activeWorkspaceId?: string;
+  readonly workspaces: readonly WorkingContextView[];
+  readonly workspaceLoading: boolean;
+  readonly workspaceError: unknown;
+}
+
+const WORKSPACE_STATUS = {
+  current: { label: "当前活跃", tone: "info" },
+  open: { label: "进行中", tone: "positive" },
+  suspended: { label: "已挂起", tone: "warning" },
+  closed: { label: "已关闭", tone: "neutral" },
+  unknown: { label: "状态未知", tone: "neutral" },
+} as const;
+
+const PROGRESS_STATUS = {
+  pending: "待开始", active: "进行中", done: "已完成",
+  deferred: "已延后", blocked: "受阻", dropped: "已放弃",
+};
+
+const HORIZON_LABEL = { project: "长期项目", stage: "阶段目标" };
+const FINDING_KIND_LABEL = new Map([["extracted", "摘录（extracted）"], ["inferred", "推断（inferred）"]]);
+const SWITCH_KIND_LABEL = new Map([
+  ["blocked", "受阻（blocked）"], ["prerequisite", "前置条件（prerequisite）"],
+  ["reprioritize", "调整优先级（reprioritize）"], ["survival_urgent", "生存应急（survival_urgent）"],
+]);
+
+function WorkspacePanel({ activeWorkspaceId, workspaces, workspaceLoading, workspaceError }: WorkspacePanelProps) {
+  const [filter, setFilter] = useState<"current" | "suspended" | "all">("current");
+  const entries = workspaces.map(workspace => {
+    const { lifecycle, workspaceId } = workspace;
+    let status: keyof typeof WORKSPACE_STATUS = "unknown";
+    if (lifecycle === "suspended" || lifecycle === "closed") status = lifecycle;
+    else if (workspaceId === activeWorkspaceId) status = "current";
+    else if (lifecycle === "open") status = "open";
+    return { workspace, status };
+  });
+  const visible = entries.filter(({ status }) => {
+    if (filter === "all") return true;
+    if (filter === "suspended") return status === "suspended";
+    return status !== "closed" && status !== "unknown";
+  });
+  const hasResult = workspaces.length > 0 || (!workspaceLoading && workspaceError === undefined);
+
+  return (
+    <section className="panel stack" aria-label="Agent 目标与工作区记录">
+      <div className={styles.sectionHead}>
+        <h2>目标与工作区记录（Goals &amp; Workspaces）</h2>
+        {hasResult && <div className="toolbar" role="group" aria-label="工作区统计">
+          <Badge>长期项目 {workspaces.filter(workspace => workspace.horizon === "project").length}</Badge>
+          <Badge tone="positive">进行中 {entries.filter(({ status }) => status === "current" || status === "open").length}</Badge>
+          <Badge tone="warning">已挂起 {entries.filter(({ status }) => status === "suspended").length}</Badge>
+          <Badge>已关闭 {entries.filter(({ status }) => status === "closed").length}</Badge>
+        </div>}
+      </div>
+      <ErrorNote error={workspaceError} />
+      {workspaceLoading && workspaces.length === 0 && <p className="muted" role="status">正在读取工作区记录…</p>}
+      {hasResult && <>
+        <div className="filter-pills" role="group" aria-label="按状态筛选工作区">
+          {([["current", "活跃与挂起"], ["suspended", "已挂起"], ["all", "全部"]] as const).map(([key, label]) => (
+            <button key={key} type="button" className="filter-pill" aria-pressed={filter === key} onClick={() => setFilter(key)}>
+              {label}
+            </button>
+          ))}
+        </div>
+        {workspaces.length === 0 ? (
+          <EmptyState title="暂无目标与工作区记录" description="Agent 记录项目或阶段目标后，会显示在这里。" />
+        ) : visible.length === 0 ? (
+          <p className="muted">当前筛选条件下没有工作区。</p>
+        ) : (
+          <div className="stack">
+            {visible.map(({ workspace, status }) => (
+              <WorkspaceCard key={workspace.workspaceId} workspace={workspace} status={status} />
+            ))}
+          </div>
+        )}
+      </>}
+    </section>
+  );
+}
+
+function WorkspaceCard({ workspace, status }: { workspace: WorkingContextView; status: keyof typeof WORKSPACE_STATUS }) {
+  const project = workspace.horizon === "project";
+  const meta = WORKSPACE_STATUS[status];
+  const progress = project ? workspace.milestones : workspace.checklist;
+  const switchKind = workspace.switchKind && (SWITCH_KIND_LABEL.get(workspace.switchKind) ?? workspace.switchKind);
+  const details = [
+    ["完成条件", workspace.exitCriterion],
+    ["当前方法", workspace.currentMethod],
+    ["切换类型", switchKind],
+    ["切换原因", workspace.switchReason],
+    ["临时绕行", workspace.detour?.reason],
+    ["返回锚点", workspace.detour?.resumeAnchorId],
+    ["绕行备注", workspace.detour?.note],
+    ["所属工作区", workspace.parentWorkspaceId],
+    ["所属里程碑", workspace.parentMilestoneId],
+  ].filter(([, value]) => value);
+
+  return (
+    <article className={`${styles.agendaItem} ${styles.workspaceCard}`}>
+      <header className={styles.agendaItemHead}>
+        <div className={styles.traceRow}>
+          <Badge>{workspace.horizon ? HORIZON_LABEL[workspace.horizon] : "工作区"}</Badge>
+          <Badge tone={meta.tone} dot={status === "current"}>
+            {status === "unknown" ? workspace.lifecycle ?? meta.label : meta.label}
+          </Badge>
+          <span className="mono muted">{workspace.workspaceId}</span>
+        </div>
+        <small className="muted">更新于 {formatTime(workspace.updatedAt)}</small>
+      </header>
+      <h3>{workspace.goal || workspace.summary || "未记录目标"}</h3>
+      {workspace.goal && workspace.summary && workspace.goal !== workspace.summary && <p>{workspace.summary}</p>}
+      {details.length > 0 && <dl className={styles.facts}>
+        {details.map(([label, value]) => (
+          <Fragment key={label}>
+            <dt>{label}</dt>
+            <dd>{value}</dd>
+          </Fragment>
+        ))}
+      </dl>}
+      <div className={styles.workspaceRecords}>
+        <WorkspaceRecords title={project ? "里程碑" : "阶段清单"}>
+          {progress?.map(item => <li key={item.id}>
+            <div className={styles.traceRow}>
+              <Badge>{PROGRESS_STATUS[item.status]}</Badge>
+              <strong>{"title" in item ? item.title : item.text}</strong>
+            </div>
+            {"successCriterion" in item && item.successCriterion && <small>达成条件：{item.successCriterion}</small>}
+            {item.evidence && <small>证据：{item.evidence}</small>}
+            {item.note && <small>备注：{item.note}</small>}
+          </li>)}
+        </WorkspaceRecords>
+        <WorkspaceRecords title="约束（Constraints）">
+          {workspace.constraints?.map((item, index) => <li key={item.id ?? index}>
+            <div className={styles.traceRow}>
+              <strong>{item.text}</strong>
+              {item.id && <code>{item.id}</code>}
+            </div>
+            {item.appliesWhen && <small>适用条件：{item.appliesWhen}</small>}
+            {item.revisitWhen ? <small>重评条件：{item.revisitWhen}</small> : project && <Badge tone="warning">无重评条件</Badge>}
+          </li>)}
+        </WorkspaceRecords>
+        <WorkspaceRecords title="锚点（Anchors）">
+          {workspace.anchors?.map(item => <li key={item.id}>
+            <div className={styles.traceRow}>
+              <strong>{item.label}</strong>
+              <code>{item.id}</code>
+            </div>
+            <span>{item.location}</span>
+            {item.note && <small>备注：{item.note}</small>}
+          </li>)}
+        </WorkspaceRecords>
+        <WorkspaceRecords title="发现（Findings）">
+          {workspace.findings?.map((item, index) => <li key={index}>
+            <div className={styles.traceRow}>
+              {item.kind && <Badge>{FINDING_KIND_LABEL.get(item.kind) ?? item.kind}</Badge>}
+              <span>{item.statement}</span>
+            </div>
+          </li>)}
+        </WorkspaceRecords>
+        <WorkspaceRecords title="不确定性（Uncertainties）">
+          {workspace.uncertainties?.map((item, index) => <li key={index}>{item}</li>)}
+        </WorkspaceRecords>
+        <WorkspaceRecords title="冲突（Conflicts）">
+          {workspace.conflicts?.map((item, index) => <li key={index}>{item}</li>)}
+        </WorkspaceRecords>
+        <WorkspaceRecords title="资源需求">
+          {workspace.needs?.map((item, index) => <li key={index}>
+            <span>{item.resource} × {item.quantity}</span>
+            {item.note && <small>备注：{item.note}</small>}
+          </li>)}
+        </WorkspaceRecords>
+      </div>
+    </article>
+  );
+}
+
+function WorkspaceRecords({ title, children }: { title: string; children: readonly ReactNode[] | undefined }) {
+  if (!children?.length) return null;
+  return (
+    <section className={styles.workspaceRecordGroup}>
+      <h4>{title}</h4>
+      <ul>{children}</ul>
+    </section>
   );
 }

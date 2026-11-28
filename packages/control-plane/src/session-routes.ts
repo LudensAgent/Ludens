@@ -55,7 +55,7 @@ import {
 } from "@ludens/control-plane/steh-telemetry";
 
 export interface SessionRoutesOptions {
-  readonly service: SessionService;
+  readonly service: Omit<SessionService, "workspaces"> & { readonly workspaces?: SessionService["workspaces"] };
   readonly driver: SessionDriver;
   readonly supervisor?: SessionSupervisor;
   readonly steh?: SessionStehStore;
@@ -1424,10 +1424,9 @@ export function createSessionRoutes(
       handler: async (context) => {
         const sessionKey = context.params["sessionKey"]!;
         await requireSession(sessionKey);
-        return {
-          status: 200,
-          body: { workspace: await service.workspace(sessionKey) },
-        };
+        const workspace = await service.workspace(sessionKey);
+        const workspaces = service.workspaces ? await service.workspaces(sessionKey) : (workspace ? [workspace] : []);
+        return { status: 200, body: { workspace, workspaces } };
       },
     },
     {

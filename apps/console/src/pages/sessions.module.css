@@ -1280,6 +1280,29 @@
   color: var(--muted);
 }
 
+.workspaceCard {
+  gap: 12px;
+  padding: 16px;
+  overflow-wrap: anywhere;
+}
+
+.workspaceCard h3, .workspaceCard h4, .workspaceCard p { margin: 0; }
+.workspaceCard h3 { font-size: 16px; }
+.workspaceCard p, .workspaceCard dd { white-space: pre-wrap; }
+
+.workspaceRecords {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  align-items: start;
+  gap: 12px 20px;
+}
+.workspaceRecords:empty { display: none; }
+.workspaceRecordGroup { min-width: 0; border-top: 1px solid var(--line); padding-top: 8px; }
+.workspaceRecordGroup h4 { font-size: 13px; color: var(--ink-secondary); }
+.workspaceRecordGroup ul { display: grid; gap: 8px; margin: 8px 0 0; padding: 0; list-style: none; }
+.workspaceRecordGroup li { display: grid; justify-items: start; gap: 3px; font-size: 13px; }
+.workspaceRecordGroup small, .workspaceRecordGroup code { color: var(--muted); }
+
 /* Responsive Breakpoints */
 @media (max-width: 1140px) {
   .traceSplit { grid-template-columns: minmax(0, 1fr); }

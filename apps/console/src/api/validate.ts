@@ -127,6 +127,10 @@ function nullable<T>(
   return value === null ? null : parse(value, path);
 }
 
+function optional<T>(value: unknown, path: string, parse: (value: unknown, path: string) => T) {
+  return value === undefined ? undefined : parse(value, path);
+}
+
 function parseArray<T>(
   value: unknown,
   path: string,
@@ -137,13 +141,19 @@ function parseArray<T>(
   );
 }
 
+function optionalArray<T>(
+  value: unknown,
+  path: string,
+  parse: (value: unknown, path: string) => T
+): readonly T[] | undefined {
+  return value === undefined ? undefined : parseArray(value, path, parse);
+}
+
 function optionalStringArray(
   value: unknown,
   path: string
 ): readonly string[] | undefined {
-  return value === undefined
-    ? undefined
-    : parseArray(value, path, text);
+  return optionalArray(value, path, text);
 }
 
 function oneOf<T extends string>(
@@ -2160,102 +2170,106 @@ export function parseSkillMetrics(value: unknown): SkillMetricsResponse {
   };
 }
 
+function parseWorkingContext(value: unknown, path: string): WorkingContextView {
+  const entry = object(value, path);
+  return {
+    workspaceId: text(entry.workspaceId, `${path}.workspaceId`),
+    sessionId: text(entry.sessionId, `${path}.sessionId`),
+    revision: number(entry.revision, `${path}.revision`),
+    taskRef: optionalText(entry.taskRef, `${path}.taskRef`),
+    lifecycle: optionalText(entry.lifecycle, `${path}.lifecycle`),
+    summary: optionalText(entry.summary, `${path}.summary`),
+    horizon: optional(entry.horizon, `${path}.horizon`, (v, p) => oneOf(v, p, ["project", "stage"] as const)),
+    goal: optionalText(entry.goal, `${path}.goal`),
+    exitCriterion: optionalText(entry.exitCriterion, `${path}.exitCriterion`),
+    parentWorkspaceId: optionalText(entry.parentWorkspaceId, `${path}.parentWorkspaceId`),
+    parentMilestoneId: optionalText(entry.parentMilestoneId, `${path}.parentMilestoneId`),
+    switchKind: optionalText(entry.switchKind, `${path}.switchKind`),
+    switchReason: optionalText(entry.switchReason, `${path}.switchReason`),
+    currentMethod: optionalText(entry.currentMethod, `${path}.currentMethod`),
+    milestones: optionalArray(entry.milestones, `${path}.milestones`, (value, p) => {
+      const item = object(value, p);
+      return {
+        id: text(item.id, `${p}.id`),
+        title: text(item.title, `${p}.title`),
+        status: oneOf(item.status, `${p}.status`, ["pending", "active", "done", "deferred", "dropped"] as const),
+        successCriterion: optionalText(item.successCriterion, `${p}.successCriterion`),
+        evidence: optionalText(item.evidence, `${p}.evidence`),
+        note: optionalText(item.note, `${p}.note`),
+        updatedAt: optional(item.updatedAt, `${p}.updatedAt`, number),
+      };
+    }),
+    checklist: optionalArray(entry.checklist, `${path}.checklist`, (value, p) => {
+      const item = object(value, p);
+      return {
+        id: text(item.id, `${p}.id`),
+        text: text(item.text, `${p}.text`),
+        status: oneOf(item.status, `${p}.status`, ["pending", "active", "done", "blocked", "dropped"] as const),
+        evidence: optionalText(item.evidence, `${p}.evidence`),
+        note: optionalText(item.note, `${p}.note`),
+        updatedAt: optional(item.updatedAt, `${p}.updatedAt`, number),
+      };
+    }),
+    anchors: optionalArray(entry.anchors, `${path}.anchors`, (value, p) => {
+      const item = object(value, p);
+      return {
+        id: text(item.id, `${p}.id`),
+        label: text(item.label, `${p}.label`),
+        location: text(item.location, `${p}.location`),
+        note: optionalText(item.note, `${p}.note`),
+        createdAt: optional(item.createdAt, `${p}.createdAt`, number),
+      };
+    }),
+    needs: optionalArray(entry.needs, `${path}.needs`, (value, p) => {
+      const item = object(value, p);
+      return {
+        resource: text(item.resource, `${p}.resource`),
+        quantity: number(item.quantity, `${p}.quantity`),
+        note: optionalText(item.note, `${p}.note`),
+      };
+    }),
+    detour: optional(entry.detour, `${path}.detour`, (value, p) => {
+      const item = object(value, p);
+      return {
+        reason: text(item.reason, `${p}.reason`),
+        resumeAnchorId: optionalText(item.resumeAnchorId, `${p}.resumeAnchorId`),
+        note: optionalText(item.note, `${p}.note`),
+        startedAt: optional(item.startedAt, `${p}.startedAt`, number),
+      };
+    }),
+    findings: optionalArray(entry.findings, `${path}.findings`, (value, p) => {
+      const item = object(value, p);
+      return {
+        statement: text(item.statement, `${p}.statement`),
+        kind: optionalText(item.kind, `${p}.kind`),
+        evidenceRefs: optionalStringArray(item.evidenceRefs, `${p}.evidenceRefs`),
+      };
+    }),
+    constraints: optionalArray(entry.constraints, `${path}.constraints`, (value, p) => {
+      const item = object(value, p);
+      return {
+        id: optionalText(item.id, `${p}.id`),
+        text: text(item.text, `${p}.text`),
+        appliesWhen: optionalText(item.appliesWhen, `${p}.appliesWhen`),
+        revisitWhen: optionalText(item.revisitWhen, `${p}.revisitWhen`),
+        evidenceRefs: optionalStringArray(item.evidenceRefs, `${p}.evidenceRefs`),
+      };
+    }),
+    uncertainties: optionalStringArray(entry.uncertainties, `${path}.uncertainties`),
+    conflicts: optionalStringArray(entry.conflicts, `${path}.conflicts`),
+    createdAt: optional(entry.createdAt, `${path}.createdAt`, number),
+    updatedAt: optional(entry.updatedAt, `${path}.updatedAt`, number),
+  };
+}
+
 export function parseWorkspace(value: unknown): {
   readonly workspace: WorkingContextView | null;
+  readonly workspaces: readonly WorkingContextView[];
 } {
   const entry = object(value, "workspaceResponse");
-  if (entry["workspace"] === null) {
-    return { workspace: null };
-  }
-  const workspace = object(entry["workspace"], "workspaceResponse.workspace");
-  return {
-    workspace: {
-      workspaceId: text(workspace["workspaceId"], "workspace.workspaceId"),
-      sessionId: text(workspace["sessionId"], "workspace.sessionId"),
-      revision: number(workspace["revision"], "workspace.revision"),
-      ...(workspace["taskRef"] === undefined
-        ? {}
-        : { taskRef: text(workspace["taskRef"], "workspace.taskRef") }),
-      ...(workspace["lifecycle"] === undefined
-        ? {}
-        : { lifecycle: text(workspace["lifecycle"], "workspace.lifecycle") }),
-      ...(workspace["summary"] === undefined
-        ? {}
-        : { summary: text(workspace["summary"], "workspace.summary") }),
-      ...(workspace["findings"] === undefined
-        ? {}
-        : {
-            findings: parseArray(
-              workspace["findings"],
-              "workspace.findings",
-              (item, itemPath) => {
-                const finding = object(item, itemPath);
-                return {
-                  statement: text(
-                    finding["statement"],
-                    `${itemPath}.statement`
-                  ),
-                  ...(finding["kind"] === undefined
-                    ? {}
-                    : { kind: text(finding["kind"], `${itemPath}.kind`) }),
-                  ...(finding["evidenceRefs"] === undefined
-                    ? {}
-                    : {
-                        evidenceRefs: optionalStringArray(
-                          finding["evidenceRefs"],
-                          `${itemPath}.evidenceRefs`
-                        )!,
-                      }),
-                };
-              }
-            ),
-          }),
-      ...(workspace["constraints"] === undefined
-        ? {}
-        : {
-            constraints: parseArray(
-              workspace["constraints"],
-              "workspace.constraints",
-              (item, itemPath) => {
-                const constraint = object(item, itemPath);
-                return {
-                  text: text(constraint["text"], `${itemPath}.text`),
-                  ...(constraint["evidenceRefs"] === undefined
-                    ? {}
-                    : {
-                        evidenceRefs: optionalStringArray(
-                          constraint["evidenceRefs"],
-                          `${itemPath}.evidenceRefs`
-                        )!,
-                      }),
-                };
-              }
-            ),
-          }),
-      ...(workspace["uncertainties"] === undefined
-        ? {}
-        : {
-            uncertainties: optionalStringArray(
-              workspace["uncertainties"],
-              "workspace.uncertainties"
-            )!,
-          }),
-      ...(workspace["conflicts"] === undefined
-        ? {}
-        : {
-            conflicts: optionalStringArray(
-              workspace["conflicts"],
-              "workspace.conflicts"
-            )!,
-          }),
-      ...(workspace["createdAt"] === undefined
-        ? {}
-        : { createdAt: number(workspace["createdAt"], "workspace.createdAt") }),
-      ...(workspace["updatedAt"] === undefined
-        ? {}
-        : { updatedAt: number(workspace["updatedAt"], "workspace.updatedAt") }),
-    },
-  };
+  const workspace = nullable(entry.workspace, "workspaceResponse.workspace", parseWorkingContext);
+  const workspaces = optionalArray(entry.workspaces, "workspaceResponse.workspaces", parseWorkingContext);
+  return { workspace, workspaces: workspaces ?? (workspace ? [workspace] : []) };
 }
 
 export function parseReflex(value: unknown, path = "reflex"): StandingOrderView {
@@ -2414,10 +2428,6 @@ export function parseTicket(value: unknown): StreamTicketResponse {
     expiresAt: number(entry["expiresAt"], "ticket.expiresAt"),
     sessions: parseArray(entry["sessions"], "ticket.sessions", text),
   };
-}
-
-function optional<T>(value: unknown, path: string, parse: (value: unknown, path: string) => T) {
-  return value === undefined ? undefined : parse(value, path);
 }
 
 function dictionary<T>(value: unknown, path: string, parse: (value: unknown, path: string) => T) {

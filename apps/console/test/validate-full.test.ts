@@ -118,6 +118,48 @@ const workspace = {
   updatedAt: 2,
 };
 
+describe("workspace responses", () => {
+  it("preserves goal records without an active workspace and normalizes older responses", () => {
+    const project = {
+      ...workspace, horizon: "project", goal: "Map the valley",
+      milestones: [{ id: "m1", title: "Find the pass", status: "deferred", successCriterion: "Locate a marker", evidence: "First report", note: "Check again", updatedAt: 3 }],
+      constraints: [{ id: "c1", text: "Stay on the trail", appliesWhen: "It snows", revisitWhen: "Snow melts", evidenceRefs: ["observation"] }],
+    };
+    const stage = {
+      workspaceId: "w2", sessionId: "core", revision: 3, horizon: "stage", lifecycle: "suspended",
+      parentWorkspaceId: "ws", parentMilestoneId: "m1", goal: "Find markers", exitCriterion: "Record a marker",
+      switchKind: "blocked", switchReason: "The trail is closed", currentMethod: "Read tracks",
+      checklist: [{ id: "step", text: "Inspect tracks", status: "blocked", evidence: "Tracks disappear", note: "Rain", updatedAt: 4 }],
+      anchors: [{ id: "a1", label: "Trailhead", location: "East ridge", note: "Red post", createdAt: 3 }],
+      needs: [{ resource: "rope", quantity: 2, note: "For the climb" }],
+      detour: { reason: "Find shelter", resumeAnchorId: "a1", note: "Before dark", startedAt: 4 },
+    };
+    expect(parseWorkspace({ workspace: null, workspaces: [project, stage] })).toEqual({ workspace: null, workspaces: [project, stage] });
+    expect(parseWorkspace({ workspace: stage })).toEqual({ workspace: stage, workspaces: [stage] });
+    expect(parseWorkspace({ workspace: null })).toEqual({ workspace: null, workspaces: [] });
+    expect(parseWorkspace({ workspace, workspaces: [] }).workspaces).toEqual([]);
+  });
+
+  it.each([
+    ["horizon", { horizon: "week" }],
+    ["exitCriterion", { exitCriterion: 17 }],
+    ["milestones[0].status", { milestones: [{ id: "m", title: "Map", status: "blocked" }] }],
+    ["checklist[0].status", { checklist: [{ id: "c", text: "Inspect", status: "deferred" }] }],
+    ["anchors[0].location", { anchors: [{ id: "a", label: "Bridge", location: 10 }] }],
+    ["needs[0].quantity", { needs: [{ resource: "rope", quantity: "2" }] }],
+    ["detour.reason", { detour: { note: "No reason supplied" } }],
+    ["constraints[0].revisitWhen", { constraints: [{ text: "Wait", revisitWhen: false }] }],
+    ["findings[0].statement", { findings: [{ kind: "inferred" }] }],
+  ] as const)("identifies an invalid listed workspace field at %s", (field, invalid) => {
+    expect(() => parseWorkspace({ workspace: null, workspaces: [workspace, { ...workspace, ...invalid }] }))
+      .toThrow(`workspaceResponse.workspaces[1].${field}`);
+  });
+
+  it("rejects a present non-array workspace list", () => {
+    expect(() => parseWorkspace({ workspace, workspaces: null })).toThrow("workspaceResponse.workspaces must be an array");
+  });
+});
+
 describe("validator full paths", () => {
   it("accepts rich payloads for every parser", () => {
     expect(
