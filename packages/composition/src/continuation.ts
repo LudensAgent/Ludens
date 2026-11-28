@@ -98,6 +98,17 @@ function readSkillRef(
     }
     const resolved = resolveHandle(trimmed);
     if (resolved === undefined) {
+      if (trimmed === "skill__sequence") {
+        return {
+          error:
+            '"skill__sequence" is a tool, not a Skill; skill__queue_next stages at most one single discovered Skill (e.g. domain.action or sk_... handle). To run a multi-step sequence, wait for the active execution to finish and call skill__sequence directly (or stage only the first single Skill now).',
+        };
+      }
+      if (trimmed.includes("__")) {
+        return {
+          error: `"${trimmed}" looks like a tool name, not a Skill identifier; skill__queue_next stages at most one single discovered Skill from capability__list (or sk_... handle / full SkillRef).`,
+        };
+      }
       return {
         error: `unknown or ambiguous skill identifier "${trimmed}"; discover a skill via capability__list or pass a full SkillRef`,
       };
@@ -178,7 +189,7 @@ export function createQueueNextTool(
   return {
     name: SKILL_QUEUE_NEXT_TOOL_NAME,
     description:
-      "Stage one next Skill to run immediately when the current execution completes (think-while-acting), or read/clear the staged next Skill. Automatically cleared if the running execution fails, is cancelled, or the scope changes.",
+      "Stage one single next Skill (not a multi-step skill__sequence) to run immediately when the current execution completes (think-while-acting), or read/clear the staged next Skill. Automatically cleared if the running execution fails, is cancelled, or the scope changes.",
     parameters: {
       type: "object",
       properties: {
@@ -189,7 +200,7 @@ export function createQueueNextTool(
         },
         skill: {
           description:
-            "Discovered Skill name (e.g. domain.action), sk_... handle, or exact SkillRef {namespace, skillId, version, contentHash}. Required for operation 'set'.",
+            "One single discovered Skill name (e.g. domain.action), sk_... handle, or exact SkillRef {namespace, skillId, version, contentHash} — not a tool name like skill__sequence. Required for operation 'set'.",
           oneOf: [
             { type: "string" },
             {

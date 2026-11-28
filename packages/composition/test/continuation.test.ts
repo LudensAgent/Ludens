@@ -45,13 +45,39 @@ describe("continuation queue and skill__queue_next", () => {
 
     assert.equal(tool.name, SKILL_QUEUE_NEXT_TOOL_NAME);
 
-    // Unknown readable name fails closed.
-    const unknownName = await tool.handler(
-      { skill: "unknown.action", inputs: { dir: "N" } },
-      TOOL_CTX
-    );
-    assert.equal(unknownName.status, "failed");
-    assert.match(unknownName.content, /unknown or ambiguous skill identifier/);
+    // Unknown readable name, tool name, and skill__sequence fail closed with targeted guidance.
+    for (const row of [
+      {
+        label: "unknown skill name",
+        skill: "unknown.action",
+        inputs: { dir: "N" },
+        expected:
+          'unknown or ambiguous skill identifier "unknown.action"; discover a skill via capability__list or pass a full SkillRef',
+      },
+      {
+        label: "skill__sequence passed as skill",
+        skill: "skill__sequence",
+        inputs: { steps: [{ id: "s1", skill: "action.step", inputs: { dir: "N" } }] },
+        expected:
+          '"skill__sequence" is a tool, not a Skill; skill__queue_next stages at most one single discovered Skill (e.g. domain.action or sk_... handle). To run a multi-step sequence, wait for the active execution to finish and call skill__sequence directly (or stage only the first single Skill now).',
+      },
+      {
+        label: "other tool name containing double underscore",
+        skill: "skill__execute",
+        inputs: { skill: "action.step", inputs: { dir: "N" } },
+        expected:
+          '"skill__execute" looks like a tool name, not a Skill identifier; skill__queue_next stages at most one single discovered Skill from capability__list (or sk_... handle / full SkillRef).',
+      },
+    ] as const) {
+      const res = await tool.handler(
+        { skill: row.skill, inputs: row.inputs },
+        TOOL_CTX
+      );
+      assert.equal(res.status, "failed", row.label);
+      assert.equal(res.metadata?.errorCode, "invalid_input", row.label);
+      assert.equal(res.content, row.expected, row.label);
+      assert.equal(queue.peek("s1"), null, row.label);
+    }
 
     // Invalid contract input fails fast before staging.
     const rejected = await tool.handler({ skill: "sk_1", inputs: { bad: 1 } }, TOOL_CTX);
