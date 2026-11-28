@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { StrictMode, act, type ReactNode } from "react";
+import { StrictMode, act, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createApiClient } from "@ludens/console/api/client";
@@ -9,6 +9,7 @@ import {
   type ConsoleServices,
 } from "@ludens/console/console-context";
 import { OverviewPage } from "@ludens/console/pages/overview";
+import { SessionMindPanel } from "@ludens/console/pages/session-mind-panel";
 import { SessionPage } from "@ludens/console/pages/sessions";
 import {
   createStreamStore,
@@ -1264,6 +1265,115 @@ describe("session observatory", () => {
     expect(container.querySelector('form[aria-label="控制台情绪数值调节"]')).toBeNull();
     expect(container.textContent).toContain("Explore the northern valley");
     expect(container.textContent).toContain("Check eastern cave entrance");
+  });
+
+  it("shows recorded goals below Affect and Agenda and filters workspace lifecycles", async () => {
+    const base = { sessionId: "core", revision: 1, updatedAt: 1000 };
+    const project = {
+      ...base, workspaceId: "ws_project", horizon: "project", lifecycle: "open", goal: "Map the valley",
+      milestones: [{ id: "ms_1", status: "deferred", title: "Find the crossing", successCriterion: "A verified route" }],
+      constraints: [
+        { id: "c1", text: "Stay on the trail", appliesWhen: "Heavy rain", revisitWhen: "Trail reopens" },
+        { id: "old-rule", text: "Respect markers" },
+      ],
+    };
+    const active = {
+      ...base, workspaceId: "ws_active", horizon: "stage", lifecycle: "open", goal: "Inspect markers",
+      exitCriterion: "Three confirmed markers", currentMethod: "Walk the ridge",
+      parentWorkspaceId: "ws_project", parentMilestoneId: "ms_1",
+      checklist: [{ id: "step_1", status: "done", text: "Check the sign", evidence: "Red mark", note: "Worn paint" }],
+      anchors: [{ id: "anc_1", label: "Trailhead", location: "East ridge", note: "Stone gate" }],
+      findings: [{ kind: "extracted", statement: "Gate is open" }, { kind: "inferred", statement: "Trail may continue" }],
+      uncertainties: ["Unclear distance"], conflicts: ["Maps disagree"],
+      detour: { reason: "Seek shelter", resumeAnchorId: "anc_1", note: "Return after dark" },
+      needs: [{ resource: "rope", quantity: 2, note: "For descent" }],
+    };
+    const suspended = {
+      ...base, workspaceId: "ws_paused", horizon: "stage", lifecycle: "suspended",
+      goal: "Inspect bridge", switchKind: "blocked", switchReason: "Waiting for boards",
+    };
+    const closed = { ...base, workspaceId: "ws_closed", horizon: "stage", lifecycle: "closed", summary: "Previous survey" };
+    let reads = 0;
+    const { services } = createServices({ respond: (path, method) => {
+      if (!path.endsWith("/workspace")) return sampleBodyFor(path, method);
+      reads++;
+      return { workspace: active, workspaces: [project, active, suspended, closed] };
+    } });
+    await render(<SessionPage sessionKey="alpha" tab="mind" />, services);
+    const affect = container.querySelector('section[aria-label="情绪状态与调节"]')!;
+    const agenda = container.querySelector('section[aria-label="跨阶段议程队列"]')!;
+    const section = container.querySelector('section[aria-label="Agent 目标与工作区记录"]');
+    expect(section).not.toBeNull();
+    expect(section!.querySelector("h2")?.textContent).toBe("目标与工作区记录（Goals & Workspaces）");
+    expect(section!.previousElementSibling).toBe(affect.parentElement);
+    expect(agenda.parentElement).toBe(affect.parentElement);
+    const cards = () => Array.from(section!.querySelectorAll("article"));
+    const goals = () => cards().map(card => card.querySelector("h3")?.textContent);
+    const filter = (name: string) => Array.from(section!.querySelectorAll("button")).find(button => button.textContent === name)!;
+    expect(filter("活跃与挂起").getAttribute("aria-pressed")).toBe("true");
+    expect(goals()).toEqual(["Map the valley", "Inspect markers", "Inspect bridge"]);
+    const [projectCard, activeCard, suspendedCard] = cards();
+    for (const value of ["长期项目", "进行中", "Find the crossing", "A verified route", "已延后", "c1", "Stay on the trail", "Heavy rain", "Trail reopens", "old-rule", "无重评条件"]) {
+      expect(projectCard.textContent, value).toContain(value);
+    }
+    expect(projectCard.textContent?.match(/无重评条件/g)).toHaveLength(1);
+    expect(Array.from(section!.querySelectorAll('[aria-label="工作区统计"] .badge'), badge => badge.textContent))
+      .toEqual(["长期项目 1", "进行中 2", "已挂起 1", "已关闭 1"]);
+    for (const value of ["阶段目标", "当前活跃", "ws_active", "Three confirmed markers", "Walk the ridge", "Check the sign",
+      "已完成", "Red mark", "Worn paint", "anc_1", "Trailhead", "East ridge", "Stone gate", "extracted", "Gate is open",
+      "inferred", "Trail may continue", "Unclear distance", "Maps disagree", "Seek shelter", "Return after dark", "rope", "For descent"]) {
+      expect(activeCard.textContent, value).toContain(value);
+    }
+    expect(suspendedCard.textContent).toContain("已挂起");
+    expect(suspendedCard.textContent).toContain("blocked");
+    expect(suspendedCard.textContent).toContain("Waiting for boards");
+    act(() => filter("已挂起").click());
+    expect(goals()).toEqual(["Inspect bridge"]);
+    act(() => filter("全部").click());
+    expect(goals()).toEqual(["Map the valley", "Inspect markers", "Inspect bridge", "Previous survey"]);
+    expect(cards()[3].textContent).toContain("已关闭");
+    expect(reads).toBe(1);
+    act(() => Array.from(affect.querySelectorAll("button")).find(button => button.textContent === "刷新")!.click());
+    await flush();
+    expect(reads).toBe(2);
+  });
+
+  it("distinguishes loading, errors, empty filters and legacy workspace records", async () => {
+    const { services } = createServices();
+    const show = (overrides: Partial<ComponentProps<typeof SessionMindPanel>>) =>
+      render(<SessionMindPanel sessionKey="alpha" affectEnabled={false} affect={null} affectLoading={false}
+        affectError={undefined} agenda={[]} agendaLoading={false} agendaError={undefined} workspaces={[]}
+        workspaceLoading={false} workspaceError={undefined} onRefresh={() => {}} onAffectUpdated={() => {}} {...overrides} />, services);
+    await show({ workspaceLoading: true });
+    const section = container.querySelector('section[aria-label="Agent 目标与工作区记录"]')!;
+    expect(section.querySelector('[role="status"]')?.textContent).toContain("正在读取工作区记录");
+    await show({ workspaceError: new Error("workspace unavailable") });
+    expect(section.querySelector('[role="alert"]')?.textContent).toContain("workspace unavailable");
+    expect(section.textContent).not.toContain("暂无目标与工作区记录");
+    await show({});
+    expect(section.textContent).toContain("暂无目标与工作区记录");
+    await show({
+      activeWorkspaceId: "legacy",
+      workspaces: [
+        { workspaceId: "legacy", sessionId: "core", revision: 1, summary: "Old goal",
+          constraints: [{ text: "Legacy rule" }], findings: [{ statement: "Older finding" }] },
+        { workspaceId: "unknown", sessionId: "core", revision: 1 },
+        { workspaceId: "other", sessionId: "core", revision: 1, lifecycle: "archived", goal: "Old title", summary: "Old summary", switchKind: "operator_import",
+          findings: [{ kind: "imported", statement: "Imported note" }] },
+      ],
+      workspaceError: new Error("Refresh failed"),
+    });
+    expect(section.textContent).toContain("Old goal");
+    expect(section.textContent).toContain("当前活跃");
+    expect(section.textContent).toContain("Refresh failed");
+    expect(section.textContent).not.toContain("无重评条件");
+    const button = (name: string) => Array.from(section.querySelectorAll("button")).find(item => item.textContent === name)!;
+    act(() => button("已挂起").click());
+    expect(section.textContent).toContain("当前筛选条件下没有工作区");
+    act(() => button("全部").click());
+    for (const value of ["未记录目标", "状态未知", "archived", "Old title", "Old summary", "imported", "operator_import"]) {
+      expect(section.textContent, value).toContain(value);
+    }
   });
 
   it("renders affect state, filters agenda items, and edits affect values on the mind tab", async () => {

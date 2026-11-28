@@ -257,6 +257,8 @@ export interface SessionServiceOptions {
   readonly workspaceStoreFor?: (input: {
     readonly dataDir: string;
     readonly sessionKey: string;
+    /** Operator reads can include more archived records than the Agent-facing list. */
+    readonly maxListItems?: number;
   }) => WorkingContextStore;
   /** Adapter-private directory layout; defaults to adapters/<adapterId>/<sessionKey>. */
   readonly hostDataDirFor?: (input: {
@@ -413,6 +415,8 @@ export interface SessionService {
   agenda(sessionKey: string, options?: { readonly status?: AgendaItemStatus | "all"; readonly limit?: number }): Promise<readonly AgendaItem[]>;
   /** Active Workspace for a live or persisted Session, read-only. */
   workspace(sessionKey: string): Promise<WorkingContext | null>;
+  /** The 64 most recently updated workspaces for the current core Session, ordered by horizon and lifecycle. */
+  workspaces(sessionKey: string): Promise<readonly WorkingContext[]>;
   /** Persisted asynchronous `skill__author` subagent jobs for a Session, read-only. */
   skillAuthorJobs?(sessionKey: string): Promise<readonly SkillAuthorJobRecord[]>;
   /** Controlled seam for the Driver; the Session phase still gates Runs. */
@@ -1112,10 +1116,11 @@ export function createSessionService(
   const agendaStoreFor = options.agendaStoreFor ?? (({ dataDir, sessionKey }) => createAgendaStore({
     persistence: createFileAgendaPersistence({ filePath: join(dataDir, "sessions", sessionKey, "agenda.json") }), clock,
   }));
-  const workspaceStoreFor =
+  const workspaceStoreFor: NonNullable<SessionServiceOptions["workspaceStoreFor"]> =
     options.workspaceStoreFor ??
-    ((input: { readonly dataDir: string; readonly sessionKey: string }) =>
+    ((input) =>
       createWorkingContextStore({
+        ...(input.maxListItems === undefined ? {} : { limits: { maxListItems: input.maxListItems } }),
         persistence: createFileWorkingContextPersistence({
           dataDir: join(
             input.dataDir,
@@ -3786,6 +3791,20 @@ export function createSessionService(
         sessionKey,
       });
       return store.getActive(record.coreSessionId);
+    },
+
+    async workspaces(sessionKey) {
+      const sessionId = (await states.get(sessionKey))?.coreSessionId;
+      if (sessionId === undefined) return [];
+      const limit = 64;
+      const store = workspaceStoreFor({ dataDir: options.dataDir, sessionKey, maxListItems: limit });
+      const summaries = await store.list(sessionId, { limit });
+      const records = await Promise.all(summaries.map(({ workspaceId }) => store.get(sessionId, workspaceId)));
+      const stageOrder = { open: 1, suspended: 2, closed: 3 };
+      const rank = (record: WorkingContext) => record.horizon === "project" ? 0 : stageOrder[record.lifecycle];
+      return records.filter(record => record !== null).sort((a, b) =>
+        rank(a) - rank(b) || b.updatedAt - a.updatedAt || a.workspaceId.localeCompare(b.workspaceId)
+      );
     },
 
     standingOrderExecutor(sessionKey) {

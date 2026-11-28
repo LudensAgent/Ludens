@@ -1291,11 +1291,16 @@ export function SessionPage({
           agenda={agenda}
           agendaLoading={agendaRes.loading}
           agendaError={agendaRes.error}
+          activeWorkspaceId={workspace?.workspaceId}
+          workspaces={workspaceRes.data?.workspaces ?? []}
+          workspaceLoading={workspaceRes.loading}
+          workspaceError={workspaceRes.error}
           onRefresh={() => {
             setAffectOverride(null);
             detail.reload();
             agendaRes.reload();
             affectRes.reload();
+            workspaceRes.reload();
           }}
           onAffectUpdated={(next) => {
             setAffectOverride({ sessionKey, value: next });

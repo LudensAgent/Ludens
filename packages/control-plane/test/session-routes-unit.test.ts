@@ -692,17 +692,14 @@ describe("session route edge cases", () => {
     );
   });
 
-  it("returns an active Workspace through the Session service", async () => {
-    const workspace = { workspaceId: "w", revision: 1 };
-    const { handler } = build({ workspaceValue: workspace });
-    const route = handler(
-      "GET",
-      "/api/v1/sessions/:sessionKey/workspace"
-    );
-    const result = await route.handler(
-      context(route.params, undefined, "GET")
-    );
-    assert.deepEqual(result.body, { workspace });
+  it("preserves the active workspace from services without a listing method", async () => {
+    const active = { workspaceId: "w", revision: 1 };
+    for (const [workspace, workspaces] of [[active, [active]], [null, []]] as const) {
+      const { handler } = build({ workspaceValue: workspace });
+      const route = handler("GET", "/api/v1/sessions/:sessionKey/workspace");
+      const result = await route.handler(context(route.params, undefined, "GET"));
+      assert.deepEqual(result.body, { workspace, workspaces });
+    }
   });
 
   it("paginates Skill summaries", async () => {

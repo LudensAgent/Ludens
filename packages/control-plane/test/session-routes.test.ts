@@ -3,8 +3,13 @@ import { describe, it } from "node:test";
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { createAgendaStore, createFileAgendaPersistence } from "@ludens/core/context-state";
-import type { AgendaListResponse, SessionDetailView } from "@ludens/control-plane/api-types";
+import {
+  createAgendaStore,
+  createFileAgendaPersistence,
+  createFileWorkingContextPersistence,
+  createWorkingContextStore,
+} from "@ludens/core/context-state";
+import type { AgendaListResponse, SessionDetailView, WorkingContextView } from "@ludens/control-plane/api-types";
 import type { AgentProfileDraft } from "@ludens/composition/profiles";
 import {
   AUTH,
@@ -95,6 +100,69 @@ async function waitForIdle(harness: AppHarness): Promise<void> {
 }
 
 describe("session routes", { timeout: 30_000 }, () => {
+  it("reads the selected workspace and ordered goal records for the current core session", async (t) => {
+    const harness = await startApp({ providerFetch: MODEL_FETCH });
+    t.after(() => stopApp(harness));
+    await prepare(harness);
+    await createSession(harness);
+    const { coreSessionId: sessionId } = await harness.app.sessions.start("s1");
+    assert.ok(sessionId);
+    let now = 100;
+    const store = createWorkingContextStore({
+      persistence: createFileWorkingContextPersistence({ dataDir: join(harness.dataDir, "sessions", "s1", "workspace") }),
+      clock: () => ++now,
+    });
+    await store.create({ sessionId: "older_core_session", goal: "Previous session" });
+    const project = await store.create({
+      sessionId, horizon: "project", goal: "Survey the valley", milestones: ["Map the crossing"],
+      constraints: [{ text: "Use the marked crossing", appliesWhen: "The water is high", revisitWhen: "The water recedes" }],
+    });
+    const stage = await store.create({
+      sessionId, horizon: "stage", goal: "Inspect the bridge", parentWorkspaceId: project.workspaceId,
+      parentMilestoneId: "ms_1", checklist: ["Inspect the decking"], anchors: [{ label: "Bridge", location: "East bank" }],
+    });
+    const surveyed = await store.update({
+      sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision, operationId: "inspect",
+      addFindings: [{ kind: "extracted", statement: "Two boards are missing" }],
+    });
+    await store.setLifecycle({
+      sessionId, workspaceId: stage.workspaceId, expectedRevision: surveyed.revision, operationId: "pause",
+      lifecycle: "suspended", switchKind: "blocked", switchReason: "Waiting for boards",
+    });
+    const active = await store.create({ sessionId, horizon: "stage", goal: "Locate boards" });
+    for (const goal of ["Old survey", "Recent survey"]) {
+      const done = await store.create({ sessionId, horizon: "stage", goal, select: false });
+      await store.setLifecycle({ sessionId, workspaceId: done.workspaceId, expectedRevision: done.revision, operationId: "close", lifecycle: "closed" });
+    }
+    await harness.app.sessions.stop("s1");
+    const response = await fetch(harness.url + "/api/v1/sessions/s1/workspace", { headers: AUTH });
+    assert.equal(response.status, 200);
+    const body = await response.json() as { workspace: WorkingContextView; workspaces: WorkingContextView[] };
+    assert.equal(body.workspace.workspaceId, active.workspaceId);
+    assert.deepEqual(body.workspaces.map(({ goal, lifecycle }) => [goal, lifecycle]), [
+      ["Survey the valley", "open"], ["Locate boards", "open"], ["Inspect the bridge", "suspended"],
+      ["Recent survey", "closed"], ["Old survey", "closed"],
+    ]);
+    const [longTerm, , suspended] = body.workspaces;
+    assert.equal(longTerm?.milestones?.[0]?.title, "Map the crossing");
+    assert.equal(longTerm?.constraints?.[0]?.revisitWhen, "The water recedes");
+    assert.equal(suspended?.checklist?.[0]?.text, "Inspect the decking");
+    assert.equal(suspended?.anchors?.[0]?.location, "East bank");
+    assert.equal(suspended?.findings?.[0]?.statement, "Two boards are missing");
+    assert.equal(suspended?.switchReason, "Waiting for boards");
+    await store.setLifecycle({
+      sessionId, workspaceId: active.workspaceId, expectedRevision: active.revision, operationId: "pause-search", lifecycle: "suspended",
+    });
+    const unselected = await fetch(harness.url + "/api/v1/sessions/s1/workspace", { headers: AUTH });
+    assert.equal(unselected.status, 200);
+    const history = await unselected.json() as { workspace: WorkingContextView | null; workspaces: WorkingContextView[] };
+    assert.equal(history.workspace, null);
+    assert.deepEqual(
+      history.workspaces.filter(record => record.lifecycle === "suspended").map(record => record.goal),
+      ["Locate boards", "Inspect the bridge"],
+    );
+  });
+
   it("reads and adjusts affect while stopped and live, rejects invalid edits, and replays idempotently", async (t) => {
     const harness = await startApp({ providerFetch: MODEL_FETCH, clock: () => 1_000 });
     t.after(() => stopApp(harness));
@@ -398,7 +466,7 @@ describe("session routes", { timeout: 30_000 }, () => {
         { headers: AUTH }
       );
       assert.equal(workspace.status, 200);
-      assert.deepEqual(await workspace.json(), { workspace: null });
+      assert.deepEqual(await workspace.json(), { workspace: null, workspaces: [] });
 
       const reflexes = await fetch(
         `${harness.url}/api/v1/sessions/s1/reflexes`,
@@ -457,7 +525,7 @@ describe("session routes", { timeout: 30_000 }, () => {
         `${harness.url}/api/v1/sessions/s2/workspace`,
         { headers: AUTH }
       );
-      assert.deepEqual(await workspace.json(), { workspace: null });
+      assert.deepEqual(await workspace.json(), { workspace: null, workspaces: [] });
       const skills = await fetch(
         `${harness.url}/api/v1/sessions/s2/skills`,
         { headers: AUTH }

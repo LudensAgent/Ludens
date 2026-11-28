@@ -908,8 +908,51 @@ export interface WorkingContextFindingView {
 }
 
 export interface WorkingContextConstraintView {
+  readonly id?: string;
   readonly text: string;
+  readonly appliesWhen?: string;
+  readonly revisitWhen?: string;
   readonly evidenceRefs?: readonly string[];
+}
+
+export interface WorkingContextMilestoneView {
+  readonly id: string;
+  readonly title: string;
+  readonly status: "pending" | "active" | "done" | "deferred" | "dropped";
+  readonly successCriterion?: string;
+  readonly evidence?: string;
+  readonly note?: string;
+  readonly updatedAt?: number;
+}
+
+export interface WorkingContextChecklistItemView {
+  readonly id: string;
+  readonly text: string;
+  readonly status: "pending" | "active" | "done" | "blocked" | "dropped";
+  readonly evidence?: string;
+  readonly note?: string;
+  readonly updatedAt?: number;
+}
+
+export interface WorkingContextAnchorView {
+  readonly id: string;
+  readonly label: string;
+  readonly location: string;
+  readonly note?: string;
+  readonly createdAt?: number;
+}
+
+export interface WorkingContextNeedView {
+  readonly resource: string;
+  readonly quantity: number;
+  readonly note?: string;
+}
+
+export interface WorkingContextDetourView {
+  readonly reason: string;
+  readonly resumeAnchorId?: string;
+  readonly note?: string;
+  readonly startedAt?: number;
 }
 
 export interface WorkingContextView {
@@ -919,6 +962,19 @@ export interface WorkingContextView {
   readonly taskRef?: string;
   readonly lifecycle?: string;
   readonly summary?: string;
+  readonly horizon?: "project" | "stage";
+  readonly goal?: string;
+  readonly exitCriterion?: string;
+  readonly parentWorkspaceId?: string;
+  readonly parentMilestoneId?: string;
+  readonly switchKind?: string;
+  readonly switchReason?: string;
+  readonly currentMethod?: string;
+  readonly milestones?: readonly WorkingContextMilestoneView[];
+  readonly checklist?: readonly WorkingContextChecklistItemView[];
+  readonly anchors?: readonly WorkingContextAnchorView[];
+  readonly needs?: readonly WorkingContextNeedView[];
+  readonly detour?: WorkingContextDetourView;
   readonly findings?: readonly WorkingContextFindingView[];
   readonly constraints?: readonly WorkingContextConstraintView[];
   readonly uncertainties?: readonly string[];

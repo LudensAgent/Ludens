@@ -45,7 +45,6 @@ import type {
   VoxelRegionDataView,
   VoxelRegionQueryView,
   WorldStateView,
-  WorkingContextView,
 } from "@ludens/control-plane/api-types";
 import { API_PREFIX } from "@ludens/console/api/contract";
 import {
@@ -377,7 +376,7 @@ export interface ApiClient {
   getWorkspace(
     sessionKey: string,
     options?: RequestOptions
-  ): Promise<{ readonly workspace: WorkingContextView | null }>;
+  ): Promise<ReturnType<typeof parseWorkspace>>;
   getAgenda(
     sessionKey: string,
     query?: AgendaListQuery,
@@ -976,7 +975,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
       );
     },
     getWorkspace(sessionKey, options) {
-      return request<{ workspace: WorkingContextView | null }>(
+      return request(
         "GET",
         `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/workspace`,
         parseWorkspace,

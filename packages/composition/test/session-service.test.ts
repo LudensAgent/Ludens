@@ -511,6 +511,31 @@ function offlineProbeFact(
 }
 
 describe("SessionService", () => {
+  it("includes older projects beyond the Agent's 32-entry workspace list in the operator view", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    const key = "session-1";
+    assert.deepEqual(await fx.service.workspaces(key), []);
+    await seedProfile(fx);
+    await fx.service.createSession(spec());
+    assert.deepEqual(await fx.service.workspaces(key), []);
+    const { coreSessionId: sessionId } = await fx.service.start(key);
+    assert.ok(sessionId);
+    const store = createWorkingContextStore({ persistence: createFileWorkingContextPersistence({
+      dataDir: join(fx.dataDir, "sessions", key, "workspace"),
+    }) });
+    const project = await store.create({ sessionId, horizon: "project", goal: "Keep surveying" });
+    for (let index = 0; index < 32; index++) {
+      const stage = await store.create({ sessionId, horizon: "stage", goal: `Survey ${index}`, select: false });
+      await store.setLifecycle({
+        sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision, operationId: "archive", lifecycle: "closed",
+      });
+    }
+    const records = await fx.service.workspaces(key);
+    assert.equal(records.length, 33);
+    assert.equal(records[0]?.workspaceId, project.workspaceId);
+  });
+
   for (const enabled of [undefined, false, true]) {
     it(`isolates affect in the live session when enabled is ${enabled}`, async (t) => {
       const fx = await fixture();
