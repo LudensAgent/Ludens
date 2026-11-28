@@ -421,8 +421,14 @@ test("short stages accumulate boredom and retain milestone review evidence acros
     if (count === 5) {
       assert.equal(review?.source, "stage_review", workspaceId);
       const facts = JSON.parse(review.summary);
+      assert.deepEqual(facts.triggers, ["milestone_stalled"]);
       assert.equal(facts.reason, "5 stages closed without milestone progress");
       assert.equal(facts.stagesCompletedSinceMilestoneProgress, 5);
+      assert.deepEqual(facts.parentMilestones, [
+        { id: "ms_1", title: "Survey", status: "pending" },
+        { id: "ms_2", title: "Verify", status: "pending" },
+      ]);
+      assert.match(facts.note, /milestone_stalled.*removeConstraintIds.*micro-stages/i);
     } else {
       assert.equal(review, undefined, workspaceId);
     }

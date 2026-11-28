@@ -444,6 +444,11 @@ export class AffectSessionController {
         cooldownOnlineMs: computeNextReviewCooldownMs(this.config, this.options.rand),
       };
       this.pendingEscalation = true;
+      const pendingMilestones = (input.parentProject?.milestones ?? [])
+        .filter((item) => item.status !== "done" && item.status !== "dropped")
+        .slice(0, 6)
+        .map(({ id, title, status }) => ({ id, title: title.slice(0, 120), status }));
+      const isMilestoneStalled = assessment.triggers.includes("milestone_stalled");
       signal = {
         id: `session:${this.options.sessionKey}:stage-review:${++this.sequence}`,
         kind: "event",
@@ -451,21 +456,27 @@ export class AffectSessionController {
         createdAt: at,
         summary: JSON.stringify({
           fact: "stage_review",
+          triggers: assessment.triggers,
           reason: assessment.reason,
           stagesCompletedSinceMilestoneProgress: this.stagesCompletedSinceMilestoneProgress,
           affect: { labels: assessment.labels, vector: this.vector },
           currentStage: this.stage,
-          ...(input.parentProject?.constraints.length && {
-            projectConstraints: input.parentProject.constraints.slice(0, 6).map(({ id, text, appliesWhen, revisitWhen }) => ({
-              id, text: text.slice(0, 160),
-              ...(appliesWhen ? { appliesWhen } : {}),
-              ...(revisitWhen ? { revisitWhen } : { missingRevisitWhen: true }),
-            })),
-          }),
+          ...(pendingMilestones.length > 0 ? { parentMilestones: pendingMilestones } : {}),
+          ...(input.parentProject?.constraints.length
+            ? {
+                projectConstraints: input.parentProject.constraints.slice(0, 6).map(({ id, text, appliesWhen, revisitWhen }) => ({
+                  id, text: text.slice(0, 160),
+                  ...(appliesWhen ? { appliesWhen } : {}),
+                  ...(revisitWhen ? { revisitWhen } : { missingRevisitWhen: true }),
+                })),
+              }
+            : {}),
           recentStages: this.recentStages.slice(-5),
           candidateAgendas: input.openAgendas.slice(0, 6),
           suspendedStages: input.suspendedStages.slice(0, 3),
-          note: "Factual stage review only; you decide whether to adjust your method, suspend this stage and switch to another agenda/stage, or keep going.",
+          note: isMilestoneStalled
+            ? "Factual stage review (milestone_stalled): consecutive stages closed without advancing any parent project milestone. You decide whether to mark an achieved milestone done, retire outdated projectConstraints via removeConstraintIds, pursue a different activity/milestone, or scope a fuller stage with a concrete outcome instead of repeating brief micro-stages."
+            : "Factual stage review only; you decide whether to adjust your method, suspend this stage and switch to another agenda/stage, or keep going.",
         }),
       };
     }

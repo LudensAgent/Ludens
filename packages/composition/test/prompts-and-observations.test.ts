@@ -75,7 +75,9 @@ test("stage guidance is stable and affect guidance follows the session switch", 
     assert.match(system, /context__agenda/);
     assert.match(system, /parentWorkspaceId/);
     assert.match(system, /context__workspace.*appliesWhen.*revisitWhen.*equipment, resources, or skills change/i);
+    assert.match(system, /retire outdated constraints with removeConstraintIds/i);
     assert.match(system, /one bounded horizon:'stage' at a time/i);
+    assert.match(system, /concrete, meaningful outcome rather than repeatedly opening and closing brief/i);
     assert.match(system, /running executions notify you automatically on completion/i);
     assert.match(system, /end the turn or stage a follow-up with skill__queue_next/i);
     assert.match(system, /session__schedule_wakeup only when no execution is running/i);
@@ -90,6 +92,7 @@ test("stage guidance is stable and affect guidance follows the session switch", 
       ["affect report", /\bstage_review\b/, affect?.enabled === true],
       ["affect detours and blockers", /During normal execution.*stay with the active stage unless a real blocker persists and warrants changing course.*brief side-trips can use setDetour and anchors within the active stage/i, affect?.enabled === true],
       ["review choices", /when stage_review fires or stagnation persists.*may review context__agenda.*adjust your method, use a detour, suspend this stage and switch to another agenda or stage, or continue/i, affect?.enabled === true],
+      ["milestone_stalled review choices", /when stage_review reports milestone_stalled or boredom stays elevated.*parent project milestones.*retire stale project constraints/i, affect?.enabled === true],
     ] as const) {
       assert.equal(pattern.test(system), expected, `${label}: ${guidance}`);
     }
