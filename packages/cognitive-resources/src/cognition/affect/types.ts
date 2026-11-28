@@ -11,6 +11,7 @@ export type AffectMode = "working" | "waiting" | "idle";
 export interface AffectConfig {
   readonly stallOnlineMinutes: number;
   readonly stallRuns: number;
+  readonly milestoneStallStagesThreshold: number;
   readonly frustrationReviewThreshold: number;
   readonly boredomReviewThreshold: number;
   readonly reviewCooldownMinMinutes: number;
@@ -85,7 +86,8 @@ export type AffectReviewTrigger =
   | "boredom_stalled"
   | "stage_overdue"
   | "all_blocked"
-  | "repeated_failures";
+  | "repeated_failures"
+  | "milestone_stalled";
 
 export interface AffectReviewAssessment {
   readonly stalled: boolean;
@@ -101,6 +103,7 @@ export interface AffectCognitionState {
   readonly vector: AffectVector;
   readonly config?: Partial<AffectConfig>;
   readonly stage?: AffectStageSnapshot;
+  readonly stagesCompletedSinceMilestoneProgress?: number;
   readonly recentStages?: readonly AffectStageHistoryEntry[];
   readonly recentDrivers?: readonly AffectDriver[];
   readonly reviewClock?: AffectReviewClock;

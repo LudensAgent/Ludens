@@ -358,7 +358,7 @@ test("stage history records transitions and progress is independent of tool comp
   assert.equal(controller.readCognitionState(1100, [], []).recentStages?.length, 12);
 });
 
-test("short stages earn reduced affect after two completions until their parent milestone advances", async (t) => {
+test("short stages accumulate boredom and retain milestone review evidence across restarts", async (t) => {
   const sessionDir = await mkdtemp(join(tmpdir(), "affect-milestones-"));
   t.after(() => rm(sessionDir, { recursive: true, force: true }));
   const options = { sessionDir, sessionKey: "s", clock: () => 0, config: { enabled: true } };
@@ -370,25 +370,44 @@ test("short stages earn reduced affect after two completions until their parent 
   const done = { ...stage, checklist: stage.checklist!.map(item => ({ ...item, status: "done" as const })) };
   const input = { at: 0, hasToolCalls: true, isWaiting: false, offlineIntervals: [], pausedIntervals: [],
     openAgendas: [], suspendedStages: [], parentProject: project };
-  for (const [index, expected] of [0.5, 0.5, 0.3125].entries()) {
-    const workspaceId = `short-${index}`;
-    await controller.recordRun({ ...input, workspace: { ...stage, workspaceId } });
+  for (const [count, satisfaction, boredom] of [
+    [1, 0.5, 0], [2, 0.5, 0], [3, 0.25, 0.08], [4, 0.25, 0.16], [5, 0.25, 0.24], [6, 0.25, 0.32],
+  ] as const) {
+    const workspaceId = `short-${count}`;
+    assert.equal(await controller.recordRun({ ...input, workspace: { ...stage, workspaceId } }), undefined, workspaceId);
     await controller.setVector({ satisfaction: 0.25 });
-    await controller.recordRun({ ...input, workspace: null, previousWorkspace: { ...done, workspaceId, lifecycle: "closed" } });
-    assert.equal(controller.readStatus(0, [], []).vector.satisfaction, expected);
+    const review = await controller.recordRun({
+      ...input, workspace: null, previousWorkspace: { ...done, workspaceId, lifecycle: "closed" },
+    });
+    if (count === 5) {
+      assert.equal(review?.source, "stage_review", workspaceId);
+      const facts = JSON.parse(review.summary);
+      assert.equal(facts.reason, "5 stages closed without milestone progress");
+      assert.equal(facts.stagesCompletedSinceMilestoneProgress, 5);
+    } else {
+      assert.equal(review, undefined, workspaceId);
+    }
     controller = new AffectSessionController(options);
     await controller.load();
+    const state = controller.readCognitionState(0, [], []);
+    assert.equal(state.stagesCompletedSinceMilestoneProgress, count, workspaceId);
+    assert.equal(state.vector.satisfaction, satisfaction, workspaceId);
+    assert.ok(Math.abs(state.vector.boredom - boredom) < 1e-9, workspaceId);
+    const summary = controller.readOverviewSummary(0, [], []);
+    assert.equal(summary.includes(`${count} stages closed without milestone progress`), count >= 4, workspaceId);
   }
   await controller.recordRun({ ...input, workspace: stage });
   await controller.setVector({ satisfaction: 0.25 });
   await controller.recordRun({ ...input, workspace: done });
-  assert.equal(controller.readStatus(0, [], []).vector.satisfaction, 0.2875, "rapid checklist progress");
+  assert.equal(controller.readStatus(0, [], []).vector.satisfaction, 0.25, "rapid checklist progress");
 
   const advanced = { ...project, milestones: project.milestones!.map((item, i) =>
     i === 0 ? { ...item, status: "done" as const } : item) };
   await controller.setVector({ satisfaction: 0.25 });
   await controller.recordRun({ ...input, workspace: null, previousWorkspace: { ...done, lifecycle: "closed" }, parentProject: advanced });
   assert.equal(controller.readStatus(0, [], []).vector.satisfaction, 0.8, "closure and observed milestone progress");
+  assert.equal(controller.readCognitionState(0, [], []).stagesCompletedSinceMilestoneProgress, 0, "milestone progress resets the count");
+  assert.doesNotMatch(controller.readOverviewSummary(0, [], []), /stages closed without milestone progress/);
   const nextStage = { ...stage, workspaceId: "next-stage" };
   await controller.recordRun({ ...input, workspace: nextStage, parentProject: advanced });
   await controller.setVector({ satisfaction: 0.25 });
@@ -402,32 +421,42 @@ test("short stages earn reduced affect after two completions until their parent 
   await writeFile(file, JSON.stringify(legacy));
   controller = new AffectSessionController(options);
   await controller.load();
+  assert.equal(controller.readCognitionState(0, [], []).stagesCompletedSinceMilestoneProgress, 0, "legacy snapshot");
   await controller.setVector({ satisfaction: 0.25 });
   await controller.recordRun({ ...input, workspace: null, previousWorkspace: { ...done, workspaceId: nextStage.workspaceId, lifecycle: "closed" },
     parentProject: { ...project, milestones: project.milestones!.map(m => ({ ...m, status: "done" })) } });
   assert.equal(controller.readStatus(0, [], []).vector.satisfaction, 0.8, "legacy stage closure retains its parent milestone baseline");
 });
 
-test("micro-stage relief uses both short duration and few runs for checklist progress, and either for closure", async (t) => {
+test("stage length, runs and prior closures determine when checklist and closure rewards apply", async (t) => {
   const sessionDir = await mkdtemp(join(tmpdir(), "affect-stage-length-"));
   t.after(() => rm(sessionDir, { recursive: true, force: true }));
-  const controller = new AffectSessionController({ sessionDir, sessionKey: "s", clock: () => 0, config: { enabled: true } });
   const store = createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence() });
   const parentProject = await store.create({ sessionId: "s", horizon: "project", summary: "Survey", milestones: ["Verify"] });
   const template = await store.create({ sessionId: "s", horizon: "stage", parentWorkspaceId: parentProject.workspaceId,
     summary: "Measure", checklist: ["Measure"] });
+  const doneChecklist = template.checklist!.map(item => ({ ...item, status: "done" as const }));
   const input = { parentProject, hasToolCalls: false, isWaiting: false, offlineIntervals: [], pausedIntervals: [], openAgendas: [], suspendedStages: [] };
-  let at = 0;
-  for (const [workspaceId, elapsed, runs, checklistReward, closureReward] of [
-    ["first", 0, 1, 0.15, 0.25], ["second", 0, 1, 0.15, 0.25],
-    ["brief with two runs", 179_999, 2, 0.0375, 0.0625], ["brief with three runs", 179_999, 3, 0.15, 0.0625],
-    ["three minutes with two runs", 180_000, 2, 0.15, 0.0625], ["three minutes with three runs", 180_000, 3, 0.15, 0.25],
+  for (const [workspaceId, priorClosures, at, runs, checklistReward, closureReward] of [
+    ["first", 0, 0, 1, 0.15, 0.25], ["second", 1, 0, 1, 0.15, 0.25],
+    ["brief with two runs", 2, 179_999, 2, 0, 0], ["brief with three runs", 2, 179_999, 3, 0.15, 0],
+    ["three minutes with two runs", 2, 180_000, 2, 0.15, 0],
+    ["long fourth stage", 3, 180_000, 3, 0.15, 0.25], ["long fifth stage", 4, 180_000, 3, 0.15, 0],
   ] as const) {
+    const controller = new AffectSessionController({
+      sessionDir: join(sessionDir, workspaceId), sessionKey: "s", clock: () => 0, config: { enabled: true },
+    });
+    for (let i = 0; i < priorClosures; i++) {
+      const prior = { ...template, workspaceId: `prior-${i}` };
+      await controller.recordRun({ ...input, workspace: prior, at: 0 });
+      await controller.recordRun({
+        ...input, workspace: null, previousWorkspace: { ...prior, checklist: doneChecklist, lifecycle: "closed" }, at: 0,
+      });
+    }
     const workspace = { ...template, workspaceId };
-    for (let i = 0; i < runs; i++) await controller.recordRun({ ...input, workspace, hasToolCalls: true, at });
-    at += elapsed;
+    for (let i = 0; i < runs; i++) await controller.recordRun({ ...input, workspace, hasToolCalls: true, at: 0 });
     await controller.setVector({ satisfaction: 0 }, at);
-    const done = { ...workspace, checklist: workspace.checklist!.map(item => ({ ...item, status: "done" as const })) };
+    const done = { ...workspace, checklist: doneChecklist };
     await controller.recordRun({ ...input, workspace: done, at });
     assert.equal(controller.readStatus(at, [], []).vector.satisfaction, checklistReward, workspaceId);
     await controller.setVector({ satisfaction: 0 }, at);

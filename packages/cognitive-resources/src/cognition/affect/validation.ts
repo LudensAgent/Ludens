@@ -28,6 +28,11 @@ export function parseAffectVector(value: unknown, path = "vector"): AffectVector
 const configReaders = {
   stallOnlineMinutes: readNonNegativeNumber,
   stallRuns: readNonNegativeInteger,
+  milestoneStallStagesThreshold(value, path) {
+    const threshold = readNonNegativeInteger(value, path);
+    if (threshold === 0) throw invalid(path, "must be a positive safe integer");
+    return threshold;
+  },
   frustrationReviewThreshold: unitInterval,
   boredomReviewThreshold: unitInterval,
   reviewCooldownMinMinutes: readNonNegativeNumber,
@@ -116,11 +121,18 @@ function parseClock(value: unknown, path: string): AffectReviewClock {
 
 export function parseAffectCognitionState(value: unknown, path = "affect"): AffectCognitionState {
   const row = readRecord(value, path);
-  assertKnownKeys(row, ["vector", "config", "stage", "recentStages", "recentDrivers", "reviewClock", "now"], path);
+  assertKnownKeys(row, [
+    "vector", "config", "stage", "stagesCompletedSinceMilestoneProgress", "recentStages", "recentDrivers", "reviewClock", "now",
+  ], path);
   return {
     vector: parseAffectVector(row.vector, `${path}.vector`),
     ...(row.config === undefined ? {} : { config: parseAffectConfig(row.config, `${path}.config`) }),
     ...(row.stage === undefined ? {} : { stage: parseStage(row.stage, `${path}.stage`) }),
+    ...(row.stagesCompletedSinceMilestoneProgress === undefined ? {} : {
+      stagesCompletedSinceMilestoneProgress: readNonNegativeInteger(
+        row.stagesCompletedSinceMilestoneProgress, `${path}.stagesCompletedSinceMilestoneProgress`,
+      ),
+    }),
     ...(row.reviewClock === undefined ? {} : { reviewClock: parseClock(row.reviewClock, `${path}.reviewClock`) }),
     ...(row.now === undefined ? {} : { now: readNonNegativeNumber(row.now, `${path}.now`) }),
     ...(row.recentStages === undefined ? {} : { recentStages: readArray(row.recentStages, `${path}.recentStages`)

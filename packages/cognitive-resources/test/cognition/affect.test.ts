@@ -42,9 +42,9 @@ test("events change only their specified dimensions", () => {
     [{ type: "stagnant_run" }, true, [0.5, 0.53, 0.53, 0.5, 0.5]],
     [{ type: "stagnant_run", allBlocked: true }, true, [0.5, 0.53, 0.58, 0.5, 0.5]],
     [{ type: "checklist_progress" }, false, [0.58, 0.38, 0.3, 0.65, 0.5]],
-    [{ type: "checklist_progress", microStageChurn: true }, false, [0.52, 0.47, 0.45, 0.5375, 0.5]],
+    [{ type: "checklist_progress", microStageChurn: true }, false, [0.5, 0.5, 0.47, 0.5, 0.5]],
     [{ type: "stage_completed" }, false, [0.65, 0.30, 0.25, 0.75, 0.5]],
-    [{ type: "stage_completed", microStageChurn: true }, false, [0.5375, 0.45, 0.4375, 0.5625, 0.5]],
+    [{ type: "stage_completed", microStageChurn: true }, false, [0.5, 0.58, 0.475, 0.5, 0.5]],
     [{ type: "milestone_completed" }, false, [0.70, 0.25, 0.5, 0.8, 0.6]],
     [{ type: "stage_switched" }, true, [0.5, 0.52, 0.45, 0.5, 0.5]],
   ];
@@ -101,6 +101,21 @@ test("affect summaries report progress delays on stalls or when all remaining it
   }
 });
 
+test("affect summaries surface the milestone count one stage before review, after at least three closures", () => {
+  for (const [name, count, config, expected] of [
+    ["below default", 3, {}, "steady"],
+    ["approaching default", 4, {}, "steady — 4 stages closed without milestone progress"],
+    ["below configured threshold", 6, { milestoneStallStagesThreshold: 8 }, "steady"],
+    ["approaching configured threshold", 7, { milestoneStallStagesThreshold: 8 }, "steady — 7 stages closed without milestone progress"],
+    ["below minimum count", 2, { milestoneStallStagesThreshold: 2 }, "steady"],
+    ["minimum count reached", 3, { milestoneStallStagesThreshold: 2 }, "steady — 3 stages closed without milestone progress"],
+  ] as const) {
+    const progress = { stagesCompletedSinceMilestoneProgress: count };
+    assert.equal(affect.describeAffect(vector, { ...progress, ...config }), expected, name);
+    assert.equal(affect.evaluateAffectReview({ vector, ...progress, config }).summary, expected, name);
+  }
+});
+
 test("review triggers use supplied stage facts at exact thresholds", () => {
   const high = { ...vector, frustration: 0.75, boredom: 0.80 };
   const cases: readonly [string, Partial<affect.AffectStageSnapshot> | undefined, readonly affect.AffectReviewTrigger[]][] = [
@@ -146,6 +161,23 @@ test("review triggers use supplied stage facts at exact thresholds", () => {
   }
 });
 
+test("milestone reviews use completed stages across stage switches and respect both cooldown clocks", () => {
+  for (const [name, count, config, reviewClock, triggered, due] of [
+    ["below default", 4, {}, clock, false, false],
+    ["at default with no active stage", 5, {}, clock, true, true],
+    ["one online millisecond short", 5, {}, { ...clock, totalOnlineMs: 1_800_099 }, true, false],
+    ["one active run short", 74, {}, { ...clock, totalRuns: 24 }, true, false],
+    ["lower configured threshold", 2, { milestoneStallStagesThreshold: 2 }, clock, true, true],
+    ["higher configured threshold", 5, { milestoneStallStagesThreshold: 6 }, clock, false, false],
+  ] as const) {
+    const result = affect.evaluateAffectReview({ vector, stagesCompletedSinceMilestoneProgress: count, config, reviewClock });
+    assert.deepEqual(result.triggers, triggered ? ["milestone_stalled"] : [], name);
+    assert.equal(result.reason, triggered ? `${count} stages closed without milestone progress` : undefined, name);
+    assert.equal(result.reviewDue, due, name);
+    assert.equal(result.stalled, false, name);
+  }
+});
+
 test("cooldown samples the configured interval", () => {
   for (const [sample, ms] of [[-1, 1_800_000], [0.5, 2_250_000], [1.1, 2_700_000], [NaN, 1_800_000]] as const) {
     assert.equal(affect.computeNextReviewCooldownMs(affect.resolveAffectConfig(), () => sample), ms, String(sample));
@@ -165,6 +197,11 @@ test("boundary parsers preserve supplied facts and reject malformed nested input
   assert.deepEqual(affect.parseAffectConfig(affect.DEFAULT_AFFECT_CONFIG), affect.DEFAULT_AFFECT_CONFIG);
   assert.deepEqual(affect.parseAffectCognitionState(full), full);
   assert.deepEqual(affect.parseAffectCognitionState({ vector }), { vector });
+  assert.equal(affect.resolveAffectConfig(full.config).milestoneStallStagesThreshold, 5, "legacy config");
+  for (const [count, threshold] of [[0, 1], [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]] as const) {
+    const state = { ...full, stagesCompletedSinceMilestoneProgress: count, config: { milestoneStallStagesThreshold: threshold } };
+    assert.deepEqual(affect.parseAffectCognitionState(state), state, `count ${count}, threshold ${threshold}`);
+  }
   const { horizon, ...unscoped } = history;
   assert.deepEqual(affect.parseAffectCognitionState({ vector, stage, recentStages: [unscoped] }).recentStages, [unscoped]);
   for (const [name, patch, error] of [
@@ -175,6 +212,12 @@ test("boundary parsers preserve supplied facts and reject malformed nested input
     ["unknown dimension", { vector: { ...vector, mood: 0.2 } }, /vector.mood/],
     ["unknown config", { config: { wait: 5 } }, /config.wait/],
     ["fractional run", { config: { stallRuns: 1.2 } }, /config.stallRuns/],
+    ["negative stage count", { stagesCompletedSinceMilestoneProgress: -1 }, /affect\.stagesCompletedSinceMilestoneProgress/],
+    ["fractional stage count", { stagesCompletedSinceMilestoneProgress: 1.5 }, /affect\.stagesCompletedSinceMilestoneProgress/],
+    ["unsafe stage count", { stagesCompletedSinceMilestoneProgress: 2 ** 53 }, /affect\.stagesCompletedSinceMilestoneProgress/],
+    ["zero stage threshold", { config: { milestoneStallStagesThreshold: 0 } }, /config\.milestoneStallStagesThreshold/],
+    ["fractional stage threshold", { config: { milestoneStallStagesThreshold: 1.5 } }, /config\.milestoneStallStagesThreshold/],
+    ["unsafe stage threshold", { config: { milestoneStallStagesThreshold: 2 ** 53 } }, /config\.milestoneStallStagesThreshold/],
     ["invalid threshold", { config: { boredomReviewThreshold: 2 } }, /config.boredomReviewThreshold/],
     ["inverted cooldown", { config: { reviewCooldownMinMinutes: 46 } }, /reviewCooldownMaxMinutes/],
     ["bad horizon", { stage: { ...stage, horizon: "other" } }, /stage.horizon/],

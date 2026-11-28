@@ -10,6 +10,7 @@ export const DEFAULT_AFFECT_VECTOR = Object.freeze({
 export const DEFAULT_AFFECT_CONFIG: AffectConfig = Object.freeze({
   stallOnlineMinutes: 25,
   stallRuns: 30,
+  milestoneStallStagesThreshold: 5,
   frustrationReviewThreshold: 0.75,
   boredomReviewThreshold: 0.80,
   reviewCooldownMinMinutes: 30,
@@ -102,22 +103,27 @@ export function applyAffectEvent(
       frustration += event.allBlocked ? 0.08 : 0.03;
       boredom += 0.03;
       break;
-    case "checklist_progress": {
-      const scale = event.microStageChurn ? 0.25 : 1;
-      energy += 0.08 * scale;
-      satisfaction += 0.15 * scale;
-      frustration -= 0.20 * scale;
-      boredom -= 0.12 * scale;
+    case "checklist_progress":
+      if (event.microStageChurn) {
+        frustration -= 0.03;
+        break;
+      }
+      energy += 0.08;
+      satisfaction += 0.15;
+      frustration -= 0.20;
+      boredom -= 0.12;
       break;
-    }
-    case "stage_completed": {
-      const scale = event.microStageChurn ? 0.25 : 1;
-      energy += 0.15 * scale;
-      satisfaction += 0.25 * scale;
-      frustration -= 0.25 * scale;
-      boredom -= 0.20 * scale;
+    case "stage_completed":
+      if (event.microStageChurn) {
+        boredom += 0.08;
+        frustration *= 0.95;
+        break;
+      }
+      energy += 0.15;
+      satisfaction += 0.25;
+      frustration -= 0.25;
+      boredom -= 0.20;
       break;
-    }
     case "milestone_completed":
       energy += 0.20;
       satisfaction += 0.30;
@@ -148,12 +154,18 @@ export function affectLabels(vector: AffectVector): readonly string[] {
   return signals.length ? signals.map(signal => signal.label) : ["steady"];
 }
 
+function milestoneStallFact(closedStages: number) {
+  return `${closedStages} stages closed without milestone progress`;
+}
+
 export function describeAffect(
   vector: AffectVector,
   context?: {
     readonly stage?: AffectStageSnapshot;
     readonly recentDrivers?: readonly AffectDriver[];
     readonly stalled?: boolean;
+    readonly stagesCompletedSinceMilestoneProgress?: number;
+    readonly milestoneStallStagesThreshold?: number;
   },
 ): string {
   const mood = affectSignals(vector).map(({ label, value }) => `${label} (${value.toFixed(2)})`).join(", ") || "steady";
@@ -169,6 +181,9 @@ export function describeAffect(
     }
     if (stage.recentFailuresCount > 0) facts.push(`${stage.recentFailuresCount} recent failures`);
   }
+  const closedStages = context?.stagesCompletedSinceMilestoneProgress ?? 0;
+  const threshold = context?.milestoneStallStagesThreshold ?? DEFAULT_AFFECT_CONFIG.milestoneStallStagesThreshold;
+  if (closedStages >= Math.max(3, threshold - 1)) facts.push(milestoneStallFact(closedStages));
   const latest = context?.recentDrivers?.reduce<AffectDriver | undefined>(
     (previous, driver) => !previous || driver.at >= previous.at ? driver : previous, undefined,
   );
@@ -216,9 +231,15 @@ export function evaluateAffectReview(state: AffectCognitionState): AffectReviewA
       reasons.push(`${stage.recentFailuresCount} failures in ${stage.recentExecutionsCount} recent executions`);
     }
   }
+  const closedStages = state.stagesCompletedSinceMilestoneProgress ?? 0;
+  if (closedStages >= cfg.milestoneStallStagesThreshold) {
+    triggers.push("milestone_stalled");
+    reasons.push(milestoneStallFact(closedStages));
+  }
   return {
     stalled, cooldownElapsed, reviewDue: cooldownElapsed && triggers.length > 0, triggers,
-    labels: affectLabels(vector), summary: describeAffect(vector, { ...state, stalled }),
+    labels: affectLabels(vector),
+    summary: describeAffect(vector, { ...state, stalled, milestoneStallStagesThreshold: cfg.milestoneStallStagesThreshold }),
     ...(reasons.length ? { reason: reasons.join(", ") } : {}),
   };
 }

@@ -163,6 +163,7 @@ export class AffectSessionController {
     const state = {
       vector: this.vector,
       config: this.config,
+      stagesCompletedSinceMilestoneProgress: this.stagesCompletedSinceMilestoneProgress,
       ...(stage && { stage }),
       ...(this.lastReviewAt !== undefined && { reviewClock }),
       recentDrivers: this.recentDrivers,
@@ -363,8 +364,11 @@ export class AffectSessionController {
       ].slice(-12);
       if (outcome === "completed") {
         const countStage = previous.horizon !== "project" && withoutMilestoneProgress;
-        const microStageChurn = countStage && this.stagesCompletedSinceMilestoneProgress >= 2 &&
-          (previous.stageOnlineMs < 180_000 || previous.stageRuns <= 2);
+        const priorClosures = this.stagesCompletedSinceMilestoneProgress;
+        const microStageChurn = countStage && (
+          (priorClosures >= 2 && (previous.stageOnlineMs < 180_000 || previous.stageRuns <= 2)) ||
+          priorClosures >= this.config.milestoneStallStagesThreshold - 1
+        );
         this.vector = applyAffectEvent(this.vector, {
           type: "stage_completed", ...(microStageChurn ? { microStageChurn: true } : {}),
         });
@@ -446,6 +450,7 @@ export class AffectSessionController {
         summary: JSON.stringify({
           fact: "stage_review",
           reason: assessment.reason,
+          stagesCompletedSinceMilestoneProgress: this.stagesCompletedSinceMilestoneProgress,
           affect: { labels: assessment.labels, vector: this.vector },
           currentStage: this.stage,
           recentStages: this.recentStages.slice(-5),
