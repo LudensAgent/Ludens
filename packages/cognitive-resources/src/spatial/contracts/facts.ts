@@ -451,11 +451,21 @@ export const SPATIAL_FACTS_CONTEXT_KEYS = [
   "spatialScope",
 ] as const;
 
-export type SpatialAnchorCategory =
-  | "station"
-  | "container"
-  | "resource"
-  | "place";
+export const SPATIAL_ANCHOR_CATEGORIES = [
+  "station",
+  "container",
+  "resource",
+  "place",
+] as const;
+
+export type SpatialAnchorCategory = (typeof SPATIAL_ANCHOR_CATEGORIES)[number];
+
+export const SPATIAL_ANCHOR_ORIGINS = [
+  "self_placed",
+  "observed",
+] as const;
+
+export type SpatialAnchorOrigin = (typeof SPATIAL_ANCHOR_ORIGINS)[number];
 
 /**
  * One previously observed semantic anchor persisted by a spatial backend.
@@ -468,8 +478,25 @@ export interface SpatialAnchorFact {
   readonly coordinates: readonly number[];
   readonly observedAt: number;
   readonly stale?: boolean;
+  /**
+   * `self_placed` records placement or creation by the Agent's own verified
+   * action. `observed` records observation without confirmed self-placement.
+   * Omitted when the backend does not report origin.
+   */
+  readonly origin?: SpatialAnchorOrigin;
   readonly note?: string;
 }
+
+export const SPATIAL_ANCHOR_FACT_KEYS = [
+  "id",
+  "category",
+  "label",
+  "coordinates",
+  "observedAt",
+  "stale",
+  "origin",
+  "note",
+] as const;
 
 export interface SpatialAnchorSearchQuery {
   readonly scope: SpatialScope;
@@ -477,7 +504,9 @@ export interface SpatialAnchorSearchQuery {
   readonly query?: string;
   /** Optional reference position used to sort nearest anchors first. */
   readonly center?: readonly number[];
+  /** The bridge rounds this down and clamps it to the supported count. */
   readonly limit?: number;
+  /** Positive integer budget in milliseconds, capped by the bridge. */
   readonly timeoutMs?: number;
 }
 
@@ -486,6 +515,12 @@ export interface SpatialAnchorSearchResult {
   readonly truncated: boolean;
   readonly diagnostics: ResourceDiagnostics;
 }
+
+export const SPATIAL_ANCHOR_SEARCH_RESULT_KEYS = [
+  "anchors",
+  "truncated",
+  "diagnostics",
+] as const;
 
 /**
  * Read-only fact port. `describe`, `readWindow` and `validateRefs` are

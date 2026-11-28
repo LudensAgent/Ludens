@@ -40,6 +40,8 @@ import {
   type SpatialValidateRefsResult,
 } from "@ludens/cognitive-resources/spatial/contracts/facts";
 import {
+  parseSpatialAnchorSearchQuery,
+  parseSpatialAnchorSearchResult,
   parseSpatialChangeBatch,
   parseSpatialDescribeQuery,
   parseSpatialDescribeResult,
@@ -605,8 +607,9 @@ export function createSpatialFactsBridge(
             query: SpatialAnchorSearchQuery,
             context: SpatialFactsContext,
           ): Promise<SpatialAnchorSearchResult> {
+            const parsedQuery = parseSpatialAnchorSearchQuery(query);
             const parsedContext = parseSpatialFactsContext(context);
-            verifyTrustedScope(query.scope, parsedContext);
+            verifyTrustedScope(parsedQuery.scope, parsedContext);
             if (parsedContext.signal?.aborted) {
               stats.cancelled += 1;
               throw new DomainProviderError(
@@ -615,21 +618,23 @@ export function createSpatialFactsBridge(
               );
             }
             const timeoutMs = Math.min(
-              query.timeoutMs ?? SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+              parsedQuery.timeoutMs ?? SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
               SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
             );
             const acquireStartedAt = Date.now();
             await acquire(parsedContext.signal, timeoutMs);
             try {
-              const limit = Math.max(1, Math.min(64, Math.floor(query.limit ?? 24)));
-              return await withinDeadline(
-                Math.max(1, timeoutMs - (Date.now() - acquireStartedAt)),
-                parsedContext.signal,
-                (signal) =>
-                  options.port.searchAnchors!(
-                    { ...query, limit, timeoutMs },
-                    { ...parsedContext, signal },
-                  ),
+              const limit = Math.max(1, Math.min(64, Math.floor(parsedQuery.limit ?? 24)));
+              return parseSpatialAnchorSearchResult(
+                await withinDeadline(
+                  Math.max(1, timeoutMs - (Date.now() - acquireStartedAt)),
+                  parsedContext.signal,
+                  (signal) =>
+                    options.port.searchAnchors!(
+                      { ...parsedQuery, limit, timeoutMs },
+                      { ...parsedContext, signal },
+                    ),
+                ),
               );
             } finally {
               release();

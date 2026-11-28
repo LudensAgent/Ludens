@@ -729,10 +729,11 @@ function summarizeSpatialAnchors(
       }
       distTag = ` ${Math.round(Math.sqrt(distSq))}m`;
     }
+    const originTag = anchor.origin === "self_placed" ? "[self-placed]" : "";
     const staleTag = anchor.stale === true ? "[stale]" : "";
     const noteTag = anchor.note ? ` (${anchor.note})` : "";
     lines.push(
-      `- [${anchor.category}] ${anchor.label} @(${anchor.coordinates.join(",")})${distTag}${staleTag}${noteTag}`,
+      `- [${anchor.category}] ${anchor.label} @(${anchor.coordinates.join(",")})${distTag}${originTag}${staleTag}${noteTag}`,
     );
   }
   return lines.join("\n");
