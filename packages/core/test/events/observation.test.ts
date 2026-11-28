@@ -105,6 +105,29 @@ test("builds ordered compact runtime notices for decision events only", () => {
   assert.equal(messages.some((message) => message.content?.includes("ignored")), false);
 });
 
+test("event metadata shows whole seconds of age and labels delayed delivery", () => {
+  const builder = createObservationBuilder();
+  const cases = [
+    { now: 999, suffix: "" },
+    { now: 5_999, suffix: "" },
+    { now: 6_000, suffix: " | age: 5s ago" },
+    { now: 13_999, suffix: " | age: 12s ago" },
+    { now: 30_999, suffix: " | age: 29s ago" },
+    { now: 31_000, suffix: " | age: 30s ago (delayed)" },
+    { now: 97_000, suffix: " | age: 96s ago (delayed)" },
+  ];
+  for (const { now, suffix } of cases) {
+    const [message] = builder.build(createInput({
+      now,
+      events: [event({ coalesceCount: 3 })],
+    }));
+    assert.equal(message.content?.split("\n")[1],
+      `source: adapter_1 | game: game_1 | category: world | type: entity_spotted | urgency: high | event_time: 1000 | coalesced: 3${suffix}`,
+      `event at 1000, observed at ${now}`
+    );
+  }
+});
+
 test("diagnostic secrets are omitted from event observations", () => {
   const builder = createObservationBuilder();
   const [message] = builder.build(

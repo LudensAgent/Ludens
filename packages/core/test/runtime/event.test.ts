@@ -1871,6 +1871,7 @@ test("high-urgency events deferred during an active multi-step Run surface on th
     textResponse("post-run follow-up"),
   ]);
   const harness = await createRuntimeHarness(provider, profiles, {
+    clock: () => 100_000,
     tools: {
       initial: [
         {
@@ -1906,36 +1907,43 @@ test("high-urgency events deferred during an active multi-step Run surface on th
 
   await onToolStarted;
 
-  // High-urgency event arrives while activeRun is busy in a tool call.
-  const processed = await runtime.publishEvent({
-    signal: signal(session.id, {
-      id: "evt_hurt_mid_run",
-      type: "player.hurt",
-      urgency: "high",
-      handlingHint: "fast_wakeup",
-      summary: "player was hurt by skeleton (id=42); health is 14",
-    }),
-  });
-  assert.equal(processed.decision?.deferred, true);
-  assert.equal(processed.consumed, false);
+  const cases = [
+    { timestamp: 10_000, label: "[deferred high event (90s ago)]" },
+    { timestamp: 92_000, label: "[live high event during active run (8s ago)]" },
+    { timestamp: 96_000, label: "[live high event during active run]" },
+  ];
+  for (const { timestamp } of cases) {
+    const processed = await runtime.publishEvent({
+      signal: signal(session.id, {
+        id: `evt_hurt_${timestamp}`,
+        timestamp,
+        type: "player.hurt",
+        urgency: "high",
+        handlingHint: "fast_wakeup",
+        summary: `player was hurt by skeleton (id=42) at ${timestamp}`,
+      }),
+    });
+    assert.equal(processed.decision?.deferred, true, `event at ${timestamp}`);
+    assert.equal(processed.consumed, false, `event at ${timestamp}`);
+  }
 
   // Release the tool so Model Call #2 executes inside the SAME active Run.
   releaseTool();
   await activeRunPromise;
 
-  // Model Call #2 inside the active Run MUST have seen the live high-urgency event
-  // in its ephemeral runtime context, without altering system prompt or auto-acting.
   assert.ok(provider.requests.length >= 2);
   const secondReqText = JSON.stringify(provider.requests[1]?.messages ?? []);
-  assert.match(
-    secondReqText,
-    /live high event during active run.*player\.hurt.*skeleton \(id=42\)/
-  );
+  for (const { timestamp, label } of cases) {
+    const expected = `${label} player.hurt: player was hurt by skeleton (id=42) at ${timestamp}`;
+    assert.ok(secondReqText.includes(expected), expected);
+  }
 
   // Event remains queued non-destructively until the host/driver processes pending
   // events after the active Run ends, then wakes cleanly once.
-  assert.equal(await runtime.getPendingEventCount(session.id), 1);
+  assert.equal(await runtime.getPendingEventCount(session.id), cases.length);
   const flushed = await runtime.processPendingEvents(session.id);
+  assert.deepEqual(new Set(flushed.events.map((event) => event.id)),
+    new Set(cases.map(({ timestamp }) => `evt_hurt_${timestamp}`)));
   assert.equal(flushed.wakeup?.started, true);
   await waitForWakeupRun(
     runtime,
