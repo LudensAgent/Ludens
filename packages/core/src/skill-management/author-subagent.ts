@@ -215,6 +215,8 @@ const MAX_LIMITATIONS_CHARS = 1_000;
 const MAX_TAIL_SUMMARY_CHARS = 120;
 const MAX_LENGTH_RECOVERY_RETRIES = 2;
 const RECENT_TAIL_WINDOW_MS = 2 * 60_000;
+const AUTHOR_NOTIFICATION_GUIDANCE =
+  'You are automatically notified on completion or failure. Do not poll skill__author(operation:"status") to check progress. Use status for details after a notice or to diagnose a specific issue.';
 const UNTRIED_VALIDATED_TAIL_WINDOW_MS = 30 * 60_000;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -483,19 +485,23 @@ export function formatSkillAuthorJobsTail(
         ? ""
         : ` validation=${job.validationStatus}`;
     const errPart =
-      job.errorCode === undefined ? "" : ` error=${job.errorCode}`;
+      job.errorCode === undefined ? "" : ` errorCode=${job.errorCode}`;
+    const errorMessagePart =
+      job.errorMessage === undefined
+        ? ""
+        : ` errorMessage=${boundedText(job.errorMessage, MAX_TAIL_SUMMARY_CHARS)}`;
     const summaryPart =
-      job.summary === undefined
+      job.summary === undefined || job.summary === job.errorMessage
         ? ""
         : ` — ${boundedText(job.summary, MAX_TAIL_SUMMARY_CHARS)}`;
     const inputPart =
       job.status === "completed" && job.inputHint !== undefined
         ? ` | inputs: ${boundedText(job.inputHint, MAX_TAIL_SUMMARY_CHARS)}`
         : "";
-    return `- [${job.status}] ${job.jobId} (${job.mode}, stage=${job.stage}${refPart}${valPart}${errPart})${summaryPart}${inputPart}`;
+    return `- [${job.status}] ${job.jobId} (${job.mode}, stage=${job.stage}${refPart}${valPart}${errPart})${errorMessagePart}${summaryPart}${inputPart}`;
   });
   return [
-    "Background Skill authoring subagent status (facts only; use skill__author(operation:\"status\", jobId) for details):",
+    `Background Skill authoring subagent status. ${AUTHOR_NOTIFICATION_GUIDANCE}`,
     ...lines,
   ].join("\n");
 }
@@ -1545,7 +1551,8 @@ export function createSkillAuthorSubagent(
     },
     name: SKILL_AUTHOR_TOOL_NAME,
     description:
-      "Run derived Skill authoring, revision, merging, or retirement review in an async background subagent without blocking gameplay. Start returns {status:'running', jobId} and notifies on completion with any validated candidateRef; never executes game actions or publishes (trial via skill__execute, then promote_after_trial via skill__manage). Use operation:'status'|'list'|'cancel' to inspect or stop jobs.",
+      "Run derived Skill authoring, revision, merging, or retirement review in a background subagent. Start returns {status:'running', jobId}. Use this tool for authoring only. Successful notices include any validated candidateRef for trial via skill__execute and promotion via skill__manage (promote_after_trial). " +
+      `${AUTHOR_NOTIFICATION_GUIDANCE} Use list for job history and cancel to stop an active job.`,
     parameters: {
       type: "object",
       properties: {
@@ -1669,7 +1676,7 @@ export function createSkillAuthorSubagent(
             jobId: running.jobId,
             mode: running.mode,
             stage: running.stage,
-            message: `A skill authoring subagent (${running.jobId}, mode=${running.mode}, stage=${running.stage}) is already running in the background. Continue gameplay normally or inspect via skill__author({ operation: "status", jobId: "${running.jobId}" }).`,
+            message: `A skill authoring subagent (${running.jobId}, mode=${running.mode}, stage=${running.stage}) is already running in the background. ${AUTHOR_NOTIFICATION_GUIDANCE}`,
           });
         }
 
@@ -1717,6 +1724,20 @@ export function createSkillAuthorSubagent(
             : undefined;
 
         const now = clock();
+        const latestMatch = jobs.filter((job) =>
+          job.mode === mode && job.intent === intent && job.desiredSkillId === desiredSkillId &&
+          job.targetSkills.length === targetSkills.length &&
+          job.targetSkills.every((target, index) => target === targetSkills[index]),
+        ).at(-1);
+        const previousFailure = latestMatch?.status === "failed" &&
+          now - (latestMatch.completedAt ?? latestMatch.updatedAt) <= RECENT_TAIL_WINDOW_MS
+          ? {
+              jobId: latestMatch.jobId,
+              stage: latestMatch.stage,
+              errorCode: latestMatch.errorCode,
+              errorMessage: latestMatch.errorMessage,
+            }
+          : undefined;
         const jobId = generateId();
         const initialRecord: SkillAuthorJobRecord = {
           jobId,
@@ -1757,8 +1778,11 @@ export function createSkillAuthorSubagent(
           status: "running",
           jobId,
           mode,
-          message:
-            "Skill authoring subagent started asynchronously in the background. Continue gameplay normally; you will be notified automatically when it completes, or inspect with skill__author({ operation: 'status', jobId }).",
+          ...(previousFailure === undefined ? {} : { previousFailure }),
+          message: `Skill authoring subagent started in the background. ${AUTHOR_NOTIFICATION_GUIDANCE}` +
+            (previousFailure === undefined
+              ? ""
+              : " A recent job with the same mode, intent, target skills, and desired skill ID failed."),
         });
       });
     },
