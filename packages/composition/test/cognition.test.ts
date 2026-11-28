@@ -57,8 +57,12 @@ async function withCognition(
     layer: Awaited<ReturnType<typeof createCognitionLayer>>,
     stores: Awaited<ReturnType<typeof createDeploymentStores>>
   ) => Promise<void>,
-  options: Pick<CognitionOptions, "blueprintDesigner" | "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "offlineSince" | "worldFreshnessPolicy" | "maxLiveWorldPages"> = {},
+  options: Pick<CognitionOptions, "blueprintDesigner" | "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "offlineSince" | "worldFreshnessPolicy" | "maxLiveWorldPages"> & {
+    observeSpatialRegion?: CognitionOptions["host"]["observeSpatialRegion"];
+    useSpatialMemory?: boolean;
+  } = {},
 ): Promise<void> {
+  const { observeSpatialRegion, useSpatialMemory = true, ...cognitionOptions } = options;
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-"));
   const stores = await createDeploymentStores({ dataDir });
   const module = createGridworldAdapterModule();
@@ -68,6 +72,7 @@ async function withCognition(
     worldIdentity: WORLD,
     baseImplementations: { entries: [] },
   });
+  if (observeSpatialRegion !== undefined) host.observeSpatialRegion = observeSpatialRegion;
   try {
     const layer = await createCognitionLayer({
       dataDir,
@@ -80,25 +85,27 @@ async function withCognition(
       world: WORLD,
       environment: environment(),
       knowledgeDomains: ["gridworld.mechanics", "other.domain"],
-      spatial: {
-        space: GRIDWORLD_SPATIAL_SPACE,
-        target: {
-          kind: "metric-window",
-          bounds: {
-            kind: "bounds-3d",
-            frameRef: GRIDWORLD_SPATIAL_FRAME,
-            min: [0, 0, 0],
-            max: [7, 0, 7],
+      ...(useSpatialMemory ? {
+        spatial: {
+          space: GRIDWORLD_SPATIAL_SPACE,
+          target: {
+            kind: "metric-window",
+            bounds: {
+              kind: "bounds-3d",
+              frameRef: GRIDWORLD_SPATIAL_FRAME,
+              min: [0, 0, 0],
+              max: [7, 0, 7],
+            },
           },
+          sourceProviderId: "gridworld.spatial",
         },
-        sourceProviderId: "gridworld.spatial",
-      },
+      } : {}),
       cognitiveStates: new Map<string, unknown>([
         ["economics", { snapshots: [] }],
         ["environment", { facilityId: "facility-1" }],
       ]),
       clock: () => 1_000,
-      ...options,
+      ...cognitionOptions,
     });
     await run(layer, stores);
   } finally {
@@ -1562,6 +1569,43 @@ describe("createCognitionLayer", () => {
       await host.shutdown();
       await stores.close();
       await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("uses padded live blueprint observations with or without spatial memory", async () => {
+    const cells = [
+      { x: 2, y: 0, z: 7, expect: "empty" },
+      { x: 3, y: 0, z: 7, expect: "cell.solid" },
+      { x: 4, y: 0, z: 7, expect: "cell.solid" },
+      { x: 5, y: 0, z: 6, expect: "panel" },
+      { x: 4, y: 0, z: 6, expect: "empty" },
+    ];
+    for (const [useSpatialMemory, matched, unobserved] of [[false, 2, 3], [true, 5, 0]] as const) {
+      let reads = 0;
+      await withCognition(async (layer) => {
+        const plan = layer.tools.find((tool) => tool.name === "blueprint__plan")!;
+        const blueprintId = "live-region";
+        const saved = await plan.handler({ operation: "define", blueprintId, title: "Live region", cells, observed: [] }, TOOL_CONTEXT);
+        assert.equal(saved.status, "completed", saved.content);
+        assert.equal(reads, 0);
+        const result = await plan.handler({ operation: "reconcile", blueprintId }, TOOL_CONTEXT);
+        assert.equal(result.status, "completed", result.content);
+        assert.deepEqual(JSON.parse(result.content).counts, { total: 5, matched, missing: 0, misplaced: 0, unobserved });
+        assert.equal(reads, 1);
+      }, {
+        useSpatialMemory,
+        async observeSpatialRegion(bounds, signal) {
+          reads++;
+          assert.deepEqual(bounds, { min: { x: 0, y: -3, z: 4 }, max: { x: 7, y: 1, z: 9 } });
+          assert.equal(signal, TOOL_CONTEXT.signal);
+          return [
+            { ...cells[0]!, status: "observed", actual: null, empty: true },
+            { ...cells[1]!, status: "occluded", actual: null, empty: false },
+            { ...cells[2]!, status: "observed", actual: null, empty: false },
+            { ...cells[3]!, status: "observed", actual: "panel", empty: false },
+          ];
+        },
+      });
     }
   });
 

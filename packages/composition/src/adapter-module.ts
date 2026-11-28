@@ -16,6 +16,8 @@ import type {
   L3SpatialEnvironmentIdentity,
   GameAdapterManifest,
   GameAdapterPort,
+  SpatialBlueprintBounds,
+  SpatialBlueprintObservedCell,
 } from "@ludens/core/extensions";
 import type {
   GameEventNormalizer,
@@ -204,6 +206,16 @@ export interface GameAdapterHost {
   readonly eventSource?: AdapterEventSource;
   /** Absence means spatial capability is unsupported, never fabricated. */
   readonly spatialFacts?: SpatialFactsPort;
+  /**
+   * Optional bounded live line-of-sight region observation for spatial blueprints.
+   * Returns only cells within `bounds` that are directly observed in the live view
+   * (including confirmed empty cells and visible solid materials), omitting occluded,
+   * unloaded, or out-of-range cells so remembered spatial facts remain intact.
+   */
+  observeSpatialRegion?(
+    bounds: SpatialBlueprintBounds,
+    signal?: AbortSignal
+  ): Promise<readonly SpatialBlueprintObservedCell[]> | readonly SpatialBlueprintObservedCell[];
   subscribeObservations?(
     listener: (batch: WorldObservationBatch) => void
   ): () => void;

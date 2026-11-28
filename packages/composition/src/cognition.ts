@@ -854,72 +854,70 @@ export async function createCognitionLayer(
     })
     .catch(() => undefined);
   const readObservedRegion =
-    spatialBlueprintReader === undefined
+    spatialBlueprintReader === undefined && options.host.observeSpatialRegion === undefined
       ? undefined
       : async (
           bounds: SpatialBlueprintBounds,
           signal?: AbortSignal
         ): Promise<readonly SpatialBlueprintObservedCell[]> => {
-          const { resolveContext, limits } = spatialBlueprintReader;
-          const spaceId = await options.spatial?.resolveSpaceId?.();
-          const { bridge, scope: spatialScope } = resolveContext(spaceId);
-          const snapshot = await bridge.readWindow(
-            {
-              scope: spatialScope,
-              target: {
-                kind: "metric-window",
-                bounds: {
-                  kind: "bounds-3d",
-                  frameRef: spatialScope.frameRef,
-                  min: [bounds.min.x - 2, bounds.min.y - 3, bounds.min.z - 2],
-                  max: [bounds.max.x + 2, bounds.max.y + 1, bounds.max.z + 2],
+          const paddedBounds = {
+            min: { x: bounds.min.x - 2, y: bounds.min.y - 3, z: bounds.min.z - 2 },
+            max: { x: bounds.max.x + 2, y: bounds.max.y + 1, z: bounds.max.z + 2 },
+          };
+          const merged = new Map<string, SpatialBlueprintObservedCell>();
+          if (spatialBlueprintReader !== undefined) {
+            const { resolveContext, limits } = spatialBlueprintReader;
+            const spaceId = await options.spatial?.resolveSpaceId?.();
+            const { bridge, scope: spatialScope } = resolveContext(spaceId);
+            const { min, max } = paddedBounds;
+            const snapshot = await bridge.readWindow(
+              {
+                scope: spatialScope,
+                target: {
+                  kind: "metric-window",
+                  bounds: {
+                    kind: "bounds-3d",
+                    frameRef: spatialScope.frameRef,
+                    min: [min.x, min.y, min.z],
+                    max: [max.x, max.y, max.z],
+                  },
                 },
+                fields: ["occupancy", "material"],
+                limits: deriveSpatialReadLimits(limits),
               },
-              fields: ["occupancy", "material"],
-              limits: deriveSpatialReadLimits(limits),
-            },
-            {
-              scope: options.scope,
-              spatialScope,
-              ...(signal === undefined ? {} : { signal }),
-            }
-          );
-          const observed: SpatialBlueprintObservedCell[] = [];
-          for (const element of snapshot.snapshot.elements) {
-            if (element.coordinates.length < 3) continue;
-            const x = element.coordinates[0]!;
-            const y = element.coordinates[1]!;
-            const z = element.coordinates[2]!;
-            if (element.state === "empty") {
-              observed.push({
-                x,
-                y,
-                z,
-                status: "observed",
-                actual: "empty",
-                empty: true,
-              });
-            } else if (element.state === "occupied") {
-              observed.push({
-                x,
-                y,
-                z,
-                status: "observed",
-                actual: element.material ?? null,
-                empty: false,
-              });
-            } else if (element.state === "partial") {
-              observed.push({
-                x,
-                y,
-                z,
-                status: "stale",
-                actual: element.material ?? null,
-                empty: false,
+              {
+                scope: options.scope,
+                spatialScope,
+                ...(signal === undefined ? {} : { signal }),
+              }
+            );
+            for (const element of snapshot.snapshot.elements) {
+              if (element.coordinates.length < 3) continue;
+              const [x, y, z] = element.coordinates;
+              const { state, material } = element;
+              if (state !== "empty" && state !== "occupied" && state !== "partial") continue;
+              merged.set(`${x},${y},${z}`, {
+                x: x!,
+                y: y!,
+                z: z!,
+                status: state === "partial" ? "stale" : "observed",
+                actual: state === "empty" ? "empty" : material ?? null,
+                empty: state === "empty",
               });
             }
           }
-          return observed;
+          if (options.host.observeSpatialRegion !== undefined) {
+            const observationRank = (cell?: SpatialBlueprintObservedCell) =>
+              cell?.status !== "observed" ? 0 : cell.empty || cell.actual !== null ? 2 : 1;
+            const live = await options.host.observeSpatialRegion(paddedBounds, signal);
+            for (const entry of live) {
+              const key = `${entry.x},${entry.y},${entry.z}`;
+              if (observationRank(entry) >= observationRank(merged.get(key))) {
+                merged.set(key, entry);
+              }
+            }
+          }
+          return [...merged.values()];
         };
   const designJobStore = createFileBlueprintDesignJobStore(
     join(
