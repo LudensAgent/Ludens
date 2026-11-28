@@ -6,6 +6,7 @@ import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   type WorkingContext,
   type WorkingContextChecklistStatus,
+  type WorkingContextConstraint,
   type WorkingContextLimits,
   type WorkingContextMilestoneStatus,
   type WorkingContextStore,
@@ -78,6 +79,25 @@ function selectVisibleProgressItems<T extends { readonly status: string }>(
 
 function truncateOverviewText(text: string, maxChars: number): string {
   return text.length <= maxChars ? text : `${text.slice(0, maxChars)}...`;
+}
+
+function renderConstraint({ text, appliesWhen, revisitWhen }: WorkingContextConstraint, maxChars = Infinity): string {
+  const notes = [
+    ...(appliesWhen === undefined ? [] : [`when: ${appliesWhen.replace(/\s+/g, " ")}`]),
+    ...(revisitWhen === undefined ? [] : [`revisit: ${revisitWhen.replace(/\s+/g, " ")}`]),
+  ];
+  if (!notes.length) return truncateOverviewText(text, maxChars);
+  const budget = Math.min(maxChars, MAX_OVERVIEW_LINE_CHARS);
+  const full = `${text} [${notes.join("; ")}]`;
+  if (full.length <= budget) return full;
+
+  // Reserve space for each qualifier so a long statement still reads as conditional.
+  const delimiters = " []".length + "; ".length * (notes.length - 1);
+  const perPart = Math.max(4, Math.floor((budget - delimiters) / (1 + notes.length)));
+  const suffix = ` [${notes.map(note => truncateOverviewText(note, perPart - 3)).join("; ")}]`;
+  const remaining = budget - suffix.length;
+  if (remaining <= 3) return truncateOverviewText(full, Math.max(0, budget - 3));
+  return (text.length <= remaining ? text : truncateOverviewText(text, remaining - 3)) + suffix;
 }
 
 /**
@@ -226,7 +246,7 @@ function renderProjectHeader(
     lines.push(`- Project anchors: ${anchors.join("; ")}`);
   }
   if (project.constraints.length) {
-    const constraints = project.constraints.slice(0, 3).map(({ text }) => truncateOverviewText(text, 100));
+    const constraints = project.constraints.slice(0, 3).map(constraint => renderConstraint(constraint, 100));
     lines.push(`- Project constraints: ${constraints.join("; ")}`);
   }
   if (project.findings.length) {
@@ -831,7 +851,7 @@ function workingContextLines(
   if (workspace.constraints.length > 0) {
     body("Constraints:");
     for (const constraint of workspace.constraints) {
-      body(`- ${constraint.text}`);
+      body(`- ${renderConstraint(constraint)}`);
     }
   }
   if (workspace.findings.length > 0) {

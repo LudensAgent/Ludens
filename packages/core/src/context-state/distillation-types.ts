@@ -29,6 +29,8 @@ export interface DistillationFinding {
 
 export interface DistillationConstraint {
   text: string;
+  appliesWhen?: string;
+  revisitWhen?: string;
   evidenceRefs: DistillationEvidenceRef[];
 }
 

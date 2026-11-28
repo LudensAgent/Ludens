@@ -8,6 +8,7 @@ import type {
 } from "@ludens/core/context-state/distillation-types.ts";
 
 export const CONTEXT_MANAGEMENT_PACKAGE_ID = "context-management";
+export const MAX_PLAN_TEXT_CHARS = 240;
 
 /** Published evidence coverage from the latest distillation commit. */
 export interface WorkingContextCoverage {
@@ -154,9 +155,8 @@ export interface WorkingContextFinding {
   createdAt: number;
 }
 
-export interface WorkingContextConstraint {
+export interface WorkingContextConstraint extends WorkingContextConstraintInput {
   id: string;
-  text: string;
 
   /** Derived string index for filtering; `evidence` is authoritative. */
   evidenceRefs: string[];
@@ -250,6 +250,10 @@ export interface WorkingContextFindingInput {
 
 export interface WorkingContextConstraintInput {
   text: string;
+  /** Agent-observed or declared condition under which the constraint applies. */
+  appliesWhen?: string;
+  /** Observable change that warrants reconsidering the constraint. */
+  revisitWhen?: string;
   evidenceRefs?: string[];
 }
 
@@ -271,6 +275,7 @@ export interface CreateWorkingContextInput {
   currentMethod?: string;
   anchors?: WorkingContextAnchorInput[];
   needs?: WorkingContextNeedInput[];
+  constraints?: WorkingContextConstraintInput[];
 
   /** Defaults to true. A newly created workspace becomes the active one. */
   select?: boolean;

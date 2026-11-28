@@ -602,7 +602,7 @@ function buildSystemPrompt(
     "Target <= 450 tokens of reasoning for inspection, validation, and finish steps and <= 900 tokens for derive and revise steps. Skip repeated contract summaries when the contracts are already in context and omit line-by-line dry-runs. Keep `ludens.skill-js` `code` and `verify` compact (typically < 80 lines of code) so the tool-call JSON fits within `maxOutputTokens`.",
     "If `derive` or `revise` fails with a JSON, syntax, schema, or limit error, fix the reported error and retry immediately while model and tool budget remains.",
     "5. When `derive` or `revise` returns a candidate `ref`, ALWAYS call `skill__manage({ op: 'validate', payload: { ref } })` with that exact ref before calling `author__finish`. If validation reports errors, use the diagnostics to revise and validate again within budget. Once validation passes, call `author__finish` immediately.",
-    "6. Keep `inputSchema` minimal and ergonomic (prefer <= 4 required top-level fields; bake constant tuning knobs as IR literals and mark rarely-overridden parameters in `optional`) so the parent Agent can call the Skill reliably in live play.",
+    "6. Prefer <= 4 required top-level inputs and use literals for fixed tuning values. Preserve caller-relevant optional controls from target Base Skills (tool or item selectors, safety floors, mode flags) as concise Schema-1 fields listed in `optional`. Pass them through when supplied. Shorten descriptions to fit the argument budget.",
     "7. skill__manage(derive/revise) rejects a skillId matching a `kind: \"base\"` Skill in its namespace. These Skills are adapter-backed and immutable. Use a distinct wrapper skillId. Either `revise` a matching open derived wrapper or `derive` a wrapper with a new `skillId`.",
     "Before calling `derive`, check any existing open derived candidates listed in the prompt: reuse, `revise`, or `merge` an existing candidate for the same task instead of inventing duplicate skillIds under a different category prefix (e.g. `category_b.<task>` when `category_a.<task>` already exists). Never create probe or temporary dummy skills (`*_probe*`, `*_tmp`).",
     "8. Never fabricate validation results or refs. When finished (or blocked), call `author__finish` once with a concise factual handoff.",
@@ -940,10 +940,10 @@ export function createSkillAuthorSubagent(
     ): Promise<void> => {
       const now = clock();
       const artifact = candidateRef && artifacts.get(candidateRef.contentHash);
-      const ref = candidateRef;
-      const contract = ref && patch.status === "completed" && isPassingValidationStatus(validationStatus)
-        ? await readSkillInputs(ref)
+      const validatedRef = patch.status === "completed" && isPassingValidationStatus(validationStatus)
+        ? candidateRef
         : undefined;
+      const contract = validatedRef && await readSkillInputs(validatedRef);
       const signature = contract?.signature;
       let inputHint = patch.inputHint;
       if (candidateRef && artifact?.inputSignature !== undefined) {
@@ -954,6 +954,19 @@ export function createSkillAuthorSubagent(
           MAX_INPUT_HINT_CHARS,
         );
       }
+      let trialSuggestion = validatedRef ? patch.trialSuggestion : undefined;
+      if (validatedRef) {
+        const { namespace, skillId, version, contentHash } = validatedRef;
+        const skill = JSON.stringify(`${namespace}/${skillId}@${version}#${contentHash}`);
+        const calls = `skill__execute({ skill: ${skill}, inputs: trialInputs }) → skill__manage({ op: "promote_after_trial", payload: { executionId } })`;
+        // The executor also accepts the exact ref object if its literal cannot fit.
+        const handoff = calls.length <= MAX_TRIAL_SUGGESTION_CHARS ? calls : calls.replace(skill, "candidateRef");
+        const usage = "Supply trialInputs from the input contract and executionId from the completed trial.";
+        const remaining = MAX_TRIAL_SUGGESTION_CHARS - handoff.length - 1;
+        trialSuggestion = remaining >= usage.length
+          ? `${handoff} ${boundedText(trialSuggestion ? `${usage} ${trialSuggestion}` : usage, remaining)}`
+          : handoff;
+      }
       job = {
         ...job,
         ...patch,
@@ -961,9 +974,7 @@ export function createSkillAuthorSubagent(
         ...(artifact?.hasVerify === undefined ? {} : { hasVerify: artifact.hasVerify }),
         ...(inputHint === undefined ? {} : { inputHint }),
         ...(contract?.requiredInputKeys === undefined ? {} : { requiredInputKeys: contract.requiredInputKeys }),
-        ...(candidateRef && artifact && patch.status === "completed" && isPassingValidationStatus(validationStatus) ? {
-          trialSuggestion: `Call skill__execute with the exact candidateRef as skill and inputs matching inputHint. After completion call skill__manage with op "promote_after_trial" and payload {ref: candidateRef, executionId}, or use record_trial followed by publish.`,
-        } : {}),
+        ...(trialSuggestion === undefined ? {} : { trialSuggestion }),
         modelCalls,
         toolCalls,
         ...(candidateRef === undefined ? {} : { candidateRef }),

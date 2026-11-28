@@ -272,6 +272,46 @@ test("enforces counts, string limits, and total size without mutating", async ()
   );
 });
 
+test("validates constraint conditions on writes and rejects malformed persisted conditions", async () => {
+  const { store, persistence } = createTestStore();
+  const limit = "a".repeat(240);
+  const created = await store.create({
+    sessionId: SESSION, constraints: [{ text: "Limit transfer", appliesWhen: ` ${limit} `, revisitWhen: limit }],
+  });
+  assert.equal(created.constraints[0].appliesWhen, limit);
+  assert.equal(created.constraints[0].revisitWhen, limit);
+  const { workspaceId } = created;
+  const record = await persistence.load(SESSION, workspaceId) as StoredWorkingContextRecord;
+  const broken = createTestStore();
+  await expectWorkspaceError(store.create({ sessionId: SESSION, constraints: null as never }), "invalid_request", "non-array constraints");
+  for (const field of ["appliesWhen", "revisitWhen"]) {
+    for (const [reason, value, code] of [
+      ["non-string", false, "invalid_request"], ["null", null, "invalid_request"],
+      ["empty", "", "invalid_request"], ["whitespace", " \n ", "invalid_request"],
+      ["too long", "a".repeat(241), "budget_exceeded"],
+    ] as const) {
+      const label = `${field}: ${reason}`;
+      const constraint = { text: "Defer transfer", [field]: value };
+      await expectWorkspaceError(store.create({ sessionId: SESSION, constraints: [constraint] }), code, `create ${label}`);
+      await expectWorkspaceError(store.update(updateOf(1, "update", { addConstraints: [constraint] })), code, `update ${label}`);
+      await expectWorkspaceError(store.submitCandidate({
+        sessionId: SESSION, workspaceId, operationId: "submit", expectedRevision: 1, draft: {
+          workspaceId, expectedRevision: 1, summary: "", findings: [], constraints: [{ ...constraint, evidenceRefs: [{ ref: "reading:1" }] }],
+          uncertainties: [], coverage: { reviewedRefs: [], omittedRefs: [], unresolved: [] },
+        },
+      }), code, `candidate ${label}`);
+      await broken.persistence.save(SESSION, {
+        ...record,
+        workspace: { ...created, constraints: [{ id: "wc_1", evidenceRefs: [], ...constraint }] },
+      });
+      await expectWorkspaceError(broken.store.get(SESSION, workspaceId), "workspace_corrupt", `load ${label}`);
+    }
+  }
+  assert.equal((await store.list(SESSION)).length, 1);
+  assert.deepEqual(await store.get(SESSION, workspaceId), created);
+  assert.equal(await store.getCandidate(SESSION, workspaceId, "submit"), null);
+});
+
 test("suspends and closes with selection cleanup and read-only closure", async () => {
   const { store } = createTestStore();
   await store.create({ sessionId: SESSION });
@@ -442,10 +482,16 @@ test("persists records and selection through a file backend", async (t) => {
     sessionId: SESSION,
     taskRef: "task_file",
     summary: "persisted",
+    constraints: [
+      { text: "Defer transfer", appliesWhen: "  quota is exhausted  ", evidenceRefs: ["reading:1"] },
+    ],
   });
   await first.store.update(
     updateOf(1, "call_1", {
-      addConstraints: [{ text: "Persisted constraint" }],
+      addConstraints: [
+        { text: "Defer transfer", revisitWhen: "  quota increases  " },
+        { text: "Persisted constraint" },
+      ],
     })
   );
   await first.store.create({
@@ -463,7 +509,11 @@ test("persists records and selection through a file backend", async (t) => {
   const active = await second.store.getActive(SESSION);
   assert.equal(active?.workspaceId, "ws_1");
   assert.equal(active?.revision, 2);
-  assert.equal(active?.constraints[0].text, "Persisted constraint");
+  assert.deepEqual(active?.constraints, [
+    { id: "wc_1", text: "Defer transfer", appliesWhen: "quota is exhausted", evidenceRefs: ["reading:1"], evidence: [{ ref: "reading:1" }] },
+    { id: "wc_2", text: "Defer transfer", revisitWhen: "quota increases", evidenceRefs: [], evidence: [] },
+    { id: "wc_3", text: "Persisted constraint", evidenceRefs: [], evidence: [] },
+  ]);
   assert.equal((await second.store.list(SESSION)).length, 2);
 
   const submittedFileCandidate = await first.store.submitCandidate({
@@ -1918,6 +1968,12 @@ test("preserves structured finding and constraint evidence through publish", asy
   await store.create({ sessionId: SESSION });
   const ref = "ctx-artifact:evidence";
   const hash = `sha256:${"a".repeat(64)}`;
+  const constraint = {
+    text: "Both ranges",
+    appliesWhen: "  input is partial  ",
+    revisitWhen: "input is complete",
+    evidenceRefs: [{ ref, contentHash: hash, ranges: [{ offset: 0, endOffset: 20 }] }],
+  };
   await store.submitCandidate({
     sessionId: SESSION,
     workspaceId: "ws_1",
@@ -1954,18 +2010,7 @@ test("preserves structured finding and constraint evidence through publish", asy
           ],
         },
       ],
-      constraints: [
-        {
-          text: "Both ranges",
-          evidenceRefs: [
-            {
-              ref,
-              contentHash: hash,
-              ranges: [{ offset: 0, endOffset: 20 }],
-            },
-          ],
-        },
-      ],
+      constraints: [constraint],
       uncertainties: [],
       coverage: {
         reviewedRefs: [
@@ -1980,6 +2025,11 @@ test("preserves structured finding and constraint evidence through publish", asy
       },
     },
   });
+  const staged = await store.getCandidate(SESSION, "ws_1", "call_evidence");
+  assert.deepEqual(staged?.draft.constraints, [{
+    text: "Both ranges", appliesWhen: "input is partial", revisitWhen: "input is complete",
+    evidenceRefs: [{ ref, contentHash: hash, ranges: [{ offset: 0, endOffset: 20 }] }],
+  }]);
   const published = await publishOf(store, 
     SESSION,
     "ws_1",
@@ -2007,14 +2057,16 @@ test("preserves structured finding and constraint evidence through publish", asy
       ranges: [{ offset: 0, endOffset: 20 }],
     },
   ]);
+  assert.equal(published.constraints[0].appliesWhen, "input is partial");
+  assert.equal(published.constraints[0].revisitWhen, "input is complete");
   const reloaded = await store.get(SESSION, "ws_1");
   assert.deepEqual(
     reloaded?.findings[0].evidence,
     published.findings[0].evidence
   );
   assert.deepEqual(
-    reloaded?.constraints[0].evidence,
-    published.constraints[0].evidence
+    reloaded?.constraints,
+    published.constraints
   );
 });
 

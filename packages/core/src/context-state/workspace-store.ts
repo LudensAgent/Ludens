@@ -34,6 +34,7 @@ import type {
 } from "@ludens/core/context-state/distillation-types.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
+  MAX_PLAN_TEXT_CHARS,
   type CreateWorkingContextInput,
   type ListWorkingContextsOptions,
   type SelectWorkingContextOptions,
@@ -67,7 +68,6 @@ const MAX_CHECKLIST_ITEMS = 16;
 const MAX_MILESTONES = 12;
 const MAX_ANCHORS = 12;
 const MAX_NEEDS = 12;
-const MAX_PLAN_TEXT_CHARS = 240;
 const MAX_ANCHOR_LABEL_CHARS = 80;
 const MAX_ANCHOR_LOCATION_CHARS = 120;
 const MAX_RESOURCE_NAME_CHARS = 80;
@@ -351,6 +351,22 @@ function parseFindings(
   });
 }
 
+function constraintConditions(value: Record<string, unknown>, workspaceId?: string) {
+  const conditions: Pick<WorkingContextConstraint, "appliesWhen" | "revisitWhen"> = {};
+  for (const key of ["appliesWhen", "revisitWhen"] as const) {
+    const raw = value[key];
+    if (raw === undefined) continue;
+    const text = typeof raw === "string" ? raw.trim() : "";
+    if (!text || text.length > MAX_PLAN_TEXT_CHARS) {
+      if (workspaceId !== undefined) throw corrupt(workspaceId);
+      enforceStringBounds(text, `constraint.${key}`, MAX_PLAN_TEXT_CHARS);
+      throw invalidRequest(`constraint.${key} must be a non-empty string`);
+    }
+    conditions[key] = text;
+  }
+  return conditions;
+}
+
 function parseConstraints(
   value: unknown,
   workspaceId: string
@@ -381,6 +397,7 @@ function parseConstraints(
     return {
       id: candidate.id,
       text: candidate.text,
+      ...constraintConditions(candidate, workspaceId),
       evidenceRefs: [...evidenceRefs],
       ...(evidence === undefined ? {} : { evidence }),
     };
@@ -900,6 +917,7 @@ function parseDraft(
       }
       return {
         text: candidate.text,
+        ...constraintConditions(candidate, workspaceId),
         evidenceRefs: parseEvidenceRefs(
           candidate.evidenceRefs,
           workspaceId
@@ -1152,15 +1170,15 @@ function mergeDraft(
         : { applicability: [...finding.applicability] }),
       createdAt: now,
     });
-}
-for (const constraint of draft.constraints) {
-  workspace.constraints.push({
-    id: nextConstraintId(),
-    text: constraint.text,
-    evidenceRefs: constraint.evidenceRefs.map((ref) => ref.ref),
-    evidence: structuredClone(constraint.evidenceRefs),
-  });
-}
+  }
+  for (const { evidenceRefs, ...constraint } of draft.constraints) {
+    workspace.constraints.push({
+      ...constraint,
+      id: nextConstraintId(),
+      evidenceRefs: evidenceRefs.map((ref) => ref.ref),
+      evidence: structuredClone(evidenceRefs),
+    });
+  }
 workspace.uncertainties = appendUniqueStrings(
   workspace.uncertainties,
   draft.uncertainties,
@@ -1622,6 +1640,7 @@ function normalizeConstraint(
   return {
     id,
     text: input.text,
+    ...constraintConditions(input),
     evidenceRefs: [...(input.evidenceRefs ?? [])],
     evidence: (input.evidenceRefs ?? []).map((ref) => ({ ref })),
   };
@@ -1708,11 +1727,11 @@ function validateDraftEvidenceRefs(
   }
 }
 
-function validateDraft(
-  draft: unknown,
+function normalizeDraft(
+  draft: DistillationDraft,
   workspaceId: string,
   limits: WorkingContextLimits
-): asserts draft is DistillationDraft {
+): DistillationDraft {
   if (
     !isRecord(draft) ||
     draft.workspaceId !== workspaceId ||
@@ -1805,7 +1824,7 @@ function validateDraft(
       }
     );
   }
-  for (const constraint of draft.constraints) {
+  const constraints = Array.from(draft.constraints, constraint => {
     if (!isRecord(constraint) || !isNonEmptyString(constraint.text)) {
       throw invalidRequest("distillation constraint is invalid");
     }
@@ -1820,7 +1839,8 @@ function validateDraft(
       limits,
       true
     );
-  }
+    return { text: constraint.text, ...constraintConditions(constraint), evidenceRefs: constraint.evidenceRefs };
+  });
   if (
     !Array.isArray(draft.uncertainties) ||
     draft.uncertainties.length > limits.maxUncertainties
@@ -1936,13 +1956,15 @@ function validateDraft(
       );
     }
   }
-  if (JSON.stringify(draft).length > limits.maxTotalChars) {
+  const normalized: DistillationDraft = { ...draft, constraints };
+  if (JSON.stringify(normalized).length > limits.maxTotalChars) {
     throw workspaceError(
       "budget_exceeded",
       `distillation draft exceeds ${limits.maxTotalChars} characters`,
       { maxTotalChars: limits.maxTotalChars }
     );
   }
+  return normalized;
 }
 
 /**
@@ -2290,6 +2312,9 @@ export function createWorkingContextStore(
     }
 
     const initialSummary = input.summary ?? "";
+    if (input.constraints !== undefined && !Array.isArray(input.constraints)) {
+      throw invalidRequest("constraints must be an array");
+    }
     const workspace: WorkingContext = {
       workspaceId,
       sessionId: input.sessionId,
@@ -2333,7 +2358,7 @@ export function createWorkingContextStore(
       ...(initialAnchors === undefined ? {} : { anchors: initialAnchors }),
       ...(initialNeeds === undefined ? {} : { needs: initialNeeds }),
       findings: [],
-      constraints: [],
+      constraints: (input.constraints ?? []).map(constraint => normalizeConstraint(constraint, generateId("wc"))),
       uncertainties: [],
       conflicts: [],
       pendingQueries: [],
@@ -3242,7 +3267,7 @@ export function createWorkingContextStore(
     if (!isPositiveInteger(input.expectedRevision)) {
       throw invalidRequest("expectedRevision must be a positive integer");
     }
-    validateDraft(input.draft, input.workspaceId, limits);
+    const draft = normalizeDraft(input.draft, input.workspaceId, limits);
     const record = await loadRecord(input.sessionId, input.workspaceId);
     if (record === null) {
       throw workspaceError(
@@ -3302,7 +3327,7 @@ export function createWorkingContextStore(
     }
     const now = clock();
     const preview = cloneWorkspace(record.workspace);
-    mergeDraft(preview, input.draft, now, limits, () => generateId("wc"));
+    mergeDraft(preview, draft, now, limits, () => generateId("wc"));
     advanceToPublishedRevision(preview, now, limits);
     const candidateId = generateId("dc");
     if (!isNonEmptyString(candidateId) || candidateId.length > 128) {
@@ -3314,7 +3339,7 @@ export function createWorkingContextStore(
       workspaceId: input.workspaceId,
       expectedRevision: input.expectedRevision,
       operationId: input.operationId,
-      draft: structuredClone(input.draft),
+      draft: structuredClone(draft),
       createdAt: clock(),
     };
     await persistence.save(input.sessionId, {

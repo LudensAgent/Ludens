@@ -12,6 +12,7 @@ import {
 import {
   CONTEXT_MANAGEMENT_PACKAGE_ID,
   DEFAULT_WORKING_CONTEXT_LIMITS,
+  type WorkingContext,
   type WorkingContextLimits,
 } from "@ludens/core/context-state/workspace-types.ts";
 import { createToolPackageCatalog } from "@ludens/core/tool-packages/catalog.ts";
@@ -494,6 +495,60 @@ test("create focuses the first stage step by default and respects explicit activ
   assert.equal(invalid.metadata?.errorCode, "invalid_request");
   await assert.rejects(store.create({ sessionId: SESSION, activateFirst: 1 as never }), /activateFirst/);
   assert.deepEqual(await store.list(SESSION), []);
+});
+
+test("advertises conditional constraints on create and preserves them through update and parent promotion", async () => {
+  const { tool } = toolOf();
+  const fields = tool.parameters.properties as Record<string, {
+    items: { properties: Record<string, { type: string; maxLength: number; description: string }>; required: string[] };
+  }>;
+  for (const name of ["constraints", "addConstraints"]) {
+    const items = fields[name]?.items;
+    assert.ok(items, name);
+    assert.deepEqual(items.required, ["text"], name);
+    for (const [key, meaning] of [["appliesWhen", /condition/i], ["revisitWhen", /change/i]] as const) {
+      assert.equal(items.properties[key]?.type, "string", key);
+      assert.equal(items.properties[key].maxLength, 240, key);
+      assert.match(items.properties[key].description, meaning, key);
+    }
+  }
+  const project = await tool.handler({ operation: "create", horizon: "project", constraints: [
+    { text: "Limit requests", appliesWhen: "quota is low" },
+  ] }, contextOf("project"));
+  assert.equal(project.status, "completed", project.content);
+  const parentWorkspaceId = parsed(project).workspaceId;
+  const misplaced = await tool.handler({
+    operation: "update", workspaceId: parentWorkspaceId, expectedRevision: 1, summary: "New reading",
+    constraints: [{ text: "Hold transfer", appliesWhen: "offline" }],
+  }, contextOf("misplaced"));
+  assert.equal(misplaced.metadata?.errorCode, "invalid_request", misplaced.content);
+  assert.match(misplaced.content, /addConstraints/);
+  const initial = [{ text: "Delay transfer", revisitWhen: "capacity increases" }];
+  const update = { operation: "update", workspaceId: parentWorkspaceId, expectedRevision: 1, addConstraints: initial };
+  const updated = await tool.handler(update, contextOf("update"));
+  assert.equal(updated.status, "completed", updated.content);
+  const replay = await tool.handler(update, contextOf("update"));
+  assert.equal(replay.status, "completed", replay.content);
+  const stage = await tool.handler({ operation: "create", horizon: "stage", parentWorkspaceId }, contextOf("stage"));
+  assert.equal(stage.status, "completed", stage.content);
+  const close = { operation: "close", workspaceId: parsed(stage).workspaceId, expectedRevision: 1, promoteToParent: true };
+  const invalid = await tool.handler({
+    ...close, addConstraints: [{ text: "Limit requests", appliesWhen: "   " }],
+  }, contextOf("invalid_close"));
+  assert.equal(invalid.metadata?.errorCode, "invalid_request", invalid.content);
+  const closed = await tool.handler({
+    ...close,
+    addConstraints: [{ text: "Limit requests", appliesWhen: "offline", revisitWhen: "connection restored" }],
+  }, contextOf("close"));
+  assert.equal(closed.status, "completed", closed.content);
+  const read = await tool.handler({ operation: "read", workspaceId: parentWorkspaceId }, contextOf("read"));
+  assert.equal(read.status, "completed", read.content);
+  const { constraints } = JSON.parse(read.content) as WorkingContext;
+  assert.deepEqual(constraints.map(({ id, ...constraint }) => constraint), [
+    { text: "Limit requests", appliesWhen: "quota is low", evidence: [], evidenceRefs: [] },
+    { text: "Delay transfer", revisitWhen: "capacity increases", evidence: [], evidenceRefs: [] },
+    { text: "Limit requests", appliesWhen: "offline", revisitWhen: "connection restored", evidence: [], evidenceRefs: [] },
+  ]);
 });
 
 test("the tool schema accepts a representative update", () => {

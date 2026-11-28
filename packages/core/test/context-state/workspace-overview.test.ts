@@ -78,6 +78,38 @@ test("renders a bounded overview with the workspace revision", () => {
   );
 });
 
+test("renders conditional constraints in both the project header and the active workspace", () => {
+  for (const [fields, expected] of [
+    [{}, "Limit transfer"],
+    [{ appliesWhen: "quota is low" }, "Limit transfer [when: quota is low]"],
+    [{ revisitWhen: "quota resets" }, "Limit transfer [revisit: quota resets]"],
+    [{ appliesWhen: "quota is low", revisitWhen: "quota resets" }, "Limit transfer [when: quota is low; revisit: quota resets]"],
+  ] as const) {
+    const constraints = [{ id: "wc_1", text: "Limit transfer", evidenceRefs: [], ...fields }];
+    const overview = renderWorkingContextOverview(workspaceOf({ constraints }), undefined, {
+      parentProject: workspaceOf({ workspaceId: "ws_project", horizon: "project", constraints }),
+    });
+    const lines = overview.split("\n");
+    assert.ok(lines.includes(`- Project constraints: ${expected}`), expected);
+    assert.equal(lines[lines.indexOf("Constraints:") + 1], `- ${expected}`, expected);
+  }
+  const constraints = [{
+    id: "wc_1", text: "Delay transfer ".repeat(25),
+    appliesWhen: "low capacity ".repeat(15), revisitWhen: "capacity increases ".repeat(10), evidenceRefs: [],
+  }];
+  const overview = renderWorkingContextOverview(workspaceOf({ constraints }), undefined, {
+    parentProject: workspaceOf({ workspaceId: "ws_project", horizon: "project", constraints }),
+  });
+  const lines = overview.split("\n");
+  const project = lines.find(line => line.startsWith("- Project constraints: "))?.slice("- Project constraints: ".length);
+  const active = lines[lines.indexOf("Constraints:") + 1].slice(2);
+  assert.ok(project && project.length <= 100, project);
+  assert.ok(active.length <= 140, active);
+  for (const text of [project, active]) assert.match(text, /^Delay.*\[when: low.*; revisit: capacity.*\]$/);
+  const shortStatement = workspaceOf({ constraints: [{ ...constraints[0], text: "Wait" }] });
+  assert.match(renderWorkingContextOverview(shortStatement), /- Wait \[when: low.*; revisit: capacity.*\]/);
+});
+
 test("an open stage shows its terminal checklist and observed supply shortfalls before the detail budget", () => {
   const needs = [
     ...Array.from({ length: 8 }, (_, i) => ({ resource: `supply-${i}`, quantity: 1 })),
