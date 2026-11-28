@@ -463,9 +463,12 @@ function mapRunStatus(outcome: RunOutcome): RunStatus {
 export function createAgentLoop(
   deps: AgentLoopDependencies
 ): AgentLoop {
-  const { maxLengthRetries = 0 } = deps;
+  const { maxLengthRetries = 0, minCallHeadroomMs } = deps;
   if (!isNonNegativeInteger(maxLengthRetries)) {
     throw invalidInput("maxLengthRetries must be a non-negative integer");
+  }
+  if (minCallHeadroomMs !== undefined && !isNonNegativeInteger(minCallHeadroomMs)) {
+    throw invalidInput("minCallHeadroomMs must be a non-negative integer");
   }
   if (
     deps.clock !== undefined &&
@@ -493,6 +496,12 @@ export function createAgentLoop(
       const { sessionId, turnId, runId } = input;
       const ids: RunIds = { sessionId, turnId, runId };
       const budget = input.budget;
+      const effectiveHeadroomMs =
+        minCallHeadroomMs ??
+        (budget.maxDurationMs >= 30_000
+          ? Math.min(20_000, Math.floor(budget.maxDurationMs * 0.15))
+          : 0);
+      const runStartedAt = clock();
 
       let modelCallCount = 0;
       let lengthRetries = 0;
@@ -666,6 +675,19 @@ export function createAgentLoop(
               break;
             }
             if (modelCallCount >= budget.maxModelCalls) {
+              outcome = {
+                status: "budget_exhausted",
+                endReason: "budget_exhausted",
+              };
+              break;
+            }
+            if (
+              modelCallCount > 0 &&
+              toolCallCount > 0 &&
+              effectiveHeadroomMs > 0 &&
+              budget.maxDurationMs - Math.max(0, clock() - runStartedAt) <=
+                effectiveHeadroomMs
+            ) {
               outcome = {
                 status: "budget_exhausted",
                 endReason: "budget_exhausted",

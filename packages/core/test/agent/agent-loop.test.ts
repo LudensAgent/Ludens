@@ -45,12 +45,8 @@ const truncatedResponses = [
   ],
 ] as const;
 
-function createRetryLoop(
-  harness: AgentHarness,
-  maxLengthRetries: number,
-  maxHistoryMessages?: number
-) {
-  return createAgentLoop({
+function loopDependenciesOf(harness: AgentHarness, maxHistoryMessages?: number) {
+  return {
     sessions: harness.manager,
     tools: harness.registry,
     dispatcher: harness.dispatcher,
@@ -62,9 +58,118 @@ function createRetryLoop(
       maxOutputTokens: 256,
       maxHistoryMessages,
     }),
+  };
+}
+
+function createRetryLoop(
+  harness: AgentHarness,
+  maxLengthRetries: number,
+  maxHistoryMessages?: number
+) {
+  return createAgentLoop({
+    ...loopDependenciesOf(harness, maxHistoryMessages),
     maxLengthRetries,
   });
 }
+
+test("rejects invalid model call headroom", async (t) => {
+  const harness = await createAgentHarness({ responses: [] });
+  t.after(harness.cleanup);
+  for (const minCallHeadroomMs of [-1, 1.5, NaN]) {
+    assert.throws(
+      () => createAgentLoop({ ...loopDependenciesOf(harness), minCallHeadroomMs }),
+      { code: "invalid_input", message: "minCallHeadroomMs must be a non-negative integer" },
+      String(minCallHeadroomMs)
+    );
+  }
+});
+
+test("yields a Run at the model call headroom boundary after persisting tool results", async (t) => {
+  for (const [label, maxDurationMs, elapsedMs, minCallHeadroomMs, expectedCalls] of [
+    ["18,001ms left with 120s default", 120_000, 101_999, undefined, 2],
+    ["18,000ms left with 120s default", 120_000, 102_000, undefined, 1],
+    ["20,001ms left with capped default", 200_000, 179_999, undefined, 2],
+    ["1ms left with a short default budget", 29_999, 29_998, undefined, 2],
+    ["1ms left with the guard disabled", 120_000, 119_999, 0, 2],
+    ["first call runs with headroom equal to the budget", 120_000, 1, 120_000, 1],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const startedAt = 1_000_000;
+      let now = startedAt;
+      const toolCall = { id: "call_echo", name: "example__echo", arguments: { text: "hi" } };
+      const harness = await createAgentHarness({
+        tools: [createEchoTool()],
+        budget: { maxDurationMs },
+        responses: [toolResponse([toolCall]), textResponse("final answer")],
+      });
+      t.after(harness.cleanup);
+      const loop = createAgentLoop({
+        ...loopDependenciesOf(harness),
+        clock: () => now,
+        onToolBatchCommitted: () => {
+          now = startedAt + elapsedMs;
+        },
+        minCallHeadroomMs,
+      });
+
+      const result = await loop.run(runInputOf(harness), signal());
+
+      assert.equal(result.status, expectedCalls === 1 ? "budget_exhausted" : "completed");
+      assert.equal(result.endReason, expectedCalls === 1 ? "budget_exhausted" : "final_response");
+      assert.equal(result.modelCallCount, expectedCalls);
+      assert.equal(result.toolCallCount, 1);
+      assert.equal(harness.provider.requests.length, expectedCalls);
+      const stored = await harness.manager.getRun(harness.session.id, result.runId);
+      assert.equal(stored?.status, "completed");
+      assert.equal(stored?.failure, undefined);
+      assert.equal(stored?.modelCallCount, expectedCalls);
+      assert.equal(stored?.toolCallCount, 1);
+      const transcript = await harness.manager.getTranscript(harness.session.id);
+      assert.deepEqual(transcript[1].toolCalls, [toolCall]);
+      assert.deepEqual(
+        transcript.slice(2).map(({ role, content, toolCallId }) => [role, content, toolCallId]),
+        expectedCalls === 1
+          ? [["tool", "echo: hi", toolCall.id]]
+          : [["tool", "echo: hi", toolCall.id], ["assistant", "final answer", undefined]]
+      );
+    });
+  }
+});
+
+test("checks model call headroom before retrying truncated output after a tool batch", async (t) => {
+  for (const [elapsedMs, expectedCalls, expectedEndReason] of [
+    [101_999, 3, "final_response"],
+    [102_000, 2, "budget_exhausted"],
+  ] as const) {
+    await t.test(`${elapsedMs}ms elapsed`, async (t) => {
+      const startedAt = 1_000_000;
+      let now = startedAt;
+      const harness = await createAgentHarness({
+        tools: [createEchoTool()],
+        budget: { maxDurationMs: 120_000 },
+        responses: [
+          toolResponse([{ id: "call_echo", name: "example__echo", arguments: { text: "hi" } }]),
+          () => {
+            now = startedAt + elapsedMs;
+            return textResponse("partial answer", "length");
+          },
+          textResponse("final answer"),
+        ],
+      });
+      t.after(harness.cleanup);
+      const loop = createAgentLoop({
+        ...loopDependenciesOf(harness),
+        clock: () => now,
+        maxLengthRetries: 1,
+      });
+
+      const result = await loop.run(runInputOf(harness), signal());
+
+      assert.equal(result.endReason, expectedEndReason);
+      assert.equal(harness.provider.requests.length, expectedCalls);
+    });
+  }
+});
 
 test("runs model, multiple tools, results, and final response in one session", async () => {
   const harness = await createAgentHarness({
