@@ -5497,24 +5497,27 @@ describe("SessionService", () => {
     assert.equal(defaults.fast.context.budget.maxInputTokens, 40_000);
     assert.equal(defaults.fast.context.maxHistoryMessages, 32);
     assert.equal(defaults.fast.context.historyRetainMessages, 10);
-    assert.equal(defaults.fast.context.maxDynamicEntries, 16);
+    assert.equal(defaults.fast.context.maxDynamicEntries, 14);
     assert.deepEqual(defaults.fast.retrievalPlan?.sources, []);
     assert.equal(defaults.deliberate.context.maxHistoryMessages, 80);
     assert.equal(defaults.deliberate.context.historyRetainMessages, 24);
     assert.ok((defaults.deliberate.retrievalPlan?.sources.length ?? 0) > 0);
 
-    const sameModelDefaults = buildSessionReasoningProfiles({
-      provider: { providerId: "fake" },
+    const sharedModels = {
+      ...baseModels,
       fast: "shared-model",
       deliberate: "shared-model",
-    });
-    assert.equal(sameModelDefaults.fast.context.maxHistoryMessages, 80);
-    assert.equal(sameModelDefaults.fast.context.historyRetainMessages, 24);
-    assert.equal(sameModelDefaults.fast.context.maxDynamicEntries, 16);
+    };
+    const sameModelDefaults = buildSessionReasoningProfiles(sharedModels);
+    for (const mode of ["fast", "deliberate"] as const) {
+      assert.equal(sameModelDefaults[mode].context.maxHistoryMessages, 48);
+      assert.equal(sameModelDefaults[mode].context.historyRetainMessages, 16);
+    }
+    assert.equal(sameModelDefaults.fast.context.maxDynamicEntries, 14);
     assert.deepEqual(sameModelDefaults.fast.retrievalPlan?.sources, []);
 
     const derived = buildSessionReasoningProfiles({
-      ...baseModels,
+      ...sharedModels,
       fastTemplate: {
         context: {
           mode: "fast",
@@ -5536,7 +5539,59 @@ describe("SessionService", () => {
       },
     });
     assert.equal(derived.fast.context.historyRetainMessages, 30);
+    assert.equal(derived.fast.context.maxHistoryMessages, 100);
     assert.equal(derived.deliberate.context.historyRetainMessages, 60);
+    assert.equal(derived.deliberate.context.maxHistoryMessages, 160);
+
+    const contextOverrides = [
+      {
+        label: "fast context only",
+        fastTemplate: { context: derived.fast.context },
+        maxHistoryMessages: 100,
+        historyRetainMessages: 30,
+      },
+      {
+        label: "deliberate context only",
+        deliberateTemplate: { context: derived.deliberate.context },
+        maxHistoryMessages: 160,
+        historyRetainMessages: 60,
+      },
+    ];
+    for (const {
+      label,
+      maxHistoryMessages,
+      historyRetainMessages,
+      fastTemplate,
+      deliberateTemplate,
+    } of contextOverrides) {
+      const aligned = buildSessionReasoningProfiles({
+        ...sharedModels,
+        fastTemplate,
+        deliberateTemplate,
+      });
+      for (const mode of ["fast", "deliberate"] as const) {
+        assert.equal(
+          aligned[mode].context.maxHistoryMessages,
+          maxHistoryMessages,
+          label
+        );
+        assert.equal(
+          aligned[mode].context.historyRetainMessages,
+          historyRetainMessages,
+          label
+        );
+      }
+      assert.deepEqual(
+        aligned.fast.context.budget,
+        fastTemplate?.context.budget ?? defaults.fast.context.budget,
+        label
+      );
+      assert.deepEqual(
+        aligned.deliberate.context.budget,
+        deliberateTemplate?.context.budget ?? defaults.deliberate.context.budget,
+        label
+      );
+    }
 
     const zeroHistory = buildSessionReasoningProfiles({
       ...baseModels,

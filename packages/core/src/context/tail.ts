@@ -4,6 +4,7 @@ import type {
   MindSession,
   TranscriptEntry,
   TranscriptSequence,
+  TurnId,
 } from "@ludens/core/session/types.ts";
 import type { SequenceCoverage } from "@ludens/core/context/types.ts";
 
@@ -60,6 +61,7 @@ export async function readTail(
     windowStartSequence: TranscriptSequence;
     maxHistoryMessages: number;
     requireUserMessage: boolean;
+    currentTurnId?: TurnId;
   }
 ): Promise<{ entries: TranscriptEntry[]; unreadHistory?: SequenceCoverage }> {
   const floor = active.transcriptAnchor + 1;
@@ -75,24 +77,47 @@ export async function readTail(
   });
   const expansionSize = Math.max(1, options.maxHistoryMessages);
 
-  const needsExpansion = (): boolean =>
-    entries.length > 0 &&
-    (entries[0].message.role === "tool" ||
-      (options.requireUserMessage &&
-        !entries.some((entry) => entry.message.role === "user")));
+  while (fromSequence > floor && entries.length > 0) {
+    const needsToolCall = entries[0].message.role === "tool";
+    const needsUserMessage =
+      options.requireUserMessage &&
+      !entries.some((entry) => entry.message.role === "user");
+    const startsInCurrentTurn =
+      options.currentTurnId !== undefined &&
+      entries[0].message.metadata?.turnId === options.currentTurnId;
+    if (!needsToolCall && !needsUserMessage && !startsInCurrentTurn) {
+      break;
+    }
 
-  while (fromSequence > floor && needsExpansion()) {
     // A split tool group needs only its assistant call, so step back one
-    // message at a time. A missing user message may need a full window.
-    const step =
-      entries[0]?.message.role === "tool" ? 1 : expansionSize;
+    // message at a time. Read a full window when looking for the turn start.
+    const step = needsToolCall ? 1 : expansionSize;
     const nextStart = Math.max(floor, fromSequence - step);
     const earlier = await sessions.getTranscriptEntries(sessionId, {
       fromSequence: nextStart,
       toSequence: fromSequence - 1,
     });
-    entries = [...earlier, ...entries];
-    fromSequence = nextStart;
+    // A non-user turn can also outgrow the window. Load its correlated
+    // messages so selection can pin them, without reopening older history.
+    let start = 0;
+    if (!needsToolCall && !needsUserMessage) {
+      start = earlier.length;
+      while (
+        start > 0 &&
+        earlier[start - 1].message.metadata?.turnId === options.currentTurnId
+      ) {
+        start -= 1;
+      }
+    }
+    const prepend = earlier.slice(start);
+    if (prepend.length === 0) {
+      break;
+    }
+    entries = [...prepend, ...entries];
+    fromSequence = prepend[0].sequence;
+    if (start > 0 && prepend[0].message.role !== "tool") {
+      break;
+    }
   }
 
   return {

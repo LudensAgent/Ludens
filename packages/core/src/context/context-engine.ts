@@ -460,6 +460,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
             }),
             maxHistoryMessages: input.profile.maxHistoryMessages,
             requireUserMessage: input.trigger.type === "user_input",
+            currentTurnId: input.turnId,
           }
         );
         tail = tailRead.entries;

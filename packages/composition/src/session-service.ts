@@ -756,7 +756,7 @@ const SESSION_FAST_REASONING_TEMPLATE: ReasoningProfileTemplate = {
     },
     maxHistoryMessages: 32,
     historyRetainMessages: 10,
-    maxDynamicEntries: 16,
+    maxDynamicEntries: 14,
   },
   // Disable automatic memory recall on high-frequency fast Runs so remote
   // memory backends (e.g. Hindsight) never add multi-second latency to every
@@ -825,33 +825,47 @@ export function buildSessionReasoningProfiles(
       };
     }
   }
-  const deliberateTemplate = mergeTemplate(
+  let deliberateTemplate = mergeTemplate(
     SESSION_DELIBERATE_REASONING_TEMPLATE,
     deliberateOverrides
   );
-  // When fast and deliberate point to the exact same model and no explicit fast
-  // context template is configured, align message-count watermarks so mode
-  // switches do not shift `messages[2]` (`32 <-> 80`) and invalidate the shared
-  // KV cache; fast's 40k token budget still bounds history size via hysteresis.
-  const defaultFastTemplate =
-    sameModel && fastOverrides?.context === undefined
-      ? {
-          ...SESSION_FAST_REASONING_TEMPLATE,
-          context: {
-            ...SESSION_FAST_REASONING_TEMPLATE.context,
-            maxHistoryMessages: deliberateTemplate.context.maxHistoryMessages,
-            historyRetainMessages:
-              deliberateTemplate.context.historyRetainMessages,
-          },
-        }
-      : SESSION_FAST_REASONING_TEMPLATE;
+  let fastTemplate = mergeTemplate(
+    SESSION_FAST_REASONING_TEMPLATE,
+    fastOverrides
+  );
+  if (sameModel) {
+    // A single context override supplies the shared watermarks. Keep both
+    // explicit contexts intact when the caller configures them independently.
+    const sharedContext =
+      deliberateOverrides?.context !== undefined
+        ? deliberateTemplate.context
+        : fastOverrides?.context !== undefined
+          ? fastTemplate.context
+          : { maxHistoryMessages: 48, historyRetainMessages: 16 };
+    const watermarks = {
+      maxHistoryMessages: sharedContext.maxHistoryMessages,
+      historyRetainMessages: sharedContext.historyRetainMessages,
+    };
+    if (fastOverrides?.context === undefined) {
+      fastTemplate = {
+        ...fastTemplate,
+        context: { ...fastTemplate.context, ...watermarks },
+      };
+    }
+    if (deliberateOverrides?.context === undefined) {
+      deliberateTemplate = {
+        ...deliberateTemplate,
+        context: { ...deliberateTemplate.context, ...watermarks },
+      };
+    }
+  }
   return buildReasoningProfiles({
     provider: models.provider.providerId,
     models: {
       fast: models.fast,
       deliberate: models.deliberate,
     },
-    fast: mergeTemplate(defaultFastTemplate, fastOverrides),
+    fast: fastTemplate,
     deliberate: deliberateTemplate,
   });
 }
