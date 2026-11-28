@@ -272,6 +272,69 @@ test("enforces counts, string limits, and total size without mutating", async ()
   );
 });
 
+test("removes only the requested constraint IDs and replays the removal once", async (t) => {
+  for (const horizon of ["project", "stage"] as const) {
+    await t.test(horizon, async () => {
+      const { store } = createTestStore();
+      const workspace = await store.create({
+        sessionId: SESSION, horizon,
+        constraints: [
+          { text: "Limit transfers", revisitWhen: "Quota increases" },
+          { text: "Keep the gate clear", revisitWhen: "Gate closes" },
+          { text: "Use one channel", revisitWhen: "Second channel opens" },
+        ],
+      });
+      const [first, kept, last] = workspace.constraints;
+      for (const [label, value] of [
+        ["not an array", first.id], ["empty list", []], ["non-string ID", [first.id, 3]], ["empty ID", [""]],
+      ] as const) {
+        await assert.rejects(store.update(updateOf(1, "remove", { removeConstraintIds: value as never })),
+          { code: "invalid_request" }, label);
+      }
+      assert.deepEqual(await store.get(SESSION, workspace.workspaceId), workspace);
+      const remove = updateOf(1, "remove", { removeConstraintIds: [last.id, "unknown", first.id, last.id] });
+      const updated = await store.update(remove);
+      assert.deepEqual(updated.constraints, [kept]);
+      assert.equal(updated.revision, 2);
+      assert.deepEqual(await store.update(remove), updated);
+      assert.deepEqual(await store.get(SESSION, workspace.workspaceId), updated);
+      const unmatched = await store.update(updateOf(2, "unknown", { removeConstraintIds: ["unknown"] }));
+      assert.deepEqual(unmatched.constraints, [kept]);
+      assert.equal(unmatched.revision, 3);
+    });
+  }
+});
+
+test("project writes require a revisit condition for every new constraint", async (t) => {
+  const constraints = [
+    { text: "Limit transfers", revisitWhen: "Quota increases" },
+    { text: "Keep the gate clear" },
+  ];
+  for (const horizon of ["project", "stage"] as const) {
+    await t.test(horizon, async () => {
+      const { store } = createTestStore();
+      const initial = await store.create({ sessionId: SESSION, horizon });
+      for (const [operation, write] of [
+        ["create", () => store.create({ sessionId: SESSION, horizon, constraints, select: false })],
+        ["update", () => store.update(updateOf(1, "add", { addConstraints: constraints }))],
+      ] as const) {
+        if (horizon === "project") {
+          await assert.rejects(write, {
+            code: "invalid_request",
+            message: "project constraints require revisitWhen describing what observable change warrants reconsidering them",
+          }, operation);
+          assert.equal((await store.list(SESSION)).length, 1, operation);
+          assert.deepEqual(await store.getActive(SESSION), initial, operation);
+        } else {
+          const result = await write();
+          assert.deepEqual(result.constraints.map(({ text, revisitWhen }) => [text, revisitWhen]),
+            [["Limit transfers", "Quota increases"], ["Keep the gate clear", undefined]], operation);
+        }
+      }
+    });
+  }
+});
+
 test("validates constraint conditions on writes and rejects malformed persisted conditions", async () => {
   const { store, persistence } = createTestStore();
   const limit = "a".repeat(240);

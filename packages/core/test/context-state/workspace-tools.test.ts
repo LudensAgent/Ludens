@@ -513,7 +513,7 @@ test("advertises conditional constraints on create and preserves them through up
     }
   }
   const project = await tool.handler({ operation: "create", horizon: "project", constraints: [
-    { text: "Limit requests", appliesWhen: "quota is low" },
+    { text: "Limit requests", appliesWhen: "quota is low", revisitWhen: "quota resets" },
   ] }, contextOf("project"));
   assert.equal(project.status, "completed", project.content);
   const parentWorkspaceId = parsed(project).workspaceId;
@@ -533,7 +533,7 @@ test("advertises conditional constraints on create and preserves them through up
   assert.equal(stage.status, "completed", stage.content);
   const close = { operation: "close", workspaceId: parsed(stage).workspaceId, expectedRevision: 1, promoteToParent: true };
   const invalid = await tool.handler({
-    ...close, addConstraints: [{ text: "Limit requests", appliesWhen: "   " }],
+    ...close, addConstraints: [{ text: "Limit requests", appliesWhen: "   ", revisitWhen: "quota resets" }],
   }, contextOf("invalid_close"));
   assert.equal(invalid.metadata?.errorCode, "invalid_request", invalid.content);
   const closed = await tool.handler({
@@ -545,10 +545,28 @@ test("advertises conditional constraints on create and preserves them through up
   assert.equal(read.status, "completed", read.content);
   const { constraints } = JSON.parse(read.content) as WorkingContext;
   assert.deepEqual(constraints.map(({ id, ...constraint }) => constraint), [
-    { text: "Limit requests", appliesWhen: "quota is low", evidence: [], evidenceRefs: [] },
+    { text: "Limit requests", appliesWhen: "quota is low", revisitWhen: "quota resets", evidence: [], evidenceRefs: [] },
     { text: "Delay transfer", revisitWhen: "capacity increases", evidence: [], evidenceRefs: [] },
     { text: "Limit requests", appliesWhen: "offline", revisitWhen: "connection restored", evidence: [], evidenceRefs: [] },
   ]);
+});
+
+test("workspace update accepts constraint removal as its only change", async () => {
+  const { store, tool } = toolOf();
+  const workspace = await store.create({
+    sessionId: SESSION, horizon: "project",
+    constraints: [{ text: "Hold transfer", revisitWhen: "Connection restored" }],
+  });
+  const update = { operation: "update", workspaceId: workspace.workspaceId, expectedRevision: 1 };
+  for (const [label, value] of [["empty list", []], ["empty ID", [""]], ["not an array", "id"]] as const) {
+    const result = await tool.handler({ ...update, summary: "Pending", removeConstraintIds: value }, contextOf(label));
+    assert.equal(result.metadata?.errorCode, "invalid_request", label);
+  }
+  const removal = { ...update, removeConstraintIds: [workspace.constraints[0].id] };
+  assert.deepEqual(validateToolArguments(tool.parameters, removal), []);
+  const result = await tool.handler(removal, contextOf("remove"));
+  assert.equal(result.status, "completed", result.content);
+  assert.deepEqual((await store.get(SESSION, workspace.workspaceId))?.constraints, []);
 });
 
 test("the tool schema accepts a representative update", () => {

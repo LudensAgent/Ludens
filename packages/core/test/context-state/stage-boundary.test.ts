@@ -34,7 +34,7 @@ test("stage checklist budget applies to the final unfinished count", async () =>
 test("legacy project records remain readable and accept cleanup in place", async () => {
   const { store, persistence } = createTestStore();
   const stage = await store.create({ sessionId: SESSION, checklist: ["one", "two"], currentMethod: "original",
-    needs: [{ resource: "supply", quantity: 2 }], switchKind: "blocked" });
+    needs: [{ resource: "supply", quantity: 2 }], switchKind: "blocked", constraints: [{ text: "Old limit" }] });
   const legacy = { ...stage, horizon: "project" as const, detour: { reason: "pause", startedAt: 1 } };
   await persistence.save(SESSION, { formatVersion: 1, workspace: legacy, operations: [] });
   assert.deepEqual(await store.get(SESSION, stage.workspaceId), legacy);
@@ -42,15 +42,20 @@ test("legacy project records remain readable and accept cleanup in place", async
     checklistOps: [{ op: "mark_done", id: "chk_1" }, { op: "drop", id: "chk_2" }],
     revisionReason: "clean up", clearDetour: true, summary: "cleaned", goal: "long term",
     milestoneOps: [{ op: "add", title: "phase" }], addFindings: [{ statement: "fact", kind: "extracted" }],
-    addConstraints: [{ text: "limit" }], addUncertainties: ["unknown"], addConflicts: ["conflict"], addPendingQueries: ["query"],
+    addUncertainties: ["unknown"], addConflicts: ["conflict"], addPendingQueries: ["query"],
     addAnchors: [{ label: "site", location: "point" }],
   }));
   assert.deepEqual(updated.checklist?.map(item => item.status), ["done", "dropped"]);
   assert.equal(updated.currentMethod, "original");
   assert.equal(updated.detour, undefined);
   assert.equal(updated.milestones?.[0].title, "phase");
-  const cleaned = await store.update(updateOf(2, "remove", { removeAnchorIds: ["anc_1"] }));
+  assert.deepEqual(updated.constraints, legacy.constraints);
+  const cleaned = await store.update(updateOf(2, "remove", {
+    removeAnchorIds: ["anc_1"], removeConstraintIds: [legacy.constraints[0].id],
+    addConstraints: [{ text: "New limit", revisitWhen: "Supply increases" }],
+  }));
   assert.equal(cleaned.anchors?.length ?? 0, 0);
+  assert.deepEqual(cleaned.constraints.map(({ text, revisitWhen }) => [text, revisitWhen]), [["New limit", "Supply increases"]]);
 });
 
 test("stage ties persist through update, summary and close receipt", async () => {
@@ -193,7 +198,7 @@ test("stage closure reconciles the open parent only with explicit inputs", async
     ["empty explicit anchors", { promoteToParent: true, anchors: [] }, ["start"], 1, "0/2 done"],
     ["explicit alias", { promoteToParent: true, addAnchors: [{ label: "marker", location: "east" }] }, ["start", "marker"], 2, "0/2 done"],
     ["explicit facts", { promoteToParent: true, anchors: [], addFindings: [{ kind: "extracted", statement: "Gate open" }],
-      addConstraints: [{ text: "Observe once" }] }, ["start"], 2, "0/2 done"],
+      addConstraints: [{ text: "Observe once", revisitWhen: "Gate moves" }] }, ["start"], 2, "0/2 done"],
   ] as const) {
     const { store, limits } = createTestStore();
     const [tool] = createWorkspaceTools({ store, limits });
@@ -234,7 +239,7 @@ test("retrying a stage close after a failed stage write applies the parent updat
   const stage = await store.create({ sessionId: SESSION, horizon: "stage", parentWorkspaceId: parent.workspaceId });
   const [tool] = createWorkspaceTools({ store, limits });
   const input = { operation: "close", workspaceId: stage.workspaceId, expectedRevision: 1, summary: "Checked",
-    promoteToParent: true, addConstraints: [{ text: "Keep route marked" }] };
+    promoteToParent: true, addConstraints: [{ text: "Keep route marked", revisitWhen: "Route changes" }] };
   const context = { ...testContext(), sessionId: SESSION, toolCallId: "retry_close" };
   assert.equal((await tool.handler(input, context)).status, "failed");
   const written = await store.get(SESSION, parent.workspaceId);
@@ -262,7 +267,8 @@ test("invalid cross-horizon close requests preserve both revisions and selection
     ["invalid stage operation", { milestoneOps, checklistOps: [{ op: "mark_done", id: "missing" }] }, "invalid_request"],
     ["invalid milestone", { milestoneOps: [{ op: "mark_done", id: "missing" }] }, "invalid_request"],
     ["stage budget", { milestoneOps, summary: "s".repeat(limits.maxSummaryChars + 1) }, "budget_exceeded"],
-    ["parent budget", { promoteToParent: true, addConstraints: [{ text: "A" }, { text: "B" }] }, "budget_exceeded"],
+    ["missing project revisit condition", { promoteToParent: true, addConstraints: [{ text: "A" }] }, "invalid_request"],
+    ["parent budget", { promoteToParent: true, addConstraints: [{ text: "A", revisitWhen: "A ends" }, { text: "B", revisitWhen: "B ends" }] }, "budget_exceeded"],
     ["stale stage revision", { expectedRevision: 2, milestoneOps }, "revision_conflict"],
     ["project target", { workspaceId: parent.workspaceId, promoteToParent: true }, "invalid_request"],
   ] as const) {

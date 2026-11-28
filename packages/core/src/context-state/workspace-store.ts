@@ -1640,10 +1640,16 @@ function normalizeNeedsInput(
 
 function normalizeConstraint(
   input: WorkingContextConstraintInput,
-  id: string
+  id: string,
+  horizon: WorkingContextHorizon | undefined
 ): WorkingContextConstraint {
   if (!isRecord(input) || !isNonEmptyString(input.text)) {
     throw invalidRequest("constraint input is invalid");
+  }
+  if (horizon === "project" && input.revisitWhen === undefined) {
+    throw invalidRequest(
+      "project constraints require revisitWhen describing what observable change warrants reconsidering them"
+    );
   }
   if (
     input.evidenceRefs !== undefined &&
@@ -2377,7 +2383,9 @@ export function createWorkingContextStore(
       ...(initialAnchors === undefined ? {} : { anchors: initialAnchors }),
       ...(initialNeeds === undefined ? {} : { needs: initialNeeds }),
       findings: [],
-      constraints: (input.constraints ?? []).map(constraint => normalizeConstraint(constraint, generateId("wc"))),
+      constraints: (input.constraints ?? []).map(constraint =>
+        normalizeConstraint(constraint, generateId("wc"), input.horizon)
+      ),
       uncertainties: [],
       conflicts: [],
       pendingQueries: [],
@@ -3034,9 +3042,21 @@ export function createWorkingContextStore(
         }
         workspace.constraints.push(
           ...input.addConstraints.map((constraint) =>
-            normalizeConstraint(constraint, generateId("wc"))
+            normalizeConstraint(constraint, generateId("wc"), workspace.horizon)
           )
         );
+      }
+      const { removeConstraintIds } = input;
+      if (removeConstraintIds !== undefined) {
+        if (
+          !Array.isArray(removeConstraintIds) ||
+          removeConstraintIds.length === 0 ||
+          !removeConstraintIds.every(isNonEmptyString)
+        ) {
+          throw invalidRequest("removeConstraintIds must be a non-empty array of non-empty strings");
+        }
+        const removeSet = new Set(removeConstraintIds);
+        workspace.constraints = workspace.constraints.filter(({ id }) => !removeSet.has(id));
       }
       workspace.uncertainties = appendUniqueStrings(
         workspace.uncertainties,

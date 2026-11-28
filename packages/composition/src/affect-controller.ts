@@ -455,6 +455,13 @@ export class AffectSessionController {
           stagesCompletedSinceMilestoneProgress: this.stagesCompletedSinceMilestoneProgress,
           affect: { labels: assessment.labels, vector: this.vector },
           currentStage: this.stage,
+          ...(input.parentProject?.constraints.length && {
+            projectConstraints: input.parentProject.constraints.slice(0, 6).map(({ id, text, appliesWhen, revisitWhen }) => ({
+              id, text: text.slice(0, 160),
+              ...(appliesWhen ? { appliesWhen } : {}),
+              ...(revisitWhen ? { revisitWhen } : { missingRevisitWhen: true }),
+            })),
+          }),
           recentStages: this.recentStages.slice(-5),
           candidateAgendas: input.openAgendas.slice(0, 6),
           suspendedStages: input.suspendedStages.slice(0, 3),
