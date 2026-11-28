@@ -59,6 +59,10 @@ function buildMessage(
   const coalesced = (event.coalesceCount ?? 1) > 1
     ? ` | coalesced: ${event.coalesceCount}`
     : "";
+  const ageSeconds = Math.floor((input.now - event.createdAt) / 1000);
+  const age = ageSeconds >= 5
+    ? ` | age: ${ageSeconds}s ago${ageSeconds >= 30 ? " (delayed)" : ""}`
+    : "";
   const fields: string[] = [];
   let remaining = 160 - "payload={}".length;
   if (isRecord(event.payload)) {
@@ -77,7 +81,7 @@ function buildMessage(
   }
   const content = [
     "[Event observation]",
-    `source: ${singleLine(event.source)} | game: ${singleLine(event.gameId ?? "unknown")} | category: ${singleLine(event.category)} | type: ${singleLine(event.type)} | urgency: ${event.urgency} | event_time: ${event.createdAt}${coalesced}`,
+    `source: ${singleLine(event.source)} | game: ${singleLine(event.gameId ?? "unknown")} | category: ${singleLine(event.category)} | type: ${singleLine(event.type)} | urgency: ${event.urgency} | event_time: ${event.createdAt}${coalesced}${age}`,
     `summary: ${singleLine(event.summary)}${fields.length ? ` | payload={${fields.join(",")}}` : ""}`,
     `evidence: ${evidenceLabel(event.evidence)}`,
   ].join("\n");

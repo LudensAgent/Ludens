@@ -6103,10 +6103,8 @@ export function createMindRuntimeInst(
               presentSignalIds.add(signal.id);
               mergedSignals.push(signal);
             }
-            // Surface deferred high/critical events non-destructively into the
-            // ephemeral runtime tail so multi-step active Runs see urgent live
-            // facts (e.g. incoming damage) on their very next Model Call instead
-            // of staying blind until the Run finishes.
+            const now = clock();
+            // Peeking keeps urgent events available for delivery after the Run.
             try {
               const pendingUrgent = await events.peekPending(
                 resolution.sessionId,
@@ -6123,18 +6121,22 @@ export function createMindRuntimeInst(
                   event.coalesceCount !== undefined && event.coalesceCount > 1
                     ? ` (${event.coalesceCount}x)`
                     : "";
+                const ageSeconds = Math.floor((now - event.createdAt) / 1000);
+                const age = ageSeconds >= 5 ? ` (${ageSeconds}s ago)` : "";
+                const label = ageSeconds >= 15
+                  ? `deferred ${event.urgency} event${age}`
+                  : `live ${event.urgency} event during active run${age}`;
                 mergedSignals.push({
                   id: signalId,
                   kind: "event",
                   source: event.source,
-                  summary: `[live ${event.urgency} event during active run] ${event.type}: ${event.summary}${countSuffix}`,
+                  summary: `[${label}] ${event.type}: ${event.summary}${countSuffix}`,
                   createdAt: event.createdAt,
                 });
               }
             } catch (error) {
               reportObservationError(error, resolution.sessionId);
             }
-            const now = clock();
             const usage = composition.skillUsage.signal(
               resolution.sessionId,
               now,

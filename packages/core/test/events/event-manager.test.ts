@@ -250,7 +250,7 @@ test("a burst of normal unkeyed signals produces one observation with every even
   assert.equal(transcript.length, 1);
   assert.match(
     transcript[0].content ?? "",
-    /event_time: 2000 \| coalesced: 29\nsummary: State update evt_29\./
+    /event_time: 2000 \| coalesced: 29 \| age: 8s ago\nsummary: State update evt_29\./
   );
   assert.deepEqual(transcript[0].metadata?.contextRefs, [...ids].reverse());
 });
