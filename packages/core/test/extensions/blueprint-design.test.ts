@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import {
   BLUEPRINT_TOOL_NAMES,
+  DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS,
   DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS,
   DEFAULT_GENERIC_BLUEPRINT_CODEC,
   createBlueprintDesignSubagent,
@@ -114,7 +115,8 @@ test("exposes all operations and inputs within the prefix budget", () => {
   assert.match(tool.description, /asynchronous background/i);
   assert.match(tool.description, /without blocking gameplay/i);
   assert.equal(tool.timeoutMs, 30_000);
-  assert.equal(DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS, 180_000);
+  assert.equal(DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS, 360_000);
+  assert.equal(DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS, 210_000);
   assert.match(tool.description, /16384 cells/);
   assert.match(tool.description, /route\.phases/);
   const chars = JSON.stringify(tool).length;
@@ -378,9 +380,9 @@ test("a stalled model times out or disconnects on shutdown even if it ignores it
 test("worker deadlines default for non-finite values and clamp oversized durations", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   for (const [maxDurationMs, expectedTimeoutMs] of [
-    [NaN, 180_000],
-    [Infinity, 180_000],
-    [-Infinity, 180_000],
+    [NaN, 360_000],
+    [Infinity, 360_000],
+    [-Infinity, 360_000],
     [2_147_483_648, 2_147_483_647],
   ] as const) {
     const entered = deferred<AbortSignal | undefined>();
@@ -602,11 +604,12 @@ test("blueprint__design gives slow HTTP generation the worker's time budget", as
   assert.equal((await store.get("panel"))?.title, "Panel");
 });
 
-test("blueprint__design shares its 180-second deadline with repair requests", async (t) => {
+test("blueprint__design shares its 360-second deadline with repair requests and caps each attempt at 210 seconds", async (t) => {
   for (const [label, elapsedMs, requestTimeouts, status] of [
-    ["time remains for repair", 30_000, [180_000, 150_000], "completed"],
-    ["fractional elapsed time", 30_000.4, [180_000, 150_000], "completed"],
-    ["deadline expired before repair", 180_001, [180_000], "failed"],
+    ["remaining time exceeds the repair cap", 110_000, [210_000, 210_000], "completed"],
+    ["remaining time is below the repair cap", 200_000, [210_000, 160_000], "completed"],
+    ["fractional elapsed time", 200_000.4, [210_000, 160_000], "completed"],
+    ["deadline expired before repair", 360_001, [210_000], "failed"],
   ] as const) {
     await t.test(label, async () => {
       let now = 1_000;
