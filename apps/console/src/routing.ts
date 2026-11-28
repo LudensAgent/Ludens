@@ -20,8 +20,13 @@ export type View =
   | { readonly page: "profiles"; readonly id?: string }
   | { readonly page: "audit" }
   | { readonly page: "voxel-atlas"; readonly sessionKey?: string }
+  | { readonly page: "blueprints"; readonly sessionKey?: string; readonly blueprintId?: string }
   | { readonly page: "login"; readonly returnTo?: string }
   | { readonly page: "missing" };
+
+function validSegment(value: string): boolean {
+  return value.trim().length > 0 && !value.includes("/") && !value.includes("\\");
+}
 
 function safeId(encoded: string | undefined): string | null | undefined {
   if (encoded === undefined) {
@@ -36,9 +41,7 @@ function safeId(encoded: string | undefined): string | null | undefined {
   } catch {
     return null;
   }
-  return decoded.includes("/") || decoded.includes("\\") || decoded.trim().length === 0
-    ? null
-    : decoded;
+  return validSegment(decoded) ? decoded : null;
 }
 
 /**
@@ -89,22 +92,20 @@ export function resolveView(hash: string): View {
       return id === undefined ? { page } : { page: "missing" };
     case "audit":
       return id === undefined ? { page } : { page: "missing" };
-    case "voxel-atlas": {
+    case "voxel-atlas":
+    case "blueprints": {
       if (id !== undefined) {
         return { page: "missing" };
       }
-      const rawSession = new URLSearchParams(query).get("session");
-      if (rawSession === null) {
-        return { page };
-      }
-      if (
-        rawSession.includes("/") ||
-        rawSession.includes("\\") ||
-        rawSession.trim().length === 0
-      ) {
+      const params = new URLSearchParams(query);
+      const sessionKey = params.get("session");
+      const blueprintId = page === "blueprints" ? params.get("id") : null;
+      if ((sessionKey !== null && !validSegment(sessionKey)) ||
+          (blueprintId !== null && (sessionKey === null || !validSegment(blueprintId)))) {
         return { page: "missing" };
       }
-      return { page, sessionKey: rawSession };
+      if (sessionKey === null) return { page };
+      return { page, sessionKey, ...(blueprintId === null ? {} : { blueprintId }) };
     }
     case "adapters":
     case "profiles":

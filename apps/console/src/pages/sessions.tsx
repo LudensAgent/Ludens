@@ -21,6 +21,7 @@ import {
   IconArrowLeft,
   IconArrowUpRight,
   IconBrain,
+  IconBlueprint,
   IconClock,
   IconCube,
   IconGlobe,
@@ -329,6 +330,9 @@ export function SessionsPage() {
                             href={`#/voxel-atlas?session=${encodeURIComponent(session.sessionKey)}`}
                           >
                             体素地图
+                          </a>
+                          <a className="button sm text" href={`#/blueprints?session=${encodeURIComponent(session.sessionKey)}`}>
+                            空间蓝图
                           </a>
                         </div>
                       </td>
@@ -802,6 +806,10 @@ export function SessionPage({
             >
               <IconCube size={13} />
               <span>体素地图</span>
+            </a>
+            <a className="button sm" href={`#/blueprints?session=${encodeURIComponent(sessionKey)}`}>
+              <IconBlueprint size={13} />
+              <span>空间蓝图</span>
             </a>
             <button
               className="button sm"

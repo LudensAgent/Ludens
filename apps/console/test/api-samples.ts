@@ -1,4 +1,5 @@
 /** Minimal valid payloads used by the REST boundary tests. */
+import type { SessionBlueprintDetailView, SessionBlueprintsListView } from "@ludens/control-plane/api-types";
 
 export const healthSample = {
   status: "ok",
@@ -162,6 +163,60 @@ export const worldSample = {
   items: [],
   summary: "",
 };
+
+const foundation = { x: -1, y: 64, z: 3 };
+const step = { x: 0, y: 64, z: 3 };
+const collar = { x: 0, y: 65, z: 3 };
+const blueprintBounds = { min: foundation, max: collar };
+const blueprintSummary = {
+  blueprintId: "gate", revision: 3, title: "北门", note: "面朝庭院", status: "in_progress", statusReason: "地基已铺",
+  bounds: blueprintBounds, totalCells: 3, solidCount: 2, emptyCount: 1,
+  countsByExpect: { bricks: 1, oak_slab: 1, empty: 1 }, hasRoute: true, phaseCount: 2,
+  designedBy: "architect", currentPhaseId: "base",
+  matchedCells: 1, missingCells: 1, misplacedCells: 1, unobservedCells: 0, updatedAt: 17,
+} as const;
+const blueprintSession = { sessionKey: "alpha", profileId: "alpha", partition: "world" };
+
+export const blueprintListSample = {
+  ...blueprintSession,
+  blueprints: [blueprintSummary, { ...blueprintSummary, blueprintId: "east arch", title: "东拱门", status: "planned" }],
+  designJobs: [{
+    jobId: "job-court", blueprintId: "courtyard", intent: "设计中庭", siteBounds: blueprintBounds,
+    status: "failed", stage: "repairing", attemptsUsed: 2, startedAt: 10, updatedAt: 16, endedAt: 16,
+    blueprintRevision: 1, errorCode: "invalid_site", errorMessage: "柱位冲突", errors: ["overlap"],
+    warnings: ["保留通道"], disconnected: false, recoveryNote: "保留草案",
+  }],
+} satisfies SessionBlueprintsListView;
+
+export const blueprintDetailSample = {
+  ...blueprintSession,
+  blueprint: {
+    ...blueprintSummary,
+    cells: [
+      { ...foundation, expect: "bricks" },
+      { ...step, expect: "oak_slab", properties: { type: "bottom", waterlogged: false, level: 2 } },
+      { ...collar, expect: "empty" },
+    ],
+    route: {
+      phases: [
+        { phaseId: "base", title: "门基", cells: [foundation, step] },
+        { phaseId: "p5_cleanup_scaffolding", title: "清拆脚手架", goal: "净空", dependsOn: ["base"],
+          cells: [collar], suggestedVantage: { x: 2, y: 65, z: 4 }, note: "从外侧观察" },
+      ],
+      prerequisites: ["确认门向"], warnings: ["北侧有坑"], designedBy: "architect",
+    },
+    progress: {
+      blueprintId: "gate", revision: 3, status: "in_progress", currentPhaseId: "base", lastReconciledAt: 15,
+      totalCells: 3, matchedCells: 1, missingCells: 1, misplacedCells: 1, unobservedCells: 0, updatedAt: 17,
+      phases: [
+        { phaseId: "base", title: "门基", status: "in_progress", total: 2, matched: 1, missing: 1, misplaced: 0, unobserved: 0 },
+        { phaseId: "p5_cleanup_scaffolding", title: "清拆脚手架", status: "pending", total: 1, matched: 0, missing: 0, misplaced: 1, unobserved: 0 },
+      ],
+      materialProgress: { bricks: { total: 1, matched: 1, remaining: 0 }, oak_slab: { total: 1, matched: 0, remaining: 1 } },
+      observedCellStatuses: { "-1,64,3": "matched", "0,64,3": "missing", "0,65,3": "misplaced" },
+    },
+  },
+} satisfies SessionBlueprintDetailView;
 
 export const voxelSummarySample = {
   fileName: "alpha · spatial.sqlite",
@@ -488,6 +543,11 @@ export function sampleBodyFor(url: string, method: string): unknown {
   if (path.endsWith("/skill-activity")) return skillActivitySample;
   if (path.endsWith("/skill-metrics")) return skillMetricsSample;
   if (path.endsWith("/reflexes")) return { items: [] };
+  if (path.endsWith("/blueprints")) return blueprintListSample;
+  if (path.endsWith("/blueprints/gate")) return blueprintDetailSample;
+  if (path.endsWith("/blueprints/east%20arch")) return {
+    ...blueprintDetailSample, blueprint: { ...blueprintDetailSample.blueprint, ...blueprintListSample.blueprints[1] },
+  };
   if (path.endsWith("/voxel-map/summary")) return voxelSummarySample;
   if (path.endsWith("/voxel-map/region")) return voxelRegionSample;
   if (/\/sessions\/[^/]+\/llm-traces$/.test(path)) {

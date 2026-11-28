@@ -14,6 +14,10 @@ import type {
   AgendaListResponse,
   AuditEntryBody,
   AuditPageResponse,
+  BlueprintCellView,
+  BlueprintDesignJobView,
+  BlueprintRouteView,
+  BlueprintSummaryItemView,
   CatalogEntryView,
   ConnectionSchemaResponse,
   DriverStatusView,
@@ -35,6 +39,8 @@ import type {
   RunView,
   SessionAffectConfigView,
   SessionAffectStatusView,
+  SessionBlueprintDetailView,
+  SessionBlueprintsListView,
   SessionDetailView,
   SessionSpecView,
   SessionStateView,
@@ -2410,12 +2416,219 @@ export function parseTicket(value: unknown): StreamTicketResponse {
   };
 }
 
-function parseVoxelVec3(value: unknown, path: string): VoxelVec3View {
+function optional<T>(value: unknown, path: string, parse: (value: unknown, path: string) => T) {
+  return value === undefined ? undefined : parse(value, path);
+}
+
+function dictionary<T>(value: unknown, path: string, parse: (value: unknown, path: string) => T) {
+  return Object.fromEntries(Object.entries(object(value, path)).map(([key, item]) =>
+    [key, parse(item, `${path}.${key}`)] as const
+  ));
+}
+
+function count(value: unknown, path: string): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value : fail(path, "a non-negative integer");
+}
+
+function gridCoordinate(value: unknown, path: string): number {
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : fail(path, "an integer grid coordinate");
+}
+
+function blueprintPosition(value: unknown, path: string) {
+  return parseCoordinates(object(value, path), path, gridCoordinate);
+}
+
+function blueprintBounds(value: unknown, path: string) {
+  const entry = object(value, path);
+  const min = blueprintPosition(entry.min, `${path}.min`);
+  const max = blueprintPosition(entry.max, `${path}.max`);
+  if (min.x > max.x || min.y > max.y || min.z > max.z) fail(path, "ordered bounds");
+  return { min, max };
+}
+
+export function parseBlueprintMetadata(entry: Record<string, unknown>, path: string) {
+  return {
+    blueprintId: text(entry.blueprintId, `${path}.blueprintId`),
+    title: text(entry.title, `${path}.title`),
+    bounds: blueprintBounds(entry.bounds, `${path}.bounds`),
+    note: optionalText(entry.note, `${path}.note`),
+    statusReason: optionalText(entry.statusReason, `${path}.statusReason`),
+    currentPhaseId: optionalText(entry.currentPhaseId, `${path}.currentPhaseId`),
+    status: optional(entry.status, `${path}.status`, (v, p) => oneOf(v, p, ["planned", "in_progress", "paused", "completed", "abandoned"] as const)),
+    revision: optional(entry.revision, `${path}.revision`, count),
+  };
+}
+
+export function parseBlueprintBlock(entry: Record<string, unknown>, path: string) {
+  return {
+    expect: text(entry.expect, `${path}.expect`),
+    ...(entry.properties === undefined ? {} : {
+      properties: dictionary(entry.properties, `${path}.properties`, (v, p) =>
+        typeof v === "boolean" || typeof v === "string" ? v : number(v, p)),
+    }),
+  };
+}
+
+export function parseBlueprintCell(value: unknown, path: string): BlueprintCellView {
+  const entry = object(value, path);
+  return { ...parseCoordinates(entry, path, gridCoordinate), ...parseBlueprintBlock(entry, path) };
+}
+
+function blueprintRoute(value: unknown, path: string): BlueprintRouteView {
+  const route = object(value, path);
+  return {
+    prerequisites: optionalStringArray(route.prerequisites, `${path}.prerequisites`),
+    warnings: optionalStringArray(route.warnings, `${path}.warnings`),
+    designedBy: optionalText(route.designedBy, `${path}.designedBy`),
+    phases: parseArray(route.phases, `${path}.phases`, (item, p) => {
+      const phase = object(item, p);
+      return {
+        phaseId: text(phase.phaseId, `${p}.phaseId`),
+        title: text(phase.title, `${p}.title`),
+        goal: optionalText(phase.goal, `${p}.goal`),
+        note: optionalText(phase.note, `${p}.note`),
+        dependsOn: optionalStringArray(phase.dependsOn, `${p}.dependsOn`),
+        suggestedVantage: optional(phase.suggestedVantage, `${p}.suggestedVantage`, blueprintPosition),
+        cells: parseArray(phase.cells, `${p}.cells`, blueprintPosition),
+      };
+    }),
+  };
+}
+
+function blueprintCounts(entry: Record<string, unknown>, p: string) {
+  return {
+    totalCells: count(entry.totalCells, `${p}.totalCells`),
+    matchedCells: count(entry.matchedCells, `${p}.matchedCells`),
+    missingCells: count(entry.missingCells, `${p}.missingCells`),
+    misplacedCells: count(entry.misplacedCells, `${p}.misplacedCells`),
+    unobservedCells: count(entry.unobservedCells, `${p}.unobservedCells`),
+  };
+}
+
+function blueprintProgress<S extends string>(value: unknown, path: string, extraPhaseStatuses: readonly S[]) {
   const entry = object(value, path);
   return {
-    x: number(entry["x"], `${path}.x`),
-    y: number(entry["y"], `${path}.y`),
-    z: number(entry["z"], `${path}.z`),
+    ...blueprintCounts(entry, path),
+    blueprintId: text(entry.blueprintId, `${path}.blueprintId`),
+    revision: count(entry.revision, `${path}.revision`),
+    status: text(entry.status, `${path}.status`),
+    statusReason: optionalText(entry.statusReason, `${path}.statusReason`),
+    updatedAt: number(entry.updatedAt, `${path}.updatedAt`),
+    currentPhaseId: optionalText(entry.currentPhaseId, `${path}.currentPhaseId`),
+    lastReconciledAt: optional(entry.lastReconciledAt, `${path}.lastReconciledAt`, number),
+    phases: optional(entry.phases, `${path}.phases`, (v, p) => parseArray(v, p, (item, key) => {
+      const phase = object(item, key);
+      return {
+        phaseId: text(phase.phaseId, `${key}.phaseId`),
+        title: text(phase.title, `${key}.title`),
+        status: oneOf(phase.status, `${key}.status`, ["pending", "in_progress", "completed", ...extraPhaseStatuses] as const),
+        total: count(phase.total, `${key}.total`),
+        matched: count(phase.matched, `${key}.matched`),
+        missing: count(phase.missing, `${key}.missing`),
+        misplaced: count(phase.misplaced, `${key}.misplaced`),
+        unobserved: count(phase.unobserved, `${key}.unobserved`),
+      };
+    })),
+    materialProgress: optional(entry.materialProgress, `${path}.materialProgress`, (v, p) => dictionary(v, p, (item, key) => {
+      const material = object(item, key);
+      return {
+        total: count(material.total, `${key}.total`),
+        matched: count(material.matched, `${key}.matched`),
+        remaining: count(material.remaining, `${key}.remaining`),
+      };
+    })),
+    observedCellStatuses: optional(entry.observedCellStatuses, `${path}.observedCellStatuses`, (v, p) => dictionary(v, p,
+      (status, key) => oneOf(status, key, ["matched", "missing", "misplaced", "unobserved"] as const))),
+  };
+}
+
+export function parseBlueprintAnnotations<S extends string = never>(entry: Record<string, unknown>, path: string, extraPhaseStatuses: readonly S[] = []) {
+  return {
+    route: optional(entry.route, `${path}.route`, blueprintRoute),
+    progress: optional(entry.progress, `${path}.progress`, (v, p) => blueprintProgress(v, p, extraPhaseStatuses)),
+  };
+}
+
+function blueprintSummary(entry: Record<string, unknown>, path: string): BlueprintSummaryItemView {
+  const meta = parseBlueprintMetadata(entry, path);
+  return {
+    ...meta,
+    ...blueprintCounts(entry, path),
+    revision: meta.revision ?? fail(`${path}.revision`, "present"),
+    status: meta.status ?? fail(`${path}.status`, "present"),
+    solidCount: count(entry.solidCount, `${path}.solidCount`),
+    emptyCount: count(entry.emptyCount, `${path}.emptyCount`),
+    countsByExpect: dictionary(entry.countsByExpect, `${path}.countsByExpect`, count),
+    hasRoute: boolean(entry.hasRoute, `${path}.hasRoute`),
+    phaseCount: count(entry.phaseCount, `${path}.phaseCount`),
+    designedBy: optionalText(entry.designedBy, `${path}.designedBy`),
+    updatedAt: number(entry.updatedAt, `${path}.updatedAt`),
+  };
+}
+
+function blueprintJob(value: unknown, path: string): BlueprintDesignJobView {
+  const entry = object(value, path);
+  return {
+    jobId: text(entry.jobId, `${path}.jobId`),
+    blueprintId: text(entry.blueprintId, `${path}.blueprintId`),
+    intent: text(entry.intent, `${path}.intent`),
+    siteBounds: blueprintBounds(entry.siteBounds, `${path}.siteBounds`),
+    status: oneOf(entry.status, `${path}.status`, ["running", "completed", "failed", "disconnected", "cancelled", "unknown"]),
+    stage: oneOf(entry.stage, `${path}.stage`, ["reading_site", "generating", "validating", "repairing", "persisting", "finished"]),
+    attemptsUsed: count(entry.attemptsUsed, `${path}.attemptsUsed`),
+    startedAt: number(entry.startedAt, `${path}.startedAt`),
+    updatedAt: number(entry.updatedAt, `${path}.updatedAt`),
+    endedAt: optional(entry.endedAt, `${path}.endedAt`, number),
+    blueprintRevision: optional(entry.blueprintRevision, `${path}.blueprintRevision`, count),
+    errorCode: optionalText(entry.errorCode, `${path}.errorCode`),
+    errorMessage: optionalText(entry.errorMessage, `${path}.errorMessage`),
+    errors: optionalStringArray(entry.errors, `${path}.errors`),
+    warnings: optionalStringArray(entry.warnings, `${path}.warnings`),
+    disconnected: optional(entry.disconnected, `${path}.disconnected`, boolean),
+    recoveryNote: optionalText(entry.recoveryNote, `${path}.recoveryNote`),
+  };
+}
+
+function blueprintSession(entry: Record<string, unknown>) {
+  return {
+    sessionKey: text(entry.sessionKey, "sessionKey"),
+    profileId: text(entry.profileId, "profileId"),
+    partition: text(entry.partition, "partition"),
+  };
+}
+
+export function parseSessionBlueprintsList(value: unknown): SessionBlueprintsListView {
+  const entry = object(value, "sessionBlueprints");
+  return {
+    ...blueprintSession(entry),
+    blueprints: parseArray(entry.blueprints, "blueprints", (item, path) => blueprintSummary(object(item, path), path)),
+    designJobs: parseArray(entry.designJobs, "designJobs", blueprintJob),
+  };
+}
+
+export function parseSessionBlueprintDetail(value: unknown): SessionBlueprintDetailView {
+  const entry = object(value, "sessionBlueprint");
+  const plan = object(entry.blueprint, "blueprint");
+  return {
+    ...blueprintSession(entry),
+    blueprint: {
+      ...blueprintSummary(plan, "blueprint"),
+      cells: parseArray(plan.cells, "blueprint.cells", parseBlueprintCell),
+      ...parseBlueprintAnnotations(plan, "blueprint"),
+    },
+  };
+}
+
+function parseVoxelVec3(value: unknown, path: string): VoxelVec3View {
+  return parseCoordinates(object(value, path), path, number);
+}
+
+function parseCoordinates(entry: Record<string, unknown>, path: string, parse: typeof number) {
+  return {
+    x: parse(entry["x"], `${path}.x`),
+    y: parse(entry["y"], `${path}.y`),
+    z: parse(entry["z"], `${path}.z`),
   };
 }
 

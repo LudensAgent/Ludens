@@ -38,6 +38,12 @@ describe("resolveView", () => {
     { name: "voxel atlas rejects extra segment", hash: "#/voxel-atlas/alpha", view: { page: "missing" } },
     { name: "voxel atlas rejects slash in session", hash: "#/voxel-atlas?session=a%2Fb", view: { page: "missing" } },
     { name: "voxel atlas rejects blank session", hash: "#/voxel-atlas?session=%20", view: { page: "missing" } },
+    { name: "blueprint studio", hash: "#/blueprints", view: { page: "blueprints" } },
+    { name: "blueprint session", hash: "#/blueprints?session=alpha", view: { page: "blueprints", sessionKey: "alpha" } },
+    { name: "encoded blueprint id", hash: "#/blueprints?session=a%20b&id=arch%2050%25", view: { page: "blueprints", sessionKey: "a b", blueprintId: "arch 50%" } },
+    ...["/alpha", "?id=orphan", "?session=a%2Fb", "?session=%20", "?session=a&id=x%5Cy", "?session=a&id=%2F", "?session=a&id=%20"].map((suffix) => ({
+      name: `invalid blueprint route ${suffix}`, hash: `#/blueprints${suffix}`, view: { page: "missing" } as const,
+    })),
     { name: "encoded id", hash: "#/profiles/a%20b", view: { page: "profiles", id: "a b" } },
     { name: "login", hash: "#/login", view: { page: "login" } },
     {

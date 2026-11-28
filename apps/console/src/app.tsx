@@ -23,6 +23,7 @@ import {
 import { t, type MessageKey } from "@ludens/console/i18n";
 import {
   IconActivity,
+  IconBlueprint,
   IconChevronRight,
   IconCpu,
   IconCube,
@@ -44,6 +45,7 @@ import { LoginPage } from "@ludens/console/pages/login";
 import { OverviewPage } from "@ludens/console/pages/overview";
 import { NewSessionPage, SessionPage, SessionsPage } from "@ludens/console/pages/sessions";
 import { VoxelAtlasPage } from "@ludens/console/pages/voxel-atlas";
+import { BlueprintsPage } from "@ludens/console/pages/blueprints";
 import { resolveView, type View } from "@ludens/console/routing";
 import { createStreamStore, type StreamStatus, type StreamStore } from "@ludens/console/stream/store";
 import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
@@ -63,6 +65,7 @@ const menu: readonly NavItem[] = [
   { page: "overview", labelKey: "nav.overview", group: "observe", Icon: IconDashboard },
   { page: "sessions", labelKey: "nav.sessions", group: "observe", Icon: IconActivity },
   { page: "voxel-atlas", labelKey: "nav.voxelAtlas", group: "tools", Icon: IconCube },
+  { page: "blueprints", labelKey: "nav.blueprints", group: "tools", Icon: IconBlueprint },
   { page: "adapters", labelKey: "nav.adapters", group: "configure", Icon: IconPuzzle },
   { page: "models", labelKey: "nav.models", group: "configure", Icon: IconCpu },
   { page: "profiles", labelKey: "nav.profiles", group: "configure", Icon: IconUserCog },
@@ -220,13 +223,17 @@ function breadcrumbTrail(view: View): readonly { readonly label: string; readonl
     case "audit":
       return [{ label: t("nav.audit") }];
     case "voxel-atlas":
+    case "blueprints": {
+      const label = t(view.page === "blueprints" ? "nav.blueprints" : "nav.voxelAtlas");
       return view.sessionKey === undefined
-        ? [{ label: t("nav.group.tools") }, { label: t("nav.voxelAtlas") }]
+        ? [{ label: t("nav.group.tools") }, { label }]
         : [
             { label: t("nav.group.tools") },
-            { label: t("nav.voxelAtlas"), href: "#/voxel-atlas" },
+            { label, href: `#/${view.page}` },
             { label: view.sessionKey },
+            ...(view.page === "blueprints" && view.blueprintId ? [{ label: view.blueprintId }] : []),
           ];
+    }
     default:
       return [{ label: t("notFound.title") }];
   }
@@ -244,6 +251,8 @@ function signedInContent(view: View) {
           : <SessionsPage />;
     case "voxel-atlas":
       return <VoxelAtlasPage sessionKey={view.sessionKey} />;
+    case "blueprints":
+      return <BlueprintsPage sessionKey={view.sessionKey} blueprintId={view.blueprintId} />;
     case "adapters":
       return <AdaptersPage packageId={view.id} />;
     case "models":
@@ -389,6 +398,7 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
       view.page === "profiles" ||
       view.page === "audit" ||
       view.page === "voxel-atlas" ||
+      view.page === "blueprints" ||
       view.page === "missing"
     ) {
       setStreamSessionState(null);
@@ -582,7 +592,7 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
             <main className={styles.view} aria-label={label ?? t("nav.content")}>
               <div
                 className={
-                  view.page === "voxel-atlas" ? styles.contentFull : styles.content
+                  view.page === "voxel-atlas" || view.page === "blueprints" ? styles.contentFull : styles.content
                 }
               >
                 {signedInContent(view)}

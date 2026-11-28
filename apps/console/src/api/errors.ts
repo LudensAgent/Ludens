@@ -31,6 +31,7 @@ const CODE_MESSAGES: Readonly<Record<string, MessageKey>> = {
   idempotency_in_progress: "error.idempotency_in_progress",
   too_many_streams: "error.too_many_streams",
   voxel_map_not_found: "error.voxel_map_not_found",
+  blueprint_not_found: "error.blueprint_not_found",
   voxel_map_capacity: "error.voxel_map_capacity",
   voxel_map_unsupported: "error.voxel_map_unsupported",
   internal_error: "error.internal_error",
