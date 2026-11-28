@@ -2331,7 +2331,7 @@ export async function createSessionRuntime(
             id: "session.in-flight-execution",
             kind: "observation",
             source: "execution",
-            summary: `Execution ${inFlight.executionId} (${inFlight.skillLabel}) is running. skill__execute is busy until completion. You can end the turn for automatic notification.${hasQueueNext ? " skill__queue_next can stage a follow-up." : ""}`,
+            summary: `Execution ${inFlight.executionId} (${inFlight.skillLabel}) is running. Mutating skill__execute and skill__sequence calls are busy until completion. Read-only Skills remain available. You can end the turn for automatic notification.${hasQueueNext ? " skill__queue_next can stage a follow-up." : ""}`,
             createdAt: clock(),
           });
         }

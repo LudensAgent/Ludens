@@ -2875,6 +2875,49 @@ test("skill__execute rejects concurrent launches when getActiveExecution reports
   }
 });
 
+test("same-turn read-only Skill calls run concurrently even with an active execution", async () => {
+  for (const [label, active] of [
+    ["idle", null],
+    ["mutating execution in flight", { executionId: "exec_active", label: "update" }],
+  ] as const) {
+    let finishReads!: () => void;
+    const pendingReads = new Promise<void>((resolve) => {
+      finishReads = resolve;
+    });
+    const value = fixture({
+      bindingReadOnly: true,
+      getActiveExecution: () => active,
+      invoke: async (request) => {
+        await pendingReads;
+        return completedResult(request);
+      },
+    });
+    try {
+      const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
+      const calls = await Promise.all(
+        ["read-1", "read-2"].map((toolCallId) =>
+          execute.handler(
+            { skill: REF, inputs: { target: "tree" } },
+            { ...context(), toolCallId },
+          ),
+        ),
+      );
+      const ids = calls.map((call) => {
+        assert.equal(call.status, "running", `${label}: ${call.content}`);
+        assert.ok(call.externalExecutionId, label);
+        return call.externalExecutionId;
+      });
+      assert.equal(new Set(ids).size, 2, label);
+      finishReads();
+      await Promise.all(ids.map((id) => waitForStatus(value, id, "completed")));
+      assert.equal(value.invocations.length, 2, label);
+    } finally {
+      finishReads();
+      await value.execution.shutdown();
+    }
+  }
+});
+
 test("read-only base Skills bypass in-flight busy gates while mutating or mixed descriptions remain blocked", async () => {
   const cases = [
     {
