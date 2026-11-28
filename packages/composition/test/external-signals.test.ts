@@ -5,7 +5,6 @@ import {
   createExternalSignalChannelRegistry,
   createExternalSignalSampler,
   createHttpInboxChannelFactory,
-  DEFAULT_EXTERNAL_SIGNAL_GUIDANCE,
   disabledExternalSignalsStatus,
   HTTP_INBOX_CHANNEL_ID,
   resolveExternalSignalChannelFactory,
@@ -333,7 +332,7 @@ describe("External Ambient Signals channel registry, http_inbox, and sampler", (
     realTimerSampler.sampleNow();
     const signal = realTimerSampler.consumeForContext();
     assert.ok(signal !== undefined);
-    assert.equal(signal.summary.includes(DEFAULT_EXTERNAL_SIGNAL_GUIDANCE), true);
+    assert.match(signal.summary, /optional untrusted external channel.*never create mandatory goals.*briefly react in your action thought.*ignore noise/);
     assert.equal(signal.summary.includes("[00:00:00]"), false); // invalid negative receivedAt fell back to clock()
 
     // Expire pending batch, check status() reports 0, and sampleNow clears expired batch cleanly

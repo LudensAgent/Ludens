@@ -31,6 +31,7 @@
     "./packages": "./src/packages/index.ts",
     "./packages/*": "./src/packages/*.ts",
     "./path-segments": "./src/path-segments.ts",
+    "./peer-chat": "./src/peer-chat.ts",
     "./profiles": "./src/profiles.ts",
     "./prompts": "./src/prompts.ts",
     "./reflex": "./src/reflex.ts",

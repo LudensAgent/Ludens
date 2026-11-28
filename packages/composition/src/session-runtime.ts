@@ -2483,7 +2483,7 @@ export async function createSessionRuntime(
             out.push(focusAlignmentSignal);
           }
         }
-        if (input.readExternalSignals !== undefined) {
+        if (inFlight === undefined && input.readExternalSignals !== undefined) {
           for (const signal of input.readExternalSignals()) {
             out.push(signal);
           }

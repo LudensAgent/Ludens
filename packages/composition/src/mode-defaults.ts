@@ -64,6 +64,12 @@ export function defaultModeForTrigger(
       // The adapter's EventHandling suggestion is the fact source here.
       return undefined;
     case "scheduled":
+      if (trigger.reason === "peer_chat") {
+        return {
+          mode: "fast",
+          reason: "trigger default: peer chat activity",
+        };
+      }
       if (trigger.reason === "agent_wakeup") {
         return trigger.mode === undefined
           ? {
