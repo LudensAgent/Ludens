@@ -8,9 +8,8 @@
  * - tracks every design job in a persistent `BlueprintDesignJobStore` (and
  *   marks interrupted in-flight jobs from prior crashes/disconnects honestly
  *   as `disconnected`),
- * - blocks duplicate launches while a design job is already in flight and
- *   exposes `operation: "status"` / `"list_jobs"` so the Main Mind never
- *   guesses or spams repeat requests,
+ * - runs one background design at a time, independently of the caller's turn,
+ *   with status, listing, explicit cancellation and a worker deadline,
  * - records exact stage, exception, disconnect, cancellation, and validation
  *   facts on failure,
  * - persists validated L5 blueprints and resumable construction routes into
@@ -59,7 +58,8 @@ import type {
 
 const MAX_DESIGN_SITE_VOLUME = 32_768;
 const MAX_DESIGN_SUBAGENT_ATTEMPTS = 2;
-export const DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS = 12_288;
+export const DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS = 16_384;
+export const DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS = 180_000;
 const MAX_STORED_DESIGN_JOBS = 32;
 const MAX_DESIGN_REGIONS = 64;
 
@@ -485,9 +485,29 @@ export interface BlueprintDesignToolOptions {
   ) => Promise<readonly SpatialBlueprintObservedCell[]>;
   readonly sessionId?: string;
   readonly maxResponseBytes?: number;
+  /** Worker deadline in milliseconds, independent of the calling turn. Defaults to 180,000 with a minimum of 100. */
+  readonly maxDurationMs?: number;
   readonly clock?: () => number;
   readonly onChanged?: (records: readonly SpatialBlueprintRecord[]) => void;
   readonly onJobChanged?: (jobs: readonly BlueprintDesignJobRecord[]) => void;
+  /** Receives a persisted terminal job and its blueprint on success. Shutdown suppresses delivery. */
+  readonly onJobCompleted?: (record: BlueprintDesignJobRecord, blueprint?: SpatialBlueprintRecord) => void;
+}
+
+export interface BlueprintDesignSubagentHandle {
+  readonly tool: RegisteredTool;
+  /** Mark interrupted jobs from a prior runtime as disconnected and return the current records. */
+  reconcileDisconnected(): Promise<readonly BlueprintDesignJobRecord[]>;
+  readActiveCount(): number;
+  /** Stop accepting work, abort the current worker, and wait for its final writes. */
+  dispose(): Promise<void>;
+}
+
+interface ActiveDesignJob {
+  readonly controller: AbortController;
+  readonly worker: Promise<void>;
+  record: BlueprintDesignJobRecord;
+  cancelledByAgent: boolean;
 }
 
 class DesignInputError extends Error {
@@ -608,19 +628,33 @@ const DISCONNECT_PATTERN =
 
 function classifySubagentError(
   error: unknown,
-  signalAborted: boolean
+  interruption: { disposed: boolean; cancelledByAgent: boolean; timedOut: boolean; maxDurationMs: number }
 ): {
   readonly status: "cancelled" | "disconnected" | "failed";
   readonly errorCode: string;
   readonly message: string;
   readonly disconnected: boolean;
 } {
+  if (interruption.disposed) {
+    return {
+      status: "disconnected", errorCode: "runtime_disconnected", disconnected: true,
+      message: "Runtime disconnected while the blueprint design job was running",
+    };
+  }
+  if (interruption.cancelledByAgent) {
+    return {
+      status: "cancelled", errorCode: "cancelled", disconnected: false,
+      message: "Blueprint design job cancelled by agent",
+    };
+  }
+  if (interruption.timedOut) {
+    return {
+      status: "failed", errorCode: "design_timeout", disconnected: false,
+      message: `Blueprint design exceeded its ${interruption.maxDurationMs}ms timeout`,
+    };
+  }
   const message = errorMessage(error);
-  if (
-    signalAborted ||
-    (isRecord(error) &&
-      (error.name === "AbortError" || error.code === "cancelled"))
-  ) {
+  if (isRecord(error) && (error.name === "AbortError" || error.code === "cancelled")) {
     return {
       status: "cancelled",
       errorCode: "cancelled",
@@ -908,6 +942,7 @@ function buildDesignSystemPrompt(
 ): string {
   const generic = [
     "You are an isolated L5 Spatial Blueprint Architect subagent.",
+    "Keep internal reasoning brief. Plan with box regions[] bounds and emit the compact JSON object promptly.",
     "Design a structurally complete 3D integer-cell layout within siteBounds. Match the footprint, height, functional spaces and multi-material composition requested in Design intent. Size each space for its intended use and assign available materials to their roles within the Agent's constraints.",
     "You cannot execute game actions, mutate the world, or alter the Agent's goal.",
     "Rely on observed terrain and the top-surface heightmap. Flag assumptions about unobserved terrain in route.warnings.",
@@ -971,7 +1006,7 @@ const BLUEPRINT_DESIGN_PARAMETERS: Record<string, unknown> = {
   properties: {
     operation: {
       type: "string",
-      enum: ["design", "status", "list_jobs"],
+      enum: ["design", "status", "list_jobs", "cancel"],
     },
     jobId: {
       type: "string",
@@ -1082,38 +1117,67 @@ export function formatBlueprintDesignJobsTail(
   return lines.join("\n");
 }
 
-export function createBlueprintDesignTool(
+/** Stop waiting even when a model or observation provider ignores its signal. */
+async function readUntilAborted<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  let onAbort!: () => void;
+  const interrupted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([interrupted, read()]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+export function createBlueprintDesignSubagent(
   options: BlueprintDesignToolOptions
-): RegisteredTool {
+): BlueprintDesignSubagentHandle {
   const maxResponseBytes = assertResponseLimit(
     options.maxResponseBytes ?? L5_TOOL_DEFAULT_MAX_RESPONSE_BYTES
   );
   const clock = options.clock ?? Date.now;
+  const maxDurationMs = Math.max(100, Math.floor(options.maxDurationMs ?? DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS));
   const boundSessionId = options.sessionId;
   const systemPrompt = buildDesignSystemPrompt(options.domainSpec);
   const jobStore = options.jobStore ?? createInMemoryBlueprintDesignJobStore();
-  // Live in-memory set of jobs actually running inside THIS runtime instance.
-  // Any persisted job marked "running" that is NOT in this map came from a
-  // prior crashed/disconnected process and is reconciled honestly to "disconnected".
-  const liveJobs = new Map<string, BlueprintDesignJobRecord>();
-  let reconciledBoot = false;
+  const blueprintLimitMessage = `blueprint limit (${MAX_SPATIAL_BLUEPRINTS}) reached; delete an unused blueprint first`;
+  const activeControllers = new Map<string, ActiveDesignJob>();
+  const activeWorkers = new Set<Promise<void>>();
+  let disposed = false;
+  let persistenceLock = Promise.resolve();
 
-  const notifyJobs = async (): Promise<void> => {
-    if (options.onJobChanged !== undefined) {
-      options.onJobChanged(await jobStore.list());
+  const withJobLock = <T>(work: () => Promise<T>): Promise<T> => {
+    const next = persistenceLock.then(work);
+    persistenceLock = next.then(() => undefined, () => undefined);
+    return next;
+  };
+
+  const notifyObserver = (notify: () => void) => {
+    try {
+      void Promise.resolve(notify()).catch(() => undefined);
+    } catch {
+      // Observer failures cannot change a persisted result or block another job operation.
     }
   };
 
-  const persistJob = async (
-    record: BlueprintDesignJobRecord
+  const saveJobUnlocked = async (
+    record: BlueprintDesignJobRecord,
+    blueprint?: SpatialBlueprintRecord
   ): Promise<BlueprintDesignJobRecord> => {
-    if (record.status === "running") {
-      liveJobs.set(record.jobId, record);
-    } else {
-      liveJobs.delete(record.jobId);
-    }
     await jobStore.save(record);
-    await notifyJobs();
+    const active = activeControllers.get(record.jobId);
+    if (active !== undefined) active.record = record;
+    if (record.status !== "running") activeControllers.delete(record.jobId);
+    if (options.onJobChanged !== undefined) {
+      const jobs = await jobStore.list().catch(() => undefined);
+      if (jobs !== undefined) notifyObserver(() => options.onJobChanged?.(jobs));
+    }
+    if (record.status !== "running" && !disposed) {
+      notifyObserver(() => options.onJobCompleted?.(record, blueprint));
+    }
     return record;
   };
 
@@ -1121,13 +1185,10 @@ export function createBlueprintDesignTool(
     readonly BlueprintDesignJobRecord[]
   > => {
     const jobs = await jobStore.list();
-    if (reconciledBoot) return jobs;
-    reconciledBoot = true;
-    let mutated = false;
     const now = clock();
     const out: BlueprintDesignJobRecord[] = [];
     for (const job of jobs) {
-      if (job.status === "running" && !liveJobs.has(job.jobId)) {
+      if (job.status === "running" && !activeControllers.has(job.jobId)) {
         const recovered: BlueprintDesignJobRecord = {
           ...job,
           status: "disconnected",
@@ -1135,19 +1196,14 @@ export function createBlueprintDesignTool(
           errorCode: "runtime_disconnected",
           errorMessage: `Runtime ended or disconnected while blueprint design subagent was in stage "${job.stage}"`,
           recoveryNote:
-            "No blueprint was silently saved from the interrupted run. Inspect status or invoke blueprint__design again explicitly.",
+            "Inspect the stored blueprint and its revision to determine whether the interrupted worker saved a design.",
           updatedAt: now,
           endedAt: now,
         };
-        await jobStore.save(recovered);
-        out.push(recovered);
-        mutated = true;
+        out.push(await saveJobUnlocked(recovered));
       } else {
         out.push(job);
       }
-    }
-    if (mutated) {
-      await notifyJobs();
     }
     return out;
   };
@@ -1172,12 +1228,20 @@ export function createBlueprintDesignTool(
     ...(job.recoveryNote === undefined ? {} : { recoveryNote: job.recoveryNote }),
   });
 
-  return {
+  const jobResponse = (operation: "status" | "cancel", job: BlueprintDesignJobRecord, cancelled?: boolean) =>
+    boundedResponse(
+      BLUEPRINT_TOOL_NAMES.design,
+      { operation, job: summarizeJob(job), ...(cancelled === undefined ? {} : { cancelled }) },
+      maxResponseBytes,
+      { operation, jobId: job.jobId, jobStatus: job.status, blueprintId: job.blueprintId }
+    );
+
+  const tool: RegisteredTool = {
     name: BLUEPRINT_TOOL_NAMES.design,
     description:
-      `design (default) needs blueprintId, intent, siteBounds (volume <=${MAX_DESIGN_SITE_VOLUME}). ` +
-      `In one synchronous call an isolated architect subagent validates/saves multi-material 3D blueprints (<=${MAX_LARGE_BLUEPRINT_CELLS} cells, optional properties) and ordered resumable route.phases using observed terrain, adapter rules, availableMaterials, constraints and actorPosition. ` +
-      "For shelters/buildings, irrigated/terraced plots, enclosures or site leveling. On disconnect read status (jobId/blueprintId/latest) or list_jobs.",
+      `design (default) starts an asynchronous background architect subagent without blocking gameplay. Requires blueprintId, intent and siteBounds (volume <=${MAX_DESIGN_SITE_VOLUME}). ` +
+      `Validates and saves multi-material 3D blueprints (<=${MAX_LARGE_BLUEPRINT_CELLS} cells, optional properties) and ordered resumable route.phases. ` +
+      "Use status, list_jobs or cancel to inspect or stop background jobs.",
     parameters: BLUEPRINT_DESIGN_PARAMETERS,
     category: "cognition",
     executionMode: "immediate",
@@ -1185,7 +1249,7 @@ export function createBlueprintDesignTool(
     availability: "available",
     version: "1.1.0",
     permissions: [],
-    timeoutMs: 60_000,
+    timeoutMs: 30_000,
     handler: async (
       args: Record<string, unknown>,
       context: ToolCallContext
@@ -1215,613 +1279,13 @@ export function createBlueprintDesignTool(
         };
       }
       try {
-        const allJobs = await reconcileOrphanedRunningJobs();
-        const operation =
-          args.operation === undefined ? "design" : args.operation;
-
-        if (operation === "list_jobs") {
-          return boundedResponse(
-            BLUEPRINT_TOOL_NAMES.design,
-            {
-              operation: "list_jobs",
-              activeCount: liveJobs.size,
-              jobs: allJobs.slice(0, 16).map(summarizeJob),
-            },
-            maxResponseBytes,
-            { operation: "list_jobs", jobCount: allJobs.length, activeCount: liveJobs.size }
-          );
+        const result = await withJobLock(() => handleOperation(args));
+        if ("worker" in result) {
+          // The worker needs the persistence lock to record its terminal state.
+          await result.worker;
+          return jobResponse("cancel", result.record, result.record.status === "cancelled");
         }
-
-        if (operation === "status") {
-          const requestedJobId =
-            args.jobId === undefined
-              ? undefined
-              : readString(args.jobId, "jobId", 120);
-          const requestedBlueprintId =
-            args.blueprintId === undefined
-              ? undefined
-              : readString(args.blueprintId, "blueprintId", 80);
-          let found: BlueprintDesignJobRecord | undefined;
-          if (requestedJobId !== undefined) {
-            found =
-              liveJobs.get(requestedJobId) ??
-              (await jobStore.get(requestedJobId)) ??
-              undefined;
-          } else if (requestedBlueprintId !== undefined) {
-            found = allJobs.find(
-              (job) => job.blueprintId === requestedBlueprintId
-            );
-          } else {
-            found = allJobs[0];
-          }
-          if (found === undefined) {
-            return {
-              status: "failed",
-              content: boundedMessage(
-                requestedJobId !== undefined
-                  ? `blueprint design job ${requestedJobId} not found`
-                  : requestedBlueprintId !== undefined
-                    ? `no blueprint design job recorded for blueprint ${requestedBlueprintId}`
-                    : "no blueprint design jobs recorded yet"
-              ),
-              metadata: {
-                toolName: BLUEPRINT_TOOL_NAMES.design,
-                errorCode: "not_found",
-              },
-            };
-          }
-          return boundedResponse(
-            BLUEPRINT_TOOL_NAMES.design,
-            {
-              operation: "status",
-              job: summarizeJob(found),
-            },
-            maxResponseBytes,
-            {
-              operation: "status",
-              jobId: found.jobId,
-              jobStatus: found.status,
-              blueprintId: found.blueprintId,
-            }
-          );
-        }
-
-        if (operation !== "design") {
-          throw new DesignInputError(
-            `unsupported blueprint__design operation: ${String(operation)}`
-          );
-        }
-
-        const blueprintId = readString(args.blueprintId, "blueprintId", 80);
-        const intent = readString(args.intent, "intent", 1_000);
-        const siteBounds = readSiteBounds(args.siteBounds);
-        const availableMaterials = readOptionalStringArray(
-          args.availableMaterials,
-          "availableMaterials",
-          32,
-          80
-        );
-        const constraints = readOptionalStringArray(
-          args.constraints,
-          "constraints",
-          16,
-          240
-        );
-        const actorPosition = readOptionalFiniteCoord(
-          args.actorPosition,
-          "actorPosition"
-        );
-
-        // Guard against duplicate concurrent subagent launches.
-        const runningSameOrAny =
-          [...liveJobs.values()].find((j) => j.blueprintId === blueprintId) ??
-          [...liveJobs.values()][0];
-        if (runningSameOrAny !== undefined) {
-          const busyPayload = JSON.stringify({
-            designed: false,
-            errorCode: "design_already_running",
-            activeJob: summarizeJob(runningSameOrAny),
-            note: `A blueprint design subagent (${runningSameOrAny.jobId} for "${runningSameOrAny.blueprintId}") is already running in stage "${runningSameOrAny.stage}". Do not submit duplicate requests; query blueprint__design(operation:"status", jobId:"${runningSameOrAny.jobId}") instead.`,
-          });
-          return {
-            status: "failed",
-            content:
-              Buffer.byteLength(busyPayload, "utf8") <= maxResponseBytes
-                ? busyPayload
-                : boundedMessage(
-                    `Blueprint design job ${runningSameOrAny.jobId} is already running`
-                  ),
-            metadata: {
-              toolName: BLUEPRINT_TOOL_NAMES.design,
-              errorCode: "design_already_running",
-              jobId: runningSameOrAny.jobId,
-            },
-          };
-        }
-
-        const existing = await options.store.get(blueprintId);
-        if (existing === null) {
-          const all = await options.store.list();
-          if (all.length >= MAX_SPATIAL_BLUEPRINTS) {
-            return {
-              status: "failed",
-              content: boundedMessage(
-                `blueprint limit (${MAX_SPATIAL_BLUEPRINTS}) reached; delete an unused blueprint first`
-              ),
-              metadata: {
-                toolName: BLUEPRINT_TOOL_NAMES.design,
-                errorCode: "limit_reached",
-              },
-            };
-          }
-        }
-
-        const jobId = `bpd_${randomUUID()}`;
-        const startedAt = clock();
-        let currentJob: BlueprintDesignJobRecord = await persistJob({
-          jobId,
-          blueprintId,
-          intent,
-          siteBounds,
-          status: "running",
-          stage: "reading_site",
-          attemptsUsed: 0,
-          startedAt,
-          updatedAt: startedAt,
-        });
-
-        try {
-          const observedCells =
-            options.readObservedRegion !== undefined
-              ? await options.readObservedRegion(siteBounds, context.signal)
-              : [];
-          const siteSummary = summarizeObservedSiteForDesign(
-            siteBounds,
-            observedCells
-          );
-
-          const briefLines: string[] = [
-            `Blueprint ID: ${blueprintId}`,
-            `Design intent: ${intent}`,
-            `Site bounds: min=(${siteBounds.min.x},${siteBounds.min.y},${siteBounds.min.z}) max=(${siteBounds.max.x},${siteBounds.max.y},${siteBounds.max.z})`,
-            ...(actorPosition === undefined
-              ? []
-              : [
-                  `Actor position: (${actorPosition.x.toFixed(1)},${actorPosition.y.toFixed(1)},${actorPosition.z.toFixed(1)})`,
-                ]),
-            ...(availableMaterials === undefined || availableMaterials.length === 0
-              ? []
-              : [`Available materials/tools: ${availableMaterials.join(", ")}`]),
-            ...(constraints === undefined || constraints.length === 0
-              ? []
-              : [
-                  "Agent constraints:",
-                  ...constraints.map((item) => `- ${item}`),
-                ]),
-            "",
-            "Observed site terrain (facts only; unobserved cells are unknown):",
-            siteSummary,
-          ];
-
-          const messages: Array<{
-            id: string;
-            role: "system" | "user" | "assistant";
-            content: string;
-            createdAt: number;
-          }> = [
-            {
-              id: `bpd_sys_${randomUUID()}`,
-              role: "system",
-              content: systemPrompt,
-              createdAt: clock(),
-            },
-            {
-              id: `bpd_usr_${randomUUID()}`,
-              role: "user",
-              content: briefLines.join("\n"),
-              createdAt: clock(),
-            },
-          ];
-
-          let accepted: ParsedSubagentDesign | null = null;
-          let finalWarnings: string[] = [];
-          let lastErrors: string[] = [];
-          let attemptsUsed = 0;
-
-          for (let attempt = 1; attempt <= MAX_DESIGN_SUBAGENT_ATTEMPTS; attempt += 1) {
-            if (context.signal.aborted) {
-              const now = clock();
-              currentJob = await persistJob({
-                ...currentJob,
-                status: "cancelled",
-                attemptsUsed,
-                errorCode: "cancelled",
-                errorMessage: "Blueprint design subagent was cancelled before completion",
-                updatedAt: now,
-                endedAt: now,
-              });
-              return {
-                status: "cancelled",
-                content: JSON.stringify({
-                  designed: false,
-                  jobId,
-                  status: "cancelled",
-                  stage: currentJob.stage,
-                  errorCode: "cancelled",
-                }),
-                metadata: {
-                  toolName: BLUEPRINT_TOOL_NAMES.design,
-                  errorCode: "cancelled",
-                  jobId,
-                },
-              };
-            }
-            attemptsUsed = attempt;
-            currentJob = await persistJob({
-              ...currentJob,
-              stage: attempt === 1 ? "generating" : "repairing",
-              attemptsUsed,
-              updatedAt: clock(),
-            });
-
-            const response = await options.model.generate(
-              {
-                requestId: `bpd_${randomUUID()}`,
-                model: options.modelName,
-                messages: [...messages],
-                tools: [],
-                maxOutputTokens: DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS,
-                ...(options.reasoning === undefined ? {} : { reasoning: options.reasoning }),
-              },
-              context.signal
-            );
-            currentJob = await persistJob({
-              ...currentJob,
-              stage: "validating",
-              attemptsUsed,
-              updatedAt: clock(),
-            });
-
-            const rawOutput = response.content ?? "";
-            if (response.finishReason === "length") {
-              lastErrors = [
-                "output_truncated: subagent hit maxOutputTokens before completing JSON; use compact regions[] + phaseId tags instead of listing every cell individually",
-              ];
-              if (attempt < MAX_DESIGN_SUBAGENT_ATTEMPTS) {
-                messages.push(
-                  {
-                    id: `bpd_asst_${randomUUID()}`,
-                    role: "assistant",
-                    content: rawOutput.slice(0, 2_000),
-                    createdAt: clock(),
-                  },
-                  {
-                    id: `bpd_fix_${randomUUID()}`,
-                    role: "user",
-                    content:
-                      "Your previous response was truncated mid-JSON (finishReason=length). Use compact box `regions[]` with `phaseId` tags and minimal point `cells[]` overrides (do NOT repeat coordinates inside `route.phases[]`), and return ONLY the complete valid JSON object.",
-                    createdAt: clock(),
-                  }
-                );
-              }
-              continue;
-            }
-            let candidate: ParsedSubagentDesign;
-            try {
-              candidate = parseSubagentDesignOutput(rawOutput, siteBounds);
-            } catch (parseError) {
-              const msg = errorMessage(parseError);
-              lastErrors = [`schema_error: ${msg}`];
-              if (attempt < MAX_DESIGN_SUBAGENT_ATTEMPTS) {
-                messages.push(
-                  {
-                    id: `bpd_asst_${randomUUID()}`,
-                    role: "assistant",
-                    content: rawOutput.slice(0, 6_000),
-                    createdAt: clock(),
-                  },
-                  {
-                    id: `bpd_fix_${randomUUID()}`,
-                    role: "user",
-                    content: `Your JSON output failed validation:\n- ${msg}\nReturn ONLY a corrected valid JSON object matching the exact schema and siteBounds.`,
-                    createdAt: clock(),
-                  }
-                );
-              }
-              continue;
-            }
-
-            const domainIssues =
-              options.domainSpec?.validateDesign?.({
-                title: candidate.title,
-                cells: candidate.cells,
-                phases: candidate.route.phases,
-                observedCells,
-              }) ?? [];
-            const blockingErrors = domainIssues.filter(
-              (issue) => issue.severity === "error"
-            );
-            const warnings = domainIssues
-              .filter((issue) => issue.severity === "warning")
-              .map((issue) =>
-                issue.cell === undefined
-                  ? `[${issue.code}] ${issue.message}`
-                  : `[${issue.code}] (${issue.cell.x},${issue.cell.y},${issue.cell.z}): ${issue.message}`
-              );
-
-            if (blockingErrors.length > 0) {
-              lastErrors = blockingErrors.map((issue) =>
-                issue.cell === undefined
-                  ? `[${issue.code}] ${issue.message}`
-                  : `[${issue.code}] (${issue.cell.x},${issue.cell.y},${issue.cell.z}): ${issue.message}`
-              );
-              if (attempt < MAX_DESIGN_SUBAGENT_ATTEMPTS) {
-                messages.push(
-                  {
-                    id: `bpd_asst_${randomUUID()}`,
-                    role: "assistant",
-                    content: rawOutput.slice(0, 6_000),
-                    createdAt: clock(),
-                  },
-                  {
-                    id: `bpd_fix_${randomUUID()}`,
-                    role: "user",
-                    content: [
-                      "Domain feasibility validation rejected this blueprint with the following errors:",
-                      ...lastErrors.map((line) => `- ${line}`),
-                      "Revise the blueprint and route to resolve every error and return ONLY the corrected JSON object.",
-                    ].join("\n"),
-                    createdAt: clock(),
-                  }
-                );
-              }
-              continue;
-            }
-
-            accepted = candidate;
-            finalWarnings = warnings;
-            break;
-          }
-
-          if (accepted === null) {
-            const now = clock();
-            await persistJob({
-              ...currentJob,
-              status: "failed",
-              stage: "validating",
-              attemptsUsed,
-              errorCode: "design_validation_failed",
-              errorMessage: lastErrors[0] ?? "blueprint validation failed",
-              errors: lastErrors,
-              updatedAt: now,
-              endedAt: now,
-            });
-            const failurePayload = JSON.stringify({
-              designed: false,
-              jobId,
-              blueprintId,
-              status: "failed",
-              stage: "validating",
-              errorCode: "design_validation_failed",
-              attemptsUsed,
-              errors: lastErrors,
-              note: "The blueprint design subagent did not produce a valid design within its attempt bound. You may inspect this job via operation:\"status\", adjust siteBounds/constraints and retry, or author cells directly with blueprint__plan(operation:\"define\").",
-            });
-            return {
-              status: "failed",
-              content:
-                Buffer.byteLength(failurePayload, "utf8") <= maxResponseBytes
-                  ? failurePayload
-                  : boundedMessage(`Blueprint design failed: ${lastErrors.join("; ")}`),
-              metadata: {
-                toolName: BLUEPRINT_TOOL_NAMES.design,
-                errorCode: "design_validation_failed",
-                jobId,
-                attemptsUsed,
-              },
-            };
-          }
-
-          currentJob = await persistJob({
-            ...currentJob,
-            stage: "persisting",
-            attemptsUsed,
-            updatedAt: clock(),
-          });
-
-          const mergedWarnings = [
-            ...(accepted.route.warnings ?? []),
-            ...finalWarnings,
-          ].slice(0, 16);
-          const finalRoute: SpatialConstructionRoute = {
-            phases: accepted.route.phases,
-            ...(accepted.route.prerequisites === undefined
-              ? {}
-              : { prerequisites: accepted.route.prerequisites }),
-            ...(mergedWarnings.length === 0 ? {} : { warnings: mergedWarnings }),
-            designedBy: "subagent:blueprint__design",
-          };
-          const derived = buildBlueprintMetadata(accepted.cells);
-          const savedAt = clock();
-          const baseRecord: SpatialBlueprintRecord = {
-            blueprintId,
-            revision: (existing?.revision ?? 0) + 1,
-            title: accepted.title,
-            ...(accepted.note === undefined ? {} : { note: accepted.note }),
-            status: "planned",
-            bounds: derived.bounds,
-            cells: accepted.cells,
-            solidCount: derived.solidCount,
-            emptyCount: derived.emptyCount,
-            countsByExpect: derived.countsByExpect,
-            route: finalRoute,
-            updatedAt: savedAt,
-          };
-          const liveReconcile =
-            observedCells.length > 0
-              ? reconcileBlueprintData(
-                  baseRecord,
-                  actorPosition === undefined ? {} : { actorPosition },
-                  observedCells
-                )
-              : undefined;
-          const initialProgress = {
-            blueprintId,
-            revision: baseRecord.revision,
-            status: (liveReconcile?.complete ? "completed" : "planned") as SpatialBlueprintRecord["status"] & string,
-            ...(liveReconcile?.resumePhase !== undefined
-              ? { currentPhaseId: liveReconcile.resumePhase.phaseId }
-              : finalRoute.phases[0] !== undefined
-                ? { currentPhaseId: finalRoute.phases[0].phaseId }
-                : {}),
-            ...(liveReconcile !== undefined ? { lastReconciledAt: savedAt } : {}),
-            totalCells: baseRecord.cells.length,
-            matchedCells: liveReconcile?.counts.matched ?? 0,
-            missingCells: liveReconcile?.counts.missing ?? 0,
-            misplacedCells: liveReconcile?.counts.misplaced ?? 0,
-            unobservedCells: liveReconcile?.counts.unobserved ?? baseRecord.cells.length,
-            ...(liveReconcile?.phaseProgress !== undefined
-              ? { phases: liveReconcile.phaseProgress }
-              : {
-                  phases: finalRoute.phases.map((p) => ({
-                    phaseId: p.phaseId,
-                    title: p.title,
-                    status: "pending" as const,
-                    total: p.cells.length,
-                    matched: 0,
-                    missing: 0,
-                    misplaced: 0,
-                    unobserved: p.cells.length,
-                  })),
-                }),
-            updatedAt: savedAt,
-          };
-          const record: SpatialBlueprintRecord = {
-            ...baseRecord,
-            progress: initialProgress,
-          };
-          await options.store.save(record);
-          if (options.onChanged !== undefined) {
-            options.onChanged(await options.store.list());
-          }
-          await persistJob({
-            ...currentJob,
-            status: "completed",
-            stage: "finished",
-            attemptsUsed,
-            blueprintRevision: record.revision,
-            ...(mergedWarnings.length === 0 ? {} : { warnings: mergedWarnings }),
-            updatedAt: savedAt,
-            endedAt: savedAt,
-          });
-
-          return boundedResponse(
-            BLUEPRINT_TOOL_NAMES.design,
-            {
-              designed: true,
-              jobId,
-              blueprintId: record.blueprintId,
-              revision: record.revision,
-              status: record.status,
-              title: record.title,
-              ...(record.note === undefined ? {} : { note: record.note }),
-              ...(options.domainSpec === undefined
-                ? {}
-                : { domainId: options.domainSpec.domainId }),
-              attemptsUsed,
-              bounds: record.bounds,
-              totalCells: record.cells.length,
-              countsByExpect: record.countsByExpect,
-              route: {
-                phases: finalRoute.phases.map((phase) => ({
-                  phaseId: phase.phaseId,
-                  title: phase.title,
-                  ...(phase.goal === undefined ? {} : { goal: phase.goal }),
-                  ...(phase.dependsOn === undefined || phase.dependsOn.length === 0
-                    ? {}
-                    : { dependsOn: phase.dependsOn }),
-                  cellCount: phase.cells.length,
-                  ...(phase.suggestedVantage === undefined
-                    ? {}
-                    : { suggestedVantage: phase.suggestedVantage }),
-                  ...(phase.note === undefined ? {} : { note: phase.note }),
-                })),
-                ...(finalRoute.prerequisites === undefined
-                  ? {}
-                  : { prerequisites: finalRoute.prerequisites }),
-                ...(finalRoute.warnings === undefined
-                  ? {}
-                  : { warnings: finalRoute.warnings }),
-              },
-              ...(liveReconcile === undefined
-                ? {}
-                : {
-                    initialReconciliation: {
-                      complete: liveReconcile.complete,
-                      counts: liveReconcile.counts,
-                      ...(liveReconcile.resumePhase === undefined
-                        ? {}
-                        : { resumePhase: liveReconcile.resumePhase }),
-                    },
-                  }),
-              nextHint:
-                'Review this blueprint and route. Call blueprint__plan(operation:"next_batch", blueprintId, actorPosition?) to fetch small reachable work slices and persist progress without bloating context, operation:"get_phase" to inspect a specific phase, operation:"pause" to pause for a detour, operation:"resume" to continue, or operation:"abandon" to drop it.',
-            },
-            maxResponseBytes,
-            {
-              operation: "design",
-              jobId,
-              blueprintId: record.blueprintId,
-              revision: record.revision,
-              totalCells: record.cells.length,
-              phaseCount: finalRoute.phases.length,
-              attemptsUsed,
-            }
-          );
-        } catch (subagentError) {
-          const classified = classifySubagentError(
-            subagentError,
-            context.signal.aborted
-          );
-          const now = clock();
-          const recorded = await persistJob({
-            ...currentJob,
-            status: classified.status,
-            errorCode: classified.errorCode,
-            errorMessage: classified.message,
-            disconnected: classified.disconnected,
-            updatedAt: now,
-            endedAt: now,
-          });
-          const payload = JSON.stringify({
-            designed: false,
-            jobId: recorded.jobId,
-            blueprintId,
-            status: recorded.status,
-            stage: recorded.stage,
-            errorCode: recorded.errorCode,
-            errorMessage: recorded.errorMessage,
-            disconnected: recorded.disconnected,
-            attemptsUsed: recorded.attemptsUsed,
-            note: `Subagent stopped at stage "${recorded.stage}" with status "${recorded.status}" (${recorded.errorCode}). No blueprint was silently saved; inspect with blueprint__design(operation:"status", jobId:"${recorded.jobId}") or retry explicitly.`,
-          });
-          return {
-            status: classified.status === "cancelled" ? "cancelled" : "failed",
-            content:
-              Buffer.byteLength(payload, "utf8") <= maxResponseBytes
-                ? payload
-                : boundedMessage(
-                    `Blueprint design ${classified.status} at ${recorded.stage}: ${classified.message}`
-                  ),
-            metadata: {
-              toolName: BLUEPRINT_TOOL_NAMES.design,
-              errorCode: classified.errorCode,
-              jobId: recorded.jobId,
-              stage: recorded.stage,
-              disconnected: classified.disconnected,
-            },
-          };
-        }
+        return result;
       } catch (error) {
         if (error instanceof DesignInputError) {
           return {
@@ -1841,4 +1305,510 @@ export function createBlueprintDesignTool(
       }
     },
   };
+
+  async function handleOperation(args: Record<string, unknown>): Promise<ToolHandlerResult | ActiveDesignJob> {
+    if (disposed) {
+      return {
+        status: "failed", content: "Blueprint design subagent is disposed",
+        metadata: { toolName: BLUEPRINT_TOOL_NAMES.design, errorCode: "unavailable" },
+      };
+    }
+    const allJobs = await reconcileOrphanedRunningJobs();
+    const live = activeControllers.values().next().value?.record;
+    const operation = args.operation === undefined ? "design" : args.operation;
+
+    if (operation === "list_jobs") {
+      return boundedResponse(
+        BLUEPRINT_TOOL_NAMES.design,
+        {
+          operation: "list_jobs",
+          activeCount: activeControllers.size,
+          jobs: allJobs.slice(0, 16).map(summarizeJob),
+        },
+        maxResponseBytes,
+        { operation: "list_jobs", jobCount: allJobs.length, activeCount: activeControllers.size }
+      );
+    }
+
+    if (operation === "status" || operation === "cancel") {
+      const requestedJobId =
+        args.jobId === undefined
+          ? undefined
+          : readString(args.jobId, "jobId", 120);
+      const requestedBlueprintId =
+        args.blueprintId === undefined
+          ? undefined
+          : readString(args.blueprintId, "blueprintId", 80);
+      let found: BlueprintDesignJobRecord | undefined;
+      if (requestedJobId !== undefined) {
+        found = activeControllers.get(requestedJobId)?.record
+          ?? (await jobStore.get(requestedJobId)) ?? undefined;
+      } else if (requestedBlueprintId !== undefined) {
+        found = live?.blueprintId === requestedBlueprintId
+          ? live
+          : allJobs.find((job) => job.blueprintId === requestedBlueprintId);
+      } else {
+        found = operation === "cancel" ? live : live ?? allJobs[0];
+      }
+      if (found === undefined) {
+        return {
+          status: "failed",
+          content: boundedMessage(
+            requestedJobId !== undefined
+              ? `blueprint design job ${requestedJobId} not found`
+              : requestedBlueprintId !== undefined
+                ? `no blueprint design job recorded for blueprint ${requestedBlueprintId}`
+                : operation === "cancel"
+                  ? "no live blueprint design job to cancel"
+                  : "no blueprint design jobs recorded yet"
+          ),
+          metadata: {
+            toolName: BLUEPRINT_TOOL_NAMES.design,
+            errorCode: "not_found",
+          },
+        };
+      }
+      if (operation === "status") return jobResponse("status", found);
+      const active = activeControllers.get(found.jobId);
+      if (active === undefined) return jobResponse("cancel", found, false);
+      if (!active.controller.signal.aborted) {
+        active.cancelledByAgent = true;
+        active.controller.abort(new Error("cancelled by agent"));
+      }
+      return active;
+    }
+
+    if (operation !== "design") {
+      throw new DesignInputError(
+        `unsupported blueprint__design operation: ${String(operation)}`
+      );
+    }
+
+    const blueprintId = readString(args.blueprintId, "blueprintId", 80);
+    const intent = readString(args.intent, "intent", 1_000);
+    const siteBounds = readSiteBounds(args.siteBounds);
+    const availableMaterials = readOptionalStringArray(
+      args.availableMaterials,
+      "availableMaterials",
+      32,
+      80
+    );
+    const constraints = readOptionalStringArray(
+      args.constraints,
+      "constraints",
+      16,
+      240
+    );
+    const actorPosition = readOptionalFiniteCoord(
+      args.actorPosition,
+      "actorPosition"
+    );
+
+    // Guard against duplicate concurrent subagent launches.
+    if (live !== undefined) {
+      const busyPayload = JSON.stringify({
+        designed: false,
+        errorCode: "design_already_running",
+        activeJob: summarizeJob(live),
+        note: `A blueprint design subagent (${live.jobId} for "${live.blueprintId}") is already running in stage "${live.stage}". Do not submit duplicate requests; query blueprint__design(operation:"status", jobId:"${live.jobId}") instead.`,
+      });
+      return {
+        status: "failed",
+        content:
+          Buffer.byteLength(busyPayload, "utf8") <= maxResponseBytes
+            ? busyPayload
+            : boundedMessage(
+                `Blueprint design job ${live.jobId} is already running`
+              ),
+        metadata: {
+          toolName: BLUEPRINT_TOOL_NAMES.design,
+          errorCode: "design_already_running",
+          jobId: live.jobId,
+        },
+      };
+    }
+
+    const existing = await options.store.get(blueprintId);
+    if (existing === null && (await options.store.list()).length >= MAX_SPATIAL_BLUEPRINTS) {
+      return {
+        status: "failed",
+        content: blueprintLimitMessage,
+        metadata: { toolName: BLUEPRINT_TOOL_NAMES.design, errorCode: "limit_reached" },
+      };
+    }
+
+    const jobId = `bpd_${randomUUID()}`;
+    const launch = boundedResponse(
+      BLUEPRINT_TOOL_NAMES.design,
+      {
+        accepted: true, designed: false, jobId, blueprintId, status: "running", stage: "reading_site",
+        note: 'Blueprint design subagent started asynchronously in the background without blocking gameplay. Continue gathering, survival, or site prep; you will be notified when it finishes, or inspect with blueprint__design(operation:"status", jobId).',
+      },
+      maxResponseBytes, { operation: "design", jobId, blueprintId, jobStatus: "running" }
+    );
+    if (launch.status !== "completed") return launch;
+    const startedAt = clock();
+    const initial = await saveJobUnlocked({
+      jobId,
+      blueprintId,
+      intent,
+      siteBounds,
+      status: "running",
+      stage: "reading_site",
+      attemptsUsed: 0,
+      startedAt,
+      updatedAt: startedAt,
+    });
+
+    const controller = new AbortController();
+    if (disposed) controller.abort(new Error("runtime disconnected"));
+    const worker = Promise.resolve()
+      .then(() => runWorker(initial, controller, availableMaterials, constraints, actorPosition))
+      .finally(() => {
+        activeControllers.delete(jobId);
+        activeWorkers.delete(worker);
+      });
+    activeControllers.set(jobId, { controller, worker, record: initial, cancelledByAgent: false });
+    activeWorkers.add(worker);
+    // A terminal store write can fail. A subsequent reconciliation can recover its running record.
+    void worker.catch(() => undefined);
+    return launch;
+  }
+
+  async function runWorker(
+    currentJob: BlueprintDesignJobRecord,
+    controller: AbortController,
+    availableMaterials?: readonly string[],
+    constraints?: readonly string[],
+    actorPosition?: SpatialCellCoord
+  ): Promise<void> {
+    const { jobId, blueprintId, intent, siteBounds } = currentJob;
+    const { signal } = controller;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error("blueprint design timed out"));
+    }, maxDurationMs);
+    const persistJob = (record: BlueprintDesignJobRecord) => withJobLock(() => {
+      signal.throwIfAborted();
+      return saveJobUnlocked(record);
+    });
+
+    try {
+      const { readObservedRegion } = options;
+      const observedCells =
+        readObservedRegion !== undefined
+          ? await readUntilAborted(signal, () => readObservedRegion(siteBounds, signal))
+          : [];
+      const siteSummary = summarizeObservedSiteForDesign(
+        siteBounds,
+        observedCells
+      );
+
+      const briefLines: string[] = [
+        `Blueprint ID: ${blueprintId}`,
+        `Design intent: ${intent}`,
+        `Site bounds: min=(${siteBounds.min.x},${siteBounds.min.y},${siteBounds.min.z}) max=(${siteBounds.max.x},${siteBounds.max.y},${siteBounds.max.z})`,
+        ...(actorPosition === undefined
+          ? []
+          : [
+              `Actor position: (${actorPosition.x.toFixed(1)},${actorPosition.y.toFixed(1)},${actorPosition.z.toFixed(1)})`,
+            ]),
+        ...(availableMaterials === undefined || availableMaterials.length === 0
+          ? []
+          : [`Available materials/tools: ${availableMaterials.join(", ")}`]),
+        ...(constraints === undefined || constraints.length === 0
+          ? []
+          : [
+              "Agent constraints:",
+              ...constraints.map((item) => `- ${item}`),
+            ]),
+        "",
+        "Observed site terrain (facts only; unobserved cells are unknown):",
+        siteSummary,
+      ];
+
+      const messages: Array<{
+        id: string;
+        role: "system" | "user" | "assistant";
+        content: string;
+        createdAt: number;
+      }> = [
+        {
+          id: `bpd_sys_${randomUUID()}`,
+          role: "system",
+          content: systemPrompt,
+          createdAt: clock(),
+        },
+        {
+          id: `bpd_usr_${randomUUID()}`,
+          role: "user",
+          content: briefLines.join("\n"),
+          createdAt: clock(),
+        },
+      ];
+
+      let accepted: ParsedSubagentDesign | null = null;
+      let finalWarnings: string[] = [];
+      let lastErrors: string[] = [];
+      let attemptsUsed = 0;
+
+      for (let attempt = 1; attempt <= MAX_DESIGN_SUBAGENT_ATTEMPTS; attempt += 1) {
+        attemptsUsed = attempt;
+        currentJob = await persistJob({
+          ...currentJob,
+          stage: attempt === 1 ? "generating" : "repairing",
+          attemptsUsed,
+          updatedAt: clock(),
+        });
+
+        const response = await readUntilAborted(signal, () => options.model.generate(
+          {
+            requestId: `bpd_${randomUUID()}`,
+            model: options.modelName,
+            messages: [...messages],
+            tools: [],
+            maxOutputTokens: DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS,
+            ...(options.reasoning === undefined ? {} : { reasoning: options.reasoning }),
+          },
+          signal
+        ));
+        currentJob = await persistJob({
+          ...currentJob,
+          stage: "validating",
+          attemptsUsed,
+          updatedAt: clock(),
+        });
+
+        const rawOutput = response.content?.trim() ?? "";
+        const truncated = response.finishReason === "length";
+        const requestRepair = (instruction: string) => {
+          if (attempt === MAX_DESIGN_SUBAGENT_ATTEMPTS) return;
+          const excerpt = rawOutput.slice(0, truncated ? 2_000 : 6_000);
+          messages.push(
+            {
+              id: `bpd_asst_${randomUUID()}`,
+              role: "assistant",
+              content: excerpt || (truncated
+                ? "[truncated in internal reasoning before emitting JSON output]"
+                : "[empty assistant response]"),
+              createdAt: clock(),
+            },
+            { id: `bpd_fix_${randomUUID()}`, role: "user", content: instruction, createdAt: clock() }
+          );
+        };
+        if (truncated) {
+          lastErrors = [
+            "output_truncated: subagent hit maxOutputTokens before completing JSON; use compact regions[] + phaseId tags instead of listing every cell individually",
+          ];
+          requestRepair(rawOutput.length === 0
+            ? "You exhausted the token budget during internal reasoning before emitting JSON. Keep internal reasoning minimal and immediately output ONLY the compact JSON object using regions[] with phaseId tags."
+            : "Your previous response was truncated mid-JSON (finishReason=length). Use compact box `regions[]` with `phaseId` tags and minimal point `cells[]` overrides (do NOT repeat coordinates inside `route.phases[]`), and return ONLY the complete valid JSON object.");
+          continue;
+        }
+        let candidate: ParsedSubagentDesign;
+        try {
+          candidate = parseSubagentDesignOutput(rawOutput, siteBounds);
+        } catch (parseError) {
+          const msg = errorMessage(parseError);
+          lastErrors = [`schema_error: ${msg}`];
+          requestRepair(`Your JSON output failed validation:\n- ${msg}\nReturn ONLY a corrected valid JSON object matching the exact schema and siteBounds.`);
+          continue;
+        }
+
+        const domainIssues =
+          options.domainSpec?.validateDesign?.({
+            title: candidate.title,
+            cells: candidate.cells,
+            phases: candidate.route.phases,
+            observedCells,
+          }) ?? [];
+        const blockingErrors = domainIssues.filter(
+          (issue) => issue.severity === "error"
+        );
+        const warnings = domainIssues
+          .filter((issue) => issue.severity === "warning")
+          .map((issue) =>
+            issue.cell === undefined
+              ? `[${issue.code}] ${issue.message}`
+              : `[${issue.code}] (${issue.cell.x},${issue.cell.y},${issue.cell.z}): ${issue.message}`
+          );
+
+        if (blockingErrors.length > 0) {
+          lastErrors = blockingErrors.map((issue) =>
+            issue.cell === undefined
+              ? `[${issue.code}] ${issue.message}`
+              : `[${issue.code}] (${issue.cell.x},${issue.cell.y},${issue.cell.z}): ${issue.message}`
+          );
+          requestRepair([
+            "Domain feasibility validation rejected this blueprint with the following errors:",
+            ...lastErrors.map((line) => `- ${line}`),
+            "Revise the blueprint and route to resolve every error and return ONLY the corrected JSON object.",
+          ].join("\n"));
+          continue;
+        }
+
+        accepted = candidate;
+        finalWarnings = warnings;
+        break;
+      }
+
+      if (accepted === null) {
+        const now = clock();
+        await persistJob({
+          ...currentJob,
+          status: "failed",
+          stage: "validating",
+          attemptsUsed,
+          errorCode: "design_validation_failed",
+          errorMessage: lastErrors[0] ?? "blueprint validation failed",
+          errors: lastErrors,
+          updatedAt: now,
+          endedAt: now,
+        });
+        return;
+      }
+
+      currentJob = await persistJob({
+        ...currentJob,
+        stage: "persisting",
+        attemptsUsed,
+        updatedAt: clock(),
+      });
+
+      const mergedWarnings = [
+        ...(accepted.route.warnings ?? []),
+        ...finalWarnings,
+      ].slice(0, 16);
+      const finalRoute: SpatialConstructionRoute = {
+        phases: accepted.route.phases,
+        ...(accepted.route.prerequisites === undefined
+          ? {}
+          : { prerequisites: accepted.route.prerequisites }),
+        ...(mergedWarnings.length === 0 ? {} : { warnings: mergedWarnings }),
+        designedBy: "subagent:blueprint__design",
+      };
+      const derived = buildBlueprintMetadata(accepted.cells);
+      const latestExisting = await readUntilAborted(signal, () => options.store.get(blueprintId));
+      if (latestExisting === null && (await readUntilAborted(signal, () => options.store.list())).length >= MAX_SPATIAL_BLUEPRINTS) {
+        throw Object.assign(new Error(blueprintLimitMessage), { code: "limit_reached" });
+      }
+      const savedAt = clock();
+      const baseRecord: SpatialBlueprintRecord = {
+        blueprintId,
+        revision: (latestExisting?.revision ?? 0) + 1,
+        title: accepted.title,
+        ...(accepted.note === undefined ? {} : { note: accepted.note }),
+        status: "planned",
+        bounds: derived.bounds,
+        cells: accepted.cells,
+        solidCount: derived.solidCount,
+        emptyCount: derived.emptyCount,
+        countsByExpect: derived.countsByExpect,
+        route: finalRoute,
+        updatedAt: savedAt,
+      };
+      const liveReconcile =
+        observedCells.length > 0
+          ? reconcileBlueprintData(
+              baseRecord,
+              actorPosition === undefined ? {} : { actorPosition },
+              observedCells
+            )
+          : undefined;
+      const initialProgress: SpatialBlueprintProgress = {
+        blueprintId,
+        revision: baseRecord.revision,
+        status: liveReconcile?.complete ? "completed" : "planned",
+        ...(liveReconcile?.resumePhase !== undefined
+          ? { currentPhaseId: liveReconcile.resumePhase.phaseId }
+          : finalRoute.phases[0] !== undefined
+            ? { currentPhaseId: finalRoute.phases[0].phaseId }
+            : {}),
+        ...(liveReconcile !== undefined ? { lastReconciledAt: savedAt } : {}),
+        totalCells: baseRecord.cells.length,
+        matchedCells: liveReconcile?.counts.matched ?? 0,
+        missingCells: liveReconcile?.counts.missing ?? 0,
+        misplacedCells: liveReconcile?.counts.misplaced ?? 0,
+        unobservedCells: liveReconcile?.counts.unobserved ?? baseRecord.cells.length,
+        ...(liveReconcile?.phaseProgress !== undefined
+          ? { phases: liveReconcile.phaseProgress }
+          : {
+              phases: finalRoute.phases.map((p) => ({
+                phaseId: p.phaseId,
+                title: p.title,
+                status: "pending" as const,
+                total: p.cells.length,
+                matched: 0,
+                missing: 0,
+                misplaced: 0,
+                unobserved: p.cells.length,
+              })),
+            }),
+        updatedAt: savedAt,
+      };
+      const record: SpatialBlueprintRecord = {
+        ...baseRecord,
+        progress: initialProgress,
+      };
+      // Serialize the blueprint save and its terminal job record with cancellation.
+      await withJobLock(async () => {
+        signal.throwIfAborted();
+        await options.store.save(record);
+        if (options.onChanged !== undefined) {
+          const records = await options.store.list().catch(() => undefined);
+          if (records !== undefined) notifyObserver(() => options.onChanged?.(records));
+        }
+        await saveJobUnlocked({
+          ...currentJob,
+          status: "completed",
+          stage: "finished",
+          attemptsUsed,
+          blueprintRevision: record.revision,
+          ...(mergedWarnings.length === 0 ? {} : { warnings: mergedWarnings }),
+          updatedAt: savedAt,
+          endedAt: savedAt,
+        }, record);
+      });
+    } catch (subagentError) {
+      await withJobLock(async () => {
+        const classified = classifySubagentError(subagentError, {
+          disposed, timedOut, maxDurationMs,
+          cancelledByAgent: activeControllers.get(jobId)?.cancelledByAgent === true,
+        });
+        const now = clock();
+        await saveJobUnlocked({
+          ...currentJob,
+          status: classified.status,
+          errorCode: classified.errorCode,
+          errorMessage: classified.message,
+          disconnected: classified.disconnected,
+          updatedAt: now,
+          endedAt: now,
+        });
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    tool,
+    reconcileDisconnected: () => withJobLock(reconcileOrphanedRunningJobs),
+    readActiveCount: () => activeControllers.size,
+    async dispose() {
+      disposed = true;
+      for (const { controller } of activeControllers.values()) {
+        controller.abort(new Error("runtime disconnected"));
+      }
+      // An admission already writing its initial record registers its aborted worker before releasing the lock.
+      await persistenceLock;
+      await Promise.allSettled([...activeWorkers]);
+      await persistenceLock;
+    },
+  };
+}
+
+export function createBlueprintDesignTool(options: BlueprintDesignToolOptions): RegisteredTool {
+  return createBlueprintDesignSubagent(options).tool;
 }

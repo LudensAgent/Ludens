@@ -3,7 +3,9 @@ import test from "node:test";
 
 import {
   BLUEPRINT_TOOL_NAMES,
+  DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS,
   DEFAULT_GENERIC_BLUEPRINT_CODEC,
+  createBlueprintDesignSubagent,
   createBlueprintDesignTool,
   createBlueprintTools,
   createInMemoryBlueprintDesignJobStore,
@@ -13,10 +15,14 @@ import {
   parseBlueprintDesignJobRecord,
   parseSpatialBlueprintRecord,
   type BlueprintDesignDomainSpec,
+  type BlueprintDesignJobRecord,
+  type BlueprintDesignToolOptions,
   type SpatialBlueprintObservedCell,
+  type SpatialBlueprintRecord,
 } from "@ludens/core/extensions";
 import type { ModelProvider } from "@ludens/core/providers";
-import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
+import { validateModelRequest, type ModelRequest, type ModelResponse } from "@ludens/core/protocol";
+import type { RegisteredTool } from "@ludens/core/tools";
 
 function makeContext(sessionId = "ses_design") {
   const controller = new AbortController();
@@ -29,7 +35,49 @@ function makeContext(sessionId = "ses_design") {
   };
 }
 
-function fakeModel(responses: readonly string[]): {
+const panelRequest = {
+  blueprintId: "panel",
+  intent: "Design one panel",
+  siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 0, y: 0, z: 0 } },
+};
+const panelDesign = JSON.stringify({
+  title: "Panel",
+  cells: [[0, 0, 0, "panel", "assembly"]],
+  route: { phases: [{ phaseId: "assembly", title: "Place panel" }] },
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function makeDesigner(options: BlueprintDesignToolOptions) {
+  const completed = deferred<{ job: BlueprintDesignJobRecord; blueprint?: SpatialBlueprintRecord }>();
+  const handle = createBlueprintDesignSubagent({
+    ...options,
+    onJobCompleted(job, blueprint) {
+      completed.resolve({ job, blueprint });
+      options.onJobCompleted?.(job, blueprint);
+    },
+  });
+  return { ...handle, completed: completed.promise };
+}
+
+async function startDesign(tool: RegisteredTool, args: Record<string, unknown>, context = makeContext()) {
+  const result = await tool.handler(args, context);
+  assert.equal(result.status, "completed", result.content);
+  const launch = JSON.parse(result.content) as Record<string, unknown>;
+  assert.equal(launch.accepted, true);
+  assert.equal(launch.designed, false);
+  assert.equal(launch.blueprintId, args.blueprintId);
+  assert.equal(launch.status, "running");
+  assert.equal(launch.stage, "reading_site");
+  assert.ok(typeof launch.jobId === "string" && launch.jobId.length > 0);
+  return launch.jobId;
+}
+
+function fakeModel(responses: readonly (string | Omit<ModelResponse, "metadata">)[]): {
   readonly provider: ModelProvider;
   readonly requests: ModelRequest[];
 } {
@@ -39,11 +87,11 @@ function fakeModel(responses: readonly string[]): {
     id: "fake-architect",
     async generate(request: ModelRequest): Promise<ModelResponse> {
       requests.push(request);
-      const content = responses[Math.min(index, responses.length - 1)] ?? "";
+      validateModelRequest(request);
+      const response = responses[Math.min(index, responses.length - 1)] ?? "";
       index += 1;
       return {
-        content,
-        finishReason: "stop",
+        ...(typeof response === "string" ? { content: response, finishReason: "stop" as const } : response),
         metadata: { providerId: "fake-architect", model: request.model },
       };
     },
@@ -56,39 +104,465 @@ test("exposes all operations and inputs within the prefix budget", () => {
     store: createInMemorySpatialBlueprintStore(), model: fakeModel([]).provider, modelName: "test",
   });
   const properties = tool.parameters.properties as Record<string, { enum?: string[] }>;
-  assert.deepEqual(properties.operation?.enum, ["design", "status", "list_jobs"]);
+  assert.deepEqual(properties.operation?.enum, ["design", "status", "list_jobs", "cancel"]);
   assert.deepEqual(Object.keys(properties).sort(), [
     "operation", "jobId", "blueprintId", "intent", "siteBounds", "availableMaterials",
     "constraints", "actorPosition",
   ].sort());
-  assert.match(tool.description, /one synchronous call/i);
+  assert.match(tool.description, /asynchronous background/i);
+  assert.match(tool.description, /without blocking gameplay/i);
+  assert.equal(tool.timeoutMs, 30_000);
+  assert.equal(DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS, 180_000);
   assert.match(tool.description, /16384 cells/);
   assert.match(tool.description, /route\.phases/);
   const chars = JSON.stringify(tool).length;
   assert.ok(chars <= 1800, `tool definition is ${chars} characters`);
 });
 
-test("blueprint__design preserves reasoning and the output budget on initial and repair requests", async () => {
-  const validDesign = JSON.stringify({
-    title: "Panel",
-    cells: [[0, 0, 0, "panel", "assembly"]],
-    route: { phases: [{ phaseId: "assembly", title: "Place panel" }] },
+test("invalid or unauthorized requests never start a background job", async () => {
+  const jobStore = createInMemoryBlueprintDesignJobStore();
+  const { provider, requests } = fakeModel([panelDesign]);
+  const options = { store: createInMemorySpatialBlueprintStore(), jobStore, model: provider, modelName: "test", sessionId: "ses_design" };
+  const tool = createBlueprintDesignTool(options);
+  const { min, max } = panelRequest.siteBounds;
+  for (const [label, invalid] of [
+    ["missing id", { blueprintId: undefined }],
+    ["blank intent", { intent: " " }],
+    ["missing bounds", { siteBounds: null }],
+    ["missing minimum", { siteBounds: { max } }],
+    ["fractional coordinate", { siteBounds: { min, max: { ...max, x: 1.1 } } }],
+    ["reversed bounds", { siteBounds: { min, max: { ...max, z: -1 } } }],
+    ["oversize site", { siteBounds: { min, max: { ...max, z: 32_768 } } }],
+    ["materials as text", { availableMaterials: "panel" }],
+    ["too many constraints", { constraints: Array(17).fill("constraint") }],
+    ["absent position components", { actorPosition: {} }],
+    ["position as text", { actorPosition: "here" }],
+    ["unsupported operation", { operation: "stop" }],
+    ["blank cancel target", { operation: "cancel", jobId: "" }],
+  ] as const) {
+    const result = await tool.handler({ ...panelRequest, ...invalid }, makeContext());
+    assert.equal(result.metadata?.errorCode, "invalid_arguments", label);
+  }
+  const aborted = await tool.handler(panelRequest, { ...makeContext(), signal: AbortSignal.abort() });
+  assert.equal(aborted.status, "cancelled");
+  const denied = await tool.handler(panelRequest, makeContext("other"));
+  assert.equal(denied.metadata?.errorCode, "blueprint_access_denied");
+  const tooSmall = createBlueprintDesignTool({ ...options, maxResponseBytes: 10 });
+  assert.equal((await tooSmall.handler(panelRequest, makeContext())).metadata?.errorCode, "response_budget_exceeded");
+  for (const lookup of [{ operation: "status" }, { operation: "cancel", blueprintId: "missing" }]) {
+    const missing = await tool.handler(lookup, makeContext());
+    assert.equal(missing.metadata?.errorCode, "not_found", JSON.stringify(lookup));
+  }
+  assert.equal((await jobStore.list()).length, 0);
+  assert.equal(requests.length, 0);
+});
+
+test("the architect continues observing and saves its blueprint after the caller's turn aborts", async () => {
+  const store = createInMemorySpatialBlueprintStore();
+  const jobStore = createInMemoryBlueprintDesignJobStore();
+  const turn = new AbortController();
+  const site = deferred<readonly SpatialBlueprintObservedCell[]>();
+  let siteSignal: AbortSignal | undefined;
+  const designer = makeDesigner({
+    store, jobStore, modelName: "test",
+    readObservedRegion: (_bounds, signal) => {
+      siteSignal = signal;
+      return site.promise;
+    },
+    model: {
+      id: "observing-architect",
+      async generate(request, signal) {
+        assert.equal(signal, siteSignal);
+        assert.equal(signal?.aborted, false);
+        return { content: panelDesign, finishReason: "stop", metadata: { providerId: "test", model: request.model } };
+      },
+    },
   });
+  const jobId = await startDesign(designer.tool, panelRequest, { ...makeContext(), signal: turn.signal });
+  turn.abort();
+  assert.equal(designer.readActiveCount(), 1);
+  assert.ok(siteSignal && !siteSignal.aborted);
+  const initial = await jobStore.get(jobId);
+  assert.equal(initial?.stage, "reading_site");
+  assert.equal(initial?.attemptsUsed, 0);
+  assert.equal(initial?.startedAt, initial?.updatedAt);
+  assert.equal(await store.get("panel"), null);
+  site.resolve([]);
+  const { job, blueprint } = await designer.completed;
+  assert.equal(job.status, "completed");
+  assert.equal(job.stage, "finished");
+  assert.equal(job.blueprintRevision, 1);
+  assert.equal(blueprint?.title, "Panel");
+  assert.deepEqual(await store.get("panel"), blueprint);
+  assert.deepEqual(await jobStore.get(jobId), job);
+  const status = await designer.tool.handler({ operation: "status", jobId }, makeContext());
+  assert.equal(JSON.parse(status.content).job.status, "completed");
+  const cancel = await designer.tool.handler({ operation: "cancel", jobId }, makeContext());
+  assert.equal(JSON.parse(cancel.content).cancelled, false);
+  assert.equal(JSON.parse(cancel.content).job.status, "completed");
+  assert.equal(designer.readActiveCount(), 0);
+});
+
+test("a failed launch can be retried and observers cannot block or undo its durable updates", async () => {
+  const jobs = createInMemoryBlueprintDesignJobStore();
+  const store = createInMemorySpatialBlueprintStore();
+  const { provider, requests } = fakeModel([panelDesign]);
+  const stages: string[] = [];
+  const observer = deferred<void>();
+  let failAdmission = true;
+  const { tool, completed } = makeDesigner({
+    store, model: provider, modelName: "test",
+    jobStore: {
+      ...jobs,
+      async save(record) {
+        if (failAdmission) {
+          failAdmission = false;
+          throw new Error("initial write failed");
+        }
+        await jobs.save(parseBlueprintDesignJobRecord(record));
+      },
+    },
+    async onJobChanged(records) {
+      stages.push(records[0]!.stage);
+      await observer.promise;
+      throw new Error("observer rejected");
+    },
+  });
+  const failed = await tool.handler(panelRequest, makeContext());
+  assert.equal(failed.status, "failed");
+  assert.match(failed.content, /initial write failed/);
+  assert.equal((await jobs.list()).length, 0);
+  assert.equal(requests.length, 0);
+  const id = await startDesign(tool, panelRequest);
+  const { job } = await completed;
+  observer.resolve();
+  assert.equal(job.status, "completed");
+  assert.deepEqual(stages, ["reading_site", "generating", "validating", "persisting", "finished"]);
+  assert.deepEqual(await jobs.get(id), job);
+  const byBlueprint = await tool.handler({ operation: "status", blueprintId: "panel" }, makeContext());
+  assert.equal(JSON.parse(byBlueprint.content).job.blueprintRevision, 1);
+});
+
+test("unavailable observer snapshots preserve the saved blueprint and its completion notice", async () => {
+  const jobs = createInMemoryBlueprintDesignJobStore();
+  const blueprints = createInMemorySpatialBlueprintStore();
+  let jobJustSaved = false;
+  let blueprintSaved = false;
+  let snapshotNotifications = 0;
+  const designer = makeDesigner({
+    store: {
+      ...blueprints,
+      async save(record) { await blueprints.save(record); blueprintSaved = true; },
+      async list() {
+        if (blueprintSaved) throw new Error("blueprint snapshot unavailable");
+        return blueprints.list();
+      },
+    },
+    jobStore: {
+      ...jobs,
+      async save(record) { await jobs.save(record); jobJustSaved = true; },
+      async list() {
+        if (!jobJustSaved) return jobs.list();
+        jobJustSaved = false;
+        throw new Error("job snapshot unavailable");
+      },
+    },
+    model: fakeModel([panelDesign]).provider, modelName: "test",
+    onChanged: () => { snapshotNotifications++; },
+    onJobChanged: () => { snapshotNotifications++; },
+  });
+  const id = await startDesign(designer.tool, panelRequest);
+  const { job, blueprint } = await designer.completed;
+  assert.equal(job.status, "completed", job.errorMessage);
+  assert.deepEqual(await jobs.get(id), job);
+  assert.deepEqual(await blueprints.get("panel"), blueprint);
+  assert.equal(snapshotNotifications, 0);
+});
+
+test("cancel waits for a durable cancellation and only affects its selected job", async (t) => {
+  for (const selector of ["jobId", "blueprintId", "only live job"]) {
+    await t.test(selector, async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      const jobStore = createInMemoryBlueprintDesignJobStore();
+      const generated = deferred<ModelResponse>();
+      const entered = deferred<AbortSignal | undefined>();
+      const notifications: BlueprintDesignJobRecord[] = [];
+      const designer = makeDesigner({
+        store, jobStore, modelName: "test",
+        model: {
+          id: "stalled",
+          generate(_request, signal) { entered.resolve(signal); return generated.promise; },
+        },
+        onJobCompleted(job) {
+          notifications.push(job);
+          throw new Error("observer failed");
+        },
+      });
+      const jobId = await startDesign(designer.tool, panelRequest);
+      const signal = await entered.promise;
+      const cancel = (target: Record<string, string>) =>
+        designer.tool.handler({ operation: "cancel", ...target }, makeContext());
+      const unknown = await cancel({ jobId: "unknown" });
+      assert.equal(unknown.metadata?.errorCode, "not_found");
+      assert.equal(signal?.aborted, false);
+      const result = await cancel(selector === "jobId" ? { jobId } : selector === "blueprintId" ? { blueprintId: "panel" } : {});
+      assert.equal(result.status, "completed", result.content);
+      const payload = JSON.parse(result.content);
+      assert.equal(payload.cancelled, true);
+      assert.equal(payload.job.jobId, jobId);
+      assert.equal(payload.job.status, "cancelled");
+      assert.equal(payload.job.errorCode, "cancelled");
+      assert.equal(payload.job.errorMessage, "Blueprint design job cancelled by agent");
+      assert.equal(signal?.aborted, true);
+      const { job, blueprint } = await designer.completed;
+      assert.deepEqual(await jobStore.get(jobId), job);
+      assert.equal(job.status, "cancelled");
+      assert.equal(blueprint, undefined);
+      assert.equal(JSON.parse((await cancel({ jobId })).content).cancelled, false);
+      assert.equal((await cancel({})).metadata?.errorCode, "not_found");
+      generated.resolve({ content: panelDesign, finishReason: "stop", metadata: { providerId: "test", model: "test" } });
+      await designer.dispose();
+      assert.deepEqual(notifications, [job]);
+      assert.equal(await store.get("panel"), null);
+    });
+  }
+});
+
+test("a stalled model times out or disconnects on shutdown even if it ignores its signal", async (t) => {
+  for (const [operation, expectedStatus, errorCode] of [
+    ["timeout", "failed", "design_timeout"],
+    ["dispose", "disconnected", "runtime_disconnected"],
+  ] as const) {
+    await t.test(operation, async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      const jobStore = createInMemoryBlueprintDesignJobStore();
+      const entered = deferred<AbortSignal | undefined>();
+      const stalled = deferred<ModelResponse>();
+      const notifications: BlueprintDesignJobRecord[] = [];
+      const designer = makeDesigner({
+        store, jobStore, modelName: "test", maxDurationMs: operation === "timeout" ? 1 : undefined,
+        model: {
+          id: "stalled",
+          generate(_request, signal) { entered.resolve(signal); return stalled.promise; },
+        },
+        onJobCompleted: (job) => notifications.push(job),
+      });
+      const jobId = await startDesign(designer.tool, panelRequest);
+      const signal = await entered.promise;
+      if (operation === "timeout") {
+        const { job, blueprint } = await designer.completed;
+        assert.match(job.errorMessage ?? "", /100ms/);
+        assert.equal(blueprint, undefined);
+      } else {
+        await designer.dispose();
+        const closed = await designer.tool.handler(panelRequest, makeContext());
+        assert.equal(closed.metadata?.errorCode, "unavailable");
+      }
+      assert.equal(signal?.aborted, true);
+      const persisted = await jobStore.get(jobId);
+      assert.equal(persisted?.status, expectedStatus);
+      assert.equal(persisted.errorCode, errorCode);
+      assert.equal(persisted.stage, "generating");
+      assert.equal(persisted.disconnected, operation === "dispose");
+      stalled.resolve({ content: panelDesign, finishReason: "stop", metadata: { providerId: "test", model: "test" } });
+      await designer.dispose();
+      assert.equal(designer.readActiveCount(), 0);
+      assert.deepEqual(notifications, operation === "dispose" ? [] : [persisted]);
+      assert.equal(await store.get("panel"), null);
+    });
+  }
+});
+
+test("shutdown drains in-flight admission and its terminal write without starting generation", async () => {
+  const jobs = createInMemoryBlueprintDesignJobStore();
+  const writingInitial = deferred<void>();
+  const releaseInitial = deferred<void>();
+  const writingTerminal = deferred<void>();
+  const releaseTerminal = deferred<void>();
+  const { requests, provider } = fakeModel([panelDesign]);
+  const notifications: BlueprintDesignJobRecord[] = [];
+  const designer = createBlueprintDesignSubagent({
+    store: createInMemorySpatialBlueprintStore(), model: provider, modelName: "test",
+    jobStore: {
+      ...jobs,
+      async save(record) {
+        if (record.stage === "reading_site" && record.status === "running") {
+          writingInitial.resolve();
+          await releaseInitial.promise;
+        } else if (record.status === "disconnected") {
+          writingTerminal.resolve();
+          await releaseTerminal.promise;
+        }
+        await jobs.save(record);
+      },
+    },
+    onJobCompleted: (job) => notifications.push(job),
+  });
+  const launching = startDesign(designer.tool, panelRequest);
+  await writingInitial.promise;
+  const reconciliation = designer.reconcileDisconnected();
+  let disposed = false;
+  const stopping = designer.dispose().then(() => { disposed = true; });
+  releaseInitial.resolve();
+  const jobId = await launching;
+  assert.equal((await reconciliation)[0]?.status, "running");
+  await writingTerminal.promise;
+  assert.equal(disposed, false);
+  assert.equal((await jobs.get(jobId))?.status, "running");
+  releaseTerminal.resolve();
+  await stopping;
+  assert.equal((await jobs.get(jobId))?.status, "disconnected");
+  assert.equal(designer.readActiveCount(), 0);
+  assert.equal(requests.length, 0);
+  assert.equal(notifications.length, 0);
+});
+
+test("a terminal write failure surfaces to cancel and the durable running record can be reconciled", async () => {
+  const jobs = createInMemoryBlueprintDesignJobStore();
+  const notices: BlueprintDesignJobRecord[] = [];
+  const designer = createBlueprintDesignSubagent({
+    store: createInMemorySpatialBlueprintStore(), modelName: "test", model: fakeModel([]).provider,
+    readObservedRegion: () => new Promise(() => {}),
+    jobStore: {
+      ...jobs,
+      async save(record) {
+        if (record.status === "cancelled") throw new Error("terminal write unavailable");
+        await jobs.save(record);
+      },
+    },
+    onJobCompleted: (job) => notices.push(job),
+  });
+  const id = await startDesign(designer.tool, panelRequest);
+  const result = await designer.tool.handler({ operation: "cancel", jobId: id }, makeContext());
+  assert.equal(result.status, "failed");
+  assert.match(result.content, /terminal write unavailable/);
+  assert.equal(designer.readActiveCount(), 0);
+  assert.equal((await jobs.get(id))?.status, "running");
+  assert.equal(notices.length, 0);
+  const [recovered] = await designer.reconcileDisconnected();
+  assert.equal(recovered?.status, "disconnected");
+  assert.deepEqual(notices, [recovered]);
+});
+
+test("empty architect responses produce a valid repair request and a saved blueprint", async (t) => {
+  for (const [label, response] of [
+    ["reasoning exhausted the budget", { content: "", reasoningContent: "r".repeat(44 * 1024), finishReason: "length" }],
+    ["blank final answer", { content: "   ", finishReason: "stop" }],
+  ] as const) {
+    await t.test(label, async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      const { provider, requests } = fakeModel([response, panelDesign]);
+      const { tool, completed } = makeDesigner({ store, model: provider, modelName: "test" });
+      await startDesign(tool, panelRequest);
+      const { job } = await completed;
+      assert.equal(job.status, "completed", job.errorMessage);
+      assert.equal(job.attemptsUsed, 2);
+      assert.equal(requests.length, 2);
+      const repair = requests[1]!.messages;
+      const assistant = repair.filter((message) => message.role === "assistant");
+      assert.equal(assistant.length, 1);
+      assert.ok(assistant.every((message) => message.content?.trim()));
+      if (response.finishReason === "length") {
+        assert.match(repair.at(-1)!.content!, /internal reasoning before emitting JSON/i);
+        assert.match(repair.at(-1)!.content!, /only.*JSON.*regions\[\]/i);
+      }
+      assert.equal((await store.get("panel"))?.title, "Panel");
+    });
+  }
+});
+
+test("the architect uses the current blueprint revision and available capacity at save time", async (t) => {
+  for (const change of ["blueprint revised", "store filled"]) {
+    await t.test(change, async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      const site = deferred<readonly SpatialBlueprintObservedCell[]>();
+      const { provider, requests } = fakeModel([panelDesign]);
+      const { tool, completed } = makeDesigner({
+        store, model: provider, modelName: "test", readObservedRegion: () => site.promise,
+      });
+      const [plan] = createBlueprintTools({ store });
+      const define = async (blueprintId: string) => {
+        const result = await plan!.handler({
+          operation: "define", blueprintId, title: "Manual design",
+          cells: [{ x: 0, y: 0, z: 0, expect: "frame" }],
+        }, makeContext());
+        assert.equal(result.status, "completed", result.content);
+      };
+      if (change === "blueprint revised") await define("panel");
+      await startDesign(tool, panelRequest);
+      if (change === "blueprint revised") {
+        await define("panel");
+      } else {
+        for (let index = 0; index < 32; index++) await define(`manual_${index}`);
+      }
+      site.resolve([]);
+      const { job, blueprint } = await completed;
+      if (change === "blueprint revised") {
+        assert.equal(job.status, "completed", job.errorMessage);
+        assert.equal(job.blueprintRevision, 3);
+        assert.equal(blueprint?.revision, 3);
+        assert.equal((await store.get("panel"))?.title, "Panel");
+      } else {
+        assert.equal(job.status, "failed");
+        assert.equal(job.errorCode, "limit_reached");
+        assert.equal(job.stage, "persisting");
+        assert.equal(await store.get("panel"), null);
+        assert.equal(blueprint, undefined);
+        const rejected = await tool.handler(panelRequest, makeContext());
+        assert.equal(rejected.metadata?.errorCode, "limit_reached");
+        assert.equal(requests.length, 1);
+      }
+    });
+  }
+});
+
+test("a stop during the final revision read prevents the blueprint write", async (t) => {
+  for (const [operation, expectedStatus] of [["dispose", "disconnected"], ["cancel", "cancelled"]] as const) {
+    await t.test(operation, async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      const jobStore = createInMemoryBlueprintDesignJobStore();
+      const readingRevision = deferred<void>();
+      const releaseRead = deferred<void>();
+      let reads = 0;
+      const notifications: BlueprintDesignJobRecord[] = [];
+      const designer = createBlueprintDesignSubagent({
+        store: {
+          ...store,
+          async get(id) {
+            if (++reads === 2) {
+              readingRevision.resolve();
+              await releaseRead.promise;
+            }
+            return store.get(id);
+          },
+        },
+        jobStore, model: fakeModel([panelDesign]).provider, modelName: "test",
+        onJobCompleted: (job) => notifications.push(job),
+      });
+      const jobId = await startDesign(designer.tool, panelRequest);
+      await readingRevision.promise;
+      const stopped = operation === "dispose" ? designer.dispose() : designer.tool.handler({ operation, jobId }, makeContext());
+      releaseRead.resolve();
+      await stopped;
+      assert.equal((await jobStore.get(jobId))?.status, expectedStatus);
+      assert.equal(await store.get("panel"), null);
+      assert.equal(notifications.length, operation === "dispose" ? 0 : 1);
+    });
+  }
+});
+
+test("blueprint__design preserves reasoning and the output budget on initial and repair requests", async () => {
   for (const [label, reasoning] of [
     ["explicit effort", { enabled: true, effort: "high" }],
     ["disabled", { enabled: false }],
     ["provider default", undefined],
   ] as const) {
-    const { provider, requests } = fakeModel(["{}", validDesign]);
-    const tool = createBlueprintDesignTool({
+    const { provider, requests } = fakeModel(["{}", panelDesign]);
+    const { tool, completed } = makeDesigner({
       store: createInMemorySpatialBlueprintStore(), model: provider, modelName: "test", reasoning,
     });
-    const result = await tool.handler({
-      blueprintId: "panel",
-      intent: "Design one panel",
-      siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 0, y: 0, z: 0 } },
-    }, makeContext());
-    assert.equal(result.status, "completed", `${label}: ${result.content}`);
+    await startDesign(tool, panelRequest);
+    assert.equal((await completed).job.status, "completed", label);
     assert.equal(requests.length, 2, label);
     requests.forEach((request, index) => {
       const attempt = `${label}, attempt ${index + 1}`;
@@ -97,14 +571,15 @@ test("blueprint__design preserves reasoning and the output budget on initial and
       } else {
         assert.deepEqual(request.reasoning, reasoning, attempt);
       }
-      assert.equal(request.maxOutputTokens, 12_288, attempt);
+      assert.equal(request.maxOutputTokens, 16_384, attempt);
+      assert.match(request.messages[0]!.content!, /keep internal reasoning brief/i, attempt);
     });
   }
 });
 
 test("the architect's compact example saves a multi-material layout with clear standing space in every phase", async () => {
   const store = createInMemorySpatialBlueprintStore();
-  const tool = createBlueprintDesignTool({
+  const { tool, completed } = makeDesigner({
     store,
     modelName: "test",
     model: {
@@ -121,12 +596,12 @@ test("the architect's compact example saves a multi-material layout with clear s
       },
     },
   });
-  const result = await tool.handler({
+  await startDesign(tool, {
     blueprintId: "example",
     intent: "Verify the illustrated construction route",
     siteBounds: { min: { x: 0, y: 64, z: 0 }, max: { x: 20, y: 76, z: 30 } },
-  }, makeContext());
-  assert.equal(result.status, "completed", result.content);
+  });
+  assert.equal((await completed).job.status, "completed");
   const saved = await store.get("example");
   assert.ok(saved?.route);
   const solids = saved.cells.filter((cell) => cell.expect !== "empty");
@@ -236,7 +711,7 @@ test("blueprint__design invokes isolated subagent with domainPrompt, repairs dom
   ];
   const { provider, requests } = fakeModel([firstBadDesign, secondValidDesign]);
 
-  const designTool = createBlueprintDesignTool({
+  const { tool, completed } = makeDesigner({
     store,
     model: provider,
     modelName: "test-deliberate",
@@ -248,32 +723,35 @@ test("blueprint__design invokes isolated subagent with domainPrompt, repairs dom
     clock: () => 10_000,
   });
 
-  const result = await designTool.handler(
+  const jobId = await startDesign(tool,
     {
       blueprintId: "farm_1",
       intent: "Design a tiny hydrated plot",
       siteBounds: { min: { x: 0, y: 70, z: 0 }, max: { x: 2, y: 71, z: 1 } },
       availableMaterials: ["water_bucket", "hoe"],
       constraints: ["compact"],
+      actorPosition: { x: 0.5, y: 71, z: 1 },
     },
     makeContext()
   );
 
-  assert.equal(result.status, "completed", result.content);
+  const { job, blueprint } = await completed;
+  assert.equal(job.jobId, jobId);
+  assert.equal(job.status, "completed", job.errorMessage);
   assert.equal(requests.length, 2, "expected 1 initial attempt + 1 repair attempt");
   assert.match(requests[0]!.messages[0]!.content ?? "", /RULE: Every plot cell/);
   assert.match(requests[0]!.messages[1]!.content ?? "", /Observed materials: dirt:2/);
+  assert.match(requests[0]!.messages[1]!.content ?? "", /Actor position: \(0.5,71.0,1.0\)/);
   assert.match(requests[1]!.messages.at(-1)!.content ?? "", /missing_water/);
   assert.equal(changedCalls, 1);
 
-  const payload = JSON.parse(result.content);
-  assert.equal(payload.designed, true);
-  assert.equal(payload.attemptsUsed, 2);
-  assert.equal(payload.status, "planned");
-  assert.equal(payload.route.phases.length, 2);
-  assert.deepEqual(payload.route.prerequisites, ["water_bucket", "hoe"]);
-  assert.ok(payload.route.warnings.some((w: string) => w.includes("rim_advisory")));
-  assert.equal(payload.initialReconciliation.resumePhase.phaseId, "p1_clear_water");
+  assert.equal(job.attemptsUsed, 2);
+  assert.ok(job.warnings?.some((warning) => warning.includes("rim_advisory")));
+  assert.equal(blueprint?.status, "planned");
+  assert.equal(blueprint.route?.phases.length, 2);
+  assert.deepEqual(blueprint.route.prerequisites, ["water_bucket", "hoe"]);
+  assert.deepEqual(blueprint.route.warnings, job.warnings);
+  assert.equal(blueprint.progress?.currentPhaseId, "p1_clear_water");
 
   // Stored record round-trips strictly through parseSpatialBlueprintRecord.
   const saved = await store.get("farm_1");
@@ -283,31 +761,42 @@ test("blueprint__design invokes isolated subagent with domainPrompt, repairs dom
   assert.equal(reparsed.route?.phases.length, 2);
 });
 
-test("blueprint__design fails cleanly without saving if subagent still violates domain rules after repair", async () => {
-  const store = createInMemorySpatialBlueprintStore();
-  const badJson = JSON.stringify({
-    title: "Out of bounds",
-    cells: [{ x: 99, y: 70, z: 0, expect: "stone" }],
-    route: {
-      phases: [{ phaseId: "p1", title: "Place", cells: [{ x: 99, y: 70, z: 0 }] }],
-    },
-  });
-  const { provider } = fakeModel([badJson, badJson]);
-  const tool = createBlueprintDesignTool({
-    store,
-    model: provider,
-    modelName: "test-model",
-  });
-  const result = await tool.handler(
-    {
-      blueprintId: "bad_bp",
-      intent: "Build stone",
-      siteBounds: { min: { x: 0, y: 70, z: 0 }, max: { x: 2, y: 72, z: 2 } },
-    },
-    makeContext()
-  );
-  assert.equal(result.status, "failed");
-  assert.equal(await store.get("bad_bp"), null);
+test("failed repairs report the last validation error and leave the blueprint store untouched", async () => {
+  const cell = [0, 0, 0, "panel", "assembly"];
+  const region = { min: [0, 0, 0], max: [0, 0, 0], expect: "panel", phaseId: "assembly" };
+  const route = { phases: [{ phaseId: "assembly", title: "Place panel" }] };
+  const valid = { title: "Panel", cells: [cell], route };
+  const siteBounds = { min: { x: 0, y: 0, z: 0 }, max: { x: 255, y: 0, z: 127 } };
+  for (const [label, invalid, expected] of [
+    ["out of bounds", { cells: [[-1, 0, 0, "panel"]] }, /outside siteBounds/],
+    ["malformed cells", { cells: {} }, /cells must be an array/],
+    ["too many points", { cells: Array(16_385).fill(cell) }, /cells length 16385/],
+    ["invalid point", { cells: [true] }, /cells\[0\] must be/],
+    ["fractional point", { cells: [[0, 0, 0.5, "panel"]] }, /must contain integers/],
+    ["duplicate point", { cells: [cell, cell] }, /duplicates coordinate/],
+    ["malformed regions", { regions: {} }, /regions must be an array/],
+    ["missing region bounds", { regions: [null] }, /regions\[0\] must be an object/],
+    ["reversed region", { regions: [{ ...region, min: [1, 0, 0] }] }, /min must be <= max/],
+    ["oversize box", { regions: [{ ...region, max: [128, 0, 127] }] }, /volume .* exceeds max/],
+    ["oversize layout", { regions: [{ ...region, max: [127, 0, 127] },
+      { ...region, min: [128, 0, 0], max: [128, 0, 0] }] }, /16385 unique cells/],
+    ["empty layout", { cells: [] }, /at least one cell/],
+    ["missing route", { route: undefined }, /route.phases .* required/],
+    ["unassigned phase", { route: { phases: [{ phaseId: "unused", title: "Unused" }] } }, /0 assigned cells/],
+  ] as const) {
+    const store = createInMemorySpatialBlueprintStore();
+    const { provider, requests } = fakeModel(["{}", JSON.stringify({ ...valid, ...invalid })]);
+    const { tool, completed } = makeDesigner({ store, model: provider, modelName: "test" });
+    await startDesign(tool, { ...panelRequest, siteBounds });
+    const { job, blueprint } = await completed;
+    assert.equal(requests.length, 2, label);
+    assert.equal(job.status, "failed", label);
+    assert.equal(job.errorCode, "design_validation_failed", label);
+    assert.match(job.errors?.[0] ?? "", expected, label);
+    assert.deepEqual(parseBlueprintDesignJobRecord(job), job, label);
+    assert.equal(blueprint, undefined, label);
+    assert.equal(await store.get("panel"), null, label);
+  }
 });
 
 test("blueprint__plan supports resumable phased routes with pause, live-truth resume, and abandon", async () => {
@@ -391,49 +880,42 @@ test("blueprint__design tracks job status, blocks duplicate concurrent requests,
   const jobStore = createInMemoryBlueprintDesignJobStore();
 
   // 1. Concurrent duplicate launch is rejected with design_already_running while in flight.
-  let releaseFirst!: () => void;
-  const firstGate = new Promise<void>((resolve) => {
-    releaseFirst = resolve;
-  });
+  const firstEntered = deferred<void>();
+  const firstGate = deferred<void>();
   let callCount = 0;
   const gatingModel: ModelProvider = {
     id: "gating-architect",
-    async generate(request: ModelRequest): Promise<ModelResponse> {
+    async generate() {
       callCount += 1;
       if (callCount === 1) {
-        await firstGate;
+        firstEntered.resolve();
+        await firstGate.promise;
         throw new Error("ECONNRESET: upstream provider socket closed");
       }
       if (callCount === 2) {
         throw new Error("internal parser crash");
       }
-      return {
-        content: JSON.stringify({
-          title: "Recovered pad",
-          cells: [{ x: 0, y: 70, z: 0, expect: "stone" }],
-          route: { phases: [{ phaseId: "p1", title: "Place", cells: [{ x: 0, y: 70, z: 0 }] }] },
-        }),
-        finishReason: "stop",
-        metadata: { providerId: "gating-architect", model: request.model },
-      };
+      throw new DOMException("provider aborted the request", "AbortError");
     },
   };
 
-  const tool = createBlueprintDesignTool({
+  let terminal = deferred<BlueprintDesignJobRecord>();
+  const { tool } = createBlueprintDesignSubagent({
     store,
     jobStore,
     model: gatingModel,
     modelName: "test-model",
     clock: () => 50_000,
+    onJobCompleted: (job) => terminal.resolve(job),
   });
 
   const bounds = { min: { x: 0, y: 70, z: 0 }, max: { x: 2, y: 71, z: 2 } };
-  const pendingFirst = tool.handler(
-    { blueprintId: "farm_live", intent: "Build farm", siteBounds: bounds },
-    makeContext()
-  );
-  // Allow first call to enter generating stage.
-  await new Promise((r) => setTimeout(r, 10));
+  const request = { blueprintId: "farm_live", intent: "Build farm", siteBounds: bounds };
+  const [firstId, dup] = await Promise.all([
+    startDesign(tool, request),
+    tool.handler(request, makeContext()),
+  ]);
+  await firstEntered.promise;
 
   // Query status while running — must show status:"running" without starting a second call.
   const midStatus = await tool.handler(
@@ -447,28 +929,22 @@ test("blueprint__design tracks job status, blocks duplicate concurrent requests,
   const runningTail = formatBlueprintDesignJobsTail(await jobStore.list()) ?? "";
   assert.match(runningTail, /status=running \(stage=generating/);
 
-  // Duplicate design request while in flight is blocked immediately.
-  const dup = await tool.handler(
-    { blueprintId: "farm_live", intent: "Build farm again", siteBounds: bounds },
-    makeContext()
-  );
   assert.equal(dup.status, "failed");
   assert.equal(dup.metadata?.errorCode, "design_already_running");
+  assert.equal(dup.metadata?.jobId, firstId);
   assert.equal(callCount, 1);
 
   // Release first call -> disconnects with ECONNRESET.
-  releaseFirst();
-  const disconnectedRes = await pendingFirst;
-  assert.equal(disconnectedRes.status, "failed");
-  assert.equal(disconnectedRes.metadata?.errorCode, "provider_disconnected");
-  assert.equal(disconnectedRes.metadata?.disconnected, true);
-  const discBody = JSON.parse(disconnectedRes.content);
-  assert.equal(discBody.status, "disconnected");
-  assert.equal(discBody.stage, "generating");
+  firstGate.resolve();
+  const disconnected = await terminal.promise;
+  assert.equal(disconnected.errorCode, "provider_disconnected");
+  assert.equal(disconnected.disconnected, true);
+  assert.equal(disconnected.status, "disconnected");
+  assert.equal(disconnected.stage, "generating");
 
   // Status query returns exact disconnect record; tail surfaces disconnected=true.
   const afterDiscStatus = await tool.handler(
-    { operation: "status", jobId: discBody.jobId },
+    { operation: "status", jobId: firstId },
     makeContext()
   );
   assert.equal(afterDiscStatus.status, "completed");
@@ -478,16 +954,19 @@ test("blueprint__design tracks job status, blocks duplicate concurrent requests,
   assert.match(discTail, /disconnected=true/);
 
   // 2. Non-network exception is recorded cleanly as failed/subagent_exception.
-  const exRes = await tool.handler(
-    { blueprintId: "farm_live", intent: "Retry", siteBounds: bounds },
-    makeContext()
-  );
-  assert.equal(exRes.status, "failed");
-  assert.equal(exRes.metadata?.errorCode, "subagent_exception");
-  const exBody = JSON.parse(exRes.content);
-  assert.equal(exBody.status, "failed");
-  assert.equal(exBody.stage, "generating");
-  assert.match(exBody.errorMessage, /internal parser crash/);
+  terminal = deferred<BlueprintDesignJobRecord>();
+  const retryId = await startDesign(tool, { ...request, intent: "Retry" });
+  const failure = await terminal.promise;
+  assert.equal(failure.jobId, retryId);
+  assert.equal(failure.status, "failed");
+  assert.equal(failure.errorCode, "subagent_exception");
+  assert.equal(failure.stage, "generating");
+  assert.match(failure.errorMessage ?? "", /internal parser crash/);
+  terminal = deferred<BlueprintDesignJobRecord>();
+  await startDesign(tool, request);
+  const providerAbort = await terminal.promise;
+  assert.equal(providerAbort.status, "cancelled");
+  assert.equal(providerAbort.errorMessage, "provider aborted the request");
 
   // 3. Simulated crash/restart: a persisted "running" job is reconciled honestly to "disconnected".
   await jobStore.save(
@@ -503,14 +982,18 @@ test("blueprint__design tracks job status, blocks duplicate concurrent requests,
       updatedAt: 40_100,
     })
   );
-  const freshToolAfterRestart = createBlueprintDesignTool({
+  const recovered: BlueprintDesignJobRecord[] = [];
+  const restarted = createBlueprintDesignSubagent({
     store,
     jobStore,
     model: gatingModel,
     modelName: "test-model",
     clock: () => 60_000,
+    onJobCompleted: (job) => recovered.push(job),
   });
-  const orphanStatus = await freshToolAfterRestart.handler(
+  const reconciled = await restarted.reconcileDisconnected();
+  assert.equal(reconciled.find((job) => job.jobId === "bpd_orphaned_1")?.status, "disconnected");
+  const orphanStatus = await restarted.tool.handler(
     { operation: "status", jobId: "bpd_orphaned_1" },
     makeContext()
   );
@@ -521,13 +1004,57 @@ test("blueprint__design tracks job status, blocks duplicate concurrent requests,
   assert.equal(orphanJob.disconnected, true);
 
   // list_jobs surfaces all tracked jobs cleanly.
-  const listed = await freshToolAfterRestart.handler(
+  const listed = await restarted.tool.handler(
     { operation: "list_jobs" },
     makeContext()
   );
   assert.equal(listed.status, "completed");
   const listBody = JSON.parse(listed.content);
   assert.ok(listBody.jobs.length >= 3);
+  assert.deepEqual(recovered.map((job) => job.jobId), ["bpd_orphaned_1"]);
+  assert.match(formatBlueprintDesignJobsTail(reconciled) ?? "", /orphaned_bp/);
+});
+
+test("persisted terminal evidence round-trips and corrupt job fields are rejected on load", () => {
+  const terminal = {
+    ...panelRequest, jobId: "archived", status: "disconnected", stage: "persisting",
+    startedAt: 10, updatedAt: 12, endedAt: 12, attemptsUsed: 1, disconnected: true,
+    errorCode: "runtime_disconnected", errorMessage: "worker disconnected", recoveryNote: "Inspect stored revision",
+  };
+  assert.deepEqual(parseBlueprintDesignJobRecord(terminal), terminal);
+  assert.throws(() => parseBlueprintDesignJobRecord(null), /designJob must be an object/);
+  for (const [field, value] of [
+    ["jobId", " "], ["status", "done"], ["stage", "saved"], ["attemptsUsed", -1],
+    ["siteBounds", null], ["siteBounds", { min: null }], ["siteBounds", { min: { x: 0.5, y: 0, z: 0 } }],
+    ["startedAt", null], ["updatedAt", NaN], ["endedAt", "now"], ["blueprintRevision", 0],
+    ["disconnected", "yes"], ["errors", "unknown"], ["warnings", [" "]],
+  ] as const) {
+    assert.throws(() => parseBlueprintDesignJobRecord({ ...terminal, [field]: value }), new RegExp(field), field);
+  }
+});
+
+test("status and list_jobs can inspect a full job history without restarting the architect", async () => {
+  const jobs = createInMemoryBlueprintDesignJobStore();
+  for (let index = 0; index < 34; index++) {
+    await jobs.save({
+      ...panelRequest, jobId: `archived_${index}`, status: "completed", stage: "finished",
+      attemptsUsed: 1, startedAt: index, updatedAt: index, endedAt: index, blueprintRevision: index + 1,
+    });
+  }
+  const { provider, requests } = fakeModel([]);
+  const tool = createBlueprintDesignTool({ store: createInMemorySpatialBlueprintStore(), jobStore: jobs, model: provider, modelName: "test" });
+  const list = await tool.handler({ operation: "list_jobs" }, makeContext());
+  assert.equal(list.metadata?.jobCount, 32);
+  const payload = JSON.parse(list.content);
+  assert.equal(payload.jobs.length, 16);
+  assert.equal(payload.activeCount, 0);
+  assert.equal(payload.jobs[0].jobId, "archived_33");
+  const latest = await tool.handler({ operation: "status" }, makeContext());
+  assert.equal(JSON.parse(latest.content).job.blueprintRevision, 34);
+  const pruned = await tool.handler({ operation: "status", jobId: "archived_0" }, makeContext());
+  assert.equal(pruned.metadata?.errorCode, "not_found");
+  assert.equal(formatBlueprintDesignJobsTail(await jobs.list()), undefined);
+  assert.equal(requests.length, 0);
 });
 
 test("blueprint__design expands compact regions[] + point overrides with phaseId auto-binding and recovers from length truncation", async () => {
@@ -566,13 +1093,13 @@ test("blueprint__design expands compact regions[] + point overrides with phaseId
       };
     },
   };
-  const tool = createBlueprintDesignTool({
+  const { tool, completed } = makeDesigner({
     store,
     model,
     modelName: "test-model",
     clock: () => 70_000,
   });
-  const res = await tool.handler(
+  await startDesign(tool,
     {
       blueprintId: "compact_farm",
       intent: "3x3 hydrated farm",
@@ -580,14 +1107,12 @@ test("blueprint__design expands compact regions[] + point overrides with phaseId
     },
     makeContext()
   );
-  assert.equal(res.status, "completed", res.content);
-  const body = JSON.parse(res.content);
-  assert.equal(body.attemptsUsed, 2);
-  assert.equal(body.totalCells, 18); // 9 y=71 (8 farmland + 1 water) + 9 y=72 empty
-  assert.deepEqual(body.countsByExpect, { farmland: 8, water: 1, empty: 9 });
-  assert.equal(body.route.phases[0].cellCount, 9);
-  assert.equal(body.route.phases[1].cellCount, 1);
-  assert.equal(body.route.phases[2].cellCount, 8);
+  const { job, blueprint } = await completed;
+  assert.equal(job.status, "completed", job.errorMessage);
+  assert.equal(job.attemptsUsed, 2);
+  assert.equal(blueprint?.cells.length, 18); // 9 y=71 (8 farmland + 1 water) + 9 y=72 empty
+  assert.deepEqual(blueprint.countsByExpect, { farmland: 8, water: 1, empty: 9 });
+  assert.deepEqual(blueprint.route?.phases.map((phase) => phase.cells.length), [9, 1, 8]);
 });
 
 test("blueprint__design preserves region properties and replaces them at an explicit point override", async () => {
@@ -604,15 +1129,15 @@ test("blueprint__design preserves region properties and replaces them at an expl
     }],
     route: { phases: [{ phaseId: "assembly", title: "Fit panels" }] },
   };
-  const tool = createBlueprintDesignTool({
+  const { tool, completed } = makeDesigner({
     store, model: fakeModel([JSON.stringify(design)]).provider, modelName: "test",
   });
-  const result = await tool.handler({
+  await startDesign(tool, {
     blueprintId: "panels",
     intent: "Design a panel and fixture",
     siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 1, y: 0, z: 0 } },
-  }, makeContext());
-  assert.equal(result.status, "completed", result.content);
+  });
+  assert.equal((await completed).job.status, "completed");
   const saved = await store.get("panels");
   assert.ok(saved);
   assert.deepEqual([...saved.cells].sort((a, b) => a.x - b.x), [
@@ -668,7 +1193,7 @@ test("supports 16x16 large blueprints (512 cells) with properties, codec round-t
     }
   }
 
-  const designTool = createBlueprintDesignTool({
+  const { tool: designTool, completed } = makeDesigner({
     store,
     model,
     modelName: "test-model",
@@ -681,7 +1206,7 @@ test("supports 16x16 large blueprints (512 cells) with properties, codec round-t
     clock: () => 81_000,
   });
 
-  const designed = await designTool.handler(
+  await startDesign(designTool,
     {
       blueprintId: "hall_16x16",
       intent: "Build 16x16 hall",
@@ -689,9 +1214,9 @@ test("supports 16x16 large blueprints (512 cells) with properties, codec round-t
     },
     makeContext()
   );
-  assert.equal(designed.status, "completed", designed.content);
-  const designBody = JSON.parse(designed.content);
-  assert.equal(designBody.totalCells, 512);
+  const { job, blueprint } = await completed;
+  assert.equal(job.status, "completed", job.errorMessage);
+  assert.equal(blueprint?.cells.length, 512);
 
   // Ephemeral tail stays ultra-compact (does not dump 512 coordinates).
   const tail = formatActiveBlueprintsTail(await store.list()) ?? "";
