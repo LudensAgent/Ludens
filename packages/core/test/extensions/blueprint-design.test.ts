@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   BLUEPRINT_TOOL_NAMES,
@@ -20,9 +21,10 @@ import {
   type SpatialBlueprintObservedCell,
   type SpatialBlueprintRecord,
 } from "@ludens/core/extensions";
-import type { ModelProvider } from "@ludens/core/providers";
-import { validateModelRequest, type ModelRequest, type ModelResponse } from "@ludens/core/protocol";
+import { createOpenAiCompatibleProvider, type ModelProvider } from "@ludens/core/providers";
+import { ProviderError, validateModelRequest, type ModelRequest, type ModelResponse } from "@ludens/core/protocol";
 import type { RegisteredTool } from "@ludens/core/tools";
+import { createFetch, jsonResponse } from "../helpers.ts";
 
 function makeContext(sessionId = "ses_design") {
   const controller = new AbortController();
@@ -373,9 +375,14 @@ test("a stalled model times out or disconnects on shutdown even if it ignores it
   }
 });
 
-test("non-finite worker deadlines use the default timeout", async (t) => {
+test("worker deadlines default for non-finite values and clamp oversized durations", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  for (const maxDurationMs of [NaN, Infinity, -Infinity]) {
+  for (const [maxDurationMs, expectedTimeoutMs] of [
+    [NaN, 180_000],
+    [Infinity, 180_000],
+    [-Infinity, 180_000],
+    [2_147_483_648, 2_147_483_647],
+  ] as const) {
     const entered = deferred<AbortSignal | undefined>();
     const designer = makeDesigner({
       store: createInMemorySpatialBlueprintStore(), modelName: "test", maxDurationMs,
@@ -387,13 +394,13 @@ test("non-finite worker deadlines use the default timeout", async (t) => {
     try {
       await startDesign(designer.tool, panelRequest);
       const signal = await entered.promise;
-      t.mock.timers.tick(179_999);
+      t.mock.timers.tick(expectedTimeoutMs - 1);
       assert.equal(signal?.aborted, false, String(maxDurationMs));
       t.mock.timers.tick(1);
       assert.equal(signal?.aborted, true, String(maxDurationMs));
       const { job } = await designer.completed;
       assert.equal(job.errorCode, "design_timeout");
-      assert.match(job.errorMessage ?? "", /180000ms/);
+      assert.equal(job.errorMessage, `Blueprint design exceeded its ${expectedTimeoutMs}ms timeout`);
     } finally {
       await designer.dispose();
     }
@@ -578,6 +585,88 @@ test("a stop during the final revision read prevents the blueprint write", async
   }
 });
 
+test("blueprint__design gives slow HTTP generation the worker's time budget", async () => {
+  const { fetchImpl } = createFetch(async (_url, { signal }) => {
+    await delay(60, undefined, { signal: signal ?? undefined });
+    return jsonResponse({ choices: [{ message: { content: panelDesign }, finish_reason: "stop" }] });
+  });
+  const model = createOpenAiCompatibleProvider({
+    id: "test", baseUrl: "https://model.example", timeoutMs: 20, fetch: fetchImpl,
+  });
+  const store = createInMemorySpatialBlueprintStore();
+  const { tool, completed } = makeDesigner({ store, model, modelName: "test", maxDurationMs: 500 });
+
+  await startDesign(tool, panelRequest);
+  const { job } = await completed;
+  assert.equal(job.status, "completed", job.errorMessage);
+  assert.equal((await store.get("panel"))?.title, "Panel");
+});
+
+test("blueprint__design shares its 180-second deadline with repair requests", async (t) => {
+  for (const [label, elapsedMs, requestTimeouts, status] of [
+    ["time remains for repair", 30_000, [180_000, 150_000], "completed"],
+    ["fractional elapsed time", 30_000.4, [180_000, 150_000], "completed"],
+    ["deadline expired before repair", 180_001, [180_000], "failed"],
+  ] as const) {
+    await t.test(label, async () => {
+      let now = 1_000;
+      const { provider, requests } = fakeModel(["{}", panelDesign]);
+      const model: ModelProvider = {
+        id: provider.id,
+        async generate(request) {
+          const response = await provider.generate(request);
+          if (requests.length === 1) now += elapsedMs;
+          return response;
+        },
+      };
+      const store = createInMemorySpatialBlueprintStore();
+      const { tool, completed } = makeDesigner({ store, model, modelName: "test", clock: () => now });
+
+      await startDesign(tool, panelRequest);
+      const { job } = await completed;
+      assert.deepEqual(requests.map((request) => request.timeoutMs), requestTimeouts);
+      assert.equal(job.status, status, job.errorMessage);
+      if (status === "failed") {
+        assert.equal(job.errorCode, "design_timeout");
+        assert.equal(job.attemptsUsed, 1);
+        assert.equal(job.stage, "validating");
+        assert.equal(job.disconnected, false);
+        assert.equal(await store.get("panel"), null);
+      } else {
+        assert.equal((await store.get("panel"))?.title, "Panel");
+      }
+    });
+  }
+});
+
+test("blueprint__design classifies request timeouts and transport disconnects by provider error", async (t) => {
+  for (const [code, message, status, errorCode] of [
+    ["timeout", "Model request timed out after 60000 ms", "failed", "design_timeout"],
+    ["network", "ETIMEDOUT: upstream socket timed out", "disconnected", "provider_disconnected"],
+    ["server", "Provider request failed with HTTP 504", "disconnected", "provider_disconnected"],
+  ] as const) {
+    await t.test(code, async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      const jobStore = createInMemoryBlueprintDesignJobStore();
+      const model: ModelProvider = {
+        id: "failing-architect",
+        async generate() { throw new ProviderError({ code, message }); },
+      };
+      const { tool, completed } = makeDesigner({ store, jobStore, model, modelName: "test" });
+
+      const jobId = await startDesign(tool, panelRequest);
+      await completed;
+      const job = await jobStore.get(jobId);
+      assert.ok(job);
+      assert.equal(job.status, status);
+      assert.equal(job.errorCode, errorCode);
+      assert.equal(job.disconnected, status === "disconnected");
+      assert.equal(job.errorMessage, message);
+      assert.equal(await store.get("panel"), null);
+    });
+  }
+});
+
 test("blueprint__design preserves reasoning and the output budget on initial and repair requests", async () => {
   for (const [label, reasoning] of [
     ["explicit effort", { enabled: true, effort: "high" }],
@@ -757,7 +846,7 @@ test("blueprint__design invokes isolated subagent with domainPrompt, repairs dom
     { x: 0, y: 70, z: 0, status: "observed", actual: "dirt", empty: false },
     { x: 1, y: 70, z: 0, status: "observed", actual: "dirt", empty: false },
     { x: 0, y: 71, z: 0, status: "observed", actual: "empty", empty: true },
-    { x: 1, y: 71, z: 0, status: "observed", actual: "empty", empty: true },
+    { x: 1, y: 71, z: 0, status: "observed", actual: "leaves", empty: false },
     { x: 2, y: 71, z: 0, status: "observed", actual: "leaves", empty: false },
     { x: 2, y: 69, z: 0, status: "observed", actual: "grass", empty: false },
     { x: 2, y: 68, z: 0, status: "observed", actual: "clay", empty: false },
@@ -816,6 +905,7 @@ test("blueprint__design invokes isolated subagent with domainPrompt, repairs dom
   assert.deepEqual(blueprint.route.prerequisites, ["water_bucket", "hoe"]);
   assert.deepEqual(blueprint.route.warnings, job.warnings);
   assert.equal(blueprint.progress?.currentPhaseId, "p1_clear_water");
+  assert.equal(blueprint.progress?.phases?.[0]?.misplaced, 2, "non-supporting leaves still occupy required clearance");
 
   // Stored record round-trips strictly through parseSpatialBlueprintRecord.
   const saved = await store.get("farm_1");
