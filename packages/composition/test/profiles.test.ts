@@ -70,7 +70,7 @@ it("validates affect configuration including effective cooldown defaults", () =>
     }
   }
   for (const affect of [null, [], {}, { enabled: 1 }, { enabled: true, extra: 1 }, { enabled: true, stallRuns: 2.5 },
-    { enabled: true, reviewCooldownMinMinutes: 36 }, { enabled: true, reviewCooldownMaxMinutes: 19 }]) {
+    { enabled: true, reviewCooldownMinMinutes: 46 }, { enabled: true, reviewCooldownMaxMinutes: 29 }]) {
     assert.throws(() => validateSessionSpec({ ...sessionSpec(), affect }), /affect/);
   }
 });
