@@ -1243,67 +1243,171 @@ interface ObservedSupportFact {
   readonly support: SpatialCellCoord;
   readonly face: OrthogonalFace;
   readonly visibleFromEye?: boolean;
+  readonly occludedBy?: SpatialCellCoord;
   readonly requiredEyeCondition?: string;
+}
+
+function supportFaceSamplePoint(
+  support: SpatialCellCoord,
+  face: OrthogonalFace
+): SpatialCellCoord {
+  const offset = 1e-3;
+  if (face === "up") return { x: support.x + 0.5, y: support.y + 1 + offset, z: support.z + 0.5 };
+  if (face === "down") return { x: support.x + 0.5, y: support.y - offset, z: support.z + 0.5 };
+  if (face === "east") return { x: support.x + 1 + offset, y: support.y + 0.5, z: support.z + 0.5 };
+  if (face === "west") return { x: support.x - offset, y: support.y + 0.5, z: support.z + 0.5 };
+  if (face === "south") return { x: support.x + 0.5, y: support.y + 0.5, z: support.z + 1 + offset };
+  return { x: support.x + 0.5, y: support.y + 0.5, z: support.z - offset };
+}
+
+function findFirstOccludingCell(
+  eye: SpatialCellCoord,
+  end: SpatialCellCoord,
+  supportKey: string,
+  targetKey: string,
+  observedSolidKeys: ReadonlySet<string>
+): SpatialCellCoord | undefined {
+  let cx = Math.floor(eye.x);
+  let cy = Math.floor(eye.y);
+  let cz = Math.floor(eye.z);
+  const endX = Math.floor(end.x);
+  const endY = Math.floor(end.y);
+  const endZ = Math.floor(end.z);
+  const dx = end.x - eye.x;
+  const dy = end.y - eye.y;
+  const dz = end.z - eye.z;
+  const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+  const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+  const stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
+  const tDeltaX = stepX === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dx);
+  const tDeltaY = stepY === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dy);
+  const tDeltaZ = stepZ === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dz);
+  let tMaxX =
+    stepX > 0 ? (cx + 1 - eye.x) / dx : stepX < 0 ? (eye.x - cx) / -dx : Number.POSITIVE_INFINITY;
+  let tMaxY =
+    stepY > 0 ? (cy + 1 - eye.y) / dy : stepY < 0 ? (eye.y - cy) / -dy : Number.POSITIVE_INFINITY;
+  let tMaxZ =
+    stepZ > 0 ? (cz + 1 - eye.z) / dz : stepZ < 0 ? (eye.z - cz) / -dz : Number.POSITIVE_INFINITY;
+
+  for (let steps = 0; steps < 64; steps += 1) {
+    const key = cellKey(cx, cy, cz);
+    if (key !== supportKey && key !== targetKey && observedSolidKeys.has(key)) {
+      return { x: cx, y: cy, z: cz };
+    }
+    if (cx === endX && cy === endY && cz === endZ) {
+      return undefined;
+    }
+    const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
+    if (!Number.isFinite(nextT) || nextT > 1 + 1e-6) {
+      return undefined;
+    }
+    if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+      cx += stepX;
+      tMaxX += tDeltaX;
+    } else if (tMaxY <= tMaxZ) {
+      cy += stepY;
+      tMaxY += tDeltaY;
+    } else {
+      cz += stepZ;
+      tMaxZ += tDeltaZ;
+    }
+  }
+  return undefined;
+}
+
+function expandBoundsForEye(
+  bounds: SpatialBlueprintBounds,
+  args: Record<string, unknown>
+): SpatialBlueprintBounds {
+  if (args.actorEyePosition === undefined) {
+    return bounds;
+  }
+  const eye = readFinitePoint(args.actorEyePosition, "actorEyePosition");
+  const reach = readOptionalReachLimit(args.reachLimit) ?? 4.5;
+  const maxPad = Math.min(12, Math.ceil(reach + 2));
+  const expandMin = (lo: number, eyeCoord: number): number =>
+    eyeCoord < lo - 1 ? Math.max(lo - maxPad, eyeCoord + 1) : lo;
+  const expandMax = (hi: number, eyeCoord: number): number =>
+    eyeCoord > hi + 1 ? Math.min(hi + maxPad, eyeCoord - 1) : hi;
+  const eyeX = Math.floor(eye.x);
+  const eyeY = Math.floor(eye.y);
+  const eyeZ = Math.floor(eye.z);
+  return {
+    min: {
+      x: expandMin(bounds.min.x, eyeX),
+      y: expandMin(bounds.min.y, eyeY),
+      z: expandMin(bounds.min.z, eyeZ),
+    },
+    max: {
+      x: expandMax(bounds.max.x, eyeX),
+      y: expandMax(bounds.max.y, eyeY),
+      z: expandMax(bounds.max.z, eyeZ),
+    },
+  };
 }
 
 function evaluateSupportFaceVisibility(
   eye: SpatialCellCoord,
   support: SpatialCellCoord,
-  face: OrthogonalFace
-): { readonly visible: boolean; readonly requiredEyeCondition?: string } {
+  face: OrthogonalFace,
+  targetKey?: string,
+  observedSolidKeys?: ReadonlySet<string>
+): {
+  readonly visible: boolean;
+  readonly occludedBy?: SpatialCellCoord;
+  readonly requiredEyeCondition?: string;
+} {
   const epsilon = 1e-4;
+  let halfSpaceOk = false;
+  let requiredEyeCondition: string | undefined;
   if (face === "up") {
     const plane = support.y + 1;
-    return eye.y > plane + epsilon
-      ? { visible: true }
-      : {
-          visible: false,
-          requiredEyeCondition: `eye.y > ${plane.toFixed(2)} (current ${eye.y.toFixed(2)})`,
-        };
-  }
-  if (face === "down") {
+    halfSpaceOk = eye.y > plane + epsilon;
+    if (!halfSpaceOk) requiredEyeCondition = `eye.y > ${plane.toFixed(2)} (current ${eye.y.toFixed(2)})`;
+  } else if (face === "down") {
     const plane = support.y;
-    return eye.y < plane - epsilon
-      ? { visible: true }
-      : {
-          visible: false,
-          requiredEyeCondition: `eye.y < ${plane.toFixed(2)} (current ${eye.y.toFixed(2)})`,
-        };
-  }
-  if (face === "east") {
+    halfSpaceOk = eye.y < plane - epsilon;
+    if (!halfSpaceOk) requiredEyeCondition = `eye.y < ${plane.toFixed(2)} (current ${eye.y.toFixed(2)})`;
+  } else if (face === "east") {
     const plane = support.x + 1;
-    return eye.x > plane + epsilon
-      ? { visible: true }
-      : {
-          visible: false,
-          requiredEyeCondition: `eye.x > ${plane.toFixed(2)} (current ${eye.x.toFixed(2)})`,
-        };
-  }
-  if (face === "west") {
+    halfSpaceOk = eye.x > plane + epsilon;
+    if (!halfSpaceOk) requiredEyeCondition = `eye.x > ${plane.toFixed(2)} (current ${eye.x.toFixed(2)})`;
+  } else if (face === "west") {
     const plane = support.x;
-    return eye.x < plane - epsilon
-      ? { visible: true }
-      : {
-          visible: false,
-          requiredEyeCondition: `eye.x < ${plane.toFixed(2)} (current ${eye.x.toFixed(2)})`,
-        };
-  }
-  if (face === "south") {
+    halfSpaceOk = eye.x < plane - epsilon;
+    if (!halfSpaceOk) requiredEyeCondition = `eye.x < ${plane.toFixed(2)} (current ${eye.x.toFixed(2)})`;
+  } else if (face === "south") {
     const plane = support.z + 1;
-    return eye.z > plane + epsilon
-      ? { visible: true }
-      : {
-          visible: false,
-          requiredEyeCondition: `eye.z > ${plane.toFixed(2)} (current ${eye.z.toFixed(2)})`,
-        };
+    halfSpaceOk = eye.z > plane + epsilon;
+    if (!halfSpaceOk) requiredEyeCondition = `eye.z > ${plane.toFixed(2)} (current ${eye.z.toFixed(2)})`;
+  } else {
+    const plane = support.z;
+    halfSpaceOk = eye.z < plane - epsilon;
+    if (!halfSpaceOk) requiredEyeCondition = `eye.z < ${plane.toFixed(2)} (current ${eye.z.toFixed(2)})`;
   }
-  const plane = support.z;
-  return eye.z < plane - epsilon
-    ? { visible: true }
-    : {
+  if (!halfSpaceOk) {
+    return {
+      visible: false,
+      ...(requiredEyeCondition === undefined ? {} : { requiredEyeCondition }),
+    };
+  }
+  if (observedSolidKeys !== undefined && targetKey !== undefined) {
+    const occluder = findFirstOccludingCell(
+      eye,
+      supportFaceSamplePoint(support, face),
+      cellKey(support.x, support.y, support.z),
+      targetKey,
+      observedSolidKeys
+    );
+    if (occluder !== undefined) {
+      return {
         visible: false,
-        requiredEyeCondition: `eye.z < ${plane.toFixed(2)} (current ${eye.z.toFixed(2)})`,
+        occludedBy: occluder,
+        requiredEyeCondition: `clear line of sight to support (${support.x},${support.y},${support.z}) face ${face} (blocked by observed solid at (${occluder.x},${occluder.y},${occluder.z}))`,
       };
+    }
+  }
+  return { visible: true };
 }
 
 function computeSolidComponents(
@@ -1593,12 +1697,15 @@ function reconcileBlueprint(
           const vis = evaluateSupportFaceVisibility(
             actorEyePosition,
             support,
-            dir.face
+            dir.face,
+            key,
+            observedSolidKeys
           );
           observedSupports.push({
             support,
             face: dir.face,
             visibleFromEye: vis.visible,
+            ...(vis.occludedBy === undefined ? {} : { occludedBy: vis.occludedBy }),
             ...(vis.requiredEyeCondition === undefined
               ? {}
               : { requiredEyeCondition: vis.requiredEyeCondition }),
@@ -2079,7 +2186,7 @@ export function createBlueprintTools(
     const checkProgress = args.operation === "define" || args.operation === "resume";
     const explicitObservation = args.observed !== undefined || args.observedRegion !== undefined;
     const autoObserved = checkProgress && !explicitObservation
-      ? await options.readObservedRegion?.(record.bounds, signal) : undefined;
+      ? await options.readObservedRegion?.(expandBoundsForEye(record.bounds, args), signal) : undefined;
     const reconciliation = checkProgress && (explicitObservation || autoObserved !== undefined)
       ? reconcileBlueprint(record, args, autoObserved) : undefined;
 
@@ -2400,7 +2507,10 @@ export function createBlueprintTools(
             args.observed === undefined &&
             args.observedRegion === undefined &&
             options.readObservedRegion !== undefined
-              ? await options.readObservedRegion(scopedRecord.bounds, context.signal)
+              ? await options.readObservedRegion(
+                  expandBoundsForEye(scopedRecord.bounds, args),
+                  context.signal
+                )
               : undefined;
           const { data: reconciled, observedCellStatuses, overall } = reconcileBlueprint(
             scopedRecord,
@@ -2484,10 +2594,11 @@ export function createBlueprintTools(
             );
           }
           const readyNowItems = reconciled.constructionAnalysis.readyNow;
-          const needsSupportCount = Math.max(
-            0,
-            reconciled.missing.length - readyNowItems.length
-          );
+          const needsVantageItems = reconciled.constructionAnalysis.needsVantage;
+          const needsVantageCount = reconciled.constructionAnalysis.counts.needsVantage;
+          const needsSupportCount =
+            reconciled.constructionAnalysis.counts.waitingOnBlueprint +
+            reconciled.constructionAnalysis.counts.needsTemporarySupport;
           const seenBatch = new Set(
             [...batch, ...deferredOutOfReach, ...deferredOverlap].map((b) =>
               cellKey(b.x as number, b.y as number, b.z as number)
@@ -2507,14 +2618,13 @@ export function createBlueprintTools(
                 action: "place_or_set",
                 expect: item.expect,
                 actual: item.actual ?? "empty",
+                ...(item.support === undefined ? {} : { support: item.support }),
+                ...(item.face === undefined ? {} : { face: item.face }),
                 ...(fullCell?.properties === undefined
                   ? {}
                   : { properties: fullCell.properties }),
                 ...(item.distance === undefined ? {} : { distance: item.distance }),
                 ...(item.withinReach === undefined ? {} : { withinReach: item.withinReach }),
-                ...(item.observedSupports === undefined
-                  ? {}
-                  : { observedSupports: item.observedSupports }),
               },
               item.x as number,
               item.y as number,
@@ -2611,6 +2721,12 @@ export function createBlueprintTools(
               counts: reconciled.counts,
               materialProgress: reconciled.materialProgress,
               batch,
+              ...(needsVantageCount > 0
+                ? {
+                    needsVantageCount,
+                    needsVantageSample: needsVantageItems.slice(0, 6),
+                  }
+                : {}),
               ...(needsSupportCount > 0 ? { needsSupportCount } : {}),
               ...(actorOverlapSkipped > 0 ? { actorOverlapSkipped } : {}),
               unobservedCount: reconciled.counts.unobserved,
@@ -2628,9 +2744,11 @@ export function createBlueprintTools(
                     ? "This phase is complete! Call operation:\"next_batch\" (without phaseId) to advance to the next incomplete phase."
                     : reconciled.complete
                       ? "This layer matches its targets. Other targets in this phase still lack a confirmed match."
-                      : needsSupportCount > 0
-                        ? `${needsSupportCount} missing cell(s) currently have no observed solid adjacent support; build lower/adjacent supports first or inspect surrounding ground.`
-                        : "Remaining cells in this phase are unobserved; move closer or look at them first.",
+                      : needsVantageCount > 0
+                        ? `${needsVantageCount} missing cell(s) have solid supports that are out of reach or not visible from your current eye position (see needsVantageSample); reposition before placing.`
+                        : needsSupportCount > 0
+                          ? `${needsSupportCount} missing cell(s) currently have no observed solid adjacent support; build lower/adjacent supports first or inspect surrounding ground.`
+                          : "Remaining cells in this phase are unobserved; move closer or look at them first.",
             },
             maxResponseBytes,
             {
@@ -2816,7 +2934,10 @@ export function createBlueprintTools(
             args.observed === undefined &&
             args.observedRegion === undefined &&
             options.readObservedRegion !== undefined
-              ? await options.readObservedRegion(record.bounds, context.signal)
+              ? await options.readObservedRegion(
+                  expandBoundsForEye(record.bounds, args),
+                  context.signal
+                )
               : undefined;
           const reconciliation = reconcileBlueprint(record, args, autoObserved);
           await saveReconciliation(record, reconciliation);

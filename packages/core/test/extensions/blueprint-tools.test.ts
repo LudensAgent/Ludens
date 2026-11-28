@@ -1264,4 +1264,157 @@ describe("blueprint__plan", () => {
     assert.equal(rec.misplaced[0]?.actual, "dirt");
     assert.equal(rec.unobserved[0]?.x, 1);
   });
+
+  it("forwards support and face in next_batch and routes occluded support faces to needsVantage", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    let queriedBounds:
+      | { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } }
+      | undefined;
+    const worldCells = [
+      // Target wall cells at z=-54 (empty)
+      { x: -103, y: 72, z: -54, status: "observed" as const, actual: "empty", empty: true },
+      { x: -101, y: 72, z: -54, status: "observed" as const, actual: "empty", empty: true },
+      // Solid floor supports at y=71
+      { x: -103, y: 71, z: -54, status: "observed" as const, actual: "cobblestone", empty: false },
+      { x: -101, y: 71, z: -54, status: "observed" as const, actual: "cobblestone", empty: false },
+      // Cobblestone lintel at y=73, z=-53 between outside eye (-101.5,73.6,-51.4) and floor supports
+      { x: -102, y: 73, z: -53, status: "observed" as const, actual: "cobblestone", empty: false },
+    ];
+    const [tool] = createBlueprintTools({
+      store,
+      readObservedRegion: async (bounds) => {
+        queriedBounds = bounds;
+        return worldCells.filter(
+          (cell) =>
+            cell.x >= bounds.min.x - 1 &&
+            cell.x <= bounds.max.x + 1 &&
+            cell.y >= bounds.min.y - 1 &&
+            cell.y <= bounds.max.y + 1 &&
+            cell.z >= bounds.min.z - 1 &&
+            cell.z <= bounds.max.z + 1
+        );
+      },
+    });
+    assert.ok(tool !== undefined);
+
+    await tool.handler(
+      {
+        operation: "define",
+        blueprintId: "hut-wall-occluded",
+        title: "South wall behind lintel",
+        observed: [],
+        cells: [
+          { x: -103, y: 72, z: -54, expect: "cobblestone" },
+          { x: -101, y: 72, z: -54, expect: "cobblestone" },
+        ],
+      },
+      CTX
+    );
+
+    // From outside the hut behind the y=73 cobblestone lintel: both supports are occluded.
+    const blocked = parseBody<{
+      batch: Array<{ x: number; y: number; z: number; support?: unknown; face?: string }>;
+      needsVantageCount?: number;
+      needsVantageSample?: Array<{ x: number; y: number; z: number; requiredEyeConditions?: string[] }>;
+      needsSupportCount?: number;
+      hint: string;
+    }>(
+      await tool.handler(
+        {
+          operation: "next_batch",
+          blueprintId: "hut-wall-occluded",
+          actorPosition: { x: -101.5, y: 72, z: -51.4 },
+          actorEyePosition: { x: -101.5, y: 73.6, z: -51.4 },
+          reachLimit: 4.5,
+        },
+        CTX
+      )
+    );
+    assert.ok(queriedBounds && queriedBounds.max.z >= -53, "bounds must expand to cover intervening cells toward actorEyePosition");
+    assert.equal(blocked.batch.length, 0);
+    assert.equal(blocked.needsVantageCount, 2);
+    assert.equal(blocked.needsSupportCount, undefined);
+    assert.match(
+      blocked.needsVantageSample?.[0]?.requiredEyeConditions?.[0] ?? "",
+      /blocked by observed solid at \(-102,73,-53\)/
+    );
+    assert.match(blocked.hint, /not visible from your current eye position/);
+
+    // From inside the hut (z=-55.5) with unobstructed sightline: both are ready with explicit support + face.
+    const clear = parseBody<{
+      batch: Array<{
+        x: number;
+        y: number;
+        z: number;
+        support?: { x: number; y: number; z: number };
+        face?: string;
+      }>;
+      needsVantageCount?: number;
+    }>(
+      await tool.handler(
+        {
+          operation: "next_batch",
+          blueprintId: "hut-wall-occluded",
+          actorPosition: { x: -101.5, y: 72, z: -55.5 },
+          actorEyePosition: { x: -101.5, y: 73.6, z: -55.5 },
+          reachLimit: 4.5,
+        },
+        CTX
+      )
+    );
+    assert.equal(clear.needsVantageCount, undefined);
+    assert.equal(clear.batch.length, 2);
+    assert.deepEqual(
+      clear.batch.map((item) => ({ x: item.x, y: item.y, z: item.z, support: item.support, face: item.face })),
+      [
+        { x: -103, y: 72, z: -54, support: { x: -103, y: 71, z: -54 }, face: "up" },
+        { x: -101, y: 72, z: -54, support: { x: -101, y: 71, z: -54 }, face: "up" },
+      ]
+    );
+
+    // Exact counts when missing cells exceed maxItems truncation (>32): 35 needsVantage + 5 needsSupport.
+    const largeCells = [
+      ...Array.from({ length: 35 }, (_, i) => ({ x: i, y: 2, z: 0, expect: "stone" })),
+      ...Array.from({ length: 5 }, (_, i) => ({ x: i, y: 4, z: 0, expect: "stone" })),
+    ];
+    const largeObserved = [
+      ...Array.from({ length: 35 }, (_, i) => ({ x: i, y: 1, z: 0, actual: "stone" })),
+      ...largeCells.map((c) => ({ x: c.x, y: c.y, z: c.z, actual: "empty" })),
+    ];
+    await tool.handler(
+      {
+        operation: "define",
+        blueprintId: "large-counts",
+        title: "Large truncation count check",
+        observed: [],
+        cells: largeCells,
+      },
+      CTX
+    );
+    const largeBatch = parseBody<{
+      batch: unknown[];
+      needsVantageCount?: number;
+      needsVantageSample?: unknown[];
+      needsSupportCount?: number;
+      hint: string;
+    }>(
+      await tool.handler(
+        {
+          operation: "next_batch",
+          blueprintId: "large-counts",
+          observed: largeObserved,
+          // Eye below y=2 plane so all 35 "up" faces on y=1 supports need vantage.
+          actorPosition: { x: 0.5, y: 0, z: 2.5 },
+          actorEyePosition: { x: 0.5, y: 1.5, z: 2.5 },
+          reachLimit: 4.5,
+        },
+        CTX
+      )
+    );
+    assert.equal(largeBatch.batch.length, 0);
+    assert.equal(largeBatch.needsVantageCount, 35);
+    assert.equal(largeBatch.needsVantageSample?.length, 6);
+    assert.equal(largeBatch.needsSupportCount, 5);
+    assert.match(largeBatch.hint, /^35 missing cell\(s\) have solid supports/);
+  });
 });
