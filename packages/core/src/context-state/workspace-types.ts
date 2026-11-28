@@ -252,7 +252,7 @@ export interface WorkingContextConstraintInput {
   text: string;
   /** Agent-observed or declared condition under which the constraint applies. */
   appliesWhen?: string;
-  /** Observable change that warrants reconsidering the constraint. */
+  /** Observable change that warrants reconsideration. Required for new project constraints. */
   revisitWhen?: string;
   evidenceRefs?: string[];
 }
@@ -317,6 +317,7 @@ export interface UpdateWorkingContextInput {
   setNeeds?: WorkingContextNeedInput[];
   addFindings?: WorkingContextFindingInput[];
   addConstraints?: WorkingContextConstraintInput[];
+  removeConstraintIds?: readonly string[];
   addUncertainties?: string[];
   addConflicts?: string[];
   addPendingQueries?: string[];

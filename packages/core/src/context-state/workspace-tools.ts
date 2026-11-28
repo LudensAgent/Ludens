@@ -488,7 +488,7 @@ function workspaceParameters(): Record<string, unknown> {
       },
       revisitWhen: {
         type: "string", minLength: 1, maxLength: MAX_PLAN_TEXT_CHARS,
-        description: "Observable capability or resource change that warrants re-evaluation.",
+        description: "Observable change warranting reconsideration. Required for projects.",
       },
       evidenceRefs: stringArraySchema,
     },
@@ -642,7 +642,11 @@ function workspaceParameters(): Record<string, unknown> {
         },
       },
       constraints: { type: "array", items: constraintItem, description: "Initial constraints on create." },
-      addConstraints: { type: "array", items: constraintItem, description: "Append on update or promote to the parent on close." },
+      addConstraints: { type: "array", items: constraintItem, description: "Append on update or promote on close. Projects require revisitWhen." },
+      removeConstraintIds: {
+        type: "array", minItems: 1, items: { type: "string", minLength: 1 },
+        description: "Remove constraints by ID on update. Unknown IDs are ignored.",
+      },
       addUncertainties: stringArraySchema,
       addConflicts: stringArraySchema,
       addPendingQueries: stringArraySchema,
@@ -992,6 +996,7 @@ export function createWorkspaceTools(
                 args,
                 "addConstraints"
               );
+              const removeConstraintIds = optionalStringArray(args, "removeConstraintIds");
               const addUncertainties = optionalStringArray(
                 args,
                 "addUncertainties"
@@ -1032,6 +1037,7 @@ export function createWorkspaceTools(
                 lifecycle !== undefined ||
                 addFindings !== undefined ||
                 addConstraints !== undefined ||
+                removeConstraintIds !== undefined ||
                 addUncertainties !== undefined ||
                 addConflicts !== undefined ||
                 addPendingQueries !== undefined ||
@@ -1073,6 +1079,7 @@ export function createWorkspaceTools(
                 ...(addConstraints === undefined
                   ? {}
                   : { addConstraints }),
+                ...(removeConstraintIds === undefined ? {} : { removeConstraintIds }),
                 ...(addUncertainties === undefined
                   ? {}
                   : { addUncertainties }),

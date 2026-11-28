@@ -154,6 +154,45 @@ test("stalled runs and repeated actions accumulate affect, bounded reviews leave
   await restored.flush();
 });
 
+test("stage_review reports bounded parent constraints and identifies missing revisit conditions", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "affect-constraints-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence() });
+  const project = await store.create({ sessionId: "s", horizon: "project" });
+  const stage = await store.create({
+    sessionId: "s", horizon: "stage", parentWorkspaceId: project.workspaceId, constraints: [{ text: "Stage only" }],
+  });
+  const prefix = "L".repeat(160);
+  const constraints = [
+    { id: "legacy", text: prefix + "extra", appliesWhen: "Gate is closed", evidenceRefs: ["gate"] },
+    { id: "current", text: "Limit transfers", appliesWhen: "Quota is low", revisitWhen: "Quota resets", evidenceRefs: [] },
+    ...["c3", "c4", "c5", "c6", "c7"].map(id => ({ id, text: "Hold", evidenceRefs: [] })),
+  ];
+  for (const [label, parentProject, expected] of [
+    ["missing parent", null, undefined],
+    ["empty parent", project, undefined],
+    ["mixed conditions", { ...project, constraints }, [
+      { id: "legacy", text: prefix, appliesWhen: "Gate is closed", missingRevisitWhen: true },
+      { id: "current", text: "Limit transfers", appliesWhen: "Quota is low", revisitWhen: "Quota resets" },
+      ...["c3", "c4", "c5", "c6"].map(id => ({ id, text: "Hold", missingRevisitWhen: true })),
+    ]],
+  ] as const) {
+    const controller = new AffectSessionController({
+      sessionDir: join(dir, label), sessionKey: "s", clock: () => 0, config: { enabled: true, overdueStageMinutes: 5 },
+    });
+    const before = structuredClone(parentProject);
+    const input = {
+      workspace: stage, parentProject, hasToolCalls: true, isWaiting: false,
+      offlineIntervals: [], pausedIntervals: [], openAgendas: [], suspendedStages: [],
+    };
+    assert.equal(await controller.recordRun({ ...input, at: 0 }), undefined, label);
+    const review = await controller.recordRun({ ...input, at: 300_000 });
+    assert.equal(review?.source, "stage_review", label);
+    assert.deepEqual(JSON.parse(review.summary).projectConstraints, expected, label);
+    assert.deepEqual(parentProject, before, label);
+  }
+});
+
 test("completed executions retain their normal affect while the repetition signal stays active", async (t) => {
   const sessionDir = await mkdtemp(join(tmpdir(), "affect-completed-"));
   t.after(() => rm(sessionDir, { recursive: true, force: true }));
