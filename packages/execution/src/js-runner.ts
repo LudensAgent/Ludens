@@ -392,17 +392,25 @@ export async function runSkillJs(inv: Invocation): Promise<NodeOutcome> {
           }
           if (outcome.status === "cancelled")
             throw new JsBoundaryFailure({ ...outcome, code: "cancelled" });
+          const recorded = hooks.memoized(request.path);
           if (
             outcome.status === "unknown" ||
             (outcome.status === "completed" &&
               outcome.stopReason === "effect_boundary_unknown")
-          )
+          ) {
+            const prefix = "Operation effects remain unconfirmed";
+            const detail = [
+              recorded?.summary,
+              outcome.status === "unknown" ? outcome.message : undefined,
+            ]
+              .map((text) => text?.trim())
+              .find((text) => text && text !== prefix) ?? prefix;
             throw new JsBoundaryFailure({
               status: "unknown",
               code: "effect_boundary_unknown",
-              message: "Operation effects remain unconfirmed",
+              message: detail.startsWith(prefix) ? detail : `${prefix}: ${detail}`,
             });
-          const recorded = hooks.memoized(request.path);
+          }
           if (outcome.status === "completed")
             return {
               ok: true,
