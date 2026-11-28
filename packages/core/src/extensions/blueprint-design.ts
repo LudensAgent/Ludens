@@ -61,7 +61,10 @@ import type {
 const MAX_DESIGN_SITE_VOLUME = 32_768;
 const MAX_DESIGN_SUBAGENT_ATTEMPTS = 2;
 export const DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS = 16_384;
-export const DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS = 180_000;
+/** Total worker deadline in milliseconds across generation and one validation repair. */
+export const DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS = 360_000;
+/** Model request timeout cap in milliseconds for each design attempt. */
+export const DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS = 210_000;
 const MAX_STORED_DESIGN_JOBS = 32;
 const MAX_DESIGN_REGIONS = 64;
 
@@ -490,7 +493,7 @@ export interface BlueprintDesignToolOptions {
   ) => Promise<readonly SpatialBlueprintObservedCell[]>;
   readonly sessionId?: string;
   readonly maxResponseBytes?: number;
-  /** Worker deadline in milliseconds, independent of the calling turn. Defaults to 180,000 with a minimum of 100. */
+  /** Worker deadline in milliseconds, independent of the calling turn. Defaults to 360,000 with a minimum of 100. */
   readonly maxDurationMs?: number;
   readonly clock?: () => number;
   readonly onChanged?: (records: readonly SpatialBlueprintRecord[]) => void;
@@ -1590,6 +1593,7 @@ export function createBlueprintDesignSubagent(
           controller.abort(new Error("blueprint design timed out"));
           signal.throwIfAborted();
         }
+        const attemptTimeoutMs = Math.min(DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS, remainingMs);
         attemptsUsed = attempt;
         currentJob = await persistJob({
           ...currentJob,
@@ -1605,7 +1609,7 @@ export function createBlueprintDesignSubagent(
             messages: [...messages],
             tools: [],
             maxOutputTokens: DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS,
-            timeoutMs: remainingMs,
+            timeoutMs: attemptTimeoutMs,
             ...(options.reasoning === undefined ? {} : { reasoning: options.reasoning }),
           },
           signal
