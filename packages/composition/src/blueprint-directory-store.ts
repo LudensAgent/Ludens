@@ -126,14 +126,13 @@ export function createDirectorySpatialBlueprintStore(
   const blueprintDirFor = (blueprintId: string): string =>
     join(blueprintsDir, assertSafePathSegment(blueprintId, "blueprintId"));
 
-  const loadOne = async (
+  const readMeta = async (
     blueprintId: string
-  ): Promise<SpatialBlueprintRecord | null> => {
-    const dir = blueprintDirFor(blueprintId);
-    const meta = (await readJsonFile(join(dir, "meta.json"))) as
+  ): Promise<BlueprintDirectoryMeta | undefined> => {
+    const meta = (await readJsonFile(join(blueprintDirFor(blueprintId), "meta.json"))) as
       | BlueprintDirectoryMeta
       | undefined;
-    if (meta === undefined) return null;
+    if (meta === undefined) return undefined;
     if (
       typeof meta !== "object" ||
       meta === null ||
@@ -142,6 +141,15 @@ export function createDirectorySpatialBlueprintStore(
     ) {
       throw new Error(`corrupt blueprint meta.json for ${blueprintId}`);
     }
+    return meta;
+  };
+
+  const loadOne = async (
+    blueprintId: string
+  ): Promise<SpatialBlueprintRecord | null> => {
+    const meta = await readMeta(blueprintId);
+    if (meta === undefined) return null;
+    const dir = blueprintDirFor(blueprintId);
     const rawBytes = await readBytesOptional(join(dir, meta.blueprintFile));
     if (rawBytes === undefined) {
       throw new Error(
@@ -272,6 +280,45 @@ export function createDirectorySpatialBlueprintStore(
     return next;
   };
 
+  const writeRecordFiles = async (record: SpatialBlueprintRecord): Promise<void> => {
+    const dir = blueprintDirFor(record.blueprintId);
+    await mkdir(dir, { recursive: true });
+    const blueprintFile = `blueprint.${codec.fileExtension}`;
+    const encoded = codec.encode({
+      blueprintId: record.blueprintId,
+      title: record.title,
+      bounds: record.bounds,
+      cells: record.cells,
+    });
+    await writeBytesAtomic(join(dir, blueprintFile), encoded);
+    if (record.route !== undefined) {
+      await writeJsonAtomic(join(dir, "route.json"), record.route);
+    }
+    if (record.progress !== undefined) {
+      await writeJsonAtomic(join(dir, "progress.json"), record.progress);
+    }
+    const meta: BlueprintDirectoryMeta = {
+      version: 1,
+      blueprintId: record.blueprintId,
+      revision: record.revision,
+      title: record.title,
+      ...(record.note === undefined ? {} : { note: record.note }),
+      ...(record.status === undefined ? {} : { status: record.status }),
+      ...(record.statusReason === undefined
+        ? {}
+        : { statusReason: record.statusReason }),
+      bounds: record.bounds,
+      solidCount: record.solidCount,
+      emptyCount: record.emptyCount,
+      countsByExpect: record.countsByExpect,
+      codecFormatId: codec.formatId,
+      blueprintFile,
+      hasRoute: record.route !== undefined,
+      updatedAt: record.updatedAt,
+    };
+    await writeJsonAtomic(join(dir, "meta.json"), meta);
+  };
+
   return {
     async get(blueprintId) {
       await writeChain;
@@ -288,42 +335,7 @@ export function createDirectorySpatialBlueprintStore(
     save(record) {
       return serializeMutation(async () => {
         const map = await loadAll();
-        const dir = blueprintDirFor(record.blueprintId);
-        await mkdir(dir, { recursive: true });
-        const blueprintFile = `blueprint.${codec.fileExtension}`;
-        const encoded = codec.encode({
-          blueprintId: record.blueprintId,
-          title: record.title,
-          bounds: record.bounds,
-          cells: record.cells,
-        });
-        await writeBytesAtomic(join(dir, blueprintFile), encoded);
-        if (record.route !== undefined) {
-          await writeJsonAtomic(join(dir, "route.json"), record.route);
-        }
-        if (record.progress !== undefined) {
-          await writeJsonAtomic(join(dir, "progress.json"), record.progress);
-        }
-        const meta: BlueprintDirectoryMeta = {
-          version: 1,
-          blueprintId: record.blueprintId,
-          revision: record.revision,
-          title: record.title,
-          ...(record.note === undefined ? {} : { note: record.note }),
-          ...(record.status === undefined ? {} : { status: record.status }),
-          ...(record.statusReason === undefined
-            ? {}
-            : { statusReason: record.statusReason }),
-          bounds: record.bounds,
-          solidCount: record.solidCount,
-          emptyCount: record.emptyCount,
-          countsByExpect: record.countsByExpect,
-          codecFormatId: codec.formatId,
-          blueprintFile,
-          hasRoute: record.route !== undefined,
-          updatedAt: record.updatedAt,
-        };
-        await writeJsonAtomic(join(dir, "meta.json"), meta);
+        await writeRecordFiles(record);
         const nextMap = new Map(map);
         nextMap.set(record.blueprintId, record);
         await persistIndex(nextMap);
@@ -336,9 +348,28 @@ export function createDirectorySpatialBlueprintStore(
         const existing = map.get(progress.blueprintId);
         if (existing === undefined) return;
         const dir = blueprintDirFor(progress.blueprintId);
-        await mkdir(dir, { recursive: true });
-        await writeJsonAtomic(join(dir, "progress.json"), progress);
-        const updated: SpatialBlueprintRecord = { ...existing, progress };
+        const promote = progress.status === "completed" && existing.status !== "completed" && existing.status !== "abandoned";
+        const updated: SpatialBlueprintRecord = {
+          ...existing,
+          progress,
+          ...(promote ? { status: "completed", updatedAt: progress.updatedAt } : {}),
+        };
+        const meta = await readMeta(progress.blueprintId);
+        if (meta === undefined) {
+          // The index becomes authoritative after this write. Materialize any
+          // other legacy records it will reference before publishing it.
+          for (const record of map.values()) {
+            if (record.blueprintId !== progress.blueprintId && (await readMeta(record.blueprintId)) === undefined) {
+              await writeRecordFiles(record);
+            }
+          }
+          await writeRecordFiles(updated);
+        } else {
+          await writeJsonAtomic(join(dir, "progress.json"), progress);
+          if (promote) {
+            await writeJsonAtomic(join(dir, "meta.json"), { ...meta, status: "completed", updatedAt: progress.updatedAt });
+          }
+        }
         const nextMap = new Map(map);
         nextMap.set(progress.blueprintId, updated);
         await persistIndex(nextMap);

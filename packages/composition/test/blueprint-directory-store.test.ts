@@ -85,6 +85,38 @@ function makeLargeBuilding(width: number, depth: number, height: number): Spatia
 }
 
 describe("createDirectorySpatialBlueprintStore", () => {
+  it("synchronizes completed progress with the record, metadata and index", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-bp-complete-"));
+    t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+    const store = createDirectorySpatialBlueprintStore(dir);
+    const building = makeLargeBuilding(2, 2, 2);
+    for (const [status, expectedStatus, updatedAt] of [
+      ["planned", "completed", 2_000],
+      ["completed", "completed", 1_000],
+      ["abandoned", "abandoned", 1_000],
+    ] as const) {
+      const blueprintId = `building-${status}`;
+      await store.save({ ...building, blueprintId, status });
+      await store.saveProgress!({
+        blueprintId, revision: 1, status: "completed", totalCells: 8,
+        matchedCells: 8, missingCells: 0, misplacedCells: 0, unobservedCells: 0, updatedAt: 2_000,
+      });
+      const meta = JSON.parse(await readFile(join(dir, blueprintId, "meta.json"), "utf8"));
+      assert.partialDeepStrictEqual(meta, { status: expectedStatus, updatedAt }, status);
+      const { blueprints } = JSON.parse(await readFile(join(dir, "index.json"), "utf8")) as {
+        blueprints: Array<{ blueprintId: string; status: string; updatedAt: number }>;
+      };
+      assert.partialDeepStrictEqual(blueprints.find((entry) => entry.blueprintId === blueprintId), {
+        status: expectedStatus, updatedAt, matchedCells: 8,
+      }, status);
+      assert.partialDeepStrictEqual((await store.list()).find((entry) => entry.blueprintId === blueprintId), {
+        status: expectedStatus, updatedAt,
+      }, status);
+      assert.partialDeepStrictEqual(await createDirectorySpatialBlueprintStore(dir).get(blueprintId), {
+        status: expectedStatus, updatedAt, progress: { status: "completed" },
+      }, status);
+    }
+  });
   it("persists large 16x16x4 (1,024-cell) blueprints across meta, schematic, route, progress, and index files", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ludens-bp-dir-"));
     try {
@@ -150,6 +182,31 @@ describe("createDirectorySpatialBlueprintStore", () => {
     }
   });
 
+  it("preserves all legacy records when saving in-progress progress before migration", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-bp-legacy-progress-"));
+    t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+    const blueprintsDir = join(dir, "blueprints");
+    const legacyFilePath = join(dir, "spatial-blueprints.json");
+    const hall = makeLargeBuilding(2, 2, 2);
+    const annex = { ...hall, blueprintId: "annex", progress: undefined };
+    await writeFile(legacyFilePath, JSON.stringify({ version: 1, records: [hall, annex] }));
+
+    const store = createDirectorySpatialBlueprintStore(blueprintsDir, { legacyFilePath });
+    assert.equal((await store.get(hall.blueprintId))?.title, hall.title);
+    const progress = {
+      blueprintId: hall.blueprintId, revision: 1, status: "in_progress",
+      totalCells: 8, matchedCells: 4, missingCells: 4, misplacedCells: 0, unobservedCells: 0, updatedAt: 2_000,
+    } as const;
+    await store.saveProgress!(progress);
+
+    const reloaded = createDirectorySpatialBlueprintStore(blueprintsDir);
+    const records = await reloaded.list();
+    assert.deepEqual(records.map(({ blueprintId }) => blueprintId), ["annex", hall.blueprintId]);
+    assert.partialDeepStrictEqual(await reloaded.get(hall.blueprintId), { status: "planned", updatedAt: 1_000 });
+    assert.deepEqual(await reloaded.getProgress!(hall.blueprintId), progress);
+    assert.deepEqual((await reloaded.get("annex"))?.cells, annex.cells);
+  });
+
   it("supports adapter-supplied custom codec and legacy single-file fallback", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ludens-bp-codec-"));
     try {
@@ -195,6 +252,7 @@ describe("createDirectorySpatialBlueprintStore", () => {
               countsByExpect: { dirt: 1, empty: 1 },
               updatedAt: 50,
             },
+            { ...makeLargeBuilding(2, 2, 2), blueprintId: "legacy-hall" },
           ],
         }),
         "utf8"
@@ -209,6 +267,18 @@ describe("createDirectorySpatialBlueprintStore", () => {
       const fromLegacy = await store.get("legacy-pad");
       assert.ok(fromLegacy !== null);
       assert.equal(fromLegacy.title, "Legacy Pad");
+      await store.saveProgress!({
+        blueprintId: "legacy-pad", revision: 1, status: "completed", totalCells: 2,
+        matchedCells: 2, missingCells: 0, misplacedCells: 0, unobservedCells: 0, updatedAt: 75,
+      });
+      assert.partialDeepStrictEqual(
+        await createDirectorySpatialBlueprintStore(blueprintsDir, { codec: customCodec }).get("legacy-pad"),
+        { status: "completed", updatedAt: 75, progress: { status: "completed" } }
+      );
+      assert.deepEqual(
+        (await createDirectorySpatialBlueprintStore(blueprintsDir, { codec: customCodec }).list()).map(({ blueprintId }) => blueprintId),
+        ["legacy-hall", "legacy-pad"]
+      );
 
       // Saving persists using the adapter-supplied custom codec file extension.
       await store.save({ ...fromLegacy, revision: 2, updatedAt: 99 });
