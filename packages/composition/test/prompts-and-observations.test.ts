@@ -12,19 +12,23 @@ test("spatial blueprint guidance offers direct and delegated planning while pres
   for (const [label, pattern] of [
     ["optional architect", /you may delegate layout geometry and phased build planning to blueprint__design.*architect subagent/i],
     ["validated design", /validates and saves a multi-material 3D blueprint.*16,384 cells.*properties.*ordered resumable route\.phases/i],
-    ["synchronous handoff", /one synchronous call.*blueprint__plan\(operation:"next_batch"\)/i],
+    ["background handoff", /background without blocking ongoing actions.*notif\w*.*automatically.*completion/i],
+    ["site grading", /1[–-]2 cell margin.*pit depth.*siteBounds.*foundations.*doorways/i],
+    ["reachable work", /blueprint__plan\(operation:"next_batch"\) slices reachable steps/i],
     ["small optional build", /small single-material frame or patch.*<=128 cells.*you may .*blueprint__plan\(operation:"define"\)/i],
     ["local calculation", /blueprint__plan\(operation:"define"\).*single-call local placement calculator \(no subagent\)/],
     ["compact geometry", /hollow_frame.*box.*cells/],
     ["observed build steps", /observations.*ordered build steps.*visible \{support, face\}.*actorEyePosition/i],
     ["vantage and temporary supports", /needsVantage.*eye heights.*temporarySupportCandidates/],
+    ["post-build cleanup", /if you place temporary step-up supports or pillars.*upper layers.*remove them all in a final cleanup pass/i],
+    ["verify cleanup", /re-observe their cells.*blueprint__plan\(operation:"reconcile"\).*counts\.misplaced.*misplacedCells: 0.*before finishing/i],
     ["resumable targets", /target coordinates.*placed.*remaining.*interrupt/i],
     ["agent autonomy", /You choose goals, methods, trade-offs, and when to continue, pause, or change direction\./],
   ] as const) {
     assert.match(fast, pattern, label);
   }
   const designGuidance = fast.split("\n").filter((line) => line.includes("blueprint__design"));
-  assert.doesNotMatch(designGuidance.join("\n"), /\bbackground\b/i);
+  assert.doesNotMatch(designGuidance.join("\n"), /synchronous call/i);
 });
 
 test("parameter reasoning permits precise quantities independently of audience action thoughts", () => {

@@ -453,6 +453,8 @@ export interface BlueprintDesignDomainSpec {
    * Must remain factual mechanics & criteria, never hardcoded walkthroughs.
    */
   readonly designPrompt: string;
+  /** Observed domain labels for cover that provides no structural support. */
+  readonly nonSupportingLabels?: readonly string[];
   /**
    * Optional domain-specific static feasibility validator executed on every
    * Subagent design before persistence. Errors trigger one bounded repair pass
@@ -945,22 +947,25 @@ function buildDesignSystemPrompt(
     "Keep internal reasoning brief. Plan with box regions[] bounds and emit the compact JSON object promptly.",
     "Design a structurally complete 3D integer-cell layout within siteBounds. Match the footprint, height, functional spaces and multi-material composition requested in Design intent. Size each space for its intended use and assign available materials to their roles within the Agent's constraints.",
     "You cannot execute game actions, mutate the world, or alter the Agent's goal.",
-    "Rely on observed terrain and the top-surface heightmap. Flag assumptions about unobserved terrain in route.warnings.",
+    "Inspect the ground heightmap, depressions/pits, clearable cover and perimeter apron drops. Flag out-of-bounds perimeter drops and assumptions about unobserved terrain in route.warnings.",
     `Keep all 1..${MAX_LARGE_BLUEPRINT_CELLS} expanded unique cells inside siteBounds. Use exact domain labels for solids, fluids and features, and "empty" for required clearance and openings.`,
     "Use compact inclusive box regions[] and point cells[] for details. A hollow box includes all six faces. Later regions, then cells, replace earlier entries at the same coordinate. Both regions and object cells accept optional properties. A point without properties can use [x,y,z,expect,phaseId].",
     "Tag each region and cell with phaseId. In route.phases give 1..8 ordered, resumable phases with explicit dependsOn edges. The tags supply each phase's cells.",
-    'Plan bottom-up support. Where needed, clear obstructions with expect: "empty" and fill uneven foundation gaps from supported ground. For an obstructed future solid, describe clearing it in phase.note. Place lower shells and features before their upper layers. Finish with any requested roof, coverings and interior details, preserving access until the cells behind them are complete.',
+    'In p1_clear_level, backfill pits under foundations, floors and thresholds down to observed solid ground. Mark required clearance with expect: "empty" and describe clearing an obstructed future solid in phase.note. Build supported layers bottom-up and preserve access for requested coverings and interior details.',
     "Give each phase a suggestedVantage outside its target cells, with unobstructed standing space, headroom and footing on observed terrain or a completed support. In phase.note identify where upper layers require stepping onto an elevated vantage or temporary support. Flag unverified access or support in route.warnings.",
+    'If upper layers or roofs may need temporary step-up supports, add a final cleanup phase with dependsOn edges to those phases. Reserve expect: "empty" clearance for their locations in a 1-cell exterior perimeter collar within siteBounds and in interior access spaces. Preserve permanent features and terrain. Reconciliation flags leftover supports there as misplaced for removal.',
     "Return only one JSON object. The example illustrates the format. Choose dimensions, coordinates and material IDs for the actual brief.",
     JSON.stringify({
       title: "Shell with an open doorway",
       note: "The covering leaves the east wall top available for roof access.",
       regions: [
+        { min: [9, 71, 19], max: [19, 74, 29], expect: "empty", phaseId: "p4_cleanup" },
         { min: [10, 70, 20], max: [18, 70, 28], expect: "<foundation_id>", phaseId: "p1_clear_level" },
         { min: [10, 71, 20], max: [18, 73, 28], expect: "<wall_id>", hollow: true, phaseId: "p2_shell" },
         { min: [11, 71, 21], max: [17, 73, 27], expect: "empty", phaseId: "p1_clear_level" },
         { min: [10, 74, 20], max: [17, 74, 28], expect: "<roof_id>", properties: { facing: "north" }, phaseId: "p3_roof_and_openings" },
         { min: [14, 71, 20], max: [14, 72, 20], expect: "empty", phaseId: "p3_roof_and_openings" },
+        { min: [17, 71, 21], max: [17, 73, 27], expect: "empty", phaseId: "p4_cleanup" },
       ],
       cells: [
         { x: 12, y: 71, z: 22, expect: "<feature_id>", phaseId: "p3_roof_and_openings" },
@@ -987,6 +992,12 @@ function buildDesignSystemPrompt(
             dependsOn: ["p2_shell"],
             suggestedVantage: [18, 74, 24],
             note: "Fit the interior detail while access is open. Step onto the finished east wall for the roof edge. Reaching it may require temporary support.",
+          },
+          {
+            phaseId: "p4_cleanup",
+            title: "Remove temporary supports",
+            dependsOn: ["p3_roof_and_openings"],
+            suggestedVantage: [14, 71, 21],
           },
         ],
         prerequisites: ["Stable ground beneath the foundation"],
@@ -1139,7 +1150,9 @@ export function createBlueprintDesignSubagent(
     options.maxResponseBytes ?? L5_TOOL_DEFAULT_MAX_RESPONSE_BYTES
   );
   const clock = options.clock ?? Date.now;
-  const maxDurationMs = Math.max(100, Math.floor(options.maxDurationMs ?? DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS));
+  const maxDurationMs = typeof options.maxDurationMs === "number" && Number.isFinite(options.maxDurationMs)
+    ? Math.max(100, Math.floor(options.maxDurationMs))
+    : DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS;
   const boundSessionId = options.sessionId;
   const systemPrompt = buildDesignSystemPrompt(options.domainSpec);
   const jobStore = options.jobStore ?? createInMemoryBlueprintDesignJobStore();
@@ -1502,7 +1515,8 @@ export function createBlueprintDesignSubagent(
           : [];
       const siteSummary = summarizeObservedSiteForDesign(
         siteBounds,
-        observedCells
+        observedCells,
+        { nonSupportingLabels: options.domainSpec?.nonSupportingLabels }
       );
 
       const briefLines: string[] = [

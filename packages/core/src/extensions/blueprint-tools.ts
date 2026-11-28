@@ -224,7 +224,7 @@ export interface BlueprintToolsOptions {
   readonly onChanged?: (records: readonly SpatialBlueprintRecord[]) => void;
   /**
    * Optional read-only provider callback that reads already-observed spatial
-   * cells covering a blueprint's bounds (plus 1-cell border) when a calculation
+   * cells covering a blueprint's bounds and nearby support when a calculation
    * omits both `observed` and `observedRegion`. Never guesses unobserved cells.
    */
   readonly readObservedRegion?: (
@@ -576,78 +576,110 @@ export function parseSpatialConstructionRoute(
   };
 }
 
-/**
- * Compact, game-agnostic factual digest of already-observed cells inside a
- * candidate design site. Never fabricates unobserved cells.
- */
+export interface SummarizeObservedSiteOptions {
+  /** Adapter labels for occupied cells that cannot support a foundation. */
+  readonly nonSupportingLabels?: readonly string[];
+}
+
+type DesignColumnSurface = SpatialCellCoord & (
+  | { readonly kind: "solid"; readonly mat: string }
+  | { readonly kind: "open_pit" }
+);
+
+/** Factual terrain and support observations for a design site and its perimeter. */
 export function summarizeObservedSiteForDesign(
   bounds: SpatialBlueprintBounds,
-  observedCells: readonly SpatialBlueprintObservedCell[]
+  observedCells: readonly SpatialBlueprintObservedCell[],
+  options?: SummarizeObservedSiteOptions
 ): string {
-  const totalVolume =
-    (bounds.max.x - bounds.min.x + 1) *
-    (bounds.max.y - bounds.min.y + 1) *
-    (bounds.max.z - bounds.min.z + 1);
-  if (observedCells.length === 0) {
-    return `0/${totalVolume} cells observed in siteBounds (site is unobserved; flag unobserved assumptions in warnings).`;
-  }
-  const byKey = new Map<string, SpatialBlueprintObservedCell>();
-  const matCounts = new Map<string, number>();
+  const { min, max } = bounds;
+  const spanX = max.x - min.x + 1;
+  const spanZ = max.z - min.z + 1;
+  const totalVolume = spanX * spanZ * (max.y - min.y + 1);
+  const nonSupporting = new Set(options?.nonSupportingLabels ?? []);
+  const footprint = new Map<string, Map<number, SpatialBlueprintObservedCell>>();
+  const apron = new Map<string, Map<number, SpatialBlueprintObservedCell>>();
+  const materials = new Map<string, { count: number; samples: string[] }>();
   let observedCount = 0;
   let staleCount = 0;
   let emptyCount = 0;
   for (const cell of observedCells) {
-    if (
-      cell.x < bounds.min.x ||
-      cell.x > bounds.max.x ||
-      cell.y < bounds.min.y ||
-      cell.y > bounds.max.y ||
-      cell.z < bounds.min.z ||
-      cell.z > bounds.max.z
-    ) {
+    const { x, y, z } = cell;
+    if (x < min.x - 2 || x > max.x + 2 || z < min.z - 2 || z > max.z + 2 || y < min.y - 3) continue;
+    const inFootprint = x >= min.x && x <= max.x && z >= min.z && z <= max.z;
+    if (y > (inFootprint ? max.y : max.y + 1)) continue;
+    const inVolume = inFootprint && y >= min.y;
+    if (cell.status !== "observed") {
+      if (inVolume && cell.status === "stale") staleCount += 1;
       continue;
     }
-    byKey.set(cellKey(cell.x, cell.y, cell.z), cell);
-    if (cell.status === "observed") {
-      observedCount += 1;
-      if (cell.empty) {
-        emptyCount += 1;
-      } else if (cell.actual !== null) {
-        matCounts.set(cell.actual, (matCounts.get(cell.actual) ?? 0) + 1);
-      }
-    } else if (cell.status === "stale") {
-      staleCount += 1;
+    const columns = inFootprint ? footprint : apron;
+    const key = `${x},${z}`;
+    const column = columns.get(key) ?? new Map<number, SpatialBlueprintObservedCell>();
+    column.set(y, cell);
+    columns.set(key, column);
+    if (!inVolume) continue;
+    observedCount += 1;
+    if (cell.empty) {
+      emptyCount += 1;
+    } else if (cell.actual !== null) {
+      const material = materials.get(cell.actual) ?? { count: 0, samples: [] };
+      material.count += 1;
+      if (material.samples.length < 6) material.samples.push(`(${x},${y},${z})`);
+      materials.set(cell.actual, material);
     }
   }
 
-  // Group top observed solid surface per (x,z) column (solid at y with empty at y+1 or y===max.y).
-  const columnTops = new Map<number, Array<{ x: number; z: number; mat: string }>>();
-  for (let x = bounds.min.x; x <= bounds.max.x; x += 1) {
-    for (let z = bounds.min.z; z <= bounds.max.z; z += 1) {
-      for (let y = bounds.max.y; y >= bounds.min.y; y -= 1) {
-        const cell = byKey.get(cellKey(x, y, z));
-        if (cell !== undefined && cell.status === "observed" && !cell.empty && cell.actual !== null) {
-          const above = byKey.get(cellKey(x, y + 1, z));
-          if (y === bounds.max.y || (above !== undefined && above.status === "observed" && above.empty)) {
-            const list = columnTops.get(y) ?? [];
-            list.push({ x, z, mat: cell.actual });
-            columnTops.set(y, list);
-          }
-          break;
+  const readSurface = (
+    column: ReadonlyMap<number, SpatialBlueprintObservedCell>
+  ): DesignColumnSurface | undefined => {
+    let lowestEmpty: SpatialBlueprintObservedCell | undefined;
+    let hasSolid = false;
+    for (const cell of [...column.values()].sort((a, b) => b.y - a.y)) {
+      if (cell.empty) {
+        lowestEmpty = cell;
+      } else if (cell.actual !== null && !nonSupporting.has(cell.actual)) {
+        hasSolid = true;
+        const above = column.get(cell.y + 1);
+        if (!above || above.empty || (above.actual !== null && nonSupporting.has(above.actual))) {
+          return { x: cell.x, y: cell.y, z: cell.z, kind: "solid", mat: cell.actual };
         }
       }
+    }
+    if (!hasSolid && lowestEmpty) {
+      return { x: lowestEmpty.x, y: lowestEmpty.y, z: lowestEmpty.z, kind: "open_pit" };
+    }
+    return undefined;
+  };
+
+  const surfaces = new Map<string, DesignColumnSurface>();
+  const columnTops = new Map<number, Array<{ x: number; z: number; mat: string }>>();
+  for (const [key, column] of footprint) {
+    const surface = readSurface(column);
+    if (!surface) continue;
+    surfaces.set(key, surface);
+    if (surface.kind === "solid") {
+      const level = columnTops.get(surface.y) ?? [];
+      level.push(surface);
+      columnTops.set(surface.y, level);
     }
   }
 
   const lines: string[] = [
     `Observed ${observedCount}/${totalVolume} cells (${observedCount - emptyCount} non-empty, ${emptyCount} empty${staleCount > 0 ? `, ${staleCount} stale` : ""}).`,
   ];
-  const topMats = [...matCounts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 10)
-    .map(([mat, count]) => `${mat}:${count}`);
-  if (topMats.length > 0) {
+  const rankedMaterials = [...materials].sort((a, b) => b[1].count - a[1].count);
+  if (rankedMaterials.length > 0) {
+    const topMats = rankedMaterials.slice(0, 10).map(([mat, { count }]) => `${mat}:${count}`);
     lines.push(`Observed materials: ${topMats.join(", ")}`);
+    const cover = rankedMaterials.filter(([mat]) => nonSupporting.has(mat));
+    if (cover.length > 0) {
+      const labels = cover.slice(0, 8).map(([mat, { count, samples }]) =>
+        `${mat}:${count}@${samples.slice(0, 3).join(",")}`
+      );
+      if (cover.length > labels.length) labels.push(`+${cover.length - labels.length} more labels`);
+      lines.push(`Clearable cover / non-supporting cells: ${labels.join(" | ")}`);
+    }
   }
   const levels = [...columnTops.entries()].sort((a, b) => b[0] - a[0]).slice(0, 6);
   if (levels.length > 0) {
@@ -675,47 +707,83 @@ export function summarizeObservedSiteForDesign(
       );
     }
   }
-  // Surface exact coordinates of non-dominant minority features (e.g., fluids/fixtures) up to 24 cells.
-  const minorityCoords: string[] = [];
-  for (const [mat, count] of [...matCounts.entries()].sort((a, b) => a[1] - b[1])) {
-    if (count > 20 || minorityCoords.length >= 24) break;
-    const coords: string[] = [];
-    for (const cell of byKey.values()) {
-      if (cell.status === "observed" && !cell.empty && cell.actual === mat) {
-        coords.push(`(${cell.x},${cell.y},${cell.z})`);
-        if (coords.length >= 6) break;
-      }
-    }
-    if (coords.length > 0) {
-      minorityCoords.push(`${mat}@${coords.join(",")}${count > coords.length ? `,+${count - coords.length}` : ""}`);
-    }
-  }
+  const minorityCoords = [...materials]
+    .filter(([mat, { count }]) => count <= 20 && !nonSupporting.has(mat))
+    .sort((a, b) => a[1].count - b[1].count)
+    .slice(0, 24)
+    .map(([mat, { count, samples }]) =>
+      `${mat}@${samples.join(",")}${count > samples.length ? `,+${count - samples.length}` : ""}`
+    );
   if (minorityCoords.length > 0) {
     lines.push(`Notable local cells: ${minorityCoords.join(" | ")}`);
   }
 
-  // For footprints <= 256 columns (e.g. up to 16x16), include an exact (x,z)
-  // top-surface heightmap so the architect knows exact ground elevation per column.
-  const spanX = bounds.max.x - bounds.min.x + 1;
-  const spanZ = bounds.max.z - bounds.min.z + 1;
-  if (spanX * spanZ <= 256) {
-    const topByCol = new Map<string, string>();
-    for (const [y, cols] of columnTops.entries()) {
-      for (const col of cols) {
-        topByCol.set(`${col.x},${col.z}`, `${y}:${col.mat.slice(0, 6)}`);
-      }
+  const modalGroundY = [...columnTops]
+    .sort(([yA, colsA], [yB, colsB]) => colsB.length - colsA.length || yA - yB)[0]?.[0];
+  const coordinates = (entries: DesignColumnSurface[], limit: number) => {
+    const samples = entries.sort((a, b) => a.z - b.z || a.x - b.x).slice(0, limit).map(cell =>
+      cell.kind === "solid"
+        ? `(${cell.x},${cell.y},${cell.z}:${cell.mat})`
+        : `(${cell.x},<${cell.y},${cell.z}:open_pit)`
+    );
+    return samples.join(", ") + (entries.length > limit ? `,+${entries.length - limit} more` : "");
+  };
+  if (modalGroundY !== undefined) {
+    // Air observed only above ground leaves support unresolved in both the pit list and the heightmap.
+    for (const [key, surface] of surfaces) {
+      if (surface.kind === "open_pit" && surface.y > modalGroundY) surfaces.delete(key);
     }
-    const gridLines: string[] = [
-      `Top-surface heightmap (rows z=${bounds.min.z}..${bounds.max.z}, cols x=${bounds.min.x}..${bounds.max.x}; y:mat or ? if unobserved/all-empty):`,
-    ];
-    for (let z = bounds.min.z; z <= bounds.max.z; z += 1) {
+    const pits = [...surfaces.values()].filter(cell => cell.kind === "open_pit" || cell.y < modalGroundY);
+    const mounds = [...surfaces.values()].filter(cell => cell.kind === "solid" && cell.y > modalGroundY);
+    if (pits.length > 0) {
+      lines.push(`Depressions / pits below ground y=${modalGroundY} (${pits.length} col(s)): ${coordinates(pits, 24)}`);
+    }
+    if (mounds.length > 0) {
+      lines.push(`Elevated mounds / structures above y=${modalGroundY} (${mounds.length} col(s)): ${coordinates(mounds, 16)}`);
+    }
+  }
+  if (apron.size > 0) {
+    const apronPits: DesignColumnSurface[] = [];
+    let minApronY = Infinity;
+    let maxApronY = -Infinity;
+    let measured = 0;
+    for (const column of apron.values()) {
+      const surface = readSurface(column);
+      if (!surface) continue;
+      if (surface.kind === "solid") {
+        minApronY = Math.min(minApronY, surface.y);
+        maxApronY = Math.max(maxApronY, surface.y);
+        measured += 1;
+      }
+      if (modalGroundY === undefined) continue;
+      const drop = surface.kind === "solid"
+        ? surface.y <= modalGroundY - 2
+        : column.get(modalGroundY)?.empty && column.get(modalGroundY - 1)?.empty;
+      if (drop) apronPits.push(surface);
+    }
+    const prefix = "Observed perimeter apron (1..2 cells outside siteBounds): ";
+    if (apronPits.length && modalGroundY !== undefined) {
+      lines.push(`${prefix}${apronPits.length} adjacent pit/drop col(s) below y=${modalGroundY - 1} at ${coordinates(apronPits, 16)}`);
+    } else if (measured > 0) {
+      const unresolved = apron.size - measured;
+      lines.push(`${prefix}${apron.size} cols at y=${minApronY}..${maxApronY}${unresolved ? ` (${unresolved} with unresolved support)` : ""}`);
+    } else {
+      lines.push(`${prefix}${apron.size} cols with no observed supporting surface`);
+    }
+  }
+
+  if (spanX * spanZ <= 1024) {
+    lines.push(`Top-surface heightmap (rows z=${min.z}..${max.z}, cols x=${min.x}..${max.x}; y:mat, pit<lowest observed empty y, ~ if support unresolved, ? if unobserved):`);
+    for (let z = min.z; z <= max.z; z += 1) {
       const row: string[] = [];
-      for (let x = bounds.min.x; x <= bounds.max.x; x += 1) {
-        row.push(topByCol.get(`${x},${z}`) ?? "?");
+      for (let x = min.x; x <= max.x; x += 1) {
+        const key = `${x},${z}`;
+        const surface = surfaces.get(key);
+        if (!surface) row.push(footprint.has(key) ? "~" : "?");
+        else row.push(surface.kind === "solid" ? `${surface.y}:${surface.mat.slice(0, 4)}` : `pit<${surface.y}`);
       }
-      gridLines.push(`  z=${z}: ${row.join(" ")}`);
+      lines.push(`  z=${z}: ${row.join(" ")}`);
     }
-    lines.push(...gridLines);
   }
   return lines.join("\n");
 }

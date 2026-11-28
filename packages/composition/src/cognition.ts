@@ -75,7 +75,7 @@ import {
   assertSafePathSegment,
 } from "@ludens/composition/stores";
 import {
-  createBlueprintDesignTool,
+  createBlueprintDesignSubagent,
   createBlueprintTools,
   createCognitiveAnalysisPort,
   createCognitiveResourceProvider,
@@ -201,6 +201,8 @@ export interface CognitionOptions {
     readonly modelName: string;
     readonly reasoning?: ReasoningRequest;
     readonly domainSpec?: BlueprintDesignDomainSpec;
+    readonly maxDurationMs?: number;
+    readonly onJobCompleted?: (record: BlueprintDesignJobRecord, blueprint?: SpatialBlueprintRecord) => void;
   };
   /** Optional finite page cap override for live object-projection scans. */
   readonly maxLiveWorldPages?: number;
@@ -222,6 +224,7 @@ export interface CognitionLayer {
   readonly readActiveBlueprints: () => readonly SpatialBlueprintRecord[];
   /** Synchronous snapshot of tracked blueprint-design subagent jobs for ephemeral tail projection. */
   readonly readBlueprintDesignJobs: () => readonly BlueprintDesignJobRecord[];
+  disposeBlueprintDesigner(): Promise<void>;
 }
 
 function emptyDiagnostics(): ResourceDiagnostics {
@@ -868,8 +871,8 @@ export async function createCognitionLayer(
                 bounds: {
                   kind: "bounds-3d",
                   frameRef: spatialScope.frameRef,
-                  min: [bounds.min.x - 1, bounds.min.y - 1, bounds.min.z - 1],
-                  max: [bounds.max.x + 1, bounds.max.y + 1, bounds.max.z + 1],
+                  min: [bounds.min.x - 2, bounds.min.y - 3, bounds.min.z - 2],
+                  max: [bounds.max.x + 2, bounds.max.y + 1, bounds.max.z + 2],
                 },
               },
               fields: ["occupancy", "material"],
@@ -946,6 +949,17 @@ export async function createCognitionLayer(
     hasLiveDesignJobUpdate = true;
     activeDesignJobs = jobs;
   };
+  const designSubagent = options.blueprintDesigner === undefined
+    ? undefined
+    : createBlueprintDesignSubagent({
+        ...options.blueprintDesigner,
+        store: blueprintStore,
+        jobStore: designJobStore,
+        readObservedRegion,
+        clock,
+        onChanged: onBlueprintChanged,
+        onJobChanged: onDesignJobChanged,
+      });
   const blueprintTools = [
     ...createBlueprintTools({
       store: blueprintStore,
@@ -953,26 +967,7 @@ export async function createCognitionLayer(
       onChanged: onBlueprintChanged,
       ...(readObservedRegion === undefined ? {} : { readObservedRegion }),
     }),
-    ...(options.blueprintDesigner === undefined
-      ? []
-      : [
-          createBlueprintDesignTool({
-            store: blueprintStore,
-            jobStore: designJobStore,
-            model: options.blueprintDesigner.model,
-            modelName: options.blueprintDesigner.modelName,
-            ...(options.blueprintDesigner.reasoning === undefined
-              ? {}
-              : { reasoning: options.blueprintDesigner.reasoning }),
-            ...(options.blueprintDesigner.domainSpec === undefined
-              ? {}
-              : { domainSpec: options.blueprintDesigner.domainSpec }),
-            ...(readObservedRegion === undefined ? {} : { readObservedRegion }),
-            clock,
-            onChanged: onBlueprintChanged,
-            onJobChanged: onDesignJobChanged,
-          }),
-        ]),
+    ...(designSubagent === undefined ? [] : [designSubagent.tool]),
   ];
 
   return {
@@ -986,6 +981,7 @@ export async function createCognitionLayer(
     evidence,
     readActiveBlueprints: () => activeBlueprints,
     readBlueprintDesignJobs: () => activeDesignJobs,
+    disposeBlueprintDesigner: () => designSubagent?.dispose() ?? Promise.resolve(),
   };
 }
 
