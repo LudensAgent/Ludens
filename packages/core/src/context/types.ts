@@ -75,7 +75,7 @@ export const DEFAULT_FAST_CONTEXT_PROFILE: ContextProfile = {
   budget: { maxInputTokens: 16_000, maxOutputTokens: 2_000 },
   maxHistoryMessages: 20,
   historyRetainMessages: 10,
-  maxDynamicEntries: 8,
+  maxDynamicEntries: 14,
   tailBudgetRatio: DEFAULT_TAIL_BUDGET_RATIO,
   retrieval: "minimal",
 };
@@ -575,6 +575,8 @@ export type ContextHistoryTrimReasonKind =
 
 export interface ContextRunTailEntrySnapshot {
   readonly untrusted: boolean;
+  /** True for non-authoritative external/peer messages (source === "external"). Older snapshots default to false. */
+  readonly externalMessage?: boolean;
   /** True for active focus. Older snapshots default to false. */
   readonly focus?: boolean;
   readonly rendered: string;

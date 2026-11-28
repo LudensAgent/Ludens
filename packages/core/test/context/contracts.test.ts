@@ -19,7 +19,7 @@ test("default context profiles match the documented starting budgets", () => {
         maxHistoryMessages: 20,
         historyRetainMessages: 10,
         tailBudgetRatio: 0.35,
-        maxDynamicEntries: 8,
+        maxDynamicEntries: 14,
         retrieval: "minimal",
       },
     },
