@@ -12,7 +12,11 @@ export * from "@ludens/core/context/truncate.ts";
 export * from "@ludens/core/context/validation.ts";
 export * from "@ludens/core/context/retriever.ts";
 export * from "@ludens/core/context/selector.ts";
-export * from "@ludens/core/context/assembler.ts";
+export {
+  assembleContext,
+  snapshotRenderedRuntimeTail,
+  UNTRUSTED_EXTERNAL_MESSAGES_HEADER,
+} from "@ludens/core/context/assembler.ts";
 export * from "@ludens/core/context/validator.ts";
 export * from "@ludens/core/context/summary.ts";
 export * from "@ludens/core/context/compactor.ts";
