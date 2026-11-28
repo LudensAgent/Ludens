@@ -2246,7 +2246,7 @@ function findCandidateVantages(
   const remainingByKey = new Map(remaining.map((cell) => [cellKey(cell.x, cell.y, cell.z), cell]));
   const vantageReach = geometry.reachLimit ?? 4.2;
   // Include the neighborhood for stance eligibility and any cell
-  // whose center or face can be reached from the candidate eye.
+  // whose face can be reached from the candidate eye.
   const searchReach = Math.max(vantageReach, 4.2);
   const horizontal = Math.max(4, Math.floor(searchReach + 0.5));
   const minY = Math.min(-3, Math.ceil(1.62 - searchReach - 1));
@@ -2278,11 +2278,9 @@ function findCandidateVantages(
     )) continue;
     const eye = { x: x + 0.5, y: y + 1.62, z: z + 0.5 };
     const reachableTargets = nearby.filter((target) => {
-      if (target.kind === "unobserved") {
-        return pointDistance(eye, { x: target.x + 0.5, y: target.y + 0.5, z: target.z + 0.5 }) <= vantageReach;
-      }
-      if (target.kind === "misplaced") return canSeeClearFace(target, eye, observedSolidKeys, vantageReach);
-      return findPlacementSupport(target, observedSolidKeys, eye, vantageReach) !== undefined;
+      return target.kind === "missing"
+        ? findPlacementSupport(target, observedSolidKeys, eye, vantageReach) !== undefined
+        : canSeeClearFace(target, eye, observedSolidKeys, vantageReach);
     }).length;
     if (reachableTargets === 0) continue;
     candidateVantages.push({
@@ -2331,9 +2329,8 @@ export function createBlueprintTools(
     return {
       blueprintId: record.blueprintId,
       revision: record.revision,
-      status: record.status === "abandoned" ? "abandoned"
-        : overall.matched === record.cells.length ? "completed"
-        : record.status === "completed" ? "in_progress" : record.status ?? "in_progress",
+      status: record.status === "abandoned" || record.status === "completed" ? record.status
+        : overall.matched === record.cells.length ? "completed" : record.status ?? "in_progress",
       ...(record.statusReason === undefined ? {} : { statusReason: record.statusReason }),
       ...(data.resumePhase === undefined ? {} : { currentPhaseId: data.resumePhase.phaseId }),
       lastReconciledAt: now,
@@ -2712,7 +2709,8 @@ export function createBlueprintTools(
             const deferredOutOfReach: Array<Record<string, unknown>> = [];
             const deferredOverlap: Array<Record<string, unknown>> = [];
             const deferredUnderfoot: Array<Record<string, unknown>> = [];
-            const deferredOccludedClear = [];
+            const deferredCleanup = [];
+            let sealedClearCount = 0;
             const deferredPlacements = [];
             const simulatedSolidKeys = new Set(observedSolidKeys);
             const placedKeys = new Set<string>();
@@ -2748,8 +2746,13 @@ export function createBlueprintTools(
                 ...(distance === undefined ? {} : { distance }),
                 ...(withinReach === undefined ? {} : { withinReach }),
               };
-              if (actorEyePosition !== undefined && !canSeeClearFace(item, actorEyePosition, simulatedSolidKeys)) {
-                deferredOccludedClear.push({ ...entry, reason: "occluded" });
+              if (ORTHOGONAL_DIRECTIONS.every(({ dx, dy, dz }) =>
+                simulatedSolidKeys.has(cellKey(x + dx, y + dy, z + dz))
+              )) {
+                sealedClearCount += 1;
+                deferredCleanup.push({ ...entry, reason: "sealed", occludedBy: { x, y: y + 1, z } });
+              } else if (actorEyePosition !== undefined && !canSeeClearFace(item, actorEyePosition, simulatedSolidKeys)) {
+                deferredCleanup.push({ ...entry, reason: "occluded" });
               } else if (overlapsActor(item)) {
                 deferredOverlap.push({ ...entry, overlapsActor: true });
               } else if (withinReach === false) {
@@ -2837,7 +2840,7 @@ export function createBlueprintTools(
               }
               if (batch.length === beforeWave) break;
             }
-            const needsVantageItems = [...deferredOccludedClear, ...geometry.needsVantage, ...deferredPlacements]
+            const needsVantageItems = [...deferredCleanup, ...geometry.needsVantage, ...deferredPlacements]
               .filter(({ x, y, z }) => !plannedPlacementKeys.has(cellKey(x, y, z)));
             const needsVantageCount = needsVantageItems.length;
             const needsSupportCount =
@@ -2868,55 +2871,69 @@ export function createBlueprintTools(
 
             return {
               reconciliation, batch, candidateVantages, needsVantageCount, needsVantageItems, needsSupportCount,
-              actorOverlapSkipped, reachableNowCount, occludedClearCount: deferredOccludedClear.length,
+              actorOverlapSkipped, reachableNowCount, sealedClearCount,
+              occludedClearCount: deferredCleanup.length - sealedClearCount,
             };
           };
 
-          const isDeferredUnobserved = (evaluation: Awaited<ReturnType<typeof evaluatePhase>>) => {
+          const isDeferredBlocked = (evaluation: Awaited<ReturnType<typeof evaluatePhase>>) => {
             const { matched, missing, misplaced, unobserved } = evaluation.reconciliation.data.counts;
             return evaluation.batch.length === 0 && evaluation.candidateVantages.length === 0 &&
-              matched > 0 && missing === 0 && misplaced === 0 && unobserved > 0;
+              matched > 0 && missing === 0 && evaluation.sealedClearCount === misplaced &&
+              (unobserved > 0 || evaluation.sealedClearCount > 0);
           };
           let served = await evaluatePhase(scopedCells, record);
           let progress = reconciliationProgress(record, served.reconciliation);
-          let deferredUnobservedPhases: string[] | undefined;
+          let deferredUnobservedPhases: string[] = [];
+          let deferredBlockedPhases: string[] = [];
           const { counts, resumePhase } = served.reconciliation.data;
+          const unobservedOnly = counts.unobserved > 0 && counts.missing === 0 && counts.misplaced === 0;
+          const deferredBlocked = isDeferredBlocked(served);
           if (requestedPhaseId === undefined && sliceY === undefined && phases.length > 1 &&
-            activePhase !== undefined && counts.unobserved > 0 && counts.missing === 0 && counts.misplaced === 0) {
+            activePhase !== undefined && (unobservedOnly || deferredBlocked)) {
             // Fresh observations can reveal actionable work outside the phase selected from the saved checkpoint.
-            const preferred = resumePhase?.status === "pending" || resumePhase?.status === "in_progress"
+            const preferred = unobservedOnly && (resumePhase?.status === "pending" || resumePhase?.status === "in_progress")
               ? phases.find((phase) => phase.phaseId === resumePhase.phaseId) : undefined;
-            const candidates = isDeferredUnobserved(served) ? phases.slice(phases.indexOf(activePhase) + 1) : [];
+            const candidates = deferredBlocked ? phases.slice(phases.indexOf(activePhase) + 1) : [];
             if (preferred !== undefined) candidates.unshift(preferred);
-            const deferred = [activePhase.phaseId];
+            const deferred = new Map([[activePhase.phaseId, served.sealedClearCount]]);
             for (const candidate of new Set(candidates)) {
               if (candidate !== preferred) {
                 const completed = new Set(progress.phases?.filter((phase) => phase.status === "completed").map((phase) => phase.phaseId));
                 if (completed.has(candidate.phaseId) ||
-                  candidate.dependsOn?.some((dependency) => !completed.has(dependency) && !deferred.includes(dependency))) continue;
+                  candidate.dependsOn?.some((dependency) => !completed.has(dependency) && !deferred.has(dependency))) continue;
               }
 
               const evaluated = await evaluatePhase(cellsForPhase(candidate), { ...record, progress });
               progress = reconciliationProgress(record, evaluated.reconciliation);
               const { missing, misplaced } = evaluated.reconciliation.data.counts;
-              if (evaluated.batch.length > 0 || missing > 0 || misplaced > 0) {
+              if (evaluated.batch.length > 0 || missing > 0 || misplaced > evaluated.sealedClearCount) {
                 activePhase = candidate;
                 served = evaluated;
-                deferredUnobservedPhases = deferred;
+                deferredUnobservedPhases = [...deferred].flatMap(([phaseId, sealed]) => sealed === 0 ? [phaseId] : []);
+                deferredBlockedPhases = [...deferred].flatMap(([phaseId, sealed]) => sealed > 0 ? [phaseId] : []);
                 break;
               }
-              if (isDeferredUnobserved(evaluated)) deferred.push(candidate.phaseId);
+              if (isDeferredBlocked(evaluated)) deferred.set(candidate.phaseId, evaluated.sealedClearCount);
             }
           }
           await persistProgress(record, progress);
 
           const {
             reconciliation: { data: reconciled, geometry }, batch, candidateVantages, needsVantageCount,
-            needsVantageItems, needsSupportCount, actorOverlapSkipped, reachableNowCount, occludedClearCount,
+            needsVantageItems, needsSupportCount, actorOverlapSkipped, reachableNowCount, sealedClearCount, occludedClearCount,
           } = served;
           const phaseProgress = reconciled.phaseProgress?.find((phase) => phase.phaseId === activePhase?.phaseId);
           const phaseComplete = phaseProgress === undefined ? reconciled.complete : phaseProgress.status === "completed";
           const complete = served.reconciliation.overall.matched === record.cells.length;
+          const cleanupHint = [
+            sealedClearCount > 0
+              ? `${sealedClearCount} cleanup cell(s) are completely enclosed by adjacent solid blocks (no exposed face from any vantage; see needsVantageSample). Clearing an adjacent blocking block would expose a face. To work on another phase, pass an explicit phaseId.`
+              : undefined,
+            occludedClearCount > 0
+              ? `${occludedClearCount} cleanup cell(s) have no face visible from your current eye position. See needsVantageSample.`
+              : undefined,
+          ].filter((hint) => hint !== undefined).join(" ");
 
           return boundedResponse(
             BLUEPRINT_TOOL_NAMES.plan,
@@ -2925,6 +2942,7 @@ export function createBlueprintTools(
               blueprintId,
               revision: record.revision,
               status: complete && record.status !== "abandoned" ? "completed" : record.status ?? "planned",
+              ...(record.statusReason === undefined ? {} : { statusReason: record.statusReason }),
               ...(activePhase === undefined
                 ? {}
                 : {
@@ -2938,7 +2956,8 @@ export function createBlueprintTools(
                       ...(activePhase.note === undefined ? {} : { note: activePhase.note }),
                     },
                   }),
-              ...(deferredUnobservedPhases === undefined ? {} : { deferredUnobservedPhases }),
+              ...(deferredUnobservedPhases.length === 0 ? {} : { deferredUnobservedPhases }),
+              ...(deferredBlockedPhases.length === 0 ? {} : { deferredBlockedPhases }),
               phaseComplete,
               counts: reconciled.counts,
               materialProgress: reconciled.materialProgress,
@@ -2967,8 +2986,8 @@ export function createBlueprintTools(
                     ? "This phase is complete! Call operation:\"next_batch\" (without phaseId) to advance to the next incomplete phase."
                     : reconciled.complete
                       ? "This layer matches its targets. Other targets in this phase still lack a confirmed match."
-                      : occludedClearCount > 0
-                        ? `${occludedClearCount} cleanup cell(s) have no face visible from your current eye position. See needsVantageSample.`
+                      : cleanupHint.length > 0
+                        ? cleanupHint
                       : needsVantageCount > 0
                         ? `${needsVantageCount} missing cell(s) have solid supports that are out of reach or not visible from your current eye position (see needsVantageSample); reposition before placing.`
                         : needsSupportCount > 0

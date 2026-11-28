@@ -300,6 +300,76 @@ describe("blueprint__plan", () => {
     }
   });
 
+  it("probes a dependent phase when the current cleanup is sealed", async (t) => {
+    const target = { x: 0, y: 2, z: 0, expect: "empty" };
+    const matched = { x: 2, y: 0, z: 0, expect: "empty" };
+    const buried = { ...target, x: 6 };
+    const shell = [
+      { x: 0, y: 3, z: 0 }, { x: 0, y: 1, z: 0 },
+      { x: 0, y: 2, z: -1 }, { x: 0, y: 2, z: 1 },
+      { x: 1, y: 2, z: 0 }, { x: -1, y: 2, z: 0 },
+    ].map((cell) => ({ ...cell, expect: "solid" }));
+    const placement = { x: 2, y: 2, z: 0, expect: "solid" };
+    const vantage = { x: -2, y: 1, z: 0, reachableTargets: 1 };
+
+    for (const [label, sealed, unobserved, scope, phaseId, batch, blockers, vantages, deferred] of [
+      ["sealed", true, undefined, {}, "p2", [{ x: 2, action: "place_or_set" }], undefined, undefined, ["p1"]],
+      ["sealed with buried evidence gap", true, "p1", {}, "p2", [{ x: 2, action: "place_or_set" }], undefined, undefined, ["p1"]],
+      ["sealed after an unobserved dependency", true, "p0", {}, "p2", [{ x: 2, action: "place_or_set" }], undefined, undefined, ["p1"]],
+      ["explicit phase", true, undefined, { phaseId: "p1" }, "p1", [], [{ reason: "sealed" }], undefined, undefined],
+      ["repositionable cleanup", false, undefined, {}, "p1", [], [{ reason: "occluded" }], [vantage], undefined],
+    ] as const) {
+      await t.test(label, async () => {
+        const { tool, store } = toolWithClock();
+        const blueprintId = "sealed-route";
+        const earlierMatch = { ...matched, x: 8 };
+        const earlier = unobserved === "p0" ? [buried, earlierMatch] : [];
+        const cleanup = [target, matched, ...(unobserved === "p1" ? [buried] : [])];
+        const walls = [...shell, ...(unobserved ? shell.map((cell) => ({ ...cell, x: cell.x + 6 })) : [])];
+        const construction = [...walls, placement];
+        parseBody(await tool.handler({
+          operation: "define", blueprintId, title: "Enclosed cleanup", cells: [...earlier, ...cleanup, ...construction],
+          route: { phases: [
+            ...(earlier.length > 0 ? [{ phaseId: "p0", title: "Earlier cleanup", cells: earlier }] : []),
+            { phaseId: "p1", title: "Cleanup", cells: cleanup, dependsOn: earlier.length > 0 ? ["p0"] : [] },
+            { phaseId: "p2", title: "Walls", dependsOn: ["p1"], cells: construction },
+          ] },
+        }, CTX));
+        const result = parseBody<{
+          phase: { phaseId: string };
+          batch: Array<{ action: string; x: number }>;
+          needsVantageSample?: Array<{ reason: string }>;
+          candidateVantages?: unknown[];
+          deferredBlockedPhases?: string[];
+          deferredUnobservedPhases?: string[];
+        }>(await tool.handler({
+          operation: "next_batch", blueprintId, ...scope,
+          actorEyePosition: { x: 3.5, y: 2.62, z: 0.5 },
+          observed: [
+            { ...target, actual: "temporary" },
+            { ...matched, actual: "empty" },
+            ...(earlier.length > 0 ? [{ ...earlierMatch, actual: "empty" }] : []),
+            { ...placement, actual: "empty" },
+            ...walls.map((cell) => ({ ...cell, actual: !sealed && cell.x === -1 ? "empty" : "solid" })),
+            { x: -2, y: 0, z: 0, actual: "solid" },
+            { x: -2, y: 1, z: 0, actual: "empty" },
+            { x: -2, y: 2, z: 0, actual: "empty" },
+          ],
+        }, CTX));
+        assert.equal(result.phase.phaseId, phaseId);
+        assert.deepEqual(result.batch.map(({ x, action }) => ({ x, action })), batch);
+        assert.deepEqual(result.needsVantageSample?.map(({ reason }) => ({ reason })), blockers);
+        assert.deepEqual(result.candidateVantages, vantages);
+        assert.deepEqual(result.deferredBlockedPhases, deferred);
+        assert.deepEqual(result.deferredUnobservedPhases, unobserved === "p0" ? ["p0"] : undefined);
+        const progress = await store.getProgress?.(blueprintId);
+        assert.partialDeepStrictEqual(progress?.phases?.find((phase) => phase.phaseId === "p1"), {
+          status: "in_progress", matched: 1, missing: 0, misplaced: 1, unobserved: unobserved === "p1" ? 1 : 0,
+        });
+      });
+    }
+  });
+
   it("pages solids before required-empty cells within the selected phase slice", async () => {
     const { tool } = toolWithClock();
     const blueprintId = "phase-pages";
@@ -403,6 +473,41 @@ describe("blueprint__plan", () => {
         });
         assert.deepEqual(published, [finished]);
         assert.equal(formatActiveBlueprintsTail(published), undefined);
+      });
+    }
+  });
+
+  it("preserves explicit completion during observation and clears it on resume", async (t) => {
+    const cells = [0, 1, 2].map((x) => ({ x, y: 0, z: 0, expect: "panel" }));
+    const observed = [
+      { ...cells[0], actual: "panel" },
+      { ...cells[1], actual: "empty" },
+      { ...cells[2], status: "occluded" },
+    ];
+    const reason = "Verified the occluded tail on site";
+    for (const [operation, resumeArgs] of [["reconcile", {}], ["next_batch", { observed }]] as const) {
+      await t.test(operation, async () => {
+        const { tool, store } = toolWithClock();
+        const blueprintId = "completed-partial";
+        parseBody(await tool.handler({ operation: "define", blueprintId, title: "Panels", cells, observed }, CTX));
+        parseBody(await tool.handler({ operation: "complete", blueprintId, reason }, CTX));
+
+        const result = parseBody<Pick<SpatialBlueprintRecord, "status" | "statusReason">>(
+          await tool.handler({ operation, blueprintId, observed }, CTX)
+        );
+        const [finished] = await store.list();
+        assert.partialDeepStrictEqual(finished, {
+          status: "completed", statusReason: reason,
+          progress: { status: "completed", statusReason: reason, matchedCells: 1, missingCells: 1, unobservedCells: 1 },
+        });
+        assert.partialDeepStrictEqual(result, { status: "completed", statusReason: reason });
+        assert.equal(formatActiveBlueprintsTail([finished!]), undefined);
+
+        parseBody(await tool.handler({ operation: "resume", blueprintId, ...resumeArgs }, CTX));
+        const resumed = await store.get(blueprintId);
+        assert.partialDeepStrictEqual(resumed, { status: "in_progress", progress: { status: "in_progress" } });
+        assert.equal(resumed?.statusReason, undefined);
+        assert.equal(resumed?.progress?.statusReason, undefined);
       });
     }
   });
@@ -841,17 +946,79 @@ describe("blueprint__plan", () => {
     }
   });
 
+  it("distinguishes sealed cleanup cells from cleanup cells visible from another vantage", async (t) => {
+    const target = { x: 0, y: 2, z: 0, expect: "empty" };
+    const observations = [
+      { ...target, actual: "temporary" },
+      { x: 0, y: 3, z: 0, actual: "solid" },
+      { x: 0, y: 1, z: 0, actual: "solid" },
+      { x: 0, y: 2, z: -1, actual: "solid" },
+      { x: 0, y: 2, z: 1, actual: "solid" },
+      { x: 1, y: 2, z: 0, actual: "solid" },
+      { x: -2, y: 0, z: 0, actual: "solid" },
+      { x: -2, y: 1, z: 0, actual: "empty" },
+      { x: -2, y: 2, z: 0, actual: "empty" },
+    ];
+    const closingCell = { x: -1, y: 2, z: 0, actual: "solid" };
+    const eye = { x: 2.5, y: 2.62, z: 0.5 };
+    const sealedObservations = [...observations, closingCell];
+    const sealedHint = /1 cleanup cell\(s\) are completely enclosed.*no exposed face from any vantage/;
+    const occludedHint = /1 cleanup cell\(s\) have no face visible from your current eye position/;
+    const vantage = [{ x: -2, y: 1, z: 0, reachableTargets: 1 }];
+    for (const [label, cells, observed, actorEyePosition, blockers, expectedVantages, hints] of [
+      ["sealed", [target], sealedObservations, eye,
+        [{ reason: "sealed", occludedBy: { x: 0, y: 3, z: 0 } }], undefined, [sealedHint]],
+      ["sealed without an eye position", [target], sealedObservations, undefined,
+        [{ reason: "sealed", occludedBy: { x: 0, y: 3, z: 0 } }], undefined, [sealedHint]],
+      ["occluded", [target], observations, eye, [{ reason: "occluded", occludedBy: undefined }], vantage, [occludedHint]],
+      ["mixed", [target, { ...target, x: 6 }], [
+        ...observations, ...sealedObservations.map((cell) => ({ ...cell, x: cell.x + 6 })),
+      ], eye, [{ reason: "occluded", occludedBy: undefined }, { reason: "sealed", occludedBy: { x: 6, y: 3, z: 0 } }],
+        vantage, [sealedHint, occludedHint]],
+    ] as const) {
+      await t.test(label, async () => {
+        const { tool } = toolWithClock();
+        const blueprintId = "enclosed-cleanup";
+        parseBody(await tool.handler({
+          operation: "define", blueprintId, title: "Enclosed cleanup", cells,
+        }, CTX));
+        const result = parseBody<{
+          batch: unknown[];
+          needsVantageSample?: Array<{ reason: string; occludedBy?: unknown }>;
+          candidateVantages?: unknown[];
+          hint: string;
+        }>(await tool.handler({
+          operation: "next_batch", blueprintId, observed, actorEyePosition,
+        }, CTX));
+        assert.deepEqual(result.batch, []);
+        assert.deepEqual(result.needsVantageSample?.map(({ reason, occludedBy }) => ({ reason, occludedBy })), blockers);
+        assert.deepEqual(result.candidateVantages, expectedVantages);
+        for (const hint of hints) assert.match(result.hint, hint);
+      });
+    }
+  });
+
   it("suggests standing positions for overhead and farther targets within reach", async (t) => {
     const stance = [
       { x: 0, y: 67, z: 0, actual: "floor" },
       { x: 0, y: 68, z: 0, actual: "empty" },
       { x: 0, y: 69, z: 0, actual: "empty" },
     ];
+    const overhead = { x: 0, y: 72, z: 0 };
+    const enclosure = [
+      { x: 0, y: 73, z: 0, actual: "solid" },
+      { x: -1, y: 72, z: 0, actual: "solid" },
+      { x: 1, y: 72, z: 0, actual: "solid" },
+      { x: 0, y: 72, z: -1, actual: "solid" },
+      { x: 0, y: 72, z: 1, actual: "solid" },
+    ];
     for (const [label, target, observations, reachLimit, reachable] of [
       ["overhead cleanup", { x: 0, y: 72, z: 0 }, [
         { x: 0, y: 72, z: 0, actual: "temporary" },
         { x: 0, y: 73, z: 0, actual: "ceiling" },
       ], undefined, true],
+      ["sealed unobserved target", overhead, [...enclosure, { x: 0, y: 71, z: 0, actual: "solid" }], undefined, false],
+      ["unobserved target with a visible underside", overhead, enclosure, undefined, true],
       ["far unobserved target at default reach", { x: 5, y: 68, z: 0 }, [], undefined, false],
       ["far unobserved target at custom reach", { x: 5, y: 68, z: 0 }, [], 6, true],
     ] as const) {
@@ -861,7 +1028,7 @@ describe("blueprint__plan", () => {
         parseBody(await tool.handler({
           operation: "define", blueprintId, title: "Vantage reach", cells: [{ ...target, expect: "empty" }],
         }, CTX));
-        const result = parseBody<{ batch: unknown[]; candidateVantages?: unknown[] }>(
+        const result = parseBody<{ batch: unknown[]; candidateVantages?: unknown[]; unobservedCount: number }>(
           await tool.handler({
             operation: "next_batch", blueprintId, reachLimit,
             actorEyePosition: { x: 0.5, y: 75.62, z: 0.5 },
@@ -870,6 +1037,7 @@ describe("blueprint__plan", () => {
         );
         assert.deepEqual(result.batch, []);
         assert.deepEqual(result.candidateVantages, reachable ? [{ x: 0, y: 68, z: 0, reachableTargets: 1 }] : undefined);
+        assert.equal(result.unobservedCount, label === "overhead cleanup" ? 0 : 1);
       });
     }
   });
@@ -1757,20 +1925,20 @@ describe("blueprint__plan", () => {
     }, CTX));
     const panel = { x: 0, y: 0, z: 0, actual: "panel" };
     const upper = [{ ...panel, y: 1 }, { x: 1, y: 1, z: 0, actual: "post" }, { x: 2, y: 1, z: 0, actual: "empty" }];
-    for (const [label, args, overallMatched, expected] of [
-      ["lower", { sliceY: 0, observed: [panel] }, 1,
+    for (const [label, args, overallMatched, completed, expected] of [
+      ["lower", { sliceY: 0, observed: [panel] }, 1, false,
         { panel: { total: 3, matched: 1, remaining: 2 }, post: { total: 1, matched: 0, remaining: 1 } }],
-      ["upper", { sliceY: 1, observed: upper }, 4,
+      ["upper", { sliceY: 1, observed: upper }, 4, false,
         { panel: { total: 3, matched: 2, remaining: 1 }, post: { total: 1, matched: 1, remaining: 0 } }],
-      ["repeated upper", { sliceY: 1, observed: upper }, 4,
+      ["repeated upper", { sliceY: 1, observed: upper }, 4, false,
         { panel: { total: 3, matched: 2, remaining: 1 }, post: { total: 1, matched: 1, remaining: 0 } }],
-      ["revisited lower is occluded", { sliceY: 0, observed: [{ ...panel, status: "occluded" }] }, 3,
+      ["revisited lower is occluded", { sliceY: 0, observed: [{ ...panel, status: "occluded" }] }, 3, false,
         { panel: { total: 3, matched: 1, remaining: 2 }, post: { total: 1, matched: 1, remaining: 0 } }],
-      ["empty slice", { sliceY: 3 }, 3,
+      ["empty slice", { sliceY: 3 }, 3, false,
         { panel: { total: 3, matched: 1, remaining: 2 }, post: { total: 1, matched: 1, remaining: 0 } }],
-      ["completed from both layers", { sliceY: 0, observed: [panel, { ...panel, x: 1 }] }, 5,
+      ["completed from both layers", { sliceY: 0, observed: [panel, { ...panel, x: 1 }] }, 5, true,
         { panel: { total: 3, matched: 3, remaining: 0 }, post: { total: 1, matched: 1, remaining: 0 } }],
-      ["fresh full observation", { observed: [] }, 0,
+      ["fresh full observation after completion", { observed: [] }, 0, true,
         { panel: { total: 3, matched: 0, remaining: 3 }, post: { total: 1, matched: 0, remaining: 1 } }],
     ] as const) {
       const body = parseBody<Pick<SpatialBlueprintProgress, "materialProgress">>(
@@ -1780,7 +1948,7 @@ describe("blueprint__plan", () => {
       const progress = await store.getProgress?.(blueprintId);
       assert.deepEqual(progress?.materialProgress, expected, `${label} checkpoint`);
       assert.equal(progress?.matchedCells, overallMatched, `${label} overall progress`);
-      assert.equal(progress?.status === "completed", overallMatched === 5, `${label} completion`);
+      assert.equal(progress?.status === "completed", completed, `${label} completion`);
     }
   });
 
