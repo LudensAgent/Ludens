@@ -6,6 +6,7 @@ import {
 } from "@ludens/core/context-state/tool-response.ts";
 import {
   CONTEXT_MANAGEMENT_PACKAGE_ID,
+  MAX_PLAN_TEXT_CHARS,
   type WorkingContext,
   type WorkingContextAnchorInput,
   type WorkingContextChecklistOp,
@@ -159,9 +160,13 @@ function optionalConstraints(
     if (typeof text !== "string" || text.length === 0) {
       throw invalid(`${key}[${index}].text is invalid`);
     }
+    const appliesWhen = optionalString(record, "appliesWhen");
+    const revisitWhen = optionalString(record, "revisitWhen");
     const evidenceRefs = optionalStringArray(record, "evidenceRefs");
     return {
       text,
+      ...(appliesWhen === undefined ? {} : { appliesWhen }),
+      ...(revisitWhen === undefined ? {} : { revisitWhen }),
       ...(evidenceRefs === undefined ? {} : { evidenceRefs }),
     };
   });
@@ -473,6 +478,22 @@ function workspaceParameters(): Record<string, unknown> {
       required: ["label", "location"],
     },
   };
+  const constraintItem = {
+    type: "object",
+    properties: {
+      text: { type: "string" },
+      appliesWhen: {
+        type: "string", minLength: 1, maxLength: MAX_PLAN_TEXT_CHARS,
+        description: "Condition under which this constraint applies.",
+      },
+      revisitWhen: {
+        type: "string", minLength: 1, maxLength: MAX_PLAN_TEXT_CHARS,
+        description: "Observable capability or resource change that warrants re-evaluation.",
+      },
+      evidenceRefs: stringArraySchema,
+    },
+    required: ["text"],
+  };
   return {
     type: "object",
     properties: {
@@ -620,17 +641,8 @@ function workspaceParameters(): Record<string, unknown> {
           required: ["statement", "kind"],
         },
       },
-      addConstraints: {
-        type: "array",
-        items: {
-          type: "object",
-          properties: {
-            text: { type: "string" },
-            evidenceRefs: stringArraySchema,
-          },
-          required: ["text"],
-        },
-      },
+      constraints: { type: "array", items: constraintItem, description: "Initial constraints on create." },
+      addConstraints: { type: "array", items: constraintItem, description: "Append on update or promote to the parent on close." },
       addUncertainties: stringArraySchema,
       addConflicts: stringArraySchema,
       addPendingQueries: stringArraySchema,
@@ -789,6 +801,9 @@ export function createWorkspaceTools(
       handler: async (args, context) => {
         try {
           const operation = requiredString(args, "operation");
+          if (args.constraints !== undefined && operation !== "create") {
+            throw invalid("Use constraints on create and addConstraints on update or parent promotion.");
+          }
           if (args.promoteToParent !== undefined && operation !== "close") {
             throw invalid("promoteToParent requires operation: close");
           }
@@ -824,6 +839,7 @@ export function createWorkspaceTools(
               const currentMethod = optionalString(args, "currentMethod");
               const anchors = optionalAnchors(args, "anchors");
               const needs = optionalNeeds(args, "needs");
+              const constraints = optionalConstraints(args, "constraints");
               const workspace = await store.create({
                 sessionId: context.sessionId,
                 ...(taskRef === undefined ? {} : { taskRef }),
@@ -845,6 +861,7 @@ export function createWorkspaceTools(
                 ...(currentMethod === undefined ? {} : { currentMethod }),
                 ...(anchors === undefined ? {} : { anchors }),
                 ...(needs === undefined ? {} : { needs }),
+                ...(constraints === undefined ? {} : { constraints }),
               });
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,

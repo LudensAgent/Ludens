@@ -237,7 +237,7 @@ describe("createSkillAuthorSubagent", () => {
               status: "completed",
               summary: "Derived and validated inventory.batch_drop.",
               inputHint: "{ items: string[] }",
-              trialSuggestion: "Run with one dirt item.",
+              trialSuggestion: "Try one sample input.",
             },
           },
         ],
@@ -294,6 +294,10 @@ describe("createSkillAuthorSubagent", () => {
     assert.equal(terminal.status, "completed");
     assert.deepEqual(terminal.candidateRef, BASE_REF);
     assert.equal(terminal.validationStatus, "passed");
+    const expectedKey = `${BASE_REF.namespace}/${BASE_REF.skillId}@1.0.0#sha256:${"a".repeat(64)}`;
+    assert.ok(terminal.trialSuggestion && terminal.trialSuggestion.includes(`skill__execute({ skill: "${expectedKey}", inputs:`));
+    assert.match(terminal.trialSuggestion, /skill__execute\(.*skill__manage\(\{ op: "promote_after_trial", payload: \{ executionId \} \}\)/s);
+    assert.ok(terminal.trialSuggestion.endsWith("Try one sample input."));
     assert.equal(completed.length, 1);
 
     const listRes = await subagent.tool.handler({ operation: "list" }, CONTEXT);
@@ -340,6 +344,7 @@ describe("createSkillAuthorSubagent", () => {
           { id: `validate${round}`, name: "skill__manage", arguments: { op: "validate", payload: {} } },
         ] : [{ id: "finish", name: "author__finish", arguments: {
           status: "completed", summary: "Validated", inputHint: "fabricated", hasVerify: false,
+          trialSuggestion: "Check the reported count. ".repeat(80),
         } }] };
       }),
       managementTool: makeManageTool((op) => {
@@ -362,8 +367,42 @@ describe("createSkillAuthorSubagent", () => {
     assert.equal(job.artifactFormat, "ludens.skill-js");
     assert.equal(job.hasVerify, true);
     assert.equal(job.inputHint, `${REVISED_REF.skillId}(count: number)`);
-    assert.match(job.trialSuggestion ?? "", /skill__execute.*promote_after_trial/);
+    const expectedKey = `${REVISED_REF.namespace}/${REVISED_REF.skillId}@1.0.1#sha256:${"b".repeat(64)}`;
+    assert.ok(job.trialSuggestion && job.trialSuggestion.includes(`skill__execute({ skill: "${expectedKey}", inputs:`));
+    assert.match(job.trialSuggestion, /skill__execute\(.*skill__manage\(\{ op: "promote_after_trial", payload: \{ executionId \} \}\)/s);
+    assert.ok(job.trialSuggestion.length <= 800);
     await subagent.dispose();
+  });
+
+  it("keeps both trial calls intact when a validated candidate has a long identifier", async (t) => {
+    const hash = `sha256:${"c".repeat(64)}`;
+    for (const [label, size, fits] of [["literal fits", 598, true], ["literal exceeds suggestion", 825, false]] as const) {
+      const skillId = "x".repeat(size);
+      const ref = { namespace: "lab", skillId, version: "2", contentHash: hash };
+      const subagent = createSkillAuthorSubagent({
+        modelName: "test", principalKey: "owner", capabilityProvider: makeCapabilityProvider(),
+        model: makeModel(async (_request, _signal, round) => round === 1
+          ? { content: "", finishReason: "tool_calls", toolCalls: [
+            { id: "derive", name: "skill__manage", arguments: { op: "derive" } },
+            { id: "validate", name: "skill__manage", arguments: { op: "validate" } },
+          ] }
+          : { content: "Candidate validated.", finishReason: "stop" }),
+        managementTool: makeManageTool(op => ({
+          status: "completed", content: JSON.stringify(op === "derive" ? { ref } : { validation: { status: "passed", root: ref } }),
+        })),
+        generateId: () => "long-ref",
+      });
+      t.after(() => subagent.dispose());
+      await subagent.tool.handler({ mode: "derive", intent: "Count entries" }, CONTEXT);
+      const job = await waitForTerminal(subagent, CONTEXT.sessionId, "long-ref");
+      assert.equal(job.status, "completed", label);
+      assert.deepEqual(job.candidateRef, ref, label);
+      const hint = job.trialSuggestion ?? "";
+      const skill = fits ? `"lab/${skillId}@2#${hash}"` : "candidateRef";
+      assert.ok(hint.includes(`skill__execute({ skill: ${skill}, inputs:`), label);
+      assert.ok(hint.includes('skill__manage({ op: "promote_after_trial", payload: { executionId } })'), label);
+      assert.ok(hint.length <= 800, label);
+    }
   });
 
   it("clears stale validationStatus after revise and rejects unvalidated author__finish completed claims", async () => {
@@ -429,6 +468,7 @@ describe("createSkillAuthorSubagent", () => {
     assert.equal(terminal.errorCode, "validation_required");
     assert.deepEqual(terminal.candidateRef, REVISED_REF);
     assert.equal(terminal.validationStatus, undefined);
+    assert.equal(terminal.trialSuggestion, undefined);
     await subagent.dispose();
   });
 
@@ -603,6 +643,7 @@ describe("createSkillAuthorSubagent", () => {
       "skauth_retire",
     );
     assert.equal(retireDone.status, "completed");
+    assert.equal(retireDone.trialSuggestion, undefined);
     await retireSubagent.dispose();
 
     // 3. Budget exhaustion (maxModelCalls & maxToolCalls) + incomplete_handoff
@@ -1043,6 +1084,7 @@ describe("createSkillAuthorSubagent", () => {
       ["missing state getter", /no read-only Base Skill[^\n]*typed caller inputs[^\n]*inputContract/],
       ["recoverable authoring errors", /If `derive` or `revise` fails with a JSON, syntax, schema, or limit error[^\n]*retry immediately[^\n]*budget/],
       ["optional integer JS limits", /`js\.limits` fields are optional integers/],
+      ["caller-optional controls", /preserve caller-relevant optional controls from target base skills.*concise Schema-1 fields.*pass them through/i],
       ["call and duration limits", /maxCalls 1\.\.64\b.*maxDurationMs 100\.\.180000\b/],
       ["per-call sleep limit", /maxSleepMsPerCall 1\.\.10000 \(default 5000\)/],
       ["total and verification sleep limits", /maxTotalSleepMs 1\.\.60000 \(default 30000\).*`verify`.*10000 ms total/],
