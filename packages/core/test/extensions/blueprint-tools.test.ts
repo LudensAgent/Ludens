@@ -144,6 +144,195 @@ describe("summarizeObservedSiteForDesign", () => {
 });
 
 describe("blueprint__plan", () => {
+  it("overlays spot checks on automatic observations and preserves omitted checkpoint entries", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const observedPanels = [0, 1, 2, 3].map((x) => ({ x, y: 0, z: 0, actual: "panel" }));
+    const cells = observedPanels.map(({ x, y, z, actual }) => ({ x, y, z, expect: actual }));
+    let reads = 0;
+    const [tool] = createBlueprintTools({
+      store,
+      readObservedRegion: async () => {
+        reads++;
+        return observedPanels.slice(0, 3).map((cell) => ({ ...cell, empty: false, status: "observed" }));
+      },
+    });
+    const blueprintId = "spot-check";
+    parseBody(await tool!.handler({
+      operation: "define", blueprintId, title: "Panels", cells, observed: observedPanels.slice(3),
+    }, CTX));
+    for (const [label, observed, expected, expectedReads] of [
+      ["partial overlay", [{ ...observedPanels[0]!, actual: "empty" }, { ...observedPanels[1]!, status: "occluded" }],
+        { "0,0,0": "missing", "2,0,0": "matched", "3,0,0": "matched" }, 1],
+      ["empty reset", [], {}, 1],
+    ] as const) {
+      const body = parseBody<ReturnType<typeof reconcileBlueprintData>>(
+        await tool!.handler({ operation: "reconcile", blueprintId, observed }, CTX)
+      );
+      assert.deepEqual((await store.getProgress?.(blueprintId))?.observedCellStatuses, expected, label);
+      assert.equal(reads, expectedReads, label);
+      if (label === "partial overlay") {
+        assert.deepEqual(body.counts, { total: 4, matched: 2, missing: 1, misplaced: 0, unobserved: 1 });
+        assert.equal(body.unobserved[0]?.status, "occluded");
+      }
+    }
+  });
+
+  it("reconciles only the requested phase and slice while synchronizing every phase checkpoint", async () => {
+    const { tool, store } = toolWithClock();
+    const blueprintId = "scope";
+    const cells = [{ x: 0, y: 0, z: 0 }, { x: 0, y: 1, z: 0 }, { x: 0, y: 2, z: 0 }, { x: 1, y: 0, z: 0 }]
+      .map((point) => ({ ...point, expect: "panel" }));
+    parseBody(await tool.handler({
+      operation: "define", blueprintId, title: "Panels", cells,
+      route: { phases: [
+        { phaseId: "p2", title: "Second", dependsOn: ["p1"], cells: cells.slice(3) },
+        { phaseId: "p1", title: "First", cells: cells.slice(0, 3) },
+      ] },
+      observed: cells.slice(0, 2).map((cell) => ({ ...cell, actual: "panel" })),
+    }, CTX));
+    const observed = cells.map((cell) => ({ ...cell, actual: "empty" }));
+    const scoped = parseBody<ReturnType<typeof reconcileBlueprintData>>(await tool.handler({
+      operation: "reconcile", blueprintId, phaseId: "p1", sliceY: 0, observed,
+    }, CTX));
+    assert.deepEqual(scoped.counts, { total: 1, matched: 0, missing: 1, misplaced: 0, unobserved: 0 });
+    const progress = await store.getProgress?.(blueprintId);
+    assert.deepEqual(progress?.observedCellStatuses, { "0,0,0": "missing", "0,1,0": "matched" });
+    assert.equal(progress?.totalCells, 4);
+    assert.equal(progress?.matchedCells, 1);
+    assert.equal(progress?.currentPhaseId, "p1");
+    assert.deepEqual(scoped.phaseProgress?.map(({ phaseId, matched, missing, unobserved, status }) => (
+      { phaseId, matched, missing, unobserved, status }
+    )), [
+      { phaseId: "p2", matched: 0, missing: 0, unobserved: 1, status: "blocked_unobserved" },
+      { phaseId: "p1", matched: 1, missing: 1, unobserved: 1, status: "in_progress" },
+    ]);
+    assert.deepEqual(progress?.phases, scoped.phaseProgress);
+    for (const [scope, errorCode] of [
+      [{ phaseId: "absent" }, "not_found"],
+      [{ sliceY: 0.5 }, "invalid_arguments"],
+      [{ sliceY: 9 }, undefined],
+    ] as const) {
+      const result = await tool.handler({ operation: "reconcile", blueprintId, observed, ...scope }, CTX);
+      assert.equal(result.metadata?.errorCode, errorCode);
+      if (errorCode === undefined) {
+        assert.deepEqual(parseBody<ReturnType<typeof reconcileBlueprintData>>(result).counts,
+          { total: 0, matched: 0, missing: 0, misplaced: 0, unobserved: 0 });
+      }
+      assert.deepEqual(await store.getProgress?.(blueprintId), progress);
+    }
+  });
+
+  it("uses observed occupancy with redacted material only to identify blocked openings", async () => {
+    const { tool } = toolWithClock();
+    const blueprintId = "redacted";
+    const cells = [{ x: 0, y: 0, z: 0, expect: "empty" }, { x: 1, y: 0, z: 0, expect: "panel" }];
+    parseBody(await tool.handler({ operation: "define", blueprintId, title: "Opening and panel", cells }, CTX));
+    const body = parseBody<ReturnType<typeof reconcileBlueprintData>>(await tool.handler({
+      operation: "reconcile", blueprintId,
+      observed: cells.map((cell) => ({ ...cell, status: "observed", actual: null, empty: false })),
+    }, CTX));
+    assert.deepEqual(body.misplaced, [
+      { ...cells[0], actual: "unknown", reason: "occupied_required_empty" },
+    ]);
+    assert.deepEqual(body.unobserved, [{ ...cells[1], status: "observed" }]);
+    const missingRoute = await tool.handler({ operation: "reconcile", blueprintId, phaseId: "p1" }, CTX);
+    assert.equal(missingRoute.metadata?.errorCode, "no_route");
+  });
+
+  it("serves an actionable dependent phase while persisting all observations and deferred blockers", async () => {
+    const cells = [0, 1, 8, 9, 16].map((x) => ({ x, y: 0, z: 0, expect: "panel" }));
+    for (const [label, scope, actionable, served, deferred, matched, windows] of [
+      ["implicit phase", {}, "p2", "p2", ["p1"], 3, [0, 8]],
+      ["implicit phase after two blockers", {}, "p3", "p3", ["p1", "p2"], 2, [0, 8, 16]],
+      ["explicit phase", { phaseId: "p1" }, "p2", "p1", undefined, 2, [0]],
+      ["explicit slice", { sliceY: 0 }, "p2", "p1", undefined, 2, [0]],
+      ["later phases have no actionable work", {}, undefined, "p1", undefined, 3, [0, 8]],
+    ] as const) {
+      const store = createInMemorySpatialBlueprintStore();
+      const reads: number[] = [];
+      const [tool] = createBlueprintTools({
+        store,
+        readObservedRegion: async ({ min }) => {
+          reads.push(min.x);
+          const observations = min.x === 0 ? [{ ...cells[0]!, actual: "panel" }]
+            : min.x === 8
+              ? [{ ...cells[2]!, actual: "panel" }, ...(actionable === "p2" ? [{ ...cells[3]!, actual: "empty" }] : [])]
+              : [{ ...cells[4]!, actual: "fixture" }];
+          return observations.map((cell) => ({ ...cell, status: "observed", empty: cell.actual === "empty" }));
+        },
+      });
+      const blueprintId = "route";
+      parseBody(await tool!.handler({
+        operation: "define", blueprintId, title: "Panels", cells, observed: [],
+        route: { phases: [
+          { phaseId: "p1", title: "First", cells: cells.slice(0, 2) },
+          { phaseId: "p2", title: "Second", dependsOn: ["p1"], cells: cells.slice(2, 4) },
+          { phaseId: "p3", title: "Last", dependsOn: ["p2"], cells: cells.slice(4) },
+        ] },
+      }, CTX));
+      const result = parseBody<{
+        phase: { phaseId: string }; batch: Array<{ action: string; x: number }>;
+        deferredUnobservedPhases?: readonly string[];
+      }>(await tool!.handler({
+        operation: "next_batch", blueprintId, ...scope,
+        observed: [{ x: actionable === "p3" ? 0 : 16, y: 0, z: 0, actual: "panel" }],
+      }, CTX));
+      assert.deepEqual(reads, windows, label);
+      assert.equal(result.phase.phaseId, served, label);
+      assert.deepEqual(result.deferredUnobservedPhases, deferred, label);
+      assert.deepEqual(result.batch.map(({ action, x }) => ({ action, x })),
+        served === "p2" ? [{ action: "place_or_set", x: 9 }]
+          : served === "p3" ? [{ action: "clear_then_place", x: 16 }] : [], label);
+      const progress = await store.getProgress?.(blueprintId);
+      assert.equal(progress?.currentPhaseId, "p1", label);
+      assert.equal(progress?.matchedCells, matched, label);
+      assert.deepEqual(progress?.phases?.map(({ phaseId, matched, unobserved, status }) => (
+        { phaseId, matched, unobserved, status }
+      )), [
+        { phaseId: "p1", matched: 1, unobserved: 1, status: "blocked_unobserved" },
+        {
+          phaseId: "p2", matched: windows.length > 1 ? 1 : 0,
+          unobserved: served === "p2" ? 0 : windows.length > 1 ? 1 : 2,
+          status: served === "p2" ? "in_progress" : "blocked_unobserved",
+        },
+        { phaseId: "p3", matched: served === "p3" ? 0 : 1, unobserved: 0, status: served === "p3" ? "pending" : "completed" },
+      ], label);
+    }
+  });
+
+  it("pages solids before required-empty cells within the selected phase slice", async () => {
+    const { tool } = toolWithClock();
+    const blueprintId = "phase-pages";
+    const cells = [
+      { x: 0, y: 1, z: 0, expect: "empty" }, { x: 1, y: 0, z: 0, expect: "empty" },
+      { x: 2, y: 0, z: 0, expect: "panel" }, { x: 3, y: 0, z: 0, expect: "panel" },
+      { x: 4, y: 0, z: 0, expect: "empty" },
+    ];
+    parseBody(await tool.handler({
+      operation: "define", blueprintId, title: "Panels", cells,
+      route: { phases: [{ phaseId: "p1", title: "Panels", cells }] },
+    }, CTX));
+    for (const [label, args, expected] of [
+      ["full page", { limit: 128 }, [2, 3, 0, 1, 4]],
+      ["sliced page", { sliceY: 0, limit: 2, offset: 1 }, [3, 1]],
+      ["empty slice", { sliceY: 9 }, []],
+    ] as const) {
+      const { phase } = parseBody<{
+        phase: { cells: typeof cells; totalCells: number; solidCount: number; emptyCount: number; returned: number; hasMore: boolean };
+      }>(await tool.handler({ operation: "get_phase", blueprintId, phaseId: "p1", ...args }, CTX));
+      assert.deepEqual(phase.cells.map((cell) => cell.x), expected, label);
+      assert.deepEqual(
+        [phase.totalCells, phase.solidCount, phase.emptyCount, phase.returned, phase.hasMore],
+        label === "full page" ? [5, 2, 3, 5, false] : label === "sliced page" ? [4, 2, 2, 2, true] : [0, 0, 0, 0, false],
+        label
+      );
+    }
+    for (const args of [{ limit: 129 }, { sliceY: 1.5 }]) {
+      const result = await tool.handler({ operation: "get_phase", blueprintId, phaseId: "p1", ...args }, CTX);
+      assert.equal(result.metadata?.errorCode, "invalid_arguments", JSON.stringify(args));
+    }
+  });
+
   it("promotes whole-blueprint matches and removes them from the active tail", async () => {
     const cell = { x: 0, y: 0, z: 0, expect: "panel" };
     const observed = [{ ...cell, actual: "panel" }];
