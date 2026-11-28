@@ -312,6 +312,15 @@ export function validateModelRequest(
   ) {
     throw invalid("maxOutputTokens must be a positive integer");
   }
+  if (
+    request.timeoutMs !== undefined &&
+    (typeof request.timeoutMs !== "number" ||
+      !Number.isInteger(request.timeoutMs) ||
+      request.timeoutMs < 1 ||
+      request.timeoutMs > 2_147_483_647)
+  ) {
+    throw invalid("timeoutMs must be an integer between 1 and 2147483647");
+  }
   if (request.metadata !== undefined && !isRecord(request.metadata)) {
     throw invalid("metadata must be an object");
   }

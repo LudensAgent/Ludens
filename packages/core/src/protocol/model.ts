@@ -30,6 +30,12 @@ export interface ModelRequest {
 
   maxOutputTokens: number;
 
+  /**
+   * Optional local deadline in integer milliseconds (1..2_147_483_647).
+   * Overrides the provider default and must never be sent to the model API.
+   */
+  timeoutMs?: number;
+
   /** Optional reasoning control. Omitted means the provider-configured default. */
   reasoning?: ReasoningRequest;
 

@@ -666,6 +666,14 @@ function classifySubagentError(
   }
   const rawCode =
     isRecord(error) && typeof error.code === "string" ? error.code : "";
+  if (rawCode === "timeout") {
+    return {
+      status: "failed",
+      errorCode: "design_timeout",
+      disconnected: false,
+      message: message.slice(0, 500),
+    };
+  }
   if (DISCONNECT_PATTERN.test(message) || DISCONNECT_PATTERN.test(rawCode)) {
     return {
       status: "disconnected",
@@ -1151,7 +1159,7 @@ export function createBlueprintDesignSubagent(
   );
   const clock = options.clock ?? Date.now;
   const maxDurationMs = typeof options.maxDurationMs === "number" && Number.isFinite(options.maxDurationMs)
-    ? Math.max(100, Math.floor(options.maxDurationMs))
+    ? Math.min(2_147_483_647, Math.max(100, Math.floor(options.maxDurationMs)))
     : DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS;
   const boundSessionId = options.sessionId;
   const systemPrompt = buildDesignSystemPrompt(options.domainSpec);
@@ -1495,6 +1503,7 @@ export function createBlueprintDesignSubagent(
     constraints?: readonly string[],
     actorPosition?: SpatialCellCoord
   ): Promise<void> {
+    const workerStartedAt = clock();
     const { jobId, blueprintId, intent, siteBounds } = currentJob;
     const { signal } = controller;
     let timedOut = false;
@@ -1568,6 +1577,15 @@ export function createBlueprintDesignSubagent(
       let attemptsUsed = 0;
 
       for (let attempt = 1; attempt <= MAX_DESIGN_SUBAGENT_ATTEMPTS; attempt += 1) {
+        const remainingMs = Math.min(
+          2_147_483_647,
+          Math.ceil(maxDurationMs - Math.max(0, clock() - workerStartedAt))
+        );
+        if (remainingMs <= 0) {
+          timedOut = true;
+          controller.abort(new Error("blueprint design timed out"));
+          signal.throwIfAborted();
+        }
         attemptsUsed = attempt;
         currentJob = await persistJob({
           ...currentJob,
@@ -1583,6 +1601,7 @@ export function createBlueprintDesignSubagent(
             messages: [...messages],
             tools: [],
             maxOutputTokens: DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS,
+            timeoutMs: remainingMs,
             ...(options.reasoning === undefined ? {} : { reasoning: options.reasoning }),
           },
           signal
@@ -1727,7 +1746,10 @@ export function createBlueprintDesignSubagent(
           ? reconcileBlueprintData(
               baseRecord,
               actorPosition === undefined ? {} : { actorPosition },
-              observedCells
+              observedCells,
+              options.domainSpec?.nonSupportingLabels === undefined
+                ? undefined
+                : new Set(options.domainSpec.nonSupportingLabels)
             )
           : undefined;
       const initialProgress: SpatialBlueprintProgress = {

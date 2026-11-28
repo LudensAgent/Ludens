@@ -480,7 +480,8 @@ export function createOpenAiCompatibleProvider(
         );
       }
 
-      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const requestTimeoutMs = request.timeoutMs ?? timeoutMs;
+      const timeoutSignal = AbortSignal.timeout(requestTimeoutMs);
       const combinedSignal =
         signal === undefined
           ? timeoutSignal
@@ -512,7 +513,7 @@ export function createOpenAiCompatibleProvider(
             );
           }
           if (timeoutSignal.aborted) {
-            throw timeoutError(id, timeoutMs, error);
+            throw timeoutError(id, requestTimeoutMs, error);
           }
           throw new ProviderError({
             code: "protocol",
@@ -533,7 +534,7 @@ export function createOpenAiCompatibleProvider(
         throw mapRequestError(
           error,
           id,
-          timeoutMs,
+          requestTimeoutMs,
           signal,
           timeoutSignal
         );
