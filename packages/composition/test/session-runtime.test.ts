@@ -12,6 +12,7 @@ import {
 } from "@ludens/composition/adapter-module";
 import { createContinuationQueue, createQueueNextTool } from "@ludens/composition/continuation";
 import { createLeaseManager } from "@ludens/composition/lease";
+import { createPeerChatCoordinator } from "@ludens/composition/peer-chat";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
 import {
   createDeploymentLockedClosureValidator,
@@ -802,6 +803,523 @@ describe("createSessionRuntime", () => {
       } finally {
         await handle.close();
       }
+    });
+  });
+
+  it("retains external and peer-chat signals across turns of one Run, merges mid-Run peer chat, retires peer_chat on chat.send or skill__queue_next, and clears at Run end", async (t) => {
+    await t.test("direct execution and sequence completion retire peer_chat while preserving http_inbox until Run end", async () => {
+      await withRuntime(async (input) => {
+        const moveSkill = GRIDWORLD_BASE_SKILLS.find((entry) => entry.skillId === "grid.move_step");
+        assert.ok(moveSkill !== undefined);
+        const moveDef = gridworldBaseDefinitionFor(moveSkill.skillId);
+        const registerCtx = {
+          actorId: "installer",
+          source: "test" as const,
+          providerId: "gridworld-package",
+          permissions: ["registry.read", "registry.base.register"] as const,
+          readableNamespaces: ["gridworld"],
+        };
+        const { ref: moveRef } = await input.stores.registry.registerBase(
+          {
+            definition: moveDef,
+            providerRegistrationRevision: "r1",
+            contract: moveDef.execution.contract,
+            implementation: {
+              bindingKey: moveSkill.bindingKey,
+              implementationId: moveSkill.implementationId,
+              implementationVersion: moveSkill.implementationVersion,
+            },
+            mutationId: "m-retention-move-step",
+            expectedRevision: 0,
+          },
+          registerCtx
+        );
+        const { ref: chatSendRef } = await input.stores.registry.registerBase(
+          {
+            definition: {
+              ...moveDef,
+              skillId: "chat.send",
+              description: "Send a public chat utterance.",
+            },
+            providerRegistrationRevision: "r1",
+            contract: moveDef.execution.contract,
+            implementation: {
+              bindingKey: moveSkill.bindingKey,
+              implementationId: moveSkill.implementationId,
+              implementationVersion: moveSkill.implementationVersion,
+            },
+            mutationId: "m-retention-chat-send",
+            expectedRevision: 0,
+          },
+          registerCtx
+        );
+
+        let now = 1_000;
+        const peer = createPeerChatCoordinator({ sessionKey: "s-run-retain", clock: () => now });
+        const pushPeer = (username: string, text: string, at: number) => {
+          now = at;
+          peer.recordSignal({
+            id: `chat-${at}`,
+            sessionId: "s-run-retain",
+            gameId: "gridworld",
+            source: "test",
+            category: "chat",
+            type: "chat.message",
+            urgency: "low",
+            summary: "Public chat",
+            timestamp: at,
+            payload: { username, text },
+          });
+        };
+        const pendingInbox: ContextSignal[] = [
+          {
+            id: "external:http_inbox:1000:1",
+            kind: "external",
+            source: "http_inbox",
+            summary: "Audience clue: check east relay",
+            createdAt: 1_000,
+          },
+        ];
+        pushPeer("Zero", "Oldest line evicted past 8", 1_000);
+        pushPeer("Ada", "Clue at east relay", 2_000);
+
+        let reads = 0;
+        let nextExecOutcome: "completed" | "failed" = "failed";
+        const tails: string[] = [];
+        const wrappedL4: typeof input.stores.l4 = {
+          ...input.stores.l4,
+          async start(startInput) {
+            return {
+              kind: "accepted",
+              executionId: startInput.executionId,
+              status: nextExecOutcome,
+              summary: nextExecOutcome === "completed" ? "sent chat" : "rate_limited: wait",
+              revision: 1,
+            };
+          },
+        };
+        let modelTurn = 0;
+        const handle = await createSessionRuntime({
+          ...input,
+          stores: { ...input.stores, l4: wrappedL4 },
+          shortActionWaitMs: 500,
+          profiles: buildReasoningProfiles({
+            provider: "fake",
+            models: { fast: "fast-model", deliberate: "deliberate-model" },
+            fast: {
+              ...DEFAULT_FAST_REASONING_TEMPLATE,
+              maxModelCalls: 8,
+              context: {
+                ...DEFAULT_FAST_REASONING_TEMPLATE.context,
+                budget: {
+                  ...DEFAULT_FAST_REASONING_TEMPLATE.context.budget,
+                  maxInputTokens: 32_000,
+                },
+              },
+            },
+            deliberate: {
+              ...DEFAULT_DELIBERATE_REASONING_TEMPLATE,
+              maxModelCalls: 8,
+            },
+          }),
+          readExternalSignals: () => {
+            reads += 1;
+            const out: ContextSignal[] = [...pendingInbox.splice(0)];
+            const chatBatch = peer.consumeForContext(now);
+            if (chatBatch !== undefined) {
+              out.push(chatBatch);
+            }
+            return out;
+          },
+          model: {
+            id: "fake",
+            async generate(request) {
+              modelTurn += 1;
+              tails.push(
+                request.messages
+                  .filter((m) => m.content?.includes("<runtime_context>"))
+                  .at(-1)?.content ?? ""
+              );
+              if (modelTurn === 1) {
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [{ id: "t1-list", name: "capability__list", arguments: {} }],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
+              if (modelTurn === 2) {
+                for (let idx = 3; idx <= 9; idx += 1) {
+                  pushPeer("Ben", `Follow-up clue ${idx}`, idx * 1_000);
+                }
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [{ id: "t2-status", name: "world__status", arguments: {} }],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
+              if (modelTurn === 3) {
+                nextExecOutcome = "failed";
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [
+                    {
+                      id: "t3-chat-fail",
+                      name: "skill__execute",
+                      arguments: { skill: "chat.send", inputs: { target: "east" } },
+                    },
+                  ],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
+              if (modelTurn === 4) {
+                nextExecOutcome = "completed";
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [
+                    {
+                      id: "t4-direct-chat",
+                      name: "skill__execute",
+                      arguments: { skill: "chat.send", inputs: { target: "east" } },
+                    },
+                  ],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
+              if (modelTurn === 5) {
+                pushPeer("Ada", "Second question before sequence", 10_000);
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [{ id: "t5-status", name: "world__status", arguments: {} }],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
+              if (modelTurn === 6) {
+                nextExecOutcome = "completed";
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [
+                    {
+                      id: "t6-seq-chat",
+                      name: "skill__sequence",
+                      arguments: {
+                        steps: [
+                          { id: "s1", skill: chatSendRef, inputs: { target: "east" } },
+                          { id: "s2", skill: moveRef, inputs: { target: "east" } },
+                        ],
+                      },
+                    },
+                  ],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
+              return {
+                finishReason: "stop",
+                content: "done",
+                metadata: { providerId: "fake", model: request.model },
+              };
+            },
+          },
+        });
+        try {
+          const run1 = await handle.runtime.run({
+            trigger: { type: "user_input", content: "inspect and coordinate" },
+          });
+          assert.equal(run1.status, "completed");
+          assert.equal(run1.modelCallCount, 7);
+          assert.equal(reads, 7);
+
+          // Turn 1: drained once; both http_inbox and peer_chat present.
+          assert.match(tails[0]!, /Audience clue: check east relay/);
+          assert.match(tails[0]!, /\[In-game peer chat \| senders=2 \| messages=2\][\s\S]*Zero: Oldest line evicted past 8[\s\S]*Ada: Clue at east relay/);
+
+          // Turn 2: readExternalSignals() returned [], yet both signals remain in <runtime_context>.
+          assert.match(tails[1]!, /Audience clue: check east relay/);
+          assert.match(tails[1]!, /\[In-game peer chat \| senders=2 \| messages=2\][\s\S]*Zero: Oldest line evicted past 8[\s\S]*Ada: Clue at east relay/);
+
+          // Turn 3: 7 new peer lines merged with Turn 1's lines (capped at latest 8, senders=2, messages=8).
+          assert.match(tails[2]!, /Audience clue: check east relay/);
+          assert.match(tails[2]!, /\[In-game peer chat \| senders=2 \| messages=8\]/);
+          assert.doesNotMatch(tails[2]!, /Zero: Oldest line evicted past 8/);
+          assert.match(tails[2]!, /Ada: Clue at east relay[\s\S]*Ben: Follow-up clue 3[\s\S]*Ben: Follow-up clue 9/);
+
+          // Turn 4: failed chat.send did NOT retire peer_chat.
+          assert.match(tails[3]!, /Ada: Clue at east relay[\s\S]*Ben: Follow-up clue 9/);
+          assert.match(tails[3]!, /Audience clue: check east relay/);
+
+          // Turn 5: completed direct skill__execute(chat.send) retired peer_chat while http_inbox remains visible.
+          assert.doesNotMatch(tails[4]!, /In-game peer chat|Ada: Clue at east relay|Ben: Follow-up clue/);
+          assert.match(tails[4]!, /Audience clue: check east relay/);
+
+          // Turn 6: newly arrived peer_chat after retirement appears fresh; completed skill__sequence containing chat.send retires it on Turn 7.
+          assert.match(tails[5]!, /Ada: Second question before sequence/);
+          assert.doesNotMatch(tails[6]!, /In-game peer chat|Ada: Second question before sequence/);
+          assert.match(tails[6]!, /Audience clue: check east relay/);
+
+          // Run 2: prior Run's http_inbox and peer_chat are NOT re-injected.
+          const run2 = await handle.runtime.run({
+            trigger: { type: "user_input", content: "next run" },
+          });
+          assert.equal(run2.status, "completed");
+          assert.doesNotMatch(tails[7]!, /Audience clue|In-game peer chat|Ada:|Ben:/);
+        } finally {
+          await handle.close();
+        }
+      });
+    });
+
+    await t.test("staging chat.send via skill__queue_next or dispatchQueuedSkill retires peer_chat and updates http_inbox mid-Run", async () => {
+      await withRuntime(async (input) => {
+        const moveSkill = GRIDWORLD_BASE_SKILLS.find((entry) => entry.skillId === "grid.move_step");
+        assert.ok(moveSkill !== undefined);
+        const moveDef = gridworldBaseDefinitionFor(moveSkill.skillId);
+        const { ref: chatSendRef } = await input.stores.registry.registerBase(
+          {
+            definition: {
+              ...moveDef,
+              skillId: "chat.send",
+              description: "Send a public chat utterance.",
+            },
+            providerRegistrationRevision: "r1",
+            contract: moveDef.execution.contract,
+            implementation: {
+              bindingKey: moveSkill.bindingKey,
+              implementationId: moveSkill.implementationId,
+              implementationVersion: moveSkill.implementationVersion,
+            },
+            mutationId: "m-queue-chat-send",
+            expectedRevision: 0,
+          },
+          {
+            actorId: "installer",
+            source: "test",
+            providerId: "gridworld-package",
+            permissions: ["registry.read", "registry.base.register"],
+            readableNamespaces: ["gridworld"],
+          }
+        );
+
+        const queue = createContinuationQueue();
+        const queueTool = createQueueNextTool({
+          queue,
+          sessionKey: "s-queue-chat",
+          resolveHandle: (id) => (id === "chat.send" ? chatSendRef : undefined),
+          validateSkill: async (_skill, inputs) =>
+            inputs.target === "east"
+              ? { ok: true }
+              : { ok: false, message: "invalid target" },
+          currentScopeEpoch: () => "epoch-1",
+          hasActiveExecution: async () => true,
+        });
+
+        const freshBatches: ContextSignal[][] = [
+          [
+            {
+              id: "inbox-1",
+              kind: "external",
+              source: "http_inbox",
+              summary: "Audience batch 1",
+              createdAt: 1_000,
+            },
+            {
+              id: "peer-1",
+              kind: "external",
+              source: "peer_chat",
+              summary: "Custom peer header\nHeard in public chat:\n- [00:00:01] Ada: Hello there",
+              createdAt: 1_000,
+            },
+          ],
+          [
+            {
+              id: "inbox-2",
+              kind: "external",
+              source: "http_inbox",
+              summary: "Audience batch 2",
+              createdAt: 2_000,
+            },
+            {
+              id: "peer-2",
+              kind: "external",
+              source: "peer_chat",
+              summary: "Custom peer header\nHeard in public chat:\n- [00:00:02] Ben: Ready?",
+              createdAt: 2_000,
+            },
+          ],
+          [],
+          [
+            {
+              id: "peer-plain-1",
+              kind: "external",
+              source: "peer_chat",
+              summary: "Unstructured peer note 1",
+              createdAt: 3_000,
+            },
+          ],
+          [
+            {
+              id: "peer-plain-2",
+              kind: "external",
+              source: "peer_chat",
+              summary: "Unstructured peer note 2",
+              createdAt: 4_000,
+            },
+          ],
+        ];
+        const tails: string[] = [];
+        let turn = 0;
+        const wrappedL4: typeof input.stores.l4 = {
+          ...input.stores.l4,
+          async start(startInput) {
+            return {
+              kind: "accepted",
+              executionId: startInput.executionId,
+              status: "completed",
+              summary: "queued chat sent",
+              revision: 1,
+            };
+          },
+        };
+        const handle = await createSessionRuntime({
+          ...input,
+          stores: { ...input.stores, l4: wrappedL4 },
+          additionalTools: [queueTool],
+          additionalResidentToolNames: [queueTool.name],
+          profiles: buildReasoningProfiles({
+            provider: "fake",
+            models: { fast: "fast-model", deliberate: "deliberate-model" },
+            fast: {
+              ...DEFAULT_FAST_REASONING_TEMPLATE,
+              maxModelCalls: 8,
+              context: {
+                ...DEFAULT_FAST_REASONING_TEMPLATE.context,
+                budget: {
+                  ...DEFAULT_FAST_REASONING_TEMPLATE.context.budget,
+                  maxInputTokens: 32_000,
+                },
+              },
+            },
+            deliberate: {
+              ...DEFAULT_DELIBERATE_REASONING_TEMPLATE,
+              maxModelCalls: 8,
+            },
+          }),
+          readExternalSignals: () => freshBatches.shift() ?? [],
+          model: {
+            id: "fake",
+            async generate(request) {
+              turn += 1;
+              tails.push(
+                request.messages
+                  .filter((m) => m.content?.includes("<runtime_context>"))
+                  .at(-1)?.content ?? ""
+              );
+              if (turn === 1) {
+                // Invalid inputs + read operation with chatSendRef -> neither may retire peer_chat.
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [
+                    {
+                      id: "q-bad",
+                      name: "skill__queue_next",
+                      arguments: { skill: "chat.send", inputs: { target: "invalid" } },
+                    },
+                    {
+                      id: "q-read",
+                      name: "skill__queue_next",
+                      arguments: { operation: "read", skill: chatSendRef },
+                    },
+                  ],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
+              if (turn === 2) {
+                // Valid SkillRef object -> skill__queue_next stages chat.send and retires peer_chat for this Run.
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [
+                    {
+                      id: "q-ok-ref",
+                      name: "skill__queue_next",
+                      arguments: { skill: chatSendRef, inputs: { target: "east" } },
+                    },
+                    {
+                      id: "t2-status",
+                      name: "world__status",
+                      arguments: {},
+                    },
+                  ],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
+              if (turn === 4) {
+                // Late queued chat.send from a prior sourceRunId must NOT retire this Run's peer_chat.
+                await handle.dispatchQueuedSkill?.({
+                  id: "q-dispatch-stale-run",
+                  skill: chatSendRef,
+                  inputs: { target: "east" },
+                  sourceRunId: "run_from_previous_turn",
+                });
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [{ id: "t4-status", name: "world__status", arguments: {} }],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
+              if (turn === 5) {
+                await handle.dispatchQueuedSkill?.({
+                  id: "q-dispatch-chat",
+                  skill: chatSendRef,
+                  inputs: { target: "east" },
+                });
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [{ id: "t5-status", name: "world__status", arguments: {} }],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
+              return {
+                finishReason: "stop",
+                content: "done",
+                metadata: { providerId: "fake", model: request.model },
+              };
+            },
+          },
+        });
+        try {
+          // Run 1: Turn 1 failed queue_next keeps peer_chat; Turn 2 merges custom-header peer_chat & replaces http_inbox, then valid queue_next retires peer_chat on Turn 3.
+          const run1 = await handle.runtime.run({
+            trigger: { type: "user_input", content: "stage reply" },
+          });
+          assert.equal(run1.status, "completed");
+          assert.match(tails[0]!, /Audience batch 1/);
+          assert.match(tails[0]!, /Ada: Hello there/);
+          assert.doesNotMatch(tails[1]!, /Audience batch 1/);
+          assert.match(tails[1]!, /Audience batch 2/);
+          assert.match(tails[1]!, /Custom peer header\nHeard in public chat:\n- \[00:00:01\] Ada: Hello there\n- \[00:00:02\] Ben: Ready\?/);
+          assert.match(tails[2]!, /Audience batch 2/);
+          assert.doesNotMatch(tails[2]!, /Ada: Hello there|Ben: Ready\?/);
+
+          // Run 2: unstructured peer_chat replaces cleanly and dispatchQueuedSkill(chat.send) retires it.
+          const run2 = await handle.runtime.run({
+            trigger: { type: "user_input", content: "dispatch queued reply" },
+          });
+          assert.equal(run2.status, "completed");
+          assert.doesNotMatch(tails[3]!, /Audience batch 2/);
+          assert.match(tails[3]!, /Unstructured peer note 1/);
+          assert.doesNotMatch(tails[4]!, /Unstructured peer note 1/);
+          assert.match(tails[4]!, /Unstructured peer note 2/);
+          assert.doesNotMatch(tails[5]!, /Unstructured peer note/);
+
+          // Between Runs (no activeRunTrace): completing a queued chat.send is a safe no-op for Run signal state.
+          const idleDispatch = await handle.dispatchQueuedSkill?.({
+            id: "q-dispatch-idle",
+            skill: chatSendRef,
+            inputs: { target: "east" },
+          });
+          assert.equal(idleDispatch?.ok, true);
+        } finally {
+          await handle.close();
+        }
+      });
     });
   });
   it("subscribes composition-owned additional event sources", async () => {
