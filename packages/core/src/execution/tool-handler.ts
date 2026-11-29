@@ -12,6 +12,7 @@ import {
 } from "@ludens/core/execution/errors.ts";
 import type { ExecutionError } from "@ludens/core/execution/errors.ts";
 import { isNonEmptyString } from "@ludens/core/protocol/guards.ts";
+import type { SessionId } from "@ludens/core/session/types.ts";
 import type {
   ToolCallContext,
   ToolHandler,
@@ -52,6 +53,17 @@ export interface LongRunningToolHandlerOptions {
   terminalWaitMs?: number;
 
   /**
+   * Optional early-yield predicate checked during `terminalWaitMs`. When it
+   * returns true (for example because a high/critical event arrived after
+   * `sinceMs`), the handler stops waiting and returns the running handoff so
+   * the Mind can observe the urgent event immediately.
+   */
+  shouldYieldWait?: (
+    sessionId: SessionId,
+    sinceMs: number
+  ) => Promise<boolean> | boolean;
+
+  /**
    * Registered tool name. It is also the execution capability so P1 cold
    * recovery, which derives capability from the tool call, stays consistent.
    */
@@ -73,6 +85,9 @@ export interface LongRunningToolHandlerOptions {
   queueNextToolName?: string;
 
   validity?: (context: ToolCallContext) => ExecutionValidity | undefined;
+
+  /** Optional clock for `sinceMs` passed to `shouldYieldWait` (defaults to `Date.now`). */
+  clock?: () => number;
 }
 
 function boundedSummary(summary: string): string {
@@ -297,6 +312,7 @@ export function createLongRunningToolHandler(
   return async (args, context) => {
     const validity = options.validity?.(context);
     let result: ExecutionStartResult;
+    const waitStartedAt = (options.clock ?? Date.now)();
     try {
       result = await options.runtime.start(
         {
@@ -340,12 +356,24 @@ export function createLongRunningToolHandler(
           sessionId: context.sessionId,
           actor: options.actor ?? "agent",
         };
+        const shouldYield = async (): Promise<boolean> => {
+          if (options.shouldYieldWait === undefined) return false;
+          try {
+            return (
+              (await options.shouldYieldWait(context.sessionId, waitStartedAt)) ===
+              true
+            );
+          } catch {
+            return false;
+          }
+        };
+        const isAborted = (): boolean => context.signal?.aborted === true;
         const deadline = Date.now() + waitMs;
         let consecutiveUnknownPolls = 0;
         while (Date.now() < deadline) {
-          if (context.signal?.aborted === true) {
-            // The caller only stops waiting; P6/L4 owns the cancellation
-            // outcome through the same signal.
+          if (isAborted() || (await shouldYield())) {
+            // The caller only stops waiting; P6/L4 owns the running execution
+            // and the Mind immediately receives any urgent event on its next call.
             return acceptedResult(latestSnapshot, hints);
           }
           const pollDelay = Math.min(
@@ -353,6 +381,9 @@ export function createLongRunningToolHandler(
             Math.max(0, deadline - Date.now())
           );
           await new Promise((resolve) => setTimeout(resolve, pollDelay));
+          if (isAborted() || (await shouldYield())) {
+            return acceptedResult(latestSnapshot, hints);
+          }
           let snapshot: ExecutionSnapshot | null;
           let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
           try {

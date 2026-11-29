@@ -1637,3 +1637,121 @@ test("searchRank excludes non-exact namespace substrings and ranks multi-term qu
     assert.deepEqual(ranked(entry.query), entry.expected, entry.name);
   }
 });
+
+test("unpromoted derived candidates rank after base skills so recovery candidates do not crowd base skills out", async (t) => {
+  const fixture = await createDiscoveryFixture();
+  t.after(() => fixture.registry.close());
+
+  const reg = fixture.registry;
+  const baseDef = baseDefinition({
+    namespace: "fixture.game",
+    skillId: "block.excavate",
+    description: "Excavate a straight tunnel or staircase shaft while mining blocks",
+  });
+  await reg.registerBase(
+    {
+      definition: baseDef,
+      providerRegistrationRevision: "1",
+      contract: { id: "fixture.excavate.exec", version: "1" },
+      implementation: {
+        implementationId: "fixture.excavate.impl",
+        implementationVersion: "1",
+        bindingKey: "binding:fixture.excavate",
+      },
+      mutationId: "base-excavate-register",
+      expectedRevision: 0,
+    },
+    providerContext,
+  );
+  const excavateRef = refOf(baseDef);
+  await reg.recordValidation(
+    {
+      ref: excavateRef,
+      status: "passed",
+      validatorId: "fixture.validator",
+      validatorVersion: "1.0.0",
+      diagnostics: [],
+      mutationId: "base-excavate-validate",
+      expectedRevision: 1,
+    },
+    providerContext,
+  );
+  await reg.publish(
+    {
+      target: { type: "base", ref: excavateRef },
+      mutationId: "base-excavate-publish",
+      expectedRevision: 2,
+    },
+    {
+      actorId: "publisher-1",
+      source: "test",
+      permissions: ["registry.read", "registry.publish"],
+    },
+  );
+
+  // Add several unpromoted derived recovery candidates that sort alphabetically
+  // ahead of or match the same keywords as `block.excavate`.
+  const recoveryIds = [
+    "aaa.mine_occlusion_recovery",
+    "aab.mine_verified",
+    "aac.pillar_headroom_recovery",
+  ];
+  for (const skillId of recoveryIds) {
+    const def = derivedDefinition({
+      namespace: "fixture.game",
+      skillId,
+      description: "Mine recovery wrapper for occluded blocks in tunnel",
+      dependencyRefs: [excavateRef],
+      lineage: { relation: "derived-from", sources: [excavateRef] },
+    });
+    await reg.createCandidate(
+      {
+        definition: def,
+        changeSummary: `Add recovery candidate ${skillId}`,
+        mutationId: `cand-${skillId}`,
+        expectedRevision: 0,
+      },
+      agentContext,
+    );
+  }
+
+  const discovery = discoveryWith(reg, { registryContext: agentContext });
+
+  // 1. Keyword search: base skill `block.excavate` must rank ahead of all unpromoted candidates.
+  const searchPage = await discovery.search({
+    query: "mine tunnel 挖掘",
+    includeCandidates: true,
+    limit: 2,
+  });
+  assert.equal(
+    searchPage.items[0]?.ref.skillId,
+    "block.excavate",
+    "base skill must rank ahead of unpromoted derived recovery candidates in bounded search",
+  );
+
+  // 2. Exact skillId search for a candidate still returns that candidate first.
+  const exactPage = await discovery.search({
+    query: "aaa.mine_occlusion_recovery",
+    includeCandidates: true,
+    limit: 2,
+  });
+  assert.equal(
+    exactPage.items[0]?.ref.skillId,
+    "aaa.mine_occlusion_recovery",
+    "exact skillId search must still return the requested candidate first",
+  );
+
+  // 3. Unfiltered list puts base and published releases ahead of unpromoted candidates.
+  const listPage = await discovery.list({ includeCandidates: true, limit: 10 });
+  const firstCandidateIdx = listPage.items.findIndex(
+    (item) => item.kind === "derived" && item.release === null,
+  );
+  const lastBaseIdx = listPage.items.reduce(
+    (acc, item, idx) => (item.kind === "base" ? idx : acc),
+    -1,
+  );
+  assert.ok(
+    firstCandidateIdx > lastBaseIdx,
+    `unpromoted candidates (${firstCandidateIdx}) must appear after base skills (${lastBaseIdx})`,
+  );
+});

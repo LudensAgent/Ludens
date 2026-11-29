@@ -398,10 +398,27 @@ function fingerprintEntries(
   }));
 }
 
+function isUnpromotedCandidate(entry: HydratedCatalogEntry): boolean {
+  return entry.kind === "derived" && entry.release === null;
+}
+
+function compareCandidatePriority(
+  left: HydratedCatalogEntry,
+  right: HydratedCatalogEntry,
+): number {
+  return (
+    Number(isUnpromotedCandidate(left)) - Number(isUnpromotedCandidate(right))
+  );
+}
+
 function orderedEntries(
   entries: readonly HydratedCatalogEntry[],
 ): HydratedCatalogEntry[] {
-  return [...entries].sort((left, right) => compareSkillRefs(left.ref, right.ref));
+  return [...entries].sort(
+    (left, right) =>
+      compareCandidatePriority(left, right) ||
+      compareSkillRefs(left.ref, right.ref),
+  );
 }
 
 /**
@@ -445,11 +462,21 @@ function rankedEntries(
       (item): item is { entry: HydratedCatalogEntry; rank: number } =>
         item.rank !== null,
     )
-    .sort(
-      (left, right) =>
+    .sort((left, right) => {
+      if (left.rank <= 2 || right.rank <= 2) {
+        return (
+          left.rank - right.rank ||
+          compareCandidatePriority(left.entry, right.entry) ||
+          compareSkillRefs(left.entry.ref, right.entry.ref)
+        );
+      }
+      return (
+        Math.floor(left.rank) - Math.floor(right.rank) ||
+        compareCandidatePriority(left.entry, right.entry) ||
         left.rank - right.rank ||
-        compareSkillRefs(left.entry.ref, right.entry.ref),
-    )
+        compareSkillRefs(left.entry.ref, right.entry.ref)
+      );
+    })
     .map((item) => item.entry);
 }
 

@@ -932,3 +932,72 @@ test("long-running handler surfaces optional statusToolName and resultToolName h
     assert.equal(deduped.content, testCase.expected, testCase.label);
   }
 });
+
+test("long-running handler yields terminalWaitMs early when shouldYieldWait reports a new urgent event", async () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly toolName: string;
+    readonly shouldYieldWait: (sessionId: string, sinceMs: number) => Promise<boolean> | boolean;
+    readonly expectMaxElapsedMs: number;
+    readonly expectStatus: "running" | "completed";
+  }> = [
+    {
+      label: "skill__sequence yields immediately on urgent event",
+      toolName: "skill__sequence",
+      shouldYieldWait: (_sessionId, sinceMs) => {
+        assert.ok(Number.isFinite(sinceMs) && sinceMs > 0);
+        return true;
+      },
+      expectMaxElapsedMs: 500,
+      expectStatus: "running",
+    },
+    {
+      label: "skill__execute yields after poll when urgent event arrives mid-wait",
+      toolName: "skill__execute",
+      shouldYieldWait: (() => {
+        let calls = 0;
+        return async () => ++calls >= 2;
+      })(),
+      expectMaxElapsedMs: 600,
+      expectStatus: "running",
+    },
+    {
+      label: "throwing shouldYieldWait degrades safely and completes normally",
+      toolName: "skill__sequence",
+      shouldYieldWait: () => {
+        throw new Error("peek unavailable");
+      },
+      expectMaxElapsedMs: 700,
+      expectStatus: "completed",
+    },
+  ];
+
+  for (const c of cases) {
+    let statusPolls = 0;
+    const { runtime } = fakeRuntime(async () => acceptedResult(snapshot("running")));
+    const runtimeWithStatus = {
+      ...runtime,
+      async getStatus() {
+        statusPolls += 1;
+        if (c.expectStatus === "completed" && statusPolls >= 1) {
+          return snapshot("completed", { summary: "done" });
+        }
+        return snapshot("running");
+      },
+    };
+    const handler = createLongRunningToolHandler({
+      runtime: runtimeWithStatus,
+      toolName: c.toolName,
+      terminalWaitMs: 2_000,
+      shouldYieldWait: c.shouldYieldWait,
+    });
+    const started = Date.now();
+    const result = await handler({}, handlerContext());
+    const elapsed = Date.now() - started;
+    assert.equal(result.status, c.expectStatus, c.label);
+    assert.ok(
+      elapsed < c.expectMaxElapsedMs,
+      `${c.label}: expected elapsed < ${c.expectMaxElapsedMs}ms, got ${elapsed}ms`
+    );
+  }
+});

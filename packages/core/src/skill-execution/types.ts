@@ -18,6 +18,7 @@ import type {
   ExecutionRuntime,
 } from "@ludens/core/execution/types.ts";
 import type { ToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
+import type { SessionId } from "@ludens/core/session/types.ts";
 
 /** Stable Skill bridge tool names. They are P6 capabilities and P1 refs. */
 export const SKILL_EXECUTE_TOOL_NAME = "skill__execute";
@@ -79,6 +80,14 @@ export interface SkillExecutionToolOptions {
    * existing P6 handoff and notice path applies. `0` disables the wait.
    */
   readonly terminalWaitMs?: number;
+  /**
+   * Optional early-yield predicate checked while waiting inside `terminalWaitMs`
+   * for both `skill__execute` and `skill__sequence`.
+   */
+  readonly shouldYieldWait?: (
+    sessionId: SessionId,
+    sinceMs: number
+  ) => Promise<boolean> | boolean;
   /**
    * Session-scoped handle store shared with `capability__list` for resolving
    * `sk_N` handles and unambiguous discovered Skill identifiers.

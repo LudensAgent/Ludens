@@ -2812,3 +2812,130 @@ test("runtime populates runningExecutionIds for event policy, suppressing supers
     "deferred execution notice must commit its observation once delivered"
   );
 });
+
+test("ExecutionToolsContext.hasPendingUrgentEvent filters by urgency, sinceMs, and degrades safely when disposed", async (t) => {
+  let now = 2_000;
+  const clock = () => now;
+  const port = createFakePort();
+  const journal = createInMemoryExecutionJournal();
+  let capturedHasUrgent:
+    | ((sessionId: string, sinceMs: number) => Promise<boolean>)
+    | undefined;
+  let releaseTool: (() => void) | undefined;
+  let holdEntered!: () => void;
+  const enteredPromise = new Promise<void>((resolve) => {
+    holdEntered = resolve;
+  });
+
+  const provider = createFakeProvider([
+    toolResponse([{ id: "call_hold", name: "test__hold_turn", arguments: {} }]),
+    textResponse("done"),
+  ]);
+  const harness = await createHarness(provider, {
+    clock,
+    tools: { accessPolicy: allowAll },
+    execution: {
+      journal,
+      port: port.port,
+      tools: (_exec, ctx) => {
+        capturedHasUrgent = ctx?.hasPendingUrgentEvent;
+        return [
+          testTool({
+            name: "test__hold_turn",
+            description: "Holds a turn open while pending events are inspected.",
+            parameters: { type: "object", properties: {} },
+            handler: async () => {
+              holdEntered();
+              await new Promise<void>((done) => {
+                releaseTool = done;
+              });
+              return { status: "completed", content: "released" };
+            },
+          }),
+        ];
+      },
+    },
+  });
+  const runtime = composeRuntime(t, harness);
+  const session = await runtime.createSession({
+    worldSessionId: "world_urgent_peek",
+  });
+  assert.ok(capturedHasUrgent !== undefined, "runtime must provide hasPendingUrgentEvent");
+
+  const activeRun = runtime.run({
+    trigger: { type: "user_input", content: "hold" },
+  });
+  await enteredPromise;
+
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly eventId: string;
+    readonly urgency: "normal" | "high" | "critical";
+    readonly eventAt: number;
+    readonly sinceMs: number;
+    readonly expected: boolean;
+  }> = [
+    {
+      label: "normal event at sinceMs does not trigger urgent yield",
+      eventId: "evt_norm",
+      urgency: "normal",
+      eventAt: 2_000,
+      sinceMs: 2_000,
+      expected: false,
+    },
+    {
+      label: "stale high event older than sinceMs does not trigger urgent yield",
+      eventId: "evt_stale_high",
+      urgency: "high",
+      eventAt: 1_900,
+      sinceMs: 2_000,
+      expected: false,
+    },
+    {
+      label: "new high event at or after sinceMs triggers urgent yield",
+      eventId: "evt_new_high",
+      urgency: "high",
+      eventAt: 2_050,
+      sinceMs: 2_000,
+      expected: true,
+    },
+    {
+      label: "new critical event after sinceMs triggers urgent yield",
+      eventId: "evt_new_crit",
+      urgency: "critical",
+      eventAt: 2_100,
+      sinceMs: 2_080,
+      expected: true,
+    },
+  ];
+
+  for (const entry of cases) {
+    now = entry.eventAt;
+    await runtime.publishEvent({
+      signal: {
+        id: entry.eventId,
+        sessionId: session.id,
+        gameId: "game_1",
+        source: "test_adapter",
+        category: "world",
+        type: "combat.alert",
+        urgency: entry.urgency,
+        timestamp: entry.eventAt,
+        summary: entry.label,
+        payload: {},
+        evidence: { source: "direct_observation" },
+      },
+    });
+    const actual = await capturedHasUrgent(session.id, entry.sinceMs);
+    assert.equal(actual, entry.expected, entry.label);
+  }
+
+  releaseTool?.();
+  await activeRun;
+  await runtime.shutdown();
+  assert.equal(
+    await capturedHasUrgent(session.id, 0),
+    false,
+    "disposed event manager degrades safely to false"
+  );
+});

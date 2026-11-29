@@ -2211,6 +2211,21 @@ async function createSessionComposition(
       const executionTools =
         context.execution.tools?.(execution, {
           handles: toolHandles,
+          hasPendingUrgentEvent: async (targetSessionId, sinceMs) => {
+            try {
+              const pending = await context.events.peekPending(
+                targetSessionId,
+                8
+              );
+              return pending.some(
+                (event) =>
+                  (event.urgency === "high" || event.urgency === "critical") &&
+                  event.createdAt >= sinceMs
+              );
+            } catch {
+              return false;
+            }
+          },
         }) ?? [];
       for (const tool of executionTools) {
         registerComposedTool(tool);

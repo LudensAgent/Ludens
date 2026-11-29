@@ -400,6 +400,15 @@ export interface MindRuntimeEventOptions {
 export interface ExecutionToolsContext {
   /** Session-scoped handle store shared with resource and capability tools. */
   readonly handles: ToolHandleStore;
+  /**
+   * Returns true when a high or critical event arrived for `sessionId` at or
+   * after `sinceMs`, allowing long-running execution waits (`skill__execute`
+   * and `skill__sequence`) to yield early to the Mind.
+   */
+  readonly hasPendingUrgentEvent?: (
+    sessionId: SessionId,
+    sinceMs: number
+  ) => Promise<boolean>;
 }
 
 export interface MindRuntimeExecutionOptions {

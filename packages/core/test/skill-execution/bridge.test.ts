@@ -200,6 +200,12 @@ function fixture(
     readonly cancelOutcome?: "unconfirmed" | "unsupported";
     readonly cancelError?: Error;
     readonly noClock?: boolean;
+    readonly clock?: () => number;
+    readonly terminalWaitMs?: number;
+    readonly shouldYieldWait?: (
+      sessionId: string,
+      sinceMs: number,
+    ) => Promise<boolean> | boolean;
     readonly includeFocusRefArgument?: boolean;
     readonly handles?: Pick<ToolHandleStore, "resolveSkillRef">;
     readonly getActiveContinuation?: () => {
@@ -419,7 +425,15 @@ function fixture(
       ? {}
       : { expectedEffects: options.expectedEffects }),
     ...(options.handles === undefined ? {} : { handles: options.handles }),
-    ...(options.noClock === true ? {} : { clock: () => 3_000 }),
+    ...(options.terminalWaitMs === undefined
+      ? {}
+      : { terminalWaitMs: options.terminalWaitMs }),
+    ...(options.shouldYieldWait === undefined
+      ? {}
+      : { shouldYieldWait: options.shouldYieldWait }),
+    ...(options.noClock === true
+      ? {}
+      : { clock: options.clock ?? (() => 3_000) }),
   });
   return {
     tools,
@@ -3185,4 +3199,122 @@ test("validateAdapterInputs appends expected inputContract when resolver supplie
   } finally {
     await baseFx.execution.shutdown();
   }
+});
+
+test("createSkillExecutionTools forwards shouldYieldWait and clock to both skill__execute and skill__sequence", async () => {
+  const seen: Array<{ readonly tool: string; readonly sessionId: string; readonly sinceMs: number }> = [];
+  const cases: ReadonlyArray<{
+    readonly toolName: string;
+    readonly args: Record<string, unknown>;
+    readonly callId: string;
+  }> = [
+    {
+      toolName: SKILL_EXECUTE_TOOL_NAME,
+      args: { skill: REF, inputs: { target: "tree" } },
+      callId: "call-exec-yield",
+    },
+    {
+      toolName: SKILL_SEQUENCE_TOOL_NAME,
+      args: {
+        steps: [{ id: "s1", skill: REF, inputs: { target: "tree" } }],
+      },
+      callId: "call-seq-yield",
+    },
+  ];
+  for (const entry of cases) {
+    const { fingerprint: _baseFp, ...baseBody } = fixedDescription();
+    const seqRoot: SkillRef = {
+      namespace: "ludens.sequence",
+      skillId: "plan-1",
+      version: "1",
+      contentHash: `sha256:${"c".repeat(64)}`,
+    };
+    const seqBody = {
+      ...baseBody,
+      root: seqRoot,
+      order: [REF, seqRoot],
+      edges: [{ from: seqRoot, to: REF }],
+      nodes: [
+        ...baseBody.nodes,
+        {
+          ref: seqRoot,
+          kind: "derived" as const,
+          gameVersionRequirement: baseBody.nodes[0]!.gameVersionRequirement,
+          versionMatch: { status: "compatible" as const },
+          derived: {
+            artifactId: "ludens.sequence/plan-1",
+            artifactVersion: "1",
+            irSchemaVersion: 1 as const,
+            ir: {
+              format: "ludens.skill-ir" as const,
+              schemaVersion: 1 as const,
+              root: {
+                type: "sequence" as const,
+                steps: [
+                  {
+                    type: "call" as const,
+                    callId: "s1",
+                    target: REF,
+                    inputs: {
+                      target: { type: "literal" as const, value: "tree" },
+                    },
+                  },
+                ],
+              },
+              outputs: {},
+            },
+            maxDepth: 2,
+            callSites: 1,
+          },
+        },
+      ],
+      inputs: {},
+      budget: {
+        ...baseBody.budget,
+        request: {
+          closureNodes: 2,
+          maxDepth: 2,
+          maxCalls: 1,
+          maxLoopIterations: 0,
+          runtimeEnforcementRequired: false,
+        },
+      },
+    };
+    const seqDesc: FixedExecutionDescription = {
+      ...seqBody,
+      fingerprint: computeFixedDescriptionFingerprint(seqBody),
+    };
+    const baseFx = fixture({
+      invoke: () => new Promise(() => undefined),
+      terminalWaitMs: 2_000,
+      resolveSequence: async () => ({ status: "resolved", description: seqDesc }),
+      shouldYieldWait: (sessionId, sinceMs) => {
+        seen.push({ tool: entry.toolName, sessionId, sinceMs });
+        return true;
+      },
+    });
+    try {
+      const startedAt = Date.now();
+      const result = await tool(baseFx.tools, entry.toolName).handler(entry.args, {
+        ...context(),
+        toolCallId: entry.callId,
+      });
+      const elapsed = Date.now() - startedAt;
+      assert.equal(
+        result.status,
+        "running",
+        `${entry.toolName} yields as running (got: ${result.content})`,
+      );
+      assert.ok(elapsed < 500, `${entry.toolName} yielded early (${elapsed}ms)`);
+    } finally {
+      await baseFx.execution.shutdown();
+    }
+  }
+  assert.deepEqual(
+    seen.map((item) => ({ tool: item.tool, sinceMs: item.sinceMs })),
+    [
+      { tool: SKILL_EXECUTE_TOOL_NAME, sinceMs: 3_000 },
+      { tool: SKILL_SEQUENCE_TOOL_NAME, sinceMs: 3_000 },
+    ],
+  );
 });
