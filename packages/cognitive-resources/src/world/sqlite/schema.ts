@@ -140,6 +140,14 @@ CREATE TABLE IF NOT EXISTS world_revisions (
   PRIMARY KEY(partition_key, revision)
 );
 
+CREATE INDEX IF NOT EXISTS world_revisions_number
+  ON world_revisions(partition_key, revision_number);
+
+CREATE TABLE IF NOT EXISTS world_history_floors (
+  partition_key TEXT PRIMARY KEY,
+  revision_number INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS world_source_cursors (
   partition_key TEXT NOT NULL,
   source_id TEXT NOT NULL,

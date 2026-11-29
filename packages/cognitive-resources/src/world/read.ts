@@ -255,13 +255,14 @@ function diagnosticsFor(
   truncated: boolean,
   nextCursor: string | undefined,
   extraIssues: readonly ResourceIssue[] = [],
+  partial = truncated,
 ): ResourceDiagnostics {
   const issues = [
     ...(truncated ? [truncatedIssue(providerId)] : []),
     ...extraIssues,
   ];
   return {
-    completeness: truncated ? "partial" : "complete",
+    completeness: partial || truncated ? "partial" : "complete",
     failedProviderIds: [],
     notQueriedProviderIds: [],
     truncated,
@@ -490,7 +491,12 @@ export async function readWorldChanges(
     query.maxBytes ?? WORLD_QUERY_LIMITS.defaultMaxBytes;
 
   return options.store.transaction((tx) => {
-    const current = currentRevisionToken(tx, partition);
+    const revisionState = tx.getCurrentRevision(partition);
+    const current = revisionState.revision;
+    const historyFloor = revisionState.historyFloor ?? 0;
+    const historyPruned =
+      historyFloor > 0 &&
+      (sinceNumber === undefined || sinceNumber < historyFloor);
     const page = tx.listChanges({
       partition,
       ...(sinceNumber === undefined
@@ -531,6 +537,17 @@ export async function readWorldChanges(
       nextCursor = page.nextCursor;
     }
 
+    const prunedIssues: readonly ResourceIssue[] = historyPruned
+      ? [
+          {
+            providerId: options.providerId,
+            code: "history_pruned",
+            retryable: false,
+            message: `world change history through r${historyFloor} was pruned by retention`,
+          },
+        ]
+      : [];
+
     return {
       worldId: partition.worldId,
       generation: partition.generation,
@@ -544,6 +561,8 @@ export async function readWorldChanges(
         options.providerId,
         truncated,
         nextCursor,
+        prunedIssues,
+        truncated || historyPruned,
       ),
       ...(nextCursor === undefined ? {} : { nextCursor }),
     };
@@ -774,13 +793,12 @@ export async function readWorldAtRevision(
   query: WorldRevisionQuery,
 ): Promise<WorldStateQueryResult> {
   return options.store.transaction((tx) => {
-    const current = currentRevisionToken(tx, partition);
+    const current = tx.getCurrentRevision(partition);
     const targetNumber = worldRevisionNumber(query.revision);
-    const currentNumber = worldRevisionNumber(current);
     if (
       targetNumber === null ||
-      currentNumber === null ||
-      targetNumber > currentNumber
+      targetNumber > current.number ||
+      targetNumber < (current.historyFloor ?? 0)
     ) {
       throw new DomainProviderError(
         "invalid_input",

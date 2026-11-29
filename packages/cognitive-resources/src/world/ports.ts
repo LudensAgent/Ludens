@@ -69,6 +69,8 @@ export interface WorldProjectionRecord {
 export interface WorldRevisionState {
   readonly revision: string;
   readonly number: number;
+  /** Earliest reconstructible revision after storage retention has run. */
+  readonly historyFloor?: number;
 }
 
 /**
