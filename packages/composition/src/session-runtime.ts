@@ -731,6 +731,55 @@ function normalizeHandoffNote(content: string | undefined): string | undefined {
   return note ? truncateHandoffText(note, RUN_HANDOFF_NOTE_CHARS) : undefined;
 }
 
+const isChatSendSkillId = (skillId: string): boolean =>
+  /^(?:.*[./_-])?chat[._-]send(?:@.*)?$/i.test(skillId);
+
+const PEER_CHAT_SECTION_MARKER = "Heard in public chat:\n";
+const PEER_CHAT_HEADER_RE =
+  /^\[In-game peer chat \| senders=\d+ \| messages=\d+\]/;
+const PEER_CHAT_SENDER_RE = /^-\s+(?:\[[^\]]+\]\s+)?([^:]+):/;
+const MAX_RUN_PEER_CHAT_LINES = 8;
+
+function mergePeerChatSignal(
+  previous: ContextSignal,
+  incoming: ContextSignal
+): ContextSignal {
+  const prevMarkerIdx = previous.summary.indexOf(PEER_CHAT_SECTION_MARKER);
+  const nextMarkerIdx = incoming.summary.indexOf(PEER_CHAT_SECTION_MARKER);
+  if (prevMarkerIdx === -1 || nextMarkerIdx === -1) {
+    return incoming;
+  }
+  const prevLines = previous.summary
+    .slice(prevMarkerIdx + PEER_CHAT_SECTION_MARKER.length)
+    .split("\n")
+    .filter((line) => line.length > 0);
+  const nextLines = incoming.summary
+    .slice(nextMarkerIdx + PEER_CHAT_SECTION_MARKER.length)
+    .split("\n")
+    .filter((line) => line.length > 0);
+  const combinedLines = [...prevLines, ...nextLines].slice(
+    -MAX_RUN_PEER_CHAT_LINES
+  );
+  const senders = new Set(
+    combinedLines
+      .map((line) => PEER_CHAT_SENDER_RE.exec(line)?.[1]?.trim())
+      .filter(
+        (sender): sender is string =>
+          typeof sender === "string" && sender.length > 0
+      )
+  );
+  const headerAndGuidance = incoming.summary
+    .slice(0, nextMarkerIdx + PEER_CHAT_SECTION_MARKER.length)
+    .replace(
+      PEER_CHAT_HEADER_RE,
+      `[In-game peer chat | senders=${senders.size} | messages=${combinedLines.length}]`
+    );
+  return {
+    ...incoming,
+    summary: `${headerAndGuidance}${combinedLines.join("\n")}`,
+  };
+}
+
 export interface ExecutionRepetitionSample {
   readonly skillId: string;
   readonly targetKey?: string;
@@ -1042,7 +1091,12 @@ export async function createSessionRuntime(
   let runtime: MindRuntimeInst | undefined;
   const activeExecMeta = new Map<
     string,
-    { readonly skillId: string; readonly targetKey?: string }
+    {
+      readonly skillId: string;
+      readonly targetKey?: string;
+      readonly includesChatSend?: boolean;
+      readonly originRunId?: string;
+    }
   >();
   // The L4 observer consumes repetition metadata independently of P6 completion delivery.
   const trialRoots = new Map<string, SkillRef>();
@@ -1569,9 +1623,27 @@ export async function createSessionRuntime(
         readonly runId: string;
         readonly trigger: string;
         readonly actions: RunActionSample[];
+        readonly externalSignals: ContextSignal[];
         lastSkillThought?: string;
       }
     | undefined;
+  const retirePeerChatForActiveRun = (runId?: string): void => {
+    if (
+      activeRunTrace === undefined ||
+      (runId !== undefined && activeRunTrace.runId !== runId)
+    ) {
+      return;
+    }
+    for (
+      let index = activeRunTrace.externalSignals.length - 1;
+      index >= 0;
+      index -= 1
+    ) {
+      if (activeRunTrace.externalSignals[index]?.source === "peer_chat") {
+        activeRunTrace.externalSignals.splice(index, 1);
+      }
+    }
+  };
   let lastRunHandoff: RunHandoff | undefined;
   const recentSubstantiveRuns: RunHandoff[] = [];
   const formatRunHandoff = (run: RunHandoff, maxChars = Infinity): string => {
@@ -1598,6 +1670,34 @@ export async function createSessionRuntime(
           const thought = normalizeHandoffNote(args.thought);
           if (thought !== undefined) activeRunTrace.lastSkillThought = thought;
         }
+        if (
+          tool.name === "skill__queue_next" &&
+          (args.operation === undefined || args.operation === "set")
+        ) {
+          const rawSkill = args.skill;
+          const queuedSkillId =
+            typeof rawSkill === "string"
+              ? (activeHandles?.resolveSkillRef(rawSkill, false)?.skillId ??
+                rawSkill)
+              : typeof rawSkill === "object" &&
+                  rawSkill !== null &&
+                  typeof (rawSkill as { readonly skillId?: unknown }).skillId ===
+                    "string"
+                ? (rawSkill as { readonly skillId: string }).skillId
+                : undefined;
+          if (queuedSkillId !== undefined && isChatSendSkillId(queuedSkillId)) {
+            return Promise.resolve(tool.handler(args, context)).then((res) => {
+              if (
+                res.status !== "failed" &&
+                res.status !== "cancelled" &&
+                (res as { isError?: unknown })?.isError !== true
+              ) {
+                retirePeerChatForActiveRun(context.runId);
+              }
+              return res;
+            });
+          }
+        }
         return tool.handler(args, context);
       },
     };
@@ -1615,6 +1715,7 @@ export async function createSessionRuntime(
       runId,
       trigger: describeTriggerForHandoff(trigger),
       actions: [],
+      externalSignals: [],
     };
   };
   const discardRunActionSample = (executionId: string): void => {
@@ -1661,7 +1762,12 @@ export async function createSessionRuntime(
   };
   const registerActiveExecMeta = (
     executionId: string,
-    meta: { readonly skillId: string; readonly targetKey?: string }
+    meta: {
+      readonly skillId: string;
+      readonly targetKey?: string;
+      readonly includesChatSend?: boolean;
+      readonly originRunId?: string;
+    }
   ): void => {
     if (activeExecMeta.size >= MAX_TRACKED_EXECUTIONS) {
       const oldest = activeExecMeta.keys().next().value;
@@ -1720,8 +1826,15 @@ export async function createSessionRuntime(
     const meta = activeExecMeta.get(executionId);
     if (meta === undefined) return;
     activeExecMeta.delete(executionId);
+    const { includesChatSend, originRunId, ...sampleMeta } = meta;
+    if (
+      status === "completed" &&
+      (isChatSendSkillId(meta.skillId) || includesChatSend === true)
+    ) {
+      retirePeerChatForActiveRun(originRunId);
+    }
     const sample = {
-      ...meta,
+      ...sampleMeta,
       status,
       ...(failureReason === undefined ? {} : { reason: failureReason }),
       at,
@@ -1816,12 +1929,21 @@ export async function createSessionRuntime(
         material === null
           ? undefined
           : extractGenericTargetKey(material.description.inputs);
+      const includesChatSend =
+        material?.description.nodes.some((node) =>
+          isChatSendSkillId(node.ref.skillId)
+        ) === true;
+      const originRunId = material?.origin?.runId;
       const meta =
         material === null
           ? undefined
           : {
               skillId: material.description.root.skillId,
               ...(targetKey === undefined ? {} : { targetKey }),
+              ...(includesChatSend ? { includesChatSend: true } : {}),
+              ...(originRunId !== undefined && originRunId.length > 0
+                ? { originRunId }
+                : {}),
             };
       if (meta !== undefined) {
         registerActiveExecMeta(request.executionId, meta);
@@ -2548,8 +2670,27 @@ export async function createSessionRuntime(
           }
         }
         if (inFlight === undefined && input.readExternalSignals !== undefined) {
-          for (const signal of input.readExternalSignals()) {
-            out.push(signal);
+          const fresh = input.readExternalSignals();
+          if (activeRunTrace === undefined) {
+            out.push(...fresh);
+          } else {
+            for (const signal of fresh) {
+              const existingIndex = activeRunTrace.externalSignals.findIndex(
+                (item) => item.source === signal.source
+              );
+              if (existingIndex === -1) {
+                activeRunTrace.externalSignals.push(signal);
+              } else if (signal.source === "peer_chat") {
+                activeRunTrace.externalSignals[existingIndex] =
+                  mergePeerChatSignal(
+                    activeRunTrace.externalSignals[existingIndex]!,
+                    signal
+                  );
+              } else {
+                activeRunTrace.externalSignals[existingIndex] = signal;
+              }
+            }
+            out.push(...activeRunTrace.externalSignals);
           }
         }
         if (activeWakeupSignals !== undefined) {
@@ -3146,6 +3287,12 @@ export async function createSessionRuntime(
       registerActiveExecMeta(executionId, {
         skillId: request.skill.skillId,
         ...(queuedTargetKey === undefined ? {} : { targetKey: queuedTargetKey }),
+        ...(isChatSendSkillId(request.skill.skillId)
+          ? { includesChatSend: true }
+          : {}),
+        ...(request.sourceRunId === undefined
+          ? {}
+          : { originRunId: request.sourceRunId }),
       });
       if (
         input.skillMetrics !== undefined &&
