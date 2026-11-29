@@ -847,6 +847,77 @@ test("JS budget_exceeded distinguishes per-skill maxCalls (code vs verify), dept
       assert.equal(report.error?.code, "budget_exceeded");
       assert.match(report.error?.message ?? "", c.expectedPattern);
       assert.equal(adapter.invocations.length, c.expectedInvocations);
+      assert.equal(report.completeness, "complete");
     });
   }
+});
+
+test("JS runtime sets completeness complete on clean deterministic failures and keeps cancelled/unknown incomplete (INC-052)", async (t) => {
+  const cleanFailureCases = [
+    {
+      name: "budget_exceeded in verify after settled code calls",
+      description: withJs(
+        base,
+        root,
+        "await api.call('dep'); return {}",
+        "await api.call('dep'); return { ok: true }",
+        1,
+      ),
+      expectedCode: "budget_exceeded",
+    },
+    {
+      name: "invalid_output with zero adapter calls",
+      description: withJs(base, root, "return 42"),
+      expectedCode: "invalid_output",
+    },
+    {
+      name: "uncaught JS exception after settled adapter call",
+      description: withJs(base, root, "await api.call('dep'); throw new Error('boom')"),
+      expectedCode: "js_runtime_error",
+    },
+  ] as const;
+
+  for (const c of cleanFailureCases) {
+    await t.test(c.name, async () => {
+      const report = await fixture(c.description, createFakeAdapter()).run("failed");
+      assert.equal(report.status, "failed");
+      assert.equal(report.error?.code, c.expectedCode);
+      assert.equal(report.completeness, "complete");
+    });
+  }
+
+  await t.test("unconfirmed adapter boundary keeps completeness unknown", async () => {
+    const adapter = createFakeAdapter({
+      invoke: async (id) => ({
+        ...completedResult(id.operationId),
+        status: "unknown",
+        effectsKnown: false,
+      }),
+    });
+    const report = await fixture(
+      withJs(base, root, "await api.call('dep'); return {}"),
+      adapter,
+    ).run("unknown");
+    assert.equal(report.status, "unknown");
+    assert.equal(report.completeness, "unknown");
+  });
+
+  await t.test("cancelled JS execution keeps completeness incomplete", async () => {
+    const adapter = createFakeAdapter();
+    const { store, runtime, material, start } = fixture(
+      withJs(base, root, "await api.call('dep'); await api.sleep(500); return {}"),
+      adapter,
+    );
+    await store.create(material);
+    const reply = await start();
+    assert.equal(reply.kind, "accepted");
+    while (adapter.invocations.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await runtime.cancel("exec");
+    await waitForStatus(runtime, "exec", "cancelled");
+    const report = (await store.get(material.materialRef))!.report;
+    assert.equal(report.status, "cancelled");
+    assert.equal(report.completeness, "partial");
+  });
 });
