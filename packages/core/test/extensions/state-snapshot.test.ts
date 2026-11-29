@@ -1005,6 +1005,63 @@ test("only complete projected inventories supply workspace counts for exact reso
   }
 });
 
+test("shares exact observation times across world facts and execution updates", () => {
+  const signal = createStateSnapshotSignal({
+    declaration: DECLARATION,
+    facts: [
+      fact(SELF, "self.position", "at gate", 1_795_929_722_872),
+      fact(SELF, "self.health", "20", 1_795_929_722_871),
+      {
+        ...fact(SELF, "self.held_item", "rope", 1_795_929_722_872),
+        metadata: {
+          subject: { kind: "object", objectId: SELF.id },
+          property: { namespace: "minecraft", name: "self.held_item" },
+        },
+      },
+    ],
+    executions: [
+      execution("scan", "running", 1_795_929_722_850, 1_795_929_722_872),
+      execution("look", "completed", 1_795_929_722_840, 1_795_929_722_872),
+      execution("walk", "completed", 1_795_929_722_830, 1_795_929_722_870),
+    ],
+    online: true,
+    now: 1_795_929_722_873,
+  });
+  assert.equal(signal?.summary, [
+    "Runtime state snapshot (facts only; online: online; observedAt 1795929722872).",
+    "- position: at gate",
+    "- health: 20 (observedAt 1795929722871)",
+    "- held: rope (recordedAt 1795929722872)",
+    "- running: scan (started 1795929722850)",
+    "- last: look completed",
+    "- last: walk completed (observedAt 1795929722870)",
+  ].join("\n"));
+});
+
+test("uses the latest equally shared time and keeps grouped execution evidence", () => {
+  const signal = createStateSnapshotSignal({
+    declaration: DECLARATION,
+    facts: [
+      fact(SELF, "self.position", "at gate", 1_000),
+      fact(SELF, "self.health", "20", 1_000),
+    ],
+    executions: [
+      execution("scan", "running", 950, 1_001),
+      execution("look", "completed", 990, 1_001),
+      execution("look", "completed", 900, 960),
+    ],
+    online: true,
+    now: 1_002,
+  });
+  assert.equal(signal?.summary, [
+    "Runtime state snapshot (facts only; online: online; observedAt 1001).",
+    "- position: at gate (observedAt 1000)",
+    "- health: 20 (observedAt 1000)",
+    "- running: scan (started 950)",
+    "- last: look completed x2 (latest at snapshot time)",
+  ].join("\n"));
+});
+
 test("asset values remain anchorable across fresh observations while pose carries their times", () => {
   const read = (time: number, quantity: number) => buildStateSnapshotSignals({
     declaration: DECLARATION,
@@ -1025,7 +1082,7 @@ test("asset values remain anchorable across fresh observations while pose carrie
   assert.match(next.inventorySignal!.summary, /inventory_structure:/);
   assert.doesNotMatch(next.inventorySignal!.summary, /position:|running:|observedAt/);
   assert.match(next.signal!.summary, /online: online; observedAt 300/);
-  assert.match(next.signal!.summary, /inventory.*observedAt 299/);
+  assert.match(next.signal!.summary, /- Asset observation times: dimension \(snapshot time\), inventory \(observedAt 299\)/);
   assert.match(next.signal!.summary, /position: at gate/);
   assert.match(next.signal!.summary, /running: scan/);
   assert.doesNotMatch(next.signal!.summary, /rope x|dimension: upper/);

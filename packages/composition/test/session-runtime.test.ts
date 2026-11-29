@@ -140,7 +140,7 @@ function modelProvider(firstToolCall?: ToolCall): ModelProvider {
 
 function readRenderedHandoff(context: string | undefined): string | undefined {
   return context?.match(
-    /\[signal:session\.last-run-handoff\][^\n]*\nSignal \[observation, runtime\]: ([\s\S]*?)(?=\n\n|\n<\/runtime_context>|$)/
+    /\[signal:session\.last-run-handoff\] from runtime \(observation, current, source\)\n([\s\S]*?)(?=\n\n|\n<\/runtime_context>|$)/
   )?.[1];
 }
 
@@ -1871,11 +1871,11 @@ describe("createSessionRuntime", () => {
         }
         assert.deepEqual(reads, [10, 20, 30, 40, 10, 20, 30, 40], "explosion bypasses the patrol throttle");
         assert.match(context, /1 more affected blueprints\./);
-        assert.match(context, /\[signal:blueprint:integrity\][^\n]*\nSignal \[observation, spatial_blueprint_integrity\]: Observed structural damage/);
+        assert.match(context, /\[signal:blueprint:integrity\] from spatial_blueprint_integrity \(observation, current, source\)\nObserved structural damage/);
         assert.match(context, /panel-1 "Panel" reopened. 1\/1 solid cells breached \(0\.0% intact\)\. Missing panel x1 at e\.g\. \(10,0,0\)/);
         assert.match(context, /panel-3 "Panel" reopened/);
         assert.doesNotMatch(context, /panel-4 "Panel" reopened/);
-        assert.match(context, /\[signal:blueprint:active\][^\n]*\nSignal \[observation, spatial_blueprint\]: Active spatial blueprints\.\npanel-1 \[in_progress\] 0\/1 matched/);
+        assert.match(context, /\[signal:blueprint:active\] from spatial_blueprint \(observation, current, source\)\nActive spatial blueprints\.\npanel-1 \[in_progress\] 0\/1 matched/);
         assert.deepEqual(await workspaceStore.getActive(handle.sessionId), workspace);
       } finally {
         unsubscribe();

@@ -198,7 +198,7 @@ test("an async signal resolver receives the build signal", async () => {
     assert.ok(results[0]?.selectedEntryIds.includes("signal:async"));
     assert.match(
       request.messages.map((message) => message.content ?? "").join("\n"),
-      /Signal \[event\]: ready/
+      /\[signal:async\] \(event, current, source\)\nready/
     );
   } finally {
     await harness.cleanup();

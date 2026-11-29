@@ -314,18 +314,17 @@ function matchesSelf(
   return identity?.kind === self.kind && identity.id === self.id;
 }
 
-function sharedObservedAtOf(entries: readonly ContextEntry[]): number | undefined {
+function sharedObservedAtOf(timestamps: readonly (number | undefined)[]): number | undefined {
   const counts = new Map<number, number>();
   let bestTs: number | undefined;
   let bestCount = 0;
-  for (const entry of entries) {
-    const ts = observedTimestamp(entry);
+  for (const ts of timestamps) {
     if (ts === undefined) {
       continue;
     }
     const next = (counts.get(ts) ?? 0) + 1;
     counts.set(ts, next);
-    if (next > bestCount) {
+    if (next > bestCount || (next === bestCount && bestTs !== undefined && ts > bestTs)) {
       bestCount = next;
       bestTs = ts;
     }
@@ -413,9 +412,30 @@ function renderSnapshot(input: StateSnapshotInput, splitInventory: boolean) {
       selectedFacts.push({ entry: fact });
     }
   }
-  const sharedObservedAt = sharedObservedAtOf(
-    selectedFacts.map((item) => item.entry),
-  );
+  const running = input.executions
+    .filter((execution) => execution.status === "running")
+    .sort((left, right) => right.startedAt - left.startedAt)
+    .slice(0, MAX_RUNNING_EXECUTIONS);
+  const nonRunning = input.executions
+    .filter((execution) => execution.status !== "running")
+    .sort((left, right) => right.updatedAt - left.updatedAt)
+    .slice(0, MAX_NON_RUNNING_EXECUTIONS);
+  const recent: Array<{ latest: StateSnapshotExecution; count: number }> = [];
+  for (const execution of nonRunning) {
+    const previous = recent.at(-1);
+    if (previous?.latest.capability === execution.capability && previous.latest.status === execution.status) {
+      previous.count += 1;
+    } else {
+      recent.push({ latest: execution, count: 1 });
+    }
+  }
+  // The header supplies the observation time for lines without an explicit
+  // observation or recording time. Count only the execution updates we render.
+  const sharedObservedAt = sharedObservedAtOf([
+    ...selectedFacts.map(({ entry }) => observedTimestamp(entry)),
+    ...running.map(({ updatedAt }) => updatedAt),
+    ...recent.map(({ latest }) => latest.updatedAt),
+  ]);
   for (const item of selectedFacts) {
     const value = factLine(item.entry, item.slot);
     const sharedTime = sharedObservedAt !== undefined && observedTimestamp(item.entry) === sharedObservedAt;
@@ -436,35 +456,19 @@ function renderSnapshot(input: StateSnapshotInput, splitInventory: boolean) {
     }
   }
 
-  const running = input.executions
-    .filter((execution) => execution.status === "running")
-    .sort((left, right) => right.startedAt - left.startedAt)
-    .slice(0, MAX_RUNNING_EXECUTIONS);
   for (const execution of running) {
+    const time = execution.updatedAt === sharedObservedAt ? "" : `, observedAt ${execution.updatedAt}`;
     lines.push(
-      `- running: ${execution.capability} (started ${execution.startedAt}, observedAt ${execution.updatedAt})`,
+      `- running: ${execution.capability} (started ${execution.startedAt}${time})`,
     );
   }
-  const nonRunning = input.executions
-    .filter((execution) => execution.status !== "running")
-    .sort((left, right) => right.updatedAt - left.updatedAt)
-    .slice(0, MAX_NON_RUNNING_EXECUTIONS);
-  for (let index = 0; index < nonRunning.length; ) {
-    const first = nonRunning[index]!;
-    let count = 1;
-    while (
-      index + count < nonRunning.length &&
-      nonRunning[index + count]!.capability === first.capability &&
-      nonRunning[index + count]!.status === first.status
-    ) {
-      count += 1;
-    }
-    lines.push(
-      count === 1
-        ? `- last: ${first.capability} ${first.status} (observedAt ${first.updatedAt})`
-        : `- last: ${first.capability} ${first.status} x${count} (latest observedAt ${first.updatedAt})`,
-    );
-    index += count;
+  for (const { latest, count } of recent) {
+    const time = `observedAt ${latest.updatedAt}`;
+    const sharedTime = latest.updatedAt === sharedObservedAt;
+    const suffix = count === 1
+      ? (sharedTime ? "" : ` (${time})`)
+      : ` x${count} (latest ${sharedTime ? "at snapshot time" : time})`;
+    lines.push(`- last: ${latest.capability} ${latest.status}${suffix}`);
   }
   if (input.executionsUnavailable === true) {
     lines.push("- executions: unavailable");

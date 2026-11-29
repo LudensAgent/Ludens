@@ -321,14 +321,12 @@ function heartbeatFacts(
   fx: Fixture,
   index: number
 ): Record<string, unknown> {
-  const marker = "Signal [event, idle_heartbeat]: ";
   for (const message of fx.requests[index].messages as never as readonly {
     content: unknown;
   }[]) {
     const text = messageText(message);
-    const at = text.indexOf(marker);
-    if (at >= 0) {
-      const line = text.slice(at + marker.length).split("\n")[0];
+    const line = text.match(/^\[signal:[^\n]+\] from idle_heartbeat \(event, current, source\)\n([^\n]+)/m)?.[1];
+    if (line !== undefined) {
       return JSON.parse(line) as Record<string, unknown>;
     }
   }

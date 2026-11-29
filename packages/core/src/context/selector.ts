@@ -594,16 +594,17 @@ const SIGNAL_IMPORTANCE: Record<ContextSignal["kind"], number> = {
 function signalEntry(signal: ContextSignal): ContextEntry {
   const type = SIGNAL_TYPES[signal.kind];
   const source = SIGNAL_SOURCES[signal.kind];
+  const title = [
+    signal.kind === type ? undefined : signal.kind,
+    signal.source === undefined ? undefined : `from ${signal.source}`,
+  ].filter(Boolean).join(" ");
   return runtimeEntry({
     id: `signal:${signal.id}`,
     type,
     source,
     sourceId: signal.id,
-    title: `Signal (${signal.kind})`,
-    content:
-      signal.source === undefined
-        ? `Signal [${signal.kind}]: ${signal.summary}`
-        : `Signal [${signal.kind}, ${signal.source}]: ${signal.summary}`,
+    ...(title === "" ? {} : { title }),
+    content: signal.summary,
     createdAt: signal.createdAt,
     importance: SIGNAL_IMPORTANCE[signal.kind],
     ...(signal.references === undefined

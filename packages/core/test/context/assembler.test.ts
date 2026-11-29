@@ -1060,6 +1060,33 @@ test("unexpected dynamic-entry errors propagate unchanged", () => {
   );
 });
 
+test("selected signals render one header with kind, source, freshness, and provenance", () => {
+  const selection = selectContext({
+    profile: profile(),
+    trigger: { type: "scheduled", reason: "x" },
+    focus: {},
+    signals: [
+      { id: "pose", kind: "observation", source: "world", summary: "At the gate.", createdAt: 90, references: ["fact:pose"] },
+      { id: "alarm", kind: "event", summary: "Alarm sounded.", createdAt: 95 },
+      { id: "note", kind: "external", source: "peer", summary: "Hello.", createdAt: 98 },
+    ],
+    groups: groupMessages({ estimator, entries: [] }),
+    activeExecutions: [],
+    retrievedEntries: [],
+    estimator,
+    fixedTokens: 0,
+    now: 100,
+  });
+  const { entriesById } = snapshotRenderedRuntimeTail(selection.dynamicEntries);
+  assert.equal(entriesById.get("signal:pose")?.rendered,
+    "[signal:pose] from world (observation, current, source)\nAt the gate.\nRefs: fact:pose");
+  assert.equal(entriesById.get("signal:alarm")?.rendered,
+    "[signal:alarm] (event, current, source)\nAlarm sounded.");
+  assert.equal(entriesById.get("signal:note")?.rendered,
+    "[signal:note] external from peer (observation, current, source)\nHello.");
+  assert.equal(entriesById.get("signal:note")?.untrusted, true);
+});
+
 test("selector retrieval origins reach the untrusted assembly section", () => {
   const groups = groupMessages({
     estimator,
