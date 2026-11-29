@@ -1609,6 +1609,96 @@ describe("createCognitionLayer", () => {
     }
   });
 
+  it("uses spatial memory for patrol cells omitted by the live reader", async (t) => {
+    const cell = { x: 4, y: 0, z: 6, expect: "panel" };
+    const observed = { ...cell, status: "observed", actual: "panel", empty: false };
+    for (const [label, live, expectedAlerts] of [
+      ["omitted cell retains the recorded hole", [], 1],
+      ["explicit occlusion suppresses the recorded hole", [{ ...observed, status: "occluded", actual: null }], 0],
+      ["live occupancy with redacted material overrides the recorded hole", [{ ...observed, actual: null }], 0],
+    ] as const) {
+      await t.test(label, async () => withCognition(async (layer) => {
+        const plan = layer.tools.find((tool) => tool.name === "blueprint__plan")!;
+        const result = await plan.handler({
+          operation: "define", blueprintId: "patrol-panel", title: "Panel", cells: [cell], observed: [observed],
+        }, TOOL_CONTEXT);
+        assert.equal(result.status, "completed", result.content);
+        const alerts = await layer.patrolCompletedBlueprints({ signal: TOOL_CONTEXT.signal });
+        assert.equal(alerts.length, expectedAlerts);
+        if (expectedAlerts > 0) {
+          assert.partialDeepStrictEqual(alerts[0], {
+            blueprintId: "patrol-panel", breachedSolidCount: 1, missingByMaterial: { panel: 1 },
+            sampleCoords: [{ x: 4, y: 0, z: 6 }],
+          });
+        }
+      }, { async observeSpatialRegion() { return live; } }));
+    }
+  });
+
+  it("patrols completed blueprints and clears factual alerts only after repair or retirement", async () => {
+    for (const resolution of ["repair", "abandon", "pause", "delete"] as const) {
+      const cell = { x: 1, y: 0, z: 1, expect: "panel" };
+      const intact = { ...cell, status: "observed", actual: "panel", empty: false };
+      const breached = { ...intact, actual: "empty", empty: true };
+      let observation = { ...breached, status: "occluded" };
+      let reads = 0;
+      await withCognition(async (layer) => {
+        const plan = layer.tools.find((tool) => tool.name === "blueprint__plan")!;
+        const analyze = layer.tools.find((tool) => tool.name === "cognitive__analyze")!;
+        const blueprintId = "panel";
+        const callPlan = async (operation: string, args: Record<string, unknown> = {}) => {
+          const reply = await plan.handler({ operation, blueprintId, ...args }, TOOL_CONTEXT);
+          assert.equal(reply.status, "completed", reply.content);
+        };
+        const readEnvironment = () => analyze.handler({ operation: "context", moduleIds: ["environment"] }, TOOL_CONTEXT);
+        await callPlan("define", { title: "Panel", cells: [cell], observed: [intact] });
+        await callPlan("complete", { observed: [intact] });
+        assert.equal(reads, 0);
+        assert.match((await readEnvironment()).content, /state_not_supplied/);
+
+        assert.deepEqual(await layer.patrolCompletedBlueprints({ signal: TOOL_CONTEXT.signal }), []);
+        observation = breached;
+        assert.deepEqual(await layer.patrolCompletedBlueprints({ signal: TOOL_CONTEXT.signal }), []);
+        assert.equal(reads, 1, resolution);
+        const patrol = layer.patrolCompletedBlueprints({ force: true, signal: TOOL_CONTEXT.signal });
+        assert.deepEqual(await layer.patrolCompletedBlueprints({ force: true, signal: TOOL_CONTEXT.signal }), []);
+        const alerts = await patrol;
+        assert.deepEqual(alerts, [{
+          blueprintId, title: "Panel", bounds: { min: { x: 1, y: 0, z: 1 }, max: { x: 1, y: 0, z: 1 } },
+          baselineSolidCount: 1, breachedSolidCount: 1, integrityRatio: 0,
+          missingByMaterial: { panel: 1 }, sampleCoords: [{ x: 1, y: 0, z: 1 }], detectedAt: 1_000,
+        }]);
+        assert.deepEqual(layer.readBlueprintIntegrityAlerts(), alerts);
+        assert.partialDeepStrictEqual(layer.readActiveBlueprints(), [{
+          blueprintId, status: "in_progress", progress: { missingCells: 1 },
+        }]);
+        const degraded = await readEnvironment();
+        assert.equal(degraded.status, "completed", degraded.content);
+        assert.match(degraded.content, /facility\.operational\.degraded/);
+        assert.match(degraded.content, /facility\.maintenance\.repair-required/);
+        assert.match(degraded.content, /1\/1.*panel x1/);
+
+        if (resolution === "repair") {
+          await callPlan("reconcile", { observed: [{ ...breached, status: "occluded" }] });
+          assert.deepEqual(layer.readBlueprintIntegrityAlerts(), alerts);
+          await callPlan("reconcile", { observed: [intact] });
+        } else {
+          await callPlan(resolution);
+        }
+        assert.deepEqual(layer.readBlueprintIntegrityAlerts(), [], resolution);
+        assert.match((await readEnvironment()).content, /state_not_supplied/);
+      }, {
+        useSpatialMemory: resolution === "repair",
+        cognitiveStates: new Map(),
+        async observeSpatialRegion(_bounds, signal) {
+          assert.equal(signal, TOOL_CONTEXT.signal);
+          reads++;
+          return [observation];
+        },
+      });
+    }
+  });
+
   it("forwards the blueprint design domain's non-supporting labels to the planning tool", async () => {
     await withCognition(async (layer) => {
       const plan = layer.tools.find((tool) => tool.name === "blueprint__plan");

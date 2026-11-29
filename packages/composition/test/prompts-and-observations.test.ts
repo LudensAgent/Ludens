@@ -18,20 +18,21 @@ test("spatial blueprint guidance offers direct and delegated planning while pres
   assert.equal(fast, deliberate);
   assert.equal(fast.match(/blueprint__\w+/)?.[0], "blueprint__design", "lead with delegated design");
   for (const [label, pattern] of [
-    ["optional architect", /you may delegate layout geometry and phased build planning to blueprint__design.*architect subagent/i],
-    ["validated design", /validates and saves a multi-material 3D blueprint.*16,384 cells.*properties.*ordered resumable route\.phases/i],
-    ["background handoff", /background without blocking ongoing actions.*notif\w*.*automatically.*completion/i],
-    ["site grading", /1[–-]2 cell margin.*pit depth.*siteBounds.*foundations.*doorways/i],
+    ["optional architect", /you may delegate layout geometry and phased build planning to blueprint__design.*architect/i],
+    ["validated design", /validated 3D blueprint.*16,384 cells.*properties.*resumable route\.phases/i],
+    ["background handoff", /background and notifies you when it saves/i],
+    ["site grading", /grading around foundations and doorways.*1[–-]2 cell margin.*pit depth.*siteBounds/i],
     ["reachable work", /blueprint__plan\(operation:"next_batch"\) slices reachable steps/i],
-    ["small optional build", /small single-material frame or patch.*<=128 cells.*you may .*blueprint__plan\(operation:"define"\)/i],
-    ["local calculation", /blueprint__plan\(operation:"define"\).*single-call local placement calculator \(no subagent\)/],
+    ["small optional build", /small single-material frame or patch.*<=128 cells.*blueprint__plan\(operation:"define"\)/i],
+    ["local calculation", /blueprint__plan\(operation:"define"\).*locally in one call/],
     ["compact geometry", /hollow_frame.*box.*cells/],
-    ["observed build steps", /observations.*ordered build steps.*visible \{support, face\}.*actorEyePosition/i],
+    ["observed build steps", /observations and actorEyePosition.*ordered steps.*visible \{support, face\}/i],
     ["vantage and temporary supports", /needsVantage.*eye heights.*temporarySupportCandidates/],
-    ["post-build cleanup", /if you place temporary step-up supports or pillars.*upper layers.*remove them all in a final cleanup pass/i],
-    ["verify cleanup", /re-observe their cells.*blueprint__plan\(operation:"reconcile"\).*counts\.misplaced.*misplacedCells: 0.*before finishing/i],
+    ["post-build cleanup", /remove temporary pillars and supports/i],
+    ["verify cleanup", /re-observe them.*blueprint__plan\(operation:"reconcile"\).*counts\.misplaced.*misplacedCells/i],
     ["resumable targets", /target coordinates.*placed.*remaining.*interrupt/i],
-    ["verified completion", /verifying the build.*you may call blueprint__plan\(operation:"complete"\).*permanently occluded or hand-adjusted cells/i],
+    ["bounded completion", /verifying the build.*blueprint__plan\(operation:"complete"\).*bounded tolerance.*rejects unfinished shells and excess scaffolding/i],
+    ["optional repair", /reports structural damage, you may use setDetour or a repair stage with blueprint__plan\(operation:"next_batch"\).*operation:"abandon"/i],
     ["agent autonomy", /You choose goals, methods, trade-offs, and when to continue, pause, or change direction\./],
   ] as const) {
     assert.match(fast, pattern, label);
