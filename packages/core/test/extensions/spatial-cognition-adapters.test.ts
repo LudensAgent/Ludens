@@ -492,9 +492,9 @@ test("spatial overviews add up to four bearings with lower frontiers missing fro
 });
 
 test("spatial material matches use query terms and bound all observed coordinates before sampling", async () => {
-  const bricks = "- pressed_bricks (7, x=-8..2 y=0..5 z=-6..1): (0,0,0), (1,0,0), (1,0,1), (1,1,1), (0,2,0), (2,0,1)";
-  const stairs = "- fired_brick_stairs (1): (0,0,1)";
-  const otherStairs = "- woven_stairs (1): (0,0,2)";
+  const bricks = "- pressed_bricks (7, x=-8..2 y=0..5 z=-6..1): (0,0,0)[cluster=5], (0,2,0)[isolated], (-8,5,-6)[isolated], (1,0,0), (1,0,1), (1,1,1)";
+  const stairs = "- fired_brick_stairs (1): (0,0,1)[isolated, adj:pressed_bricks/woven_st…]";
+  const otherStairs = "- woven_stairs (1): (0,0,2)[isolated, adj:fired_brick_stairs/tin_…]";
   const query = voxelFactsQuery([
     ...[[0, 0, 0], [1, 0, 0], [1, 0, 1], [1, 1, 1], [0, 2, 0], [2, 0, 1], [-8, 5, -6]]
       .map((coordinates) => ({ partitionId: "p0", coordinates, state: "occupied" as const, material: "pressed_bricks" })),
@@ -506,10 +506,10 @@ test("spatial material matches use query terms and bound all observed coordinate
   for (const [text, expected] of [
     ["BRICK stairs", [bricks, stairs, otherStairs]],
     ["fired_brick_stairs", [bricks, stairs, otherStairs]],
-    ["cu_ax", ["- cu_ax (1): (0,0,9)"]],
-    ["rib", ["- tin_rib (1): (0,0,3)"]],
-    ["走廊", ["- 走廊_tile (1): (0,0,7)"]],
-    ["CU", ["- cu_sheet (1): (0,0,6)", "- cu_ax (1): (0,0,9)"]],
+    ["cu_ax", ["- cu_ax (1): (0,0,9)[isolated, adj:旧走廊]"]],
+    ["rib", ["- tin_rib (1): (0,0,3)[isolated, adj:water/woven_stairs]"]],
+    ["走廊", ["- 走廊_tile (1): (0,0,7)[isolated, adj:cu_sheet/旧走廊]"]],
+    ["CU", ["- cu_sheet (1): (0,0,6)[isolated, adj:stone/走廊_tile]", "- cu_ax (1): (0,0,9)[isolated, adj:旧走廊]"]],
     ["in at to", []],
   ] as const) {
     const { lines } = await query(text);
@@ -1089,9 +1089,9 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
               ? [{ partitionId: "p0", coordinates: [1, 1], state: "empty" as const, material: "void" }]
               : [
                   { partitionId: "p0", coordinates: [1, 1], state: "empty" as const, material: "void" },
-                  { partitionId: "p0", coordinates: [12, 12], state: "occupied" as const, material: "timber_pillar" },
-                  { partitionId: "p0", coordinates: [11, 11], state: "partial" as const, material: "timber_pillar" },
-                  { partitionId: "p0", coordinates: [10, 10], state: "occupied" as const, material: "turf_tile" },
+                  { partitionId: "p0", coordinates: [12, 12], state: "partial" as const, material: "timber_pillar" },
+                  { partitionId: "p0", coordinates: [11, 11], state: "occupied" as const, material: "timber_pillar" },
+                  { partitionId: "p0", coordinates: [12, 13], state: "occupied" as const, material: "turf_tile" },
                   { partitionId: "p0", coordinates: [10, 11], state: "occupied" as const, material: "   " },
                   { partitionId: "p0", coordinates: [10], state: "occupied" as const, material: "malformed_coord" },
                 ],
@@ -1135,8 +1135,9 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
   assert.equal(matched.entries.length, 1);
   const content = matched.entries[0]!.content;
   assert.match(content, /window=\[10,10\]\.\.\[14,14\] observedCells=6 nonEmpty=3/);
-  assert.match(content, /matching materials:\n- timber_pillar \(2, x=11\.\.12 y=11\.\.12\): \(12,12\), \(11,11\)\[stale\]/);
+  assert.match(content, /matching materials:\n- timber_pillar \(2, x=11\.\.12 y=11\.\.12\): \(11,11\)\[isolated\], \(12,12\)\[stale\]\[isolated, adj:turf_tile\]\n/);
   assert.match(content, /observed materials \(2 kinds\):/);
+  assert.ok(content.split("\n").includes("- timber_pillar (2): nearest (11,11), (12,12)[stale]"));
   assert.doesNotMatch(content, /\bvoid\b/);
   assert.doesNotMatch(content, /malformed_coord/);
 
@@ -1244,7 +1245,7 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
     service.createCallContext(),
   );
   assert.equal(res3d.truncated, true);
-  assert.match(res3d.entries[0]!.content, /\(3,2,2\), \(2,12,2\)/);
+  assert.match(res3d.entries[0]!.content, /\(3,2,2\)\[isolated\], \(2,12,2\)\[isolated\]/);
   assert.doesNotMatch(res3d.entries[0]!.content, /short_coord/);
 
   // Verify optional cross-distance searchAnchors surfaces remembered stations/containers/resources.

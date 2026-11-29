@@ -575,11 +575,95 @@ function formatCoords(coords: readonly number[], stale: boolean): string {
   return `(${coords.join(",")})${stale ? "[stale]" : ""}`;
 }
 
+function faceNeighborKeys(coords: readonly number[], dimensions: number): string[] {
+  const point = coords.slice(0, dimensions);
+  const neighbor = [...point];
+  return point.flatMap((coordinate, axis) => {
+    neighbor[axis] = coordinate - 1;
+    const before = neighbor.join(",");
+    neighbor[axis] = coordinate + 1;
+    const after = neighbor.join(",");
+    neighbor[axis] = coordinate;
+    return [before, after];
+  });
+}
+
+function formatMatchedMaterialCoords(
+  group: ObservedMaterialGroup,
+  dimensions: number,
+  occupiedByKey: ReadonlyMap<string, string>,
+): string[] {
+  type Sample = ObservedMaterialGroup["samples"][number];
+  type Cluster = { nearest: Sample; samples: Sample[] };
+  type Cell = { sample: Sample; cluster?: Cluster };
+  const cells = new Map<string, Cell>();
+  for (const sample of group.samples) {
+    const key = sample.coords.slice(0, dimensions).join(",");
+    if (!cells.has(key)) cells.set(key, { sample });
+  }
+
+  const clusters: Cluster[] = [];
+  for (const cell of cells.values()) {
+    if (cell.cluster !== undefined) continue;
+    // Samples are ordered by freshness and distance, so each seed is its cluster's nearest.
+    const cluster: Cluster = { nearest: cell.sample, samples: [] };
+    clusters.push(cluster);
+    cell.cluster = cluster;
+    const queue = [cell];
+    for (let index = 0; index < queue.length; index += 1) {
+      for (const key of faceNeighborKeys(queue[index]!.sample.coords, dimensions)) {
+        const neighbor = cells.get(key);
+        if (neighbor === undefined || neighbor.cluster !== undefined) continue;
+        neighbor.cluster = cluster;
+        queue.push(neighbor);
+      }
+    }
+  }
+  for (const { sample, cluster } of cells.values()) {
+    cluster!.samples.push(sample);
+  }
+
+  const representatives = clusters.slice(0, MAX_MATCHED_COORDS_PER_MATERIAL);
+  const largest = clusters.reduce((best, cluster) =>
+    cluster.samples.length > best.samples.length ? cluster : best);
+  if (largest.samples.length >= 4 && !representatives.includes(largest)) {
+    representatives[representatives.length - 1] = largest;
+  }
+  const displayed = new Set(representatives.map(({ nearest }) => nearest));
+  const formatted = representatives.map(({ nearest, samples }) => {
+    const coordinate = formatCoords(nearest.coords, nearest.stale);
+    const size = samples.length;
+    if (size > 2) {
+      return clusters.length === 1 ? coordinate : `${coordinate}[cluster=${size}]`;
+    }
+
+    const counts = new Map<string, number>();
+    for (const key of samples.flatMap(({ coords }) => faceNeighborKeys(coords, dimensions))) {
+      const material = occupiedByKey.get(key);
+      if (material === undefined || material === group.material) continue;
+      counts.set(material, (counts.get(material) ?? 0) + 1);
+    }
+    const adjacent = [...counts.entries()]
+      .sort(([a, countA], [b, countB]) => countB - countA || (a < b ? -1 : 1))
+      .slice(0, 2)
+      .map(([material]) => material)
+      .join("/");
+    if (clusters.length === 1 && adjacent === "") return coordinate;
+    const label = size === 1 ? "isolated" : "cluster=2";
+    return `${coordinate}[${label}${adjacent ? `, adj:${boundedDetail(adjacent, 24).content}` : ""}]`;
+  });
+  for (const { sample } of cells.values()) {
+    if (formatted.length >= MAX_MATCHED_COORDS_PER_MATERIAL) break;
+    if (!displayed.has(sample)) formatted.push(formatCoords(sample.coords, sample.stale));
+  }
+  return formatted;
+}
+
 function formatMaterialGroup(
   group: ObservedMaterialGroup,
-  matchedAxes?: readonly string[],
+  match?: { axes: readonly string[]; occupiedByKey: ReadonlyMap<string, string> },
 ): string {
-  const extent = matchedAxes && group.count >= 2 ? matchedAxes.map((axis, index) => {
+  const extent = match && group.count >= 2 ? match.axes.map((axis, index) => {
     let min = Infinity;
     let max = -Infinity;
     for (const { coords } of group.samples) {
@@ -588,11 +672,11 @@ function formatMaterialGroup(
     }
     return `${axis}=${min}..${max}`;
   }).join(" ") : "";
-  const coords = group.samples
-    .slice(0, matchedAxes ? MAX_MATCHED_COORDS_PER_MATERIAL : MAX_SUMMARY_COORDS_PER_MATERIAL)
-    .map((sample) => formatCoords(sample.coords, sample.stale))
-    .join(", ");
-  return `- ${group.material} (${group.count}${extent ? `, ${extent}` : ""}): ${matchedAxes ? "" : "nearest "}${coords}`;
+  const coords = match
+    ? formatMatchedMaterialCoords(group, match.axes.length, match.occupiedByKey)
+    : group.samples.slice(0, MAX_SUMMARY_COORDS_PER_MATERIAL)
+      .map((sample) => formatCoords(sample.coords, sample.stale));
+  return `- ${group.material} (${group.count}${extent ? `, ${extent}` : ""}): ${match ? "" : "nearest "}${coords.join(", ")}`;
 }
 
 function summarizeObservedMaterials(
@@ -660,10 +744,18 @@ function summarizeObservedMaterials(
     return tokens.some(({ token, wholeSegment }) =>
       wholeSegment ? segments.includes(token) : lower.includes(token));
   }).slice(0, MAX_MATCHED_MATERIALS);
-  const axes = ["x", "y", "z"].slice(0, dimensions);
-  const matchingMaterialsSummary = matched.length > 0
-    ? ["matching materials:", ...matched.map((group) => formatMaterialGroup(group, axes))].join("\n")
-    : undefined;
+  let matchingMaterialsSummary: string | undefined;
+  if (matched.length > 0) {
+    const axes = ["x", "y", "z"].slice(0, dimensions);
+    const occupiedByKey = new Map<string, string>();
+    for (const { material, samples } of groups.values()) {
+      for (const { coords } of samples) {
+        occupiedByKey.set(coords.slice(0, dimensions).join(","), material);
+      }
+    }
+    matchingMaterialsSummary = ["matching materials:", ...matched.map((group) =>
+      formatMaterialGroup(group, { axes, occupiedByKey }))].join("\n");
+  }
 
   lines.push(`observed materials (${groups.size} kinds):`);
   for (const group of ranked.slice(0, MAX_SUMMARY_MATERIALS)) {
