@@ -466,6 +466,7 @@ export function createToolHandleStore(
       const targetKey = skillRefKey(ref);
       const handle =
         skills.peekHandleByKey(targetKey) ?? skills.project(targetKey, ref);
+      const targetRunnable = !unavailableByKey.has(targetKey);
       const candidates = [
         ref.skillId,
         `${ref.namespace}/${ref.skillId}`,
@@ -480,13 +481,20 @@ export function createToolHandleStore(
         ) {
           continue;
         }
-        const match = skills.peekUniqueMatch(
-          (entry) =>
-            `${entry.namespace}/${entry.skillId}@${entry.version}` ===
-              candidate ||
-            `${entry.namespace}/${entry.skillId}` === candidate ||
-            entry.skillId === candidate,
-        );
+        const matchesCandidate = (entry: SkillRef): boolean =>
+          `${entry.namespace}/${entry.skillId}@${entry.version}` ===
+            candidate ||
+          `${entry.namespace}/${entry.skillId}` === candidate ||
+          entry.skillId === candidate;
+        const match =
+          skills.peekUniqueMatch(matchesCandidate) ??
+          (targetRunnable
+            ? skills.peekUniqueMatch(
+                (entry) =>
+                  matchesCandidate(entry) &&
+                  !unavailableByKey.has(skillRefKey(entry)),
+              )
+            : undefined);
         if (match !== undefined && skillRefKey(match) === targetKey) {
           return candidate;
         }
@@ -511,16 +519,23 @@ export function createToolHandleStore(
       // Allow unambiguous resolution by discovered readable Skill identifier
       // (`namespace/skillId@version`, `namespace/skillId`, or bare `skillId`)
       // restricted strictly to Skills already projected in this Session.
+      // When a superseded/unavailable version shares the same identifier,
+      // fall back to the sole runnable match while still failing closed on
+      // multiple runnable matches.
       const lookup = refreshRecency ? skills.resolveUniqueMatch : skills.peekUniqueMatch;
-      const resolved = lookup(
-        (ref) =>
-          `${ref.namespace}/${ref.skillId}@${ref.version}#${ref.contentHash}` ===
-            handle ||
-          `${ref.namespace}/${ref.skillId}@${ref.version}` === handle ||
-          `${ref.skillId}@${ref.version}` === handle ||
-          `${ref.namespace}/${ref.skillId}` === handle ||
-          ref.skillId === handle,
-      );
+      const matchesHandle = (ref: SkillRef): boolean =>
+        `${ref.namespace}/${ref.skillId}@${ref.version}#${ref.contentHash}` ===
+          handle ||
+        `${ref.namespace}/${ref.skillId}@${ref.version}` === handle ||
+        `${ref.skillId}@${ref.version}` === handle ||
+        `${ref.namespace}/${ref.skillId}` === handle ||
+        ref.skillId === handle;
+      const resolved =
+        lookup(matchesHandle) ??
+        lookup(
+          (ref) =>
+            matchesHandle(ref) && !unavailableByKey.has(skillRefKey(ref)),
+        );
       if (resolved !== undefined && refreshRecency) {
         const key = skillRefKey(resolved);
         recordUsedEntry(skills.project(key, resolved), key, resolved);
@@ -890,10 +905,16 @@ export function projectCapabilityPage(
   page: CapabilityPage,
   handles: ToolHandleStore,
 ): Record<string, unknown> {
-  // Register every Skill on the page first so intra-page name or version
-  // collisions disambiguate symmetrically when selecting display identifiers.
+  // Register every Skill and its runnability on the page first so intra-page
+  // name or version collisions disambiguate symmetrically regardless of order.
   for (const item of page.items) {
-    if (item.skillRef !== undefined) handles.projectSkillRef(item.skillRef);
+    if (item.skillRef !== undefined) {
+      handles.projectSkillRef(item.skillRef, undefined, {
+        availability: isSkillDescriptorUnrunnable(item)
+          ? "unavailable"
+          : item.availability,
+      });
+    }
   }
   const firstUsage = page.items[0]?.usage;
   const sharedUsage = firstUsage?.type === "tool" && page.items.length > 1 &&

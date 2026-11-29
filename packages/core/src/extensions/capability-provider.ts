@@ -95,6 +95,8 @@ export interface TrustedExecutionBinding {
   readonly implementationId: string;
   readonly implementationVersion: string;
   readonly bindingKey: string;
+  readonly registrationId?: string;
+  readonly providerRegistrationRevision?: string;
 }
 
 export interface SkillCapabilityProviderOptions {
@@ -491,7 +493,19 @@ function hasTrustedBinding(
     const registration = item.owner.registration;
     return (
       registration?.status === "registered" &&
-      isBound(registration.implementation)
+      bindings.some(
+        (binding) =>
+          binding.bindingKey === registration.implementation.bindingKey &&
+          binding.implementationId ===
+            registration.implementation.implementationId &&
+          binding.implementationVersion ===
+            registration.implementation.implementationVersion &&
+          (binding.registrationId === undefined ||
+            binding.registrationId === registration.registrationId) &&
+          (binding.providerRegistrationRevision === undefined ||
+            binding.providerRegistrationRevision ===
+              registration.providerRegistrationRevision),
+      )
     );
   }
   return (
@@ -729,6 +743,21 @@ function readExecutionBindings(
         );
       }
     }
+    const optionalFields = [
+      "registrationId",
+      "providerRegistrationRevision",
+    ] as const;
+    for (const field of optionalFields) {
+      if (
+        entry[field] !== undefined &&
+        (typeof entry[field] !== "string" ||
+          (entry[field] as string).length === 0)
+      ) {
+        throw invalidExtensionInput(
+          `capability provider executionBindings[${index}].${field} must be a non-empty string`,
+        );
+      }
+    }
     const bindingKey = entry["bindingKey"] as string;
     if (seen.has(bindingKey)) {
       throw invalidExtensionInput(
@@ -740,6 +769,16 @@ function readExecutionBindings(
       implementationId: entry["implementationId"] as string,
       implementationVersion: entry["implementationVersion"] as string,
       bindingKey,
+      ...(entry["registrationId"] === undefined
+        ? {}
+        : { registrationId: entry["registrationId"] as string }),
+      ...(entry["providerRegistrationRevision"] === undefined
+        ? {}
+        : {
+            providerRegistrationRevision: entry[
+              "providerRegistrationRevision"
+            ] as string,
+          }),
     });
   }
   return bindings;

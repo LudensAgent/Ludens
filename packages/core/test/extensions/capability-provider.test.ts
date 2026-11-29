@@ -2705,3 +2705,126 @@ test("availabilityReason is optional, bounded, and preserved by validation", () 
     );
   }
 });
+
+test("INC-044: exact Base registrationId and providerRegistrationRevision distinguish upgraded active Base releases from superseded unbound ones", async (t) => {
+  const fixture = await createFixture();
+  t.after(() => fixture.registry.close());
+
+  const upgradedDef: SkillDefinitionInput = {
+    ...baseDefinition(),
+    version: "1.0.2",
+    description: "Move to a nearby block (upgraded base release).",
+  };
+  const upgradedRef = refOf(upgradedDef);
+  const v1View = await fixture.registry.getExact(fixture.refs.base, readerContext);
+  await fixture.registry.registerBase(
+    {
+      definition: upgradedDef,
+      providerRegistrationRevision: "rev-2",
+      contract: { id: "fixture.move.exec", version: "1" },
+      implementation: MOVE_BINDING,
+      mutationId: "p7-base-upgrade-register",
+      expectedRevision: v1View.aggregateRevision,
+    },
+    providerContext,
+  );
+  await fixture.registry.recordValidation(
+    {
+      ref: upgradedRef,
+      validatorId: "validator-1",
+      validatorVersion: "1",
+      status: "passed",
+      mutationId: "p7-base-upgrade-validation",
+      expectedRevision: v1View.aggregateRevision + 1,
+    },
+    providerContext,
+  );
+  await fixture.registry.publish(
+    {
+      target: { type: "base", ref: upgradedRef },
+      mutationId: "p7-base-upgrade-publish",
+      expectedRevision: v1View.aggregateRevision + 2,
+    },
+    publisherContext,
+  );
+  const v2View = await fixture.registry.getExact(upgradedRef, readerContext);
+  const v2Reg = v2View.baseRegistration!;
+  assert.notEqual(v2Reg.registrationId, v1View.baseRegistration!.registrationId);
+
+  const discovery = discoveryFor(fixture.registry, readerContext, {
+    scheme: "fixture-build",
+    value: "r1",
+  });
+
+  const cases = [
+    {
+      label: "5-field live binding marks upgraded 1.0.2 available and superseded 1.0.0 unknown",
+      binding: {
+        ...MOVE_BINDING,
+        registrationId: v2Reg.registrationId,
+        providerRegistrationRevision: v2Reg.providerRegistrationRevision,
+      },
+      expectV1: "unknown",
+      expectV2: "available",
+      expectDerived: "available",
+    },
+    {
+      label: "stale providerRegistrationRevision alone prevents false available",
+      binding: {
+        ...MOVE_BINDING,
+        registrationId: v2Reg.registrationId,
+        providerRegistrationRevision: "rev-stale",
+      },
+      expectV1: "unknown",
+      expectV2: "unknown",
+      expectDerived: "available",
+    },
+    {
+      label: "legacy 3-field binding remains backward compatible for base and derived",
+      binding: MOVE_BINDING,
+      expectV1: "available",
+      expectV2: "available",
+      expectDerived: "available",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const service = serviceFor(
+        providerFor(discovery, { executionBindings: [row.binding] }),
+      );
+      const page = await service.listCapabilities({}, service.createCallContext());
+      const v1 = page.items.find(
+        (item) => item.name === "move" && item.version === "1.0.0",
+      );
+      const v2 = page.items.find(
+        (item) => item.name === "move" && item.version === "1.0.2",
+      );
+      const derived = page.items.find((item) => item.name === "harvest");
+      assert.ok(v1 && v2 && derived, "expected both base versions and derived skill");
+      assert.equal(v1.availability, row.expectV1, `${row.label}: v1`);
+      if (row.expectV1 === "unknown") {
+        assert.match(v1.availabilityReason ?? "", /no trusted execution binding proof/);
+      }
+      assert.equal(v2.availability, row.expectV2, `${row.label}: v2`);
+      assert.equal(derived.availability, row.expectDerived, `${row.label}: derived`);
+    });
+  }
+
+  for (const [label, badBinding] of [
+    ["empty registrationId", { ...MOVE_BINDING, registrationId: "" }],
+    ["non-string registrationId", { ...MOVE_BINDING, registrationId: 42 }],
+    ["empty providerRegistrationRevision", { ...MOVE_BINDING, providerRegistrationRevision: "" }],
+    ["non-string providerRegistrationRevision", { ...MOVE_BINDING, providerRegistrationRevision: null }],
+  ] as const) {
+    assert.throws(
+      () =>
+        providerFor(discovery, {
+          executionBindings: [badBinding as never],
+        }),
+      (error: unknown) =>
+        isExtensionError(error) && error.code === "invalid_input",
+      label,
+    );
+  }
+});

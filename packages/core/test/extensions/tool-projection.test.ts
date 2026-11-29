@@ -886,3 +886,124 @@ test("skill listings bound readable previews and preserve candidate discovery an
   assert.match(String(rows[0]?.description), /candidate \/ untried.*promote_after_trial/);
   assert.deepEqual(rows[0]?.tags, ["derived"]);
 });
+
+test("INC-044: bare skill identifier resolves to the sole runnable version when a superseded version is unrunnable, while failing closed on two runnable versions", async (t) => {
+  const v1Ref: SkillRef = {
+    namespace: "minecraft.java",
+    skillId: "spatial.query",
+    version: "1.0.1",
+    contentHash: `sha256:${"1".repeat(64)}`,
+  };
+  const v2Ref: SkillRef = {
+    namespace: "minecraft.java",
+    skillId: "spatial.query",
+    version: "1.0.2",
+    contentHash: `sha256:${"2".repeat(64)}`,
+  };
+  const makeItem = (
+    ref: SkillRef,
+    availability: "available" | "unknown",
+    availabilityReason?: string,
+  ) => ({
+    id: `${ref.skillId}@${ref.version}`,
+    name: ref.skillId,
+    ownerId: "skills",
+    description: `Spatial query ${ref.version}.`,
+    kind: "skill" as const,
+    availability,
+    ...(availabilityReason === undefined ? {} : { availabilityReason }),
+    version: ref.version,
+    tags: ["base"],
+    signature: "spatial.query(mode?: string)",
+    usage: { type: "tool" as const, executionToolName: "skill__execute" },
+    skillRef: ref,
+    documentRef: {
+      providerId: "skills",
+      documentId: `doc-${ref.version}`,
+      version: ref.version,
+    },
+  });
+
+  const cases = [
+    {
+      label: "superseded 1.0.1 listed before live 1.0.2",
+      items: [
+        makeItem(
+          v1Ref,
+          "unknown",
+          "the game-version requirement matches, but no trusted execution binding proof is available in this session",
+        ),
+        makeItem(v2Ref, "available"),
+      ],
+      expectBare: v2Ref,
+      expectV1Identifier: "minecraft.java/spatial.query@1.0.1",
+      expectV2Identifier: "spatial.query",
+    },
+    {
+      label: "live 1.0.2 listed before superseded 1.0.1 (order independent)",
+      items: [
+        makeItem(v2Ref, "available"),
+        makeItem(
+          v1Ref,
+          "unknown",
+          "the game-version requirement matches, but no trusted execution binding proof is available in this session",
+        ),
+      ],
+      expectBare: v2Ref,
+      expectV1Identifier: "minecraft.java/spatial.query@1.0.1",
+      expectV2Identifier: "spatial.query",
+    },
+    {
+      label: "negative: two runnable versions remain ambiguous on bare skillId",
+      items: [makeItem(v1Ref, "available"), makeItem(v2Ref, "available")],
+      expectBare: undefined,
+      expectV1Identifier: "minecraft.java/spatial.query@1.0.1",
+      expectV2Identifier: "minecraft.java/spatial.query@1.0.2",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, () => {
+      const handles = createToolHandleStore();
+      const page = projectCapabilityPage(
+        { items: [...row.items], truncated: false },
+        handles,
+      );
+      const projected = page.items as Array<Record<string, unknown>>;
+      const v1Row = projected.find((item) => item.version === "1.0.1");
+      const v2Row = projected.find((item) => item.version === "1.0.2");
+      assert.equal(v1Row?.skill, row.expectV1Identifier, `${row.label}: v1 id`);
+      assert.equal(v2Row?.skill, row.expectV2Identifier, `${row.label}: v2 id`);
+      assert.deepEqual(
+        handles.resolveSkillRef("spatial.query"),
+        row.expectBare,
+        `${row.label}: bare resolve`,
+      );
+      assert.deepEqual(
+        handles.resolveSkillRef("minecraft.java/spatial.query"),
+        row.expectBare,
+        `${row.label}: namespaced resolve`,
+      );
+      assert.deepEqual(
+        handles.resolveSkillRef("minecraft.java/spatial.query@1.0.1"),
+        v1Ref,
+        `${row.label}: exact v1 resolve`,
+      );
+      assert.deepEqual(
+        handles.resolveSkillRef("minecraft.java/spatial.query@1.0.2"),
+        v2Ref,
+        `${row.label}: exact v2 resolve`,
+      );
+      if (row.expectBare !== undefined) {
+        const runnable = handles.recentSkillMappings(10, {
+          includeUnavailable: false,
+        });
+        assert.deepEqual(
+          runnable.map((entry) => entry.skillRef.version),
+          ["1.0.2"],
+          `${row.label}: active mappings exclude superseded 1.0.1`,
+        );
+      }
+    });
+  }
+});
