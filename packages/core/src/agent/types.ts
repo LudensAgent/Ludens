@@ -163,7 +163,10 @@ export interface AgentLoopDependencies {
 
   afterToolBatchCommitted?: (
     input: ToolBatchCompletionInput
-  ) => ToolBatchCompletion | undefined;
+  ) =>
+    | Promise<ToolBatchCompletion | undefined>
+    | ToolBatchCompletion
+    | undefined;
 
   /**
    * Runs at the same safe boundary as `afterToolBatchCommitted`, but never

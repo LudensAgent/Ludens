@@ -2939,3 +2939,116 @@ test("ExecutionToolsContext.hasPendingUrgentEvent filters by urgency, sinceMs, a
     "disposed event manager degrades safely to false"
   );
 });
+
+test("multi-step Run yields after a tool batch only when a high or critical event is waiting in the priority queue", async (t) => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly urgency: "normal" | "high" | "critical";
+    readonly expectYieldAfterFirstTool: boolean;
+  }> = [
+    {
+      label: "normal event does not interrupt a multi-step Run between tool batches",
+      urgency: "normal",
+      expectYieldAfterFirstTool: false,
+    },
+    {
+      label: "high event yields the Run after the tool batch and delivers immediately on wakeup",
+      urgency: "high",
+      expectYieldAfterFirstTool: true,
+    },
+    {
+      label: "critical event yields the Run after the tool batch and delivers immediately on wakeup",
+      urgency: "critical",
+      expectYieldAfterFirstTool: true,
+    },
+  ];
+
+  for (const entry of cases) {
+    let now = 5_000;
+    const clock = () => now;
+    const port = createFakePort();
+    const journal = createInMemoryExecutionJournal();
+    let runtimeRef: ReturnType<typeof composeRuntime> | undefined;
+    let sessionId = "";
+    const provider = createFakeProvider([
+      toolResponse([{ id: "call_step1", name: "test__step_tool", arguments: {} }]),
+      textResponse("step2_or_wakeup"),
+    ]);
+    const harness = await createHarness(provider, {
+      clock,
+      tools: { accessPolicy: allowAll },
+      execution: {
+        journal,
+        port: port.port,
+        tools: () => [
+          testTool({
+            name: "test__step_tool",
+            description: "Publishes an event mid-tool to test between-batch urgent yielding.",
+            parameters: { type: "object", properties: {} },
+            handler: async () => {
+              now += 100;
+              await runtimeRef!.publishEvent({
+                signal: {
+                  id: `evt_${entry.urgency}`,
+                  sessionId,
+                  gameId: "game_1",
+                  source: "test_adapter",
+                  category: "world",
+                  type: "player.hurt",
+                  urgency: entry.urgency,
+                  timestamp: now,
+                  summary: `urgent test (${entry.urgency})`,
+                  payload: { damage: 4 },
+                  evidence: { source: "direct_observation" },
+                },
+              });
+              return { status: "completed", content: "step1 done" };
+            },
+          }),
+        ],
+      },
+    });
+    const runtime = composeRuntime(t, harness);
+    runtimeRef = runtime;
+    const session = await runtime.createSession({
+      worldSessionId: `world_midrun_${entry.urgency}`,
+    });
+    sessionId = session.id;
+
+    const firstRun = await runtime.run({
+      trigger: { type: "user_input", content: "do multi-step work" },
+    });
+    assert.equal(firstRun.status, "completed", entry.label);
+
+    if (entry.expectYieldAfterFirstTool) {
+      assert.equal(
+        firstRun.endReason,
+        "task_report",
+        `${entry.label}: first Run must yield after committing step1 tool batch`
+      );
+      assert.equal(
+        provider.requests.length,
+        1,
+        `${entry.label}: first Run must not issue a second model call before draining urgent event`
+      );
+      await runtime.processPendingEvents(session.id);
+      await waitFor(
+        () => provider.requests.length >= 2,
+        `${entry.label}: wakeup Run delivers queued ${entry.urgency} event`
+      );
+      const secondReqText = JSON.stringify(provider.requests[1]);
+      assert.ok(
+        secondReqText.includes(`urgent test (${entry.urgency})`),
+        `${entry.label}: wakeup Run must receive the ${entry.urgency} event observation`
+      );
+    } else {
+      assert.equal(
+        firstRun.endReason,
+        "final_response",
+        `${entry.label}: first Run continues to its second model call without yielding`
+      );
+      assert.equal(provider.requests.length, 2, entry.label);
+    }
+    await runtime.shutdown();
+  }
+});
