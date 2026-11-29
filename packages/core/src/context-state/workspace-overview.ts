@@ -20,7 +20,8 @@ const MAX_OVERVIEW_EVIDENCE_CHARS = 80;
 const MAX_OVERVIEW_SUMMARY_CHARS = 240;
 const MAX_OVERVIEW_CHECKLIST_ITEMS = 10;
 const MAX_OVERVIEW_BLOCKED_ITEMS = 2;
-const MAX_PROJECT_HEADER_CHARS = 900;
+const MAX_COMPACT_PROJECT_HEADER_CHARS = 900;
+const MAX_PROJECT_HEADER_CHARS = 1_600;
 // Space for the distance and signed height delta, including numeric notation and labels.
 const ANCHOR_DISTANCE_BUDGET = 64;
 export const STALE_SUMMARY_REVISION_LAG = 3;
@@ -239,24 +240,54 @@ function renderProjectHeader(
       milestones.length > 6 ? ` (+${milestones.length - 6} more)` : "";
     lines.push(`- ${compact}${overflow}`);
   }
+  const { constraints } = project;
+  const expandedConstraints = constraints.length > 3;
+  const budget = expandedConstraints ? maxChars : Math.min(maxChars, MAX_COMPACT_PROJECT_HEADER_CHARS);
+  let constraintLine = "";
+  if (constraints.length > 0) {
+    let visible = constraints;
+    if (constraints.length > 5) {
+      const operator = constraints.filter(({ id, text }) =>
+        id.startsWith("wc_operator") ||
+        text.startsWith("[operator_constraint]") ||
+        text.startsWith("[operator_suggested]")
+      ).slice(0, 2);
+      const recent = constraints.filter(constraint => !operator.includes(constraint)).slice(-(5 - operator.length));
+      const selected = new Set([...operator, ...recent]);
+      visible = constraints.filter(constraint => selected.has(constraint));
+    }
+    const omitted = constraints.length - visible.length;
+    const overflow = omitted > 0 ? ` (+${omitted} more)` : "";
+    const compact = visible.map(constraint => renderConstraint(constraint, 100)).join("; ");
+    constraintLine = `- Project constraints: ${compact}${overflow}`;
+  }
   if (project.anchors?.length) {
-    const anchors = project.anchors.slice(-4).map(({ id, label, location, note }) =>
-      `${id} [${label}] @ ${location}${note ? ` (${truncateOverviewText(note, 48)})` : ""}`
-    );
-    lines.push(`- Project anchors: ${anchors.join("; ")}`);
+    const anchors = project.anchors.slice(-4);
+    const prefix = "- Project anchors: ";
+    // Reserve the constraint line and allow for anchor separators and line breaks.
+    const anchorBudget = expandedConstraints
+      ? Math.floor((budget - lines.join("\n").length - constraintLine.length - prefix.length) / anchors.length) - 2
+      : Infinity;
+    const visibleAnchors = anchors.map(({ id, label, location, note }) => {
+      const shortNote = note ? truncateOverviewText(note, 48) : "";
+      const full = `${id} [${label}] @ ${location}${shortNote ? ` (${shortNote})` : ""}`;
+      if (full.length <= anchorBudget) return full;
+      const delimiters = " [] @ ".length + (shortNote ? " ()".length : 0);
+      const fieldBudget = Math.max(0, Math.floor((anchorBudget - id.length - delimiters) / (shortNote ? 3 : 2)) - 3);
+      const suffix = shortNote ? ` (${truncateOverviewText(shortNote, fieldBudget)})` : "";
+      return `${id} [${truncateOverviewText(label, fieldBudget)}] @ ${truncateOverviewText(location, fieldBudget)}${suffix}`;
+    });
+    lines.push(prefix + visibleAnchors.join("; "));
   }
-  if (project.constraints.length) {
-    const constraints = project.constraints.slice(0, 3).map(constraint => renderConstraint(constraint, 100));
-    lines.push(`- Project constraints: ${constraints.join("; ")}`);
-  }
+  if (constraintLine) lines.push(constraintLine);
   if (project.findings.length) {
     const findings = project.findings.slice(-2).map(({ kind, statement }) => `(${kind}) ${truncateOverviewText(statement, 120)}`);
     lines.push(`- Project findings: ${findings.join("; ")}`);
   }
   const header = lines.join("\n");
-  return header.length <= maxChars
+  return header.length <= budget
     ? header
-    : `${header.slice(0, Math.max(0, maxChars - 3))}...`;
+    : `${header.slice(0, Math.max(0, budget - 3))}...`;
 }
 
 function goalSwitchingFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
@@ -292,7 +323,12 @@ function continuityBody(limits: WorkingContextLimits, runtimeFacts?: WorkspaceRu
         suspended.checklistTotal !== undefined && suspended.checklistTotal > 0
           ? ` (${suspended.checklistDone ?? 0}/${suspended.checklistTotal} done)`
           : "";
-      lines.push(`- ${suspended.workspaceId}: ${label}${progress}`);
+      const { switchKind, switchReason } = suspended;
+      const normalizedReason = switchReason?.replace(/\s+/g, " ").trim() ?? "";
+      const switchContext = normalizedReason.length > 0
+        ? ` [${switchKind ?? "reason"}: ${truncateOverviewText(normalizedReason, 90)}]`
+        : switchKind !== undefined ? ` [${switchKind}]` : "";
+      lines.push(`- ${suspended.workspaceId}: ${label}${progress}${switchContext}`);
     }
   }
   if (runtimeFacts?.openAgendas !== undefined || runtimeFacts?.openAgendaCount !== undefined) {
