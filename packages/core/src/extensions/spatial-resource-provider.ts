@@ -32,7 +32,7 @@ import {
 } from "@ludens/cognitive-resources/contracts";
 import {
   deriveSpatialReadLimits,
-  type SpatialAnchorFact,
+  type SpatialAnchorSearchResult,
   type SpatialBounds3,
   type SpatialCognitionProvider,
   type SpatialElementFact,
@@ -69,6 +69,8 @@ const MAX_MATCHED_MATERIALS = 8;
 const MAX_MATCHED_COORDS_PER_MATERIAL = 6;
 const MAX_SUMMARY_MATERIALS = 16;
 const MAX_SUMMARY_COORDS_PER_MATERIAL = 3;
+const MAX_SUMMARY_ANCHOR_COUNTS = 8;
+const MAX_ANCHOR_COUNT_LABEL_CHARS = 64;
 const MAX_FLAT_PLATEAUS = 6;
 const MAX_OPEN_LAYERS = 6;
 const LOWER_ELEVATION_OFFSET = 6;
@@ -921,16 +923,27 @@ function summarizeObservedSurfaces(
 }
 
 function summarizeSpatialAnchors(
-  anchors: readonly SpatialAnchorFact[],
+  { anchors, truncated, totalMatched, labelCounts }: SpatialAnchorSearchResult,
   center: readonly number[] | undefined,
-  truncated: boolean,
-  header?: string,
+  unmatchedQuery?: string,
 ): string | undefined {
-  if (anchors.length === 0) return undefined;
+  if (anchors.length === 0 && !totalMatched && !labelCounts?.length) return undefined;
+  const countDescription = totalMatched === undefined
+    ? `${anchors.length}${truncated ? "+" : ""}`
+    : totalMatched > anchors.length
+      ? `showing ${anchors.length} of ${totalMatched}`
+      : `${totalMatched}`;
+  const prefix = unmatchedQuery === undefined ? "" : `no anchors matched "${unmatchedQuery}"; other `;
   const lines: string[] = [
-    header ??
-      `remembered anchors (cross-distance, observed only, ${anchors.length}${truncated ? "+" : ""}):`,
+    `${prefix}remembered anchors (cross-distance, observed only, ${countDescription}):`,
   ];
+  if (labelCounts?.length) {
+    const counts = labelCounts.slice(0, MAX_SUMMARY_ANCHOR_COUNTS).map(({ label, count }) => {
+      const compactLabel = boundedDetail(label, MAX_ANCHOR_COUNT_LABEL_CHARS).content.replace(/\s+/g, " ");
+      return `${compactLabel}=${count}`;
+    });
+    lines.push(`counts: ${counts.join(", ")}`);
+  }
   for (const anchor of anchors) {
     let distTag = "";
     if (center !== undefined && center.length === anchor.coordinates.length) {
@@ -1271,13 +1284,8 @@ export function createSpatialResourceProvider(
             if (anchorResult.truncated) {
               factsTruncated = true;
             }
-            if (anchorResult.anchors.length > 0 || trimmedQuery === undefined) {
-              anchorSummary = summarizeSpatialAnchors(
-                anchorResult.anchors,
-                center,
-                anchorResult.truncated,
-              );
-            } else {
+            anchorSummary = summarizeSpatialAnchors(anchorResult, center);
+            if (anchorSummary === undefined && trimmedQuery !== undefined) {
               // No anchor matched the query tokens; surface a clearly labeled
               // unfiltered sample of remembered anchors so general queries
               // still reveal known landmarks.
@@ -1293,12 +1301,7 @@ export function createSpatialResourceProvider(
               if (fallbackResult.truncated) {
                 factsTruncated = true;
               }
-              anchorSummary = summarizeSpatialAnchors(
-                fallbackResult.anchors,
-                center,
-                fallbackResult.truncated,
-                `no anchors matched "${trimmedQuery}"; other remembered anchors (cross-distance, observed only, ${fallbackResult.anchors.length}${fallbackResult.truncated ? "+" : ""}):`,
-              );
+              anchorSummary = summarizeSpatialAnchors(fallbackResult, center, trimmedQuery);
             }
           } catch (error) {
             checkCancellation(call);

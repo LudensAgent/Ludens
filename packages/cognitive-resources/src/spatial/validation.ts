@@ -55,6 +55,7 @@ import {
 } from "@ludens/cognitive-resources/spatial/contracts/identity";
 import {
   SPATIAL_ANCHOR_CATEGORIES,
+  SPATIAL_ANCHOR_COUNT_KEYS,
   SPATIAL_ANCHOR_FACT_KEYS,
   SPATIAL_ANCHOR_ORIGINS,
   SPATIAL_ANCHOR_SEARCH_RESULT_KEYS,
@@ -2079,11 +2080,38 @@ export function parseSpatialAnchorSearchResult(
   const path = "result";
   const record = readRecord(value, path, invalidResult);
   assertKnownKeys(record, SPATIAL_ANCHOR_SEARCH_RESULT_KEYS, path, invalidResult);
+  const anchors = readArray(record.anchors, `${path}.anchors`, invalidResult).map((entry, index) =>
+    parseSpatialAnchorFact(entry, `${path}.anchors[${index}]`),
+  );
+  const totalMatched = record.totalMatched === undefined
+    ? undefined
+    : readNonNegativeInteger(record.totalMatched, `${path}.totalMatched`, invalidResult);
+  if (totalMatched !== undefined && totalMatched < anchors.length) {
+    throw invalidResult(`${path}.totalMatched`, "must be at least the number of returned anchors");
+  }
+  const countsPath = `${path}.labelCounts`;
+  const counts = record.labelCounts === undefined
+    ? undefined
+    : readArray(record.labelCounts, countsPath, invalidResult);
+  const maxLabelCounts = 64;
+  if (counts !== undefined && counts.length > maxLabelCounts) {
+    throw invalidResult(countsPath, `must contain at most ${maxLabelCounts} items`);
+  }
+  const labelCounts = counts?.map((entry, index) => {
+    const itemPath = `${countsPath}[${index}]`;
+    const item = readRecord(entry, itemPath, invalidResult);
+    assertKnownKeys(item, SPATIAL_ANCHOR_COUNT_KEYS, itemPath, invalidResult);
+    return {
+      category: readOneOf(item.category, SPATIAL_ANCHOR_CATEGORIES, `${itemPath}.category`, invalidResult),
+      label: readNonEmptyString(item.label, `${itemPath}.label`, invalidResult),
+      count: readPositiveInteger(item.count, `${itemPath}.count`, invalidResult),
+    };
+  });
   return deepFreeze({
-    anchors: readArray(record.anchors, `${path}.anchors`, invalidResult).map((entry, index) =>
-      parseSpatialAnchorFact(entry, `${path}.anchors[${index}]`),
-    ),
+    anchors,
     truncated: readBoolean(record.truncated, `${path}.truncated`, invalidResult),
+    ...(totalMatched === undefined ? {} : { totalMatched }),
+    ...(labelCounts === undefined ? {} : { labelCounts }),
     diagnostics: parseDiagnostics(record.diagnostics, `${path}.diagnostics`),
   });
 }

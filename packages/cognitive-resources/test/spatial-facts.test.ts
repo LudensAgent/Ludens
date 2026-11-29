@@ -763,7 +763,9 @@ test("anchor search forwards the scoped request and validates the returned evide
       { id: "station-2", category: "station", label: "survey_marker", coordinates: [4, 3], observedAt: 5, origin: "observed" },
       { id: "station-3", category: "station", label: "survey_station", coordinates: [6, 3], observedAt: 10 },
     ],
-    truncated: false,
+    truncated: true,
+    totalMatched: 4,
+    labelCounts: [{ category: "station", label: "survey_datum", count: 2 }],
     diagnostics: emptyDiagnostics(),
   } satisfies SpatialAnchorSearchResult;
   const requests: SpatialAnchorSearchQuery[] = [];
