@@ -929,6 +929,54 @@ function resolveBlueprintDesignerReasoning(
   return { enabled: true, effort: "low" };
 }
 
+export function formatBaseSkillCatalog(
+  entries: ReadonlyArray<{
+    readonly skillId: string;
+    readonly description: string;
+  }>,
+  maxItems = 120,
+): string {
+  const byId = new Map<string, string>();
+  for (const entry of entries) {
+    const id = entry.skillId.trim();
+    if (id.length === 0 || byId.has(id)) continue;
+    const cleaned = entry.description.replace(/\s+/g, " ").trim();
+    const sentenceEnd = cleaned.search(/[.!?。！？](?:\s|$)/);
+    const firstSentence =
+      sentenceEnd > 0 && sentenceEnd <= 96
+        ? cleaned.slice(0, sentenceEnd + 1)
+        : cleaned.length <= 96
+          ? cleaned
+          : `${cleaned.slice(0, 93).trimEnd()}...`;
+    byId.set(id, firstSentence);
+  }
+  const sorted = [...byId.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .slice(0, Math.max(0, maxItems));
+  if (sorted.length === 0) return "";
+  const lines = sorted.map(([id, desc]) =>
+    desc.length > 0 ? `- ${id}: ${desc}` : `- ${id}`,
+  );
+  return [
+    "Base skills (call by skillId; capability__list/resource__read for schemas):",
+    ...lines,
+  ].join("\n");
+}
+
+function stableSkillCatalogPrompts(
+  prompts: ContextPromptSource,
+  catalogBlock: string,
+): ContextPromptSource {
+  if (catalogBlock.length === 0) return prompts;
+  return {
+    systemPrompt: (ctx) => {
+      const base = prompts.systemPrompt(ctx);
+      return base.length === 0 ? catalogBlock : `${base}\n\n${catalogBlock}`;
+    },
+    runtimeInstructions: (ctx) => prompts.runtimeInstructions(ctx),
+  };
+}
+
 export async function createSessionRuntime(
   input: CreateSessionRuntimeInput
 ): Promise<SessionRuntimeHandle> {
@@ -1301,6 +1349,10 @@ export async function createSessionRuntime(
   // shadow an active release) once at runtime startup so readable names stay
   // resolvable across restarts without pre-populating the bounded
   // active-handles signal.
+  const activeBaseCatalogEntries: {
+    readonly skillId: string;
+    readonly description: string;
+  }[] = [];
   {
     const openCandidates: {
       readonly ref: SkillRef;
@@ -1323,6 +1375,12 @@ export async function createSessionRuntime(
         if (isActiveBase || isActiveRelease) {
           activeSkillKeys.add(`${item.ref.namespace}/${item.ref.skillId}`);
           activeSkillRefsByIdentity.set(skillRefIdentityKey(item.ref), item.ref);
+          if (isActiveBase) {
+            activeBaseCatalogEntries.push({
+              skillId: item.ref.skillId,
+              description: item.description,
+            });
+          }
         } else if (item.candidate !== null) {
           openCandidates.push({
             ref: item.ref,
@@ -2485,7 +2543,10 @@ export async function createSessionRuntime(
     model: input.model,
     maxLengthRetries: 1,
     storage: input.stores.sessionStorage,
-    prompts: input.prompts,
+    prompts: stableSkillCatalogPrompts(
+      input.prompts,
+      formatBaseSkillCatalog(activeBaseCatalogEntries),
+    ),
     profiles: input.profiles,
     // Always supply runObservations so game-agnostic repetition facts can
     // surface into the ephemeral runtime context tail without breaking prompt
@@ -2856,6 +2917,7 @@ export async function createSessionRuntime(
           ...(hasPendingUrgentEvent === undefined
             ? {}
             : { shouldYieldWait: hasPendingUrgentEvent }),
+          cancelSettleWaitMs: 800,
           ...(hasQueueNext
             ? { queueNextToolName: "skill__queue_next" }
             : {}),

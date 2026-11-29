@@ -810,10 +810,17 @@ export function createSkillExecutionTools(
     },
   };
 
+  const cancelSettleWaitMs =
+    options.cancelSettleWaitMs !== undefined &&
+    Number.isFinite(options.cancelSettleWaitMs) &&
+    options.cancelSettleWaitMs > 0
+      ? Math.min(2_000, Math.floor(options.cancelSettleWaitMs))
+      : 0;
+
   const cancelTool: RegisteredTool = {
     name: SKILL_CANCEL_TOOL_NAME,
     description:
-      "Request cancellation of one Skill execution started by this Agent. A requested cancellation is not a confirmed stop.",
+      "Request cancellation of one Skill execution started by this Agent and wait briefly for confirmation. Once confirmed stopped (or already terminal), a follow-up skill__execute or skill__sequence in the same turn can start immediately; an unconfirmed request is not a confirmed stop.",
     parameters: {
       type: "object",
       properties: {
@@ -863,6 +870,54 @@ export function createSkillExecutionTools(
           context.signal,
         );
         if (outcome.kind === "requested") {
+          if (cancelSettleWaitMs > 0 && !context.signal.aborted) {
+            const deadline = Date.now() + cancelSettleWaitMs;
+            while (!context.signal.aborted) {
+              try {
+                const snap = await options.execution.getStatus(
+                  executionId,
+                  { sessionId: context.sessionId, actor },
+                  context.signal,
+                );
+                if (
+                  snap.status === "cancelled" ||
+                  snap.status === "completed" ||
+                  snap.status === "failed"
+                ) {
+                  return {
+                    status: "completed",
+                    content: bounded(
+                      `Execution ${snap.executionId} stopped (${snap.status}). ${snap.summary}`,
+                    ),
+                    externalExecutionId: snap.executionId,
+                    metadata: {
+                      cancelState: "confirmed",
+                      executionStatus: snap.status,
+                    },
+                  };
+                }
+              } catch {
+                break;
+              }
+              const remaining = deadline - Date.now();
+              if (remaining <= 0) {
+                break;
+              }
+              await new Promise<void>((resolve) => {
+                const onAbort = (): void => {
+                  clearTimeout(timer);
+                  resolve();
+                };
+                const timer = setTimeout(() => {
+                  context.signal.removeEventListener("abort", onAbort);
+                  resolve();
+                }, Math.min(50, remaining));
+                context.signal.addEventListener("abort", onAbort, {
+                  once: true,
+                });
+              });
+            }
+          }
           return {
             status: "completed",
             content: bounded(

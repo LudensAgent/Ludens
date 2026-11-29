@@ -24,6 +24,7 @@ import {
   buildInstalledSkillResolver,
   createExecutionRepetitionTracker,
   createSessionRuntime,
+  formatBaseSkillCatalog,
   normalizeRunObservationIds,
   type CreateSessionRuntimeInput,
 } from "@ludens/composition/session-runtime";
@@ -4231,6 +4232,19 @@ describe("createSessionRuntime", () => {
       };
       const handle = await createSessionRuntime({
         ...input,
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            context: {
+              ...input.profiles.fast.context,
+              budget: {
+                ...input.profiles.fast.context.budget,
+                maxInputTokens: 32_000,
+              },
+            },
+          },
+        },
         stores: { ...input.stores, l4: wrappedL4 },
         shortActionWaitMs: 500,
         contextState: {
@@ -4292,6 +4306,11 @@ describe("createSessionRuntime", () => {
             trigger: { type: "scheduled", reason: `next_check_${round}` },
           });
         }
+        const firstSystemPrompt = seenRequests[0]?.messages[0]?.content ?? "";
+        assert.match(
+          firstSystemPrompt,
+          /Base skills \(call by skillId[\s\S]*- grid\.move_step:/
+        );
         const skillExecTool = seenRequests[0]?.tools.find(
           (t) => t.name === "skill__execute"
         );
@@ -4312,5 +4331,40 @@ describe("createSessionRuntime", () => {
         await handle.close();
       }
     });
+  });
+
+  it("formatBaseSkillCatalog builds a stable, sorted, deduplicated, concise base-skill index", () => {
+    assert.equal(formatBaseSkillCatalog([]), "");
+    const block = formatBaseSkillCatalog(
+      [
+        {
+          skillId: "shield.guard",
+          description: "Raise or lower a shield in off-hand. Extra details omitted.",
+        },
+        {
+          skillId: "entity.engage",
+          description:
+            "Engage a target hostile entity in melee combat with bounded swings and optional safety limits and lots of extra text beyond ninety six characters.",
+        },
+        {
+          skillId: "shield.guard",
+          description: "Duplicate ignored.",
+        },
+        {
+          skillId: "  ",
+          description: "Blank ignored.",
+        },
+      ],
+      2
+    );
+    const lines = block.split("\n");
+    assert.equal(lines.length, 3);
+    assert.match(lines[0]!, /^Base skills \(call by skillId/);
+    assert.ok(lines[1]!.startsWith("- entity.engage: "));
+    assert.ok(lines[1]!.endsWith("..."));
+    assert.equal(
+      lines[2],
+      "- shield.guard: Raise or lower a shield in off-hand."
+    );
   });
 });

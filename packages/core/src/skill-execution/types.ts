@@ -81,6 +81,13 @@ export interface SkillExecutionToolOptions {
    */
   readonly terminalWaitMs?: number;
   /**
+   * Bounded synchronous window for `skill__cancel` to confirm that a requested
+   * cancellation reached a terminal state before returning so a follow-up
+   * `skill__execute` in the same turn can proceed immediately. `0` (default)
+   * disables the wait.
+   */
+  readonly cancelSettleWaitMs?: number;
+  /**
    * Optional early-yield predicate checked while waiting inside `terminalWaitMs`
    * for both `skill__execute` and `skill__sequence`.
    */
