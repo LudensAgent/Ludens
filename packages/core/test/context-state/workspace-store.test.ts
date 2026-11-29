@@ -72,6 +72,40 @@ test("creates, selects, reads, and lists a workspace", async () => {
   assert.equal((await store.list(SESSION)).length, 2);
 });
 
+test("persists, projects, updates and clears the optional stage goal kind", async () => {
+  const { store, persistence } = createTestStore();
+  const { workspaceId } = await store.create({ sessionId: SESSION, horizon: "stage", goalKind: "exploration" });
+  const reopened = createTestStore({ persistence }).store;
+  for (const [label, revision, change, expected] of [
+    ["created", 1, undefined, "exploration"],
+    ["retained", 1, { summary: "First reading" }, "exploration"],
+    ["updated", 2, { goalKind: "gathering" }, "gathering"],
+    ["cleared", 3, { goalKind: null }, undefined],
+  ] as const) {
+    if (change) await reopened.update(updateOf(revision, label, change));
+    const loaded = await reopened.get(SESSION, workspaceId);
+    const [summary] = await reopened.list(SESSION);
+    assert.ok(loaded, label);
+    for (const projection of [loaded, summary]) {
+      assert.equal(projection.goalKind, expected, label);
+      assert.equal(Object.hasOwn(projection, "goalKind"), expected !== undefined, label);
+    }
+  }
+
+  const record = await persistence.load(SESSION, workspaceId) as StoredWorkingContextRecord;
+  for (const invalid of ["other", 42, null]) {
+    const goalKind = invalid as never;
+    await expectWorkspaceError(store.create({ sessionId: SESSION, goalKind }), "invalid_request", `create ${invalid}`);
+    if (invalid !== null) {
+      await expectWorkspaceError(store.update(updateOf(3, "cleared", { goalKind })), "invalid_request", `retry with invalid goalKind ${invalid}`);
+      await expectWorkspaceError(store.update(updateOf(4, "invalid", { goalKind })), "invalid_request", `update ${invalid}`);
+    }
+    await persistence.save(SESSION, { ...record, workspace: { ...record.workspace, goalKind } });
+    await expectWorkspaceError(reopened.get(SESSION, workspaceId), "workspace_corrupt", `load ${invalid}`);
+    await persistence.save(SESSION, record);
+  }
+});
+
 test("lists stored switch metadata for suspended stages", async () => {
   for (const [label, metadata] of [
     ["kind and reason", { switchKind: "blocked", switchReason: "No crossing was observed" }],

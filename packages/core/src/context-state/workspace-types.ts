@@ -24,6 +24,11 @@ export type WorkingContextLifecycle = "open" | "suspended" | "closed";
 
 export type WorkingContextHorizon = "project" | "stage";
 
+export const WORKING_CONTEXT_GOAL_KINDS = [
+  "exploration", "gathering", "construction", "production", "combat", "general",
+] as const;
+export type WorkingContextGoalKind = (typeof WORKING_CONTEXT_GOAL_KINDS)[number];
+
 export type WorkingContextSwitchKind =
   | "survival_urgent"
   | "prerequisite"
@@ -184,6 +189,7 @@ export interface WorkingContext {
   summaryRevision?: number;
   summaryUpdatedAt?: number;
   goal?: string;
+  goalKind?: WorkingContextGoalKind;
   /** Verifiable completion/exit condition for a stage workspace. */
   exitCriterion?: string;
   /** Categorized reason when this stage preempted or switched from another stage. */
@@ -230,6 +236,7 @@ export interface WorkingContextSummary {
   parentMilestoneId?: string;
   agendaItemId?: string;
   goal?: string;
+  goalKind?: WorkingContextGoalKind;
   exitCriterion?: string;
   switchKind?: WorkingContextSwitchKind;
   switchReason?: string;
@@ -268,6 +275,7 @@ export interface CreateWorkingContextInput {
   agendaItemId?: string;
   summary?: string;
   goal?: string;
+  goalKind?: WorkingContextGoalKind;
   exitCriterion?: string;
   switchKind?: WorkingContextSwitchKind;
   switchReason?: string;
@@ -304,6 +312,7 @@ export interface UpdateWorkingContextInput {
   parentMilestoneId?: string;
   agendaItemId?: string;
   goal?: string;
+  goalKind?: WorkingContextGoalKind | null;
   exitCriterion?: string;
   switchKind?: WorkingContextSwitchKind;
   switchReason?: string;

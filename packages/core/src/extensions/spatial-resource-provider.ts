@@ -934,8 +934,10 @@ function summarizeSpatialAnchors(
       ? `showing ${anchors.length} of ${totalMatched}`
       : `${totalMatched}`;
   const prefix = unmatchedQuery === undefined ? "" : `no anchors matched "${unmatchedQuery}"; other `;
+  const selfPlacedCount = anchors.filter(anchor => anchor.origin === "self_placed").length;
+  const selfPlaced = selfPlacedCount > 0 ? `, ${selfPlacedCount} self-placed` : "";
   const lines: string[] = [
-    `${prefix}remembered anchors (cross-distance, observed only, ${countDescription}):`,
+    `${prefix}remembered anchors (cross-distance, observed only, ${countDescription}${selfPlaced}):`,
   ];
   if (labelCounts?.length) {
     const counts = labelCounts.slice(0, MAX_SUMMARY_ANCHOR_COUNTS).map(({ label, count }) => {
@@ -1088,14 +1090,12 @@ export function createSpatialResourceProvider(
         throw mapDomainProviderError(error, providerId);
       }
       checkCancellation(call);
-      const maxChars =
-        options.maxContentChars ??
-        (facts !== undefined ? DEFAULT_FACTS_MAX_CHARS : undefined);
+      const factsMaxChars = options.maxContentChars ?? DEFAULT_FACTS_MAX_CHARS;
       let entry = spatialOverviewEntry(
         result,
         resourceProviderId,
         clock(),
-        maxChars,
+        facts === undefined ? options.maxContentChars : factsMaxChars,
       );
       let completeness = result.diagnostics.completeness;
       let factsTruncated = false;
@@ -1263,6 +1263,8 @@ export function createSpatialResourceProvider(
           });
         }
 
+        const beforeAnchors = [openSpaceSummary, cavitySummary, materials?.matchingMaterialsSummary];
+        const afterAnchors = [materials?.materialSummary, surfaceSummary];
         let anchorSummary: string | undefined;
         if (facts.searchAnchors !== undefined) {
           checkCancellation(call);
@@ -1294,14 +1296,29 @@ export function createSpatialResourceProvider(
                 {
                   scope,
                   ...(center === undefined ? {} : { center }),
-                  limit: 6,
+                  limit: 10,
                 },
                 callContext,
               );
               if (fallbackResult.truncated) {
                 factsTruncated = true;
               }
-              anchorSummary = summarizeSpatialAnchors(fallbackResult, center, trimmedQuery);
+              const prioritized = [...fallbackResult.anchors].sort(
+                (a, b) => Number(b.origin === "self_placed") - Number(a.origin === "self_placed"),
+              );
+              anchorSummary = summarizeSpatialAnchors({ ...fallbackResult, anchors: prioritized }, center, trimmedQuery);
+              if (anchorSummary && fallbackResult.anchors.length > 6) {
+                const otherChars = [...beforeAnchors, ...afterAnchors].reduce(
+                  (sum, section) => sum + (section ? section.length + 1 : 0), entry.content.length + 1,
+                );
+                // Keep the compact preview when extra anchors would displace the local observations.
+                if (otherChars + anchorSummary.length > factsMaxChars) {
+                  anchorSummary = summarizeSpatialAnchors({
+                    ...fallbackResult, anchors: prioritized.slice(0, 6), truncated: true,
+                  }, center, trimmedQuery);
+                  factsTruncated = true;
+                }
+              }
             }
           } catch (error) {
             checkCancellation(call);
@@ -1323,19 +1340,12 @@ export function createSpatialResourceProvider(
           }
         }
 
-        const extraSections = [
-          openSpaceSummary,
-          cavitySummary,
-          materials?.matchingMaterialsSummary,
-          anchorSummary,
-          materials?.materialSummary,
-          surfaceSummary,
-        ].filter((section): section is string => section !== undefined);
+        const extraSections = [...beforeAnchors, anchorSummary, ...afterAnchors].filter(section => section !== undefined);
         if (extraSections.length > 0) {
           const combined = `${entry.content}\n${extraSections.join("\n")}`;
           const bounded = boundedDetail(
             combined,
-            maxChars ?? DEFAULT_FACTS_MAX_CHARS,
+            factsMaxChars,
           );
           if (bounded.truncated) {
             factsTruncated = true;

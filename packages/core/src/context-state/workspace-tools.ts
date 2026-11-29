@@ -7,12 +7,14 @@ import {
 import {
   CONTEXT_MANAGEMENT_PACKAGE_ID,
   MAX_PLAN_TEXT_CHARS,
+  WORKING_CONTEXT_GOAL_KINDS,
   type WorkingContext,
   type WorkingContextAnchorInput,
   type WorkingContextChecklistOp,
   type WorkingContextConstraintInput,
   type WorkingContextDetourInput,
   type WorkingContextFindingInput,
+  type WorkingContextGoalKind,
   type WorkingContextHorizon,
   type WorkingContextLimits,
   type WorkingContextMilestoneInput,
@@ -529,6 +531,10 @@ function workspaceParameters(): Record<string, unknown> {
         description:
           "Bounded current-stage objective or project milestone goal.",
       },
+      goalKind: {
+        enum: [...WORKING_CONTEXT_GOAL_KINDS, null],
+        description: "Optional stage activity kind (exploration, gathering, construction, production, combat, general) used to select relevant runtime ledgers.",
+      },
       exitCriterion: { type: "string" },
       switchKind: {
         type: "string",
@@ -613,7 +619,7 @@ function workspaceParameters(): Record<string, unknown> {
       removeAnchorIds: stringArraySchema,
       needs: {
         type: "array",
-        description: "Stage preparation or project standing-reserve resource and target quantity, compared with carried and stored holdings.",
+        description: "Stage gathering/preparation or project standing reserve resource and target quantity, compared with carried and stored holdings.",
         items: {
           type: "object",
           properties: {
@@ -671,6 +677,7 @@ interface WorkspaceWriteReceipt {
   readonly agendaItemId?: string;
   readonly taskRef?: string;
   readonly goal?: string;
+  readonly goalKind?: WorkingContext["goalKind"];
   readonly exitCriterion?: string;
   readonly switchKind?: WorkingContext["switchKind"];
   readonly switchReason?: string;
@@ -736,6 +743,7 @@ function workspaceWriteReceipt(
       : { parentWorkspaceId: workspace.parentWorkspaceId }),
     ...(workspace.taskRef === undefined ? {} : { taskRef: workspace.taskRef }),
     ...(workspace.goal === undefined ? {} : { goal: workspace.goal }),
+    ...(workspace.goalKind === undefined ? {} : { goalKind: workspace.goalKind }),
     ...(workspace.exitCriterion === undefined
       ? {}
       : { exitCriterion: workspace.exitCriterion }),
@@ -854,6 +862,7 @@ export function createWorkspaceTools(
                 ...(select === undefined ? {} : { select }),
                 ...(summary === undefined ? {} : { summary }),
                 ...(goal === undefined ? {} : { goal }),
+                ...(args.goalKind === undefined ? {} : { goalKind: args.goalKind as WorkingContextGoalKind }),
                 ...(exitCriterion === undefined ? {} : { exitCriterion }),
                 ...(switchKind === undefined ? {} : { switchKind }),
                 ...(switchReason === undefined ? {} : { switchReason }),
@@ -954,6 +963,7 @@ export function createWorkspaceTools(
                     ? null
                     : requiredString(args, "parentWorkspaceId");
               const goal = optionalString(args, "goal");
+              const goalKind = args.goalKind as UpdateWorkingContextInput["goalKind"];
               const exitCriterion = optionalString(args, "exitCriterion");
               const switchKind = optionalSwitchKind(args, "switchKind");
               const switchReason = optionalString(args, "switchReason");
@@ -1022,6 +1032,7 @@ export function createWorkspaceTools(
                 summary !== undefined ||
                 parentWorkspaceId !== undefined ||
                 goal !== undefined ||
+                goalKind !== undefined ||
                 exitCriterion !== undefined ||
                 switchKind !== undefined ||
                 switchReason !== undefined ||
@@ -1060,6 +1071,7 @@ export function createWorkspaceTools(
                   ? {}
                   : { parentWorkspaceId }),
                 ...(goal === undefined ? {} : { goal }),
+                ...(goalKind === undefined ? {} : { goalKind }),
                 ...(exitCriterion === undefined ? {} : { exitCriterion }),
                 ...(switchKind === undefined ? {} : { switchKind }),
                 ...(switchReason === undefined ? {} : { switchReason }),
