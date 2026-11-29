@@ -929,14 +929,38 @@ function resolveBlueprintDesignerReasoning(
   return { enabled: true, effort: "low" };
 }
 
+export function formatCompactInputParams(
+  schema: ContractDefinition["input"] | undefined,
+  maxFields = 7,
+): string | undefined {
+  if (schema === undefined || schema.type !== "object") return undefined;
+  const fieldNames = Object.keys(schema.fields);
+  if (fieldNames.length === 0) return "";
+  const optionalSet = new Set(schema.optional ?? []);
+  const required = fieldNames.filter((name) => !optionalSet.has(name));
+  const optional = fieldNames.filter((name) => optionalSet.has(name));
+  const ordered = [
+    ...required,
+    ...optional.map((name) => `${name}?`),
+  ];
+  if (ordered.length <= maxFields) {
+    return ordered.join(", ");
+  }
+  return `${ordered.slice(0, maxFields).join(", ")}, ...`;
+}
+
 export function formatBaseSkillCatalog(
   entries: ReadonlyArray<{
     readonly skillId: string;
     readonly description: string;
+    readonly params?: string;
   }>,
   maxItems = 120,
 ): string {
-  const byId = new Map<string, string>();
+  const byId = new Map<
+    string,
+    { readonly description: string; readonly params?: string }
+  >();
   for (const entry of entries) {
     const id = entry.skillId.trim();
     if (id.length === 0 || byId.has(id)) continue;
@@ -948,17 +972,21 @@ export function formatBaseSkillCatalog(
         : cleaned.length <= 96
           ? cleaned
           : `${cleaned.slice(0, 93).trimEnd()}...`;
-    byId.set(id, firstSentence);
+    byId.set(id, {
+      description: firstSentence,
+      ...(entry.params === undefined ? {} : { params: entry.params }),
+    });
   }
   const sorted = [...byId.entries()]
     .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
     .slice(0, Math.max(0, maxItems));
   if (sorted.length === 0) return "";
-  const lines = sorted.map(([id, desc]) =>
-    desc.length > 0 ? `- ${id}: ${desc}` : `- ${id}`,
-  );
+  const lines = sorted.map(([id, info]) => {
+    const head = info.params === undefined ? id : `${id}(${info.params})`;
+    return info.description.length > 0 ? `- ${head}: ${info.description}` : `- ${head}`;
+  });
   return [
-    "Base skills (call by skillId; capability__list/resource__read for schemas):",
+    "Base skills (call by skillId; capability__list/resource__read for nested schemas):",
     ...lines,
   ].join("\n");
 }
@@ -1349,9 +1377,14 @@ export async function createSessionRuntime(
   // shadow an active release) once at runtime startup so readable names stay
   // resolvable across restarts without pre-populating the bounded
   // active-handles signal.
+  const contractsByRef = new Map<string, ContractDefinition>();
+  for (const contract of input.contracts) {
+    contractsByRef.set(`${contract.ref.id}@${contract.ref.version}`, contract);
+  }
   const activeBaseCatalogEntries: {
     readonly skillId: string;
     readonly description: string;
+    readonly params?: string;
   }[] = [];
   {
     const openCandidates: {
@@ -1376,9 +1409,17 @@ export async function createSessionRuntime(
           activeSkillKeys.add(`${item.ref.namespace}/${item.ref.skillId}`);
           activeSkillRefsByIdentity.set(skillRefIdentityKey(item.ref), item.ref);
           if (isActiveBase) {
+            const contract =
+              item.inputContract === undefined
+                ? undefined
+                : contractsByRef.get(
+                    `${item.inputContract.id}@${item.inputContract.version}`,
+                  );
+            const params = formatCompactInputParams(contract?.input);
             activeBaseCatalogEntries.push({
               skillId: item.ref.skillId,
               description: item.description,
+              ...(params === undefined ? {} : { params }),
             });
           }
         } else if (item.candidate !== null) {

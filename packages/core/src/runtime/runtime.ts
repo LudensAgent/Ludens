@@ -513,6 +513,19 @@ interface ActiveRun {
   turnId: TurnId;
   runId: RunId;
   controller: AbortController;
+  preemptController: AbortController;
+  triggerUrgent: boolean;
+}
+
+function isUrgentRunTrigger(trigger: MindTrigger): boolean {
+  if (trigger.type === "user_input") {
+    return true;
+  }
+  if (trigger.type === "game_event" && isRecord(trigger.payload)) {
+    const urgency = trigger.payload.urgency;
+    return urgency === "high" || urgency === "critical";
+  }
+  return false;
 }
 
 interface WakeupRunInput {
@@ -4073,12 +4086,32 @@ export function createMindRuntimeInst(
     );
   };
 
+  const maybePreemptNonUrgentRun = (
+    sessionId: SessionId,
+    urgency: GameSignal["urgency"]
+  ): void => {
+    if (urgency !== "high" && urgency !== "critical") {
+      return;
+    }
+    if (
+      activeRun !== null &&
+      activeRun.sessionId === sessionId &&
+      !activeRun.triggerUrgent &&
+      !activeRun.preemptController.signal.aborted
+    ) {
+      activeRun.preemptController.abort("urgent_event_preempt");
+    }
+  };
+
   const ingressPublisher = {
     async publishSignal(signal: GameSignal) {
       // Sources are bound to the active Session; a foreign signal must not
       // enter the queue or create a Turn.
       requireComposition(signal.sessionId);
       const published = await events.publishSignal(signal);
+      if (published.accepted) {
+        maybePreemptNonUrgentRun(signal.sessionId, signal.urgency);
+      }
       if (published.accepted || published.duplicate) {
         await processSessionEvents(signal.sessionId);
       }
@@ -6419,11 +6452,14 @@ export function createMindRuntimeInst(
             once: true,
           });
         }
+        const preemptController = new AbortController();
         activeRun = {
           sessionId: input.sessionId,
           turnId: activeTurn.id,
           runId: activeRunRecord.id,
           controller,
+          preemptController,
+          triggerUrgent: isUrgentRunTrigger(activeTurn.trigger),
         };
         if (shuttingDown) {
           controller.abort("runtime shutdown");
@@ -6444,6 +6480,7 @@ export function createMindRuntimeInst(
               runId: activeRunRecord.id,
               reasoningMode: mode,
               budget,
+              preemptSignal: preemptController.signal,
             },
             controller.signal
           );
@@ -6567,9 +6604,15 @@ export function createMindRuntimeInst(
     }
     requireComposition(sessionId);
     if (event !== undefined) {
-      await events.publish(event);
+      const published = await events.publish(event);
+      if (published.accepted) {
+        maybePreemptNonUrgentRun(sessionId, event.urgency);
+      }
     } else if (signal !== undefined) {
-      await events.publishSignal(signal);
+      const published = await events.publishSignal(signal);
+      if (published.accepted) {
+        maybePreemptNonUrgentRun(sessionId, signal.urgency);
+      }
     }
     return processSessionEvents(sessionId);
   };

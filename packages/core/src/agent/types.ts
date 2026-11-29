@@ -45,6 +45,13 @@ export interface AgentRunInput {
 
   reasoningMode: ReasoningMode;
   budget: AgentRunBudget;
+
+  /**
+   * Optional preemption signal that aborts only an in-flight Model Call (never
+   * an active tool batch) so the runtime can yield a non-urgent Run and handle
+   * a newly arrived urgent event immediately.
+   */
+  preemptSignal?: AbortSignal;
 }
 
 export interface AgentRunResult {
