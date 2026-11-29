@@ -634,38 +634,51 @@ export function createFileExecutionJournal(
           { cause: error, details: { dataDir } }
         );
       }
-      const records: ExecutionControlRecord[] = [];
-      for (const name of names) {
+      const files = names.flatMap((name) => {
         const executionId = executionIdFromFileName(name);
-        if (executionId === null) {
-          continue;
-        }
-        try {
-          const raw = await readFile(join(dataDir, name), "utf8");
-          const envelope = JSON.parse(raw) as unknown;
-          if (
-            typeof envelope !== "object" ||
-            envelope === null ||
-            (envelope as { formatVersion?: unknown })
-              .formatVersion !== JOURNAL_FORMAT_VERSION
-          ) {
-            throw new Error("unsupported journal record format");
+        return executionId === null ? [] : [{ name, executionId }];
+      });
+      const records: ExecutionControlRecord[] = [];
+      const batchSize = 32;
+      for (let offset = 0; offset < files.length; offset += batchSize) {
+        const batch = files.slice(offset, offset + batchSize);
+        const results = await Promise.allSettled(
+          batch.map(async ({ name, executionId }) => {
+            try {
+              const raw = await readFile(join(dataDir, name), "utf8");
+              const envelope = JSON.parse(raw) as unknown;
+              if (
+                typeof envelope !== "object" ||
+                envelope === null ||
+                (envelope as { formatVersion?: unknown })
+                  .formatVersion !== JOURNAL_FORMAT_VERSION
+              ) {
+                throw new Error("unsupported journal record format");
+              }
+              const record = validateExecutionControlRecord(
+                (envelope as { record?: unknown }).record
+              );
+              if (record.executionId !== executionId) {
+                throw new Error(
+                  "journal record executionId does not match its file name"
+                );
+              }
+              return record;
+            } catch (error) {
+              throw new ExecutionError(
+                "journal_write_failed",
+                `journal record ${name} is unreadable`,
+                { cause: error, details: { file: name } }
+              );
+            }
+          })
+        );
+
+        for (const result of results) {
+          if (result.status === "rejected") {
+            throw result.reason;
           }
-          const record = validateExecutionControlRecord(
-            (envelope as { record?: unknown }).record
-          );
-          if (record.executionId !== executionId) {
-            throw new Error(
-              "journal record executionId does not match its file name"
-            );
-          }
-          records.push(record);
-        } catch (error) {
-          throw new ExecutionError(
-            "journal_write_failed",
-            `journal record ${name} is unreadable`,
-            { cause: error, details: { file: name } }
-          );
+          records.push(result.value);
         }
       }
       return records;
