@@ -600,6 +600,69 @@ test("spatial anchor previews label verified self-placement in filtered and fall
   }
 });
 
+test("spatial anchor summaries show cross-distance totals and bounded label counts", async () => {
+  const anchor = {
+    id: "station-1",
+    category: "station",
+    label: "survey_datum",
+    coordinates: [2, 64, 2],
+    observedAt: 10,
+  } as const;
+  const datumCount = { category: "station", label: "survey_datum", count: 1 } as const;
+  const markerCount = { category: "place", label: "survey_marker", count: 16 } as const;
+  const legacy = { anchors: [anchor], truncated: false, diagnostics: DIAGNOSTICS };
+  for (const [name, filter, result, expected] of [
+    ["filtered", "survey", { ...legacy, truncated: true, totalMatched: 17, labelCounts: [datumCount, markerCount] }, [
+      "remembered anchors (cross-distance, observed only, showing 1 of 17):",
+      "counts: survey_datum=1, survey_marker=16",
+    ]],
+    ["fallback with additional matches", "unknown_marker", {
+      ...legacy, truncated: true, totalMatched: 17, labelCounts: [datumCount, markerCount],
+    }, [
+      'no anchors matched "unknown_marker"; other remembered anchors (cross-distance, observed only, showing 1 of 17):',
+      "counts: survey_datum=1, survey_marker=16",
+    ]],
+    ["fallback showing all matches", "unknown_marker", { ...legacy, totalMatched: 1, labelCounts: [datumCount] }, [
+      'no anchors matched "unknown_marker"; other remembered anchors (cross-distance, observed only, 1):',
+      "counts: survey_datum=1",
+    ]],
+    ["legacy filtered", "survey", { ...legacy, truncated: true }, [
+      "remembered anchors (cross-distance, observed only, 1+):",
+    ]],
+    ["legacy fallback", "unknown_marker", legacy, [
+      'no anchors matched "unknown_marker"; other remembered anchors (cross-distance, observed only, 1):',
+    ]],
+    ["total without returned rows", "survey", { ...legacy, anchors: [], truncated: true, totalMatched: 17, labelCounts: [] }, [
+      "remembered anchors (cross-distance, observed only, showing 0 of 17):",
+    ]],
+    ["bounded labels without total", "survey", {
+      ...legacy,
+      truncated: true,
+      labelCounts: [
+        datumCount,
+        { ...markerCount, label: `survey_${"x".repeat(70)}`, count: 2 },
+        ...Array.from({ length: 7 }, (_, index) => ({ ...markerCount, label: `survey_${index}`, count: 1 })),
+      ],
+    }, [
+      "remembered anchors (cross-distance, observed only, 1+):",
+      `counts: survey_datum=1, survey_${"x".repeat(56)}…=2, survey_0=1, survey_1=1, survey_2=1, survey_3=1, survey_4=1, survey_5=1`,
+    ]],
+  ] as const) {
+    const searches: (string | undefined)[] = [];
+    const query = voxelFactsQuery([], {
+      async searchAnchors({ query: search }) {
+        searches.push(search);
+        return search === "unknown_marker"
+          ? { ...legacy, anchors: [], totalMatched: 0, labelCounts: [] }
+          : result;
+      },
+    });
+    const { lines } = await query(filter);
+    assert.deepEqual(lines.filter((line) => line.includes("remembered anchors") || line.startsWith("counts: ")), expected, name);
+    assert.deepEqual(searches, filter === "unknown_marker" ? [filter, undefined] : [filter], name);
+  }
+});
+
 test("spatial queries recognize named elevation slices and bound each requested range", async () => {
   const query = voxelFactsQuery([{ partitionId: "p0", coordinates: [-60, -44, 180], state: "empty" }]);
   for (const [text, levels] of [

@@ -532,6 +532,8 @@ test("anchor result parsing preserves reported origins and freezes copied facts"
   });
   assert.equal(result.truncated, true);
   assert.deepEqual(result.diagnostics, emptySpatialDiagnostics());
+  assert.equal(Object.hasOwn(result, "totalMatched"), false);
+  assert.equal(Object.hasOwn(result, "labelCounts"), false);
   assert.ok(Object.isFrozen(result));
   assert.ok(Object.isFrozen(result.anchors));
   assert.ok(Object.isFrozen(result.diagnostics.issues));
@@ -545,6 +547,27 @@ test("anchor result parsing preserves reported origins and freezes copied facts"
   }
 });
 
+test("anchor result parsing preserves optional match counts and their order", () => {
+  const result = { anchors: [], truncated: true, diagnostics: emptySpatialDiagnostics() };
+  const labelCounts = [
+    { category: "resource", label: "survey_tile", count: 12 },
+    { category: "place", label: "survey_marker", count: 5 },
+  ];
+  for (const [name, counts] of [
+    ["both counts", { totalMatched: 17, labelCounts }],
+    ["total only", { totalMatched: 0 }],
+    ["label counts only", { labelCounts }],
+    ["empty label counts", { labelCounts: [] }],
+  ] as const) {
+    assert.deepEqual(parseSpatialAnchorSearchResult({ ...result, ...counts }), { ...result, ...counts }, name);
+  }
+  const parsed = parseSpatialAnchorSearchResult({ ...result, labelCounts });
+  assert.notEqual(parsed.labelCounts, labelCounts);
+  assert.ok(Object.isFrozen(parsed.labelCounts));
+  assert.notEqual(parsed.labelCounts?.[0], labelCounts[0]);
+  assert.ok(Object.isFrozen(parsed.labelCounts?.[0]));
+});
+
 test("anchor parsers report malformed provider fields with their paths", () => {
   const anchor = {
     id: "station-1",
@@ -554,6 +577,7 @@ test("anchor parsers report malformed provider fields with their paths", () => {
     observedAt: 0,
   };
   const result = { anchors: [anchor], truncated: false, diagnostics: emptySpatialDiagnostics() };
+  const count = { category: "station", label: "survey_datum", count: 1 };
   for (const [overrides, field] of [
     [{ id: "" }, "id"],
     [{ category: "unknown" }, "category"],
@@ -577,21 +601,38 @@ test("anchor parsers report malformed provider fields with their paths", () => {
       `${field} = ${Object.values(overrides)[0]}`,
     );
   }
-  for (const [field, input] of [
-    ["result", null],
-    ["result.anchors", { ...result, anchors: null }],
-    ["result.anchors[0].origin", { ...result, anchors: [{ ...anchor, origin: "inferred" }] }],
-    ["result.truncated", { ...result, truncated: undefined }],
-    ["result.diagnostics.truncated", { ...result, diagnostics: { ...result.diagnostics, truncated: "no" } }],
-    ["result.unexpected", { ...result, unexpected: true }],
+  assert.throws(() => parseSpatialAnchorSearchResult(null), {
+    code: "provider_degraded",
+    details: { kind: "provider_invalid_result", field: "result" },
+  });
+  for (const [name, field, overrides] of [
+    ["missing anchors", "anchors", { anchors: null }],
+    ["invalid origin", "anchors[0].origin", { anchors: [{ ...anchor, origin: "inferred" }] }],
+    ["missing truncated flag", "truncated", { truncated: undefined }],
+    ["invalid diagnostics", "diagnostics.truncated", { diagnostics: { ...result.diagnostics, truncated: "no" } }],
+    ["unknown result key", "unexpected", { unexpected: true }],
+    ["negative total", "totalMatched", { totalMatched: -1 }],
+    ["fractional total", "totalMatched", { totalMatched: 1.5 }],
+    ["unsafe total", "totalMatched", { totalMatched: Number.MAX_SAFE_INTEGER + 1 }],
+    ["total smaller than returned rows", "totalMatched", { totalMatched: 0 }],
+    ["non-array counts", "labelCounts", { labelCounts: count }],
+    ["too many counts", "labelCounts", { labelCounts: Array.from({ length: 65 }, () => count) }],
+    ["non-object item", "labelCounts[0]", { labelCounts: [null] }],
+    ["unknown item key", "labelCounts[0].unexpected", { labelCounts: [{ ...count, unexpected: true }] }],
+    ["unknown category", "labelCounts[0].category", { labelCounts: [{ ...count, category: "unknown" }] }],
+    ["empty label", "labelCounts[0].label", { labelCounts: [{ ...count, label: "" }] }],
+    ["zero count", "labelCounts[0].count", { labelCounts: [{ ...count, count: 0 }] }],
+    ["negative count", "labelCounts[0].count", { labelCounts: [{ ...count, count: -1 }] }],
+    ["fractional count", "labelCounts[0].count", { labelCounts: [{ ...count, count: 1.5 }] }],
+    ["unsafe count", "labelCounts[0].count", { labelCounts: [{ ...count, count: Number.MAX_SAFE_INTEGER + 1 }] }],
   ] as const) {
     assert.throws(
-      () => parseSpatialAnchorSearchResult(input),
+      () => parseSpatialAnchorSearchResult({ ...result, ...overrides }),
       {
         code: "provider_degraded",
-        details: { kind: "provider_invalid_result", field },
+        details: { kind: "provider_invalid_result", field: `result.${field}` },
       },
-      field,
+      name,
     );
   }
 });

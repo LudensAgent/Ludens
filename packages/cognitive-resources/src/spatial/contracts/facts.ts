@@ -498,6 +498,14 @@ export const SPATIAL_ANCHOR_FACT_KEYS = [
   "note",
 ] as const;
 
+export interface SpatialAnchorCount {
+  readonly category: SpatialAnchorCategory;
+  readonly label: string;
+  readonly count: number;
+}
+
+export const SPATIAL_ANCHOR_COUNT_KEYS = ["category", "label", "count"] as const;
+
 export interface SpatialAnchorSearchQuery {
   readonly scope: SpatialScope;
   /** Optional lexical filter matched against anchor labels or categories. */
@@ -513,12 +521,18 @@ export interface SpatialAnchorSearchQuery {
 export interface SpatialAnchorSearchResult {
   readonly anchors: readonly SpatialAnchorFact[];
   readonly truncated: boolean;
+  /** Observed anchors matching the search before applying the row limit. */
+  readonly totalMatched?: number;
+  /** Up to 64 category and label counts over matches before the row limit. */
+  readonly labelCounts?: readonly SpatialAnchorCount[];
   readonly diagnostics: ResourceDiagnostics;
 }
 
 export const SPATIAL_ANCHOR_SEARCH_RESULT_KEYS = [
   "anchors",
   "truncated",
+  "totalMatched",
+  "labelCounts",
   "diagnostics",
 ] as const;
 
