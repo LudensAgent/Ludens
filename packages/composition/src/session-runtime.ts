@@ -26,6 +26,7 @@ import type {
 import type { SessionGrantConfig } from "@ludens/composition/grants";
 import { createSessionGrantAuthority } from "@ludens/composition/grants";
 import { createToolAccessPolicy } from "@ludens/composition/access-policy";
+import { ACTION_THOUGHT_TOOL_NAMES } from "@ludens/composition/action-thought";
 import type { CognitionSpatialOptions } from "@ludens/composition/cognition";
 import { createCognitionLayer } from "@ludens/composition/cognition";
 import {
@@ -547,6 +548,9 @@ const BOUNDED_BUDGET_STOP_REASONS = new Set([
 ]);
 const AMBIGUOUS_SKILL_KEY = Symbol("ambiguous_skill_key");
 const MAX_TRACKED_EXECUTIONS = 64;
+const MAX_RECENT_SUBSTANTIVE_RUNS = 3;
+const RUN_HANDOFF_NOTE_CHARS = 140;
+const RUN_HANDOFF_SIGNAL_CHARS = 650;
 // The execution tool renders the first 500 characters of the snapshot summary.
 const TRIAL_SUMMARY_CHARS = 500;
 
@@ -714,6 +718,17 @@ function describeTriggerForHandoff(trigger: {
     default:
       return trigger.type;
   }
+}
+
+function truncateHandoffText(text: string, maxChars: number): string {
+  return text.length <= maxChars
+    ? text
+    : `${text.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd()}…`;
+}
+
+function normalizeHandoffNote(content: string | undefined): string | undefined {
+  const note = content?.replace(/\s+/g, " ").trim();
+  return note ? truncateHandoffText(note, RUN_HANDOFF_NOTE_CHARS) : undefined;
 }
 
 export interface ExecutionRepetitionSample {
@@ -1542,22 +1557,51 @@ export async function createSessionRuntime(
     status: string;
     reason?: string;
   }
+  interface RunHandoff {
+    readonly trigger: string;
+    readonly status: string;
+    readonly actions: readonly RunActionSample[];
+    readonly endedAt: number;
+    readonly agentNote?: string;
+  }
   let activeRunTrace:
-    | {
-        runId: string;
-        readonly trigger: string;
-        readonly actions: RunActionSample[];
-      }
-    | undefined;
-  let lastRunHandoff:
     | {
         readonly runId: string;
         readonly trigger: string;
-        readonly status: string;
-        readonly actions: readonly RunActionSample[];
-        readonly endedAt: number;
+        readonly actions: RunActionSample[];
+        lastSkillThought?: string;
       }
     | undefined;
+  let lastRunHandoff: RunHandoff | undefined;
+  const recentSubstantiveRuns: RunHandoff[] = [];
+  const formatRunHandoff = (run: RunHandoff, maxChars = Infinity): string => {
+    const trigger = truncateHandoffText(run.trigger, Math.floor(maxChars / 3));
+    const head = `trigger=${trigger}; outcome=${run.status}; skillActions=`;
+    const actions =
+      run.actions.map((item) =>
+        `${item.skillId}${item.targetKey === undefined ? "" : `@${item.targetKey}`}->${item.status}${item.reason === undefined ? "" : `:${item.reason}`}`
+      ).join(", ") || "none";
+    const available = maxChars - head.length;
+    if (run.agentNote === undefined) return head + truncateHandoffText(actions, available);
+    const note = JSON.stringify(run.agentNote).slice(1, -1);
+    const noteOverhead = '; note=""'.length;
+    const noteBudget = Math.max(Math.floor(available / 3), available - actions.length - noteOverhead);
+    const boundedNote = truncateHandoffText(note, noteBudget);
+    return `${head}${truncateHandoffText(actions, available - boundedNote.length - noteOverhead)}; note="${boundedNote}"`;
+  };
+  const captureSkillThought = (tool: RegisteredTool): RegisteredTool => {
+    if (!ACTION_THOUGHT_TOOL_NAMES.has(tool.name)) return tool;
+    return {
+      ...tool,
+      handler(args, context) {
+        if (activeRunTrace?.runId === context.runId && typeof args.thought === "string") {
+          const thought = normalizeHandoffNote(args.thought);
+          if (thought !== undefined) activeRunTrace.lastSkillThought = thought;
+        }
+        return tool.handler(args, context);
+      },
+    };
+  };
   const beginRunHandoffTrace = (
     runId: string,
     trigger: {
@@ -1591,16 +1635,26 @@ export async function createSessionRuntime(
       readonly reason?: unknown;
       readonly event?: unknown;
       readonly externalExecutionId?: unknown;
-    }
+    },
+    content?: string
   ): void => {
     const matched = activeRunTrace?.runId === runId ? activeRunTrace : undefined;
-    lastRunHandoff = {
-      runId,
+    const agentNote = normalizeHandoffNote(content) ?? matched?.lastSkillThought;
+    const handoff = {
       trigger: matched?.trigger ?? describeTriggerForHandoff(fallbackTrigger),
       status,
       actions: (matched?.actions ?? []).slice(-3).map((item) => ({ ...item })),
       endedAt,
+      ...(agentNote === undefined ? {} : { agentNote }),
     };
+    lastRunHandoff = handoff;
+    if (handoff.actions.length > 0 || handoff.agentNote !== undefined) {
+      // Keep the same handoff in both views so late outcomes update the originating run.
+      recentSubstantiveRuns.unshift(handoff);
+      if (recentSubstantiveRuns.length > MAX_RECENT_SUBSTANTIVE_RUNS) {
+        recentSubstantiveRuns.pop();
+      }
+    }
     if (matched !== undefined) {
       activeRunTrace = undefined;
     }
@@ -1660,6 +1714,9 @@ export async function createSessionRuntime(
     };
     updateActionList(activeRunTrace?.actions);
     updateActionList(lastRunHandoff?.actions);
+    for (const run of recentSubstantiveRuns) {
+      if (run !== lastRunHandoff) updateActionList(run.actions);
+    }
     const meta = activeExecMeta.get(executionId);
     if (meta === undefined) return;
     activeExecMeta.delete(executionId);
@@ -2226,7 +2283,7 @@ export async function createSessionRuntime(
               },
             };
           }
-          return tool;
+          return captureSkillThought(tool);
         });
   let activeHandles: Pick<ToolHandleStore, "resolveSkillRef"> | undefined;
   const candidateReminders: ContextSignal[] = [];
@@ -2338,19 +2395,24 @@ export async function createSessionRuntime(
           });
         }
         if (lastRunHandoff !== undefined) {
-          const actionsSummary =
-            lastRunHandoff.actions.length === 0
-              ? "none"
-              : lastRunHandoff.actions
-                  .map(
-                    (item) =>
-                      `${item.skillId}${item.targetKey === undefined ? "" : `@${item.targetKey}`}->${item.status}${item.reason === undefined ? "" : `:${item.reason}`}`
-                  )
-                  .join(", ");
+          const previous = recentSubstantiveRuns
+            .filter((run) => run !== lastRunHandoff)
+            .slice(0, MAX_RECENT_SUBSTANTIVE_RUNS - 1);
+          const prefix = "Previous Run handoff (factual continuity only — not a mandatory goal): ";
+          const priorHeading = "\nPrior substantive run(s):";
+          const runs = [lastRunHandoff, ...previous];
+          const render = ([latest, ...prior]: string[]) =>
+            prefix + latest + (prior.length > 0 ? priorHeading + prior.map((line) => `\n- ${line}`).join("") : "");
+          let summary = render(runs.map((run) => formatRunHandoff(run)));
+          if (summary.length > RUN_HANDOFF_SIGNAL_CHARS) {
+            const headingChars = previous.length === 0 ? 0 : priorHeading.length + previous.length * 3;
+            const lineBudget = Math.floor((RUN_HANDOFF_SIGNAL_CHARS - prefix.length - headingChars) / runs.length);
+            summary = render(runs.map((run) => formatRunHandoff(run, lineBudget)));
+          }
           out.push({
             id: "session.last-run-handoff",
             kind: "observation" as const,
-            summary: `Previous Run handoff (factual continuity only — not a mandatory goal): trigger=${lastRunHandoff.trigger}; outcome=${lastRunHandoff.status}; skillActions=${actionsSummary}`,
+            summary,
             source: "runtime",
             createdAt: lastRunHandoff.endedAt,
           });
@@ -2579,7 +2641,8 @@ export async function createSessionRuntime(
           observation.result?.status ??
             (observation.error !== undefined ? "failed" : "completed"),
           clock(),
-          observation.trigger
+          observation.trigger,
+          observation.result?.finalMessage?.content
         );
         await input.onWakeupRunCompleted?.(observation.runId);
         observer.push({
@@ -2656,7 +2719,7 @@ export async function createSessionRuntime(
           },
           handles: { ...activeHandles, projectSkillRef: handles.projectSkillRef },
           clock,
-        });
+        }).map(captureSkillThought);
         return input.skillMetrics === undefined
           ? rawTools
           : input.skillMetrics.wrapTools(rawTools, resolveMetricSkill);
@@ -3218,7 +3281,8 @@ export async function createSessionRuntime(
             result.runId,
             result.status,
             clock(),
-            runInput.trigger
+            runInput.trigger,
+            result.finalMessage?.content
           );
           return result;
         } catch (error) {

@@ -10,6 +10,7 @@ import {
   createAdapterModuleValidator,
   type GameAdapterHost,
 } from "@ludens/composition/adapter-module";
+import { createContinuationQueue, createQueueNextTool } from "@ludens/composition/continuation";
 import { createLeaseManager } from "@ludens/composition/lease";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
 import {
@@ -131,6 +132,12 @@ function modelProvider(firstToolCall?: ToolCall): ModelProvider {
       };
     },
   };
+}
+
+function readRenderedHandoff(context: string | undefined): string | undefined {
+  return context?.match(
+    /\[signal:session\.last-run-handoff\][^\n]*\nSignal \[observation, runtime\]: ([\s\S]*?)(?=\n\n|\n<\/runtime_context>|$)/
+  )?.[1];
 }
 
 async function withRuntime(
@@ -3039,6 +3046,7 @@ describe("createSessionRuntime", () => {
                   arguments: {
                     skill: "grid.move_step",
                     inputs: { target: "east" },
+                    thought: "Thought from the tool call.",
                   },
                 },
               ],
@@ -3070,6 +3078,7 @@ describe("createSessionRuntime", () => {
         ...input,
         stores: { ...input.stores, l4: wrappedL4 },
         host: hostWithDynamicObs,
+        includeThoughtArgument: true,
         model,
         shortActionWaitMs: 500,
       });
@@ -3096,13 +3105,208 @@ describe("createSessionRuntime", () => {
         const run2Call1Text = seenRequests.at(-1)?.messages.map((m) => m.content ?? "").join("\n") ?? "";
         assert.match(
           run2Call1Text,
-          /\[signal:session\.last-run-handoff\][\s\S]*trigger=user_input; outcome=completed; skillActions=grid\.move_step@east->completed/
+          /\[signal:session\.last-run-handoff\][\s\S]*trigger=user_input; outcome=completed; skillActions=grid\.move_step@east->completed; note="ok"/
         );
+        assert.doesNotMatch(run2Call1Text, /note="Thought from the tool call\."/);
         assert.doesNotMatch(
           run2Call1Text,
           /gridworld:entities.*cleared/,
           "normalized observation slot must update in-place across Runs without leaving cleared tombstones"
         );
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
+  it("carries late skill outcomes and visible notes across an empty scheduled run", async (t) => {
+    for (const [status, summary, expectedAction, queueThought, expectedNote] of [
+      ["failed", "blocked: cannot step into wall", "grid.move_step@east->failed:blocked", undefined, "Go east, then check the relay."],
+      ["completed", "Moved east.", "grid.move_step@east->completed", "  Next, check\tthe relay. ", "Next, check the relay."],
+    ] as const) {
+      await t.test(status, async () => withRuntime(async (input) => {
+        const skill = await registerMoveStep(input.stores);
+        const workspaceStore = createWorkingContextStore({
+          persistence: createInMemoryWorkingContextPersistence(),
+          clock: () => 1_000,
+        });
+        const events = new EventEmitter<{ lifecycle: [SkillExecutionLifecycleEvent]; wakeup: [] }>();
+        const contexts: string[] = [];
+        let executionId: string | undefined;
+        const queue = createContinuationQueue();
+        const queueTool = createQueueNextTool({
+          queue,
+          sessionKey: "handoff-fixture",
+          resolveHandle: () => skill,
+          validateSkill: async () => ({ ok: true }),
+          currentScopeEpoch: () => "current",
+          hasActiveExecution: async () => executionId !== undefined,
+          includeThoughtArgument: true,
+        });
+        const actionCalls: ToolCall[] = [{
+          id: "step",
+          name: "skill__execute",
+          arguments: { skill: "grid.move_step", inputs: { target: "east" }, thought: "  Go east,\n then check the relay.  " },
+        }];
+        if (queueThought !== undefined) {
+          actionCalls.push(
+            { id: "stage", name: queueTool.name, arguments: { skill: "grid.move_step", inputs: { target: "north" }, thought: queueThought } },
+            { id: "read", name: queueTool.name, arguments: { operation: "read", thought: "  " } },
+          );
+        }
+        const handle = await createSessionRuntime({
+          ...input,
+          profiles: {
+            ...input.profiles,
+            fast: {
+              ...input.profiles.fast,
+              context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+            },
+          },
+          additionalTools: [queueTool],
+          additionalResidentToolNames: [queueTool.name],
+          includeThoughtArgument: true,
+          shortActionWaitMs: 0,
+          contextState: { enabled: true, workspace: { store: workspaceStore } },
+          stores: {
+            ...input.stores,
+            l4: {
+              ...input.stores.l4,
+              subscribe(listener) {
+                events.on("lifecycle", listener);
+                return () => events.off("lifecycle", listener);
+              },
+              async start(request) {
+                executionId = request.executionId;
+                return { kind: "accepted", executionId, status: "running", summary: "Step started." };
+              },
+            },
+          },
+          model: {
+            id: "handoff-model",
+            async generate(request) {
+              const context = request.messages.map((message) => message.content ?? "").join("\n");
+              contexts.push(context);
+              const metadata = { providerId: "fake", model: request.model };
+              if (contexts.length === 1) {
+                return {
+                  finishReason: "tool_calls",
+                  content: "",
+                  reasoningContent: "Private plan from the action run.",
+                  toolCalls: actionCalls,
+                  metadata,
+                };
+              }
+              return {
+                finishReason: "stop",
+                content: contexts.length === 3 ? "  Recheck\t the east relay.  " : " \n ",
+                reasoningContent: "Private plan from the check-in.",
+                metadata,
+              };
+            },
+          },
+        });
+        try {
+          await workspaceStore.create({ sessionId: handle.sessionId, goal: "Survey the north route", horizon: "stage" });
+          const workspace = await workspaceStore.getActive(handle.sessionId);
+          assert.ok(workspace);
+          const started = await handle.runtime.run({ trigger: { type: "user_input", content: "Check the route." } });
+          assert.equal(started.endReason, "external_handoff");
+          if (queueThought !== undefined) {
+            const transcript = await input.stores.sessionStorage.read((stores) => stores.transcript.read(handle.sessionId));
+            assert.equal(queue.peek("handoff-fixture")?.skill.skillId, "grid.move_step", JSON.stringify(
+              transcript.filter(({ message }) => message.role === "tool").map(({ message }) => message.content)
+            ));
+          }
+          assert.ok(executionId);
+          const bystander = await handle.runtime.run({ trigger: { type: "scheduled", reason: "pre_plan" } });
+          assert.equal(bystander.toolCallCount, 0);
+          const stop = handle.observer.subscribe((event) => {
+            if (event.kind === "wakeup_run_finished") events.emit("wakeup");
+          });
+          const finished = once(events, "wakeup", { signal: AbortSignal.timeout(5_000) });
+          events.emit("lifecycle", {
+            eventId: "step-ended", executionId, revision: 2, occurredAt: 1_001,
+            type: status, status, summary, resultRefs: ["test:report"],
+          });
+          await finished;
+          stop();
+          const handoff = readRenderedHandoff(contexts[2]);
+          assert.equal(handoff, [
+            "Previous Run handoff (factual continuity only — not a mandatory goal): trigger=scheduled:pre_plan; outcome=completed; skillActions=none",
+            "Prior substantive run(s):",
+            `- trigger=user_input; outcome=completed; skillActions=${expectedAction}; note="${expectedNote}"`,
+          ].join("\n"));
+          assert.match(contexts[2] ?? "", /Active focus \(authoritative goal,[\s\S]*Goal: Survey the north route/);
+          await handle.runtime.run({ trigger: { type: "user_input", content: "Check status." } });
+          const afterWakeup = readRenderedHandoff(contexts[3]);
+          assert.equal(afterWakeup, [
+            `Previous Run handoff (factual continuity only — not a mandatory goal): trigger=game_event:execution_${status}; outcome=completed; skillActions=none; note="Recheck the east relay."`,
+            "Prior substantive run(s):",
+            `- trigger=user_input; outcome=completed; skillActions=${expectedAction}; note="${expectedNote}"`,
+          ].join("\n"));
+          assert.doesNotMatch([handoff, afterWakeup].join("\n"), /Private plan/);
+          assert.deepEqual(await workspaceStore.getActive(handle.sessionId), workspace);
+        } finally {
+          await handle.close();
+        }
+      }));
+    }
+  });
+
+  it("keeps the handoff to the latest three substantive runs and bounds long notes", async () => {
+    await withRuntime(async (input) => {
+      const steps = [
+        ["first", "First intent.", [], []],
+        ["second", "Second intent.", ["first"], []],
+        ["third", "Third intent.", ["second", "first"], []],
+        ["fourth", "Fourth intent.", ["third", "second"], ["first"]],
+        ["fifth", "Fifth intent.", ["fourth", "third"], ["second", "first"]],
+        ["idle_heartbeat", "", ["fifth", "fourth"], ["third", "second", "first"]],
+      ] as const;
+      const contexts: string[] = [];
+      const handle = await createSessionRuntime({
+        ...input,
+        model: {
+          id: "handoff-model",
+          async generate(request) {
+            const content = steps[contexts.length]?.[1] ?? "";
+            contexts.push(request.messages.map((message) => message.content ?? "").join("\n"));
+            return {
+              finishReason: "stop",
+              content: content ? `${content} ${"surplus detail ".repeat(20)}` : "",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      try {
+        for (const [reason, content] of steps) {
+          await handle.runtime.run({
+            trigger: { type: "scheduled", reason: content ? `${reason}-${"long-trigger-".repeat(5)}` : reason },
+          });
+        }
+        await handle.runtime.run({ trigger: { type: "user_input", content: "Check continuity." } });
+        for (const [index, [reason, content, priorRuns, excludedRuns]] of steps.entries()) {
+          const handoff = readRenderedHandoff(contexts[index + 1]);
+          assert.ok(handoff, reason);
+          assert.ok(handoff.length <= 650, reason);
+          const [latest, ...rest] = handoff.split("\n");
+          assert.ok(latest?.includes(`trigger=scheduled:${reason}`), handoff);
+          if (content) {
+            const note = latest.match(/; note="([^"]+)"/)?.[1];
+            assert.ok(note && note.startsWith(content), handoff);
+            assert.ok(note.length <= 140 && note.endsWith("…"), note);
+          }
+          const prior = rest.flatMap((line) => {
+            const trigger = /^- trigger=scheduled:(\w+)/.exec(line)?.[1];
+            return trigger === undefined ? [] : [trigger];
+          });
+          assert.deepEqual(prior, priorRuns, reason);
+          for (const excluded of excludedRuns) {
+            assert.ok(!handoff.includes(`trigger=scheduled:${excluded}`), handoff);
+          }
+        }
       } finally {
         await handle.close();
       }
