@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 
 import { createFileWakeupDeliveryStore } from "@ludens/core/events/file-wakeup-delivery-store.ts";
@@ -17,6 +17,8 @@ import {
   createMindRuntimeInst,
 } from "@ludens/core/runtime/index.ts";
 import type { MindRuntimeInstOptions } from "@ludens/core/runtime/types.ts";
+import { createFileSessionStorage } from "@ludens/core/session/file-storage.ts";
+import { nodeFileOps } from "@ludens/core/session/session-io.ts";
 import { createSessionManager } from "@ludens/core/session/session-manager.ts";
 import {
   createFakeProvider,
@@ -69,6 +71,122 @@ function record(
     ...overrides,
   };
 }
+
+test("restore uses one bulk read per index for delivered, accepted, and created wakeups", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-delivery-"));
+  const reads = new Map<string, number>();
+  let failRunRead = false;
+  const storage = createFileSessionStorage({
+    dataDir,
+    fileOps: {
+      ...nodeFileOps,
+      readFile(path, encoding) {
+        const file = basename(path);
+        reads.set(file, (reads.get(file) ?? 0) + 1);
+        if (failRunRead && file === "runs.jsonl") {
+          return Promise.reject(new Error("runs unavailable"));
+        }
+        return nodeFileOps.readFile(path, encoding);
+      },
+    },
+  });
+  const store = createInMemoryWakeupDeliveryStore();
+  const harness = await createRuntimeHarness(createFakeProvider([]), profiles, {
+    events: { wakeupDelivery: store },
+  });
+  const runtime = createMindRuntimeInst({ ...harness.options, storage });
+  t.after(async () => {
+    await runtime.shutdown();
+    await storage.close();
+    await harness.cleanup();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await storage.init();
+  const session = await runtime.createSession({ worldSessionId: "world_bulk" });
+
+  reads.clear();
+  const emptyRestore = await runtime.restoreSession(session.id);
+  assert.equal(emptyRestore.wakeupRecovery?.checked, 0);
+  assert.equal(reads.get("turns.jsonl"), undefined);
+  assert.equal(reads.get("runs.jsonl"), undefined);
+
+  const side = createSessionManager({
+    storage,
+    clock: createClock(),
+    generateId: createIds(),
+  });
+  await side.restore(session.id);
+  const stages = ["delivered", "run_accepted", "turn_created"] as const;
+  const stagesToSeed = Array.from(
+    { length: 12 },
+    (_, index) => stages[index % stages.length]
+  );
+  const expectedRuns = new Map<string, string>();
+  for (const [index, stage] of stagesToSeed.entries()) {
+    const eventId = `evt_bulk_${index}`;
+    const turn = await side.createTurn(session.id, {
+      type: "game_event",
+      event: "entity_spotted",
+      payload: { eventIds: [eventId] },
+    });
+    const run = await side.createRun(session.id, turn.id, "fast");
+    await side.updateRunStatus(session.id, run.id, "interrupted");
+    if (stage === "turn_created") {
+      const laterRun = await side.createRun(session.id, turn.id, "fast");
+      await side.updateRunStatus(session.id, laterRun.id, "interrupted");
+    }
+    const key = createWakeupDeliveryKey(session.id, eventId);
+    await store.save(
+      key,
+      record(key, session.id, {
+        stage,
+        eventId,
+        turnId: turn.id,
+        ...(stage === "turn_created" ? {} : { runId: run.id }),
+      })
+    );
+    expectedRuns.set(key, run.id);
+  }
+
+  reads.clear();
+  const restored = await runtime.restoreSession(session.id);
+  assert.deepEqual(restored.wakeupRecovery, {
+    checked: 12,
+    delivered: 12,
+    pending: 0,
+    failed: 0,
+    updated: 8,
+    issues: [],
+  });
+  for (const [key, runId] of expectedRuns) {
+    const delivery = await store.find(key);
+    assert.equal(delivery?.stage, "delivered", key);
+    assert.equal(delivery?.runId, runId, key);
+  }
+  assert.equal(reads.get("turns.jsonl"), 1);
+  assert.equal(reads.get("runs.jsonl"), 1);
+
+  const createdKey = createWakeupDeliveryKey(session.id, "evt_bulk_2");
+  const created = await store.find(createdKey);
+  assert.ok(created);
+  await store.save(createdKey, { ...created, stage: "turn_created" });
+  const referenceFreeKey = createWakeupDeliveryKey(session.id, "evt_bulk_no_refs");
+  await store.save(
+    referenceFreeKey,
+    record(referenceFreeKey, session.id, { stage: "delivered" })
+  );
+  failRunRead = true;
+  reads.clear();
+  const withReadFailure = await runtime.restoreSession(session.id);
+  assert.equal(withReadFailure.wakeupRecovery?.delivered, 1);
+  assert.equal(withReadFailure.wakeupRecovery?.issues.length, 12);
+  assert.ok(
+    withReadFailure.wakeupRecovery?.issues.every(
+      ({ code, blocking }) => code === "inspection_failed" && blocking
+    )
+  );
+  assert.equal(reads.get("runs.jsonl"), 1);
+});
 
 test("a restart reconciles delivered wakeups without a duplicate Run", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-delivery-"));
