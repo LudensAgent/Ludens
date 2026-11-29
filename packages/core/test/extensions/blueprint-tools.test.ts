@@ -223,6 +223,61 @@ describe("blueprint__plan", () => {
     }
   });
 
+  it("preserves fixtures through clearance reconciliation, cleanup, and completion", async (t) => {
+    const fixtures = ["container", "bed", "heater"];
+    const cells = [0, 1, 2, 3].map((x) => ({ x, y: 0, z: 0, expect: "empty" }));
+    const clearance = cells[3]!;
+    const blueprintId = "furnished-clearance";
+    for (const [label, actual, empty, obstruction] of [
+      ["scaffolding left in place", "pillar", false, "pillar"],
+      ["redacted occupied cell", null, false, "unknown"],
+      ["scaffolding removed", null, true, undefined],
+    ] as const) {
+      await t.test(label, async () => {
+        const store = createInMemorySpatialBlueprintStore();
+        const [tool] = createBlueprintTools({ store, toleratedEmptyLabels: fixtures });
+        assert.ok(tool);
+        const observed = [
+          ...fixtures.map((actual, index) => ({ ...cells[index]!, actual, empty: false, status: "observed" })),
+          { ...clearance, actual, empty, status: "observed" },
+        ];
+        const matched = obstruction === undefined ? 4 : 3;
+        const misplaced = obstruction === undefined ? [] : [
+          { ...clearance, actual: obstruction, reason: "occupied_required_empty" },
+        ];
+        const callPlan = (operation: string, args = {}) =>
+          tool.handler({ operation, blueprintId, observed, ...args }, CTX);
+
+        const defined = parseBody(await callPlan("define", {
+          title: "Furnished clearance", cells,
+          route: { phases: [{ phaseId: "cleanup", title: "Cleanup", cells }] },
+        }));
+        assert.partialDeepStrictEqual(defined, { reconciliation: { counts: { matched } } });
+        const reconciled = parseBody<ReturnType<typeof reconcileBlueprintData>>(await callPlan("reconcile"));
+        assert.deepEqual(reconciled.counts, { total: 4, matched, missing: 0, misplaced: misplaced.length, unobserved: 0 });
+        assert.deepEqual(reconciled.misplaced, misplaced);
+        assert.deepEqual((await store.get(blueprintId))?.progress?.observedCellStatuses, {
+          "0,0,0": "matched", "1,0,0": "matched", "2,0,0": "matched",
+          "3,0,0": obstruction === undefined ? "matched" : "misplaced",
+        });
+
+        const planned = parseBody<{ phaseComplete: boolean; batch: unknown[] }>(
+          await callPlan("next_batch", { phaseId: "cleanup" }),
+        );
+        assert.equal(planned.phaseComplete, misplaced.length === 0);
+        assert.deepEqual(planned.batch, obstruction === undefined ? [] : [
+          { ...clearance, actual: obstruction, action: "clear" },
+        ]);
+        const completed = parseBody(await callPlan("complete"));
+        assert.partialDeepStrictEqual(completed, {
+          blueprint: { status: "completed" },
+          completionBaseline: { toleratedOccupiedEmptyCount: misplaced.length },
+          reconciliation: { counts: reconciled.counts, misplaced },
+        });
+      });
+    }
+  });
+
   it("uses observed occupancy with redacted material only to identify blocked openings", async () => {
     const { tool } = toolWithClock();
     const blueprintId = "redacted";
@@ -238,6 +293,61 @@ describe("blueprint__plan", () => {
     assert.deepEqual(body.unobserved, [{ ...cells[1], status: "observed" }]);
     const missingRoute = await tool.handler({ operation: "reconcile", blueprintId, phaseId: "p1" }, CTX);
     assert.equal(missingRoute.metadata?.errorCode, "no_route");
+  });
+
+  it("keeps tolerated fixtures solid for support, material matching, and integrity audits", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const [tool] = createBlueprintTools({ store, toleratedEmptyLabels: ["container"] });
+    assert.ok(tool);
+    const blueprintId = "fixture-and-wall";
+    const container = { x: 0, y: 0, z: 0, expect: "container" };
+    const clearance = { x: 2, y: 0, z: 0, expect: "empty" };
+    const wall = { x: 2, y: 1, z: 0, expect: "wall" };
+    const fixture = { actual: "container", empty: false, status: "observed" };
+    const intact = [{ ...container, ...fixture }, { ...clearance, ...fixture }];
+    parseBody(await tool.handler({
+      operation: "define", blueprintId, title: "Fixture and wall", cells: [container, clearance, wall],
+    }, CTX));
+
+    for (const [actual, matched, missing, misplaced] of [
+      ["container", 2, [], [{ ...wall, actual: "container", reason: "wrong_material" }]],
+      ["empty", 2, [{
+        ...wall, actual: "empty", buildWave: 1, observedSupports: [{ support: { x: 2, y: 0, z: 0 }, face: "up" }],
+      }], []],
+      ["wall", 3, [], []],
+    ] as const) {
+      const result = parseBody<ReturnType<typeof reconcileBlueprintData>>(await tool.handler({
+        operation: "reconcile", blueprintId, observed: [...intact, { ...wall, actual }],
+      }, CTX));
+      assert.equal(result.counts.matched, matched, actual);
+      assert.deepEqual(result.missing, missing, actual);
+      assert.deepEqual(result.misplaced, misplaced, actual);
+    }
+
+    const intactWall = { ...wall, actual: "wall", empty: false, status: "observed" };
+    parseBody(await tool.handler({
+      operation: "complete", blueprintId, observed: [...intact, intactWall],
+    }, CTX));
+    const completed = await store.get(blueprintId);
+    assert.ok(completed);
+    assert.deepEqual(completed.progress?.completionBaseline?.intactSolidKeys, ["0,0,0", "2,1,0"]);
+    const damage = [{ ...container, actual: null, empty: true, status: "observed" }, intact[1]!, intactWall];
+    const audit = auditBlueprintIntegrity(completed, damage, { toleratedEmptyLabels: new Set(["container"]) });
+    const expectedProgress = {
+      status: "in_progress",
+      missingCells: 1,
+      misplacedCells: 0,
+      observedCellStatuses: { "0,0,0": "missing", "2,0,0": "matched", "2,1,0": "matched" },
+    };
+    assert.partialDeepStrictEqual(audit, {
+      degraded: true, breachedSolidCount: 1, breachedCells: [container],
+      missingByMaterial: { container: 1 }, progress: expectedProgress,
+    });
+    const reconciled = parseBody<ReturnType<typeof reconcileBlueprintData>>(await tool.handler({
+      operation: "reconcile", blueprintId, observed: damage,
+    }, CTX));
+    assert.partialDeepStrictEqual(reconciled, { missing: [{ ...container, actual: "empty" }] });
+    assert.partialDeepStrictEqual((await store.get(blueprintId))?.progress, expectedProgress);
   });
 
   it("serves an actionable dependent phase while persisting all observations and deferred blockers", async () => {
@@ -969,6 +1079,22 @@ describe("blueprint__plan", () => {
         store: createInMemorySpatialBlueprintStore(),
         inPlaceTransformations: inPlaceTransformations as readonly BlueprintInPlaceTransformation[],
       }), { name: "BlueprintInputError" }, label);
+    }
+  });
+
+  it("rejects malformed tolerated empty labels with the invalid option path", () => {
+    for (const [label, toleratedEmptyLabels, path] of [
+      ["non-array", "fixture", /^toleratedEmptyLabels must be an array/],
+      ["non-string", ["fixture", 5], /^toleratedEmptyLabels\[1\]/],
+      ["empty string", [""], /^toleratedEmptyLabels\[0\]/],
+      ["blank string", [" "], /^toleratedEmptyLabels\[0\]/],
+      ["untrimmed string", [" fixture "], /^toleratedEmptyLabels\[0\]/],
+      ["reserved label", ["empty"], /^toleratedEmptyLabels\[0\]/],
+    ] as const) {
+      assert.throws(() => createBlueprintTools({
+        store: createInMemorySpatialBlueprintStore(),
+        toleratedEmptyLabels: toleratedEmptyLabels as readonly string[],
+      }), { name: "BlueprintInputError", message: path }, label);
     }
   });
 
