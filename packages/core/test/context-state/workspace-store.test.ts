@@ -13,6 +13,7 @@ import {
   type StoredWorkingContextRecord,
   type WorkingContextPersistence,
 } from "@ludens/core/context-state/workspace-store.ts";
+import { resolveSuspendedStages } from "@ludens/core/context-state/workspace-overview.ts";
 import { isWorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
@@ -69,6 +70,38 @@ test("creates, selects, reads, and lists a workspace", async () => {
   await store.select(SESSION, "ws_1");
   assert.equal((await store.getActive(SESSION))?.workspaceId, "ws_1");
   assert.equal((await store.list(SESSION)).length, 2);
+});
+
+test("lists stored switch metadata for suspended stages", async () => {
+  for (const [label, metadata] of [
+    ["kind and reason", { switchKind: "blocked", switchReason: "No crossing was observed" }],
+    ["kind only", { switchKind: "reprioritize" }],
+    ["reason only", { switchReason: "Waiting for a measurement" }],
+    ["no switch metadata", {}],
+  ] as const) {
+    const { store } = createTestStore();
+    await store.create({ sessionId: SESSION, horizon: "stage", goal: "Survey the route" });
+    await store.setLifecycle({
+      sessionId: SESSION,
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      operationId: "suspend",
+      lifecycle: "suspended",
+      ...metadata,
+    });
+
+    for (const [seam, summaries] of [
+      ["list", await store.list(SESSION)],
+      ["resolveSuspendedStages", await resolveSuspendedStages(store, SESSION)],
+    ] as const) {
+      assert.equal(summaries.length, 1, `${label} via ${seam}`);
+      const [summary] = summaries;
+      const switchMetadata = Object.fromEntries(
+        Object.entries(summary).filter(([key]) => key === "switchKind" || key === "switchReason")
+      );
+      assert.deepEqual(switchMetadata, metadata, `${label} via ${seam}`);
+    }
+  }
 });
 
 test("persists only the explicitly focused checklist item and leaves completion to the Agent", async (t) => {

@@ -231,6 +231,8 @@ export interface WorkingContextSummary {
   agendaItemId?: string;
   goal?: string;
   exitCriterion?: string;
+  switchKind?: WorkingContextSwitchKind;
+  switchReason?: string;
   resumeWorkspaceId?: string;
   checklistDone?: number;
   checklistTotal?: number;

@@ -319,6 +319,57 @@ test("keeps the project header and stage plan at the start of a truncated overvi
   assert.match(overview, /\n\.\.\.\[workspace overview truncated; read ws_1 for details\]$/);
 });
 
+test("keeps early operator constraints and recent hazards visible in a bounded project header", () => {
+  const constraints = [
+    { id: "wc_1", text: "[operator_constraint] Keep survey records" },
+    { id: "wc_2", text: "[operator_suggested] Record access conditions" },
+    { id: "wc_operator_3", text: "Record equipment limits" },
+    { id: "wc_4", text: "Original access report is outdated" },
+    { id: "wc_5", text: "The gate is locked" },
+    { id: "wc_6", text: "The path washed out" },
+    { id: "wc_7", text: "The crossing flooded" },
+  ];
+  const stage = workspaceOf({ horizon: "stage" });
+  for (const [label, input, expected, budget] of [
+    ["three constraints", constraints.slice(0, 3),
+      "[operator_constraint] Keep survey records; [operator_suggested] Record access conditions; Record equipment limits", 900],
+    ["five constraints", constraints.slice(2),
+      "Record equipment limits; Original access report is outdated; The gate is locked; The path washed out; The crossing flooded", 1_600],
+    ["operator text markers", constraints,
+      "[operator_constraint] Keep survey records; [operator_suggested] Record access conditions; The gate is locked; The path washed out; The crossing flooded (+2 more)", 1_600],
+    ["operator id marker", constraints.slice(1),
+      "[operator_suggested] Record access conditions; Record equipment limits; The gate is locked; The path washed out; The crossing flooded (+1 more)", 1_600],
+    ["no operator markers", [
+      { id: "wc_0", text: "Opening readings are outdated" },
+      { id: "wc_8", text: "The route has low visibility" },
+      ...constraints.slice(3),
+    ], "The route has low visibility; Original access report is outdated; The gate is locked; The path washed out; The crossing flooded (+1 more)", 1_600],
+  ] as const) {
+    const parentProject = workspaceOf({
+      workspaceId: "ws_project",
+      horizon: "project",
+      goal: "Map the region",
+      constraints: input.map(constraint => ({ ...constraint, evidenceRefs: [] })),
+      anchors: Array.from({ length: input.length > 3 ? 4 : 1 }, (_, index) => ({
+        id: `anc_${index}`, label: "Survey marker ".repeat(5),
+        location: "A long description of the survey marker location. ".repeat(2),
+        note: "The marker was logged during the initial site survey.", createdAt: 1,
+      })),
+      milestones: Array.from({ length: 6 }, (_, index) => ({
+        id: `ms_${index}`, title: "Record evidence of access conditions. ".repeat(2), status: "pending", updatedAt: 1,
+      })),
+      findings: [],
+    });
+    const overview = renderWorkingContextOverview(stage, undefined, { parentProject });
+    const headerLength = overview.indexOf("\nWorkspace ws_1 ");
+    assert.ok(headerLength > 0 && headerLength <= budget, `${label}: ${headerLength} characters`);
+    const headerLines = overview.slice(0, headerLength).split("\n");
+    const anchorsIndex = headerLines.findIndex(line => line.startsWith("- Project anchors:"));
+    assert.notEqual(anchorsIndex, -1, label);
+    assert.equal(headerLines[anchorsIndex + 1], `- Project constraints: ${expected}`, label);
+  }
+});
+
 test("bounds the combined project goal and milestones so the stage checklist still fits", () => {
   const parentProject = workspaceOf({
     workspaceId: "ws_proj",
@@ -1147,6 +1198,40 @@ test("changing live distance preserves the workspace body across moves and goal 
   assert.equal(revised.stateBody, first.stateBody);
   assert.match(revised.stateSummary!, /Goal: Inspect the channel/);
   assert.doesNotMatch(revised.stateBody!, /Goal: Survey the crossing/);
+});
+
+test("shows suspended stage switch facts while preserving workspace state and the active goal", () => {
+  const stage = workspaceOf({ horizon: "stage", goal: "Take measurements" });
+  const parentProject = workspaceOf({ workspaceId: "ws_project", horizon: "project" });
+  for (const [label, metadata, expected] of [
+    ["kind and long reason", {
+      switchKind: "blocked",
+      switchReason: "Recent readings show the crossing\n  is flooded and the downstream\taccess point is submerged. The latest report confirmed it.",
+    }, " [blocked: Recent readings show the crossing is flooded and the downstream access point is submerged....]"],
+    ["kind only", { switchKind: "reprioritize" }, " [reprioritize]"],
+    ["reason only", { switchReason: "  Readings unavailable\t\n" }, " [reason: Readings unavailable]"],
+    ["kind and whitespace-only reason", { switchKind: "blocked", switchReason: " \t\n " }, " [blocked]"],
+    ["whitespace-only reason", { switchReason: " \t\n " }, ""],
+    ["no switch metadata", {}, ""],
+  ] as const) {
+    const runtimeFacts = {
+      parentProject,
+      suspendedStages: [{
+        ...workspaceOf({ workspaceId: "ws_paused", lifecycle: "suspended", goal: "Inspect the crossing" }),
+        checklistDone: 1,
+        checklistTotal: 3,
+        ...metadata,
+      }],
+    };
+    const before = structuredClone({ stage, runtimeFacts });
+    const lines = renderWorkingContextOverview(stage, undefined, runtimeFacts).split("\n");
+    const suspendedLine = lines.indexOf("Suspended stages (1/3):");
+    assert.notEqual(suspendedLine, -1, label);
+    assert.equal(lines[suspendedLine + 1], `- ws_paused: Inspect the crossing (1/3 done)${expected}`, label);
+    assert.equal(lines.find(line => line.startsWith("- Project constraints:")), "- Project constraints: Stay within 10 blocks", label);
+    assert.deepEqual(lines.filter(line => line.startsWith("Goal:")), ["Goal: Take measurements"], label);
+    assert.deepEqual({ stage, runtimeFacts }, before, label);
+  }
 });
 
 test("a gap between stages preserves the caller focus and shows only available continuity facts", () => {

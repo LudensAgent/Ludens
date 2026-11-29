@@ -1073,6 +1073,8 @@ function summaryOf(workspace: WorkingContext): WorkingContextSummary {
     ...(workspace.exitCriterion === undefined
       ? {}
       : { exitCriterion: workspace.exitCriterion }),
+    ...(workspace.switchKind === undefined ? {} : { switchKind: workspace.switchKind }),
+    ...(workspace.switchReason === undefined ? {} : { switchReason: workspace.switchReason }),
     ...(workspace.resumeWorkspaceId === undefined
       ? {}
       : { resumeWorkspaceId: workspace.resumeWorkspaceId }),
