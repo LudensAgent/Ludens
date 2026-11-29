@@ -72,6 +72,10 @@ const MAX_SUMMARY_COORDS_PER_MATERIAL = 3;
 const MAX_FLAT_PLATEAUS = 6;
 const MAX_OPEN_LAYERS = 6;
 const LOWER_ELEVATION_OFFSET = 6;
+const VOXEL_FACES = [
+  [0, 0, -1, "N"], [1, 0, 0, "E"], [0, 0, 1, "S"], [-1, 0, 0, "W"],
+  [0, 1, 0, "UP"], [0, -1, 0, "DOWN"],
+] as const;
 
 interface ObservedMaterialGroup {
   readonly material: string;
@@ -183,10 +187,6 @@ function summarizeOpenFrontiers(
     inWindow(x, y, z) && !observed.has(`${x},${y},${z}`);
   const bearings = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const;
   // At the horizontal center, use an unknown face for the bearing, preferring horizontal faces.
-  const faces = [
-    [0, 0, -1, "N"], [1, 0, 0, "E"], [0, 0, 1, "S"], [-1, 0, 0, "W"],
-    [0, 1, 0, "UP"], [0, -1, 0, "DOWN"],
-  ] as const;
   interface FrontierGroup {
     count: number;
     minY: number;
@@ -201,7 +201,7 @@ function summarizeOpenFrontiers(
     const layerGroups = y <= lowerMaxY ? [groups, lowerGroups] : [groups];
     for (const { x, z } of cells) {
       if (!inWindow(x, y, z)) continue;
-      const face = faces.find(([dx, dy, dz]) => isUnknown(x + dx, y + dy, z + dz));
+      const face = VOXEL_FACES.find(([dx, dy, dz]) => isUnknown(x + dx, y + dy, z + dz));
       if (!face) continue;
       const dx = x - centerX;
       const dz = z - centerZ;
@@ -449,6 +449,126 @@ function summarizeObservedOpenSpace(
     lines.push(...frontierLines);
   }
   return lines.join("\n");
+}
+
+function summarizeObservedCavities(
+  elements: readonly SpatialElementFact[],
+  { bounds }: Extract<SpatialReadTarget, { kind: "metric-window" }>,
+): string | undefined {
+  if (bounds.kind !== "bounds-3d") return undefined;
+  const { min, max } = bounds;
+  const inWindow = (x: number, y: number, z: number) =>
+    x >= min[0] && x <= max[0] && y >= min[1] && y <= max[1] && z >= min[2] && z <= max[2];
+  const centerY = (min[1] + max[1]) / 2;
+  const centerX = (min[0] + max[0]) / 2;
+  const centerZ = (min[2] + max[2]) / 2;
+  type Cell = readonly [number, number, number];
+  const distanceSq = ([x, y, z]: Cell) => (x - centerX) ** 2 + (y - centerY) ** 2 + (z - centerZ) ** 2;
+  const compareCells = (a: Cell, b: Cell) =>
+    distanceSq(a) - distanceSq(b) || a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+
+  const observed = new Map<string, { coords: Cell; state: SpatialElementFact["state"]; material?: string }>();
+  const roofByColumn = new Map<string, number>();
+  for (const { coordinates, state, material } of elements) {
+    if (state === "unknown" || coordinates.length < 3) continue;
+    const [x, y, z] = coordinates as Cell;
+    if (!inWindow(x, y, z)) continue;
+    observed.set(`${x},${y},${z}`, { coords: [x, y, z], state, material });
+    if (state === "occupied") {
+      const column = `${x},${z}`;
+      roofByColumn.set(column, Math.max(y, roofByColumn.get(column) ?? -Infinity));
+    }
+  }
+  const roofed = new Map<string, Cell>();
+  for (const [key, { coords, state }] of observed) {
+    const [x, y, z] = coords;
+    if (state === "empty" && y < (roofByColumn.get(`${x},${z}`) ?? -Infinity)) {
+      roofed.set(key, coords);
+    }
+  }
+
+  // Flood only observed cells so sparse windows cost work proportional to the snapshot.
+  const cavities: { cells: Cell[]; nearest: Cell }[] = [];
+  for (const [key, seed] of roofed) {
+    roofed.delete(key);
+    const cells = [seed];
+    let nearest = seed;
+    for (let index = 0; index < cells.length; index += 1) {
+      const cell = cells[index]!;
+      const [x, y, z] = cell;
+      if (compareCells(cell, nearest) < 0) nearest = cell;
+      for (const [dx, dy, dz] of VOXEL_FACES) {
+        const neighborKey = `${x + dx},${y + dy},${z + dz}`;
+        const neighbor = roofed.get(neighborKey);
+        if (neighbor === undefined) continue;
+        roofed.delete(neighborKey);
+        cells.push(neighbor);
+      }
+    }
+    if (cells.length < 4) continue;
+    cavities.push({ cells, nearest });
+    cavities.sort((a, b) => b.cells.length - a.cells.length || compareCells(a.nearest, b.nearest));
+    if (cavities.length > 4) cavities.pop();
+  }
+  if (cavities.length === 0) return undefined;
+
+  const lines = cavities.map(({ cells }) => {
+    const lo = [...cells[0]!];
+    const hi = [...lo];
+    const floors: Cell[] = [];
+    const frontiers = new Set<string>();
+    const boundary = new Set<string>();
+    const materials = new Map<string, { count: number; nearest: Cell }>();
+    for (const [x, y, z] of cells) {
+      lo[0] = Math.min(lo[0], x);
+      lo[1] = Math.min(lo[1], y);
+      lo[2] = Math.min(lo[2], z);
+      hi[0] = Math.max(hi[0], x);
+      hi[1] = Math.max(hi[1], y);
+      hi[2] = Math.max(hi[2], z);
+      for (const [dx, dy, dz, direction] of VOXEL_FACES) {
+        const nx = x + dx;
+        const ny = y + dy;
+        const nz = z + dz;
+        const key = `${nx},${ny},${nz}`;
+        const neighbor = observed.get(key);
+        if (neighbor === undefined && inWindow(nx, ny, nz)) frontiers.add(direction);
+        if (neighbor?.state !== "occupied") continue;
+        if (direction === "DOWN") floors.push(neighbor.coords);
+        if (boundary.has(key)) continue;
+        boundary.add(key);
+        const material = neighbor.material?.trim();
+        if (!material) continue;
+        const group = materials.get(material) ?? { count: 0, nearest: neighbor.coords };
+        group.count += 1;
+        if (compareCells(neighbor.coords, group.nearest) < 0) group.nearest = neighbor.coords;
+        materials.set(material, group);
+      }
+    }
+    const span = hi.map((max, axis) => max - lo[axis]! + 1).join("x");
+    const offsetY = (lo[1] + hi[1]) / 2 - centerY;
+    const extent = `x=${lo[0]}..${hi[0]} y=${lo[1]}..${hi[1]} z=${lo[2]}..${hi[2]}`;
+    floors.sort((a, b) => a[1] - b[1] || compareCells(a, b));
+    const firstFloor = floors[0];
+    const floor = firstFloor && `floor y=${firstFloor[1]}..${floors.at(-1)![1]} near ${floors
+      .slice(0, 2).map((coords) => formatCoords(coords, false)).join(",")}`;
+    const directions = VOXEL_FACES.map((face) => face[3]).filter((direction) => frontiers.has(direction));
+    const exposed = materials.size > 1 && [...materials.entries()]
+      .filter(([, group]) => group.count <= boundary.size / 2)
+      .sort(([a, left], [b, right]) =>
+        right.count - left.count || (a < b ? -1 : 1))
+      .slice(0, 4)
+      .map(([name, { count, nearest }]) =>
+        `${boundedDetail(name, 40).content}(${count}) near ${formatCoords(nearest, false)}`)
+      .join(", ");
+    return [
+      `- ${cells.length} cells ${extent} (${span}, center Y offset=${offsetY})`,
+      floor,
+      directions.length > 0 && `frontiers=${directions.join(",")}`,
+      exposed && `exposed=${exposed}`,
+    ].filter(Boolean).join(" | ");
+  });
+  return ["observed roofed cavities:", ...lines].join("\n");
 }
 
 function formatCoords(coords: readonly number[], stale: boolean): string {
@@ -887,6 +1007,7 @@ export function createSpatialResourceProvider(
         (scope.representation === "voxel-3d" || scope.representation === "grid-2d")
       ) {
         let openSpaceSummary: string | undefined;
+        let cavitySummary: string | undefined;
         let materials: ReturnType<typeof summarizeObservedMaterials>;
         let surfaceSummary: string | undefined;
         try {
@@ -1015,6 +1136,9 @@ export function createSpatialResourceProvider(
               ...(sliceCompleteByY === undefined ? {} : { sliceCompleteByY }),
             },
           );
+          if (scope.representation === "voxel-3d") {
+            cavitySummary = summarizeObservedCavities(snapshotResult.snapshot.elements, target);
+          }
         } catch (error) {
           checkCancellation(call);
           if (
@@ -1106,6 +1230,7 @@ export function createSpatialResourceProvider(
 
         const extraSections = [
           openSpaceSummary,
+          cavitySummary,
           materials?.matchingMaterialsSummary,
           anchorSummary,
           materials?.materialSummary,
