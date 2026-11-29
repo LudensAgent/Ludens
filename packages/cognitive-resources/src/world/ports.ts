@@ -80,6 +80,7 @@ export interface WorldProjectionListQuery {
   readonly subjectKind?: WorldSubjectRef["kind"];
   readonly subjects?: readonly WorldSubjectRef[];
   readonly properties?: readonly WorldPropertyKey[];
+  readonly propertyName?: string;
   readonly text?: string;
   readonly origins?: readonly WorldFactOrigin[];
   readonly statuses?: readonly WorldKnowledgeStatus[];

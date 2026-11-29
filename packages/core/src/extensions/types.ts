@@ -208,11 +208,18 @@ export type OfflineSinceResolver = () =>
   | undefined
   | Promise<number | undefined>;
 
+/** Trusted snapshot lookup for one declared property and its optional subject. */
+export interface WorldStateSnapshotFieldQuery {
+  readonly property: string;
+  readonly subject?: { readonly kind: "entity" | "object"; readonly id: string };
+}
+
 export interface WorldModelProvider
   extends ResourceProviderIdentity<"worldState"> {
   getCurrentState(
     request: ResourceSearchRequest,
-    call: ResourceCallContext
+    call: ResourceCallContext,
+    snapshotFields?: readonly WorldStateSnapshotFieldQuery[],
   ): Promise<ResourceQueryResult>;
 }
 

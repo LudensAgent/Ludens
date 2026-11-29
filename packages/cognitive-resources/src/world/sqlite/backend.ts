@@ -316,6 +316,9 @@ function projectionFilters(
           },
     );
   }
+  if (query.propertyName !== undefined) {
+    filters.push({ sql: "property_name = ?", params: [query.propertyName] });
+  }
   if (query.text !== undefined) {
     const terms = worldProjectionQueryTerms(query.text);
     if (terms.length > 0) {
@@ -860,21 +863,51 @@ function createTransaction(
       if (!Number.isSafeInteger(query.limit) || query.limit < 1) {
         return { records: [] } satisfies WorldProjectionPage;
       }
-      const where = combineFilters([
-        partitionFilter(query.partition),
-        ...projectionFilters(query),
-        ...(query.after === undefined
-          ? []
-          : [{ sql: "sort_key > ?", params: [query.after] }]),
-      ]);
+      const subjectBranches = query.subjects !== undefined &&
+        (query.subjects.length === 1 || (query.subjects.length > 1 && query.properties === undefined))
+        ? [...new Map(query.subjects.map((subject) => [
+            JSON.stringify([subject.kind, worldSubjectId(subject)]), subject,
+          ])).values()]
+        : [];
+      const propertyBranches = query.subjects === undefined && query.properties !== undefined
+        ? [...new Map(query.properties.map((property) => [
+            worldPropertyKeyText(property), property,
+          ])).values()]
+        : [];
+      // Each disjoint branch can seek and yield rows in sort_key order.
+      // SQLite can merge them without scanning the partition's order index.
+      const branches = subjectBranches.length > 0
+        ? subjectBranches.map((subject) => ({
+            query: { ...query, subjects: [subject] },
+            index: " INDEXED BY world_projection_subject",
+          }))
+        : propertyBranches.length > 0
+          ? propertyBranches.map((property) => ({
+              query: { ...query, properties: [property] },
+              index: " INDEXED BY world_projection_property",
+            }))
+          : [{
+              query,
+              index: query.propertyName === undefined ? "" : " INDEXED BY world_projection_property",
+            }];
+      const partition = partitionFilter(query.partition);
+      const after = query.after === undefined
+        ? []
+        : [{ sql: "sort_key > ?", params: [query.after] }];
+      const selections = branches.map((branch) => {
+        const where = combineFilters([partition, ...projectionFilters(branch.query), ...after]);
+        return {
+          sql: `SELECT * FROM world_projection${branch.index} WHERE ${where.sql}`,
+          params: where.params,
+        };
+      });
       const rows = database
         .prepare(
-          `SELECT * FROM world_projection
-           WHERE ${where.sql}
+          `${selections.map((selection) => selection.sql).join(" UNION ALL ")}
            ORDER BY sort_key
            LIMIT ?`,
         )
-        .all(...where.params, query.limit + 1) as Row[];
+        .all(...selections.flatMap((selection) => selection.params), query.limit + 1) as Row[];
       const records = rows.map(parseProjection);
       const page = records.slice(0, query.limit);
       const nextCursor =

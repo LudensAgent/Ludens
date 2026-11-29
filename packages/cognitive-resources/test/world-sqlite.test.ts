@@ -1607,3 +1607,70 @@ test("SQLite query plans use composite indexes without temp B-tree sorts on hot 
     }
   });
 });
+
+test("SQLite merges indexed projection branches in cursor order without duplicates", async (t) => {
+  const { provider } = setupSqlite(":memory:");
+  const otherSubject = { ...SUBJECT, entityId: "other" };
+  const otherProperty = { ...PROPERTY, name: "position" };
+  await provider.ingest(batch([
+    assertion(),
+    assertion({ observationId: "other-property", property: otherProperty }),
+    assertion({ observationId: "other-subject", subject: otherSubject }),
+  ]), WORLD_CONTEXT);
+  const plans: string[] = [];
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    if (sql.startsWith("SELECT * FROM world_projection") && sql.includes("ORDER BY sort_key")) {
+      const explain = prepare.call(this, `EXPLAIN QUERY PLAN ${sql}`);
+      const all = statement.all.bind(statement);
+      t.mock.method(statement, "all", (...params: Parameters<typeof all>) => {
+        plans.push(explain.all(...params).map((row) => row.detail).join(" | "));
+        return all(...params);
+      });
+    }
+    return statement;
+  });
+  try {
+    for (const [filter, index] of [
+      [{ properties: [otherProperty, PROPERTY, PROPERTY] }, "world_projection_property"],
+      [{ subjects: [otherSubject, SUBJECT, SUBJECT] }, "world_projection_subject"],
+    ] as const) {
+      const current = await provider.getCurrent({ world: WORLD }, WORLD_CONTEXT);
+      plans.length = 0;
+      const first = await provider.getCurrent({ world: WORLD, ...filter, limit: 2 }, WORLD_CONTEXT);
+      assert.ok(first.nextCursor);
+      const second = await provider.getCurrent({
+        world: WORLD, ...filter, limit: 2, cursor: first.nextCursor,
+      }, WORLD_CONTEXT);
+      assert.deepEqual(
+        [...first.items, ...second.items].map((item) => item.ref.resourceId),
+        current.items.map((item) => item.ref.resourceId),
+      );
+      assert.equal(second.nextCursor, undefined);
+      assert.ok(plans.length >= 2);
+      for (const plan of plans) {
+        assert.match(plan, /MERGE \(UNION ALL\)/, plan);
+        assert.equal(plan.match(new RegExp(`SEARCH world_projection USING INDEX ${index}`, "g"))?.length, 2, plan);
+        assert.doesNotMatch(plan, /world_projection_order|TEMP B-TREE/);
+      }
+      t.diagnostic(plans[0]!);
+    }
+
+    for (const [filter, expected] of [
+      [{ propertyName: PROPERTY.name }, /world_projection_property \(partition_key=\? AND property_name=\?/],
+      [{ subjects: [SUBJECT], propertyName: PROPERTY.name }, /world_projection_subject \(partition_key=\? AND subject_kind=\? AND subject_id=\?/],
+    ] as const) {
+      plans.length = 0;
+      const result = await provider.getCurrent({ world: WORLD, ...filter, limit: 1 }, WORLD_CONTEXT);
+      assert.equal(result.items[0]?.property.name, PROPERTY.name);
+      assert.ok(plans.length > 0);
+      for (const plan of plans) {
+        assert.match(plan, expected);
+        assert.doesNotMatch(plan, /world_projection_order|TEMP B-TREE/);
+      }
+    }
+  } finally {
+    await provider.close?.();
+  }
+});

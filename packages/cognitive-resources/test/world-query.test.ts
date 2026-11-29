@@ -53,6 +53,33 @@ test("current and historical world queries filter subject kinds before paginatio
   }
 });
 
+test("exact property names span namespaces and intersect with other filters on both stores", async (t) => {
+  for (const [backend, store] of [
+    ["memory", createInMemoryWorldStore({ providerId: "world:memory" })],
+    ["SQLite", createSqliteWorldStore({ filePath: ":memory:" })],
+  ] as const) {
+    const provider = createWorldModelProvider({ store });
+    t.after(() => provider.close?.());
+    const alternate = { namespace: "other", name: PROPERTY.name };
+    const first = await provider.ingest(batch([
+      assertion(),
+      assertion({ observationId: "alternate", property: alternate }),
+      assertion({ observationId: "similar", property: { ...PROPERTY, name: "healthMax" } }),
+    ]), WORLD_CONTEXT);
+    await provider.ingest(batch([
+      assertion({ observationId: "revised", observedAt: 1_500, recordedAt: 1_500, value: { type: "number", value: 12 } }),
+    ]), WORLD_CONTEXT);
+    const query = { world: WORLD, propertyName: "health" };
+    const current = await provider.getCurrent(query, WORLD_CONTEXT);
+    assert.deepEqual(current.items.map((item) => item.property), [PROPERTY, alternate], backend);
+    const exact = await provider.getCurrent({ ...query, properties: [alternate] }, WORLD_CONTEXT);
+    assert.deepEqual(exact.items.map((item) => item.property), [alternate], backend);
+    const historical = await provider.getAtRevision({ ...query, revision: first.revision }, WORLD_CONTEXT);
+    assert.deepEqual(historical.items.map((item) => item.property), [PROPERTY, alternate], backend);
+    await assert.rejects(provider.getCurrent({ ...query, propertyName: "" }, WORLD_CONTEXT), /propertyName.*non-empty/, backend);
+  }
+});
+
 function setupQuery(
   options: {
     readonly now?: () => number;

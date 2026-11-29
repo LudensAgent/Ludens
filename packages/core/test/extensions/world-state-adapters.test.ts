@@ -7,6 +7,7 @@ import test from "node:test";
 import { parseContextEntry } from "@ludens/core/context/validation.ts";
 import { ExtensionError } from "@ludens/core/extensions/errors.ts";
 import { createResourceService } from "@ludens/core/extensions/resources.ts";
+import { readStateSnapshotWithFacts } from "@ludens/core/extensions/state-snapshot.ts";
 import { createWorldStateContextPort } from "@ludens/core/extensions/world-state-context-adapter.ts";
 import { createWorldStateResourceProvider } from "@ludens/core/extensions/world-state-resource-provider.ts";
 import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
@@ -1128,6 +1129,92 @@ test("SQLite world state recovers across restart through the P3 adapter", async 
     await second.close?.();
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("snapshot lookup scopes self fields and retrieves world fields by exact property", async () => {
+  const provider = createWorldModelProvider({
+    store: createSqliteWorldStore({ filePath: ":memory:" }),
+    clock: () => 2_000,
+  });
+  try {
+    const position = { namespace: "fixture", name: "position" };
+    const worldObject = { kind: "object", worldId: WORLD.worldId, objectId: "world" } as const;
+    const observations = [
+      { subject: SUBJECT, property: position, value: "(10, 64, -5)" },
+      { subject: SUBJECT, property: { namespace: "fixture", name: "pack" }, value: "rope x4 [s1] (3 empty)" },
+      ...Array.from({ length: 14 }, (_, index) => ({
+        subject: { ...SUBJECT, entityId: `other-${index}` },
+        property: position,
+        value: "(0, 0, 0)",
+      })),
+      { subject: worldObject, property: { namespace: "fixture", name: "dimension" }, value: "upper" },
+      { subject: worldObject, property: { namespace: "fixture", name: "nearby" }, value: "gate" },
+      { subject: worldObject, property: { namespace: "another", name: "nearby" }, value: "other gate" },
+    ];
+    const ingested = await provider.ingest({
+      world: WORLD,
+      observations: observations.map(({ subject, property, value }, index) => ({
+        kind: "assertion",
+        observationId: `snapshot-${index}`,
+        world: WORLD,
+        subject,
+        property,
+        origin: "observed",
+        observedAt: 1_000,
+        recordedAt: 1_000,
+        source: { kind: "direct_observation", recordedAt: 1_000, sourceId: "adapter:fixture" },
+        evidenceRefs: [],
+        value: { type: "string", value },
+      })),
+    }, { scope: SCOPE, actorId: "agent-1" });
+    assert.deepEqual(ingested.results.map((item) => item.status), observations.map(() => "accepted"));
+
+    const reads: WorldStateQuery[] = [];
+    const resourceProvider = createWorldStateResourceProvider({
+      provider: {
+        ...provider,
+        getCurrent(query, call) {
+          reads.push(query);
+          return provider.getCurrent(query, call);
+        },
+      },
+      world: WORLD,
+      scope: SCOPE,
+    });
+    const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([resourceProvider]) });
+    const snapshot = await readStateSnapshotWithFacts({
+      service,
+      declaration: {
+        selfSubject: { kind: "entity", id: SUBJECT.entityId },
+        fields: {
+          position: "position",
+          dimension: "dimension",
+          health: "fixture:unrepresentable:health",
+          inventory: "fixture:pack",
+          nearby: "fixture:nearby",
+        },
+      },
+      executions: async () => [],
+      now: 2_000,
+    });
+    assert.deepEqual([...reads], [
+      { world: WORLD, subjects: [SUBJECT], propertyName: "position", limit: 1 },
+      { world: WORLD, propertyName: "dimension", limit: 1 },
+      { world: WORLD, subjects: [SUBJECT], properties: [{ namespace: "fixture", name: "pack" }], limit: 1 },
+      { world: WORLD, properties: [{ namespace: "fixture", name: "nearby" }], limit: 1 },
+    ]);
+    assert.deepEqual(snapshot.runtimeFacts?.currentPosition, [10, 64, -5], snapshot.signal?.summary);
+    assert.equal(snapshot.runtimeFacts?.assetCounts?.get("rope"), 4);
+    assert.match(snapshot.inventorySignal?.summary ?? "", /- dimension: upper/);
+    assert.match(snapshot.signal?.summary ?? "", /- nearby: gate/);
+
+    reads.length = 0;
+    const lexical = await service.query({ source: "worldState", query: "near" }, service.createCallContext());
+    assert.equal(lexical.entries.length, 2);
+    assert.equal(reads[0]?.text, "near");
+  } finally {
+    await provider.close?.();
   }
 });
 
