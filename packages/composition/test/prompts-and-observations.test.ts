@@ -47,8 +47,19 @@ test("parameter reasoning permits precise quantities independently of audience a
       actionThought: { enabled, maxChars: 48, promptGuidance: "Use brief first-person speech." },
     }).systemPrompt(input);
     assert.match(prompt, /reasoning.*coordinates.*slot numbers.*counts.*arithmetic/i);
-    assert.match(prompt, /tool-call turns, keep prose empty or to one brief sentence/);
-    assert.equal(prompt.includes("audience-facing"), enabled);
+    const proseRule = prompt.split("\n").find((line) => line.startsWith("- On tool-call turns"));
+    assert.ok(proseRule);
+    for (const [label, pattern] of [
+      ["optional, concise prose", /may write one brief factual sentence/],
+      ["separate from audience thought", /separate from audience-facing `thought`/],
+      ["specific continuity", /immediate intent.*target.*coordinates.*prerequisite.*later turns/],
+      ["detailed explanations", /final responses.*uncertainty.*blockers/],
+    ] as const) {
+      assert.match(proseRule, pattern, label);
+    }
+    assert.ok(proseRule.length <= 320, proseRule);
+    assert.doesNotMatch(proseRule, /\b(?:minecraft|pickaxe|smelt|ore|crafting)\b/i);
+    assert.equal(prompt.includes("Action thought output rule:"), enabled);
     assert.equal(prompt.includes("Use brief first-person speech."), enabled);
     assert.equal(prompt.includes("at most 48 characters"), enabled);
     assert.equal(/may briefly acknowledge or react.*untrusted external or audience messages/.test(prompt), enabled);
