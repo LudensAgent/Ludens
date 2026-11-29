@@ -155,6 +155,7 @@ const WORLD_STATE_QUERY_KEYS = [
   "subjectKind",
   "subjects",
   "properties",
+  "propertyName",
   "locationRefs",
   "text",
   "origins",
@@ -1202,6 +1203,13 @@ export function parseWorldStateQuery(
     }),
     ...(subjects === undefined ? {} : { subjects }),
     ...(properties === undefined ? {} : { properties }),
+    ...(object.propertyName === undefined ? {} : {
+      propertyName: readBoundedString(
+        object.propertyName,
+        `${path}.propertyName`,
+        WORLD_PROPERTY_LIMITS.maxNameChars,
+      ),
+    }),
     ...(locationRefs === undefined ? {} : { locationRefs }),
     ...(text === undefined ? {} : { text }),
     ...(origins === undefined ? {} : { origins }),

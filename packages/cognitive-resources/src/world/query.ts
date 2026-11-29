@@ -68,6 +68,8 @@ export interface WorldStateQuery {
   readonly subjectKind?: WorldSubjectRef["kind"];
   readonly subjects?: readonly WorldSubjectRef[];
   readonly properties?: readonly WorldPropertyKey[];
+  /** Exact name across namespaces, intersecting with any other filters. */
+  readonly propertyName?: string;
 
   /**
    * Exact location/spatial references used only as filters. This module does

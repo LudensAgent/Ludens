@@ -32,7 +32,7 @@ import type { ExecutionRef } from "@ludens/core/session/types.ts";
  */
 export const STATE_SNAPSHOT_MAX_TOKENS = 2_000;
 export const STATE_SNAPSHOT_QUERY_LIMIT = 12;
-export const STATE_SNAPSHOT_TIMEOUT_MS = 250;
+export const STATE_SNAPSHOT_TIMEOUT_MS = 1_500;
 export const STATE_SNAPSHOT_MAX_VALUE_CHARS = 1_200;
 
 const estimator = createTokenEstimator();
@@ -617,7 +617,7 @@ export interface StateSnapshotReadResult {
 
 /**
  * Reads one bounded snapshot and its derived read-only workspace runtime facts
- * in a single world-state query pass.
+ * under a shared world-state deadline.
  */
 async function readSnapshot(
   input: StateSnapshotReadInput,
@@ -634,6 +634,18 @@ async function readSnapshot(
       input.signal === undefined
         ? timeout
         : AbortSignal.any([input.signal, timeout]);
+    const fields = input.declaration?.fields;
+    const self = input.declaration?.selfSubject;
+    const snapshotFields = fields === undefined ? undefined : STATE_SNAPSHOT_FIELDS.flatMap((slot) => {
+      const property = fields[slot];
+      if (property === undefined || property.trim().length === 0) {
+        return [];
+      }
+      return [{
+        property,
+        ...(self === undefined || WORLD_SCOPED_FIELDS.has(slot) ? {} : { subject: self }),
+      }];
+    });
     try {
       const result = await input.service.query(
         {
@@ -642,10 +654,9 @@ async function readSnapshot(
           limit: STATE_SNAPSHOT_QUERY_LIMIT,
         },
         input.service.createCallContext(signal),
+        snapshotFields,
       );
       facts = result.entries;
-      const fields = input.declaration?.fields;
-      const self = input.declaration?.selfSubject;
       const selfQuery = self?.id.trim();
       if (
         result.truncated &&
@@ -665,6 +676,7 @@ async function readSnapshot(
               limit: STATE_SNAPSHOT_QUERY_LIMIT,
             },
             input.service.createCallContext(signal),
+            snapshotFields?.filter((field) => field.subject !== undefined),
           )
           .catch(() => undefined);
         if (isAborted(input.signal)) {
@@ -683,6 +695,9 @@ async function readSnapshot(
         return { signal: undefined, runtimeFacts: undefined };
       }
       unavailable = errorMessage(error);
+    }
+    if (timeout.aborted && !isAborted(input.signal)) {
+      unavailable = "state snapshot timed out";
     }
   }
   if (isAborted(input.signal)) {

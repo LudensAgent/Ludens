@@ -331,6 +331,7 @@ function collectItems(
       ...(query.properties === undefined
         ? {}
         : { properties: query.properties }),
+      ...(query.propertyName === undefined ? {} : { propertyName: query.propertyName }),
       ...(query.origins === undefined
         ? {}
         : { origins: query.origins }),
@@ -832,6 +833,7 @@ export async function readWorldAtRevision(
     ...(query.properties === undefined
       ? {}
       : { properties: query.properties }),
+    ...(query.propertyName === undefined ? {} : { propertyName: query.propertyName }),
     ...(query.text === undefined ? {} : { text: query.text }),
     limit: WORLD_QUERY_LIMITS.maxLimit,
   });

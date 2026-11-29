@@ -463,6 +463,12 @@ Core or L6.
   summaries plus exact refs, and never ingest or act. P3 has no cursor field;
   P7 forwards its provider cursor. Register only one of the two for the same
   world/provider so one fact is not a duplicate P3 source.
+- Core's state snapshot reads the first match for each adapter-declared
+  property under one 1,500 ms deadline. Self fields use the declared subject
+  when supplied. World fields use the property across subjects. Qualified
+  keys match exactly and the optional World Model `propertyName` filter
+  matches an exact name across namespaces. Ordinary resource queries keep
+  their lexical matching and continuation behavior.
 - `createSpatialContextPort` maps the trusted spatial scope/target to
   `SpatialPort.overview`; `createSpatialResourceProvider` exposes the same
   bounded overview through P7 `spatial`. Both project one summary entry plus an

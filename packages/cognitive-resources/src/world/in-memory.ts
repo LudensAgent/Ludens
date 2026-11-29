@@ -214,6 +214,9 @@ function projectionMatchesFilters(
   ) {
     return false;
   }
+  if (query.propertyName !== undefined && record.property.name !== query.propertyName) {
+    return false;
+  }
   if (!worldProjectionTextMatches(record, query.text)) {
     return false;
   }

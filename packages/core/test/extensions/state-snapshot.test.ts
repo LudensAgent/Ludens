@@ -12,6 +12,7 @@ import type { ResourceQueryResult } from "@ludens/core/extensions/types.ts";
 import {
   STATE_SNAPSHOT_MAX_TOKENS,
   STATE_SNAPSHOT_MAX_VALUE_CHARS,
+  STATE_SNAPSHOT_TIMEOUT_MS,
   buildStateSnapshotSignals,
   createStateSnapshotSignal,
   extractWorkspaceRuntimeFacts,
@@ -324,11 +325,7 @@ test("a snapshot over the character budget says it was truncated", () => {
 });
 
 function service(
-  query: (request: {
-    readonly source: string;
-    readonly query: string;
-    readonly limit?: number;
-  }) => Promise<ResourceQueryResult>
+  query: ResourceService["query"]
 ): ResourceService {
   return {
     access: { sessionId: "ses_1", principalKey: "user_1" },
@@ -347,7 +344,7 @@ function service(
         timeoutMs: 10_000,
       },
     }),
-    query: query as ResourceService["query"],
+    query,
     read: async () => null,
     listCapabilities: async () => {
       throw new Error("not used");
@@ -398,6 +395,26 @@ test("a failing provider is reported without losing execution facts", async () =
   );
 });
 
+test("the world read deadline reports a snapshot timeout and retains execution facts", async () => {
+  const keepAlive = setTimeout(() => {}, 2_000);
+  try {
+    const signal = await readStateSnapshotSignal({
+      service: service(async (_request, call) => new Promise((_, reject) => {
+        call.signal.addEventListener("abort", () => {
+          reject(new Error("resource call was cancelled"));
+        }, { once: true });
+      })),
+      executions: async () => [execution("look", "running", 950, 960)],
+      now: 2_000,
+    });
+    assert.match(signal?.summary ?? "", /world facts: unavailable \(state snapshot timed out\)/);
+    assert.match(signal?.summary ?? "", /running: look/);
+    assert.equal(STATE_SNAPSHOT_TIMEOUT_MS, 1_500);
+  } finally {
+    clearTimeout(keepAlive);
+  }
+});
+
 test("a failing execution listing keeps the world facts", async () => {
   const signal = await readStateSnapshotSignal({
     service: service(async () => RESULT),
@@ -441,7 +458,7 @@ test("a cancelled Model Call does not render a snapshot", async () => {
 
 test("an aborted query that throws is treated as cancellation", async () => {
   const controller = new AbortController();
-  const signal = await readStateSnapshotSignal({
+  const result = await readStateSnapshotWithFacts({
     service: service(async () => {
       controller.abort();
       throw new Error("aborted");
@@ -450,7 +467,7 @@ test("an aborted query that throws is treated as cancellation", async () => {
     signal: controller.signal,
     now: 2_000,
   });
-  assert.equal(signal, undefined);
+  assert.deepEqual(result, { signal: undefined, runtimeFacts: undefined });
 });
 
 test("cancellation arriving during any read stops the snapshot", async () => {

@@ -23,6 +23,7 @@ import type {
   ResourceReadRequest,
   ResourceReadResult,
   ResourceSearchRequest,
+  WorldStateSnapshotFieldQuery,
 } from "@ludens/core/extensions/types.ts";
 import {
   invalidExtensionInput,
@@ -77,7 +78,9 @@ export interface ResourceService {
 
   query(
     input: ResourceQueryInput,
-    call: ResourceCallContext
+    call: ResourceCallContext,
+    /** Trusted first-page snapshot fields supplied by Core. */
+    snapshotFields?: readonly WorldStateSnapshotFieldQuery[],
   ): Promise<ResourceQueryResult>;
 
   read(
@@ -437,7 +440,8 @@ function selectProviders(
 function searchProvider(
   provider: ResourceProvider,
   request: ResourceSearchRequest,
-  call: ResourceCallContext
+  call: ResourceCallContext,
+  snapshotFields?: readonly WorldStateSnapshotFieldQuery[],
 ): Promise<unknown> {
   switch (provider.kind) {
     case "memory":
@@ -447,7 +451,7 @@ function searchProvider(
     case "cognitive":
       return provider.query(request, call);
     case "worldState":
-      return provider.getCurrentState(request, call);
+      return provider.getCurrentState(request, call, snapshotFields);
     case "spatial":
       return provider.query(request, call);
     case "capability":
@@ -777,7 +781,8 @@ export function createResourceService(
 
     async query(
       input: ResourceQueryInput,
-      call: ResourceCallContext
+      call: ResourceCallContext,
+      snapshotFields?: readonly WorldStateSnapshotFieldQuery[],
     ): Promise<ResourceQueryResult> {
       const parsedInput = parseResourceQueryInput(input);
       const view = options.view();
@@ -868,7 +873,7 @@ export function createResourceService(
                 searchProvider(provider, request, {
                   ...parsedCall,
                   signal: deadline.signal,
-                }),
+                }, cursor === undefined ? snapshotFields : undefined),
                 deadline.aborted,
               ]);
               return {

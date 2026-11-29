@@ -13,6 +13,7 @@ import type {
   ResourceQueryResult,
   ResourceSearchRequest,
   WorldModelProvider as CoreWorldStateProvider,
+  WorldStateSnapshotFieldQuery,
 } from "@ludens/core/extensions/types.ts";
 import {
   assertProviderResourceRef,
@@ -23,6 +24,7 @@ import {
 } from "@ludens/core/extensions/cognitive-resource-mapping.ts";
 import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
 import {
+  WORLD_PROPERTY_LIMITS,
   WORLD_QUERY_LIMITS,
   type WorldIdentity,
   type WorldModelCallContext,
@@ -222,6 +224,7 @@ export function createWorldStateResourceProvider(
     async getCurrentState(
       request: ResourceSearchRequest,
       call: ResourceCallContext,
+      snapshotFields?: readonly WorldStateSnapshotFieldQuery[],
     ): Promise<ResourceQueryResult> {
       const text = request.query.trim();
       const input: WorldStateQuery = {
@@ -240,7 +243,67 @@ export function createWorldStateResourceProvider(
       let result: WorldStateQueryResult;
       let diagnostics: WorldStateQueryResult["diagnostics"];
       let offlineSince: number | undefined;
+      const toEntry = (item: WorldStateQueryResult["items"][number], createdAt: number) => {
+        assertProviderResourceRef(item.ref, options.provider.identity.providerId);
+        return worldStateEntryFromDomain(
+          worldStateWithOfflineFreshness(item, offlineSince),
+          createdAt,
+        );
+      };
       try {
+        if (snapshotFields !== undefined && request.cursor === undefined) {
+          const items = new Map<string, WorldStateQueryResult["items"][number]>();
+          const issues: ResourceQueryResult["issues"] = [];
+          let partial = false;
+          for (const field of snapshotFields) {
+            call.signal.throwIfAborted();
+            const [first = "", name, extra] = field.property.split(":");
+            // An invalid declaration cannot match a stored property.
+            if (extra !== undefined || first.length === 0 ||
+                (name === undefined
+                  ? first.length > WORLD_PROPERTY_LIMITS.maxNameChars
+                  : first.length > WORLD_PROPERTY_LIMITS.maxNamespaceChars ||
+                    name.length === 0 || name.length > WORLD_PROPERTY_LIMITS.maxNameChars) ||
+                /[\s\u0000-\u001f]/u.test(field.property)) {
+              continue;
+            }
+            const page = await options.provider.getCurrent({
+              world: options.world,
+              ...(field.subject === undefined ? {} : {
+                subjects: [selfSubjectRefFor(options.world, field.subject)],
+              }),
+              ...(name === undefined
+                ? { propertyName: first }
+                : { properties: [{ namespace: first, name }] }),
+              limit: 1,
+            }, context);
+            const item = page.items[0];
+            if (item !== undefined) {
+              items.set(item.ref.resourceId, item);
+            }
+            // The snapshot asks for the first match, so further matches are
+            // only relevant to the general World Model query.
+            const hasMoreMatches = item !== undefined &&
+              (page.nextCursor ?? page.diagnostics.nextCursor) !== undefined;
+            const fieldIssues = page.diagnostics.issues.filter(
+              (issue) => !hasMoreMatches || issue.code !== "query_truncated",
+            );
+            issues.push(...fieldIssues);
+            partial ||= page.diagnostics.completeness === "partial" &&
+              (!hasMoreMatches || fieldIssues.length > 0);
+          }
+          offlineSince = await options.offlineSince?.();
+          const limit = request.limit ?? WORLD_QUERY_LIMITS.defaultLimit;
+          const truncated = items.size > limit;
+          const createdAt = clock();
+          return {
+            entries: [...items.values()].slice(0, limit).map((item) => toEntry(item, createdAt)),
+            references: [],
+            completeness: partial || truncated ? "partial" : "complete",
+            issues,
+            truncated,
+          };
+        }
         if (
           selfSubject !== undefined &&
           selfRef !== undefined &&
@@ -418,16 +481,7 @@ export function createWorldStateResourceProvider(
       const createdAt = clock();
       const nextCursor = result.nextCursor ?? diagnostics.nextCursor;
       return {
-        entries: result.items.map((item) => {
-          assertProviderResourceRef(
-            item.ref,
-            options.provider.identity.providerId,
-          );
-          return worldStateEntryFromDomain(
-            worldStateWithOfflineFreshness(item, offlineSince),
-            createdAt,
-          );
-        }),
+        entries: result.items.map((item) => toEntry(item, createdAt)),
         references: [],
         completeness: diagnostics.completeness,
         issues: diagnostics.issues.map((issue) => ({
