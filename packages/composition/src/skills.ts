@@ -9,12 +9,20 @@
 
 import { isOptionalField, type ContractDefinition } from "@ludens/capabilities/validation/contracts";
 import { describeSignature } from "@ludens/capabilities/validation/schema-description";
-import { createSkillValidator } from "@ludens/capabilities/validation/validator";
+import {
+  createSkillValidator,
+  type SkillValidationFailureStatus,
+  type SkillValidator,
+} from "@ludens/capabilities/validation/validator";
 import { createSkillDiscovery } from "@ludens/capabilities/discovery";
 import {
   createSkillLockedClosureValidator,
   createSkillResolver,
+  type SkillValidationDiagnostic,
+  type StaticBudgetGrant,
 } from "@ludens/capabilities/resolution";
+import { buildSkillClosure } from "@ludens/capabilities/resolution/dependency-graph";
+import { computeStaticBudgetRequest } from "@ludens/capabilities/resolution/fixed-description";
 import {
   RegistryError,
   type LockedClosureValidator,
@@ -302,6 +310,13 @@ export interface SkillLayerOptions {
     readonly onJobCompleted?: (record: SkillAuthorJobRecord) => void;
     readonly limits?: SkillAuthorSubagentLimits;
   };
+  /**
+   * Optional session static execution budget enforced during candidate
+   * validation and candidate discovery so derived Skills whose transitive
+   * closure exceeds the session ceiling (for example sum(maxCalls) > 64) fail
+   * validation immediately and are never advertised as runnable candidates.
+   */
+  readonly budget?: StaticBudgetGrant;
   readonly clock?: () => number;
 }
 
@@ -495,12 +510,96 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
     }
     return matches.length === 1 ? matches[0]!.ref : null;
   };
-  const validator = createSkillValidator({
+  const baseValidator = createSkillValidator({
     reader: {
       getExact: (ref) => options.registry.getExact(ref, readerContext),
     },
     contractResolver,
   });
+  type ClosureBudgetCheckResult =
+    | { readonly ok: true }
+    | {
+        readonly ok: false;
+        readonly status: SkillValidationFailureStatus;
+        readonly diagnostics: readonly SkillValidationDiagnostic[];
+      };
+  const closureBudgetCache = new Map<string, ClosureBudgetCheckResult>();
+  const checkClosureBudget = async (
+    ref: SkillRef,
+  ): Promise<ClosureBudgetCheckResult> => {
+    const budget = options.budget;
+    if (budget === undefined) return { ok: true };
+    const cacheKey = skillRefKey(ref);
+    const cached = closureBudgetCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const closure = await buildSkillClosure(ref, {
+      reader: {
+        getExact: (target) => options.registry.getExact(target, readerContext),
+      },
+      contractResolver,
+    });
+    if (closure.status !== "valid") {
+      const result: ClosureBudgetCheckResult = {
+        ok: false,
+        status: closure.status,
+        diagnostics: closure.diagnostics,
+      };
+      if (closure.status === "invalid") {
+        if (closureBudgetCache.size >= 512) closureBudgetCache.clear();
+        closureBudgetCache.set(cacheKey, result);
+      }
+      return result;
+    }
+    const request = computeStaticBudgetRequest(closure.nodes);
+    const exceeded = (
+      ["maxClosureNodes", "maxDepth", "maxCalls", "maxLoopIterations"] as const
+    )
+      .flatMap((field) => {
+        const requested =
+          field === "maxClosureNodes" ? request.closureNodes : request[field];
+        return requested > budget[field]
+          ? [`${field} requested=${requested}, granted=${budget[field]}`]
+          : [];
+      })
+      .join("; ");
+    const result: ClosureBudgetCheckResult =
+      exceeded.length > 0
+        ? {
+            ok: false,
+            status: "invalid",
+            diagnostics: [
+              {
+                code: "budget_exceeded",
+                severity: "error",
+                path: "budget",
+                message: `${exceeded} (closure static budget sums maxCalls across root and every derived dependency; call base skills directly or lower js.limits.maxCalls across dependencies so the closure total fits within maxCalls=${budget.maxCalls})`,
+              },
+            ],
+          }
+        : { ok: true };
+    if (closureBudgetCache.size >= 512) closureBudgetCache.clear();
+    closureBudgetCache.set(cacheKey, result);
+    return result;
+  };
+  const validator: SkillValidator =
+    options.budget === undefined
+      ? baseValidator
+      : {
+          async validate(ref) {
+            const outcome = await baseValidator.validate(ref);
+            if (outcome.status !== "valid") return outcome;
+            const closureCheck = await checkClosureBudget(outcome.root);
+            if (closureCheck.ok) return outcome;
+            return {
+              status: closureCheck.status,
+              root: outcome.root,
+              contentHash: outcome.contentHash,
+              validatorId: outcome.validatorId,
+              validatorVersion: outcome.validatorVersion,
+              diagnostics: closureCheck.diagnostics,
+            };
+          },
+        };
   const resolver = createSkillResolver({
     registry: options.registry,
     context: readerContext,
@@ -515,6 +614,10 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
       if (view.status !== "open" || latest === undefined) return;
       const record = await options.registry.getEvidenceRecord(latest, readerContext);
       if (record === null || !("validationId" in record) || record.status !== "passed") return;
+      if (options.budget !== undefined) {
+        const budgetCheck = await checkClosureBudget(ref);
+        if (!budgetCheck.ok) return;
+      }
       return view.trialRecordIds.length ? "tried" : "untried";
     },
     contractResolver,
@@ -633,6 +736,12 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
           .catch(() => null);
         if (record !== null && "validationId" in record) {
           validationStatus = record.status;
+          if (validationStatus === "passed" && options.budget !== undefined) {
+            const budgetCheck = await checkClosureBudget(head.ref).catch(() => null);
+            if (budgetCheck !== null && !budgetCheck.ok) {
+              validationStatus = "failed";
+            }
+          }
         }
       }
       out.push({

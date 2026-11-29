@@ -20,7 +20,10 @@ import {
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
 } from "@ludens/execution";
-import { createResourceService } from "@ludens/core/extensions";
+import {
+  createResourceService,
+  DEFAULT_RESOURCE_QUERY_LIMITS,
+} from "@ludens/core/extensions";
 import { SKILL_MANAGE_TOOL_NAME } from "@ludens/core/skill-management/tools.ts";
 
 const CONTRACTS: readonly ContractDefinition[] = [
@@ -1228,6 +1231,274 @@ describe("createSkillLayer", () => {
       assert.match(prompt, /test\/work_revised@1\.0\.1 \(rev 2, validation=passed, inputs: label: string, note\?: string\)/);
       assert.doesNotMatch(prompt, /work_revised@1\.0\.0/, "superseded rev 1 must be excluded from prompt");
       assert.doesNotMatch(prompt, /test\/work@/, "active base skill must not appear as open candidate");
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("enforces session closure static budget during validation and hides stale over-budget candidates from discovery (INC-047)", async () => {
+    const registry = createSkillRegistry({
+      store: createMemoryRegistryStore(),
+    });
+    await registry.open();
+    try {
+      const base = definition();
+      await registry.registerBase(
+        {
+          definition: base,
+          providerRegistrationRevision: "1",
+          contract: { id: "test.exec", version: "1" },
+          implementation: {
+            implementationId: "test.work.impl",
+            implementationVersion: "1",
+            bindingKey: "test/base/work",
+          },
+          mutationId: "m-base-budget",
+          expectedRevision: 0,
+        },
+        PROVIDER,
+      );
+      const sessionBudget = {
+        budgetRef: "test-session",
+        maxClosureNodes: 32,
+        maxDepth: 32,
+        maxCalls: 64,
+        maxLoopIterations: 16,
+      } as const;
+      const toolCtx = {
+        sessionId: "ses_budget",
+        runId: "run_budget",
+        turnId: "turn_budget",
+        toolCallId: "tc_budget",
+        signal: new AbortController().signal,
+      };
+      const capCtx = {
+        access: { sessionId: "ses_budget", principalKey: "agent" },
+        signal: new AbortController().signal,
+        requestId: "req_budget",
+        generation: 0,
+        limits: DEFAULT_RESOURCE_QUERY_LIMITS,
+      };
+
+      const makeJsDef = (
+        skillId: string,
+        version: string,
+        dependencies: Record<string, string>,
+        maxCalls: number,
+        code: string,
+      ) => ({
+        kind: "derived" as const,
+        namespace: "test",
+        skillId,
+        version,
+        description: `Derived ${skillId}`,
+        execution: {
+          type: "derived" as const,
+          artifact: {
+            id: `test.${skillId}`,
+            version,
+            content: {
+              format: "ludens.skill-js",
+              schemaVersion: 1,
+              inputSchema: { type: "object", fields: { value: { type: "string" } } },
+              outputSchema: { type: "object", fields: { skill: { type: "string" } } },
+              dependencies,
+              limits: { maxCalls },
+              code,
+            },
+          },
+        },
+      });
+
+      // Layer WITH session budget wired (matches live SessionRuntime).
+      const budgetedLayer = createSkillLayer({
+        registry,
+        namespaces: ["test"],
+        contracts: CONTRACTS,
+        materialStore: createInMemoryExecutionMaterialStore(),
+        gameVersion: { scheme: "test.semver", value: "1.0.0" },
+        budget: sessionBudget,
+        clock: () => 2_000,
+      });
+      const manage = budgetedLayer.managementTools.find((t) => t.name === SKILL_MANAGE_TOOL_NAME)!;
+
+      // Derive two child derived helpers, each requesting maxCalls=24 (24 <= 64 individually).
+      for (const childId of ["helper_a", "helper_b"]) {
+        const d = await manage.handler(
+          {
+            op: "derive",
+            payload: {
+              changeSummary: `create ${childId}`,
+              definition: makeJsDef(
+                childId,
+                "1.0.0",
+                { work: "work" },
+                24,
+                `await api.call('work', { value: inputs.value }); return { skill: '${childId}' };`,
+              ),
+            },
+          },
+          toolCtx,
+        );
+        assert.equal(d.status, "completed", d.content);
+        const v = await manage.handler({ op: "validate", payload: { ref: childId } }, toolCtx);
+        assert.equal(v.status, "completed", v.content);
+        assert.equal((JSON.parse(v.content) as { status: string }).status, "passed");
+      }
+
+      // Compound router requesting 24 + 24 + 24 = 72 > 64 must fail validation with budget_exceeded.
+      const overDerive = await manage.handler(
+        {
+          op: "derive",
+          payload: {
+            changeSummary: "create over-budget router",
+            definition: makeJsDef(
+              "router_over",
+              "1.0.0",
+              { a: "helper_a", b: "helper_b" },
+              24,
+              "await api.call('a', { value: inputs.value }); await api.call('b', { value: inputs.value }); return { skill: 'router_over' };",
+            ),
+          },
+        },
+        toolCtx,
+      );
+      assert.equal(overDerive.status, "completed", overDerive.content);
+      const overVal = await manage.handler(
+        { op: "validate", payload: { ref: "router_over" } },
+        toolCtx,
+      );
+      assert.equal(overVal.status, "completed", overVal.content);
+      const overParsed = JSON.parse(overVal.content) as {
+        status: string;
+        diagnostics: readonly string[];
+      };
+      assert.equal(overParsed.status, "failed");
+      assert.ok(
+        overParsed.diagnostics.some(
+          (line) => /budget_exceeded/.test(line) && /maxCalls requested=72, granted=64/.test(line),
+        ),
+        `expected budget_exceeded diagnostic, got: ${JSON.stringify(overParsed.diagnostics)}`,
+      );
+
+      // Revising router_over to maxCalls=16 (16 + 24 + 24 = 64 <= 64) passes validation and becomes discoverable.
+      const fitRevise = await manage.handler(
+        {
+          op: "revise",
+          payload: {
+            changeSummary: "tighten router maxCalls to 16",
+            definition: makeJsDef(
+              "router_over",
+              "1.0.1",
+              { a: "helper_a", b: "helper_b" },
+              16,
+              "await api.call('a', { value: inputs.value }); await api.call('b', { value: inputs.value }); return { skill: 'router_over' };",
+            ),
+          },
+        },
+        toolCtx,
+      );
+      assert.equal(fitRevise.status, "completed", fitRevise.content);
+      const fitVal = await manage.handler(
+        { op: "validate", payload: { ref: "router_over" } },
+        toolCtx,
+      );
+      assert.equal(fitVal.status, "completed", fitVal.content);
+      assert.equal((JSON.parse(fitVal.content) as { status: string }).status, "passed");
+
+      // Simulate a pre-existing stale "passed" over-budget candidate (validated before budget check existed)
+      // via an unbudgeted layer, then verify budgetedLayer hides it from capabilityProvider and listDerivedSkillCoverage.
+      const legacyLayer = createSkillLayer({
+        registry,
+        namespaces: ["test"],
+        contracts: CONTRACTS,
+        materialStore: createInMemoryExecutionMaterialStore(),
+        gameVersion: { scheme: "test.semver", value: "1.0.0" },
+        clock: () => 2_500,
+      });
+      const legacyManage = legacyLayer.managementTools.find((t) => t.name === SKILL_MANAGE_TOOL_NAME)!;
+      const staleDerive = await legacyManage.handler(
+        {
+          op: "derive",
+          payload: {
+            changeSummary: "stale pre-fix over-budget router",
+            definition: makeJsDef(
+              "router_stale",
+              "2.0.0",
+              { a: "helper_a", b: "helper_b" },
+              32,
+              "await api.call('a', { value: inputs.value }); await api.call('b', { value: inputs.value }); return { skill: 'router_stale' };",
+            ),
+          },
+        },
+        toolCtx,
+      );
+      assert.equal(staleDerive.status, "completed", staleDerive.content);
+      const staleVal = await legacyManage.handler(
+        { op: "validate", payload: { ref: "router_stale" } },
+        toolCtx,
+      );
+      assert.equal(staleVal.status, "completed", staleVal.content);
+      assert.equal((JSON.parse(staleVal.content) as { status: string }).status, "passed");
+
+      // Create a fresh budgeted layer with authoringSubagent enabled to verify BOTH capabilityProvider.list
+      // AND listDerivedSkillCoverage exclude router_stale while keeping router_over@1.0.1.
+      const baseHashed = withContentHash(base);
+      const baseView = await registry.getExact(
+        {
+          namespace: baseHashed.namespace,
+          skillId: baseHashed.skillId,
+          version: baseHashed.version,
+          contentHash: baseHashed.contentHash,
+        },
+        PROVIDER,
+      );
+      const verifyLayer = createSkillLayer({
+        registry,
+        namespaces: ["test"],
+        contracts: CONTRACTS,
+        materialStore: createInMemoryExecutionMaterialStore(),
+        gameVersion: { scheme: "test.semver", value: "1.0.0" },
+        executionBindings: [
+          {
+            registrationId: baseView.baseRegistration!.registrationId,
+            providerRegistrationRevision: "1",
+            implementationId: "test.work.impl",
+            implementationVersion: "1",
+            bindingKey: "test/base/work",
+          },
+        ],
+        budget: sessionBudget,
+        authoringSubagent: {
+          model: {
+            id: "test-model",
+            async generate(request) {
+              return {
+                finishReason: "stop" as const,
+                text: "",
+                toolCalls: [],
+                metadata: { providerId: "test-model", model: request.model },
+              };
+            },
+          },
+          modelName: "test-model",
+          principalKey: "agent",
+        },
+        clock: () => 3_000,
+      });
+      const listed = await verifyLayer.capabilityProvider.list!({ limit: 50 }, capCtx);
+      const listedIds = listed.items.map((item) => item.skillRef?.skillId);
+      assert.ok(listedIds.includes("router_over"), `expected router_over in ${JSON.stringify(listedIds)}`);
+      assert.ok(!listedIds.includes("router_stale"), `stale over-budget router_stale must be hidden from discovery: ${JSON.stringify(listedIds)}`);
+
+      const coverage = await verifyLayer.skillAuthor!.tool.listDerivedSkillCoverage!(
+        "ses_budget",
+        new AbortController().signal,
+      );
+      const coveredIds = coverage.map((entry) => entry.ref.skillId);
+      assert.ok(coveredIds.includes("router_over"), `expected router_over in coverage ${JSON.stringify(coveredIds)}`);
+      assert.ok(!coveredIds.includes("router_stale"), `stale over-budget router_stale must be excluded from matchingDerivedSkill coverage: ${JSON.stringify(coveredIds)}`);
+      await verifyLayer.skillAuthor!.dispose();
     } finally {
       await registry.close();
     }
