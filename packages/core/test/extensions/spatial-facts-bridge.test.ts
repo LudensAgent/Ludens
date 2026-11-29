@@ -5,6 +5,8 @@ import {
   DomainProviderError,
   isDomainProviderError,
 } from "@ludens/cognitive-resources/contracts";
+import { createResourceService } from "@ludens/core/extensions/resources.ts";
+import { createSpatialResourceProvider } from "@ludens/core/extensions/spatial-resource-provider.ts";
 import {
   createSectionedVoxelSpatialFactsPort,
   mapL3SpatialScope,
@@ -20,9 +22,12 @@ import {
   createSpatialFactsBridge,
 } from "@ludens/cognitive-resources/spatial";
 import type {
+  SpatialElementFact,
   SpatialFactsContext,
   SpatialFrame,
 } from "@ludens/cognitive-resources/spatial";
+import { TEST_ACCESS } from "./helpers.ts";
+import { resourceView } from "./resource-helpers.ts";
 
 const sourceProviderId = "minecraft:voxel";
 const frameRef = {
@@ -986,4 +991,189 @@ test("the cognition provider validates space and frame deps against the sectione
     second.projection?.ref.resourceId,
     first.projection?.ref.resourceId,
   );
+});
+
+test("spatial material queries report observed cluster sizes and face adjacency", async () => {
+  const body = [[11, 7, 7], [11, 8, 7], [11, 9, 7], [12, 7, 7], [12, 7, 8], [13, 7, 7]] as const;
+  const origin = [7, 7, 7] as const;
+  const amberNeighbor = { x: 6, y: 7, z: 7, state: "solid", material: "amber" } as const;
+  for (const { label, points, neighbors = [], expected, observed } of [
+    {
+      label: "an isolated cell and a connected body with cells on all three axes",
+      points: [origin, ...body],
+      neighbors: [
+        { x: 7, y: 6, z: 7, state: "solid", material: "amber" },
+        { x: 7, y: 8, z: 7, state: "solid", material: "amber" },
+        { x: 6, y: 7, z: 7, state: "solid", material: "violet" },
+        { x: 7, y: 7, z: 6, state: "solid", material: "blue" },
+        { x: 8, y: 7, z: 7, state: "empty", material: "absent" },
+        { x: 6, y: 6, z: 7, state: "solid", material: "diagonal" },
+      ],
+      expected: "- sample (7, x=7..13 y=7..9 z=7..8): (7,7,7)[isolated, adj:amber/blue], (11,7,7)[cluster=6], (11,8,7), (11,9,7), (12,7,7), (12,7,8)",
+      observed: "- sample (7): nearest (7,7,7), (11,7,7), (11,8,7)",
+    },
+    {
+      label: "seven closer isolated cells leave a slot for the largest cluster",
+      points: [origin, [5, 7, 7], [7, 5, 7], [7, 7, 5], [7, 7, 9], [7, 9, 7], [9, 7, 7], ...body],
+      expected: "- sample (13, x=5..13 y=5..9 z=5..9): (7,7,7)[isolated], (5,7,7)[isolated], (7,5,7)[isolated], (7,7,5)[isolated], (7,7,9)[isolated], (11,7,7)[cluster=6]",
+      observed: "- sample (13): nearest (7,7,7), (5,7,7), (7,5,7)",
+    },
+    {
+      label: "one connected cluster uses unannotated samples",
+      points: body,
+      expected: "- sample (6, x=11..13 y=7..9 z=7..8): (11,7,7), (11,8,7), (11,9,7), (12,7,7), (12,7,8), (13,7,7)",
+      observed: "- sample (6): nearest (11,7,7), (11,8,7), (11,9,7)",
+    },
+    {
+      label: "a single isolated observation includes bounded adjacency evidence",
+      points: [origin],
+      neighbors: [{ x: 7, y: 7, z: 8, state: "solid", material: "abcdefghijklmnopqrstuvwxyz" }],
+      expected: "- sample (1): (7,7,7)[isolated, adj:abcdefghijklmnopqrstuvw…]",
+      observed: "- sample (1): nearest (7,7,7)",
+    },
+    {
+      label: "a pair next to a larger cluster reports neighbors from both of its cells",
+      points: [origin, [8, 7, 7], ...body],
+      neighbors: [
+        { x: 6, y: 7, z: 7, state: "solid", material: "amber" },
+        { x: 9, y: 7, z: 7, state: "solid", material: "blue" },
+      ],
+      expected: "- sample (8, x=7..13 y=7..9 z=7..8): (7,7,7)[cluster=2, adj:amber/blue], (11,7,7)[cluster=6], (8,7,7), (11,8,7), (11,9,7), (12,7,7)",
+      observed: "- sample (8): nearest (7,7,7), (8,7,7), (11,7,7)",
+    },
+    {
+      label: "a lone pair reports observed adjacency",
+      points: [origin, [8, 7, 7]],
+      neighbors: [amberNeighbor],
+      expected: "- sample (2, x=7..8 y=7..7 z=7..7): (7,7,7)[cluster=2, adj:amber], (8,7,7)",
+      observed: "- sample (2): nearest (7,7,7), (8,7,7)",
+    },
+    {
+      label: "a pair reports adjacency when the largest cluster has three cells",
+      points: [origin, [8, 7, 7], body[0], body[1], body[2]],
+      neighbors: [amberNeighbor],
+      expected: "- sample (5, x=7..11 y=7..9 z=7..7): (7,7,7)[cluster=2, adj:amber], (11,7,7)[cluster=3], (8,7,7), (11,8,7), (11,9,7)",
+      observed: "- sample (5): nearest (7,7,7), (8,7,7), (11,7,7)",
+    },
+    {
+      label: "a single cell without observed neighbors keeps its compact format",
+      points: [origin],
+      expected: "- sample (1): (7,7,7)",
+      observed: "- sample (1): nearest (7,7,7)",
+    },
+    {
+      label: "duplicate observations count as one cell in cluster size and sample selection",
+      points: [origin, body[0], ...body],
+      expected: "- sample (8, x=7..13 y=7..9 z=7..8): (7,7,7)[isolated], (11,7,7)[cluster=6], (11,8,7), (11,9,7), (12,7,7), (12,7,8)",
+      observed: "- sample (8): nearest (7,7,7), (11,7,7), (11,7,7)",
+    },
+    {
+      label: "a single observed cell reports adjacency even when recorded twice",
+      points: [origin, origin],
+      neighbors: [amberNeighbor],
+      expected: "- sample (2, x=7..7 y=7..7 z=7..7): (7,7,7)[isolated, adj:amber]",
+      observed: "- sample (2): nearest (7,7,7), (7,7,7)",
+    },
+  ] satisfies readonly {
+    label: string;
+    points: readonly (readonly [number, number, number])[];
+    neighbors?: SectionedVoxelSection["cells"];
+    expected: string;
+    observed: string;
+  }[]) {
+    const fixture = fakeSource([section(0, 0, 0, "resident", [
+      ...points.map(([x, y, z]) => ({ x, y, z, state: "solid" as const, material: "sample" })),
+      ...neighbors,
+    ])]);
+    const facts = createSpatialFactsBridge({
+      port: createSectionedVoxelSpatialFactsPort({ source: fixture.source }),
+      binding: mapL3SpatialWorldBinding(identity, { sourceProviderId }),
+    });
+    const resource = createSpatialResourceProvider({
+      facts,
+      provider: createSpatialCognitionProvider({ facts }),
+      resourceScope: { type: "world", worldId: identity.worldId },
+      scope,
+      target: {
+        kind: "metric-window",
+        bounds: { kind: "bounds-3d", frameRef, min: [0, 0, 0], max: [14, 14, 14] },
+      },
+      limits: SPATIAL_DEFAULT_LIMITS,
+    });
+    const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([resource]) });
+    const page = await service.query({ source: "spatial", query: "sample" }, service.createCallContext());
+    const lines = page.entries[0]?.content.split("\n") ?? [];
+    const matching = lines.indexOf("matching materials:");
+    const window = lines.findIndex((line) => line.startsWith("window="));
+    assert.ok(matching >= 0 && window > matching, label);
+    // Exact matching text permits topology facts and catches added instructions or goal directives.
+    assert.deepEqual(lines.slice(matching, window), ["matching materials:", expected], label);
+    assert.ok(lines.includes(observed), label);
+  }
+});
+
+test("spatial material queries connect face neighbors in a 2D grid", async () => {
+  const gridFrameRef = { ...frameRef, resourceId: "fixture:grid-frame" };
+  const gridScope = { ...scope, frameRef: gridFrameRef, spaceId: "grid", representation: "grid-2d" } as const;
+  const bounds = { kind: "bounds-2d", frameRef: gridFrameRef, min: [0, 0], max: [6, 6] } as const;
+  const elements: SpatialElementFact[] = [
+    { partitionId: "grid", coordinates: [3, 3], state: "partial", material: "sample" },
+    { partitionId: "grid", coordinates: [3, 4], state: "occupied", material: "sample" },
+    { partitionId: "grid", coordinates: [4, 2], state: "occupied", material: "sample" },
+    { partitionId: "grid", coordinates: [2, 3], state: "occupied", material: "amber" },
+    { partitionId: "grid", coordinates: [3, 5], state: "occupied", material: "blue" },
+  ];
+  const diagnostics = {
+    completeness: "partial", failedProviderIds: [], notQueriedProviderIds: [], truncated: false, issues: [],
+  } as const;
+  const facts = createSpatialFactsBridge({
+    binding: mapL3SpatialWorldBinding(identity, { sourceProviderId }),
+    port: {
+      async describe() {
+        return { providerId: sourceProviderId, diagnostics, spaces: [{
+          spaceId: gridScope.spaceId,
+          representation: gridScope.representation,
+          frame: {
+            kind: "metric-2d", axes: [frame.axes[0], frame.axes[1]],
+            unit: frame.unit, resolution: frame.resolution, revision: gridFrameRef.revision,
+          },
+          capabilities: [{
+            operationId: "spatial.read.grid-window/v1", contractVersion: "1",
+            representations: ["grid-2d"], fields: ["occupancy", "material"],
+            supportsSnapshotConsistency: true, supportsVersionValidation: true,
+          }],
+          changeSubscription: false,
+          limitations: [],
+        }] };
+      },
+      async readWindow() {
+        return { diagnostics, snapshot: {
+          scope: gridScope, revision: "r1", sourceEpoch: gridScope.sourceEpoch, elements,
+          partitions: [{ partitionId: "grid", version: "r1", state: "read", elementCount: 5 }],
+          interfaces: [], truncated: false,
+          coverage: {
+            requestedExtent: "bounds-2d:0,0:6,6", elementCount: 5, observedEmpty: 0,
+            observedOccupied: 4, observedPresent: 0, unknown: 0, notResident: 0, unreadable: 0,
+            unscanned: 44, partitionsRead: 1, gaps: [], complete: false,
+          },
+        } };
+      },
+      async validateRefs({ dependencies }) {
+        return { referenceEpoch: gridScope.sourceEpoch, diagnostics, results: dependencies.map((dependency) => ({
+          dependency, status: "unchanged", observedVersion: dependency.version,
+        })) };
+      },
+    },
+  });
+  const resource = createSpatialResourceProvider({
+    facts, provider: createSpatialCognitionProvider({ facts }),
+    resourceScope: { type: "world", worldId: identity.worldId }, scope: gridScope,
+    target: { kind: "metric-window", bounds }, limits: SPATIAL_DEFAULT_LIMITS,
+  });
+  const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([resource]) });
+  const page = await service.query({ source: "spatial", query: "sample" }, service.createCallContext());
+  const content = page.entries[0]?.content ?? "";
+  assert.ok(content.includes(
+    "matching materials:\n- sample (3, x=3..4 y=2..4): (3,4)[cluster=2, adj:amber/blue], (4,2)[isolated], (3,3)[stale]\n",
+  ), content);
 });
