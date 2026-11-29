@@ -652,7 +652,9 @@ function createPreparedStatements(database: DatabaseSync): PreparedStatements {
        WHERE partition_key = ? AND subject_kind = ? AND subject_id = ?`,
     ),
     getCurrentRevision: database.prepare(
-      "SELECT revision FROM world_partitions WHERE partition_key = ?",
+      `SELECT revision, world_history_floors.revision_number AS history_floor
+       FROM world_partitions LEFT JOIN world_history_floors USING (partition_key)
+       WHERE partition_key = ?`,
     ),
     getRevisionRecord: database.prepare(
       "SELECT * FROM world_revisions WHERE partition_key = ? AND revision = ?",
@@ -963,6 +965,7 @@ function createTransaction(
       return {
         revision: worldRevisionToken(number),
         number,
+        ...(row.history_floor === null ? {} : { historyFloor: rowNumber(row, "history_floor") }),
       } satisfies WorldRevisionState;
     },
 
@@ -1208,11 +1211,22 @@ export interface SqliteWorldStoreOptions {
    * before commit, so an over-limit transaction rolls back atomically.
    */
   readonly maxTransactionDurationMs?: number;
+  /**
+   * Direct stores prune only on request. File-backed workers supply defaults
+   * for omitted fields. Zero disables the corresponding retention operation.
+   */
+  readonly retention?: {
+    readonly maxChangesPerPartition?: number;
+    readonly maxRevisionsPerPartition?: number;
+    /** Number of successful ingests between worker maintenance passes. */
+    readonly pruneEveryWrites?: number;
+    readonly incrementalVacuumPages?: number;
+  } | undefined;
 }
 
 export function createSqliteWorldStore(
   options: SqliteWorldStoreOptions,
-): WorldStore {
+) {
   return openSqliteWorldStore(options).store;
 }
 
@@ -1221,7 +1235,25 @@ export function openSqliteWorldStore(
   beforeCommit?: () => void,
 ) {
   const providerId = options.providerId ?? DEFAULT_SQLITE_WORLD_PROVIDER_ID;
-  const { walAutoCheckpointPages } = options;
+  const { walAutoCheckpointPages, retention } = options;
+  const {
+    maxChangesPerPartition = 0,
+    maxRevisionsPerPartition = 0,
+    pruneEveryWrites = 0,
+    incrementalVacuumPages = 0,
+  } = retention ?? {};
+  for (const [field, value, max] of [
+    ["maxChangesPerPartition", maxChangesPerPartition, Number.MAX_SAFE_INTEGER],
+    ["maxRevisionsPerPartition", maxRevisionsPerPartition, Number.MAX_SAFE_INTEGER],
+    ["pruneEveryWrites", pruneEveryWrites, Number.MAX_SAFE_INTEGER],
+    ["incrementalVacuumPages", incrementalVacuumPages, 2_147_483_647],
+  ] as const) {
+    if (!Number.isInteger(value) || value < 0 || value > max) {
+      throw new DomainProviderError("invalid_input", `${field} must be an integer between 0 and ${max}`, {
+        details: { field: `retention.${field}` },
+      });
+    }
+  }
   if (
     walAutoCheckpointPages !== undefined &&
     (!Number.isInteger(walAutoCheckpointPages) ||
@@ -1251,7 +1283,14 @@ export function openSqliteWorldStore(
   }
   const database = new DatabaseSync(options.filePath);
   let statements: PreparedStatements;
+  let incrementalVacuum: boolean;
   try {
+    if (
+      options.filePath !== ":memory:" &&
+      database.prepare("PRAGMA page_count").get()?.page_count === 0
+    ) {
+      database.exec("PRAGMA auto_vacuum = INCREMENTAL");
+    }
     database.exec("PRAGMA journal_mode = WAL");
     database.exec("PRAGMA synchronous = NORMAL");
     database.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
@@ -1260,6 +1299,8 @@ export function openSqliteWorldStore(
     }
     applyWorldStoreSchema(database, providerId);
     statements = createPreparedStatements(database);
+    incrementalVacuum = incrementalVacuumPages > 0 &&
+      database.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum === 2;
   } catch (error) {
     try {
       database.close();
@@ -1273,8 +1314,16 @@ export function openSqliteWorldStore(
   let closed = false;
   let tail: Promise<void> = Promise.resolve();
   let closePromise: Promise<void> | undefined;
+  function enqueue<T>(work: () => T | Promise<T>): Promise<T> {
+    if (closing) {
+      return Promise.reject(unavailable("provider is closing"));
+    }
+    const run = tail.then(work);
+    tail = run.then(() => undefined, () => undefined);
+    return run;
+  }
 
-  const store: WorldStore = {
+  const store: WorldStore & { pruneHistory(): Promise<void> } = {
     providerId,
 
     async health(): Promise<ProviderHealth> {
@@ -1293,10 +1342,7 @@ export function openSqliteWorldStore(
     },
 
     transaction(work, transactionOptions) {
-      if (closing) {
-        return Promise.reject(unavailable("provider is closing"));
-      }
-      const run = tail.then(async () => {
+      return enqueue(async () => {
         const startedAt = Date.now();
         try {
           transactionOptions?.signal?.throwIfAborted();
@@ -1338,11 +1384,80 @@ export function openSqliteWorldStore(
           throw storageError("world transaction failed", error);
         }
       });
-      tail = run.then(
-        () => undefined,
-        () => undefined,
-      );
-      return run;
+    },
+
+    pruneHistory() {
+      return enqueue(() => {
+        if (maxChangesPerPartition === 0 && maxRevisionsPerPartition === 0 && !incrementalVacuum) {
+          return;
+        }
+        try {
+          database.exec("BEGIN IMMEDIATE");
+          const changeCutoff = database.prepare(
+            `SELECT row_id FROM world_changes WHERE partition_key = ?
+             ORDER BY row_id DESC LIMIT 1 OFFSET ?`,
+          );
+          const removedChangeRevision = database.prepare(
+            `SELECT MAX(revision_number) AS floor FROM world_changes
+             WHERE partition_key = ? AND row_id < ?`,
+          );
+          const deleteChanges = database.prepare(
+            "DELETE FROM world_changes WHERE partition_key = ? AND row_id < ?",
+          );
+          const revisionCutoff = database.prepare(
+            `SELECT revision_number FROM world_revisions WHERE partition_key = ?
+             ORDER BY revision_number DESC LIMIT 1 OFFSET ?`,
+          );
+          const deleteRevisions = database.prepare(
+            "DELETE FROM world_revisions WHERE partition_key = ? AND revision_number < ?",
+          );
+          const deleteObservations = database.prepare(
+            `DELETE FROM world_observations
+             WHERE partition_key = ? AND active = 0
+               AND accepted_revision = 'r' || CAST(substr(accepted_revision, 2) AS INTEGER)
+               AND CAST(substr(accepted_revision, 2) AS INTEGER) BETWEEN 0 AND ?`,
+          );
+          const saveFloor = database.prepare(
+            `INSERT INTO world_history_floors(partition_key, revision_number) VALUES (?, ?)
+             ON CONFLICT(partition_key) DO UPDATE SET
+               revision_number = MAX(revision_number, excluded.revision_number)`,
+          );
+          for (const partition of database.prepare("SELECT partition_key FROM world_partitions").all()) {
+            const key = rowString(partition, "partition_key");
+            let floor = 0;
+            if (maxChangesPerPartition > 0) {
+              const cutoff = changeCutoff.get(key, maxChangesPerPartition - 1);
+              if (cutoff !== undefined) {
+                const rowId = rowNumber(cutoff, "row_id");
+                // Reconstruction rewinds changes strictly after its target.
+                // The newest deleted change sets the earliest safe target.
+                floor = Number(removedChangeRevision.get(key, rowId)?.floor ?? 0);
+                deleteChanges.run(key, rowId);
+              }
+            }
+            if (maxRevisionsPerPartition > 0) {
+              const cutoff = revisionCutoff.get(key, maxRevisionsPerPartition - 1);
+              if (cutoff !== undefined) {
+                const oldestRetained = rowNumber(cutoff, "revision_number");
+                if (deleteRevisions.run(key, oldestRetained).changes !== 0) {
+                  floor = Math.max(floor, oldestRetained);
+                }
+              }
+            }
+            if (floor > 0) {
+              saveFloor.run(key, floor);
+              deleteObservations.run(key, floor - 1);
+            }
+          }
+          database.exec("COMMIT");
+          if (incrementalVacuum && Number(database.prepare("PRAGMA freelist_count").get()?.freelist_count) > 0) {
+            database.exec(`PRAGMA incremental_vacuum(${incrementalVacuumPages})`);
+          }
+        } catch (error) {
+          if (database.isTransaction) database.exec("ROLLBACK");
+          throw storageError("world history maintenance failed", error);
+        }
+      });
     },
 
     close() {
@@ -1359,6 +1474,7 @@ export function openSqliteWorldStore(
   };
   return {
     store,
+    pruneEveryWrites,
     checkpointWal() {
       const result = database.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
       return result?.log === result?.checkpointed;

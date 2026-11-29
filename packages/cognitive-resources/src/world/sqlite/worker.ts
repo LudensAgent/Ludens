@@ -27,6 +27,15 @@ const {
   checkpointIntervalMs = 5_000,
   ...options
 } = workerOptions;
+const fileBacked = options.filePath !== ":memory:";
+const retention = fileBacked && (!("retention" in options) || options.retention !== undefined)
+  ? {
+      maxChangesPerPartition: options.retention?.maxChangesPerPartition ?? 20_000,
+      maxRevisionsPerPartition: options.retention?.maxRevisionsPerPartition ?? 5_000,
+      pruneEveryWrites: options.retention?.pruneEveryWrites ?? 200,
+      incrementalVacuumPages: options.retention?.incrementalVacuumPages ?? 256,
+    }
+  : options.retention;
 
 try {
   for (const [field, value, max] of [
@@ -42,8 +51,8 @@ try {
 
   let writeCancellation: WorldWorkerRequest["cancellation"];
   const abort = () => new DOMException("This operation was aborted", "AbortError");
-  const { store, checkpointWal } = openSqliteWorldStore(
-    { ...options, walAutoCheckpointPages: 0 },
+  const { store, pruneEveryWrites, checkpointWal } = openSqliteWorldStore(
+    { ...options, retention, walAutoCheckpointPages: 0 },
     () => {
       if (writeCancellation !== undefined &&
         Atomics.compareExchange(writeCancellation, 0, REQUEST_PENDING, REQUEST_COMMITTING) === REQUEST_CANCELLED) {
@@ -73,10 +82,11 @@ try {
     throw error;
   }
 
-  const fileBacked = options.filePath !== ":memory:";
   let writesSinceCheckpoint = 0;
+  let writesSincePrune = 0;
   let checkpointPending = fileBacked;
   let checkpointFailed = false;
+  let pruneFailed = false;
   const checkpoint = () => {
     if (!checkpointPending) return;
     writesSinceCheckpoint = 0;
@@ -111,8 +121,11 @@ try {
         switch (operation.method) {
           case "health": {
             const health = await provider.health();
-            respond(health.status === "healthy" && checkpointFailed
-              ? { status: "degraded", reason: "world SQLite WAL checkpoint failed" }
+            respond(health.status === "healthy" && (pruneFailed || checkpointFailed)
+              ? {
+                  status: "degraded",
+                  reason: pruneFailed ? "world SQLite history maintenance failed" : "world SQLite WAL checkpoint failed",
+                }
               : health);
             break;
           }
@@ -128,7 +141,17 @@ try {
               writesSinceCheckpoint++;
             }
             respond(result);
-            if (writesSinceCheckpoint >= checkpointEveryWrites) checkpoint();
+            const pruneDue = pruneEveryWrites > 0 && ++writesSincePrune >= pruneEveryWrites;
+            if (pruneDue) {
+              writesSincePrune = 0;
+              try {
+                await store.pruneHistory();
+                pruneFailed = false;
+              } catch {
+                pruneFailed = true;
+              }
+            }
+            if (writesSinceCheckpoint >= checkpointEveryWrites || pruneDue) checkpoint();
             break;
           }
           case "getCurrent":

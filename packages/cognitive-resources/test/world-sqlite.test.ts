@@ -12,7 +12,10 @@ import {
   type WorldChangeEvent,
   type WorldModelProvider,
 } from "@ludens/cognitive-resources/world";
-import { createSqliteWorldStore } from "@ludens/cognitive-resources/world-sqlite";
+import {
+  createSqliteWorldStore,
+  createWorkerSqliteWorldModelProvider,
+} from "@ludens/cognitive-resources/world-sqlite";
 import type {
   WorldProjectionRecord,
   WorldStore,
@@ -118,6 +121,178 @@ test("SQLite persists current state, changes and revisions across restart", asyn
     assert.equal(replay.results[0]?.status, "duplicate");
     assert.equal(replay.revision, "r2");
     await second.provider.close?.();
+  });
+});
+
+test("SQLite prunes historical rows without changing current state or cursors", async (t) => {
+  const store = createSqliteWorldStore({
+    filePath: ":memory:",
+    retention: { maxChangesPerPartition: 1, maxRevisionsPerPartition: 3 },
+  });
+  const provider = createWorldModelProvider({ store, clock: () => 2_000 });
+  t.after(() => provider.close?.());
+
+  const stableProperty = { ...PROPERTY, name: "stable" };
+  for (const revision of [1, 2, 3, 4, 5]) {
+    const observations = [assertion({
+      observationId: `retention-${revision}`,
+      observedAt: 1_000 + revision,
+      sourceSequence: revision,
+      value: { type: "number", value: revision },
+    })];
+    if (revision === 1) {
+      observations.push(assertion({ observationId: "stable", property: stableProperty }));
+    }
+    const result = await provider.ingest(batch(observations, { cursor: "fixture-cursor" }), WORLD_CONTEXT);
+    assert.equal(result.revision, `r${revision}`);
+  }
+  const otherWorld = { ...WORLD, generation: "other-generation" };
+  await provider.ingest({
+    ...batch([assertion({
+      observationId: "other-partition",
+      world: otherWorld,
+      subject: { ...SUBJECT, generation: otherWorld.generation },
+    })]),
+    world: otherWorld,
+  }, WORLD_CONTEXT);
+  const current = await provider.getCurrent({ world: WORLD }, WORLD_CONTEXT);
+  await store.pruneHistory();
+  assert.deepEqual(await provider.getCurrent({ world: WORLD }, WORLD_CONTEXT), current);
+  await store.transaction((tx) => {
+    assert.equal(tx.findObservation("retention-2"), null);
+    assert.equal(tx.findObservation("retention-3"), null);
+    assert.equal(tx.findObservation("retention-4")?.active, false);
+    assert.equal(tx.findObservation("stable")?.active, true);
+    assert.equal(tx.findObservation("retention-5")?.active, true);
+    assert.equal(tx.getRevisionRecord(PARTITION, "r2"), null);
+    assert.equal(tx.getRevisionRecord(PARTITION, "r3")?.revision, "r3");
+    assert.equal(tx.getRevisionRecord(PARTITION, "r5")?.revision, "r5");
+    assert.equal(tx.getSourceCursor(PARTITION, WORLD.adapterId), "fixture-cursor");
+  });
+  const changes = await provider.getChanges({ world: WORLD, sinceRevision: "r1" }, WORLD_CONTEXT);
+  assert.deepEqual(changes.changes.map((change) => change.revision), ["r5"]);
+  assert.equal(changes.diagnostics.completeness, "partial");
+  assert.ok(changes.diagnostics.issues.some((issue) => issue.code === "history_pruned"));
+  const changesAtFloor = await provider.getChanges({ world: WORLD, sinceRevision: "r4" }, WORLD_CONTEXT);
+  assert.deepEqual(changesAtFloor.changes.map((change) => change.revision), ["r5"]);
+  assert.equal(changesAtFloor.diagnostics.completeness, "complete");
+  assert.deepEqual(changesAtFloor.diagnostics.issues, []);
+  const otherChanges = await provider.getChanges({ world: otherWorld }, WORLD_CONTEXT);
+  assert.deepEqual(otherChanges.changes.map((change) => change.revision), ["r1"]);
+  assert.equal(otherChanges.diagnostics.completeness, "complete");
+  for (const revision of ["r1", "r3"]) {
+    await assert.rejects(provider.getAtRevision({ world: WORLD, revision }, WORLD_CONTEXT), {
+      code: "invalid_input",
+      message: "requested world revision is not available",
+    });
+  }
+  const retained = await provider.getAtRevision({
+    world: WORLD, revision: "r4", properties: [PROPERTY],
+  }, WORLD_CONTEXT);
+  const state = retained.items[0]?.state;
+  assert.equal(state?.status, "known");
+  assert.deepEqual(state.value, { type: "number", value: 4 });
+
+  const next = await provider.ingest(batch([assertion({
+    observationId: "retention-6", sourceSequence: 6, value: { type: "number", value: 6 },
+  })]), WORLD_CONTEXT);
+  assert.equal(next.revision, "r6");
+});
+
+test("SQLite worker prunes on cadence and reclaims a bounded number of file pages", async () => {
+  await withDatabase(async (file) => {
+    const provider = createWorkerSqliteWorldModelProvider({
+      filePath: file,
+      retention: {
+        maxChangesPerPartition: 1,
+        maxRevisionsPerPartition: 1,
+        pruneEveryWrites: 20,
+        incrementalVacuumPages: 1,
+      },
+    });
+    try {
+      for (let number = 1; number <= 20; number++) {
+        const result = await provider.ingest(batch([assertion({
+          observationId: `vacuum-${number}`,
+          sourceSequence: number,
+          value: { type: "number", value: number },
+        })]), WORLD_CONTEXT);
+        assert.equal(result.revision, `r${number}`);
+        if (number === 19) {
+          const changes = await provider.getChanges({ world: WORLD }, WORLD_CONTEXT);
+          assert.equal(changes.changes.length, 19);
+        }
+      }
+      const changes = await provider.getChanges({ world: WORLD }, WORLD_CONTEXT);
+      assert.deepEqual(changes.changes.map((change) => change.revision), ["r20"]);
+      assert.deepEqual(await provider.health(), { status: "healthy" });
+    } finally {
+      await provider.close();
+    }
+
+    const database = new DatabaseSync(file, { readOnly: true });
+    const pages = database.prepare("PRAGMA page_count").get()?.page_count;
+    try {
+      assert.equal(database.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum, 2);
+      assert.ok(Number(database.prepare("PRAGMA freelist_count").get()?.freelist_count) > 1);
+    } finally {
+      database.close();
+    }
+
+    const store = createSqliteWorldStore({ filePath: file, retention: { incrementalVacuumPages: 1 } });
+    const reopened = createWorldModelProvider({ store });
+    try {
+      await assert.rejects(reopened.getAtRevision({ world: WORLD, revision: "r19" }, WORLD_CONTEXT), {
+        code: "invalid_input",
+      });
+      await store.pruneHistory();
+    } finally {
+      await reopened.close?.();
+    }
+    const vacuumed = new DatabaseSync(file, { readOnly: true });
+    try {
+      assert.equal(vacuumed.prepare("PRAGMA page_count").get()?.page_count, Number(pages) - 1);
+    } finally {
+      vacuumed.close();
+    }
+  });
+});
+
+test("SQLite prunes legacy files while leaving their vacuum mode unchanged", async () => {
+  await withDatabase(async (file) => {
+    const legacy = new DatabaseSync(file);
+    try {
+      legacy.exec("PRAGMA auto_vacuum = NONE; CREATE TABLE world_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    } finally {
+      legacy.close();
+    }
+    const store = createSqliteWorldStore({
+      filePath: file,
+      retention: { maxChangesPerPartition: 0, maxRevisionsPerPartition: 1, incrementalVacuumPages: 256 },
+    });
+    const provider = createWorldModelProvider({ store });
+    try {
+      await provider.ingest(batch([assertion()]), WORLD_CONTEXT);
+      await provider.ingest(batch([assertion({
+        observationId: "legacy-2",
+        observedAt: 1_002,
+        value: { type: "number", value: 21 },
+      })]), WORLD_CONTEXT);
+      await store.pruneHistory();
+      const changes = await provider.getChanges({ world: WORLD }, WORLD_CONTEXT);
+      assert.deepEqual(changes.changes.map((change) => change.revision), ["r1", "r2"]);
+      await assert.rejects(provider.getAtRevision({ world: WORLD, revision: "r1" }, WORLD_CONTEXT), {
+        code: "invalid_input",
+      });
+    } finally {
+      await provider.close?.();
+    }
+    const database = new DatabaseSync(file, { readOnly: true });
+    try {
+      assert.equal(database.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum, 0);
+    } finally {
+      database.close();
+    }
   });
 });
 

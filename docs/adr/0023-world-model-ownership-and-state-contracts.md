@@ -150,7 +150,7 @@ L7 保留查询选择、注入、推理与授权权。
 - 首期选择 SQLite（`node:sqlite`，与 L5.1/L5.2 一致），作为独立入口
   `@ludens/cognitive-resources/world-sqlite`；`./world` 保持合同与纯领域
   逻辑，不导入 SQLite。
-- 权威表：accepted observations（append-only，含 idempotency 与来源
+- 权威表：accepted observations（接收时追加，含 idempotency 与来源
   sequence）、current projection、change events、partition revisions、
   source cursors。索引不作为权威；首期没有独立派生查询索引。
 - 事务边界覆盖 assertion 接受、projection/change/revision 更新；存储失败
@@ -160,6 +160,15 @@ L7 保留查询选择、注入、推理与授权权。
 - schema version 存在 meta 表并在建表前校验；未知/更高版本 fail closed。
   当前只有 v1，没有更早 schema 的迁移路径；迁移回滚测试在出现真实 v2 时
   再建立。
+- SQLite worker 默认每 200 次成功写入清理历史，每分区保留最近 20,000 个
+  change 和 5,000 个 revision。早于 revision 保留线的 inactive observation
+  随之清理，其 ID、幂等键及来源排序记录也会过期。清理保留 active
+  observations、current projection、分区 revision 和 source cursors。
+  `getChanges` 返回仍保留的事件，`getAtRevision` 对无法重建的 revision
+  返回 revision unavailable。保留线在重启后仍然有效。
+- 新建文件启用 SQLite incremental auto-vacuum。worker 每轮最多回收
+  256 页。既有文件沿用原有 vacuum 模式，释放的页可供后续写入复用。
+  启动不会执行全量 VACUUM。
 - 持久化记录通过 World 合同 parser 重新校验，并与索引列（partition、
   subject、property、sort key、status、revision number 等）交叉核对。JSON
   损坏或列不一致时返回非 retryable `storage_error`，不把损坏行当作
