@@ -1,5 +1,6 @@
 import { DEFAULT_AGENDA_LIMITS, type AgendaItemSummary } from "@ludens/core/context-state/agenda-types.ts";
 import type { ContextFocus } from "@ludens/core/context/types.ts";
+import { isRecord } from "@ludens/core/protocol/guards.ts";
 import type { SessionId } from "@ludens/core/protocol/ids.ts";
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
 import {
@@ -9,6 +10,7 @@ import {
   type WorkingContextConstraint,
   type WorkingContextLimits,
   type WorkingContextMilestoneStatus,
+  type WorkingContextNeed,
   type WorkingContextStore,
   type WorkingContextSummary,
 } from "@ludens/core/context-state/workspace-types.ts";
@@ -22,8 +24,10 @@ const MAX_OVERVIEW_CHECKLIST_ITEMS = 10;
 const MAX_OVERVIEW_BLOCKED_ITEMS = 2;
 const MAX_COMPACT_PROJECT_HEADER_CHARS = 900;
 const MAX_PROJECT_HEADER_CHARS = 1_600;
-// Space for the distance and signed height delta, including numeric notation and labels.
+// Space for a distance and signed height delta, even when the observer's position is absent.
 const ANCHOR_DISTANCE_BUDGET = 64;
+const RESERVE_HOLDINGS_BUDGET = 96;
+const RESERVE_BASIS_BUDGET = 64;
 export const STALE_SUMMARY_REVISION_LAG = 3;
 const STALE_SUMMARY_NEWER_FINDINGS = 2;
 const PROGRESS_FACT_RUN_THRESHOLD = 30;
@@ -119,7 +123,11 @@ export interface WorkspaceRuntimeFacts {
   readonly placedAssetCounts?: ReadonlyMap<string, number>;
   /** Last observed container quantities. Present access and contents are unverified. */
   readonly storageAssetCounts?: ReadonlyMap<string, number>;
+  /** Current-session observed or adapter-reported container quantities. */
+  readonly verifiedStorageAssetCounts?: ReadonlyMap<string, number>;
   readonly currentPosition?: readonly [number, number, number];
+  /** Fresh observed or adapter-reported space from the declared dimension slot. */
+  readonly currentSpace?: string;
   /** Linked or active open long-horizon project workspace, rendered as a compact header. */
   readonly parentProject?: WorkingContext;
   /** Compact list of currently suspended non-project stage workspaces for this session. */
@@ -145,6 +153,16 @@ export interface WorkspaceRuntimeFacts {
   readonly stageOnlineMs?: number;
   /** Runs with tool activity observed during this visit. */
   readonly stageRuns?: number;
+  /** Movement or navigation executions recorded during this stage visit. */
+  readonly stageMovementExecutions?: number;
+  /** Online milliseconds spent in movement or navigation during this stage visit. */
+  readonly stageMovementOnlineMs?: number;
+  /** Resource targets recorded in needs across recent stage workspaces. */
+  readonly recurringResupplyFacts?: ReadonlyArray<{
+    readonly resource: string;
+    readonly stageCount: number;
+    readonly quantities: readonly number[];
+  }>;
   /** Number of active runs spent on the currently active stage workspace. */
   readonly activeStageRuns?: number;
   /** Count of unfinished non-blocked stage switches observed in the recent sliding window. */
@@ -214,9 +232,10 @@ export async function resolveOpenProject(
 
 function renderProjectHeader(
   project: WorkingContext,
+  runtimeFacts?: WorkspaceRuntimeFacts,
   backgroundOnly = false,
   maxChars = MAX_PROJECT_HEADER_CHARS
-): string {
+) {
   const heading = truncateOverviewText(
     project.goal ?? project.summary ?? project.taskRef ?? "(untitled)",
     120
@@ -268,33 +287,88 @@ function renderProjectHeader(
     const compact = visible.map(constraint => renderConstraint(constraint, 100)).join("; ");
     constraintLine = `- Project constraints: ${compact}${overflow}`;
   }
+  const intro = lines.join("\n");
+  const parts: (string | { id: string; text: string; budgetChars: number }
+    | { bodyText: string; text: string; budgetChars: number; liveFocus?: string })[] = [intro];
+  let introBudget = intro.length;
+  if (project.needs?.length) {
+    const visible = project.needs.slice(0, 6);
+    const overflow = project.needs.length > visible.length ? ` (+${project.needs.length - visible.length} more)` : "";
+    const targets = visible.map(need => formatNeedHoldings(need, undefined)).join(", ");
+    const basis = needsBasis(runtimeFacts);
+    const items = basis ? visible.map(need => formatNeedHoldings(need, runtimeFacts)).join(", ") : targets;
+    const line = `Project reserves (${basis ?? "budget only"}): ${items}${overflow}`;
+    const bodyText = `\n- Project reserves: ${targets}${overflow}`;
+    const budgetChars = bodyText.length + RESERVE_BASIS_BUDGET + RESERVE_HOLDINGS_BUDGET * visible.length;
+    parts.push({ bodyText, text: `\n- ${line}`, budgetChars, liveFocus: basis && line });
+    introBudget += budgetChars;
+  }
   if (project.anchors?.length) {
     const anchors = project.anchors.slice(-4);
     const prefix = "- Project anchors: ";
     // Reserve the constraint line and allow for anchor separators and line breaks.
     const anchorBudget = expandedConstraints
-      ? Math.floor((budget - lines.join("\n").length - constraintLine.length - prefix.length) / anchors.length) - 2
+      ? Math.floor((budget - introBudget - constraintLine.length - prefix.length) / anchors.length) - 2
       : Infinity;
-    const visibleAnchors = anchors.map(({ id, label, location, note }) => {
+    anchors.forEach(({ id, label, location, note }, index) => {
+      const tag = formatAnchorLocationTag(location, runtimeFacts?.currentPosition, runtimeFacts?.currentSpace);
       const shortNote = note ? truncateOverviewText(note, 48) : "";
-      const full = `${id} [${label}] @ ${location}${shortNote ? ` (${shortNote})` : ""}`;
-      if (full.length <= anchorBudget) return full;
       const delimiters = " [] @ ".length + (shortNote ? " ()".length : 0);
-      const fieldBudget = Math.max(0, Math.floor((anchorBudget - id.length - delimiters) / (shortNote ? 3 : 2)) - 3);
-      const suffix = shortNote ? ` (${truncateOverviewText(shortNote, fieldBudget)})` : "";
-      return `${id} [${truncateOverviewText(label, fieldBudget)}] @ ${truncateOverviewText(location, fieldBudget)}${suffix}`;
+      const available = anchorBudget - id.length - delimiters - tag.budgetChars;
+      const fieldBudget = label.length + location.length + shortNote.length <= available
+        ? Infinity : Math.max(0, Math.floor(available / (shortNote ? 3 : 2)) - 3);
+      parts.push(index === 0 ? `\n${prefix}` : "; ",
+        `${id} [${truncateOverviewText(label, fieldBudget)}] @ ${truncateOverviewText(location, fieldBudget)}`);
+      if (tag.budgetChars) parts.push({ id, ...tag });
+      if (shortNote) parts.push(` (${truncateOverviewText(shortNote, fieldBudget)})`);
     });
-    lines.push(prefix + visibleAnchors.join("; "));
   }
-  if (constraintLine) lines.push(constraintLine);
+  if (constraintLine) parts.push(`\n${constraintLine}`);
   if (project.findings.length) {
     const findings = project.findings.slice(-2).map(({ kind, statement }) => `(${kind}) ${truncateOverviewText(statement, 120)}`);
-    lines.push(`- Project findings: ${findings.join("; ")}`);
+    parts.push(`\n- Project findings: ${findings.join("; ")}`);
   }
-  const header = lines.join("\n");
-  return header.length <= budget
-    ? header
-    : `${header.slice(0, Math.max(0, budget - 3))}...`;
+  // Clip static fields against fixed tag widths. The split view keeps live distances in the focus.
+  const length = parts.reduce((sum, part) => sum + (typeof part === "string" ? part.length : part.budgetChars), 0);
+  const suffix = length > budget ? "...".slice(0, budget) : "";
+  let remaining = budget - suffix.length;
+  let text = "";
+  let bodyText = "";
+  const liveTags: string[] = [];
+  const liveFocus: string[] = [];
+  for (const part of parts) {
+    if (remaining <= 0) break;
+    if (typeof part === "string") {
+      const visible = part.slice(0, remaining);
+      text += visible;
+      bodyText += visible;
+      remaining -= visible.length;
+    } else if ("bodyText" in part) {
+      const available = Math.min(remaining, part.budgetChars);
+      const targets = part.bodyText.slice(0, available);
+      bodyText += targets;
+      if (part.text.length <= available) {
+        text += part.text;
+        if (part.liveFocus) liveFocus.push(part.liveFocus);
+      } else {
+        text += targets;
+      }
+      remaining -= part.budgetChars;
+    } else {
+      if (part.budgetChars <= remaining && part.text) {
+        text += part.text;
+        liveTags.push(part.id + part.text);
+      }
+      remaining -= part.budgetChars;
+    }
+  }
+  if (liveTags.length) liveFocus.push(`Project anchors: ${liveTags.join("; ")}`);
+  return {
+    text: text + suffix,
+    bodyText: bodyText + suffix,
+    liveFocus: liveFocus.join("\n") || undefined,
+    budgetChars: Math.min(length, budget),
+  };
 }
 
 function goalSwitchingFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
@@ -364,6 +438,39 @@ const LABELED_COORD_RE =
   /\bx\s*[:=]\s*(-?\d+(?:\.\d+)?)\b[\s,;]+y\s*[:=]\s*(-?\d+(?:\.\d+)?)\b[\s,;]+z\s*[:=]\s*(-?\d+(?:\.\d+)?)\b/i;
 const TUPLE_COORD_RE =
   /\(?\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)?/;
+const ANCHOR_COORD_RE = new RegExp(`${LABELED_COORD_RE.source}|${TUPLE_COORD_RE.source}`, "i");
+
+function locationRecord(text: string) {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return undefined;
+  try {
+    const value: unknown = JSON.parse(text.slice(start, end + 1));
+    return isRecord(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads an explicit space identifier from an anchor's JSON or coordinate prefix. */
+export function parseAnchorSpace(text: string): string | undefined {
+  const record = locationRecord(text);
+  if (record) {
+    for (const value of [record.space, record.dimension]) {
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+  }
+  const textStart = text.search(ANCHOR_COORD_RE);
+  const jsonStart = record && [record.x, record.y, record.z].every(Number.isFinite) ? text.indexOf("{") : -1;
+  const coords = Math.min(textStart >= 0 ? textStart : Infinity, jsonStart >= 0 ? jsonStart : Infinity);
+  if (!Number.isFinite(coords)) return undefined;
+  const prefix = text.slice(0, coords).trim();
+  const name = /[@:]$/.test(prefix) ? prefix.slice(0, -1).trimEnd() : /^in\s+(.+)$/i.exec(prefix)?.[1];
+  if (!name || !/^[\p{L}\p{N}_./: -]+$/u.test(name) || /^(?:[xyz]|pos(?:ition)?|coords?|coordinates?)$/i.test(name)) {
+    return undefined;
+  }
+  return name;
+}
 
 /**
  * Parses a 3D coordinate triple from JSON (`{"x":..,"y":..,"z":..}`),
@@ -377,33 +484,13 @@ export function parsePosition3D(
   if (trimmed.length === 0) {
     return undefined;
   }
-  const braceStart = trimmed.indexOf("{");
-  const braceEnd = trimmed.lastIndexOf("}");
-  if (braceStart !== -1 && braceEnd > braceStart) {
-    try {
-      const parsed: unknown = JSON.parse(
-        trimmed.slice(braceStart, braceEnd + 1)
-      );
-      if (
-        typeof parsed === "object" &&
-        parsed !== null &&
-        !Array.isArray(parsed)
-      ) {
-        const record = parsed as Record<string, unknown>;
-        if (
-          typeof record.x === "number" &&
-          Number.isFinite(record.x) &&
-          typeof record.y === "number" &&
-          Number.isFinite(record.y) &&
-          typeof record.z === "number" &&
-          Number.isFinite(record.z)
-        ) {
-          return [record.x, record.y, record.z];
-        }
-      }
-    } catch {
-      // Fall through to text coordinate parsers.
-    }
+  const record = locationRecord(trimmed);
+  if (record &&
+    typeof record.x === "number" && Number.isFinite(record.x) &&
+    typeof record.y === "number" && Number.isFinite(record.y) &&
+    typeof record.z === "number" && Number.isFinite(record.z)
+  ) {
+    return [record.x, record.y, record.z];
   }
   const labeled = LABELED_COORD_RE.exec(trimmed);
   if (labeled !== null) {
@@ -538,6 +625,53 @@ function confirmedPlacedCount(facts: WorkspaceRuntimeFacts | undefined, resource
   return counts === undefined ? 0 : Math.max(0, lookupAssetCount(counts, resource) ?? 0);
 }
 
+function needsBasis(facts?: WorkspaceRuntimeFacts, hasPlacement = false) {
+  const { assetCounts, reportedAssetCounts, verifiedStorageAssetCounts, storageAssetCounts } = facts ?? {};
+  const sources = [
+    assetCounts ? "carried" : reportedAssetCounts ? "reported carried" : undefined,
+    hasPlacement ? "placed" : undefined,
+    verifiedStorageAssetCounts ? "verified storage" : undefined,
+    storageAssetCounts ? "remembered storage" : undefined,
+  ].filter(Boolean);
+  if (sources.length === 1 && (assetCounts || reportedAssetCounts)) {
+    return `${assetCounts ? "observed" : "reported"} vs budget`;
+  }
+  return sources.length ? `${sources.join(" and ")} vs budget` : undefined;
+}
+
+function formatNeedHoldings(
+  { resource, quantity, note }: WorkingContextNeed,
+  facts: WorkspaceRuntimeFacts | undefined,
+  stagePlacement?: number
+) {
+  const carried = facts?.assetCounts ?? facts?.reportedAssetCounts;
+  const verified = facts?.verifiedStorageAssetCounts;
+  const remembered = facts?.storageAssetCounts;
+  const suffix = note === undefined ? "" : ` (${stagePlacement === undefined ? truncateOverviewText(note, 48) : note})`;
+  if (!carried && !verified && !remembered && !stagePlacement) return `${resource} x${quantity}${suffix}`;
+
+  const have = carried && lookupAssetCount(carried, resource);
+  const stored = verified ? lookupAssetCount(verified, resource) : 0;
+  const recalled = remembered ? lookupAssetCount(remembered, resource) : 0;
+  const holdings = [`${have ?? "unknown"} carried`];
+  const placed = stagePlacement ?? 0;
+  if (placed > 0) holdings.push(`${placed} placed`);
+  if (stored !== 0 || (!carried && verified)) holdings.push(`${stored ?? "unknown"} stored`);
+  if (recalled !== 0 || (!carried && remembered && !placed)) holdings.push(`${recalled ?? "unknown"} remembered (unverified)`);
+  const available = (have ?? 0) + placed;
+  const verifiedTotal = available + (stored ?? 0);
+  const remaining = quantity - verifiedTotal - (recalled ?? 0);
+  let status: string;
+  if (have !== undefined && have >= quantity) {
+    status = stagePlacement !== undefined && (placed > 0 || (stored ?? 0) > 0 || (recalled ?? 0) > 0) ? "met carried" : "met";
+  } else if (available >= quantity) status = "met";
+  else if (verifiedTotal >= quantity) status = "covered with storage";
+  else if (remaining <= 0) status = "covered with remembered";
+  else if (have === undefined || stored === undefined || recalled === undefined) status = "unknown";
+  else status = `short ${remaining}`;
+  return `${resource} ${holdings.join(" + ")} / ${quantity} [${status}]${suffix}`;
+}
+
 /** Compares declared targets with carried and confirmed placed quantities, retaining their provenance. */
 export function workspaceCarriedNeeds(workspace: WorkingContext, facts?: WorkspaceRuntimeFacts) {
   const counts = facts?.assetCounts ?? facts?.reportedAssetCounts;
@@ -557,20 +691,33 @@ export function workspaceCarriedNeeds(workspace: WorkingContext, facts?: Workspa
   return { counts, reported, shortfallNote };
 }
 
-function formatAnchorDistance(
-  anchorPos: readonly [number, number, number] | undefined,
-  currentPosition: readonly [number, number, number] | undefined
-): string {
-  if (currentPosition === undefined || anchorPos === undefined) {
-    return "";
+function sameSpace(anchorSpace: string, currentSpace: string): boolean {
+  const a = anchorSpace.trim().toLowerCase();
+  const b = currentSpace.trim().toLowerCase();
+  if (a.includes(":") === b.includes(":")) return a === b;
+  return a.slice(a.lastIndexOf(":") + 1) === b.slice(b.lastIndexOf(":") + 1);
+}
+
+function formatAnchorLocationTag(
+  location: string,
+  currentPosition: WorkspaceRuntimeFacts["currentPosition"],
+  currentSpace: WorkspaceRuntimeFacts["currentSpace"]
+) {
+  const anchorSpace = parseAnchorSpace(location);
+  const anchorPos = parsePosition3D(location);
+  const spaceTag = anchorSpace === undefined ? "" : ` [space: ${anchorSpace}]`;
+  const budgetChars = anchorPos || anchorSpace ? Math.max(ANCHOR_DISTANCE_BUDGET, spaceTag.length) : 0;
+  if (anchorSpace !== undefined && currentSpace !== undefined && !sameSpace(anchorSpace, currentSpace)) {
+    return { text: spaceTag, budgetChars };
   }
+  if (currentPosition === undefined || anchorPos === undefined) return { text: "", budgetChars };
   const dx = anchorPos[0] - currentPosition[0];
   const dy = anchorPos[1] - currentPosition[1];
   const dz = anchorPos[2] - currentPosition[2];
   const dist = Math.round(Math.hypot(dx, dy, dz));
   const roundedDy = Math.round(dy);
   const dyText = roundedDy > 0 ? `+${roundedDy}` : String(roundedDy);
-  return ` [~${dist}m, dy=${dyText}]`;
+  return { text: ` [~${dist}m, dy=${dyText}]`, budgetChars };
 }
 
 /**
@@ -586,7 +733,15 @@ function workingContextLines(
   limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
   runtimeFacts?: WorkspaceRuntimeFacts
 ) {
-  const lines: { text: string; budgetChars?: number; section: "body" | "focus" | "milestones" | "checklist" | "completed" }[] = [];
+  const lines: {
+    text: string;
+    bodyText?: string;
+    liveFocus?: string;
+    budgetChars?: number;
+    section: "body" | "focus" | "milestones" | "checklist" | "completed";
+  }[] = [];
+  const marker = `...[workspace overview truncated; read ${workspace.workspaceId} for details]`;
+  const truncatedBudget = Math.max(0, limits.maxOverviewChars - marker.length - 1);
   const focus = (text: string) => lines.push({ text, section: "focus" });
   const body = (text: string) => lines.push({ text, section: "body" });
   const completed = (text: string) => lines.push({ text, section: "completed" });
@@ -598,9 +753,12 @@ function workingContextLines(
       workspace.horizon !== "project" &&
       (workspace.switchKind !== undefined ||
         workspace.resumeWorkspaceId !== undefined);
-    // Reserve room for the active stage even with a small overview budget.
-    const headerBudget = Math.min(MAX_PROJECT_HEADER_CHARS, Math.floor(limits.maxOverviewChars * 2 / 3));
-    body(renderProjectHeader(runtimeFacts.parentProject, isPreemptiveSideStage, headerBudget));
+    // Reserve room for the stage and keep the outer truncation marker out of project tag slots.
+    const headerBudget = Math.min(MAX_PROJECT_HEADER_CHARS, Math.floor(limits.maxOverviewChars * 2 / 3), truncatedBudget);
+    if (headerBudget > 0) {
+      const header = renderProjectHeader(runtimeFacts.parentProject, runtimeFacts, isPreemptiveSideStage, headerBudget);
+      lines.push({ section: "body", ...header });
+    }
   }
   const horizonTag =
     workspace.horizon === undefined ? "" : `, ${workspace.horizon}`;
@@ -625,7 +783,6 @@ function workingContextLines(
   }
   const carriedNeeds = workspaceCarriedNeeds(workspace, runtimeFacts);
   const carried = carriedNeeds?.counts;
-  const reported = carriedNeeds?.reported;
   if (carriedNeeds?.shortfallNote !== undefined) focus(carriedNeeds.shortfallNote);
   if (workspace.taskRef !== undefined) {
     body(`Task: ${workspace.taskRef}`);
@@ -654,18 +811,29 @@ function workingContextLines(
     runtimeFacts?.stageWorkspaceId === undefined || runtimeFacts.stageWorkspaceId === workspace.workspaceId
       ? runtimeFacts
       : undefined;
-  const { stageOnlineMs, stageRuns } = stageFacts ?? {};
+  const { stageOnlineMs, stageRuns, stageMovementOnlineMs: moveMs = 0, stageMovementExecutions: execs = 0 } = stageFacts ?? {};
+  const moveTrigger = moveMs >= 30_000 || execs >= 3;
   if (
     workspace.lifecycle === "open" &&
-    ((stageRuns ?? 0) >= 2 || (stageOnlineMs ?? 0) >= 60_000)
+    ((stageRuns ?? 0) >= 2 || (stageOnlineMs ?? 0) >= 60_000 || moveTrigger)
   ) {
     const duration = stageOnlineMs !== undefined && stageOnlineMs >= 60_000
       ? `~${Math.round(stageOnlineMs / 60_000)}m online`
-      : undefined;
+      : moveTrigger && (stageRuns ?? 0) < 2 && stageOnlineMs !== undefined && stageOnlineMs > 0
+        ? `~${Math.round(stageOnlineMs / 1_000)}s online` : undefined;
     const runs = stageRuns === undefined || stageRuns === 0
       ? undefined
       : `${stageRuns} ${stageRuns === 1 ? "run" : "runs"} with tool activity`;
-    focus(`Stage duration fact: ${[duration, runs].filter(Boolean).join(" across ")} in this workspace.`);
+    let activity = [duration, runs].filter(Boolean).join(" across ");
+    if (moveTrigger) {
+      const moveDuration = moveMs >= 60_000 ? `~${Math.round(moveMs / 60_000)}m`
+        : moveMs >= 30_000 ? `~${Math.round(moveMs / 1_000)}s` : undefined;
+      const moveExecs = execs > 0 ? `${execs} movement ${execs === 1 ? "execution" : "executions"}` : undefined;
+      const movement = moveExecs === undefined ? `${moveDuration} movement`
+        : [moveDuration, moveExecs].filter(Boolean).join(" across ");
+      activity = activity ? `${activity} (${movement})` : movement;
+    }
+    focus(`Stage duration fact: ${activity} in this workspace.`);
   }
   if (workspace.lifecycle === "open" && workspace.horizon === "project") {
     focus(`Stage scope fact: active workspace is a long-horizon project. Create a bounded horizon:"stage" workspace for the active phase linked via parentWorkspaceId:"${workspace.workspaceId}". This project remains pinned as the header.`);
@@ -809,13 +977,12 @@ function workingContextLines(
   if (workspace.anchors !== undefined && workspace.anchors.length > 0) {
     focus("Anchors (reusable checkpoints/routes):");
     for (const anchor of workspace.anchors.slice(-6)) {
-      const position = parsePosition3D(anchor.location);
-      const distance = formatAnchorDistance(position, runtimeFacts?.currentPosition);
+      const tag = formatAnchorLocationTag(anchor.location, runtimeFacts?.currentPosition, runtimeFacts?.currentSpace);
       const note = anchor.note === undefined ? "" : ` — ${anchor.note}`;
-      const text = `- ${anchor.id} [${anchor.label}]: ${anchor.location}${distance}${note}`;
+      const text = `- ${anchor.id} [${anchor.label}]: ${anchor.location}${tag.text}${note}`;
       // Moving the observer must never change which later body lines fit the epoch anchor.
       lines.push({ section: "focus", text,
-        budgetChars: text.length - distance.length + (position ? ANCHOR_DISTANCE_BUDGET : 0) });
+        budgetChars: text.length - tag.text.length + tag.budgetChars });
     }
   }
   if (workspace.needs !== undefined && workspace.needs.length > 0) {
@@ -824,25 +991,13 @@ function workingContextLines(
       ...need,
       placed: confirmedPlacedCount(runtimeFacts, need.resource),
     }));
-    const sources = [
-      ...(carried === undefined ? [] : [reported ? "reported carried" : "carried"]),
-      ...(needs.some(({ placed }) => placed > 0) ? ["placed"] : []),
-      ...(storageAssetCounts === undefined ? [] : ["remembered storage"]),
-    ];
-    const basis = sources.length === 0 ? "budget only, not owned"
-      : sources.length === 1 && carried !== undefined ? `${reported ? "reported" : "observed"} vs budget`
-      : `${sources.join(" and ")} vs budget`;
-    const formattedNeeds = needs.map(({ resource, quantity, note, placed }) => {
+    const basis = needsBasis(runtimeFacts, needs.some(({ placed }) => placed > 0)) ?? "budget only, not owned";
+    const formattedNeeds = needs.map(need => {
+      if (runtimeFacts?.verifiedStorageAssetCounts !== undefined || need.placed > 0) return formatNeedHoldings(need, runtimeFacts, need.placed);
+      const { resource, quantity, note } = need;
       const suffix = note === undefined ? "" : ` (${note})`;
       const stored = storageAssetCounts === undefined ? 0 : lookupAssetCount(storageAssetCounts, resource);
       const have = carried === undefined ? undefined : lookupAssetCount(carried, resource);
-      if (placed > 0) {
-        const storage = stored === 0 ? "" : ` + ${stored ?? "unknown"} remembered (unverified)`;
-        const remaining = quantity - placed - (have ?? 0) - (stored ?? 0);
-        const status = remaining <= 0 ? "met"
-          : have === undefined || stored === undefined ? "unknown" : `short ${remaining}`;
-        return `${resource} ${have ?? "unknown"} carried + ${placed} placed${storage} / ${quantity} [${status}]${suffix}`;
-      }
       if (carried === undefined) {
         return storageAssetCounts === undefined
           ? `${resource} x${quantity}${suffix}`
@@ -863,6 +1018,11 @@ function workingContextLines(
     focus(`Declared needs (${basis}): ${formattedNeeds.join(", ")}`);
   } else if (workspace.lifecycle === "open" && workspace.horizon === "stage" && !checklistComplete) {
     focus("For supply targets, needs can record each resource and quantity.");
+  }
+  if (runtimeFacts?.recurringResupplyFacts?.length) {
+    const entries = runtimeFacts.recurringResupplyFacts.slice(0, 4).map(({ resource, stageCount, quantities }) =>
+      `${resource} declared in needs across ${stageCount} recent stages (targets: ${quantities.join(", ")})`);
+    focus(`Recurring resupply fact: ${entries.join("; ")}.`);
   }
   if ((workspace.unfinishedRevisions ?? 0) >= 2) {
     focus(
@@ -1007,8 +1167,7 @@ function workingContextLines(
   // Clip in the original presentation order so both views retain the same facts.
   const length = lines.reduce((sum, line) => sum + (line.budgetChars ?? line.text.length) + 1, -1);
   if (length <= limits.maxOverviewChars) return lines;
-  const marker = `...[workspace overview truncated; read ${workspace.workspaceId} for details]`;
-  let remaining = Math.max(0, limits.maxOverviewChars - marker.length - 1);
+  let remaining = truncatedBudget;
   const kept: typeof lines = [];
   for (const line of lines) {
     if (line.text.length <= remaining) {
@@ -1039,9 +1198,10 @@ export function renderWorkingContextSplit(
 ): { body: string | undefined; activeFocus: string } {
   const lines = workingContextLines(workspace, limits, runtimeFacts);
   const body = lines.filter((line) => line.section !== "focus")
-    .map(({ section, text }) => section === "completed" ? text.replace(/\s+/g, " ") : text)
+    .map(({ section, text, bodyText }) => section === "completed" ? text.replace(/\s+/g, " ") : bodyText ?? text)
     .join("\n");
-  const activeFocus = lines.flatMap(({ section, text }) => {
+  const activeFocus = lines.flatMap(({ section, text, liveFocus }) => {
+    if (liveFocus) return [liveFocus];
     if (section === "milestones") return ["Milestones:"];
     if (section === "checklist") return ["Checklist:"];
     return section === "focus" ? [text] : [];
@@ -1062,15 +1222,15 @@ export function mergeNoActiveWorkspaceFocus(
   if (!parent && !runtimeFacts?.suspendedStages?.length && !runtimeFacts?.openAgendas?.length && !switchFact) {
     return base;
   }
-  const body = [
-    ...(parent ? [renderProjectHeader(parent)] : []),
-    ...continuityBody(limits, runtimeFacts),
-  ].join("\n");
+  const header = parent && renderProjectHeader(parent, runtimeFacts, false, Math.min(MAX_PROJECT_HEADER_CHARS, limits.maxOverviewChars));
+  const remaining = Math.max(0, limits.maxOverviewChars - (header ? header.budgetChars + 1 : 0));
+  const continuity = continuityBody(limits, runtimeFacts).join("\n").slice(0, remaining);
+  const body = [header?.bodyText, continuity].filter(Boolean).join("\n");
   const guidance = 'No active stage workspace. Use context__workspace to resume a suspended stage (operation: select, reopen: true) or create a bounded horizon:"stage" workspace.';
   return {
     ...base,
-    ...(body ? { stateBody: [base.stateBody, body.slice(0, limits.maxOverviewChars)].filter(Boolean).join("\n\n") } : {}),
-    stateSummary: [base.stateSummary, [guidance, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
+    ...(body ? { stateBody: [base.stateBody, body].filter(Boolean).join("\n\n") } : {}),
+    stateSummary: [base.stateSummary, [guidance, header?.liveFocus, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
   };
 }
 

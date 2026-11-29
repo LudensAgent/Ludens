@@ -101,13 +101,12 @@ const MAX_CANDIDATES = 8;
 const MAX_DETAILS = 16;
 const STR = { type: "string" } as const;
 const NUM = { type: "number" } as const;
-const OBJ = { type: "object" } as const;
-const OBJ_LIST = { type: "array", items: OBJ } as const;
+const STR_LIST = { type: "array", maxItems: MAX_DETAILS, items: STR } as const;
 const targetFields = { id: STR, resourceId: STR, reserve: NUM, protected: NUM, unit: STR, note: STR };
 const costFields = { resourceId: STR, amount: NUM, unit: STR, note: STR };
 const quantityFields = { value: NUM, unit: STR };
-const knownTimeFields = { status: STR, ...quantityFields };
-const unknownTimeFields = { status: STR, reason: STR };
+const knownTimeFields = { status: { type: "string", enum: ["known"] }, ...quantityFields };
+const unknownTimeFields = { status: { type: "string", enum: ["unknown"] }, reason: STR };
 
 function objectSchema(properties: Record<string, unknown>, required: string[]) {
   return { type: "object", properties, required };
@@ -115,13 +114,27 @@ function objectSchema(properties: Record<string, unknown>, required: string[]) {
 
 const candidateFields = {
   id: STR, label: STR,
-  resources: OBJ_LIST, time: OBJ, durability: STR, space: OBJ,
-  risks: STR, benefits: STR, displaces: STR, assumptions: STR, unknowns: STR,
+  resources: {
+    type: "array", maxItems: MAX_DETAILS,
+    items: { ...objectSchema(costFields, ["resourceId"]), additionalProperties: false },
+  },
+  time: {
+    oneOf: [
+      { ...objectSchema(knownTimeFields, ["status", "value", "unit"]), additionalProperties: false },
+      { ...objectSchema(unknownTimeFields, ["status"]), additionalProperties: false },
+    ],
+  },
+  durability: STR,
+  space: { ...objectSchema(quantityFields, ["value", "unit"]), additionalProperties: false },
+  risks: STR_LIST, benefits: STR_LIST, displaces: STR_LIST, assumptions: STR_LIST, unknowns: STR_LIST,
 };
 
 function checkFields(value: Record<string, unknown>, fields: object, path: string) {
   for (const key of Object.keys(value)) {
-    if (!Object.hasOwn(fields, key)) throw new Error(`${path}.${key} is not supported`);
+    if (!Object.hasOwn(fields, key)) {
+      const hint = fields === targetFields && (key === "quantity" || key === "amount") ? ' (use "reserve" for target quantity)' : "";
+      throw new Error(`${path}.${key} is not supported${hint}`);
+    }
   }
 }
 
@@ -304,8 +317,14 @@ const ANALYZE_PARAMETERS = {
         ["providerId", "resourceType", "resourceId"],
       ),
     },
-    stockTargets: OBJ_LIST,
-    candidates: OBJ_LIST,
+    stockTargets: {
+      type: "array", maxItems: MAX_TARGETS,
+      items: { ...objectSchema(targetFields, ["resourceId", "reserve"]), additionalProperties: false },
+    },
+    candidates: {
+      type: "array", maxItems: MAX_CANDIDATES,
+      items: { ...objectSchema(candidateFields, ["id", "label"]), additionalProperties: false },
+    },
     topic: STR,
     projectId: STR,
     planId: STR,

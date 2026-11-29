@@ -256,7 +256,7 @@ function summarizeInventoryComposition(raw: string): string | undefined {
   return sections.length > 0 ? sections.join(" | ") : undefined;
 }
 
-function isFreshInventory(entry: ContextEntry, includeReported = false): boolean {
+function isFreshSlotFact(entry: ContextEntry, includeReported = false): boolean {
   const origin = entry.metadata?.origin;
   return (entry.freshness === "current" || entry.freshness === "recent") &&
     entry.provenance === "source" && (origin === undefined || origin === "observed" || (includeReported && origin === "reported"));
@@ -343,7 +343,7 @@ function factLine(
       .join(" · ");
   const raw = worldValue(entry);
   const value = formatSnapshotValue(raw, slot);
-  const counts = slot === "inventory" && isFreshInventory(entry, true) ? parseAssetCounts(raw, "complete") : undefined;
+  const counts = slot === "inventory" && isFreshSlotFact(entry, true) ? parseAssetCounts(raw, "complete") : undefined;
   const empty = counts !== undefined && [...counts.values()].every((quantity) => quantity === 0)
     ? (entry.metadata?.origin === "reported" ? " (0 carried items reported)" : " (0 carried items)")
     : "";
@@ -447,7 +447,7 @@ function renderSnapshot(input: StateSnapshotInput, splitInventory: boolean) {
     } else {
       lines.push(value + time);
     }
-    if (item.slot === "inventory" && isFreshInventory(item.entry)) {
+    if (item.slot === "inventory" && isFreshSlotFact(item.entry)) {
       const structure = summarizeInventoryComposition(worldValue(item.entry));
       if (structure !== undefined) {
         const line = `- inventory_structure: ${structure}`;
@@ -576,8 +576,8 @@ function hasMissingSelfField(
 }
 
 /**
- * Extracts the current 3D position and carries the origin of fresh inventory
- * counts into separate observed and reported maps. Absent or unparseable
+ * Extracts the current 3D position, the fresh dimension identifier and fresh
+ * inventory counts in separate observed and reported maps. Absent or unparseable
  * adapter-declared slots leave the corresponding facts undefined.
  */
 export function extractWorkspaceRuntimeFacts(
@@ -601,14 +601,20 @@ export function extractWorkspaceRuntimeFacts(
     invProp === undefined
       ? undefined
       : fieldFact(facts, "inventory", invProp, declaration?.selfSubject);
-  const assetCounts = invFact !== undefined && isFreshInventory(invFact, true)
+  const assetCounts = invFact !== undefined && isFreshSlotFact(invFact, true)
     ? parseAssetCounts(worldValue(invFact), "complete") : undefined;
 
-  if (currentPosition === undefined && assetCounts === undefined) {
+  const dimProp = fields.dimension;
+  const dimFact = dimProp === undefined ? undefined : fieldFact(facts, "dimension", dimProp, declaration?.selfSubject);
+  const space = dimFact !== undefined && isFreshSlotFact(dimFact, true) ? worldValue(dimFact).trim() : "";
+  const currentSpace = space.length > 0 && space.toLowerCase() !== "unknown" ? space : undefined;
+
+  if (currentPosition === undefined && assetCounts === undefined && currentSpace === undefined) {
     return undefined;
   }
   return {
     ...(currentPosition === undefined ? {} : { currentPosition }),
+    ...(currentSpace === undefined ? {} : { currentSpace }),
     ...(assetCounts === undefined ? {} : invFact?.metadata?.origin === "reported" ? { reportedAssetCounts: assetCounts } : { assetCounts }),
   };
 }
