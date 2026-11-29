@@ -270,6 +270,8 @@ export interface BlueprintToolsOptions {
   /** Occupied labels that do not provide solid support or occlude sightlines. */
   readonly nonSupportingLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
+  /** Trimmed occupied labels that satisfy clearance targets while retaining their physical occupancy. */
+  readonly toleratedEmptyLabels?: readonly string[];
   /** Horizontal half-width of the actor's hitbox in cell units. Defaults to 0.3. */
   readonly actorHorizontalRadius?: number;
   /** Receives the latest records after blueprint or progress changes. */
@@ -1715,9 +1717,11 @@ export function reconcileBlueprintData(
   args: Record<string, unknown>,
   autoObserved?: readonly SpatialBlueprintObservedCell[],
   nonSupportingLabels?: ReadonlySet<string>,
-  inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>
+  inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>,
+  toleratedEmptyLabels?: ReadonlySet<string>,
 ) {
-  return reconcileBlueprint(record, args, autoObserved, record, nonSupportingLabels, inPlaceTransformations).data;
+  return reconcileBlueprint(record, args, autoObserved, record, nonSupportingLabels, inPlaceTransformations,
+    false, toleratedEmptyLabels).data;
 }
 
 function reconcileBlueprint(
@@ -1728,6 +1732,7 @@ function reconcileBlueprint(
   nonSupportingLabels?: ReadonlySet<string>,
   inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>,
   preservePriorObservations = false,
+  toleratedEmptyLabels?: ReadonlySet<string>,
 ) {
   const canTransformInPlace = (actual: string | null | undefined, expect: string): boolean =>
     actual != null && inPlaceTransformations?.get(expect)?.has(actual) === true;
@@ -1887,7 +1892,9 @@ function reconcileBlueprint(
     if (outsideScope && args.operation === "reconcile") {
       status = wholeBlueprint.progress?.observedCellStatuses?.[key] ?? "unobserved";
     } else if (observed) {
-      const matches = target.expect === "empty" ? obs.empty : !obs.empty && obs.actual === target.expect;
+      const matches = target.expect === "empty"
+        ? obs.empty || (obs.actual !== null && toleratedEmptyLabels?.has(obs.actual) === true)
+        : !obs.empty && obs.actual === target.expect;
       status = matches ? "matched" : obs.empty ? "missing" : "misplaced";
     } else if (preservePriorObservations || (obs === undefined && (outsideScope || spotCheck))) {
       status = wholeBlueprint.progress?.observedCellStatuses?.[key] ?? "unobserved";
@@ -2414,6 +2421,7 @@ export function auditBlueprintIntegrity(
     readonly clock?: () => number;
     readonly nonSupportingLabels?: ReadonlySet<string>;
     readonly inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly toleratedEmptyLabels?: ReadonlySet<string>;
   } = {},
 ): BlueprintIntegrityAuditResult {
   const solids = record.cells.filter((cell) => cell.expect !== "empty");
@@ -2443,7 +2451,7 @@ export function auditBlueprintIntegrity(
   if (!degraded) return result;
 
   const reconciliation = reconcileBlueprint(record, {}, [...observed.values()], record,
-    options.nonSupportingLabels, options.inPlaceTransformations, true);
+    options.nonSupportingLabels, options.inPlaceTransformations, true, options.toleratedEmptyLabels);
   const materials = [...missingCounts].map(([label, count]) => `${label} x${count}`).join(", ");
   const statusReason = (
     `Observed structural damage: ${breachedSolidCount}/${baselineSolidCount} intact solid cells breached ` +
@@ -2479,6 +2487,18 @@ export function createBlueprintTools(
   const boundSessionId = options.sessionId;
   const nonSupportingLabels = new Set(options.nonSupportingLabels);
   const inPlaceTransformations = compileBlueprintInPlaceTransformations(options.inPlaceTransformations);
+  const declaredLabels = options.toleratedEmptyLabels;
+  if (declaredLabels !== undefined && !Array.isArray(declaredLabels)) {
+    throw new BlueprintInputError("toleratedEmptyLabels must be an array");
+  }
+  const toleratedEmptyLabels: ReadonlySet<string> = new Set(Array.from(declaredLabels ?? [], (label: unknown, index) => {
+    if (typeof label !== "string" || label.length === 0 || label.trim() !== label || label === "empty") {
+      throw new BlueprintInputError(
+        `toleratedEmptyLabels[${index}] must be a non-empty trimmed label other than "empty"`
+      );
+    }
+    return label;
+  }));
   const actorHorizontalRadius = options.actorHorizontalRadius ?? 0.3;
   if (!Number.isFinite(actorHorizontalRadius) || actorHorizontalRadius < 0 || actorHorizontalRadius > 2) {
     throw new BlueprintInputError("actorHorizontalRadius must be finite and between 0 and 2");
@@ -2487,7 +2507,7 @@ export function createBlueprintTools(
   const reconcileProgress = (record: SpatialBlueprintRecord, reconciliation: ReturnType<typeof reconcileBlueprint>) => {
     const damage = record.status === "completed"
       ? auditBlueprintIntegrity(record, [...reconciliation.geometry.observedMap.values()], {
-          clock, nonSupportingLabels, inPlaceTransformations,
+          clock, nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels,
         }).progress
       : undefined;
     return damage ?? reconciliationProgress(record, reconciliation, clock());
@@ -2527,7 +2547,9 @@ export function createBlueprintTools(
     const autoObserved = checkProgress && !explicitObservation
       ? await options.readObservedRegion?.(expandBoundsForEye(record.bounds, args), signal) : undefined;
     const reconciliation = checkProgress && (explicitObservation || autoObserved !== undefined)
-      ? reconcileBlueprint(record, args, autoObserved, record, nonSupportingLabels, inPlaceTransformations) : undefined;
+      ? reconcileBlueprint(record, args, autoObserved, record, nonSupportingLabels, inPlaceTransformations,
+          false, toleratedEmptyLabels)
+      : undefined;
 
     const progress = reconciliation === undefined ? undefined : reconciliationProgress(record, reconciliation, clock());
     const saved = progress === undefined ? record : withBlueprintProgress(record, progress);
@@ -2843,6 +2865,7 @@ export function createBlueprintTools(
               nonSupportingLabels,
               inPlaceTransformations,
               wholeBlueprint.status === "in_progress" && wholeBlueprint.progress?.completionBaseline !== undefined,
+              toleratedEmptyLabels,
             );
             const progress = reconcileProgress(wholeBlueprint, reconciliation);
             const { data: reconciled, geometry } = reconciliation;
@@ -3227,7 +3250,8 @@ export function createBlueprintTools(
             const reconciliation = autoObserved !== undefined || args.observed !== undefined ||
               args.observedRegion !== undefined || existing.progress !== undefined ||
               options.readObservedRegion !== undefined || solidCount === 0
-              ? reconcileBlueprint(existing, args, autoObserved, existing, nonSupportingLabels, inPlaceTransformations, baselineKeys.length > 0)
+              ? reconcileBlueprint(existing, args, autoObserved, existing, nonSupportingLabels, inPlaceTransformations,
+                  baselineKeys.length > 0, toleratedEmptyLabels)
               : undefined;
             if (reconciliation !== undefined) {
               const { geometry, observedCellStatuses } = reconciliation;
@@ -3499,7 +3523,7 @@ export function createBlueprintTools(
             : { ...record, ...buildBlueprintMetadata(scopedCells), cells: scopedCells };
           const autoObserved = await readPlanningObservations(scopedRecord.bounds, args, context.signal);
           const reconciliation = reconcileBlueprint(scopedRecord, args, autoObserved, record, nonSupportingLabels, inPlaceTransformations,
-            record.status === "in_progress" && record.progress?.completionBaseline !== undefined);
+            record.status === "in_progress" && record.progress?.completionBaseline !== undefined, toleratedEmptyLabels);
           const progress = reconcileProgress(record, reconciliation);
           await persistProgress(record, progress);
           const reconciled = { ...reconciliation.data, status: progress.status, statusReason: progress.statusReason };

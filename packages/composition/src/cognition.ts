@@ -1016,11 +1016,6 @@ export async function createCognitionLayer(
         onJobChanged: onDesignJobChanged,
       });
   const domainSpec = options.blueprintDesigner?.domainSpec;
-  const integrityOptions = {
-    clock,
-    nonSupportingLabels: new Set(domainSpec?.nonSupportingLabels),
-    inPlaceTransformations: compileBlueprintInPlaceTransformations(domainSpec?.inPlaceTransformations),
-  };
   let patrolInFlight = false;
   let lastPatrolAt = -Infinity;
   const patrolCompletedBlueprints: CognitionLayer["patrolCompletedBlueprints"] = async (patrolOptions) => {
@@ -1079,9 +1074,18 @@ export async function createCognitionLayer(
       ...(domainSpec?.inPlaceTransformations === undefined
         ? {}
         : { inPlaceTransformations: domainSpec.inPlaceTransformations }),
+      ...(domainSpec?.toleratedEmptyLabels === undefined
+        ? {}
+        : { toleratedEmptyLabels: domainSpec.toleratedEmptyLabels }),
     }),
     ...(designSubagent === undefined ? [] : [designSubagent.tool]),
   ];
+  const integrityOptions = {
+    clock,
+    nonSupportingLabels: new Set(domainSpec?.nonSupportingLabels),
+    inPlaceTransformations: compileBlueprintInPlaceTransformations(domainSpec?.inPlaceTransformations),
+    toleratedEmptyLabels: new Set(domainSpec?.toleratedEmptyLabels),
+  };
 
   return {
     contextPorts,

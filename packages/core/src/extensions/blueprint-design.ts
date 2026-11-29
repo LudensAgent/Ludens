@@ -465,6 +465,8 @@ export interface BlueprintDesignDomainSpec {
   /** Observed domain labels for cover that provides no structural support. */
   readonly nonSupportingLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
+  /** Occupied fixture/furnishing labels that satisfy `"empty"` blueprint clearance cells without being flagged as misplaced or scheduled for removal. */
+  readonly toleratedEmptyLabels?: readonly string[];
   /**
    * Optional domain-specific static feasibility validator executed on every
    * Subagent design before persistence. Errors trigger one bounded repair pass
@@ -1803,7 +1805,8 @@ export function createBlueprintDesignSubagent(
               options.domainSpec?.nonSupportingLabels === undefined
                 ? undefined
                 : new Set(options.domainSpec.nonSupportingLabels),
-              inPlaceTransformations
+              inPlaceTransformations,
+              new Set(options.domainSpec?.toleratedEmptyLabels)
             )
           : undefined;
       const initialProgress: SpatialBlueprintProgress = {

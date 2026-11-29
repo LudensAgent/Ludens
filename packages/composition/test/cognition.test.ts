@@ -1737,6 +1737,81 @@ describe("createCognitionLayer", () => {
     });
   });
 
+  it("uses domain-tolerated clearance labels in design, planning, and integrity patrol", async () => {
+    const blueprintId = "furnished-room";
+    const floor = { x: 0, y: 0, z: 0, expect: "floor" };
+    const clearance = { x: 1, y: 0, z: 0, expect: "empty" };
+    const intactFloor = { ...floor, actual: "floor", status: "observed", empty: false };
+    const fixture = { ...clearance, actual: "fixture", status: "observed", empty: false };
+    const events = new EventEmitter();
+    let live = [intactFloor, fixture];
+    await withCognition(async (layer) => {
+      const plan = layer.tools.find((tool) => tool.name === "blueprint__plan");
+      const design = layer.tools.find((tool) => tool.name === "blueprint__design");
+      assert.ok(plan);
+      assert.ok(design);
+      const completedDesign = once(events, "completed", { signal: AbortSignal.timeout(5_000) });
+      const request = await design.handler({
+        blueprintId, intent: "Design a furnished room",
+        siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 1, y: 0, z: 0 } },
+      }, TOOL_CONTEXT);
+      assert.equal(request.status, "completed", request.content);
+      const [job, blueprint] = await completedDesign;
+      assert.equal(job.status, "completed", job.errorMessage);
+      assert.partialDeepStrictEqual(blueprint.progress, { matchedCells: 2, misplacedCells: 0 });
+
+      const callPlan = async (operation: string, args: Record<string, unknown>) => {
+        const result = await plan.handler({ operation, blueprintId, ...args }, TOOL_CONTEXT);
+        assert.equal(result.status, "completed", result.content);
+        return JSON.parse(result.content);
+      };
+      for (const [actual, batch] of [
+        ["fixture", []],
+        ["pillar", [{ ...clearance, actual: "pillar", action: "clear" }]],
+      ] as const) {
+        const result = await callPlan("next_batch", { observed: [intactFloor, { ...fixture, actual }] });
+        assert.deepEqual(result.batch, batch, actual);
+      }
+      const completion = await callPlan("complete", { observed: [intactFloor, fixture] });
+      assert.equal(completion.completionBaseline.toleratedOccupiedEmptyCount, 0);
+      live = [{ ...intactFloor, actual: "empty", empty: true }, fixture];
+      assert.partialDeepStrictEqual(await layer.patrolCompletedBlueprints({ force: true }), [{
+        blueprintId, breachedSolidCount: 1, missingByMaterial: { floor: 1 },
+      }]);
+      assert.partialDeepStrictEqual(layer.readActiveBlueprints(), [{
+        blueprintId, progress: { missingCells: 1, misplacedCells: 0, observedCellStatuses: { "1,0,0": "matched" } },
+      }]);
+      await layer.disposeBlueprintDesigner();
+    }, {
+      useSpatialMemory: false,
+      async observeSpatialRegion() { return live; },
+      blueprintDesigner: {
+        modelName: "architect",
+        onJobCompleted: (job, blueprint) => events.emit("completed", job, blueprint),
+        domainSpec: {
+          domainId: "test.geometry",
+          representation: "voxel-3d",
+          designPrompt: "Fixtures can occupy clearances.",
+          toleratedEmptyLabels: ["fixture"],
+        },
+        model: {
+          id: "test-architect",
+          async generate(request) {
+            return {
+              finishReason: "stop",
+              content: JSON.stringify({
+                title: "Furnished room",
+                cells: [[0, 0, 0, "floor", "assembly"], [1, 0, 0, "empty", "assembly"]],
+                route: { phases: [{ phaseId: "assembly", title: "Assemble room" }] },
+              }),
+              metadata: { providerId: "test-architect", model: request.model },
+            };
+          },
+        },
+      },
+    });
+  });
+
   it("forwards the blueprint design domain's in-place transformations to the planning tool", async () => {
     await withCognition(async (layer) => {
       const plan = layer.tools.find((tool) => tool.name === "blueprint__plan");
