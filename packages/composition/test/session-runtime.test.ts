@@ -25,6 +25,7 @@ import {
   createExecutionRepetitionTracker,
   createSessionRuntime,
   formatBaseSkillCatalog,
+  formatCompactInputParams,
   normalizeRunObservationIds,
   type CreateSessionRuntimeInput,
 } from "@ludens/composition/session-runtime";
@@ -4425,7 +4426,7 @@ describe("createSessionRuntime", () => {
         const firstSystemPrompt = seenRequests[0]?.messages[0]?.content ?? "";
         assert.match(
           firstSystemPrompt,
-          /Base skills \(call by skillId[\s\S]*- grid\.move_step:/
+          /Base skills \(call by skillId[\s\S]*- grid\.move_step\(target\):/
         );
         const skillExecTool = seenRequests[0]?.tools.find(
           (t) => t.name === "skill__execute"
@@ -4449,21 +4450,29 @@ describe("createSessionRuntime", () => {
     });
   });
 
-  it("formatBaseSkillCatalog builds a stable, sorted, deduplicated, concise base-skill index", () => {
+  it("formatBaseSkillCatalog builds a stable, sorted, deduplicated, concise base-skill index with parameter signatures", () => {
     assert.equal(formatBaseSkillCatalog([]), "");
     const block = formatBaseSkillCatalog(
       [
         {
           skillId: "shield.guard",
+          params: "state, hand?, maxDurationMs?",
           description: "Raise or lower a shield in off-hand. Extra details omitted.",
         },
         {
           skillId: "entity.engage",
+          params: "entityId, tool?, maxSwings?",
           description:
             "Engage a target hostile entity in melee combat with bounded swings and optional safety limits and lots of extra text beyond ninety six characters.",
         },
         {
+          skillId: "player.respawn",
+          params: "",
+          description: "Respawn after death.",
+        },
+        {
           skillId: "shield.guard",
+          params: "ignored",
           description: "Duplicate ignored.",
         },
         {
@@ -4471,16 +4480,76 @@ describe("createSessionRuntime", () => {
           description: "Blank ignored.",
         },
       ],
-      2
+      3
     );
     const lines = block.split("\n");
-    assert.equal(lines.length, 3);
+    assert.equal(lines.length, 4);
     assert.match(lines[0]!, /^Base skills \(call by skillId/);
-    assert.ok(lines[1]!.startsWith("- entity.engage: "));
+    assert.ok(lines[1]!.startsWith("- entity.engage(entityId, tool?, maxSwings?): "));
     assert.ok(lines[1]!.endsWith("..."));
+    assert.equal(lines[2], "- player.respawn(): Respawn after death.");
     assert.equal(
-      lines[2],
-      "- shield.guard: Raise or lower a shield in off-hand."
+      lines[3],
+      "- shield.guard(state, hand?, maxDurationMs?): Raise or lower a shield in off-hand."
     );
+
+    const paramCases: ReadonlyArray<{
+      readonly label: string;
+      readonly schema: Parameters<typeof formatCompactInputParams>[0];
+      readonly maxFields?: number;
+      readonly expected: string | undefined;
+    }> = [
+      {
+        label: "undefined schema returns undefined",
+        schema: undefined,
+        expected: undefined,
+      },
+      {
+        label: "non-object schema returns undefined",
+        schema: { type: "string" },
+        expected: undefined,
+      },
+      {
+        label: "empty object schema returns empty string",
+        schema: { type: "object", fields: {} },
+        expected: "",
+      },
+      {
+        label: "orders required fields before optional fields with ?",
+        schema: {
+          type: "object",
+          fields: {
+            timeoutMs: { type: "number" },
+            item: { type: "string" },
+            inventorySlot: { type: "number" },
+            destination: { type: "string" },
+          },
+          optional: ["timeoutMs", "inventorySlot"],
+        },
+        expected: "item, destination, timeoutMs?, inventorySlot?",
+      },
+      {
+        label: "truncates beyond maxFields with ellipsis",
+        schema: {
+          type: "object",
+          fields: {
+            a: { type: "string" },
+            b: { type: "string" },
+            c: { type: "string" },
+            d: { type: "string" },
+          },
+          optional: ["c", "d"],
+        },
+        maxFields: 2,
+        expected: "a, b, ...",
+      },
+    ];
+    for (const entry of paramCases) {
+      assert.equal(
+        formatCompactInputParams(entry.schema, entry.maxFields),
+        entry.expected,
+        entry.label
+      );
+    }
   });
 });

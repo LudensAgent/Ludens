@@ -17,7 +17,7 @@ import {
   type ToolResult,
 } from "@ludens/core/protocol/message.ts";
 import { isFinishReason } from "@ludens/core/protocol/model.ts";
-import type { ModelRequest } from "@ludens/core/protocol/model.ts";
+import type { ModelRequest, ModelResponse } from "@ludens/core/protocol/model.ts";
 import {
   errorMessage,
   isProviderError,
@@ -208,12 +208,17 @@ function validateInput(input: unknown): AgentRunInput {
   if (!isReasoningMode(reasoningMode)) {
     throw invalidInput("input.reasoningMode must be fast or deliberate");
   }
+  const preemptSignal = input.preemptSignal;
+  if (preemptSignal !== undefined && !isAbortSignal(preemptSignal)) {
+    throw invalidInput("input.preemptSignal must be an AbortSignal");
+  }
   return {
     sessionId,
     turnId,
     runId,
     reasoningMode,
     budget: validateBudget(input.budget),
+    ...(preemptSignal === undefined ? {} : { preemptSignal }),
   };
 }
 
@@ -743,6 +748,13 @@ export function createAgentLoop(
               outcome = abortedBeforeCall;
               break;
             }
+            if (input.preemptSignal?.aborted === true) {
+              outcome = {
+                status: "interrupted",
+                endReason: "interrupted",
+              };
+              break;
+            }
 
             modelCallCount += 1;
             try {
@@ -758,13 +770,59 @@ export function createAgentLoop(
               ? withLengthRetryNotice(buildResult.value, clock)
               : buildResult.value;
             lengthRetryPending = false;
-            const generation = deps.provider
-              .generate(request, runSignal)
-              .then(
-                (value) => ({ kind: "response" as const, value }),
-                (error) => ({ kind: "error" as const, error })
-              );
-            const raced = await Promise.race([generation, abortedPromise]);
+            const preemptSignal = input.preemptSignal;
+            let modelSignal: AbortSignal = runSignal;
+            let detachModelAbort: (() => void) | undefined;
+            let preemptedPromise: Promise<"preempted"> | undefined;
+            if (preemptSignal !== undefined) {
+              const modelController = new AbortController();
+              const onRunAbort = (): void => {
+                modelController.abort(runSignal.reason);
+              };
+              let resolvePreempt: (() => void) | undefined;
+              preemptedPromise = new Promise<"preempted">((resolve) => {
+                resolvePreempt = () => resolve("preempted");
+              });
+              const onPreempt = (): void => {
+                modelController.abort(preemptSignal.reason);
+                resolvePreempt?.();
+              };
+              if (runSignal.aborted) {
+                modelController.abort(runSignal.reason);
+              } else {
+                runSignal.addEventListener("abort", onRunAbort, { once: true });
+              }
+              if (preemptSignal.aborted) {
+                onPreempt();
+              } else {
+                preemptSignal.addEventListener("abort", onPreempt, {
+                  once: true,
+                });
+              }
+              modelSignal = modelController.signal;
+              detachModelAbort = () => {
+                runSignal.removeEventListener("abort", onRunAbort);
+                preemptSignal.removeEventListener("abort", onPreempt);
+              };
+            }
+            let raced:
+              | { kind: "response"; value: ModelResponse }
+              | { kind: "error"; error: unknown }
+              | "aborted"
+              | "preempted";
+            try {
+              const generation = deps.provider
+                .generate(request, modelSignal)
+                .then(
+                  (value) => ({ kind: "response" as const, value }),
+                  (error) => ({ kind: "error" as const, error })
+                );
+              raced = await (preemptedPromise === undefined
+                ? Promise.race([generation, abortedPromise])
+                : Promise.race([generation, abortedPromise, preemptedPromise]));
+            } finally {
+              detachModelAbort?.();
+            }
             if (raced === "aborted") {
               outcome = abortOutcome() ?? {
                 status: "interrupted",
@@ -772,16 +830,32 @@ export function createAgentLoop(
               };
               break;
             }
+            if (raced === "preempted") {
+              outcome = abortOutcome() ?? {
+                status: "interrupted",
+                endReason: "interrupted",
+              };
+              break;
+            }
             if (raced.kind === "error") {
               outcome =
                 abortOutcome() ??
-                failedOutcome("provider_error", raced.error);
+                (preemptSignal?.aborted === true
+                  ? { status: "interrupted", endReason: "interrupted" }
+                  : failedOutcome("provider_error", raced.error));
               break;
             }
 
             const abortedAfterCall = abortOutcome();
             if (abortedAfterCall !== undefined) {
               outcome = abortedAfterCall;
+              break;
+            }
+            if (preemptSignal?.aborted === true) {
+              outcome = {
+                status: "interrupted",
+                endReason: "interrupted",
+              };
               break;
             }
 

@@ -1122,3 +1122,149 @@ test("cancellation interrupts an uncooperative request build", async () => {
     await harness.cleanup();
   }
 });
+
+test("preemptSignal interrupts an in-flight model call without aborting active tool execution", async () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly mode: "mid_generate" | "before_generate" | "during_tool" | "response_after_preempt";
+    readonly expectedModelCalls: number;
+    readonly expectedToolCalls: number;
+    readonly expectAssistantPersisted: boolean;
+  }> = [
+    {
+      label: "aborts in-flight model.generate and exits interrupted without persisting partial reply",
+      mode: "mid_generate",
+      expectedModelCalls: 1,
+      expectedToolCalls: 0,
+      expectAssistantPersisted: false,
+    },
+    {
+      label: "exits interrupted before calling provider when already preempted",
+      mode: "before_generate",
+      expectedModelCalls: 0,
+      expectedToolCalls: 0,
+      expectAssistantPersisted: false,
+    },
+    {
+      label: "discards a provider response that arrives right after preemptSignal fires",
+      mode: "response_after_preempt",
+      expectedModelCalls: 1,
+      expectedToolCalls: 0,
+      expectAssistantPersisted: false,
+    },
+    {
+      label: "does not abort an active tool call, then yields before the next model call",
+      mode: "during_tool",
+      expectedModelCalls: 1,
+      expectedToolCalls: 1,
+      expectAssistantPersisted: true,
+    },
+  ];
+
+  for (const entry of cases) {
+    const preemptController = new AbortController();
+    let modelSignalAborted = false;
+    let toolSignalAborted = false;
+    let modelStarted: (() => void) | undefined;
+    const modelStartedPromise = new Promise<void>((resolve) => {
+      modelStarted = resolve;
+    });
+    const harness = await createAgentHarness({
+      responses:
+        entry.mode === "during_tool"
+          ? [
+              toolResponse([
+                { id: "tc_1", name: "test__safe_tool", arguments: {} },
+              ]),
+              textResponse("should not run"),
+            ]
+          : [textResponse("unused")],
+      tools: [
+        testTool({
+          name: "test__safe_tool",
+          handler: async (_args, ctx) => {
+            preemptController.abort("urgent_event_preempt");
+            await new Promise((r) => setTimeout(r, 15));
+            toolSignalAborted = ctx.signal.aborted;
+            return { status: "completed", content: "tool finished safely" };
+          },
+        }),
+      ],
+    });
+    const loop =
+      entry.mode === "mid_generate"
+        ? createAgentLoop({
+            ...loopDependenciesOf(harness),
+            provider: {
+              id: "blocking-fake",
+              async generate(_req, signal) {
+                modelStarted?.();
+                await new Promise<void>((resolve) => {
+                  signal?.addEventListener(
+                    "abort",
+                    () => {
+                      modelSignalAborted = true;
+                      resolve();
+                    },
+                    { once: true }
+                  );
+                });
+                throw new Error("aborted");
+              },
+            },
+          })
+        : entry.mode === "response_after_preempt"
+          ? createAgentLoop({
+              ...loopDependenciesOf(harness),
+              provider: {
+                id: "sync-preempt-fake",
+                async generate() {
+                  preemptController.abort("urgent_event_preempt");
+                  return textResponse("late reply must not persist");
+                },
+              },
+            })
+          : harness.loop;
+    try {
+      if (entry.mode === "before_generate") {
+        preemptController.abort("urgent_event_preempt");
+      }
+      const runController = new AbortController();
+      const runPromise = loop.run(
+        {
+          ...runInputOf(harness),
+          preemptSignal: preemptController.signal,
+        },
+        runController.signal
+      );
+      if (entry.mode === "mid_generate") {
+        await modelStartedPromise;
+        preemptController.abort("urgent_event_preempt");
+      }
+      const result = await runPromise;
+      assert.equal(result.status, "interrupted", entry.label);
+      assert.equal(result.endReason, "interrupted", entry.label);
+      assert.equal(result.modelCallCount, entry.expectedModelCalls, entry.label);
+      assert.equal(result.toolCallCount, entry.expectedToolCalls, entry.label);
+      if (entry.mode === "mid_generate") {
+        assert.equal(modelSignalAborted, true, entry.label);
+      }
+      if (entry.mode === "during_tool") {
+        assert.equal(toolSignalAborted, false, entry.label);
+      }
+      const transcript = await harness.storage.read((stores) =>
+        stores.transcript.read(harness.session.id)
+      );
+      const assistantMessages = transcript.filter(
+        (item) => item.message.role === "assistant"
+      );
+      assert.equal(
+        assistantMessages.length > 0,
+        entry.expectAssistantPersisted,
+        `${entry.label}: assistant persistence must match expectation`
+      );
+    } finally {
+      await harness.cleanup();
+    }
+  }
+});

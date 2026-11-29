@@ -3052,3 +3052,148 @@ test("multi-step Run yields after a tool batch only when a high or critical even
     await runtime.shutdown();
   }
 });
+
+test("high/critical event preempts an in-flight model call on a non-urgent Run but never preempts an already-urgent Run", async (t) => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly startMode: "scheduled" | "user_input" | "high_wakeup";
+    readonly expectPreempted: boolean;
+  }> = [
+    {
+      label: "non-urgent scheduled Run is preempted mid-generation by incoming high event",
+      startMode: "scheduled",
+      expectPreempted: true,
+    },
+    {
+      label: "user_input Run is not preempted mid-generation by incoming high event",
+      startMode: "user_input",
+      expectPreempted: false,
+    },
+    {
+      label: "publishEvent-triggered high wakeup Run is not preempted by another high event (no abort loop)",
+      startMode: "high_wakeup",
+      expectPreempted: false,
+    },
+  ];
+
+  for (const entry of cases) {
+    let now = 8_000;
+    const clock = () => now;
+    const port = createFakePort();
+    const journal = createInMemoryExecutionJournal();
+    let callCount = 0;
+    let firstCallSignalAborted = false;
+    let firstCallEntered!: () => void;
+    const firstCallPromise = new Promise<void>((resolve) => {
+      firstCallEntered = resolve;
+    });
+    let releaseFirstCall: (() => void) | undefined;
+    const seenRequests: Parameters<FakeProvider["generate"]>[0][] = [];
+    const provider: FakeProvider = {
+      id: "preempt-test-provider",
+      requests: seenRequests,
+      async generate(req, signal) {
+        callCount += 1;
+        seenRequests.push(req);
+        if (callCount === 1) {
+          firstCallEntered();
+          await new Promise<void>((resolve) => {
+            releaseFirstCall = resolve;
+            signal?.addEventListener(
+              "abort",
+              () => {
+                firstCallSignalAborted = true;
+                resolve();
+              },
+              { once: true }
+            );
+          });
+          if (signal?.aborted) {
+            throw new Error("model call preempted");
+          }
+          return textResponse("first run finished normally");
+        }
+        return textResponse("handled urgent wakeup");
+      },
+    };
+    const harness = await createHarness(provider, {
+      clock,
+      tools: { accessPolicy: allowAll },
+      execution: { journal, port: port.port },
+    });
+    const runtime = composeRuntime(t, harness);
+    const session = await runtime.createSession({
+      worldSessionId: `world_preempt_${entry.startMode}`,
+    });
+
+    const firstRunPromise =
+      entry.startMode === "high_wakeup"
+        ? runtime.publishEvent({
+            signal: {
+              id: "evt_initial_hurt",
+              sessionId: session.id,
+              gameId: "game_1",
+              source: "test_adapter",
+              category: "world",
+              type: "player.hurt",
+              urgency: "high",
+              timestamp: now,
+              summary: "initial damage wakeup",
+              payload: { damage: 2 },
+              evidence: { source: "direct_observation" },
+            },
+          })
+        : runtime.run({
+            trigger:
+              entry.startMode === "scheduled"
+                ? { type: "scheduled", reason: "idle_heartbeat" }
+                : { type: "user_input", content: "explicit request" },
+          });
+    await firstCallPromise;
+
+    now += 100;
+    await runtime.publishEvent({
+      signal: {
+        id: `evt_hurt_${entry.startMode}`,
+        sessionId: session.id,
+        gameId: "game_1",
+        source: "test_adapter",
+        category: "world",
+        type: "player.hurt",
+        urgency: "high",
+        timestamp: now,
+        summary: "player hurt mid-thought",
+        payload: { damage: 4 },
+        evidence: { source: "direct_observation" },
+      },
+    });
+
+    if (!entry.expectPreempted) {
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(
+        firstCallSignalAborted,
+        false,
+        `${entry.label}: urgent Run model signal must not be aborted`
+      );
+      releaseFirstCall?.();
+    }
+    const firstResult = await firstRunPromise;
+    if (entry.expectPreempted) {
+      assert.equal(firstCallSignalAborted, true, entry.label);
+      assert.equal((firstResult as { status: string }).status, "interrupted", entry.label);
+      assert.equal((firstResult as { endReason: string }).endReason, "interrupted", entry.label);
+      await waitFor(
+        () => seenRequests.length >= 2,
+        `${entry.label}: urgent wakeup Run must start immediately after preemption`
+      );
+      assert.ok(
+        JSON.stringify(seenRequests[1]).includes("player hurt mid-thought"),
+        `${entry.label}: wakeup Run must include the urgent event observation`
+      );
+    } else if (entry.startMode !== "high_wakeup") {
+      assert.equal((firstResult as { status: string }).status, "completed", entry.label);
+      assert.equal((firstResult as { endReason: string }).endReason, "final_response", entry.label);
+    }
+    await runtime.shutdown();
+  }
+});
