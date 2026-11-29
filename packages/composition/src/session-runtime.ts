@@ -1187,6 +1187,7 @@ export async function createSessionRuntime(
   };
   const resolveInstalledSkill = (handle: string): SkillRef | undefined =>
     resolveInstalledSkillImpl(handle);
+  const sessionBudget = input.resumeBudget ?? DEFAULT_RESUME_BUDGET;
   const skills = createSkillLayer({
     registry: input.stores.registry,
     namespaces: allowedNamespaces,
@@ -1196,6 +1197,7 @@ export async function createSessionRuntime(
       ? {}
       : { gameVersion: actualGameVersion }),
     executionBindings,
+    budget: sessionBudget,
     onSkillRefMutated: indexLiveSkillRef,
     authoringSubagent: {
       model: input.blueprintModel ?? input.model,
@@ -1905,7 +1907,7 @@ export async function createSessionRuntime(
         grantRef: input.primaryGrantRef,
         allowedNamespaces: [...allowedNamespaces],
       },
-      budget: input.resumeBudget ?? DEFAULT_RESUME_BUDGET,
+      budget: sessionBudget,
     };
   };
 
