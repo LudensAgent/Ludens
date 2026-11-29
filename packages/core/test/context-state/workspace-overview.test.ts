@@ -1083,7 +1083,10 @@ test("stage overview shows the milestone, affect and up to six ordered agenda en
   assert.match(overview, /Next-stage agenda \(open 7\/9\):\n- ag_7 \[idea, soon\]: x{100}\.\.\. \(note: remember\)\n- ag_1 /);
   assert.doesNotMatch(overview, /ag_6 /);
   assert.equal(overview.split("\n").filter(line => line.startsWith("- ag_")).length, 6);
-  assert.doesNotMatch(renderWorkingContextOverview(workspace, undefined, { openAgendas: [], affectSummary: "  " }), /Affect:|Next-stage agenda/);
+  assert.doesNotMatch(renderWorkingContextOverview(workspace, undefined, { affectSummary: "  " }), /Affect:|Next-stage agenda/);
+  const emptyAgendaOverview = renderWorkingContextOverview(workspace, undefined, { openAgendas: [], affectSummary: "  " });
+  assert.doesNotMatch(emptyAgendaOverview, /Affect:/);
+  assert.match(emptyAgendaOverview, /Next-stage agenda: 0\/12 open \(use context__agenda to record future goals, ideas, or questions\)\./);
 });
 
 test("split workspace retains completed evidence and keeps current work in focus", () => {

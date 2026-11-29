@@ -295,9 +295,14 @@ function continuityBody(limits: WorkingContextLimits, runtimeFacts?: WorkspaceRu
       lines.push(`- ${suspended.workspaceId}: ${label}${progress}`);
     }
   }
-  if (runtimeFacts?.openAgendas?.length) {
-    const agendas = runtimeFacts.openAgendas;
-    const occupancy = `${runtimeFacts.openAgendaCount ?? agendas.length}/${runtimeFacts.maxOpenAgendas ?? DEFAULT_AGENDA_LIMITS.maxOpenItems}`;
+  if (runtimeFacts?.openAgendas !== undefined || runtimeFacts?.openAgendaCount !== undefined) {
+    const agendas = runtimeFacts.openAgendas ?? [];
+    const openCount = runtimeFacts.openAgendaCount ?? agendas.length;
+    const occupancy = `${openCount}/${runtimeFacts.maxOpenAgendas ?? DEFAULT_AGENDA_LIMITS.maxOpenItems}`;
+    if (openCount === 0) {
+      lines.push(`Next-stage agenda: ${occupancy} open (use context__agenda to record future goals, ideas, or questions).`);
+      return lines;
+    }
     if (compactAgenda) {
       lines.push(`Next-stage agenda: ${occupancy} open (query context__agenda when choosing the next stage).`);
       return lines;
