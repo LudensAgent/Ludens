@@ -655,7 +655,7 @@ test("mark_done retains declared supply targets separately from completion evide
   assert.match(String(parsed(reply).needsNote), /observed.*overview/i);
   assert.equal((await store.get(SESSION, workspaceId))?.checklist?.[0]?.status, "done");
   const { needs } = tool.parameters.properties as { needs: { description: string } };
-  assert.match(needs.description, /preparation.*resource.*quantity/i);
+  assert.equal(needs.description, "Stage preparation or project standing-reserve resource and target quantity, compared with carried and stored holdings.");
 });
 
 test("workspace tools declare session side effects and no permissions", () => {

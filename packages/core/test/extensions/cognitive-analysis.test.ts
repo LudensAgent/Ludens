@@ -487,6 +487,45 @@ test("tool accepts evaluate subjects, partial budgets and anchored refs", async 
   assert.equal(result.status, "completed", result.content);
 });
 
+test("the economic analysis schema describes stock targets and candidate details", () => {
+  const tools = createCognitiveTools({ port: { scope: SCOPE, analyze: () => assert.fail("schema inspection invoked analysis") } });
+  const fields = tools.find(tool => tool.name === COGNITIVE_TOOL_NAMES.analyze)!.parameters.properties as Record<string, unknown>;
+  const string = { type: "string" };
+  const number = { type: "number" };
+  const strings = { type: "array", maxItems: 16, items: string };
+  for (const [name, expected] of [
+    ["stockTargets", {
+      type: "array", maxItems: 16, items: {
+        type: "object", required: ["resourceId", "reserve"], additionalProperties: false,
+        properties: { id: string, resourceId: string, reserve: number, protected: number, unit: string, note: string },
+      },
+    }],
+    ["candidates", {
+      type: "array", maxItems: 8, items: {
+        type: "object", required: ["id", "label"], additionalProperties: false,
+        properties: {
+          id: string, label: string, durability: string,
+          resources: { type: "array", maxItems: 16, items: {
+            type: "object", required: ["resourceId"], additionalProperties: false,
+            properties: { resourceId: string, amount: number, unit: string, note: string },
+          } },
+          time: { oneOf: [
+            { type: "object", required: ["status", "value", "unit"], additionalProperties: false,
+              properties: { status: { type: "string", enum: ["known"] }, value: number, unit: string } },
+            { type: "object", required: ["status"], additionalProperties: false,
+              properties: { status: { type: "string", enum: ["unknown"] }, reason: string } },
+          ] },
+          space: { type: "object", required: ["value", "unit"], additionalProperties: false,
+            properties: { value: number, unit: string } },
+          risks: strings, benefits: strings, displaces: strings, assumptions: strings, unknowns: strings,
+        },
+      },
+    }],
+  ] as const) {
+    assert.deepEqual(fields[name], expected, name);
+  }
+});
+
 test("the live economics tool forwards only the stock targets and alternatives in this call", async () => {
   const resolved: ResolveCognitiveInputsRequest[] = [];
   const tools = createCognitiveTools({ port: createCognitiveAnalysisPort({
@@ -500,6 +539,7 @@ test("the live economics tool forwards only the stock targets and alternatives i
   const stockTargets = [{ resourceId: "fiber", reserve: 5, protected: 1, unit: "count", note: "trial" }];
   const candidates = [
     { id: "a", label: "First", time: { status: "unknown", reason: "unmeasured" } },
+    { id: "c", label: "Unmeasured", time: { status: "unknown" } },
     {
       id: "b", label: "Second", resources: [{ resourceId: "fiber", amount: 0, unit: "count", note: "estimate" }],
       time: { status: "known", value: 2.5, unit: "hours" }, durability: "wear",
@@ -621,6 +661,8 @@ test("invalid economic inputs are rejected at their field before resolving any h
     ["repeated cost", { candidates: [{ ...candidate, resources: [{ resourceId: "x" }, { resourceId: "x" }] }] }],
     ["time status", { candidates: [{ ...candidate, time: { status: "estimated" } }] }],
     ["time shape", { candidates: [{ ...candidate, time: null }] }],
+    ["known time missing quantity", { candidates: [{ ...candidate, time: { status: "known" } }] }],
+    ["known time missing unit", { candidates: [{ ...candidate, time: { status: "known", value: 1 } }] }],
     ["known time missing value", { candidates: [{ ...candidate, time: { status: "known", unit: "s" } }] }],
     ["known time with reason", { candidates: [{ ...candidate, time: { status: "known", value: 1, unit: "s", reason: "x" } }] }],
     ["unknown time with value", { candidates: [{ ...candidate, time: { status: "unknown", value: 0 } }] }],
@@ -634,6 +676,26 @@ test("invalid economic inputs are rejected at their field before resolving any h
       operation: "context", moduleIds: ["economics"], topic: "alternatives", ...inputs,
     });
     assert.equal(result.metadata?.errorCode, "invalid_arguments", `${label}: ${result.content}`);
+  }
+});
+
+test("invalid stock target quantities identify the supported reserve field through the dispatcher", async () => {
+  const tools = createCognitiveTools({ port: { scope: SCOPE, analyze: () => assert.fail("invalid input reached analysis") } });
+  const registry = createToolRegistry();
+  tools.forEach(tool => registry.register(tool));
+  const dispatcher = createToolDispatcher({ registry });
+  for (const [key, hint] of [
+    ["quantity", ' (use "reserve" for target quantity)'],
+    ["amount", ' (use "reserve" for target quantity)'],
+    ["size", ""],
+  ]) {
+    const args = { operation: "context", moduleIds: ["economics"], stockTargets: [
+      { resourceId: "fiber", reserve: 1 }, { resourceId: "spool", [key]: 5 },
+    ] };
+    const [result] = await dispatcher.dispatch([{ id: "call_test", name: COGNITIVE_TOOL_NAMES.analyze, arguments: args }], toolContext());
+    assert.equal(result.status, "failed", key);
+    assert.equal(result.metadata?.errorCode, "invalid_arguments", key);
+    assert.ok(result.content.endsWith(`stockTargets[1].${key} is not supported${hint}`), result.content);
   }
 });
 

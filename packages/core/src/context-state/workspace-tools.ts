@@ -613,7 +613,7 @@ function workspaceParameters(): Record<string, unknown> {
       removeAnchorIds: stringArraySchema,
       needs: {
         type: "array",
-        description: "Stage preparation resource and target quantity, compared with holdings.",
+        description: "Stage preparation or project standing-reserve resource and target quantity, compared with carried and stored holdings.",
         items: {
           type: "object",
           properties: {

@@ -774,6 +774,28 @@ test("readStateSnapshotWithFacts extracts self position and asset counts without
   assert.equal(extractWorkspaceRuntimeFacts(entries, undefined), undefined);
 });
 
+test("workspace space comes from a fresh declared dimension, even without a position or inventory", () => {
+  const world = { kind: "object", id: "world" } as const;
+  for (const [label, raw, freshness, origin, expected] of [
+    ["observed", "  survey:upper  ", "current", "observed", "survey:upper"],
+    ["reported", "lower", "recent", "reported", "lower"],
+    ["historical", "upper", "historical", "observed", undefined],
+    ["uncertain freshness", "lower", "unknown", "reported", undefined],
+    ["inferred", "upper", "recent", "inferred", undefined],
+    ["unknown value", " Unknown ", "current", "observed", undefined],
+    ["blank value", "   ", "recent", "reported", undefined],
+  ] as const) {
+    const entry = fact(world, "environment.dimension", raw);
+    const result = extractWorkspaceRuntimeFacts([
+      { ...entry, freshness, metadata: { ...entry.metadata, origin } },
+    ], DECLARATION);
+    assert.deepEqual(result, expected === undefined ? undefined : { currentSpace: expected }, label);
+  }
+  assert.equal(extractWorkspaceRuntimeFacts([], DECLARATION), undefined, "absent dimension");
+  const position = fact(SELF, "self.position", "(1, 2, 3)");
+  assert.deepEqual(extractWorkspaceRuntimeFacts([position], DECLARATION), { currentPosition: [1, 2, 3] });
+});
+
 test("state snapshot collapses consecutive identical last executions and compacts high-precision scalar floats", () => {
   const unrepresentable = `${"9".repeat(310)}.123`;
   const signal = createStateSnapshotSignal({
