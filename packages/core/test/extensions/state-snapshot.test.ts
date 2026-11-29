@@ -816,6 +816,11 @@ test("workspace space comes from a fresh declared dimension, even without a posi
   assert.equal(extractWorkspaceRuntimeFacts([], DECLARATION), undefined, "absent dimension");
   const position = fact(SELF, "self.position", "(1, 2, 3)");
   assert.deepEqual(extractWorkspaceRuntimeFacts([position], DECLARATION), { currentPosition: [1, 2, 3] });
+  const dimension = fact(world, "environment.dimension", "  Survey:Upper  ");
+  assert.deepEqual(extractWorkspaceRuntimeFacts([position, dimension], DECLARATION), {
+    currentSpace: "Survey:Upper", currentPosition: [1, 2, 3],
+  });
+  assert.equal(extractWorkspaceRuntimeFacts([dimension], { fields: { position: "self.position" } }), undefined);
 });
 
 test("state snapshot collapses consecutive identical last executions and compacts high-precision scalar floats", () => {

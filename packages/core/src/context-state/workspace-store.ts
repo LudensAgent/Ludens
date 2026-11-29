@@ -18,7 +18,7 @@ import {
   isStringArray,
 } from "@ludens/core/protocol/guards.ts";
 import type { SessionId } from "@ludens/core/protocol/ids.ts";
-import { CONTEXT_ARTIFACT_PREFIX } from "@ludens/core/context-state/types.ts";
+import { CONTEXT_ARTIFACT_PREFIX, CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
 import { WorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
 import type {
   DistillationConstraint,
@@ -1359,9 +1359,12 @@ function enforceWorkspaceBounds(
   ];
   for (const [field, actual, limit] of counts) {
     if (actual > limit) {
+      const hint = field === "anchors"
+        ? ` (pass removeAnchorIds in a ${CONTEXT_STATE_TOOL_NAMES.workspace} update to retire superseded anchors)`
+        : "";
       throw workspaceError(
         "budget_exceeded",
-        `${field} exceeds ${limit} entries`,
+        `${field} exceeds ${limit} entries${hint}`,
         { field, limit, actual }
       );
     }
