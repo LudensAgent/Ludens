@@ -624,7 +624,7 @@ export async function createControlPlaneApp(
             runEvents.observeState(state, "recover");
             if (state.phase === "running") {
               await attachSession(record.sessionKey);
-              await driver.start(record.sessionKey);
+              await driver.start(record.sessionKey, { waitForFirstRun: false });
               await supervisor.arm(record.sessionKey);
             }
             report.push({

@@ -3,10 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
-import type { AgentProfileDraft } from "@ludens/composition/profiles";
 import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
-import { createControlPlaneApp } from "@ludens/control-plane/app";
+import { createControlPlaneApp, type ControlPlaneApp } from "@ludens/control-plane/app";
 import { loadControlPlaneConfig } from "@ludens/control-plane/config";
 import {
   createSessionStateStore,
@@ -14,6 +14,47 @@ import {
 } from "@ludens/composition/session-state";
 
 const PACKAGE_ID = "ludens.gridworld";
+
+async function createRunningSession(app: ControlPlaneApp) {
+  const actor = { actorId: "test", source: "test" };
+  const installed = await app.lifecycle.install(PACKAGE_ID, actor);
+  assert.equal(installed.ok, true);
+  const enabled = await app.lifecycle.enable(PACKAGE_ID, actor);
+  assert.equal(enabled.ok, true);
+  await app.providers.create(
+    {
+      providerId: "openai",
+      kind: "openai-compatible",
+      baseUrl: "https://example.test/v1",
+    },
+    { apiKey: "sk-test" }
+  );
+  await app.profiles.create({
+    profileId: "alpha",
+    displayName: "Alpha",
+    persona: "I am patient.",
+    models: {
+      provider: { providerId: "openai" },
+      fast: "fast",
+      deliberate: "deliberate",
+    },
+    memoryScope: "per_world",
+  });
+  const spec = {
+    sessionKey: "s1",
+    profileId: "alpha",
+    profileRevision: 1,
+    packageId: PACKAGE_ID,
+    connection: { seed: 1 },
+    worldKey: "world-1",
+    limits: {},
+    grants: { allowedNamespaces: ["gridworld"] },
+    driver: { idleHeartbeatSeconds: 0 },
+  };
+  await app.sessions.createSession(spec);
+  await app.sessions.start(spec.sessionKey);
+  return spec;
+}
 
 describe("startup recovery", { timeout: 30_000 }, () => {
   it("restores a running Session and records the offline interval", async () => {
@@ -32,48 +73,7 @@ describe("startup recovery", { timeout: 30_000 }, () => {
         modules: [createGridworldAdapterModule()],
       });
       try {
-        const installed = await first.lifecycle.install(PACKAGE_ID, {
-          actorId: "test",
-          source: "test",
-        });
-        assert.equal(installed.ok, true);
-        const enabled = await first.lifecycle.enable(PACKAGE_ID, {
-          actorId: "test",
-          source: "test",
-        });
-        assert.equal(enabled.ok, true);
-        await first.providers.create(
-          {
-            providerId: "openai",
-            kind: "openai-compatible",
-            baseUrl: "https://example.test/v1",
-          },
-          { apiKey: "sk-test" }
-        );
-        await first.profiles.create({
-          profileId: "alpha",
-          displayName: "Alpha",
-          persona: "I am patient.",
-          models: {
-            provider: { providerId: "openai" },
-            fast: "fast",
-            deliberate: "deliberate",
-          },
-          memoryScope: "per_world",
-        } as AgentProfileDraft);
-        const spec = {
-          sessionKey: "s1",
-          profileId: "alpha",
-          profileRevision: 1,
-          packageId: PACKAGE_ID,
-          connection: { seed: 1 },
-          worldKey: "world-1",
-          limits: {},
-          grants: { allowedNamespaces: ["gridworld"] },
-          driver: { idleHeartbeatSeconds: 0 },
-        };
-        await first.sessions.createSession(spec);
-        await first.sessions.start("s1");
+        const spec = await createRunningSession(first);
         await first.sessions.createSession({
           ...spec,
           sessionKey: "paused-1",
@@ -193,6 +193,83 @@ describe("startup recovery", { timeout: 30_000 }, () => {
       assert.equal(recovered.driver.status("paused-1")?.active ?? false, false);
     } finally {
       await recovered?.close().catch(() => undefined);
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns from recovery while the opening Run is still in flight", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-recover-"));
+    try {
+      const { config } = await loadControlPlaneConfig({
+        dataDir,
+        port: 0,
+        readFile: async () => null,
+      });
+      const first = await createControlPlaneApp({
+        config,
+        modules: [createGridworldAdapterModule()],
+      });
+      try {
+        await createRunningSession(first);
+      } finally {
+        await first.close();
+      }
+
+      let markModelStarted = () => {};
+      const modelStarted = new Promise<void>((resolve) => {
+        markModelStarted = resolve;
+      });
+      let releaseModel = () => {};
+      const modelGate = new Promise<void>((resolve) => {
+        releaseModel = resolve;
+      });
+      const recovered = await createControlPlaneApp({
+        config,
+        modules: [createGridworldAdapterModule()],
+        providerFetch: async () => {
+          markModelStarted();
+          await modelGate;
+          return Response.json({
+            id: "recovery-response",
+            model: "fast",
+            choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
+          });
+        },
+      });
+      const recovery = recovered.recoverSessions();
+      const timeout = new AbortController();
+      try {
+        const [report] = await Promise.race([
+          Promise.all([recovery, modelStarted]),
+          delay(3_000, undefined, { signal: timeout.signal }).then(() => {
+            assert.fail("recovery must return while the model response is pending");
+          }),
+        ]);
+        assert.deepEqual(report, [{ sessionKey: "s1", phase: "running" }]);
+        assert.equal((await recovered.sessions.get("s1"))?.briefDelivered, false);
+
+        releaseModel();
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          if ((await recovered.sessions.get("s1"))?.briefDelivered === true) {
+            break;
+          }
+          await delay(10);
+        }
+        assert.equal(
+          (await recovered.sessions.get("s1"))?.briefDelivered,
+          true,
+          "the opening Run must complete after recovery returns"
+        );
+      } finally {
+        timeout.abort();
+        // Unblock recovery during cleanup if the early-return assertion fails.
+        releaseModel();
+        await recovery.catch(() => undefined);
+        await recovered.close();
+      }
+    } finally {
       await rm(dataDir, { recursive: true, force: true });
     }
   });
