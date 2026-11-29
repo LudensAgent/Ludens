@@ -8,6 +8,7 @@ import {
   type WorkingContext,
   type WorkingContextChecklistStatus,
   type WorkingContextConstraint,
+  type WorkingContextGoalKind,
   type WorkingContextLimits,
   type WorkingContextMilestoneStatus,
   type WorkingContextNeed,
@@ -105,6 +106,36 @@ function renderConstraint({ text, appliesWhen, revisitWhen }: WorkingContextCons
   return (text.length <= remaining ? text : truncateOverviewText(text, remaining - 3)) + suffix;
 }
 
+export interface AssetDurabilityReading {
+  /** Remaining and maximum points across all copies in the measured stacks. */
+  readonly remaining: number;
+  readonly maximum: number;
+  readonly stacks: number;
+}
+
+export interface WorkspaceRouteLedgerFacts {
+  readonly cumulativePathM: number;
+  readonly netDisplacementM: number;
+  readonly maxFrontierRadiusM: number;
+  readonly furthestPosition?: readonly [number, number, number];
+  readonly revisitedSectors: number;
+}
+
+export interface WorkspaceResourceRateEntry {
+  readonly resource: string;
+  readonly kind: "count" | "durability";
+  /** Consumed stack units or lost durability points within the observed online window. */
+  readonly consumed: number;
+  /** Online duration in milliseconds over which the loss was observed. */
+  readonly onlineWindowMs: number;
+  /** Carried units or remaining durability at the latest reading, when known. */
+  readonly remainingCarried?: number;
+  readonly maxDurability?: number;
+  /** Verified stored units and last-observed stored units have separate provenance. */
+  readonly storedVerified?: number;
+  readonly storedRemembered?: number;
+}
+
 /**
  * Optional read-only runtime facts observed for the current model call.
  * Used strictly for factual arithmetic, parent-project recall, and elapsed
@@ -117,6 +148,8 @@ export interface WorkspaceRuntimeFacts {
   readonly openAgendaCount?: number;
   /** Observed carried quantities from the adapter's inventory field. */
   readonly assetCounts?: ReadonlyMap<string, number>;
+  /** Remaining and maximum durability summed across freshly reported or observed carried stacks. */
+  readonly carriedDurability?: ReadonlyMap<string, AssetDurabilityReading>;
   /** Fresh adapter-reported carried quantities, with their report provenance preserved. */
   readonly reportedAssetCounts?: ReadonlyMap<string, number>;
   /** Confirmed placed quantities from active reconciled spatial blueprints. Never inferred. */
@@ -128,6 +161,8 @@ export interface WorkspaceRuntimeFacts {
   readonly currentPosition?: readonly [number, number, number];
   /** Fresh observed or adapter-reported space from the declared dimension slot. */
   readonly currentSpace?: string;
+  /** Adapter space identifiers used to distinguish ambiguous anchor labels from spaces. */
+  readonly knownSpaces?: readonly string[];
   /** Linked or active open long-horizon project workspace, rendered as a compact header. */
   readonly parentProject?: WorkingContext;
   /** Compact list of currently suspended non-project stage workspaces for this session. */
@@ -149,6 +184,13 @@ export interface WorkspaceRuntimeFacts {
   readonly detourOnlineMs?: number;
   /** Workspace observed for the stage ledger, when supplied by a tracker. */
   readonly stageWorkspaceId?: string;
+  /** Conservative fallback for a stage without an Agent-declared activity kind. */
+  readonly inferredGoalKind?: WorkingContextGoalKind;
+  readonly stageRouteFacts?: WorkspaceRouteLedgerFacts;
+  /** Observed stack and durability losses in this stage and space. */
+  readonly explorationDrainRates?: readonly WorkspaceResourceRateEntry[];
+  /** Observed stack and durability losses across the session's online windows. */
+  readonly sessionBurnRates?: readonly WorkspaceResourceRateEntry[];
   /** Online milliseconds since this visit to the workspace was first observed. */
   readonly stageOnlineMs?: number;
   /** Runs with tool activity observed during this visit. */
@@ -169,6 +211,17 @@ export interface WorkspaceRuntimeFacts {
   readonly recentUnfinishedSwitches?: number;
   /** Sliding window size in runs for `recentUnfinishedSwitches`. */
   readonly switchWindowRuns?: number;
+}
+
+export function resolveEffectiveGoalKind(
+  workspace: WorkingContext,
+  runtimeFacts?: WorkspaceRuntimeFacts,
+): WorkingContextGoalKind | undefined {
+  if (workspace.horizon === "project") return undefined;
+  const inferred = runtimeFacts?.stageWorkspaceId === undefined || runtimeFacts.stageWorkspaceId === workspace.workspaceId
+    ? runtimeFacts?.inferredGoalKind
+    : undefined;
+  return workspace.goalKind ?? inferred ?? (workspace.needs?.length ? "gathering" : undefined);
 }
 
 /**
@@ -304,14 +357,14 @@ function renderProjectHeader(
     introBudget += budgetChars;
   }
   if (project.anchors?.length) {
-    const anchors = project.anchors.slice(-4);
+    const anchors = project.anchors.slice(-6);
     const prefix = "- Project anchors: ";
     // Reserve the constraint line and allow for anchor separators and line breaks.
     const anchorBudget = expandedConstraints
       ? Math.floor((budget - introBudget - constraintLine.length - prefix.length) / anchors.length) - 2
       : Infinity;
     anchors.forEach(({ id, label, location, note }, index) => {
-      const tag = formatAnchorLocationTag(location, runtimeFacts?.currentPosition, runtimeFacts?.currentSpace);
+      const tag = formatAnchorLocationTag(location, runtimeFacts?.currentPosition, runtimeFacts?.currentSpace, runtimeFacts?.knownSpaces);
       const shortNote = note ? truncateOverviewText(note, 48) : "";
       const delimiters = " [] @ ".length + (shortNote ? " ()".length : 0);
       const available = anchorBudget - id.length - delimiters - tag.budgetChars;
@@ -369,6 +422,49 @@ function renderProjectHeader(
     liveFocus: liveFocus.join("\n") || undefined,
     budgetChars: Math.min(length, budget),
   };
+}
+
+function approximateDuration(seconds: number) {
+  return seconds < 60 ? "~" + Math.max(1, Math.round(seconds)) + "s" : "~" + Math.round(seconds / 60) + "m";
+}
+
+function resourceRateFact(
+  view: "exploration" | "gathering" | "recent",
+  rates?: readonly WorkspaceResourceRateEntry[],
+): string | undefined {
+  const observed = rates?.filter(entry => entry.consumed > 0 && entry.onlineWindowMs > 0);
+  if (!observed?.length) return undefined;
+  if (view === "recent") observed.sort((a, b) => b.consumed / b.onlineWindowMs - a.consumed / a.onlineWindowMs);
+  const entries = observed.slice(0, view === "recent" ? 3 : 4).map(entry => {
+    const { resource, kind, consumed, onlineWindowMs, remainingCarried, maxDurability, storedVerified, storedRemembered } = entry;
+    const unit = kind === "durability" ? " dur" : "";
+    const per10m = Math.round((consumed / (onlineWindowMs / 600_000)) * 10) / 10;
+    const rate = `~${per10m}${unit}/10m`;
+    if (view === "recent") return `${resource} ${rate} online`;
+    const loss = `${resource} -${consumed}${unit}`;
+    if (view === "exploration") {
+      let runway = "";
+      if (remainingCarried === 0) runway = ", 0 left";
+      else if (remainingCarried !== undefined) {
+        const runwaySeconds = (remainingCarried / consumed) * (onlineWindowMs / 1_000);
+        const capacity = kind === "durability" && maxDurability ? `/${maxDurability} dur` : "";
+        runway = `, ${remainingCarried}${capacity} left (${approximateDuration(runwaySeconds)} at current drain)`;
+      }
+      return `${loss} (${rate}${runway})`;
+    }
+    let stock = "";
+    if (kind === "durability" && remainingCarried !== undefined) {
+      const capacity = maxDurability === undefined ? "" : `/${maxDurability}`;
+      stock = `, stock: ${remainingCarried}${capacity} dur carried`;
+    } else if (kind === "count" && (remainingCarried !== undefined || storedVerified !== undefined || storedRemembered !== undefined)) {
+      const verified = (storedVerified ?? 0) > 0 ? ` + ${storedVerified} stored` : "";
+      const remembered = (storedRemembered ?? 0) > 0 ? ` + ${storedRemembered} remembered` : "";
+      stock = `, stock: ${remainingCarried ?? "unknown"} carried${verified}${remembered}`;
+    }
+    return `${loss} over ${approximateDuration(onlineWindowMs / 1_000)} online (${rate}${stock})`;
+  });
+  const label = { exploration: "Exploration drain", gathering: "Gathering burn-rate", recent: "Recent consumption" }[view];
+  return `${label} fact: ${entries.join("; ")}.`;
 }
 
 function goalSwitchingFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
@@ -434,10 +530,10 @@ function continuityBody(limits: WorkingContextLimits, runtimeFacts?: WorkspaceRu
   return lines;
 }
 
-const LABELED_COORD_RE =
-  /\bx\s*[:=]\s*(-?\d+(?:\.\d+)?)\b[\s,;]+y\s*[:=]\s*(-?\d+(?:\.\d+)?)\b[\s,;]+z\s*[:=]\s*(-?\d+(?:\.\d+)?)\b/i;
-const TUPLE_COORD_RE =
-  /\(?\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)?/;
+const COORD_NUMBER = /-?\d+(?:\.\d+)?/.source;
+const COORD_AXIS = String.raw`(${COORD_NUMBER}(?:\.\.${COORD_NUMBER})?)`;
+const LABELED_COORD_RE = new RegExp(String.raw`\bx\s*[:=]\s*${COORD_AXIS}\b[\s,;]+y\s*[:=]\s*${COORD_AXIS}\b[\s,;]+z\s*[:=]\s*${COORD_AXIS}\b`, "i");
+const TUPLE_COORD_RE = new RegExp(String.raw`\(?\s*${COORD_AXIS}\s*,\s*${COORD_AXIS}\s*,\s*${COORD_AXIS}\s*\)?`);
 const ANCHOR_COORD_RE = new RegExp(`${LABELED_COORD_RE.source}|${TUPLE_COORD_RE.source}`, "i");
 
 function locationRecord(text: string) {
@@ -453,7 +549,7 @@ function locationRecord(text: string) {
 }
 
 /** Reads an explicit space identifier from an anchor's JSON or coordinate prefix. */
-export function parseAnchorSpace(text: string): string | undefined {
+export function parseAnchorSpace(text: string, knownSpaces?: readonly string[]): string | undefined {
   const record = locationRecord(text);
   if (record) {
     for (const value of [record.space, record.dimension]) {
@@ -465,16 +561,20 @@ export function parseAnchorSpace(text: string): string | undefined {
   const coords = Math.min(textStart >= 0 ? textStart : Infinity, jsonStart >= 0 ? jsonStart : Infinity);
   if (!Number.isFinite(coords)) return undefined;
   const prefix = text.slice(0, coords).trim();
-  const name = /[@:]$/.test(prefix) ? prefix.slice(0, -1).trimEnd() : /^in\s+(.+)$/i.exec(prefix)?.[1];
+  const explicitIn = /^in\s+/i.test(prefix);
+  if (!explicitIn && !/[@:]$/.test(prefix)) return undefined;
+  const name = prefix.replace(/^in\s+/i, "").replace(/[@:]$/, "").trimEnd();
   if (!name || !/^[\p{L}\p{N}_./: -]+$/u.test(name) || /^(?:[xyz]|pos(?:ition)?|coords?|coordinates?)$/i.test(name)) {
     return undefined;
   }
+  if (prefix.endsWith("@") && !explicitIn && knownSpaces !== undefined && !knownSpaces.some(space => sameSpace(name, space))) return undefined;
   return name;
 }
 
 /**
  * Parses a 3D coordinate triple from JSON (`{"x":..,"y":..,"z":..}`),
  * labeled text (`x=1, y=2, z=3`), or a tuple (`(1, 2, 3)` / `1,2,3`).
+ * Text axes expressed as intervals use their midpoints.
  * Returns `undefined` when no finite 3D coordinate is present.
  */
 export function parsePosition3D(
@@ -492,20 +592,13 @@ export function parsePosition3D(
   ) {
     return [record.x, record.y, record.z];
   }
-  const labeled = LABELED_COORD_RE.exec(trimmed);
-  if (labeled !== null) {
-    const x = Number(labeled[1]);
-    const y = Number(labeled[2]);
-    const z = Number(labeled[3]);
-    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
-      return [x, y, z];
-    }
-  }
-  const tuple = TUPLE_COORD_RE.exec(trimmed);
-  if (tuple !== null) {
-    const x = Number(tuple[1]);
-    const y = Number(tuple[2]);
-    const z = Number(tuple[3]);
+  for (const pattern of [LABELED_COORD_RE, TUPLE_COORD_RE]) {
+    const match = pattern.exec(trimmed);
+    if (!match) continue;
+    const [x, y, z] = match.slice(1).map(axis => {
+      const [start, end] = axis.split("..");
+      return end === undefined ? Number(start) : (Number(start) + Number(end)) / 2;
+    });
     if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
       return [x, y, z];
     }
@@ -520,6 +613,91 @@ function normalizeAssetKey(name: string): string {
     .replace(/[\s-]+/g, "_");
 }
 
+function isValidAssetKey(key: string): boolean {
+  return key.length > 0 && !key.startsWith(":") && !key.endsWith(":") && !key.startsWith("/") && !key.endsWith("/");
+}
+
+const EMPTY_INVENTORY_RE = /^(?:empty(?:\s*\(\s*\d+\s+empty\b.*\))?|0 items?)$/i;
+const INVENTORY_STACK_RE = /^([\p{L}\p{N}\p{M}_.:/-][\p{L}\p{N}\p{M}_.: /-]*?)\s+x(\d+)\b(?:\s+\(([^()]*)\))?/iu;
+
+function inventoryTextEntries(text: string) {
+  // Capacity and slot annotations can contain commas of their own.
+  return text.replace(/\(\s*\d+\s+empty\b.*$/i, "").replace(/\s+\[[^\[\]\r\n]+\]/g, "")
+    .split(",").map(part => part.trim());
+}
+
+function inventoryItemName(item: Readonly<Record<string, unknown>>) {
+  const ids = [item.resourceId, item.id, item.item, item.resource, item.name]
+    .filter(id => typeof id === "string").map(id => id.trim()).filter(Boolean);
+  return ids.find(id => id.includes(":")) ?? ids[0];
+}
+
+/** Sums the remaining and maximum durability of individual carried stacks with a usable reading. */
+export function parseAssetDurability(
+  value: string | Readonly<Record<string, unknown>> | readonly unknown[],
+): ReadonlyMap<string, AssetDurabilityReading> | undefined {
+  const readings = new Map<string, AssetDurabilityReading>();
+  const addReading = (name: string, remaining: unknown, maximum: unknown, count: number) => {
+    if (typeof maximum !== "number" || !Number.isFinite(maximum) || maximum <= 0 ||
+      typeof remaining !== "number" || !Number.isFinite(remaining) || remaining < 0 || remaining > maximum ||
+      count <= 0 || !Number.isFinite(maximum * count)) return;
+    const key = name.trim();
+    if (!isValidAssetKey(key)) return;
+    const prior = readings.get(key);
+    readings.set(key, {
+      remaining: (prior?.remaining ?? 0) + remaining * count,
+      maximum: (prior?.maximum ?? 0) + maximum * count,
+      stacks: (prior?.stacks ?? 0) + 1,
+    });
+  };
+  if (typeof value === "string") {
+    const text = value.trim().replace(/^json \S+ (?=[[{])/, "");
+    if (/(?:…|\.\.\.)$/.test(text)) return undefined;
+    if (text.startsWith("[") || text.startsWith("{")) {
+      let inventory: Record<string, unknown> | unknown[];
+      try {
+        inventory = JSON.parse(text);
+      } catch {
+        return undefined;
+      }
+      return parseAssetDurability(inventory);
+    }
+    if (EMPTY_INVENTORY_RE.test(text)) return readings;
+    for (const entry of inventoryTextEntries(text)) {
+      const stack = INVENTORY_STACK_RE.exec(entry);
+      if (!stack || stack[0] !== entry) return undefined;
+      const wear = /^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/.exec(stack[3]?.trim() ?? "");
+      if (wear) addReading(stack[1], Number(wear[1]), Number(wear[2]), Number(stack[2]));
+    }
+    return readings;
+  }
+  if (isRecord(value)) {
+    if (Array.isArray(value.items)) value = value.items;
+    else if (inventoryItemName(value) !== undefined) value = [value];
+    else {
+      // Count maps carry no wear. A keyed stack may carry a reading under its asset name.
+      value = Object.entries(value).map(([name, item]) => {
+        if (typeof item === "number") return { name, count: item };
+        if (isRecord(item) && ["count", "quantity", "amount", "maxDurability"].some(key => key in item)) return { ...item, name };
+        return undefined;
+      });
+    }
+  }
+  for (const item of value) {
+    if (item === null) continue;
+    if (!isRecord(item)) return undefined;
+    const name = inventoryItemName(item);
+    if (!name) return undefined;
+    const count = item.count ?? item.quantity ?? item.amount;
+    if (count !== undefined && (typeof count !== "number" || !Number.isFinite(count) || count < 0)) return undefined;
+    const maximum = item.maxDurability;
+    const remaining = item.durability ?? (typeof item.durabilityUsed === "number" && typeof maximum === "number"
+      ? maximum - item.durabilityUsed : undefined);
+    addReading(name, remaining, maximum, count ?? 1);
+  }
+  return readings;
+}
+
 function addAssetCount(
   counts: Map<string, number>,
   rawName: string | undefined,
@@ -527,10 +705,10 @@ function addAssetCount(
   mode: "partial" | "complete",
 ): boolean {
   if (rawName === undefined || typeof quantity !== "number") return false;
-  const key = mode === "complete" ? rawName.trim() : normalizeAssetKey(rawName);
-  if (key.length === 0 || !Number.isFinite(quantity) || quantity < 0) {
-    return false;
-  }
+  const trimmed = rawName.trim();
+  if (!isValidAssetKey(trimmed) || !Number.isFinite(quantity) || quantity < 0) return false;
+  const key = mode === "complete" ? trimmed : normalizeAssetKey(trimmed.replace(/^[\p{L}\p{N}\p{M}_.-]+:/u, ""));
+  if (!isValidAssetKey(key)) return false;
   counts.set(key, (counts.get(key) ?? 0) + quantity);
   return true;
 }
@@ -550,14 +728,12 @@ export function parseAssetCounts(
     const counts = new Map<string, number>();
     if (Array.isArray(value)) {
       for (const item of value) {
-        if (typeof item !== "object" || item === null || Array.isArray(item)) {
+        if (!isRecord(item)) {
           if (mode === "complete") return undefined;
           continue;
         }
-        const rec = item as Record<string, unknown>;
-        const name = [rec.item, rec.name, rec.resource, rec.id, rec.resourceId]
-          .find((id) => typeof id === "string");
-        const quantity = [rec.count, rec.quantity, rec.amount]
+        const name = inventoryItemName(item);
+        const quantity = [item.count, item.quantity, item.amount]
           .find((n) => typeof n === "number");
         if (!addAssetCount(counts, name, quantity, mode) && mode === "complete") return undefined;
       }
@@ -582,22 +758,16 @@ export function parseAssetCounts(
       // Fall through to text summary parser.
     }
   }
-  if (/^(?:empty(?:\s*\(\s*\d+\s+empty\b.*\))?|0 items?)$/i.test(trimmed) ||
+  if (EMPTY_INVENTORY_RE.test(trimmed) ||
       (mode === "partial" && /^empty(?:\s*\(|$)/i.test(trimmed))) {
     return new Map();
   }
-  // Strip trailing capacity annotation such as "(32 empty, e.g. s9,s10)" or
-  // "(0 empty — INVENTORY FULL ...)" before parsing item entries.
-  const withoutTrailingCapacity = trimmed.replace(/\(\s*\d+\s+empty\b.*$/i, "")
-    .replace(/\s+\[[^\[\]\r\n]+\]/g, "");
   const counts = new Map<string, number>();
-  for (const part of withoutTrailingCapacity.split(",")) {
-    const entry = part.trim();
-    const match = /^([\w.:-][\w.: -]*?)\s+x(\d+)\b(?:\s+\([^()]*\))?/i.exec(entry);
+  for (const entry of inventoryTextEntries(trimmed)) {
+    const match = INVENTORY_STACK_RE.exec(entry);
     if (mode === "complete" && match?.[0] !== entry) return undefined;
     if (match === null) continue;
-    const name = mode === "complete" ? match[1] : match[1]!.replace(/^[\w.-]+:/, "");
-    if (!addAssetCount(counts, name, Number(match[2]), mode) && mode === "complete") return undefined;
+    if (!addAssetCount(counts, match[1], Number(match[2]), mode) && mode === "complete") return undefined;
   }
   return counts.size > 0 ? counts : undefined;
 }
@@ -701,12 +871,16 @@ function sameSpace(anchorSpace: string, currentSpace: string): boolean {
 function formatAnchorLocationTag(
   location: string,
   currentPosition: WorkspaceRuntimeFacts["currentPosition"],
-  currentSpace: WorkspaceRuntimeFacts["currentSpace"]
+  currentSpace: WorkspaceRuntimeFacts["currentSpace"],
+  knownSpaces: WorkspaceRuntimeFacts["knownSpaces"],
 ) {
-  const anchorSpace = parseAnchorSpace(location);
+  const staticSpace = parseAnchorSpace(location);
+  const anchorSpace = knownSpaces === undefined ? staticSpace : parseAnchorSpace(location, knownSpaces);
   const anchorPos = parsePosition3D(location);
   const spaceTag = anchorSpace === undefined ? "" : ` [space: ${anchorSpace}]`;
-  const budgetChars = anchorPos || anchorSpace ? Math.max(ANCHOR_DISTANCE_BUDGET, spaceTag.length) : 0;
+  const budgetChars = anchorPos || staticSpace
+    ? Math.max(ANCHOR_DISTANCE_BUDGET, staticSpace ? ` [space: ${staticSpace}]`.length : 0, spaceTag.length)
+    : 0;
   if (anchorSpace !== undefined && currentSpace !== undefined && !sameSpace(anchorSpace, currentSpace)) {
     return { text: spaceTag, budgetChars };
   }
@@ -762,17 +936,23 @@ function workingContextLines(
   }
   const horizonTag =
     workspace.horizon === undefined ? "" : `, ${workspace.horizon}`;
+  const kindTag = workspace.goalKind === undefined ? "" : `, ${workspace.goalKind}`;
   const parentTag =
     workspace.parentWorkspaceId === undefined
       ? ""
       : `, parent ${workspace.parentWorkspaceId}`;
   focus(
-    `Workspace ${workspace.workspaceId} (revision ${workspace.revision}, ${workspace.lifecycle}${horizonTag}${parentTag}${workspace.parentMilestoneId ? `, milestone ${workspace.parentMilestoneId}` : ""})`
+    `Workspace ${workspace.workspaceId} (revision ${workspace.revision}, ${workspace.lifecycle}${horizonTag}${kindTag}${parentTag}${workspace.parentMilestoneId ? `, milestone ${workspace.parentMilestoneId}` : ""})`
   );
   if (workspace.lifecycle === "suspended") {
     focus('Status fact: this workspace is suspended; resume with context__workspace (operation: select, reopen: true) or update lifecycle:"open".');
   }
   if (runtimeFacts?.affectSummary?.trim()) focus(`Affect: ${truncateOverviewText(runtimeFacts.affectSummary.trim().replace(/\s+/g, " "), MAX_OVERVIEW_LINE_CHARS)}`);
+  const stageFacts =
+    runtimeFacts?.stageWorkspaceId === undefined || runtimeFacts.stageWorkspaceId === workspace.workspaceId
+      ? runtimeFacts
+      : undefined;
+  const effectiveGoalKind = resolveEffectiveGoalKind(workspace, stageFacts);
   const checklist = workspace.checklist ?? [];
   const checklistComplete = workspace.lifecycle === "open" && workspace.horizon !== "project" &&
     checklist.length > 0 && checklist.every((item) => item.status === "done" || item.status === "dropped");
@@ -780,6 +960,10 @@ function workingContextLines(
     const dropped = checklist.filter((item) => item.status === "dropped").length;
     const outcome = dropped > 0 ? ` (${checklist.length - dropped} done, ${dropped} dropped)` : "";
     focus(`[all checklist items completed — close or update this workspace]${outcome}`);
+    if (effectiveGoalKind !== "gathering" && effectiveGoalKind !== "exploration") {
+      const recent = resourceRateFact("recent", runtimeFacts?.sessionBurnRates);
+      if (recent) focus(recent);
+    }
   }
   const carriedNeeds = workspaceCarriedNeeds(workspace, runtimeFacts);
   const carried = carriedNeeds?.counts;
@@ -807,10 +991,6 @@ function workingContextLines(
     }
     focus(`Stage scope: ${parts.join(" | ")}`);
   }
-  const stageFacts =
-    runtimeFacts?.stageWorkspaceId === undefined || runtimeFacts.stageWorkspaceId === workspace.workspaceId
-      ? runtimeFacts
-      : undefined;
   const { stageOnlineMs, stageRuns, stageMovementOnlineMs: moveMs = 0, stageMovementExecutions: execs = 0 } = stageFacts ?? {};
   const moveTrigger = moveMs >= 30_000 || execs >= 3;
   if (
@@ -834,6 +1014,25 @@ function workingContextLines(
       activity = activity ? `${activity} (${movement})` : movement;
     }
     focus(`Stage duration fact: ${activity} in this workspace.`);
+  }
+  if (workspace.lifecycle === "open" && (effectiveGoalKind === "exploration" || effectiveGoalKind === "gathering")) {
+    const route = stageFacts?.stageRouteFacts;
+    if (effectiveGoalKind === "exploration" && route && route.cumulativePathM >= 32) {
+      const path = Math.round(route.cumulativePathM);
+      const radius = Math.round(route.maxFrontierRadiusM);
+      const position = route.furthestPosition ? ` @(${route.furthestPosition.map(Math.round).join(",")})` : "";
+      const revisits = route.revisitedSectors >= 2 ? `; ${route.revisitedSectors} coarse 16m sectors revisited` : "";
+      focus(`Exploration route fact: ~${path}m cumulative travel vs ~${Math.round(route.netDisplacementM)}m net from stage start, max reach ~${radius}m${position}${revisits}.`);
+    } else if (effectiveGoalKind === "gathering" && execs >= 1 && moveMs >= 10_000) {
+      const moveSpan = moveMs >= 60_000 ? `~${Math.round(moveMs / 60_000)}m` : `~${Math.round(moveMs / 1_000)}s`;
+      const routeNote = route && route.cumulativePathM >= 16
+        ? ` (~${Math.round(route.cumulativePathM)}m travelled, furthest site ~${Math.round(route.maxFrontierRadiusM)}m from start)`
+        : "";
+      focus(`Gathering commute fact: ${moveSpan} across ${execs} movement ${execs === 1 ? "execution" : "executions"} in this stage${routeNote}.`);
+    }
+    const rates = effectiveGoalKind === "exploration" ? stageFacts?.explorationDrainRates : runtimeFacts?.sessionBurnRates;
+    const rateFact = resourceRateFact(effectiveGoalKind, rates);
+    if (rateFact) focus(rateFact);
   }
   if (workspace.lifecycle === "open" && workspace.horizon === "project") {
     focus(`Stage scope fact: active workspace is a long-horizon project. Create a bounded horizon:"stage" workspace for the active phase linked via parentWorkspaceId:"${workspace.workspaceId}". This project remains pinned as the header.`);
@@ -977,7 +1176,7 @@ function workingContextLines(
   if (workspace.anchors !== undefined && workspace.anchors.length > 0) {
     focus("Anchors (reusable checkpoints/routes):");
     for (const anchor of workspace.anchors.slice(-6)) {
-      const tag = formatAnchorLocationTag(anchor.location, runtimeFacts?.currentPosition, runtimeFacts?.currentSpace);
+      const tag = formatAnchorLocationTag(anchor.location, runtimeFacts?.currentPosition, runtimeFacts?.currentSpace, runtimeFacts?.knownSpaces);
       const note = anchor.note === undefined ? "" : ` — ${anchor.note}`;
       const text = `- ${anchor.id} [${anchor.label}]: ${anchor.location}${tag.text}${note}`;
       // Moving the observer must never change which later body lines fit the epoch anchor.
@@ -1019,7 +1218,8 @@ function workingContextLines(
   } else if (workspace.lifecycle === "open" && workspace.horizon === "stage" && !checklistComplete) {
     focus("For supply targets, needs can record each resource and quantity.");
   }
-  if (runtimeFacts?.recurringResupplyFacts?.length) {
+  if (workspace.lifecycle === "open" && workspace.horizon !== "project" && effectiveGoalKind === "gathering" &&
+    runtimeFacts?.recurringResupplyFacts?.length) {
     const entries = runtimeFacts.recurringResupplyFacts.slice(0, 4).map(({ resource, stageCount, quantities }) =>
       `${resource} declared in needs across ${stageCount} recent stages (targets: ${quantities.join(", ")})`);
     focus(`Recurring resupply fact: ${entries.join("; ")}.`);

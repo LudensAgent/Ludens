@@ -35,6 +35,7 @@ import type {
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   MAX_PLAN_TEXT_CHARS,
+  WORKING_CONTEXT_GOAL_KINDS,
   type CreateWorkingContextInput,
   type ListWorkingContextsOptions,
   type SelectWorkingContextOptions,
@@ -51,6 +52,7 @@ import {
   type WorkingContextDetour,
   type WorkingContextFinding,
   type WorkingContextFindingInput,
+  type WorkingContextGoalKind,
   type WorkingContextHorizon,
   type WorkingContextLifecycle,
   type WorkingContextLimits,
@@ -558,6 +560,16 @@ function parseMilestones(
 const PROJECT_WRITE_GUIDANCE =
   'Project workspaces store a long-horizon goal and milestones. Put checklist, needs, currentMethod, exitCriterion, and detours in a bounded horizon:"stage" workspace linked via parentWorkspaceId.';
 
+function parseWorkingContextGoalKind(value: unknown, persistedId?: string): WorkingContextGoalKind {
+  const kind = WORKING_CONTEXT_GOAL_KINDS.find(candidate => candidate === value);
+  if (kind === undefined) {
+    throw persistedId === undefined
+      ? invalidRequest(`goalKind must be one of ${WORKING_CONTEXT_GOAL_KINDS.join(", ")}`)
+      : corrupt(persistedId);
+  }
+  return kind;
+}
+
 function workspaceLinks(value: { parentMilestoneId?: unknown; agendaItemId?: unknown }, persistedId?: string) {
   const links: Pick<WorkingContext, "parentMilestoneId" | "agendaItemId"> = {};
   for (const key of ["parentMilestoneId", "agendaItemId"] as const) {
@@ -655,6 +667,7 @@ function parseWorkspace(
     ...(value.horizon === undefined
       ? {}
       : { horizon: value.horizon as WorkingContextHorizon }),
+    ...(value.goalKind === undefined ? {} : { goalKind: parseWorkingContextGoalKind(value.goalKind, expectedWorkspaceId) }),
     ...(value.parentWorkspaceId === undefined
       ? {}
       : { parentWorkspaceId: value.parentWorkspaceId }),
@@ -1070,6 +1083,7 @@ function summaryOf(workspace: WorkingContext): WorkingContextSummary {
       ? {}
       : { parentWorkspaceId: workspace.parentWorkspaceId }),
     ...(workspace.goal === undefined ? {} : { goal: workspace.goal }),
+    ...(workspace.goalKind === undefined ? {} : { goalKind: workspace.goalKind }),
     ...(workspace.exitCriterion === undefined
       ? {}
       : { exitCriterion: workspace.exitCriterion }),
@@ -2137,6 +2151,7 @@ export function createWorkingContextStore(
     if (!isRecord(input)) {
       throw invalidRequest("create input is invalid");
     }
+    const goalKind = input.goalKind === undefined ? undefined : parseWorkingContextGoalKind(input.goalKind);
     assertSessionId(input.sessionId);
     if (
       input.taskRef !== undefined &&
@@ -2358,6 +2373,7 @@ export function createWorkingContextStore(
         ? {}
         : { summaryRevision: 1, summaryUpdatedAt: now }),
       ...(input.goal === undefined ? {} : { goal: input.goal }),
+      ...(goalKind === undefined ? {} : { goalKind }),
       ...(input.exitCriterion === undefined
         ? {}
         : { exitCriterion: input.exitCriterion }),
@@ -2553,6 +2569,7 @@ export function createWorkingContextStore(
     if (!isRecord(input)) {
       throw invalidRequest("update input is invalid");
     }
+    const goalKind = input.goalKind == null ? input.goalKind : parseWorkingContextGoalKind(input.goalKind);
     if (input.lifecycle === "closed") {
       // A lifecycle-only close stays available even when existing content exceeds today's limits.
       const { sessionId, workspaceId, expectedRevision, operationId, lifecycle,
@@ -2782,6 +2799,11 @@ export function createWorkingContextStore(
             (workspace.unfinishedRevisions ?? 0) + 1;
         }
         workspace.goal = input.goal;
+      }
+      if (goalKind === null) {
+        delete workspace.goalKind;
+      } else if (goalKind !== undefined) {
+        workspace.goalKind = goalKind;
       }
       if (input.exitCriterion !== undefined) {
         if (!isNonEmptyString(input.exitCriterion)) {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { parseAssetDurability, resolveEffectiveGoalKind } from "@ludens/core/context-state";
 import {
   mergeNoActiveWorkspaceFocus,
   mergeWorkingContextFocus,
@@ -439,6 +440,9 @@ test("parsePosition3D extracts finite 3D coordinates and rejects non-coordinates
       input: "x=12.5, y=-32, z=90",
       expected: [12.5, -32, 90],
     },
+    { label: "two ranged axes", input: "15..16,64..65,-32", expected: [15.5, 64.5, -32] },
+    { label: "three ranged axes", input: "(78..85,64..65,-226..-221)", expected: [81.5, 64.5, -223.5] },
+    { label: "labeled reversed and decimal ranges", input: "x=-1.5..2.5; y=65..64; z=-8..-2", expected: [0.5, 64.5, -5] },
     {
       label: "non-coordinate landmark",
       input: "north harbor",
@@ -456,11 +460,28 @@ test("parsePosition3D extracts finite 3D coordinates and rejects non-coordinates
 });
 
 test("parseAnchorSpace reads explicit spaces and leaves coordinate labels and landmarks unqualified", () => {
-  for (const [location, expected] of [
-    ['json marker {"x":1,"y":2,"z":3,"space":"  upper  ","dimension":"lower"}', "upper"],
+  const catalog = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"];
+  for (const [location, expected, knownSpaces] of [
+    ['json marker {"x":1,"y":2,"z":3,"space":"  upper  ","dimension":"lower"}', "upper", []],
     ['{"space":" ","dimension":"survey:lower"}', "survey:lower"],
     ['{"space":3,"dimension":null}', undefined],
     ["overworld @-24,-60,-207", "overworld"],
+    ["the_nether @16,61,-41", "the_nether"],
+    ["atlas:upper @ 0,3,4", "atlas:upper"],
+    ["upper @ 15..16,64..65,-32", "upper"],
+    ["Frontier @ x=-1..1, y=2, z=3..7", "Frontier"],
+    ["north_gate @ 1,2,3", "north_gate"],
+    ["north_gate @ 1,2,3", "north_gate", ["north_gate"]],
+    ["the_nether @ 10, 64, -20", "the_nether", catalog],
+    ["minecraft:the_nether @ 10, 64, -20", "minecraft:the_nether", catalog],
+    ["beacon @15,64,-32", undefined, catalog],
+    ["minecraft:nether_portal @15,64,-32", undefined, catalog],
+    ["nether_portal @15..16,64..65,-32", undefined, catalog],
+    ["crafting_table @77,67,-241", undefined, catalog],
+    ["Northern Gate @ (1, 2, 3)", undefined, catalog],
+    ["survey:west-gate @ 1..3,2,3", "survey:west-gate"],
+    ["in Northern Gate @ 1,2,3", "Northern Gate", []],
+    ["Northern Gate: 1,2,3", "Northern Gate", []],
     ["minecraft:the_nether @ 16, 61, -41", "minecraft:the_nether"],
     ["Upper Deck @ (1, 2, 3)", "Upper Deck"],
     ['upper @ {"x":1,"y":2,"z":3}', "upper"],
@@ -480,7 +501,134 @@ test("parseAnchorSpace reads explicit spaces and leaves coordinate labels and la
     ["{bad json}", undefined],
     ["", undefined],
   ] as const) {
-    assert.equal(parseAnchorSpace(location), expected, location);
+    assert.equal(parseAnchorSpace(location, knownSpaces), expected, location);
+  }
+});
+
+test("carried durability sums wear readings by resource and distinguishes unknown inventory from an empty ledger", () => {
+  const totals = new Map([
+    ["lab:Survey-Probe", { remaining: 142, maximum: 250, stacks: 1 }],
+    ["lab:Survey Probe", { remaining: 50, maximum: 250, stacks: 1 }],
+  ]);
+  const qualified = new Map([
+    ["lab:probe", { remaining: 10, maximum: 20, stacks: 1 }],
+    ["survey:probe", { remaining: 15, maximum: 30, stacks: 1 }],
+  ]);
+  const stacks = [
+    { name: "lab:Survey-Probe", count: 1, durabilityUsed: 108, maxDurability: 250 },
+    { resourceId: "lab:Survey Probe", count: 1, durability: 50, maxDurability: 250 },
+    { name: "fiber", count: 4 },
+  ];
+  for (const [label, input, expected] of [
+    ["slot text", "lab:Survey-Probe x1 (142/250) [s36], lab:Survey Probe x1 (50/250) [s37], fiber x4 [s1:2,s2:2] (3 empty, e.g. s9,s10)", totals],
+    ["structured stacks", stacks, totals],
+    ["distinct qualified stacks", "lab:probe x1 (10/20), survey:probe x1 (15/30)", qualified],
+    ["distinct qualified JSON", [
+      { id: "lab:probe", durability: 10, maxDurability: 20 },
+      { id: "survey:probe", durability: 15, maxDurability: 30 },
+    ], qualified],
+    ["shared display name", [
+      { name: "probe", resourceId: "lab:probe", durability: 10, maxDurability: 20 },
+      { name: "probe", resourceId: "survey:probe", durability: 15, maxDurability: 30 },
+    ], qualified],
+    ["distinct punctuation", "lab:probe-a x1 (10/20), lab:probe_a x1 (15/30)", new Map([
+      ["lab:probe-a", { remaining: 10, maximum: 20, stacks: 1 }],
+      ["lab:probe_a", { remaining: 15, maximum: 30, stacks: 1 }],
+    ])],
+    ["qualified alias before unqualified ID", { resourceId: "probe", id: " lab:probe ", durability: 10, maxDurability: 20 },
+      new Map([["lab:probe", { remaining: 10, maximum: 20, stacks: 1 }]])],
+    ["unqualified fallback", { resourceId: " ", id: " meter ", name: "probe", durability: 10, maxDurability: 20 },
+      new Map([["meter", { remaining: 10, maximum: 20, stacks: 1 }]])],
+    ["missing namespace", ":probe x1 (3/5)", new Map()],
+    ["multiple copies in one text stack", "gauge x2 (3/50) [s1], gauge x1 (35/100) [s2]",
+      new Map([["gauge", { remaining: 41, maximum: 200, stacks: 2 }]])],
+    ["keyed stack of copies", { "lab:gauge": { count: 2, durabilityUsed: 47, maxDurability: 50 } },
+      new Map([["lab:gauge", { remaining: 6, maximum: 100, stacks: 1 }]])],
+    ["inventory object", { items: stacks }, totals],
+    ["tagged JSON", `json inventory.v1 ${JSON.stringify({ items: stacks })}`, totals],
+    ["single depleted tool", { id: "lab:meter", durability: 0, maxDurability: 20 }, new Map([["lab:meter", { remaining: 0, maximum: 20, stacks: 1 }]])],
+    ["no wear in stack text", "fiber x2 [s10]", new Map()],
+    ["count map", { fiber: 4 }, new Map()],
+    ["empty list", [], new Map()],
+    ["vacant slots", [null], new Map()],
+    ["explicitly empty inventory", "empty (2 empty, e.g. s9,s10)", new Map()],
+    ["invalid text readings", "probe x1 (9/0), probe x1 (11/10), probe x1 (-1/10)", new Map()],
+    ["missing local resource name", "lab: x1 (3/5), fiber x2", new Map()],
+    ["invalid structured readings", [
+      { name: "probe", count: 1, maxDurability: -2, durability: 0 },
+      { name: "probe", count: 1, maxDurability: 10, durabilityUsed: -2 },
+      { name: "probe", count: 1, maxDurability: 10, durabilityUsed: 12 },
+      { name: "probe", count: 1, maxDurability: Infinity, durability: 2 },
+      { name: "probe", count: 1, maxDurability: 10, durability: NaN },
+      { name: "probe", count: 1, maxDurability: 10 },
+      { name: "probe", count: 0, maxDurability: 10, durability: 5 },
+    ], new Map()],
+    ["opaque text", "inventory unavailable", undefined],
+    ["incomplete text", "probe x1 (3/5), ...", undefined],
+    ["truncated capacity suffix", "probe x1 (3/5) [s1] (2 empty…", undefined],
+    ["opaque object envelope", '{"status":{"message":"unknown"}}', undefined],
+    ["unknown stack", [{ label: "unreadable" }], undefined],
+    ["unreadable list entry", ["unreadable"], undefined],
+    ["unreadable count", { fiber: "unknown" }, undefined],
+    ["negative stack count", [{ name: "probe", count: -1, maxDurability: 10, durability: 2 }], undefined],
+    ["malformed JSON", "json inventory.v1 [{", undefined],
+  ] as const) {
+    assert.deepEqual(parseAssetDurability(input), expected, label);
+  }
+});
+
+test("text and structured inventories preserve resource paths in durability and complete counts", () => {
+  for (const [path, sibling] of [
+    ["lab:tools/probe", "lab:probe-a"],
+    ["lab:cafe\u0301/probe", "cafe\u0301:wire"],
+    ["实验:仪器/探针２", "实验:探针-a"],
+  ]) {
+    const text = `${path} x1 (3/5), ${sibling} x1 (1/2)`;
+    const stacks = [
+      { id: path, count: 1, durability: 3, maxDurability: 5 },
+      { id: sibling, count: 1, durability: 1, maxDurability: 2 },
+    ];
+    for (const input of [text, stacks]) {
+      assert.deepEqual(parseAssetDurability(input), new Map([
+        [path, { remaining: 3, maximum: 5, stacks: 1 }],
+        [sibling, { remaining: 1, maximum: 2, stacks: 1 }],
+      ]), text);
+      assert.deepEqual(parseAssetCounts(input, "complete"), new Map([[path, 1], [sibling, 1]]), text);
+    }
+  }
+});
+
+test("text and structured stacks use the same qualified ID and partial count key", () => {
+  for (const [id, partial] of [
+    ["lab:tools/probe", "tools/probe"],
+    ["lab:cafe\u0301/probe", "cafe\u0301/probe"],
+    ["cafe\u0301:probe", "probe"],
+  ] as const) {
+    const stacks = [{ name: "Probe", id, count: 1, durability: 3, maxDurability: 5 }];
+    for (const input of [`${id} x1 (3/5)`, stacks]) {
+      assert.deepEqual(parseAssetCounts(input, "complete"), new Map([[id, 1]]), id);
+      assert.deepEqual(parseAssetCounts(input, "partial"), new Map([[partial, 1]]), id);
+      assert.deepEqual(parseAssetDurability(input), new Map([[id, { remaining: 3, maximum: 5, stacks: 1 }]]), id);
+    }
+  }
+});
+
+test("malformed resource IDs invalidate complete counts and are skipped in partial observations", () => {
+  for (const id of ["lab:", ":probe", "/probe", "probe/"]) {
+    const stacks = [
+      { id, count: 1, durability: 3, maxDurability: 5 },
+      { id: "wire", count: 2, durability: 4, maxDurability: 5 },
+    ];
+    const text = `${id} x1 (3/5), wire x2 (4/5)`;
+    const counts = { [id]: 1, wire: 2 };
+    for (const input of [text, stacks, counts]) {
+      assert.equal(parseAssetCounts(input, "complete"), undefined, id);
+      assert.deepEqual(parseAssetCounts(input), new Map([["wire", 2]]), id);
+    }
+    for (const input of [text, stacks]) {
+      assert.deepEqual(parseAssetDurability(input), new Map([["wire", { remaining: 8, maximum: 10, stacks: 1 }]]), id);
+    }
+    assert.deepEqual(parseAssetDurability(counts), new Map(), id);
   }
 });
 
@@ -682,7 +830,16 @@ test("reconciles declared needs and annotates anchor distances when runtime fact
 });
 
 test("stage and project anchors show distances only within comparable spaces", () => {
+  const observed = {
+    knownSpaces: ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"],
+    currentSpace: "minecraft:overworld", currentPosition: [15, 64, -32],
+  } as const;
   for (const [label, location, facts, tag] of [
+    ["portal range", "nether_portal @15..16,64..65,-32", observed, " [~1m, dy=+1]"],
+    ["fixture", "beacon @15,64,-32", observed, " [~0m, dy=0]"],
+    ["qualified fixture", "minecraft:nether_portal @15,64,-32", observed, " [~0m, dy=0]"],
+    ["catalog alias", "the_nether @ 10, 64, -20", observed, " [space: the_nether]"],
+    ["qualified space", "minecraft:the_nether @ 10, 64, -20", observed, " [space: minecraft:the_nether]"],
     ["same normalized space", "atlas:upper @ 0,3,4", { currentSpace: " UPPER ", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
     ["distinct namespaces", "atlas:upper @ 0,3,4", { currentSpace: "survey:upper", currentPosition: [0, 0, 0] }, " [space: atlas:upper]"],
     ["different space", "atlas:upper @ 0,3,4", { currentSpace: "atlas:lower", currentPosition: [0, 0, 0] }, " [space: atlas:upper]"],
@@ -708,6 +865,35 @@ test("stage and project anchors show distances only within comparable spaces", (
     const split = renderWorkingContextSplit(stage, undefined, runtime);
     assert.equal(split.activeFocus.split("\n").find(line => line.startsWith("Project anchors:")),
       tag ? `Project anchors: a1${tag}` : undefined, label);
+  }
+});
+
+test("the six newest project anchors stay in the cached body across observer positions and spaces", () => {
+  const locations = ["old", "workshop", "storage", "crossing", "ridge", "gateway", "trunk"];
+  const parentProject = workspaceOf({
+    workspaceId: "p", horizon: "project", goal: "Map the region", findings: [], constraints: [],
+    anchors: locations.map((label, i) => ({ id: `a${i}`, label, location: `upper @ ${i},0,0`, createdAt: i })),
+  });
+  const stage = workspaceOf({ horizon: "stage" });
+  const expected = "- Project anchors: a1 [workshop] @ upper @ 1,0,0; a2 [storage] @ upper @ 2,0,0; a3 [crossing] @ upper @ 3,0,0; a4 [ridge] @ upper @ 4,0,0; a5 [gateway] @ upper @ 5,0,0; a6 [trunk] @ upper @ 6,0,0";
+  const reference = renderWorkingContextSplit(stage, undefined, { parentProject }).body;
+  for (const [label, observer, tag] of [
+    ["unknown position", {}, undefined],
+    ["nearby", { currentPosition: [0, 0, 0], currentSpace: "upper" }, "a6 [~6m, dy=0]"],
+    ["far away", { currentPosition: [206, 0, 0], currentSpace: "upper" }, "a6 [~200m, dy=0]"],
+    ["different space", { currentSpace: "lower" }, "a6 [space: upper]"],
+  ] as const) {
+    const facts = { parentProject, ...observer };
+    const split = renderWorkingContextSplit(stage, undefined, facts);
+    assert.equal(split.body, reference, label);
+    assert.equal(split.body?.split("\n").find(line => line.startsWith("- Project anchors:")), expected, label);
+    const gap = mergeNoActiveWorkspaceFocus({}, undefined, facts);
+    assert.ok(gap.stateBody?.split("\n").includes(expected), label);
+    for (const focus of [split.activeFocus, gap.stateSummary]) {
+      const anchors = focus?.split("\n").find(line => line.startsWith("Project anchors:"));
+      if (tag) assert.ok(anchors?.endsWith(tag), label);
+      else assert.equal(anchors, undefined, label);
+    }
   }
 });
 
@@ -742,6 +928,8 @@ test("project anchor fields and later workspace lines retain the same budget acr
       ["far", { currentSpace: "upper", currentPosition: [9_999_999, 64, 0] }],
       ["other space", { currentSpace: "lower", currentPosition: [0, 0, 0] }],
       ["space only", { currentSpace: "upper" }],
+      ["catalog excludes long label", { knownSpaces: [], currentSpace: "upper", currentPosition: [2, 0, 1] }],
+      ["catalog includes long label", { knownSpaces: [space], currentSpace: "lower" }],
     ] as const) {
       const runtime = { parentProject, ...observer };
       const overview = renderWorkingContextOverview(stage, limits, runtime);
@@ -983,6 +1171,169 @@ test("shows stage duration when online time, tool-active runs or movement reache
     runsSinceLastProgress: 30, detourOnlineMs: 600_000,
   });
   assert.doesNotMatch(switched, /Stage duration fact:|Commitment fact:|Progress fact:|Detour age fact:/);
+});
+
+test("stage ledger selection uses the declared goal kind, then inference, then declared needs", () => {
+  const needs = [{ resource: "fiber", quantity: 4 }];
+  for (const [label, workspace, facts, expected] of [
+    ["project has no stage ledger", { horizon: "project", goalKind: "exploration", needs }, { inferredGoalKind: "gathering" }, undefined],
+    ["declared goal", { goalKind: "general", needs }, { inferredGoalKind: "exploration" }, "general"],
+    ["inferred goal", { needs }, { inferredGoalKind: "exploration" }, "exploration"],
+    ["inference from a previous stage", { workspaceId: "ws_new" }, { stageWorkspaceId: "ws_previous", inferredGoalKind: "gathering" }, undefined],
+    ["legacy stage with needs", { needs }, undefined, "gathering"],
+    ["legacy stage without needs", {}, undefined, undefined],
+  ] as const) {
+    assert.equal(resolveEffectiveGoalKind(workspaceOf(workspace), facts), expected, label);
+  }
+});
+
+test("only the open stage's relevant route, drain and resupply facts enter its focus", () => {
+  const needs = [{ resource: "fiber", quantity: 10 }];
+  const facts = {
+    stageWorkspaceId: "ws_1",
+    stageMovementExecutions: 2,
+    stageMovementOnlineMs: 60_000,
+    stageRouteFacts: { cumulativePathM: 82.3, netDisplacementM: 24.8, maxFrontierRadiusM: 41.2,
+      furthestPosition: [30.1, 5.9, -21.1], revisitedSectors: 3 },
+    explorationDrainRates: [
+      { resource: "fiber", kind: "count", consumed: 6, onlineWindowMs: 900_000, remainingCarried: 9 },
+      { resource: "probe", kind: "durability", consumed: 15, onlineWindowMs: 900_000, remainingCarried: 45, maxDurability: 100 },
+    ],
+    sessionBurnRates: [
+      { resource: "fiber", kind: "count", consumed: 4, onlineWindowMs: 1_200_000, remainingCarried: 3, storedVerified: 5, storedRemembered: 2 },
+      { resource: "probe", kind: "durability", consumed: 12, onlineWindowMs: 1_200_000, remainingCarried: 45, maxDurability: 100 },
+    ],
+    recurringResupplyFacts: [{ resource: "fiber", stageCount: 2, quantities: [6, 10] }],
+  } as const;
+  const finished: WorkingContext["checklist"] = [{ id: "c", text: "Record route", status: "done", updatedAt: 1 }];
+  const exploration = [
+    "Exploration route fact: ~82m cumulative travel vs ~25m net from stage start, max reach ~41m @(30,6,-21); 3 coarse 16m sectors revisited.",
+    "Exploration drain fact: fiber -6 (~4/10m, 9 left (~23m at current drain)); probe -15 dur (~10 dur/10m, 45/100 dur left (~45m at current drain)).",
+  ];
+  const commute = "Gathering commute fact: ~1m across 2 movement executions in this stage (~82m travelled, furthest site ~41m from start).";
+  const burn = "Gathering burn-rate fact: fiber -4 over ~20m online (~2/10m, stock: 3 carried + 5 stored + 2 remembered); probe -12 dur over ~20m online (~6 dur/10m, stock: 45/100 dur carried).";
+  const resupply = "Recurring resupply fact: fiber declared in needs across 2 recent stages (targets: 6, 10).";
+  const ledger = /^(?:Exploration route|Exploration drain|Gathering commute|Gathering burn-rate|Recurring resupply|Recent consumption) fact:/;
+  for (const [label, stage, tracker, expected] of [
+    ["exploration overrides needs", { goalKind: "exploration", needs }, { inferredGoalKind: "gathering" }, exploration],
+    ["inferred exploration", {}, { inferredGoalKind: "exploration" }, exploration],
+    ["gathering", { goalKind: "gathering" }, {}, [commute, burn, resupply]],
+    ["legacy needs", { needs }, {}, [commute, burn, resupply]],
+    ["construction", { goalKind: "construction" }, {}, []],
+    ["combat", { goalKind: "combat" }, {}, []],
+    ["production", { goalKind: "production" }, {}, []],
+    ["general overrides inference", { goalKind: "general" }, { inferredGoalKind: "exploration" }, []],
+    ["unclassified stage", {}, {}, []],
+    ["unclassified after gathering", {}, { stageWorkspaceId: "ws_previous", inferredGoalKind: "gathering" }, []],
+    ["completed exploration checklist", { goalKind: "exploration", checklist: finished }, {}, exploration],
+    ["explicit preparation needs", { goalKind: "construction", needs }, {}, []],
+    ["closed", { goalKind: "exploration", lifecycle: "closed" }, {}, []],
+    ["suspended", { goalKind: "gathering", lifecycle: "suspended", needs }, {}, []],
+    ["project reserves", { horizon: "project", needs }, {}, []],
+    ["exploration after a stage switch", { goalKind: "exploration" }, { stageWorkspaceId: "ws_previous" }, []],
+    ["session burn spans stages", { goalKind: "gathering" }, { stageWorkspaceId: "ws_previous" }, [burn, resupply]],
+  ] as const) {
+    const workspace = workspaceOf({ horizon: "stage", ...stage });
+    const { activeFocus, body } = renderWorkingContextSplit(workspace, undefined, { ...facts, ...tracker });
+    assert.deepEqual(activeFocus.split("\n").filter(line => ledger.test(line)), expected, label);
+    assert.ok(!body?.split("\n").some(line => ledger.test(line)), label);
+    const header = activeFocus.split("\n")[0];
+    if (workspace.goalKind) assert.ok(header.endsWith(`, ${workspace.horizon}, ${workspace.goalKind})`), label);
+    else assert.ok(header.endsWith(`, ${workspace.horizon})`), label);
+  }
+});
+
+test("stage routes and rates respect measurement thresholds, missing stock, and the four-resource limit", () => {
+  const rates = [
+    { resource: "partial", kind: "count", consumed: 1, onlineWindowMs: 0 },
+    { resource: "idle", kind: "count", consumed: 0, onlineWindowMs: 60_000 },
+    { resource: "fiber", kind: "count", consumed: 1, onlineWindowMs: 90_000, remainingCarried: 0 },
+    { resource: "meter", kind: "durability", consumed: 1, onlineWindowMs: 60_000 },
+    { resource: "probe", kind: "durability", consumed: 3, onlineWindowMs: 120_000, remainingCarried: 6 },
+    { resource: "resin", kind: "count", consumed: 2, onlineWindowMs: 600_000, storedRemembered: 3 },
+    { resource: "extra", kind: "count", consumed: 4, onlineWindowMs: 600_000 },
+  ] as const;
+  for (const [goalKind, expected] of [
+    ["exploration", "Exploration drain fact: fiber -1 (~6.7/10m, 0 left); meter -1 dur (~10 dur/10m); probe -3 dur (~15 dur/10m, 6 left (~4m at current drain)); resin -2 (~2/10m)."],
+    ["gathering", "Gathering burn-rate fact: fiber -1 over ~2m online (~6.7/10m, stock: 0 carried); meter -1 dur over ~1m online (~10 dur/10m); probe -3 dur over ~2m online (~15 dur/10m, stock: 6 dur carried); resin -2 over ~10m online (~2/10m, stock: unknown carried + 3 remembered)."],
+  ] as const) {
+    const view = renderWorkingContextSplit(workspaceOf({ goalKind }), undefined, { explorationDrainRates: rates, sessionBurnRates: rates });
+    assert.equal(view.activeFocus.split("\n").find(line => /(?:drain|burn-rate) fact:/.test(line)), expected, goalKind);
+  }
+  const route = { cumulativePathM: 32, netDisplacementM: 20, maxFrontierRadiusM: 16, revisitedSectors: 0 };
+  const commute = "Gathering commute fact: ~10s across 1 movement execution in this stage";
+  for (const [label, stageMovementExecutions, stageMovementOnlineMs, stageRouteFacts, expected] of [
+    ["movement without route", 1, 10_000, undefined, commute + "."],
+    ["route without executions", 0, 10_000, route, undefined],
+    ["movement below time threshold", 1, 9_999, route, undefined],
+    ["below route distance threshold", 1, 10_000, { ...route, cumulativePathM: 15.9 }, commute + "."],
+    ["at route distance threshold", 1, 10_000, { ...route, cumulativePathM: 16, maxFrontierRadiusM: 8 },
+      commute + " (~16m travelled, furthest site ~8m from start)."],
+  ] as const) {
+    const view = renderWorkingContextSplit(workspaceOf({ goalKind: "gathering" }), undefined, {
+      stageMovementExecutions, stageMovementOnlineMs, stageRouteFacts,
+    });
+    assert.equal(view.activeFocus.split("\n").find(line => line.startsWith("Gathering commute fact:")), expected, label);
+  }
+  for (const [goalKind, cumulativePathM, maxFrontierRadiusM, expected] of [
+    ["exploration", 31.9, 20, undefined],
+    ["exploration", 32, 10, "Exploration route fact: ~32m cumulative travel vs ~8m net from stage start, max reach ~10m."],
+  ] as const) {
+    const view = renderWorkingContextSplit(workspaceOf({ goalKind }), undefined, {
+      stageRouteFacts: { cumulativePathM, maxFrontierRadiusM, netDisplacementM: 8, revisitedSectors: 1 },
+    });
+    assert.equal(view.activeFocus.split("\n").find(line => /(?:route|commute) fact:/.test(line)), expected,
+      `${goalKind} at ${cumulativePathM}m with ${maxFrontierRadiusM}m reach`);
+  }
+});
+
+test("positive sub-minute consumption is visible in each applicable ledger", () => {
+  const rates = [{ resource: "fiber", kind: "count", consumed: 1, onlineWindowMs: 30_000, remainingCarried: 1 }] as const;
+  for (const [goalKind, expected] of [
+    ["exploration", "Exploration drain fact: fiber -1 (~20/10m, 1 left (~30s at current drain))."],
+    ["gathering", "Gathering burn-rate fact: fiber -1 over ~30s online (~20/10m, stock: 1 carried)."],
+    ["general", "Recent consumption fact: fiber ~20/10m online."],
+  ] as const) {
+    const stage = workspaceOf({ goalKind, checklist: [{ id: "c", text: "Record result", status: "done", updatedAt: 1 }] });
+    const { activeFocus } = renderWorkingContextSplit(stage, undefined, { explorationDrainRates: rates, sessionBurnRates: rates });
+    assert.ok(activeFocus.split("\n").includes(expected), goalKind);
+  }
+});
+
+test("only eligible open stages with completed checklists show recent online consumption rates", () => {
+  const sessionBurnRates = [
+    { resource: "noise", kind: "count", consumed: 200, onlineWindowMs: 0 },
+    { resource: "idle", kind: "count", consumed: 0, onlineWindowMs: 120_000 },
+    { resource: "strip", kind: "count", consumed: 1, onlineWindowMs: 600_000 },
+    { resource: "gauge", kind: "durability", consumed: 12, onlineWindowMs: 600_000 },
+    { resource: "fiber", kind: "count", consumed: 6, onlineWindowMs: 900_000 },
+    { resource: "oil", kind: "count", consumed: 2, onlineWindowMs: 60_000 },
+    { resource: "marker", kind: "count", consumed: 5, onlineWindowMs: 600_000 },
+  ] as const;
+  const facts = { sessionBurnRates };
+  const expected = "Recent consumption fact: oil ~20/10m online; gauge ~12 dur/10m online; marker ~5/10m online.";
+  const finished = [{ id: "c", text: "Record result", status: "done", updatedAt: 1 }] as const;
+  for (const [kind, checklist, recent] of [
+    ["construction", finished, expected], ["combat", finished, expected],
+    ["general", finished, expected], ["exploration", finished, undefined], ["gathering", finished, undefined],
+    ["construction", [], undefined],
+  ] as const) {
+    const stage = workspaceOf({ horizon: "stage", goalKind: kind, checklist: [...checklist] });
+    const split = renderWorkingContextSplit(stage, undefined, facts);
+    assert.equal(split.activeFocus.split("\n").find(line => line.startsWith("Recent consumption fact:")), recent, kind);
+    assert.doesNotMatch(split.body ?? "", /Recent consumption fact:/, kind);
+  }
+  const base = { stateSummary: "Caller focus", stateBody: "Caller body" };
+  const gap = mergeNoActiveWorkspaceFocus(base, undefined, facts);
+  assert.equal(gap, base);
+  for (const [label, continuity, line] of [
+    ["suspended work", { suspendedStages: [workspaceOf({ lifecycle: "suspended" })] }, "Suspended stages (1/3):"],
+    ["open agenda", { openAgendas: [{ id: "ag_1", kind: "idea", horizon: "soon", status: "open", text: "Survey the path", attempts: 0 }] }, "Next-stage agenda (open 1/12):"],
+  ] as const) {
+    const next = mergeNoActiveWorkspaceFocus(base, undefined, { ...facts, ...continuity });
+    assert.ok(next.stateBody?.split("\n").includes(line), label);
+    assert.doesNotMatch(next.stateSummary ?? "", /Recent consumption fact:/, label);
+  }
 });
 
 test("recurring resupply reports up to four historical needs after the current targets", () => {

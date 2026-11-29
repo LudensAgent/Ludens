@@ -60,6 +60,35 @@ function parsed(result: { content: string }): Record<string, unknown> {
   return JSON.parse(result.content) as Record<string, unknown>;
 }
 
+test("the workspace tool accepts stage goal kinds and clears them on update", async () => {
+  const { tool } = toolOf();
+  const fields = tool.parameters.properties as Record<string, { description?: string }>;
+  assert.equal(fields.goalKind?.description,
+    "Optional stage activity kind (exploration, gathering, construction, production, combat, general) used to select relevant runtime ledgers.");
+  for (const kind of ["exploration", "gathering", "construction", "production", "combat", "general"]) {
+    assert.deepEqual(validateToolArguments(tool.parameters, { operation: "create", goalKind: kind }), [], kind);
+  }
+  for (const [label, args, expected] of [
+    ["create", { operation: "create", horizon: "stage", goalKind: "exploration" }, "exploration"],
+    ["update", { operation: "update", workspaceId: "ws_1", expectedRevision: 1, goalKind: "production" }, "production"],
+    ["clear", { operation: "update", workspaceId: "ws_1", expectedRevision: 2, goalKind: null }, undefined],
+  ] as const) {
+    assert.deepEqual(validateToolArguments(tool.parameters, args), [], label);
+    const receipt = await tool.handler(args, contextOf(label));
+    assert.equal(receipt.status, "completed", label);
+    assert.equal(parsed(receipt).goalKind, expected, label);
+    const read = await tool.handler({ operation: "read" }, contextOf(`read_${label}`));
+    assert.equal(parsed(read).goalKind, expected, label);
+  }
+  for (const [label, args] of [
+    ["null on create", { operation: "create", goalKind: null }],
+    ["unknown kind", { operation: "update", workspaceId: "ws_1", expectedRevision: 3, goalKind: "other" }],
+  ] as const) {
+    assert.equal((await tool.handler(args, contextOf(label))).metadata?.errorCode, "invalid_request", label);
+  }
+  assert.ok(validateToolArguments(tool.parameters, { operation: "create", goalKind: "other" }).length);
+});
+
 test("runs create, read, select, update, suspend, close, and list", async () => {
   const { tool } = toolOf();
   const created = await tool.handler(
@@ -655,7 +684,7 @@ test("mark_done retains declared supply targets separately from completion evide
   assert.match(String(parsed(reply).needsNote), /observed.*overview/i);
   assert.equal((await store.get(SESSION, workspaceId))?.checklist?.[0]?.status, "done");
   const { needs } = tool.parameters.properties as { needs: { description: string } };
-  assert.equal(needs.description, "Stage preparation or project standing-reserve resource and target quantity, compared with carried and stored holdings.");
+  assert.equal(needs.description, "Stage gathering/preparation or project standing reserve resource and target quantity, compared with carried and stored holdings.");
 });
 
 test("workspace tools declare session side effects and no permissions", () => {

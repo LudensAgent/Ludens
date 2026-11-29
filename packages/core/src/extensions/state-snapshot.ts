@@ -8,6 +8,7 @@ import {
 import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
 import {
   parseAssetCounts,
+  parseAssetDurability,
   parsePosition3D,
   type WorkspaceRuntimeFacts,
 } from "@ludens/core/context-state/workspace-overview.ts";
@@ -576,9 +577,8 @@ function hasMissingSelfField(
 }
 
 /**
- * Extracts the current 3D position, the fresh dimension identifier and fresh
- * inventory counts in separate observed and reported maps. Absent or unparseable
- * adapter-declared slots leave the corresponding facts undefined.
+ * Extracts position, fresh dimension and carried durability from declared slots.
+ * Fresh inventory counts retain their observed or reported provenance.
  */
 export function extractWorkspaceRuntimeFacts(
   facts: readonly ContextEntry[],
@@ -601,20 +601,23 @@ export function extractWorkspaceRuntimeFacts(
     invProp === undefined
       ? undefined
       : fieldFact(facts, "inventory", invProp, declaration?.selfSubject);
-  const assetCounts = invFact !== undefined && isFreshSlotFact(invFact, true)
-    ? parseAssetCounts(worldValue(invFact), "complete") : undefined;
+  const inventory = invFact !== undefined && isFreshSlotFact(invFact, true) ? worldValue(invFact) : undefined;
+  const assetCounts = inventory === undefined ? undefined : parseAssetCounts(inventory, "complete");
+  const carriedDurability = inventory === undefined ? undefined : parseAssetDurability(inventory);
+  const hasDurability = carriedDurability !== undefined && carriedDurability.size > 0;
 
   const dimProp = fields.dimension;
   const dimFact = dimProp === undefined ? undefined : fieldFact(facts, "dimension", dimProp, declaration?.selfSubject);
   const space = dimFact !== undefined && isFreshSlotFact(dimFact, true) ? worldValue(dimFact).trim() : "";
   const currentSpace = space.length > 0 && space.toLowerCase() !== "unknown" ? space : undefined;
 
-  if (currentPosition === undefined && assetCounts === undefined && currentSpace === undefined) {
+  if (currentPosition === undefined && assetCounts === undefined && currentSpace === undefined && !hasDurability) {
     return undefined;
   }
   return {
     ...(currentPosition === undefined ? {} : { currentPosition }),
     ...(currentSpace === undefined ? {} : { currentSpace }),
+    ...(hasDurability ? { carriedDurability } : {}),
     ...(assetCounts === undefined ? {} : invFact?.metadata?.origin === "reported" ? { reportedAssetCounts: assetCounts } : { assetCounts }),
   };
 }

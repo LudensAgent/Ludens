@@ -37,12 +37,17 @@ export {
   mergeNoActiveWorkspaceFocus,
   mergeWorkingContextFocus,
   parseAssetCounts,
+  parseAssetDurability,
   parsePosition3D,
   renderWorkingContextOverview,
   renderWorkingContextSplit,
+  resolveEffectiveGoalKind,
   resolveOpenProject,
   resolveParentProject,
   resolveSuspendedStages,
+  type AssetDurabilityReading,
+  type WorkspaceResourceRateEntry,
+  type WorkspaceRouteLedgerFacts,
   type WorkspaceRuntimeFacts,
 } from "@ludens/core/context-state/workspace-overview.ts";
 export {

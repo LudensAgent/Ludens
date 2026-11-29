@@ -774,6 +774,28 @@ test("readStateSnapshotWithFacts extracts self position and asset counts without
   assert.equal(extractWorkspaceRuntimeFacts(entries, undefined), undefined);
 });
 
+test("only fresh inventory exposes carried durability and preserves count provenance", () => {
+  const worn = "lab:probe x1 (7/10) [s1], lab:probe x1 (3/10) [s2]";
+  const wear = new Map([["lab:probe", { remaining: 10, maximum: 20, stacks: 2 }]]);
+  const counts = new Map([["lab:probe", 2]]);
+  for (const [label, raw, freshness, origin, expected] of [
+    ["observed stacks", worn, "current", "observed", { assetCounts: counts, carriedDurability: wear }],
+    ["reported stacks", worn, "recent", "reported", { reportedAssetCounts: counts, carriedDurability: wear }],
+    ["durability-only envelope", 'json inventory.v1 {"items":[{"id":"lab:probe","durabilityUsed":3,"maxDurability":10}]}',
+      "current", "observed", { carriedDurability: new Map([["lab:probe", { remaining: 7, maximum: 10, stacks: 1 }]]) }],
+    ["counts only", "fiber x4", "recent", "reported", { reportedAssetCounts: new Map([["fiber", 4]]) }],
+    ["empty inventory", "0 items", "current", "observed", { assetCounts: new Map() }],
+    ["historical wear", worn, "historical", "observed", undefined],
+    ["inferred wear", worn, "current", "inferred", undefined],
+    ["opaque inventory", "unavailable", "recent", "reported", undefined],
+  ] as const) {
+    const entry = fact(SELF, "inventory.slots", raw);
+    assert.deepEqual(extractWorkspaceRuntimeFacts([
+      { ...entry, freshness, metadata: { ...entry.metadata, origin } },
+    ], DECLARATION), expected, label);
+  }
+});
+
 test("workspace space comes from a fresh declared dimension, even without a position or inventory", () => {
   const world = { kind: "object", id: "world" } as const;
   for (const [label, raw, freshness, origin, expected] of [
