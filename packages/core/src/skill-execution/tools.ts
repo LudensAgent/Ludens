@@ -678,6 +678,10 @@ export function createSkillExecutionTools(
     ...(options.terminalWaitMs === undefined
       ? {}
       : { terminalWaitMs: options.terminalWaitMs }),
+    ...(options.shouldYieldWait === undefined
+      ? {}
+      : { shouldYieldWait: options.shouldYieldWait }),
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
     actor,
   });
 
@@ -692,6 +696,10 @@ export function createSkillExecutionTools(
     ...(options.terminalWaitMs === undefined
       ? {}
       : { terminalWaitMs: options.terminalWaitMs }),
+    ...(options.shouldYieldWait === undefined
+      ? {}
+      : { shouldYieldWait: options.shouldYieldWait }),
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
     actor,
   });
 

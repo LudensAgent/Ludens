@@ -2802,7 +2802,7 @@ export async function createSessionRuntime(
     execution: {
       journal: input.stores.journal,
       port: executionPort,
-      tools: (executionRuntime: ExecutionRuntime, { handles }) => {
+      tools: (executionRuntime: ExecutionRuntime, { handles, hasPendingUrgentEvent }) => {
         projectPublishedSkill = handles.projectSkillRef;
         for (const pending of pendingPublishedSkills.splice(0)) {
           handles.projectSkillRef(pending.ref, pending.signature, {
@@ -2828,6 +2828,9 @@ export async function createSessionRuntime(
           ...(input.shortActionWaitMs === undefined
             ? {}
             : { terminalWaitMs: input.shortActionWaitMs }),
+          ...(hasPendingUrgentEvent === undefined
+            ? {}
+            : { shouldYieldWait: hasPendingUrgentEvent }),
           ...(hasQueueNext
             ? { queueNextToolName: "skill__queue_next" }
             : {}),
