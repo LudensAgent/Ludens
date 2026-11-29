@@ -550,7 +550,7 @@ const AMBIGUOUS_SKILL_KEY = Symbol("ambiguous_skill_key");
 const MAX_TRACKED_EXECUTIONS = 64;
 const MAX_RECENT_SUBSTANTIVE_RUNS = 3;
 const RUN_HANDOFF_NOTE_CHARS = 140;
-const RUN_HANDOFF_SIGNAL_CHARS = 650;
+const RUN_HANDOFF_SIGNAL_CHARS = 550;
 // The execution tool renders the first 500 characters of the snapshot summary.
 const TRIAL_SUMMARY_CHARS = 500;
 
@@ -1705,19 +1705,69 @@ export async function createSessionRuntime(
   let lastRunHandoff: RunHandoff | undefined;
   const recentSubstantiveRuns: RunHandoff[] = [];
   const formatRunHandoff = (run: RunHandoff, maxChars = Infinity): string => {
-    const trigger = truncateHandoffText(run.trigger, Math.floor(maxChars / 3));
+    const trigger = truncateHandoffText(run.trigger, Math.floor(maxChars / 4));
     const head = `trigger=${trigger}; outcome=${run.status}; skillActions=`;
-    const actions =
-      run.actions.map((item) =>
-        `${item.skillId}${item.targetKey === undefined ? "" : `@${item.targetKey}`}->${item.status}${item.reason === undefined ? "" : `:${item.reason}`}`
-      ).join(", ") || "none";
     const available = maxChars - head.length;
-    if (run.agentNote === undefined) return head + truncateHandoffText(actions, available);
-    const note = JSON.stringify(run.agentNote).slice(1, -1);
-    const noteOverhead = '; note=""'.length;
-    const noteBudget = Math.max(Math.floor(available / 3), available - actions.length - noteOverhead);
-    const boundedNote = truncateHandoffText(note, noteBudget);
-    return `${head}${truncateHandoffText(actions, available - boundedNote.length - noteOverhead)}; note="${boundedNote}"`;
+    const groups: { sample: RunActionSample; count: number }[] = [];
+    for (const sample of run.actions) {
+      const last = groups.at(-1);
+      if (
+        last?.sample.skillId === sample.skillId &&
+        last.sample.targetKey === sample.targetKey &&
+        last.sample.status === sample.status &&
+        last.sample.reason === sample.reason
+      ) {
+        last.count += 1;
+      } else {
+        groups.push({ sample, count: 1 });
+      }
+    }
+    const rendered = groups.map(({ sample, count }) => {
+      const skill = sample.skillId.replace(/^(seq-[a-f0-9]{8})[a-f0-9]{24}$/, "$1");
+      return {
+        label: sample.targetKey === undefined ? skill : `${skill}@${sample.targetKey}`,
+        result: `->${sample.status}${sample.reason === undefined ? "" : `:${sample.reason}`}${count > 1 ? ` x${count}` : ""}`,
+      };
+    });
+    let actions = "none";
+    const latest = rendered.at(-1);
+    if (latest !== undefined) {
+      // Keep the latest action label and result within budget even under long failure reasons.
+      const omitted = "…, ";
+      const latestBudget = Math.max(
+        0,
+        available - (rendered.length > 1 ? omitted.length : 0)
+      );
+      if (latest.label.length + latest.result.length <= latestBudget) {
+        actions = latest.label + latest.result;
+      } else if (latestBudget === 0) {
+        actions = "";
+      } else {
+        const minLabel = Math.min(
+          latest.label.length,
+          Math.max(8, Math.floor(latestBudget / 2))
+        );
+        const labelBudget = Math.max(minLabel, latestBudget - latest.result.length);
+        const label = truncateHandoffText(latest.label, Math.min(labelBudget, latestBudget));
+        const resultBudget = Math.max(0, latestBudget - label.length);
+        actions = label + (resultBudget > 0 ? truncateHandoffText(latest.result, resultBudget) : "");
+      }
+      let first = rendered.length - 1;
+      while (first > 0) {
+        const earlier = rendered[first - 1]!;
+        const combined = `${earlier.label}${earlier.result}, ${actions}`;
+        if (combined.length + (first > 1 ? omitted.length : 0) > available) break;
+        actions = combined;
+        first -= 1;
+      }
+      if (first > 0) actions = omitted + actions;
+    }
+    const noteBudget = available - actions.length - '; note=""'.length;
+    const raw =
+      run.agentNote === undefined || noteBudget <= 0
+        ? head + actions
+        : `${head}${actions}; note="${truncateHandoffText(JSON.stringify(run.agentNote).slice(1, -1), noteBudget)}"`;
+    return maxChars === undefined ? raw : truncateHandoffText(raw, maxChars);
   };
   const captureSkillThought = (tool: RegisteredTool): RegisteredTool => {
     if (!ACTION_THOUGHT_TOOL_NAMES.has(tool.name)) return tool;
@@ -2584,21 +2634,27 @@ export async function createSessionRuntime(
           const previous = recentSubstantiveRuns
             .filter((run) => run !== lastRunHandoff)
             .slice(0, MAX_RECENT_SUBSTANTIVE_RUNS - 1);
-          const prefix = "Previous Run handoff (factual continuity only — not a mandatory goal): ";
-          const priorHeading = "\nPrior substantive run(s):";
-          const runs = [lastRunHandoff, ...previous];
-          const render = ([latest, ...prior]: string[]) =>
-            prefix + latest + (prior.length > 0 ? priorHeading + prior.map((line) => `\n- ${line}`).join("") : "");
-          let summary = render(runs.map((run) => formatRunHandoff(run)));
-          if (summary.length > RUN_HANDOFF_SIGNAL_CHARS) {
-            const headingChars = previous.length === 0 ? 0 : priorHeading.length + previous.length * 3;
-            const lineBudget = Math.floor((RUN_HANDOFF_SIGNAL_CHARS - prefix.length - headingChars) / runs.length);
-            summary = render(runs.map((run) => formatRunHandoff(run, lineBudget)));
-          }
+          const heading = "Recent runs (factual continuity, not mandatory):";
+          const bullet = "\n- ";
+          const runs = [lastRunHandoff, ...previous].map((run) => ({
+            run,
+            full: formatRunHandoff(run),
+          }));
+          const total = RUN_HANDOFF_SIGNAL_CHARS - heading.length - runs.length * bullet.length;
+          const share = Math.floor(total / runs.length);
+          // Reserve space for each run and give spare space to the newest runs first.
+          const reserved = runs.map(({ full }) => Math.min(full.length, share));
+          let extra = total - reserved.reduce((sum, chars) => sum + chars, 0);
+          const lines = runs.map(({ run, full }, index) => {
+            const budget = reserved[index]! + extra;
+            const line = full.length <= budget ? full : formatRunHandoff(run, budget);
+            extra = Math.max(0, budget - line.length);
+            return bullet + line;
+          });
           out.push({
             id: "session.last-run-handoff",
             kind: "observation" as const,
-            summary,
+            summary: heading + lines.join(""),
             source: "runtime",
             createdAt: lastRunHandoff.endedAt,
           });
