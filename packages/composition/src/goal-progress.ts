@@ -54,6 +54,11 @@ interface ProjectMilestoneFacts {
 export interface GoalProgressSnapshot extends ProjectMilestoneFacts {
   readonly workspaceId: string;
   readonly runsSinceLastProgress: number;
+  readonly methodRevisionsSinceProgress?: number;
+  readonly recentActionCounts?: ReadonlyArray<{
+    readonly action: string;
+    readonly count: number;
+  }>;
   readonly onlineMsSinceLastProgress?: number;
   readonly blockedCount: number;
   readonly pendingCount: number;
@@ -67,6 +72,7 @@ export interface GoalProgressSnapshot extends ProjectMilestoneFacts {
 
 export interface GoalProgressTracker {
   recordRun(observation: GoalProgressRunObservation): void;
+  recordAction(action: string): void;
   snapshot(
     now: number,
     offlineIntervals?: readonly OfflineTimeInterval[]
@@ -159,6 +165,27 @@ function progressSignature(workspace: WorkingContext): {
   };
 }
 
+export function extractObservedExecutionActions(
+  description: {
+    readonly root: { readonly namespace: string; readonly skillId: string };
+    readonly nodes: ReadonlyArray<{
+      readonly ref: { readonly namespace: string; readonly skillId: string };
+    }>;
+  },
+  status: "completed" | "failed" | "cancelled",
+): readonly string[] {
+  if (description.root.namespace !== "ludens.sequence") {
+    return [description.root.skillId];
+  }
+  if (status !== "completed") {
+    // Do not attribute unexecuted planned sequence steps on failed/cancelled runs.
+    return ["skill__sequence"];
+  }
+  return description.nodes
+    .filter((node) => node.ref.namespace !== "ludens.sequence")
+    .map((node) => node.ref.skillId);
+}
+
 export function createGoalProgressTracker(
   options: GoalProgressTrackerOptions
 ): GoalProgressTracker {
@@ -183,6 +210,9 @@ export function createGoalProgressTracker(
   let lastDoneCount = 0;
   let lastProgressAt: number | undefined;
   let runsSinceLastProgress = 0;
+  let lastMethodRevision: number | undefined;
+  let methodRevisionsSinceProgress = 0;
+  const actionCountsSinceProgress = new Map<string, number>();
   let stageStartedAt = 0;
   let stageRuns = 0;
   let totalRuns = 0;
@@ -217,6 +247,9 @@ export function createGoalProgressTracker(
     lastDoneCount = 0;
     lastProgressAt = undefined;
     runsSinceLastProgress = 0;
+    lastMethodRevision = undefined;
+    methodRevisionsSinceProgress = 0;
+    actionCountsSinceProgress.clear();
     trackedDetourStartedAt = undefined;
     trackedDetourReason = undefined;
     runsInDetour = 0;
@@ -345,11 +378,26 @@ export function createGoalProgressTracker(
         lastProgressAt = sig.lastProgressAt ?? ws.createdAt;
         runsSinceLastProgress =
           (switchedWorkspace || checklistStateChanged) && !checklistComplete && !progressed && observation.hasToolCalls ? 1 : 0;
+        lastMethodRevision = ws.currentMethodRevision;
+        methodRevisionsSinceProgress = 0;
+        actionCountsSinceProgress.clear();
         lastSignalAtRuns = -Infinity;
         lastEscalationAtRuns = -Infinity;
         pendingEscalation = false;
-      } else if (observation.hasToolCalls) {
-        runsSinceLastProgress += 1;
+      } else {
+        if (
+          ws.currentMethodRevision !== undefined &&
+          lastMethodRevision !== undefined &&
+          ws.currentMethodRevision > lastMethodRevision
+        ) {
+          methodRevisionsSinceProgress += 1;
+        }
+        if (ws.currentMethodRevision !== undefined) {
+          lastMethodRevision = ws.currentMethodRevision;
+        }
+        if (observation.hasToolCalls) {
+          runsSinceLastProgress += 1;
+        }
       }
 
       if (ws.detour === undefined) {
@@ -393,6 +441,17 @@ export function createGoalProgressTracker(
       }
     },
 
+    recordAction(action) {
+      const normalized = action.trim();
+      if (normalized.length === 0) return;
+      const existing = actionCountsSinceProgress.get(normalized);
+      if (existing !== undefined) {
+        actionCountsSinceProgress.set(normalized, existing + 1);
+      } else if (actionCountsSinceProgress.size < 64) {
+        actionCountsSinceProgress.set(normalized, 1);
+      }
+    },
+
     snapshot(now, offlineIntervals) {
       if (trackedWorkspaceId === null) {
         return undefined;
@@ -405,9 +464,20 @@ export function createGoalProgressTracker(
         trackedDetourStartedAt === undefined
           ? undefined
           : computeOnlineElapsedMs(trackedDetourStartedAt, now, offlineIntervals);
+      const recentActionCounts =
+        actionCountsSinceProgress.size === 0
+          ? undefined
+          : [...actionCountsSinceProgress.entries()]
+              .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+              .slice(0, 3)
+              .map(([action, count]) => ({ action, count }));
       return {
         workspaceId: trackedWorkspaceId,
         runsSinceLastProgress,
+        ...(methodRevisionsSinceProgress > 0
+          ? { methodRevisionsSinceProgress }
+          : {}),
+        ...(recentActionCounts === undefined ? {} : { recentActionCounts }),
         ...(onlineMsSinceLastProgress === undefined
           ? {}
           : { onlineMsSinceLastProgress }),
@@ -437,6 +507,12 @@ export function createGoalProgressTracker(
             ? now
             : lastProgressAt + snap.onlineMsSinceLastProgress,
         runsSinceLastProgress: snap.runsSinceLastProgress,
+        ...(snap.methodRevisionsSinceProgress === undefined
+          ? {}
+          : { methodRevisionsSinceProgress: snap.methodRevisionsSinceProgress }),
+        ...(snap.recentActionCounts === undefined
+          ? {}
+          : { recentActionCounts: snap.recentActionCounts }),
         activeStageRuns: snap.activeStageRuns,
         stageWorkspaceId: snap.workspaceId,
         stageRuns,

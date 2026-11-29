@@ -1259,3 +1259,61 @@ test("a gap between stages preserves the caller focus and shows only available c
   assert.match(gap.stateSummary!, /^Caller summary\n\nNo active stage workspace/);
   assert.deepEqual(gap.activeTaskIds, ["t"]);
 });
+
+test("Progress fact surfaces method revisions and top repeated actions factually without prescribing strategy", () => {
+  const stage = workspaceOf({
+    horizon: "stage",
+    goal: "Gather supply",
+    lastProgressAt: 1_000,
+    checklist: [{ id: "chk_1", text: "Acquire material", status: "active", updatedAt: 1_000 }],
+  });
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly facts: Parameters<typeof renderWorkingContextOverview>[2];
+    readonly expectedSubstring: string;
+    readonly forbidden?: RegExp;
+  }> = [
+    {
+      label: "1 method revision stays below threshold while top actions surface",
+      facts: {
+        stageWorkspaceId: stage.workspaceId,
+        runsSinceLastProgress: 30,
+        onlineNowMs: 1_000 + 5 * 60_000,
+        methodRevisionsSinceProgress: 1,
+        recentActionCounts: [
+          { action: "move.explore_toward", count: 9 },
+          { action: "world.inspect_box", count: 4 },
+        ],
+      },
+      expectedSubstring:
+        "Progress fact: 30 run(s) (~5m online) since last checklist/milestone completion; top actions since last progress: move.explore_toward x9, world.inspect_box x4.",
+      forbidden: /method revision/,
+    },
+    {
+      label: "2+ method revisions and top 3 actions render factually",
+      facts: {
+        stageWorkspaceId: stage.workspaceId,
+        runsSinceLastProgress: 45,
+        onlineNowMs: 1_000 + 30 * 60_000,
+        methodRevisionsSinceProgress: 5,
+        recentActionCounts: [
+          { action: "move.explore_toward", count: 23 },
+          { action: "world.inspect_box", count: 18 },
+          { action: "entity.observe", count: 7 },
+          { action: "chat.send", count: 2 },
+        ],
+      },
+      expectedSubstring:
+        "Progress fact: 45 run(s) (~30m online) since last checklist/milestone completion, 5 method revision(s); top actions since last progress: move.explore_toward x23, world.inspect_box x18, entity.observe x7.",
+      forbidden: /chat\.send|\b(?:must|should|switch to|mine|dig)\b/i,
+    },
+  ];
+  for (const entry of cases) {
+    const overview = renderWorkingContextOverview(stage, undefined, entry.facts);
+    assert.ok(overview.includes(entry.expectedSubstring), `${entry.label}: ${overview}`);
+    if (entry.forbidden !== undefined) {
+      const progressLine = overview.split("\n").find((l) => l.startsWith("Progress fact:")) ?? "";
+      assert.doesNotMatch(progressLine, entry.forbidden, entry.label);
+    }
+  }
+});

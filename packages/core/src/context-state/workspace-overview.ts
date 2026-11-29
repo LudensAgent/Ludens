@@ -130,6 +130,13 @@ export interface WorkspaceRuntimeFacts {
   readonly onlineNowMs?: number;
   /** Consecutive runs with tool activity since last checklist or milestone completion. */
   readonly runsSinceLastProgress?: number;
+  /** Number of `currentMethod` revisions recorded since last checklist or milestone completion. */
+  readonly methodRevisionsSinceProgress?: number;
+  /** Top repeated action labels observed since last checklist or milestone completion. */
+  readonly recentActionCounts?: ReadonlyArray<{
+    readonly action: string;
+    readonly count: number;
+  }>;
   /** Online duration (ms) that the active detour has remained open. */
   readonly detourOnlineMs?: number;
   /** Workspace observed for the stage ledger, when supplied by a tracker. */
@@ -885,8 +892,19 @@ function workingContextLines(
     ).length;
     const blockedSuffix =
       blockedCount > 0 ? `, ${blockedCount} blocked` : "";
+    const methodRevCount = stageFacts.methodRevisionsSinceProgress ?? 0;
+    const methodSuffix =
+      methodRevCount >= 2 ? `, ${methodRevCount} method revision(s)` : "";
+    const topActions = (stageFacts.recentActionCounts ?? [])
+      .filter((entry) => entry.action.length > 0 && entry.count > 0)
+      .slice(0, 3)
+      .map((entry) => `${entry.action} x${entry.count}`);
+    const actionsSuffix =
+      topActions.length > 0
+        ? `; top actions since last progress: ${topActions.join(", ")}`
+        : "";
     focus(
-      `Progress fact: ${stageFacts.runsSinceLastProgress} run(s)${elapsedSuffix} since last checklist/milestone completion${blockedSuffix}.`
+      `Progress fact: ${stageFacts.runsSinceLastProgress} run(s)${elapsedSuffix} since last checklist/milestone completion${blockedSuffix}${methodSuffix}${actionsSuffix}.`
     );
   }
   if (workspace.constraints.length > 0) {
