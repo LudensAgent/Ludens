@@ -2232,7 +2232,9 @@ export function createSkillExecutionRuntime(
     const status = outcome.status;
     const completeness = pendingDispatch
       ? "unknown"
-      : outcome.code === "verify_failed" && !boundary
+      : status === "failed" &&
+          !boundary &&
+          (outcome.code === "verify_failed" || rootNode.derived.kind === "js")
         ? "complete"
         : failureCompleteness(record.material, status);
     await finish(record, {
