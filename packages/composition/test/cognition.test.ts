@@ -245,6 +245,145 @@ describe("createCognitionLayer", () => {
     }, { cognitiveStates: new Map(), selfSubject: { kind: self.kind, id: self.objectId } });
   });
 
+  it("keeps large live holdings and facility surveys within the tool response budget", async (t) => {
+    const world = { worldId: WORLD.worldId, generation: WORLD.generation, adapterId: "gridworld" };
+    const scope = { type: "agent", agentId: "agent-1" } as const;
+    const base = {
+      kind: "assertion", world, origin: "observed", observedAt: 1_000, recordedAt: 1_000,
+      source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: 1_000 }, evidenceRefs: [],
+    } as const;
+    const located = (objectId: string) => ({
+      kind: "object" as const, worldId: world.worldId, objectId,
+      locationRef: { providerId: "gridworld", resourceType: "position", resourceId: objectId },
+    });
+    const resource = (id: number) => `resource-${String(id).padStart(2, "0")}`;
+    const observations: WorldObservationInput[] = Array.from({ length: 600 }, (_, i) => ({
+      ...base, observationId: `sensor-${i}`, subject: located(`cell-${i}`),
+      property: { namespace: "game", name: ["block.name", "world.support_block", "view.target_block"][i % 3]! },
+      value: { type: "string", value: "stone" },
+    }));
+    for (let i = 0; i < 40; i++) {
+      const count = i < 20 ? i + 10 : i < 38 ? 999 : 1;
+      observations.push({
+        ...base, observationId: `depot-${i}`, subject: located(`depot-${i}:bay/5–7`),
+        property: { namespace: "game", name: "container.contents" },
+        value: { type: "json", schemaId: "container", value: { name: "Depot", stale: i >= 20,
+          items: { [resource(2 * i + 1)]: count, [resource(2 * i)]: count, ...(i === 0 ? { "resource-78": 2 } : {}) } } },
+      });
+    }
+    observations.push({
+      ...base, observationId: "inventory", subject: { kind: "entity", worldId: world.worldId, entityId: "pilot" },
+      origin: "reported", source: { ...base.source, kind: "adapter_report" },
+      property: { namespace: "game", name: "inventory" },
+      value: { type: "json", schemaId: "holdings", value: { items: { "resource-00": 3, "resource-76": 1, "resource-78": 1 } } },
+    });
+    let needs = [{ resource: "game:resource-76", quantity: 3 }];
+    await withCognition(async (layer) => {
+      for (let i = 0; i < observations.length; i += 128) {
+        await layer.worldProvider!.ingest({ world, observations: observations.slice(i, i + 128) }, { scope });
+      }
+      const tool = layer.tools.find((entry) => entry.name === "cognitive__analyze")!;
+      const stockTargets = [{ resourceId: "game:resource-78", reserve: 3 }];
+      const candidates = [
+        { id: "inspect", label: "Inspect", resources: [{ resourceId: "game:resource-79", amount: 1 }] },
+        { id: "compare", label: "Compare", resources: [{ resourceId: "resource-79", amount: 2 }] },
+      ];
+      for (const moduleIds of [["environment"], ["economics"], ["economics", "environment"]]) {
+        for (const operation of ["context", "evaluate"] as const) {
+          const label = `${moduleIds.join(" + ")} ${operation}`;
+          await t.test(label, async (testCase) => {
+            const economic = moduleIds.includes("economics");
+            const facilities = moduleIds.includes("environment");
+            const reply = await tool.handler({
+              moduleIds, operation, ...(operation === "evaluate" ? { subject: { kind: "project", projectId: "survey" } } : {}),
+              ...(economic ? { stockTargets, candidates } : {}),
+            }, TOOL_CONTEXT);
+            assert.equal(reply.status, "completed", reply.content);
+            const bytes = Buffer.byteLength(reply.content, "utf8");
+            assert.ok(bytes <= 32_768, `${label}: ${bytes} bytes`);
+            testCase.diagnostic(`${bytes} UTF-8 bytes`);
+            const body = JSON.parse(reply.content) as CognitiveAnalysisResult;
+            assert.equal(body.diagnostics.completeness, "partial");
+            assert.equal(body.diagnostics.truncated, true);
+            assert.ok(body.trace.retrievedRefs.length <= 12);
+            assert.ok(Buffer.byteLength(JSON.stringify(body.trace.retrievedRefs), "utf8") <= 2048);
+            assert.ok(body.trace.retrievedRefs.every((ref) => !ref.resourceId.includes("cell-")));
+            const sampling = body.diagnostics.issues.find((issue) => issue.code === "holding_snapshots_truncated");
+            const kept = Number(sampling?.message.match(/bounded to (\d+) priority holdings/)?.[1]);
+            if (economic) {
+              assert.ok(kept >= 2 && kept < 24, sampling?.message);
+              assert.partialDeepStrictEqual(sampling, {
+                providerId: "economics", retryable: false,
+                message: `Recognized 80 resource holdings; itemized output is bounded to ${kept} priority holdings (pass stockTargets to inspect specific resources).`,
+              });
+              assert.ok(body.diagnostics.issues.some((issue) => issue.code === "holding_references_truncated"));
+              assert.ok(body.trace.retrievedRefs.some((ref) => ref.resourceId.includes("depot-39")), "Keep evidence for the requested remembered resource");
+            }
+            if (facilities) {
+              assert.partialDeepStrictEqual(body.diagnostics.issues.find((issue) => issue.code === "facility_components_truncated"), {
+                providerId: "environment", retryable: false,
+                message: "Observed facility components or references exceeded the response budget cap; showing a bounded sample.",
+              });
+            }
+            if (body.operation === "context") {
+              if (economic) assert.match(body.result.findings.map((row) => row.summary).join("\n"), /resource-78.*1 available, short 2/);
+              return;
+            }
+            if (economic) {
+              const economy = body.result.domainResults?.find((row) => row.moduleId === "economics")?.result;
+              assert.equal(economy?.kind, "economic", label);
+              const snapshots = economy.value.resourceEconomy.snapshots;
+              const ids = snapshots.map((row) => row.resource.resourceId);
+              assert.equal(ids.length, kept);
+              const economicBytes = Buffer.byteLength(JSON.stringify(economy.value), "utf8");
+              assert.ok(economicBytes <= 12_288, label);
+              testCase.diagnostic(`${kept} itemized holdings, ${economicBytes} economic domain bytes`);
+              assert.ok(ids.includes("resource-78") && ids.includes("resource-79"), label);
+              const unrequested = ids.filter((id) => id !== "resource-78" && id !== "resource-79");
+              assert.ok(unrequested.length > 0, label);
+              assert.deepEqual(unrequested, ["resource-38", "resource-39", "resource-36", "resource-37",
+                "resource-34", "resource-35", "resource-32", "resource-33"].slice(0, unrequested.length), label);
+              assert.partialDeepStrictEqual(economy.value.stockGap?.gaps, [{ available: 1, gap: 2 }]);
+              const target = snapshots.find((entry) => entry.resource.resourceId === "resource-78")!;
+              assert.partialDeepStrictEqual(target, { accessible: { value: 1 }, observed: { value: 3 }, estimated: { value: 1 } });
+              assert.deepEqual(target.evidence.map((ref) => ref.relation).sort(), ["observed_at", "supports"]);
+              assert.deepEqual(economy.value.stockGap!.gaps[0]!.evidence, target.evidence);
+              assert.partialDeepStrictEqual(economy.value.opportunityCost?.opportunityCosts[0]?.alternatives, [{
+                alternativeId: "compare", resourceDifferences: [{ resource: { resourceId: "resource-79" }, difference: -1 }],
+              }]);
+            }
+            if (facilities) {
+              const facility = body.result.domainResults?.find((row) => row.moduleId === "environment")?.result;
+              assert.equal(facility?.kind, "environment", label);
+              const structure = facility.value.structure!;
+              const facilityBytes = Buffer.byteLength(JSON.stringify(facility.value), "utf8");
+              assert.ok(facilityBytes <= 8192, label);
+              testCase.diagnostic(`${structure.components.length} itemized components, ${facilityBytes} environment domain bytes`);
+              assert.ok(structure.components.length > 0 && structure.components.length <= 32);
+              assert.ok(structure.components.every((row) => row.kind === "container.contents" && row.evidence.length <= 2));
+              assert.ok(structure.evidence.length <= 24);
+              assert.equal(new Set(structure.evidence.map((ref) => ref.id)).size, structure.evidence.length);
+            }
+          });
+        }
+      }
+      const withNeeds = await economicEvaluation(layer);
+      assert.ok(withNeeds.resourceEconomy.snapshots.some((entry) => entry.resource.resourceId === "resource-76"));
+      assert.partialDeepStrictEqual(withNeeds.projectEconomy?.requirements, [{ available: 1, status: "short" }]);
+      needs = [];
+      const overview = await tool.handler({
+        operation: "evaluate", moduleIds: ["economics", "environment"], subject: { kind: "project", projectId: "overview" },
+      }, TOOL_CONTEXT);
+      assert.equal(overview.status, "completed", overview.content);
+      const body = JSON.parse(overview.content) as CognitiveAnalysisResult;
+      assert.equal(body.operation, "evaluate");
+      assert.deepEqual(body.result.domainResults?.map((row) => row.result.kind), ["economic", "environment"]);
+    }, {
+      cognitiveStates: new Map(), selfSubject: { kind: "entity", id: "pilot" },
+      readActiveWorkspaceNeeds: async () => needs,
+    });
+  });
+
   it("reads reported self stacks by slot and drops cleared, inferred and unrelated entries", async () => {
     let offlineSince: number | undefined;
     const world = { worldId: WORLD.worldId, generation: WORLD.generation, adapterId: "gridworld" };
@@ -384,6 +523,249 @@ describe("createCognitionLayer", () => {
         assert.match(assessment.stockGap!.gaps[3]!.reason!, /no resource snapshot/);
       }, { cognitiveStates: new Map(), selfSubject: { kind, id: "pilot" } });
     }
+  });
+
+  it("binds stock targets, workspace needs and candidate costs to exact or unambiguous resource names", async () => {
+    const world = { worldId: WORLD.worldId, generation: WORLD.generation, adapterId: "gridworld" };
+    const scope = { type: "agent", agentId: "agent-1" } as const;
+    for (const [held, requested] of [["alloy", "game:alloy"], ["game:alloy", "alloy"]] as const) {
+      await withCognition(async (layer) => {
+        await layer.worldProvider!.ingest({ world, observations: [{
+          kind: "assertion", world, observationId: "inventory",
+          subject: { kind: "entity", worldId: world.worldId, entityId: "pilot" },
+          property: { namespace: "game", name: "inventory" }, origin: "observed", observedAt: 1_000, recordedAt: 1_000,
+          source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: 1_000 }, evidenceRefs: [],
+          value: { type: "json", schemaId: "holdings", value: { items: {
+            [held]: 3, "materials:rolled_sheet": 4, "ns1:ingot": 5, "ns2:ingot": 8,
+          } } },
+        }] }, { scope });
+        const candidates = [{ id: "measure", label: "Measure", resources: [{ resourceId: requested, amount: 1 }] }];
+        const assessment = await economicEvaluation(layer, { candidates, stockTargets: [
+          { resourceId: requested, reserve: 4 }, { resourceId: " other:sub:ROLLED - SHEET ", reserve: 5 },
+          { resourceId: "ingot", reserve: 6 }, { resourceId: " ns2:ingot ", reserve: 7 },
+        ] });
+        assert.deepEqual(assessment.stockGap?.gaps.map((gap) => [gap.resource.resourceId, gap.status, gap.available]), [
+          [held, "known", 3], ["materials:rolled_sheet", "known", 4], ["ingot", "unknown", undefined], ["ns2:ingot", "satisfied", 8],
+        ], requested);
+        assert.match(assessment.stockGap!.gaps[2]!.reason!, /no resource snapshot/, requested);
+        assert.equal(assessment.opportunityCost?.candidates[0]?.resources[0]?.resource.resourceId, held, requested);
+        const project = (await economicEvaluation(layer)).projectEconomy;
+        assert.partialDeepStrictEqual(project?.requirements, [{ resource: { resourceId: held }, status: "covered", available: 3 }], requested);
+      }, {
+        cognitiveStates: new Map(), selfSubject: { kind: "entity", id: "pilot" },
+        readActiveWorkspaceNeeds: async () => [{ resource: requested, quantity: 2 }],
+      });
+    }
+  });
+
+  it("preserves requested quantities and evidence within the combined economics budget", async () => {
+    const ref = { id: "inventory", relation: "observed_at",
+      source: { providerId: "p", resourceType: "observation", resourceId: "inventory" } };
+    const snapshots = Array.from({ length: 16 }, (_, i) => {
+      const amount = (source: string, value: number) => ({ status: "known", value, unit: "count", source, evidence: [ref] });
+      return {
+        id: `s${i}`, resource: { providerId: "p", resourceType: "r", resourceId: `r${i}` }, asOf: 1,
+        observed: amount("observed", i + 3), accessible: amount("accessible", i + 1), estimated: amount("estimated", i + 2),
+        reserved: { ...amount("reserved", 0), evidence: [] }, committed: { ...amount("committed", 0), evidence: [] },
+        evidence: [ref], unknownReason: "Carried durability: " + "123, ".repeat(240),
+      };
+    });
+    await withCognition(async (layer) => {
+      const analyze = layer.tools.find((entry) => entry.name === "cognitive__analyze")!;
+      const reply = await analyze.handler({ operation: "evaluate", moduleIds: ["economics", "environment"],
+        subject: { kind: "project", projectId: "stock" },
+        stockTargets: snapshots.map(({ resource }) => ({ resourceId: resource.resourceId, reserve: 1 })),
+        candidates: [{ id: "option", label: "Option", resources: [{ resourceId: "r0", amount: 1 }] }],
+      }, TOOL_CONTEXT);
+      assert.equal(reply.status, "completed", reply.content);
+      assert.ok(Buffer.byteLength(reply.content) <= 32_768);
+      const body = JSON.parse(reply.content) as CognitiveAnalysisResult;
+      assert.equal(body.operation, "evaluate");
+      assert.equal(body.diagnostics.truncated, true);
+      assert.equal(body.diagnostics.completeness, "partial");
+      assert.ok(body.diagnostics.issues.some((issue) => issue.code === "holding_snapshots_truncated"));
+      const domainResult = body.result.domainResults?.find((entry) => entry.moduleId === "economics")?.result;
+      assert.equal(domainResult?.kind, "economic");
+      const domain = domainResult.value;
+      assert.deepEqual(domain.stockGap?.gaps.map((gap) => gap.available),
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+      assert.equal(domain.opportunityCost?.candidates[0]?.candidateId, "option");
+      assert.ok(domain.resourceEconomy.snapshots.length > 0 && domain.resourceEconomy.snapshots.length < 16);
+      for (const [i, row] of domain.resourceEconomy.snapshots.entries()) {
+        assert.partialDeepStrictEqual(row, { resource: { resourceId: `r${i}` }, observed: { value: i + 3 },
+          accessible: { value: i + 1 }, estimated: { value: i + 2 }, evidence: [ref] });
+        assert.ok((row.unknownReason?.length ?? 0) <= 140);
+      }
+      assert.ok(Buffer.byteLength(JSON.stringify(domain)) <= 10_240);
+
+      const smaller = await economicEvaluation(layer, { moduleIds: ["economics", "environment"],
+        stockTargets: ["r0", "r1", "r2"].map((resourceId) => ({ resourceId, reserve: 1 })),
+      });
+      assert.deepEqual(smaller.resourceEconomy.snapshots.slice(0, 3).map((row) => row.resource.resourceId), ["r0", "r1", "r2"]);
+      assert.ok(Buffer.byteLength(JSON.stringify(smaller)) <= 10_240);
+    }, { cognitiveStates: new Map<string, unknown>([["economics", { snapshots }], ["environment", { facilityId: "site" }]]) });
+  });
+
+  it("assigns compact target IDs around reserved stock target IDs", async () => {
+    await withCognition(async (layer) => {
+      const result = await economicEvaluation(layer, { stockTargets: [
+        { resourceId: "a".repeat(33), reserve: 1 },
+        { resourceId: "target-1", reserve: 2 },
+        { resourceId: "other", id: "target-2", reserve: 3 },
+      ] });
+      assert.deepEqual(result.stockGap?.gaps.map((gap) => gap.targetId), ["target-3", "target-1", "target-2"]);
+    });
+  });
+
+  it("fits candidate details alongside sixteen multibyte stock targets", async () => {
+    const benefits = Array.from({ length: 8 }, (_, i) => String(i).padEnd(512, "x"));
+    const stockTargets = Array.from("abcdefghijklmnop", (suffix) => ({ resourceId: "庫".repeat(127) + suffix, reserve: 1 }));
+    await withCognition(async (layer) => {
+      const tool = layer.tools.find((entry) => entry.name === "cognitive__analyze")!;
+      const reply = await tool.handler({ operation: "evaluate", moduleIds: ["economics", "environment"],
+        subject: { kind: "project", projectId: "survey" }, stockTargets,
+        candidates: [{ id: "option", label: "Option", benefits }],
+      }, TOOL_CONTEXT);
+      assert.equal(reply.status, "completed", reply.content);
+      assert.ok(Buffer.byteLength(reply.content) <= 32_768);
+      const body = JSON.parse(reply.content) as CognitiveAnalysisResult;
+      assert.equal(body.operation, "evaluate");
+      const domain = body.result.domainResults?.find((entry) => entry.moduleId === "economics")?.result;
+      assert.equal(domain?.kind, "economic");
+      assert.deepEqual(domain.value.stockGap?.gaps.map((gap) => gap.resource.resourceId), stockTargets.map((target) => target.resourceId));
+      assert.equal(domain.value.stockGap?.gaps[0]?.targetId, "target-1");
+      assert.equal(domain.value.opportunityCost?.candidates[0]?.candidateId, "option");
+      assert.deepEqual(domain.value.opportunityCost?.candidates[0]?.benefits, benefits);
+      assert.ok(Buffer.byteLength(JSON.stringify(domain.value)) <= 14_848);
+      assert.ok(!body.diagnostics.issues.some((issue) => issue.code === "candidate_details_truncated"));
+    }, { cognitiveStates: new Map([["environment", { facilityId: "site" }]]) });
+  });
+
+  it("bounds oversized candidate details in a mixed evaluation", async () => {
+    const details = Array.from({ length: 16 }, (_, i) => String(i).padEnd(512, "x"));
+    await withCognition(async (layer) => {
+      const tool = layer.tools.find((entry) => entry.name === "cognitive__analyze")!;
+      const reply = await tool.handler({ operation: "evaluate", moduleIds: ["economics", "environment"],
+        subject: { kind: "project", projectId: "survey" },
+        candidates: [{ id: "option", label: "Option", risks: details, benefits: details, assumptions: details, unknowns: details }],
+      }, TOOL_CONTEXT);
+      assert.equal(reply.status, "completed", reply.content);
+      assert.ok(Buffer.byteLength(reply.content) <= 32_768);
+      const body = JSON.parse(reply.content) as CognitiveAnalysisResult;
+      assert.equal(body.operation, "evaluate");
+      const domain = body.result.domainResults?.find((row) => row.moduleId === "economics")?.result;
+      assert.equal(domain?.kind, "economic");
+      assert.equal(domain.value.opportunityCost?.candidates[0]?.candidateId, "option");
+      assert.ok(Buffer.byteLength(JSON.stringify(domain.value.opportunityCost)) <= 5120);
+      assert.partialDeepStrictEqual(body.diagnostics, { completeness: "partial", truncated: true });
+      assert.ok(body.diagnostics.issues.some((issue) => issue.code === "candidate_details_truncated"));
+
+      const resources = Array.from({ length: 16 }, (_, i) => ({ resourceId: `r${i}`, amount: 1 }));
+      const structural = await tool.handler({ operation: "evaluate", moduleIds: ["economics", "environment"],
+        subject: { kind: "project", projectId: "survey" },
+        candidates: Array.from({ length: 8 }, (_, i) => ({ id: `c${i}`, label: `Candidate ${i}`, resources })),
+      }, TOOL_CONTEXT);
+      assert.equal(structural.status, "completed", structural.content);
+      assert.ok(Buffer.byteLength(structural.content) <= 32_768);
+      const summary = JSON.parse(structural.content) as CognitiveAnalysisResult;
+      assert.equal(summary.operation, "evaluate");
+      const economic = summary.result.domainResults?.find((row) => row.moduleId === "economics")?.result;
+      assert.equal(economic?.kind, "economic");
+      assert.equal(economic.value.opportunityCost, undefined);
+      assert.ok(summary.diagnostics.issues.some((issue) => issue.code === "candidate_comparison_omitted"));
+    }, { cognitiveStates: new Map([["environment", { facilityId: "site" }]]) });
+  });
+
+  it("keeps stock assessments for live multi-stack targets in a mixed survey", async (t) => {
+    const world = { worldId: WORLD.worldId, generation: WORLD.generation, adapterId: "gridworld" };
+    const scope = { type: "agent", agentId: "agent-1" } as const;
+    const ids = Array.from({ length: 16 }, (_, index) => `tool-${index}`);
+    const observations: WorldObservationInput[] = ids.flatMap((id) => [0, 1].map((batch) => ({
+      kind: "assertion", world, observationId: `${id}-${batch}`, origin: "observed", observedAt: 1000, recordedAt: 1000,
+      subject: { kind: "entity", worldId: WORLD.worldId, entityId: "pilot" },
+      source: { kind: "direct_observation", recordedAt: 1000, sourceId: "gridworld" }, evidenceRefs: [],
+      property: { namespace: "game", name: `inventory.${id}.${batch}` },
+      value: { type: "json", schemaId: "stock", value: { items: Array.from({ length: 40 }, (_, slot) => ({
+        item: id, count: 1, durability: 1_000_000_000_000_000 + 40 * batch + slot,
+      })) } },
+    })));
+    await withCognition(async (layer) => {
+      await layer.worldProvider!.ingest({ world, observations }, { scope });
+      const analyze = layer.tools.find((entry) => entry.name === "cognitive__analyze")!;
+      const reply = await analyze.handler({ operation: "evaluate", moduleIds: ["economics", "environment"],
+        subject: { kind: "project", projectId: "survey" }, stockTargets: ids.map((resourceId) => ({ resourceId, reserve: 81 })),
+        candidates: [{ id: "option", label: "Option", resources: ids.map((resourceId) => ({ resourceId, amount: 1 })) }],
+      }, TOOL_CONTEXT);
+      assert.equal(reply.status, "completed", reply.content);
+      assert.ok(Buffer.byteLength(reply.content) <= 32_768);
+      const body = JSON.parse(reply.content) as CognitiveAnalysisResult;
+      assert.equal(body.operation, "evaluate");
+      const economy = body.result.domainResults?.find((entry) => entry.moduleId === "economics")?.result;
+      assert.equal(economy?.kind, "economic");
+      assert.equal(economy.value.stockGap?.gaps.length, 16);
+      assert.ok(economy.value.stockGap.gaps.every((gap) => gap.available === 80 && gap.gap === 1));
+      assert.ok(economy.value.resourceEconomy.snapshots.length > 0);
+      const domainBytes = Buffer.byteLength(JSON.stringify(economy.value));
+      assert.ok(domainBytes <= 10_240);
+      t.diagnostic(`${economy.value.resourceEconomy.snapshots.length} displayed holdings, ${domainBytes} domain bytes, ${Buffer.byteLength(reply.content)} reply bytes`);
+      assert.ok(body.diagnostics.issues.some((issue) => issue.code === "holding_snapshots_truncated"));
+    }, { cognitiveStates: new Map([["environment", { facilityId: "site" }]]), selfSubject: { kind: "entity", id: "pilot" } });
+  });
+
+  it("fits smaller optional holdings after an oversized higher-count holding", async () => {
+    const snapshots = Array.from({ length: 25 }, (_, i) => ({
+      resource: { providerId: "p", resourceType: "r", resourceId: `r${i}` }, id: `s${i}`, asOf: 1,
+      observed: { status: "known", value: 100 - i, unit: "count", source: "observed", evidence: [] },
+      evidence: i === 0 ? Array.from({ length: 30 }, (_, index) => ({
+        id: `reading-${index}`, relation: "observed_at", source: { providerId: "p", resourceType: "r", resourceId: "long-id".repeat(25) },
+      })) : [],
+    }));
+    await withCognition(async (layer) => {
+      const { resourceEconomy } = await economicEvaluation(layer);
+      assert.equal(resourceEconomy.snapshots[0]?.resource.resourceId, "r1");
+      assert.ok(resourceEconomy.snapshots.length > 1);
+    }, { cognitiveStates: new Map([["economics", { snapshots }]]) });
+  });
+
+  it("keeps every referenced holding when a request spans more than 24 resource types", async () => {
+    const snapshots = Array.from({ length: 27 }, (_, i) => ({
+      id: `s${i}`, resource: { providerId: "p", resourceType: "r", resourceId: `r${i}` },
+      unknownReason: "No counts", evidence: [], asOf: 1,
+    }));
+    const requested = snapshots.slice(2).map((row) => row.resource.resourceId);
+    const stockTargets = requested.slice(0, 16).map((resourceId) => ({ resourceId, reserve: 1 }));
+    const candidates = [{ id: "option", label: "Option", resources: requested.slice(16).map((resourceId) => ({ resourceId, amount: 1 })) }];
+    await withCognition(async (layer) => {
+      const tool = layer.tools.find((entry) => entry.name === "cognitive__analyze")!;
+      const reply = await tool.handler({ operation: "context", moduleIds: ["economics"], stockTargets, candidates }, TOOL_CONTEXT);
+      assert.equal(reply.status, "completed", reply.content);
+      const body = JSON.parse(reply.content) as CognitiveAnalysisResult;
+      assert.match(body.result.summary, /25 resources/);
+      assert.match(body.diagnostics.issues.find((issue) => issue.code === "holding_snapshots_truncated")!.message,
+        /Recognized 27 resource holdings; itemized output is bounded to 25 priority holdings/);
+      assert.deepEqual(body.trace.retrievedRefs, []);
+      assert.ok(!body.diagnostics.issues.some((issue) => issue.code === "holding_references_truncated"));
+      const evaluation = await economicEvaluation(layer, { stockTargets, candidates });
+      assert.deepEqual(evaluation.resourceEconomy.snapshots.map((entry) => entry.resource.resourceId), requested);
+    }, { cognitiveStates: new Map([["economics", { snapshots }]]) });
+
+    await withCognition(async (layer) => {
+      const world = { worldId: WORLD.worldId, generation: WORLD.generation, adapterId: "gridworld" };
+      await layer.worldProvider!.ingest({ world, observations: [{
+        kind: "assertion", world, observationId: "inventory", origin: "observed", observedAt: 1000, recordedAt: 1000,
+        subject: { kind: "entity", entityId: "pilot", worldId: WORLD.worldId },
+        property: { namespace: "game", name: "inventory" }, evidenceRefs: [],
+        source: { kind: "direct_observation", recordedAt: 1000, sourceId: "gridworld" },
+        value: { type: "json", schemaId: "stock", value: { items: Object.fromEntries(requested.map((id) => [id, 1])) } },
+      }] }, { scope: { type: "agent", agentId: "agent-1" } });
+      const tool = layer.tools.find((entry) => entry.name === "cognitive__analyze")!;
+      const reply = await tool.handler({ operation: "context", moduleIds: ["economics"], stockTargets, candidates }, TOOL_CONTEXT);
+      assert.equal(reply.status, "completed", reply.content);
+      const body = JSON.parse(reply.content) as CognitiveAnalysisResult;
+      assert.match(body.result.summary, /25 resources/);
+      assert.equal(body.trace.retrievedRefs.length, 1);
+      assert.ok(!body.diagnostics.issues.some((issue) => issue.code === "holding_references_truncated"));
+    }, { cognitiveStates: new Map(), selfSubject: { kind: "entity", id: "pilot" } });
   });
 
   it("compares supplied alternatives even before any holdings have been observed", async () => {
@@ -760,16 +1142,99 @@ describe("createCognitionLayer", () => {
     });
   });
 
+  it("requires structured facility facts and reports omitted component evidence", async () => {
+    const world = { worldId: WORLD.worldId, generation: WORLD.generation, adapterId: "gridworld" };
+    const scope = { type: "agent", agentId: "agent-1" } as const;
+    const base = {
+      kind: "assertion", world, origin: "observed", observedAt: 1_000, recordedAt: 1_000,
+      subject: { kind: "object", worldId: world.worldId, objectId: "depot",
+        locationRef: { providerId: "gridworld", resourceType: "position", resourceId: "site" } },
+      source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: 1_000 }, evidenceRefs: [],
+    } as const;
+    const transient = ["VIEW.target_block", "self.pose", "inventory.slot.1", "world.support_block", "world.body_cell_block",
+      "block.name", "block.material", "block.state"];
+    await withCognition(async (layer) => {
+      const tool = layer.tools.find((entry) => entry.name === "cognitive__analyze")!;
+      const request = { operation: "evaluate", moduleIds: ["environment"], subject: { kind: "project", projectId: "survey" } };
+      const observations: WorldObservationInput[] = transient.map((name) => ({
+        ...base, observationId: name, property: { namespace: "game", name },
+        value: { type: "json", schemaId: "sensor", value: { name: "reading" } },
+      }));
+      observations.push({ ...base, observationId: "velocity", property: { namespace: "game", name: "motion.velocity" },
+        value: { type: "json", schemaId: "kinematics", value: { x: 1 } } });
+      observations.push({ ...base, observationId: "scalar", property: { namespace: "game", name: "label" },
+        value: { type: "string", value: "depot" } });
+      for (const [name, value] of [["empty", null], ["list", ["depot"]]] as const) {
+        observations.push({ ...base, observationId: name, property: { namespace: "game", name },
+          value: { type: "json", schemaId: "sensor", value } });
+      }
+      await layer.worldProvider!.ingest({ world, observations }, { scope });
+      const empty = await tool.handler(request, TOOL_CONTEXT);
+      assert.equal(empty.status, "completed", empty.content);
+      const missing = JSON.parse(empty.content) as CognitiveAnalysisResult;
+      assert.ok(missing.diagnostics.issues.some((issue) => issue.code === "state_not_supplied"));
+      assert.deepEqual(missing.trace.retrievedRefs, []);
+      for (const name of ["facility.contents", "facility.label", "facility.status"]) {
+        await layer.worldProvider!.ingest({ world, observations: [{
+          ...base, observationId: name, property: { namespace: "game", name },
+          value: { type: "json", schemaId: "facility", value: { name: "depot" } },
+        }] }, { scope });
+      }
+      const reply = await tool.handler(request, TOOL_CONTEXT);
+      assert.equal(reply.status, "completed", reply.content);
+      const body = JSON.parse(reply.content) as CognitiveAnalysisResult;
+      assert.equal(body.operation, "evaluate");
+      const domain = body.result.domainResults?.[0]?.result;
+      assert.equal(domain?.kind, "environment");
+      const structure = domain.value.structure!;
+      assert.deepEqual(structure.components.map((row) => [row.name, row.evidence.length]), [["depot (depot)", 2]]);
+      assert.equal(new Set(structure.evidence.map((ref) => ref.id)).size, 2);
+      assert.ok(body.trace.retrievedRefs.every((ref) => ref.resourceId.includes("facility.")));
+      assert.equal(body.diagnostics.truncated, true);
+      assert.ok(body.diagnostics.issues.some((issue) => issue.code === "facility_components_truncated"));
+
+      for (const [id, name, schemaId, value] of [
+        ["scalar-counts", "motion.velocity", "kinematics", { x: 1, counts: 0 }],
+        ["mixed-counts", "motion.velocity", "kinematics", { items: { a: 1, b: -1 } }],
+        ["empty-slots", "object.reading", "neutral", { slots: [] }],
+        ["empty-crate", "contents", "observation", { block: "crate", items: {} }],
+        ["fixture", "room.fixture", "observation", { name: "fixture" }],
+        ["station", "label", "game:station/v1", { name: "station" }],
+        ["aggregate", "holdings.slot", "stack", { item: "ore", count: 3 }],
+      ] as const) {
+        await layer.worldProvider!.ingest({ world, observations: [{ ...base, observationId: id,
+          subject: { ...base.subject, objectId: id }, property: { namespace: "game", name },
+          value: { type: "json", schemaId, value },
+        }] }, { scope });
+      }
+      const expanded = await tool.handler(request, TOOL_CONTEXT);
+      assert.equal(expanded.status, "completed", expanded.content);
+      const survey = JSON.parse(expanded.content) as CognitiveAnalysisResult;
+      assert.equal(survey.operation, "evaluate");
+      const facilities = survey.result.domainResults?.[0]?.result;
+      assert.equal(facilities?.kind, "environment");
+      assert.deepEqual(facilities.value.structure?.components.map((component) => component.id).sort(),
+        ["obj:aggregate", "obj:depot", "obj:empty-crate", "obj:empty-slots", "obj:fixture", "obj:station"]);
+    }, { cognitiveStates: new Map() });
+  });
+
   it("reports a bounded world scan even when it finds no available stock before the last page", async () => {
     await withCognition(async (layer) => {
       const world = { worldId: WORLD.worldId, generation: WORLD.generation, adapterId: "gridworld" };
-      const observations: WorldObservationInput[] = Array.from({ length: 513 }, (_, index) => ({
+      const observations: Extract<WorldObservationInput, { kind: "assertion" }>[] = Array.from({ length: 513 }, (_, index) => ({
         kind: "assertion", world, observationId: `reading-${index}`,
         subject: { kind: "object", objectId: `station-${index}`, worldId: WORLD.worldId },
         property: { namespace: "game", name: "label" }, origin: "observed", observedAt: 1000, recordedAt: 1000,
         source: { kind: "direct_observation", recordedAt: 1000, sourceId: "gridworld" },
         value: { type: "string", value: "station" }, evidenceRefs: [],
       }));
+      observations.push({
+        ...observations[0]!, observationId: "last-depot",
+        subject: { kind: "object", objectId: "zzz-depot", worldId: WORLD.worldId,
+          locationRef: { providerId: "gridworld", resourceType: "position", resourceId: "site" } },
+        property: { namespace: "game", name: "container.contents" },
+        value: { type: "json", schemaId: "container", value: { items: {} } },
+      });
       for (let start = 0; start < observations.length; start += 128) {
         await layer.worldProvider!.ingest({ world, observations: observations.slice(start, start + 128) }, {
           scope: { type: "agent", agentId: "agent-1" },
@@ -784,6 +1249,12 @@ describe("createCognitionLayer", () => {
       assert.equal(body.status, "partial");
       assert.equal(body.diagnostics.truncated, true);
       assert.ok(body.diagnostics.issues.some((issue) => issue.code === "world_facts_truncated"));
+      const survey = await tool.handler({ operation: "context", moduleIds: ["environment"] }, TOOL_CONTEXT);
+      assert.equal(survey.status, "completed", survey.content);
+      const environment = JSON.parse(survey.content) as CognitiveAnalysisResult;
+      assert.equal(environment.diagnostics.truncated, true);
+      assert.deepEqual(environment.diagnostics.issues.filter((issue) => issue.providerId === "environment")
+        .map((issue) => issue.code).sort(), ["state_not_supplied", "world_facts_truncated"]);
       assert.match(body.result.findings[0]!.summary, /supply.*gap unknown/);
     }, { cognitiveStates: new Map(), maxLiveWorldPages: 8 });
   });
@@ -1633,6 +2104,37 @@ describe("createCognitionLayer", () => {
         }
       }, { async observeSpatialRegion() { return live; } }));
     }
+  });
+
+  it("retains typed facility conditions when a survey contains many integrity alerts", async () => {
+    const material = "laminated-panel-".repeat(5);
+    const cell = { x: 1, y: 0, z: 1, expect: material };
+    const intact = { ...cell, status: "observed", actual: material, empty: false };
+    await withCognition(async (layer) => {
+      const plan = layer.tools.find((tool) => tool.name === "blueprint__plan")!;
+      for (let i = 0; i < 25; i++) {
+        const args = { blueprintId: `panel-${i}`, observed: [intact] };
+        for (const operation of ["define", "complete"]) {
+          const reply = await plan.handler({ ...args, operation, title: "Inspection ".repeat(14), cells: [cell] }, TOOL_CONTEXT);
+          assert.equal(reply.status, "completed", reply.content);
+        }
+      }
+      assert.equal((await layer.patrolCompletedBlueprints({ force: true })).length, 25);
+      const analyze = layer.tools.find((tool) => tool.name === "cognitive__analyze")!;
+      const reply = await analyze.handler({ operation: "evaluate", moduleIds: ["economics", "environment"],
+        subject: { kind: "project", projectId: "inspect" },
+      }, TOOL_CONTEXT);
+      assert.equal(reply.status, "completed", reply.content);
+      assert.ok(Buffer.byteLength(reply.content) <= 32_768);
+      const body = JSON.parse(reply.content) as CognitiveAnalysisResult;
+      assert.equal(body.operation, "evaluate");
+      const domain = body.result.domainResults?.find((entry) => entry.moduleId === "environment")?.result;
+      assert.equal(domain?.kind, "environment");
+      assert.equal(domain.value.operational?.status, "degraded");
+      assert.equal(domain.value.maintenance?.status, "repair-required");
+      assert.ok(Buffer.byteLength(JSON.stringify(domain.value)) <= 3584);
+      assert.ok(body.diagnostics.issues.some((issue) => issue.code === "facility_components_truncated"));
+    }, { useSpatialMemory: false, async observeSpatialRegion() { return [{ ...intact, actual: "empty", empty: true }]; } });
   });
 
   it("patrols completed blueprints and clears factual alerts only after repair or retirement", async () => {
