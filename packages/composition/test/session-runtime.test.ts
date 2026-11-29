@@ -5,11 +5,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   createAdapterModuleValidator,
   type GameAdapterHost,
 } from "@ludens/composition/adapter-module";
+import { createDirectorySpatialBlueprintStore } from "@ludens/composition/blueprint-directory-store";
 import { createContinuationQueue, createQueueNextTool } from "@ludens/composition/continuation";
 import { createLeaseManager } from "@ludens/composition/lease";
 import { createPeerChatCoordinator } from "@ludens/composition/peer-chat";
@@ -54,7 +56,7 @@ import {
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
 } from "@ludens/core/reasoning";
-import type { BlueprintDesignJobRecord, L3SpatialEnvironmentIdentity } from "@ludens/core/extensions";
+import { buildBlueprintMetadata, type BlueprintDesignJobRecord, type L3SpatialEnvironmentIdentity } from "@ludens/core/extensions";
 import {
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
@@ -1763,6 +1765,121 @@ describe("createSessionRuntime", () => {
           }),
         /binding id does not match/
       );
+    });
+  });
+
+  it("patrols on ready observation reads and explosion wakeups without changing the workspace", async () => {
+    await withRuntime(async (input) => {
+      const now = 10_000;
+      const panels = Array.from({ length: 4 }, (_, index) => ({
+        blueprintId: `panel-${index + 1}`,
+        cell: { x: 10 * (index + 1), y: 0, z: 0, expect: "panel" },
+      }));
+      const blueprints = createDirectorySpatialBlueprintStore(
+        join(input.stores.dataDir, "profiles", input.profileId, "cognitive", input.partition, "blueprints")
+      );
+      for (const { blueprintId, cell } of panels) {
+        const cells = [cell];
+        await blueprints.save({
+          blueprintId, title: "Panel", revision: 1, status: "completed", cells,
+          ...buildBlueprintMetadata(cells), updatedAt: 1_000,
+        });
+      }
+      const workspaceStore = createWorkingContextStore({
+        persistence: createInMemoryWorkingContextPersistence(),
+        clock: () => now,
+      });
+      let context = "";
+      const events = new EventEmitter<{ patrolRead: []; wakeupFinished: [] }>();
+      let ready = true;
+      let damaged = false;
+      const reads: number[] = [];
+      input.host.readHealth = () => ({ state: ready ? "ready" : "disconnected", since: now });
+      input.host.observeSpatialRegion = async (bounds) => {
+        const panel = panels.find(({ cell }) => cell.x >= bounds.min.x && cell.x <= bounds.max.x);
+        assert.ok(panel);
+        reads.push(panel.cell.x);
+        events.emit("patrolRead");
+        return [{ ...panel.cell, status: "observed", actual: damaged ? "empty" : "panel", empty: damaged }];
+      };
+      const handle = await createSessionRuntime({
+        ...input,
+        clock: () => now,
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+          },
+        },
+        contextState: { enabled: true, workspace: { store: workspaceStore } },
+        model: {
+          id: "blueprint-observations",
+          async generate(request) {
+            context = request.messages.map(({ content }) => content ?? "").join("\n");
+            return { finishReason: "stop", content: "Observed.", metadata: { providerId: "fake", model: request.model } };
+          },
+        },
+      });
+      const unsubscribe = handle.observer.subscribe((event) => {
+        if (event.kind === "wakeup_run_finished") events.emit("wakeupFinished");
+      });
+      try {
+        await workspaceStore.create({
+          sessionId: handle.sessionId, goal: "Survey the north route", horizon: "stage",
+          checklist: ["Check the north relay", "Record the route"],
+        });
+        const workspace = await workspaceStore.getActive(handle.sessionId);
+        assert.ok(workspace);
+        const readObservations = async () => {
+          const result = await handle.runtime.run({ trigger: { type: "user_input", content: "Check observations." } });
+          assert.equal(result.status, "completed", result.endReason);
+          return context;
+        };
+        const wake = async (type: string) => {
+          const finished = once(events, "wakeupFinished", { signal: AbortSignal.timeout(5_000) });
+          const published = await handle.runtime.publishEvent({
+            signal: {
+              id: `blueprint-test:${type}`, sessionId: handle.sessionId, gameId: "gridworld",
+              source: "gridworld-events", category: "world", type, urgency: "high", handlingHint: "fast_wakeup",
+              summary: type, timestamp: now, payload: {}, evidence: { source: "game_event" },
+            },
+          });
+          assert.equal(published.wakeup?.started, true, type);
+          await finished;
+        };
+
+        ready = false;
+        assert.doesNotMatch(await readObservations(), /\[signal:blueprint:(integrity|active)\]/);
+        assert.deepEqual(reads, [], "disconnected observation read must skip patrol");
+        ready = true;
+        assert.doesNotMatch(await readObservations(), /\[signal:blueprint:(integrity|active)\]/);
+        const initialPatrolDeadline = AbortSignal.timeout(5_000);
+        while (reads.length < 4) await once(events, "patrolRead", { signal: initialPatrolDeadline });
+        assert.deepEqual(reads, [10, 20, 30, 40], "ready observation read must patrol all four blueprints");
+
+        damaged = true;
+        await wake("world.rain");
+        assert.equal(reads.length, 4, "ordinary game events respect the patrol throttle");
+        await wake("world.explosion");
+
+        const patrolDeadline = AbortSignal.timeout(5_000);
+        while (!context.includes("1 more affected blueprints.") && !patrolDeadline.aborted) {
+          await delay(10);
+          await readObservations();
+        }
+        assert.deepEqual(reads, [10, 20, 30, 40, 10, 20, 30, 40], "explosion bypasses the patrol throttle");
+        assert.match(context, /1 more affected blueprints\./);
+        assert.match(context, /\[signal:blueprint:integrity\][^\n]*\nSignal \[observation, spatial_blueprint_integrity\]: Observed structural damage/);
+        assert.match(context, /panel-1 "Panel" reopened. 1\/1 solid cells breached \(0\.0% intact\)\. Missing panel x1 at e\.g\. \(10,0,0\)/);
+        assert.match(context, /panel-3 "Panel" reopened/);
+        assert.doesNotMatch(context, /panel-4 "Panel" reopened/);
+        assert.match(context, /\[signal:blueprint:active\][^\n]*\nSignal \[observation, spatial_blueprint\]: Active spatial blueprints\.\npanel-1 \[in_progress\] 0\/1 matched/);
+        assert.deepEqual(await workspaceStore.getActive(handle.sessionId), workspace);
+      } finally {
+        unsubscribe();
+        await handle.close();
+      }
     });
   });
 

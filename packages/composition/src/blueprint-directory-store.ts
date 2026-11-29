@@ -24,8 +24,8 @@ import {
   buildBlueprintMetadata,
   parseSpatialBlueprintRecord,
   parseSpatialConstructionRoute,
+  withBlueprintProgress,
   type BlueprintFormatCodec,
-  type SpatialBlueprintProgress,
   type SpatialBlueprintRecord,
   type SpatialBlueprintStore,
   type SpatialConstructionRoute,
@@ -63,6 +63,7 @@ interface BlueprintDirectoryIndexEntry {
   readonly revision: number;
   readonly title: string;
   readonly status: NonNullable<SpatialBlueprintRecord["status"]>;
+  readonly statusReason?: string;
   readonly bounds: SpatialBlueprintRecord["bounds"];
   readonly totalCells: number;
   readonly currentPhaseId?: string;
@@ -98,6 +99,7 @@ function indexEntryOf(record: SpatialBlueprintRecord): BlueprintDirectoryIndexEn
     revision: record.revision,
     title: record.title,
     status: record.status ?? "planned",
+    ...(record.statusReason === undefined ? {} : { statusReason: record.statusReason }),
     bounds: record.bounds,
     totalCells: record.cells.length,
     ...(record.progress?.currentPhaseId === undefined
@@ -173,11 +175,9 @@ export function createDirectorySpatialBlueprintStore(
       rawRoute === undefined
         ? undefined
         : parseSpatialConstructionRoute(rawRoute, validKeys, `${blueprintId}.route`);
-    const rawProgress = (await readJsonFile(join(dir, "progress.json"))) as
-      | SpatialBlueprintProgress
-      | undefined;
+    const rawProgress = await readJsonFile(join(dir, "progress.json"));
     const derived = buildBlueprintMetadata(decoded.cells);
-    const record: SpatialBlueprintRecord = parseSpatialBlueprintRecord(
+    return parseSpatialBlueprintRecord(
       {
         blueprintId: meta.blueprintId,
         revision: meta.revision,
@@ -193,11 +193,11 @@ export function createDirectorySpatialBlueprintStore(
         emptyCount: derived.emptyCount,
         countsByExpect: derived.countsByExpect,
         ...(route === undefined ? {} : { route }),
+        ...(rawProgress === undefined ? {} : { progress: rawProgress }),
         updatedAt: meta.updatedAt,
       },
       blueprintId
     );
-    return rawProgress === undefined ? record : { ...record, progress: rawProgress };
   };
 
   const loadAll = async (): Promise<Map<string, SpatialBlueprintRecord>> => {
@@ -296,6 +296,8 @@ export function createDirectorySpatialBlueprintStore(
     }
     if (record.progress !== undefined) {
       await writeJsonAtomic(join(dir, "progress.json"), record.progress);
+    } else {
+      await rm(join(dir, "progress.json"), { force: true });
     }
     const meta: BlueprintDirectoryMeta = {
       version: 1,
@@ -346,14 +348,9 @@ export function createDirectorySpatialBlueprintStore(
       return serializeMutation(async () => {
         const map = await loadAll();
         const existing = map.get(progress.blueprintId);
-        if (existing === undefined) return;
+        if (existing === undefined || existing.revision !== progress.revision) return;
         const dir = blueprintDirFor(progress.blueprintId);
-        const promote = progress.status === "completed" && existing.status !== "completed" && existing.status !== "abandoned";
-        const updated: SpatialBlueprintRecord = {
-          ...existing,
-          progress,
-          ...(promote ? { status: "completed", updatedAt: progress.updatedAt } : {}),
-        };
+        const updated = withBlueprintProgress(existing, progress);
         const meta = await readMeta(progress.blueprintId);
         if (meta === undefined) {
           // The index becomes authoritative after this write. Materialize any
@@ -366,8 +363,10 @@ export function createDirectorySpatialBlueprintStore(
           await writeRecordFiles(updated);
         } else {
           await writeJsonAtomic(join(dir, "progress.json"), progress);
-          if (promote) {
-            await writeJsonAtomic(join(dir, "meta.json"), { ...meta, status: "completed", updatedAt: progress.updatedAt });
+          if (updated.status !== existing.status) {
+            await writeJsonAtomic(join(dir, "meta.json"), {
+              ...meta, status: updated.status, statusReason: updated.statusReason, updatedAt: updated.updatedAt,
+            });
           }
         }
         const nextMap = new Map(map);

@@ -117,6 +117,49 @@ describe("createDirectorySpatialBlueprintStore", () => {
       }, status);
     }
   });
+  it("persists reopened status, evidence and baseline across a directory store restart", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-bp-reopen-"));
+    t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+    const store = createDirectorySpatialBlueprintStore(dir);
+    const building = makeLargeBuilding(2, 2, 2);
+    const { blueprintId } = building;
+    await store.save({ ...building, status: "completed" });
+    const progress = {
+      blueprintId, revision: 1, status: "in_progress", statusReason: "Observed structural damage: 1/8 breached",
+      totalCells: 8, matchedCells: 7, missingCells: 1, misplacedCells: 0, unobservedCells: 0, updatedAt: 2_000,
+      completionBaseline: {
+        completedAt: 1_000,
+        intactSolidKeys: ["0,0,0", "0,0,1", "0,1,0", "0,1,1", "1,0,0", "1,0,1", "1,1,0", "1,1,1"],
+        matchedSolidCount: 8, toleratedWrongMaterialCount: 0, toleratedOccupiedEmptyCount: 0,
+      },
+    } as const;
+    await store.saveProgress!(progress);
+    const expectedLifecycle = { status: "in_progress", statusReason: progress.statusReason, updatedAt: 2_000 };
+    assert.partialDeepStrictEqual(JSON.parse(await readFile(join(dir, blueprintId, "meta.json"), "utf8")), expectedLifecycle);
+    assert.deepEqual(JSON.parse(await readFile(join(dir, blueprintId, "progress.json"), "utf8")), progress);
+    assert.partialDeepStrictEqual(JSON.parse(await readFile(join(dir, "index.json"), "utf8")), {
+      blueprints: [{ blueprintId, ...expectedLifecycle, matchedCells: 7 }],
+    });
+    assert.partialDeepStrictEqual(await createDirectorySpatialBlueprintStore(dir).get(blueprintId), {
+      ...expectedLifecycle, progress,
+    });
+    const { statusReason: _damageReason, ...checkpoint } = progress;
+    await store.saveProgress!({
+      ...checkpoint, status: "completed", matchedCells: 8, missingCells: 0, updatedAt: 3_000,
+    });
+    const restored = await createDirectorySpatialBlueprintStore(dir).get(blueprintId);
+    assert.partialDeepStrictEqual(restored, {
+      status: "completed", updatedAt: 3_000, progress: { status: "completed", matchedCells: 8 },
+    });
+    assert.equal(restored?.statusReason, undefined);
+    assert.equal(JSON.parse(await readFile(join(dir, blueprintId, "meta.json"), "utf8")).statusReason, undefined);
+
+    await writeFile(join(dir, blueprintId, "progress.json"), JSON.stringify({
+      ...progress, completionBaseline: { ...progress.completionBaseline, intactSolidKeys: [false] },
+    }));
+    await assert.rejects(createDirectorySpatialBlueprintStore(dir).list(), /completionBaseline/);
+  });
+
   it("persists large 16x16x4 (1,024-cell) blueprints across meta, schematic, route, progress, and index files", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ludens-bp-dir-"));
     try {

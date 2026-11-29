@@ -2492,6 +2492,9 @@ export async function createSessionRuntime(
     // caches (emits 0 signals when healthy).
     runObservations: {
       read: (): readonly ContextSignal[] => {
+        if (input.host.readHealth().state === "ready") {
+          void cognition.patrolCompletedBlueprints().catch(() => undefined);
+        }
         const out: ContextSignal[] =
           readRunObservations === undefined
             ? []
@@ -2566,7 +2569,9 @@ export async function createSessionRuntime(
           });
         }
         const activeBlueprints = cognition.readActiveBlueprints();
-        const blueprintTail = formatActiveBlueprintsTail(activeBlueprints);
+        const integrityAlerts = cognition.readBlueprintIntegrityAlerts();
+        const blueprintTail = formatActiveBlueprintsTail(activeBlueprints,
+          integrityAlerts.length === 0 ? undefined : new Set(integrityAlerts.map(({ blueprintId }) => blueprintId)));
         if (blueprintTail !== undefined) {
           const latestUpdatedAt = activeBlueprints.reduce(
             (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
@@ -2578,6 +2583,23 @@ export async function createSessionRuntime(
             summary: blueprintTail,
             source: "spatial_blueprint",
             createdAt: latestUpdatedAt || clock(),
+          });
+        }
+        if (integrityAlerts.length > 0) {
+          const lines = integrityAlerts.slice(0, 3).map((alert) => {
+            const missing = Object.entries(alert.missingByMaterial).slice(0, 3)
+              .map(([material, count]) => `${material} x${count}`).join(", ");
+            const sample = alert.sampleCoords.slice(0, 3).map(({ x, y, z }) => `(${x},${y},${z})`).join(", ");
+            return `${alert.blueprintId} ${JSON.stringify(alert.title)} reopened. ` +
+              `${alert.breachedSolidCount}/${alert.baselineSolidCount} solid cells breached (${(alert.integrityRatio * 100).toFixed(1)}% intact). Missing ${missing} at e.g. ${sample}.`;
+          });
+          if (integrityAlerts.length > lines.length) lines.push(`${integrityAlerts.length - lines.length} more affected blueprints.`);
+          out.push({
+            id: "blueprint:integrity",
+            kind: "observation",
+            summary: `Observed structural damage. ${lines.join("\n")} You can repair with next_batch or retire with abandon.`,
+            source: "spatial_blueprint_integrity",
+            createdAt: Math.max(...integrityAlerts.map(({ detectedAt }) => detectedAt)),
           });
         }
         const designJobs = cognition.readBlueprintDesignJobs();
@@ -2766,6 +2788,9 @@ export async function createSessionRuntime(
       },
       onWakeupRunAccepted: (observation) => {
         activeWakeupSignals = { runId: observation.runId };
+        const { trigger } = observation;
+        const force = trigger.type === "game_event" && trigger.event.toLowerCase().includes("explosion");
+        void cognition.patrolCompletedBlueprints({ force }).catch(() => undefined);
         beginRunHandoffTrace(observation.runId, observation.trigger);
         observer.push({
           kind: "wakeup_run_accepted",
