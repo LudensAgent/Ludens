@@ -5,6 +5,7 @@ import type { WorkingContext } from "@ludens/core/context-state";
 import {
   computeOnlineElapsedMs,
   createGoalProgressTracker,
+  extractObservedExecutionActions,
 } from "@ludens/composition/goal-progress";
 
 function workspace(overrides: Partial<WorkingContext> = {}): WorkingContext {
@@ -630,5 +631,103 @@ describe("createGoalProgressTracker", () => {
     assert.equal(snap?.blockedCount, 1);
     assert.equal(tracker.consumeEscalation(), false);
     assert.equal(tracker.signal(6_000), undefined);
+  });
+
+  it("tracks method revisions and top repeated actions since last progress and resets on checklist completion", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "session-method-effort" });
+    const baseWs = workspace({
+      currentMethod: "try path A",
+      currentMethodRevision: 1,
+      checklist: [
+        { id: "chk_1", text: "Collect resource", status: "active", updatedAt: 1_000 },
+        { id: "chk_2", text: "Craft gear", status: "pending", updatedAt: 1_000 },
+      ],
+    });
+    tracker.recordRun({ workspace: baseWs, hasToolCalls: true, at: 2_000 });
+    tracker.recordAction("move.explore_toward");
+    tracker.recordAction("move.explore_toward");
+    tracker.recordAction("world.inspect_box");
+    tracker.recordAction("move.explore_toward");
+    tracker.recordAction("entity.observe");
+    tracker.recordAction("chat.send");
+    tracker.recordAction("   ");
+
+    tracker.recordRun({
+      workspace: { ...baseWs, revision: 2, currentMethod: "try path B", currentMethodRevision: 2 },
+      hasToolCalls: true,
+      at: 3_000,
+    });
+    tracker.recordRun({
+      workspace: { ...baseWs, revision: 3, currentMethod: "try path C", currentMethodRevision: 3 },
+      hasToolCalls: true,
+      at: 4_000,
+    });
+
+    const facts = tracker.runtimeFacts(4_000);
+    assert.equal(facts?.methodRevisionsSinceProgress, 2);
+    assert.deepEqual(facts?.recentActionCounts, [
+      { action: "move.explore_toward", count: 3 },
+      { action: "chat.send", count: 1 },
+      { action: "entity.observe", count: 1 },
+    ]);
+
+    // Completing a checklist item resets both counters.
+    tracker.recordRun({
+      workspace: {
+        ...baseWs,
+        revision: 4,
+        lastProgressAt: 5_000,
+        checklist: [
+          { id: "chk_1", text: "Collect resource", status: "done", updatedAt: 5_000 },
+          { id: "chk_2", text: "Craft gear", status: "active", updatedAt: 5_000 },
+        ],
+      },
+      hasToolCalls: true,
+      at: 5_000,
+    });
+    const afterProgress = tracker.runtimeFacts(5_000);
+    assert.equal(afterProgress?.methodRevisionsSinceProgress, undefined);
+    assert.equal(afterProgress?.recentActionCounts, undefined);
+
+    // Action tracking bounds unique keys at 64.
+    for (let i = 0; i < 70; i += 1) {
+      tracker.recordAction(`skill_${String(i).padStart(2, "0")}`);
+    }
+    tracker.recordAction("skill_69");
+    assert.deepEqual(tracker.runtimeFacts(5_000)?.recentActionCounts, [
+      { action: "skill_00", count: 1 },
+      { action: "skill_01", count: 1 },
+      { action: "skill_02", count: 1 },
+    ]);
+  });
+
+  it("extractObservedExecutionActions never attributes unexecuted planned sequence steps on failure or cancellation", () => {
+    const single = {
+      root: { namespace: "minecraft.java", skillId: "move.explore_toward" },
+      nodes: [{ ref: { namespace: "minecraft.java", skillId: "move.explore_toward" } }],
+    };
+    const sequence = {
+      root: { namespace: "ludens.sequence", skillId: "seq-1" },
+      nodes: [
+        { ref: { namespace: "ludens.sequence", skillId: "seq-1" } },
+        { ref: { namespace: "minecraft.java", skillId: "move.travel_to" } },
+        { ref: { namespace: "minecraft.java", skillId: "block.excavate" } },
+      ],
+    };
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly desc: typeof single;
+      readonly status: "completed" | "failed" | "cancelled";
+      readonly expected: readonly string[];
+    }> = [
+      { label: "completed single skill", desc: single, status: "completed", expected: ["move.explore_toward"] },
+      { label: "failed single skill", desc: single, status: "failed", expected: ["move.explore_toward"] },
+      { label: "completed sequence records executed steps", desc: sequence, status: "completed", expected: ["move.travel_to", "block.excavate"] },
+      { label: "failed sequence does not attribute unexecuted planned steps", desc: sequence, status: "failed", expected: ["skill__sequence"] },
+      { label: "cancelled sequence does not attribute unexecuted planned steps", desc: sequence, status: "cancelled", expected: ["skill__sequence"] },
+    ];
+    for (const c of cases) {
+      assert.deepEqual(extractObservedExecutionActions(c.desc, c.status), c.expected, c.label);
+    }
   });
 });

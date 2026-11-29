@@ -114,6 +114,7 @@ import {
 } from "@ludens/composition/access-policy";
 import {
   createGoalProgressTracker,
+  extractObservedExecutionActions,
   type GoalProgressTracker,
   type OfflineTimeInterval,
 } from "@ludens/composition/goal-progress";
@@ -2356,6 +2357,12 @@ export function createSessionService(
             : payload.type === "failed"
               ? "failed"
               : "cancelled";
+        for (const action of extractObservedExecutionActions(
+          material.description,
+          status
+        )) {
+          goalProgress.recordAction(action);
+        }
         await learning.hub.observe(record.sessionKey, {
           source: "execution",
           at: clock(),
