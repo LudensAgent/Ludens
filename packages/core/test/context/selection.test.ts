@@ -127,6 +127,27 @@ test("message grouping keeps each tool-call group complete", () => {
   assert.equal(groups[0].complete, true);
 });
 
+test("history groups budget reasoning relative to the latest real user message", () => {
+  const prior = assistant("msg_prior", { reasoningContent: "abcdabcd" });
+  const active = assistant("msg_active", { reasoningContent: "abcd" });
+  const synthetic = user("msg_synthetic", {
+    metadata: { synthetic: true, source: "context" },
+  });
+  const real = user("msg_real");
+  for (const { name, messages, tokens } of [
+    { name: "real user between turns", messages: [prior, real, active, synthetic], tokens: [1, 2, 2, 2] },
+    { name: "synthetic context alone", messages: [prior, synthetic, active], tokens: [3, 2, 2] },
+  ]) {
+    const groups = groupMessages({
+      estimator,
+      entries: messages.map((message, index) => at(message, index + 1)),
+    });
+    assert.deepEqual(groups.map((group) => group.tokenCount), tokens, name);
+    assert.deepEqual(groups.flatMap((group) => group.messages), messages, name);
+  }
+  assert.equal(estimator.estimateMessage(prior), 3);
+});
+
 test("an unresolved tool-call group is incomplete, never complete history", () => {
   const interrupted = groupMessages({
     estimator,

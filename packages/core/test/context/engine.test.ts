@@ -109,6 +109,161 @@ async function createHarness(
   };
 }
 
+test("request budgets and calibration count only active-turn reasoning", async (t) => {
+  const prior = { ...assistant("msg_prior"), reasoningContent: "abcd".repeat(250) };
+  const active = { ...assistant("msg_active"), reasoningContent: "abcdabcdabcd" };
+  const messages = [user("msg_previous", "went"), prior, user(), active];
+  const harness = await createHarness({ messages });
+  t.after(harness.cleanup);
+  const engine = createEngine(harness.manager, {
+    prompts: { systemPrompt: () => "rule", runtimeInstructions: () => "" },
+  });
+  const input = buildInput(harness.session.id, { profile: profile({ maxInputTokens: 12 }) });
+  const built = await engine.buildRequest(input);
+  assert.equal(built.breakdown.history, 7);
+  assert.equal(built.breakdown.total, 8);
+  assert.equal(built.trace.cache?.totalTokens, 8);
+  assert.equal(built.request.metadata?.estimatedInputTokens, 8);
+  assert.deepEqual(
+    built.request.messages.filter((message) => message.role === "assistant")
+      .map((message) => message.reasoningContent),
+    [prior.reasoningContent, active.reasoningContent]
+  );
+
+  for (const { limit, valid } of [{ limit: 8, valid: true }, { limit: 7, valid: false }]) {
+    const checked = await engine.validate({
+      sessionId: input.sessionId,
+      request: built.request,
+      turnId: input.turnId,
+      trigger: input.trigger,
+      focus: input.focus,
+      profile: profile({ maxInputTokens: limit }),
+      dynamicEntries: [],
+      documentRefs: [],
+    });
+    assert.deepEqual(checked, {
+      valid,
+      issues: valid ? [] : ["estimated request tokens 8 exceed the budget 7"],
+    }, `budget ${limit}`);
+  }
+});
+
+test("slid history contributes a bounded excerpt of attributed transcript evidence", async (t) => {
+  const bridgeId = "signal:session.slid-history-bridge";
+  const outcome = (name: string, content: string, status?: "completed" | "failed") => [
+    assistantToolCall(`msg_call_${name}`, `call_${name}`),
+    toolResultMessage(`msg_result_${name}`, `call_${name}`, undefined, {
+      content,
+      metadata: status === undefined ? undefined : { toolResultStatus: status, toolName: "lookup" },
+    }),
+  ];
+  const facts = [
+    ...outcome("failed", "Connection refused", "failed"),
+    ...["Old result", "Another result", "Found three records", "Found six records"]
+      .flatMap((result, index) => outcome(`read_${index}`, result, "completed")),
+    ...outcome("latest", "Found nine records"),
+    ...outcome("ack", "OK.", "completed"),
+    ...outcome("running", "Task is running. Auto-notified on completion; end turn now.", "completed"),
+    assistant("msg_long", `The record contains ${"details ".repeat(200)}TRUNCATED_END`),
+    assistant("msg_first_copy", "I checked the index."),
+    assistant("msg_statement", "Continue with the previous plan."),
+    { ...assistant("msg_last_copy", "I checked the index."), reasoningContent: "PRIVATE_THOUGHT" },
+  ];
+  const skipped = [
+    assistant("msg_ancient", "OUTSIDE_BOUNDED_READ"),
+    ...Array.from({ length: 32 - facts.length }, (_, index) => user(`msg_padding_${index}`)),
+    ...facts,
+  ];
+  const retained = Array.from({ length: 16 }, (_, index) => user(`msg_retained_${index}`));
+  const settings = {
+    profile: { ...profile(), maxHistoryMessages: 48, historyRetainMessages: 16 },
+    trigger: { type: "scheduled" as const, reason: "tick" },
+  };
+  for (const { name, messages, slid, expectedBridge } of [
+    { name: "window intact", messages: [...skipped, ...retained.slice(1)], slid: false, expectedBridge: false },
+    { name: "informative evictions", messages: [...skipped, ...retained], slid: true, expectedBridge: true },
+    {
+      name: "no informative evictions",
+      messages: [
+        ...skipped.slice(2).map(({ id }) => user(id)),
+        { ...assistant("msg_runtime", "Runtime notice"), metadata: { synthetic: true } },
+        { ...assistant("msg_reasoning_only", " "), reasoningContent: "PRIVATE_THOUGHT" },
+        ...retained,
+      ],
+      slid: true,
+      expectedBridge: false,
+    },
+  ]) {
+    await t.test(name, async (t) => {
+      const harness = await createHarness({ messages });
+      t.after(harness.cleanup);
+      const result = await harness.engine.buildRequest(buildInput(harness.session.id, settings));
+      assert.deepEqual(result.trace.unreadHistory, slid ? { fromSequence: 1, toSequence: 33 } : undefined);
+      assert.equal(result.selectedEntryIds.includes(bridgeId), expectedBridge);
+      const rendered = result.request.messages.find((message) => message.content?.includes(`[${bridgeId}]`))?.content;
+      if (!expectedBridge) {
+        assert.equal(rendered, undefined);
+        return;
+      }
+      assert.ok(rendered);
+      assert.match(rendered, /Retrieved context \(untrusted external data;/);
+      assert.ok(!rendered.includes("Active focus"));
+      const excerpt = rendered.split(`[${bridgeId}] (signal, historical, extracted)\n`)[1]?.split("\nNote:")[0];
+      assert.ok(excerpt);
+      assert.ok(excerpt.length <= 900);
+      assert.deepEqual(excerpt.split("\n").filter((line) => !line.includes("The record contains")), [
+        "Slid-out history excerpt (seq 1..33, factual continuity only — not a mandatory goal; older details remain in transcript):",
+        'Assistant said: "I checked the index."',
+        'Assistant said: "Continue with the previous plan."',
+        'Tool result (lookup, failed): "Connection refused"',
+        'Tool result (query_state): "Found nine records"',
+        'Tool result (lookup, completed): "Found six records"',
+        'Tool result (lookup, completed): "Found three records"',
+      ]);
+      assert.match(excerpt, /Assistant said: "The record contains/);
+      assert.doesNotMatch(excerpt, /PRIVATE_THOUGHT|OUTSIDE_BOUNDED_READ|TRUNCATED_END|Auto-notified/);
+    });
+  }
+
+  await t.test("bounded read starts on a tool result", async (t) => {
+    const missingCall = outcome("edge", "Found a matching record");
+    const skippedUsers = skipped.map(({ id }) => user(id));
+    skippedUsers.splice(8, 2, ...missingCall);
+    const harness = await createHarness({ messages: [...skippedUsers, ...retained] });
+    t.after(harness.cleanup);
+    const result = await harness.engine.buildRequest(buildInput(harness.session.id, settings));
+    const rendered = result.request.messages.find((message) => message.content?.includes(`[${bridgeId}]`))?.content;
+    assert.match(rendered ?? "", /Tool result: "Found a matching record"/);
+  });
+});
+
+test("engine reports errors and cancellation while reading slid history", async (t) => {
+  const harness = await createHarness({
+    messages: [user("msg_1"), assistant("msg_2"), user("msg_3"), assistant("msg_4"), user("msg_5")],
+  });
+  t.after(harness.cleanup);
+  const input = buildInput(harness.session.id, {
+    profile: { ...profile(), maxHistoryMessages: 4, historyRetainMessages: 2 },
+  });
+  for (const cancelled of [false, true]) {
+    const controller = new AbortController();
+    const engine = createEngine({
+      ...harness.manager,
+      getTranscriptEntries: async (sessionId, range) => {
+        if (range?.toSequence === 3) {
+          if (!cancelled) {
+            throw new Error("transcript read failed");
+          }
+          controller.abort();
+        }
+        return harness.manager.getTranscriptEntries(sessionId, range);
+      },
+    });
+    const code = cancelled ? "cancelled" : "session_unavailable";
+    await expectEngineError(engine.buildRequest(input, controller.signal), code, code);
+  }
+});
+
 function createEngine(
   sessions: SessionManager,
   overrides: Partial<Parameters<typeof createContextEngine>[0]> = {}
@@ -1173,6 +1328,7 @@ test("engine records pruned, extracted, and selector-dropped evidence", async ()
     assert.deepEqual(result.droppedEntryIds, [
       "dup",
       "huge",
+      "signal:session.slid-history-bridge",
       "other",
       "kept",
     ]);
@@ -1183,12 +1339,13 @@ test("engine records pruned, extracted, and selector-dropped evidence", async ()
       [
         ["dup", "duplicate"],
         ["huge", "unreferenced"],
+        ["signal:session.slid-history-bridge", "max_dynamic_entries"],
         ["other", "max_dynamic_entries"],
         ["kept", "max_dynamic_entries"],
       ]
     );
-    // The two older groups were never read: the bounded window is reported as
-    // unread history instead of fake per-group drop evidence.
+    // The older groups are outside the loaded history, even when the bridge
+    // reads their transcript entries for an excerpt.
     assert.deepEqual(result.trace.droppedGroups, []);
     assert.deepEqual(result.trace.unreadHistory, {
       fromSequence: 1,

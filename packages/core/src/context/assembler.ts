@@ -19,6 +19,7 @@ import {
   resolveActiveThinkingGuidance,
   THINKING_GUIDANCE_HEADER,
 } from "@ludens/core/context/guidance.ts";
+import { messagesForContextSizing } from "@ludens/core/context/message-sizing.ts";
 import { createTokenBreakdown } from "@ludens/core/context/tracker.ts";
 import type {
   ContextAssemblyRequest,
@@ -533,8 +534,8 @@ export function assembleContext(
     runtimeMessage === undefined
       ? 0
       : input.estimator.estimateMessage(runtimeMessage);
-  const historyMessageTokens = input.history.map((message) =>
-    input.estimator.estimateMessage(message)
+  const historyMessageTokens = messagesForContextSizing(input.history).map(
+    (message) => input.estimator.estimateMessage(message)
   );
   const historyTokens = historyMessageTokens.reduce((total, tokens) => total + tokens, 0);
   const toolsTotalTokens = toolTokens.reduce(

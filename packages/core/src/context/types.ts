@@ -156,6 +156,7 @@ export interface StateSnapshotDeclaration {
 
 export type ContextEntryType =
   | "observation"
+  | "signal"
   | "tool_result"
   | "skill"
   | "knowledge"
