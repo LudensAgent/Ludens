@@ -67,13 +67,24 @@ async function readStoredRecords(
     }
     throw error;
   }
+  const files = names.sort().filter((name) => name.endsWith(".json"));
   const stored: StoredRecord[] = [];
-  for (const name of names.sort()) {
-    if (!name.endsWith(".json")) {
-      continue;
+  const batchSize = 32;
+  for (let offset = 0; offset < files.length; offset += batchSize) {
+    const batch = files.slice(offset, offset + batchSize);
+    const results = await Promise.allSettled(
+      batch.map(async (name) => {
+        const path = join(directory, name);
+        return { path, record: await readRecord(path) };
+      })
+    );
+
+    for (const result of results) {
+      if (result.status === "rejected") {
+        throw result.reason;
+      }
+      stored.push(result.value);
     }
-    const path = join(directory, name);
-    stored.push({ path, record: await readRecord(path) });
   }
   return stored;
 }

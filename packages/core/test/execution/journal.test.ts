@@ -726,6 +726,47 @@ test("file journal reports unreadable or unwritable records", async () => {
   }
 });
 
+test("file journal recovers many pending records in order and rejects corrupt records", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-execution-"));
+  try {
+    const journal = createFileExecutionJournal({ dataDir });
+    const executionIds = Array.from({ length: 80 }, (_, index) =>
+      `exec_${String(index).padStart(2, "0")}`
+    );
+    for (const executionId of [...executionIds].reverse()) {
+      await journal.reserve(
+        control({
+          executionId,
+          origin: origin({ toolCallId: executionId }),
+          idempotencyKey: executionId,
+        })
+      );
+    }
+
+    const reopened = createFileExecutionJournal({ dataDir });
+    const pending = await reopened.listPending({ limit: 100 });
+    assert.deepEqual(
+      pending.records.map((record) => record.executionId),
+      executionIds
+    );
+
+    const corruptFile = "exec_40.json";
+    await writeFile(join(dataDir, corruptFile), "{not-json", "utf8");
+    const corruptJournal = createFileExecutionJournal({ dataDir });
+    await assert.rejects(
+      corruptJournal.listPending({ limit: 100 }),
+      {
+        name: "ExecutionError",
+        code: "journal_write_failed",
+        message: `journal record ${corruptFile} is unreadable`,
+        details: { file: corruptFile },
+      }
+    );
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("registry is a rebuildable index over the journal", async () => {
   const journal = createInMemoryExecutionJournal();
   await journal.reserve(

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
@@ -283,6 +284,39 @@ test("the file store rejects invalid input and corrupt records", async () => {
     await rm(recordPath);
     await mkdir(recordPath);
     await assert.rejects(store.find("ses_1:record"));
+  });
+});
+
+test("the file store lists many records in filename order and rejects corrupt records", async () => {
+  await withStore(async (store, dataDir) => {
+    const recordsByFile = new Map<string, WakeupDeliveryRecord>();
+    for (let index = 0; index < 80; index++) {
+      const deliveryKey = `ses_1:record_${index}`;
+      const record = deliveryRecord(deliveryKey, "ses_1");
+      await store.save(deliveryKey, record);
+      const hash = createHash("sha256")
+        .update(deliveryKey)
+        .digest("hex");
+      recordsByFile.set(`${hash}.json`, record);
+    }
+    const names = [...recordsByFile.keys()].sort();
+    const reopened = createFileWakeupDeliveryStore({ dataDir });
+    assert.ok(reopened.list);
+    assert.deepEqual(
+      await reopened.list("ses_1"),
+      names.map((name) => recordsByFile.get(name))
+    );
+
+    await writeFile(
+      join(dataDir, "wakeup-delivery", names[40]),
+      "{not-json",
+      "utf8"
+    );
+    await assert.rejects(reopened.list("ses_1"), {
+      name: "EventError",
+      code: "invalid_input",
+      message: "wakeup delivery record is corrupt",
+    });
   });
 });
 
