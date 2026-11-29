@@ -30,6 +30,10 @@ import type {
   MemoryProvider,
 } from "@ludens/cognitive-resources/memory";
 import {
+  analyzeProjectEconomy,
+  analyzeResourceEconomy,
+  analyzeStockGap,
+  compareEconomicCandidates,
   createCognitiveAssetProvider,
   createCognitiveLearningService,
   createEconomicCognitionModule,
@@ -37,8 +41,11 @@ import {
   createJsonFileCognitiveAssetStorage,
   createProject,
   createStockPolicy,
+  currentStockPolicyRevision,
+  DEFAULT_COGNITIVE_BUDGET,
   openCognitiveAssetStore,
   type CognitiveAssetStore,
+  type CognitiveModule,
   type EconomicCognitionState,
   type EnvironmentCognitionState,
   type FacilityComponent,
@@ -46,6 +53,7 @@ import {
   type ResourceAssetSnapshot,
   type ResourceAmountSource,
 } from "@ludens/cognitive-resources/cognition";
+import { resourceKey } from "@ludens/cognitive-resources/cognition/record-validation";
 import {
   createSpatialCognitionProvider,
   createSpatialFactsBridge,
@@ -712,14 +720,7 @@ export async function createCognitionLayer(
           readState: () => state as AffectCognitionState | undefined,
         })] as const,
       ]),
-      [
-        "economics",
-        (state: unknown) =>
-          createEconomicCognitionModule({
-            readState: () =>
-              state as EconomicCognitionState | undefined,
-          }),
-      ],
+      ["economics", (state: unknown) => economicModuleForRequest(state as RequestEconomicState | undefined)],
       [
         "environment",
         (state: unknown) =>
@@ -732,10 +733,16 @@ export async function createCognitionLayer(
     resolveInputs: async (request) => {
       const { moduleIds, signal } = request;
       const selected = new Map<string, unknown>();
-      const retrievedRefs: ResourceRef[] = [];
+      let holdingRefs: readonly ResourceRef[] = [];
+      let priorityRefs: readonly ResourceRef[] = [];
+      let facilityRefs: readonly ResourceRef[] = [];
       let truncatedEconomics = false;
+      let candidateDetailsTruncated = false;
+      let candidateComparisonOmitted = false;
       let holdingReferencesTruncated = false;
+      let holdingSnapshotsTruncated: { total: number; kept: number } | undefined;
       let truncatedEnvironment = false;
+      let componentsTruncated = false;
       for (const moduleId of moduleIds) {
         if (moduleId === "affect" && options.readAffectState) {
           selected.set(moduleId, options.readAffectState());
@@ -760,7 +767,7 @@ export async function createCognitionLayer(
           holdingReferencesTruncated = liveEconomics.referencesTruncated;
           if (liveEconomics.state.snapshots.length > 0) {
             selected.set(moduleId, liveEconomics.state);
-            retrievedRefs.push(...liveEconomics.retrievedRefs);
+            holdingRefs = liveEconomics.retrievedRefs;
           }
         } else if (moduleId === "environment") {
           const liveEnvironment = await deriveLiveEnvironmentState(
@@ -776,11 +783,12 @@ export async function createCognitionLayer(
             signal,
             options.maxLiveWorldPages
           );
-          if (liveEnvironment !== undefined) {
+          facilityRefs = liveEnvironment.retrievedRefs;
+          truncatedEnvironment = liveEnvironment.truncated;
+          componentsTruncated = liveEnvironment.componentsTruncated;
+          if (liveEnvironment.state !== undefined) {
             const supplied = states.get(moduleId) as EnvironmentCognitionState | undefined;
             selected.set(moduleId, { ...supplied, ...liveEnvironment.state });
-            retrievedRefs.push(...liveEnvironment.retrievedRefs);
-            truncatedEnvironment = liveEnvironment.truncated;
           }
         }
       }
@@ -789,14 +797,38 @@ export async function createCognitionLayer(
         const needs = request.stockTargets === undefined && base?.project === undefined
           ? await options.readActiveWorkspaceNeeds?.()
           : undefined;
-        if (request.stockTargets !== undefined || request.candidates !== undefined || needs?.length) {
-          selected.set("economics", economicStateForRequest(
+        if (base !== undefined || request.stockTargets !== undefined || request.candidates !== undefined || needs?.length) {
+          const resolved = economicStateForRequest(
             base ?? { snapshots: [] }, request, needs, worldProvider?.identity.providerId, options.scope, clock(),
-          ));
+            holdingRefs.length > 0,
+          );
+          const { state, requestedEvidence, referencesTruncated } = resolved;
+          candidateDetailsTruncated = resolved.candidateDetailsTruncated;
+          candidateComparisonOmitted = resolved.candidateComparisonOmitted;
+          selected.set("economics", state);
+          holdingReferencesTruncated ||= referencesTruncated;
+          if (holdingRefs.length > 0) priorityRefs = requestedEvidence.map((ref) => ref.source);
+          if (base !== undefined && base.snapshots.length > state.snapshots.length) {
+            holdingSnapshotsTruncated = { total: base.snapshots.length, kept: state.snapshots.length };
+          }
         }
       }
+      // All live refs belong to this call's World provider and current-state projection.
+      const trace = new Map<string, ResourceRef>();
+      let traceBytes = 2;
+      for (const ref of [...priorityRefs, ...facilityRefs, ...holdingRefs]) {
+        if (trace.size === MAX_LIVE_TRACE_REFS) break;
+        if (trace.has(ref.resourceId)) continue;
+        const size = serializedBytes(ref) + 1;
+        if (traceBytes + size > MAX_LIVE_TRACE_BYTES) continue;
+        trace.set(ref.resourceId, ref);
+        traceBytes += size;
+      }
+      holdingReferencesTruncated ||= [...priorityRefs, ...holdingRefs].some((ref) => !trace.has(ref.resourceId));
+      componentsTruncated ||= facilityRefs.some((ref) => !trace.has(ref.resourceId));
       const missing = moduleIds.filter((id) => !selected.has(id));
-      const anyTruncated = truncatedEconomics || truncatedEnvironment || holdingReferencesTruncated;
+      const anyTruncated = candidateDetailsTruncated || truncatedEconomics || truncatedEnvironment || holdingReferencesTruncated ||
+        holdingSnapshotsTruncated !== undefined || componentsTruncated;
       const issues = [
         ...missing.map((moduleId) => ({
           providerId: moduleId,
@@ -815,9 +847,25 @@ export async function createCognitionLayer(
               },
             ]
           : []),
+        ...(candidateDetailsTruncated ? [{
+          providerId: "economics", code: "candidate_details_truncated", retryable: false,
+          message: "Candidate detail lists exceeded the response budget cap; showing bounded summaries.",
+        }] : []),
+        ...(candidateComparisonOmitted ? [{
+          providerId: "economics", code: "candidate_comparison_omitted", retryable: false,
+          message: "The comparison exceeded the response budget even after compacting text. Request fewer candidates or resources.",
+        }] : []),
         ...(holdingReferencesTruncated ? [{
           providerId: "economics", code: "holding_references_truncated", retryable: false,
           message: "Quantities include every recognized holding in the facts read. The analysis shows a bounded sample of their references.",
+        }] : []),
+        ...(holdingSnapshotsTruncated === undefined ? [] : [{
+          providerId: "economics", code: "holding_snapshots_truncated", retryable: false,
+          message: `Recognized ${holdingSnapshotsTruncated.total} resource holdings; itemized output is bounded to ${holdingSnapshotsTruncated.kept} priority holdings (pass stockTargets to inspect specific resources).`,
+        }]),
+        ...(componentsTruncated ? [{
+          providerId: "environment", code: "facility_components_truncated", retryable: false,
+          message: "Observed facility components or references exceeded the response budget cap; showing a bounded sample.",
         }] : []),
         ...(truncatedEnvironment
           ? [
@@ -841,12 +889,26 @@ export async function createCognitionLayer(
               notQueriedProviderIds: missing,
               issues,
             };
-      return { states: selected, retrievedRefs, diagnostics };
+      return { states: selected, retrievedRefs: [...trace.values()], diagnostics };
     },
     clock,
   });
   const cognitiveTools = createCognitiveTools({
-    port: analysisPort,
+    port: {
+      scope: analysisPort.scope,
+      async analyze(request) {
+        const analysis = await analysisPort.analyze(request);
+        // The port exposes input-resolution diagnostics separately from module diagnostics.
+        if (analysis.operation !== "evaluate") return analysis;
+        const sampled = analysis.result.diagnostics.issues.filter((issue) => issue.providerId === "economics" &&
+          ["holding_snapshots_truncated", "candidate_details_truncated", "candidate_comparison_omitted"].includes(issue.code));
+        if (!sampled.length) return analysis;
+        return { ...analysis, diagnostics: {
+          ...analysis.diagnostics, completeness: "partial", truncated: true,
+          issues: [...analysis.diagnostics.issues.filter((issue) => !sampled.some((entry) => entry.code === issue.code)), ...sampled],
+        } };
+      },
+    },
     ...sessionBinding,
   });
   const cognitiveDir = join(
@@ -1324,21 +1386,157 @@ const RESOURCE_COLLECTION_KEYS = new Set([
   "holdings",
 ]);
 
+function resourceAlias(resourceId: string) {
+  return resourceId.slice(resourceId.lastIndexOf(":") + 1).trim().toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+function resolveSnapshotResource(snapshots: readonly ResourceAssetSnapshot[], rawResourceId: string, fallbackProviderId?: string): ResourceRef {
+  const id = rawResourceId.trim();
+  const exact = snapshots.find((entry) => entry.resource.resourceId === id);
+  if (exact !== undefined) return exact.resource;
+  const alias = resourceAlias(rawResourceId);
+  const matches = snapshots.filter((entry) => resourceAlias(entry.resource.resourceId) === alias);
+  return matches.length === 1 ? matches[0]!.resource : {
+    providerId: fallbackProviderId ?? "cognitive:request", resourceType: "world.resource", resourceId: rawResourceId,
+  };
+}
+
+function serializedBytes(value: unknown) {
+  return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+/** Keep quantity-specific observations and a primary observation per origin for requested assessments. */
+function compactHolding(snapshot: ResourceAssetSnapshot, requested: boolean): ResourceAssetSnapshot {
+  const primary = (evidence: readonly EvidenceRef[]) => requested
+    ? evidence.filter((ref, i) => evidence.findIndex((other) => other.relation === ref.relation) === i)
+    : evidence.slice(0, 1);
+  const { observed, accessible, estimated, sourceRefs, ...rest } = snapshot;
+  const carried = accessible?.evidence ?? [];
+  const carriedIds = new Set(carried.map((ref) => ref.id));
+  const storage = observed?.evidence.filter((ref) => !carriedIds.has(ref.id)) ?? [];
+  const carriedEvidence = primary(carried);
+  return {
+    ...rest,
+    evidence: requested ? primary(rest.evidence) : [],
+    ...(observed === undefined ? {} : { observed: { ...observed, evidence: [...carriedEvidence, ...primary(storage)] } }),
+    ...(accessible === undefined ? {} : { accessible: { ...accessible, evidence: carriedEvidence } }),
+    ...(estimated === undefined ? {} : { estimated: { ...estimated, evidence: primary(estimated.evidence) } }),
+  };
+}
+
+const MAX_CANDIDATE_COMPARISON_BYTES = 5 * 1024;
+
+function boundCandidateComparison(originalCandidates: NonNullable<EconomicCognitionState["candidates"]>, comparisonBudget: number) {
+  const full = compareEconomicCandidates(originalCandidates);
+  if (serializedBytes(full) <= comparisonBudget) return { candidates: originalCandidates, comparison: full };
+  for (const [items, chars] of [[4, 72], [2, 36], [1, 18], [0, 12]] as const) {
+    const shorten = (text: string) => Array.from(text.trim()).slice(0, chars).join("");
+    const list = (entries: readonly string[]) => entries.slice(0, items).map(shorten);
+    const candidates = originalCandidates.map((entry) => ({
+      ...entry, label: shorten(entry.label),
+      ...(entry.durability !== undefined && { durability: shorten(entry.durability) }),
+      resources: entry.resources.map((cost) => cost.note === undefined ? cost : { ...cost, note: shorten(cost.note) }),
+      risks: list(entry.risks), benefits: list(entry.benefits),
+      assumptions: list(entry.assumptions), unknowns: list(entry.unknowns),
+    }));
+    const comparison = compareEconomicCandidates(candidates);
+    if (serializedBytes(comparison) <= comparisonBudget) return { candidates, comparison };
+  }
+}
+
+type RequestEconomicState = EconomicCognitionState & { readonly itemizationBudget?: number; readonly mandatoryDomainBudget?: number };
+
+/** Assess every declared target before sampling the itemized detail for transport. */
+function economicModuleForRequest(state: RequestEconomicState | undefined): CognitiveModule {
+  const module = createEconomicCognitionModule({ readState: () => state });
+  const budget = state?.itemizationBudget;
+  if (budget === undefined) return module;
+  return {
+    ...module,
+    async evaluate(request) {
+      const result = await module.evaluate(request);
+      const domain = result.domainResults;
+      if (domain?.kind !== "economic" || serializedBytes(domain.value) <= budget) return result;
+      const { resourceEconomy, stockGap } = domain.value;
+      // Each gap already carries the references used for that target.
+      const gapRefs = new Set(stockGap?.gaps.flatMap((gap) => gap.evidence.map((ref) => ref.id)));
+      const value = {
+        ...domain.value,
+        ...(stockGap && { stockGap: { ...stockGap, evidence: stockGap.evidence.filter((ref) => !gapRefs.has(ref.id)) } }),
+      };
+      const itemizedValue = (count: number) => {
+        const snapshots = resourceEconomy.snapshots.slice(0, count);
+        const omitted = resourceEconomy.snapshots.slice(count);
+        const omittedKeys = new Set(omitted.map((row) => resourceKey(row.resource)));
+        return { ...value, resourceEconomy: {
+          ...resourceEconomy, snapshots,
+          availability: resourceEconomy.availability.slice(0, count),
+          valuations: resourceEconomy.valuations.filter((row) => !omittedKeys.has(resourceKey(row.resource))),
+          evidence: snapshots.flatMap((row) => row.evidence),
+        } };
+      };
+      if (value.stockGap && serializedBytes(itemizedValue(1)) > budget) {
+        // Keep evidence available in the evaluation findings without serializing it again in each gap.
+        const findingRefs = new Set(result.findings.flatMap((finding) => finding.references.map((ref) => ref.id)));
+        value.stockGap = { ...value.stockGap, gaps: value.stockGap.gaps.map((gap) => ({
+          ...gap, evidence: gap.evidence.filter((ref) => !findingRefs.has(ref.id)),
+        })) };
+      }
+      const issues = [];
+      if (value.opportunityCost && state?.candidates) {
+        const remaining = (state.mandatoryDomainBudget ?? budget) - serializedBytes(itemizedValue(0)) + serializedBytes(value.opportunityCost);
+        if (serializedBytes(value.opportunityCost) > remaining) {
+          const bounded = boundCandidateComparison(state.candidates, remaining);
+          if (bounded) value.opportunityCost = bounded.comparison;
+          else delete value.opportunityCost;
+          issues.push({ providerId: "economics", retryable: false,
+            code: bounded ? "candidate_details_truncated" : "candidate_comparison_omitted",
+            message: bounded ? "Candidate detail lists were shortened to fit the economic assessment."
+              : "The candidate comparison exceeded the remaining economic assessment budget.",
+          });
+        }
+      }
+      let low = 0;
+      let high = resourceEconomy.snapshots.length;
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        if (serializedBytes(itemizedValue(mid)) <= budget) low = mid;
+        else high = mid - 1;
+      }
+      const shown = itemizedValue(low);
+      const diagnostics = result.diagnostics ?? emptyDiagnostics();
+      if (low < resourceEconomy.snapshots.length) issues.push({
+        providerId: "economics", code: "holding_snapshots_truncated", retryable: false,
+        message: `Assessed ${resourceEconomy.snapshots.length} holdings; itemized output is bounded to ${low} priority holdings.`,
+      });
+      return {
+        ...result,
+        domainResults: { ...domain, value: shown },
+        ...(issues.length > 0 && { diagnostics: {
+          ...diagnostics, completeness: "partial", truncated: true, issues: [...diagnostics.issues, ...issues],
+        } }),
+      };
+    },
+  };
+}
+
 /** Bind Agent-declared quantities to the same resource identities as the trusted holdings. */
 function economicStateForRequest(
   base: EconomicCognitionState,
-  { stockTargets, candidates }: ResolveCognitiveInputsRequest,
+  { stockTargets, candidates, moduleIds }: ResolveCognitiveInputsRequest,
   needs: readonly WorkingContextNeed[] | undefined,
   worldProviderId: string | undefined,
   scope: ResourceScope,
   asOf: number,
-): EconomicCognitionState {
-  const resource = (resourceId: string): ResourceRef =>
-    base.snapshots.find((entry) => entry.resource.resourceId === resourceId)?.resource ??
-    { providerId: worldProviderId ?? "cognitive:request", resourceType: "world.resource", resourceId };
+  live: boolean,
+) {
+  const resource = (resourceId: string) => resolveSnapshotResource(base.snapshots, resourceId, worldProviderId);
   const quantity = (value: number, unit: string, source: ResourceAmountSource) =>
     ({ status: "known", value, unit, source, evidence: [] } as const);
-  return {
+  const usedIds = new Set(stockTargets?.flatMap((target) => target.id !== undefined ? [target.id]
+    : Buffer.byteLength(target.resourceId, "utf8") <= 32 ? [target.resourceId] : []));
+  let seq = 1;
+  const state = {
     ...base,
     ...(needs?.length ? {
       project: createProject({
@@ -1357,15 +1555,22 @@ function economicStateForRequest(
       stockPolicy: createStockPolicy({
         id: "analysis-stock", revision: {
           id: "request", revision: "1", status: "active", evidence: [], createdAt: asOf,
-          targets: stockTargets.map((target) => ({
-            id: target.id ?? target.resourceId,
-            resource: resource(target.resourceId),
-            reserve: quantity(target.reserve, target.unit ?? "count", "reserved"),
-            ...(target.protected === undefined ? {} : {
-              protected: quantity(target.protected, target.unit ?? "count", "reserved"),
-            }),
-            ...(target.note === undefined ? {} : { note: target.note }),
-          })),
+          targets: stockTargets.map((target) => {
+            let id = target.id ?? target.resourceId;
+            if (target.id === undefined && Buffer.byteLength(id, "utf8") > 32) {
+              while (usedIds.has(`target-${seq}`)) seq += 1;
+              id = `target-${seq++}`;
+              usedIds.add(id);
+            }
+            return {
+              id, resource: resource(target.resourceId),
+              reserve: quantity(target.reserve, target.unit ?? "count", "reserved"),
+              ...(target.protected === undefined ? {} : {
+                protected: quantity(target.protected, target.unit ?? "count", "reserved"),
+              }),
+              ...(target.note === undefined ? {} : { note: target.note }),
+            };
+          }),
         },
       }),
     }),
@@ -1381,6 +1586,93 @@ function economicStateForRequest(
       })),
     }),
   };
+  const referenced = new Set([
+    ...(state.stockPolicy === undefined ? [] : currentStockPolicyRevision(state.stockPolicy).targets),
+    ...(state.project?.resourceRequirements ?? []),
+    ...(state.commitments ?? []),
+    ...(state.candidates?.flatMap((candidate) => candidate.resources) ?? []),
+  ].map((entry) => resourceKey(entry.resource)));
+  const requested = new Map(base.snapshots.filter((entry) => referenced.has(resourceKey(entry.resource)))
+    .map((entry) => [entry, live ? compactHolding(entry, true) : entry] as const));
+  let priority = [...requested.values()];
+  const lostReferences = (original: ResourceAssetSnapshot, kept: ResourceAssetSnapshot) => {
+    const references = (row: ResourceAssetSnapshot) => [
+      ...row.evidence, ...(row.observed?.evidence ?? []), ...(row.accessible?.evidence ?? []),
+      ...(row.estimated?.evidence ?? []), ...(row.committed?.evidence ?? []), ...(row.reserved?.evidence ?? []),
+    ];
+    const keptIds = new Set(references(kept).map((ref) => ref.id));
+    return references(original).some((ref) => !keptIds.has(ref.id));
+  };
+  const originals = [...requested.keys()];
+  // A single-row assessment includes the copies in availability, valuations and aggregate evidence.
+  // Charging its whole envelope per row gives a conservative bound as rows are combined.
+  const rowBytes = (entry: ResourceAssetSnapshot) => serializedBytes(analyzeResourceEconomy({ snapshots: [entry] })) +
+    (state.project === undefined ? 0 : serializedBytes(entry.evidence));
+  const entries = state.candidates;
+  const bounded = entries && boundCandidateComparison(entries, MAX_CANDIDATE_COMPARISON_BYTES);
+  const comparison = bounded?.comparison;
+  const candidateDetailsTruncated = entries !== bounded?.candidates;
+  const candidateComparisonOmitted = entries !== undefined && !bounded;
+  if (bounded) state.candidates = bounded.candidates;
+  else delete state.candidates;
+  const requestBytes = () => serializedBytes([
+    state.stockPolicy && analyzeStockGap(state.stockPolicy, priority),
+    state.project && analyzeProjectEconomy({
+      project: state.project, snapshots: priority, commitments: state.commitments, policy: state.stockPolicy,
+    }),
+    comparison,
+  ]);
+  // Small standalone analyses can use the full registry allowance, including space for the domain envelope.
+  const mandatoryDomainBudget = moduleIds.length === 1 ? DEFAULT_COGNITIVE_BUDGET.maxResultBytes! - 512 : 14_848;
+  const fullBudget = moduleIds.length === 1 ? DEFAULT_COGNITIVE_BUDGET.maxResultBytes! - 512 : MAX_ECONOMIC_DOMAIN_BYTES;
+  if (base.snapshots.length <= MAX_ECONOMIC_ANALYSIS_SNAPSHOTS) {
+    const snapshots = base.snapshots.map((entry) => requested.get(entry) ?? entry);
+    if (snapshots.reduce((bytes, entry) => bytes + rowBytes(entry), requestBytes()) <= fullBudget) {
+      return { candidateDetailsTruncated, candidateComparisonOmitted, state: { ...state, snapshots, mandatoryDomainBudget, itemizationBudget: fullBudget }, requestedEvidence: priority.flatMap((row) => row.evidence),
+        referencesTruncated: originals.some((row, i) => lostReferences(row, priority[i]!)) };
+    }
+  }
+  const remaining = base.snapshots.filter((entry) => !requested.has(entry)).map((entry) => {
+    const observed = entry.observed?.status === "known" ? entry.observed.value : 0;
+    const estimated = entry.estimated?.status === "known" ? entry.estimated.value : 0;
+    return { entry, fresh: observed > 0, total: observed + estimated };
+  }).sort((left, right) => Number(right.fresh) - Number(left.fresh) || right.total - left.total ||
+    left.entry.resource.resourceId.localeCompare(right.entry.resource.resourceId));
+  const targetBudget = moduleIds.length === 1 ? DEFAULT_COGNITIVE_BUDGET.maxResultBytes! - 1024 : MAX_ECONOMIC_DOMAIN_BYTES;
+  const priorityBytes = () => priority.reduce((total, entry) => total + rowBytes(entry), requestBytes());
+  let bytes = priorityBytes();
+  if (bytes > targetBudget) {
+    priority = priority.map((row) => ({
+      ...row,
+      ...(row.unknownReason && row.unknownReason.length > 140 ? { unknownReason: row.unknownReason.slice(0, 137) + "..." } : {}),
+    }));
+    bytes = priorityBytes();
+    if (bytes > targetBudget) {
+      priority = priority.map(({ sourceRefs, observed, accessible, estimated, ...row }) => ({
+        ...row,
+        evidence: [row.evidence[0] ?? observed?.evidence[0] ?? accessible?.evidence[0] ?? estimated?.evidence[0]]
+          .filter((ref) => ref !== undefined),
+        ...(observed && { observed: { ...observed, evidence: [] } }),
+        ...(accessible && { accessible: { ...accessible, evidence: [] } }),
+        ...(estimated && { estimated: { ...estimated, evidence: [] } }),
+      }));
+      bytes = priorityBytes();
+    }
+  }
+  let referencesTruncated = originals.some((row, i) => lostReferences(row, priority[i]!));
+  const requestedEvidence = priority.flatMap((row) => row.evidence);
+  const snapshots = [...priority];
+  for (const { entry } of remaining) {
+    if (snapshots.length >= MAX_ECONOMIC_ANALYSIS_SNAPSHOTS) break;
+    const compact = live ? compactHolding(entry, false) : entry;
+    const size = rowBytes(compact);
+    if (bytes + size > MAX_ECONOMIC_DOMAIN_BYTES) continue;
+    bytes += size;
+    referencesTruncated ||= live && lostReferences(entry, compact);
+    snapshots.push(compact);
+  }
+  return { candidateDetailsTruncated, candidateComparisonOmitted, state: { ...state, snapshots, mandatoryDomainBudget, itemizationBudget: targetBudget },
+    requestedEvidence, referencesTruncated };
 }
 
 interface ResourceStack {
@@ -1452,8 +1744,12 @@ const MAX_LIVE_SELF_WORLD_PAGES = 32;
 const MAX_LIVE_OBJECT_WORLD_PAGES = 512;
 const LIVE_WORLD_PAGE_LIMIT = 64;
 // The tool repeats evidence in several domain fields within its serialized response budget.
-const MAX_HOLDING_EVIDENCE_PER_SOURCE = 4;
-const MAX_HOLDING_TRACE_REFS = 64;
+const MAX_HOLDING_EVIDENCE_PER_SOURCE = 2;
+const MAX_HOLDING_TRACE_REFS = 16;
+const MAX_ECONOMIC_ANALYSIS_SNAPSHOTS = 24;
+const MAX_ECONOMIC_DOMAIN_BYTES = 10 * 1024;
+const MAX_LIVE_TRACE_REFS = 12;
+const MAX_LIVE_TRACE_BYTES = 2 * 1024;
 
 async function readCurrentWorldFacts(
   worldProvider: WorldModelProvider,
@@ -1712,12 +2008,16 @@ async function deriveLiveEconomicState(
   };
 }
 
-/**
- * Derives a game-agnostic EnvironmentCognitionState from observed located
- * object facts in the World Model (such as stations or containers in any game).
- * Returns undefined when no located object facts exist so games without
- * facility observations keep reporting `state_not_supplied` honestly.
- */
+const MAX_ENVIRONMENT_COMPONENTS = 32;
+const MAX_COMPONENT_EVIDENCE = 2;
+const MAX_ENVIRONMENT_TRACE_REFS = 24;
+const MAX_FACILITY_COMPONENT_BYTES = 6 * 1024;
+const MAX_FACILITY_SUMMARY_EVIDENCE_BYTES = 1024;
+const MAX_ALERT_CONDITION_BYTES = 3584;
+const FACILITY_PROPERTY = /(?:^|[.:/_-])(?:container|facility|station|storage|depot|workstation|machine|fixture)(?:$|[.:/_-])/i;
+const FACILITY_SCHEMA = /(?:^|[.:/_-])(?:container|facility|station|storage|stock)(?:$|[.:/_-])/i;
+
+/** Derive facility state only from structured, located observations or observed integrity alerts. */
 async function deriveLiveEnvironmentState(
   worldProvider: WorldModelProvider | undefined,
   world: WorldIdentity,
@@ -1726,123 +2026,129 @@ async function deriveLiveEnvironmentState(
   integrityAlerts: readonly BlueprintIntegrityAlert[],
   signal?: AbortSignal,
   maxObjectPages = MAX_LIVE_OBJECT_WORLD_PAGES
-): Promise<
-  | {
-      readonly state: EnvironmentCognitionState;
-      readonly retrievedRefs: readonly ResourceRef[];
-      readonly truncated: boolean;
-    }
-  | undefined
-> {
+): Promise<{
+  readonly state: EnvironmentCognitionState | undefined;
+  readonly retrievedRefs: readonly ResourceRef[];
+  readonly truncated: boolean;
+  readonly componentsTruncated: boolean;
+}> {
   const result = worldProvider === undefined ? { items: [], truncated: false }
     : await readCurrentWorldFacts(worldProvider, { world, subjectKind: "object" }, scope, signal, maxObjectPages);
-  const byObject = new Map<
-    string,
-    {
-      readonly objectId: string;
-      readonly locationRef: ResourceRef;
-      readonly kind: string;
-      readonly name: string;
-      readonly observedState: FacilityComponent["observedState"];
-      readonly evidence: EvidenceRef[];
-    }
-  >();
-  const retrievedRefs: ResourceRef[] = [];
+  const byObject = new Map<string, FacilityComponent & { evidence: EvidenceRef[] }>();
+  let componentsTruncated = false;
   for (const item of result.items) {
     if (item.state.status !== "known") continue;
     if (item.state.origin !== "observed") continue;
     if (item.subject.kind !== "object" || item.subject.locationRef === undefined) {
       continue;
     }
-    const observedState: FacilityComponent["observedState"] =
-      item.state.freshness.status === "current" ||
-      item.state.freshness.status === "recent"
-        ? "present"
-        : item.state.freshness.status === "stale"
-          ? "stale"
-          : "unknown";
-    const payload =
-      item.state.value.type === "json" &&
-      typeof item.state.value.value === "object" &&
-      item.state.value.value !== null &&
-      !Array.isArray(item.state.value.value)
-        ? (item.state.value.value as Record<string, unknown>)
-        : null;
-    const label =
-      (typeof payload?.block === "string" && payload.block.length > 0
-        ? payload.block
-        : typeof payload?.name === "string" && payload.name.length > 0
-          ? payload.name
-          : item.property.name);
-    retrievedRefs.push(item.ref);
+    const value = item.state.value;
+    if (value.type !== "json" || value.value === null || typeof value.value !== "object" ||
+        Array.isArray(value.value) || /^(?:self|view|inventory)(?:\.|$)/i.test(item.property.name)) continue;
+    if (!FACILITY_PROPERTY.test(item.property.name) && !FACILITY_SCHEMA.test(value.schemaId) &&
+        !Object.entries(value.value).some(([key, child]) => RESOURCE_COLLECTION_KEYS.has(key.toLowerCase()) &&
+          (Array.isArray(child) ? child.every((entry) => extractStack(entry).length > 0) :
+            child !== null && typeof child === "object" && Object.values(child).every((count) =>
+              typeof count === "number" && Number.isFinite(count) && count >= 0))) &&
+        !(HOLDING_PROPERTY.test(item.property.name) && extractStack(value.value).length > 0) &&
+        !(RESOURCE_COLLECTION_KEYS.has(item.property.name.toLowerCase()) &&
+          extractCountMap(value.value as Record<string, unknown>).length > 0)) continue;
+    const existing = byObject.get(item.subject.objectId);
+    if (existing === undefined && byObject.size >= MAX_ENVIRONMENT_COMPONENTS) {
+      componentsTruncated = true;
+      continue;
+    }
     const refEvidence: EvidenceRef = {
       id: `world:${item.ref.resourceId}`,
       source: item.ref,
       relation: "observed_at",
     };
-    const existing = byObject.get(item.subject.objectId);
     if (existing === undefined) {
+      const payload = value.value as Record<string, unknown>;
+      const label = (typeof payload.block === "string" && payload.block) ||
+        (typeof payload.name === "string" && payload.name) || item.property.name;
+      const { status } = item.state.freshness;
       byObject.set(item.subject.objectId, {
-        objectId: item.subject.objectId,
-        locationRef: item.subject.locationRef,
+        id: `obj:${item.subject.objectId}`,
+        spatialRefs: [item.subject.locationRef],
         kind: item.property.name,
         name: `${label} (${item.subject.objectId})`,
-        observedState,
+        observedState: status === "current" || status === "recent" ? "present" : status === "stale" ? "stale" : "unknown",
         evidence: [refEvidence],
       });
     } else if (
       !existing.evidence.some((entry) => entry.id === refEvidence.id)
     ) {
-      existing.evidence.push(refEvidence);
+      if (existing.evidence.length < MAX_COMPONENT_EVIDENCE) existing.evidence.push(refEvidence);
+      else componentsTruncated = true;
     }
   }
   if (byObject.size === 0 && integrityAlerts.length === 0) {
-    return undefined;
+    return { state: undefined, retrievedRefs: [], truncated: result.truncated, componentsTruncated: false };
   }
   const asOf = clock();
   const facilityId = "observed-facilities";
-  const observations = integrityAlerts.map((alert) => {
+  const observations = integrityAlerts.slice(0, 6).map((alert) => {
     const materials = Object.entries(alert.missingByMaterial).slice(0, 6).map(([label, count]) => `${label} x${count}`).join(", ");
+    const damage = `${alert.breachedSolidCount}/${alert.baselineSolidCount} solid cells breached; missing ${materials}`;
+    const description = `${alert.title} (${alert.blueprintId}): ${damage}`;
+    componentsTruncated ||= description.length > 140;
     return {
       id: `blueprint:${alert.blueprintId}`,
       observedAt: alert.detectedAt,
-      description: `${alert.title} (${alert.blueprintId}): ${alert.breachedSolidCount}/${alert.baselineSolidCount} solid cells breached; missing ${materials}`,
+      description: description.length <= 140 ? description : damage.slice(0, 140),
     };
   });
-  const reasons = observations.map(({ description }) => description);
-  const candidates = observations.map(({ id, description }): MaintenanceCandidate => ({
-    id, facilityId, description, status: "suggested", references: [], evidence: [],
-  }));
-  const conditions = observations.length === 0 ? {} : {
-    operational: {
-      facilityId, status: "degraded" as const, reasons, evidence: [], asOf,
-      observedAt: Math.max(...observations.map(({ observedAt }) => observedAt)),
-    },
-    maintenance: {
-      facilityId, status: "repair-required" as const, reasons, evidence: [], asOf, candidates, historyRefs: [],
-      signals: observations.map(({ id, observedAt, description }) => ({
-        id, kind: "known-defect" as const, observedAt, note: description, evidence: [],
-      })),
-    },
+  const alertConditions = (sample: typeof observations) => {
+    const reasons = sample.map(({ description }) => description);
+    const candidates = sample.map(({ id, description }): MaintenanceCandidate => ({
+      id, facilityId, description, status: "suggested", references: [], evidence: [],
+    }));
+    return sample.length === 0 ? {} : {
+      operational: {
+        facilityId, status: "degraded" as const, reasons, evidence: [], asOf,
+        observedAt: Math.max(...sample.map(({ observedAt }) => observedAt)),
+      },
+      maintenance: {
+        facilityId, status: "repair-required" as const, reasons, evidence: [], asOf, candidates, historyRefs: [],
+        signals: sample.map(({ id, observedAt, description }) => ({
+          id, kind: "known-defect" as const, observedAt, note: description, evidence: [],
+        })),
+      },
+    };
   };
+  let conditions = alertConditions(observations);
+  while (serializedBytes(conditions) > MAX_ALERT_CONDITION_BYTES) {
+    observations.pop();
+    conditions = alertConditions(observations);
+  }
+  componentsTruncated ||= observations.length < integrityAlerts.length;
   const components: FacilityComponent[] = [];
-  const allEvidence: EvidenceRef[] = [];
-  for (const entry of byObject.values()) {
-    components.push({
-      id: `obj:${entry.objectId}`,
-      kind: entry.kind,
-      name: entry.name,
-      spatialRefs: [entry.locationRef],
-      observedState: entry.observedState,
-      evidence: entry.evidence,
-    });
-    allEvidence.push(...entry.evidence);
+  let bytes = serializedBytes(conditions);
+  for (const component of byObject.values()) {
+    const size = serializedBytes(component) + 1;
+    if (bytes + size > MAX_FACILITY_COMPONENT_BYTES) {
+      componentsTruncated = true;
+      continue;
+    }
+    bytes += size;
+    components.push(component);
+  }
+  const distinct = new Map(components.flatMap((component) => component.evidence.map((ref) => [ref.id, ref] as const)));
+  const trace = [...distinct.values()].slice(0, MAX_ENVIRONMENT_TRACE_REFS);
+  // The registry repeats structure evidence in both module and aggregate findings.
+  const evidence: EvidenceRef[] = [];
+  let summaryBytes = 0;
+  for (const ref of trace) {
+    summaryBytes += serializedBytes(ref) + 1;
+    if (summaryBytes > MAX_FACILITY_SUMMARY_EVIDENCE_BYTES) break;
+    evidence.push(ref);
   }
   return {
     state: {
       facilityId,
       ...conditions,
-      ...(components.length === 0 ? {} : { structure: {
+      ...(byObject.size === 0 ? {} : { structure: {
         facilityId,
         components,
         relations: [],
@@ -1851,11 +2157,12 @@ async function deriveLiveEnvironmentState(
           status: "partial",
           note: "derived from currently observed located world objects",
         },
-        evidence: allEvidence,
+        evidence,
         asOf,
       } }),
     },
-    retrievedRefs,
+    retrievedRefs: trace.map((ref) => ref.source),
     truncated: result.truncated,
+    componentsTruncated: componentsTruncated || evidence.length < distinct.size,
   };
 }
