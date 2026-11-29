@@ -3869,16 +3869,16 @@ describe("createSessionRuntime", () => {
           stop();
           const handoff = readRenderedHandoff(contexts[2]);
           assert.equal(handoff, [
-            "Previous Run handoff (factual continuity only — not a mandatory goal): trigger=scheduled:pre_plan; outcome=completed; skillActions=none",
-            "Prior substantive run(s):",
+            "Recent runs (factual continuity, not mandatory):",
+            "- trigger=scheduled:pre_plan; outcome=completed; skillActions=none",
             `- trigger=user_input; outcome=completed; skillActions=${expectedAction}; note="${expectedNote}"`,
           ].join("\n"));
           assert.match(contexts[2] ?? "", /Active focus \(authoritative goal,[\s\S]*Goal: Survey the north route/);
           await handle.runtime.run({ trigger: { type: "user_input", content: "Check status." } });
           const afterWakeup = readRenderedHandoff(contexts[3]);
           assert.equal(afterWakeup, [
-            `Previous Run handoff (factual continuity only — not a mandatory goal): trigger=game_event:execution_${status}; outcome=completed; skillActions=none; note="Recheck the east relay."`,
-            "Prior substantive run(s):",
+            "Recent runs (factual continuity, not mandatory):",
+            `- trigger=game_event:execution_${status}; outcome=completed; skillActions=none; note="Recheck the east relay."`,
             `- trigger=user_input; outcome=completed; skillActions=${expectedAction}; note="${expectedNote}"`,
           ].join("\n"));
           assert.doesNotMatch([handoff, afterWakeup].join("\n"), /Private plan/);
@@ -3888,6 +3888,122 @@ describe("createSessionRuntime", () => {
         }
       }));
     }
+  });
+
+  it("compacts repeated action facts and sequence IDs in a stable handoff across model calls", async () => {
+    await withRuntime(async (input) => {
+      const skill = await registerMoveStep(input.stores);
+      const contexts: string[] = [];
+      let failureCode = "blocked";
+      let nextCall = 0;
+      let toolCalls: readonly ToolCall[] = [
+        {
+          id: "sequence",
+          name: "skill__sequence",
+          arguments: { steps: [{ id: "step", skill, inputs: { target: "east" } }] },
+        },
+        ...["first-attempt", "second-attempt"].map((id) => ({
+          id,
+          name: "skill__execute",
+          arguments: { skill: "grid.move_step", inputs: { target: "east" } },
+        })),
+      ];
+      const handle = await createSessionRuntime({
+        ...input,
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            maxModelCalls: 8,
+            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+          },
+        },
+        shortActionWaitMs: 500,
+        stores: {
+          ...input.stores,
+          l4: {
+            ...input.stores.l4,
+            async start(request) {
+              return {
+                kind: "accepted",
+                executionId: request.executionId,
+                status: "failed",
+                summary: `${failureCode}: cannot step into wall`,
+                revision: 1,
+              };
+            },
+          },
+        },
+        model: {
+          id: "handoff-model",
+          async generate(request) {
+            contexts.push(request.messages.map((message) => message.content ?? "").join("\n"));
+            const metadata = { providerId: "fake", model: request.model };
+            const toolCall = toolCalls[nextCall++];
+            return toolCall === undefined
+              ? { finishReason: "stop", content: "East route blocked.", metadata }
+              : { finishReason: "tool_calls", toolCalls: [toolCall], metadata };
+          },
+        },
+      });
+      try {
+        await handle.runtime.run({ trigger: { type: "user_input", content: "Check the east route." } });
+        nextCall = 0;
+        toolCalls = [{ id: "status", name: "world__status", arguments: {} }];
+        await handle.runtime.run({ trigger: { type: "scheduled", reason: "recheck" } });
+        const handoff = readRenderedHandoff(contexts[4]);
+        assert.ok(handoff);
+        assert.equal(readRenderedHandoff(contexts[5]), handoff);
+        assert.match(handoff, /trigger=user_input; outcome=completed; skillActions=seq-[a-f0-9]{8}->failed:blocked, grid\.move_step@east->failed:blocked x2; note="East route blocked\."/, `${handoff.length} chars: ${handoff}`);
+
+        failureCode = "route_geometry_invalid_at_selected_point";
+        for (const reason of ["survey", "resurvey"]) {
+          nextCall = 0;
+          toolCalls = ["east", "north", "east"].map((target, index) => ({
+            id: `${reason}-${index}`,
+            name: "skill__execute",
+            arguments: { skill: "grid.move_step", inputs: { target } },
+          }));
+          const result = await handle.runtime.run({
+            trigger: { type: "scheduled", reason: `${reason}-${"long-trigger-".repeat(10)}` },
+          });
+          assert.equal(result.status, "completed", `${reason}: ${result.endReason} after ${result.modelCallCount} calls`);
+        }
+        toolCalls = [];
+        await handle.runtime.run({ trigger: { type: "user_input", content: "Check continuity." } });
+        const bounded = readRenderedHandoff(contexts.at(-1));
+        assert.ok(bounded && bounded.length <= 550, bounded);
+        const [, latest, prior, oldest] = bounded.split("\n");
+        assert.match(
+          latest ?? "",
+          /trigger=scheduled:resurvey.*; outcome=completed; skillActions=…, grid\.move_step@east->failed:route_geometry_invalid_at_selected_point(?:;|$)/,
+        );
+        assert.match(
+          prior ?? "",
+          /trigger=scheduled:survey.*; outcome=completed; skillActions=…, grid\.move_step@east->failed:route_geometry_invalid_at_selected_point(?:;|$)/,
+        );
+        assert.match(oldest ?? "", /trigger=scheduled:recheck; outcome=completed; skillActions=none; note="East route blocked\."/);
+
+        // Long failure reasons must still honor the 550-char cap while preserving the skill label.
+        failureCode = `route_geometry_invalid_${"detail_".repeat(14)}end`;
+        nextCall = 0;
+        toolCalls = ["east", "north"].map((target, index) => ({
+          id: `overflow-${index}`,
+          name: "skill__execute",
+          arguments: { skill: "grid.move_step", inputs: { target } },
+        }));
+        await handle.runtime.run({
+          trigger: { type: "scheduled", reason: `overflow-${"long-trigger-".repeat(10)}` },
+        });
+        toolCalls = [];
+        await handle.runtime.run({ trigger: { type: "user_input", content: "Check hard cap." } });
+        const capped = readRenderedHandoff(contexts.at(-1));
+        assert.ok(capped && capped.length <= 550, `${capped?.length} chars: ${capped}`);
+        assert.match(capped.split("\n")[1] ?? "", /grid\.move_step/);
+      } finally {
+        await handle.close();
+      }
+    });
   });
 
   it("keeps the handoff to the latest three substantive runs and bounds long notes", async () => {
@@ -3926,8 +4042,8 @@ describe("createSessionRuntime", () => {
         for (const [index, [reason, content, priorRuns, excludedRuns]] of steps.entries()) {
           const handoff = readRenderedHandoff(contexts[index + 1]);
           assert.ok(handoff, reason);
-          assert.ok(handoff.length <= 650, reason);
-          const [latest, ...rest] = handoff.split("\n");
+          assert.ok(handoff.length <= 550, `${reason}: ${handoff.length} chars`);
+          const [, latest, ...rest] = handoff.split("\n");
           assert.ok(latest?.includes(`trigger=scheduled:${reason}`), handoff);
           if (content) {
             const note = latest.match(/; note="([^"]+)"/)?.[1];
