@@ -17,6 +17,7 @@ import {
   ZERO_HASH,
   buildInput,
   createHarness,
+  defaultMessages,
   estimator,
   expectContextError,
   plan,
@@ -124,6 +125,25 @@ test("reference projection replaces only the tool body and stays bounded", async
   } finally {
     await harness.cleanup();
   }
+});
+
+test("projecting a historical tool result preserves the discounted reasoning cost", async (t) => {
+  const [previousUser, call, result] = defaultMessages();
+  const harness = await createHarness([
+    previousUser,
+    { ...call, reasoningContent: "1".repeat(4_000) },
+    result,
+    { ...previousUser, id: "msg_current_user" },
+  ]);
+  t.after(harness.cleanup);
+  const built = await harness.engine.buildRequest(buildInput(harness.session.id, {
+    profile: { ...profile(), budget: { maxInputTokens: 1_000, maxOutputTokens: 100 } },
+    projection: plan(),
+  }));
+  assert.deepEqual(built.request.messages.slice(2).map(({ id }) => id), [
+    "msg_user", "msg_assistant", "msg_tool", "msg_current_user",
+  ]);
+  assert.equal(built.trace.projection?.applied, 1);
 });
 
 test("separates focus workspace tokens from observation tokens", async () => {

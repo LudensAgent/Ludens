@@ -17,6 +17,7 @@ import type {
   TranscriptEntry,
 } from "@ludens/core/session/types.ts";
 import { ContextError } from "@ludens/core/context/errors.ts";
+import { messagesForContextSizing } from "@ludens/core/context/message-sizing.ts";
 import {
   projectedContentIsBounded,
   renderProjectedToolContent,
@@ -653,7 +654,7 @@ export function createContextValidator(
 
       if (rawInput.profile !== undefined) {
         const estimated =
-          request.messages.reduce(
+          messagesForContextSizing(request.messages).reduce(
             (total, message) =>
               total + deps.tokenEstimator.estimateMessage(message),
             0

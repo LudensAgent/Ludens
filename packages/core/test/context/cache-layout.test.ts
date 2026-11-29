@@ -744,6 +744,35 @@ test("history window advances in blocks and holds its start between blocks", asy
   }
 });
 
+test("a slid-history excerpt stays in the epoch anchor as history appends", async (t) => {
+  const harness = await createHarness(undefined, [
+    user("old_1"), assistant("old_2", "I checked the index."), user("old_3"),
+    assistant("old_4", "The record was missing."), user("old_5"),
+    user("kept_6"), assistant("kept_7"), user("kept_8"), assistant("kept_9"),
+  ]);
+  t.after(harness.cleanup);
+  const bridge = "[signal:session.slid-history-bridge]";
+  const settings = {
+    profile: { ...profile, maxHistoryMessages: 8, historyRetainMessages: 4 },
+  };
+  const opening = await harness.build(settings);
+  const anchor = opening.request.messages.at(-2)?.content;
+  assert.ok(anchor?.includes(bridge));
+
+  let previous = opening;
+  for (const step of [10, 11]) {
+    const message = { ...assistant(`step_${step}`), metadata: { runId: "run_1" } };
+    await harness.manager.appendMessages(harness.session.id, [message]);
+    const built = await harness.build(settings);
+    assert.deepEqual(built.trace.unreadHistory, { fromSequence: 1, toSequence: 5 }, `step ${step}`);
+    assert.equal(built.request.messages[6]?.content, anchor, `step ${step} reuses the same anchor`);
+    assert.equal(built.request.messages.filter(({ content }) => content?.includes(bridge)).length, 1);
+    assert.equal(built.trace.cache?.previous?.firstDivergentHistoryIndex, step - 5);
+    assert.equal(built.trace.cache?.cacheablePrefixTokens, tokensBeforeTail(previous));
+    previous = built;
+  }
+});
+
 test("block advancement preserves current scheduled-turn tool evidence", async (t) => {
   const turnId = "turn_active";
   const activeToolPairs = Array.from({ length: 11 }, (_, index) => [
@@ -780,7 +809,7 @@ test("block advancement preserves current scheduled-turn tool evidence", async (
     turnId,
     profile: { ...sharedProfile, mode: "deliberate" },
   });
-  assert.deepEqual(after.request.messages.slice(2, -1), persistedPairs);
+  assert.deepEqual(after.request.messages.slice(2, 2 + persistedPairs.length), persistedPairs);
   assert.deepEqual(after.trace.unreadHistory, {
     fromSequence: 1,
     toSequence: 27,

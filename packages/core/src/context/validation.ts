@@ -20,6 +20,7 @@ import type {
 
 const ENTRY_TYPES: ReadonlySet<string> = new Set<ContextEntryType>([
   "observation",
+  "signal",
   "tool_result",
   "skill",
   "knowledge",

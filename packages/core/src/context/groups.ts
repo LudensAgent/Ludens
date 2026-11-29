@@ -8,6 +8,7 @@ import type {
   MindTrigger,
 } from "@ludens/core/session/types.ts";
 import { ContextError } from "@ludens/core/context/errors.ts";
+import { messagesForContextSizing } from "@ludens/core/context/message-sizing.ts";
 import type {
   ContextMessageGroup,
   TokenEstimator,
@@ -43,6 +44,7 @@ export function groupMessages(
   input: GroupMessagesInput
 ): ContextMessageGroup[] {
   const { entries, estimator } = input;
+  const sizingMessages = messagesForContextSizing(entries.map(({ message }) => message));
   const seenMessageIds = new Set<string>();
   const seenToolCallIds = new Set<string>();
   const groups: ContextMessageGroup[] = [];
@@ -72,6 +74,7 @@ export function groupMessages(
 
   let index = 0;
   while (index < entries.length) {
+    const firstIndex = index;
     const entry = entries[index];
     const message = entry.message;
     consumeEntry(entry);
@@ -80,7 +83,7 @@ export function groupMessages(
       groups.push({
         id: `group:summary:${message.id}`,
         messages: [message],
-        tokenCount: estimator.estimateMessage(message),
+        tokenCount: estimator.estimateMessage(sizingMessages[index]),
         // Relative scale: summaries 2, ordinary conversation 1.
         importance: 2,
         freshness: "historical",
@@ -158,7 +161,7 @@ export function groupMessages(
             firstSequence: sequences[0],
             lastSequence: sequences[sequences.length - 1],
           }),
-      tokenCount: messages.reduce(
+      tokenCount: sizingMessages.slice(firstIndex, index + 1).reduce(
         (total, candidate) => total + estimator.estimateMessage(candidate),
         0
       ),

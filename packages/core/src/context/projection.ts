@@ -622,6 +622,7 @@ export function applyProjectionPlan(
       );
     }
     let changed = false;
+    let tokenCount = group.tokenCount;
     const messages = group.messages.map((message) => {
       const entry = entriesById.get(message.id);
       if (entry === undefined) {
@@ -646,11 +647,12 @@ export function applyProjectionPlan(
       if (projected === (message.content ?? "")) {
         return message;
       }
-      sourceTokens += estimator.estimateMessage(message);
-      projectedTokens += estimator.estimateMessage({
-        ...message,
-        content: projected,
-      });
+      const projectedMessage = { ...message, content: projected };
+      const sourceCost = estimator.estimateMessage(message);
+      const projectedCost = estimator.estimateMessage(projectedMessage);
+      sourceTokens += sourceCost;
+      projectedTokens += projectedCost;
+      tokenCount += projectedCost - sourceCost;
       if (entry.presentation === "reference") {
         referenceViews += 1;
       } else if (entry.presentation === "distilled") {
@@ -660,15 +662,12 @@ export function applyProjectionPlan(
         messageId: message.id,
         presentation:
           entry.presentation === "distilled" ? "distilled" : "reference",
-        sourceTokens: estimator.estimateMessage(message),
-        projectedTokens: estimator.estimateMessage({
-          ...message,
-          content: projected,
-        }),
+        sourceTokens: sourceCost,
+        projectedTokens: projectedCost,
       });
       applied += 1;
       changed = true;
-      return { ...message, content: projected };
+      return projectedMessage;
     });
     if (!changed) {
       return group;
@@ -676,10 +675,7 @@ export function applyProjectionPlan(
     return {
       ...group,
       messages,
-      tokenCount: messages.reduce(
-        (total, message) => total + estimator.estimateMessage(message),
-        0
-      ),
+      tokenCount,
     };
   });
   return {

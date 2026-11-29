@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import type { MindMessage, ToolCall } from "@ludens/core/protocol/message.ts";
 import type { ModelRequest, ToolDefinition } from "@ludens/core/protocol/model.ts";
+import { messagesForContextSizing } from "@ludens/core/context/message-sizing.ts";
 import type {
   ContextCacheComparison,
   ContextCacheSegments,
@@ -14,10 +15,9 @@ import type {
  * Request fingerprinting for prompt-cache attribution.
  *
  * The fingerprint covers the union of provider-visible message fields: role,
- * content, tool calls/results, and reasoning content. Dialect-specific fields
- * (for example DeepSeek `reasoning_content`) are included, so the attribution
- * is conservative for a dialect that omits them. Local ids, timestamps, and
- * metadata are excluded because no mapper serializes them.
+ * content, tool calls/results, and active-turn reasoning content. The
+ * attribution is conservative for dialects that omit active-turn reasoning.
+ * Local ids, timestamps, and metadata are excluded from the serialization.
  *
  * `model` covers the model name and explicit thinking mode. It comes first
  * because a different model or thinking mode cannot reuse a provider cache,
@@ -237,13 +237,17 @@ export function createCacheTrace(input: {
   estimator: TokenEstimator;
   previous?: ContextCacheSegments;
 }): ContextCacheTrace {
-  const segments = fingerprintRequest(input.request, input.layout);
+  const request = {
+    ...input.request,
+    messages: messagesForContextSizing(input.request.messages),
+  };
+  const segments = fingerprintRequest(request, input.layout);
   const totalTokens =
-    input.request.messages.reduce(
+    request.messages.reduce(
       (total, message) => total + input.estimator.estimateMessage(message),
       0
     ) +
-    input.request.tools.reduce(
+    request.tools.reduce(
       (total, tool) => total + input.estimator.estimateTool(tool),
       0
     );
@@ -253,7 +257,7 @@ export function createCacheTrace(input: {
       : compareSegments(
           input.previous,
           segments,
-          input.request,
+          request,
           input.layout,
           input.estimator
         );

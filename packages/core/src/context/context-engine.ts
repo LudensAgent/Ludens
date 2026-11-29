@@ -40,6 +40,8 @@ import {
   resolveActiveThinkingGuidance,
 } from "@ludens/core/context/guidance.ts";
 import { groupMessages } from "@ludens/core/context/groups.ts";
+import { buildSlidHistoryBridge } from "@ludens/core/context/history-bridge.ts";
+import { messagesForContextSizing } from "@ludens/core/context/message-sizing.ts";
 import { pruneEntries } from "@ludens/core/context/pruner.ts";
 import {
   applyProjectionPlan,
@@ -99,6 +101,7 @@ const MAX_TRACKED_RETRIEVAL_SNAPSHOTS = 64;
 const MAX_TRACKED_EPOCH_ANCHORS = 64;
 const MAX_TRACKED_HISTORY_STARTS = 64;
 const MAX_EPOCH_DELTA_RATIO = 0.65;
+const SLID_HISTORY_BRIDGE_READ_LIMIT = 24;
 
 /** Inserts or promotes an entry in a bounded least-recently-used map. */
 function rememberBounded<K, V>(
@@ -426,6 +429,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       let active: ActiveContextSnapshot;
       let tail: TranscriptEntry[];
       let unreadHistory: SequenceCoverage | undefined;
+      let slidHistoryBridge: ContextEntry | undefined;
       let openRefs: ExecutionRef[];
       try {
         session = await deps.sessions.get(sessionId);
@@ -465,6 +469,19 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         );
         tail = tailRead.entries;
         unreadHistory = tailRead.unreadHistory;
+        if (isCancelled(signal)) {
+          throw new ContextError("cancelled", "context build was cancelled");
+        }
+        if (unreadHistory !== undefined) {
+          const skipped = await deps.sessions.getTranscriptEntries(sessionId, {
+            fromSequence: Math.max(
+              unreadHistory.fromSequence,
+              unreadHistory.toSequence - SLID_HISTORY_BRIDGE_READ_LIMIT + 1
+            ),
+            toSequence: unreadHistory.toSequence,
+          });
+          slidHistoryBridge = buildSlidHistoryBridge(unreadHistory, skipped);
+        }
         openRefs = await deps.sessions.listOpenExecutionRefs(sessionId);
       } catch (error) {
         throw sessionUnavailable(error, sessionId);
@@ -692,7 +709,10 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         signals: input.signals ?? [],
         groups: effectiveGroups,
         activeExecutions: resolvedExecutions,
-        retrievedEntries: extraction.entries,
+        // Transcript quotes share the optional evidence budget and untrusted rendering.
+        retrievedEntries: slidHistoryBridge === undefined
+          ? extraction.entries
+          : [slidHistoryBridge, ...extraction.entries],
         estimator: buildEstimator,
         fixedTokens,
         ...(previousHistoryStart === undefined
@@ -842,7 +862,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       // estimate. Using the already-scaled total would feed the factor back
       // into itself and converge to its square root instead of the truth.
       const baseEstimatedInputTokens =
-        assembled.request.messages.reduce(
+        messagesForContextSizing(assembled.request.messages).reduce(
           (total, message) => total + baseEstimator.estimateMessage(message),
           0
         ) +
@@ -909,7 +929,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       let protocolTokens = 0;
       let readBodyTokens = 0;
       let recentTokens = 0;
-      for (const message of selection.history) {
+      for (const message of messagesForContextSizing(selection.history)) {
         const skeleton = buildEstimator.estimateMessage({
           ...message,
           content: "",
