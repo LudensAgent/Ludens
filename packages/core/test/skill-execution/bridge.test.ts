@@ -3318,3 +3318,142 @@ test("createSkillExecutionTools forwards shouldYieldWait and clock to both skill
     ],
   );
 });
+
+test("skill__cancel waits briefly to confirm stop and stays requested when unconfirmed", async () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly settleWaitMs: number;
+    readonly transitionAfterPoll?: number;
+    readonly terminalStatus?: "cancelled" | "completed" | "failed";
+    readonly throwOnStatus?: boolean;
+    readonly abortAfterFirstPoll?: boolean;
+    readonly expectedCancelState: "confirmed" | "requested";
+    readonly expectedExecutionStatus?: string;
+  }> = [
+    {
+      label: "confirms cancellation when execution reaches cancelled within settle window",
+      settleWaitMs: 400,
+      transitionAfterPoll: 2,
+      terminalStatus: "cancelled",
+      expectedCancelState: "confirmed",
+      expectedExecutionStatus: "cancelled",
+    },
+    {
+      label: "confirms stop when execution finishes as completed during settle window",
+      settleWaitMs: 400,
+      transitionAfterPoll: 1,
+      terminalStatus: "completed",
+      expectedCancelState: "confirmed",
+      expectedExecutionStatus: "completed",
+    },
+    {
+      label: "confirms stop when execution finishes as failed during settle window",
+      settleWaitMs: 400,
+      transitionAfterPoll: 1,
+      terminalStatus: "failed",
+      expectedCancelState: "confirmed",
+      expectedExecutionStatus: "failed",
+    },
+    {
+      label: "stays requested honestly when execution remains running past settle window",
+      settleWaitMs: 60,
+      expectedCancelState: "requested",
+    },
+    {
+      label: "disabling settle wait (0ms) returns requested immediately without polling",
+      settleWaitMs: 0,
+      transitionAfterPoll: 1,
+      terminalStatus: "cancelled",
+      expectedCancelState: "requested",
+    },
+    {
+      label: "falls back to requested honestly when getStatus throws",
+      settleWaitMs: 400,
+      throwOnStatus: true,
+      expectedCancelState: "requested",
+    },
+    {
+      label: "stops waiting early and stays requested when AbortSignal aborts",
+      settleWaitMs: 800,
+      abortAfterFirstPoll: true,
+      expectedCancelState: "requested",
+    },
+  ];
+
+  for (const c of cases) {
+    let polls = 0;
+    const abortController = new AbortController();
+    const fakeExecution = {
+      async cancel() {
+        return { kind: "requested" as const, executionId: "exec-c1" };
+      },
+      async getStatus() {
+        polls += 1;
+        if (c.throwOnStatus === true) {
+          throw new Error("transient status read failure");
+        }
+        if (c.abortAfterFirstPoll === true && polls === 1) {
+          setTimeout(() => abortController.abort(), 5);
+        }
+        if (
+          c.transitionAfterPoll !== undefined &&
+          c.terminalStatus !== undefined &&
+          polls >= c.transitionAfterPoll
+        ) {
+          return {
+            executionId: "exec-c1",
+            status: c.terminalStatus,
+            summary: `ended (${c.terminalStatus})`,
+            observedAt: 3_050,
+          };
+        }
+        return {
+          executionId: "exec-c1",
+          status: "running" as const,
+          summary: "still stopping",
+          observedAt: 3_010,
+        };
+      },
+    } as unknown as ExecutionRuntime;
+    const baseFx = fixture();
+    try {
+      const tools = createSkillExecutionTools({
+        execution: fakeExecution,
+        runtime: createSkillExecutionRuntime({ store: baseFx.store }),
+        materialStore: baseFx.store,
+        adapter: baseFx.adapter,
+        cancelSettleWaitMs: c.settleWaitMs,
+        resolve: {
+          resolve: async () => ({ status: "resolved", description: fixedDescription() }),
+          resolveSequence: async () => ({ status: "resolved", description: fixedDescription() }),
+        },
+        environmentFor: async () => ({
+          actualGameVersion: { scheme: "example.semver", value: "1.0.0" },
+          environmentRevision: "env-r1",
+          allowedNamespaces: ["example.game"],
+          bindings: [],
+          authorization: { grantRef: "g", allowedNamespaces: ["example.game"] },
+          budget: { budgetRef: "b", maxClosureNodes: 4, maxDepth: 2, maxCalls: 4, maxLoopIterations: 4 },
+        }),
+      });
+      const cancelTool = tool(tools, SKILL_CANCEL_TOOL_NAME);
+      const res = await cancelTool.handler(
+        { executionId: "exec-c1" },
+        { ...context(), signal: abortController.signal },
+      );
+      assert.equal(res.status, "completed", c.label);
+      assert.equal(res.metadata?.cancelState, c.expectedCancelState, c.label);
+      if (c.expectedExecutionStatus !== undefined) {
+        assert.equal(res.metadata?.executionStatus, c.expectedExecutionStatus, c.label);
+      }
+      if (c.settleWaitMs === 0) {
+        assert.equal(polls, 0, c.label);
+      }
+      if (c.abortAfterFirstPoll === true) {
+        assert.equal(polls, 1, c.label);
+      }
+    } finally {
+      await baseFx.execution.shutdown();
+    }
+  }
+});
