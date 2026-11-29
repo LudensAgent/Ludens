@@ -322,15 +322,23 @@ export async function runSkillJs(inv: Invocation): Promise<NodeOutcome> {
             return rejected("invalid_input", String(error));
           }
           const depth = inv.request.depth + 1;
-          if (
-            !inv.hasCallBudget() ||
-            depth > inv.maxDepth ||
-            ++calls > derived.maxCalls
-          )
+          if (!inv.hasCallBudget())
             throw new JsBoundaryFailure({
               status: "failed",
               code: "budget_exceeded",
-              message: "JS call or depth budget exceeded",
+              message: `session execution call budget exceeded during ${phase} call to "${alias}"`,
+            });
+          if (depth > inv.maxDepth)
+            throw new JsBoundaryFailure({
+              status: "failed",
+              code: "budget_exceeded",
+              message: `JS call depth budget exceeded during ${phase} call to "${alias}" (depth ${depth} > maxDepth=${inv.maxDepth})`,
+            });
+          if (++calls > derived.maxCalls)
+            throw new JsBoundaryFailure({
+              status: "failed",
+              code: "budget_exceeded",
+              message: `JS call budget exceeded during ${phase} call to "${alias}" (call ${calls} > maxCalls=${derived.maxCalls}; raise js.limits.maxCalls or reduce api.call count across code and verify)`,
             });
           const readOnly = inv.readOnly === true || phase === "verify";
           if (readOnly && !readOnlyClosure(target, inv.admission))

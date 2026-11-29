@@ -765,3 +765,88 @@ test("restart during an IR root executing a nested JS child settles as js_interr
   assert.equal(status?.status, "unknown");
   assert.equal(status?.error?.code, "js_interrupted_on_restart");
 });
+
+test("JS budget_exceeded distinguishes per-skill maxCalls (code vs verify), depth, and session call limits (INC-050)", async (t) => {
+  const { fingerprint: _fp, ...baseBody } = base;
+  const sessionTightDesc = withJs(
+    sealDescription({
+      ...baseBody,
+      budget: {
+        request: { ...base.budget.request, maxCalls: 1 },
+        granted: { ...base.budget.granted, maxCalls: 1 },
+      },
+    }),
+    root,
+    "await api.call('dep'); await api.call('dep'); return {}",
+    undefined,
+    2,
+  );
+  let depthTightDesc = nestedIrFixedDescription(
+    ir(BASE_REF),
+    ir(NESTED_CHILD_REF),
+    { maxDepth: 1 },
+  );
+  depthTightDesc = withJs(
+    depthTightDesc,
+    NESTED_CHILD_REF.skillId,
+    "await api.call('dep'); return {}",
+  );
+  depthTightDesc = withJs(
+    depthTightDesc,
+    root,
+    "await api.call('dep'); return {}",
+  );
+
+  const cases = [
+    {
+      name: "session execution call budget exceeded reports phase and alias",
+      description: sessionTightDesc,
+      expectedPattern:
+        /session execution call budget exceeded during code call to "dep"/,
+      expectedInvocations: 1,
+    },
+    {
+      name: "per-skill maxCalls exceeded during code reports phase, alias, and counts",
+      description: withJs(
+        base,
+        root,
+        "await api.call('dep'); await api.call('dep'); return {}",
+        undefined,
+        1,
+      ),
+      expectedPattern:
+        /JS call budget exceeded during code call to "dep" \(call 2 > maxCalls=1; raise js\.limits\.maxCalls or reduce api\.call count across code and verify\)/,
+      expectedInvocations: 1,
+    },
+    {
+      name: "per-skill maxCalls exceeded during verify reports verify phase and counts",
+      description: withJs(
+        base,
+        root,
+        "await api.call('dep'); return {}",
+        "await api.call('dep'); return { ok: true }",
+        1,
+      ),
+      expectedPattern:
+        /JS call budget exceeded during verify call to "dep" \(call 2 > maxCalls=1;/,
+      expectedInvocations: 1,
+    },
+    {
+      name: "depth budget exceeded reports depth and maxDepth",
+      description: depthTightDesc,
+      expectedPattern:
+        /JS call depth budget exceeded during code call to "dep" \(depth 2 > maxDepth=1\)/,
+      expectedInvocations: 0,
+    },
+  ] as const;
+
+  for (const c of cases) {
+    await t.test(c.name, async () => {
+      const adapter = createFakeAdapter();
+      const report = await fixture(c.description, adapter).run("failed");
+      assert.equal(report.error?.code, "budget_exceeded");
+      assert.match(report.error?.message ?? "", c.expectedPattern);
+      assert.equal(adapter.invocations.length, c.expectedInvocations);
+    });
+  }
+});
