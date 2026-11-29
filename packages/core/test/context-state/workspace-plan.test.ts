@@ -189,6 +189,34 @@ test("workspace supports structured goal, incremental checklistOps, anti-thrashi
   assert.doesNotMatch(finalOverview, /Plan stability fact/);
 });
 
+test("a full anchor list reports how to retire an anchor and accepts that update", async () => {
+  const store = createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence() });
+  const [tool] = createWorkspaceTools({ store, limits: DEFAULT_WORKING_CONTEXT_LIMITS });
+  const anchors = Array.from({ length: 12 }, (_, i) => ({ label: `Marker ${i + 1}`, location: "1,2,3" }));
+  const { workspaceId } = await store.create({ sessionId: "ses_plan_test", anchors });
+  const next = { label: "New marker", location: "4,5,6" };
+  const update = { operation: "update", workspaceId, expectedRevision: 1, anchors: [next] };
+
+  for (const [label, input] of [
+    ["create thirteen", { operation: "create", anchors: [...anchors, next] }],
+    ["append thirteenth", update],
+  ] as const) {
+    const rejected = await tool.handler(input, callCtx(label));
+    assert.equal(rejected.status, "failed", label);
+    const error = JSON.parse(rejected.content);
+    assert.equal(error.reasonCode, "budget_exceeded", label);
+    assert.deepEqual(error.details, { field: "anchors", limit: 12, actual: 13 }, label);
+    assert.match(error.message, /^anchors exceeds 12 entries.*removeAnchorIds/, label);
+  }
+
+  const retried = await tool.handler({ ...update, removeAnchorIds: ["anc_1"] }, callCtx("replace"));
+  assert.equal(retried.status, "completed");
+  const saved = await store.get("ses_plan_test", workspaceId);
+  assert.equal(saved?.anchors?.length, 12);
+  assert.equal(saved.anchors[0]?.id, "anc_2");
+  assert.equal(saved.anchors.at(-1)?.label, "New marker");
+});
+
 test("a full checklist retains its focused item and prunes only closed items on add", async () => {
   let now = 1_000;
   const store = createWorkingContextStore({
@@ -715,7 +743,7 @@ test("stage switching enforces commitment gate, 3-suspended-stage cap, atomic pr
   );
   const [projectLine, milestonesLine, anchorsLine, constraintsLine, findingsLine, stageLine] = overview.split("\n");
   assert.ok(projectLine?.startsWith(`Long-horizon project (background) ${project.workspaceId} `));
-  assert.equal(anchorsLine, "- Project anchors: anc_2 [B] @ (1, 2, 3); anc_3 [C] @ (1, 2, 3); anc_4 [D] @ (1, 2, 3); anc_5 [E] @ (1, 2, 3)");
+  assert.equal(anchorsLine, "- Project anchors: anc_2 [B] @ (1, 2, 3); anc_3 [C] @ (1, 2, 3); anc_4 [D] @ (1, 2, 3); anc_5 [E] @ (1, 2, 3) (+1 more)");
   assert.equal(constraintsLine, "- Project constraints: North [revisit: Map changes]; South [revisit: Map changes]; East [revisit: Map changes]");
   assert.equal(findingsLine, "- Project findings: (extracted) Second; (extracted) Third");
   const before = renderWorkingContextSplit(farmActive, undefined, { parentProject: project, currentPosition: [1, 2, 3] });

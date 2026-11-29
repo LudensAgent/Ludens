@@ -321,6 +321,71 @@ test("keeps the project header and stage plan at the start of a truncated overvi
   assert.match(overview, /\n\.\.\.\[workspace overview truncated; read ws_1 for details\]$/);
 });
 
+test("project headers prefer the four most recent anchors in the observed space and count omissions", () => {
+  const locations = [
+    "alpha @ 1,2,3", "beta (1,2,3)", "ns:the_ALPHA @ (1,2,3)", "the-alpha -1,2,3",
+    "alpha (1,2,3)", "1,2,3", "alpha @ 1,2,3", "gamma @ 1,2,3", "beta @ 1,2,3", "(1,2,3)",
+  ];
+  const sharedLocalName = ["upper", "atlas:upper", "atlas:upper", "atlas:upper", "atlas:upper"]
+    .map(space => `${space} @ 1,2,3`);
+  const stage = workspaceOf({ horizon: "stage" });
+  for (const [label, input, currentSpace, expected, overflow, knownSpaces] of [
+    ["five matches", locations, "ns:alpha", ["a3", "a4", "a5", "a7"], " (+6 more)"],
+    ["one conflicting namespace", locations, "survey:alpha", ["a1", "a4", "a5", "a7"], " (+6 more)"],
+    ["two matches interleaved with recent others", locations, "THE-BETA", ["a2", "a8", "a9", "a10"], " (+6 more)"],
+    ["no matches", locations, "delta", ["a7", "a8", "a9", "a10"], " (+6 more)"],
+    ["no observed space", locations, undefined, ["a7", "a8", "a9", "a10"], " (+6 more)"],
+    ["catalog excludes implicit spaces", locations, "alpha", ["a7", "a8", "a9", "a10"], " (+6 more)", []],
+    ["explicit space outranks same-name landmarks", ["upper: 1,2,3", ...Array(4).fill("upper @ 1,2,3") as string[]],
+      "upper", ["a1", "a3", "a4", "a5"], " (+1 more)", []],
+    ["at the cap", locations.slice(0, 4), "alpha", ["a1", "a2", "a3", "a4"], undefined],
+    ["only the older unqualified anchor matches", sharedLocalName, "survey:upper", ["a1", "a3", "a4", "a5"], " (+1 more)"],
+    ["all local names and namespaces match", sharedLocalName, "atlas:the-upper", ["a2", "a3", "a4", "a5"], " (+1 more)"],
+  ] as const) {
+    const anchors = input.map((location, i) => ({ id: `a${i + 1}`, label: "Marker", location, createdAt: i }));
+    const parentProject = workspaceOf({ workspaceId: "project", horizon: "project", anchors });
+    const facts = { parentProject, currentSpace, knownSpaces };
+    const split = renderWorkingContextSplit(stage, undefined, facts);
+    const idle = mergeNoActiveWorkspaceFocus({}, undefined, facts);
+    for (const view of [renderWorkingContextOverview(stage, undefined, facts),
+      [split.body, split.activeFocus].join("\n"), [idle.stateBody, idle.stateSummary].join("\n")]) {
+      const line = view.split("\n").find(row => row.includes("Project anchors:") && row.includes("[Marker]"));
+      assert.ok(line, label);
+      assert.deepEqual(Array.from(line.matchAll(/\b(a\d+) \[Marker\]/g), match => match[1]), expected, label);
+      assert.equal(line.match(/ \(\+\d+ more\)$/)?.[0], overflow, label);
+    }
+    for (const maxOverviewChars of [650, 1_200]) {
+      const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars };
+      const moved = { ...facts, currentPosition: [123456, 0, 0] as const };
+      assert.equal(renderWorkingContextSplit(stage, limits, moved).body,
+        renderWorkingContextSplit(stage, limits, { parentProject }).body, `${label}: stage body at ${maxOverviewChars}`);
+      assert.equal(mergeNoActiveWorkspaceFocus({}, limits, moved).stateBody,
+        mergeNoActiveWorkspaceFocus({}, limits, { parentProject }).stateBody, `${label}: idle body at ${maxOverviewChars}`);
+    }
+  }
+});
+
+test("a bounded project anchor line reserves the omission count without splitting it", () => {
+  const heading = "Long-horizon project p (rev 1, open): Map";
+  const parentProject = workspaceOf({
+    workspaceId: "p", revision: 1, horizon: "project", goal: "Map", constraints: [], findings: [],
+    anchors: Array.from({ length: 6 }, (_, i) => ({
+      id: `a${i + 1}`, label: "L".repeat(80), location: "A".repeat(120), note: "N".repeat(48), createdAt: i,
+    })),
+  });
+  for (const [label, maxOverviewChars, ending] of [
+    ["prefix only", heading.length + 8, "\n- Pr..."],
+    ["clipped anchor fields", heading.length + 55, " (+2 more)..."],
+    ["compact header", 900, " (+2 more)"],
+  ] as const) {
+    const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars };
+    const { stateBody } = mergeNoActiveWorkspaceFocus({}, limits, { parentProject });
+    assert.ok(stateBody && stateBody.startsWith(heading), label);
+    assert.ok(stateBody.endsWith(ending), `${label}: ${stateBody}`);
+    assert.ok(stateBody.length <= maxOverviewChars, label);
+  }
+});
+
 test("keeps early operator constraints and recent hazards visible in a bounded project header", () => {
   const constraints = [
     { id: "wc_1", text: "[operator_constraint] Keep survey records" },
@@ -352,7 +417,7 @@ test("keeps early operator constraints and recent hazards visible in a bounded p
       horizon: "project",
       goal: "Map the region",
       constraints: input.map(constraint => ({ ...constraint, evidenceRefs: [] })),
-      anchors: Array.from({ length: input.length > 3 ? 4 : 1 }, (_, index) => ({
+      anchors: Array.from({ length: input.length > 3 ? 6 : 1 }, (_, index) => ({
         id: `anc_${index}`, label: "Survey marker ".repeat(5),
         location: "A long description of the survey marker location. ".repeat(2),
         note: "The marker was logged during the initial site survey.", createdAt: 1,
@@ -368,6 +433,7 @@ test("keeps early operator constraints and recent hazards visible in a bounded p
     const headerLines = overview.slice(0, headerLength).split("\n");
     const anchorsIndex = headerLines.findIndex(line => line.startsWith("- Project anchors:"));
     assert.notEqual(anchorsIndex, -1, label);
+    if (input.length > 3) assert.match(headerLines[anchorsIndex], / \(\+2 more\)$/, label);
     assert.equal(headerLines[anchorsIndex + 1], `- Project constraints: ${expected}`, label);
   }
 });
@@ -484,6 +550,12 @@ test("parseAnchorSpace reads explicit spaces and leaves coordinate labels and la
     ["Northern Gate: 1,2,3", "Northern Gate", []],
     ["minecraft:the_nether @ 16, 61, -41", "minecraft:the_nether"],
     ["Upper Deck @ (1, 2, 3)", "Upper Deck"],
+    ["space_alpha @15,64,-32", "space_alpha"],
+    ["the_lower (25,57,-161)", "the_lower"],
+    ["ns:zone_2 @ (1,2,3)", "ns:zone_2"],
+    ["zone_2 -1,+2,-3", "zone_2"],
+    ["77,66,-241", undefined],
+    ["(10, 20, 30)", undefined],
     ['upper @ {"x":1,"y":2,"z":3}', "upper"],
     ["upper @ x=1, y=2, z=3", "upper"],
     ["survey:upper: (1, 2, 3)", "survey:upper"],
@@ -494,6 +566,16 @@ test("parseAnchorSpace reads explicit spaces and leaves coordinate labels and la
     ["x=1, y=2, z=3", undefined],
     ["pos: 1,2,3", undefined],
     ["Coords: (1, 2, 3)", undefined],
+    ["at (1, 2, 3)", undefined],
+    ["near 1,2,3", undefined],
+    ["near (1,2,3)", undefined],
+    ["in near (1,2,3)", "near", []],
+    ["near: (1,2,3)", "near", []],
+    ["around (1, 2, 3)", undefined],
+    ["from 1,2,3", undefined],
+    ["to 1,2,3", undefined],
+    ["by (1, 2, 3)", undefined],
+    ["nearby (1, 2, 3)", "nearby"],
     ["(1, 2, 3) in lower", undefined],
     ["upper @ base", undefined],
     ["gate @ near (1, 2, 3)", undefined],
@@ -630,6 +712,18 @@ test("malformed resource IDs invalidate complete counts and are skipped in parti
     }
     assert.deepEqual(parseAssetDurability(counts), new Map(), id);
   }
+});
+
+test("canonical inventory IDs distinguish stacks with the same colon-bearing display name", () => {
+  const stacks = [
+    { name: "Probe: standard", resourceId: "probe_a", count: 1, durability: 2, maxDurability: 5 },
+    { name: "Probe: standard", resourceId: "probe_b", count: 3, durability: 4, maxDurability: 5 },
+  ];
+  assert.deepEqual(parseAssetCounts(stacks, "complete"), new Map([["probe_a", 1], ["probe_b", 3]]));
+  assert.deepEqual(parseAssetDurability(stacks), new Map([
+    ["probe_a", { remaining: 2, maximum: 5, stacks: 1 }],
+    ["probe_b", { remaining: 12, maximum: 15, stacks: 1 }],
+  ]));
 });
 
 test("parseAssetCounts sums stacks, handles empty/json, and stays undefined on opaque text", () => {
@@ -836,10 +930,20 @@ test("stage and project anchors show distances only within comparable spaces", (
   } as const;
   for (const [label, location, facts, tag] of [
     ["portal range", "nether_portal @15..16,64..65,-32", observed, " [~1m, dy=+1]"],
+    ["bare landmark", "portal (15,64,-32)", observed, " [~0m, dy=0]"],
     ["fixture", "beacon @15,64,-32", observed, " [~0m, dy=0]"],
     ["qualified fixture", "minecraft:nether_portal @15,64,-32", observed, " [~0m, dy=0]"],
     ["catalog alias", "the_nether @ 10, 64, -20", observed, " [space: the_nether]"],
     ["qualified space", "minecraft:the_nether @ 10, 64, -20", observed, " [space: minecraft:the_nether]"],
+    ["cross-space tuple", "the_lower (0,3,4)", { currentSpace: "atlas:upper", currentPosition: [0, 0, 0] }, " [space: the_lower]"],
+    ["alias with unqualified observer", "atlas:the_UPPER @ 0,3,4", { currentSpace: " UPPER ", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
+    ["alias with matching namespace", "atlas:the_UPPER @ 0,3,4", { currentSpace: " ATLAS : upper ", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
+    ["alias with distinct namespace", "atlas:the_UPPER @ 0,3,4", { currentSpace: "survey:upper", currentPosition: [0, 0, 0] }, " [space: atlas:the_UPPER]"],
+    ["local name follows the last colon", "group:atlas:the-upper @ 0,3,4", { currentSpace: "GROUP:ATLAS:upper", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
+    ["Unicode alias with empty namespace", "atlas:the_北2 @ 0,3,4", { currentSpace: " :北2 ", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
+    ["signed coordinates after space", "zone_2 -4,+3,0", { currentSpace: "ns:the-zone_2", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
+    ["short suffix keeps its prefix", "the_a @ 0,3,4", { currentSpace: "a", currentPosition: [0, 0, 0] }, " [space: the_a]"],
+    ["unqualified signed coordinates", "+0,-3,+4", { currentSpace: "lower", currentPosition: [0, 0, 0] }, " [~5m, dy=-3]"],
     ["same normalized space", "atlas:upper @ 0,3,4", { currentSpace: " UPPER ", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
     ["distinct namespaces", "atlas:upper @ 0,3,4", { currentSpace: "survey:upper", currentPosition: [0, 0, 0] }, " [space: atlas:upper]"],
     ["different space", "atlas:upper @ 0,3,4", { currentSpace: "atlas:lower", currentPosition: [0, 0, 0] }, " [space: atlas:upper]"],
@@ -848,6 +952,7 @@ test("stage and project anchors show distances only within comparable spaces", (
     ["same space without position", "in upper (0,3,4)", { currentSpace: "upper" }, ""],
     ["undeclared observer space", "upper: 0,3,4", { currentPosition: [0, 6, 0] }, " [~5m, dy=-3]"],
     ["unqualified coordinates", "coords: 0,3,4", { currentSpace: "upper", currentPosition: [0, 3, 4] }, " [~0m, dy=0]"],
+    ["preposition before coordinates", "near 0,3,4", { currentSpace: "upper", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
     ["landmark", "north harbor", { currentSpace: "lower", currentPosition: [0, 0, 0] }, ""],
   ] as const) {
     const anchor = { id: "a1", label: "gate", location, note: "survey", createdAt: 1 };
@@ -868,20 +973,21 @@ test("stage and project anchors show distances only within comparable spaces", (
   }
 });
 
-test("the six newest project anchors stay in the cached body across observer positions and spaces", () => {
+test("the four newest same-space project anchors stay in the cached body across observer positions and spaces", () => {
   const locations = ["old", "workshop", "storage", "crossing", "ridge", "gateway", "trunk"];
   const parentProject = workspaceOf({
     workspaceId: "p", horizon: "project", goal: "Map the region", findings: [], constraints: [],
     anchors: locations.map((label, i) => ({ id: `a${i}`, label, location: `upper @ ${i},0,0`, createdAt: i })),
   });
   const stage = workspaceOf({ horizon: "stage" });
-  const expected = "- Project anchors: a1 [workshop] @ upper @ 1,0,0; a2 [storage] @ upper @ 2,0,0; a3 [crossing] @ upper @ 3,0,0; a4 [ridge] @ upper @ 4,0,0; a5 [gateway] @ upper @ 5,0,0; a6 [trunk] @ upper @ 6,0,0";
+  const expected = "- Project anchors: a3 [crossing] @ upper @ 3,0,0; a4 [ridge] @ upper @ 4,0,0; a5 [gateway] @ upper @ 5,0,0; a6 [trunk] @ upper @ 6,0,0 (+3 more)";
   const reference = renderWorkingContextSplit(stage, undefined, { parentProject }).body;
   for (const [label, observer, tag] of [
     ["unknown position", {}, undefined],
     ["nearby", { currentPosition: [0, 0, 0], currentSpace: "upper" }, "a6 [~6m, dy=0]"],
     ["far away", { currentPosition: [206, 0, 0], currentSpace: "upper" }, "a6 [~200m, dy=0]"],
     ["different space", { currentSpace: "lower" }, "a6 [space: upper]"],
+    ["catalog excludes upper", { currentSpace: "lower", currentPosition: [0, 0, 0], knownSpaces: [] }, "a6 [~6m, dy=0]"],
   ] as const) {
     const facts = { parentProject, ...observer };
     const split = renderWorkingContextSplit(stage, undefined, facts);
@@ -1789,7 +1895,7 @@ test("changing live distance preserves the workspace body across moves and goal 
   const ws = workspaceOf({
     summaryRevision: 3,
     goal: "Survey the crossing",
-    anchors: [{ id: "crossing", label: "survey marker", location: "(0, 0, 0)", createdAt: 1 }],
+    anchors: [{ id: "crossing", label: "survey marker", location: "the_upper (0, 0, 0)", createdAt: 1 }],
     checklist: [{ id: "mapped", status: "done", text: "Map crossing", evidence: "Survey\nrecorded", updatedAt: 2 }],
   });
   const parentProject = workspaceOf({
@@ -1804,9 +1910,11 @@ test("changing live distance preserves the workspace body across moves and goal 
   assert.match(next.stateBody!, /- Project constraints: Stay within 10 blocks/);
   for (const maxOverviewChars of [700, 800, 900]) {
     const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars };
-    assert.equal(renderWorkingContextSplit(ws, limits, { parentProject }).body,
-      renderWorkingContextSplit(ws, limits, { parentProject, currentPosition: [123456, 1, 1] }).body,
-      'moving near the overview limit ' + maxOverviewChars);
+    const body = renderWorkingContextSplit(ws, limits, { parentProject }).body;
+    for (const currentSpace of [undefined, "atlas:upper", "lower"]) {
+      const moved = renderWorkingContextSplit(ws, limits, { parentProject, currentSpace, currentPosition: [123456, 1, 1] });
+      assert.equal(moved.body, body, `moving near the ${maxOverviewChars}-character limit in ${currentSpace}`);
+    }
   }
   assert.match(next.stateBody!, /Map crossing \(evidence: Survey recorded\)/);
   assert.match(next.stateSummary!, /~12m/);

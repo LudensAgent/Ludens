@@ -6,6 +6,7 @@ import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   type WorkingContext,
+  type WorkingContextAnchor,
   type WorkingContextChecklistStatus,
   type WorkingContextConstraint,
   type WorkingContextGoalKind,
@@ -25,6 +26,7 @@ const MAX_OVERVIEW_CHECKLIST_ITEMS = 10;
 const MAX_OVERVIEW_BLOCKED_ITEMS = 2;
 const MAX_COMPACT_PROJECT_HEADER_CHARS = 900;
 const MAX_PROJECT_HEADER_CHARS = 1_600;
+const MAX_PROJECT_HEADER_ANCHORS = 4;
 // Space for a distance and signed height delta, even when the observer's position is absent.
 const ANCHOR_DISTANCE_BUDGET = 64;
 const RESERVE_HOLDINGS_BUDGET = 96;
@@ -283,6 +285,83 @@ export async function resolveOpenProject(
   return loaded !== null && loaded.lifecycle === "open" ? loaded : undefined;
 }
 
+function prepareProjectAnchorLine(
+  anchors: readonly WorkingContextAnchor[],
+  facts: WorkspaceRuntimeFacts | undefined,
+  maxChars: number
+) {
+  const count = Math.min(anchors.length, MAX_PROJECT_HEADER_ANCHORS);
+  const overflow = anchors.length > count ? ` (+${anchors.length - count} more)` : "";
+  const prefix = "\n- Project anchors: ";
+  const overhead = prefix.length + "; ".length * (count - 1) + overflow.length;
+  const perAnchor = Math.floor((maxChars - overhead) / count);
+  const currentSpace = normalizeSpace(facts?.currentSpace);
+  const candidates = anchors.map(({ id, label, location, note }) => {
+    const tag = formatAnchorLocationTag(location, facts?.currentPosition, currentSpace, facts?.knownSpaces);
+    const shortNote = note ? truncateOverviewText(note, 48) : "";
+    const delimiters = " [] @ ".length + (shortNote ? " ()".length : 0);
+    const available = perAnchor - id.length - delimiters - tag.budgetChars;
+    const fieldBudget = label.length + location.length + shortNote.length <= available
+      ? Infinity : Math.max(0, Math.floor(available / (shortNote ? 3 : 2)) - 3);
+    const description = `${id} [${truncateOverviewText(label, fieldBudget)}] @ ${truncateOverviewText(location, fieldBudget)}`;
+    const suffix = shortNote ? ` (${truncateOverviewText(shortNote, fieldBudget)})` : "";
+    return { id, description, tag, suffix, width: description.length + tag.budgetChars + suffix.length };
+  });
+  const recent = candidates.slice(-count);
+  // Keep the row cached unless an older qualified anchor can displace a recent one.
+  const variesBySpace = candidates.slice(0, -count).some(({ tag }) =>
+    tag.staticSpace !== undefined && recent.some(candidate =>
+      candidate.tag.staticSpace?.id !== tag.staticSpace?.id || (tag.explicit && !candidate.tag.explicit)
+    )
+  );
+  let visible = recent;
+  if (variesBySpace && currentSpace !== undefined) {
+    const matching = candidates.filter(({ tag }) => tag.anchorSpace !== undefined && sameSpace(tag.anchorSpace, currentSpace));
+    const others = candidates.filter(candidate => !matching.includes(candidate));
+    const recentMatches = matching.slice(-count);
+    const remaining = count - recentMatches.length;
+    const selected = new Set([...recentMatches, ...others.slice(others.length - remaining)]);
+    visible = candidates.filter(candidate => selected.has(candidate));
+  }
+  // Reserve the widest rows so changing dimensions cannot shift later cached facts.
+  const widths = variesBySpace
+    ? candidates.map(row => row.width).sort((a, b) => b - a).slice(0, count)
+    : visible.map(row => row.width);
+  const budgetChars = overhead + widths.reduce((sum, width) => sum + width, 0);
+  return {
+    budgetChars,
+    render(available: number) {
+      const end = available >= prefix.length + overflow.length ? overflow : "";
+      let room = available - end.length;
+      let text = "";
+      let bodyText = "";
+      const tags: string[] = [];
+      function appendStatic(field: string) {
+        const shown = field.slice(0, room);
+        text += shown;
+        bodyText += shown;
+        room -= shown.length;
+      }
+      visible.forEach(({ id, description, tag, suffix }, index) => {
+        appendStatic((index === 0 ? prefix : "; ") + description);
+        if (tag.budgetChars <= room && tag.text) {
+          text += tag.text;
+          tags.push(id + tag.text);
+        }
+        room = Math.max(0, room - tag.budgetChars);
+        appendStatic(suffix);
+      });
+      text += end;
+      const liveTags = tags.length ? `Project anchors: ${tags.join("; ")}` : undefined;
+      return {
+        text,
+        bodyText: variesBySpace ? "" : bodyText + end,
+        liveFocus: variesBySpace ? text.trimStart() : liveTags,
+      };
+    },
+  };
+}
+
 function renderProjectHeader(
   project: WorkingContext,
   runtimeFacts?: WorkspaceRuntimeFacts,
@@ -341,7 +420,7 @@ function renderProjectHeader(
     constraintLine = `- Project constraints: ${compact}${overflow}`;
   }
   const intro = lines.join("\n");
-  const parts: (string | { id: string; text: string; budgetChars: number }
+  const parts: (string | ReturnType<typeof prepareProjectAnchorLine>
     | { bodyText: string; text: string; budgetChars: number; liveFocus?: string })[] = [intro];
   let introBudget = intro.length;
   if (project.needs?.length) {
@@ -357,24 +436,11 @@ function renderProjectHeader(
     introBudget += budgetChars;
   }
   if (project.anchors?.length) {
-    const anchors = project.anchors.slice(-6);
-    const prefix = "- Project anchors: ";
     // Reserve the constraint line and allow for anchor separators and line breaks.
-    const anchorBudget = expandedConstraints
-      ? Math.floor((budget - introBudget - constraintLine.length - prefix.length) / anchors.length) - 2
+    const anchorBudget = expandedConstraints || project.anchors.length > MAX_PROJECT_HEADER_ANCHORS
+      ? budget - introBudget - (constraintLine ? constraintLine.length + 1 : 0)
       : Infinity;
-    anchors.forEach(({ id, label, location, note }, index) => {
-      const tag = formatAnchorLocationTag(location, runtimeFacts?.currentPosition, runtimeFacts?.currentSpace, runtimeFacts?.knownSpaces);
-      const shortNote = note ? truncateOverviewText(note, 48) : "";
-      const delimiters = " [] @ ".length + (shortNote ? " ()".length : 0);
-      const available = anchorBudget - id.length - delimiters - tag.budgetChars;
-      const fieldBudget = label.length + location.length + shortNote.length <= available
-        ? Infinity : Math.max(0, Math.floor(available / (shortNote ? 3 : 2)) - 3);
-      parts.push(index === 0 ? `\n${prefix}` : "; ",
-        `${id} [${truncateOverviewText(label, fieldBudget)}] @ ${truncateOverviewText(location, fieldBudget)}`);
-      if (tag.budgetChars) parts.push({ id, ...tag });
-      if (shortNote) parts.push(` (${truncateOverviewText(shortNote, fieldBudget)})`);
-    });
+    parts.push(prepareProjectAnchorLine(project.anchors, runtimeFacts, anchorBudget));
   }
   if (constraintLine) parts.push(`\n${constraintLine}`);
   if (project.findings.length) {
@@ -387,7 +453,6 @@ function renderProjectHeader(
   let remaining = budget - suffix.length;
   let text = "";
   let bodyText = "";
-  const liveTags: string[] = [];
   const liveFocus: string[] = [];
   for (const part of parts) {
     if (remaining <= 0) break;
@@ -396,7 +461,13 @@ function renderProjectHeader(
       text += visible;
       bodyText += visible;
       remaining -= visible.length;
-    } else if ("bodyText" in part) {
+    } else if ("render" in part) {
+      const anchors = part.render(Math.min(remaining, part.budgetChars));
+      text += anchors.text;
+      bodyText += anchors.bodyText;
+      if (anchors.liveFocus) liveFocus.push(anchors.liveFocus);
+      remaining -= part.budgetChars;
+    } else {
       const available = Math.min(remaining, part.budgetChars);
       const targets = part.bodyText.slice(0, available);
       bodyText += targets;
@@ -407,15 +478,8 @@ function renderProjectHeader(
         text += targets;
       }
       remaining -= part.budgetChars;
-    } else {
-      if (part.budgetChars <= remaining && part.text) {
-        text += part.text;
-        liveTags.push(part.id + part.text);
-      }
-      remaining -= part.budgetChars;
     }
   }
-  if (liveTags.length) liveFocus.push(`Project anchors: ${liveTags.join("; ")}`);
   return {
     text: text + suffix,
     bodyText: bodyText + suffix,
@@ -530,7 +594,7 @@ function continuityBody(limits: WorkingContextLimits, runtimeFacts?: WorkspaceRu
   return lines;
 }
 
-const COORD_NUMBER = /-?\d+(?:\.\d+)?/.source;
+const COORD_NUMBER = /[+-]?\d+(?:\.\d+)?/.source;
 const COORD_AXIS = String.raw`(${COORD_NUMBER}(?:\.\.${COORD_NUMBER})?)`;
 const LABELED_COORD_RE = new RegExp(String.raw`\bx\s*[:=]\s*${COORD_AXIS}\b[\s,;]+y\s*[:=]\s*${COORD_AXIS}\b[\s,;]+z\s*[:=]\s*${COORD_AXIS}\b`, "i");
 const TUPLE_COORD_RE = new RegExp(String.raw`\(?\s*${COORD_AXIS}\s*,\s*${COORD_AXIS}\s*,\s*${COORD_AXIS}\s*\)?`);
@@ -548,12 +612,11 @@ function locationRecord(text: string) {
   }
 }
 
-/** Reads an explicit space identifier from an anchor's JSON or coordinate prefix. */
-export function parseAnchorSpace(text: string, knownSpaces?: readonly string[]): string | undefined {
+function anchorSpaceCandidate(text: string) {
   const record = locationRecord(text);
   if (record) {
     for (const value of [record.space, record.dimension]) {
-      if (typeof value === "string" && value.trim()) return value.trim();
+      if (typeof value === "string" && value.trim()) return { name: value.trim(), explicit: true };
     }
   }
   const textStart = text.search(ANCHOR_COORD_RE);
@@ -561,14 +624,29 @@ export function parseAnchorSpace(text: string, knownSpaces?: readonly string[]):
   const coords = Math.min(textStart >= 0 ? textStart : Infinity, jsonStart >= 0 ? jsonStart : Infinity);
   if (!Number.isFinite(coords)) return undefined;
   const prefix = text.slice(0, coords).trim();
-  const explicitIn = /^in\s+/i.test(prefix);
-  if (!explicitIn && !/[@:]$/.test(prefix)) return undefined;
+  const explicit = /^in\s+/i.test(prefix) || prefix.endsWith(":");
   const name = prefix.replace(/^in\s+/i, "").replace(/[@:]$/, "").trimEnd();
-  if (!name || !/^[\p{L}\p{N}_./: -]+$/u.test(name) || /^(?:[xyz]|pos(?:ition)?|coords?|coordinates?)$/i.test(name)) {
+  if (!explicit && !prefix.endsWith("@") && /\s/.test(name)) return undefined;
+  if (!name || !/^[\p{L}\p{N}_./: -]+$/u.test(name) ||
+    /^(?:[xyz]|pos(?:ition)?|coords?|coordinates?)$/i.test(name) ||
+    (!explicit && /^(?:at|near|around|from|to|by)$/i.test(name))) {
     return undefined;
   }
-  if (prefix.endsWith("@") && !explicitIn && knownSpaces !== undefined && !knownSpaces.some(space => sameSpace(name, space))) return undefined;
-  return name;
+  return { name, explicit };
+}
+
+function resolveAnchorSpace(candidate: ReturnType<typeof anchorSpaceCandidate>, knownSpaces?: readonly string[]) {
+  if (!candidate || candidate.explicit || knownSpaces === undefined) return candidate?.name;
+  const space = normalizeSpace(candidate.name);
+  return space && knownSpaces.some(name => {
+    const known = normalizeSpace(name);
+    return known !== undefined && sameSpace(space, known);
+  }) ? candidate.name : undefined;
+}
+
+/** Reads a declared space or resolves an ambiguous coordinate prefix against the supplied catalog. */
+export function parseAnchorSpace(text: string, knownSpaces?: readonly string[]): string | undefined {
+  return resolveAnchorSpace(anchorSpaceCandidate(text), knownSpaces);
 }
 
 /**
@@ -627,9 +705,9 @@ function inventoryTextEntries(text: string) {
 }
 
 function inventoryItemName(item: Readonly<Record<string, unknown>>) {
-  const ids = [item.resourceId, item.id, item.item, item.resource, item.name]
+  const ids = [item.resourceId, item.id, item.item, item.resource]
     .filter(id => typeof id === "string").map(id => id.trim()).filter(Boolean);
-  return ids.find(id => id.includes(":")) ?? ids[0];
+  return ids.find(id => id.includes(":")) ?? ids[0] ?? (typeof item.name === "string" ? item.name.trim() || undefined : undefined);
 }
 
 /** Sums the remaining and maximum durability of individual carried stacks with a usable reading. */
@@ -861,37 +939,50 @@ export function workspaceCarriedNeeds(workspace: WorkingContext, facts?: Workspa
   return { counts, reported, shortfallNote };
 }
 
-function sameSpace(anchorSpace: string, currentSpace: string): boolean {
-  const a = anchorSpace.trim().toLowerCase();
-  const b = currentSpace.trim().toLowerCase();
-  if (a.includes(":") === b.includes(":")) return a === b;
-  return a.slice(a.lastIndexOf(":") + 1) === b.slice(b.lastIndexOf(":") + 1);
+function normalizeSpace(space: string | undefined) {
+  if (space === undefined) return undefined;
+  const name = space.trim().toLowerCase();
+  const separator = name.lastIndexOf(":");
+  const ns = separator > 0 ? name.slice(0, separator).trim() : undefined;
+  const localKey = name.slice(separator + 1).trim().replace(/^the[_-](?=[\p{L}\p{N}]{2})/u, "");
+  return { ns, localKey, id: `${ns ?? ""}:${localKey}` };
+}
+
+type SpaceIdentity = NonNullable<ReturnType<typeof normalizeSpace>>;
+
+function sameSpace(anchorSpace: SpaceIdentity, currentSpace: SpaceIdentity) {
+  return anchorSpace.localKey === currentSpace.localKey &&
+    (anchorSpace.ns === undefined || currentSpace.ns === undefined || anchorSpace.ns === currentSpace.ns);
 }
 
 function formatAnchorLocationTag(
   location: string,
   currentPosition: WorkspaceRuntimeFacts["currentPosition"],
-  currentSpace: WorkspaceRuntimeFacts["currentSpace"],
+  currentSpace: SpaceIdentity | undefined,
   knownSpaces: WorkspaceRuntimeFacts["knownSpaces"],
 ) {
-  const staticSpace = parseAnchorSpace(location);
-  const anchorSpace = knownSpaces === undefined ? staticSpace : parseAnchorSpace(location, knownSpaces);
+  const candidate = anchorSpaceCandidate(location);
+  const staticName = candidate?.name;
+  const staticSpace = normalizeSpace(staticName);
+  const name = resolveAnchorSpace(candidate, knownSpaces);
+  const anchorSpace = normalizeSpace(name);
   const anchorPos = parsePosition3D(location);
-  const spaceTag = anchorSpace === undefined ? "" : ` [space: ${anchorSpace}]`;
+  const spaceTag = name === undefined ? "" : ` [space: ${name}]`;
   const budgetChars = anchorPos || staticSpace
-    ? Math.max(ANCHOR_DISTANCE_BUDGET, staticSpace ? ` [space: ${staticSpace}]`.length : 0, spaceTag.length)
-    : 0;
+    ? Math.max(ANCHOR_DISTANCE_BUDGET, staticName ? ` [space: ${staticName}]`.length : 0) : 0;
+  let text = "";
   if (anchorSpace !== undefined && currentSpace !== undefined && !sameSpace(anchorSpace, currentSpace)) {
-    return { text: spaceTag, budgetChars };
+    text = spaceTag;
+  } else if (currentPosition !== undefined && anchorPos !== undefined) {
+    const dx = anchorPos[0] - currentPosition[0];
+    const dy = anchorPos[1] - currentPosition[1];
+    const dz = anchorPos[2] - currentPosition[2];
+    const dist = Math.round(Math.hypot(dx, dy, dz));
+    const roundedDy = Math.round(dy);
+    const dyText = roundedDy > 0 ? `+${roundedDy}` : String(roundedDy);
+    text = ` [~${dist}m, dy=${dyText}]`;
   }
-  if (currentPosition === undefined || anchorPos === undefined) return { text: "", budgetChars };
-  const dx = anchorPos[0] - currentPosition[0];
-  const dy = anchorPos[1] - currentPosition[1];
-  const dz = anchorPos[2] - currentPosition[2];
-  const dist = Math.round(Math.hypot(dx, dy, dz));
-  const roundedDy = Math.round(dy);
-  const dyText = roundedDy > 0 ? `+${roundedDy}` : String(roundedDy);
-  return { text: ` [~${dist}m, dy=${dyText}]`, budgetChars };
+  return { text, budgetChars, anchorSpace, staticSpace, explicit: candidate?.explicit };
 }
 
 /**
@@ -1175,8 +1266,9 @@ function workingContextLines(
   }
   if (workspace.anchors !== undefined && workspace.anchors.length > 0) {
     focus("Anchors (reusable checkpoints/routes):");
+    const currentSpace = normalizeSpace(runtimeFacts?.currentSpace);
     for (const anchor of workspace.anchors.slice(-6)) {
-      const tag = formatAnchorLocationTag(anchor.location, runtimeFacts?.currentPosition, runtimeFacts?.currentSpace, runtimeFacts?.knownSpaces);
+      const tag = formatAnchorLocationTag(anchor.location, runtimeFacts?.currentPosition, currentSpace, runtimeFacts?.knownSpaces);
       const note = anchor.note === undefined ? "" : ` — ${anchor.note}`;
       const text = `- ${anchor.id} [${anchor.label}]: ${anchor.location}${tag.text}${note}`;
       // Moving the observer must never change which later body lines fit the epoch anchor.
