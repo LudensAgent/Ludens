@@ -2241,6 +2241,12 @@ describe("createSessionRuntime", () => {
         assert.match(planning, /workspace\.needs.*carried.*remembered.*unverified/i);
         assert.match(planning, /anchors.*(?:route.*junction|junction.*route)/i);
         assert.match(memory, /<runtime_context>.*remembered.*unverified/i);
+        for (const guide of [planning, memory]) {
+          assert.match(guide, /optional goalKind.*exploration.*gathering.*construction.*production.*combat.*general/i);
+          assert.match(guide, /Gathering burn-rate fact/);
+          assert.match(guide, /Exploration drain fact/);
+          assert.match(guide, /promoteToParent/);
+        }
         assert.match(blueprint, /^\[spatial-blueprint@[^\]]+\] blueprint__design\b/);
         assert.match(blueprint, /background without blocking ongoing actions.*notif\w*.*automatically.*completion/i);
         assert.match(blueprint, /observed site terrain.*game rules/i);
@@ -2370,6 +2376,13 @@ describe("createSessionRuntime", () => {
     ["long execution ID", "start", "completed", "compact"],
     ["execution ID exceeds hint budget", "start", "completed", "reference"],
     ["base", "start", "completed", "none"],
+    ["base", "long travelled", "completed", "none"],
+    ["base", "long measured", "completed", "none"],
+    ["base", "subsecond", "completed", "none"],
+    ["base", "short distance", "completed", "none"],
+    ["base", "below thresholds", "completed", "none"],
+    ["candidate", "measured replay", "completed", "exact"],
+    ["candidate", "negative output", "completed", "none"],
     ["release", "start", "completed", "none"],
     ["published during trial", "notice", "completed", "none"],
     ["superseded during trial", "notice", "completed", "none"],
@@ -2448,7 +2461,14 @@ describe("createSessionRuntime", () => {
           completed: "Observed step.", failed: "Adapter reported failure.",
           cancelled: "Adapter confirmed cancellation.", unknown: "State unavailable.",
         }[status];
-        const summary = expectedHint === "exact" && delivery !== "short wait" ? "Observed step. ".repeat(132) : evidence;
+        const measured = root === "candidate" && (delivery === "start" || delivery === "notice" || delivery === "short wait" ||
+          delivery === "measured replay" || delivery === "negative output") && status !== "unknown";
+        const alreadyMeasured = root === "base" && delivery === "start";
+        const summary = delivery === "measured replay" ? `${"Observed step. ".repeat(60)}[elapsed=13s, travelled=26m]`
+          : delivery === "long travelled" ? `${"Observed step. ".repeat(60)}travelled=12m)`
+          : delivery === "long measured" ? `${"Observed step. ".repeat(60)}elapsed=5s, travelled=12m.`
+          : alreadyMeasured ? `${evidence} [elapsed=8s, travelledDistance=14m]`
+          : expectedHint === "exact" && delivery !== "short wait" ? "Observed step. ".repeat(132) : evidence;
         const events = new EventEmitter<{ lifecycle: [SkillExecutionLifecycleEvent]; wakeup: [] }>();
         let liveAdapter;
         if (delivery === "live trial") {
@@ -2468,7 +2488,15 @@ describe("createSessionRuntime", () => {
         }
         let firstStatusRead = true;
         let materialRefForStatus: string | undefined;
-        const statusOnlyTrial = delivery === "short wait" && (status === "failed" || status === "cancelled");
+        const measure = async (materialRef: string, executionId: string) => {
+          const material = await input.stores.materialStore.get(materialRef);
+          assert.ok(material);
+          await input.stores.materialStore.update({ ...material, executionId, version: material.version + 1,
+            report: { ...material.report, executionId, status, completeness: "complete", startedAt: 3_000,
+              endedAt: delivery === "subsecond" || delivery === "below thresholds" ? 3_999 : 15_500,
+              output: { skill: skillId, ok: delivery !== "negative output",
+                travelledDistance: delivery === "short distance" || delivery === "below thresholds" ? 0.49 : 25.6 } } }, material.version);
+        };
         const handle = await createSessionRuntime({
           ...input,
           ...liveAdapter,
@@ -2499,6 +2527,7 @@ describe("createSessionRuntime", () => {
                   materialRefForStatus = materialRef;
                   return { kind: "accepted", executionId, status: "running", summary: "Trial started." };
                 }
+                if (measured || root === "base") await measure(materialRef, executionId);
                 if (delivery === "start and notice") {
                   const alreadyHinted = `Observed step. ${hintsFor(executionId).call}`;
                   events.emit("lifecycle", {
@@ -2515,16 +2544,8 @@ describe("createSessionRuntime", () => {
                   firstStatusRead = false;
                   return { executionId, status: "running", summary: "Trial in progress.", updatedAt: 1_000, completeness: "partial", resultRefs: [] };
                 }
-                if (statusOnlyTrial && materialRefForStatus !== undefined) {
-                  const { materialStore } = input.stores;
-                  const material = await materialStore.get(materialRefForStatus);
-                  assert.ok(material);
-                  await materialStore.update({
-                    ...material,
-                    executionId,
-                    version: material.version + 1,
-                    report: { ...material.report, executionId, status, completeness: "complete", endedAt: 1_000 },
-                  }, material.version);
+                if (measured && materialRefForStatus !== undefined) {
+                  await measure(materialRefForStatus, executionId);
                   materialRefForStatus = undefined;
                 }
                 return { executionId, status, summary, updatedAt: 1_000, completeness: "complete", resultRefs: ["test:report"] };
@@ -2544,6 +2565,8 @@ describe("createSessionRuntime", () => {
           assert.ok(typeof executionId === "string", content);
           if (delivery === "notice") {
             assert.doesNotMatch(content, /promote_after_trial/);
+            assert.doesNotMatch(content, /elapsed=|travelled=/);
+            if (measured) await measure(materialRefForStatus!, executionId);
             if (root === "published during trial") await publish();
             if (root === "superseded during trial") {
               await registry.reviseCandidate({
@@ -2574,6 +2597,28 @@ describe("createSessionRuntime", () => {
           } else {
             assert.ok(content.includes(status === "unknown" ? "state is unknown" : evidence), content);
           }
+          if (measured || alreadyMeasured) {
+            assert.ok(content.includes(alreadyMeasured ? "[elapsed=8s, travelledDistance=14m]" : "[elapsed=13s, travelled=26m]"), content);
+            assert.equal(content.match(/\belapsed\s*=/gi)?.length, 1, content);
+            assert.equal(content.match(/\btravelled(?:Distance)?\s*=/gi)?.length, 1, content);
+          }
+          if (delivery === "long travelled" || delivery === "long measured") {
+            const detail = content.slice(content.indexOf(evidence)).split(" Read full report")[0];
+            assert.ok(detail.length <= 500, detail);
+            assert.match(detail, /\btravelled=12m\b/);
+            assert.match(detail, delivery === "long travelled" ? /\belapsed=13s\b/ : /\belapsed=5s\b/);
+          }
+          if (delivery === "subsecond") {
+            assert.match(content, /\[travelled=26m\]/);
+            assert.doesNotMatch(content, /elapsed=/);
+          } else if (delivery === "short distance") {
+            assert.match(content, /\[elapsed=13s\]/);
+            assert.doesNotMatch(content, /travelled=/);
+          } else if (delivery === "below thresholds") {
+            assert.doesNotMatch(content, /elapsed=|travelled=/);
+          } else if (delivery === "negative output") {
+            assert.match(content, /returned ok=false/);
+          }
           if (expectedHint === "none") {
             assert.doesNotMatch(content, /promote_after_trial/);
           } else {
@@ -2591,7 +2636,7 @@ describe("createSessionRuntime", () => {
           const exact = await registry.getExact(ref, context);
           const published = root === "release" || root === "published during trial";
           assert.equal(exact.releases.length, published ? 1 : 0);
-          const recordedTrial = delivery === "live trial" || statusOnlyTrial;
+          const recordedTrial = delivery === "live trial" || measured;
           assert.equal(exact.aggregateRevision, published ? 4 : recordedTrial || root === "superseded during trial" ? 2 : 1);
           if (recordedTrial) {
             const candidate = await registry.getCandidate(ref.namespace, ref.skillId, 1, context);
@@ -4201,8 +4246,9 @@ describe("createSessionRuntime", () => {
 
   it("wires active workspace needs into cognitive__analyze economics context and advertises stockTargets/candidates", async () => {
     await withRuntime(async (input) => {
+      const persistence = createInMemoryWorkingContextPersistence();
       const workspaceStore = createWorkingContextStore({
-        persistence: createInMemoryWorkingContextPersistence(),
+        persistence,
         clock: () => 1_000,
       });
       let modelCalls = 0;
@@ -4238,7 +4284,7 @@ describe("createSessionRuntime", () => {
           id: "fake",
           async generate(request) {
             modelCalls += 1;
-            if (modelCalls === 1 || modelCalls === 3) {
+            if (modelCalls % 2 === 1) {
               if (modelCalls === 1) {
                 systemMessages = request.messages
                   .map((m) => m.content ?? "")
@@ -4283,11 +4329,16 @@ describe("createSessionRuntime", () => {
         assert.equal(toolResults.length, 1);
         assert.doesNotMatch(toolResults[0]!, /economic-project-need-1/);
 
-        // Run 2: active workspace declares needs -> economics projects requirements.
-        await workspaceStore.create({
+        const parent = await workspaceStore.create({
+          sessionId: handle.sessionId, horizon: "project", goal: "Maintain reserves",
+        });
+        await persistence.save(handle.sessionId, { formatVersion: 1, operations: [], workspace: { ...parent,
+          needs: [{ resource: "ORE", quantity: 40 }, { resource: "fiber", quantity: 12 }] } });
+        const stage = await workspaceStore.create({
           sessionId: handle.sessionId,
           goal: "Gather baseline resources",
           horizon: "stage",
+          parentWorkspaceId: parent.workspaceId,
           needs: [{ resource: "ore", quantity: 8, note: "smelt tools" }],
         });
         await handle.runtime.run({
@@ -4296,6 +4347,13 @@ describe("createSessionRuntime", () => {
         assert.equal(toolResults.length, 2);
         assert.match(toolResults[1]!, /economic-project-need-1/);
         assert.match(toolResults[1]!, /ore \(need-1\)/);
+        assert.match(toolResults[1]!, /fiber \(need-2\)/);
+        assert.doesNotMatch(toolResults[1]!, /need-3/);
+        await workspaceStore.setLifecycle({ sessionId: handle.sessionId, workspaceId: stage.workspaceId,
+          expectedRevision: stage.revision, lifecycle: "closed", operationId: "finish-stage" });
+        assert.equal(await workspaceStore.getActive(handle.sessionId), null);
+        await handle.runtime.run({ trigger: { type: "user_input", content: "Check the standing reserve." } });
+        assert.match(toolResults[2]!, /fiber \(need-2\)/);
       } finally {
         await handle.close();
       }

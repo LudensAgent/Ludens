@@ -5,6 +5,7 @@ import type { WorkingContext } from "@ludens/core/context-state";
 import {
   computeOnlineElapsedMs,
   createGoalProgressTracker,
+  type WorldLedger,
   extractObservedExecutionActions,
 } from "@ludens/composition/goal-progress";
 
@@ -92,6 +93,303 @@ describe("computeOnlineElapsedMs", () => {
       );
     });
   }
+});
+
+it("tracks terminal movement and observed routes independently for each stage and space", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "survey" });
+  const stage = workspace();
+  const observe = (at: number, position: readonly [number, number, number], space = "lower", ws = stage) =>
+    tracker.recordRun({ workspace: ws, at, hasToolCalls: false, currentPosition: position, currentSpace: space });
+  const movement = { actions: ["travel_to", "move.step"], status: "completed", startedAt: 1_000, endedAt: 7_000,
+    offlineIntervals: [{ from: 2_000, to: 3_000 }] } as const;
+  tracker.recordExecution(movement);
+  observe(1_000, [0, 0, 0]);
+  tracker.recordExecution(movement);
+  tracker.recordExecution({ actions: ["path/navigate"], status: "cancelled" });
+  tracker.recordExecution({ actions: ["move_to"], status: "failed", startedAt: 10, endedAt: 9 });
+  tracker.recordExecution({ actions: ["move.inspect"], status: "completed" });
+  for (const [position, path, displacement, frontier, furthest, revisits] of [
+    [[0.25, 0, 0], 0, 0.25, 0.25, [0.25, 0, 0], 0],
+    [[16, 0, 0], 16, 16, 16, [16, 0, 0], 0],
+    [[32, 0, 0], 32, 32, 32, [32, 0, 0], 0],
+    [[16, 0, 0], 48, 16, 32, [32, 0, 0], 1],
+    [[0, 0, 0], 64, 0, 32, [32, 0, 0], 2],
+  ] as const) {
+    observe(8_000, position);
+    const facts = tracker.runtimeFacts(8_000);
+    assert.deepEqual(facts?.stageRouteFacts, { cumulativePathM: path, netDisplacementM: displacement,
+      maxFrontierRadiusM: frontier, furthestPosition: furthest, revisitedSectors: revisits }, String(position));
+    assert.equal(facts?.stageMovementExecutions, 3);
+    assert.equal(facts?.stageMovementOnlineMs, 5_000);
+  }
+  observe(9_000, [200, 3, 5], "upper");
+  assert.deepEqual(tracker.runtimeFacts(9_000)?.stageRouteFacts, { cumulativePathM: 0, netDisplacementM: 0,
+    maxFrontierRadiusM: 0, furthestPosition: [200, 3, 5], revisitedSectors: 0 });
+  assert.equal(tracker.runtimeFacts(9_000)?.stageMovementExecutions, 3);
+  observe(10_000, [-5, 1, -20], "upper", workspace({ workspaceId: "next" }));
+  assert.equal(tracker.runtimeFacts(10_000)?.stageMovementExecutions, 0);
+  assert.equal(tracker.runtimeFacts(10_000)?.stageMovementOnlineMs, 0);
+  assert.equal(tracker.runtimeFacts(10_000)?.stageRouteFacts?.cumulativePathM, 0);
+  observe(11_000, [0, 0, 0], "upper", workspace({ workspaceId: "reserve", horizon: "project" }));
+  tracker.recordExecution(movement);
+  assert.equal(tracker.runtimeFacts(11_000)?.stageRouteFacts, undefined);
+  assert.equal(tracker.runtimeFacts(11_000)?.stageMovementExecutions, undefined);
+});
+
+it("accounts for online consumption separately from storage transfers, offline changes, and incomplete reads", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "supplies" });
+  const stage = workspace({ needs: [{ resource: "charge", quantity: 9 }] });
+  const offlineIntervals = [{ from: 250_000, to: 280_000 }];
+  const observe = (at: number, space: string, counts: [number, number], tools: [number | null, number | null],
+    storedTools = tools[1] === null ? 0 : 1, storageComplete = true) => {
+    const wear = (remaining: number | null) => new Map(remaining === null ? [] :
+      [["gauge", { remaining, maximum: 40, stacks: 1 }]]);
+    tracker.recordRun({ at, workspace: stage, currentSpace: space, hasToolCalls: false, offlineIntervals, worldLedger: {
+      carriedCounts: new Map([["catalog:charge", counts[0]], ["gauge", tools[0] === null ? 0 : 1]]),
+      verifiedStorageCounts: new Map([["charge", counts[1]], ["gauge", storedTools]]),
+      carriedDurability: wear(tools[0]), verifiedStorageDurability: wear(tools[1]),
+      rememberedStorageCounts: new Map([["charge", 19]]), storageComplete,
+    } });
+  };
+  for (const [label, at, carried, stored, heldWear, storedWear, storedTools] of [
+    ["baseline", 0, 12, 0, 20, null, 0],
+    ["deposit damaged tool and charges", 30_000, 8, 4, null, 20, 1],
+    ["withdraw", 60_000, 12, 0, 20, null, 0],
+    ["deposit to count-only bin", 90_000, 12, 0, null, null, 1],
+    ["withdraw from count-only bin", 120_000, 12, 0, 20, null, 0],
+  ] as const) {
+    observe(at, "inner", [carried, stored], [heldWear, storedWear], storedTools);
+    assert.deepEqual(tracker.runtimeFacts(at)?.sessionBurnRates ?? [], [], label);
+  }
+  observe(180_000, "inner", [8, 2], [14, null]);
+  const first = tracker.runtimeFacts(180_000)!;
+  assert.deepEqual(first.sessionBurnRates?.map(e => [e.resource, e.kind, e.consumed, e.onlineWindowMs]),
+    [["catalog:charge", "count", 2, 180_000], ["gauge", "durability", 6, 180_000]]);
+  assert.deepEqual(first.explorationDrainRates?.map(e => [e.resource, e.remainingCarried, e.maxDurability]),
+    [["gauge", 14, 40], ["catalog:charge", 8, undefined]]);
+  observe(210_000, "outer", [8, 2], [14, null]);
+  assert.deepEqual(tracker.runtimeFacts(210_000)?.explorationDrainRates ?? [], []);
+  observe(240_000, "outer", [7, 2], [null, null]);
+  const outer = tracker.runtimeFacts(240_000)!;
+  assert.deepEqual(outer.explorationDrainRates?.map(e => [e.resource, e.kind, e.consumed, e.onlineWindowMs, e.remainingCarried]),
+    [["gauge", "durability", 14, 30_000, 0], ["catalog:charge", "count", 1, 30_000, 7], ["gauge", "count", 1, 30_000, 0]]);
+  const reconnect = tracker.runtimeFacts(290_000, offlineIntervals)!;
+  for (const [rates, consumed] of [[reconnect.sessionBurnRates, 3], [reconnect.explorationDrainRates, 1]] as const) {
+    const charge = rates?.find(entry => entry.resource === "catalog:charge");
+    assert.equal(charge?.consumed, consumed);
+    assert.equal(charge?.remainingCarried, undefined);
+    assert.equal(charge?.storedVerified, undefined);
+    assert.equal(charge?.storedRemembered, undefined);
+    assert.equal(rates?.find(entry => entry.kind === "durability")?.maxDurability, undefined);
+  }
+  observe(300_000, "outer", [1, 0], [5, null]);
+  observe(310_000, "inner", [1, 0], [5, null]);
+  assert.deepEqual(tracker.runtimeFacts(310_000, offlineIntervals)?.explorationDrainRates ?? [], [], "new visit to a prior space");
+  observe(315_000, "inner", [0, 0], [null, null], 0, false);
+  observe(330_000, "inner", [0, 0], [null, null]);
+  const burn = tracker.runtimeFacts(330_000, offlineIntervals)?.sessionBurnRates;
+  assert.deepEqual(burn?.map(e => [e.resource, e.kind, e.consumed, e.onlineWindowMs, e.storedVerified, e.storedRemembered]),
+    [["catalog:charge", "count", 3, 300_000, 0, 19], ["gauge", "durability", 20, 300_000, 0, 0],
+      ["gauge", "count", 1, 300_000, 0, 0]]);
+  assert.deepEqual(tracker.runtimeFacts(2_100_000, offlineIntervals)?.sessionBurnRates ?? [], []);
+});
+
+it("attributes verified losses only across comparable container and durability observations", () => {
+  const counts = (value: number) => new Map([["cell", value]]);
+  const wear = (remaining: number, stacks = 1) => new Map([["cell", { remaining, maximum: 50 * stacks, stacks }]]);
+  const bins = (a: number | undefined, b: number) => new Map([
+    ...(a === undefined ? [] : [["a", { counts: counts(a) }]] as const), ["b", { counts: counts(b) }] as const,
+  ]);
+  const compare = (before: WorldLedger, after: WorldLedger) => {
+    const tracker = createGoalProgressTracker({ sessionKey: "stock" });
+    for (const [at, worldLedger] of [before, after].entries()) {
+      tracker.recordRun({ at, workspace: null, hasToolCalls: false, worldLedger });
+    }
+    return tracker.runtimeFacts(1)?.sessionBurnRates?.map(entry => [entry.kind, entry.consumed]) ?? [];
+  };
+  assert.deepEqual(compare(
+    { carriedCounts: counts(4), verifiedContainers: new Map([["bin_a", { counts: new Map() }]]) },
+    { carriedCounts: counts(0), verifiedContainers: new Map() }),
+    [], "carried cells may have entered the previously empty bin before it dropped out of view");
+  const initial = { carriedCounts: counts(4), verifiedStorageCounts: counts(4), verifiedContainers: bins(4, 0) };
+  const deposited = { carriedCounts: counts(0), verifiedStorageCounts: counts(4), verifiedContainers: bins(undefined, 4),
+    rememberedContainerKeys: new Set(["a"]) };
+  assert.deepEqual(compare(initial, deposited), [], "bin A aged out while carried stock entered bin B");
+  assert.deepEqual(compare({ ...deposited, carriedCounts: counts(8) }, initial), [], "newly verified bin A");
+  assert.deepEqual(compare({ ...initial, verifiedStorageCounts: counts(6),
+    carriedDurability: wear(4), carriedDurabilityCoveredCounts: counts(4), verifiedStorageDurability: wear(6, 1),
+    verifiedContainers: new Map([["a", { counts: counts(6), durability: wear(6, 1), durabilityCoveredCounts: counts(6) }]]) },
+    { carriedCounts: counts(5), verifiedStorageCounts: counts(3), carriedDurability: wear(5), carriedDurabilityCoveredCounts: counts(5), verifiedStorageDurability: wear(3, 1),
+      verifiedContainers: new Map([["a", { counts: counts(3), durability: wear(3, 1), durabilityCoveredCounts: counts(3) }]]) }),
+    [["count", 2], ["durability", 2]], "withdrawal with consumption and wear");
+  const carriedPair = { carriedCounts: counts(2), carriedDurabilityCoveredCounts: counts(1) };
+  assert.deepEqual(compare({ ...carriedPair, carriedDurability: wear(30) }, { ...carriedPair, carriedDurability: wear(10) }),
+    [], "only copy A is measured before and only copy B afterward");
+  assert.deepEqual(compare({ carriedCounts: counts(1), carriedDurability: wear(30) },
+    { carriedCounts: counts(0), carriedDurability: new Map() }), [["durability", 30], ["count", 1]], "the single measured tool broke");
+  for (const measured of [0, 1]) {
+    const stored = { carriedCounts: counts(1), verifiedStorageCounts: counts(measured + 1),
+      verifiedStorageDurability: measured ? wear(20) : undefined, verifiedContainers: new Map([["bin", {
+        counts: counts(measured + 1), durability: measured ? wear(20) : undefined, durabilityCoveredCounts: counts(measured),
+      }]]) };
+    assert.deepEqual(compare({ ...stored, carriedDurability: wear(30) }, { ...stored, carriedDurability: wear(10) }),
+      [], `tool swap with ${measured} measured and one count-only copy in storage`);
+  }
+});
+
+it("caps the session window at thirty online minutes and excludes ambiguous namespace transfers", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "window" });
+  const offlineIntervals = [{ from: 1, to: 3_600_001 }];
+  const run = (at: number, carried: [string, number][], stored: [string, number][] = []) =>
+    tracker.recordRun({ at, workspace: null, hasToolCalls: false, offlineIntervals,
+      worldLedger: { carriedCounts: new Map(carried), verifiedStorageCounts: new Map(stored) } });
+  run(0, [["first:cell", 12], ["other:cell", 1]]);
+  run(3_600_100, [["first:cell", 4], ["other:cell", 1]]);
+  run(3_600_200, [["first:cell", 2], ["other:cell", 1]], [["cell", 2]]);
+  assert.deepEqual(tracker.runtimeFacts(3_600_200, offlineIntervals)?.sessionBurnRates ?? [], []);
+  run(3_600_300, [["first:cell", 4], ["other:cell", 1]]);
+  run(5_460_000, [["first:cell", 3], ["other:cell", 1]]);
+  assert.deepEqual(tracker.runtimeFacts(5_460_000, offlineIntervals)?.sessionBurnRates?.map(e => [e.consumed, e.onlineWindowMs]),
+    [[1, 1_800_000]]);
+  tracker.reset();
+  assert.equal(tracker.runtimeFacts(5_460_000), undefined);
+});
+
+it("combines unambiguous stack aliases and withholds current balances when a subsequent reading is unavailable", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "readings" });
+  const record = (at: number, counts: [string, number][], wear: [string, number, number?][]) =>
+    tracker.recordRun({ at, workspace: workspace(), hasToolCalls: false, worldLedger: {
+      carriedCounts: new Map(counts), carriedDurability: new Map(wear.map(([name, remaining, stacks = 1]) =>
+        [name, { remaining, maximum: 10 * stacks, stacks }])),
+    } });
+  record(1_000, [["set:gauge", 1], ["Gauge", 2]], [["set:gauge", 8], ["Gauge", 7, 2]]);
+  record(5_000, [["gauge", 1]], [["gauge", 6]]);
+  let rates = tracker.runtimeFacts(5_000)?.sessionBurnRates;
+  assert.deepEqual(rates?.map(entry => [entry.kind, entry.consumed, entry.remainingCarried, entry.maxDurability]),
+    [["durability", 9, 6, 10], ["count", 2, 1, undefined]]);
+  tracker.recordRun({ at: 6_000, workspace: null, hasToolCalls: false });
+  rates = tracker.runtimeFacts(6_000)?.sessionBurnRates;
+  assert.deepEqual(rates?.map(entry => [entry.kind, entry.consumed, entry.remainingCarried]),
+    [["durability", 9, undefined], ["count", 2, undefined]]);
+  tracker.reset();
+  record(1_000, [["charge", 4]], []);
+  record(1_000, [], []);
+  assert.equal(tracker.runtimeFacts(1_000)?.sessionBurnRates, undefined, "no elapsed online time");
+  tracker.recordRun({ at: 2_000, workspace: workspace(), hasToolCalls: false, offlineIntervals: [{ from: 500 }],
+    worldLedger: { carriedCounts: new Map([["charge", 20]]) } });
+  assert.equal(tracker.runtimeFacts(2_000)?.sessionBurnRates, undefined);
+});
+
+it("starts a new route after an offline relocation", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "paused-route" });
+  const common = { workspace: workspace(), hasToolCalls: false, currentSpace: "lower" };
+  tracker.recordRun({ ...common, at: 1, currentPosition: [0, 0, 0] });
+  tracker.recordRun({ ...common, at: 10, offlineIntervals: [{ from: 2, to: 9 }], currentPosition: [100, 0, 0] });
+  const facts = tracker.runtimeFacts(10);
+  assert.equal(facts?.stageRouteFacts?.cumulativePathM, 0);
+  assert.equal(facts?.stageRouteFacts?.maxFrontierRadiusM, 0);
+  assert.equal(facts?.inferredGoalKind, undefined);
+});
+
+it("keeps transition losses in session burn and out of the incoming stage or space", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "transition" });
+  for (const [at, stage, space, count, expectedBurn] of [
+    [0, "one", "lower", 8, undefined], [100, "two", "lower", 7, 1], [200, "two", "upper", 5, 3],
+  ] as const) {
+    tracker.recordRun({ at, workspace: workspace({ workspaceId: stage }), currentSpace: space, hasToolCalls: false,
+      worldLedger: { carriedCounts: new Map([["part", count]]) } });
+    const facts = tracker.runtimeFacts(at);
+    assert.equal(facts?.sessionBurnRates?.[0]?.consumed, expectedBurn, stage + space);
+    assert.equal(facts?.explorationDrainRates, undefined, stage + space);
+  }
+});
+
+it("withholds current balances at the start of a disconnect", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "disconnect" });
+  for (const [at, remaining] of [[0, 8], [100, 5]]) {
+    tracker.recordRun({ at, workspace: null, hasToolCalls: false, worldLedger: {
+      carriedCounts: new Map([["gauge", 1]]), carriedDurability: new Map([["gauge", { remaining, maximum: 10, stacks: 1 }]]),
+      verifiedStorageCounts: new Map([["gauge", 0]]), rememberedStorageCounts: new Map([["gauge", 4]]),
+    } });
+  }
+  const rate = tracker.runtimeFacts(200, [{ from: 200 }])?.sessionBurnRates?.[0];
+  assert.equal(rate?.consumed, 3);
+  assert.equal(rate.remainingCarried, undefined);
+  assert.equal(rate.maxDurability, undefined);
+  assert.equal(rate.storedVerified, undefined);
+  assert.equal(rate.storedRemembered, undefined);
+});
+
+it("expires each online loss exactly thirty minutes after its timestamp", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "expiration" });
+  for (const [at, count] of [[0, 6], [1_000, 4], [9_000, 1]]) {
+    tracker.recordRun({ at, workspace: null, hasToolCalls: false, worldLedger: { carriedCounts: new Map([["cell", count]]) } });
+  }
+  assert.equal(tracker.runtimeFacts(1_801_000)?.sessionBurnRates?.[0]?.consumed, 3);
+  assert.equal(tracker.runtimeFacts(1_805_000)?.sessionBurnRates?.[0]?.consumed, 3);
+});
+
+it("keeps the full hour of stage drain as session losses roll out of the window", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "hour" });
+  const stage = workspace();
+  for (let minute = 0; minute <= 60; minute++) {
+    tracker.recordRun({ at: minute * 60_000, workspace: stage, hasToolCalls: false,
+      worldLedger: { carriedCounts: new Map([["part", 60 - minute]]) } });
+  }
+  const facts = tracker.runtimeFacts(3_600_001);
+  assert.deepEqual(facts?.explorationDrainRates?.map(row => [row.consumed, row.onlineWindowMs]), [[60, 3_600_001]]);
+  assert.deepEqual(facts?.sessionBurnRates?.map(row => [row.consumed, row.onlineWindowMs]), [[30, 1_800_000]]);
+});
+
+it("retains high-frequency losses and counts revisits beyond 512 distinct sectors in a long-running stage", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "long-stage" });
+  const ws = workspace({ goalKind: "general", needs: [{ resource: "charge", quantity: 8 }] });
+  for (let i = 0; i <= 650; i++) {
+    tracker.recordRun({ at: 1_000 + i, workspace: ws, hasToolCalls: false, currentPosition: [Math.min(i, 513) * 16, 0, 0],
+      worldLedger: { carriedCounts: new Map([["charge", 650 - i]]) } });
+  }
+  tracker.recordRun({ at: 2_000, workspace: ws, hasToolCalls: false, currentPosition: [512 * 16, 0, 0] });
+  const facts = tracker.runtimeFacts(2_000);
+  assert.equal(facts?.sessionBurnRates?.[0]?.consumed, 650);
+  assert.equal(facts?.stageRouteFacts?.revisitedSectors, 1);
+  assert.equal(facts?.inferredGoalKind, undefined, "the Agent supplied a goal kind");
+});
+
+it("infers only evidenced stage kinds and counts declared resupply targets once per recent stage", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "kinds" });
+  for (const [label, actions, distance, needs, expected] of [
+    ["no evidence", [], 0, [], undefined],
+    ["explicit survey action", ["field/explore_toward"], 0, [], "exploration"],
+    ["observed travel", [], 64, [], "exploration"],
+    ["small frontier", [], 24, [], undefined],
+    ["construction trip", ["field.place_part"], 64, [], undefined],
+    ["production trip", ["field.craft"], 64, [], undefined],
+    ["qualified gathering action", ["field/collect-parts"], 0, [], "gathering"],
+    ["construction dominates", ["collect", "place", "build"], 0, [], undefined],
+    ["declared need", [], 0, [{ resource: "fiber", quantity: 2 }], "gathering"],
+  ] as const) {
+    const ws = workspace({ workspaceId: label, needs: [...needs] });
+    tracker.recordRun({ workspace: ws, at: 1, hasToolCalls: true, currentPosition: [0, 0, 0] });
+    for (const action of actions) tracker.recordAction(action);
+    tracker.recordRun({ workspace: { ...ws, lastProgressAt: 2_000 }, at: 2, hasToolCalls: true, currentPosition: [distance, 0, 0] });
+    assert.equal(tracker.runtimeFacts(2)?.inferredGoalKind, expected, label);
+  }
+  tracker.reset();
+  const declare = (workspaceId: string, quantity: number, horizon: WorkingContext["horizon"] = "stage") =>
+    tracker.recordRun({ workspace: workspace({ workspaceId, horizon, needs: [{ resource: "Fiber", quantity }] }),
+      at: quantity * 1_000, hasToolCalls: false });
+  declare("reserve", 90, "project");
+  declare("a", 2);
+  declare("b", 4);
+  declare("b", 6);
+  assert.deepEqual(tracker.runtimeFacts(6_000)?.recurringResupplyFacts ?? [], []);
+  for (const [id, quantity] of [["c", 8], ["d", 10], ["e", 12]] as const) declare(id, quantity);
+  assert.deepEqual(tracker.runtimeFacts(12_000)?.recurringResupplyFacts,
+    [{ resource: "fiber", stageCount: 5, quantities: [12, 10, 8, 6] }]);
+  for (let i = 0; i < 12; i++) {
+    tracker.recordRun({ workspace: workspace({ workspaceId: `inspection-${i}` }), at: 13_000 + i, hasToolCalls: false });
+  }
+  assert.deepEqual(tracker.runtimeFacts(14_000)?.recurringResupplyFacts ?? [], []);
 });
 
 describe("createGoalProgressTracker", () => {

@@ -12,6 +12,7 @@
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
+import { scheduler } from "node:timers/promises";
 
 import {
   resolveAdapterSpatialOptions,
@@ -115,8 +116,11 @@ import {
 import {
   createGoalProgressTracker,
   extractObservedExecutionActions,
+  type GoalProgressRunObservation,
   type GoalProgressTracker,
   type OfflineTimeInterval,
+  type WorldLedger,
+  type VerifiedContainer,
 } from "@ludens/composition/goal-progress";
 import {
   REFLEX_TOOL_NAMES,
@@ -176,6 +180,9 @@ import {
   createFileWorkingContextPersistence,
   createWorkingContextStore,
   parseAssetCounts,
+  parseAssetDurability,
+  parsePosition3D,
+  type AssetDurabilityReading,
   type WorkingContext,
   type WorkingContextStore,
 } from "@ludens/core/context-state";
@@ -622,6 +629,7 @@ interface LiveSession {
   readonly affectController?: AffectSessionController;
   readonly pausedIntervals: { current: readonly OfflineTimeInterval[] };
   readonly goalProgress: GoalProgressTracker;
+  readonly worldLedger: ReturnType<typeof createSessionWorldLedger>;
   readonly workspaceStore: WorkingContextStore;
   readonly offlineIntervals: { current: readonly OfflineTimeInterval[] };
   readonly toolActivity: { seenInRun: boolean };
@@ -631,73 +639,219 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-const RESOURCE_COLLECTION_KEY = /^(?:items|slots|inventory|resources|assets|counts|stock|holdings)$/i;
+const RESOURCE_COLLECTION_KEY = /^(?:items|slots|inventory|resources|assets|counts|stock|holdings|contents)$/i;
+const NON_HOLDING_KEY = /^(?:requirements?|costs?|inputs?|outputs?|recipes?|drops?|loot|rewards?|trades?|offers?|summary|status|meta|metadata|config|schema|capacity)$/i;
 const STORAGE_FACT_CACHE_MS = 5_000;
 
-/** Reads complete, bounded remembered holdings from this Session's World Model partition. */
-async function readStorageAssetCounts(
-  stores: DeploymentStores,
-  session: SessionStateRecord,
-  environment: AdapterEnvironmentFacts,
-): Promise<ReadonlyMap<string, number> | undefined> {
-  const provider = stores.openWorldProvider(session.world.worldKey);
-  const world = {
-    worldId: session.world.worldId,
-    generation: session.world.generation,
-    adapterId: environment.adapterId,
-  };
-  const self = environment.stateSnapshot?.selfSubject;
-  const signal = AbortSignal.timeout(150);
-  const timedOut = new Promise<undefined>((resolve) => {
-    signal.addEventListener("abort", () => resolve(undefined), { once: true });
-  });
-  const counts = new Map<string, number>();
-  let observedCollection = false;
-  let cursor: string | undefined;
-  for (let page = 0; page < 4; page += 1) {
-    const result = await Promise.race([
-      timedOut,
-      provider.getCurrent(
-        { world, origins: ["observed"], statuses: ["known", "stale"], limit: 64, cursor },
-        { scope: { type: "agent", agentId: session.sessionKey }, signal },
-      ),
-    ]);
-    if (result === undefined) return undefined;
-    for (const { subject, state, property } of result.items) {
-      if (
-        subject.kind !== "object" || subject.locationRef === undefined ||
-        (self?.kind === "object" && self.id === subject.objectId) ||
-        (state.status !== "known" && state.status !== "stale")
-      ) continue;
-      const value = state.status === "known" ? state.value : state.lastKnown;
-      if (value.type !== "json") continue;
-      const payload = value.value;
-      const collections = [];
-      if (Array.isArray(payload)) {
-        collections.push(parseAssetCounts(payload));
-      } else if (isRecord(payload)) {
-        for (const [key, entry] of Object.entries(payload)) {
-          if (RESOURCE_COLLECTION_KEY.test(key) && (Array.isArray(entry) || isRecord(entry))) {
-            const assets = parseAssetCounts(entry);
-            if (assets !== undefined) collections.push(assets);
-          }
-        }
-        if (collections.length === 0 && RESOURCE_COLLECTION_KEY.test(property.name)) {
-          collections.push(parseAssetCounts(payload));
-        }
-      }
-      for (const assets of collections) {
-        if (assets === undefined) continue;
-        observedCollection = true;
-        for (const [key, count] of assets) counts.set(key, (counts.get(key) ?? 0) + count);
-      }
-    }
-    cursor = result.nextCursor ?? result.diagnostics.nextCursor;
-    if (cursor === undefined) {
-      return observedCollection && result.diagnostics.completeness === "complete" ? counts : undefined;
+type SessionWorldLedgerSnapshot = Pick<GoalProgressRunObservation, "currentPosition" | "currentSpace"> & {
+  readonly worldLedger: WorldLedger;
+};
+
+function storageCollections(payload: unknown, property: string) {
+  if (property.split(/[.:/_-]+/).some(token => NON_HOLDING_KEY.test(token))) return [];
+  const leaf = property.split(/[.:/]+/).filter(Boolean).at(-1);
+  const collectionProperty = RESOURCE_COLLECTION_KEY.test(leaf?.split(/[_-]+/).at(-1) ?? "");
+  if (Array.isArray(payload)) return collectionProperty ? [payload] : [];
+  if (!isRecord(payload)) return [];
+  const isQuantity = (value: unknown): value is number =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0;
+  const isStackRecord = (value: unknown): boolean =>
+    isRecord(value) && (isQuantity(value.count ?? value.quantity ?? value.amount) ||
+      [value.resourceId, value.id, value.item, value.resource, value.name].some(id => typeof id === "string"));
+  const isResourceMap = (record: Record<string, unknown>) =>
+    Object.values(record).every(entry => isQuantity(entry) || isStackRecord(entry));
+  const nested = Object.entries(payload).flatMap<readonly unknown[] | Record<string, unknown>>(([key, value]) =>
+    RESOURCE_COLLECTION_KEY.test(key) && (Array.isArray(value) || (isRecord(value) && !isStackRecord(value) && isResourceMap(value)))
+      ? [value] : []);
+  if (nested.length) return nested;
+  return collectionProperty && isResourceMap(payload) ? [payload] : [];
+}
+
+function ledgerInventory(value: string | readonly unknown[] | Readonly<Record<string, unknown>>) {
+  if (!isRecord(value)) return value;
+  if ([value.resourceId, value.id, value.item, value.resource, value.name].some(id => typeof id === "string")) return [value];
+  return Object.entries(value).map(([name, item]) => isRecord(item) ? { name, ...item } : { name, count: item });
+}
+
+function* measuredStacks(inventory: ReturnType<typeof ledgerInventory>) {
+  if (!Array.isArray(inventory)) return;
+  for (const stack of inventory) {
+    for (const [key, reading] of parseAssetDurability([stack]) ?? []) {
+      const copies: number = stack.count ?? stack.quantity ?? stack.amount ?? 1;
+      yield { key, reading, copies };
     }
   }
-  return undefined;
+}
+
+/** Read both inventories from the same partition. Partial object scans cannot establish total stock. */
+export async function readSessionWorldLedgerSnapshot(
+  stores: Pick<DeploymentStores, "openWorldProvider">,
+  session: Pick<SessionStateRecord, "world" | "sessionKey">,
+  environment: Pick<AdapterEnvironmentFacts, "adapterId" | "stateSnapshot">,
+  offlineSinceMs?: number,
+): Promise<SessionWorldLedgerSnapshot> {
+  const provider = stores.openWorldProvider(session.world.worldKey);
+  const world = { worldId: session.world.worldId, generation: session.world.generation, adapterId: environment.adapterId };
+  const signal = AbortSignal.timeout(2_500);
+  const timeout = new Promise<false>(resolve => signal.addEventListener("abort", () => resolve(false), { once: true }));
+  const scope = { type: "agent", agentId: session.sessionKey } as const;
+  const self = environment.stateSnapshot?.selfSubject;
+  const fields = environment.stateSnapshot?.fields;
+  const selfSubject = self?.kind === "entity" ? { kind: "entity" as const, entityId: self.id, worldId: world.worldId }
+    : self && { kind: "object" as const, objectId: self.id, worldId: world.worldId };
+  let carriedOrigin: WorldLedger["carriedOrigin"];
+  const verifiedContainers = new Map<string, VerifiedContainer>();
+  const rememberedContainerKeys = new Set<string>();
+  let carriedCounts: WorldLedger["carriedCounts"];
+  let carriedDurability: WorldLedger["carriedDurability"];
+  let carriedDurabilityCoveredCounts: Map<string, number> | undefined;
+  let currentPosition: GoalProgressRunObservation["currentPosition"];
+  let currentSpace: string | undefined;
+  let verified: Map<string, number> | undefined;
+  let remembered: Map<string, number> | undefined;
+  let storedDurability: Map<string, AssetDurabilityReading> | undefined;
+
+  const scan = async (source: "self" | "objects") => {
+    if (source === "self" && !selfSubject) return false;
+    const query = source === "self" ? { subjects: [selfSubject!], limit: 64 } : { subjectKind: "object" as const, limit: 128 };
+    let cursor: string | undefined;
+    for (let page = 0; page < (source === "self" ? 32 : 512) && !signal.aborted; page++) {
+      const result = await provider.getCurrent({ ...query, world, origins: ["observed", "reported"], statuses: ["known", "stale"], cursor }, { scope, signal });
+      if (signal.aborted) return false;
+      for (const { subject, state, property } of result.items) {
+        if (state.status !== "known" && state.status !== "stale") continue;
+        const value = state.status === "known" ? state.value : state.lastKnown;
+        if (value.type !== "json" && value.type !== "string" && value.type !== "enum") continue;
+        const payload = value.value;
+        const freshness = state.status === "known" ? state.freshness : { status: "stale" } as const;
+        const recent = freshness.status === "current" || freshness.status === "recent";
+        const markedStale = isRecord(payload) && (payload.stale === true || payload.fromPriorSession === true);
+        const isFresh = recent && !markedStale &&
+          (offlineSinceMs === undefined || (freshness.verifiedAt !== undefined && freshness.verifiedAt >= offlineSinceMs));
+        if (source === "self") {
+          if (!isFresh) continue;
+          if (property.name === (fields?.inventory ?? "inventory") &&
+            (typeof payload === "string" || Array.isArray(payload) || isRecord(payload))) {
+            const inventory = ledgerInventory(isRecord(payload) && (Array.isArray(payload.items) || isRecord(payload.items)) ? payload.items : payload);
+            if (state.origin !== "reported" && state.origin !== "observed") continue;
+            carriedOrigin = state.origin;
+            carriedCounts = parseAssetCounts(inventory, "complete");
+            carriedDurability = parseAssetDurability(inventory);
+            carriedDurabilityCoveredCounts = new Map();
+            for (const { key, copies } of measuredStacks(inventory)) {
+              carriedDurabilityCoveredCounts.set(key, (carriedDurabilityCoveredCounts.get(key) ?? 0) + copies);
+            }
+          } else if (property.name === (fields?.position ?? "position")) {
+            currentPosition = parsePosition3D(typeof payload === "string" ? payload : JSON.stringify(payload) ?? "");
+          } else if (property.name === (fields?.dimension ?? "dimension") || (!fields?.dimension && property.name === "space")) {
+            const space = typeof payload === "string" ? payload.trim() : "";
+            if (space && space.toLowerCase() !== "unknown") currentSpace = space;
+          }
+          continue;
+        }
+        if (subject.kind !== "object" || subject.locationRef === undefined || (self?.kind === "object" && subject.objectId === self.id) ||
+          value.type !== "json") continue;
+        const isRememberedStorage = freshness.status === "stale" || (recent && !isFresh);
+        if (!isFresh && !isRememberedStorage) continue;
+        const collections = storageCollections(payload, property.name);
+        if (!collections.length) continue;
+        const containerKey = `${subject.objectId}\u0000${property.name}`;
+        const counts = new Map<string, number>();
+        const durability = new Map<string, AssetDurabilityReading>();
+        const durabilityCoveredCounts = new Map<string, number>();
+        if (isFresh) verifiedContainers.set(containerKey, { counts, durability, durabilityCoveredCounts });
+        else rememberedContainerKeys.add(containerKey);
+        for (const collection of collections) {
+          const stacks = ledgerInventory(collection);
+          const stock = parseAssetCounts(stacks, "complete") ?? parseAssetCounts(stacks);
+          if (stock) {
+            const totals = isFresh ? (verified ??= new Map<string, number>()) : (remembered ??= new Map<string, number>());
+            for (const [key, count] of stock) {
+              totals.set(key, (totals.get(key) ?? 0) + count);
+              counts.set(key, (counts.get(key) ?? 0) + count);
+            }
+          }
+          if (!isFresh) continue;
+          for (const { key, reading, copies } of measuredStacks(stacks)) {
+            durabilityCoveredCounts.set(key, (durabilityCoveredCounts.get(key) ?? 0) + copies);
+            storedDurability ??= new Map();
+            for (const totals of [durability, storedDurability]) {
+              const prior = totals.get(key);
+              totals.set(key, prior ? { remaining: prior.remaining + reading.remaining,
+                maximum: prior.maximum + reading.maximum, stacks: prior.stacks + reading.stacks } : reading);
+            }
+          }
+        }
+      }
+      cursor = result.nextCursor ?? result.diagnostics.nextCursor;
+      if (cursor === undefined) return result.diagnostics.completeness === "complete" && !result.diagnostics.truncated;
+      await scheduler.yield();
+    }
+    return false;
+  };
+  const [, storageComplete] = await Promise.all((["self", "objects"] as const).map(source =>
+    Promise.race([scan(source), timeout]).catch(() => false)));
+  return { currentPosition, currentSpace, worldLedger: {
+    carriedOrigin, carriedCounts, carriedDurability, carriedDurabilityCoveredCounts, storageComplete,
+    ...(storageComplete && { verifiedContainers: verifiedContainers.size ? verifiedContainers : undefined, rememberedContainerKeys, verifiedStorageCounts: verified, rememberedStorageCounts: remembered, verifiedStorageDurability: storedDurability }),
+  } };
+}
+
+/** Owns this live session's projection cache and catalog of adapter-observed spaces. */
+export function createSessionWorldLedger(
+  stores: Pick<DeploymentStores, "openWorldProvider">,
+  session: Pick<SessionStateRecord, "world" | "sessionKey">,
+  environment: Pick<AdapterEnvironmentFacts, "adapterId" | "stateSnapshot" | "dimension">,
+  spatialSpaceId: string | undefined,
+  clock: () => number,
+) {
+  const observedSpaces = new Set<string>();
+  const observeSpace = (value?: string) => {
+    const space = value?.trim();
+    if (!space || space.toLowerCase() === "unknown" || observedSpaces.has(space)) return;
+    if (observedSpaces.size === 32) observedSpaces.delete(observedSpaces.values().next().value!);
+    observedSpaces.add(space);
+  };
+  observeSpace(environment.dimension);
+  observeSpace(spatialSpaceId);
+  let cached: { offlineSinceMs?: number; snapshot: SessionWorldLedgerSnapshot } | undefined;
+  let refreshAt = -Infinity;
+  let pending: Promise<SessionWorldLedgerSnapshot> | undefined;
+  const read = (offlineSinceMs?: number) => {
+    refreshAt = clock() + STORAGE_FACT_CACHE_MS;
+    pending = readSessionWorldLedgerSnapshot(stores, session, environment, offlineSinceMs)
+      .catch((): SessionWorldLedgerSnapshot => ({ worldLedger: { storageComplete: false } }))
+      .then(snapshot => {
+        observeSpace(snapshot.currentSpace);
+        cached = { offlineSinceMs, snapshot };
+        pending = undefined;
+        return snapshot;
+      });
+    return pending;
+  };
+  return {
+    observeSpace,
+    async refresh(offlineSinceMs?: number) {
+      // A model-call read can predate the action. Sample again at the run boundary.
+      if (pending) await pending;
+      return read(offlineSinceMs);
+    },
+    runtimeFacts(offlineSinceMs?: number) {
+      if (!pending && (clock() >= refreshAt || cached?.offlineSinceMs !== offlineSinceMs)) void read(offlineSinceMs);
+      const snapshot = cached?.offlineSinceMs === offlineSinceMs ? cached?.snapshot : undefined;
+      const ledger = snapshot?.worldLedger;
+      return {
+        ...(ledger?.carriedOrigin === "observed" && ledger.carriedCounts && { assetCounts: ledger.carriedCounts }),
+        ...(ledger?.carriedOrigin === "reported" && ledger.carriedCounts && { reportedAssetCounts: ledger.carriedCounts }),
+        ...(ledger?.carriedDurability?.size && { carriedDurability: ledger.carriedDurability }),
+        ...(snapshot?.currentPosition && { currentPosition: snapshot.currentPosition }),
+        ...(snapshot?.currentSpace && { currentSpace: snapshot.currentSpace }),
+        ...(ledger?.verifiedStorageCounts && { verifiedStorageAssetCounts: ledger.verifiedStorageCounts }),
+        ...(ledger?.rememberedStorageCounts && { storageAssetCounts: ledger.rememberedStorageCounts }),
+        ...(observedSpaces.size > 0 && { knownSpaces: [...observedSpaces] }),
+      };
+    },
+  };
 }
 
 const UNATTRIBUTABLE_PROPERTY_NAMES = new Set([
@@ -921,17 +1075,16 @@ function closeOrAppendOfflineInterval(
 }
 
 /**
- * A fact observed before the most recent ended offline interval could not be
- * observed during that gap. Reads project it as stale instead of current. An
- * open interval describes the present, not a completed gap.
+ * Reconnection is the freshness boundary for both world queries and the ledger.
+ * Open intervals have no reconnect timestamp yet.
  */
-function latestOfflineStart(
+function latestOfflineBoundary(
   intervals: readonly TimeInterval[]
 ): number | undefined {
   for (let index = intervals.length - 1; index >= 0; index -= 1) {
     const interval = intervals[index];
     if (interval !== undefined && interval.to !== undefined) {
-      return interval.from;
+      return interval.to;
     }
   }
   return undefined;
@@ -1863,24 +2016,12 @@ export function createSessionService(
         sessionKey: record.sessionKey,
       });
 
-      let storageAssetCounts: ReadonlyMap<string, number> | undefined;
-      let refreshStorageAt = -Infinity;
-      let readingStorage = false;
+      const worldLedger = createSessionWorldLedger(options.stores, record, facts, spatial?.space.spaceId, clock);
       const readWorkspaceRuntimeFacts = () => {
         const now = clock();
-        if (host.subscribeObservations !== undefined && !readingStorage && now >= refreshStorageAt) {
-          readingStorage = true;
-          refreshStorageAt = now + STORAGE_FACT_CACHE_MS;
-          // Serve the last completed observation while the synchronous model-call hook refreshes it.
-          void Promise.resolve()
-            .then(() => readStorageAssetCounts(options.stores, record, facts))
-            .catch(() => undefined)
-            .then((counts) => { storageAssetCounts = counts; })
-            .finally(() => { readingStorage = false; });
-        }
-        const progress = goalProgress.runtimeFacts(now, offlineIntervalsRef.current);
-        return { ...progress, ...(storageAssetCounts && { storageAssetCounts }),
-          ...(affectController && { affectSummary: affectController.readOverviewSummary(now, offlineIntervalsRef.current, pausedIntervalsRef.current) }) };
+        const offline = offlineIntervalsRef.current;
+        return { ...goalProgress.runtimeFacts(now, offline), ...worldLedger.runtimeFacts(latestOfflineBoundary(offline)),
+          ...(affectController && { affectSummary: affectController.readOverviewSummary(now, offline, pausedIntervalsRef.current) }) };
       };
       const toolActivity = { seenInRun: false };
       let reflexEngine: ReflexEngine | undefined;
@@ -1923,8 +2064,9 @@ export function createSessionService(
           const current = await states.get(record.sessionKey);
           return current === null
             ? undefined
-            : latestOfflineStart(current.offlineIntervals);
+            : latestOfflineBoundary(current.offlineIntervals);
         },
+        onObservedSpace: worldLedger.observeSpace,
         host,
         leaseManager: createLeaseManager(host),
         stores: options.stores,
@@ -2357,12 +2499,10 @@ export function createSessionService(
             : payload.type === "failed"
               ? "failed"
               : "cancelled";
-        for (const action of extractObservedExecutionActions(
-          material.description,
-          status
-        )) {
-          goalProgress.recordAction(action);
-        }
+        const actions = extractObservedExecutionActions(material.description, status);
+        for (const action of actions) goalProgress.recordAction(action);
+        goalProgress.recordExecution({ actions, status, startedAt: material.report.startedAt,
+          endedAt: material.report.endedAt ?? clock(), offlineIntervals: offlineIntervalsRef.current });
         await learning.hub.observe(record.sessionKey, {
           source: "execution",
           at: clock(),
@@ -2702,6 +2842,7 @@ export function createSessionService(
         continuation,
         learning,
         goalProgress,
+        worldLedger,
         agendaStore,
         ...(affectController && { affectController }),
         pausedIntervals: pausedIntervalsRef,
@@ -3985,6 +4126,7 @@ export function createSessionService(
           const run = {
             at: now, workspace: activeWorkspace ?? null, previousWorkspace, parentProject,
             hasToolCalls: hadTools, offlineIntervals,
+            ...await session.worldLedger.refresh(latestOfflineBoundary(offlineIntervals)),
           };
           session.goalProgress.recordRun(run);
           if (session.affectController) {
