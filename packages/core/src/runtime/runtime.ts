@@ -3654,6 +3654,46 @@ export function createMindRuntimeInst(
       return report;
     }
     report.checked = records.length;
+    if (records.length === 0) {
+      return report;
+    }
+    const [turns, runs] = await Promise.allSettled([
+      sessions.listTurns(sessionId),
+      sessions.listRuns(sessionId),
+    ]);
+    const turnsById = new Map<TurnId, MindTurn>(
+      turns.status === "fulfilled"
+        ? turns.value.map((turn) => [turn.id, turn])
+        : []
+    );
+    const runsById = new Map<RunId, MindRun>();
+    const runByTurnId = new Map<TurnId, MindRun>();
+    if (runs.status === "fulfilled") {
+      for (const run of runs.value) {
+        runsById.set(run.id, run);
+        if (!runByTurnId.has(run.turnId)) {
+          runByTurnId.set(run.turnId, run);
+        }
+      }
+    }
+    // Keep a read failure tied to the records that need the affected index.
+    const lookupFact = <T>(
+      result: PromiseSettledResult<unknown>,
+      index: ReadonlyMap<string, T>,
+      id: string,
+      field: "turnId" | "runId"
+    ): T | null => {
+      if (!isNonEmptyString(id)) {
+        throw new SessionError(
+          "invalid_input",
+          `${field} must be a non-empty string`
+        );
+      }
+      if (result.status === "rejected") {
+        throw result.reason;
+      }
+      return index.get(id) ?? null;
+    };
     const issue = (
       deliveryKey: string,
       code: WakeupDeliveryRecoveryIssueCode,
@@ -3713,7 +3753,7 @@ export function createMindRuntimeInst(
           case "delivered": {
             if (
               record.turnId !== undefined &&
-              (await sessions.getTurn(sessionId, record.turnId)) === null
+              lookupFact(turns, turnsById, record.turnId, "turnId") === null
             ) {
               issue(
                 deliveryKey,
@@ -3726,10 +3766,7 @@ export function createMindRuntimeInst(
             const run =
               record.runId === undefined
                 ? null
-                : await sessions.getRun(
-                    sessionId,
-                    record.runId
-                  );
+                : lookupFact(runs, runsById, record.runId, "runId");
             if (record.runId !== undefined && run === null) {
               issue(
                 deliveryKey,
@@ -3764,10 +3801,7 @@ export function createMindRuntimeInst(
               );
               continue;
             }
-            const run = await sessions.getRun(
-              sessionId,
-              record.runId
-            );
+            const run = lookupFact(runs, runsById, record.runId, "runId");
             if (run === null) {
               issue(
                 deliveryKey,
@@ -3790,10 +3824,7 @@ export function createMindRuntimeInst(
               );
               continue;
             }
-            const turn = await sessions.getTurn(
-              sessionId,
-              record.turnId
-            );
+            const turn = lookupFact(turns, turnsById, record.turnId, "turnId");
             if (turn === null) {
               issue(
                 deliveryKey,
@@ -3803,11 +3834,11 @@ export function createMindRuntimeInst(
               );
               continue;
             }
-            const run = await sessions.findRunByTurn(
-              sessionId,
-              record.turnId
-            );
-            if (run !== null) {
+            if (runs.status === "rejected") {
+              throw runs.reason;
+            }
+            const run = runByTurnId.get(record.turnId);
+            if (run !== undefined) {
               await settleRun(deliveryKey, record, run);
             } else if (isTerminalStatus(turn.status)) {
               const reason = turnEndedBeforeRunMessage(turn);

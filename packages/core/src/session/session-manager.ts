@@ -126,6 +126,9 @@ export interface SessionManager {
 
   createTurn(sessionId: SessionId, trigger: MindTrigger): Promise<MindTurn>;
 
+  /** Read-only Turn facts in creation order. */
+  listTurns(sessionId: SessionId): Promise<MindTurn[]>;
+
   /** Read-only Turn fact used by composition-level reconciliation. */
   getTurn(
     sessionId: SessionId,
@@ -337,7 +340,7 @@ async function recoverExecutionRefs(
   sessionId: SessionId,
   entries: TranscriptEntry[],
   repairs: RestoreRepair[]
-): Promise<void> {
+) {
   const callOwners = new Map<ToolCallId, ToolCallOwner>();
   for (const entry of entries) {
     if (entry.message.role !== "assistant") {
@@ -356,6 +359,13 @@ async function recoverExecutionRefs(
     }
   }
 
+  let lookup:
+    | {
+        runsById: Map<RunId, MindRun>;
+        turnsById: Map<TurnId, MindTurn>;
+        executionsById: Map<ExecutionRef["externalExecutionId"], ExecutionRef>;
+      }
+    | undefined;
   for (const entry of entries) {
     const message = entry.message;
     if (
@@ -412,11 +422,24 @@ async function recoverExecutionRefs(
       continue;
     }
 
-    const run = await stores.sessions.getRun(runId);
-    const turn = await stores.sessions.getTurn(turnId);
+    if (lookup === undefined) {
+      const runs = await stores.sessions.listRuns(sessionId);
+      const turns = await stores.sessions.listTurns(sessionId);
+      const executions = await stores.sessions.listExecutions(sessionId);
+      lookup = {
+        runsById: new Map(runs.map((run) => [run.id, run])),
+        turnsById: new Map(turns.map((turn) => [turn.id, turn])),
+        executionsById: new Map(
+          executions.map((ref) => [ref.externalExecutionId, ref])
+        ),
+      };
+    }
+    const { runsById, turnsById, executionsById } = lookup;
+    const run = runsById.get(runId);
+    const turn = turnsById.get(turnId);
     if (
-      run === null ||
-      turn === null ||
+      run === undefined ||
+      turn === undefined ||
       run.sessionId !== sessionId ||
       turn.sessionId !== sessionId ||
       run.turnId !== turnId
@@ -430,8 +453,8 @@ async function recoverExecutionRefs(
     }
 
     const capability = owner.name;
-    const existing = await stores.sessions.getExecution(externalExecutionId);
-    if (existing !== null) {
+    const existing = executionsById.get(externalExecutionId);
+    if (existing !== undefined) {
       if (
         existing.sessionId !== sessionId ||
         existing.turnId !== turnId ||
@@ -448,7 +471,7 @@ async function recoverExecutionRefs(
       continue;
     }
 
-    await stores.sessions.upsertExecution({
+    const ref: ExecutionRef = {
       externalExecutionId,
       sessionId,
       turnId,
@@ -458,13 +481,16 @@ async function recoverExecutionRefs(
       status: "running",
       startedAt: message.createdAt,
       updatedAt: message.createdAt,
-    });
+    };
+    await stores.sessions.upsertExecution(ref);
+    executionsById.set(ref.externalExecutionId, ref);
     repairs.push({
       code: "execution_ref_recovered",
       message: `execution ${externalExecutionId} was recovered from a running tool result`,
       refs: [externalExecutionId, message.id],
     });
   }
+  return lookup;
 }
 
 export function createSessionManager(
@@ -688,6 +714,11 @@ export function createSessionManager(
     ...(usedCheckpointId === undefined ? {} : { usedCheckpointId }),
   });
 
+  const listTurns = async (sessionId: SessionId): Promise<MindTurn[]> => {
+    assertSessionId(sessionId);
+    return storage.read((stores) => stores.sessions.listTurns(sessionId));
+  };
+
   const listRuns = async (sessionId: SessionId): Promise<MindRun[]> => {
     assertSessionId(sessionId);
     requireLoaded(sessionId);
@@ -849,11 +880,17 @@ export function createSessionManager(
         snapshot = await fallback();
       }
 
-      await recoverExecutionRefs(stores, sessionId, transcriptEntries, repairs);
+      const lookup = await recoverExecutionRefs(
+        stores,
+        sessionId,
+        transcriptEntries,
+        repairs
+      );
 
       const interruptedRunIds: RunId[] = [];
       const interruptedTurnIds: TurnId[] = [];
-      const runs = await stores.sessions.listRuns(sessionId);
+      const runs =
+        lookup?.runsById.values() ?? (await stores.sessions.listRuns(sessionId));
       for (const run of runs) {
         if (!isActiveRunStatus(run.status)) {
           continue;
@@ -870,7 +907,10 @@ export function createSessionManager(
           refs: [run.id],
         });
 
-        const turn = await stores.sessions.getTurn(run.turnId);
+        const turn =
+          lookup === undefined
+            ? await stores.sessions.getTurn(run.turnId)
+            : (lookup.turnsById.get(run.turnId) ?? null);
         if (turn === null) {
           repairs.push({
             code: "orphan_run",
@@ -880,11 +920,13 @@ export function createSessionManager(
           continue;
         }
         if (!isTerminalStatus(turn.status)) {
-          await stores.sessions.updateTurn({
+          const interruptedTurn: MindTurn = {
             ...turn,
             status: "interrupted",
             completedAt: now,
-          });
+          };
+          await stores.sessions.updateTurn(interruptedTurn);
+          lookup?.turnsById.set(turn.id, interruptedTurn);
           interruptedTurnIds.push(turn.id);
           repairs.push({
             code: "turn_interrupted",
@@ -1986,6 +2028,7 @@ export function createSessionManager(
     get,
     getByWorldSession,
     restore,
+    listTurns,
     listRuns,
     suspend,
     close,

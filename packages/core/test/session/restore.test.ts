@@ -8,11 +8,12 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 
 import { SessionError } from "@ludens/core/session/errors.ts";
 import { createFileSessionStorage } from "@ludens/core/session/file-storage.ts";
+import { nodeFileOps, type FileOps } from "@ludens/core/session/session-io.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
 import { createSessionManager } from "@ludens/core/session/session-manager.ts";
 import type {
@@ -35,10 +36,10 @@ interface FileContext {
   cleanup(): Promise<void>;
 }
 
-async function createFileContext(): Promise<FileContext> {
+async function createFileContext(fileOps?: FileOps): Promise<FileContext> {
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-restore-"));
   const sessionsDir = join(dataDir, "sessions");
-  let storage = createFileSessionStorage({ dataDir });
+  let storage = createFileSessionStorage({ dataDir, fileOps });
   await storage.init();
 
   const closeStorage = async (): Promise<void> => {
@@ -57,7 +58,7 @@ async function createFileContext(): Promise<FileContext> {
     },
     async reopenManager() {
       await closeStorage();
-      storage = createFileSessionStorage({ dataDir });
+      storage = createFileSessionStorage({ dataDir, fileOps });
       await storage.init();
       return createSessionManager({
         storage,
@@ -709,6 +710,102 @@ test("cold restore rejects running tool results with invalid execution evidence"
         await ctx.cleanup();
       }
     });
+  }
+});
+
+test("listTurns reads ordered turns from a cold manager and validates the session ID", async () => {
+  const ctx = await createFileContext();
+  try {
+    const manager = await ctx.createManager();
+    const session = await manager.create("world_turns");
+    assert.deepEqual(await manager.listTurns(session.id), []);
+    const first = await manager.createTurn(session.id, {
+      type: "user_input",
+      content: "first",
+    });
+    const second = await manager.createTurn(session.id, {
+      type: "user_input",
+      content: "second",
+    });
+    const reopened = await ctx.reopenManager();
+    assert.deepEqual(await reopened.listTurns(session.id), [first, second]);
+    await expectSessionError(reopened.listTurns("../escape"), "invalid_input");
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("cold restore reuses bulk reads and detects a conflict with a newly recovered execution", async () => {
+  const reads = new Map<string, number>();
+  const ctx = await createFileContext({
+    ...nodeFileOps,
+    readFile(path, encoding) {
+      const file = basename(path);
+      reads.set(file, (reads.get(file) ?? 0) + 1);
+      return nodeFileOps.readFile(path, encoding);
+    },
+  });
+  try {
+    const seed = await seedActiveRun(ctx);
+    const correlation = { turnId: seed.turnId, runId: seed.runId };
+    const calls = Array.from({ length: 14 }, (_, index) => ({
+      id: `call_${index}`,
+      name: "test__external_start",
+    }));
+    await seed.manager.appendMessages(seed.sessionId, [
+      assistantWithCalls(seed, calls, correlation),
+      ...calls.map((call, index) =>
+        acceptedToolResult(seed, call.id, {
+          ...correlation,
+          externalExecutionId: `exec_${index === 13 ? 12 : index}`,
+        })
+      ),
+    ]);
+    for (const [index, call] of calls.slice(0, 12).entries()) {
+      await seed.manager.recordExecutionRef({
+        ...correlation,
+        sessionId: seed.sessionId,
+        externalExecutionId: `exec_${index}`,
+        toolCallId: call.id,
+        capability: call.name,
+        status: "running",
+        startedAt: 1_002,
+        updatedAt: 1_002,
+      });
+    }
+    await seed.manager.updateRunStatus(
+      seed.sessionId,
+      seed.runId,
+      "interrupted"
+    );
+
+    const reopened = await ctx.reopenManager();
+    reads.clear();
+    const { report } = await reopened.restore(seed.sessionId);
+    assert.deepEqual(
+      report.repairs.filter((repair) =>
+        repair.code.startsWith("execution_ref_")
+      ),
+      [
+        {
+          code: "execution_ref_recovered",
+          message: "execution exec_12 was recovered from a running tool result",
+          refs: ["exec_12", "msg_tool_call_12"],
+        },
+        {
+          code: "execution_ref_conflict",
+          message: "execution exec_12 is bound to different facts",
+          refs: ["exec_12", "msg_tool_call_13"],
+        },
+      ]
+    );
+    assert.equal(report.openExternalExecutionIds.length, 13);
+    assert.equal(reads.get("runs.jsonl"), 1);
+    assert.equal(reads.get("turns.jsonl"), 1);
+    // One lookup read, one append tail check, and one read for the report.
+    assert.equal(reads.get("executions.jsonl"), 3);
+  } finally {
+    await ctx.cleanup();
   }
 });
 
