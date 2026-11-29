@@ -337,6 +337,93 @@ test("spatial queries report the six largest open frontiers with unknown face ne
   }
 });
 
+test("spatial queries describe a roofed component across elevations with observed floor and boundary evidence", async () => {
+  const bounds = { min: [0, -3, 0], max: [2, 3, 1] } as const;
+  const elements: SpatialElementFact[] = [
+    ...[[0, -1, 0], [1, -1, 0], [0, 0, 0], [1, 0, 0]].map((coordinates) => ({
+      partitionId: "p0", coordinates, state: "empty" as const,
+    })),
+    ...[[0, 1, 0], [1, 1, 0], [0, -2, 0], [2, 0, 0]].map((coordinates) => ({
+      partitionId: "p0", coordinates, state: "occupied" as const, material: "stone",
+    })),
+    { partitionId: "p0", coordinates: [2, -1, 0], state: "occupied", material: "resin" },
+    { partitionId: "p0", coordinates: [1, -2, 0], state: "unknown" },
+  ];
+  const { lines } = await voxelFactsQuery(elements, { bounds })("overview");
+  const cavityIndex = lines.indexOf("observed roofed cavities:");
+  assert.ok(cavityIndex > lines.findIndex((line) => line.startsWith("observed open space")));
+  assert.equal(lines[cavityIndex + 1],
+    "- 4 cells x=0..1 y=-1..0 z=0..0 (2x2x1, center Y offset=-0.5) | floor y=-2..-2 near (0,-2,0) | frontiers=S,DOWN | exposed=resin(1) near (2,-1,0)");
+});
+
+test("spatial queries omit cavities for open sky and for pockets below the component threshold", async () => {
+  const bounds = { min: [0, -1, 0], max: [2, 2, 2] } as const;
+  for (const { label, empty, roofs } of [
+    {
+      label: "connected surface air with no roof in the window",
+      empty: [[0, 0, 0], [0, 0, 1], [1, 0, 0], [1, 0, 1]],
+      roofs: [[0, 3, 0], [0, 3, 1], [1, 3, 0], [1, 3, 1]],
+    },
+    {
+      label: "three roofed cells and an isolated diagonal pocket",
+      empty: [[0, 0, 0], [0, 0, 1], [0, 0, 2], [1, 1, 1]],
+      roofs: [[0, 1, 0], [0, 1, 1], [0, 1, 2], [1, 2, 1]],
+    },
+  ]) {
+    const elements: SpatialElementFact[] = [
+      ...empty.map((coordinates) => ({ partitionId: "p0", coordinates, state: "empty" as const })),
+      ...[...roofs, ...empty.map(([x, , z]) => [x!, -1, z!])].map((coordinates) => ({
+        partitionId: "p0", coordinates, state: "occupied" as const,
+      })),
+    ];
+    const { lines, overview } = await voxelFactsQuery(elements, { bounds })("overview");
+    assert.match(overview, /empty cells=4/, label);
+    assert.ok(!lines.includes("observed roofed cavities:"), label);
+  }
+});
+
+test("spatial queries rank and cap roofed components and exposed materials within the facts budget", async () => {
+  const bounds = { min: [-10, -2, 0], max: [10, 2, 4] } as const;
+  const elements = [9, 6, 3, 0, -3, -8].flatMap((x) =>
+    Array.from({ length: x === -8 ? 5 : 4 }, (_, z): SpatialElementFact[] => [
+      { partitionId: "p0", coordinates: [x, 0, z], state: "empty" },
+      { partitionId: "p0", coordinates: [x, 2, z], state: "occupied", material: "stone" },
+      { partitionId: "p0", coordinates: [x, -1, z], state: "occupied", material: "stone" },
+      { partitionId: "p0", coordinates: [x + 1, 0, z], state: "occupied", material: "stone" },
+      {
+        partitionId: "p0", coordinates: [x - 1, 0, z], state: "occupied",
+        material: ["amber", "clay", "glass", "resin", "salt"][z],
+      },
+    ]).flat(),
+  );
+  const { lines } = await voxelFactsQuery(elements, {
+    bounds,
+    async searchAnchors() {
+      return {
+        anchors: [{
+          id: "survey", category: "place", label: "survey marker", coordinates: [0, 1, 0], observedAt: 5,
+        }],
+        truncated: false,
+        diagnostics: DIAGNOSTICS,
+      };
+    },
+  })("overview");
+  const cavityIndex = lines.indexOf("observed roofed cavities:");
+  const cavityLines = lines.slice(cavityIndex + 1, cavityIndex + 5);
+  assert.deepEqual(cavityLines.map((line) => line.match(/^- \d+ cells x=-?\d+\.\.-?\d+/)?.[0]), [
+    "- 5 cells x=-8..-8", "- 4 cells x=0..0", "- 4 cells x=-3..-3", "- 4 cells x=3..3",
+  ]);
+  assert.match(cavityLines[0]!, /floor y=-1\.\.-1 near \(-8,-1,2\),\(-8,-1,1\)/);
+  assert.match(cavityLines[0]!, /exposed=amber\(1\).*clay\(1\).*glass\(1\).*resin\(1\)/);
+  assert.doesNotMatch(cavityLines[0]!, /salt|stone/);
+  assert.match(lines[cavityIndex + 5]!, /^remembered anchors/);
+  assert.ok(lines.some((line) => line.startsWith("observed materials")));
+  assert.ok(lines.join("\n").length < 5_500);
+  const reversed = await voxelFactsQuery([...elements].reverse(), { bounds })("overview");
+  const reversedIndex = reversed.lines.indexOf("observed roofed cavities:");
+  assert.deepEqual(reversed.lines.slice(reversedIndex + 1, reversedIndex + 5), cavityLines);
+});
+
 test("spatial overviews add up to four bearings with lower frontiers missing from the primary line", async () => {
   const bounds = { min: [-4, 40, -4], max: [4, 105, 4] } as const;
   for (const { label, coordinates, primary, lower } of [
