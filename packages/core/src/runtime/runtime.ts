@@ -4706,7 +4706,7 @@ export function createMindRuntimeInst(
         });
       }
     },
-    afterToolBatchCommitted: ({ runId, calls, results }) => {
+    afterToolBatchCommitted: async ({ sessionId, runId, calls, results }) => {
       // If the Agent ignores a no-progress guard error (redundant
       // skill__status/skill__result poll, repeated skill__queue_next
       // no_active_execution, repeated session__schedule_wakeup
@@ -4749,6 +4749,24 @@ export function createMindRuntimeInst(
           })
         ) {
           return { endRun: true };
+        }
+        // Yield a multi-step Run between tool batches when a high/critical
+        // event is waiting in the priority queue so Run finalization drains
+        // and delivers it immediately instead of delaying it until Run end.
+        if (!results.some((result) => result.status === "running")) {
+          try {
+            const pending = await events.peekPending(sessionId, 8);
+            if (
+              pending.some(
+                (event) =>
+                  event.urgency === "high" || event.urgency === "critical"
+              )
+            ) {
+              return { endRun: true };
+            }
+          } catch {
+            // Fail open: do not break the Run if event peeking is unavailable.
+          }
         }
         return undefined;
       }

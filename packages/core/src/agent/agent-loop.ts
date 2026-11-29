@@ -936,7 +936,7 @@ export function createAgentLoop(
               const completion =
                 committedInput === undefined
                   ? undefined
-                  : deps.afterToolBatchCommitted?.(committedInput);
+                  : await deps.afterToolBatchCommitted?.(committedInput);
               if (completion?.endRun === true) {
                 // Cancellation or timeout that landed while the batch was
                 // being persisted still takes precedence over completion.
