@@ -29,6 +29,8 @@ import {
   buildSessionReasoningProfiles,
   createLearningAwareModePolicy,
   createSessionService,
+  createSessionWorldLedger,
+  readSessionWorldLedgerSnapshot,
   DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD,
   SessionServiceError,
   type SessionService,
@@ -39,7 +41,7 @@ import {
   type SessionStateStore,
 } from "@ludens/composition/session-state";
 import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts";
-import type { WorldAssertionObservation } from "@ludens/cognitive-resources/world";
+import type { WorldAssertionObservation, WorldObservationBatch } from "@ludens/cognitive-resources/world";
 import {
   createFileWorkingContextPersistence,
   createInMemoryWorkingContextPersistence,
@@ -511,6 +513,234 @@ function offlineProbeFact(
 }
 
 describe("SessionService", () => {
+  it("reads a bounded world ledger beyond entity noise with fresh, remembered, and carried provenance", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    const world = { worldId: "projection", generation: "one", adapterId: "sensor" };
+    const session = { sessionKey: "sampler", world: { ...world, worldKey: "projection" } };
+    const environment = { adapterId: world.adapterId, stateSnapshot: { selfSubject: { kind: "object", id: "self" },
+      fields: { inventory: "pack", position: "pose", dimension: "region" } } } as const;
+    const provider = fx.stores.openWorldProvider(session.world.worldKey, { clock: () => 9_000, trustedSourceIds: ["sensor"],
+      freshnessPolicy: { rules: [{ property: { namespace: "fixture", name: "old.stock" }, maxAgeMs: 500 }] } });
+    const context = { scope: { type: "agent", agentId: session.sessionKey } } as const;
+    const observation = { kind: "assertion", world, origin: "observed", observedAt: 8_000, recordedAt: 8_000,
+      source: { kind: "direct_observation", sourceId: "sensor", recordedAt: 8_000 }, evidenceRefs: [] } as const;
+    const located = { kind: "object", worldId: world.worldId, locationRef: { providerId: "fixture", resourceType: "location", resourceId: "depot" } } as const;
+    const json = (value: unknown) => ({ type: "json" as const, schemaId: "sample", value });
+    for (const [observationId, property, payload, expected] of [
+      ["summary", "inventory.summary", { stock: { count: 4 } }, undefined],
+      ["state", "state", { stock: { count: 4, quality: 1 } }, undefined],
+      ["plain", "container.contents", { stock: { count: 4 }, wire: { count: 2 } }, new Map([["stock", 4], ["wire", 2]])],
+      ["worn", "container.contents", { stock: { count: 4, quality: "worn" }, wire: { count: 2 } }, new Map([["stock", 4], ["wire", 2]])],
+      ["numeric-quality", "container.contents", { stock: { count: 4, quality: 1 }, wire: { count: 2 } }, new Map([["stock", 4], ["wire", 2]])],
+    ] as const) {
+      const sampleSession = observationId === "plain" ? session : { ...session, sessionKey: observationId };
+      const result = await provider.ingest({ world, observations: [{ ...observation, observationId,
+        subject: { ...located, objectId: "box" }, property: { namespace: "fixture", name: property }, value: json(payload) }] }, { scope: { ...context.scope, agentId: sampleSession.sessionKey } });
+      assert.equal(result.results[0]?.status, "accepted", observationId);
+      const { worldLedger } = await readSessionWorldLedgerSnapshot(fx.stores, sampleSession, environment);
+      assert.deepEqual(worldLedger.verifiedStorageCounts, expected, observationId);
+      if (expected) assert.deepEqual(worldLedger.verifiedContainers?.get("box\u0000container.contents")?.counts, expected);
+      else assert.equal(worldLedger.verifiedContainers, undefined);
+    }
+    const observations: WorldAssertionObservation[] = Array.from({ length: 400 }, (_, i) => ({
+      ...observation, observationId: `noise-${i}`, property: { namespace: "fixture", name: "label" },
+      subject: i < 260 ? { kind: "entity", worldId: world.worldId, entityId: `actor-${i}` }
+        : { ...located, objectId: `marker-${i}` }, value: { type: "string", value: "marker" },
+    }));
+    for (const [id, objectId, prop, value] of [
+      ["fresh", "bin", "contents", json({ holdings: { part: 3, gauge: { quantity: 1, durability: 9, maxDurability: 20 } } })],
+      ["single", "stand", "contents", json({ assets: [{ resourceId: "gauge", count: 2, durability: 5, maxDurability: 20 }, { id: "gauge", count: 1 }] })],
+      ["stale", "bin2", "old.stock", json([{ id: "part", count: 4 }])],
+      ["prior", "bin3", "reading", json({ fromPriorSession: true, stock: { part: 5 } })],
+      ["before-gap", "bin4", "counts", json({ part: 6 })],
+      ["req", "bin", "requirements", json([{ id: "part", count: 4 }])],
+      ["drop", "bin", "drops", json([{ id: "ore", count: 3 }])],
+      ["inventory-req", "bin", "inventory.requirements", json({ part: 8 })],
+      ["loot", "bin", "loot.drops.items", json({ items: [{ id: "ore", count: 7 }] })],
+      ["metadata", "bin", "inventory.summary", json([{ id: "part", count: 99 }])],
+      ["slots", "bin", "storage_slots", json([])],
+      ["empty", "empty-bin", "contents", json([])],
+      ["scalar", "marker", "reading", json({ x: 1, counts: 0 })],
+      ["mixed", "marker2", "stock", json({ part: 99, note: "measurement" })],
+      ["pack", "self", "pack", json([{ id: "gauge", count: 2, durabilityUsed: 3, maxDurability: 10 }, { id: "gauge", count: 1 }])],
+      ["pose", "self", "pose", json({ x: -2, y: 3, z: 40 })],
+      ["region", "self", "region", { type: "string", value: "  hollow  " }],
+    ] as const) observations.push({
+      ...observation, observationId: id, subject: { ...located, objectId }, property: { namespace: "fixture", name: prop }, value,
+      ...(id === "fresh" && { origin: "reported", source: { ...observation.source, kind: "adapter_report" } }),
+      ...(id === "before-gap" && { observedAt: 5_000, recordedAt: 5_000, source: { ...observation.source, recordedAt: 5_000 } }),
+    });
+    for (let i = 0; i < observations.length; i += 100) {
+      const result = await provider.ingest({ world, observations: observations.slice(i, i + 100) }, context);
+      assert.ok(result.results.every(row => row.status === "accepted"), JSON.stringify(result.results.filter(row => row.status !== "accepted")));
+    }
+    const query = t.mock.method(provider, "getCurrent");
+    const ledger = createSessionWorldLedger(fx.stores, session, { ...environment, dimension: "surface" }, "upper", () => 9_000);
+    const snapshot = await ledger.refresh(6_000);
+    assert.deepEqual(snapshot.currentPosition, [-2, 3, 40]);
+    assert.equal(snapshot.currentSpace, "hollow");
+    const { verifiedContainers, rememberedContainerKeys, ...balances } = snapshot.worldLedger;
+    assert.deepEqual(verifiedContainers?.get("empty-bin\u0000contents")?.counts, new Map());
+    assert.deepEqual(new Set(verifiedContainers?.keys()), new Set(["box\u0000container.contents", "empty-bin\u0000contents", "bin\u0000contents", "stand\u0000contents", "bin\u0000storage_slots"]));
+    const stand = verifiedContainers?.get("stand\u0000contents");
+    assert.deepEqual(stand?.counts, new Map([["gauge", 3]]));
+    assert.deepEqual(stand?.durabilityCoveredCounts, new Map([["gauge", 2]]), "two measured copies and one count-only copy");
+    assert.deepEqual(stand?.durability, new Map([["gauge", { remaining: 10, maximum: 40, stacks: 1 }]]));
+    assert.deepEqual(rememberedContainerKeys, new Set(["bin2\u0000old.stock", "bin3\u0000reading", "bin4\u0000counts"]));
+    assert.deepEqual(balances, {
+      carriedOrigin: "observed",
+      carriedDurabilityCoveredCounts: new Map([["gauge", 2]]),
+      carriedCounts: new Map([["gauge", 3]]), carriedDurability: new Map([["gauge", { remaining: 14, maximum: 20, stacks: 1 }]]),
+      verifiedStorageCounts: new Map([["part", 3], ["gauge", 4], ["stock", 4], ["wire", 2]]),
+      verifiedStorageDurability: new Map([["gauge", { remaining: 19, maximum: 60, stacks: 2 }]]),
+      rememberedStorageCounts: new Map([["part", 15]]), storageComplete: true,
+    });
+    const calls = query.mock.calls.map(call => call.arguments[0]);
+    assert.ok(calls.some(call => call.subjectKind === "object" && call.cursor !== undefined && call.limit === 128));
+    assert.ok(calls.some(call => call.subjects?.[0]?.kind === "object" && call.limit === 64));
+    assert.ok(calls.every(call => call.subjectKind === "object" || call.subjects?.length === 1));
+    assert.deepEqual(ledger.runtimeFacts(6_000), {
+      assetCounts: new Map([["gauge", 3]]), carriedDurability: new Map([["gauge", { remaining: 14, maximum: 20, stacks: 1 }]]),
+      currentPosition: [-2, 3, 40], currentSpace: "hollow",
+      knownSpaces: ["surface", "upper", "hollow"], verifiedStorageAssetCounts: new Map([["part", 3], ["gauge", 4], ["stock", 4], ["wire", 2]]),
+      storageAssetCounts: new Map([["part", 15]]),
+    });
+    const noSpace = createSessionWorldLedger(fx.stores, session, { adapterId: "sensor" }, undefined, () => 9_000);
+    await noSpace.refresh();
+    assert.equal(Object.hasOwn(noSpace.runtimeFacts(), "knownSpaces"), false);
+    for (const space of ["", "unknown", ...Array.from({ length: 36 }, (_, i) => `room-${i}`), "room-35"]) noSpace.observeSpace(space);
+    const catalog = noSpace.runtimeFacts().knownSpaces;
+    assert.equal(catalog?.length, 32);
+    assert.equal(catalog?.[0], "room-4");
+    assert.equal(catalog?.at(-1), "room-35");
+    query.mock.restore();
+
+    const read = provider.getCurrent.bind(provider);
+    for (const status of ["current", "recent"] as const) {
+      const undated = t.mock.method(provider, "getCurrent", async (...args: Parameters<typeof read>) => {
+        const page = await read(...args);
+        return { ...page, items: page.items.map(row => row.state.status === "known"
+          ? { ...row, state: { ...row.state, origin: "reported" as const, freshness: { status } } } : row) };
+      });
+      await ledger.refresh();
+      assert.deepEqual(ledger.runtimeFacts().reportedAssetCounts, new Map([["gauge", 3]]), status);
+      assert.equal(ledger.runtimeFacts().assetCounts, undefined, status);
+      const afterGap = await ledger.refresh(6_000);
+      assert.equal(afterGap.currentPosition, undefined, status);
+      assert.equal(afterGap.currentSpace, undefined, status);
+      assert.equal(afterGap.worldLedger.carriedCounts, undefined, status);
+      assert.equal(afterGap.worldLedger.carriedDurability, undefined, status);
+      assert.equal(afterGap.worldLedger.verifiedStorageCounts, undefined, status);
+      assert.deepEqual(afterGap.worldLedger.rememberedStorageCounts, new Map([["part", 18], ["gauge", 4], ["stock", 4], ["wire", 2]]), status);
+      undated.mock.restore();
+    }
+    for (const [label, cursor, truncated] of [["page cap", "next", true], ["incomplete last page", undefined, true]] as const) {
+      const first = await read({ world, subjectKind: "object", limit: 128 }, context);
+      const partial = t.mock.method(provider, "getCurrent", (...args: Parameters<typeof read>) => args[0].subjectKind === "object"
+        ? Promise.resolve({ ...first, nextCursor: cursor, diagnostics: { ...first.diagnostics, completeness: "complete" as const, truncated, nextCursor: cursor } })
+        : read(...args));
+      const sampled = await readSessionWorldLedgerSnapshot(fx.stores, session, environment);
+      assert.equal(sampled.worldLedger.storageComplete, false, label);
+      assert.equal(sampled.worldLedger.verifiedStorageCounts, undefined, label);
+      assert.equal(sampled.worldLedger.verifiedStorageDurability, undefined, label);
+      assert.equal(sampled.worldLedger.rememberedStorageCounts, undefined, label);
+      assert.equal(sampled.worldLedger.carriedDurability?.get("gauge")?.remaining, 14, label);
+      partial.mock.restore();
+    }
+  });
+
+  it("feeds terminal movement and world-ledger readings into the next gathering context", async (t) => {
+    const tails: string[] = [];
+    let movement = 0;
+    let emitBatch: ((batch: WorldObservationBatch) => void) | undefined;
+    const fx = await fixture({
+      async hostFactory({ module, host }) {
+        const adapter = await module.createHost(host as AdapterHostInput);
+        adapter.subscribeObservations = listener => {
+          emitBatch = listener;
+          return () => { emitBatch = undefined; };
+        };
+        const read = adapter.readEnvironmentIdentity.bind(adapter);
+        t.mock.method(adapter, "readEnvironmentIdentity", async () => ({ ...await read(), dimension: "upper", stateSnapshot: {
+          selfSubject: { kind: "entity", id: "sampler" }, fields: { inventory: "pack", position: "pose", dimension: "region" },
+        } }));
+        return adapter;
+      },
+      modelFor: () => ({ id: "fixture", async generate(request) {
+        tails.push(request.messages.filter(m => m.role === "user").at(-1)?.content ?? "");
+        if (!movement) return stopResponse();
+        const id = movement;
+        movement = 0;
+        return { finishReason: "tool_calls", toolCalls: [{ id: `walk-${id}`, name: "skill__execute",
+          arguments: { skill: "grid.move_step", inputs: { target: "east" } } }], metadata: { providerId: "fake", model: request.model } };
+      } }),
+    });
+    t.after(() => fx.cleanup());
+    const world = { worldId: "world-1", generation: "gen-1", adapterId: "gridworld" };
+    const provider = fx.stores.openWorldProvider("world-1", { trustedSourceIds: ["gridworld"], clock: () => fx.now.value });
+    await seedProfile(fx);
+    await fx.service.createSession(spec({ driver: { shortActionWaitMs: 1_500 } }));
+    await fx.service.start("session-1");
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+    const store = createWorkingContextStore({ persistence: createFileWorkingContextPersistence({
+      dataDir: join(fx.dataDir, "sessions", "session-1", "workspace"),
+    }) });
+    const stage = await store.create({ sessionId: port.sessionId, horizon: "stage", goalKind: "gathering",
+      needs: [{ resource: "charge", quantity: 20 }], anchors: [
+        { label: "Portal", location: "upper (0,0,0)" }, { label: "Station", location: "bench (0,0,0)" },
+        { label: "Passage", location: "corridor (0,0,0)" },
+      ] });
+    assert.ok(emitBatch);
+    const ingested = new Promise<void>((resolve, reject) => {
+      const stop = port.observer.subscribe(event => {
+        if (!event.kind.startsWith("observation_")) return;
+        stop();
+        if (event.kind === "observation_ingested") resolve();
+        else reject(new Error(JSON.stringify(event.payload)));
+      });
+    });
+    emitBatch({ world, observations: [{ kind: "assertion", observationId: "passing-through", world,
+      subject: { kind: "entity", entityId: "sampler", worldId: world.worldId }, property: { namespace: "fixture", name: "region" },
+      origin: "reported", assertedAt: 900, recordedAt: 900, source: { kind: "adapter_report", sourceId: "gridworld", recordedAt: 900 },
+      evidenceRefs: [], value: { type: "string", value: "corridor" },
+    }] });
+    await ingested;
+    const sample = async (count: number) => {
+      const at = fx.now.value;
+      const reading = { kind: "assertion", world, subject: { kind: "entity", entityId: "sampler", worldId: world.worldId },
+        origin: "observed", observedAt: at, recordedAt: at, source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: at },
+        evidenceRefs: [] } as const;
+      const result = await provider.ingest({ world, observations: [
+        { ...reading, observationId: `inventory-${at}`, property: { namespace: "fixture", name: "pack" },
+          value: { type: "json", schemaId: "stock", value: { charge: count } } },
+        { ...reading, observationId: `position-${at}`, property: { namespace: "fixture", name: "pose" },
+          value: { type: "string", value: `(${(12 - count) * 16},0,0)` } },
+        { ...reading, observationId: `space-${at}`, property: { namespace: "fixture", name: "region" },
+          value: { type: "string", value: "lower" } },
+      ] }, { scope: { type: "agent", agentId: "session-1" } });
+      assert.ok(result.results.every(entry => entry.status === "accepted"));
+      await fx.service.recordRunFinished("session-1");
+    };
+    await sample(12);
+    for (const id of [1, 2, 3]) {
+      movement = id;
+      fx.now.value += 1_000;
+      await port.runtime.run({ trigger: { type: "user_input", content: `Take step ${id}.` } });
+      await sample(12 - id);
+    }
+    await port.runtime.run({ trigger: { type: "user_input", content: "Read the measurements." } });
+    assert.match(tails.at(-1) ?? "", /3 movement executions/);
+    assert.match(tails.at(-1) ?? "", /Gathering burn-rate fact: charge -3 over ~3s online.*9 carried/);
+    assert.match(tails.at(-1) ?? "", /upper \(0,0,0\) \[space: upper\]/);
+    assert.match(tails.at(-1) ?? "", /bench \(0,0,0\) \[~48m, dy=0\]/);
+    assert.match(tails.at(-1) ?? "", /corridor \(0,0,0\) \[space: corridor\]/);
+    await store.update({ sessionId: port.sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision,
+      goalKind: "exploration", operationId: "survey-route" });
+    await port.runtime.run({ trigger: { type: "user_input", content: "Read the route." } });
+    assert.match(tails.at(-1) ?? "", /Exploration route fact: ~48m cumulative travel vs ~48m net.*max reach ~48m @\(48,0,0\)/);
+  });
   it("includes older projects beyond the Agent's 32-entry workspace list in the operator view", async (t) => {
     const fx = await fixture();
     t.after(() => fx.cleanup());
@@ -4334,19 +4564,21 @@ describe("SessionService", () => {
       } satisfies Omit<WorldAssertionObservation, "observationId" | "value">;
       const entries = [
         { id: "map", subject, value: { items: { coil: 2 } } },
-        { id: "list", subject: { ...subject, objectId: "second" }, value: { holdings: [{ item: "coil", amount: 2 }] } },
+        { id: "list", subject: { ...subject, objectId: "second" }, value: { holdings: [{ item: "coil", amount: 1 }] } },
         { id: "raw-list", subject: { ...subject, objectId: "third" }, value: [{ id: "coil", quantity: 3 }] },
         { id: "invalid", subject: { ...subject, objectId: "fourth" }, value: { items: [{ name: "coil", count: -1 }] } },
         { id: "invalid-list", subject: { ...subject, objectId: "unknown" }, value: [{ id: "coil" }] },
         { id: "no-location", subject: { kind: "object", worldId: world.worldId, objectId: "unlocated" }, value: { items: { coil: 100 } } },
         { id: "entity", subject: { kind: "entity", worldId: world.worldId, entityId: "other", locationRef }, value: { items: { coil: 100 } } },
         { id: "avatar", subject: { ...subject, objectId: "avatar" }, value: { items: { coil: 100 } } },
-        { id: "unrecognized", subject: { ...subject, objectId: "marker" }, value: { coil: 100 } },
+        { id: "bare-contents", subject: { ...subject, objectId: "crate" }, value: { coil: 1 } },
       ] as const;
       const result = await provider.ingest({ world, observations: [
         ...entries.map(({ id, subject, value }) => ({
           ...base, subject, observationId: id, value: { type: "json" as const, schemaId: "collection", value },
         })),
+        { ...base, observationId: "unrecognized", subject: { ...subject, objectId: "marker" },
+          property: { namespace: "fixture", name: "measurement" }, value: { type: "json", schemaId: "totals", value: { coil: 100 } } },
         { ...base, observationId: "bare-map", subject: { ...subject, objectId: "fifth" },
           property: { namespace: "fixture", name: "stock" }, value: { type: "json", schemaId: "totals", value: { coil: 1 } } },
         { ...base, observationId: "temperature", property: { namespace: "fixture", name: "temperature" },
@@ -4356,26 +4588,31 @@ describe("SessionService", () => {
       ] }, { scope: { type: "agent", agentId: "session-1" } });
       assert.ok(result.results.every((row) => row.status === "accepted"));
       const run = () => port.runtime.run({ trigger: { type: "user_input", content: "Read the current budget." } });
+      await fx.service.recordRunFinished("session-1");
       await run();
       await run();
-      assert.match(needs.at(-1) ?? "", /coil 3 carried \+ 8 remembered \(unverified\) \/ 11 \[covered with remembered\]/);
+      assert.match(needs.at(-1) ?? "", /coil 3 carried \+ 8 stored \/ 11 \[covered with storage\]/);
       fx.now.value += 6_000;
+      await fx.service.recordRunFinished("session-1");
       await run();
-      assert.match(needs.at(-1) ?? "", /8 remembered \(unverified\)/, "a normal run after cache expiry still sees the last observed holdings");
+      assert.match(needs.at(-1) ?? "", /1 stored \+ 7 remembered \(unverified\)/, "only aged holdings become estimates");
 
       const read = provider.getCurrent.bind(provider);
       let release!: () => void;
       const gate = new Promise<void>((resolve) => { release = resolve; });
+      let timedOut!: () => void;
+      const deadline = new Promise<void>(resolve => { timedOut = resolve; });
       const failing = t.mock.method(provider, "getCurrent", async (...args: Parameters<typeof read>) => {
-        if (args[0].text === "pack") return read(...args);
+        if (args[0].subjectKind !== "object") return read(...args);
+        args[1].signal?.addEventListener("abort", timedOut, { once: true });
         await gate;
         throw new Error("storage unavailable");
       });
       fx.now.value += 10_000;
       try {
         await run();
-        assert.match(needs.at(-1) ?? "", /8 remembered \(unverified\)/, "a pending refresh permits the model call to finish");
-        await new Promise((resolve) => setTimeout(resolve, 200));
+        assert.match(needs.at(-1) ?? "", /1 stored \+ 7 remembered \(unverified\)/, "a pending refresh permits the model call to finish");
+        await deadline;
         await run();
         assert.match(needs.at(-1) ?? "", /coil 3\/11 \[short 8\]/, "an expired read cannot contribute quantities");
       } finally {
@@ -4385,23 +4622,23 @@ describe("SessionService", () => {
       assert.match(needs.at(-1) ?? "", /coil 3\/11 \[short 8\]/);
       failing.mock.restore();
       fx.now.value += 10_000;
+      await fx.service.recordRunFinished("session-1");
       await run();
-      await run();
-      assert.match(needs.at(-1) ?? "", /8 remembered \(unverified\)/, "stale last-known storage contributes after recovery");
+      assert.match(needs.at(-1) ?? "", /1 stored \+ 7 remembered \(unverified\)/, "both provenances recover after the timeout");
       for (const nextCursor of [undefined, "more"]) {
         const partial = t.mock.method(provider, "getCurrent", async (...args: Parameters<typeof read>) => {
-          if (args[0].text === "pack") return read(...args);
+          if (args[0].subjectKind !== "object") return read(...args);
           const page = await read({ ...args[0], cursor: undefined }, args[1]);
           return { ...page, diagnostics: { ...page.diagnostics, completeness: "partial", truncated: true, nextCursor } };
         });
         fx.now.value += 6_000;
-        await run();
+        await fx.service.recordRunFinished("session-1");
         await run();
         assert.match(needs.at(-1) ?? "", /coil 3\/11 \[short 8\]/, `partial storage totals, cursor ${nextCursor}`);
         partial.mock.restore();
       }
       t.mock.method(provider, "getCurrent", async (...args: Parameters<typeof read>) => {
-        if (args[0].text === "pack") return read(...args);
+        if (args[0].subjectKind !== "object") return read(...args);
         const page = await read({ ...args[0], cursor: undefined }, args[1]);
         const isDepot = (item: typeof page.items[number]) => item.subject.kind === "object" && item.subject.objectId === "depot";
         return args[0].cursor === "rest"
@@ -4410,9 +4647,9 @@ describe("SessionService", () => {
               diagnostics: { ...page.diagnostics, completeness: "partial", truncated: true } };
       });
       fx.now.value += 6_000;
+      await fx.service.recordRunFinished("session-1");
       await run();
-      await run();
-      assert.match(needs.at(-1) ?? "", /8 remembered \(unverified\)/, "complete pages contribute each container once");
+      assert.match(needs.at(-1) ?? "", /1 stored \+ 7 remembered \(unverified\)/, "complete pages contribute each container once");
       assert.equal(systemPrompts.size, 1, "changing holdings only affects the runtime context");
       assert.equal((await store.getActive(port.sessionId))?.revision, ws.revision, "reading holdings leaves the workspace intact");
     } finally {

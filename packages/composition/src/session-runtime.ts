@@ -34,6 +34,8 @@ import {
   stampedSourcesForSession,
 } from "@ludens/composition/events";
 import { startObservationFeed } from "@ludens/composition/observations";
+import { normalizeResourceKey } from "@ludens/composition/goal-progress";
+import { STAGE_LEDGER_GUIDE } from "@ludens/composition/prompts";
 import {
   createSkillLayer,
   createSkillToolPackage,
@@ -120,6 +122,8 @@ import {
 } from "@ludens/core/extensions";
 import {
   DEFAULT_AGENDA_LIMITS,
+  resolveOpenProject,
+  resolveParentProject,
   type WorkingContext,
   type WorkingContextStore,
 } from "@ludens/core/context-state";
@@ -453,6 +457,8 @@ export interface CreateSessionRuntimeInput {
   readonly toolPackages?: MindRuntimeToolPackageOptions;
   readonly readAffectState?: () => AffectCognitionState | undefined;
   readonly onExecutionOutcome?: (outcome: { skillId: string; status: string; repetitionDetected: boolean; at: number }) => void;
+  /** Adapter-observed self spaces for this session's anchor catalog. */
+  readonly onObservedSpace?: (space: string) => void;
   readonly contextState?: MindRuntimeContextStateOptions;
   readonly reasoning?: MindRuntimeReasoningOptions;
   readonly lease?: MindRuntimeLeaseOptions;
@@ -1103,7 +1109,10 @@ export async function createSessionRuntime(
     try {
       const live = await input.host.readEnvironmentIdentity();
       const dimension = live.dimension?.trim();
-      if (dimension && dimension !== "unknown") lastDimension = dimension;
+      if (dimension && dimension !== "unknown") {
+        lastDimension = dimension;
+        input.onObservedSpace?.(dimension);
+      }
       lastSpatialEpoch = live.spatialSourceEpoch ?? live.sourceEpoch;
     } catch {
       // The host can lose observation during reconnect. Retain its last spatial identity.
@@ -1510,7 +1519,16 @@ export async function createSessionRuntime(
             const active = await workspaceStore.getActive(
               activeSessionIdForTail
             );
-            return active?.needs?.length ? active.needs : undefined;
+            const project = active ? await resolveParentProject(workspaceStore, activeSessionIdForTail, active)
+              : await resolveOpenProject(workspaceStore, activeSessionIdForTail);
+            const seen = new Set<string>();
+            const needs = [...(active?.needs ?? []), ...(project?.lifecycle === "open" ? project.needs ?? [] : [])].filter(need => {
+              const key = normalizeResourceKey(need.resource);
+              if (seen.has(key)) return false;
+              seen.add(key);
+              return true;
+            }).slice(0, 16);
+            return needs.length ? needs : undefined;
           },
         }),
     ...(input.offlineSince === undefined
@@ -2006,53 +2024,79 @@ export async function createSessionRuntime(
     consecutiveIdleWakeups = 0;
     idleWaitScheduledSeconds = 0;
   };
-  const withTrialHint = async <T extends { executionId: string; summary: string }>(
-    terminal: T,
-    ref: SkillRef
-  ) => {
-    const evidence = recordTerminalExecution(terminal.executionId);
+  const trialHintsFor = async (executionId: string, ref: SkillRef, reportedNotOk: boolean) => {
+    const evidence = recordTerminalExecution(executionId);
     // Publication or revision may have changed the exact candidate during the trial.
     const view = await input.stores.registry.getExact(ref, skills.readerContext).catch(() => null);
-    if (
-      view === null || view.releases.length > 0 ||
-      view.lifecycle.filter((entry) => entry.objectType === "candidate").at(-1)?.toStatus !== "open"
-    ) {
-      return terminal;
-    }
-    // Make trial evidence available before the Agent can act on the hint.
+    if (!view || view.releases.length > 0 ||
+      view.lifecycle.filter(entry => entry.objectType === "candidate").at(-1)?.toStatus !== "open") return [];
     await evidence;
-    const material = await input.stores.materialStore
-      .findByExecutionId(terminal.executionId)
-      .catch(() => null);
-    const output = material?.report.output;
-    const reportedNotOk =
-      typeof output === "object" &&
-      output !== null &&
-      !Array.isArray(output) &&
-      (output as Record<string, unknown>).ok === false;
-    if (reportedNotOk) {
-      const notOkNote = `Candidate ${ref.skillId}@${ref.version} returned ok=false; inspect output/stopReason before promoting or revise via skill__author.`;
-      const detail = terminal.summary.replaceAll(notOkNote, "").trimEnd();
-      const available = TRIAL_SUMMARY_CHARS - notOkNote.length - 1;
-      if (available <= 0 || detail.length === 0) return { ...terminal, summary: notOkNote };
-      const prefix = detail.length <= available ? detail : `${detail.slice(0, available - 1).trimEnd()}…`;
-      return { ...terminal, summary: `${prefix} ${notOkNote}` };
-    }
-    const id = JSON.stringify(terminal.executionId);
+    if (reportedNotOk) return [
+      `Candidate ${ref.skillId}@${ref.version} returned ok=false; inspect output/stopReason before promoting or revise via skill__author.`,
+      "Candidate returned ok=false; inspect output/stopReason before promoting or revise via skill__author.",
+    ];
+    const id = JSON.stringify(executionId);
     const call = `skill__manage({ op: "promote_after_trial", payload: { executionId: ${id} } })`;
-    const fullHint = `Candidate trial completed for ${ref.skillId}@${ref.version}. To promote it to an active release, call ${call}.`;
-    const shortCallHint = `To promote this completed candidate, call ${call}.`;
-    const compactHint = `Call skill__manage with op "promote_after_trial" and executionId ${id}.`;
-    const fallbackHint = 'Call skill__manage with op "promote_after_trial" and the executionId from this result.';
-    const hints = [fullHint, shortCallHint, compactHint];
-    const hint = hints.find((text) => text.length <= TRIAL_SUMMARY_CHARS) ?? fallbackHint;
-    const detail = [...hints, fallbackHint]
-      .reduce((summary, prior) => summary.replaceAll(prior, ""), terminal.summary)
-      .trimEnd();
-    const available = TRIAL_SUMMARY_CHARS - hint.length - 1;
-    if (available <= 0 || detail.length === 0) return { ...terminal, summary: hint };
-    const prefix = detail.length <= available ? detail : `${detail.slice(0, available - 1).trimEnd()}…`;
-    return { ...terminal, summary: `${prefix} ${hint}` };
+    return [
+      `Candidate trial completed for ${ref.skillId}@${ref.version}. To promote it to an active release, call ${call}.`,
+      `To promote this completed candidate, call ${call}.`,
+      `Call skill__manage with op "promote_after_trial" and executionId ${id}.`,
+      'Call skill__manage with op "promote_after_trial" and the executionId from this result.',
+    ];
+  };
+  const withTerminalFacts = async <T extends { executionId: string; summary: string; snapshot?: { summary: string } }>(
+    terminal: T, trial?: SkillRef,
+  ): Promise<T> => {
+    const material = await input.stores.materialStore.findByExecutionId(terminal.executionId).catch(() => null);
+    const { startedAt, endedAt, output } = material?.report ?? {};
+    const reading = typeof output === "object" && output !== null && !Array.isArray(output) ? output as Record<string, unknown> : undefined;
+    const distance = reading?.travelledDistance;
+    const hints = trial ? await trialHintsFor(terminal.executionId, trial, reading?.ok === false) : [];
+    const summarize = (summary: string) => {
+      let detail = hints.reduce((text, prior) => text.replaceAll(prior, ""), summary).trimEnd();
+      const parts: string[] = [];
+      if (typeof startedAt === "number" && typeof endedAt === "number" && endedAt - startedAt >= 1_000 && !/\belapsed\s*=/i.test(detail)) {
+        parts.push(`elapsed=${Math.round((endedAt - startedAt) / 1_000)}s`);
+      }
+      if (typeof distance === "number" && Number.isFinite(distance) && distance >= 0.5 && !/\btravelled(?:Distance)?\s*=/i.test(detail)) {
+        parts.push(`travelled=${Math.round(distance)}m`);
+      }
+      if (!parts.length && !hints.length && summary.length <= TRIAL_SUMMARY_CHARS) return summary;
+      // Keep a bracketed measurement suffix intact when replay adds a trial hint.
+      const prior = /\s*\[((?:elapsed|travelled(?:Distance)?)\s*=[^\]\r\n]+)\]$/i.exec(detail);
+      if (prior && [prior[1], ...parts].join(", ").length + 3 + (hints.at(-1)?.length ?? 0) <= TRIAL_SUMMARY_CHARS) {
+        parts.unshift(prior[1]);
+        detail = detail.slice(0, prior.index);
+      }
+      const existing = [/\belapsed\s*=\s*[^\s,\];)]+/i, /\btravelled(?:Distance)?\s*=\s*[^\s,\];)]+/i]
+        .flatMap(pattern => {
+          const match = pattern.exec(detail);
+          return match ? [{ start: match.index, token: match[0].replace(/[\],.;)]+$/, "") }] : [];
+        });
+      const terminalSuffix = () => {
+        const telemetry = parts.length ? `[${parts.join(", ")}]` : "";
+        const hint = hints.find(text => text.length + (telemetry ? telemetry.length + 1 : 0) <= TRIAL_SUMMARY_CHARS);
+        return [telemetry, hint].filter(Boolean).join(" ");
+      };
+      let suffix = terminalSuffix();
+      let available = TRIAL_SUMMARY_CHARS - suffix.length - Number(Boolean(suffix));
+      if (detail.length <= available) return [detail, suffix].filter(Boolean).join(" ");
+
+      // Reserve clipped tokens from right to left as each one shortens the detail budget.
+      for (const { start, token } of existing.sort((a, b) => b.start - a.start)) {
+        if (start + token.length <= available - 1) break;
+        const telemetryLength = [token, ...parts].join(", ").length + 2;
+        if (telemetryLength + (hints.length ? hints.at(-1)!.length + 1 : 0) > TRIAL_SUMMARY_CHARS) continue;
+        parts.unshift(token);
+        detail = detail.slice(0, start);
+        suffix = terminalSuffix();
+        available = TRIAL_SUMMARY_CHARS - suffix.length - 1;
+      }
+      const prefix = available > 0 ? `${detail.slice(0, available - 1).trimEnd()}…` : "";
+      return [prefix, suffix].filter(Boolean).join(" ");
+    };
+    return { ...terminal, summary: summarize(terminal.summary),
+      ...(terminal.snapshot && { snapshot: { ...terminal.snapshot, summary: summarize(terminal.snapshot.summary) } }) };
   };
   const executionPort: typeof rawExecutionPort = {
     binding: rawExecutionPort.binding,
@@ -2149,8 +2193,8 @@ export async function createSessionRuntime(
         reply.snapshot.status === "unknown"
       ) {
         recordTerminalExecution(request.executionId);
-        if (reply.snapshot.status === "completed" && derivedRoot !== undefined) {
-          reply = { ...reply, snapshot: await withTrialHint(reply.snapshot, derivedRoot) };
+        if (reply.snapshot.status !== "unknown") {
+          reply = { ...reply, snapshot: await withTerminalFacts(reply.snapshot, reply.snapshot.status === "completed" ? derivedRoot : undefined) };
         }
         trialRoots.delete(request.executionId);
       }
@@ -2165,8 +2209,8 @@ export async function createSessionRuntime(
       if (runningSkill?.executionId === executionId) runningSkill = undefined;
       if (reply.kind === "known") {
         recordTerminalExecution(executionId);
-        if (root !== undefined && reply.snapshot.status === "completed") {
-          reply = { ...reply, snapshot: await withTrialHint(reply.snapshot, root) };
+        if (reply.snapshot.status === "completed" || reply.snapshot.status === "failed" || reply.snapshot.status === "cancelled") {
+          reply = { ...reply, snapshot: await withTerminalFacts(reply.snapshot, reply.snapshot.status === "completed" ? root : undefined) };
         }
         trialRoots.delete(executionId);
       }
@@ -2176,8 +2220,9 @@ export async function createSessionRuntime(
       rawExecutionPort.cancel(executionId, request, signal),
     subscribe: (listener) => rawExecutionPort.subscribe((event) => {
       const root = trialRoots.get(event.executionId);
-      if (root !== undefined && (event.snapshot?.status ?? event.type) === "completed") {
-        void withTrialHint(event, root).then((terminal) => {
+      const status = event.snapshot?.status ?? event.type;
+      if (status === "completed" || status === "failed" || status === "cancelled") {
+        void withTerminalFacts(event, status === "completed" ? root : undefined).then((terminal) => {
           listener(terminal);
           trialRoots.delete(event.executionId);
         });
@@ -2250,18 +2295,33 @@ export async function createSessionRuntime(
         worldId: input.world.worldId,
         generation: input.world.generation,
       },
-    onIngested: (result: WorldIngestionResult, batch: WorldObservationBatch) =>
-      observer.push({
-        kind: "observation_ingested",
-        at: clock(),
-        payload: { result, batch },
-      }),
-    onError: (error: unknown, batch: WorldObservationBatch) =>
-      observer.push({
-        kind: "observation_ingest_failed",
-        at: clock(),
-        payload: { error: String(error), cursor: batch.cursor },
-      }),
+      onIngested: (result: WorldIngestionResult, batch: WorldObservationBatch) => {
+        const self = environmentFacts.stateSnapshot?.selfSubject;
+        const dimension = environmentFacts.stateSnapshot?.fields?.dimension;
+        const onSpace = input.onObservedSpace;
+        if (self && onSpace) {
+          batch.observations.forEach((observation, index) => {
+            const { subject, property, origin } = observation;
+            if (result.results[index]?.status !== "accepted" || observation.kind !== "assertion" ||
+              (origin !== "observed" && origin !== "reported") || subject.kind !== self.kind) return;
+            const subjectId = subject.kind === "object" ? subject.objectId : subject.entityId;
+            const isSpace = property.name === (dimension ?? "dimension") || (dimension === undefined && property.name === "space");
+            const { value } = observation;
+            if (subjectId === self.id && isSpace && "value" in value && typeof value.value === "string") onSpace(value.value);
+          });
+        }
+        observer.push({
+          kind: "observation_ingested",
+          at: clock(),
+          payload: { result, batch },
+        });
+      },
+      onError: (error: unknown, batch: WorldObservationBatch) =>
+        observer.push({
+          kind: "observation_ingest_failed",
+          at: clock(),
+          payload: { error: String(error), cursor: batch.cursor },
+        }),
       onRejected: (reason: string, batch: WorldObservationBatch) =>
         observer.push({
           kind: "observation_rejected",
@@ -2308,7 +2368,7 @@ export async function createSessionRuntime(
       tags: ["context", "workspace", "planning"],
       toolNames: ["context__workspace"],
       quickGuide:
-        "context__workspace links a horizon:'stage' child to a horizon:'project' header via parentWorkspaceId. Updates take workspaceId and expectedRevision. Use milestoneOps or checklistOps (including activate to mark the single current focus item [>]) for incremental changes. In <runtime_context>, workspace.needs automatically compares budgets with carried quantities and remembered storage (unverified) when available. Anchors preserve reusable route and junction coordinates. setDetour accepts a resumeAnchorId and clearDetour ends the detour. The spatial-blueprint package provides blueprint__design and blueprint__plan for multi-cell layouts.",
+        `context__workspace links a stage to its project via parentWorkspaceId. ${STAGE_LEDGER_GUIDE} Updates take workspaceId and expectedRevision. milestoneOps and checklistOps support incremental changes, including activate for the current item [>]. workspace.needs compares budgets with carried, verified stored, and remembered (unverified) quantities. You can size a resupply trip using round-trip distance and time, the Gathering burn-rate fact, stack headroom, and tool wear. Anchors can mark route junctions, portals, bridges, tunnels, shafts, and frontiers. On close, promoteToParent preserves reusable routes. You may follow one to its frontier and weigh the Exploration drain fact and revisited sectors before extending it. setDetour accepts resumeAnchorId and clearDetour ends the detour. The spatial-blueprint package provides blueprint__design and blueprint__plan for multi-cell layouts.`,
       documents: [],
     },
     documents: [],
@@ -2360,7 +2420,7 @@ export async function createSessionRuntime(
       tags: ["memory", "record", "economics", "storage", "lessons", "cognitive"],
       toolNames: ["memory__record", "cognitive__analyze"],
       quickGuide:
-        `memory__record saves cross-session observations and lessons with kind (experience|semantic|procedural) and claim (fact|interpretation|summary|hypothesis). Recall them with resource__query (provider ${memoryProviderId}). In <runtime_context>, workspace.needs compares carried quantities and remembered storage (unverified) against declared budgets. For holdings, stock-gap/trade-off comparisons, or location details use cognitive__analyze (operation:'context', moduleIds:['economics'] or ['environment'], inputRefs:[], optional stockTargets/candidates).`,
+        `memory__record saves cross-session observations and lessons with kind (experience|semantic|procedural) and claim (fact|interpretation|summary|hypothesis). Recall them with resource__query (provider ${memoryProviderId}). ${STAGE_LEDGER_GUIDE} workspace.needs distinguishes carried and verified stock from remembered storage (unverified). You may compare round-trip cost, the Gathering burn-rate fact, carry capacity, and wear when sizing a batch. The Exploration drain fact and revisited sectors can inform route reuse. Anchors and promoteToParent can retain observed junctions and frontier endpoints. For holdings, stock-gap/trade-off comparisons, or location details use cognitive__analyze (operation:'context', moduleIds:['economics'] or ['environment'], inputRefs:[], optional stockTargets/candidates).`,
       documents: [],
     },
     documents: [],
