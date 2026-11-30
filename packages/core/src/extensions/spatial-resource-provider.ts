@@ -278,6 +278,32 @@ function parseSpatialSliceQuery(query: string): ParsedSliceQuery {
   };
 }
 
+function parseSpatialAnchorQuery(query: string) {
+  const preposition = /(?:(?<![\w-])(?:near|around|at)\s+)?/;
+  const parenthesized = /\(\s*(-?\d+\s*,\s*-?\d+\s*,\s*-?\d+)\s*\)/;
+  // Bare triples must be detached from axis slices, ranges, and numeric identifiers.
+  const spaceSeparated = [
+    /(?<![\w.=:~+-])/.source,
+    /(?<!\b(?:[xyz]|elevation|slice)\s*[:=]?\s+)/.source,
+    /(?<!\d\s*(?:\.\.|~|-\s)\s*)/.source,
+    /(-?\d+\s+-?\d+\s+-?\d+)/.source,
+    /(?![\w.=:~+-]|\s*(?:\.\.|~|-\s)\s*-?\d)/.source,
+  ].join("");
+  const coordinatePattern = new RegExp(`${preposition.source}(?:${parenthesized.source}|${spaceSeparated})`, "gi");
+  let center: readonly number[] | undefined;
+  const lexicalQuery = query.replace(
+    coordinatePattern,
+    (match: string, parenthesizedTriple: string | undefined, spacedTriple: string | undefined) => {
+      const coordinates = (parenthesizedTriple ?? spacedTriple!).split(/[\s,]+/).map(Number);
+      if (!coordinates.every(Number.isSafeInteger)) return match;
+      center ??= coordinates;
+      return " ";
+    },
+  );
+  if (center === undefined) return undefined;
+  return { center, query: lexicalQuery.replace(/\s+/g, " ").trim() || undefined };
+}
+
 function buildSupplementarySliceTargets(
   target: Extract<SpatialReadTarget, { kind: "metric-window" }>,
   uncoveredY: readonly number[],
@@ -1269,16 +1295,21 @@ export function createSpatialResourceProvider(
         if (facts.searchAnchors !== undefined) {
           checkCancellation(call);
           try {
-            const center = targetCenterOf(target);
+            const windowCenter = targetCenterOf(target);
             const trimmedQuery =
               request.query !== undefined && request.query.trim().length > 0
                 ? request.query.trim()
                 : undefined;
+            const coordinateQuery = scope.representation === "voxel-3d" && trimmedQuery !== undefined
+              ? parseSpatialAnchorQuery(trimmedQuery)
+              : undefined;
+            const anchorCenter = coordinateQuery?.center ?? windowCenter;
+            const anchorQuery = coordinateQuery === undefined ? trimmedQuery : coordinateQuery.query;
             const anchorResult = await facts.searchAnchors(
               {
                 scope,
-                ...(trimmedQuery === undefined ? {} : { query: trimmedQuery }),
-                ...(center === undefined ? {} : { center }),
+                ...(anchorQuery === undefined ? {} : { query: anchorQuery }),
+                ...(anchorCenter === undefined ? {} : { center: anchorCenter }),
                 limit: 12,
               },
               callContext,
@@ -1286,8 +1317,8 @@ export function createSpatialResourceProvider(
             if (anchorResult.truncated) {
               factsTruncated = true;
             }
-            anchorSummary = summarizeSpatialAnchors(anchorResult, center);
-            if (anchorSummary === undefined && trimmedQuery !== undefined) {
+            anchorSummary = summarizeSpatialAnchors(anchorResult, anchorCenter);
+            if (anchorSummary === undefined && anchorQuery !== undefined) {
               // No anchor matched the query tokens; surface a clearly labeled
               // unfiltered sample of remembered anchors so general queries
               // still reveal known landmarks.
@@ -1295,7 +1326,7 @@ export function createSpatialResourceProvider(
               const fallbackResult = await facts.searchAnchors(
                 {
                   scope,
-                  ...(center === undefined ? {} : { center }),
+                  ...(anchorCenter === undefined ? {} : { center: anchorCenter }),
                   limit: 10,
                 },
                 callContext,
@@ -1306,7 +1337,7 @@ export function createSpatialResourceProvider(
               const prioritized = [...fallbackResult.anchors].sort(
                 (a, b) => Number(b.origin === "self_placed") - Number(a.origin === "self_placed"),
               );
-              anchorSummary = summarizeSpatialAnchors({ ...fallbackResult, anchors: prioritized }, center, trimmedQuery);
+              anchorSummary = summarizeSpatialAnchors({ ...fallbackResult, anchors: prioritized }, anchorCenter, anchorQuery);
               if (anchorSummary && fallbackResult.anchors.length > 6) {
                 const otherChars = [...beforeAnchors, ...afterAnchors].reduce(
                   (sum, section) => sum + (section ? section.length + 1 : 0), entry.content.length + 1,
@@ -1315,7 +1346,7 @@ export function createSpatialResourceProvider(
                 if (otherChars + anchorSummary.length > factsMaxChars) {
                   anchorSummary = summarizeSpatialAnchors({
                     ...fallbackResult, anchors: prioritized.slice(0, 6), truncated: true,
-                  }, center, trimmedQuery);
+                  }, anchorCenter, anchorQuery);
                   factsTruncated = true;
                 }
               }
