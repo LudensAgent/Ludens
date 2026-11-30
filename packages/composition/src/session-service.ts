@@ -808,8 +808,12 @@ export function createSessionWorldLedger(
       if (field === "inventory") {
         const carried = fresh && (typeof payload === "string" || Array.isArray(payload) || isRecord(payload))
           ? ledgerCarried(payload, origin) : undefined;
-        worldLedger = { ...worldLedger, carriedOrigin: carried?.carriedOrigin, carriedCounts: carried?.carriedCounts,
-          carriedDurability: carried?.carriedDurability, carriedDurabilityCoveredCounts: carried?.carriedDurabilityCoveredCounts };
+        const { partialCarriedCounts: _counts, partialCarriedDurability: _wear, ...prior } = worldLedger;
+        worldLedger = { ...prior, carriedOrigin: carried?.carriedOrigin, carriedCounts: carried?.carriedCounts,
+          carriedDurability: carried?.carriedDurability, carriedDurabilityCoveredCounts: carried?.carriedDurabilityCoveredCounts,
+          ...(carried?.partialCarriedCounts?.size ? { partialCarriedCounts: carried.partialCarriedCounts } : {}),
+          ...(carried?.partialCarriedDurability?.size ? { partialCarriedDurability: carried.partialCarriedDurability } : {}),
+        };
       } else if (field === "position") {
         currentPosition = fresh ? parsePosition3D(typeof payload === "string" ? payload : JSON.stringify(payload) ?? "") : undefined;
       } else if (field === "selfSpace" || field === "worldSpace") {
@@ -968,8 +972,9 @@ export function createSessionWorldLedger(
       });
       if (revision !== observationRevision || boundary !== offlineSinceMs || signal.aborted) return;
       const { currentPosition, currentSpace, worldLedger: { storageComplete: _, ...carried } } = fresh.snapshot;
+      const { partialCarriedCounts: _counts, partialCarriedDurability: _wear, ...prior } = cached.snapshot.worldLedger;
       cached = { ...cached, selfSpace: fresh.selfSpace, worldSpace: fresh.worldSpace,
-        snapshot: { currentPosition, currentSpace, worldLedger: { ...cached.snapshot.worldLedger, ...carried } } };
+        snapshot: { currentPosition, currentSpace, worldLedger: { ...prior, ...carried } } };
       observeSpace(currentSpace);
     },
     readObjectSnapshot(boundary?: number) {
@@ -981,10 +986,15 @@ export function createSessionWorldLedger(
       const snapshot = cached.snapshot;
       const ledger = snapshot.worldLedger;
       return {
-        ...(ledger.carriedOrigin && !ledger.carriedCounts && ledger.carriedDurability?.size ? { carriedOrigin: ledger.carriedOrigin } : {}),
+        ...(ledger.carriedOrigin && !ledger.carriedCounts &&
+          (ledger.carriedDurability?.size || ledger.partialCarriedCounts?.size || ledger.partialCarriedDurability?.size) &&
+          { carriedOrigin: ledger.carriedOrigin }),
         ...(ledger.carriedOrigin === "observed" && ledger.carriedCounts && { assetCounts: ledger.carriedCounts }),
         ...(ledger.carriedOrigin === "reported" && ledger.carriedCounts && { reportedAssetCounts: ledger.carriedCounts }),
+        ...(!ledger.carriedCounts && ledger.partialCarriedCounts?.size && { partialAssetCounts: ledger.partialCarriedCounts }),
         ...(ledger.carriedDurability?.size && { carriedDurability: ledger.carriedDurability }),
+        ...(!ledger.carriedDurability?.size && ledger.partialCarriedDurability?.size &&
+          { partialCarriedDurability: ledger.partialCarriedDurability }),
         ...(snapshot.currentPosition && { currentPosition: snapshot.currentPosition }),
         ...(snapshot.currentSpace && { currentSpace: snapshot.currentSpace }),
         ...(ledger.verifiedStorageCounts && { verifiedStorageAssetCounts: ledger.verifiedStorageCounts }),

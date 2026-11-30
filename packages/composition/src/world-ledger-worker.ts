@@ -97,8 +97,14 @@ export function ledgerCarried(payload: string | readonly unknown[] | Readonly<Re
   for (const { key, copies } of measuredStacks(inventory)) {
     carriedDurabilityCoveredCounts.set(key, (carriedDurabilityCoveredCounts.get(key) ?? 0) + copies);
   }
-  return { carriedOrigin: origin, carriedCounts: parseAssetCounts(inventory, "complete"),
-    carriedDurability: parseAssetDurability(inventory), carriedDurabilityCoveredCounts };
+  const carriedCounts = parseAssetCounts(inventory, "complete");
+  const carriedDurability = parseAssetDurability(inventory, "complete");
+  const partialCarriedCounts = carriedCounts === undefined ? parseAssetCounts(inventory, "partial") : undefined;
+  const partialCarriedDurability = !carriedDurability?.size ? parseAssetDurability(inventory, "partial") : undefined;
+  return { carriedOrigin: origin, carriedCounts, carriedDurability, carriedDurabilityCoveredCounts,
+    ...(partialCarriedCounts?.size ? { partialCarriedCounts } : {}),
+    ...(partialCarriedDurability?.size ? { partialCarriedDurability } : {}),
+  };
 }
 
 type LedgerSpace = { readonly space: string; readonly verifiedAt: number; readonly subjectKey: string };
@@ -278,6 +284,8 @@ export async function readSessionWorldLedgerProjection(
   const snapshot: SessionWorldLedgerSnapshot = { currentPosition, currentSpace: selfSpace ?? worldSpace?.space, worldLedger: {
     carriedOrigin: carried?.carriedOrigin, carriedCounts: carried?.carriedCounts, carriedDurability: carried?.carriedDurability,
     carriedDurabilityCoveredCounts: carried?.carriedDurabilityCoveredCounts, storageComplete,
+    ...(carried?.partialCarriedCounts?.size ? { partialCarriedCounts: carried.partialCarriedCounts } : {}),
+    ...(carried?.partialCarriedDurability?.size ? { partialCarriedDurability: carried.partialCarriedDurability } : {}),
     ...(storageComplete && { verifiedContainers: verifiedContainers.size ? verifiedContainers : undefined, rememberedContainerKeys, verifiedStorageCounts: verified, rememberedStorageCounts: remembered, verifiedStorageDurability: storedDurability }),
   } };
   return { snapshot, objects, rememberedContainers, selfSpace, worldSpace };
