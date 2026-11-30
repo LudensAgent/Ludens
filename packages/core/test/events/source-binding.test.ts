@@ -282,6 +282,92 @@ test("reconnect adopts a new source epoch and isolates stale listeners", async (
   await value.binding.dispose();
 });
 
+test("live signals follow the advertised source epoch without resubscribing", async (t) => {
+  const cases = [
+    {
+      name: "new epoch starts at sequence one",
+      liveEpoch: "epoch-2",
+      signalEpoch: "epoch-2",
+      nextSequence: 2,
+      published: ["initial", "first", "next"],
+      rejection: undefined,
+    },
+    {
+      name: "late old-epoch signal is rejected before any new-epoch signal",
+      liveEpoch: "epoch-2",
+      signalEpoch: "epoch-1",
+      nextSequence: 1,
+      published: ["initial", "next"],
+      rejection: { expected: "epoch-2", actual: "epoch-1" },
+    },
+    {
+      name: "unadvertised epoch cannot reset tracking",
+      liveEpoch: "epoch-1",
+      signalEpoch: "epoch-2",
+      nextSequence: 9,
+      published: ["initial", "next"],
+      rejection: { expected: "epoch-1", actual: "epoch-2" },
+    },
+  ];
+
+  for (const scenario of cases) {
+    await t.test(scenario.name, async () => {
+      let liveEpoch = "epoch-1";
+      const value = setup({
+        capabilities: {
+          get sourceEpoch() {
+            return liveEpoch;
+          },
+        },
+      });
+      await value.binding.start();
+      await value.source.emit(raw("initial", { sequence: 8 }));
+
+      liveEpoch = scenario.liveEpoch;
+      await value.source.emit(
+        raw("first", {
+          sourceEpoch: scenario.signalEpoch,
+          sourceEventId: "evt-initial",
+        }),
+      );
+      assert.equal(value.binding.currentEpoch(), scenario.liveEpoch);
+      assert.deepEqual(
+        value.diagnostics,
+        scenario.rejection === undefined
+          ? []
+          : [{
+              kind: "stale_epoch",
+              sourceId: "fake-source",
+              ...scenario.rejection,
+            }],
+      );
+
+      if (scenario.liveEpoch === "epoch-1") {
+        await value.source.emit(raw("stale", { sequence: 8 }));
+        assert.deepEqual(value.diagnostics.at(-1), {
+          kind: "stale_sequence",
+          sourceId: "fake-source",
+          sourceEpoch: "epoch-1",
+          sequence: 8,
+          lastSequence: 8,
+        });
+      }
+      await value.source.emit(
+        raw("next", {
+          sourceEpoch: scenario.liveEpoch,
+          sequence: scenario.nextSequence,
+        }),
+      );
+      assert.deepEqual(
+        value.published.map((signal) => signal.id),
+        scenario.published,
+      );
+      assert.equal(value.source.subscribeCount, 1);
+      await value.binding.dispose();
+    });
+  }
+});
+
 test("a binding without an environment filter omits binding metadata", () => {
   const value = setup({ bindingId: null });
   assert.deepEqual(value.binding.routeMetadata(), {
@@ -455,6 +541,45 @@ test("replay respects declared support, lifecycle, and the live epoch", async ()
   });
   assert.equal(disposed.unavailable, true);
   assert.match(disposed.reason ?? "", /disposed/);
+});
+
+test("replay accepts a cursor for the new live epoch and stays within it", async () => {
+  const capabilities = { sourceEpoch: "epoch-1", supportsReplay: true };
+  const value = setup({
+    capabilities,
+    replay: async function* () {
+      yield raw("replayed", {
+        sourceEpoch: "epoch-2",
+        sourceEventId: "evt-live",
+      });
+      capabilities.sourceEpoch = "epoch-3";
+      yield raw("third-epoch", { sourceEpoch: "epoch-3" });
+    },
+  });
+  await value.binding.start();
+  await value.source.emit(raw("live", { sequence: 8 }));
+  await value.binding.stop();
+  capabilities.sourceEpoch = "epoch-2";
+
+  const oldCursor = await value.binding.replay({
+    sourceEpoch: "epoch-1",
+    sequence: 8,
+  });
+  assert.deepEqual(oldCursor, {
+    replayed: 0,
+    unavailable: true,
+    reason: "the requested source epoch is no longer active",
+  });
+  const newCursor = await value.binding.replay({
+    sourceEpoch: "epoch-2",
+    sequence: 1,
+  });
+  assert.deepEqual(newCursor, { replayed: 1, unavailable: false });
+  assert.deepEqual(
+    value.published.map((signal) => signal.id),
+    ["live", "replayed"],
+  );
+  await value.binding.dispose();
 });
 
 test("maxTrackedEventIds must be a positive integer", () => {
