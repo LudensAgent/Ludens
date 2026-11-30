@@ -266,6 +266,34 @@ test("appends JSONL records after truncating an incomplete line", async () => {
   }
 });
 
+test("checks and repairs JSONL tails without reading the whole file", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ludens-jsonl-tail-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const io = createSessionIo({
+    dataDir: dir,
+    fileOps: {
+      ...nodeFileOps,
+      readFile: async () => assert.fail("unexpected full-file read"),
+    },
+  });
+  const path = join(dir, "data.jsonl");
+  assert.equal(await truncateTrailingPartial(io, path), false, "missing");
+  const complete = '{"text":"你好🌍"}\n';
+  const cases = [
+    { label: "empty", kept: "", partial: "" },
+    { label: "complete UTF-8", kept: complete, partial: "" },
+    { label: "partial first line", kept: "", partial: '{"text":"界' },
+    { label: "newline at first byte of chunk", kept: complete, partial: "界".repeat(21845) + "x" },
+    { label: "newline just beyond chunk", kept: complete, partial: "界".repeat(21845) + "xx" },
+    { label: "partial spanning several chunks", kept: complete, partial: "🌍".repeat(40000) },
+  ];
+  for (const { label, kept, partial } of cases) {
+    await writeFile(path, kept + partial);
+    assert.equal(await truncateTrailingPartial(io, path), partial.length > 0, label);
+    assert.equal(await readFile(path, "utf8"), kept, label);
+  }
+});
+
 test("creates session directories atomically and reports artifacts", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ludens-session-dir-"));
   try {
@@ -318,6 +346,7 @@ test("maps IO failures to storage_unavailable", async () => {
       dataDir: dir,
       fileOps: {
         ...nodeFileOps,
+        readTail: undefined,
         readFile: async () => {
           throw ioFailure();
         },
@@ -342,6 +371,15 @@ test("maps IO failures to storage_unavailable", async () => {
       truncateTrailingPartial(readIo, path),
       "storage_unavailable"
     );
+    await writeFile(path, '{"partial"');
+    const truncateIo = createSessionIo({
+      dataDir: dir,
+      fileOps: {
+        ...nodeFileOps,
+        truncate: async () => { throw ioFailure(); },
+      },
+    });
+    await expectCodeAsync(truncateTrailingPartial(truncateIo, path), "storage_unavailable");
 
     const readdirIo = createSessionIo({
       dataDir: dir,

@@ -8,7 +8,8 @@ import { createFileCheckpointStore } from "@ludens/core/session/checkpoint-store
 import { parseCheckpointFileName } from "@ludens/core/session/checkpoint-utils.ts";
 import { SessionError } from "@ludens/core/session/errors.ts";
 import { withLock } from "@ludens/core/session/locks.ts";
-import { createFileSessionStore } from "@ludens/core/session/session-store.ts";
+import { createSessionCache } from "@ludens/core/session/session-cache.ts";
+import { createCachedFileSessionStore } from "@ludens/core/session/session-store.ts";
 import type { FileOps } from "@ludens/core/session/session-io.ts";
 import {
   createSessionIo,
@@ -24,7 +25,7 @@ import type {
   SessionStorage,
   SessionStores,
 } from "@ludens/core/session/storage.ts";
-import { createFileTranscriptStore } from "@ludens/core/session/transcript-store.ts";
+import { createCachedFileTranscriptStore } from "@ludens/core/session/transcript-store.ts";
 import type { SessionId } from "@ludens/core/session/types.ts";
 
 export interface FileSessionStorageOptions {
@@ -41,6 +42,7 @@ export function createFileSessionStorage(
   const globalLocks = new Map<string, Promise<void>>();
   let initialized = false;
   let closed = false;
+  const cache = createSessionCache(() => initialized && !closed);
 
   const assertReady = (): void => {
     if (!initialized || closed) {
@@ -52,8 +54,8 @@ export function createFileSessionStorage(
   };
 
   const createStores = (boundSessionId?: SessionId): SessionStores => ({
-    sessions: createFileSessionStore(io, boundSessionId),
-    transcript: createFileTranscriptStore(io),
+    sessions: createCachedFileSessionStore(io, boundSessionId, cache),
+    transcript: createCachedFileTranscriptStore(io, cache),
     activeContext: createFileActiveContextStore(io),
     checkpoints: createFileCheckpointStore(io),
   });
@@ -264,6 +266,7 @@ export function createFileSessionStorage(
     async close() {
       closed = true;
       initialized = false;
+      cache.clear();
       sessionLocks.clear();
       globalLocks.clear();
     },

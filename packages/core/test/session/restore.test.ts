@@ -802,8 +802,8 @@ test("cold restore reuses bulk reads and detects a conflict with a newly recover
     assert.equal(report.openExternalExecutionIds.length, 13);
     assert.equal(reads.get("runs.jsonl"), 1);
     assert.equal(reads.get("turns.jsonl"), 1);
-    // One lookup read, one append tail check, and one read for the report.
-    assert.equal(reads.get("executions.jsonl"), 3);
+    // The lookup warms the cache, and the recovered execution updates it.
+    assert.equal(reads.get("executions.jsonl"), 1);
   } finally {
     await ctx.cleanup();
   }
