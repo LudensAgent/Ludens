@@ -27,7 +27,7 @@ import {
 } from "@ludens/core/extensions/state-snapshot.ts";
 import type { ExecutionRef } from "@ludens/core/session/types.ts";
 
-const SELF = { kind: "object", id: "minecraft:player" } as const;
+const SELF = { kind: "object", id: "atlas:player" } as const;
 
 function fact(
   subject: { readonly kind: "entity" | "object"; readonly id: string },
@@ -50,7 +50,7 @@ function fact(
         subject.kind === "entity"
           ? { kind: "entity", entityId: subject.id }
           : { kind: "object", objectId: subject.id },
-      property: { namespace: "minecraft", name: property },
+      property: { namespace: "atlas", name: property },
       freshness: { verifiedAt: observedAt },
     },
   };
@@ -103,12 +103,12 @@ test("an empty snapshot is omitted instead of sending a hollow segment", () => {
 test("declared fields render in a stable order with observation times", () => {
   const facts = [
     fact(SELF, "self.position", "{x: 1, y: 64, z: 2}"),
-    fact({ kind: "object", id: "minecraft:world" }, "environment.dimension", "overworld"),
+    fact({ kind: "object", id: "atlas:world" }, "environment.dimension", "surface"),
     fact(SELF, "self.health", "20"),
     fact(SELF, "self.food", "18"),
-    fact(SELF, "self.held_item", "diamond_pickaxe"),
+    fact(SELF, "self.held_item", "pick"),
     fact(SELF, "inventory.slots", "3 items"),
-    fact({ kind: "object", id: "minecraft:world" }, "world.entities", "[cow, sheep]"),
+    fact({ kind: "object", id: "atlas:world" }, "world.entities", "[drone, beacon]"),
   ];
   const signal = createStateSnapshotSignal({
     declaration: DECLARATION,
@@ -126,19 +126,19 @@ test("declared fields render in a stable order with observation times", () => {
     [
       "Runtime state snapshot (facts only; online: online; observedAt 1000).",
       "- position: {x: 1, y: 64, z: 2}",
-      "- dimension: overworld",
+      "- dimension: surface",
       "- health: 20",
       "- food meter: 18",
-      "- held: diamond_pickaxe",
+      "- held: pick",
       "- inventory: 3 items",
-      "- nearby: [cow, sheep]",
+      "- nearby: [drone, beacon]",
     ].join("\n"),
   );
 });
 
 test("hoists shared observedAt while preserving differing timestamps and compacts json 3D position", () => {
   const facts = [
-    fact(SELF, "self.position", 'json minecraft.vec3.v1 {"x":-772.4998,"y":1.0001,"z":369.3001}', 1_000),
+    fact(SELF, "self.position", 'json atlas.vec3.v1 {"x":-772.4998,"y":1.0001,"z":369.3001}', 1_000),
     fact(SELF, "self.health", "20", 1_000),
     fact(SELF, "self.food", "18", 900),
   ];
@@ -163,11 +163,11 @@ test("hoists shared observedAt while preserving differing timestamps and compact
   const preservedCases = [
     {
       name: "extra json keys",
-      raw: 'json minecraft.pose.v1 {"x":1,"y":2,"z":3,"yaw":90}',
+      raw: 'json atlas.pose.v1 {"x":1,"y":2,"z":3,"yaw":90}',
     },
     {
       name: "malformed json",
-      raw: "json minecraft.vec3.v1 {broken}",
+      raw: "json atlas.vec3.v1 {broken}",
     },
   ];
   for (const item of preservedCases) {
@@ -244,7 +244,7 @@ test("facts without an observed time are labelled with createdAt", () => {
     ...fact(SELF, "self.health", "9"),
     metadata: {
       subject: { kind: "object", objectId: SELF.id },
-      property: { namespace: "minecraft", name: "self.health" },
+      property: { namespace: "atlas", name: "self.health" },
     },
   };
   const signal = createStateSnapshotSignal({
@@ -273,8 +273,8 @@ test("without a declaration the snapshot lists bounded generic facts", () => {
   const lines = signal?.summary.split("\n") ?? [];
   assert.match(lines[0] ?? "", /online: unknown/);
   assert.equal(lines.length, 7);
-  assert.match(lines[1] ?? "", /object thing-0 · minecraft:p0: v0/);
-  assert.match(lines[6] ?? "", /object thing-5 · minecraft:p5: v5/);
+  assert.match(lines[1] ?? "", /object thing-0 · atlas:p0: v0/);
+  assert.match(lines[6] ?? "", /object thing-5 · atlas:p5: v5/);
 });
 
 test("running and concluded executions are listed newest first", () => {
@@ -399,7 +399,7 @@ test("a partial live snapshot backfills missing slots once and keeps fresher evi
       observationId: "new-health",
       world,
       subject: { kind: "object", worldId: world.worldId, objectId: SELF.id },
-      property: { namespace: "minecraft", name: "self.health" },
+      property: { namespace: "atlas", name: "self.health" },
       value: { type: "number", value: 17 },
       origin: "observed",
       observedAt: 1_100,
@@ -756,7 +756,7 @@ test("reader filters worldState by declared fields and handles truncated selfSub
       primaryEntries: [fact(SELF, "self.health", "20")],
       truncated: false,
       expectedQueries: [""],
-      expectedSummary: [/object minecraft:player · minecraft:self\.health: 20/],
+      expectedSummary: [/object atlas:player · atlas:self\.health: 20/],
     },
     {
       name: "oversized declared field query falls back to empty query string",
@@ -783,8 +783,8 @@ test("reader filters worldState by declared fields and handles truncated selfSub
         },
       },
       primaryEntries: [
-        fact({ kind: "entity", id: "minecraft:entity:1" }, "self.health", "10"),
-        fact({ kind: "object", id: "minecraft:world" }, "environment.dimension", "overworld"),
+        fact({ kind: "entity", id: "atlas:entity:1" }, "self.health", "10"),
+        fact({ kind: "object", id: "atlas:world" }, "environment.dimension", "surface"),
         fact(SELF, "self.health", "20"),
       ],
       truncated: true,
@@ -800,11 +800,11 @@ test("reader filters worldState by declared fields and handles truncated selfSub
       }),
       expectedQueries: [
         "self.position environment.dimension self.health",
-        "minecraft:player",
+        "atlas:player",
       ],
       expectedSummary: [
         /- position: \{x: -804\.3, y: 90, z: -167\.37\}/,
-        /- dimension: overworld/,
+        /- dimension: surface/,
         /- health: 20/,
       ],
     },
@@ -846,11 +846,11 @@ test("reader filters worldState by declared fields and handles truncated selfSub
         },
       },
       primaryEntries: [
-        fact({ kind: "object", id: "minecraft:world" }, "environment.dimension", "overworld"),
+        fact({ kind: "object", id: "atlas:world" }, "environment.dimension", "surface"),
       ],
       truncated: true,
       expectedQueries: ["self.position environment.dimension"],
-      expectedSummary: [/- dimension: overworld/],
+      expectedSummary: [/- dimension: surface/],
     },
     {
       name: "truncated primary with all self fields present skips fallback",
@@ -864,11 +864,11 @@ test("reader filters worldState by declared fields and handles truncated selfSub
       },
       primaryEntries: [
         fact(SELF, "self.position", "{x: 1, y: 64, z: 2}"),
-        fact({ kind: "object", id: "minecraft:world" }, "environment.dimension", "overworld"),
+        fact({ kind: "object", id: "atlas:world" }, "environment.dimension", "surface"),
       ],
       truncated: true,
       expectedQueries: ["self.position environment.dimension"],
-      expectedSummary: [/- position: \{x: 1, y: 64, z: 2\}/, /- dimension: overworld/],
+      expectedSummary: [/- position: \{x: 1, y: 64, z: 2\}/, /- dimension: surface/],
     },
     {
       name: "fallback failure preserves primary facts without reporting world unavailable",
@@ -880,14 +880,14 @@ test("reader filters worldState by declared fields and handles truncated selfSub
         },
       },
       primaryEntries: [
-        fact({ kind: "object", id: "minecraft:world" }, "environment.dimension", "overworld"),
+        fact({ kind: "object", id: "atlas:world" }, "environment.dimension", "surface"),
       ],
       truncated: true,
       fallback: async () => {
         throw new Error("fallback timeout");
       },
-      expectedQueries: ["self.position environment.dimension", "minecraft:player"],
-      expectedSummary: [/- dimension: overworld/],
+      expectedQueries: ["self.position environment.dimension", "atlas:player"],
+      expectedSummary: [/- dimension: surface/],
     },
     {
       name: "caller abort during fallback suppresses the snapshot",
@@ -903,7 +903,7 @@ test("reader filters worldState by declared fields and handles truncated selfSub
         controller.abort();
         throw new Error("aborted");
       },
-      expectedQueries: ["self.position", "minecraft:player"],
+      expectedQueries: ["self.position", "atlas:player"],
       expectUndefined: true,
     },
   ];
@@ -961,7 +961,7 @@ test("readStateSnapshotWithFacts extracts self position and asset counts without
     fact(
       SELF,
       "inventory.summary",
-      "iron_pickaxe x1 (240/250) [s36], torch x12 [s37] (34 empty, e.g. s9,s10)"
+      "pick x1 (240/250) [s36], pouch x12 [s37] (34 empty, e.g. s9,s10)"
     ),
     fact(
       { kind: "entity", id: "other:9" },
@@ -989,8 +989,8 @@ test("readStateSnapshotWithFacts extracts self position and asset counts without
   assert.equal(queryCount, 1);
   assert.ok(signal !== undefined);
   assert.deepEqual(runtimeFacts?.currentPosition, [-539.5, 67, 133.5]);
-  assert.equal(runtimeFacts?.assetCounts?.get("iron_pickaxe"), 1);
-  assert.equal(runtimeFacts?.assetCounts?.get("torch"), 12);
+  assert.equal(runtimeFacts?.assetCounts?.get("pick"), 1);
+  assert.equal(runtimeFacts?.assetCounts?.get("pouch"), 12);
   assert.equal(extractWorkspaceRuntimeFacts(entries, undefined), undefined);
 });
 
@@ -1100,23 +1100,23 @@ test("inventory slot coalesces duplicate qualifier-free stacks while preserving 
     },
     {
       label: "unique stacks stay unchanged",
-      raw: "torch x12 [s37], bread x4 [s38] (34 empty, e.g. s9,s10)",
-      expected: "torch x12 [s37], bread x4 [s38] (34 empty, e.g. s9,s10)",
+      raw: "pouch x12 [s37], ration x4 [s38] (34 empty, e.g. s9,s10)",
+      expected: "pouch x12 [s37], ration x4 [s38] (34 empty, e.g. s9,s10)",
     },
     {
       label: "single stack with comma only inside trailing empty suffix stays unchanged",
-      raw: "torch x12 [s37] (34 empty, e.g. s9,s10)",
-      expected: "torch x12 [s37] (34 empty, e.g. s9,s10)",
+      raw: "pouch x12 [s37] (34 empty, e.g. s9,s10)",
+      expected: "pouch x12 [s37] (34 empty, e.g. s9,s10)",
     },
     {
       label: "oversized integer quantity stays verbatim alongside coalesced stacks",
-      raw: "stick x99999999999999999999 [s1], torch x2 [s2], torch x3 [s3]",
-      expected: "stick x99999999999999999999 [s1], torch x5 [s2:2,s3:3]",
+      raw: "rod x99999999999999999999 [s1], pouch x2 [s2], pouch x3 [s3]",
+      expected: "rod x99999999999999999999 [s1], pouch x5 [s2:2,s3:3]",
     },
     {
       label: "json and non-slot summaries stay unchanged",
-      raw: '{"wood": 5, "stone": 12}',
-      expected: '{"wood": 5, "stone": 12}',
+      raw: '{"fiber": 5, "ore": 12}',
+      expected: '{"fiber": 5, "ore": 12}',
     },
   ];
 
@@ -1140,13 +1140,13 @@ test("inventory slot coalesces duplicate qualifier-free stacks while preserving 
   const multiStackEntry = fact(
     SELF,
     "inventory.slots",
-    "cobblestone x10 [s19], cobblestone x64 [s39] (2 empty)"
+    "ingot x10 [s19], ingot x64 [s39] (2 empty)"
   );
   const runtimeFacts = extractWorkspaceRuntimeFacts([multiStackEntry], {
     selfSubject: SELF,
     fields: { inventory: "inventory.slots" },
   });
-  assert.equal(runtimeFacts?.assetCounts?.get("cobblestone"), 74);
+  assert.equal(runtimeFacts?.assetCounts?.get("ingot"), 74);
 });
 
 test("tight inventory reports observed slot occupancy and combined wear for duplicate equipment", () => {
@@ -1244,6 +1244,29 @@ test("truncated inventory summaries cannot establish workspace shortfalls", () =
   }
 });
 
+test("fresh truncated inventory exposes lower-bound quantities and wear with provenance", () => {
+  const pick = { remaining: 12, maximum: 250, stacks: 1 };
+  for (const [label, raw, origin, expected] of [
+    ["omission count", "pick x1 (12/250) [s1], ingot x3 [s2], +2 more (2 empty)", "observed", {
+      partialAssetCounts: new Map([["pick", 1], ["ingot", 3]]), partialCarriedDurability: new Map([["pick", pick]]), carriedOrigin: "observed",
+    }],
+    ["Unicode ellipsis", "pick x1 (12/250), ration…", "reported", {
+      partialAssetCounts: new Map([["pick", 1]]), partialCarriedDurability: new Map([["pick", pick]]), carriedOrigin: "reported",
+    }],
+    ["ASCII ellipsis without durability", "ingot x3...", undefined, {
+      partialAssetCounts: new Map([["ingot", 3]]), carriedOrigin: "observed",
+    }],
+    ["structured wear without a quantity", 'json supplies.v1 {"pick":{"durability":12,"maxDurability":250},"omitted":false}', "reported", {
+      partialCarriedDurability: new Map([["pick", pick]]), carriedOrigin: "reported",
+    }],
+    ["unreadable", "+2 more", "reported", undefined],
+  ] as const) {
+    const entry = fact(SELF, "inventory.slots", raw);
+    const facts = extractWorkspaceRuntimeFacts([{ ...entry, metadata: { ...entry.metadata, origin } }], DECLARATION);
+    assert.deepEqual(facts, expected, label);
+  }
+});
+
 test("only complete projected inventories supply workspace counts for exact resource IDs", () => {
   for (const [label, value, expected] of [
     ["tagged count map", { type: "json", schemaId: "supplies.v1", value: { "lab:part.alpha": 2 } }, 2],
@@ -1284,7 +1307,7 @@ test("shares exact observation times across world facts and execution updates", 
         ...fact(SELF, "self.held_item", "rope", 1_795_929_722_872),
         metadata: {
           subject: { kind: "object", objectId: SELF.id },
-          property: { namespace: "minecraft", name: "self.held_item" },
+          property: { namespace: "atlas", name: "self.held_item" },
         },
       },
     ],

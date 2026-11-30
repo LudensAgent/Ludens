@@ -790,23 +790,32 @@ export function extractWorkspaceRuntimeFacts(
       ? undefined
       : fieldFact(facts, "inventory", invProp, declaration?.selfSubject);
   const inventory = invFact !== undefined && isFreshSlotFact(invFact, true) ? worldValue(invFact) : undefined;
+  const origin = invFact?.metadata?.origin === "reported" ? "reported" : "observed";
   const assetCounts = inventory === undefined ? undefined : parseAssetCounts(inventory, "complete");
-  const carriedDurability = inventory === undefined ? undefined : parseAssetDurability(inventory);
-  const hasDurability = carriedDurability !== undefined && carriedDurability.size > 0;
+  const carriedDurability = inventory === undefined ? undefined : parseAssetDurability(inventory, "complete");
+  const hasDurability = !!carriedDurability?.size;
+  const partialCounts = inventory !== undefined && assetCounts === undefined ? parseAssetCounts(inventory, "partial") : undefined;
+  const partialWear = inventory !== undefined && !hasDurability ? parseAssetDurability(inventory, "partial") : undefined;
+  const hasPartialCounts = !!partialCounts?.size;
+  const hasPartialWear = !!partialWear?.size;
 
   const dimProp = fields.dimension;
   const dimFact = dimProp === undefined ? undefined : fieldFact(facts, "dimension", dimProp, declaration?.selfSubject);
   const space = dimFact !== undefined && isFreshSlotFact(dimFact, true) ? worldValue(dimFact).trim() : "";
   const currentSpace = space.length > 0 && space.toLowerCase() !== "unknown" ? space : undefined;
 
-  if (currentPosition === undefined && assetCounts === undefined && currentSpace === undefined && !hasDurability) {
+  if (currentPosition === undefined && assetCounts === undefined && currentSpace === undefined &&
+    !hasDurability && !hasPartialCounts && !hasPartialWear) {
     return undefined;
   }
   return {
     ...(currentPosition === undefined ? {} : { currentPosition }),
     ...(currentSpace === undefined ? {} : { currentSpace }),
     ...(hasDurability ? { carriedDurability } : {}),
-    ...(assetCounts === undefined ? {} : invFact?.metadata?.origin === "reported" ? { reportedAssetCounts: assetCounts } : { assetCounts }),
+    ...(assetCounts === undefined ? {} : origin === "reported" ? { reportedAssetCounts: assetCounts } : { assetCounts }),
+    ...(hasPartialCounts ? { partialAssetCounts: partialCounts } : {}),
+    ...(hasPartialWear ? { partialCarriedDurability: partialWear } : {}),
+    ...(hasPartialCounts || hasPartialWear ? { carriedOrigin: origin } : {}),
   };
 }
 

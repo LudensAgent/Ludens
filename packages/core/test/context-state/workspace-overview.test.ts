@@ -526,29 +526,29 @@ test("parsePosition3D extracts finite 3D coordinates and rejects non-coordinates
 });
 
 test("parseAnchorSpace reads explicit spaces and leaves coordinate labels and landmarks unqualified", () => {
-  const catalog = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"];
+  const catalog = ["atlas:surface", "atlas:the_cavern", "atlas:the_ridge"];
   for (const [location, expected, knownSpaces] of [
     ['json marker {"x":1,"y":2,"z":3,"space":"  upper  ","dimension":"lower"}', "upper", []],
     ['{"space":" ","dimension":"survey:lower"}', "survey:lower"],
     ['{"space":3,"dimension":null}', undefined],
-    ["overworld @-24,-60,-207", "overworld"],
-    ["the_nether @16,61,-41", "the_nether"],
+    ["surface @-24,-60,-207", "surface"],
+    ["the_cavern @16,61,-41", "the_cavern"],
     ["atlas:upper @ 0,3,4", "atlas:upper"],
     ["upper @ 15..16,64..65,-32", "upper"],
     ["Frontier @ x=-1..1, y=2, z=3..7", "Frontier"],
     ["north_gate @ 1,2,3", "north_gate"],
     ["north_gate @ 1,2,3", "north_gate", ["north_gate"]],
-    ["the_nether @ 10, 64, -20", "the_nether", catalog],
-    ["minecraft:the_nether @ 10, 64, -20", "minecraft:the_nether", catalog],
+    ["the_cavern @ 10, 64, -20", "the_cavern", catalog],
+    ["atlas:the_cavern @ 10, 64, -20", "atlas:the_cavern", catalog],
     ["beacon @15,64,-32", undefined, catalog],
-    ["minecraft:nether_portal @15,64,-32", undefined, catalog],
-    ["nether_portal @15..16,64..65,-32", undefined, catalog],
-    ["crafting_table @77,67,-241", undefined, catalog],
+    ["atlas:transit_gate @15,64,-32", undefined, catalog],
+    ["transit_gate @15..16,64..65,-32", undefined, catalog],
+    ["survey_station @77,67,-241", undefined, catalog],
     ["Northern Gate @ (1, 2, 3)", undefined, catalog],
     ["survey:west-gate @ 1..3,2,3", "survey:west-gate"],
     ["in Northern Gate @ 1,2,3", "Northern Gate", []],
     ["Northern Gate: 1,2,3", "Northern Gate", []],
-    ["minecraft:the_nether @ 16, 61, -41", "minecraft:the_nether"],
+    ["atlas:the_cavern @ 16, 61, -41", "atlas:the_cavern"],
     ["Upper Deck @ (1, 2, 3)", "Upper Deck"],
     ["space_alpha @15,64,-32", "space_alpha"],
     ["the_lower (25,57,-161)", "the_lower"],
@@ -659,6 +659,26 @@ test("carried durability sums wear readings by resource and distinguishes unknow
   }
 });
 
+test("partial inventory text and structured entries preserve visible durability", () => {
+  const wear = new Map([["pick", { remaining: 12, maximum: 250, stacks: 1 }]]);
+  const pick = { name: "pick", count: 1, durability: 12, maxDurability: 250 };
+  for (const [label, input, expected] of [
+    ["omission count", "pick x1 (12/250) [s1], ingot x3 [s2], +2 more (2 empty)", wear],
+    ["Unicode ellipsis", "pick x1 (12/250)…", wear],
+    ["ASCII ellipsis", "pick x1 (12/250), chestplate x1 (4/...", wear],
+    ["malformed JSON with readable text", "json inventory.v1 {invalid}, pick x1 (12/250)", wear],
+    ["serialized array with an invalid item", '[false, {"name":"pick","count":1,"durability":12,"maxDurability":250}]', wear],
+    ["array with invalid items", [false, null, { count: 2 }, { ...pick, count: -1 }, pick], wear],
+    ["record with an invalid item", { pick: { count: 1, durability: 12, maxDurability: 250 }, unknown: false }, wear],
+    ["only supplies", "ingot x3, +2 more", undefined],
+    ["only invalid entries", [false], undefined],
+    ["explicitly empty", "empty (2 empty)…", new Map()],
+  ] as const) {
+    assert.deepEqual(parseAssetDurability(input, "partial"), expected, label);
+    assert.equal(parseAssetDurability(input, "complete"), undefined, label);
+  }
+});
+
 test("text and structured inventories preserve resource paths in durability and complete counts", () => {
   for (const [path, sibling] of [
     ["lab:tools/probe", "lab:probe-a"],
@@ -728,29 +748,29 @@ test("canonical inventory IDs distinguish stacks with the same colon-bearing dis
 
 test("parseAssetCounts sums stacks, handles empty/json, and stays undefined on opaque text", () => {
   const multiStack = parseAssetCounts(
-    "iron_pickaxe x1 (240/250) [s36], torch x12 [s37], cobblestone x64 [s38], cobblestone x18 [s39] (32 empty, e.g. s9,s10)"
+    "pick x1 (240/250) [s36], pouch x12 [s37], ingot x64 [s38], ingot x18 [s39] (32 empty, e.g. s9,s10)"
   );
   assert.ok(multiStack !== undefined);
-  assert.equal(multiStack.get("iron_pickaxe"), 1);
-  assert.equal(multiStack.get("torch"), 12);
-  assert.equal(multiStack.get("cobblestone"), 82);
+  assert.equal(multiStack.get("pick"), 1);
+  assert.equal(multiStack.get("pouch"), 12);
+  assert.equal(multiStack.get("ingot"), 82);
 
   const fullSummary = parseAssetCounts(
-    "coal x7 [s9], torch x2 [s10] (0 empty — INVENTORY FULL (slots 9..44))"
+    "ore x7 [s9], pouch x2 [s10] (0 empty — INVENTORY FULL (slots 9..44))"
   );
   assert.ok(fullSummary !== undefined);
-  assert.equal(fullSummary.get("coal"), 7);
-  assert.equal(fullSummary.get("torch"), 2);
+  assert.equal(fullSummary.get("ore"), 7);
+  assert.equal(fullSummary.get("pouch"), 2);
 
   const emptySummary = parseAssetCounts("empty (36 empty, e.g. s9,s10)");
   assert.ok(emptySummary !== undefined);
   assert.equal(emptySummary.size, 0);
 
   const jsonArray = parseAssetCounts(
-    '[{"name":"Wood Plank","count":8},{"resource":"wood-plank","quantity":4}]'
+    '[{"name":"Fiber Spool","count":8},{"resource":"fiber-spool","quantity":4}]'
   );
   assert.ok(jsonArray !== undefined);
-  assert.equal(jsonArray.get("wood_plank"), 12);
+  assert.equal(jsonArray.get("fiber_spool"), 12);
 
   const jsonMap = parseAssetCounts('{"rope":3,"ration":5}');
   assert.ok(jsonMap !== undefined);
@@ -776,8 +796,8 @@ test("parseAssetCounts sums stacks, handles empty/json, and stays undefined on o
     '[null,{"id":"wheat_seed","count":6},{"id":"   ","count":2},{"id":"bad","count":-1}]'
   );
   assert.equal(idArray?.get("wheat_seed"), 6);
-  const fallbackText = parseAssetCounts("{not-json}, oak_sapling x5, +3 more");
-  assert.equal(fallbackText?.get("oak_sapling"), 5);
+  const fallbackText = parseAssetCounts("{not-json}, survey_marker x5, +3 more");
+  assert.equal(fallbackText?.get("survey_marker"), 5);
   const singularSReconciled = mergeWorkingContextFocus(
     {},
     workspaceOf({ needs: [{ resource: "wheat_seeds", quantity: 6 }] }),
@@ -880,8 +900,8 @@ test("reconciles declared needs and annotates anchor distances when runtime fact
       },
     ],
     needs: [
-      { resource: "iron_pickaxe", quantity: 1, note: "deep ore" },
-      { resource: "torches", quantity: 16 },
+      { resource: "pick", quantity: 1, note: "deep ore" },
+      { resource: "pouches", quantity: 16 },
       { resource: "ration", quantity: 5 },
     ],
   });
@@ -890,7 +910,7 @@ test("reconciles declared needs and annotates anchor distances when runtime fact
   const withoutFacts = renderWorkingContextOverview(ws);
   assert.match(
     withoutFacts,
-    /Declared needs \(budget only, not owned\): iron_pickaxe x1 \(deep ore\), torches x16, ration x5/
+    /Declared needs \(budget only, not owned\): pick x1 \(deep ore\), pouches x16, ration x5/
   );
   assert.equal(withoutFacts.includes("[~"), false);
 
@@ -902,8 +922,8 @@ test("reconciles declared needs and annotates anchor distances when runtime fact
     {
       currentPosition: [-537, 67, 133],
       assetCounts: new Map([
-        ["iron_pickaxe", 1],
-        ["torch", 4],
+        ["pick", 1],
+        ["pouch", 4],
       ]),
     }
   );
@@ -919,22 +939,22 @@ test("reconciles declared needs and annotates anchor distances when runtime fact
   assert.match(text, /- anc_3 \[landmark\]: north harbor$/m);
   assert.match(
     text,
-    /Declared needs \(observed vs budget\): iron_pickaxe 1\/1 \[met\] \(deep ore\), torches 4\/16 \[short 12\], ration 0\/5 \[short 5\]/
+    /Declared needs \(observed vs budget\): pick 1\/1 \[met\] \(deep ore\), pouches 4\/16 \[short 12\], ration 0\/5 \[short 5\]/
   );
 });
 
 test("stage and project anchors show distances only within comparable spaces", () => {
   const observed = {
-    knownSpaces: ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"],
-    currentSpace: "minecraft:overworld", currentPosition: [15, 64, -32],
+    knownSpaces: ["atlas:surface", "atlas:the_cavern", "atlas:the_ridge"],
+    currentSpace: "atlas:surface", currentPosition: [15, 64, -32],
   } as const;
   for (const [label, location, facts, tag] of [
-    ["portal range", "nether_portal @15..16,64..65,-32", observed, " [~1m, dy=+1]"],
+    ["portal range", "transit_gate @15..16,64..65,-32", observed, " [~1m, dy=+1]"],
     ["bare landmark", "portal (15,64,-32)", observed, " [~0m, dy=0]"],
     ["fixture", "beacon @15,64,-32", observed, " [~0m, dy=0]"],
-    ["qualified fixture", "minecraft:nether_portal @15,64,-32", observed, " [~0m, dy=0]"],
-    ["catalog alias", "the_nether @ 10, 64, -20", observed, " [space: the_nether]"],
-    ["qualified space", "minecraft:the_nether @ 10, 64, -20", observed, " [space: minecraft:the_nether]"],
+    ["qualified fixture", "atlas:transit_gate @15,64,-32", observed, " [~0m, dy=0]"],
+    ["catalog alias", "the_cavern @ 10, 64, -20", observed, " [space: the_cavern]"],
+    ["qualified space", "atlas:the_cavern @ 10, 64, -20", observed, " [space: atlas:the_cavern]"],
     ["cross-space tuple", "the_lower (0,3,4)", { currentSpace: "atlas:upper", currentPosition: [0, 0, 0] }, " [space: the_lower]"],
     ["alias with unqualified observer", "atlas:the_UPPER @ 0,3,4", { currentSpace: " UPPER ", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
     ["alias with matching namespace", "atlas:the_UPPER @ 0,3,4", { currentSpace: " ATLAS : upper ", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
@@ -1169,28 +1189,73 @@ test("project reserve and anchor updates preserve both cached bodies under a tig
   }
 });
 
+test("partial carried quantities reconcile stage needs and project reserves as lower bounds", () => {
+  const needs = [{ resource: "ingot", quantity: 5 }];
+  const stage = workspaceOf({ horizon: "stage", needs });
+  const parentProject = workspaceOf({ workspaceId: "ws_project", horizon: "project", needs });
+  const partial = { partialAssetCounts: new Map([["ingot", 3]]) };
+  for (const [label, facts, declared, reserves] of [
+    ["observed below target", partial,
+      "(partial observed vs budget): ingot >=3 carried (partial) / 5 [unknown]",
+      "(partial observed vs budget): ingot >=3 carried (partial) / 5 [unknown]"],
+    ["reported meets target", { partialAssetCounts: new Map([["ingot", 5]]), carriedOrigin: "reported" },
+      "(partial reported vs budget): ingot >=5 carried (partial) / 5 [met]",
+      "(partial reported vs budget): ingot >=5 carried (partial) / 5 [met]"],
+    ["missing resource", { partialAssetCounts: new Map([["ore", 2]]) },
+      "(partial observed vs budget): ingot unknown carried / 5 [unknown]",
+      "(partial observed vs budget): ingot unknown carried / 5 [unknown]"],
+    ["explicit zero", { partialAssetCounts: new Map([["ingot", 0]]) },
+      "(partial observed vs budget): ingot unknown carried / 5 [unknown]",
+      "(partial observed vs budget): ingot unknown carried / 5 [unknown]"],
+    ["confirmed placement", { ...partial, placedAssetCounts: new Map([["ingot", 2]]) },
+      "(partial carried and placed vs budget): ingot >=3 carried (partial) + 2 placed / 5 [met]",
+      "(partial observed vs budget): ingot >=3 carried (partial) / 5 [unknown]"],
+    ["verified storage", { ...partial, carriedOrigin: "reported", verifiedStorageAssetCounts: new Map([["ingot", 2]]) },
+      "(partial reported carried and verified storage vs budget): ingot >=3 carried (partial) + 2 stored / 5 [covered with storage]",
+      "(partial reported carried and verified storage vs budget): ingot >=3 carried (partial) + 2 stored / 5 [covered with storage]"],
+    ["remembered storage", { ...partial, storageAssetCounts: new Map([["ingot", 2]]) },
+      "(partial carried and remembered storage vs budget): ingot >=3 carried (partial) + 2 remembered (unverified) / 5 [covered with remembered]",
+      "(partial carried and remembered storage vs budget): ingot >=3 carried (partial) + 2 remembered (unverified) / 5 [covered with remembered]"],
+    ["storage with no matching stock", { ...partial, verifiedStorageAssetCounts: new Map([["ore", 4]]), storageAssetCounts: new Map([["ore", 2]]) },
+      "(partial carried and verified storage and remembered storage vs budget): ingot >=3 carried (partial) / 5 [unknown]",
+      "(partial carried and verified storage and remembered storage vs budget): ingot >=3 carried (partial) / 5 [unknown]"],
+    ["carried meets target with other holdings", { partialAssetCounts: new Map([["ingot", 6]]), storageAssetCounts: new Map([["ingot", 1]]) },
+      "(partial carried and remembered storage vs budget): ingot >=6 carried (partial) + 1 remembered (unverified) / 5 [met carried]",
+      "(partial carried and remembered storage vs budget): ingot >=6 carried (partial) + 1 remembered (unverified) / 5 [met]"],
+    ["complete report takes precedence", { ...partial, reportedAssetCounts: new Map([["ingot", 7]]) },
+      "(reported vs budget): ingot 7/5 [met]", "(reported vs budget): ingot 7 carried / 5 [met]"],
+  ] as const) {
+    const { activeFocus, body } = renderWorkingContextSplit(stage, undefined, { ...facts, parentProject });
+    const lines = activeFocus.split("\n");
+    assert.equal(lines.find(line => line.startsWith("Declared needs")), `Declared needs ${declared}`, label);
+    assert.equal(lines.find(line => line.startsWith("Project reserves")), `Project reserves ${reserves}`, label);
+    assert.doesNotMatch(activeFocus, /carried shortfalls|\[short \d+\]/i, label);
+    assert.doesNotMatch(body ?? "", /\(partial\)|\[unknown\]/, label);
+  }
+});
+
 test("declared needs credit confirmed placements alongside carried inventory", () => {
-  const workspace = workspaceOf({ needs: [{ resource: "obsidian", quantity: 10 }] });
-  const carried = { assetCounts: new Map([["obsidian", 7]]) };
+  const workspace = workspaceOf({ needs: [{ resource: "tile", quantity: 10 }] });
+  const carried = { assetCounts: new Map([["tile", 7]]) };
   const reported = { reportedAssetCounts: carried.assetCounts };
-  const placed = (quantity: number) => new Map([["material:obsidian", quantity]]);
-  const remembered = { storageAssetCounts: new Map([["obsidian", 1]]) };
-  const legacy = "Declared needs (observed vs budget): obsidian 7/10 [short 3]";
-  const legacyNote = "Observed carried shortfalls: obsidian short 3.";
+  const placed = (quantity: number) => new Map([["material:tile", quantity]]);
+  const remembered = { storageAssetCounts: new Map([["tile", 1]]) };
+  const legacy = "Declared needs (observed vs budget): tile 7/10 [short 3]";
+  const legacyNote = "Observed carried shortfalls: tile short 3.";
   for (const [label, facts, expectedLine, shortfall] of [
     ["omitted placement", carried, legacy, legacyNote],
     ["zero placement", { ...carried, placedAssetCounts: placed(0) }, legacy, legacyNote],
-    ["ambiguous material", { ...carried, placedAssetCounts: new Map([...placed(4), ["other:obsidian", 8]]) }, legacy, legacyNote],
+    ["ambiguous material", { ...carried, placedAssetCounts: new Map([...placed(4), ["other:tile", 8]]) }, legacy, legacyNote],
     ["exact target", { ...carried, placedAssetCounts: placed(3) },
-      "obsidian 7 carried + 3 placed / 10 [met]", undefined],
+      "tile 7 carried + 3 placed / 10 [met]", undefined],
     ["above target", { ...carried, placedAssetCounts: placed(4) },
-      "obsidian 7 carried + 4 placed / 10 [met]", undefined],
+      "tile 7 carried + 4 placed / 10 [met]", undefined],
     ["one still needed", { ...reported, placedAssetCounts: placed(2) },
-      "obsidian 7 carried + 2 placed / 10 [short 1]", "Reported carried shortfalls: obsidian short 1 (after 2 placed)."],
+      "tile 7 carried + 2 placed / 10 [short 1]", "Reported carried shortfalls: tile short 1 (after 2 placed)."],
     ["remembered storage covers the balance", { ...carried, ...remembered, placedAssetCounts: placed(2) },
-      "obsidian 7 carried + 2 placed + 1 remembered (unverified) / 10 [covered with remembered]", "Observed carried shortfalls: obsidian short 1 (after 2 placed)."],
+      "tile 7 carried + 2 placed + 1 remembered (unverified) / 10 [covered with remembered]", "Observed carried shortfalls: tile short 1 (after 2 placed)."],
     ["unknown carried amount", { placedAssetCounts: placed(4) },
-      "obsidian unknown carried + 4 placed / 10 [unknown]", undefined],
+      "tile unknown carried + 4 placed / 10 [unknown]", undefined],
   ] as const) {
     const overview = renderWorkingContextOverview(workspace, undefined, facts).split("\n");
     const line = overview.find((entry) => entry.startsWith("Declared needs"));
@@ -1327,7 +1392,7 @@ test("only the open stage's relevant route, drain and resupply facts enter its f
     ["legacy needs", { needs }, {}, [commute, burn, resupply]],
     ["construction", { goalKind: "construction" }, {}, []],
     ["combat", { goalKind: "combat" }, {}, []],
-    ["production", { goalKind: "production" }, {}, []],
+    ["production", { goalKind: "production" }, {}, [resupply]],
     ["general overrides inference", { goalKind: "general" }, { inferredGoalKind: "exploration" }, []],
     ["unclassified stage", {}, {}, []],
     ["unclassified after gathering", {}, { stageWorkspaceId: "ws_previous", inferredGoalKind: "gathering" }, []],
@@ -1346,6 +1411,48 @@ test("only the open stage's relevant route, drain and resupply facts enter its f
     const header = activeFocus.split("\n")[0];
     if (workspace.goalKind) assert.ok(header.endsWith(`, ${workspace.horizon}, ${workspace.goalKind})`), label);
     else assert.ok(header.endsWith(`, ${workspace.horizon})`), label);
+  }
+});
+
+test("cross-stage route, frontier, and time evidence appear only in eligible workspace focus", () => {
+  const prior = {
+    space: "cavern", cumulativePathM: 32, netDisplacementM: 8, maxFrontierRadiusM: 10, revisitedSectors: 0,
+  };
+  const stagnation = { space: "surface", zeroNewSectorStages: 2, cumulativeKnownPathM: 79.6, totalVisitedSectors: 7 };
+  const mix = { resupplyStages: 2, resupplyOnlineMs: 120_000, explorationStages: 1, explorationOnlineMs: 29_000, windowStages: 4 };
+  const history = {
+    stageWorkspaceId: "ws_1",
+    priorStageSpaceRoutes: [prior, { ...prior, space: "ridge", cumulativePathM: 40 }],
+    spaceFrontierStagnation: stagnation,
+    recentStageMixFact: mix,
+  };
+  const route = "Prior-space stage route (cavern): ~32m cumulative travel vs ~8m net from stage start, max reach ~10m.";
+  const frontier = "Space frontier fact (surface): 0 new 16m sectors across the last 2 stages (~80m travelled within 7 already-visited sectors).";
+  const time = "Recent stage time fact: ~2m online across 2 gathering/production stages vs ~0m across 1 exploration stage in the last 4 closed stages.";
+  const crossStage = /^(?:Prior-space stage route|Space frontier fact|Recent stage time fact)/;
+  for (const [label, workspace, overrides, expected] of [
+    ["exploration", { goalKind: "exploration" }, {}, [route, frontier, time]],
+    ["gathering", { goalKind: "gathering" }, {}, [frontier, time]],
+    ["production", { goalKind: "production" }, {}, [frontier, time]],
+    ["general", { goalKind: "general" }, {}, []],
+    ["closed", { goalKind: "exploration", lifecycle: "closed" }, {}, []],
+    ["project", { horizon: "project", goalKind: "exploration" }, {}, []],
+    ["different stage keeps session time only", { goalKind: "exploration" }, { stageWorkspaceId: "ws_previous" }, [time]],
+    ["route and frontier below thresholds", { goalKind: "exploration" }, {
+      priorStageSpaceRoutes: [{ ...prior, cumulativePathM: 31.9 }],
+      spaceFrontierStagnation: { ...stagnation, zeroNewSectorStages: 1 },
+    }, [time]],
+    ["first qualifying route", { goalKind: "exploration" }, { priorStageSpaceRoutes: [{ ...prior, space: "ridge", cumulativePathM: 10 }, prior] }, [route, frontier, time]],
+    ["too few resupply stages", { goalKind: "production" }, { recentStageMixFact: { ...mix, resupplyStages: 1 } }, [frontier]],
+    ["too little online time", { goalKind: "production" }, { recentStageMixFact: { ...mix, resupplyOnlineMs: 119_999 } }, [frontier]],
+    ["plural exploration stages and rounded minutes", { goalKind: "exploration" }, {
+      recentStageMixFact: { ...mix, resupplyOnlineMs: 159_000, explorationStages: 2, explorationOnlineMs: 91_000, windowStages: 6 },
+    }, [route, frontier, "Recent stage time fact: ~3m online across 2 gathering/production stages vs ~2m across 2 exploration stages in the last 6 closed stages."]],
+  ] as const) {
+    const stage = workspaceOf({ horizon: "stage", ...workspace });
+    const { activeFocus, body } = renderWorkingContextSplit(stage, undefined, { ...history, ...overrides });
+    assert.deepEqual(activeFocus.split("\n").filter(line => crossStage.test(line)), expected, label);
+    assert.equal(body, renderWorkingContextSplit(stage).body, label);
   }
 });
 
@@ -1413,14 +1520,14 @@ test("stage routes and rates respect measurement thresholds, missing stock, and 
     ["unknown inventory", {}, undefined],
     ["empty carried", { assetCounts: new Map<string, number>() }, "Carried supplies & gear fact (observed): 0 carried items."],
     ["reported supplies and gear", {
-      reportedAssetCounts: new Map([["pack:block", 214], ["pack:torch", 62], ["pack:ration", 53], ["pack:cord", 16], ["pack:chalk", 5], ["pack:boots", 1], ["pack:pick", 2], ["pack:shield", 1]]),
+      reportedAssetCounts: new Map([["pack:block", 214], ["pack:pouch", 62], ["pack:ration", 53], ["pack:cord", 16], ["pack:chalk", 5], ["pack:boots", 1], ["pack:pick", 2], ["pack:shield", 1]]),
       carriedDurability: new Map([
         ["pack:boots", { remaining: 15, maximum: 91, stacks: 1 }],
         ["pack:pick", { remaining: 250, maximum: 250, stacks: 1 }],
         ["Pick", { remaining: 2, maximum: 250, stacks: 1 }],
         ["pack:shield", { remaining: 286, maximum: 336, stacks: 1 }],
       ]),
-    }, "Carried supplies & gear fact (reported): stacks block x214, torch x62, ration x53, cord x16 (+1 more); low gear boots 15/91; intact gear pick 252/500, shield 286/336."],
+    }, "Carried supplies & gear fact (reported): stacks block x214, pouch x62, ration x53, cord x16 (+1 more); low gear boots 15/91; intact gear pick 252/500, shield 286/336."],
     ["namespace collision keeps qualified labels", {
       assetCounts: new Map([["alpha:rod", 3], ["beta:rod", 1]]),
     }, "Carried supplies & gear fact (observed): stacks alpha:rod x3."],
@@ -1431,6 +1538,16 @@ test("stage routes and rates respect measurement thresholds, missing stock, and 
     ["durability-only without known origin omits unverified label", {
       carriedDurability: new Map([["pack:pick", { remaining: 120, maximum: 250, stacks: 1 }]]),
     }, "Carried supplies & gear fact: intact gear pick 120/250."],
+    ["partial supplies and gear", {
+      carriedOrigin: "reported",
+      partialAssetCounts: new Map([["pick", 1], ["ingot", 3]]),
+      partialCarriedDurability: new Map([["pack:pick", { remaining: 12, maximum: 250, stacks: 1 }]]),
+    }, "Carried supplies & gear fact (reported, partial): stacks ingot x3; low gear pick 12/250."],
+    ["partial durability without known origin", {
+      carriedDurability: new Map(),
+      partialCarriedDurability: new Map([["pick", { remaining: 10, maximum: 250, stacks: 1 }]]),
+    }, "Carried supplies & gear fact (partial): low gear pick 10/250."],
+    ["partial counts with no visible holdings", { partialAssetCounts: new Map([["ingot", 0]]) }, undefined],
   ] as const;
   for (const [label, invFacts, expected] of readinessCases) {
     const expView = renderWorkingContextSplit(workspaceOf({ goalKind: "exploration" }), undefined, invFacts);
@@ -1441,6 +1558,32 @@ test("stage routes and rates respect measurement thresholds, missing stock, and 
     const noStage = mergeNoActiveWorkspaceFocus({}, undefined, { parentProject, ...invFacts });
     assert.equal(noStage.stateSummary?.split("\n").find(line => line.startsWith("Carried supplies & gear fact")), expected, `no-stage handoff: ${label}`);
     assert.doesNotMatch(noStage.stateBody ?? "", /Carried supplies & gear fact/, `no-stage body cache: ${label}`);
+  }
+});
+
+test("open gathering and production stages report only low-durability gear", () => {
+  const wear = new Map([
+    ["pick", { remaining: 0, maximum: 250, stacks: 1 }],
+    ["chestplate", { remaining: 5, maximum: 100, stacks: 1 }],
+    ["probe", { remaining: 8, maximum: 80, stacks: 1 }],
+    ["boots", { remaining: 5, maximum: 20, stacks: 1 }],
+    ["gauge", { remaining: 15, maximum: 40, stacks: 1 }],
+    ["shield", { remaining: 50, maximum: 60, stacks: 1 }],
+  ]);
+  const intact = new Map([["pick", { remaining: 16, maximum: 40, stacks: 1 }]]);
+  for (const [label, stage, facts, expected] of [
+    ["gathering", { goalKind: "gathering" }, { carriedDurability: wear },
+      "Low-durability gear fact: pick 0/250, chestplate 5/100, probe 8/80, boots 5/20 (+1 more)."],
+    ["production with partial evidence", { goalKind: "production" }, {
+      carriedOrigin: "reported", partialCarriedDurability: new Map([["gauge", { remaining: 15, maximum: 40, stacks: 1 }]]),
+    }, "Low-durability gear fact (reported, partial): gauge 15/40."],
+    ["intact gear", { goalKind: "production" }, { carriedDurability: intact, partialCarriedDurability: wear }, undefined],
+    ["exploration", { goalKind: "exploration" }, { carriedDurability: wear }, undefined],
+    ["closed stage", { goalKind: "gathering", lifecycle: "closed" }, { carriedDurability: wear }, undefined],
+  ] as const) {
+    const { activeFocus, body } = renderWorkingContextSplit(workspaceOf(stage), undefined, facts);
+    assert.equal(activeFocus.split("\n").find(line => line.startsWith("Low-durability gear fact")), expected, label);
+    assert.doesNotMatch(body ?? "", /Low-durability gear fact/, label);
   }
 });
 
@@ -1744,7 +1887,7 @@ test("prioritizes unfinished checklist items and milestones over earlier complet
           status: "done" as const,
           updatedAt: i + 1,
         })),
-        { id: "chk_11", text: "Find sheep and cows", status: "pending" as const, updatedAt: 11 },
+        { id: "chk_11", text: "Find survey markers", status: "pending" as const, updatedAt: 11 },
         { id: "chk_12", text: "Plant wheat near water", status: "blocked" as const, note: "need hoe", updatedAt: 12 },
         { id: "chk_13", text: "Fence animal pen", status: "pending" as const, updatedAt: 13 },
         { id: "chk_14", text: "Light farm perimeter", status: "pending" as const, updatedAt: 14 },
@@ -1755,7 +1898,7 @@ test("prioritizes unfinished checklist items and milestones over earlier complet
         /- \[x\] \.\.\. 5 earlier completed checklist items/,
         /- \[x\] chk_6: Completed step 6/,
         /- \[x\] chk_10: Completed step 10/,
-        /- \[ \] chk_11: Find sheep and cows/,
+        /- \[ \] chk_11: Find survey markers/,
         /- \[!\] chk_12: Plant wheat near water \(need hoe\)/,
         /- \[ \] chk_15: Harvest first crop/,
       ],

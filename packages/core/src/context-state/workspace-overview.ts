@@ -116,6 +116,7 @@ export interface AssetDurabilityReading {
 }
 
 export interface WorkspaceRouteLedgerFacts {
+  readonly space?: string;
   readonly cumulativePathM: number;
   readonly netDisplacementM: number;
   readonly maxFrontierRadiusM: number;
@@ -162,10 +163,14 @@ export interface WorkspaceRuntimeFacts {
   readonly openAgendaCount?: number;
   /** Observed carried quantities from the adapter's inventory field. */
   readonly assetCounts?: ReadonlyMap<string, number>;
+  /** Lower bounds from a partial inventory. Omitted stacks do not establish absence. */
+  readonly partialAssetCounts?: ReadonlyMap<string, number>;
   /** Provenance of the latest carried inventory/durability reading when known. */
   readonly carriedOrigin?: "observed" | "reported";
   /** Remaining and maximum durability summed across freshly reported or observed carried stacks. */
   readonly carriedDurability?: ReadonlyMap<string, AssetDurabilityReading>;
+  /** Durability readings from the visible stacks of a partial inventory. */
+  readonly partialCarriedDurability?: ReadonlyMap<string, AssetDurabilityReading>;
   /** Fresh adapter-reported carried quantities, with their report provenance preserved. */
   readonly reportedAssetCounts?: ReadonlyMap<string, number>;
   /** Confirmed placed quantities from active reconciled spatial blueprints. Never inferred. */
@@ -203,6 +208,20 @@ export interface WorkspaceRuntimeFacts {
   /** Conservative fallback for a stage without an Agent-declared activity kind. */
   readonly inferredGoalKind?: WorkingContextGoalKind;
   readonly stageRouteFacts?: WorkspaceRouteLedgerFacts;
+  readonly priorStageSpaceRoutes?: ReadonlyArray<WorkspaceRouteLedgerFacts & { readonly space: string }>;
+  readonly spaceFrontierStagnation?: {
+    readonly space: string;
+    readonly zeroNewSectorStages: number;
+    readonly cumulativeKnownPathM: number;
+    readonly totalVisitedSectors: number;
+  };
+  readonly recentStageMixFact?: {
+    readonly resupplyStages: number;
+    readonly resupplyOnlineMs: number;
+    readonly explorationStages: number;
+    readonly explorationOnlineMs: number;
+    readonly windowStages: number;
+  };
   /** Observed stack and durability losses in this stage and space. */
   readonly explorationDrainRates?: readonly WorkspaceResourceRateEntry[];
   /** Observed stack and durability losses across the session's online windows. */
@@ -727,6 +746,7 @@ function inventoryItemName(item: Readonly<Record<string, unknown>>) {
 /** Sums the remaining and maximum durability of individual carried stacks with a usable reading. */
 export function parseAssetDurability(
   value: string | Readonly<Record<string, unknown>> | readonly unknown[],
+  mode: "partial" | "complete" = "complete",
 ): ReadonlyMap<string, AssetDurabilityReading> | undefined {
   const readings = new Map<string, AssetDurabilityReading>();
   const addReading = (name: string, remaining: unknown, maximum: unknown, count: number) => {
@@ -743,25 +763,30 @@ export function parseAssetDurability(
     });
   };
   if (typeof value === "string") {
-    const text = value.trim().replace(/^json \S+ (?=[[{])/, "");
-    if (/(?:…|\.\.\.)$/.test(text)) return undefined;
+    let text = value.trim().replace(/^json \S+ (?=[[{])/, "");
+    const ellipsis = /(?:…|\.\.\.)$/;
+    if (ellipsis.test(text)) {
+      if (mode === "complete") return undefined;
+      text = text.replace(ellipsis, "").trimEnd();
+    }
     if (text.startsWith("[") || text.startsWith("{")) {
-      let inventory: Record<string, unknown> | unknown[];
       try {
-        inventory = JSON.parse(text);
+        const inventory: Record<string, unknown> | unknown[] = JSON.parse(text);
+        return parseAssetDurability(inventory, mode);
       } catch {
-        return undefined;
+        if (mode === "complete") return undefined;
+        // Fall through to the text summary parser.
       }
-      return parseAssetDurability(inventory);
     }
     if (EMPTY_INVENTORY_RE.test(text)) return readings;
     for (const entry of inventoryTextEntries(text)) {
       const stack = INVENTORY_STACK_RE.exec(entry);
-      if (!stack || stack[0] !== entry) return undefined;
+      if (mode === "complete" && stack?.[0] !== entry) return undefined;
+      if (stack === null) continue;
       const wear = /^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/.exec(stack[3]?.trim() ?? "");
       if (wear) addReading(stack[1], Number(wear[1]), Number(wear[2]), Number(stack[2]));
     }
-    return readings;
+    return mode === "complete" || readings.size > 0 ? readings : undefined;
   }
   if (isRecord(value)) {
     if (Array.isArray(value.items)) value = value.items;
@@ -777,17 +802,22 @@ export function parseAssetDurability(
   }
   for (const item of value) {
     if (item === null) continue;
-    if (!isRecord(item)) return undefined;
+    if (!isRecord(item)) {
+      if (mode === "complete") return undefined;
+      continue;
+    }
     const name = inventoryItemName(item);
-    if (!name) return undefined;
     const count = item.count ?? item.quantity ?? item.amount;
-    if (count !== undefined && (typeof count !== "number" || !Number.isFinite(count) || count < 0)) return undefined;
+    if (!name || (count !== undefined && (typeof count !== "number" || !Number.isFinite(count) || count < 0))) {
+      if (mode === "complete") return undefined;
+      continue;
+    }
     const maximum = item.maxDurability;
     const remaining = item.durability ?? (typeof item.durabilityUsed === "number" && typeof maximum === "number"
       ? maximum - item.durabilityUsed : undefined);
     addReading(name, remaining, maximum, count ?? 1);
   }
-  return readings;
+  return mode === "complete" || readings.size > 0 ? readings : undefined;
 }
 
 function addAssetCount(
@@ -888,15 +918,17 @@ function confirmedPlacedCount(facts: WorkspaceRuntimeFacts | undefined, resource
 }
 
 function needsBasis(facts?: WorkspaceRuntimeFacts, hasPlacement = false) {
-  const { assetCounts, reportedAssetCounts, verifiedStorageAssetCounts, storageAssetCounts } = facts ?? {};
+  const { assetCounts, reportedAssetCounts, partialAssetCounts, carriedOrigin, verifiedStorageAssetCounts, storageAssetCounts } = facts ?? {};
   const sources = [
-    assetCounts ? "carried" : reportedAssetCounts ? "reported carried" : undefined,
+    assetCounts ? "carried" : reportedAssetCounts ? "reported carried"
+      : partialAssetCounts ? (carriedOrigin === "reported" ? "partial reported carried" : "partial carried") : undefined,
     hasPlacement ? "placed" : undefined,
     verifiedStorageAssetCounts ? "verified storage" : undefined,
     storageAssetCounts ? "remembered storage" : undefined,
   ].filter(Boolean);
-  if (sources.length === 1 && (assetCounts || reportedAssetCounts)) {
-    return `${assetCounts ? "observed" : "reported"} vs budget`;
+  if (sources.length === 1) {
+    if (assetCounts || reportedAssetCounts) return `${assetCounts ? "observed" : "reported"} vs budget`;
+    if (partialAssetCounts) return `partial ${carriedOrigin === "reported" ? "reported" : "observed"} vs budget`;
   }
   return sources.length ? `${sources.join(" and ")} vs budget` : undefined;
 }
@@ -907,19 +939,22 @@ function formatNeedHoldings(
   stagePlacement?: number
 ) {
   const carried = facts?.assetCounts ?? facts?.reportedAssetCounts;
+  const partial = carried === undefined ? facts?.partialAssetCounts : undefined;
   const verified = facts?.verifiedStorageAssetCounts;
   const remembered = facts?.storageAssetCounts;
   const suffix = note === undefined ? "" : ` (${stagePlacement === undefined ? truncateOverviewText(note, 48) : note})`;
-  if (!carried && !verified && !remembered && !stagePlacement) return `${resource} x${quantity}${suffix}`;
+  if (!carried && !partial && !verified && !remembered && !stagePlacement) return `${resource} x${quantity}${suffix}`;
 
-  const have = carried && lookupAssetCount(carried, resource);
+  const partialHave = partial && lookupAssetCount(partial, resource);
+  const hasPartialHave = partialHave !== undefined && partialHave > 0;
+  const have = carried ? lookupAssetCount(carried, resource) : hasPartialHave ? partialHave : undefined;
   const stored = verified ? lookupAssetCount(verified, resource) : 0;
   const recalled = remembered ? lookupAssetCount(remembered, resource) : 0;
-  const holdings = [`${have ?? "unknown"} carried`];
+  const holdings = [hasPartialHave ? `>=${partialHave} carried (partial)` : `${have ?? "unknown"} carried`];
   const placed = stagePlacement ?? 0;
   if (placed > 0) holdings.push(`${placed} placed`);
-  if (stored !== 0 || (!carried && verified)) holdings.push(`${stored ?? "unknown"} stored`);
-  if (recalled !== 0 || (!carried && remembered && !placed)) holdings.push(`${recalled ?? "unknown"} remembered (unverified)`);
+  if (stored !== 0 || (!carried && !hasPartialHave && verified)) holdings.push(`${stored ?? "unknown"} stored`);
+  if (recalled !== 0 || (!carried && !hasPartialHave && remembered && !placed)) holdings.push(`${recalled ?? "unknown"} remembered (unverified)`);
   const available = (have ?? 0) + placed;
   const verifiedTotal = available + (stored ?? 0);
   const remaining = quantity - verifiedTotal - (recalled ?? 0);
@@ -929,7 +964,7 @@ function formatNeedHoldings(
   } else if (available >= quantity) status = "met";
   else if (verifiedTotal >= quantity) status = "covered with storage";
   else if (remaining <= 0) status = "covered with remembered";
-  else if (have === undefined || stored === undefined || recalled === undefined) status = "unknown";
+  else if (hasPartialHave || have === undefined || stored === undefined || recalled === undefined) status = "unknown";
   else status = `short ${remaining}`;
   return `${resource} ${holdings.join(" + ")} / ${quantity} [${status}]${suffix}`;
 }
@@ -1058,6 +1093,7 @@ function workingContextLines(
       ? runtimeFacts
       : undefined;
   const effectiveGoalKind = resolveEffectiveGoalKind(workspace, stageFacts);
+  const isResupplyStage = effectiveGoalKind === "gathering" || effectiveGoalKind === "production";
   const checklist = workspace.checklist ?? [];
   const checklistComplete = workspace.lifecycle === "open" && workspace.horizon !== "project" &&
     checklist.length > 0 && checklist.every((item) => item.status === "done" || item.status === "dropped");
@@ -1133,12 +1169,31 @@ function workingContextLines(
       focus(`Gathering commute fact: ${moveSpan} across ${execs} movement ${execs === 1 ? "execution" : "executions"} in this stage${routeNote}.`);
     }
     if (effectiveGoalKind === "exploration") {
+      const prior = stageFacts?.priorStageSpaceRoutes?.find(route => route.cumulativePathM >= 32);
+      if (prior) focus(`Prior-space stage route (${prior.space}): ${formatExplorationRouteFact(prior).replace(/^Exploration route fact:\s*/, "")}`);
       const readiness = carriedReadinessFact(runtimeFacts);
       if (readiness) focus(readiness);
     }
     const rates = effectiveGoalKind === "exploration" ? stageFacts?.explorationDrainRates : runtimeFacts?.sessionBurnRates;
     const rateFact = resourceRateFact(effectiveGoalKind, rates);
     if (rateFact) focus(rateFact);
+  }
+  if (workspace.lifecycle === "open" && isResupplyStage) {
+    const lowGear = lowDurabilityGearFact(runtimeFacts);
+    if (lowGear) focus(lowGear);
+  }
+  if (workspace.lifecycle === "open" && (isResupplyStage || effectiveGoalKind === "exploration")) {
+    const stagnation = stageFacts?.spaceFrontierStagnation;
+    if (stagnation && stagnation.zeroNewSectorStages >= 2) {
+      const { space, zeroNewSectorStages, cumulativeKnownPathM, totalVisitedSectors } = stagnation;
+      focus(`Space frontier fact (${space}): 0 new 16m sectors across the last ${zeroNewSectorStages} stages (~${Math.round(cumulativeKnownPathM)}m travelled within ${totalVisitedSectors} already-visited sectors).`);
+    }
+    const mix = runtimeFacts?.recentStageMixFact;
+    if (workspace.horizon !== "project" && mix && mix.resupplyStages >= 2 && mix.resupplyOnlineMs >= 120_000) {
+      const resupplyMinutes = Math.max(1, Math.round(mix.resupplyOnlineMs / 60_000));
+      const explorationMinutes = Math.round(mix.explorationOnlineMs / 60_000);
+      focus(`Recent stage time fact: ~${resupplyMinutes}m online across ${mix.resupplyStages} gathering/production stages vs ~${explorationMinutes}m across ${mix.explorationStages} exploration ${mix.explorationStages === 1 ? "stage" : "stages"} in the last ${mix.windowStages} closed stages.`);
+    }
   }
   if (workspace.lifecycle === "open" && workspace.horizon === "project") {
     focus(`Stage scope fact: active workspace is a long-horizon project. Create a bounded horizon:"stage" workspace for the active phase linked via parentWorkspaceId:"${workspace.workspaceId}". This project remains pinned as the header.`);
@@ -1299,7 +1354,9 @@ function workingContextLines(
     }));
     const basis = needsBasis(runtimeFacts, needs.some(({ placed }) => placed > 0)) ?? "budget only, not owned";
     const formattedNeeds = needs.map(need => {
-      if (runtimeFacts?.verifiedStorageAssetCounts !== undefined || need.placed > 0) return formatNeedHoldings(need, runtimeFacts, need.placed);
+      if (runtimeFacts?.verifiedStorageAssetCounts !== undefined || need.placed > 0 || (carried === undefined && runtimeFacts?.partialAssetCounts)) {
+        return formatNeedHoldings(need, runtimeFacts, need.placed);
+      }
       const { resource, quantity, note } = need;
       const suffix = note === undefined ? "" : ` (${note})`;
       const stored = storageAssetCounts === undefined ? 0 : lookupAssetCount(storageAssetCounts, resource);
@@ -1325,7 +1382,7 @@ function workingContextLines(
   } else if (workspace.lifecycle === "open" && workspace.horizon === "stage" && !checklistComplete) {
     focus("For supply targets, needs can record each resource and quantity.");
   }
-  if (workspace.lifecycle === "open" && workspace.horizon !== "project" && effectiveGoalKind === "gathering" &&
+  if (workspace.lifecycle === "open" && workspace.horizon !== "project" && isResupplyStage &&
     runtimeFacts?.recurringResupplyFacts?.length) {
     const entries = runtimeFacts.recurringResupplyFacts.slice(0, 4).map(({ resource, stageCount, quantities }) =>
       `${resource} declared in needs across ${stageCount} recent stages (targets: ${quantities.join(", ")})`);
@@ -1555,28 +1612,30 @@ function formatExplorationRouteFact(route: WorkspaceRouteLedgerFacts): string {
   return `Exploration route fact: ~${span}m net new-territory span${pos} (${detail})${revisits}.`;
 }
 
-function carriedReadinessFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
-  const counts = runtimeFacts?.assetCounts ?? runtimeFacts?.reportedAssetCounts;
-  const durability = runtimeFacts?.carriedDurability;
-  if (counts === undefined && !durability?.size) return undefined;
+function carriedGear(runtimeFacts?: WorkspaceRuntimeFacts) {
+  const completeCounts = runtimeFacts?.assetCounts ?? runtimeFacts?.reportedAssetCounts;
+  const partialCounts = completeCounts === undefined ? runtimeFacts?.partialAssetCounts : undefined;
+  const partialWear = runtimeFacts?.carriedDurability?.size ? undefined : runtimeFacts?.partialCarriedDurability;
+  const counts = completeCounts ?? partialCounts;
+  const durability = partialWear ?? runtimeFacts?.carriedDurability;
+  const isPartial = partialCounts !== undefined || partialWear !== undefined;
   const basis = runtimeFacts?.carriedOrigin
     ?? (runtimeFacts?.assetCounts !== undefined ? "observed" : runtimeFacts?.reportedAssetCounts !== undefined ? "reported" : undefined);
-  const basisTag = basis ? ` (${basis})` : "";
-  const norm = (raw: string) => raw.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  const basisTag = basis ? ` (${basis}${isPartial ? ", partial" : ""})` : isPartial ? " (partial)" : "";
   const localOf = (id: string) => {
     const idx = id.lastIndexOf(":");
     return idx >= 0 ? id.slice(idx + 1) : id;
   };
   const localOwners = new Map<string, string | null>();
   for (const rawKey of [...(counts?.keys() ?? []), ...(durability?.keys() ?? [])]) {
-    const id = norm(rawKey);
+    const id = normalizeAssetKey(rawKey);
     if (!id.includes(":")) continue;
     const local = localOf(id);
     if (!localOwners.has(local)) localOwners.set(local, id);
     else if (localOwners.get(local) !== id) localOwners.set(local, null);
   }
   const displayOf = (rawKey: string) => {
-    const id = norm(rawKey);
+    const id = normalizeAssetKey(rawKey);
     const local = localOf(id);
     return localOwners.get(local) === null && id.includes(":") ? id : local;
   };
@@ -1585,12 +1644,12 @@ function carriedReadinessFact(runtimeFacts?: WorkspaceRuntimeFacts): string | un
   const gearAgg = new Map<string, { remaining: number; maximum: number }>();
   for (const [rawKey, reading] of durability ?? []) {
     if (!Number.isFinite(reading.maximum) || reading.maximum <= 0) continue;
-    const id = norm(rawKey);
+    const id = normalizeAssetKey(rawKey);
     if (!id) continue;
     gearIds.add(id);
     const local = localOf(id);
     if (localOwners.get(local) !== null) gearUniqueLocals.add(local);
-    if (!Number.isFinite(reading.remaining) || reading.remaining <= 0) continue;
+    if (!Number.isFinite(reading.remaining) || reading.remaining < 0) continue;
     const label = displayOf(rawKey);
     const prev = gearAgg.get(label);
     if (prev) {
@@ -1600,10 +1659,34 @@ function carriedReadinessFact(runtimeFacts?: WorkspaceRuntimeFacts): string | un
       gearAgg.set(label, { remaining: reading.remaining, maximum: reading.maximum });
     }
   }
+  const gearList = [...gearAgg.entries()].map(([label, g]) => ({ label, ...g }));
+  const isLow = (g: { remaining: number; maximum: number }) =>
+    g.remaining / g.maximum <= 0.25 || (g.maximum > 15 && g.remaining <= 15);
+  const lowGear = gearList
+    .filter(isLow)
+    .sort((a, b) => a.remaining / a.maximum - b.remaining / b.maximum || a.remaining - b.remaining || a.label.localeCompare(b.label));
+  const intactGear = gearList.filter(g => !isLow(g));
+  return { counts, basisTag, isPartial, localOf, displayOf, gearIds, gearUniqueLocals, lowGear, intactGear };
+}
+
+function formatGearList(gear: ReadonlyArray<{ label: string; remaining: number; maximum: number }>, limit: number) {
+  const formatGear = (g: { label: string; remaining: number; maximum: number }) =>
+    `${g.label} ${Math.round(g.remaining)}/${Math.round(g.maximum)}`;
+  return `${gear.slice(0, limit).map(formatGear).join(", ")}${gear.length > limit ? ` (+${gear.length - limit} more)` : ""}`;
+}
+
+function lowDurabilityGearFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
+  const { basisTag, lowGear } = carriedGear(runtimeFacts);
+  if (lowGear.length > 0) return `Low-durability gear fact${basisTag}: ${formatGearList(lowGear, 4)}.`;
+  return undefined;
+}
+
+function carriedReadinessFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
+  const { counts, basisTag, isPartial, localOf, displayOf, gearIds, gearUniqueLocals, lowGear, intactGear } = carriedGear(runtimeFacts);
   const stackAgg = new Map<string, number>();
   for (const [rawKey, rawVal] of counts ?? []) {
     if (!Number.isFinite(rawVal) || rawVal <= 0) continue;
-    const id = norm(rawKey);
+    const id = normalizeAssetKey(rawKey);
     if (!id || gearIds.has(id) || gearUniqueLocals.has(localOf(id))) continue;
     const label = displayOf(rawKey);
     stackAgg.set(label, (stackAgg.get(label) ?? 0) + Math.round(rawVal));
@@ -1616,27 +1699,17 @@ function carriedReadinessFact(runtimeFacts?: WorkspaceRuntimeFacts): string | un
     ? undefined
     : `stacks ${chosenStacks.slice(0, 4).map(([k, n]) => `${k} x${n}`).join(", ")}${chosenStacks.length > 4 ? ` (+${chosenStacks.length - 4} more)` : ""}`;
 
-  const gearList = [...gearAgg.entries()].map(([label, g]) => ({ label, ...g }));
-  const isLow = (g: { remaining: number; maximum: number }) =>
-    g.remaining / g.maximum <= 0.25 || (g.maximum > 15 && g.remaining <= 15);
-  const lowGear = gearList
-    .filter(isLow)
-    .sort((a, b) => a.remaining / a.maximum - b.remaining / b.maximum || a.remaining - b.remaining || a.label.localeCompare(b.label));
-  const intactGear = gearList
-    .filter(g => !isLow(g))
-    .sort((a, b) => b.maximum - a.maximum || b.remaining - a.remaining || a.label.localeCompare(b.label));
-  const formatGear = (g: { label: string; remaining: number; maximum: number }) =>
-    `${g.label} ${Math.round(g.remaining)}/${Math.round(g.maximum)}`;
+  intactGear.sort((a, b) => b.maximum - a.maximum || b.remaining - a.remaining || a.label.localeCompare(b.label));
   const lowPart = lowGear.length === 0
     ? undefined
-    : `low gear ${lowGear.slice(0, 3).map(formatGear).join(", ")}${lowGear.length > 3 ? ` (+${lowGear.length - 3} more)` : ""}`;
+    : `low gear ${formatGearList(lowGear, 3)}`;
   const intactPart = intactGear.length === 0
     ? undefined
-    : `intact gear ${intactGear.slice(0, 4).map(formatGear).join(", ")}${intactGear.length > 4 ? ` (+${intactGear.length - 4} more)` : ""}`;
+    : `intact gear ${formatGearList(intactGear, 4)}`;
 
   const parts = [stackPart, lowPart, intactPart].filter(Boolean);
   if (parts.length === 0) {
-    return counts !== undefined ? `Carried supplies & gear fact${basisTag}: 0 carried items.` : undefined;
+    return !isPartial && counts !== undefined ? `Carried supplies & gear fact${basisTag}: 0 carried items.` : undefined;
   }
   return `Carried supplies & gear fact${basisTag}: ${parts.join("; ")}.`;
 }
