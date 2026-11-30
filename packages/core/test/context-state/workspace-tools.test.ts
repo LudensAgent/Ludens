@@ -64,7 +64,7 @@ test("the workspace tool accepts stage goal kinds and clears them on update", as
   const { tool } = toolOf();
   const fields = tool.parameters.properties as Record<string, { description?: string }>;
   assert.equal(fields.goalKind?.description,
-    "Optional stage activity kind (exploration, gathering, construction, production, combat, general) used to select relevant runtime ledgers.");
+    "Optional mutually exclusive stage activity kind (exploration, gathering, construction, production, combat, general) that selects one runtime ledger; use exploration for surveying unvisited areas rather than mixing with gathering, production, construction, or combat in one stage.");
   for (const kind of ["exploration", "gathering", "construction", "production", "combat", "general"]) {
     assert.deepEqual(validateToolArguments(tool.parameters, { operation: "create", goalKind: kind }), [], kind);
   }

@@ -108,32 +108,47 @@ it("tracks terminal movement and observed routes independently for each stage an
   tracker.recordExecution({ actions: ["path/navigate"], status: "cancelled" });
   tracker.recordExecution({ actions: ["move_to"], status: "failed", startedAt: 10, endedAt: 9 });
   tracker.recordExecution({ actions: ["move.inspect"], status: "completed" });
-  for (const [position, path, displacement, frontier, furthest, revisits] of [
-    [[0.25, 0, 0], 0, 0.25, 0.25, [0.25, 0, 0], 0],
-    [[16, 0, 0], 16, 16, 16, [16, 0, 0], 0],
-    [[32, 0, 0], 32, 32, 32, [32, 0, 0], 0],
-    [[16, 0, 0], 48, 16, 32, [32, 0, 0], 1],
-    [[0, 0, 0], 64, 0, 32, [32, 0, 0], 2],
+  for (const [position, path, displacement, frontier, furthest, revisits, unvisitedSectors] of [
+    [[0.25, 0, 0], 0, 0.25, 0.25, [0.25, 0, 0], 0, 1],
+    [[16, 0, 0], 16, 16, 16, [16, 0, 0], 0, 2],
+    [[32, 0, 0], 32, 32, 32, [32, 0, 0], 0, 3],
+    [[16, 0, 0], 48, 16, 32, [32, 0, 0], 1, 3],
+    [[0, 0, 0], 64, 0, 32, [32, 0, 0], 2, 3],
   ] as const) {
     observe(8_000, position);
     const facts = tracker.runtimeFacts(8_000);
     assert.deepEqual(facts?.stageRouteFacts, { cumulativePathM: path, netDisplacementM: displacement,
-      maxFrontierRadiusM: frontier, furthestPosition: furthest, revisitedSectors: revisits }, String(position));
+      maxFrontierRadiusM: frontier, furthestPosition: furthest, revisitedSectors: revisits,
+      unvisitedSectors, priorVisitedSectors: 0 }, String(position));
     assert.equal(facts?.stageMovementExecutions, 3);
     assert.equal(facts?.stageMovementOnlineMs, 5_000);
   }
   observe(9_000, [200, 3, 5], "upper");
   assert.deepEqual(tracker.runtimeFacts(9_000)?.stageRouteFacts, { cumulativePathM: 0, netDisplacementM: 0,
-    maxFrontierRadiusM: 0, furthestPosition: [200, 3, 5], revisitedSectors: 0 });
+    maxFrontierRadiusM: 0, furthestPosition: [200, 3, 5], revisitedSectors: 0,
+    unvisitedSectors: 1, priorVisitedSectors: 0 });
   assert.equal(tracker.runtimeFacts(9_000)?.stageMovementExecutions, 3);
   observe(10_000, [-5, 1, -20], "upper", workspace({ workspaceId: "next" }));
   assert.equal(tracker.runtimeFacts(10_000)?.stageMovementExecutions, 0);
   assert.equal(tracker.runtimeFacts(10_000)?.stageMovementOnlineMs, 0);
   assert.equal(tracker.runtimeFacts(10_000)?.stageRouteFacts?.cumulativePathM, 0);
-  observe(11_000, [0, 0, 0], "upper", workspace({ workspaceId: "reserve", horizon: "project" }));
+  observe(11_000, [64, 0, 0], "lower", workspace({ workspaceId: "reserve", horizon: "project" }));
   tracker.recordExecution(movement);
   assert.equal(tracker.runtimeFacts(11_000)?.stageRouteFacts, undefined);
   assert.equal(tracker.runtimeFacts(11_000)?.stageMovementExecutions, undefined);
+  const revisitStage = workspace({ workspaceId: "revisit-lower" });
+  for (const [position, unvisitedSectors, priorVisitedSectors] of [
+    [[0, 0, 0], 0, 1],
+    [[16, 0, 0], 0, 2],
+    [[32, 0, 0], 0, 3],
+    [[48, 0, 0], 1, 3],
+    [[64, 0, 0], 1, 4],
+  ] as const) {
+    observe(12_000, position, "lower", revisitStage);
+    const routeFacts = tracker.runtimeFacts(12_000)?.stageRouteFacts;
+    assert.equal(routeFacts?.unvisitedSectors, unvisitedSectors, `revisit ${position}`);
+    assert.equal(routeFacts?.priorVisitedSectors, priorVisitedSectors, `prior ${position}`);
+  }
 });
 
 it("accounts for online consumption separately from storage transfers, offline changes, and incomplete reads", () => {
@@ -280,7 +295,7 @@ it("combines unambiguous stack aliases and withholds current balances when a sub
   assert.equal(tracker.runtimeFacts(2_000)?.sessionBurnRates, undefined);
 });
 
-it("starts a new route after an offline relocation", () => {
+it("starts a new route after an offline relocation and withholds unverified spaces across disconnects", () => {
   const tracker = createGoalProgressTracker({ sessionKey: "paused-route" });
   const common = { workspace: workspace(), hasToolCalls: false, currentSpace: "lower" };
   tracker.recordRun({ ...common, at: 1, currentPosition: [0, 0, 0] });
@@ -289,6 +304,13 @@ it("starts a new route after an offline relocation", () => {
   assert.equal(facts?.stageRouteFacts?.cumulativePathM, 0);
   assert.equal(facts?.stageRouteFacts?.maxFrontierRadiusM, 0);
   assert.equal(facts?.inferredGoalKind, undefined);
+  tracker.recordRun({ workspace: workspace(), hasToolCalls: false, at: 20,
+    offlineIntervals: [{ from: 12, to: 18 }], currentPosition: [300, 0, 0] });
+  assert.equal(tracker.runtimeFacts(20)?.stageRouteFacts, undefined);
+  tracker.recordRun({ workspace: workspace({ workspaceId: "check-lower" }), hasToolCalls: false,
+    at: 25, currentSpace: "lower", currentPosition: [300, 0, 0] });
+  assert.equal(tracker.runtimeFacts(25)?.stageRouteFacts?.unvisitedSectors, 1);
+  assert.equal(tracker.runtimeFacts(25)?.stageRouteFacts?.priorVisitedSectors, 0);
 });
 
 it("keeps transition losses in session burn and out of the incoming stage or space", () => {
@@ -361,6 +383,7 @@ it("infers only evidenced stage kinds and counts declared resupply targets once 
     ["no evidence", [], 0, [], undefined],
     ["explicit survey action", ["field/explore_toward"], 0, [], "exploration"],
     ["observed travel", [], 64, [], "exploration"],
+    ["revisited commute", [], 64, [], undefined],
     ["small frontier", [], 24, [], undefined],
     ["construction trip", ["field.place_part"], 64, [], undefined],
     ["production trip", ["field.craft"], 64, [], undefined],
