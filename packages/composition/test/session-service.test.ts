@@ -600,6 +600,31 @@ describe("SessionService", () => {
     assert.ok(calls.some(call => call.subjectKind === "object" && call.cursor !== undefined && call.limit === 128));
     assert.ok(calls.some(call => call.subjects?.[0]?.kind === "object" && call.limit === 64));
     assert.ok(calls.every(call => call.subjectKind === "object" || call.subjects?.length === 1));
+    const objectCallsBeforeRepeat = calls.filter(call => call.subjectKind === "object").length;
+    const repeated = await ledger.refresh(6_000);
+    assert.deepEqual(repeated.worldLedger.verifiedStorageCounts, balances.verifiedStorageCounts);
+    assert.deepEqual(repeated.worldLedger.carriedCounts, balances.carriedCounts);
+    const objectCallsAfterRepeat = query.mock.calls
+      .map(call => call.arguments[0])
+      .filter(call => call.subjectKind === "object").length;
+    assert.equal(
+      objectCallsAfterRepeat,
+      objectCallsBeforeRepeat,
+      "steady-state refresh within cache TTL must scan only self without re-scanning all object rows"
+    );
+    // Concurrent refreshes for the same offline boundary reuse one in-flight scan instead of double-scanning.
+    const concurrentLedger = createSessionWorldLedger(fx.stores, session, { ...environment, dimension: "surface" }, "upper", () => 9_000);
+    const callsBeforeConcurrent = query.mock.calls.length;
+    const [firstConcurrent, secondConcurrent] = await Promise.all([
+      concurrentLedger.refresh(6_000),
+      concurrentLedger.refresh(6_000),
+    ]);
+    assert.equal(firstConcurrent, secondConcurrent, "concurrent refresh must reuse the identical in-flight scan");
+    const concurrentObjectCalls = query.mock.calls
+      .slice(callsBeforeConcurrent)
+      .map(call => call.arguments[0])
+      .filter(call => call.subjectKind === "object").length;
+    assert.equal(concurrentObjectCalls, objectCallsBeforeRepeat, "concurrent refresh must not double-scan object rows");
     assert.deepEqual(ledger.runtimeFacts(6_000), {
       assetCounts: new Map([["gauge", 3]]), carriedDurability: new Map([["gauge", { remaining: 14, maximum: 20, stacks: 1 }]]),
       currentPosition: [-2, 3, 40], currentSpace: "hollow",
@@ -664,6 +689,13 @@ describe("SessionService", () => {
       selfSubject: { kind: "object" as const, id: "self" }, fields: { dimension: "fixture:environment.dimension" },
     } };
     assert.equal((await readSessionWorldLedgerSnapshot(fx.stores, session, entityEnv)).currentSpace, "entity-space");
+    const dimSpy = t.mock.method(provider, "getCurrent");
+    const fastDimSnapshot = await readSessionWorldLedgerSnapshot(fx.stores, session, entityEnv, undefined, { includeStorage: false });
+    assert.equal(fastDimSnapshot.currentSpace, "entity-space");
+    const fastDimQueries = dimSpy.mock.calls.map(call => call.arguments[0]);
+    assert.ok(fastDimQueries.some(q => q.propertyName === "environment.dimension"), "includeStorage:false must use indexed propertyName lookup");
+    assert.equal(fastDimQueries.filter(q => q.subjectKind === "object").length, 0, "includeStorage:false must not scan object rows");
+    dimSpy.mock.restore();
     assert.equal((await readSessionWorldLedgerSnapshot(fx.stores, session, entityEnv, 8_001)).currentSpace, undefined,
       "world-scoped dimension before disconnect boundary is withheld");
     const undeclaredEnv = { adapterId: world.adapterId, stateSnapshot: { selfSubject: { kind: "object" as const, id: "self" } } };
