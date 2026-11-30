@@ -2342,6 +2342,8 @@ describe("createSessionRuntime", () => {
         const planning = guides.find((line) => line.startsWith("[workspace-planning@")) ?? "";
         const memory = guides.find((line) => line.startsWith("[memory-access@")) ?? "";
         const blueprint = guides.find((line) => line.startsWith("[spatial-blueprint@")) ?? "";
+        assert.match(planning, /milestoneOps \(add, activate, mark_done, defer, drop\) and checklistOps/);
+        assert.match(planning, /deferring a blocked milestone and adding an intermediate prerequisite milestone when capabilities or reserves prove insufficient/);
         assert.match(planning, /workspace\.needs.*carried.*remembered.*unverified/i);
         assert.match(planning, /anchors.*(?:route.*junction|junction.*route)/i);
         assert.match(memory, /<runtime_context>.*remembered.*unverified/i);
