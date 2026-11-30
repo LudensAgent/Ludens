@@ -3,12 +3,13 @@ import test from "node:test";
 
 import {
   SPATIAL_DEFAULT_LIMITS, createSpatialCognitionProvider, createSpatialFactsBridge,
-  type SpatialAnchorFact,
+  type SpatialAnchorFact, type SpatialAnchorSearchQuery,
 } from "@ludens/cognitive-resources/spatial";
 import { createResourceService } from "@ludens/core/extensions/resources.ts";
+import { createSectionedVoxelSpatialFactsPort } from "@ludens/core/extensions/spatial-facts-bridge.ts";
 import { createSpatialResourceProvider } from "@ludens/core/extensions/spatial-resource-provider.ts";
 import {
-  createFakeGridProvider, emptyDiagnostics, makeBinding, makeScope, resourceRef,
+  createFakeGridProvider, emptyDiagnostics, makeBinding, makeScope, metricFrame3D, resourceRef,
 } from "../../../cognitive-resources/test/spatial-fake-providers.ts";
 import { TEST_ACCESS } from "./helpers.ts";
 import { resourceView } from "./resource-helpers.ts";
@@ -53,5 +54,105 @@ test("spatial queries identify self-placed routes within the returned anchor sam
     const lines = result.entries[0]?.content.split("\n") ?? [];
     assert.equal(lines.find(line => line.includes("remembered anchors (")), header, query);
     assert.deepEqual(lines.filter(line => line.includes("[self-placed]")).map(line => line.split(" ")[2]), routes, query);
+  }
+});
+
+test("spatial queries center and filter remembered anchors", async (t) => {
+  const providerId = "spatial:survey";
+  const frameRef = resourceRef(providerId, "spatial-frame", "frame-1", "f1");
+  const sourceIdentity = { worldKey: "test-world", sourceId: "test-voxel-source" };
+  const gridBinding = makeBinding({ providerId });
+  const voxelBinding = { ...gridBinding, ...sourceIdentity };
+  const grid = createFakeGridProvider({ providerId, frameRef });
+  const voxel = createSectionedVoxelSpatialFactsPort({
+    source: {
+      ...voxelBinding,
+      providerId,
+      describeSpace: () => ({ frame: metricFrame3D(), maxSectionWindow: 64 }),
+      async acquireWindow() {
+        return {
+          read: () => ({ sections: [] }),
+          release: async () => {},
+        };
+      },
+    },
+  });
+  const windowQueries = [
+    "y=2",
+    "x=-5..5 y=10..20",
+    "y=2 10 20",
+    "y = 2 10 20",
+    "z: 1..4 10 20",
+    "x=-5 .. 5 10 20",
+    "x: -5 ~ 5 10 20",
+    "near 31 10 -195.5",
+    "near 31 10 -195:tag",
+    "near 31 10 -195~196",
+    "near 31 10 -195 .. -190",
+    "near site_31 10 -195",
+    "near 31 10 -195tag",
+    "near 31 9007199254740992 -195",
+    "near (31, 10, -9007199254740992)",
+    "surface  around  outcrop",
+  ];
+  for (const [query, center, filter, coordinates, distance, mode] of [
+    ["resource_node near (75, 67, -240)", [75, 67, -240], "resource_node", [78, 67, -236], 5],
+    ["(80, 47, -195)", [80, 47, -195], undefined, [80, 53, -195], 6],
+    ["resource_node near -99 69 -48 passages", [-99, 69, -48], "resource_node passages", [-99, 69, -45], 3],
+    ["station_alpha 31 10 -195", [31, 10, -195], "station_alpha", [34, 14, -195], 5],
+    ["near 96 67 -239", [96, 67, -239], undefined, [96, 63, -239], 4],
+    ["At 96 67 -239", [96, 67, -239], undefined, [96, 63, -239], 4, "empty"],
+    ["resource_node AT 31 10 -195  passages AROUND (75, 67, -240)", [31, 10, -195], "resource_node passages", [34, 14, -195], 5],
+    ["9007199254740992 10 -195 station_at (75, 67, -240)", [75, 67, -240], "9007199254740992 10 -195 station_at", [78, 67, -236], 5],
+    ["unknown_tag near 96 67 -239", [96, 67, -239], "unknown_tag", [96, 67, -247], 8, "unmatched"],
+    ["resource_node near 96 67 -239", [2, 2], "resource_node near 96 67 -239", [5, 6], 5, "grid"],
+    ["", [2, 2, 2], undefined, [2, 2, 4], 2],
+    ...windowQueries.map((query) => [query, [2, 2, 2], query, [2, 2, 4], 2] as const),
+  ] as const) {
+    await t.test(query || "empty query", async () => {
+      const isGrid = mode === "grid";
+      const scope = {
+        ...makeScope({ providerId, spaceId: grid.spaceId, representation: isGrid ? "grid-2d" : "voxel-3d", frameRef }),
+        ...(isGrid ? {} : sourceIdentity),
+      };
+      const searches: SpatialAnchorSearchQuery[] = [];
+      const facts = createSpatialFactsBridge({
+        binding: isGrid ? gridBinding : voxelBinding,
+        port: {
+          ...(isGrid ? grid : voxel),
+          async searchAnchors(search) {
+            searches.push(search);
+            const found = mode !== "empty" && (mode !== "unmatched" || search.query === undefined);
+            return {
+              anchors: found ? [{ id: "a1", category: "place", coordinates, label: "resource_node", observedAt: 1 }] : [],
+              truncated: false,
+              diagnostics: emptyDiagnostics(),
+            };
+          },
+        },
+      });
+      const spatial = createSpatialResourceProvider({
+        provider: createSpatialCognitionProvider({ facts }),
+        facts, scope, resourceScope: { type: "world", worldId: scope.worldId },
+        target: {
+          kind: "metric-window",
+          bounds: isGrid
+            ? { kind: "bounds-2d", frameRef, min: [0, 0], max: [4, 4] }
+            : { kind: "bounds-3d", frameRef, min: [0, 0, 0], max: [4, 4, 4] },
+        },
+        limits: SPATIAL_DEFAULT_LIMITS,
+      });
+      const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([spatial]) });
+      const result = await service.query({ source: "spatial", query }, service.createCallContext());
+      const expectedSearches = mode === "unmatched" ? [[center, filter], [center, undefined]] : [[center, filter]];
+      assert.deepEqual(searches.map(search => [search.center, search.query]), expectedSearches);
+      const lines = result.entries[0]?.content.split("\n") ?? [];
+      const header = lines.find(line => line.includes("remembered anchors ("));
+      const unmatched = mode === "unmatched" ? 'no anchors matched "unknown_tag"; other ' : "";
+      assert.equal(header, mode === "empty" ? undefined : `${unmatched}remembered anchors (cross-distance, observed only, 1):`);
+      if (mode !== "empty") {
+        assert.ok(lines.includes(`- [place] resource_node @(${coordinates.join(",")}) ${distance}m`));
+      }
+    });
   }
 });
