@@ -760,11 +760,14 @@ describe("SessionService", () => {
     await store.update({ sessionId: port.sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision,
       goalKind: "exploration", operationId: "survey-route" });
     await port.runtime.run({ trigger: { type: "user_input", content: "Read the route." } });
-    assert.match(tails.at(-1) ?? "", /Exploration route fact: ~48m cumulative travel vs ~48m net.*max reach ~48m @\(48,0,0\); 4 unvisited 16m sectors\./);
+    assert.match(tails.at(-1) ?? "", /Exploration route fact: ~48m net new-territory span @\(48,0,0\) \(~48m in unvisited area, ~48m net from stage start\)\./);
+    assert.match(tails.at(-1) ?? "", /Carried supplies & gear fact \(observed\): stacks charge x9\./);
   });
-  it("resolves world-scoped dimension fields across portal transitions and tracks unvisited sectors across stages", async (t) => {
+  it("resolves world-scoped dimension fields across portal transitions and persists visited sectors across restarts", async (t) => {
     const tails: string[] = [];
     let emitBatch: ((batch: WorldObservationBatch) => void) | undefined;
+    let multiTurnSteps = 0;
+    let onMultiTurnStep: (() => Promise<void>) | undefined;
     const fx = await fixture({
       async hostFactory({ module, host }) {
         const adapter = await module.createHost(host as AdapterHostInput);
@@ -781,6 +784,12 @@ describe("SessionService", () => {
       },
       modelFor: () => ({ id: "fixture", async generate(request) {
         tails.push(request.messages.filter(m => m.role === "user").at(-1)?.content ?? "");
+        if (multiTurnSteps > 0) {
+          const stepId = multiTurnSteps--;
+          await onMultiTurnStep?.();
+          return { finishReason: "tool_calls", toolCalls: [{ id: `step-${stepId}`, name: "skill__execute",
+            arguments: { skill: "grid.move_step", inputs: { target: "east" } } }], metadata: { providerId: "fake", model: request.model } };
+        }
         return stopResponse();
       } }),
     });
@@ -789,7 +798,7 @@ describe("SessionService", () => {
     await seedProfile(fx);
     await fx.service.createSession(spec({ driver: { shortActionWaitMs: 1_500 } }));
     await fx.service.start("session-1");
-    const port = await fx.service.driverPort("session-1");
+    let port = await fx.service.driverPort("session-1");
     assert.ok(port);
     assert.ok(emitBatch);
     const store = createWorkingContextStore({ persistence: createFileWorkingContextPersistence({
@@ -799,11 +808,13 @@ describe("SessionService", () => {
       sessionId: port.sessionId, horizon: "stage", goalKind: "exploration",
       anchors: [{ label: "Base", location: "overworld (100,70,-268)" }, { label: "Landing", location: "the_nether (15,64,-32)" }],
     });
-    const ingestStep = async (space: string, x: number, y: number, z: number) => {
+    const ingestStep = async (space: string, x: number, y: number, z: number, finishRun = true) => {
       fx.now.value += 1_000;
       const at = fx.now.value;
+      const currentPort = await fx.service.driverPort("session-1");
+      assert.ok(currentPort);
       const ingested = new Promise<void>((resolve, reject) => {
-        const stop = port.observer.subscribe(event => {
+        const stop = currentPort.observer.subscribe(event => {
           if (!event.kind.startsWith("observation_")) return;
           stop();
           if (event.kind === "observation_ingested") resolve();
@@ -825,26 +836,41 @@ describe("SessionService", () => {
           evidenceRefs: [], value: { type: "json", schemaId: "vec3", value: { x, y, z } } },
       ] });
       await ingested;
-      await fx.service.recordRunFinished("session-1");
+      if (finishRun) await fx.service.recordRunFinished("session-1");
     };
     await ingestStep("overworld", 100, 70, -268);
     await ingestStep("the_nether", 15, 64, -32);
-    await ingestStep("the_nether", 15, 64, -48);
-    await ingestStep("the_nether", 15, 64, -64);
-    await port.runtime.run({ trigger: { type: "user_input", content: "Check Nether frontier." } });
+    let netherZ = -32;
+    multiTurnSteps = 2;
+    onMultiTurnStep = async () => {
+      netherZ -= 16;
+      await ingestStep("the_nether", 15, 64, netherZ, false);
+    };
+    // Prove intra-run execution facts update the exploration ledger before recordRunFinished!
+    await port.runtime.run({ trigger: { type: "user_input", content: "Advance two steps in one run." } });
     assert.match(tails.at(-1) ?? "", /overworld \(100,70,-268\) \[space: overworld\]/);
     assert.match(tails.at(-1) ?? "", /the_nether \(15,64,-32\) \[~32m, dy=0\]/);
     assert.match(tails.at(-1) ?? "",
-      /Exploration route fact: ~32m cumulative travel vs ~32m net from stage start, max reach ~32m @\(15,64,-64\); 3 unvisited 16m sectors\./);
+      /Exploration route fact: ~32m net new-territory span @\(15,64,-64\) \(~32m in unvisited area, ~32m net from stage start\)\./);
+    await fx.service.recordRunFinished("session-1");
     await store.setLifecycle({ sessionId: port.sessionId, workspaceId: firstStage.workspaceId, expectedRevision: firstStage.revision,
       operationId: "close-first", lifecycle: "closed" });
+    // Restart the live session to prove visited-sectors.json survives process/session restarts!
+    await fx.service.stop("session-1");
+    await fx.service.start("session-1");
+    port = await fx.service.driverPort("session-1");
+    assert.ok(port);
     await store.create({ sessionId: port.sessionId, horizon: "stage", goalKind: "exploration" });
     await ingestStep("the_nether", 15, 64, -32);
     await ingestStep("the_nether", 15, 64, -48);
     await ingestStep("the_nether", 15, 64, -64);
-    await port.runtime.run({ trigger: { type: "user_input", content: "Repeat Nether route." } });
+    await port.runtime.run({ trigger: { type: "user_input", content: "Repeat Nether route after restart." } });
     assert.match(tails.at(-1) ?? "",
-      /Exploration route fact: ~32m cumulative travel vs ~32m net from stage start, max reach ~32m @\(15,64,-64\); 0 unvisited 16m sectors \(all 3 previously visited\)\./);
+      /Exploration route fact: 0m in unvisited area \(~32m travelled within previously explored area, furthest @\(15,64,-64\)\)\./);
+    await ingestStep("the_nether", 15, 64, -80);
+    await port.runtime.run({ trigger: { type: "user_input", content: "Extend beyond known corridor." } });
+    assert.match(tails.at(-1) ?? "",
+      /Exploration route fact: ~16m net new-territory span @\(15,64,-80\) \(~16m in unvisited area after ~32m across previously explored area; ~48m from stage start\)\./);
   });
   it("includes older projects beyond the Agent's 32-entry workspace list in the operator view", async (t) => {
     const fx = await fixture();

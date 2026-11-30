@@ -43,6 +43,8 @@ import {
 } from "@ludens/composition/profiles";
 import { createPackageBaseImplementations } from "@ludens/composition/base-implementations";
 import { validateConnection } from "@ludens/composition/connection-schema";
+import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
+import { createSerialQueue } from "@ludens/composition/packages/serialize";
 import { deriveEnvironmentBindingId } from "@ludens/composition/events";
 import {
   defaultModeForTrigger,
@@ -629,6 +631,7 @@ interface LiveSession {
   readonly affectController?: AffectSessionController;
   readonly pausedIntervals: { current: readonly OfflineTimeInterval[] };
   readonly goalProgress: GoalProgressTracker;
+  readonly flushVisitedSectors: () => Promise<void>;
   readonly worldLedger: ReturnType<typeof createSessionWorldLedger>;
   readonly workspaceStore: WorkingContextStore;
   readonly offlineIntervals: { current: readonly OfflineTimeInterval[] };
@@ -637,6 +640,29 @@ interface LiveSession {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+async function loadVisitedSectors(
+  sessionDir: string
+): Promise<Record<string, readonly string[]> | undefined> {
+  let raw: unknown;
+  try {
+    raw = await readJsonFile(join(sessionDir, "visited-sectors.json"));
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(raw) || !isRecord(raw.spaces)) {
+    return undefined;
+  }
+  const result: Record<string, readonly string[]> = {};
+  for (const [space, entries] of Object.entries(raw.spaces)) {
+    if (!Array.isArray(entries)) continue;
+    const valid = entries.filter((item): item is string => typeof item === "string");
+    if (valid.length > 0) {
+      result[space] = valid;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 const RESOURCE_COLLECTION_KEY = /^(?:items|slots|inventory|resources|assets|counts|stock|holdings|contents)$/i;
@@ -863,6 +889,7 @@ export function createSessionWorldLedger(
       const snapshot = cached?.offlineSinceMs === offlineSinceMs ? cached?.snapshot : undefined;
       const ledger = snapshot?.worldLedger;
       return {
+        ...(ledger?.carriedOrigin && !ledger.carriedCounts && ledger.carriedDurability?.size ? { carriedOrigin: ledger.carriedOrigin } : {}),
         ...(ledger?.carriedOrigin === "observed" && ledger.carriedCounts && { assetCounts: ledger.carriedCounts }),
         ...(ledger?.carriedOrigin === "reported" && ledger.carriedCounts && { reportedAssetCounts: ledger.carriedCounts }),
         ...(ledger?.carriedDurability?.size && { carriedDurability: ledger.carriedDurability }),
@@ -2034,9 +2061,28 @@ export function createSessionService(
           ? {}
           : { generateId: options.generateId }),
       });
+      const sessionDir = join(options.dataDir, "sessions", record.sessionKey);
+      const initialVisitedSectors = await loadVisitedSectors(sessionDir);
       const goalProgress = createGoalProgressTracker({
         sessionKey: record.sessionKey,
+        ...(initialVisitedSectors === undefined ? {} : { initialVisitedSectors }),
       });
+      const visitedWriteQueue = createSerialQueue();
+      const flushVisitedSectors = (): Promise<void> =>
+        visitedWriteQueue.serialize(async () => {
+          if (!goalProgress.consumeVisitedDirty()) {
+            return;
+          }
+          await writeJsonAtomic(
+            join(sessionDir, "visited-sectors.json"),
+            {
+              formatVersion: 1,
+              updatedAt: clock(),
+              spaces: goalProgress.exportVisitedSectors(),
+            },
+            { compact: true }
+          );
+        }).catch(() => undefined);
 
       const worldLedger = createSessionWorldLedger(options.stores, record, facts, spatial?.space.spaceId, clock);
       const readWorkspaceRuntimeFacts = () => {
@@ -2521,10 +2567,27 @@ export function createSessionService(
             : payload.type === "failed"
               ? "failed"
               : "cancelled";
+        const now = clock();
+        const offline = offlineIntervalsRef.current;
+        const [activeWs, ledgerSnap] = handle === undefined
+          ? [undefined, undefined]
+          : await Promise.all([
+              workspaceStore.getActive(handle.sessionId).catch(() => undefined),
+              worldLedger.refresh(latestOfflineBoundary(offline)).catch(() => undefined),
+            ]);
+        if (ledgerSnap !== undefined && activeWs !== undefined) {
+          goalProgress.observeWorld({
+            at: now,
+            workspace: activeWs,
+            offlineIntervals: offline,
+            ...ledgerSnap,
+          });
+        }
         const actions = extractObservedExecutionActions(material.description, status);
         for (const action of actions) goalProgress.recordAction(action);
         goalProgress.recordExecution({ actions, status, startedAt: material.report.startedAt,
-          endedAt: material.report.endedAt ?? clock(), offlineIntervals: offlineIntervalsRef.current });
+          endedAt: material.report.endedAt ?? now, offlineIntervals: offline });
+        await flushVisitedSectors();
         await learning.hub.observe(record.sessionKey, {
           source: "execution",
           at: clock(),
@@ -2864,6 +2927,7 @@ export function createSessionService(
         continuation,
         learning,
         goalProgress,
+        flushVisitedSectors,
         worldLedger,
         agendaStore,
         ...(affectController && { affectController }),
@@ -2983,6 +3047,7 @@ export function createSessionService(
       await session.learning?.triage?.dispose();
       await session.handle.close(closeOptions);
       await session.affectController?.flush();
+      await session.flushVisitedSectors();
       await session.learning?.pendingFlush.catch(() => undefined);
       await session.learning?.pendingWorldChanges.catch(() => undefined);
     } finally {
@@ -4151,6 +4216,7 @@ export function createSessionService(
             ...await session.worldLedger.refresh(latestOfflineBoundary(offlineIntervals)),
           };
           session.goalProgress.recordRun(run);
+          await session.flushVisitedSectors();
           if (session.affectController) {
             const [openAgendas, suspendedStages, wakeup] = await Promise.all([
               session.agendaStore.listOpen(6),

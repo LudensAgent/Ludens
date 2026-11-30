@@ -121,10 +121,18 @@ export interface WorkspaceRouteLedgerFacts {
   readonly maxFrontierRadiusM: number;
   readonly furthestPosition?: readonly [number, number, number];
   readonly revisitedSectors: number;
-  /** Coarse 16m sectors entered in this stage visit that had not been visited earlier in the same space. */
+  /** Coarse sectors entered in this stage visit that had not been visited earlier in the same space. */
   readonly unvisitedSectors?: number;
-  /** Coarse 16m sectors entered in this stage visit that were already visited prior to this stage visit in the same space. */
+  /** Coarse sectors entered in this stage visit that were already visited prior to this stage visit in the same space. */
   readonly priorVisitedSectors?: number;
+  /** Path distance (meters) travelled across previously visited sectors during this stage visit. */
+  readonly knownCommuteM?: number;
+  /** Path distance (meters) travelled inside unvisited sectors during this stage visit. */
+  readonly unvisitedPathM?: number;
+  /** Maximum Euclidean span (meters) from the first unvisited entry point to the furthest unvisited position. */
+  readonly unvisitedSpanM?: number;
+  /** Furthest coordinates reached inside unvisited territory during this stage visit. */
+  readonly furthestUnvisitedPosition?: readonly [number, number, number];
 }
 
 export interface WorkspaceResourceRateEntry {
@@ -154,6 +162,8 @@ export interface WorkspaceRuntimeFacts {
   readonly openAgendaCount?: number;
   /** Observed carried quantities from the adapter's inventory field. */
   readonly assetCounts?: ReadonlyMap<string, number>;
+  /** Provenance of the latest carried inventory/durability reading when known. */
+  readonly carriedOrigin?: "observed" | "reported";
   /** Remaining and maximum durability summed across freshly reported or observed carried stacks. */
   readonly carriedDurability?: ReadonlyMap<string, AssetDurabilityReading>;
   /** Fresh adapter-reported carried quantities, with their report provenance preserved. */
@@ -1113,24 +1123,17 @@ function workingContextLines(
   if (workspace.lifecycle === "open" && (effectiveGoalKind === "exploration" || effectiveGoalKind === "gathering")) {
     const route = stageFacts?.stageRouteFacts;
     if (effectiveGoalKind === "exploration" && route && route.cumulativePathM >= 32) {
-      const path = Math.round(route.cumulativePathM);
-      const radius = Math.round(route.maxFrontierRadiusM);
-      const position = route.furthestPosition ? ` @(${route.furthestPosition.map(Math.round).join(",")})` : "";
-      const prior = route.priorVisitedSectors ?? 0;
-      const coverage = route.unvisitedSectors === undefined ? ""
-        : route.unvisitedSectors === 0 && prior > 0
-          ? `; 0 unvisited 16m sectors (all ${prior} previously visited)`
-          : prior > 0
-            ? `; ${route.unvisitedSectors} unvisited 16m ${route.unvisitedSectors === 1 ? "sector" : "sectors"} (${prior} previously visited)`
-            : `; ${route.unvisitedSectors} unvisited 16m ${route.unvisitedSectors === 1 ? "sector" : "sectors"}`;
-      const revisits = route.revisitedSectors >= 2 ? `; ${route.revisitedSectors} coarse 16m sectors revisited` : "";
-      focus(`Exploration route fact: ~${path}m cumulative travel vs ~${Math.round(route.netDisplacementM)}m net from stage start, max reach ~${radius}m${position}${coverage}${revisits}.`);
+      focus(formatExplorationRouteFact(route));
     } else if (effectiveGoalKind === "gathering" && execs >= 1 && moveMs >= 10_000) {
       const moveSpan = moveMs >= 60_000 ? `~${Math.round(moveMs / 60_000)}m` : `~${Math.round(moveMs / 1_000)}s`;
       const routeNote = route && route.cumulativePathM >= 16
         ? ` (~${Math.round(route.cumulativePathM)}m travelled, furthest site ~${Math.round(route.maxFrontierRadiusM)}m from start)`
         : "";
       focus(`Gathering commute fact: ${moveSpan} across ${execs} movement ${execs === 1 ? "execution" : "executions"} in this stage${routeNote}.`);
+    }
+    if (effectiveGoalKind === "exploration") {
+      const readiness = carriedReadinessFact(runtimeFacts);
+      if (readiness) focus(readiness);
     }
     const rates = effectiveGoalKind === "exploration" ? stageFacts?.explorationDrainRates : runtimeFacts?.sessionBurnRates;
     const rateFact = resourceRateFact(effectiveGoalKind, rates);
@@ -1515,6 +1518,118 @@ export function renderWorkingContextSplit(
   };
 }
 
+function formatExplorationRouteFact(route: WorkspaceRouteLedgerFacts): string {
+  const path = Math.round(route.cumulativePathM);
+  const net = Math.round(route.netDisplacementM);
+  const furthest = route.furthestPosition ? `@(${route.furthestPosition.map(Math.round).join(",")})` : undefined;
+  if (route.unvisitedSectors === undefined) {
+    const radius = Math.round(route.maxFrontierRadiusM);
+    const pos = furthest ? ` ${furthest}` : "";
+    const revisits = route.revisitedSectors >= 2 ? `; ${route.revisitedSectors} coarse 16m sectors revisited` : "";
+    return `Exploration route fact: ~${path}m cumulative travel vs ~${net}m net from stage start, max reach ~${radius}m${pos}${revisits}.`;
+  }
+  const revisits = route.revisitedSectors >= 2 ? "; revisiting surveyed ground" : "";
+  const unvisitedPath = Math.round(route.unvisitedPathM ?? (route.unvisitedSectors > 0 ? route.cumulativePathM : 0));
+  const knownCommute = Math.round(route.knownCommuteM ?? Math.max(0, route.cumulativePathM - unvisitedPath));
+  if (route.unvisitedSectors === 0 || unvisitedPath <= 0) {
+    const furthestPart = furthest ? `, furthest ${furthest}` : "";
+    return `Exploration route fact: 0m in unvisited area (~${knownCommute || path}m travelled within previously explored area${furthestPart})${revisits}.`;
+  }
+  const span = Math.round(route.unvisitedSpanM ?? route.maxFrontierRadiusM);
+  const frontierCoords = route.furthestUnvisitedPosition ?? route.furthestPosition;
+  const pos = frontierCoords ? ` @(${frontierCoords.map(Math.round).join(",")})` : "";
+  const detail = knownCommute >= 8
+    ? `~${unvisitedPath}m in unvisited area after ~${knownCommute}m across previously explored area; ~${net}m from stage start`
+    : `~${unvisitedPath}m in unvisited area, ~${net}m net from stage start`;
+  return `Exploration route fact: ~${span}m net new-territory span${pos} (${detail})${revisits}.`;
+}
+
+function carriedReadinessFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
+  const counts = runtimeFacts?.assetCounts ?? runtimeFacts?.reportedAssetCounts;
+  const durability = runtimeFacts?.carriedDurability;
+  if (counts === undefined && !durability?.size) return undefined;
+  const basis = runtimeFacts?.carriedOrigin
+    ?? (runtimeFacts?.assetCounts !== undefined ? "observed" : runtimeFacts?.reportedAssetCounts !== undefined ? "reported" : undefined);
+  const basisTag = basis ? ` (${basis})` : "";
+  const norm = (raw: string) => raw.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  const localOf = (id: string) => {
+    const idx = id.lastIndexOf(":");
+    return idx >= 0 ? id.slice(idx + 1) : id;
+  };
+  const localOwners = new Map<string, string | null>();
+  for (const rawKey of [...(counts?.keys() ?? []), ...(durability?.keys() ?? [])]) {
+    const id = norm(rawKey);
+    if (!id.includes(":")) continue;
+    const local = localOf(id);
+    if (!localOwners.has(local)) localOwners.set(local, id);
+    else if (localOwners.get(local) !== id) localOwners.set(local, null);
+  }
+  const displayOf = (rawKey: string) => {
+    const id = norm(rawKey);
+    const local = localOf(id);
+    return localOwners.get(local) === null && id.includes(":") ? id : local;
+  };
+  const gearIds = new Set<string>();
+  const gearUniqueLocals = new Set<string>();
+  const gearAgg = new Map<string, { remaining: number; maximum: number }>();
+  for (const [rawKey, reading] of durability ?? []) {
+    if (!Number.isFinite(reading.maximum) || reading.maximum <= 0) continue;
+    const id = norm(rawKey);
+    if (!id) continue;
+    gearIds.add(id);
+    const local = localOf(id);
+    if (localOwners.get(local) !== null) gearUniqueLocals.add(local);
+    if (!Number.isFinite(reading.remaining) || reading.remaining <= 0) continue;
+    const label = displayOf(rawKey);
+    const prev = gearAgg.get(label);
+    if (prev) {
+      prev.remaining += reading.remaining;
+      prev.maximum += reading.maximum;
+    } else {
+      gearAgg.set(label, { remaining: reading.remaining, maximum: reading.maximum });
+    }
+  }
+  const stackAgg = new Map<string, number>();
+  for (const [rawKey, rawVal] of counts ?? []) {
+    if (!Number.isFinite(rawVal) || rawVal <= 0) continue;
+    const id = norm(rawKey);
+    if (!id || gearIds.has(id) || gearUniqueLocals.has(localOf(id))) continue;
+    const label = displayOf(rawKey);
+    stackAgg.set(label, (stackAgg.get(label) ?? 0) + Math.round(rawVal));
+  }
+  const positiveStacks = [...stackAgg.entries()].filter(([, n]) => n > 0);
+  const bulkStacks = positiveStacks.filter(([, n]) => n >= 2);
+  const chosenStacks = (bulkStacks.length > 0 ? bulkStacks : positiveStacks)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const stackPart = chosenStacks.length === 0
+    ? undefined
+    : `stacks ${chosenStacks.slice(0, 4).map(([k, n]) => `${k} x${n}`).join(", ")}${chosenStacks.length > 4 ? ` (+${chosenStacks.length - 4} more)` : ""}`;
+
+  const gearList = [...gearAgg.entries()].map(([label, g]) => ({ label, ...g }));
+  const isLow = (g: { remaining: number; maximum: number }) =>
+    g.remaining / g.maximum <= 0.25 || (g.maximum > 15 && g.remaining <= 15);
+  const lowGear = gearList
+    .filter(isLow)
+    .sort((a, b) => a.remaining / a.maximum - b.remaining / b.maximum || a.remaining - b.remaining || a.label.localeCompare(b.label));
+  const intactGear = gearList
+    .filter(g => !isLow(g))
+    .sort((a, b) => b.maximum - a.maximum || b.remaining - a.remaining || a.label.localeCompare(b.label));
+  const formatGear = (g: { label: string; remaining: number; maximum: number }) =>
+    `${g.label} ${Math.round(g.remaining)}/${Math.round(g.maximum)}`;
+  const lowPart = lowGear.length === 0
+    ? undefined
+    : `low gear ${lowGear.slice(0, 3).map(formatGear).join(", ")}${lowGear.length > 3 ? ` (+${lowGear.length - 3} more)` : ""}`;
+  const intactPart = intactGear.length === 0
+    ? undefined
+    : `intact gear ${intactGear.slice(0, 4).map(formatGear).join(", ")}${intactGear.length > 4 ? ` (+${intactGear.length - 4} more)` : ""}`;
+
+  const parts = [stackPart, lowPart, intactPart].filter(Boolean);
+  if (parts.length === 0) {
+    return counts !== undefined ? `Carried supplies & gear fact${basisTag}: 0 carried items.` : undefined;
+  }
+  return `Carried supplies & gear fact${basisTag}: ${parts.join("; ")}.`;
+}
+
 export function mergeNoActiveWorkspaceFocus(
   base: ContextFocus,
   limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
@@ -1530,10 +1645,11 @@ export function mergeNoActiveWorkspaceFocus(
   const continuity = continuityBody(limits, runtimeFacts).join("\n").slice(0, remaining);
   const body = [header?.bodyText, continuity].filter(Boolean).join("\n");
   const guidance = 'No active stage workspace. Use context__workspace to resume a suspended stage (operation: select, reopen: true) or create a bounded horizon:"stage" workspace.';
+  const readiness = carriedReadinessFact(runtimeFacts);
   return {
     ...base,
     ...(body ? { stateBody: [base.stateBody, body].filter(Boolean).join("\n\n") } : {}),
-    stateSummary: [base.stateSummary, [guidance, header?.liveFocus, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
+    stateSummary: [base.stateSummary, [guidance, header?.liveFocus, readiness, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
   };
 }
 

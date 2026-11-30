@@ -533,7 +533,7 @@ function workspaceParameters(): Record<string, unknown> {
       },
       goalKind: {
         enum: [...WORKING_CONTEXT_GOAL_KINDS, null],
-        description: "Optional mutually exclusive stage activity kind (exploration, gathering, construction, production, combat, general) that selects one runtime ledger; use exploration for surveying unvisited areas rather than mixing with gathering, production, construction, or combat in one stage.",
+        description: "Optional mutually exclusive stage activity kind (exploration, gathering, construction, production, combat, general) selecting one runtime ledger: use exploration for discovering unknown regions, landmarks, structures, or routes; use gathering (with needs) when prospecting for or harvesting raw materials, even at new sites.",
       },
       exitCriterion: { type: "string" },
       switchKind: {

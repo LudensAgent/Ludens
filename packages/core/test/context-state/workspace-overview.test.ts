@@ -1385,17 +1385,51 @@ test("stage routes and rates respect measurement thresholds, missing stock, and 
     ["below threshold", { cumulativePathM: 31.9, maxFrontierRadiusM: 20, netDisplacementM: 8, revisitedSectors: 1 }, undefined],
     ["omitted sector ledger", { cumulativePathM: 32, maxFrontierRadiusM: 10, netDisplacementM: 8, revisitedSectors: 1 },
       "Exploration route fact: ~32m cumulative travel vs ~8m net from stage start, max reach ~10m."],
-    ["purely unvisited sectors", { cumulativePathM: 48, maxFrontierRadiusM: 48, netDisplacementM: 48, furthestPosition: [48, 0, 0] as const, revisitedSectors: 0, unvisitedSectors: 4, priorVisitedSectors: 0 },
-      "Exploration route fact: ~48m cumulative travel vs ~48m net from stage start, max reach ~48m @(48,0,0); 4 unvisited 16m sectors."],
-    ["single unvisited sector with trunk reuse", { cumulativePathM: 64, maxFrontierRadiusM: 64, netDisplacementM: 64, furthestPosition: [64, 0, 0] as const, revisitedSectors: 0, unvisitedSectors: 1, priorVisitedSectors: 3 },
-      "Exploration route fact: ~64m cumulative travel vs ~64m net from stage start, max reach ~64m @(64,0,0); 1 unvisited 16m sector (3 previously visited)."],
-    ["zero unvisited sectors on repeated route", { cumulativePathM: 286, maxFrontierRadiusM: 168, netDisplacementM: 51, furthestPosition: [36, 51, -199] as const, revisitedSectors: 2, unvisitedSectors: 0, priorVisitedSectors: 12 },
-      "Exploration route fact: ~286m cumulative travel vs ~51m net from stage start, max reach ~168m @(36,51,-199); 0 unvisited 16m sectors (all 12 previously visited); 2 coarse 16m sectors revisited."],
+    ["purely unvisited territory", { cumulativePathM: 48, maxFrontierRadiusM: 48, netDisplacementM: 48, furthestPosition: [48, 0, 0] as const, revisitedSectors: 0, unvisitedSectors: 4, priorVisitedSectors: 0, knownCommuteM: 0, unvisitedPathM: 48, unvisitedSpanM: 48, furthestUnvisitedPosition: [48, 0, 0] as const },
+      "Exploration route fact: ~48m net new-territory span @(48,0,0) (~48m in unvisited area, ~48m net from stage start)."],
+    ["unvisited advance after known trunk commute", { cumulativePathM: 147, maxFrontierRadiusM: 140, netDisplacementM: 140, furthestPosition: [36, 46, -186] as const, revisitedSectors: 0, unvisitedSectors: 2, priorVisitedSectors: 4, knownCommuteM: 94, unvisitedPathM: 53, unvisitedSpanM: 48, furthestUnvisitedPosition: [36, 46, -186] as const },
+      "Exploration route fact: ~48m net new-territory span @(36,46,-186) (~53m in unvisited area after ~94m across previously explored area; ~140m from stage start)."],
+    ["zero unvisited territory on repeated route", { cumulativePathM: 286, maxFrontierRadiusM: 168, netDisplacementM: 51, furthestPosition: [36, 51, -199] as const, revisitedSectors: 2, unvisitedSectors: 0, priorVisitedSectors: 12, knownCommuteM: 286, unvisitedPathM: 0, unvisitedSpanM: 0 },
+      "Exploration route fact: 0m in unvisited area (~286m travelled within previously explored area, furthest @(36,51,-199)); revisiting surveyed ground."],
   ] as const) {
     const view = renderWorkingContextSplit(workspaceOf({ goalKind: "exploration" }), undefined, {
       stageRouteFacts: routeFacts,
     });
     assert.equal(view.activeFocus.split("\n").find(line => /(?:route|commute) fact:/.test(line)), expected, label);
+  }
+  const parentProject = workspaceOf({ workspaceId: "project", horizon: "project", goal: "Expedition" });
+  const readinessCases = [
+    ["unknown inventory", {}, undefined],
+    ["empty carried", { assetCounts: new Map<string, number>() }, "Carried supplies & gear fact (observed): 0 carried items."],
+    ["reported supplies and gear", {
+      reportedAssetCounts: new Map([["pack:block", 214], ["pack:torch", 62], ["pack:ration", 53], ["pack:cord", 16], ["pack:chalk", 5], ["pack:boots", 1], ["pack:pick", 2], ["pack:shield", 1]]),
+      carriedDurability: new Map([
+        ["pack:boots", { remaining: 15, maximum: 91, stacks: 1 }],
+        ["pack:pick", { remaining: 250, maximum: 250, stacks: 1 }],
+        ["Pick", { remaining: 2, maximum: 250, stacks: 1 }],
+        ["pack:shield", { remaining: 286, maximum: 336, stacks: 1 }],
+      ]),
+    }, "Carried supplies & gear fact (reported): stacks block x214, torch x62, ration x53, cord x16 (+1 more); low gear boots 15/91; intact gear pick 252/500, shield 286/336."],
+    ["namespace collision keeps qualified labels", {
+      assetCounts: new Map([["alpha:rod", 3], ["beta:rod", 1]]),
+    }, "Carried supplies & gear fact (observed): stacks alpha:rod x3."],
+    ["durability-only reported provenance", {
+      carriedOrigin: "reported" as const,
+      carriedDurability: new Map([["pack:pick", { remaining: 12, maximum: 250, stacks: 1 }]]),
+    }, "Carried supplies & gear fact (reported): low gear pick 12/250."],
+    ["durability-only without known origin omits unverified label", {
+      carriedDurability: new Map([["pack:pick", { remaining: 120, maximum: 250, stacks: 1 }]]),
+    }, "Carried supplies & gear fact: intact gear pick 120/250."],
+  ] as const;
+  for (const [label, invFacts, expected] of readinessCases) {
+    const expView = renderWorkingContextSplit(workspaceOf({ goalKind: "exploration" }), undefined, invFacts);
+    assert.equal(expView.activeFocus.split("\n").find(line => line.startsWith("Carried supplies & gear fact")), expected, `exploration: ${label}`);
+    assert.doesNotMatch(expView.body ?? "", /Carried supplies & gear fact/, `exploration body cache: ${label}`);
+    const gatherView = renderWorkingContextSplit(workspaceOf({ goalKind: "gathering" }), undefined, invFacts);
+    assert.equal(gatherView.activeFocus.split("\n").find(line => line.startsWith("Carried supplies & gear fact")), undefined, `gathering suppresses readiness: ${label}`);
+    const noStage = mergeNoActiveWorkspaceFocus({}, undefined, { parentProject, ...invFacts });
+    assert.equal(noStage.stateSummary?.split("\n").find(line => line.startsWith("Carried supplies & gear fact")), expected, `no-stage handoff: ${label}`);
+    assert.doesNotMatch(noStage.stateBody ?? "", /Carried supplies & gear fact/, `no-stage body cache: ${label}`);
   }
 });
 
