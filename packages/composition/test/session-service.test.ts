@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -41,7 +42,8 @@ import {
   type SessionStateStore,
 } from "@ludens/composition/session-state";
 import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts";
-import type { WorldAssertionObservation, WorldObservationBatch } from "@ludens/cognitive-resources/world";
+import { createWorldModelProvider, type WorldAssertionObservation, type WorldObservationBatch } from "@ludens/cognitive-resources/world";
+import { createInMemoryWorldStore } from "@ludens/cognitive-resources/world/in-memory";
 import {
   createFileWorkingContextPersistence,
   createInMemoryWorkingContextPersistence,
@@ -209,6 +211,7 @@ async function fixture(
     readonly corruptEnvironmentFacts?: boolean;
     readonly secretFields?: readonly string[];
     readonly observeSkillCalls?: boolean;
+    readonly worldLedgerFileFor?: (worldKey: string) => string | undefined;
     readonly hostFactory?: (input: {
       readonly module: GameAdapterModule;
       readonly host: unknown;
@@ -303,6 +306,7 @@ async function fixture(
       catalog,
       lifecycle,
       modelFor: () => modelFactory(),
+      worldLedgerFileFor: options.worldLedgerFileFor,
       worldIdentityFor:
         options.worldIdentityFor ??
         (({ worldKey }) => ({
@@ -604,14 +608,7 @@ describe("SessionService", () => {
     const repeated = await ledger.refresh(6_000);
     assert.deepEqual(repeated.worldLedger.verifiedStorageCounts, balances.verifiedStorageCounts);
     assert.deepEqual(repeated.worldLedger.carriedCounts, balances.carriedCounts);
-    const objectCallsAfterRepeat = query.mock.calls
-      .map(call => call.arguments[0])
-      .filter(call => call.subjectKind === "object").length;
-    assert.equal(
-      objectCallsAfterRepeat,
-      objectCallsBeforeRepeat,
-      "steady-state refresh within cache TTL must scan only self without re-scanning all object rows"
-    );
+    assert.equal(query.mock.calls.length, calls.length, "steady-state refresh reads the published ledger without querying SQLite");
     // Concurrent refreshes for the same offline boundary reuse one in-flight scan instead of double-scanning.
     const concurrentLedger = createSessionWorldLedger(fx.stores, session, { ...environment, dimension: "surface" }, "upper", () => 9_000);
     const callsBeforeConcurrent = query.mock.calls.length;
@@ -702,6 +699,154 @@ describe("SessionService", () => {
     assert.equal((await readSessionWorldLedgerSnapshot(fx.stores, session, undeclaredEnv)).currentSpace, undefined,
       "undeclared dimension never reads non-self space properties");
   });
+
+  it("publishes incremental world ledger facts and ignores unrelated object writes", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-ledger-memory-"));
+    const memory = createInMemoryWorldStore({ providerId: "world:memory" });
+    t.after(async () => {
+      await memory.close?.();
+      await rm(dir, { recursive: true, force: true });
+    });
+    const world = { worldId: "ledger", generation: "one", adapterId: "sensor" };
+    const session = { sessionKey: "sampler", world: { ...world, worldKey: "ledger" } };
+    const scope = { type: "agent", agentId: session.sessionKey } as const;
+    const provider = createWorldModelProvider({ store: memory, trustedSourceIds: ["sensor"] });
+    const self = { kind: "object", objectId: "self", worldId: world.worldId } as const;
+    const depot = { ...self, objectId: "depot",
+      locationRef: { providerId: "sensor", resourceType: "location", resourceId: "site" } };
+    const reading = { kind: "assertion", world, origin: "observed", recordedAt: 1000,
+      source: { kind: "direct_observation", sourceId: "sensor", recordedAt: 1000 }, evidenceRefs: [] } as const;
+    const ledger = createSessionWorldLedger({ openWorldProvider: () => provider }, session, { adapterId: world.adapterId,
+      stateSnapshot: { selfSubject: { kind: "object", id: "self" } } }, undefined, () => 1000, join(dir, "missing.sqlite"));
+    t.after(() => ledger.close());
+    assert.equal((await ledger.refresh()).worldLedger.storageComplete, true);
+    const read = t.mock.method(provider, "getCurrent");
+    for (const [subject, name, value, expected] of [
+      [self, "inventory", { type: "json", schemaId: "stock", value: { coil: 3 } }, { assetCounts: new Map([["coil", 3]]) }],
+      [self, "position", { type: "string", value: "(1,2,3)" }, { currentPosition: [1, 2, 3] }],
+      [self, "dimension", { type: "string", value: "upper" }, { currentSpace: "upper" }],
+      [depot, "contents", { type: "json", schemaId: "stock", value: { coil: 7 } }, { verifiedStorageAssetCounts: new Map([["coil", 7]]) }],
+      [depot, "contents", { type: "json", schemaId: "stock", value: { coil: 2 } }, { verifiedStorageAssetCounts: new Map([["coil", 2]]) }],
+      [depot, "contents", { type: "json", schemaId: "stock", value: { stale: true, items: { coil: 4 } } }, { storageAssetCounts: new Map([["coil", 4]]) }],
+      [depot, "block.name", { type: "string", value: "marker" }, {}],
+      [self, "view.target_block", { type: "json", schemaId: "view", value: { x: 4, y: 5, z: 6 } }, {}],
+      [depot, "world.support_block", { type: "json", schemaId: "block", value: { x: 4, y: 5, z: 6 } }, {}],
+    ] as const) {
+      const batch = { world, observations: [{ ...reading, subject, property: { namespace: "sensor", name }, value,
+        observationId: `reading-${read.mock.calls.length}-${name}`, observedAt: 1000 + read.mock.calls.length }] };
+      const result = await provider.ingest(batch, { scope });
+      assert.equal(result.results[0]?.status, "accepted", name);
+      const before = read.mock.calls.length;
+      await ledger.observe(batch, result);
+      await ledger.refresh();
+      const facts = ledger.runtimeFacts();
+      for (const [key, expectedValue] of Object.entries(expected)) assert.deepEqual(facts[key as keyof typeof facts], expectedValue, name);
+      assert.equal(read.mock.calls.length - before, Object.keys(expected).length, name);
+    }
+    assert.equal(ledger.runtimeFacts().verifiedStorageAssetCounts, undefined);
+    assert.equal(read.mock.calls.filter(call => call.arguments[0].subjectKind === "object").length, 0);
+  });
+
+  it("backfills file-backed world ledgers in a worker and disposes pending reconciliation", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    const world = { worldId: "ledger", generation: "one", adapterId: "sensor" };
+    const session = { sessionKey: "sampler", world: { ...world, worldKey: "ledger" } };
+    const scope = { type: "agent", agentId: session.sessionKey } as const;
+    const provider = fx.stores.openWorldProvider(session.world.worldKey, { trustedSourceIds: ["sensor"] });
+    const environment = { adapterId: world.adapterId, stateSnapshot: { selfSubject: { kind: "object", id: "self" } } } as const;
+    const path = join(fx.dataDir, "deployment", "worlds", "ledger.sqlite");
+    const ledger = createSessionWorldLedger(fx.stores, session, environment, undefined, () => 1000, path);
+    t.after(() => ledger.close());
+    const reading = { kind: "assertion", world, origin: "observed", observedAt: 1000, recordedAt: 1000,
+      source: { kind: "direct_observation", sourceId: "sensor", recordedAt: 1000 }, evidenceRefs: [] } as const;
+    const subject = { kind: "object", objectId: "stockroom", worldId: world.worldId,
+      locationRef: { providerId: "sensor", resourceType: "location", resourceId: "site" } } as const;
+    const seed = await provider.ingest({ world, observations: [
+      ...Array.from({ length: 140 }, (_, index) => ({ ...reading, observationId: `noise-${index}`,
+        subject: { ...subject, objectId: `marker-${index}` }, property: { namespace: "sensor", name: "block.name" },
+        value: { type: "string" as const, value: "marker" } })),
+      { ...reading, observationId: "stock", subject, property: { namespace: "sensor", name: "contents" },
+        value: { type: "json", schemaId: "stock", value: { items: { coil: 7 } } } },
+    ] }, { scope });
+    assert.ok(seed.results.every(entry => entry.status === "accepted"));
+    const read = t.mock.method(provider, "getCurrent");
+    const initial = ledger.refresh();
+    assert.equal(ledger.runtimeFacts().verifiedStorageAssetCounts, undefined);
+    const sample = await initial;
+    assert.equal(sample.worldLedger.storageComplete, true);
+    assert.deepEqual(sample.worldLedger.verifiedStorageCounts, new Map([["coil", 7]]));
+    assert.equal([...ledger.readObjectSnapshot().items].length, 1);
+    assert.equal(read.mock.calls.length, 0, "the worker must read SQLite without paging the main-thread provider");
+
+    const oldPath = join(fx.dir, "older-ledger.sqlite");
+    const database = new DatabaseSync(path, { readOnly: true });
+    try {
+      database.prepare("VACUUM INTO ?").run(oldPath);
+    } finally {
+      database.close();
+    }
+    const raced = createSessionWorldLedger(fx.stores, session, environment, undefined, () => 1000, oldPath);
+    t.after(() => raced.close());
+    const health = provider.health.bind(provider);
+    let release!: () => void;
+    let start!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { start = resolve; });
+    const delay = t.mock.method(provider, "health", async () => {
+      start();
+      await gate;
+      return health();
+    });
+    const starting = raced.refresh();
+    await started;
+    try {
+      const batch = { world, observations: [{ ...reading, observationId: "motion",
+        subject: { ...subject, objectId: "self" }, property: { namespace: "sensor", name: "position" },
+        value: { type: "string" as const, value: "(4,5,6)" } }] };
+      const result = await provider.ingest(batch, { scope });
+      assert.equal(result.results[0]?.status, "accepted");
+      await raced.observe(batch, result);
+      assert.deepEqual(raced.runtimeFacts().currentPosition, [4, 5, 6]);
+    } finally {
+      release();
+      delay.mock.restore();
+    }
+    const guarded = await starting;
+    assert.deepEqual(guarded.currentPosition, [4, 5, 6]);
+    assert.deepEqual(guarded.worldLedger.verifiedStorageCounts, new Map([["coil", 7]]), "backfill still contributes older storage");
+
+    await t.test("reconciles a new offline boundary while the previous scan is pending", async (t) => {
+      const aging = createSessionWorldLedger(fx.stores, session, environment, undefined, () => 1001, path);
+      t.after(() => aging.close());
+      let startScan!: () => void;
+      let releaseScan!: () => void;
+      const scanStarted = new Promise<void>(resolve => { startScan = resolve; });
+      const scanGate = new Promise<void>(resolve => { releaseScan = resolve; });
+      t.mock.method(provider, "health", async () => {
+        startScan();
+        await scanGate;
+        return health();
+      });
+
+      const beforeOffline = aging.refresh();
+      await scanStarted;
+      const afterOffline = aging.refresh(1001);
+      releaseScan();
+
+      const [superseded, reconciled] = await Promise.all([beforeOffline, afterOffline]);
+      assert.equal(superseded.worldLedger.storageComplete, false);
+      assert.equal(reconciled.worldLedger.storageComplete, true);
+      assert.equal(reconciled.worldLedger.verifiedStorageCounts, undefined);
+      assert.deepEqual(reconciled.worldLedger.rememberedStorageCounts, new Map([["coil", 7]]));
+    });
+
+    const retiring = raced.refresh(1001);
+    await raced.close();
+    assert.equal((await retiring).worldLedger.storageComplete, false);
+    assert.equal(read.mock.calls.filter(call => call.arguments[0].subjectKind === "object").length, 0);
+  });
+
 
   it("feeds terminal movement and world-ledger readings into the next gathering context", async (t) => {
     const tails: string[] = [];
@@ -4685,6 +4830,7 @@ describe("SessionService", () => {
     const needs: string[] = [];
     const systemPrompts = new Set<string>();
     const fx = await fixture({
+      worldLedgerFileFor: () => undefined,
       async hostFactory({ module, host }) {
         const adapter = await module.createHost(host as AdapterHostInput);
         const read = adapter.readEnvironmentIdentity.bind(adapter);

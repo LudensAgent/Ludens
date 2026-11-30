@@ -10,9 +10,32 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { rm } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { scheduler } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
+import {
+  worldSubjectId,
+  type WorldIngestionResult,
+  type WorldObservationBatch,
+  type WorldStateItem,
+} from "@ludens/cognitive-resources/world";
+import { worldStateResourceId } from "@ludens/cognitive-resources/world/ports";
+import { worldPartitionFor } from "@ludens/cognitive-resources/world/read";
+import { isCognitionObjectFact, readCognitionObjectSnapshot } from "@ludens/composition/cognition";
+import {
+  adjustStorageCounts,
+  adjustStorageDurability,
+  ledgerCarried,
+  ledgerFact,
+  ledgerSpace,
+  ledgerStorage,
+  newerSpace,
+  readSessionWorldLedgerProjection,
+  storageCollections,
+  type SessionWorldLedgerSnapshot,
+  type WorldLedgerWorkerRequest,
+} from "./world-ledger-worker.ts";
 
 import {
   resolveAdapterSpatialOptions,
@@ -118,10 +141,8 @@ import {
 import {
   createGoalProgressTracker,
   extractObservedExecutionActions,
-  type GoalProgressRunObservation,
   type GoalProgressTracker,
   type OfflineTimeInterval,
-  type WorldLedger,
   type VerifiedContainer,
 } from "@ludens/composition/goal-progress";
 import {
@@ -181,8 +202,6 @@ import {
   resolveSuspendedStages,
   createFileWorkingContextPersistence,
   createWorkingContextStore,
-  parseAssetCounts,
-  parseAssetDurability,
   parsePosition3D,
   type AssetDurabilityReading,
   type WorkingContext,
@@ -229,6 +248,8 @@ export class SessionServiceError extends Error {
 export interface SessionServiceOptions {
   readonly dataDir: string;
   readonly stores: DeploymentStores;
+  /** Override the projection file for custom stores. Return undefined to use the provider. */
+  readonly worldLedgerFileFor?: (worldKey: string) => string | undefined;
   readonly profiles: ProfileStore;
   readonly specs: SessionSpecStore;
   readonly states?: SessionStateStore;
@@ -665,50 +686,7 @@ async function loadVisitedSectors(
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
-const RESOURCE_COLLECTION_KEY = /^(?:items|slots|inventory|resources|assets|counts|stock|holdings|contents)$/i;
-const NON_HOLDING_KEY = /^(?:requirements?|costs?|inputs?|outputs?|recipes?|drops?|loot|rewards?|trades?|offers?|summary|status|meta|metadata|config|schema|capacity)$/i;
 const STORAGE_FACT_CACHE_MS = 5_000;
-const STORAGE_SCAN_TIMEOUT_MS = 500;
-
-type SessionWorldLedgerSnapshot = Pick<GoalProgressRunObservation, "currentPosition" | "currentSpace"> & {
-  readonly worldLedger: WorldLedger;
-};
-
-function storageCollections(payload: unknown, property: string) {
-  if (property.split(/[.:/_-]+/).some(token => NON_HOLDING_KEY.test(token))) return [];
-  const leaf = property.split(/[.:/]+/).filter(Boolean).at(-1);
-  const collectionProperty = RESOURCE_COLLECTION_KEY.test(leaf?.split(/[_-]+/).at(-1) ?? "");
-  if (Array.isArray(payload)) return collectionProperty ? [payload] : [];
-  if (!isRecord(payload)) return [];
-  const isQuantity = (value: unknown): value is number =>
-    typeof value === "number" && Number.isFinite(value) && value >= 0;
-  const isStackRecord = (value: unknown): boolean =>
-    isRecord(value) && (isQuantity(value.count ?? value.quantity ?? value.amount) ||
-      [value.resourceId, value.id, value.item, value.resource, value.name].some(id => typeof id === "string"));
-  const isResourceMap = (record: Record<string, unknown>) =>
-    Object.values(record).every(entry => isQuantity(entry) || isStackRecord(entry));
-  const nested = Object.entries(payload).flatMap<readonly unknown[] | Record<string, unknown>>(([key, value]) =>
-    RESOURCE_COLLECTION_KEY.test(key) && (Array.isArray(value) || (isRecord(value) && !isStackRecord(value) && isResourceMap(value)))
-      ? [value] : []);
-  if (nested.length) return nested;
-  return collectionProperty && isResourceMap(payload) ? [payload] : [];
-}
-
-function ledgerInventory(value: string | readonly unknown[] | Readonly<Record<string, unknown>>) {
-  if (!isRecord(value)) return value;
-  if ([value.resourceId, value.id, value.item, value.resource, value.name].some(id => typeof id === "string")) return [value];
-  return Object.entries(value).map(([name, item]) => isRecord(item) ? { name, ...item } : { name, count: item });
-}
-
-function* measuredStacks(inventory: ReturnType<typeof ledgerInventory>) {
-  if (!Array.isArray(inventory)) return;
-  for (const stack of inventory) {
-    for (const [key, reading] of parseAssetDurability([stack]) ?? []) {
-      const copies: number = stack.count ?? stack.quantity ?? stack.amount ?? 1;
-      yield { key, reading, copies };
-    }
-  }
-}
 
 /** Read both inventories from the same partition. Partial object scans cannot establish total stock. */
 export async function readSessionWorldLedgerSnapshot(
@@ -719,200 +697,17 @@ export async function readSessionWorldLedgerSnapshot(
   options?: { readonly includeStorage?: boolean },
 ): Promise<SessionWorldLedgerSnapshot> {
   const provider = stores.openWorldProvider(session.world.worldKey);
-  const world = { worldId: session.world.worldId, generation: session.world.generation, adapterId: environment.adapterId };
-  const includeStorage = options?.includeStorage ?? true;
-  const signal = AbortSignal.timeout(STORAGE_SCAN_TIMEOUT_MS);
-  const timeout = new Promise<false>(resolve => signal.addEventListener("abort", () => resolve(false), { once: true }));
-  const scope = { type: "agent", agentId: session.sessionKey } as const;
-  const self = environment.stateSnapshot?.selfSubject;
-  const fields = environment.stateSnapshot?.fields;
-  const selfSubject = self?.kind === "entity" ? { kind: "entity" as const, entityId: self.id, worldId: world.worldId }
-    : self && { kind: "object" as const, objectId: self.id, worldId: world.worldId };
-  let carriedOrigin: WorldLedger["carriedOrigin"];
-  const verifiedContainers = new Map<string, VerifiedContainer>();
-  const rememberedContainerKeys = new Set<string>();
-  let carriedCounts: WorldLedger["carriedCounts"];
-  let carriedDurability: WorldLedger["carriedDurability"];
-  let carriedDurabilityCoveredCounts: Map<string, number> | undefined;
-  let currentPosition: GoalProgressRunObservation["currentPosition"];
-  let selfSpace: string | undefined;
-  let worldSpace: { readonly space: string; readonly verifiedAt: number; readonly subjectKey: string } | undefined;
-  let verified: Map<string, number> | undefined;
-  let remembered: Map<string, number> | undefined;
-  let storedDurability: Map<string, AssetDurabilityReading> | undefined;
-  const declaredDimension = fields?.dimension;
-  const matchesDeclaredDimension = (property: { readonly namespace: string; readonly name: string }) =>
-    declaredDimension !== undefined &&
-    (property.name === declaredDimension || `${property.namespace}:${property.name}` === declaredDimension);
-
-  const scan = async (source: "self" | "objects" | "entities") => {
-    if (source === "self" && !selfSubject) return false;
-    const query = source === "self" ? { subjects: [selfSubject!], limit: 64 }
-      : source === "objects" ? { subjectKind: "object" as const, limit: 128 }
-        : { subjectKind: "entity" as const, limit: 128 };
-    let cursor: string | undefined;
-    for (let page = 0; page < (source === "self" ? 32 : 512) && !signal.aborted; page++) {
-      const result = await provider.getCurrent({ ...query, world, origins: ["observed", "reported"], statuses: ["known", "stale"], cursor }, { scope, signal });
-      if (signal.aborted) return false;
-      for (const { subject, state, property } of result.items) {
-        if (state.status !== "known" && state.status !== "stale") continue;
-        const value = state.status === "known" ? state.value : state.lastKnown;
-        if (value.type !== "json" && value.type !== "string" && value.type !== "enum") continue;
-        const payload = value.value;
-        const freshness = state.status === "known" ? state.freshness : { status: "stale" } as const;
-        const recent = freshness.status === "current" || freshness.status === "recent";
-        const markedStale = isRecord(payload) && (payload.stale === true || payload.fromPriorSession === true);
-        const isFresh = recent && !markedStale &&
-          (offlineSinceMs === undefined || (freshness.verifiedAt !== undefined && freshness.verifiedAt >= offlineSinceMs));
-        if (source === "self") {
-          if (!isFresh) continue;
-          if (property.name === (fields?.inventory ?? "inventory") &&
-            (typeof payload === "string" || Array.isArray(payload) || isRecord(payload))) {
-            const inventory = ledgerInventory(isRecord(payload) && (Array.isArray(payload.items) || isRecord(payload.items)) ? payload.items : payload);
-            if (state.origin !== "reported" && state.origin !== "observed") continue;
-            carriedOrigin = state.origin;
-            carriedCounts = parseAssetCounts(inventory, "complete");
-            carriedDurability = parseAssetDurability(inventory);
-            carriedDurabilityCoveredCounts = new Map();
-            for (const { key, copies } of measuredStacks(inventory)) {
-              carriedDurabilityCoveredCounts.set(key, (carriedDurabilityCoveredCounts.get(key) ?? 0) + copies);
-            }
-          } else if (property.name === (fields?.position ?? "position")) {
-            currentPosition = parsePosition3D(typeof payload === "string" ? payload : JSON.stringify(payload) ?? "");
-          } else if (matchesDeclaredDimension(property) || (!declaredDimension && (property.name === "dimension" || property.name === "space"))) {
-            const space = typeof payload === "string" ? payload.trim() : "";
-            if (space && space.toLowerCase() !== "unknown") selfSpace = space;
-          }
-          continue;
-        }
-        if (isFresh && (state.origin === "observed" || state.origin === "reported") && matchesDeclaredDimension(property)) {
-          const space = typeof payload === "string" ? payload.trim() : "";
-          if (space && space.toLowerCase() !== "unknown") {
-            const verifiedAt = freshness.verifiedAt ?? -Infinity;
-            const subjectKey = subject.kind === "object" ? `object:${subject.objectId}` : `entity:${subject.entityId}`;
-            if (!worldSpace || verifiedAt > worldSpace.verifiedAt ||
-              (verifiedAt === worldSpace.verifiedAt && subjectKey < worldSpace.subjectKey)) {
-              worldSpace = { space, verifiedAt, subjectKey };
-            }
-          }
-        }
-        if (source !== "objects" || subject.kind !== "object" || subject.locationRef === undefined ||
-          (self?.kind === "object" && subject.objectId === self.id) || value.type !== "json") continue;
-        const isRememberedStorage = freshness.status === "stale" || (recent && !isFresh);
-        if (!isFresh && !isRememberedStorage) continue;
-        const collections = storageCollections(payload, property.name);
-        if (!collections.length) continue;
-        const containerKey = `${subject.objectId}\u0000${property.name}`;
-        const counts = new Map<string, number>();
-        const durability = new Map<string, AssetDurabilityReading>();
-        const durabilityCoveredCounts = new Map<string, number>();
-        if (isFresh) verifiedContainers.set(containerKey, { counts, durability, durabilityCoveredCounts });
-        else rememberedContainerKeys.add(containerKey);
-        for (const collection of collections) {
-          const stacks = ledgerInventory(collection);
-          const stock = parseAssetCounts(stacks, "complete") ?? parseAssetCounts(stacks);
-          if (stock) {
-            const totals = isFresh ? (verified ??= new Map<string, number>()) : (remembered ??= new Map<string, number>());
-            for (const [key, count] of stock) {
-              totals.set(key, (totals.get(key) ?? 0) + count);
-              counts.set(key, (counts.get(key) ?? 0) + count);
-            }
-          }
-          if (!isFresh) continue;
-          for (const { key, reading, copies } of measuredStacks(stacks)) {
-            durabilityCoveredCounts.set(key, (durabilityCoveredCounts.get(key) ?? 0) + copies);
-            storedDurability ??= new Map();
-            for (const totals of [durability, storedDurability]) {
-              const prior = totals.get(key);
-              totals.set(key, prior ? { remaining: prior.remaining + reading.remaining,
-                maximum: prior.maximum + reading.maximum, stacks: prior.stacks + reading.stacks } : reading);
-            }
-          }
-        }
-      }
-      cursor = result.nextCursor ?? result.diagnostics.nextCursor;
-      if (cursor === undefined) return result.diagnostics.completeness === "complete" && !result.diagnostics.truncated;
-      await scheduler.yield();
-    }
-    return false;
-  };
-  const [, storageComplete] = includeStorage
-    ? await Promise.all((["self", "objects"] as const).map(source =>
-        Promise.race([scan(source), timeout]).catch(() => false)))
-    : [await Promise.race([scan("self"), timeout]).catch(() => false), false];
-  if (!includeStorage && !selfSpace && declaredDimension !== undefined && !signal.aborted) {
-    const dimName = declaredDimension.includes(":")
-      ? declaredDimension.slice(declaredDimension.indexOf(":") + 1)
-      : declaredDimension;
-    await Promise.race([
-      provider
-        .getCurrent(
-          { world, propertyName: dimName, origins: ["observed", "reported"], statuses: ["known"], limit: 16 },
-          { scope, signal },
-        )
-        .then((result) => {
-          for (const { subject, state, property } of result.items) {
-            if (state.status !== "known" || (state.origin !== "observed" && state.origin !== "reported")) continue;
-            if (!matchesDeclaredDimension(property)) continue;
-            const freshness = state.freshness;
-            const recent = freshness.status === "current" || freshness.status === "recent";
-            const isFresh = recent &&
-              (offlineSinceMs === undefined || (freshness.verifiedAt !== undefined && freshness.verifiedAt >= offlineSinceMs));
-            if (!isFresh) continue;
-            const value = state.value;
-            if (value.type !== "string" && value.type !== "enum") continue;
-            const space = typeof value.value === "string" ? value.value.trim() : "";
-            if (space && space.toLowerCase() !== "unknown") {
-              const verifiedAt = freshness.verifiedAt ?? -Infinity;
-              const subjectKey = subject.kind === "object" ? `object:${subject.objectId}` : `entity:${subject.entityId}`;
-              if (!worldSpace || verifiedAt > worldSpace.verifiedAt ||
-                (verifiedAt === worldSpace.verifiedAt && subjectKey < worldSpace.subjectKey)) {
-                worldSpace = { space, verifiedAt, subjectKey };
-              }
-            }
-          }
-          return true;
-        }),
-      timeout,
-    ]).catch(() => false);
-  }
-  if (includeStorage && !selfSpace && !worldSpace && declaredDimension !== undefined && !signal.aborted) {
-    await Promise.race([scan("entities"), timeout]).catch(() => false);
-  }
-  const currentSpace = selfSpace ?? worldSpace?.space;
-  return { currentPosition, currentSpace, worldLedger: {
-    carriedOrigin, carriedCounts, carriedDurability, carriedDurabilityCoveredCounts, storageComplete,
-    ...(storageComplete && { verifiedContainers: verifiedContainers.size ? verifiedContainers : undefined, rememberedContainerKeys, verifiedStorageCounts: verified, rememberedStorageCounts: remembered, verifiedStorageDurability: storedDurability }),
-  } };
+  return (await readSessionWorldLedgerProjection(provider, session, environment, offlineSinceMs, options)).snapshot;
 }
 
-function mergeWorldLedgerWithCachedStorage(
-  freshSelf: SessionWorldLedgerSnapshot,
-  cachedStorage: SessionWorldLedgerSnapshot,
-): SessionWorldLedgerSnapshot {
-  const prev = cachedStorage.worldLedger;
-  return {
-    currentPosition: freshSelf.currentPosition ?? cachedStorage.currentPosition,
-    currentSpace: freshSelf.currentSpace ?? cachedStorage.currentSpace,
-    worldLedger: {
-      ...freshSelf.worldLedger,
-      storageComplete: prev.storageComplete,
-      ...(prev.verifiedContainers !== undefined ? { verifiedContainers: prev.verifiedContainers } : {}),
-      ...(prev.rememberedContainerKeys !== undefined ? { rememberedContainerKeys: prev.rememberedContainerKeys } : {}),
-      ...(prev.verifiedStorageCounts !== undefined ? { verifiedStorageCounts: prev.verifiedStorageCounts } : {}),
-      ...(prev.rememberedStorageCounts !== undefined ? { rememberedStorageCounts: prev.rememberedStorageCounts } : {}),
-      ...(prev.verifiedStorageDurability !== undefined ? { verifiedStorageDurability: prev.verifiedStorageDurability } : {}),
-    },
-  };
-}
-
-/** Owns this live session's projection cache and catalog of adapter-observed spaces. */
+/** Owns the observation projection and the worker that periodically reconciles it. */
 export function createSessionWorldLedger(
   stores: Pick<DeploymentStores, "openWorldProvider">,
   session: Pick<SessionStateRecord, "world" | "sessionKey">,
   environment: Pick<AdapterEnvironmentFacts, "adapterId" | "stateSnapshot" | "dimension">,
   spatialSpaceId: string | undefined,
   clock: () => number,
+  filePath?: string,
 ) {
   const observedSpaces = new Set<string>();
   const observeSpace = (value?: string) => {
@@ -923,78 +718,294 @@ export function createSessionWorldLedger(
   };
   observeSpace(environment.dimension);
   observeSpace(spatialSpaceId);
-  let cached: { offlineSinceMs?: number; snapshot: SessionWorldLedgerSnapshot } | undefined;
-  let refreshAt = -Infinity;
-  let readGen = 0;
-  let pending: { offlineSinceMs?: number; promise: Promise<SessionWorldLedgerSnapshot> } | undefined;
-  const readFull = (offlineSinceMs?: number) => {
-    const gen = ++readGen;
-    refreshAt = clock() + STORAGE_FACT_CACHE_MS;
-    const promise = readSessionWorldLedgerSnapshot(stores, session, environment, offlineSinceMs)
-      .catch((): SessionWorldLedgerSnapshot => ({ worldLedger: { storageComplete: false } }))
-      .then(snapshot => {
-        observeSpace(snapshot.currentSpace);
-        if (gen === readGen) {
-          cached = { offlineSinceMs, snapshot };
-        }
-        if (pending?.promise === promise) pending = undefined;
-        return snapshot;
-      });
-    pending = { offlineSinceMs, promise };
-    return promise;
+
+  const scope = { type: "agent", agentId: session.sessionKey } as const;
+  const world = { worldId: session.world.worldId, generation: session.world.generation, adapterId: environment.adapterId };
+  const { selfSubject: self, fields } = environment.stateSnapshot ?? {};
+  const empty = (): Awaited<ReturnType<typeof readSessionWorldLedgerProjection>> => ({
+    snapshot: { worldLedger: { storageComplete: false } },
+    objects: new Map(),
+    rememberedContainers: new Map(),
+    selfSpace: undefined,
+    worldSpace: undefined,
+  });
+  type Projection = ReturnType<typeof empty>;
+  type PointFact = Pick<WorldStateItem, "subject" | "property"> & {
+    readonly field: "inventory" | "position" | "selfSpace" | "worldSpace" | "object";
+    readonly refId: string;
+    readonly item?: WorldStateItem;
   };
+  const partition = worldPartitionFor(world, scope);
+  let cached = empty();
+  let offlineSinceMs: number | undefined;
+  let loaded = false;
+  let refreshAt = -Infinity;
+  let generation = 0;
+  let observationRevision = 0;
+  let duringScan: Map<string, PointFact> | undefined;
+  let worker: Worker | undefined;
+  let pending: Promise<void> | undefined;
+  let observed: Promise<void> | undefined;
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
+  const provider = () => stores.openWorldProvider(session.world.worldKey);
+
+  const selectBoundary = (boundary: number | undefined) => {
+    if (boundary === offlineSinceMs) return;
+    offlineSinceMs = boundary;
+    cached = empty();
+    loaded = false;
+    refreshAt = -Infinity;
+    generation += 1;
+  };
+  const readFull = async (boundary: number | undefined): Promise<Projection> => {
+    const source = provider();
+    const fromProvider = () => readSessionWorldLedgerProjection(source, session, environment, boundary, {
+      captureObjects: true, signal,
+    });
+    if (filePath === undefined) return fromProvider();
+    // Let the provider finish opening the database before the read-only connection.
+    signal.throwIfAborted();
+    let stopWaiting!: () => void;
+    const stopped = new Promise<void>(resolve => { stopWaiting = resolve; });
+    signal.addEventListener("abort", stopWaiting, { once: true });
+    await Promise.race([source.health(), stopped]).finally(() => signal.removeEventListener("abort", stopWaiting));
+    signal.throwIfAborted();
+    const file = await stat(filePath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!file?.isFile()) {
+      return fromProvider();
+    }
+    const request: WorldLedgerWorkerRequest = {
+      kind: "session-world-ledger", filePath, providerId: source.identity.providerId, session: { sessionKey: session.sessionKey, world: session.world },
+      environment: { adapterId: environment.adapterId, stateSnapshot: environment.stateSnapshot },
+      offlineSinceMs: boundary, now: clock(),
+    };
+    signal.throwIfAborted();
+    const thread = new Worker(new URL("./world-ledger-worker.ts", import.meta.url), { workerData: request });
+    worker = thread;
+    return new Promise<Projection>((resolve, reject) => {
+      let result: Projection | undefined;
+      let failure: Error | undefined;
+      thread.once("message", (message: Projection) => { result = message; });
+      thread.once("error", (error: Error) => { failure = error; });
+      thread.once("exit", code => {
+        if (worker === thread) worker = undefined;
+        if (code === 0 && result !== undefined) resolve(result);
+        else reject(failure ?? new Error(`world ledger worker exited (${code})`));
+      });
+    });
+  };
+  const applyPoints = (base: Projection, facts: Iterable<PointFact>, boundary: number | undefined): Projection => {
+    let { currentPosition, worldLedger } = base.snapshot;
+    let { selfSpace, worldSpace } = base;
+    let storage: {
+      verified: Map<string, VerifiedContainer>;
+      remembered: Map<string, ReadonlyMap<string, number>>;
+      verifiedCounts: Map<string, number>;
+      rememberedCounts: Map<string, number>;
+      durability: Map<string, AssetDurabilityReading>;
+    } | undefined;
+    for (const { field, refId, item, subject, property } of facts) {
+      const fact = item && ledgerFact(item, boundary);
+      const origin = item && (item.state.status === "known" || item.state.status === "stale") ? item.state.origin : undefined;
+      const trusted = origin === "observed" || origin === "reported";
+      const fresh = trusted && fact?.fresh === true;
+      const payload = fact?.payload;
+      if (field === "inventory") {
+        const carried = fresh && (typeof payload === "string" || Array.isArray(payload) || isRecord(payload))
+          ? ledgerCarried(payload, origin) : undefined;
+        worldLedger = { ...worldLedger, carriedOrigin: carried?.carriedOrigin, carriedCounts: carried?.carriedCounts,
+          carriedDurability: carried?.carriedDurability, carriedDurabilityCoveredCounts: carried?.carriedDurabilityCoveredCounts };
+      } else if (field === "position") {
+        currentPosition = fresh ? parsePosition3D(typeof payload === "string" ? payload : JSON.stringify(payload) ?? "") : undefined;
+      } else if (field === "selfSpace" || field === "worldSpace") {
+        const space = fresh && item ? ledgerSpace(payload, item, fact.verifiedAt) : undefined;
+        if (field === "selfSpace") selfSpace = space?.space;
+        else if (space && (newerSpace(space, worldSpace) ||
+          (worldSpace?.subjectKey === space.subjectKey && worldSpace.verifiedAt === space.verifiedAt))) worldSpace = space;
+        else if (!space && worldSpace?.subjectKey === `${subject.kind}:${worldSubjectId(subject)}`) {
+          worldSpace = undefined;
+          refreshAt = -Infinity;
+        }
+      } else {
+        if (trusted && item && fact && isCognitionObjectFact(fact.value, property.name, item.subject.locationRef !== undefined)) {
+          base.objects.set(refId, item);
+        } else {
+          base.objects.delete(refId);
+        }
+        const key = `${worldSubjectId(subject)}\u0000${property.name}`;
+        const collections = trusted && item?.subject.locationRef !== undefined && fact?.value.type === "json" &&
+          (fresh || fact.remembered) ? storageCollections(payload, property.name) : [];
+        if (!collections.length && !(storage?.verified ?? worldLedger.verifiedContainers)?.has(key) &&
+          !(storage?.remembered ?? base.rememberedContainers).has(key)) continue;
+        storage ??= {
+          verified: new Map(worldLedger.verifiedContainers), remembered: new Map(base.rememberedContainers),
+          verifiedCounts: new Map(worldLedger.verifiedStorageCounts), rememberedCounts: new Map(worldLedger.rememberedStorageCounts),
+          durability: new Map(worldLedger.verifiedStorageDurability),
+        };
+        const prior = storage.verified.get(key);
+        if (prior) {
+          adjustStorageCounts(storage.verifiedCounts, prior.counts, -1);
+          adjustStorageDurability(storage.durability, prior.durability, -1);
+          storage.verified.delete(key);
+        }
+        const oldCounts = storage.remembered.get(key);
+        if (oldCounts) {
+          adjustStorageCounts(storage.rememberedCounts, oldCounts, -1);
+          storage.remembered.delete(key);
+        }
+        if (collections.length) {
+          const container = ledgerStorage(collections);
+          if (fresh) {
+            storage.verified.set(key, container);
+            adjustStorageCounts(storage.verifiedCounts, container.counts, 1);
+            adjustStorageDurability(storage.durability, container.durability, 1);
+          } else {
+            storage.remembered.set(key, container.counts);
+            adjustStorageCounts(storage.rememberedCounts, container.counts, 1);
+          }
+        }
+      }
+    }
+    if (storage && worldLedger.storageComplete) {
+      base.rememberedContainers = storage.remembered;
+      worldLedger = { ...worldLedger,
+        verifiedContainers: storage.verified.size ? storage.verified : undefined,
+        rememberedContainerKeys: new Set(storage.remembered.keys()),
+        verifiedStorageCounts: storage.verifiedCounts.size ? storage.verifiedCounts : undefined,
+        rememberedStorageCounts: storage.rememberedCounts.size ? storage.rememberedCounts : undefined,
+        verifiedStorageDurability: storage.durability.size ? storage.durability : undefined,
+      };
+    }
+    const currentSpace = selfSpace ?? worldSpace?.space;
+    return { ...base, selfSpace, worldSpace, snapshot: { currentPosition, currentSpace, worldLedger } };
+  };
+
+  const reconcile = (boundary?: number): Promise<void> | undefined => {
+    selectBoundary(boundary);
+    if (signal.aborted || pending || clock() < refreshAt) return pending;
+    const revision = generation;
+    const updates = new Map<string, PointFact>();
+    duringScan = updates;
+    refreshAt = clock() + STORAGE_FACT_CACHE_MS;
+    pending = Promise.resolve().then(() => readFull(boundary)).catch(empty).then(async result => {
+      await observed;
+      if (revision !== generation || signal.aborted) return;
+      // Merge point observations accepted during the scan before publishing the
+      // snapshot. Room transitions and inventory changes cannot be rolled back.
+      cached = updates.size === 0 ? result : applyPoints(result, updates.values(), boundary);
+      loaded = true;
+      observeSpace(cached.snapshot.currentSpace);
+    }).finally(() => {
+      pending = undefined;
+      duringScan = undefined;
+      // Keep callers waiting on the superseded scan attached to the new boundary.
+      if (revision !== generation) return reconcile(offlineSinceMs);
+    });
+    return pending;
+  };
+  const fieldOf = (subject: WorldStateItem["subject"], property: WorldStateItem["property"]): PointFact["field"] | undefined => {
+    const isSelf = subject.kind === self?.kind && worldSubjectId(subject) === self.id;
+    if (isSelf && property.name === (fields?.inventory ?? "inventory")) return "inventory";
+    if (isSelf && property.name === (fields?.position ?? "position")) return "position";
+    const dimension = fields?.dimension;
+    const isDimension = dimension === undefined ? property.name === "space" || property.name === "dimension" :
+      property.name === dimension || `${property.namespace}:${property.name}` === dimension;
+    if (isDimension && isSelf) return "selfSpace";
+    if (isDimension && dimension !== undefined) return "worldSpace";
+    return isSelf || subject.kind !== "object" ? undefined : "object";
+  };
+
   return {
     observeSpace,
-    async refresh(offlineSinceMs?: number) {
-      // Initial, post-offline-boundary, or TTL-expired refresh performs one
-      // bounded full scan (reusing an identical in-flight scan rather than
-      // waiting and immediately starting a second full scan).
-      if (
-        cached === undefined ||
-        cached.offlineSinceMs !== offlineSinceMs ||
-        clock() >= refreshAt
-      ) {
-        if (pending !== undefined && pending.offlineSinceMs === offlineSinceMs) {
-          return pending.promise;
+    observe(batch: WorldObservationBatch, result: WorldIngestionResult, boundary?: number) {
+      if (signal.aborted) return Promise.resolve();
+      selectBoundary(boundary);
+      const changes = new Map<string, PointFact>();
+      batch.observations.forEach((observation, index) => {
+        if (result.results[index]?.status !== "accepted") return;
+        const { subject, property } = observation;
+        const field = fieldOf(subject, property);
+        if (field === undefined) return;
+        const refId = worldStateResourceId({ ...partition, subject, property });
+        if (field === "object" && !cached.objects.has(refId)) {
+          const storageKey = `${worldSubjectId(subject)}\u0000${property.name}`;
+          const prior = cached.snapshot.worldLedger.verifiedContainers?.has(storageKey) || cached.rememberedContainers.has(storageKey);
+          const value = observation.kind === "assertion" ? observation.value : undefined;
+          const located = subject.locationRef !== undefined;
+          if (!prior && (!value || !(isCognitionObjectFact(value, property.name, located) ||
+            (located && value.type === "json" && storageCollections(value.value, property.name).length > 0)))) return;
         }
-        return readFull(offlineSinceMs);
-      }
-      // Steady-state run boundaries within the cache TTL scan only the bounded
-      // `self` subject (plus an indexed dimension lookup when needed) so large
-      // object tables never stall urgent event wakeups.
-      const gen = ++readGen;
-      const baseStorage = cached.snapshot;
-      const freshSelf = await readSessionWorldLedgerSnapshot(
-        stores,
-        session,
-        environment,
-        offlineSinceMs,
-        { includeStorage: false },
-      ).catch((): SessionWorldLedgerSnapshot => ({ worldLedger: { storageComplete: false } }));
-      observeSpace(freshSelf.currentSpace);
-      const merged = mergeWorldLedgerWithCachedStorage(freshSelf, baseStorage);
-      if (gen === readGen) {
-        cached = { offlineSinceMs, snapshot: merged };
-      }
-      return merged;
+        changes.set(refId, { subject, property, field, refId });
+      });
+      if (changes.size === 0) return Promise.resolve();
+      observationRevision += 1;
+      const updates = Promise.all(Array.from(changes.values(), async change => {
+        const page = await provider().getCurrent({
+          world, subjects: [change.subject], properties: [change.property], limit: 1,
+        }, { scope, signal });
+        return { ...change, item: page.items[0] };
+      }));
+      const previous = observed;
+      const next = Promise.all([previous, updates]).then(([, facts]) => {
+        if (signal.aborted || boundary !== offlineSinceMs) return;
+        for (const change of facts) duringScan?.set(change.refId, change);
+        cached = applyPoints(cached, facts, boundary);
+        observeSpace(cached.snapshot.currentSpace);
+      }).catch(() => { refreshAt = -Infinity; }).finally(() => { if (observed === next) observed = undefined; });
+      observed = next;
+      return next;
     },
-    runtimeFacts(offlineSinceMs?: number) {
-      if (pending === undefined && (clock() >= refreshAt || cached?.offlineSinceMs !== offlineSinceMs)) {
-        void readFull(offlineSinceMs);
-      }
-      const snapshot = cached?.offlineSinceMs === offlineSinceMs ? cached?.snapshot : undefined;
-      const ledger = snapshot?.worldLedger;
+    async refresh(boundary?: number) {
+      const scan = reconcile(boundary);
+      if (!loaded || filePath === undefined) await scan;
+      await observed;
+      return boundary === offlineSinceMs ? cached.snapshot : empty().snapshot;
+    },
+    async sampleExternalSelf(boundary?: number) {
+      // Direct writes through the deployment store do not emit session observations.
+      // Sample only the declared self and indexed dimension at explicit run boundaries.
+      selectBoundary(boundary);
+      await pending;
+      if (signal.aborted || boundary !== offlineSinceMs) return;
+      const revision = observationRevision;
+      const fresh = await readSessionWorldLedgerProjection(provider(), session, environment, boundary, {
+        includeStorage: false, signal,
+      });
+      if (revision !== observationRevision || boundary !== offlineSinceMs || signal.aborted) return;
+      const { currentPosition, currentSpace, worldLedger: { storageComplete: _, ...carried } } = fresh.snapshot;
+      cached = { ...cached, selfSpace: fresh.selfSpace, worldSpace: fresh.worldSpace,
+        snapshot: { currentPosition, currentSpace, worldLedger: { ...cached.snapshot.worldLedger, ...carried } } };
+      observeSpace(currentSpace);
+    },
+    readObjectSnapshot(boundary?: number) {
+      reconcile(boundary);
+      return { items: cached.objects.values(), truncated: !cached.snapshot.worldLedger.storageComplete };
+    },
+    runtimeFacts(boundary?: number) {
+      reconcile(boundary);
+      const snapshot = cached.snapshot;
+      const ledger = snapshot.worldLedger;
       return {
-        ...(ledger?.carriedOrigin && !ledger.carriedCounts && ledger.carriedDurability?.size ? { carriedOrigin: ledger.carriedOrigin } : {}),
-        ...(ledger?.carriedOrigin === "observed" && ledger.carriedCounts && { assetCounts: ledger.carriedCounts }),
-        ...(ledger?.carriedOrigin === "reported" && ledger.carriedCounts && { reportedAssetCounts: ledger.carriedCounts }),
-        ...(ledger?.carriedDurability?.size && { carriedDurability: ledger.carriedDurability }),
-        ...(snapshot?.currentPosition && { currentPosition: snapshot.currentPosition }),
-        ...(snapshot?.currentSpace && { currentSpace: snapshot.currentSpace }),
-        ...(ledger?.verifiedStorageCounts && { verifiedStorageAssetCounts: ledger.verifiedStorageCounts }),
-        ...(ledger?.rememberedStorageCounts && { storageAssetCounts: ledger.rememberedStorageCounts }),
+        ...(ledger.carriedOrigin && !ledger.carriedCounts && ledger.carriedDurability?.size ? { carriedOrigin: ledger.carriedOrigin } : {}),
+        ...(ledger.carriedOrigin === "observed" && ledger.carriedCounts && { assetCounts: ledger.carriedCounts }),
+        ...(ledger.carriedOrigin === "reported" && ledger.carriedCounts && { reportedAssetCounts: ledger.carriedCounts }),
+        ...(ledger.carriedDurability?.size && { carriedDurability: ledger.carriedDurability }),
+        ...(snapshot.currentPosition && { currentPosition: snapshot.currentPosition }),
+        ...(snapshot.currentSpace && { currentSpace: snapshot.currentSpace }),
+        ...(ledger.verifiedStorageCounts && { verifiedStorageAssetCounts: ledger.verifiedStorageCounts }),
+        ...(ledger.rememberedStorageCounts && { storageAssetCounts: ledger.rememberedStorageCounts }),
         ...(observedSpaces.size > 0 && { knownSpaces: [...observedSpaces] }),
       };
+    },
+    async close() {
+      lifetime.abort();
+      await worker?.terminate();
+      await pending;
+      await observed;
     },
   };
 }
@@ -1812,6 +1823,7 @@ export function createSessionService(
             ),
           ].join("\n");
     let handle: SessionRuntimeHandle | undefined;
+    let closeLedger: (() => Promise<void>) | undefined;
     let externalSignals: ExternalSignalSampler | undefined;
     const peerChatTriggerListeners = new Set<(sessionKey: string) => void>();
     const peerChat = createPeerChatCoordinator({
@@ -2180,7 +2192,14 @@ export function createSessionService(
           );
         }).catch(() => undefined);
 
-      const worldLedger = createSessionWorldLedger(options.stores, record, facts, spatial?.space.spaceId, clock);
+      const ledgerFile = options.worldLedgerFileFor === undefined
+        ? join(options.stores.dataDir, "deployment", "worlds", `${record.world.worldKey}.sqlite`)
+        : options.worldLedgerFileFor(record.world.worldKey);
+      const worldLedger = createSessionWorldLedger(options.stores, record, facts, spatial?.space.spaceId, clock, ledgerFile);
+      closeLedger = worldLedger.close;
+      const sessionStores = { ...options.stores,
+        [readCognitionObjectSnapshot]: () => worldLedger.readObjectSnapshot(latestOfflineBoundary(offlineIntervalsRef.current)),
+      };
       const readWorkspaceRuntimeFacts = () => {
         const now = clock();
         const offline = offlineIntervalsRef.current;
@@ -2233,7 +2252,7 @@ export function createSessionService(
         onObservedSpace: worldLedger.observeSpace,
         host,
         leaseManager: createLeaseManager(host),
-        stores: options.stores,
+        stores: sessionStores,
         world: record.world,
         environment,
         ...(spatial === undefined ? {} : { spatial }),
@@ -2846,34 +2865,28 @@ export function createSessionService(
       handle.observer.subscribe((event) => {
         if (event.kind === "observation_ingested") {
           const payload = event.payload as {
-            result?: {
-              results?: readonly { readonly status?: string }[];
-              revision?: string;
-            };
-            batch?: {
-              observations?: readonly {
-                readonly kind?: string;
-                readonly subject?: unknown;
-                readonly property?: unknown;
-                readonly value?: unknown;
-              }[];
-            };
-          };
+            readonly result?: WorldIngestionResult;
+            readonly batch?: WorldObservationBatch;
+          } | undefined;
+          if (payload?.batch && payload.result) {
+            void worldLedger.observe(payload.batch, payload.result, latestOfflineBoundary(offlineIntervalsRef.current));
+          }
           if (
-            (payload.result?.results ?? []).some(
+            (payload?.result?.results ?? []).some(
               (entry) => entry.status === "accepted"
             )
           ) {
             learning.observationCount += 1;
           }
-          const revision = payload.result?.revision;
-          const results = payload.result?.results ?? [];
+          const revision = payload?.result?.revision;
+          const results = payload?.result?.results ?? [];
+          const observations = payload?.batch?.observations ?? [];
           for (
             let index = 0;
-            index < (payload.batch?.observations ?? []).length;
+            index < observations.length;
             index += 1
           ) {
-            const observation = payload.batch!.observations![index];
+            const observation = observations[index];
             if (observation === undefined || observation.kind !== "assertion") {
               continue;
             }
@@ -3040,6 +3053,7 @@ export function createSessionService(
       peerChat.close();
       await externalSignals?.close().catch(() => undefined);
       await handle?.close().catch(() => undefined);
+      await closeLedger?.();
       await host.shutdown().catch(() => undefined);
       throw error;
     }
@@ -3147,6 +3161,7 @@ export function createSessionService(
       await session.learning?.pendingFlush.catch(() => undefined);
       await session.learning?.pendingWorldChanges.catch(() => undefined);
     } finally {
+      await session.worldLedger.close();
       await session.host.shutdown().catch(() => undefined);
     }
   };
@@ -4306,10 +4321,12 @@ export function createSessionService(
           const parentId = (activeWorkspace ?? previousWorkspace)?.parentWorkspaceId;
           const parentProject = activeWorkspace?.horizon === "project" ? activeWorkspace
             : parentId ? await session.workspaceStore.get(sid, parentId).catch(() => null) : null;
+          const offlineBoundary = latestOfflineBoundary(offlineIntervals);
+          if (runId === undefined) await session.worldLedger.sampleExternalSelf(offlineBoundary);
           const run = {
             at: now, workspace: activeWorkspace ?? null, previousWorkspace, parentProject,
             hasToolCalls: hadTools, offlineIntervals,
-            ...await session.worldLedger.refresh(latestOfflineBoundary(offlineIntervals)),
+            ...await session.worldLedger.refresh(offlineBoundary),
           };
           session.goalProgress.recordRun(run);
           await session.flushVisitedSectors();
