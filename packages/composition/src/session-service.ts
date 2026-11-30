@@ -158,6 +158,7 @@ import type { ToolPackageInput } from "@ludens/core/tool-packages";
 import {
   createSessionRuntime,
   type SessionObserver,
+  type SessionObserverEvent,
   type SessionRuntimeHandle,
   type StandingOrderExecutionRequest,
   type StandingOrderExecutionResult,
@@ -656,7 +657,11 @@ interface LiveSession {
   readonly flushVisitedSectors: (options?: { readonly force?: boolean }) => Promise<void>;
   readonly worldLedger: ReturnType<typeof createSessionWorldLedger>;
   readonly workspaceStore: WorkingContextStore;
-  readonly offlineIntervals: { current: readonly OfflineTimeInterval[] };
+  readonly offlineIntervals: {
+    current: readonly OfflineTimeInterval[];
+    reconnectedObservationAt?: number;
+  };
+  readonly baselineBoundary: number;
   readonly toolActivity: { seenInRun: boolean };
 }
 
@@ -1230,6 +1235,42 @@ function latestOfflineBoundary(
     }
   }
   return undefined;
+}
+
+interface ObservationIngestion {
+  readonly result: WorldIngestionResult;
+  readonly batch: WorldObservationBatch;
+}
+
+function readObservationIngestion(event: SessionObserverEvent) {
+  return event.kind === "observation_ingested"
+    ? event.payload as ObservationIngestion
+    : undefined;
+}
+
+function earliestAcceptedAssertionAt(
+  ingestion: ObservationIngestion | undefined,
+  from: number,
+  fallback?: number
+): number | undefined {
+  let earliest: number | undefined;
+  let accepted = false;
+  ingestion?.batch.observations.forEach((observation, index) => {
+    if (
+      observation.kind !== "assertion" ||
+      ingestion.result.results[index]?.status !== "accepted"
+    ) return;
+    const value = observation.value;
+    if (
+      value.type === "json" &&
+      isRecord(value.value) &&
+      (value.value.stale === true || value.value.fromPriorSession === true)
+    ) return;
+    accepted = true;
+    const at = observation.observedAt ?? observation.assertedAt ?? observation.recordedAt;
+    if (at >= from) earliest = Math.min(earliest ?? at, at);
+  });
+  return earliest ?? (accepted ? fallback : undefined);
 }
 
 function sessionFactSignal(input: {
@@ -1869,7 +1910,9 @@ export function createSessionService(
       const secret = (await options.profiles.getSecret(record.profileId)) ?? {};
       const baseModel = await options.modelFor(profile, secret.apiKey);
       const agendaStore = agendaStoreFor({ dataDir: options.dataDir, sessionKey: record.sessionKey });
-      const offlineIntervalsRef = { current: record.offlineIntervals };
+      const offlineIntervalsRef: LiveSession["offlineIntervals"] = {
+        current: record.offlineIntervals,
+      };
       const pausedIntervalsRef = { current: record.pausedIntervals };
       const affectEnabled = spec.affect?.enabled === true;
       const affectController = affectEnabled ? new AffectSessionController({
@@ -2192,6 +2235,7 @@ export function createSessionService(
       const toolActivity = { seenInRun: false };
       let reflexEngine: ReflexEngine | undefined;
       const profiles = buildModels(profile);
+      const preSubscribeAt = clock();
       handle = await createSessionRuntime({
         module: moduleEntry.module,
         manifest: {
@@ -2846,24 +2890,22 @@ export function createSessionService(
         }
       });
       handle.observer.subscribe((event) => {
-        if (event.kind === "observation_ingested") {
-          const payload = event.payload as {
-            readonly result?: WorldIngestionResult;
-            readonly batch?: WorldObservationBatch;
-          } | undefined;
-          if (payload?.batch && payload.result) {
-            void worldLedger.observe(payload.batch, payload.result, latestOfflineBoundary(offlineIntervalsRef.current));
+        const ingestion = readObservationIngestion(event);
+        if (ingestion !== undefined) {
+          const { batch: { observations }, result: { revision, results } } = ingestion;
+          void worldLedger.observe(ingestion.batch, ingestion.result, latestOfflineBoundary(offlineIntervalsRef.current));
+          const open = offlineIntervalsRef.current.find(interval => interval.to === undefined);
+          if (open !== undefined && host.readHealth().state === "ready") {
+            const at = earliestAcceptedAssertionAt(ingestion, open.from, event.at);
+            if (at !== undefined) {
+              offlineIntervalsRef.reconnectedObservationAt = Math.min(
+                offlineIntervalsRef.reconnectedObservationAt ?? at, at
+              );
+            }
           }
-          if (
-            (payload?.result?.results ?? []).some(
-              (entry) => entry.status === "accepted"
-            )
-          ) {
+          if (results.some((entry) => entry.status === "accepted")) {
             learning.observationCount += 1;
           }
-          const revision = payload?.result?.revision;
-          const results = payload?.result?.results ?? [];
-          const observations = payload?.batch?.observations ?? [];
           for (
             let index = 0;
             index < observations.length;
@@ -2922,7 +2964,7 @@ export function createSessionService(
                   value: observation.value,
                   ...(completion === undefined ? {} : { executionId: completion.executionId }),
                   ...(skillRef === undefined ? {} : { skillRef }),
-                  ...(revision === undefined ? {} : { revision }),
+                  revision,
                 },
               });
             }).catch(reportLearningError);
@@ -3003,6 +3045,18 @@ export function createSessionService(
           onError: (error) => options.onLearningError?.(record.sessionKey, error),
         });
       }
+      // Subscription can ingest its baseline before the live observer is installed.
+      const offlineFloor =
+        record.offlineIntervals.find((interval) => interval.to === undefined)?.from ??
+        record.lastObservedAt ??
+        record.updatedAt;
+      const baselineBoundary = handle.observer.history().reduce(
+        (boundary, event) => {
+          const at = earliestAcceptedAssertionAt(readObservationIngestion(event), offlineFloor);
+          return Math.min(boundary, at ?? boundary);
+        },
+        preSubscribeAt
+      );
       return {
         handle,
         host,
@@ -3026,6 +3080,7 @@ export function createSessionService(
         pausedIntervals: pausedIntervalsRef,
         workspaceStore,
         offlineIntervals: offlineIntervalsRef,
+        baselineBoundary,
         toolActivity,
         ...(reflexStore === undefined ? {} : { reflexStore }),
         ...(reflexEngine === undefined ? {} : { reflexEngine }),
@@ -3040,6 +3095,29 @@ export function createSessionService(
       await host.shutdown().catch(() => undefined);
       throw error;
     }
+  };
+
+  const reconcileOfflineIntervals = (
+    session: LiveSession,
+    intervals: readonly OfflineTimeInterval[]
+  ) => {
+    session.offlineIntervals.current = intervals;
+    session.offlineIntervals.reconnectedObservationAt = undefined;
+    return session.worldLedger.refresh(latestOfflineBoundary(intervals));
+  };
+
+  const closeAssembledOffline = async (
+    session: LiveSession,
+    record: SessionStateRecord
+  ) => {
+    const fallbackFrom = record.lastObservedAt ?? record.updatedAt;
+    const closed = closeOrAppendOfflineInterval(
+      record.offlineIntervals,
+      fallbackFrom,
+      Math.max(fallbackFrom, session.baselineBoundary)
+    );
+    await reconcileOfflineIntervals(session, closed.intervals);
+    return closed;
   };
 
   const suspendRuntime = (session: LiveSession): Promise<void> =>
@@ -3405,13 +3483,8 @@ export function createSessionService(
       );
       let offlineIntervals = starting.offlineIntervals;
       if (hasOpenOffline) {
-        const closedResult = closeOrAppendOfflineInterval(
-          starting.offlineIntervals,
-          starting.lastObservedAt ?? starting.updatedAt,
-          now
-        );
+        const closedResult = await closeAssembledOffline(session, record);
         offlineIntervals = closedResult.intervals;
-        session.offlineIntervals.current = offlineIntervals;
         session.signals.push(
           sessionFactSignal({
             sessionKey,
@@ -3515,6 +3588,7 @@ export function createSessionService(
         await restoreRuntime(session);
       }
       session.offlineIntervals.current = offlineIntervals;
+      session.offlineIntervals.reconnectedObservationAt = undefined;
       session.peerChat.resume();
       session.externalSignals?.resume();
       const pausedIntervals = intervalEnd(record.pausedIntervals, now);
@@ -3686,7 +3760,8 @@ export function createSessionService(
       const recovering = await save(record, { phase: "recovering" });
       let session: LiveSession;
       try {
-        session = await assembleRuntime(recovering, persisted);
+        // Assembly uses the observation point from before the recovery transition.
+        session = await assembleRuntime(record, persisted);
       } catch (error) {
         const failed = await recordFailure(recovering, error);
         throw new SessionServiceError(
@@ -3697,12 +3772,7 @@ export function createSessionService(
       live.set(sessionKey, session);
       const now = clock();
       const { intervals: offlineIntervals, closed: offline } =
-        closeOrAppendOfflineInterval(
-          record.offlineIntervals,
-          record.lastObservedAt ?? record.updatedAt,
-          now
-        );
-      session.offlineIntervals.current = offlineIntervals;
+        await closeAssembledOffline(session, record);
       session.signals.push(
         sessionFactSignal({
           sessionKey,
@@ -3745,18 +3815,30 @@ export function createSessionService(
         );
       }
       let current = record;
-      const hasOpenOffline = current.offlineIntervals.some(
+      const open = current.offlineIntervals.find(
         (interval) => interval.to === undefined
       );
-      if (!hasOpenOffline) {
+      const openFrom = open?.from ?? current.lastObservedAt ?? current.updatedAt;
+      if (current.phase === "running") {
+        session.offlineIntervals.reconnectedObservationAt = undefined;
+      }
+      if (open === undefined) {
         current = await saveChange(current, {
           phase: "degraded",
           offlineIntervals: [
             ...current.offlineIntervals,
-            { from: current.lastObservedAt ?? current.updatedAt },
+            { from: openFrom },
           ],
         });
       }
+      let earliestReconnectVerifiedAt: number | undefined;
+      const unsubscribe = session.handle.observer.subscribe(event => {
+        const at = earliestAcceptedAssertionAt(readObservationIngestion(event), openFrom);
+        if (at !== undefined) {
+          earliestReconnectVerifiedAt = Math.min(earliestReconnectVerifiedAt ?? at, at);
+        }
+      });
+      const reconnectStartedAt = clock();
       try {
         await session.host.reconnect();
       } catch (error) {
@@ -3765,6 +3847,8 @@ export function createSessionService(
           lastError: errorText(error),
         });
         throw error;
+      } finally {
+        unsubscribe();
       }
       const health = session.host.readHealth();
       if (health.state !== "ready") {
@@ -3775,9 +3859,16 @@ export function createSessionService(
         throw new SessionServiceError("activation_failed", message);
       }
       const now = clock();
-      const offlineIntervals = intervalEnd(current.offlineIntervals, now);
+      const reconnectedAt = Math.min(
+        reconnectStartedAt,
+        earliestReconnectVerifiedAt ?? reconnectStartedAt
+      );
+      const offlineIntervals = intervalEnd(
+        current.offlineIntervals,
+        Math.max(openFrom, reconnectedAt)
+      );
       const closed = offlineIntervals[offlineIntervals.length - 1];
-      session.offlineIntervals.current = offlineIntervals;
+      await reconcileOfflineIntervals(session, offlineIntervals);
       session.signals.push(
         sessionFactSignal({
           sessionKey,
@@ -3873,12 +3964,7 @@ export function createSessionService(
       live.set(sessionKey, session);
       const now = clock();
       const { intervals: nextOffline, closed: closedInterval } =
-        closeOrAppendOfflineInterval(
-          record.offlineIntervals,
-          record.lastObservedAt ?? record.updatedAt,
-          now
-        );
-      session.offlineIntervals.current = nextOffline;
+        await closeAssembledOffline(session, record);
       session.signals.push(
         sessionFactSignal({
           sessionKey,
@@ -3926,6 +4012,7 @@ export function createSessionService(
           record.phase === "running" &&
           (health.state === "disconnected" || health.state === "failed")
         ) {
+          session.offlineIntervals.reconnectedObservationAt = undefined;
           const hasOpenOffline = record.offlineIntervals.some(
             (interval) => interval.to === undefined
           );
@@ -3943,8 +4030,11 @@ export function createSessionService(
           });
         }
         if (record.phase === "degraded" && health.state === "ready") {
-          const offlineIntervals = intervalEnd(record.offlineIntervals, now);
-          session.offlineIntervals.current = offlineIntervals;
+          const offlineIntervals = intervalEnd(
+            record.offlineIntervals,
+            Math.min(now, session.offlineIntervals.reconnectedObservationAt ?? now)
+          );
+          await reconcileOfflineIntervals(session, offlineIntervals);
           session.signals.push(
             sessionFactSignal({
               sessionKey,
