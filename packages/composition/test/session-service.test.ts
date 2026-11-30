@@ -41,6 +41,7 @@ import {
   type SessionStateRecord,
   type SessionStateStore,
 } from "@ludens/composition/session-state";
+import type { SessionObserver } from "@ludens/composition/session-runtime";
 import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts";
 import { createWorldModelProvider, type WorldAssertionObservation, type WorldObservationBatch } from "@ludens/cognitive-resources/world";
 import { createInMemoryWorldStore } from "@ludens/cognitive-resources/world/in-memory";
@@ -517,6 +518,212 @@ function offlineProbeFact(
 }
 
 describe("SessionService", () => {
+  it("keeps one-shot baseline facts fresh across offline recovery", async (t) => {
+    const cases = [
+      { method: "start", baselineAt: 4_100, offlineTo: 4_000 },
+      { method: "start", baselineAt: 3_900, offlineTo: 3_900 },
+      { method: "restore", baselineAt: 3_900, offlineTo: 3_900 },
+      { method: "restore", baselineAt: 3_900, offlineTo: 3_900, implicitGap: true },
+      { method: "restartFromError", baselineAt: 3_900, offlineTo: 3_900 },
+      { method: "reconnect", baselineAt: 3_900, offlineTo: 3_900 },
+      { method: "checkHealth", baselineAt: 4_100, offlineTo: 4_100 },
+    ] as const;
+    for (const testCase of cases) {
+      const { method, baselineAt, offlineTo } = testCase;
+      const implicitGap = "implicitGap" in testCase;
+      await t.test(`${method} with baseline at ${baselineAt}${implicitGap ? " after a process restart" : ""}`, async (t) => {
+        const rebuild = method === "start" || method === "restore" || method === "restartFromError";
+        const world = { worldId: "world-1", generation: "gen-1", adapterId: "gridworld" };
+        const subject = { kind: "object", objectId: "observer", worldId: world.worldId } as const;
+        let health: "ready" | "disconnected" = "ready";
+        let listener: ((batch: WorldObservationBatch) => void) | undefined;
+        let reconnected: Promise<void> | undefined;
+        const requests: string[] = [];
+        const model = alternatingWorldStatusModel({ calls: 0 });
+        const fx = await fixture({
+          modelFor: () => ({ ...model, generate(request) {
+            requests.push(request.messages.flatMap(message =>
+              message.content?.split("\n").filter(line => /^- (dimension|position):/.test(line)) ?? []
+            ).join("\n"));
+            return model.generate(request);
+          } }),
+          async hostFactory({ module, host }) {
+            const adapter = await module.createHost(host as AdapterHostInput);
+            const read = adapter.readEnvironmentIdentity.bind(adapter);
+            t.mock.method(adapter, "readEnvironmentIdentity", async () => ({
+              ...await read(),
+              stateSnapshot: { selfSubject: { kind: "object", id: subject.objectId },
+                fields: { dimension: "environment.dimension", position: "position" } },
+            }));
+            adapter.readHealth = () => ({ state: health, since: fx.now.value });
+            adapter.subscribeObservations = emit => {
+              listener = emit;
+              if (rebuild && fx.now.value === 4_000) {
+                emitBaseline(emit);
+                fx.now.value = 4_500;
+              }
+              return () => { listener = undefined; };
+            };
+            adapter.reconnect = async () => {
+              assert.ok(listener);
+              emitBaseline(listener);
+              await reconnected;
+              health = "ready";
+              fx.now.value = 4_500;
+            };
+            return adapter;
+          },
+        });
+        t.after(() => fx.cleanup());
+
+        function emitBaseline(emit: (batch: WorldObservationBatch) => void) {
+          const observed = { kind: "assertion", world, subject, origin: "observed", evidenceRefs: [],
+            source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: 4_100 }, recordedAt: 4_100 } as const;
+          const observations: WorldAssertionObservation[] = [
+            { ...observed,
+              observationId: "recovery-dimension", property: { namespace: "fixture", name: "environment.dimension" },
+              observedAt: baselineAt, value: { type: "string", value: "baseline-space" } },
+            { kind: "assertion", world, subject, origin: "reported", evidenceRefs: [],
+              observationId: "recovery-position", property: { namespace: "fixture", name: "position" },
+              source: { kind: "adapter_report", sourceId: "gridworld", recordedAt: 4_150 },
+              assertedAt: 4_150, recordedAt: 4_150, value: { type: "string", value: "(12,34,56)" } },
+            { ...observed,
+              observationId: "resynced-history", property: { namespace: "fixture", name: "historical" },
+              observedAt: 1_200, value: { type: "string", value: "an earlier observation" } },
+            { ...observed,
+              observationId: "resynced-prior-session", property: { namespace: "fixture", name: "prior-session" },
+              observedAt: 3_500, value: { type: "json", schemaId: "fixture", value: { fromPriorSession: true } } },
+            { ...observed,
+              observationId: "resynced-stale", property: { namespace: "fixture", name: "old-reading" },
+              observedAt: 3_600, value: { type: "json", schemaId: "fixture", value: { stale: true } } },
+          ];
+          emit({ world, observations });
+        }
+
+        function nextIngestion(observer: SessionObserver) {
+          return new Promise<void>((resolve) => {
+            const stop = observer.subscribe(event => {
+              if (event.kind === "observation_ingested") {
+                stop();
+                resolve();
+              }
+            });
+          });
+        }
+
+        await createAndStart(fx);
+        await ingestOfflineProbe(fx, 1_500);
+        fx.now.value = 2_000;
+        await fx.service.checkHealth("session-1");
+        if (!implicitGap) {
+          fx.now.value = 3_000;
+          health = "disconnected";
+          const degraded = await fx.service.checkHealth("session-1");
+          assert.deepEqual(degraded.offlineIntervals, [{ from: 2_000 }]);
+        }
+        if (method === "start") await fx.service.stop("session-1");
+        if (method === "restore") {
+          await fx.service.close();
+          fx.service = fx.newService();
+        }
+        fx.now.value = 4_000;
+        if (method !== "reconnect") health = "ready";
+        if (!rebuild) {
+          const port = await fx.service.driverPort("session-1");
+          assert.ok(port);
+          reconnected = nextIngestion(port.observer);
+          if (method === "checkHealth") {
+            assert.ok(listener);
+            emitBaseline(listener);
+            await reconnected;
+            fx.now.value = 4_500;
+          }
+        }
+
+        const running = await fx.service[method]("session-1");
+        assert.equal(running.phase, "running");
+        assert.equal(running.updatedAt, 4_500);
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        await port.runtime.run({ trigger: { type: "user_input", content: "read recovery facts" } });
+        assert.match(requests[0] ?? "", /dimension: baseline-space/);
+        assert.match(requests[0] ?? "", /position: \(12, ?34, ?56\)/);
+        const [facts] = await worldStatusFacts(fx);
+        assert.equal(offlineProbeFact(facts ?? [])?.status, "stale");
+        assert.deepEqual(running.offlineIntervals, [{ from: 2_000, to: offlineTo }]);
+        if (method === "checkHealth") {
+          health = "disconnected";
+          fx.now.value = 5_000;
+          await fx.service.checkHealth("session-1");
+          health = "ready";
+          fx.now.value = 5_250;
+          const resynced = nextIngestion(port.observer);
+          assert.ok(listener);
+          listener({ world, observations: [
+            { kind: "assertion", world, subject, origin: "observed", evidenceRefs: [],
+              observationId: "remembered-only", property: { namespace: "fixture", name: "remembered-only" },
+              source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: 5_250 },
+              observedAt: 3_500, recordedAt: 5_250,
+              value: { type: "json", schemaId: "fixture", value: { fromPriorSession: true } } },
+          ] });
+          await resynced;
+          fx.now.value = 5_500;
+          const next = await fx.service.checkHealth("session-1");
+          assert.deepEqual(next.offlineIntervals, [
+            { from: 2_000, to: 4_100 },
+            { from: 4_500, to: 5_500 },
+          ]);
+        }
+      });
+    }
+  });
+
+  it("preserves offline intervals when recovery fails during subscription", async (t) => {
+    for (const method of ["restore", "restartFromError"] as const) {
+      await t.test(method, async (t) => {
+        let failSubscription = false;
+        const fx = await fixture({
+          async hostFactory({ module, host }) {
+            const adapter = await module.createHost(host as AdapterHostInput);
+            if (failSubscription) {
+              adapter.subscribeObservations = () => {
+                fx.now.value = 4_500;
+                throw new Error("recovery subscription failed");
+              };
+            }
+            return adapter;
+          },
+        });
+        t.after(() => fx.cleanup());
+        await createAndStart(fx);
+        const host = fx.hosts[0]!;
+        fx.now.value = 2_000;
+        await fx.service.checkHealth("session-1");
+        await host.shutdown();
+        fx.now.value = 3_000;
+        const degraded = await fx.service.checkHealth("session-1");
+        assert.deepEqual(degraded.offlineIntervals, [{ from: 2_000 }]);
+        if (method === "restore") {
+          await fx.service.close();
+          fx.service = fx.newService();
+        }
+
+        failSubscription = true;
+        fx.now.value = 4_000;
+        await assert.rejects(() => fx.service[method]("session-1"), /recovery subscription failed/);
+        const failed = await fx.service.get("session-1");
+        assert.equal(failed?.phase, "failed");
+        assert.match(failed.lastError ?? "", /recovery subscription failed/);
+        assert.deepEqual(failed.offlineIntervals, [{ from: 2_000 }]);
+        if (method === "restartFromError") {
+          assert.equal(failed.lastObservedAt, degraded.lastObservedAt);
+        }
+        assert.equal(await fx.service.driverPort("session-1"), null);
+        assert.deepEqual(fx.service.drainSignals("session-1"), []);
+      });
+    }
+  });
+
   it("reads a bounded world ledger beyond entity noise with fresh, remembered, and carried provenance", async (t) => {
     const fx = await fixture();
     t.after(() => fx.cleanup());
