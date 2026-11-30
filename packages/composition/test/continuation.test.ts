@@ -145,7 +145,7 @@ describe("continuation queue and skill__queue_next", () => {
     assert.equal(result.status, "completed");
     assert.equal(result.externalExecutionId, undefined);
     assert.equal(result.metadata?.dispatchedImmediately, true);
-    assert.equal(result.metadata?.yieldTurn, undefined);
+    assert.equal(result.metadata?.yieldTurn, true);
     assert.match(result.content, /queued_ses_1_next_1/);
     assert.match(
       result.content,
@@ -167,6 +167,7 @@ describe("continuation queue and skill__queue_next", () => {
       { ...TOOL_CTX, turnId: "turn_2" }
     );
     assert.equal(nextTurn.status, "completed");
+    assert.equal(nextTurn.metadata?.yieldTurn, true);
     assert.equal(dispatched.length, 2);
   });
 });
