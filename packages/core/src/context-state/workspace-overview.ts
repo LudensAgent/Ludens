@@ -1122,7 +1122,8 @@ function workingContextLines(
   }
   if (workspace.lifecycle === "open" && (effectiveGoalKind === "exploration" || effectiveGoalKind === "gathering")) {
     const route = stageFacts?.stageRouteFacts;
-    if (effectiveGoalKind === "exploration" && route && route.cumulativePathM >= 32) {
+    const explorationEffortTrigger = (stageRuns ?? 0) >= 3 || (stageOnlineMs ?? 0) >= 120_000 || moveTrigger;
+    if (effectiveGoalKind === "exploration" && route && (route.cumulativePathM >= 32 || explorationEffortTrigger)) {
       focus(formatExplorationRouteFact(route));
     } else if (effectiveGoalKind === "gathering" && execs >= 1 && moveMs >= 10_000) {
       const moveSpan = moveMs >= 60_000 ? `~${Math.round(moveMs / 60_000)}m` : `~${Math.round(moveMs / 1_000)}s`;
@@ -1528,19 +1529,29 @@ function formatExplorationRouteFact(route: WorkspaceRouteLedgerFacts): string {
     const revisits = route.revisitedSectors >= 2 ? `; ${route.revisitedSectors} coarse 16m sectors revisited` : "";
     return `Exploration route fact: ~${path}m cumulative travel vs ~${net}m net from stage start, max reach ~${radius}m${pos}${revisits}.`;
   }
-  const revisits = route.revisitedSectors >= 2 ? "; revisiting surveyed ground" : "";
+  const revisits = route.revisitedSectors >= 2
+    ? `; revisiting surveyed ground (${route.revisitedSectors} sectors re-entered)`
+    : "";
   const unvisitedPath = Math.round(route.unvisitedPathM ?? (route.unvisitedSectors > 0 ? route.cumulativePathM : 0));
   const knownCommute = Math.round(route.knownCommuteM ?? Math.max(0, route.cumulativePathM - unvisitedPath));
+  const priorCount = route.priorVisitedSectors ?? 0;
   if (route.unvisitedSectors === 0 || unvisitedPath <= 0) {
+    const priorNote = priorCount > 0
+      ? ` across ${priorCount} previously visited 16m ${priorCount === 1 ? "sector" : "sectors"}`
+      : " within previously explored area";
     const furthestPart = furthest ? `, furthest ${furthest}` : "";
-    return `Exploration route fact: 0m in unvisited area (~${knownCommute || path}m travelled within previously explored area${furthestPart})${revisits}.`;
+    return `Exploration route fact: 0m in unvisited area (~${knownCommute || path}m travelled${priorNote}, ~${net}m net from stage start${furthestPart})${revisits}.`;
   }
   const span = Math.round(route.unvisitedSpanM ?? route.maxFrontierRadiusM);
   const frontierCoords = route.furthestUnvisitedPosition ?? route.furthestPosition;
   const pos = frontierCoords ? ` @(${frontierCoords.map(Math.round).join(",")})` : "";
+  const newSectorLabel = `${route.unvisitedSectors} new 16m ${route.unvisitedSectors === 1 ? "sector" : "sectors"}`;
+  const knownLabel = priorCount > 0
+    ? `known/revisited area (${priorCount} prior ${priorCount === 1 ? "sector" : "sectors"})`
+    : "re-treaded ground";
   const detail = knownCommute >= 8
-    ? `~${unvisitedPath}m in unvisited area after ~${knownCommute}m across previously explored area; ~${net}m from stage start`
-    : `~${unvisitedPath}m in unvisited area, ~${net}m net from stage start`;
+    ? `~${unvisitedPath}m in ${newSectorLabel}, ~${knownCommute}m in ${knownLabel}; ~${net}m net from stage start`
+    : `~${unvisitedPath}m in ${newSectorLabel}, ~${net}m net from stage start`;
   return `Exploration route fact: ~${span}m net new-territory span${pos} (${detail})${revisits}.`;
 }
 

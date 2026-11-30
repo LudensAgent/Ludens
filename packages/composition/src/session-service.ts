@@ -141,6 +141,7 @@ import {
 import {
   createGoalProgressTracker,
   extractObservedExecutionActions,
+  parseExplorationLedgerFile,
   type GoalProgressTracker,
   type OfflineTimeInterval,
   type VerifiedContainer,
@@ -652,7 +653,7 @@ interface LiveSession {
   readonly affectController?: AffectSessionController;
   readonly pausedIntervals: { current: readonly OfflineTimeInterval[] };
   readonly goalProgress: GoalProgressTracker;
-  readonly flushVisitedSectors: () => Promise<void>;
+  readonly flushVisitedSectors: (options?: { readonly force?: boolean }) => Promise<void>;
   readonly worldLedger: ReturnType<typeof createSessionWorldLedger>;
   readonly workspaceStore: WorkingContextStore;
   readonly offlineIntervals: { current: readonly OfflineTimeInterval[] };
@@ -663,27 +664,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-async function loadVisitedSectors(
-  sessionDir: string
-): Promise<Record<string, readonly string[]> | undefined> {
-  let raw: unknown;
+async function loadExplorationLedger(sessionDir: string) {
   try {
-    raw = await readJsonFile(join(sessionDir, "visited-sectors.json"));
+    return parseExplorationLedgerFile(await readJsonFile(join(sessionDir, "visited-sectors.json")));
   } catch {
     return undefined;
   }
-  if (!isRecord(raw) || !isRecord(raw.spaces)) {
-    return undefined;
-  }
-  const result: Record<string, readonly string[]> = {};
-  for (const [space, entries] of Object.entries(raw.spaces)) {
-    if (!Array.isArray(entries)) continue;
-    const valid = entries.filter((item): item is string => typeof item === "string");
-    if (valid.length > 0) {
-      result[space] = valid;
-    }
-  }
-  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 const STORAGE_FACT_CACHE_MS = 5_000;
@@ -2170,24 +2156,21 @@ export function createSessionService(
           : { generateId: options.generateId }),
       });
       const sessionDir = join(options.dataDir, "sessions", record.sessionKey);
-      const initialVisitedSectors = await loadVisitedSectors(sessionDir);
+      const initialExplorationLedger = await loadExplorationLedger(sessionDir);
       const goalProgress = createGoalProgressTracker({
         sessionKey: record.sessionKey,
-        ...(initialVisitedSectors === undefined ? {} : { initialVisitedSectors }),
+        ...initialExplorationLedger,
       });
       const visitedWriteQueue = createSerialQueue();
-      const flushVisitedSectors = (): Promise<void> =>
+      const flushVisitedSectors = (flushOpts?: { readonly force?: boolean }): Promise<void> =>
         visitedWriteQueue.serialize(async () => {
-          if (!goalProgress.consumeVisitedDirty()) {
+          const now = clock();
+          if (!goalProgress.consumeVisitedDirty({ force: flushOpts?.force === true, now })) {
             return;
           }
           await writeJsonAtomic(
             join(sessionDir, "visited-sectors.json"),
-            {
-              formatVersion: 1,
-              updatedAt: clock(),
-              spaces: goalProgress.exportVisitedSectors(),
-            },
+            goalProgress.exportExplorationLedger(now),
             { compact: true }
           );
         }).catch(() => undefined);
@@ -2702,7 +2685,7 @@ export function createSessionService(
         for (const action of actions) goalProgress.recordAction(action);
         goalProgress.recordExecution({ actions, status, startedAt: material.report.startedAt,
           endedAt: material.report.endedAt ?? now, offlineIntervals: offline });
-        await flushVisitedSectors();
+        void flushVisitedSectors();
         await learning.hub.observe(record.sessionKey, {
           source: "execution",
           at: clock(),
@@ -3157,7 +3140,7 @@ export function createSessionService(
       await session.learning?.triage?.dispose();
       await session.handle.close(closeOptions);
       await session.affectController?.flush();
-      await session.flushVisitedSectors();
+      await session.flushVisitedSectors({ force: true });
       await session.learning?.pendingFlush.catch(() => undefined);
       await session.learning?.pendingWorldChanges.catch(() => undefined);
     } finally {

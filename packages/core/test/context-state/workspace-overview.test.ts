@@ -1381,18 +1381,29 @@ test("stage routes and rates respect measurement thresholds, missing stock, and 
     });
     assert.equal(view.activeFocus.split("\n").find(line => line.startsWith("Gathering commute fact:")), expected, label);
   }
-  for (const [label, routeFacts, expected] of [
-    ["below threshold", { cumulativePathM: 31.9, maxFrontierRadiusM: 20, netDisplacementM: 8, revisitedSectors: 1 }, undefined],
-    ["omitted sector ledger", { cumulativePathM: 32, maxFrontierRadiusM: 10, netDisplacementM: 8, revisitedSectors: 1 },
+  for (const [label, extraFacts, routeFacts, expected] of [
+    ["below threshold without effort", {}, { cumulativePathM: 31.9, maxFrontierRadiusM: 20, netDisplacementM: 8, revisitedSectors: 1 }, undefined],
+    ["sub-32m shown once stage has >=3 runs", { stageRuns: 3, stageOnlineMs: 45_000 },
+      { cumulativePathM: 12, maxFrontierRadiusM: 8, netDisplacementM: 4, furthestPosition: [15, 60, -92] as const, revisitedSectors: 2, unvisitedSectors: 0, priorVisitedSectors: 2, knownCommuteM: 12, unvisitedPathM: 0, unvisitedSpanM: 0 },
+      "Exploration route fact: 0m in unvisited area (~12m travelled across 2 previously visited 16m sectors, ~4m net from stage start, furthest @(15,60,-92)); revisiting surveyed ground (2 sectors re-entered)."],
+    ["sub-32m shown once stage online >=2m with 0m walked", { stageRuns: 1, stageOnlineMs: 120_000 },
+      { cumulativePathM: 0, maxFrontierRadiusM: 0, netDisplacementM: 0, furthestPosition: [16, 64, -32] as const, revisitedSectors: 0, unvisitedSectors: 0, priorVisitedSectors: 1, knownCommuteM: 0, unvisitedPathM: 0, unvisitedSpanM: 0 },
+      "Exploration route fact: 0m in unvisited area (~0m travelled across 1 previously visited 16m sector, ~0m net from stage start, furthest @(16,64,-32))."],
+    ["omitted sector ledger", {}, { cumulativePathM: 32, maxFrontierRadiusM: 10, netDisplacementM: 8, revisitedSectors: 1 },
       "Exploration route fact: ~32m cumulative travel vs ~8m net from stage start, max reach ~10m."],
-    ["purely unvisited territory", { cumulativePathM: 48, maxFrontierRadiusM: 48, netDisplacementM: 48, furthestPosition: [48, 0, 0] as const, revisitedSectors: 0, unvisitedSectors: 4, priorVisitedSectors: 0, knownCommuteM: 0, unvisitedPathM: 48, unvisitedSpanM: 48, furthestUnvisitedPosition: [48, 0, 0] as const },
-      "Exploration route fact: ~48m net new-territory span @(48,0,0) (~48m in unvisited area, ~48m net from stage start)."],
-    ["unvisited advance after known trunk commute", { cumulativePathM: 147, maxFrontierRadiusM: 140, netDisplacementM: 140, furthestPosition: [36, 46, -186] as const, revisitedSectors: 0, unvisitedSectors: 2, priorVisitedSectors: 4, knownCommuteM: 94, unvisitedPathM: 53, unvisitedSpanM: 48, furthestUnvisitedPosition: [36, 46, -186] as const },
-      "Exploration route fact: ~48m net new-territory span @(36,46,-186) (~53m in unvisited area after ~94m across previously explored area; ~140m from stage start)."],
-    ["zero unvisited territory on repeated route", { cumulativePathM: 286, maxFrontierRadiusM: 168, netDisplacementM: 51, furthestPosition: [36, 51, -199] as const, revisitedSectors: 2, unvisitedSectors: 0, priorVisitedSectors: 12, knownCommuteM: 286, unvisitedPathM: 0, unvisitedSpanM: 0 },
-      "Exploration route fact: 0m in unvisited area (~286m travelled within previously explored area, furthest @(36,51,-199)); revisiting surveyed ground."],
+    ["purely unvisited territory", {}, { cumulativePathM: 48, maxFrontierRadiusM: 48, netDisplacementM: 48, furthestPosition: [48, 0, 0] as const, revisitedSectors: 0, unvisitedSectors: 4, priorVisitedSectors: 0, knownCommuteM: 0, unvisitedPathM: 48, unvisitedSpanM: 48, furthestUnvisitedPosition: [48, 0, 0] as const },
+      "Exploration route fact: ~48m net new-territory span @(48,0,0) (~48m in 4 new 16m sectors, ~48m net from stage start)."],
+    ["unvisited advance after known trunk commute", {}, { cumulativePathM: 147, maxFrontierRadiusM: 140, netDisplacementM: 140, furthestPosition: [36, 46, -186] as const, revisitedSectors: 0, unvisitedSectors: 2, priorVisitedSectors: 4, knownCommuteM: 94, unvisitedPathM: 53, unvisitedSpanM: 48, furthestUnvisitedPosition: [36, 46, -186] as const },
+      "Exploration route fact: ~48m net new-territory span @(36,46,-186) (~53m in 2 new 16m sectors, ~94m in known/revisited area (4 prior sectors); ~140m net from stage start)."],
+    ["portal circling touching one adjacent new sector", {}, { cumulativePathM: 197, maxFrontierRadiusM: 82, netDisplacementM: 25, furthestPosition: [10, 64, -110] as const, revisitedSectors: 4, unvisitedSectors: 1, priorVisitedSectors: 8, knownCommuteM: 185, unvisitedPathM: 12, unvisitedSpanM: 12, furthestUnvisitedPosition: [47, 60, -80] as const },
+      "Exploration route fact: ~12m net new-territory span @(47,60,-80) (~12m in 1 new 16m sector, ~185m in known/revisited area (8 prior sectors); ~25m net from stage start); revisiting surveyed ground (4 sectors re-entered)."],
+    ["out-and-back pacing in new sectors without prior sectors", {}, { cumulativePathM: 64, maxFrontierRadiusM: 32, netDisplacementM: 0, furthestPosition: [32, 0, 0] as const, revisitedSectors: 2, unvisitedSectors: 3, priorVisitedSectors: 0, knownCommuteM: 32, unvisitedPathM: 32, unvisitedSpanM: 32, furthestUnvisitedPosition: [32, 0, 0] as const },
+      "Exploration route fact: ~32m net new-territory span @(32,0,0) (~32m in 3 new 16m sectors, ~32m in re-treaded ground; ~0m net from stage start); revisiting surveyed ground (2 sectors re-entered)."],
+    ["zero unvisited territory on repeated route", {}, { cumulativePathM: 286, maxFrontierRadiusM: 168, netDisplacementM: 51, furthestPosition: [36, 51, -199] as const, revisitedSectors: 2, unvisitedSectors: 0, priorVisitedSectors: 12, knownCommuteM: 286, unvisitedPathM: 0, unvisitedSpanM: 0 },
+      "Exploration route fact: 0m in unvisited area (~286m travelled across 12 previously visited 16m sectors, ~51m net from stage start, furthest @(36,51,-199)); revisiting surveyed ground (2 sectors re-entered)."],
   ] as const) {
     const view = renderWorkingContextSplit(workspaceOf({ goalKind: "exploration" }), undefined, {
+      ...extraFacts,
       stageRouteFacts: routeFacts,
     });
     assert.equal(view.activeFocus.split("\n").find(line => /(?:route|commute) fact:/.test(line)), expected, label);
