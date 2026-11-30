@@ -1125,6 +1125,7 @@ export function createResourceService(
       }
       if (
         (provider.kind !== "knowledge" &&
+          provider.kind !== "memory" &&
           provider.kind !== "capability" &&
           provider.kind !== "spatial" &&
           provider.kind !== "cognitive") ||

@@ -610,7 +610,10 @@ export async function createDeploymentStores(
             });
             return { provider, owned: true } as const;
           }
-          const provider = await createSqliteMemoryProvider({ filePath });
+          const provider = await createSqliteMemoryProvider({
+            filePath,
+            clock,
+          });
           return { provider, owned: true } as const;
         })();
         memoryProviders.set(key, opening);

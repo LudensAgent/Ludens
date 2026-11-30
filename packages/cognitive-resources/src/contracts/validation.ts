@@ -326,7 +326,7 @@ export function parseEvidenceRef(
 export function parseFreshness(value: unknown, path = "freshness"): Freshness {
   const object = readRecord(value, path);
   if (object.status === "current" || object.status === "recent") {
-    assertKnownKeys(object, ["status", "verifiedAt"], path);
+    assertKnownKeys(object, ["status", "verifiedAt", "validUntil"], path);
     const verifiedAt =
       object.verifiedAt === undefined
         ? undefined
@@ -334,9 +334,17 @@ export function parseFreshness(value: unknown, path = "freshness"): Freshness {
             object.verifiedAt,
             `${path}.verifiedAt`,
           );
+    const validUntil =
+      object.validUntil === undefined
+        ? undefined
+        : readNonNegativeInteger(
+            object.validUntil,
+            `${path}.validUntil`,
+          );
     return deepFreeze({
       status: object.status,
       ...(verifiedAt === undefined ? {} : { verifiedAt }),
+      ...(validUntil === undefined ? {} : { validUntil }),
     });
   }
   if (object.status === "historical") {

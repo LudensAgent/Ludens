@@ -293,6 +293,12 @@ export interface MemoryQuery {
   readonly freshnessStatuses?: readonly Freshness["status"][];
   readonly minConfidence?: number;
   readonly provenanceKinds?: readonly Provenance["kind"][];
+  /**
+   * When false or omitted, active retrieval excludes records superseded by a
+   * newer record in the same scope. Set true to include superseded records for
+   * audit or history inspection.
+   */
+  readonly includeSuperseded?: boolean;
 
   /**
    * Cancellation is carried by MemoryCallContext.signal for store, read and

@@ -295,6 +295,7 @@ export interface ContextPortResult {
 
 export interface MemoryPort {
   search(request: ContextPortSearchRequest): Promise<ContextPortResult>;
+  read?(documentId: string, signal?: AbortSignal): Promise<ContextEntry | null>;
 }
 
 export interface KnowledgePort {

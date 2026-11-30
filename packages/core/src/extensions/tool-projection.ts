@@ -69,6 +69,7 @@ const DOCUMENT_BACKED_ENTRY_SOURCES: ReadonlySet<string> = new Set([
 const INTERNAL_METADATA_KEYS: ReadonlySet<string> = new Set([
   "spatialReadRef",
   "cognitiveReadRef",
+  "memoryReadRef",
   "skillRef",
   "dependencyRefs",
   "lineage",
@@ -718,13 +719,14 @@ function readSkillRefFromRecord(value: unknown): SkillRef | undefined {
 }
 
 function readableRefForEntry(entry: ContextEntry): ResourceRef | undefined {
-  // Explicit read refs from spatial/cognitive adapters take precedence over
-  // `entry.sourceId`, which `ResourceService` namespaces as a document identity
-  // even when the provider sets `sourceId: providerId`.
+  // Explicit read refs from spatial/cognitive/memory adapters take precedence
+  // over `entry.sourceId`, which `ResourceService` namespaces as a document
+  // identity even when the provider sets `sourceId: providerId`.
   if (isRecord(entry.metadata)) {
     const explicit =
       readRefFromRecord(entry.metadata.spatialReadRef) ??
-      readRefFromRecord(entry.metadata.cognitiveReadRef);
+      readRefFromRecord(entry.metadata.cognitiveReadRef) ??
+      readRefFromRecord(entry.metadata.memoryReadRef);
     if (explicit !== undefined) {
       return explicit;
     }
@@ -775,9 +777,35 @@ function projectMetadata(
   return Object.keys(filtered).length === 0 ? undefined : filtered;
 }
 
+function formatRelativeAge(
+  now: number | undefined,
+  occurredAt: number,
+): string | undefined {
+  if (
+    now === undefined ||
+    !Number.isFinite(now) ||
+    !Number.isFinite(occurredAt) ||
+    occurredAt <= 0
+  ) {
+    return undefined;
+  }
+  const deltaMs = Math.max(0, now - occurredAt);
+  if (deltaMs < 60_000) {
+    return `${Math.floor(deltaMs / 1_000)}s ago`;
+  }
+  if (deltaMs < 3_600_000) {
+    return `${Math.floor(deltaMs / 60_000)}m ago`;
+  }
+  if (deltaMs < 172_800_000) {
+    return `${Math.floor(deltaMs / 3_600_000)}h ago`;
+  }
+  return `${Math.floor(deltaMs / 86_400_000)}d ago`;
+}
+
 function projectContextEntry(
   entry: ContextEntry,
   handles: ToolHandleStore,
+  now?: number,
 ): Record<string, unknown> {
   const readableRef = readableRefForEntry(entry);
   const skillRef = isRecord(entry.metadata)
@@ -810,6 +838,10 @@ function projectContextEntry(
   if (skillRef !== undefined && readableRef !== undefined) {
     handles.rememberSkillDocument(skillRef, readableRef);
   }
+  const age =
+    entry.source === "memory"
+      ? formatRelativeAge(now, entry.createdAt)
+      : undefined;
   return {
     type: entry.type,
     source: entry.source,
@@ -819,6 +851,7 @@ function projectContextEntry(
     ...(entry.title === undefined ? {} : { title: entry.title }),
     content: entry.content,
     createdAt: entry.createdAt,
+    ...(age === undefined ? {} : { age }),
     freshness: entry.freshness,
     provenance: entry.provenance,
     ...(entry.expiresAt === undefined ? {} : { expiresAt: entry.expiresAt }),
@@ -866,9 +899,12 @@ function projectDocumentReference(
 export function projectQueryResult(
   result: ResourceQueryResult,
   handles: ToolHandleStore,
+  now?: number,
 ): Record<string, unknown> {
   return {
-    entries: result.entries.map((entry) => projectContextEntry(entry, handles)),
+    entries: result.entries.map((entry) =>
+      projectContextEntry(entry, handles, now),
+    ),
     references: result.references.map((reference) =>
       projectDocumentReference(reference, handles),
     ),
@@ -885,11 +921,12 @@ export function projectQueryResult(
 export function projectReadResult(
   result: ResourceReadResult,
   handles: ToolHandleStore,
+  now?: number,
 ): Record<string, unknown> {
   return {
     ref: handles.projectDocumentRef(result.ref),
     ...(result.ref.version === undefined ? {} : { version: result.ref.version }),
-    entry: projectContextEntry(result.entry, handles),
+    entry: projectContextEntry(result.entry, handles, now),
     references: result.references.map((reference) =>
       projectDocumentReference(reference, handles),
     ),

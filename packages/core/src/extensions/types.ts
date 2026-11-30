@@ -171,6 +171,11 @@ export interface MemoryProvider extends ResourceProviderIdentity<"memory"> {
     request: ResourceSearchRequest,
     call: ResourceCallContext
   ): Promise<ResourceQueryResult>;
+
+  read?(
+    request: ResourceReadRequest,
+    call: ResourceCallContext
+  ): Promise<ResourceReadResult | null>;
 }
 
 export interface KnowledgeProvider

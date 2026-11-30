@@ -9,6 +9,7 @@
 
 import type {
   Confidence,
+  Freshness,
   ResourceScope,
 } from "@ludens/cognitive-resources/contracts";
 import {
@@ -20,6 +21,7 @@ import {
   type MemoryRecordKind,
   type MemoryWriteInput,
 } from "@ludens/cognitive-resources/memory";
+import { decodeMemoryDocumentId } from "@ludens/core/extensions/cognitive-resource-mapping.ts";
 import {
   L5_TOOL_DEFAULT_MAX_RESPONSE_BYTES,
   L5_TOOL_MAX_RESPONSE_BYTES,
@@ -30,6 +32,10 @@ import {
   readResourceRefArgument,
   resolveSessionBinding,
 } from "@ludens/core/extensions/l5-tool-support.ts";
+import {
+  isDocumentHandle,
+  type ToolHandleStore,
+} from "@ludens/core/extensions/tool-projection.ts";
 import { errorMessage } from "@ludens/core/protocol/errors.ts";
 import type {
   RegisteredTool,
@@ -44,13 +50,16 @@ export const MEMORY_TOOL_NAMES = {
 export const DEFAULT_MEMORY_TOOL_MAX_RESPONSE_BYTES =
   L5_TOOL_DEFAULT_MAX_RESPONSE_BYTES;
 export const MAX_MEMORY_TOOL_RESPONSE_BYTES = L5_TOOL_MAX_RESPONSE_BYTES;
+export const DEFAULT_VOLATILE_MEMORY_WINDOW_MS = 30 * 60_000;
 
 const MAX_CATEGORY_CHARS = 64;
 const MAX_CONTENT_CHARS = 1_000;
 const MAX_RELATED_IDS = 8;
 const MAX_ID_CHARS = 128;
 const CONFIDENCE_LEVELS = ["low", "medium", "high", "unknown"] as const;
+const VOLATILITY_LEVELS = ["durable", "volatile"] as const;
 type MemoryConfidenceInput = (typeof CONFIDENCE_LEVELS)[number];
+type MemoryVolatilityInput = (typeof VOLATILITY_LEVELS)[number];
 
 export interface MemoryToolsOptions {
   readonly provider: MemoryProvider;
@@ -62,6 +71,13 @@ export interface MemoryToolsOptions {
    * matching id and rejects an omitted or mismatched binding.
    */
   readonly sessionId?: string;
+  /**
+   * Optional Session handle store shared with `resource__query`, allowing
+   * `supersedes` to accept short `doc_...` memory handles directly.
+   */
+  readonly handles?: Pick<ToolHandleStore, "resolveDocumentRef">;
+  /** Freshness window in ms for `volatility: "volatile"`. Defaults to 30m. */
+  readonly volatileWindowMs?: number;
   readonly clock?: () => number;
   /** Defaults to 32 KiB; never above 128 KiB. */
   readonly maxResponseBytes?: number;
@@ -85,6 +101,13 @@ function isConfidenceInput(value: unknown): value is MemoryConfidenceInput {
   return (
     typeof value === "string" &&
     CONFIDENCE_LEVELS.includes(value as MemoryConfidenceInput)
+  );
+}
+
+function isVolatilityInput(value: unknown): value is MemoryVolatilityInput {
+  return (
+    typeof value === "string" &&
+    VOLATILITY_LEVELS.includes(value as MemoryVolatilityInput)
   );
 }
 
@@ -136,15 +159,57 @@ const ALLOWED_RECORD_KEYS = new Set([
   "category",
   "content",
   "confidence",
+  "volatility",
   "relatedEntityIds",
   "relatedGoalIds",
   "supersedes",
   "idempotencyKey",
 ]);
 
-function readOptionalSupersedes(value: unknown): MemoryExactRef | undefined {
+function readOptionalSupersedes(
+  value: unknown,
+  options: MemoryToolsOptions,
+): MemoryExactRef | undefined {
   if (value === undefined) {
     return undefined;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!isDocumentHandle(trimmed)) {
+      throw new Error(
+        "supersedes string must be a current memory handle (doc_...) from resource__query, or an anchored memory ref object",
+      );
+    }
+    const resolved = options.handles?.resolveDocumentRef(trimmed);
+    if (resolved === undefined) {
+      throw new Error(
+        `Unknown or expired memory handle ${trimmed}; query memory again via resource__query to obtain a current handle`,
+      );
+    }
+    const expectedProviderId = options.provider.identity.providerId;
+    if (resolved.providerId !== expectedProviderId) {
+      throw new Error(
+        `Handle ${trimmed} belongs to provider ${resolved.providerId}, not memory provider ${expectedProviderId}`,
+      );
+    }
+    const resourceId = decodeMemoryDocumentId(resolved.documentId);
+    if (resourceId === null) {
+      throw new Error(`Handle ${trimmed} is not a memory record handle`);
+    }
+    if (resolved.version === undefined && resolved.contentHash === undefined) {
+      throw new Error(
+        `Handle ${trimmed} is missing an exact revision or contentHash anchor`,
+      );
+    }
+    return {
+      providerId: resolved.providerId,
+      resourceType: "memory",
+      resourceId,
+      ...(resolved.version === undefined ? {} : { revision: resolved.version }),
+      ...(resolved.contentHash === undefined
+        ? {}
+        : { contentHash: resolved.contentHash }),
+    } as MemoryExactRef;
   }
   const ref = readResourceRefArgument(value, "supersedes", true);
   if (ref.resourceType !== "memory") {
@@ -160,7 +225,7 @@ const RECORD_PARAMETERS: Record<string, unknown> = {
       type: "string",
       enum: [...MEMORY_RECORD_KINDS],
       description:
-        "experience (event), semantic (world/storage/economic fact), or procedural (technique/route).",
+        "experience (event), semantic (durable structure/mechanic/world fact), or procedural (technique/route).",
     },
     claim: {
       type: "string",
@@ -174,11 +239,17 @@ const RECORD_PARAMETERS: Record<string, unknown> = {
     },
     content: {
       type: "string",
-      description: "Concise durable memory text.",
+      description: "Concise memory text.",
     },
     confidence: {
       type: "string",
       enum: [...CONFIDENCE_LEVELS],
+    },
+    volatility: {
+      type: "string",
+      enum: [...VOLATILITY_LEVELS],
+      description:
+        "durable (landmarks, topology, mechanics, lessons) or volatile (depletable outcrops, container counts, transient sightings; ages to historical).",
     },
     relatedEntityIds: {
       type: "array",
@@ -189,18 +260,23 @@ const RECORD_PARAMETERS: Record<string, unknown> = {
       items: { type: "string" },
     },
     supersedes: {
-      type: "object",
-      properties: {
-        providerId: { type: "string" },
-        resourceType: { type: "string", enum: ["memory"] },
-        resourceId: { type: "string" },
-        revision: { type: "string" },
-        contentHash: { type: "string" },
-      },
-      required: ["providerId", "resourceType", "resourceId"],
-      additionalProperties: false,
+      oneOf: [
+        { type: "string" },
+        {
+          type: "object",
+          properties: {
+            providerId: { type: "string" },
+            resourceType: { type: "string", enum: ["memory"] },
+            resourceId: { type: "string" },
+            revision: { type: "string" },
+            contentHash: { type: "string" },
+          },
+          required: ["providerId", "resourceType", "resourceId"],
+          additionalProperties: false,
+        },
+      ],
       description:
-        "Anchored ref (needs revision or contentHash) of superseded memory.",
+        "Ref handle (doc_... from resource__query) or anchored memory ref of an outdated memory to retire and replace.",
     },
     idempotencyKey: { type: "string" },
   },
@@ -247,6 +323,24 @@ function parseRecordArgs(
     }
     confidence = toConfidence(args.confidence);
   }
+  let freshness: Freshness | undefined;
+  if (args.volatility !== undefined) {
+    if (!isVolatilityInput(args.volatility)) {
+      throw new Error(
+        `volatility must be one of: ${VOLATILITY_LEVELS.join(", ")}`,
+      );
+    }
+    const volatileWindowMs =
+      options.volatileWindowMs ?? DEFAULT_VOLATILE_MEMORY_WINDOW_MS;
+    freshness =
+      args.volatility === "volatile"
+        ? {
+            status: "recent",
+            verifiedAt: now,
+            validUntil: now + volatileWindowMs,
+          }
+        : { status: "recent", verifiedAt: now };
+  }
   const relatedEntityIds = readOptionalIdList(
     args.relatedEntityIds,
     "relatedEntityIds",
@@ -255,7 +349,7 @@ function parseRecordArgs(
     args.relatedGoalIds,
     "relatedGoalIds",
   );
-  const supersedes = readOptionalSupersedes(args.supersedes);
+  const supersedes = readOptionalSupersedes(args.supersedes, options);
   const idempotencyKey =
     args.idempotencyKey === undefined
       ? undefined
@@ -280,6 +374,7 @@ function parseRecordArgs(
     },
     occurredAt: now,
     ...(confidence === undefined ? {} : { confidence }),
+    ...(freshness === undefined ? {} : { freshness }),
     ...(relatedEntityIds === undefined ? {} : { relatedEntityIds }),
     ...(relatedGoalIds === undefined ? {} : { relatedGoalIds }),
     ...(supersedes === undefined ? {} : { supersedes }),
@@ -304,7 +399,7 @@ export function createMemoryTools(
     {
       name: MEMORY_TOOL_NAMES.record,
       description:
-        "Persist one bounded durable long-term memory record (experience, semantic fact, or procedural note) into the session's memory store so it survives context compaction and restarts. Query stored memories later via resource__query.",
+        "Persist one bounded long-term memory record (durable structure/route/mechanic/lesson, or snapshot marked volatility:'volatile') so it survives context compaction and restarts. Keep transient one-off resource outcrops or live stocks in the active workspace unless cross-session recall is needed; when a re-observation disproves an earlier recalled memory, pass its ref in supersedes to retire the stale claim. Query stored memories via resource__query.",
       parameters: RECORD_PARAMETERS,
       category: "memory",
       executionMode: "immediate",

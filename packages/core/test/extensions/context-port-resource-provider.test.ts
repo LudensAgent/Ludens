@@ -11,6 +11,9 @@ import {
   createKnowledgeResourceProvider,
   createMemoryResourceProvider,
 } from "@ludens/core/extensions/context-port-resource-provider.ts";
+import { createMemoryContextPort } from "@ludens/core/extensions/memory-context-adapter.ts";
+import { createResourceTools } from "@ludens/core/extensions/resource-tools.ts";
+import { createToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
 import {
   knowledgeProjectionFromDomain,
   memoryEntryFromDomain,
@@ -160,6 +163,307 @@ test("memory search returns one provider-local entry and forwards the call", asy
   assert.equal(result.completeness, "complete");
   assert.equal(result.truncated, false);
   assert.equal(result.nextCursor, undefined);
+});
+
+test("memory resource tools project short ref + relative age on query and read full untruncated record on resource__read", async () => {
+  const longContent = `Portal frame verified: ${"obsidian ".repeat(80)}end.`;
+  const occurredAt = 1_000_000;
+  const now = occurredAt + 31 * 3_600_000;
+  const ref: MemoryExactRef = {
+    providerId: "memory:fixture",
+    resourceType: "memory",
+    resourceId: "mem-long",
+    revision: "1",
+    contentHash: "sha256:memlong",
+  };
+  const port = createMemoryContextPort({
+    scope: SCOPE,
+    provider: {
+      identity: {
+        providerId: "memory:fixture",
+        domain: "memory",
+        contractVersion: "0.2.0",
+        implementationVersion: "1.0.0",
+      },
+      async health() {
+        return { status: "healthy" };
+      },
+      async store() {
+        throw new Error("not used");
+      },
+      async retrieve() {
+        return {
+          items: [
+            {
+              ref,
+              scope: SCOPE,
+              kind: "semantic",
+              claim: "fact",
+              category: "route",
+              summary: `${longContent.slice(0, 500)}…`,
+              provenance: { kind: "agent_experience", recordedAt: occurredAt },
+              evidenceRefs: [],
+              occurredAt,
+              recordedAt: occurredAt,
+              freshness: { status: "recent", verifiedAt: occurredAt },
+            },
+          ],
+          diagnostics: {
+            completeness: "complete",
+            failedProviderIds: [],
+            notQueriedProviderIds: [],
+            truncated: false,
+            issues: [],
+          },
+        };
+      },
+      async read(input) {
+        if (input.ref.resourceId !== "mem-long") {
+          return null;
+        }
+        return {
+          ref,
+          record: {
+            ref,
+            scope: SCOPE,
+            kind: "semantic",
+            claim: "fact",
+            category: "route",
+            content: longContent,
+            provenance: { kind: "agent_experience", recordedAt: occurredAt },
+            evidenceRefs: [],
+            occurredAt,
+            recordedAt: occurredAt,
+            relatedEntityIds: [],
+            relatedGoalIds: [],
+            freshness: { status: "recent", verifiedAt: occurredAt },
+            derivedFrom: [],
+          },
+        };
+      },
+    },
+  });
+  const provider = createMemoryResourceProvider({
+    providerId: "memory:fixture",
+    version: "1.0.0",
+    port,
+  });
+  const service = serviceFor([provider]);
+  const handles = createToolHandleStore();
+  const tools = createResourceTools({
+    service,
+    handles,
+    clock: () => now,
+  });
+  const queryTool = tools.find((t) => t.name === "resource__query")!;
+  const readTool = tools.find((t) => t.name === "resource__read")!;
+  const toolCtx = {
+    sessionId: TEST_ACCESS.sessionId,
+    turnId: "t1",
+    runId: "r1",
+    toolCallId: "c1",
+    signal: new AbortController().signal,
+  };
+
+  const queryRes = await queryTool.handler(
+    { source: "memory", query: "Portal frame" },
+    toolCtx,
+  );
+  assert.equal(queryRes.status, "completed", queryRes.content);
+  const queryBody = JSON.parse(queryRes.content) as {
+    entries: Array<{ ref?: string; age?: string; freshness: string; content: string }>;
+  };
+  assert.equal(queryBody.entries.length, 1);
+  assert.equal(queryBody.entries[0]?.ref, "doc_1");
+  assert.equal(queryBody.entries[0]?.age, "31h ago");
+  assert.equal(queryBody.entries[0]?.freshness, "recent");
+
+  const readRes = await readTool.handler({ ref: "doc_1" }, toolCtx);
+  assert.equal(readRes.status, "completed", readRes.content);
+  const readBody = JSON.parse(readRes.content) as {
+    ref: string;
+    entry: { content: string; age?: string };
+  };
+  assert.equal(readBody.ref, "doc_1");
+  assert.equal(readBody.entry.content, longContent);
+  assert.equal(readBody.entry.age, "31h ago");
+
+  // Exact-read error & boundary cases on createMemoryContextPort.read + createMemoryResourceProvider.read
+  const missingRef = handles.projectDocumentRef({
+    providerId: "memory:fixture",
+    documentId: "memory:mem-missing",
+    version: "1",
+  });
+  const missingRead = await readTool.handler({ ref: missingRef }, toolCtx);
+  assert.equal(missingRead.status, "failed");
+  assert.equal(missingRead.metadata?.errorCode, "resource_not_found");
+
+  const directCall = callContext(new AbortController().signal);
+  const readFailures: ReadonlyArray<{
+    readonly label: string;
+    readonly run: () => Promise<unknown>;
+    readonly code: ExtensionError["code"];
+  }> = [
+    {
+      label: "provider mismatch",
+      code: "binding_mismatch",
+      run: () =>
+        provider.read!(
+          {
+            ref: { providerId: "memory:other", documentId: "memory:mem-long", version: "1" },
+            mode: "exact",
+          },
+          directCall,
+        ),
+    },
+    {
+      label: "cursor unsupported",
+      code: "unsupported_operation",
+      run: () =>
+        provider.read!(
+          {
+            ref: { providerId: "memory:fixture", documentId: "memory:mem-long", version: "1" },
+            mode: "exact",
+            cursor: "c1",
+          },
+          directCall,
+        ),
+    },
+    {
+      label: "section unsupported",
+      code: "unsupported_operation",
+      run: () =>
+        provider.read!(
+          {
+            ref: {
+              providerId: "memory:fixture",
+              documentId: "memory:mem-long",
+              version: "1",
+              section: "s1",
+            },
+            mode: "exact",
+          },
+          directCall,
+        ),
+    },
+    {
+      label: "latest mode unsupported",
+      code: "unsupported_operation",
+      run: () =>
+        provider.read!(
+          {
+            ref: { providerId: "memory:fixture", documentId: "memory:mem-long", version: "1" },
+            mode: "latest",
+          },
+          directCall,
+        ),
+    },
+    {
+      label: "missing anchor",
+      code: "invalid_input",
+      run: () =>
+        provider.read!(
+          {
+            ref: { providerId: "memory:fixture", documentId: "memory:mem-long" },
+            mode: "exact",
+          },
+          directCall,
+        ),
+    },
+    {
+      label: "non-memory documentId",
+      code: "invalid_input",
+      run: () =>
+        provider.read!(
+          {
+            ref: { providerId: "memory:fixture", documentId: "document:mem-long", version: "1" },
+            mode: "exact",
+          },
+          directCall,
+        ),
+    },
+    {
+      label: "port.read rejects non-document identity",
+      code: "invalid_input",
+      run: () => port.read!("raw-id"),
+    },
+    {
+      label: "port.read rejects unanchored document identity",
+      code: "invalid_input",
+      run: () => port.read!(encodeDocumentIdentity("memory:fixture", "mem-long")),
+    },
+  ];
+  for (const row of readFailures) {
+    await assert.rejects(
+      row.run,
+      (err: unknown) => isExtensionError(err) && err.code === row.code,
+      row.label,
+    );
+  }
+
+  // Domain error mapping & mismatched record id guard
+  const throwingPort = createMemoryContextPort({
+    scope: SCOPE,
+    actorId: "actor-1",
+    provider: {
+      identity: {
+        providerId: "memory:fixture",
+        domain: "memory",
+        contractVersion: "0.2.0",
+        implementationVersion: "1.0.0",
+      },
+      async health() {
+        return { status: "healthy" };
+      },
+      async store() {
+        throw new Error("unused");
+      },
+      async retrieve() {
+        throw new Error("unused");
+      },
+      async read() {
+        throw new DomainProviderError("stale_reference", "stale", { retryable: false });
+      },
+    },
+  });
+  const throwingProvider = createMemoryResourceProvider({
+    providerId: "memory:fixture",
+    port: throwingPort,
+  });
+  await assert.rejects(
+    () =>
+      throwingProvider.read!(
+        {
+          ref: { providerId: "memory:fixture", documentId: "memory:mem-long", contentHash: "sha256:x" },
+          mode: "exact",
+        },
+        directCall,
+      ),
+    (err: unknown) => isExtensionError(err) && err.code === "stale_resource_view",
+  );
+
+  const mismatchedProvider = createMemoryResourceProvider({
+    providerId: "memory:fixture",
+    port: {
+      async search() {
+        return { entries: [], references: [] };
+      },
+      async read() {
+        return memorySummary();
+      },
+    },
+  });
+  await assert.rejects(
+    () =>
+      mismatchedProvider.read!(
+        {
+          ref: { providerId: "memory:fixture", documentId: "memory:other-id", version: "rev-1" },
+          mode: "exact",
+        },
+        directCall,
+      ),
+    (err: unknown) => isExtensionError(err) && err.code === "provider_invalid_result",
+  );
 });
 
 test("memory keeps evidence references out of document refs", async () => {

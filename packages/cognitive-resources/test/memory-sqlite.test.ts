@@ -539,6 +539,115 @@ test("supersede keeps both the old and new record readable", async () => {
       assert.equal(oldRead?.record.content, "Cave ceilings are always safe.");
       assert.deepEqual(newRead?.record.supersedes, original.ref);
       assert.deepEqual(newRead?.record.derivedFrom, [original.ref]);
+
+      // Active retrieve hides the superseded record while includeSuperseded:true surfaces both.
+      const activeOnly = await provider.retrieve(
+        { query: "ceilings", scope: SCOPE },
+        CONTEXT,
+      );
+      assert.deepEqual(
+        activeOnly.items.map((item) => item.ref.resourceId),
+        [revised.ref.resourceId],
+      );
+      const auditAll = await provider.retrieve(
+        { query: "ceilings", scope: SCOPE, includeSuperseded: true },
+        CONTEXT,
+      );
+      assert.equal(auditAll.items.length, 2);
+
+      // Superseding a missing, stale-anchor, or foreign-scope record fails closed.
+      await assert.rejects(
+        provider.store(
+          {
+            ...BASE_INPUT,
+            supersedes: { ...original.ref, resourceId: "missing-record" },
+          },
+          CONTEXT,
+        ),
+        expectCode("not_found"),
+      );
+      await assert.rejects(
+        provider.store(
+          {
+            ...BASE_INPUT,
+            supersedes: { ...original.ref, contentHash: "sha256:stale" },
+          },
+          CONTEXT,
+        ),
+        expectCode("stale_reference"),
+      );
+      const otherScope = { type: "agent", agentId: "other-agent" } as const;
+      await assert.rejects(
+        provider.store(
+          {
+            ...BASE_INPUT,
+            scope: otherScope,
+            supersedes: original.ref,
+          },
+          { scope: otherScope },
+        ),
+        expectCode("permission_denied"),
+      );
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+
+  await withStore(async (filePath) => {
+    let now = 1_000;
+    const provider = await createSqliteMemoryProvider({
+      filePath,
+      clock: () => now,
+    });
+    try {
+      const volatile = await provider.store(
+        {
+          ...BASE_INPUT,
+          content: "Exposed ore block at (10, 64, -20).",
+          freshness: { status: "recent", verifiedAt: 1_000, validUntil: 2_000 },
+        },
+        CONTEXT,
+      );
+      const beforeExpiry = await provider.retrieve(
+        { query: "ore", scope: SCOPE, freshnessStatuses: ["recent"] },
+        CONTEXT,
+      );
+      assert.equal(beforeExpiry.items.length, 1);
+      assert.equal(beforeExpiry.items[0]?.freshness?.status, "recent");
+
+      now = 2_500;
+      const stillRecent = await provider.retrieve(
+        { query: "ore", scope: SCOPE, freshnessStatuses: ["recent"] },
+        CONTEXT,
+      );
+      assert.equal(stillRecent.items.length, 0);
+      const decayed = await provider.retrieve(
+        { query: "ore", scope: SCOPE, freshnessStatuses: ["historical"] },
+        CONTEXT,
+      );
+      assert.equal(decayed.items.length, 1);
+      assert.deepEqual(decayed.items[0]?.freshness, {
+        status: "historical",
+        recordedAt: 1_000,
+      });
+      // Exact read preserves canonical stored payload untouched (contentHash stays valid).
+      const exactRead = await provider.read({ ref: volatile.ref }, CONTEXT);
+      assert.deepEqual(exactRead?.record.freshness, {
+        status: "recent",
+        verifiedAt: 1_000,
+        validUntil: 2_000,
+      });
+      await assert.rejects(
+        provider.retrieve(
+          {
+            query: "ore",
+            scope: SCOPE,
+            includeSuperseded: "yes" as unknown as boolean,
+          },
+          CONTEXT,
+        ),
+        expectCode("invalid_input"),
+      );
     } finally {
       await closeProvider(provider);
     }

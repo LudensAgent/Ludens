@@ -57,7 +57,10 @@ interface MockHindsightState {
     readonly document_id?: string;
     readonly tags: readonly string[];
     readonly metadata?: Record<string, unknown>;
-    readonly mentioned_at: string;
+    readonly mentioned_at?: string | null;
+    readonly created_at?: string | null;
+    state?: "valid" | "invalidated";
+    invalidation_reason?: string;
   }>;
   readonly calls: Array<{
     readonly method: string;
@@ -177,6 +180,25 @@ function createMockHindsightFetch(): {
       const found = state.units.find((u) => u.id === unitId);
       return found === undefined ? json({ detail: "not found" }, 404) : json(found);
     }
+    if (
+      method === "PATCH" &&
+      unitMatch !== null &&
+      unitMatch[2] !== "list" &&
+      unitMatch[2] !== "recall"
+    ) {
+      const unitId = decodeURIComponent(unitMatch[2]!);
+      const found = state.units.find((u) => u.id === unitId);
+      if (found === undefined) {
+        return json({ detail: "not found" }, 404);
+      }
+      if (body?.state === "invalidated") {
+        found.state = "invalidated";
+        if (typeof body.reason === "string") {
+          found.invalidation_reason = body.reason;
+        }
+      }
+      return json(found);
+    }
 
     const recallMatch = /^\/v1\/default\/banks\/([^/]+)\/memories\/recall$/.exec(url.pathname);
     if (method === "POST" && recallMatch !== null) {
@@ -201,9 +223,16 @@ function createMockHindsightFetch(): {
         });
       }
       const reqTags = (body?.tags as string[]) ?? [];
+      const reqTypes = Array.isArray(body?.types) ? (body.types as string[]) : undefined;
       const queryText = String(body?.query ?? "").toLowerCase();
       const tokens = queryText.split(/\s+/).filter((t) => t.length > 0);
       const results = state.units.filter((u) => {
+        if ((u.state ?? "valid") === "invalidated") {
+          return false;
+        }
+        if (reqTypes !== undefined && !reqTypes.includes(u.type)) {
+          return false;
+        }
         const tagOk =
           behavior?.kind === "ignore_tags" ||
           reqTags.every((t) => u.tags.includes(t));
@@ -219,9 +248,20 @@ function createMockHindsightFetch(): {
 
     const listMatch = /^\/v1\/default\/banks\/([^/]+)\/memories\/list$/.exec(url.pathname);
     if (method === "GET" && listMatch !== null) {
+      const docFilter = url.searchParams.get("document_id");
+      const stateFilter = url.searchParams.get("state");
+      const filtered = state.units.filter((u) => {
+        if (docFilter !== null && u.document_id !== docFilter) {
+          return false;
+        }
+        if (stateFilter !== null && (u.state ?? "valid") !== stateFilter) {
+          return false;
+        }
+        return true;
+      });
       return json({
-        items: state.units,
-        total: state.listTotalOverride ?? state.units.length,
+        items: filtered,
+        total: state.listTotalOverride ?? filtered.length,
         limit: 100,
         offset: 0,
       });
@@ -332,6 +372,14 @@ test("stores, exact-reads, recalls with default budget:low + TTL cache/expiry/in
   assert.equal(recallCallsBefore.length, 1);
   assert.equal((recallCallsBefore[0]?.body as Record<string, unknown>)?.budget, "low");
   assert.equal((recallCallsBefore[0]?.body as Record<string, unknown>)?.tags_match, "all_strict");
+  assert.deepEqual((recallCallsBefore[0]?.body as Record<string, unknown>)?.types, [
+    "world",
+    "experience",
+  ]);
+  assert.equal(
+    (recallCallsBefore[0]?.body as Record<string, unknown>)?.query_timestamp,
+    new Date(10_000).toISOString(),
+  );
 
   // Second identical recall within TTL hits cache (0 network calls)
   now += 30_000;
@@ -512,6 +560,7 @@ test("reads Hindsight-native units, enforces scope/errors/timeouts/cancellation,
   const provider = createHindsightMemoryProvider({
     baseUrl: "http://192.168.50.2:8888",
     bankId: "ludens-native-test",
+    recallTypes: ["world", "experience", "observation"],
     timeoutMs: 500,
     cacheTtlMs: 60_000,
     fetch: mock.fetch,
@@ -528,6 +577,24 @@ test("reads Hindsight-native units, enforces scope/errors/timeouts/cancellation,
     context: "consolidated",
     tags: [scopeTag],
     mentioned_at: "2026-11-25T05:00:00Z",
+  });
+  mock.state.units.push({
+    id: "obs_undated_created",
+    text: "Consolidated undated with created_at timestamp.",
+    type: "observation",
+    context: "consolidated",
+    tags: [scopeTag],
+    mentioned_at: null,
+    created_at: "2026-11-24T00:00:00Z",
+  });
+  mock.state.units.push({
+    id: "obs_undated_zero",
+    text: "Consolidated undated without any server timestamp.",
+    type: "observation",
+    context: "consolidated",
+    tags: [scopeTag],
+    mentioned_at: null,
+    created_at: null,
   });
   mock.state.documents.set("corrupt_doc", {
     id: "corrupt_doc",
@@ -547,6 +614,22 @@ test("reads Hindsight-native units, enforces scope/errors/timeouts/cancellation,
   const readObs = await provider.read({ ref: obsRef }, CONTEXT);
   assert.ok(readObs !== null);
   assert.equal(readObs.record.provenance.kind, "structured_extraction");
+
+  // Undated native units must never fabricate clock() (7_000) as occurredAt!
+  const recalledCreated = await provider.retrieve(
+    { query: "undated created_at", scope: SCOPE },
+    CONTEXT,
+  );
+  assert.equal(
+    recalledCreated.items[0]?.occurredAt,
+    Date.parse("2026-11-24T00:00:00Z"),
+  );
+  const recalledZero = await provider.retrieve(
+    { query: "undated server timestamp", scope: SCOPE },
+    CONTEXT,
+  );
+  assert.equal(recalledZero.items[0]?.occurredAt, 0);
+  assert.deepEqual(recalledZero.items[0]?.freshness, { status: "unknown" });
 
   // Foreign scope cannot read native unit; corrupt document metadata throws storage_error
   await assert.rejects(
@@ -683,6 +766,8 @@ test("validates Hindsight backend options fail-closed", () => {
     ["bad timeoutMs", { baseUrl: "http://127.0.0.1:8888", bankId: "ok", timeoutMs: 100 }],
     ["bad cacheTtlMs", { baseUrl: "http://127.0.0.1:8888", bankId: "ok", cacheTtlMs: -1 }],
     ["bad fetch", { baseUrl: "http://127.0.0.1:8888", bankId: "ok", fetch: "nope" }],
+    ["empty recallTypes", { baseUrl: "http://127.0.0.1:8888", bankId: "ok", recallTypes: [] }],
+    ["bad recallTypes entry", { baseUrl: "http://127.0.0.1:8888", bankId: "ok", recallTypes: ["bogus"] }],
   ];
   for (const [label, opts] of invalidOptions) {
     assert.throws(
@@ -691,4 +776,179 @@ test("validates Hindsight backend options fail-closed", () => {
       label,
     );
   }
+});
+
+test("supersedes invalidates Hindsight units, preserves exact-read auditability, filters synthetic observations by default, and decays validUntil freshness", async () => {
+  let now = 10_000;
+  const mock = createMockHindsightFetch();
+  const provider = createHindsightMemoryProvider({
+    baseUrl: "http://192.168.50.2:8888",
+    bankId: "ludens-supersede-test",
+    cacheTtlMs: 0,
+    fetch: mock.fetch,
+    clock: () => now,
+  });
+
+  const first = await provider.store(
+    {
+      ...BASE_INPUT,
+      content: "Ruined portal at (194,63,-538) has an exposed gold block.",
+      freshness: { status: "recent", verifiedAt: 10_000, validUntil: 20_000 },
+    },
+    CONTEXT,
+  );
+  const scopeTag = mock.state.units[0]!.tags.find((t) => t.startsWith("ludens_scope:"))!;
+  // Inject a synthetic Hindsight observation unit that repeats the stale claim.
+  mock.state.units.push({
+    id: "obs_stale_gold",
+    text: "Ruined portal at (194,63,-538) has a visible gold block.",
+    type: "observation",
+    context: "consolidated",
+    tags: [scopeTag],
+    mentioned_at: null,
+  });
+
+  // Default recallTypes excludes synthetic observation units on both recall and list.
+  const beforeSupersede = await provider.retrieve(
+    { query: "gold block", scope: SCOPE },
+    CONTEXT,
+  );
+  assert.deepEqual(
+    beforeSupersede.items.map((item) => item.ref.resourceId),
+    [first.ref.resourceId],
+  );
+  const listedBefore = await provider.retrieve({ query: "", scope: SCOPE }, CONTEXT);
+  assert.deepEqual(
+    listedBefore.items.map((item) => item.ref.resourceId),
+    [first.ref.resourceId],
+  );
+
+  // Freshness validUntil decays from recent to historical once now > validUntil.
+  now = 25_000;
+  const decayed = await provider.retrieve(
+    { query: "gold block", scope: SCOPE, freshnessStatuses: ["historical"] },
+    CONTEXT,
+  );
+  assert.equal(decayed.items.length, 1);
+  assert.deepEqual(decayed.items[0]?.freshness, {
+    status: "historical",
+    recordedAt: 10_000,
+  });
+
+  // Invalid supersedes targets fail closed before mutating the bank.
+  await assert.rejects(
+    provider.store(
+      {
+        ...BASE_INPUT,
+        supersedes: { ...first.ref, resourceId: "mem_missing" },
+      },
+      CONTEXT,
+    ),
+    expectCode("not_found"),
+  );
+  await assert.rejects(
+    provider.store(
+      {
+        ...BASE_INPUT,
+        supersedes: { ...first.ref, contentHash: "sha256:stale" },
+      },
+      CONTEXT,
+    ),
+    expectCode("stale_reference"),
+  );
+  await assert.rejects(
+    provider.store(
+      {
+        ...BASE_INPUT,
+        scope: OTHER_SCOPE,
+        supersedes: first.ref,
+      },
+      { scope: OTHER_SCOPE },
+    ),
+    expectCode("permission_denied"),
+  );
+
+  // Valid supersede retires the old Hindsight memory unit via PATCH state:"invalidated",
+  // hides it from active recall/list, and keeps exact read(first.ref) intact for audit!
+  const second = await provider.store(
+    {
+      ...BASE_INPUT,
+      content: "Ruined portal at (194,63,-538) revisited: gold block gone and chest empty.",
+      supersedes: first.ref,
+      freshness: { status: "recent", verifiedAt: 25_000 },
+    },
+    CONTEXT,
+  );
+  assert.equal(mock.state.units[0]?.state, "invalidated");
+  assert.match(mock.state.units[0]?.invalidation_reason ?? "", /superseded by/);
+
+  const afterSupersede = await provider.retrieve(
+    { query: "Ruined portal", scope: SCOPE },
+    CONTEXT,
+  );
+  assert.deepEqual(
+    afterSupersede.items.map((item) => item.ref.resourceId),
+    [second.ref.resourceId],
+  );
+  const oldAuditRead = await provider.read({ ref: first.ref }, CONTEXT);
+  assert.equal(
+    oldAuditRead?.record.content,
+    "Ruined portal at (194,63,-538) has an exposed gold block.",
+  );
+
+  // Also supports superseding a native non-document world/experience unit directly.
+  mock.state.units.push({
+    id: "native_world_1",
+    text: "Portal chest had 2 apples.",
+    type: "world",
+    context: "loot",
+    tags: [scopeTag],
+    mentioned_at: "2026-11-25T05:00:00Z",
+  });
+  const nativeRecall = await provider.retrieve(
+    { query: "apples", scope: SCOPE },
+    CONTEXT,
+  );
+  assert.equal(nativeRecall.items.length, 1);
+  const nativeRef = nativeRecall.items[0]!.ref;
+  await provider.store(
+    {
+      ...BASE_INPUT,
+      content: "Portal chest apples consumed.",
+      supersedes: nativeRef,
+    },
+    CONTEXT,
+  );
+  assert.equal(
+    mock.state.units.find((u) => u.id === "native_world_1")?.state,
+    "invalidated",
+  );
+
+  // includeSuperseded:true surfaces invalidated records on list, while client-side
+  // batch supersede filtering drops an un-invalidated unit superseded by a peer in rawUnits.
+  const auditListed = await provider.retrieve(
+    { query: "", scope: SCOPE, includeSuperseded: true },
+    CONTEXT,
+  );
+  assert.ok(auditListed.items.some((item) => item.ref.resourceId === first.ref.resourceId));
+
+  // Simulate a fresh provider instance (cold supersededIds cache) where upstream returns
+  // both an un-invalidated old unit and a newer unit superseding it, plus an invalidated unit.
+  mock.state.units[0]!.state = "valid";
+  const coldProvider = createHindsightMemoryProvider({
+    baseUrl: "http://192.168.50.2:8888",
+    bankId: "ludens-supersede-test",
+    cacheTtlMs: 0,
+    fetch: mock.fetch,
+    clock: () => now,
+  });
+  const coldListed = await coldProvider.retrieve({ query: "", scope: SCOPE }, CONTEXT);
+  assert.equal(
+    coldListed.items.some((item) => item.ref.resourceId === first.ref.resourceId),
+    false,
+  );
+  assert.equal(
+    coldListed.items.some((item) => item.ref.resourceId === "native_world_1"),
+    false,
+  );
 });

@@ -7,8 +7,10 @@ export {
   DEFAULT_HINDSIGHT_CACHE_TTL_MS,
   DEFAULT_HINDSIGHT_MAX_RECALL_TOKENS,
   DEFAULT_HINDSIGHT_PROVIDER_ID,
+  DEFAULT_HINDSIGHT_RECALL_TYPES,
   DEFAULT_HINDSIGHT_TIMEOUT_MS,
   createHindsightMemoryBackend,
+  type HindsightFactType,
   type HindsightMemoryBackendOptions,
   type HindsightRecallBudget,
 } from "@ludens/cognitive-resources/memory/hindsight/backend";

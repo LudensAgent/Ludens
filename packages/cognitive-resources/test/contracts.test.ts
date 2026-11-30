@@ -279,6 +279,14 @@ test("freshness distinguishes current, historical, stale and unknown", () => {
       { status: "historical", recordedAt: 2 },
       { status: "historical", recordedAt: 2 },
     ],
+    [
+      { status: "recent", verifiedAt: 10, validUntil: 40 },
+      { status: "recent", verifiedAt: 10, validUntil: 40 },
+    ],
+    [
+      { status: "current", verifiedAt: 5, validUntil: 15 },
+      { status: "current", verifiedAt: 5, validUntil: 15 },
+    ],
     [{ status: "stale" }, { status: "stale" }],
     [
       { status: "stale", lastVerifiedAt: 3 },
@@ -492,6 +500,17 @@ test("invalid shared contract values fail with field paths", () => {
       id: "confidence numeric NaN",
       path: "confidence.value",
       run: () => parseConfidence({ kind: "numeric", value: Number.NaN }),
+    },
+    {
+      id: "freshness negative validUntil",
+      path: "freshness.validUntil",
+      run: () => parseFreshness({ status: "recent", validUntil: -1 }),
+    },
+    {
+      id: "freshness validUntil disallowed on historical",
+      path: "freshness.validUntil",
+      run: () =>
+        parseFreshness({ status: "historical", recordedAt: 1, validUntil: 2 }),
     },
     {
       id: "confidence numeric high",

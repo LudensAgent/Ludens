@@ -464,6 +464,49 @@ test("L5/L6 projections strip opaque Base64/hash plumbing while preserving facts
       },
     },
     {
+      name: "domain memory entry projects metadata.memoryReadRef to doc_N and keeps resourceRef",
+      entry: {
+        id: ENTRY_IDENTITY,
+        type: "memory",
+        source: "memory",
+        title: "route",
+        content: "Ruined portal at (194, 63, -538).",
+        createdAt: 4_200,
+        provenance: "source",
+        freshness: "recent",
+        metadata: {
+          resourceRef: {
+            providerId: "memory:hindsight",
+            resourceType: "memory",
+            resourceId: "mem_1",
+            revision: "1",
+          },
+          memoryReadRef: {
+            providerId: "memory:hindsight",
+            documentId: "memory:mem_1",
+            version: "1",
+            contentHash: "sha256:mem1",
+          },
+          category: "route",
+        },
+      },
+      expectedRef: {
+        providerId: "memory:hindsight",
+        documentId: "memory:mem_1",
+        version: "1",
+        contentHash: "sha256:mem1",
+      },
+      expectedMetadata: {
+        resourceRef: {
+          providerId: "memory:hindsight",
+          resourceType: "memory",
+          resourceId: "mem_1",
+          revision: "1",
+        },
+        category: "route",
+      },
+    },
+    {
       name: "worldState entry with namespaced sourceId emits no bogus ref",
       entry: {
         id: ENTRY_IDENTITY,
@@ -1005,5 +1048,48 @@ test("INC-044: bare skill identifier resolves to the sole runnable version when 
         );
       }
     });
+  }
+});
+
+test("projectQueryResult formats relative age on dated memory entries and omits it on undated or non-memory entries", () => {
+  const handles = createToolHandleStore();
+  const now = 500_000_000;
+  const rows: ReadonlyArray<{
+    readonly label: string;
+    readonly source: ContextEntry["source"];
+    readonly createdAt: number;
+    readonly expectedAge: string | undefined;
+  }> = [
+    { label: "seconds", source: "memory", createdAt: now - 45_000, expectedAge: "45s ago" },
+    { label: "minutes", source: "memory", createdAt: now - 12 * 60_000, expectedAge: "12m ago" },
+    { label: "hours (<48h)", source: "memory", createdAt: now - 31 * 3_600_000, expectedAge: "31h ago" },
+    { label: "days (>=48h)", source: "memory", createdAt: now - 3 * 86_400_000, expectedAge: "3d ago" },
+    { label: "undated epoch 0", source: "memory", createdAt: 0, expectedAge: undefined },
+    { label: "knowledge entry", source: "knowledge", createdAt: now - 3_600_000, expectedAge: undefined },
+  ];
+  for (const row of rows) {
+    const projected = projectQueryResult(
+      {
+        entries: [
+          {
+            id: ENTRY_IDENTITY,
+            type: row.source === "memory" ? "memory" : "knowledge",
+            source: row.source,
+            content: "sample",
+            createdAt: row.createdAt,
+            provenance: "source",
+            freshness: "recent",
+          },
+        ],
+        references: [],
+        completeness: "complete",
+        issues: [],
+        truncated: false,
+      },
+      handles,
+      now,
+    );
+    const entry = (projected.entries as Array<Record<string, unknown>>)[0]!;
+    assert.equal(entry.age, row.expectedAge, row.label);
   }
 });
