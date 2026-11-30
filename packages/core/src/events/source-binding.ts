@@ -173,8 +173,8 @@ export function createSessionEventBinding(
   let seenOrder: string[] = [];
   let seen = new Set<string>();
 
-  const resetEpoch = (): void => {
-    expectedEpoch = options.source.capabilities?.sourceEpoch;
+  const resetEpoch = (epoch: string | undefined): void => {
+    expectedEpoch = epoch;
     lastSequence = undefined;
     seenOrder = [];
     seen = new Set();
@@ -230,6 +230,10 @@ export function createSessionEventBinding(
         actual: signal.environmentBindingId ?? "(missing)",
       });
       return false;
+    }
+    const liveEpoch = options.source.capabilities?.sourceEpoch;
+    if (liveEpoch !== undefined && liveEpoch !== expectedEpoch) {
+      resetEpoch(liveEpoch);
     }
     if (signal.sourceEpoch !== undefined) {
       if (expectedEpoch === undefined) {
@@ -358,7 +362,7 @@ export function createSessionEventBinding(
       ? {}
       : { capabilities: options.source.capabilities }),
     async subscribe(listener) {
-      resetEpoch();
+      resetEpoch(options.source.capabilities?.sourceEpoch);
       return options.source.subscribe(listener);
     },
     ...(options.source.replay === undefined
@@ -446,17 +450,19 @@ export function createSessionEventBinding(
           reason: "a replay cursor is required",
         };
       }
-      if (
-        options.source.capabilities?.sourceEpoch !== undefined &&
-        options.source.capabilities.sourceEpoch !== cursor.sourceEpoch
-      ) {
-        return {
-          replayed: 0,
-          unavailable: true,
-          reason: "the requested source epoch is no longer active",
-        };
-      }
-      if (
+      const liveEpoch = options.source.capabilities?.sourceEpoch;
+      if (liveEpoch !== undefined) {
+        if (liveEpoch !== cursor.sourceEpoch) {
+          return {
+            replayed: 0,
+            unavailable: true,
+            reason: "the requested source epoch is no longer active",
+          };
+        }
+        if (liveEpoch !== expectedEpoch) {
+          resetEpoch(liveEpoch);
+        }
+      } else if (
         expectedEpoch !== undefined &&
         expectedEpoch !== cursor.sourceEpoch
       ) {
@@ -471,6 +477,10 @@ export function createSessionEventBinding(
         cursor.sequence > 0 ? cursor.sequence - 1 : undefined;
       let replayed = 0;
       for await (const raw of options.source.replay(cursor)) {
+        const replayEpoch = options.source.capabilities?.sourceEpoch;
+        if (replayEpoch !== undefined && replayEpoch !== cursor.sourceEpoch) {
+          break;
+        }
         const normalized = options.normalizer.normalize(raw);
         if (normalized === null) {
           continue;
