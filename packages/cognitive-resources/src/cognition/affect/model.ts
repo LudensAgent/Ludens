@@ -8,20 +8,20 @@ export const DEFAULT_AFFECT_VECTOR = Object.freeze({
 });
 
 export const DEFAULT_AFFECT_CONFIG: AffectConfig = Object.freeze({
-  stallOnlineMinutes: 25,
-  stallRuns: 30,
+  stallOnlineMinutes: 60,
+  stallRuns: 100,
   milestoneStallStagesThreshold: 5,
-  frustrationReviewThreshold: 0.75,
-  boredomReviewThreshold: 0.80,
-  reviewCooldownMinMinutes: 30,
-  reviewCooldownMaxMinutes: 45,
-  reviewCooldownRuns: 15,
-  overdueStageMinutes: 60,
-  overdueStageRuns: 45,
-  allBlockedRunsThreshold: 3,
-  recentFailureWindow: 12,
-  recentFailureThreshold: 8,
-  recentFailureMinStallRuns: 8,
+  frustrationReviewThreshold: 0.85,
+  boredomReviewThreshold: 0.85,
+  reviewCooldownMinMinutes: 45,
+  reviewCooldownMaxMinutes: 60,
+  reviewCooldownRuns: 40,
+  overdueStageMinutes: 90,
+  overdueStageRuns: 120,
+  allBlockedRunsThreshold: 6,
+  recentFailureWindow: 16,
+  recentFailureThreshold: 12,
+  recentFailureMinStallRuns: 30,
 });
 
 export function resolveAffectConfig(partial?: Partial<AffectConfig>): AffectConfig {
@@ -78,21 +78,21 @@ export function applyAffectEvent(
       }
       break;
     case "execution_failed":
-      frustration += 0.025;
-      satisfaction -= 0.01;
+      frustration += 0.015;
+      satisfaction -= 0.005;
       break;
     case "repetition_detected":
-      frustration += 0.03;
-      boredom += 0.02;
+      frustration += 0.02;
+      boredom += 0.015;
       break;
     case "severe_setback":
-      frustration += 0.30;
-      satisfaction -= 0.20;
-      energy -= 0.10;
+      frustration += 0.18;
+      satisfaction -= 0.12;
+      energy -= 0.06;
       break;
     case "minor_setback":
-      frustration += 0.08;
-      energy -= 0.04;
+      frustration += 0.04;
+      energy -= 0.02;
       break;
     case "novelty": {
       const strength = clamp01(event.strength ?? 1);
@@ -102,8 +102,8 @@ export function applyAffectEvent(
       break;
     }
     case "stagnant_run":
-      frustration += event.allBlocked ? 0.08 : 0.03;
-      boredom += 0.03;
+      frustration += event.allBlocked ? 0.04 : 0.015;
+      boredom += 0.015;
       break;
     case "checklist_progress":
       if (event.microStageChurn) {
@@ -142,8 +142,8 @@ export function applyAffectEvent(
 
 function affectSignals({ frustration, boredom, energy, satisfaction, curiosity }: AffectVector) {
   const signals: { label: string; value: number }[] = [];
-  if (frustration >= 0.35) signals.push({ label: frustration >= 0.65 ? "frustrated" : "mildly_frustrated", value: frustration });
-  if (boredom >= 0.45) signals.push({ label: boredom >= 0.65 ? "bored" : "restless", value: boredom });
+  if (frustration >= 0.50) signals.push({ label: frustration >= 0.75 ? "frustrated" : "mildly_frustrated", value: frustration });
+  if (boredom >= 0.55) signals.push({ label: boredom >= 0.75 ? "bored" : "restless", value: boredom });
   if (energy < 0.45) signals.push({ label: energy < 0.25 ? "fatigued" : "tired", value: energy });
   if (satisfaction >= 0.65) signals.push({ label: "satisfied", value: satisfaction });
   if (satisfaction < 0.15) signals.push({ label: "discouraged", value: satisfaction });

@@ -927,7 +927,7 @@ test("reconciles a pending commit on the next Run", async (t) => {
 test("renders linked long-horizon project header and injected runtime progress facts in model focus", async (t) => {
   const provider = createFakeProvider([textResponse("working"), textResponse("stalled")]);
   const store = createWorkspaceStore();
-  let runsSinceLastProgress = 29;
+  let runsSinceLastProgress = 99;
   const harness = await createRuntimeHarness(provider, profiles, {
     contextState: {
       enabled: true,
@@ -969,9 +969,9 @@ test("renders linked long-horizon project header and injected runtime progress f
     summary: "Stage note",
   });
   for (const [requestIndex, row] of [
-    { runs: 29, agenda: /^Next-stage agenda: 1\/12 open/m, absent: /Progress fact:|ag_1 \[idea, soon\]/ },
-    { runs: 30, agenda: /^Next-stage agenda \(open 1\/12\):\n- ag_1 \[idea, soon\]: Survey the ridge/m,
-      progress: /^Progress fact: 30 run\(s\) /m,
+    { runs: 99, agenda: /^Next-stage agenda: 1\/12 open/m, absent: /Progress fact:|ag_1 \[idea, soon\]/ },
+    { runs: 100, agenda: /^Next-stage agenda \(open 1\/12\):\n- ag_1 \[idea, soon\]: Survey the ridge/m,
+      progress: /^Progress fact: 100 run\(s\) /m,
       absent: /^Next-stage agenda:/m },
   ].entries()) {
     runsSinceLastProgress = row.runs;
@@ -982,7 +982,7 @@ test("renders linked long-horizon project header and injected runtime progress f
     assert.match(focusText, row.agenda, label);
     assert.doesNotMatch(focusText, row.absent, label);
     if (row.progress) assert.match(focusText, row.progress, label);
-    assert.match(focusText, /^Goal switching fact: 2 unfinished stage switch\(es\) in the last 30 run\(s\)\. Brief side-trips can use setDetour and anchors within the active stage without abandoning unfinished steps\.$/m, label);
+    assert.match(focusText, /^Goal switching fact: 2 unfinished stage switch\(es\) in the last 60 run\(s\)\. Brief side-trips can use setDetour and anchors within the active stage without abandoning unfinished steps\.$/m, label);
   }
   await runtime.closeSession(session.id);
 });

@@ -32,15 +32,15 @@ test("events change only their specified dimensions", () => {
     [{ type: "execution_completed", sameActionStreak: 5 }, true, [0.5, 0.5, 0.5, 0.5, 0.5]],
     [{ type: "execution_completed", sameActionStreak: 6 }, false, [0.5, 0.51, 0.48, 0.5, 0.5]],
     [{ type: "execution_completed", sameActionStreak: 6 }, true, [0.5, 0.53, 0.52, 0.5, 0.5]],
-    [{ type: "execution_failed" }, false, [0.5, 0.5, 0.525, 0.49, 0.5]],
-    [{ type: "repetition_detected" }, false, [0.5, 0.52, 0.53, 0.5, 0.5]],
-    [{ type: "severe_setback" }, false, [0.4, 0.5, 0.8, 0.3, 0.5]],
-    [{ type: "minor_setback" }, false, [0.46, 0.5, 0.58, 0.5, 0.5]],
+    [{ type: "execution_failed" }, false, [0.5, 0.5, 0.515, 0.495, 0.5]],
+    [{ type: "repetition_detected" }, false, [0.5, 0.515, 0.52, 0.5, 0.5]],
+    [{ type: "severe_setback" }, false, [0.44, 0.5, 0.68, 0.38, 0.5]],
+    [{ type: "minor_setback" }, false, [0.48, 0.5, 0.54, 0.5, 0.5]],
     [{ type: "novelty" }, false, [0.5, 0.32, 0.5, 0.54, 0.65]],
     [{ type: "novelty", strength: 0.5 }, false, [0.5, 0.41, 0.5, 0.52, 0.575]],
     [{ type: "novelty", strength: -1 }, false, [0.5, 0.5, 0.5, 0.5, 0.5]],
-    [{ type: "stagnant_run" }, true, [0.5, 0.53, 0.53, 0.5, 0.5]],
-    [{ type: "stagnant_run", allBlocked: true }, true, [0.5, 0.53, 0.58, 0.5, 0.5]],
+    [{ type: "stagnant_run" }, true, [0.5, 0.515, 0.515, 0.5, 0.5]],
+    [{ type: "stagnant_run", allBlocked: true }, true, [0.5, 0.515, 0.54, 0.5, 0.5]],
     [{ type: "checklist_progress" }, false, [0.58, 0.38, 0.3, 0.65, 0.5]],
     [{ type: "checklist_progress", microStageChurn: true }, false, [0.5, 0.5, 0.47, 0.5, 0.5]],
     [{ type: "stage_completed" }, false, [0.65, 0.30, 0.25, 0.75, 0.5]],
@@ -70,31 +70,33 @@ const stage: affect.AffectStageSnapshot = {
   recentExecutionsCount: 0, recentFailuresCount: 0,
 };
 const clock: affect.AffectReviewClock = {
-  lastReviewOnlineMs: 100, totalOnlineMs: 1_800_100, cooldownOnlineMs: 1_800_000,
-  lastReviewTotalRuns: 10, totalRuns: 25,
+  lastReviewOnlineMs: 100, totalOnlineMs: 2_700_100, cooldownOnlineMs: 2_700_000,
+  lastReviewTotalRuns: 10, totalRuns: 50,
 };
 
 test("affect attribution includes the observed intensity and supplied stage facts", () => {
   assert.deepEqual(affect.affectLabels(vector), ["steady"]);
   assert.equal(affect.describeAffect(vector), "steady");
-  const signals = { energy: 0.24, boredom: 0.65, frustration: 0.65, satisfaction: 0.65, curiosity: 0.7 };
+  const signals = { energy: 0.24, boredom: 0.75, frustration: 0.75, satisfaction: 0.65, curiosity: 0.7 };
   assert.deepEqual(affect.affectLabels(signals), ["frustrated", "bored", "fatigued", "satisfied", "curious"]);
-  assert.deepEqual(affect.affectLabels({ ...vector, energy: 0.25, boredom: 0.45, frustration: 0.35, satisfaction: 0.14 }),
+  assert.deepEqual(affect.affectLabels({ ...vector, energy: 0.25, boredom: 0.55, frustration: 0.50, satisfaction: 0.14 }),
     ["mildly_frustrated", "restless", "tired", "discouraged"]);
+  assert.deepEqual(affect.affectLabels({ ...vector, frustration: 0.499, boredom: 0.549 }), ["steady"]);
+  assert.deepEqual(affect.affectLabels({ ...vector, frustration: 0.749, boredom: 0.749 }), ["mildly_frustrated", "restless"]);
   const summary = affect.describeAffect(signals, { stage: { ...stage, stalledOnlineMs: 1320000, runsSinceLastProgress: 9,
     recentFailuresCount: 4, recentExecutionsCount: 5 }, recentDrivers: [{ kind: "setback", detail: "observed\ndisruption", at: 2 }] });
-  for (const fact of ["frustrated (0.65)", "4 recent failures", "observed disruption"]) assert.ok(summary.includes(fact), fact);
+  for (const fact of ["frustrated (0.75)", "4 recent failures", "observed disruption"]) assert.ok(summary.includes(fact), fact);
   assert.doesNotMatch(summary, /[\r\n]|without checklist progress/);
 });
 
 test("affect summaries report progress delays on stalls or when all remaining items are blocked", () => {
   for (const [name, fields, stalled, expected] of [
     ["first run", { runsSinceLastProgress: 1 }, undefined, "steady"],
-    ["below both defaults", { runsSinceLastProgress: 29, stalledOnlineMs: 1_499_999 }, undefined, "steady"],
-    ["default run threshold", { runsSinceLastProgress: 30 }, undefined, "steady — 0m online / 30 runs without checklist progress"],
-    ["default online threshold", { stalledOnlineMs: 1_500_000 }, undefined, "steady — 25m online / 0 runs without checklist progress"],
+    ["below both defaults", { runsSinceLastProgress: 99, stalledOnlineMs: 3_599_999 }, undefined, "steady"],
+    ["default run threshold", { runsSinceLastProgress: 100 }, undefined, "steady — 0m online / 100 runs without checklist progress"],
+    ["default online threshold", { stalledOnlineMs: 3_600_000 }, undefined, "steady — 60m online / 0 runs without checklist progress"],
     ["explicit stall", { runsSinceLastProgress: 2 }, true, "steady — 0m online / 2 runs without checklist progress"],
-    ["explicit non-stall", { runsSinceLastProgress: 30, stalledOnlineMs: 1_500_000 }, false, "steady"],
+    ["explicit non-stall", { runsSinceLastProgress: 100, stalledOnlineMs: 3_600_000 }, false, "steady"],
     ["all blocked before stalling", { pendingCount: 0, blockedCount: 1, runsSinceLastProgress: 1 }, false,
       "steady — 0m online / 1 runs without checklist progress"],
     ["blocked with pending items", { blockedCount: 1, runsSinceLastProgress: 1 }, undefined, "steady"],
@@ -103,7 +105,7 @@ test("affect summaries report progress delays on stalls or when all remaining it
   }
   for (const [name, stallRuns, runsSinceLastProgress, expected] of [
     ["lower configured threshold", 2, 2, "steady — 0m online / 2 runs without checklist progress"],
-    ["higher configured threshold", 40, 30, "steady"],
+    ["higher configured threshold", 110, 100, "steady"],
   ] as const) {
     assert.equal(affect.evaluateAffectReview({
       vector, stage: { ...stage, runsSinceLastProgress }, config: { stallRuns },
@@ -127,22 +129,22 @@ test("affect summaries surface the milestone count one stage before review, afte
 });
 
 test("review triggers use supplied stage facts at exact thresholds", () => {
-  const high = { ...vector, frustration: 0.75, boredom: 0.80 };
+  const high = { ...vector, frustration: 0.85, boredom: 0.85 };
   const cases: readonly [string, Partial<affect.AffectStageSnapshot> | undefined, readonly affect.AffectReviewTrigger[]][] = [
     ["no stage", undefined, []],
-    ["below stalls and overdue", { stageRuns: 44, stageOnlineMs: 3_599_999, stalledOnlineMs: 1_499_999, runsSinceLastProgress: 29 }, []],
-    ["legacy project stalls in runs", { horizon: "project", runsSinceLastProgress: 30 }, ["frustration_stalled", "boredom_stalled"]],
-    ["stage stalls online", { horizon: "stage", stalledOnlineMs: 1_500_000 }, ["frustration_stalled", "boredom_stalled"]],
-    ["unresolved pending", { stageOnlineMs: 3_600_000 }, ["stage_overdue"]],
-    ["unresolved blocked", { stageRuns: 45, pendingCount: 0, blockedCount: 1 }, ["stage_overdue"]],
-    ["empty checklist", { stageRuns: 45, pendingCount: 0, checklistTotal: 0 }, ["stage_overdue"]],
-    ["resolved", { stageRuns: 45, pendingCount: 0, checklistDone: 1 }, []],
-    ["blocked for two runs", { pendingCount: 0, blockedCount: 1, runsSinceLastProgress: 2 }, []],
-    ["all blocked", { pendingCount: 0, blockedCount: 1, runsSinceLastProgress: 3 }, ["all_blocked"]],
-    ["short failure window", { recentFailuresCount: 8, recentExecutionsCount: 11, runsSinceLastProgress: 8 }, []],
-    ["too few failures", { recentFailuresCount: 7, recentExecutionsCount: 12, runsSinceLastProgress: 8 }, []],
-    ["recent progress", { recentFailuresCount: 8, recentExecutionsCount: 12, runsSinceLastProgress: 7 }, []],
-    ["repeated failures", { recentFailuresCount: 8, recentExecutionsCount: 12, runsSinceLastProgress: 8 }, ["repeated_failures"]],
+    ["below stalls and overdue", { stageRuns: 119, stageOnlineMs: 5_399_999, stalledOnlineMs: 3_599_999, runsSinceLastProgress: 99 }, []],
+    ["legacy project stalls in runs", { horizon: "project", runsSinceLastProgress: 100 }, ["frustration_stalled", "boredom_stalled"]],
+    ["stage stalls online", { horizon: "stage", stalledOnlineMs: 3_600_000 }, ["frustration_stalled", "boredom_stalled"]],
+    ["unresolved pending", { stageOnlineMs: 5_400_000 }, ["stage_overdue"]],
+    ["unresolved blocked", { stageRuns: 120, pendingCount: 0, blockedCount: 1 }, ["stage_overdue"]],
+    ["empty checklist", { stageRuns: 120, pendingCount: 0, checklistTotal: 0 }, ["stage_overdue"]],
+    ["resolved", { stageRuns: 120, pendingCount: 0, checklistDone: 1 }, []],
+    ["blocked for five runs", { pendingCount: 0, blockedCount: 1, runsSinceLastProgress: 5 }, []],
+    ["all blocked", { pendingCount: 0, blockedCount: 1, runsSinceLastProgress: 6 }, ["all_blocked"]],
+    ["short failure window", { recentFailuresCount: 12, recentExecutionsCount: 15, runsSinceLastProgress: 30 }, []],
+    ["too few failures", { recentFailuresCount: 11, recentExecutionsCount: 16, runsSinceLastProgress: 30 }, []],
+    ["recent progress", { recentFailuresCount: 12, recentExecutionsCount: 16, runsSinceLastProgress: 29 }, []],
+    ["repeated failures", { recentFailuresCount: 12, recentExecutionsCount: 16, runsSinceLastProgress: 30 }, ["repeated_failures"]],
   ];
   for (const [name, fields, expected] of cases) {
     const result = affect.evaluateAffectReview({ vector: high, stage: fields && { ...stage, ...fields } });
@@ -151,16 +153,16 @@ test("review triggers use supplied stage facts at exact thresholds", () => {
     assert.equal(Boolean(result.reason), expected.length > 0, name);
   }
   for (const [frustration, boredom, expected] of [
-    [0.749, 0.80, ["boredom_stalled"]],
-    [0.75, 0.799, ["frustration_stalled"]],
+    [0.849, 0.85, ["boredom_stalled"]],
+    [0.85, 0.849, ["frustration_stalled"]],
   ] as const) {
-    const result = affect.evaluateAffectReview({ vector: { ...vector, frustration, boredom }, stage: { ...stage, runsSinceLastProgress: 30 } });
+    const result = affect.evaluateAffectReview({ vector: { ...vector, frustration, boredom }, stage: { ...stage, runsSinceLastProgress: 100 } });
     assert.deepEqual(result.triggers, expected, `frustration ${frustration}, boredom ${boredom}`);
   }
   for (const [name, totalOnlineMs, totalRuns, due] of [
-    ["time and runs elapsed", 1_800_100, 25, true],
-    ["one millisecond short", 1_800_099, 25, false],
-    ["one run short", 1_800_100, 24, false],
+    ["time and runs elapsed", 2_700_100, 50, true],
+    ["one millisecond short", 2_700_099, 50, false],
+    ["one run short", 2_700_100, 49, false],
   ] as const) {
     const result = affect.evaluateAffectReview({ vector: high, config: { stallRuns: 1 }, stage: { ...stage, runsSinceLastProgress: 1 },
       reviewClock: { ...clock, totalOnlineMs, totalRuns }, now: 999999999999 });
@@ -175,8 +177,8 @@ test("milestone reviews use completed stages across stage switches and respect b
   for (const [name, count, config, reviewClock, triggered, due] of [
     ["below default", 4, {}, clock, false, false],
     ["at default with no active stage", 5, {}, clock, true, true],
-    ["one online millisecond short", 5, {}, { ...clock, totalOnlineMs: 1_800_099 }, true, false],
-    ["one active run short", 74, {}, { ...clock, totalRuns: 24 }, true, false],
+    ["one online millisecond short", 5, {}, { ...clock, totalOnlineMs: 2_700_099 }, true, false],
+    ["one active run short", 74, {}, { ...clock, totalRuns: 49 }, true, false],
     ["lower configured threshold", 2, { milestoneStallStagesThreshold: 2 }, clock, true, true],
     ["higher configured threshold", 5, { milestoneStallStagesThreshold: 6 }, clock, false, false],
   ] as const) {
@@ -189,11 +191,11 @@ test("milestone reviews use completed stages across stage switches and respect b
 });
 
 test("cooldown samples the configured interval", () => {
-  for (const [sample, ms] of [[-1, 1_800_000], [0.5, 2_250_000], [1.1, 2_700_000], [NaN, 1_800_000]] as const) {
+  for (const [sample, ms] of [[-1, 2_700_000], [0.5, 3_150_000], [1.1, 3_600_000], [NaN, 2_700_000]] as const) {
     assert.equal(affect.computeNextReviewCooldownMs(affect.resolveAffectConfig(), () => sample), ms, String(sample));
   }
   const actual = affect.computeNextReviewCooldownMs(affect.DEFAULT_AFFECT_CONFIG);
-  assert.ok(actual >= 1_800_000 && actual <= 2_700_000);
+  assert.ok(actual >= 2_700_000 && actual <= 3_600_000);
 });
 
 const history = { goal: "Survey", horizon: "project", onlineMinutes: 2.5, runs: 3, outcome: "suspended",
@@ -229,7 +231,7 @@ test("boundary parsers preserve supplied facts and reject malformed nested input
     ["fractional stage threshold", { config: { milestoneStallStagesThreshold: 1.5 } }, /config\.milestoneStallStagesThreshold/],
     ["unsafe stage threshold", { config: { milestoneStallStagesThreshold: 2 ** 53 } }, /config\.milestoneStallStagesThreshold/],
     ["invalid threshold", { config: { boredomReviewThreshold: 2 } }, /config.boredomReviewThreshold/],
-    ["inverted cooldown", { config: { reviewCooldownMinMinutes: 46 } }, /reviewCooldownMaxMinutes/],
+    ["inverted cooldown", { config: { reviewCooldownMinMinutes: 61 } }, /reviewCooldownMaxMinutes/],
     ["bad horizon", { stage: { ...stage, horizon: "other" } }, /stage.horizon/],
     ["negative stage duration", { stage: { ...stage, stageOnlineMs: -1 } }, /stage.stageOnlineMs/],
     ["unsupported stage key", { stage: { ...stage, mode: "idle" } }, /stage.mode/],
@@ -246,7 +248,7 @@ test("registry transports affect evidence, bounds context and reports unavailabl
   const request = { context, topic: "stage-review" };
   const subject = { kind: "project" as const, projectId: "a" };
   let supplied: affect.AffectCognitionState | undefined = {
-    ...full, vector: { ...vector, frustration: 0.8 }, stage: { ...full.stage, runsSinceLastProgress: 6 },
+    ...full, vector: { ...vector, frustration: 0.85 }, stage: { ...full.stage, runsSinceLastProgress: 6 },
   };
   const module = createAffectCognitionModule({ readState: () => supplied });
   assert.deepEqual(module.descriptor, { id: "affect", version: "1.0.0", purposes: ["affect", "stage-review", "project"] });
@@ -305,9 +307,9 @@ test("unexpired review signals and driver attribution stay factual", async () =>
     id: "session-affect", version: "2.0",
     readState: () => ({
       vector: { ...vector, frustration: 0.9 },
-      stage: { ...stage, runsSinceLastProgress: 30 },
+      stage: { ...stage, runsSinceLastProgress: 100 },
       recentDrivers: [{ ...driver, at: 10, detail: "earlier" }, { ...driver, at: 20, detail: "latest" }, { ...driver, at: 5, detail: "oldest" }],
-      reviewClock: { ...clock, totalRuns: 24 },
+      reviewClock: { ...clock, totalRuns: 49 },
     }),
   });
   const result = await module.evaluate({ context: { scope: { type: "global" } }, subject: { kind: "project", projectId: "a" } });
@@ -319,7 +321,7 @@ test("unexpired review signals and driver attribution stay factual", async () =>
 });
 
 test("omitted overrides retain defaults, including an explicitly undefined optional field", () => {
-  assert.equal(affect.resolveAffectConfig({ stallRuns: undefined }).stallRuns, 30);
+  assert.equal(affect.resolveAffectConfig({ stallRuns: undefined }).stallRuns, 100);
   assert.deepEqual(affect.DEFAULT_AFFECT_VECTOR, { energy: 0.9, boredom: 0.2, frustration: 0, satisfaction: 0.4, curiosity: 0.6 });
   assert.ok(Object.isFrozen(affect.DEFAULT_AFFECT_VECTOR));
   assert.ok(Object.isFrozen(affect.DEFAULT_AFFECT_CONFIG));

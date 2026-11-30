@@ -717,8 +717,8 @@ describe("createGoalProgressTracker", () => {
   it("reports stagnation and deliberate escalation on independent run cooldowns", () => {
     const ws = workspace();
     for (const { label, options, signalRuns, escalationRuns, lastRun } of [
-      { label: "defaults", options: {}, signalRuns: [30, 40], escalationRuns: [30, 42], lastRun: 42 },
-      { label: "threshold override", options: { stagnationRunsThreshold: 3 }, signalRuns: [3, 13], escalationRuns: [3, 15], lastRun: 15 },
+      { label: "defaults", options: {}, signalRuns: [100, 130], escalationRuns: [100, 130], lastRun: 130 },
+      { label: "threshold override", options: { stagnationRunsThreshold: 3, signalCooldownRuns: 10, escalationCooldownRuns: 12 }, signalRuns: [3, 13], escalationRuns: [3, 15], lastRun: 15 },
     ]) {
       const tracker = createGoalProgressTracker({ sessionKey: label, ...options });
       assert.equal(tracker.signal(0), undefined, label);
@@ -748,9 +748,9 @@ describe("createGoalProgressTracker", () => {
       {
         label: "detour",
         ws: workspace({ detour: { reason: "Resupply", startedAt: 1_000 } }),
-        threshold: 10,
+        threshold: 25,
         escalates: false,
-        expectedFacts: { activeDetour: "Resupply", runsInDetour: 10 },
+        expectedFacts: { activeDetour: "Resupply", runsInDetour: 25 },
       },
       {
         label: "all blocked",
@@ -758,7 +758,7 @@ describe("createGoalProgressTracker", () => {
           lastProgressAt: undefined,
           checklist: [{ id: "chk_1", text: "Step 1", status: "blocked", updatedAt: 1_000 }],
         }),
-        threshold: 4,
+        threshold: 8,
         escalates: true,
         expectedFacts: { blockedChecklistItems: 1, pendingChecklistItems: 0 },
       },
@@ -938,7 +938,7 @@ describe("createGoalProgressTracker", () => {
       at: 50_000,
     });
     assert.equal(tracker.snapshot(50_000), undefined);
-    assert.deepEqual(tracker.runtimeFacts(50_000), { recentUnfinishedSwitches: 1, switchWindowRuns: 30 });
+    assert.deepEqual(tracker.runtimeFacts(50_000), { recentUnfinishedSwitches: 1, switchWindowRuns: 60 });
 
     // Explicit reset() clears active tracked state.
     tracker.recordRun({ workspace: wsB, hasToolCalls: true, at: 60_000 });
@@ -1013,7 +1013,7 @@ describe("createGoalProgressTracker", () => {
     assert.equal(tracker.snapshot(8 * 60_000), undefined);
   });
 
-  it("tracks activeStageRuns and detects unfinished stage-switching thrashing within the default 30-run window while exempting survival_urgent and blocked stages", () => {
+  it("tracks activeStageRuns and detects unfinished stage-switching thrashing within the default 60-run window while exempting survival_urgent and blocked stages", () => {
     const tracker = createGoalProgressTracker({
       sessionKey: "session-switch",
       signalCooldownRuns: 4,
@@ -1059,21 +1059,21 @@ describe("createGoalProgressTracker", () => {
     assert.equal(tracker.runtimeFacts(8_000)?.recentUnfinishedSwitches, 2);
     assert.equal(tracker.consumeEscalation(), false);
 
-    // Run 5: switch #3 -> ws_e hits thrashing threshold (3 switches within 30 runs).
+    // Run 5: switch #3 -> ws_e hits thrashing threshold (3 switches within 60 runs).
     tracker.recordRun({
       workspace: stage("ws_e", { switchKind: "reprioritize" }),
       hasToolCalls: true,
       at: 9_000,
     });
     assert.equal(tracker.runtimeFacts(10_000)?.recentUnfinishedSwitches, 3);
-    assert.equal(tracker.runtimeFacts(10_000)?.switchWindowRuns, 30);
+    assert.equal(tracker.runtimeFacts(10_000)?.switchWindowRuns, 60);
     assert.equal(tracker.consumeEscalation(), true);
     const sig = tracker.signal(10_000);
     assert.ok(sig !== undefined);
     const parsed = JSON.parse(sig.summary) as Record<string, unknown>;
     assert.equal(parsed.fact, "goal_switching_thrashing");
     assert.equal(parsed.recentUnfinishedSwitches, 3);
-    assert.equal(parsed.switchWindowRuns, 30);
+    assert.equal(parsed.switchWindowRuns, 60);
     assert.equal(
       parsed.note,
       "Factual switching report only. The runtime never changes your goal or strategy. Brief side-trips (such as resupplying, clearing inventory, or short detours) can be tracked with setDetour and anchors while keeping the unfinished stage active."
@@ -1091,37 +1091,28 @@ describe("createGoalProgressTracker", () => {
     });
     assert.equal(tracker.runtimeFacts(12_500)?.recentUnfinishedSwitches, 3);
 
-    // Advancing 20 more runs on ws_f keeps old switches inside the 30-run window;
-    // 10 additional runs (30 total) expire them cleanly out of the 30-run window.
-    for (let i = 0; i < 20; i += 1) {
-      tracker.recordRun({
-        workspace: stage("ws_f"),
-        hasToolCalls: true,
-        at: 13_000 + i * 1_000,
-      });
+    // The three unfinished switches were recorded on runs 3, 4, and 5.
+    for (let run = 8; run <= 65; run += 1) {
+      const at = (run + 5) * 1_000;
+      tracker.recordRun({ workspace: stage("ws_f"), hasToolCalls: true, at });
+      const expected = [3, 2, 1, 0][run - 62];
+      if (expected !== undefined) {
+        assert.equal(tracker.runtimeFacts(at)?.recentUnfinishedSwitches, expected, `run ${run}`);
+      }
     }
-    assert.equal(tracker.runtimeFacts(33_000)?.recentUnfinishedSwitches, 3);
-    for (let i = 20; i < 30; i += 1) {
-      tracker.recordRun({
-        workspace: stage("ws_f"),
-        hasToolCalls: true,
-        at: 13_000 + i * 1_000,
-      });
-    }
-    assert.equal(tracker.runtimeFacts(50_000)?.recentUnfinishedSwitches, 0);
 
     // Project workspaces keep activeStageRuns at 0 and switching away from a project never counts as an unfinished stage switch.
     const proj = workspace({
       workspaceId: "ws_proj",
       horizon: "project",
       checklist: undefined,
-      milestones: [{ id: "ms_1", title: "Milestone 1", status: "pending", updatedAt: 41_000 }],
+      milestones: [{ id: "ms_1", title: "Milestone 1", status: "pending", updatedAt: 71_000 }],
     });
-    tracker.recordRun({ workspace: proj, hasToolCalls: true, at: 41_000 });
-    assert.equal(tracker.runtimeFacts(42_000)?.activeStageRuns, 0);
-    tracker.recordRun({ workspace: stage("ws_g"), hasToolCalls: true, at: 43_000 });
-    assert.equal(tracker.runtimeFacts(44_000)?.activeStageRuns, 1);
-    assert.equal(tracker.runtimeFacts(44_000)?.recentUnfinishedSwitches, 0);
+    tracker.recordRun({ workspace: proj, hasToolCalls: true, at: 71_000 });
+    assert.equal(tracker.runtimeFacts(72_000)?.activeStageRuns, 0);
+    tracker.recordRun({ workspace: stage("ws_g"), hasToolCalls: true, at: 73_000 });
+    assert.equal(tracker.runtimeFacts(74_000)?.activeStageRuns, 1);
+    assert.equal(tracker.runtimeFacts(74_000)?.recentUnfinishedSwitches, 0);
   });
 
   it("counts switches across suspension and allows one urgent exemption per sliding window", () => {

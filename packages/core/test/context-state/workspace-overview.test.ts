@@ -119,7 +119,7 @@ test("an open stage shows its terminal checklist and observed supply shortfalls 
   ];
   const assetCounts = new Map(needs.slice(0, 8).map((need) => [need.resource.replace("-", "_"), 1]));
   assetCounts.set("ration", 2);
-  const facts = { assetCounts, storageAssetCounts: new Map([["ration", 8]]), runsSinceLastProgress: 30 };
+  const facts = { assetCounts, storageAssetCounts: new Map([["ration", 8]]), runsSinceLastProgress: 100 };
   const item = { id: "step", text: "Verify", updatedAt: 1 } as const;
   for (const [label, statuses, terminal] of [
     ["done", ["done"], true], ["all dropped", ["dropped"], true], ["mixed terminal", ["done", "dropped"], true],
@@ -1339,7 +1339,7 @@ test("shows stage duration when online time, tool-active runs or movement reache
     detour: { reason: "survey", startedAt: 1 },
   }), undefined, {
     stageWorkspaceId: "ws_previous", stageRuns: 2, activeStageRuns: 2,
-    runsSinceLastProgress: 30, detourOnlineMs: 600_000,
+    runsSinceLastProgress: 100, detourOnlineMs: 600_000,
   });
   assert.doesNotMatch(switched, /Stage duration fact:|Commitment fact:|Progress fact:|Detour age fact:/);
 });
@@ -2019,14 +2019,14 @@ test("stage overview shows the milestone, affect and up to six ordered agenda en
   }));
   const facts = { openAgendas, maxOpenAgendas: 9, affectSummary: "curious" };
   for (const [label, statuses, runs, compact, progress] of [
-    ["working below threshold", ["active", "blocked"], 29, true, undefined],
-    ["stalled at threshold", ["active"], 30, false,
-      "Progress fact: 30 run(s) (~2m online) since last checklist/milestone completion."],
-    ["stalled above threshold with a blocker", ["pending", "blocked"], 31, false,
-      "Progress fact: 31 run(s) (~2m online) since last checklist/milestone completion, 1 blocked."],
+    ["working below threshold", ["active", "blocked"], 99, true, undefined],
+    ["stalled at threshold", ["active"], 100, false,
+      "Progress fact: 100 run(s) (~2m online) since last checklist/milestone completion."],
+    ["stalled above threshold with a blocker", ["pending", "blocked"], 101, false,
+      "Progress fact: 101 run(s) (~2m online) since last checklist/milestone completion, 1 blocked."],
     ["all blocked below threshold", ["blocked"], 0, false, undefined],
     ["complete below threshold", ["done"], 1, false, undefined],
-    ["complete at threshold", ["done"], 30, false, undefined],
+    ["complete at threshold", ["done"], 100, false, undefined],
   ] as const) {
     const stage = {
       ...workspace,
@@ -2158,7 +2158,7 @@ test("a gap between stages preserves the caller focus and shows only available c
   const base = { stateBody: "Caller body", stateSummary: "Caller summary", activeTaskIds: ["t"] };
   assert.equal(mergeNoActiveWorkspaceFocus(base, undefined, { recentUnfinishedSwitches: 1 }), base);
   for (const [label, facts, expectedCount] of [
-    ["default window", { recentUnfinishedSwitches: 2 }, "2 unfinished stage switch(es) in the last 30 run(s)"],
+    ["default window", { recentUnfinishedSwitches: 2 }, "2 unfinished stage switch(es) in the last 60 run(s)"],
     ["explicit window", { recentUnfinishedSwitches: 3, switchWindowRuns: 12 }, "3 unfinished stage switch(es) in the last 12 run(s)"],
   ] as const) {
     const switched = mergeNoActiveWorkspaceFocus(base, undefined, facts);
@@ -2197,7 +2197,7 @@ test("Progress fact surfaces method revisions and top repeated actions factually
       label: "1 method revision stays below threshold while top actions surface",
       facts: {
         stageWorkspaceId: stage.workspaceId,
-        runsSinceLastProgress: 30,
+        runsSinceLastProgress: 100,
         onlineNowMs: 1_000 + 5 * 60_000,
         methodRevisionsSinceProgress: 1,
         recentActionCounts: [
@@ -2206,14 +2206,14 @@ test("Progress fact surfaces method revisions and top repeated actions factually
         ],
       },
       expectedSubstring:
-        "Progress fact: 30 run(s) (~5m online) since last checklist/milestone completion; top actions since last progress: move.explore_toward x9, world.inspect_box x4.",
+        "Progress fact: 100 run(s) (~5m online) since last checklist/milestone completion; top actions since last progress: move.explore_toward x9, world.inspect_box x4.",
       forbidden: /method revision/,
     },
     {
       label: "2+ method revisions and top 3 actions render factually",
       facts: {
         stageWorkspaceId: stage.workspaceId,
-        runsSinceLastProgress: 45,
+        runsSinceLastProgress: 115,
         onlineNowMs: 1_000 + 30 * 60_000,
         methodRevisionsSinceProgress: 5,
         recentActionCounts: [
@@ -2224,7 +2224,7 @@ test("Progress fact surfaces method revisions and top repeated actions factually
         ],
       },
       expectedSubstring:
-        "Progress fact: 45 run(s) (~30m online) since last checklist/milestone completion, 5 method revision(s); top actions since last progress: move.explore_toward x23, world.inspect_box x18, entity.observe x7.",
+        "Progress fact: 115 run(s) (~30m online) since last checklist/milestone completion, 5 method revision(s); top actions since last progress: move.explore_toward x23, world.inspect_box x18, entity.observe x7.",
       forbidden: /chat\.send|\b(?:must|should|switch to|mine|dig)\b/i,
     },
   ];
