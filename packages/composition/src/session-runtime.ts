@@ -2299,15 +2299,18 @@ export async function createSessionRuntime(
         const self = environmentFacts.stateSnapshot?.selfSubject;
         const dimension = environmentFacts.stateSnapshot?.fields?.dimension;
         const onSpace = input.onObservedSpace;
-        if (self && onSpace) {
+        if (onSpace && (dimension !== undefined || self !== undefined)) {
           batch.observations.forEach((observation, index) => {
             const { subject, property, origin } = observation;
             if (result.results[index]?.status !== "accepted" || observation.kind !== "assertion" ||
-              (origin !== "observed" && origin !== "reported") || subject.kind !== self.kind) return;
+              (origin !== "observed" && origin !== "reported")) return;
             const subjectId = subject.kind === "object" ? subject.objectId : subject.entityId;
-            const isSpace = property.name === (dimension ?? "dimension") || (dimension === undefined && property.name === "space");
+            const onSelf = self !== undefined && subject.kind === self.kind && subjectId === self.id;
+            const isSpace = dimension !== undefined
+              ? property.name === dimension || `${property.namespace}:${property.name}` === dimension
+              : onSelf && (property.name === "dimension" || property.name === "space");
             const { value } = observation;
-            if (subjectId === self.id && isSpace && "value" in value && typeof value.value === "string") onSpace(value.value);
+            if (isSpace && "value" in value && typeof value.value === "string") onSpace(value.value);
           });
         }
         observer.push({

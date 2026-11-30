@@ -648,6 +648,27 @@ describe("SessionService", () => {
       assert.equal(sampled.worldLedger.carriedDurability?.get("gauge")?.remaining, 14, label);
       partial.mock.restore();
     }
+    const worldSubject = { kind: "object" as const, worldId: world.worldId, objectId: "world:global" };
+    const entityZone = { kind: "entity" as const, worldId: world.worldId, entityId: "zone-1" };
+    await provider.ingest({ world, observations: [
+      { ...observation, observationId: "world-region", subject: worldSubject,
+        property: { namespace: "fixture", name: "region" }, value: { type: "string", value: "outer-world" } },
+      { ...observation, observationId: "entity-dim", subject: entityZone,
+        property: { namespace: "fixture", name: "environment.dimension" }, value: { type: "string", value: "entity-space" } },
+      { ...observation, observationId: "non-self-space", subject: worldSubject,
+        property: { namespace: "fixture", name: "space" }, value: { type: "string", value: "spoofed" } },
+    ] }, context);
+    assert.equal((await readSessionWorldLedgerSnapshot(fx.stores, session, environment)).currentSpace, "hollow",
+      "self dimension takes precedence over world dimension");
+    const entityEnv = { adapterId: world.adapterId, stateSnapshot: {
+      selfSubject: { kind: "object" as const, id: "self" }, fields: { dimension: "fixture:environment.dimension" },
+    } };
+    assert.equal((await readSessionWorldLedgerSnapshot(fx.stores, session, entityEnv)).currentSpace, "entity-space");
+    assert.equal((await readSessionWorldLedgerSnapshot(fx.stores, session, entityEnv, 8_001)).currentSpace, undefined,
+      "world-scoped dimension before disconnect boundary is withheld");
+    const undeclaredEnv = { adapterId: world.adapterId, stateSnapshot: { selfSubject: { kind: "object" as const, id: "self" } } };
+    assert.equal((await readSessionWorldLedgerSnapshot(fx.stores, session, undeclaredEnv)).currentSpace, undefined,
+      "undeclared dimension never reads non-self space properties");
   });
 
   it("feeds terminal movement and world-ledger readings into the next gathering context", async (t) => {
@@ -739,7 +760,91 @@ describe("SessionService", () => {
     await store.update({ sessionId: port.sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision,
       goalKind: "exploration", operationId: "survey-route" });
     await port.runtime.run({ trigger: { type: "user_input", content: "Read the route." } });
-    assert.match(tails.at(-1) ?? "", /Exploration route fact: ~48m cumulative travel vs ~48m net.*max reach ~48m @\(48,0,0\)/);
+    assert.match(tails.at(-1) ?? "", /Exploration route fact: ~48m cumulative travel vs ~48m net.*max reach ~48m @\(48,0,0\); 4 unvisited 16m sectors\./);
+  });
+  it("resolves world-scoped dimension fields across portal transitions and tracks unvisited sectors across stages", async (t) => {
+    const tails: string[] = [];
+    let emitBatch: ((batch: WorldObservationBatch) => void) | undefined;
+    const fx = await fixture({
+      async hostFactory({ module, host }) {
+        const adapter = await module.createHost(host as AdapterHostInput);
+        adapter.subscribeObservations = listener => {
+          emitBatch = listener;
+          return () => { emitBatch = undefined; };
+        };
+        const read = adapter.readEnvironmentIdentity.bind(adapter);
+        t.mock.method(adapter, "readEnvironmentIdentity", async () => ({ ...await read(), dimension: "overworld", stateSnapshot: {
+          selfSubject: { kind: "object", id: "world:player" },
+          fields: { inventory: "self.pack", position: "self.position", dimension: "environment.dimension" },
+        } }));
+        return adapter;
+      },
+      modelFor: () => ({ id: "fixture", async generate(request) {
+        tails.push(request.messages.filter(m => m.role === "user").at(-1)?.content ?? "");
+        return stopResponse();
+      } }),
+    });
+    t.after(() => fx.cleanup());
+    const world = { worldId: "world-1", generation: "gen-1", adapterId: "gridworld" };
+    await seedProfile(fx);
+    await fx.service.createSession(spec({ driver: { shortActionWaitMs: 1_500 } }));
+    await fx.service.start("session-1");
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+    assert.ok(emitBatch);
+    const store = createWorkingContextStore({ persistence: createFileWorkingContextPersistence({
+      dataDir: join(fx.dataDir, "sessions", "session-1", "workspace"),
+    }) });
+    const firstStage = await store.create({
+      sessionId: port.sessionId, horizon: "stage", goalKind: "exploration",
+      anchors: [{ label: "Base", location: "overworld (100,70,-268)" }, { label: "Landing", location: "the_nether (15,64,-32)" }],
+    });
+    const ingestStep = async (space: string, x: number, y: number, z: number) => {
+      fx.now.value += 1_000;
+      const at = fx.now.value;
+      const ingested = new Promise<void>((resolve, reject) => {
+        const stop = port.observer.subscribe(event => {
+          if (!event.kind.startsWith("observation_")) return;
+          stop();
+          if (event.kind === "observation_ingested") resolve();
+          else reject(new Error(JSON.stringify(event.payload)));
+        });
+      });
+      emitBatch!({ world, observations: [
+        { kind: "assertion", observationId: `dim-${at}`, world,
+          subject: { kind: "object", objectId: "world:global", worldId: world.worldId },
+          property: { namespace: "fixture", name: "environment.dimension" },
+          origin: "observed", observedAt: at, recordedAt: at,
+          source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: at },
+          evidenceRefs: [], value: { type: "string", value: space } },
+        { kind: "assertion", observationId: `pos-${at}`, world,
+          subject: { kind: "object", objectId: "world:player", worldId: world.worldId },
+          property: { namespace: "fixture", name: "self.position" },
+          origin: "observed", observedAt: at, recordedAt: at,
+          source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: at },
+          evidenceRefs: [], value: { type: "json", schemaId: "vec3", value: { x, y, z } } },
+      ] });
+      await ingested;
+      await fx.service.recordRunFinished("session-1");
+    };
+    await ingestStep("overworld", 100, 70, -268);
+    await ingestStep("the_nether", 15, 64, -32);
+    await ingestStep("the_nether", 15, 64, -48);
+    await ingestStep("the_nether", 15, 64, -64);
+    await port.runtime.run({ trigger: { type: "user_input", content: "Check Nether frontier." } });
+    assert.match(tails.at(-1) ?? "", /overworld \(100,70,-268\) \[space: overworld\]/);
+    assert.match(tails.at(-1) ?? "", /the_nether \(15,64,-32\) \[~32m, dy=0\]/);
+    assert.match(tails.at(-1) ?? "",
+      /Exploration route fact: ~32m cumulative travel vs ~32m net from stage start, max reach ~32m @\(15,64,-64\); 3 unvisited 16m sectors\./);
+    await store.setLifecycle({ sessionId: port.sessionId, workspaceId: firstStage.workspaceId, expectedRevision: firstStage.revision,
+      operationId: "close-first", lifecycle: "closed" });
+    await store.create({ sessionId: port.sessionId, horizon: "stage", goalKind: "exploration" });
+    await ingestStep("the_nether", 15, 64, -32);
+    await ingestStep("the_nether", 15, 64, -48);
+    await ingestStep("the_nether", 15, 64, -64);
+    await port.runtime.run({ trigger: { type: "user_input", content: "Repeat Nether route." } });
+    assert.match(tails.at(-1) ?? "",
+      /Exploration route fact: ~32m cumulative travel vs ~32m net from stage start, max reach ~32m @\(15,64,-64\); 0 unvisited 16m sectors \(all 3 previously visited\)\./);
   });
   it("includes older projects beyond the Agent's 32-entry workspace list in the operator view", async (t) => {
     const fx = await fixture();

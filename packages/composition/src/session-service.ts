@@ -706,14 +706,21 @@ export async function readSessionWorldLedgerSnapshot(
   let carriedDurability: WorldLedger["carriedDurability"];
   let carriedDurabilityCoveredCounts: Map<string, number> | undefined;
   let currentPosition: GoalProgressRunObservation["currentPosition"];
-  let currentSpace: string | undefined;
+  let selfSpace: string | undefined;
+  let worldSpace: { readonly space: string; readonly verifiedAt: number; readonly subjectKey: string } | undefined;
   let verified: Map<string, number> | undefined;
   let remembered: Map<string, number> | undefined;
   let storedDurability: Map<string, AssetDurabilityReading> | undefined;
+  const declaredDimension = fields?.dimension;
+  const matchesDeclaredDimension = (property: { readonly namespace: string; readonly name: string }) =>
+    declaredDimension !== undefined &&
+    (property.name === declaredDimension || `${property.namespace}:${property.name}` === declaredDimension);
 
-  const scan = async (source: "self" | "objects") => {
+  const scan = async (source: "self" | "objects" | "entities") => {
     if (source === "self" && !selfSubject) return false;
-    const query = source === "self" ? { subjects: [selfSubject!], limit: 64 } : { subjectKind: "object" as const, limit: 128 };
+    const query = source === "self" ? { subjects: [selfSubject!], limit: 64 }
+      : source === "objects" ? { subjectKind: "object" as const, limit: 128 }
+        : { subjectKind: "entity" as const, limit: 128 };
     let cursor: string | undefined;
     for (let page = 0; page < (source === "self" ? 32 : 512) && !signal.aborted; page++) {
       const result = await provider.getCurrent({ ...query, world, origins: ["observed", "reported"], statuses: ["known", "stale"], cursor }, { scope, signal });
@@ -743,14 +750,25 @@ export async function readSessionWorldLedgerSnapshot(
             }
           } else if (property.name === (fields?.position ?? "position")) {
             currentPosition = parsePosition3D(typeof payload === "string" ? payload : JSON.stringify(payload) ?? "");
-          } else if (property.name === (fields?.dimension ?? "dimension") || (!fields?.dimension && property.name === "space")) {
+          } else if (matchesDeclaredDimension(property) || (!declaredDimension && (property.name === "dimension" || property.name === "space"))) {
             const space = typeof payload === "string" ? payload.trim() : "";
-            if (space && space.toLowerCase() !== "unknown") currentSpace = space;
+            if (space && space.toLowerCase() !== "unknown") selfSpace = space;
           }
           continue;
         }
-        if (subject.kind !== "object" || subject.locationRef === undefined || (self?.kind === "object" && subject.objectId === self.id) ||
-          value.type !== "json") continue;
+        if (isFresh && (state.origin === "observed" || state.origin === "reported") && matchesDeclaredDimension(property)) {
+          const space = typeof payload === "string" ? payload.trim() : "";
+          if (space && space.toLowerCase() !== "unknown") {
+            const verifiedAt = freshness.verifiedAt ?? -Infinity;
+            const subjectKey = subject.kind === "object" ? `object:${subject.objectId}` : `entity:${subject.entityId}`;
+            if (!worldSpace || verifiedAt > worldSpace.verifiedAt ||
+              (verifiedAt === worldSpace.verifiedAt && subjectKey < worldSpace.subjectKey)) {
+              worldSpace = { space, verifiedAt, subjectKey };
+            }
+          }
+        }
+        if (source !== "objects" || subject.kind !== "object" || subject.locationRef === undefined ||
+          (self?.kind === "object" && subject.objectId === self.id) || value.type !== "json") continue;
         const isRememberedStorage = freshness.status === "stale" || (recent && !isFresh);
         if (!isFresh && !isRememberedStorage) continue;
         const collections = storageCollections(payload, property.name);
@@ -791,6 +809,10 @@ export async function readSessionWorldLedgerSnapshot(
   };
   const [, storageComplete] = await Promise.all((["self", "objects"] as const).map(source =>
     Promise.race([scan(source), timeout]).catch(() => false)));
+  if (!selfSpace && !worldSpace && declaredDimension !== undefined && !signal.aborted) {
+    await Promise.race([scan("entities"), timeout]).catch(() => false);
+  }
+  const currentSpace = selfSpace ?? worldSpace?.space;
   return { currentPosition, currentSpace, worldLedger: {
     carriedOrigin, carriedCounts, carriedDurability, carriedDurabilityCoveredCounts, storageComplete,
     ...(storageComplete && { verifiedContainers: verifiedContainers.size ? verifiedContainers : undefined, rememberedContainerKeys, verifiedStorageCounts: verified, rememberedStorageCounts: remembered, verifiedStorageDurability: storedDurability }),

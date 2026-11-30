@@ -121,6 +121,10 @@ export interface WorkspaceRouteLedgerFacts {
   readonly maxFrontierRadiusM: number;
   readonly furthestPosition?: readonly [number, number, number];
   readonly revisitedSectors: number;
+  /** Coarse 16m sectors entered in this stage visit that had not been visited earlier in the same space. */
+  readonly unvisitedSectors?: number;
+  /** Coarse 16m sectors entered in this stage visit that were already visited prior to this stage visit in the same space. */
+  readonly priorVisitedSectors?: number;
 }
 
 export interface WorkspaceResourceRateEntry {
@@ -1112,8 +1116,15 @@ function workingContextLines(
       const path = Math.round(route.cumulativePathM);
       const radius = Math.round(route.maxFrontierRadiusM);
       const position = route.furthestPosition ? ` @(${route.furthestPosition.map(Math.round).join(",")})` : "";
+      const prior = route.priorVisitedSectors ?? 0;
+      const coverage = route.unvisitedSectors === undefined ? ""
+        : route.unvisitedSectors === 0 && prior > 0
+          ? `; 0 unvisited 16m sectors (all ${prior} previously visited)`
+          : prior > 0
+            ? `; ${route.unvisitedSectors} unvisited 16m ${route.unvisitedSectors === 1 ? "sector" : "sectors"} (${prior} previously visited)`
+            : `; ${route.unvisitedSectors} unvisited 16m ${route.unvisitedSectors === 1 ? "sector" : "sectors"}`;
       const revisits = route.revisitedSectors >= 2 ? `; ${route.revisitedSectors} coarse 16m sectors revisited` : "";
-      focus(`Exploration route fact: ~${path}m cumulative travel vs ~${Math.round(route.netDisplacementM)}m net from stage start, max reach ~${radius}m${position}${revisits}.`);
+      focus(`Exploration route fact: ~${path}m cumulative travel vs ~${Math.round(route.netDisplacementM)}m net from stage start, max reach ~${radius}m${position}${coverage}${revisits}.`);
     } else if (effectiveGoalKind === "gathering" && execs >= 1 && moveMs >= 10_000) {
       const moveSpan = moveMs >= 60_000 ? `~${Math.round(moveMs / 60_000)}m` : `~${Math.round(moveMs / 1_000)}s`;
       const routeNote = route && route.cumulativePathM >= 16

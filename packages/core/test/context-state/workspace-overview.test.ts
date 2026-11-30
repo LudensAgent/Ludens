@@ -1381,15 +1381,21 @@ test("stage routes and rates respect measurement thresholds, missing stock, and 
     });
     assert.equal(view.activeFocus.split("\n").find(line => line.startsWith("Gathering commute fact:")), expected, label);
   }
-  for (const [goalKind, cumulativePathM, maxFrontierRadiusM, expected] of [
-    ["exploration", 31.9, 20, undefined],
-    ["exploration", 32, 10, "Exploration route fact: ~32m cumulative travel vs ~8m net from stage start, max reach ~10m."],
+  for (const [label, routeFacts, expected] of [
+    ["below threshold", { cumulativePathM: 31.9, maxFrontierRadiusM: 20, netDisplacementM: 8, revisitedSectors: 1 }, undefined],
+    ["omitted sector ledger", { cumulativePathM: 32, maxFrontierRadiusM: 10, netDisplacementM: 8, revisitedSectors: 1 },
+      "Exploration route fact: ~32m cumulative travel vs ~8m net from stage start, max reach ~10m."],
+    ["purely unvisited sectors", { cumulativePathM: 48, maxFrontierRadiusM: 48, netDisplacementM: 48, furthestPosition: [48, 0, 0] as const, revisitedSectors: 0, unvisitedSectors: 4, priorVisitedSectors: 0 },
+      "Exploration route fact: ~48m cumulative travel vs ~48m net from stage start, max reach ~48m @(48,0,0); 4 unvisited 16m sectors."],
+    ["single unvisited sector with trunk reuse", { cumulativePathM: 64, maxFrontierRadiusM: 64, netDisplacementM: 64, furthestPosition: [64, 0, 0] as const, revisitedSectors: 0, unvisitedSectors: 1, priorVisitedSectors: 3 },
+      "Exploration route fact: ~64m cumulative travel vs ~64m net from stage start, max reach ~64m @(64,0,0); 1 unvisited 16m sector (3 previously visited)."],
+    ["zero unvisited sectors on repeated route", { cumulativePathM: 286, maxFrontierRadiusM: 168, netDisplacementM: 51, furthestPosition: [36, 51, -199] as const, revisitedSectors: 2, unvisitedSectors: 0, priorVisitedSectors: 12 },
+      "Exploration route fact: ~286m cumulative travel vs ~51m net from stage start, max reach ~168m @(36,51,-199); 0 unvisited 16m sectors (all 12 previously visited); 2 coarse 16m sectors revisited."],
   ] as const) {
-    const view = renderWorkingContextSplit(workspaceOf({ goalKind }), undefined, {
-      stageRouteFacts: { cumulativePathM, maxFrontierRadiusM, netDisplacementM: 8, revisitedSectors: 1 },
+    const view = renderWorkingContextSplit(workspaceOf({ goalKind: "exploration" }), undefined, {
+      stageRouteFacts: routeFacts,
     });
-    assert.equal(view.activeFocus.split("\n").find(line => /(?:route|commute) fact:/.test(line)), expected,
-      `${goalKind} at ${cumulativePathM}m with ${maxFrontierRadiusM}m reach`);
+    assert.equal(view.activeFocus.split("\n").find(line => /(?:route|commute) fact:/.test(line)), expected, label);
   }
 });
 
