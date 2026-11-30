@@ -171,8 +171,16 @@ void _evidenceRefKeysComplete;
  * promoted to `current`.
  */
 export type Freshness =
-  | { readonly status: "current"; readonly verifiedAt?: number }
-  | { readonly status: "recent"; readonly verifiedAt?: number }
+  | {
+      readonly status: "current";
+      readonly verifiedAt?: number;
+      readonly validUntil?: number;
+    }
+  | {
+      readonly status: "recent";
+      readonly verifiedAt?: number;
+      readonly validUntil?: number;
+    }
   | { readonly status: "historical"; readonly recordedAt: number }
   | { readonly status: "stale"; readonly lastVerifiedAt?: number }
   | { readonly status: "unknown" };

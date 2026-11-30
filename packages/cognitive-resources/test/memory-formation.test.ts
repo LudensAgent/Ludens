@@ -254,10 +254,16 @@ test("explicit supersede keeps the original experience and its relations", async
     assert.deepEqual(summaryRead?.record.supersedes, original.ref);
     assert.deepEqual(summaryRead?.record.derivedFrom, [original.ref]);
 
-    const all = await listAll(provider);
-    assert.deepEqual(resourceIds(all.items), [
-      original.ref.resourceId,
-      summary.ref.resourceId,
-    ].sort());
+    const active = await listAll(provider);
+    assert.deepEqual(resourceIds(active.items), [summary.ref.resourceId]);
+
+    const all = await provider.retrieve(
+      { query: "", scope: SCOPE, includeSuperseded: true },
+      CONTEXT,
+    );
+    assert.deepEqual(
+      resourceIds(all.items),
+      [original.ref.resourceId, summary.ref.resourceId].sort(),
+    );
   });
 });

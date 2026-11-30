@@ -1498,6 +1498,7 @@ export async function createSessionRuntime(
     input.contextState?.enabled === false
       ? undefined
       : input.contextState?.workspace?.store;
+  let activeDocumentHandles: Pick<ToolHandleStore, "resolveDocumentRef"> | undefined;
   const cognition = await createCognitionLayer({
     ...(input.readAffectState && { readAffectState: input.readAffectState }),
     dataDir: input.stores.dataDir,
@@ -1615,6 +1616,10 @@ export async function createSessionRuntime(
         };
         for (const listener of blueprintDesignListeners) listener(signal);
       },
+    },
+    handles: {
+      resolveDocumentRef: (handle) =>
+        activeDocumentHandles?.resolveDocumentRef(handle),
     },
     clock,
   });
@@ -2457,7 +2462,7 @@ export async function createSessionRuntime(
       tags: ["memory", "record", "economics", "storage", "lessons", "cognitive"],
       toolNames: ["memory__record", "cognitive__analyze"],
       quickGuide:
-        `memory__record saves cross-session observations and lessons with kind (experience|semantic|procedural) and claim (fact|interpretation|summary|hypothesis). Recall them with resource__query (provider ${memoryProviderId}). ${STAGE_LEDGER_GUIDE} workspace.needs distinguishes carried and verified stock from remembered storage (unverified). You may compare round-trip cost, the Gathering burn-rate fact, carry capacity, and wear when sizing a batch. The Exploration drain fact and revisited sectors can inform route reuse. Anchors and promoteToParent can retain observed junctions and frontier endpoints. For holdings, stock-gap/trade-off comparisons, or location details use cognitive__analyze (operation:'context', moduleIds:['economics'] or ['environment'], inputRefs:[], optional stockTargets/candidates).`,
+        `memory__record saves cross-session observations and lessons with kind (experience|semantic|procedural), claim (fact|interpretation|summary|hypothesis), optional volatility ('durable' vs 'volatile' for depletable/transient snapshots), and optional supersedes (doc_... ref from resource__query to retire an outdated memory when re-observation disproves it). Recall memories with resource__query (provider ${memoryProviderId}; returns short ref and relative age). ${STAGE_LEDGER_GUIDE} workspace.needs distinguishes carried and verified stock from remembered storage (unverified). You may compare round-trip cost, the Gathering burn-rate fact, carry capacity, and wear when sizing a batch. The Exploration drain fact and revisited sectors can inform route reuse. Anchors and promoteToParent can retain observed junctions and frontier endpoints. For holdings, stock-gap/trade-off comparisons, or location details use cognitive__analyze (operation:'context', moduleIds:['economics'] or ['environment'], inputRefs:[], optional stockTargets/candidates).`,
       documents: [],
     },
     documents: [],
@@ -3083,6 +3088,7 @@ export async function createSessionRuntime(
       journal: input.stores.journal,
       port: executionPort,
       tools: (executionRuntime: ExecutionRuntime, { handles, hasPendingUrgentEvent }) => {
+        activeDocumentHandles = handles;
         projectPublishedSkill = handles.projectSkillRef;
         for (const pending of pendingPublishedSkills.splice(0)) {
           handles.projectSkillRef(pending.ref, pending.signature, {

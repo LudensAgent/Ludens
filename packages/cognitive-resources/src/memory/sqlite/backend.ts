@@ -64,6 +64,7 @@ import {
 export interface SqliteMemoryBackendOptions {
   readonly filePath: string;
   readonly providerId?: string;
+  readonly clock?: () => number;
 }
 
 function storageError(
@@ -448,7 +449,26 @@ function verifyRecordPayload(record: MemoryRecord, storedHash: string): void {
   }
 }
 
-function toSummary(record: MemoryRecord): MemoryRecordSummary {
+function effectiveFreshness(
+  record: MemoryRecord,
+  now: number,
+): MemoryRecord["freshness"] {
+  const freshness = record.freshness;
+  if (
+    (freshness?.status === "current" || freshness?.status === "recent") &&
+    freshness.validUntil !== undefined &&
+    now > freshness.validUntil
+  ) {
+    return {
+      status: "historical",
+      recordedAt: freshness.verifiedAt ?? record.recordedAt,
+    };
+  }
+  return freshness;
+}
+
+function toSummary(record: MemoryRecord, now: number): MemoryRecordSummary {
+  const freshness = effectiveFreshness(record, now);
   return {
     ref: record.ref,
     scope: record.scope,
@@ -466,7 +486,7 @@ function toSummary(record: MemoryRecord): MemoryRecordSummary {
     evidenceRefs: record.evidenceRefs,
     occurredAt: record.occurredAt,
     recordedAt: record.recordedAt,
-    ...(record.freshness === undefined ? {} : { freshness: record.freshness }),
+    ...(freshness === undefined ? {} : { freshness }),
     ...(record.confidence === undefined
       ? {}
       : { confidence: record.confidence }),
@@ -540,6 +560,10 @@ export async function createSqliteMemoryBackend(
   if (providerId.length === 0) {
     throw invalidInput("providerId", "must be a non-empty string");
   }
+  const clock = options.clock ?? Date.now;
+  if (typeof clock !== "function") {
+    throw invalidInput("clock", "must be a function");
+  }
   if (filePath !== ":memory:") {
     try {
       await mkdir(dirname(filePath), { recursive: true });
@@ -597,7 +621,7 @@ export async function createSqliteMemoryBackend(
       }
       const payload = canonicalMemoryWritePayload(input);
       const payloadHash = hashPayload(payload);
-      const recordedAt = input.recordedAt ?? Date.now();
+      const recordedAt = input.recordedAt ?? clock();
       const resourceId = randomUUID();
       const ref: MemoryExactRef = {
         providerId,
@@ -617,6 +641,39 @@ export async function createSqliteMemoryBackend(
           );
           if (existing !== undefined) {
             return replay(existing, payloadHash, providerId);
+          }
+        }
+        if (input.supersedes !== undefined) {
+          const supersededRow = selectById.get(input.supersedes.resourceId) as
+            | Record<string, unknown>
+            | undefined;
+          if (supersededRow === undefined) {
+            throw new DomainProviderError(
+              "not_found",
+              "superseded memory record was not found",
+              { retryable: false },
+            );
+          }
+          const supersededRecord = rowToRecord(supersededRow, providerId);
+          if (!sameScope(supersededRecord.scope, scope)) {
+            throw new DomainProviderError(
+              "permission_denied",
+              "superseded record is outside the trusted call scope",
+              { retryable: false },
+            );
+          }
+          if (
+            (input.supersedes.revision !== undefined &&
+              input.supersedes.revision !== supersededRecord.ref.revision) ||
+            (input.supersedes.contentHash !== undefined &&
+              input.supersedes.contentHash !==
+                supersededRecord.ref.contentHash)
+          ) {
+            throw new DomainProviderError(
+              "stale_reference",
+              "supersedes reference anchors do not match the stored record",
+              { retryable: false },
+            );
           }
         }
         try {
@@ -752,9 +809,20 @@ export async function createSqliteMemoryBackend(
         );
       }
       const limit = query.limit ?? DEFAULT_LIMIT;
+      const now = clock();
 
       const clauses: string[] = ["scope_key = ?"];
       const parameters: (string | number)[] = [scopeKey(query.scope)];
+      if (query.includeSuperseded !== true) {
+        clauses.push(
+          `NOT EXISTS (
+            SELECT 1 FROM memory_records AS newer
+            WHERE newer.scope_key = memory_records.scope_key
+              AND newer.supersedes_json IS NOT NULL
+              AND json_extract(newer.supersedes_json, '$.resourceId') = memory_records.resource_id
+          )`,
+        );
+      }
       if (query.category !== undefined) {
         clauses.push("category = ?");
         parameters.push(query.category);
@@ -793,9 +861,15 @@ export async function createSqliteMemoryBackend(
         query.freshnessStatuses.length > 0
       ) {
         clauses.push(
-          `json_extract(freshness_json, '$.status') IN (${query.freshnessStatuses.map(() => "?").join(", ")})`,
+          `(CASE
+            WHEN json_extract(freshness_json, '$.status') IN ('current', 'recent')
+              AND json_extract(freshness_json, '$.validUntil') IS NOT NULL
+              AND ? > json_extract(freshness_json, '$.validUntil')
+            THEN 'historical'
+            ELSE json_extract(freshness_json, '$.status')
+          END) IN (${query.freshnessStatuses.map(() => "?").join(", ")})`,
         );
-        parameters.push(...query.freshnessStatuses);
+        parameters.push(now, ...query.freshnessStatuses);
       }
       if (query.minConfidence !== undefined) {
         clauses.push(
@@ -863,7 +937,9 @@ export async function createSqliteMemoryBackend(
       }
       const hasMore = rows.length > limit;
       const page = hasMore ? rows.slice(0, limit) : rows;
-      const items = page.map((row) => toSummary(rowToRecord(row, providerId)));
+      const items = page.map((row) =>
+        toSummary(rowToRecord(row, providerId), now),
+      );
       const last = page.at(-1);
       const nextCursor =
         hasMore && last !== undefined

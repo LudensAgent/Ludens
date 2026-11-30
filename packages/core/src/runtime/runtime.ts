@@ -2101,6 +2101,7 @@ async function createSessionComposition(
         worldStateAvailable: false,
         skillUsage,
         handles: toolHandles,
+        clock,
       })) {
         if (tool.name !== WORLD_STATUS_TOOL_NAME) {
           tools.register(tool);

@@ -80,6 +80,9 @@ export interface SqliteMemoryProviderOptions {
 
   /** Stable provider identity. Defaults to `memory:sqlite`. */
   readonly providerId?: string;
+
+  /** Optional clock seam for provider-assigned timestamps and freshness decay. */
+  readonly clock?: () => number;
 }
 
 
@@ -480,6 +483,13 @@ function parseQuery(
       return kind;
     },
   );
+  let includeSuperseded: boolean | undefined;
+  if (input.includeSuperseded !== undefined) {
+    if (typeof input.includeSuperseded !== "boolean") {
+      throw invalidInput("includeSuperseded", "must be a boolean");
+    }
+    includeSuperseded = input.includeSuperseded;
+  }
 
   return {
     query,
@@ -495,6 +505,7 @@ function parseQuery(
     ...(freshnessStatuses === undefined ? {} : { freshnessStatuses }),
     ...(minConfidence === undefined ? {} : { minConfidence }),
     ...(provenanceKinds === undefined ? {} : { provenanceKinds }),
+    ...(includeSuperseded === undefined ? {} : { includeSuperseded }),
   };
 }
 
@@ -653,6 +664,7 @@ export async function createSqliteMemoryProvider(
   const backend = await createSqliteMemoryBackend({
     filePath: options.filePath,
     providerId,
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
   });
   return createMemoryProvider({ backend, providerId });
 }

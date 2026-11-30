@@ -52,6 +52,9 @@ export interface ResourceToolsOptions {
    * `skill__sequence`. When omitted, a local store is created for this toolset.
    */
   handles?: ToolHandleStore;
+
+  /** Trusted clock used to format relative age on retrieved memory entries. */
+  clock?: () => number;
 }
 
 const MAX_TOOL_MESSAGE_CHARS = 400;
@@ -319,7 +322,8 @@ async function handleQuery(
   args: Record<string, unknown>,
   context: ToolCallContext,
   service: ResourceService,
-  handles: ToolHandleStore
+  handles: ToolHandleStore,
+  clock: () => number
 ): Promise<ToolHandlerResult> {
   const mismatch = wrongSession(context, service, "resource__query");
   if (mismatch !== undefined) {
@@ -337,7 +341,7 @@ async function handleQuery(
     "resource__query",
     service,
     service.createCallContext(context.signal),
-    (result) => projectQueryResult(result, handles)
+    (result) => projectQueryResult(result, handles, clock())
   );
 }
 
@@ -346,7 +350,8 @@ async function handleRead(
   context: ToolCallContext,
   service: ResourceService,
   skillUsage: SkillUsageLedger | undefined,
-  handles: ToolHandleStore
+  handles: ToolHandleStore,
+  clock: () => number
 ): Promise<ToolHandlerResult> {
   const mismatch = wrongSession(context, service, "resource__read");
   if (mismatch !== undefined) {
@@ -390,7 +395,7 @@ async function handleRead(
         },
       };
     }
-    const content = JSON.stringify(projectReadResult(result, handles));
+    const content = JSON.stringify(projectReadResult(result, handles, clock()));
     const overBudget = finalBudgetFailure(
       content,
       call.limits.maxResponseBytes,
@@ -590,6 +595,7 @@ export function createResourceTools(
 ): RegisteredTool[] {
   const service = options.service;
   const handles = options.handles ?? createToolHandleStore();
+  const clock = options.clock ?? Date.now;
   return [
     {
       name: "resource__query",
@@ -602,7 +608,8 @@ export function createResourceTools(
       availability: "available",
       version: "1.0.0",
       permissions: [],
-      handler: (args, context) => handleQuery(args, context, service, handles),
+      handler: (args, context) =>
+        handleQuery(args, context, service, handles, clock),
     },
     {
       name: "resource__read",
@@ -616,7 +623,7 @@ export function createResourceTools(
       version: "1.0.0",
       permissions: [],
       handler: (args, context) =>
-        handleRead(args, context, service, options.skillUsage, handles),
+        handleRead(args, context, service, options.skillUsage, handles, clock),
     },
     {
       name: "capability__list",

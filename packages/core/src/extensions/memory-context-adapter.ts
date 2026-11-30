@@ -8,6 +8,7 @@
  */
 
 import type {
+  ContextEntry,
   ContextPortResult,
   ContextPortSearchRequest,
   MemoryPort,
@@ -19,6 +20,7 @@ import {
   mapDomainProviderError,
   memoryEntryFromDomain,
 } from "@ludens/core/extensions/cognitive-resource-mapping.ts";
+import { decodeResourceIdentity } from "@ludens/core/extensions/validation.ts";
 import type {
   ResourceRef,
   ResourceScope,
@@ -105,6 +107,63 @@ export function createMemoryContextPort(
         entries,
         references: [],
         diagnostics: result.diagnostics,
+      });
+    },
+
+    async read(
+      documentId: string,
+      signal?: AbortSignal,
+    ): Promise<ContextEntry | null> {
+      const decoded = decodeResourceIdentity(documentId);
+      if (
+        decoded === null ||
+        decoded.providerId !== provider.identity.providerId ||
+        decoded.kind !== "document" ||
+        (decoded.resourceType !== undefined &&
+          decoded.resourceType !== "memory")
+      ) {
+        throw new ExtensionError(
+          "invalid_input",
+          "memory read requires an encoded memory document identity",
+        );
+      }
+      if (decoded.version === undefined && decoded.contentHash === undefined) {
+        throw new ExtensionError(
+          "invalid_input",
+          "exact memory read requires a version or contentHash anchor",
+        );
+      }
+      const ref: MemoryExactRef = {
+        providerId: decoded.providerId,
+        resourceType: "memory",
+        resourceId: decoded.key,
+        ...(decoded.version === undefined ? {} : { revision: decoded.version }),
+        ...(decoded.contentHash === undefined
+          ? {}
+          : { contentHash: decoded.contentHash }),
+      } as MemoryExactRef;
+      const context: MemoryCallContext = {
+        scope,
+        ...(actorId === undefined ? {} : { actorId }),
+        ...(signal === undefined ? {} : { signal }),
+      };
+      let found: Awaited<ReturnType<MemoryProvider["read"]>>;
+      try {
+        found = await provider.read({ ref }, context);
+      } catch (error) {
+        throw mapDomainProviderError(error, provider.identity.providerId);
+      }
+      if (found === null) {
+        return null;
+      }
+      const servedRef = assertAnchoredMemoryRef(
+        found.ref,
+        provider.identity.providerId,
+      );
+      return memoryEntryFromDomain({
+        ...found.record,
+        ref: servedRef,
+        summary: found.record.content,
       });
     },
   };

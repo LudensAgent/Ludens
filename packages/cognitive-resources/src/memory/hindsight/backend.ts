@@ -49,14 +49,25 @@ import {
 } from "@ludens/cognitive-resources/memory/sqlite/shared";
 
 export type HindsightRecallBudget = "low" | "mid" | "high";
+export type HindsightFactType = "world" | "experience" | "observation";
 
 export const DEFAULT_HINDSIGHT_PROVIDER_ID = "memory:hindsight" as const;
 export const DEFAULT_HINDSIGHT_BUDGET: HindsightRecallBudget = "low";
 export const DEFAULT_HINDSIGHT_MAX_RECALL_TOKENS = 1_200;
 export const DEFAULT_HINDSIGHT_TIMEOUT_MS = 15_000;
 export const DEFAULT_HINDSIGHT_CACHE_TTL_MS = 90_000;
+export const DEFAULT_HINDSIGHT_RECALL_TYPES: readonly HindsightFactType[] = [
+  "world",
+  "experience",
+];
 
+const HINDSIGHT_FACT_TYPES: readonly HindsightFactType[] = [
+  "world",
+  "experience",
+  "observation",
+];
 const MAX_CACHE_ENTRIES = 64;
+const MAX_SUPERSEDED_CACHE_ENTRIES = 4_096;
 const MAX_SUMMARY_CHARS = 512;
 const BANK_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 const RESERVED_MEMORY_SUBPATHS = new Set(["list", "recall", "dry-run-extract"]);
@@ -70,6 +81,12 @@ export interface HindsightMemoryBackendOptions {
   readonly providerId?: string;
   /** Hindsight recall budget tier. Defaults to `"low"`. */
   readonly budget?: HindsightRecallBudget;
+  /**
+   * Hindsight fact types eligible for recall/list. Defaults to
+   * `["world", "experience"]` so unanchored consolidated `observation`
+   * summaries do not crowd out or revive superseded facts.
+   */
+  readonly recallTypes?: readonly HindsightFactType[];
   /** Max tokens passed to Hindsight `/memories/recall`. Defaults to `1200`. */
   readonly maxRecallTokens?: number;
   /** Per-request timeout in ms. Defaults to `15000`. */
@@ -113,12 +130,15 @@ interface HindsightDocumentResponse {
 interface HindsightMemoryUnit {
   readonly id?: string;
   readonly text?: string;
-  readonly fact_type?: string;
-  readonly type?: string;
+  readonly fact_type?: string | null;
+  readonly type?: string | null;
   readonly context?: string | null;
   readonly date?: string | null;
   readonly occurred_start?: string | null;
   readonly mentioned_at?: string | null;
+  readonly created_at?: string | null;
+  readonly updated_at?: string | null;
+  readonly state?: string | null;
   readonly document_id?: string | null;
   readonly tags?: readonly string[] | null;
   readonly metadata?: Record<string, unknown> | null;
@@ -193,12 +213,12 @@ function truncateSummary(text: string): string {
     : `${text.slice(0, MAX_SUMMARY_CHARS - 3)}...`;
 }
 
-function parseIsoMs(raw: string | null | undefined, fallback: number): number {
+function parseOptionalIsoMs(raw: string | null | undefined): number | undefined {
   if (typeof raw !== "string" || raw.length === 0) {
-    return fallback;
+    return undefined;
   }
   const ms = Date.parse(raw);
-  return Number.isFinite(ms) && ms >= 0 ? Math.trunc(ms) : fallback;
+  return Number.isFinite(ms) && ms >= 0 ? Math.trunc(ms) : undefined;
 }
 
 function parseEnvelope(
@@ -280,6 +300,27 @@ function recordFromEnvelope(
   };
 }
 
+function withEffectiveFreshness(
+  record: MemoryRecord,
+  now: number,
+): MemoryRecord {
+  const freshness = record.freshness;
+  if (
+    (freshness?.status === "current" || freshness?.status === "recent") &&
+    freshness.validUntil !== undefined &&
+    now > freshness.validUntil
+  ) {
+    return {
+      ...record,
+      freshness: {
+        status: "historical",
+        recordedAt: freshness.verifiedAt ?? record.recordedAt,
+      },
+    };
+  }
+  return record;
+}
+
 function summaryFromRecord(record: MemoryRecord): MemoryRecordSummary {
   return {
     ref: record.ref,
@@ -309,7 +350,6 @@ function recordFromNativeUnit(
   providerId: string,
   unit: HindsightMemoryUnit,
   scope: ResourceScope,
-  now: number,
 ): MemoryRecord | null {
   const id = unit.id;
   const text = unit.text;
@@ -321,11 +361,17 @@ function recordFromNativeUnit(
     factType === "experience" ? "experience" : "semantic";
   const claim: MemoryClaimKind =
     factType === "observation" ? "summary" : "interpretation";
-  const occurredAt = parseIsoMs(
+  const parsedOccurred = parseOptionalIsoMs(
     unit.occurred_start ?? unit.date ?? unit.mentioned_at,
-    now,
   );
-  const recordedAt = parseIsoMs(unit.mentioned_at ?? unit.date, occurredAt);
+  const parsedCreated = parseOptionalIsoMs(unit.created_at ?? unit.updated_at);
+  const occurredAt = parsedOccurred ?? parsedCreated ?? 0;
+  const recordedAt =
+    parseOptionalIsoMs(unit.mentioned_at ?? unit.date) ??
+    parsedCreated ??
+    occurredAt;
+  const hasTimestamp =
+    parsedOccurred !== undefined || parsedCreated !== undefined;
   const contentHash = `sha256:${sha256Hex(text)}`;
   return {
     ref: {
@@ -354,6 +400,7 @@ function recordFromNativeUnit(
     recordedAt,
     relatedEntityIds: [],
     relatedGoalIds: [],
+    ...(hasTimestamp ? {} : { freshness: { status: "unknown" as const } }),
     derivedFrom: [],
   };
 }
@@ -466,6 +513,23 @@ export function createHindsightMemoryBackend(
   if (budget !== "low" && budget !== "mid" && budget !== "high") {
     throw invalidInput("budget", "must be low, mid, or high");
   }
+  const rawRecallTypes = options.recallTypes ?? DEFAULT_HINDSIGHT_RECALL_TYPES;
+  if (!Array.isArray(rawRecallTypes) || rawRecallTypes.length === 0) {
+    throw invalidInput(
+      "recallTypes",
+      "must be a non-empty array of world, experience, or observation",
+    );
+  }
+  for (const entry of rawRecallTypes) {
+    if (!HINDSIGHT_FACT_TYPES.includes(entry as HindsightFactType)) {
+      throw invalidInput(
+        "recallTypes",
+        "entries must be world, experience, or observation",
+      );
+    }
+  }
+  const recallTypes = [...new Set(rawRecallTypes)] as readonly HindsightFactType[];
+  const recallTypeSet = new Set<string>(recallTypes);
   const maxRecallTokens =
     options.maxRecallTokens ?? DEFAULT_HINDSIGHT_MAX_RECALL_TOKENS;
   if (
@@ -517,6 +581,18 @@ export function createHindsightMemoryBackend(
     string,
     { readonly expiresAt: number; readonly result: MemoryQueryResult }
   >();
+  const supersededIds = new Set<string>();
+
+  function rememberSupersededId(id: string): void {
+    supersededIds.delete(id);
+    if (supersededIds.size >= MAX_SUPERSEDED_CACHE_ENTRIES) {
+      const oldest = supersededIds.values().next().value;
+      if (oldest !== undefined) {
+        supersededIds.delete(oldest);
+      }
+    }
+    supersededIds.add(id);
+  }
 
   function ensureOpen(): void {
     if (closed) {
@@ -530,7 +606,7 @@ export function createHindsightMemoryBackend(
   async function requestJson<T>(
     url: string,
     init: {
-      readonly method: "GET" | "POST" | "PUT";
+      readonly method: "GET" | "POST" | "PUT" | "PATCH";
       readonly body?: unknown;
       readonly timeout?: number;
       readonly allow404?: boolean;
@@ -701,6 +777,7 @@ export function createHindsightMemoryBackend(
           ? null
           : [...query.provenanceKinds].sort(),
       minConfidence: query.minConfidence ?? null,
+      includeSuperseded: query.includeSuperseded === true,
       limit: query.limit ?? DEFAULT_LIMIT,
     });
   }
@@ -716,6 +793,147 @@ export function createHindsightMemoryBackend(
       }
     }
     recallCache.set(key, { expiresAt: clock() + cacheTtlMs, result });
+  }
+
+  async function lookupRecord(
+    ref: MemoryExactRef,
+    scope: ResourceScope,
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly status: "not_found" }
+    | { readonly status: "stale" }
+    | {
+        readonly status: "found";
+        readonly record: MemoryRecord;
+        readonly targetKind: "document" | "unit";
+        readonly unitFactType?: string;
+      }
+  > {
+    if (isUnsafeResourceId(ref.resourceId)) {
+      return { status: "not_found" };
+    }
+    const docRes = await requestJson<HindsightDocumentResponse>(
+      `${bankPrefix}/documents/${encodeURIComponent(ref.resourceId)}`,
+      {
+        method: "GET",
+        allow404: true,
+        ...(signal === undefined ? {} : { signal }),
+      },
+    );
+    if (docRes.status === 200 && docRes.data !== null) {
+      const envelope = parseEnvelope(docRes.data.document_metadata);
+      if (envelope === null) {
+        throw new DomainProviderError(
+          "storage_error",
+          `Hindsight document ${ref.resourceId} is missing Ludens metadata`,
+        );
+      }
+      if (!sameScope(envelope.scope, scope)) {
+        throw new DomainProviderError(
+          "permission_denied",
+          "memory record belongs to another scope",
+          { retryable: false },
+        );
+      }
+      const record = recordFromEnvelope(
+        providerId,
+        ref.resourceId,
+        docRes.data.original_text ?? "",
+        envelope,
+      );
+      if (!anchorsMatch(ref, record)) {
+        return { status: "stale" };
+      }
+      return { status: "found", record, targetKind: "document" };
+    }
+
+    if (RESERVED_MEMORY_SUBPATHS.has(ref.resourceId)) {
+      return { status: "not_found" };
+    }
+
+    const unitRes = await requestJson<HindsightMemoryUnit>(
+      `${bankPrefix}/memories/${encodeURIComponent(ref.resourceId)}`,
+      {
+        method: "GET",
+        allow404: true,
+        ...(signal === undefined ? {} : { signal }),
+      },
+    );
+    if (unitRes.status === 404 || unitRes.data === null) {
+      return { status: "not_found" };
+    }
+    const expectedTag = scopeTag(scope);
+    const unitTags = unitRes.data.tags ?? [];
+    if (!unitTags.includes(expectedTag)) {
+      throw new DomainProviderError(
+        "permission_denied",
+        "memory unit belongs to another scope",
+        { retryable: false },
+      );
+    }
+    const record = recordFromNativeUnit(providerId, unitRes.data, scope);
+    if (record === null) {
+      return { status: "not_found" };
+    }
+    if (!anchorsMatch(ref, record)) {
+      return { status: "stale" };
+    }
+    return {
+      status: "found",
+      record,
+      targetKind: "unit",
+      unitFactType: unitRes.data.type ?? unitRes.data.fact_type ?? "world",
+    };
+  }
+
+  async function invalidateSupersededTarget(
+    supersededId: string,
+    targetKind: "document" | "unit",
+    unitFactType: string | undefined,
+    supersededByDocId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const reason = `superseded by ${supersededByDocId}`;
+    if (targetKind === "document") {
+      const listRes = await requestJson<HindsightListResponse>(
+        `${bankPrefix}/memories/list?document_id=${encodeURIComponent(supersededId)}&state=valid&limit=100`,
+        {
+          method: "GET",
+          ...(signal === undefined ? {} : { signal }),
+        },
+      );
+      for (const unit of listRes.data?.items ?? []) {
+        const unitId = unit.id;
+        const factType = unit.type ?? unit.fact_type ?? "world";
+        if (
+          typeof unitId === "string" &&
+          unitId.length > 0 &&
+          factType !== "observation"
+        ) {
+          await requestJson<unknown>(
+            `${bankPrefix}/memories/${encodeURIComponent(unitId)}`,
+            {
+              method: "PATCH",
+              allow404: true,
+              body: { state: "invalidated", reason },
+              ...(signal === undefined ? {} : { signal }),
+            },
+          );
+        }
+      }
+      return;
+    }
+    if (unitFactType !== "observation") {
+      await requestJson<unknown>(
+        `${bankPrefix}/memories/${encodeURIComponent(supersededId)}`,
+        {
+          method: "PATCH",
+          allow404: true,
+          body: { state: "invalidated", reason },
+          ...(signal === undefined ? {} : { signal }),
+        },
+      );
+    }
   }
 
   const store: MemoryStore = {
@@ -777,6 +995,36 @@ export function createHindsightMemoryBackend(
         }
       } else {
         documentId = `mem_${randomUUID()}`;
+      }
+
+      let supersededTarget:
+        | {
+            readonly targetKind: "document" | "unit";
+            readonly unitFactType?: string;
+          }
+        | undefined;
+      if (input.supersedes !== undefined) {
+        const lookup = await lookupRecord(input.supersedes, scope, signal);
+        if (lookup.status === "not_found") {
+          throw new DomainProviderError(
+            "not_found",
+            "superseded memory record was not found",
+            { retryable: false },
+          );
+        }
+        if (lookup.status === "stale") {
+          throw new DomainProviderError(
+            "stale_reference",
+            "supersedes reference anchors do not match the stored record",
+            { retryable: false },
+          );
+        }
+        supersededTarget = {
+          targetKind: lookup.targetKind,
+          ...(lookup.unitFactType === undefined
+            ? {}
+            : { unitFactType: lookup.unitFactType }),
+        };
       }
 
       const recordedAt = input.recordedAt ?? clock();
@@ -841,6 +1089,16 @@ export function createHindsightMemoryBackend(
           ],
         },
       });
+      if (input.supersedes !== undefined && supersededTarget !== undefined) {
+        rememberSupersededId(input.supersedes.resourceId);
+        await invalidateSupersededTarget(
+          input.supersedes.resourceId,
+          supersededTarget.targetKind,
+          supersededTarget.unitFactType,
+          documentId,
+          signal,
+        );
+      }
       recallCache.clear();
       return {
         ref: {
@@ -860,81 +1118,12 @@ export function createHindsightMemoryBackend(
       signal?: AbortSignal,
     ): Promise<MemoryRecordLookup> {
       ensureOpen();
-      if (isUnsafeResourceId(ref.resourceId)) {
-        return { status: "not_found" };
-      }
       await ensureBank(signal);
-      const docRes = await requestJson<HindsightDocumentResponse>(
-        `${bankPrefix}/documents/${encodeURIComponent(ref.resourceId)}`,
-        {
-          method: "GET",
-          allow404: true,
-          ...(signal === undefined ? {} : { signal }),
-        },
-      );
-      if (docRes.status === 200 && docRes.data !== null) {
-        const envelope = parseEnvelope(docRes.data.document_metadata);
-        if (envelope === null) {
-          throw new DomainProviderError(
-            "storage_error",
-            `Hindsight document ${ref.resourceId} is missing Ludens metadata`,
-          );
-        }
-        if (!sameScope(envelope.scope, scope)) {
-          throw new DomainProviderError(
-            "permission_denied",
-            "memory record belongs to another scope",
-          );
-        }
-        const record = recordFromEnvelope(
-          providerId,
-          ref.resourceId,
-          docRes.data.original_text ?? "",
-          envelope,
-        );
-        if (!anchorsMatch(ref, record)) {
-          return { status: "stale" };
-        }
-        return { status: "found", record };
+      const lookup = await lookupRecord(ref, scope, signal);
+      if (lookup.status !== "found") {
+        return lookup;
       }
-
-      if (RESERVED_MEMORY_SUBPATHS.has(ref.resourceId)) {
-        return { status: "not_found" };
-      }
-
-      // Fallback for Hindsight-extracted facts/observations surfaced by recall.
-      const unitRes = await requestJson<HindsightMemoryUnit>(
-        `${bankPrefix}/memories/${encodeURIComponent(ref.resourceId)}`,
-        {
-          method: "GET",
-          allow404: true,
-          ...(signal === undefined ? {} : { signal }),
-        },
-      );
-      if (unitRes.status === 404 || unitRes.data === null) {
-        return { status: "not_found" };
-      }
-      const expectedTag = scopeTag(scope);
-      const unitTags = unitRes.data.tags ?? [];
-      if (!unitTags.includes(expectedTag)) {
-        throw new DomainProviderError(
-          "permission_denied",
-          "memory unit belongs to another scope",
-        );
-      }
-      const record = recordFromNativeUnit(
-        providerId,
-        unitRes.data,
-        scope,
-        clock(),
-      );
-      if (record === null) {
-        return { status: "not_found" };
-      }
-      if (!anchorsMatch(ref, record)) {
-        return { status: "stale" };
-      }
-      return { status: "found", record };
+      return { status: "found", record: lookup.record };
     },
   };
 
@@ -977,6 +1166,8 @@ export function createHindsightMemoryBackend(
             ...(signal === undefined ? {} : { signal }),
             body: {
               query: trimmedQuery,
+              types: [...recallTypes],
+              query_timestamp: new Date(now).toISOString(),
               budget,
               max_tokens: maxRecallTokens,
               tags: [tag],
@@ -987,8 +1178,10 @@ export function createHindsightMemoryBackend(
         rawUnits = recallRes.data?.results ?? [];
       } else {
         const listLimit = Math.min(Math.max(limit * 3, 20), 100);
+        const stateFilter =
+          query.includeSuperseded === true ? "" : "&state=valid";
         const listRes = await requestJson<HindsightListResponse>(
-          `${bankPrefix}/memories/list?limit=${listLimit}&offset=0`,
+          `${bankPrefix}/memories/list?limit=${listLimit}&offset=0${stateFilter}`,
           { method: "GET", ...(signal === undefined ? {} : { signal }) },
         );
         const allItems = listRes.data?.items ?? [];
@@ -1000,14 +1193,35 @@ export function createHindsightMemoryBackend(
         );
       }
 
+      const supersededInResult =
+        query.includeSuperseded === true
+          ? undefined
+          : (() => {
+              const set = new Set<string>(supersededIds);
+              for (const unit of rawUnits) {
+                const env = parseEnvelope(unit.metadata);
+                if (
+                  env !== null &&
+                  sameScope(env.scope, scope) &&
+                  env.supersedes !== undefined
+                ) {
+                  set.add(env.supersedes.resourceId);
+                }
+              }
+              return set;
+            })();
+
       const seenResourceIds = new Set<string>();
       const matched: MemoryRecordSummary[] = [];
       for (const unit of rawUnits) {
+        if (query.includeSuperseded !== true && unit.state === "invalidated") {
+          continue;
+        }
         const envelope = parseEnvelope(unit.metadata);
         if (envelope !== null && !sameScope(envelope.scope, scope)) {
           continue;
         }
-        let record: MemoryRecord | null = null;
+        let record: MemoryRecord;
         if (
           envelope !== null &&
           typeof unit.document_id === "string" &&
@@ -1025,19 +1239,30 @@ export function createHindsightMemoryBackend(
           seenResourceIds.add(unit.document_id);
         } else {
           // Native or document-less units must match the caller's scope tag
-          // (fail closed when tags do not carry the caller's scope tag).
-          if (!(unit.tags ?? []).includes(tag)) {
+          // and allowed recall fact types (fail closed).
+          const unitFactType = unit.type ?? unit.fact_type ?? "world";
+          if (
+            !(unit.tags ?? []).includes(tag) ||
+            !recallTypeSet.has(unitFactType)
+          ) {
             continue;
           }
-          const native = recordFromNativeUnit(providerId, unit, scope, now);
+          const native = recordFromNativeUnit(providerId, unit, scope);
           if (native === null || seenResourceIds.has(native.ref.resourceId)) {
             continue;
           }
           record = native;
           seenResourceIds.add(native.ref.resourceId);
         }
-        if (record !== null && matchesQueryFilters(record, query)) {
-          matched.push(summaryFromRecord(record));
+        if (
+          supersededInResult !== undefined &&
+          supersededInResult.has(record.ref.resourceId)
+        ) {
+          continue;
+        }
+        const effective = withEffectiveFreshness(record, now);
+        if (matchesQueryFilters(effective, query)) {
+          matched.push(summaryFromRecord(effective));
         }
       }
 

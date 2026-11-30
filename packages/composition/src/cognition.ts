@@ -116,6 +116,7 @@ import {
   type SpatialBlueprintRecord,
   type SpatialBlueprintStore,
   type SpatialCellCoord,
+  type ToolHandleStore,
   type WorldSelfSubject,
 } from "@ludens/core/extensions";
 import { createDirectorySpatialBlueprintStore } from "@ludens/composition/blueprint-directory-store";
@@ -231,6 +232,8 @@ export interface CognitionOptions {
   };
   /** Optional finite page cap override for live object-projection scans. */
   readonly maxLiveWorldPages?: number;
+  /** Optional Session handle resolver shared with `resource__query` for `memory__record` `supersedes`. */
+  readonly handles?: Pick<ToolHandleStore, "resolveDocumentRef">;
   readonly clock?: () => number;
 }
 
@@ -720,6 +723,7 @@ export async function createCognitionLayer(
     scope: options.scope,
     actorId: options.profileId,
     ...sessionBinding,
+    ...(options.handles === undefined ? {} : { handles: options.handles }),
     clock,
   });
 

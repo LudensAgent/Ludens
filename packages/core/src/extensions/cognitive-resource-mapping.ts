@@ -212,10 +212,28 @@ function evidenceReferenceIds(
   );
 }
 
+const MEMORY_DOCUMENT_PREFIX = "memory:";
+
+export function memoryDocumentId(resourceId: string): string {
+  return `${MEMORY_DOCUMENT_PREFIX}${resourceId}`;
+}
+
+export function decodeMemoryDocumentId(documentId: string): string | null {
+  if (!documentId.startsWith(MEMORY_DOCUMENT_PREFIX)) {
+    return null;
+  }
+  const resourceId = documentId.slice(MEMORY_DOCUMENT_PREFIX.length);
+  return resourceId.length > 0 ? resourceId : null;
+}
+
 export function memoryEntryFromDomain(
   item: MemoryRecordSummary,
 ): ContextEntry {
   const references = evidenceReferenceIds(item.evidenceRefs);
+  const validUntil =
+    item.freshness?.status === "current" || item.freshness?.status === "recent"
+      ? item.freshness.validUntil
+      : undefined;
   return {
     id: encodeRefIdentity(item.ref, "entry"),
     type: "memory",
@@ -228,6 +246,7 @@ export function memoryEntryFromDomain(
     title: item.category,
     content: item.summary,
     createdAt: item.occurredAt,
+    ...(validUntil === undefined ? {} : { expiresAt: validUntil }),
     ...(item.ref.contentHash === undefined
       ? {}
       : { contentHash: item.ref.contentHash }),

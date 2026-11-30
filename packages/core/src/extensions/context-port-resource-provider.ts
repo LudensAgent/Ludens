@@ -23,7 +23,9 @@ import type {
 } from "@ludens/core/context/types.ts";
 import { ExtensionError } from "@ludens/core/extensions/errors.ts";
 import {
+  decodeMemoryDocumentId,
   mapDomainProviderError,
+  memoryDocumentId,
 } from "@ludens/core/extensions/cognitive-resource-mapping.ts";
 import type {
   KnowledgeProvider as CoreKnowledgeProvider,
@@ -321,6 +323,41 @@ export function createMemoryResourceProvider(
   options: MemoryResourceProviderOptions,
 ): CoreMemoryProvider {
   const providerId = options.providerId;
+  const portRead = options.port.read?.bind(options.port);
+  const attachReadRef = (entry: ContextEntry): ContextEntry => {
+    const rawRef = entry.metadata?.resourceRef;
+    if (
+      typeof rawRef !== "object" ||
+      rawRef === null ||
+      (rawRef as { readonly resourceType?: unknown }).resourceType !== "memory"
+    ) {
+      return entry;
+    }
+    const ref = rawRef as {
+      readonly resourceId?: unknown;
+      readonly revision?: unknown;
+      readonly contentHash?: unknown;
+    };
+    if (typeof ref.resourceId !== "string" || ref.resourceId.length === 0) {
+      return entry;
+    }
+    return {
+      ...entry,
+      metadata: {
+        ...entry.metadata,
+        memoryReadRef: {
+          providerId,
+          documentId: memoryDocumentId(ref.resourceId),
+          ...(typeof ref.revision === "string" && ref.revision.length > 0
+            ? { version: ref.revision }
+            : {}),
+          ...(typeof ref.contentHash === "string" && ref.contentHash.length > 0
+            ? { contentHash: ref.contentHash }
+            : {}),
+        },
+      },
+    };
+  };
 
   return {
     id: providerId,
@@ -328,8 +365,114 @@ export function createMemoryResourceProvider(
     scope: "general",
     ...(options.version === undefined ? {} : { version: options.version }),
 
-    search: (request, call) =>
-      searchPort(options.port, request, call, providerId, false),
+    search: async (request, call) => {
+      const res = await searchPort(
+        options.port,
+        request,
+        call,
+        providerId,
+        false,
+      );
+      return portRead === undefined
+        ? res
+        : { ...res, entries: res.entries.map(attachReadRef) };
+    },
+
+    ...(portRead === undefined
+      ? {}
+      : {
+          async read(
+            request: ResourceReadRequest,
+            call: ResourceCallContext,
+          ): Promise<ResourceReadResult | null> {
+            if (request.ref.providerId !== providerId) {
+              throw new ExtensionError(
+                "binding_mismatch",
+                "memory read ref belongs to a different provider",
+              );
+            }
+            if (request.cursor !== undefined) {
+              throw new ExtensionError(
+                "unsupported_operation",
+                "this read-only provider serves single reads and cannot follow a cursor",
+              );
+            }
+            if (request.ref.section !== undefined) {
+              throw new ExtensionError(
+                "unsupported_operation",
+                "memory read does not support document sections",
+              );
+            }
+            if (request.mode !== "exact") {
+              throw new ExtensionError(
+                "unsupported_operation",
+                "memory read supports exact mode only",
+              );
+            }
+            if (
+              request.ref.version === undefined &&
+              request.ref.contentHash === undefined
+            ) {
+              throw new ExtensionError(
+                "invalid_input",
+                "exact memory read requires a version or contentHash anchor",
+              );
+            }
+            throwIfCancelled(call);
+            const resourceId = decodeMemoryDocumentId(request.ref.documentId);
+            if (resourceId === null) {
+              throw new ExtensionError(
+                "invalid_input",
+                "memory read requires a memory document identity",
+              );
+            }
+            const documentId = encodeResourceIdentity({
+              kind: "document",
+              providerId,
+              key: resourceId,
+              ...(request.ref.version === undefined
+                ? {}
+                : { version: request.ref.version }),
+              ...(request.ref.contentHash === undefined
+                ? {}
+                : { contentHash: request.ref.contentHash }),
+              resourceType: "memory",
+            });
+            let entry: ContextEntry | null;
+            try {
+              entry = await portRead(documentId, call.signal);
+            } catch (error) {
+              throw mapDomainProviderError(error, providerId);
+            }
+            throwIfCancelled(call);
+            if (entry === null) {
+              return null;
+            }
+            const mapped = attachReadRef(mapEntry(entry, providerId, false));
+            if (mapped.id !== resourceId) {
+              throw new ExtensionError(
+                "provider_invalid_result",
+                "memory provider returned a different record",
+              );
+            }
+            const servedVersion = mapped.sourceVersion ?? request.ref.version;
+            return {
+              ref: {
+                providerId,
+                documentId: request.ref.documentId,
+                ...(servedVersion === undefined
+                  ? {}
+                  : { version: servedVersion }),
+                ...(mapped.contentHash === undefined
+                  ? {}
+                  : { contentHash: mapped.contentHash }),
+              },
+              entry: mapped,
+              references: [],
+              truncated: false,
+            };
+          },
+        }),
   };
 }
 

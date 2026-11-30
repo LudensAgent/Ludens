@@ -21,6 +21,7 @@ import {
 import {
   createResourceService,
   createResourceTools,
+  createToolHandleStore,
   DEFAULT_RESOURCE_QUERY_LIMITS,
   type CognitiveAnalysisResult,
   type L3SpatialEnvironmentIdentity,
@@ -1505,6 +1506,7 @@ describe("createCognitionLayer", () => {
       baseImplementations: { entries: [] },
     });
     try {
+      const sharedHandles = createToolHandleStore();
       const layer = await createCognitionLayer({
         dataDir,
         profileId: "profile-econ",
@@ -1516,6 +1518,7 @@ describe("createCognitionLayer", () => {
         memoryScope: { kind: "shared", profileId: "profile-econ" },
         world: WORLD,
         environment: environment(),
+        handles: sharedHandles,
         clock: () => now,
       });
       assert.ok(layer.worldProvider !== undefined);
@@ -1937,8 +1940,79 @@ describe("createCognitionLayer", () => {
         query: "economics batch haul",
         limit: 5,
       });
-      assert.equal(recalled.entries.length, 2);
-      assert.match(recalled.entries[0]?.content ?? "", /batch haul/);
+      assert.equal(recalled.entries.length, 1);
+      assert.match(recalled.entries[0]?.content ?? "", /Updated haul note/);
+      const oldAudit = await layer.memoryProvider.read(
+        { ref: recordedBody.ref as never },
+        { scope: { type: "agent", agentId: "agent-1" } }
+      );
+      assert.match(oldAudit?.record.content ?? "", /minimal supplies/);
+
+      // Also verify end-to-end short handle supersede: resource__query(source:'memory') -> doc_N -> memory__record(supersedes:'doc_N')
+      const resourceService = createResourceService({
+        access: {
+          sessionId: TOOL_CONTEXT.sessionId,
+          principalKey: "profile-econ",
+          binding: {
+            adapterId: "gridworld",
+            worldKey: WORLD.worldKey,
+            executionBindingKey: "ebk-1",
+          },
+        },
+        view: () => ({
+          generation: 1,
+          providers: layer.providers,
+          info: {
+            generation: 1,
+            sessionId: TOOL_CONTEXT.sessionId,
+            providerIds: layer.providers.map((p) => p.id),
+            toolNames: ["resource__query", "resource__read"],
+            catalogRevision: "1",
+          },
+        }),
+        limits: DEFAULT_RESOURCE_QUERY_LIMITS,
+        clock: () => now + 60_000,
+      });
+      const resTools = createResourceTools({
+        service: resourceService,
+        handles: sharedHandles,
+        clock: () => now + 60_000,
+      });
+      const queryTool = resTools.find((t) => t.name === "resource__query")!;
+      const qBefore = await queryTool.handler(
+        { source: "memory", query: "Updated haul note" },
+        TOOL_CONTEXT,
+      );
+      assert.equal(qBefore.status, "completed", qBefore.content);
+      const qBeforeBody = JSON.parse(qBefore.content) as {
+        entries: Array<{ ref?: string; age?: string }>;
+      };
+      assert.equal(qBeforeBody.entries.length, 1);
+      assert.match(qBeforeBody.entries[0]?.ref ?? "", /^doc_/);
+      assert.equal(qBeforeBody.entries[0]?.age, "1m ago");
+
+      const third = await recordMemory.handler(
+        {
+          kind: "semantic",
+          claim: "fact",
+          category: "economics",
+          content: "Final verified haul note: storage crate relocated indoors.",
+          volatility: "durable",
+          supersedes: qBeforeBody.entries[0]!.ref,
+        },
+        TOOL_CONTEXT,
+      );
+      assert.equal(third.status, "completed", third.content);
+
+      const qAfter = await queryTool.handler(
+        { source: "memory", query: "haul note" },
+        TOOL_CONTEXT,
+      );
+      const qAfterBody = JSON.parse(qAfter.content) as {
+        entries: Array<{ content: string }>;
+      };
+      assert.equal(qAfterBody.entries.length, 1);
+      assert.match(qAfterBody.entries[0]?.content ?? "", /relocated indoors/);
     } finally {
       await host.shutdown();
       await stores.close();

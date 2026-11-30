@@ -13,8 +13,10 @@ import type {
 } from "@ludens/cognitive-resources/memory";
 import {
   createMemoryTools,
+  DEFAULT_VOLATILE_MEMORY_WINDOW_MS,
   MEMORY_TOOL_NAMES,
 } from "@ludens/core/extensions/memory-tools.ts";
+import { createToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
 import type { ToolCallContext } from "@ludens/core/tools/types.ts";
 import {
   createAgentHarness,
@@ -183,6 +185,99 @@ describe("createMemoryTools (memory__record)", () => {
     assert.equal(writes[2]?.supersedes?.resourceId, "mem_1");
     assert.equal(writes[2]?.supersedes?.resourceType, "memory");
     assert.equal(writes[0]?.idempotencyKey, "k-storage-1");
+    assert.equal(writes[0]?.freshness, undefined);
+
+    // Supports volatility ('durable' | 'volatile') and short doc_N handle supersedes
+    const handleStore = createToolHandleStore();
+    const memHandle = handleStore.projectDocumentRef({
+      providerId: "memory:test",
+      documentId: "memory:mem_1",
+      version: "rev_1",
+      contentHash: "sha256:hash_1",
+    });
+    const [handleAwareTool] = createMemoryTools({
+      provider,
+      scope: AGENT_SCOPE,
+      actorId: "profile-1",
+      handles: handleStore,
+      clock: () => 20_000,
+    });
+    const volatileRes = await handleAwareTool!.handler(
+      {
+        kind: "experience",
+        claim: "fact",
+        category: "resource",
+        content: "Observed 1 exposed gold block at ruined portal.",
+        volatility: "volatile",
+      },
+      context(),
+    );
+    assert.equal(volatileRes.status, "completed", volatileRes.content);
+    assert.deepEqual(writes.at(-1)?.freshness, {
+      status: "recent",
+      verifiedAt: 20_000,
+      validUntil: 20_000 + DEFAULT_VOLATILE_MEMORY_WINDOW_MS,
+    });
+
+    const supersedeByHandleRes = await handleAwareTool!.handler(
+      {
+        kind: "semantic",
+        claim: "fact",
+        category: "route",
+        content: "Ruined portal revisited: gold block already mined.",
+        volatility: "durable",
+        supersedes: memHandle,
+      },
+      context(),
+    );
+    assert.equal(supersedeByHandleRes.status, "completed", supersedeByHandleRes.content);
+    assert.deepEqual(writes.at(-1)?.freshness, {
+      status: "recent",
+      verifiedAt: 20_000,
+    });
+    assert.deepEqual(writes.at(-1)?.supersedes, {
+      providerId: "memory:test",
+      resourceType: "memory",
+      resourceId: "mem_1",
+      revision: "rev_1",
+      contentHash: "sha256:hash_1",
+    });
+
+    const foreignDocHandle = handleStore.projectDocumentRef({
+      providerId: "knowledge:test",
+      documentId: "document:iron",
+      version: "1",
+    });
+    const nonMemoryDocHandle = handleStore.projectDocumentRef({
+      providerId: "memory:test",
+      documentId: "cognitive:goal:g1",
+      version: "1",
+    });
+    const unanchoredMemHandle = handleStore.projectDocumentRef({
+      providerId: "memory:test",
+      documentId: "memory:mem_unanchored",
+    });
+    for (const [badLabel, badSupersedes] of [
+      ["non-handle string", "mem_1"],
+      ["skill handle", "sk_1"],
+      ["unknown doc handle", "doc_999"],
+      ["foreign provider doc handle", foreignDocHandle],
+      ["non-memory doc handle", nonMemoryDocHandle],
+      ["unanchored doc handle", unanchoredMemHandle],
+    ] as const) {
+      const badRes = await handleAwareTool!.handler(
+        {
+          kind: "semantic",
+          claim: "fact",
+          category: "route",
+          content: "Should fail.",
+          supersedes: badSupersedes,
+        },
+        context(),
+      );
+      assert.equal(badRes.status, "failed", badLabel);
+      assert.equal(badRes.metadata?.errorCode, "invalid_arguments", badLabel);
+    }
   });
 
   it("appends each memory kind to the session transcript as tool evidence", async (t) => {
@@ -278,6 +373,7 @@ describe("createMemoryTools (memory__record)", () => {
       ["blank content", { kind: "semantic", claim: "fact", category: "a", content: "  " }],
       ["overlong content", { kind: "semantic", claim: "fact", category: "a", content: "x".repeat(1001) }],
       ["invalid confidence", { kind: "semantic", claim: "fact", category: "a", content: "b", confidence: "certain" }],
+      ["invalid volatility", { kind: "semantic", claim: "fact", category: "a", content: "b", volatility: "forever" }],
       ["non-array relatedEntityIds", { kind: "semantic", claim: "fact", category: "a", content: "b", relatedEntityIds: "e1" }],
       ["too many relatedEntityIds", { kind: "semantic", claim: "fact", category: "a", content: "b", relatedEntityIds: ["1", "2", "3", "4", "5", "6", "7", "8", "9"] }],
       [
