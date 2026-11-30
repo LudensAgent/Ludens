@@ -5,15 +5,28 @@ import { join } from "node:path";
 import { renameWithRetry } from "@ludens/core/fs";
 import { SessionError } from "@ludens/core/session/errors.ts";
 
+interface FileStat {
+  isDirectory(): boolean;
+  isFile(): boolean;
+  readonly size?: number;
+  readonly mtimeMs?: number;
+  readonly ctimeMs?: number;
+}
+
 export interface FileOps {
   mkdir(path: string, options?: { recursive?: boolean }): Promise<void>;
   readFile(path: string, encoding: "utf8"): Promise<string>;
+  /** Read up to length bytes immediately before end, which defaults to EOF. */
+  readTail?(path: string, length: number, end?: number): Promise<{
+    offset: number;
+    bytes: Uint8Array;
+  }>;
   writeFile(path: string, data: string): Promise<void>;
   appendFile(path: string, data: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   truncate(path: string, length: number): Promise<void>;
   readdir(path: string): Promise<string[]>;
-  stat(path: string): Promise<{ isDirectory(): boolean; isFile(): boolean }>;
+  stat(path: string): Promise<FileStat>;
   unlink(path: string): Promise<void>;
   rm(
     path: string,
@@ -46,6 +59,25 @@ export const nodeFileOps: FileOps = {
     await mkdir(path, options);
   },
   readFile: (path, encoding) => readFile(path, encoding),
+  async readTail(path, length, end) {
+    const handle = await open(path, "r");
+    try {
+      const limit = end ?? (await handle.stat()).size;
+      const offset = Math.max(0, limit - length);
+      const bytes = Buffer.alloc(limit - offset);
+      let count = 0;
+      while (count < bytes.length) {
+        const { bytesRead } = await handle.read(
+          bytes, count, bytes.length - count, offset + count
+        );
+        if (bytesRead === 0) break;
+        count += bytesRead;
+      }
+      return { offset, bytes: bytes.subarray(0, count) };
+    } finally {
+      await handle.close();
+    }
+  },
   writeFile: writeFileWithSync,
   appendFile: appendFileWithSync,
   rename: (from, to) => rename(from, to),
@@ -314,24 +346,32 @@ export async function truncateTrailingPartial(
   io: SessionIo,
   path: string
 ): Promise<boolean> {
-  let text: string;
+  let keepByteLength = 0;
   try {
-    text = await io.fileOps.readFile(path, "utf8");
-  } catch (error) {
-    if (isErrno(error, "ENOENT")) {
-      return false;
+    if (io.fileOps.readTail) {
+      let tail = await io.fileOps.readTail(path, 1);
+      if (tail.bytes.length === 0 || tail.bytes[0] === 0x0a) return false;
+
+      // A UTF-8 continuation byte cannot be an ASCII newline.
+      while (tail.offset > 0) {
+        tail = await io.fileOps.readTail(path, 64 * 1024, tail.offset);
+        const newline = tail.bytes.lastIndexOf(0x0a);
+        if (newline !== -1) {
+          keepByteLength = tail.offset + newline + 1;
+          break;
+        }
+      }
+    } else {
+      const text = await io.fileOps.readFile(path, "utf8");
+      if (text.length === 0 || text.endsWith("\n")) return false;
+      keepByteLength = Buffer.byteLength(text.slice(0, text.lastIndexOf("\n") + 1));
     }
+  } catch (error) {
+    if (isErrno(error, "ENOENT")) return false;
     throw storageUnavailable("failed to read JSONL file", error);
   }
-
-  if (text.length === 0 || text.endsWith("\n")) {
-    return false;
-  }
-
-  const lastNewline = text.lastIndexOf("\n");
-  const kept = lastNewline === -1 ? "" : text.slice(0, lastNewline + 1);
   try {
-    await io.fileOps.truncate(path, Buffer.byteLength(kept, "utf8"));
+    await io.fileOps.truncate(path, keepByteLength);
   } catch (error) {
     throw storageUnavailable("failed to truncate partial JSONL line", error);
   }
@@ -342,16 +382,18 @@ export async function appendJsonLines(
   io: SessionIo,
   path: string,
   values: readonly unknown[]
-): Promise<void> {
+): Promise<string[]> {
   if (values.length === 0) {
-    return;
+    return [];
   }
-  const text = `${values.map((value) => JSON.stringify(value)).join("\n")}\n`;
+  const lines = values.map((value) => JSON.stringify(value) ?? "");
+  const text = `${lines.join("\n")}\n`;
   try {
     await io.fileOps.appendFile(path, text);
   } catch (error) {
     throw storageUnavailable("failed to append JSONL records", error);
   }
+  return lines;
 }
 
 export async function readdirOrEmpty(
@@ -371,7 +413,7 @@ export async function readdirOrEmpty(
 export async function statOrNull(
   io: SessionIo,
   path: string
-): Promise<{ isDirectory(): boolean; isFile(): boolean } | null> {
+): Promise<FileStat | null> {
   try {
     return await io.fileOps.stat(path);
   } catch (error) {

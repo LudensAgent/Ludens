@@ -5,14 +5,12 @@ import {
 } from "@ludens/core/protocol/guards.ts";
 import { SessionError } from "@ludens/core/session/errors.ts";
 import { validateMessageBatch } from "@ludens/core/session/message-validation.ts";
+import { createJsonlCollection } from "@ludens/core/session/session-cache.ts";
+import type { SessionCache } from "@ludens/core/session/session-cache.ts";
 import type { SessionIo } from "@ludens/core/session/session-io.ts";
-import {
-  appendJsonLines,
-  readJsonLines,
-  truncateTrailingPartial,
-} from "@ludens/core/session/session-io.ts";
 import { parseStoredMessage } from "@ludens/core/session/stored-message.ts";
 import type { TranscriptStore } from "@ludens/core/session/storage.ts";
+import { clone } from "@ludens/core/session/store-utils.ts";
 import {
   normalizeSearchLimit,
   normalizeTranscriptRange,
@@ -37,58 +35,57 @@ function corrupt(message: string, cause?: unknown): SessionError {
 }
 
 
-function parseTranscriptEntries(raw: unknown[]): TranscriptEntry[] {
-  return raw.map((candidate, index) => {
-    const label = `transcript line ${index + 1}`;
-    if (!isRecord(candidate)) {
-      throw corrupt(`${label} must be an object`);
-    }
-    if (candidate.formatVersion !== 1) {
-      throw corrupt(`${label} has an unsupported format version`);
-    }
-    if (
-      typeof candidate.sequence !== "number" ||
-      !Number.isInteger(candidate.sequence) ||
-      candidate.sequence < 1
-    ) {
-      throw corrupt(`${label}.sequence must be a positive integer`);
-    }
-    if (!isNonNegativeInteger(candidate.appendedAt)) {
-      throw corrupt(`${label}.appendedAt must be a non-negative integer`);
-    }
-    if (candidate.sequence !== index + 1) {
-      throw corrupt(
-        `${label}.sequence ${candidate.sequence} does not match expected ${
-          index + 1
-        }`
-      );
-    }
-    return {
-      sequence: candidate.sequence,
-      appendedAt: candidate.appendedAt,
-      message: parseStoredMessage(
-        candidate.message,
-        `${label}.message`,
-        "transcript_corrupt"
-      ),
-    };
-  });
-}
-
-async function readEntries(io: SessionIo, sessionId: SessionId) {
-  const result = await readJsonLines(
-    io,
-    io.transcriptJsonl(sessionId),
-    "transcript_corrupt",
-    "transcript"
-  );
+function parseTranscriptEntry(candidate: unknown, index: number): TranscriptEntry {
+  const label = `transcript line ${index + 1}`;
+  if (!isRecord(candidate)) {
+    throw corrupt(`${label} must be an object`);
+  }
+  if (candidate.formatVersion !== 1) {
+    throw corrupt(`${label} has an unsupported format version`);
+  }
+  if (
+    typeof candidate.sequence !== "number" ||
+    !Number.isInteger(candidate.sequence) ||
+    candidate.sequence < 1
+  ) {
+    throw corrupt(`${label}.sequence must be a positive integer`);
+  }
+  if (!isNonNegativeInteger(candidate.appendedAt)) {
+    throw corrupt(`${label}.appendedAt must be a non-negative integer`);
+  }
+  if (candidate.sequence !== index + 1) {
+    throw corrupt(
+      `${label}.sequence ${candidate.sequence} does not match expected ${
+        index + 1
+      }`
+    );
+  }
   return {
-    entries: parseTranscriptEntries(result.entries),
-    trailingPartial: result.trailingPartial,
+    sequence: candidate.sequence,
+    appendedAt: candidate.appendedAt,
+    message: parseStoredMessage(
+      candidate.message,
+      `${label}.message`,
+      "transcript_corrupt"
+    ),
   };
 }
 
 export function createFileTranscriptStore(io: SessionIo): TranscriptStore {
+  return createCachedFileTranscriptStore(io);
+}
+
+export function createCachedFileTranscriptStore(
+  io: SessionIo,
+  cache?: SessionCache
+): TranscriptStore {
+  const transcript = createJsonlCollection(io, cache, {
+    kind: "transcript",
+    path: io.transcriptJsonl,
+    corruptCode: "transcript_corrupt",
+    label: "transcript",
+    parse: (value, _sessionId, index) => parseTranscriptEntry(value, index),
+  });
   return {
     async append(sessionId, messages, appendedAt): Promise<TranscriptAppendResult> {
       if (messages.length === 0) {
@@ -97,22 +94,19 @@ export function createFileTranscriptStore(io: SessionIo): TranscriptStore {
           "messages must be a non-empty array"
         );
       }
-      await truncateTrailingPartial(io, io.transcriptJsonl(sessionId));
-      const { entries } = await readEntries(io, sessionId);
-      const firstSequence = entries.length + 1;
-      const records = messages.map((message, index) => ({
-        formatVersion: 1,
-        sequence: firstSequence + index,
-        appendedAt,
-        message,
-      }));
-      await appendJsonLines(io, io.transcriptJsonl(sessionId), records);
-      const lastSequence = firstSequence + messages.length - 1;
-      return {
-        firstSequence,
-        lastSequence,
-        version: lastSequence,
-      };
+      return transcript.append(sessionId, (entries) => {
+        const firstSequence = entries.length + 1;
+        const lastSequence = firstSequence + messages.length - 1;
+        return {
+          records: messages.map((message, index) => ({
+            formatVersion: 1,
+            sequence: firstSequence + index,
+            appendedAt,
+            message,
+          })),
+          result: { firstSequence, lastSequence, version: lastSequence },
+        };
+      });
     },
 
     async read(
@@ -120,29 +114,25 @@ export function createFileTranscriptStore(io: SessionIo): TranscriptStore {
       range?: TranscriptRange
     ): Promise<TranscriptEntry[]> {
       const normalized = normalizeTranscriptRange(range);
-      const { entries } = await readEntries(io, sessionId);
-      const filtered = entries.filter((entry) => {
-        if (
-          normalized.fromSequence !== undefined &&
-          entry.sequence < normalized.fromSequence
-        ) {
-          return false;
-        }
-        if (
-          normalized.toSequence !== undefined &&
-          entry.sequence > normalized.toSequence
-        ) {
-          return false;
-        }
-        return true;
-      });
-      return normalized.limit === undefined
-        ? filtered
-        : filtered.slice(0, normalized.limit);
+      const { entries } = await transcript.read(sessionId);
+      // Sequences are contiguous and start at one.
+      const start = Math.max(0, (normalized.fromSequence ?? 1) - 1);
+      const end = Math.min(
+        normalized.toSequence ?? entries.length,
+        normalized.limit === undefined ? entries.length : start + normalized.limit
+      );
+      return entries.slice(start, end).map(({ message, ...entry }) => ({
+        ...entry,
+        message: {
+          ...message,
+          ...(message.toolCalls === undefined ? {} : { toolCalls: clone(message.toolCalls) }),
+          ...(message.metadata === undefined ? {} : { metadata: clone(message.metadata) }),
+        },
+      }));
     },
 
     async lastSequence(sessionId: SessionId): Promise<TranscriptSequence> {
-      const { entries } = await readEntries(io, sessionId);
+      const { entries } = await transcript.read(sessionId);
       return entries.length === 0
         ? 0
         : entries[entries.length - 1].sequence;
@@ -158,7 +148,7 @@ export function createFileTranscriptStore(io: SessionIo): TranscriptStore {
       if (normalizedQuery.length === 0) {
         return [];
       }
-      const { entries } = await readEntries(io, sessionId);
+      const { entries } = await transcript.read(sessionId);
       return entries
         .flatMap((entry) => {
           const content = entry.message.content;
@@ -184,7 +174,7 @@ export function createFileTranscriptStore(io: SessionIo): TranscriptStore {
     async loadDerivedState(
       sessionId: SessionId
     ): Promise<TranscriptDerivedState> {
-      const { entries, trailingPartial } = await readEntries(io, sessionId);
+      const { entries, trailingPartial } = await transcript.read(sessionId);
       if (entries.length === 0) {
         return {
           lastSequence: 0,

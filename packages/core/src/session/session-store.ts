@@ -6,17 +6,16 @@ import {
   isRecord,
 } from "@ludens/core/protocol/guards.ts";
 import { SessionError, invalidInput } from "@ludens/core/session/errors.ts";
+import { createJsonlCollection } from "@ludens/core/session/session-cache.ts";
+import type { SessionCache } from "@ludens/core/session/session-cache.ts";
 import type { SessionIo } from "@ludens/core/session/session-io.ts";
 import {
-  appendJsonLines,
   createSessionDirectory,
   isSafePathSegment,
   isValidWorldSessionId,
   readJsonFile,
-  readJsonLines,
   readdirOrEmpty,
   statOrNull,
-  truncateTrailingPartial,
   writeJsonAtomic,
 } from "@ludens/core/session/session-io.ts";
 import {
@@ -28,6 +27,7 @@ import {
 import type { SessionStore } from "@ludens/core/session/storage.ts";
 import { isActiveRunStatus } from "@ludens/core/session/storage.ts";
 import {
+  clone,
   requireBoundSession,
   sortExecutions,
   sortRuns,
@@ -342,21 +342,11 @@ async function readSessionOrNull(
   return parseSession(value, sessionId);
 }
 
-async function readJsonlRecords(
-  io: SessionIo,
-  path: string,
-  label: string
-): Promise<Record<string, unknown>[]> {
-  const result = await readJsonLines(io, path, "session_corrupt", label);
-  return result.entries.map((entry, index) =>
-    parseRecordEnvelope(entry, `${label} line ${index + 1}`)
-  );
-}
-
 function foldById<T>(
   records: T[],
   idOf: (record: T) => string
 ): Map<string, T> {
+  // Keep first-insertion order so stable sorts resolve ties as a cold read would.
   return records.reduce(
     (map, record) => map.set(idOf(record), record),
     new Map<string, T>()
@@ -367,47 +357,45 @@ export function createFileSessionStore(
   io: SessionIo,
   boundSessionId?: SessionId
 ): SessionStore {
-  const readTurns = async (sessionId: SessionId): Promise<MindTurn[]> => {
-    const records = await readJsonlRecords(
-      io,
-      io.turnsJsonl(sessionId),
-      "turns.jsonl"
-    );
-    const turns = records.map((record) => parseTurn(record, sessionId));
-    return sortTurns([...foldById(turns, (turn) => turn.id).values()]);
-  };
+  return createCachedFileSessionStore(io, boundSessionId);
+}
 
-  const readRuns = async (sessionId: SessionId): Promise<MindRun[]> => {
-    const records = await readJsonlRecords(
-      io,
-      io.runsJsonl(sessionId),
-      "runs.jsonl"
-    );
-    const runs = records.map((record) => parseRun(record, sessionId));
-    return sortRuns([...foldById(runs, (run) => run.id).values()]);
-  };
-
-  const readExecutions = async (
-    sessionId: SessionId
-  ): Promise<ExecutionRef[]> => {
-    const records = await readJsonlRecords(
-      io,
-      io.executionsJsonl(sessionId),
-      "executions.jsonl"
-    );
-    const refs = records.map((record) => parseExecution(record, sessionId));
-    return sortExecutions(
-      [...foldById(refs, (ref) => ref.externalExecutionId).values()]
-    );
-  };
-
-  const appendRecord = async (
-    path: string,
-    record: unknown
-  ): Promise<void> => {
-    await truncateTrailingPartial(io, path);
-    await appendJsonLines(io, path, [{ formatVersion: 1, record }]);
-  };
+export function createCachedFileSessionStore(
+  io: SessionIo,
+  boundSessionId: SessionId | undefined,
+  cache?: SessionCache
+): SessionStore {
+  const turns = createJsonlCollection(io, cache, {
+    kind: "turns",
+    path: io.turnsJsonl,
+    corruptCode: "session_corrupt",
+    label: "turns.jsonl",
+    parse: (value, sessionId, index) =>
+      parseTurn(parseRecordEnvelope(value, `turns.jsonl line ${index + 1}`), sessionId),
+    fold: (entries) => [...foldById(entries, (turn) => turn.id).values()],
+  });
+  const runs = createJsonlCollection(io, cache, {
+    kind: "runs",
+    path: io.runsJsonl,
+    corruptCode: "session_corrupt",
+    label: "runs.jsonl",
+    parse: (value, sessionId, index) =>
+      parseRun(parseRecordEnvelope(value, `runs.jsonl line ${index + 1}`), sessionId),
+    fold: (entries) => [...foldById(entries, (run) => run.id).values()],
+  });
+  const executions = createJsonlCollection(io, cache, {
+    kind: "executions",
+    path: io.executionsJsonl,
+    corruptCode: "session_corrupt",
+    label: "executions.jsonl",
+    parse: (value, sessionId, index) =>
+      parseExecution(parseRecordEnvelope(value, `executions.jsonl line ${index + 1}`), sessionId),
+    fold: (entries) => [...foldById(entries, (ref) => ref.externalExecutionId).values()],
+  });
+  const prepareRecord = (record: unknown) => ({
+    records: [{ formatVersion: 1, record }],
+    result: undefined,
+  });
 
   return {
     async insert(session) {
@@ -462,86 +450,81 @@ export function createFileSessionStore(
     },
 
     async insertTurn(turn) {
-      const sessionId = turn.sessionId;
-      const existing = await readTurns(sessionId);
-      if (existing.some((item) => item.id === turn.id)) {
-        throw invalidInput(`turn ${turn.id} already exists`);
-      }
-      await appendRecord(io.turnsJsonl(sessionId), turn);
+      await turns.append(turn.sessionId, (existing) => {
+        if (existing.some((item) => item.id === turn.id)) {
+          throw invalidInput(`turn ${turn.id} already exists`);
+        }
+        return prepareRecord(turn);
+      });
     },
 
     async getTurn(turnId) {
-      const sessionId = requireBoundSession(boundSessionId);
-      const turns = await readTurns(sessionId);
-      return turns.find((turn) => turn.id === turnId) ?? null;
+      const { entries } = await turns.read(requireBoundSession(boundSessionId));
+      return clone(entries.find((turn) => turn.id === turnId) ?? null);
     },
 
     async listTurns(sessionId) {
-      return readTurns(sessionId);
+      return clone(sortTurns([...(await turns.read(sessionId)).entries]));
     },
 
     async updateTurn(turn) {
-      const sessionId = turn.sessionId;
-      const existing = await readTurns(sessionId);
-      if (!existing.some((item) => item.id === turn.id)) {
-        throw invalidInput(`turn ${turn.id} does not exist`);
-      }
-      await appendRecord(io.turnsJsonl(sessionId), turn);
+      await turns.append(turn.sessionId, (existing) => {
+        if (!existing.some((item) => item.id === turn.id)) {
+          throw invalidInput(`turn ${turn.id} does not exist`);
+        }
+        return prepareRecord(turn);
+      });
     },
 
     async insertRun(run) {
-      const sessionId = run.sessionId;
-      const existing = await readRuns(sessionId);
-      if (existing.some((item) => item.id === run.id)) {
-        throw invalidInput(`run ${run.id} already exists`);
-      }
-      await appendRecord(io.runsJsonl(sessionId), run);
+      await runs.append(run.sessionId, (existing) => {
+        if (existing.some((item) => item.id === run.id)) {
+          throw invalidInput(`run ${run.id} already exists`);
+        }
+        return prepareRecord(run);
+      });
     },
 
     async getRun(runId) {
-      const sessionId = requireBoundSession(boundSessionId);
-      const runs = await readRuns(sessionId);
-      return runs.find((run) => run.id === runId) ?? null;
+      const { entries } = await runs.read(requireBoundSession(boundSessionId));
+      return clone(entries.find((run) => run.id === runId) ?? null);
     },
 
     async listRuns(sessionId) {
-      return readRuns(sessionId);
+      return clone(sortRuns([...(await runs.read(sessionId)).entries]));
     },
 
     async findActiveRun(sessionId) {
-      const runs = await readRuns(sessionId);
-      return runs.find((run) => isActiveRunStatus(run.status)) ?? null;
+      const { entries } = await runs.read(sessionId);
+      const active = entries.filter((run) => isActiveRunStatus(run.status));
+      return clone(sortRuns(active)[0] ?? null);
     },
 
     async updateRun(run) {
-      const sessionId = run.sessionId;
-      const existing = await readRuns(sessionId);
-      if (!existing.some((item) => item.id === run.id)) {
-        throw invalidInput(`run ${run.id} does not exist`);
-      }
-      await appendRecord(io.runsJsonl(sessionId), run);
+      await runs.append(run.sessionId, (existing) => {
+        if (!existing.some((item) => item.id === run.id)) {
+          throw invalidInput(`run ${run.id} does not exist`);
+        }
+        return prepareRecord(run);
+      });
     },
 
     async upsertExecution(ref) {
-      await appendRecord(io.executionsJsonl(ref.sessionId), ref);
+      await executions.append(ref.sessionId, () => prepareRecord(ref));
     },
 
     async getExecution(externalExecutionId) {
-      const sessionId = requireBoundSession(boundSessionId);
-      const refs = await readExecutions(sessionId);
-      return (
-        refs.find((ref) => ref.externalExecutionId === externalExecutionId) ??
-        null
-      );
+      const { entries } = await executions.read(requireBoundSession(boundSessionId));
+      return clone(entries.find((ref) => ref.externalExecutionId === externalExecutionId) ?? null);
     },
 
     async listExecutions(sessionId) {
-      return readExecutions(sessionId);
+      return clone(sortExecutions([...(await executions.read(sessionId)).entries]));
     },
 
     async listOpenExecutions(sessionId) {
-      const refs = await readExecutions(sessionId);
-      return refs.filter((ref) => ref.status === "running");
+      const { entries } = await executions.read(sessionId);
+      return clone(sortExecutions(entries.filter((ref) => ref.status === "running")));
     },
   };
 }
