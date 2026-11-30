@@ -368,6 +368,7 @@ export function createQueueNextTool(
           metadata: {
             continuationExecutionId: started.executionId,
             dispatchedImmediately: true,
+            yieldTurn: true,
           },
         };
       }
