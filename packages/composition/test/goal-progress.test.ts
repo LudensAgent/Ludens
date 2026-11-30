@@ -119,14 +119,16 @@ it("tracks terminal movement and observed routes independently for each stage an
     const facts = tracker.runtimeFacts(8_000);
     assert.deepEqual(facts?.stageRouteFacts, { cumulativePathM: path, netDisplacementM: displacement,
       maxFrontierRadiusM: frontier, furthestPosition: furthest, revisitedSectors: revisits,
-      unvisitedSectors, priorVisitedSectors: 0 }, String(position));
+      unvisitedSectors, priorVisitedSectors: 0, knownCommuteM: 0, unvisitedPathM: path,
+      unvisitedSpanM: frontier, furthestUnvisitedPosition: furthest }, String(position));
     assert.equal(facts?.stageMovementExecutions, 3);
     assert.equal(facts?.stageMovementOnlineMs, 5_000);
   }
   observe(9_000, [200, 3, 5], "upper");
   assert.deepEqual(tracker.runtimeFacts(9_000)?.stageRouteFacts, { cumulativePathM: 0, netDisplacementM: 0,
     maxFrontierRadiusM: 0, furthestPosition: [200, 3, 5], revisitedSectors: 0,
-    unvisitedSectors: 1, priorVisitedSectors: 0 });
+    unvisitedSectors: 1, priorVisitedSectors: 0, knownCommuteM: 0, unvisitedPathM: 0,
+    unvisitedSpanM: 0, furthestUnvisitedPosition: [200, 3, 5] });
   assert.equal(tracker.runtimeFacts(9_000)?.stageMovementExecutions, 3);
   observe(10_000, [-5, 1, -20], "upper", workspace({ workspaceId: "next" }));
   assert.equal(tracker.runtimeFacts(10_000)?.stageMovementExecutions, 0);
@@ -137,18 +139,40 @@ it("tracks terminal movement and observed routes independently for each stage an
   assert.equal(tracker.runtimeFacts(11_000)?.stageRouteFacts, undefined);
   assert.equal(tracker.runtimeFacts(11_000)?.stageMovementExecutions, undefined);
   const revisitStage = workspace({ workspaceId: "revisit-lower" });
-  for (const [position, unvisitedSectors, priorVisitedSectors] of [
-    [[0, 0, 0], 0, 1],
-    [[16, 0, 0], 0, 2],
-    [[32, 0, 0], 0, 3],
-    [[48, 0, 0], 1, 3],
-    [[64, 0, 0], 1, 4],
+  for (const [position, unvisitedSectors, priorVisitedSectors, knownCommuteM, unvisitedPathM, unvisitedSpanM] of [
+    [[0, 0, 0], 0, 1, 0, 0, 0],
+    [[16, 0, 0], 0, 2, 16, 0, 0],
+    [[32, 0, 0], 0, 3, 32, 0, 0],
+    [[48, 0, 0], 1, 3, 32, 16, 16],
+    [[64, 0, 0], 1, 4, 48, 16, 16],
   ] as const) {
     observe(12_000, position, "lower", revisitStage);
     const routeFacts = tracker.runtimeFacts(12_000)?.stageRouteFacts;
     assert.equal(routeFacts?.unvisitedSectors, unvisitedSectors, `revisit ${position}`);
     assert.equal(routeFacts?.priorVisitedSectors, priorVisitedSectors, `prior ${position}`);
+    assert.equal(routeFacts?.knownCommuteM, knownCommuteM, `commute ${position}`);
+    assert.equal(routeFacts?.unvisitedPathM, unvisitedPathM, `unvisitedPath ${position}`);
+    assert.equal(routeFacts?.unvisitedSpanM, unvisitedSpanM, `unvisitedSpan ${position}`);
   }
+  assert.equal(tracker.consumeVisitedDirty(), true, "marks visited sectors dirty when new sectors are discovered");
+  assert.equal(tracker.consumeVisitedDirty(), false, "clears dirty flag once consumed");
+  const exported = tracker.exportVisitedSectors();
+  const restored = createGoalProgressTracker({ sessionKey: "restored", initialVisitedSectors: exported });
+  assert.equal(restored.consumeVisitedDirty(), false, "seeded sectors start clean");
+  restored.observeWorld({ workspace: workspace({ workspaceId: "mid-run", goalKind: "exploration" }),
+    at: 13_000, currentSpace: "lower", currentPosition: [0, 0, 0],
+    worldLedger: { carriedCounts: new Map([["boots", 1]]), carriedDurability: new Map([["boots", { remaining: 20, maximum: 91, stacks: 1 }]]) } });
+  restored.observeWorld({ workspace: workspace({ workspaceId: "mid-run", goalKind: "exploration" }),
+    at: 14_000, currentSpace: "lower", currentPosition: [32, 0, 0],
+    worldLedger: { carriedCounts: new Map([["boots", 1]]), carriedDurability: new Map([["boots", { remaining: 18, maximum: 91, stacks: 1 }]]) } });
+  assert.equal(restored.runtimeFacts(14_000)?.stageRouteFacts?.unvisitedSectors, 0, "persisted sectors survive restart");
+  assert.equal(restored.runtimeFacts(14_000)?.stageRouteFacts?.knownCommuteM, 32, "mid-run observeWorld updates route immediately");
+  assert.equal(restored.runtimeFacts(14_000)?.explorationDrainRates?.[0]?.consumed, 2, "mid-run observeWorld updates drain immediately");
+  restored.recordRun({ workspace: workspace({ workspaceId: "mid-run", goalKind: "exploration" }),
+    at: 14_500, hasToolCalls: true, currentSpace: "lower", currentPosition: [32, 0, 0],
+    worldLedger: { carriedCounts: new Map([["boots", 1]]), carriedDurability: new Map([["boots", { remaining: 18, maximum: 91, stacks: 1 }]]) } });
+  assert.equal(restored.runtimeFacts(14_500)?.explorationDrainRates?.[0]?.consumed, 2, "run boundary does not wipe or double-count mid-run drain");
+  assert.equal(restored.runtimeFacts(14_500)?.stageRuns, 1);
 });
 
 it("accounts for online consumption separately from storage transfers, offline changes, and incomplete reads", () => {

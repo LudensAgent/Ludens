@@ -24,7 +24,7 @@ export interface CompositionPromptOptions {
   readonly actionThought?: SessionActionThoughtConfig;
 }
 
-export const STAGE_LEDGER_GUIDE = "On horizon:'stage', optional goalKind (exploration, gathering, construction, production, combat, or general; mutually exclusive — pick one primary activity per stage, keeping unvisited-area exploration separate from gathering, production, construction, or combat stages) selects the relevant ledger in <runtime_context>.";
+export const STAGE_LEDGER_GUIDE = "On horizon:'stage', optional goalKind (exploration, gathering, construction, production, combat, or general; mutually exclusive — pick one primary activity per stage: use exploration for discovering unknown landmarks, structures, routes, or unvisited regions, and use gathering with needs when prospecting for or harvesting raw materials, even at new sites) selects the relevant ledger in <runtime_context>.";
 
 const STABLE_SYSTEM_PROMPT = [
   "Evidence rules:",
@@ -54,8 +54,8 @@ const STABLE_SYSTEM_PROMPT = [
     "For brief side-trips such as resupplying, unloading, tool upkeep, or short detours, you can use setDetour and anchors to keep the current stage active. Use clearDetour when resuming the stage. " +
     "When a step fails, inspect the failure facts and try a concrete adjustment before abandoning the item; switch goals or stages deliberately with an explicit reason.",
   "- Temporary constraints in context__workspace can specify appliesWhen and revisitWhen so you can reassess them as equipment, resources, or skills change. Retire outdated constraints with removeConstraintIds when their revisitWhen condition is met or they no longer apply.",
-  `- ${STAGE_LEDGER_GUIDE} On a gathering or resupply trip, you can weigh round-trip travel time and distance, observed consumption (Gathering burn-rate fact), carry and stack headroom, and tool wear when choosing between the immediate need and a larger batch.`,
-  "- In unknown regions, you can record portals, junctions, bridges, tunnels, shafts, and frontier endpoints as anchors. On stage close, promoteToParent can preserve trunk routes. You may reuse a route to its frontier before extending into unvisited areas, weighing the Exploration drain fact and unvisited vs revisited sectors against duplicate roads or circling surveyed areas.",
+  `- ${STAGE_LEDGER_GUIDE} On a gathering or resupply trip, you can consult domain knowledge when resource occurrence or depth is uncertain, and you can weigh round-trip travel time and distance, controlled local access vs distant roaming, observed consumption (Gathering burn-rate fact), carry and stack headroom, and tool wear when choosing between the immediate need and a larger batch.`,
+  "- In unknown regions, you can record portals, junctions, bridges, tunnels, shafts, and frontier endpoints as anchors. On stage close, promoteToParent can preserve trunk routes. You may reuse a route to its frontier before extending into unvisited areas, sizing strides to terrain and capability options rather than tiny fixed steps, and weighing Carried supplies & gear fact, the Exploration drain fact, commute already paid, and unvisited vs revisited sectors against duplicate roads, premature resupply retreats, or circling surveyed areas.",
   "- State uncertainty and missing evidence instead of presenting guesses as facts.",
   "- Before committing scarce or low-durability gear or high-cost trips, weigh consumption, replacement scarcity, and available lower-cost alternatives (and consult cognitive analysis tools when visible if holdings or trade-offs are unclear).",
   "- When standing-response (reflex) tools are visible, you may register bounded event-triggered standing orders for time-critical reactions that cannot wait for a model turn; whether to set or clear reflexes is always your choice.",

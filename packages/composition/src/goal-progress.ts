@@ -36,18 +36,23 @@ export interface GoalProgressTrackerOptions {
   /** Unfinished stage switches within `switchWindowRuns` before emitting thrashing facts & escalating. */
   readonly thrashingSwitchesThreshold?: number;
   readonly sessionKey: string;
+  /** Previously persisted visited coarse sectors keyed by normalized space id. */
+  readonly initialVisitedSectors?: Readonly<Record<string, readonly string[]>>;
 }
 
-export interface GoalProgressRunObservation {
+export interface GoalProgressWorldObservation {
   readonly workspace: WorkingContext | null;
-  readonly previousWorkspace?: WorkingContext | null;
-  readonly parentProject?: WorkingContext | null;
-  readonly hasToolCalls: boolean;
   readonly at: number;
   readonly offlineIntervals?: readonly OfflineTimeInterval[];
   readonly currentPosition?: Position;
   readonly currentSpace?: string;
   readonly worldLedger?: WorldLedger;
+}
+
+export interface GoalProgressRunObservation extends GoalProgressWorldObservation {
+  readonly previousWorkspace?: WorkingContext | null;
+  readonly parentProject?: WorkingContext | null;
+  readonly hasToolCalls: boolean;
 }
 
 type Position = NonNullable<WorkspaceRuntimeFacts["currentPosition"]>;
@@ -220,19 +225,26 @@ function consumptionRates(events: readonly ConsumptionTotal[], latest: WorldLedg
 
 const MAX_TRACKED_SPACES = 32;
 const MAX_VISITED_SECTORS_PER_SPACE = 16_384;
+const SECTOR_KEY_RE = /^-?\d+,-?\d+$/;
 
-function recordVisitedSector(spaceVisited: Set<string>, sector: string): void {
-  if (spaceVisited.has(sector)) return;
+function recordVisitedSector(spaceVisited: Set<string>, sector: string): boolean {
+  if (spaceVisited.has(sector)) return false;
   if (spaceVisited.size >= MAX_VISITED_SECTORS_PER_SPACE) {
     spaceVisited.delete(spaceVisited.values().next().value!);
   }
   spaceVisited.add(sector);
+  return true;
 }
 
 interface StageTrajectory {
   origin: Position;
   last: Position;
   cumulativePathM: number;
+  knownCommuteM: number;
+  unvisitedPathM: number;
+  firstUnvisitedOrigin?: Position;
+  unvisitedSpanM: number;
+  furthestUnvisitedPosition?: Position;
   netDisplacementM: number;
   maxFrontierRadiusM: number;
   furthestPosition: Position;
@@ -243,38 +255,77 @@ interface StageTrajectory {
   priorVisitedSectors: Set<string>;
 }
 
-function observePosition(route: StageTrajectory | undefined, position: Position, spaceVisited?: Set<string>): StageTrajectory {
+function observePosition(
+  route: StageTrajectory | undefined,
+  position: Position,
+  spaceVisited?: Set<string>,
+  onSectorAdded?: () => void
+): StageTrajectory {
   const [x, y, z] = position;
   const sector = `${Math.floor(x / 16)},${Math.floor(z / 16)}`;
-  const classifySector = (unvisited: Set<string>, priorVisited: Set<string>) => {
-    if (!spaceVisited || unvisited.has(sector) || priorVisited.has(sector)) return;
-    if (spaceVisited.has(sector)) priorVisited.add(sector);
-    else {
-      unvisited.add(sector);
-      recordVisitedSector(spaceVisited, sector);
+  const classifySector = (unvisited: Set<string>, priorVisited: Set<string>): boolean => {
+    if (!spaceVisited) return true;
+    if (unvisited.has(sector)) return true;
+    if (priorVisited.has(sector)) return false;
+    if (spaceVisited.has(sector)) {
+      priorVisited.add(sector);
+      return false;
     }
+    unvisited.add(sector);
+    if (recordVisitedSector(spaceVisited, sector)) onSectorAdded?.();
+    return true;
   };
   if (!route) {
     const unvisitedSectors = new Set<string>();
     const priorVisitedSectors = new Set<string>();
-    classifySector(unvisitedSectors, priorVisitedSectors);
+    const inUnvisited = classifySector(unvisitedSectors, priorVisitedSectors);
     return {
-      origin: position, last: position, cumulativePathM: 0, netDisplacementM: 0, maxFrontierRadiusM: 0,
-      furthestPosition: position, lastSector: sector, sectorEntries: new Map([[sector, 1]]), revisitedSectors: 0,
-      unvisitedSectors, priorVisitedSectors,
+      origin: position,
+      last: position,
+      cumulativePathM: 0,
+      knownCommuteM: 0,
+      unvisitedPathM: 0,
+      ...(inUnvisited ? { firstUnvisitedOrigin: position, furthestUnvisitedPosition: position } : {}),
+      unvisitedSpanM: 0,
+      netDisplacementM: 0,
+      maxFrontierRadiusM: 0,
+      furthestPosition: position,
+      lastSector: sector,
+      sectorEntries: new Map([[sector, 1]]),
+      revisitedSectors: 0,
+      unvisitedSectors,
+      priorVisitedSectors,
     };
   }
-  const step = Math.hypot(x - route.last[0], y - route.last[1], z - route.last[2]);
+  const prevLast = route.last;
+  const inUnvisited = classifySector(route.unvisitedSectors, route.priorVisitedSectors);
+  const step = Math.hypot(x - prevLast[0], y - prevLast[1], z - prevLast[2]);
   if (step >= 0.5) {
     route.cumulativePathM += step;
+    if (inUnvisited) route.unvisitedPathM += step;
+    else route.knownCommuteM += step;
     route.last = position;
+  }
+  if (inUnvisited) {
+    if (!route.firstUnvisitedOrigin) {
+      route.firstUnvisitedOrigin = prevLast;
+      route.furthestUnvisitedPosition = position;
+    }
+    const span = Math.hypot(
+      x - route.firstUnvisitedOrigin[0],
+      y - route.firstUnvisitedOrigin[1],
+      z - route.firstUnvisitedOrigin[2]
+    );
+    if (span > route.unvisitedSpanM) {
+      route.unvisitedSpanM = span;
+      route.furthestUnvisitedPosition = position;
+    }
   }
   route.netDisplacementM = Math.hypot(x - route.origin[0], y - route.origin[1], z - route.origin[2]);
   if (route.netDisplacementM > route.maxFrontierRadiusM) {
     route.maxFrontierRadiusM = route.netDisplacementM;
     route.furthestPosition = position;
   }
-  classifySector(route.unvisitedSectors, route.priorVisitedSectors);
   if (sector !== route.lastSector) {
     const entries = route.sectorEntries.get(sector) ?? 0;
     route.sectorEntries.set(sector, entries + 1);
@@ -309,6 +360,7 @@ export interface GoalProgressSnapshot extends ProjectMilestoneFacts {
 }
 
 export interface GoalProgressTracker {
+  observeWorld(observation: GoalProgressWorldObservation): void;
   recordRun(observation: GoalProgressRunObservation): void;
   recordAction(action: string): void;
   recordExecution(event: {
@@ -331,6 +383,8 @@ export interface GoalProgressTracker {
     offlineIntervals?: readonly OfflineTimeInterval[]
   ): ContextSignal | undefined;
   consumeEscalation(): boolean;
+  exportVisitedSectors(): Record<string, string[]>;
+  consumeVisitedDirty(): boolean;
   reset(): void;
 }
 
@@ -475,6 +529,7 @@ export function createGoalProgressTracker(
   let buildingActions = 0;
   let prevLedger: { at: number; value: WorldLedger; workspaceId: string | null; space?: string } | undefined;
   let sessionLedgerStartedAt: number | undefined;
+  let onlineSegmentLedgerStartedAt: number | undefined;
   const sessionBurnEntries: { at: number; totals: Map<string, ConsumptionTotal> }[] = [];
   let hadPrunedBurnEntry = false;
   const pruneConsumption = (now: number, offline?: readonly OfflineTimeInterval[]) => {
@@ -509,7 +564,11 @@ export function createGoalProgressTracker(
   let escalatedProjectWorkspaceId: string | null = null;
   let signalSeq = 0;
 
+  let visitWorkspaceId: string | null = null;
+  let visitHorizon: WorkingContext["horizon"];
   const clearStageVisit = () => {
+    visitWorkspaceId = null;
+    visitHorizon = undefined;
     stageMovementExecutions = 0;
     stageMovementOnlineMs = 0;
     latestSpace = undefined;
@@ -546,6 +605,24 @@ export function createGoalProgressTracker(
 
   const visitedSectorsBySpace = new Map<string, Set<string>>();
   let seenNamedSpace = false;
+  let visitedDirty = false;
+  if (options.initialVisitedSectors) {
+    for (const [rawSpace, sectors] of Object.entries(options.initialVisitedSectors)) {
+      if (!Array.isArray(sectors) || sectors.length === 0) continue;
+      const key = rawSpace.trim().toLowerCase();
+      if (key) seenNamedSpace = true;
+      if (visitedSectorsBySpace.size >= MAX_TRACKED_SPACES && !visitedSectorsBySpace.has(key)) continue;
+      const set = visitedSectorsBySpace.get(key) ?? new Set<string>();
+      for (const s of sectors) {
+        if (typeof s === "string" && SECTOR_KEY_RE.test(s)) recordVisitedSector(set, s);
+      }
+      if (set.size > 0) visitedSectorsBySpace.set(key, set);
+    }
+    if (seenNamedSpace) visitedSectorsBySpace.delete("");
+  }
+  const markVisitedDirty = () => {
+    visitedDirty = true;
+  };
   let sessionSpace: string | undefined;
   let lastSpaceAt: number | undefined;
   const spaceVisitedSet = (rawSpace: string | undefined): Set<string> | undefined => {
@@ -574,10 +651,12 @@ export function createGoalProgressTracker(
     clearStagnation();
     visitedSectorsBySpace.clear();
     seenNamedSpace = false;
+    visitedDirty = false;
     sessionSpace = undefined;
     lastSpaceAt = undefined;
     prevLedger = undefined;
     sessionLedgerStartedAt = undefined;
+    onlineSegmentLedgerStartedAt = undefined;
     sessionBurnEntries.length = 0;
     hadPrunedBurnEntry = false;
     recentStageNeeds.clear();
@@ -611,7 +690,119 @@ export function createGoalProgressTracker(
   const projectFacts = () => stagesCompletedSinceMilestoneProgress > 0 && pendingProjectMilestones > 0
     ? { stagesCompletedSinceMilestoneProgress, pendingProjectMilestones } : undefined;
 
+  const ingestWorldSample = (observation: GoalProgressWorldObservation): void => {
+    const ws = observation.workspace;
+    const activeId = ws?.lifecycle === "open" ? ws.workspaceId : null;
+    const ledger = observation.worldLedger;
+    const { at, offlineIntervals } = observation;
+    const stageId = ws?.horizon === "project" ? null : activeId;
+    const overlapsOffline = (since: number) => offlineIntervals?.some(interval => (interval.to ?? Infinity) > since && interval.from <= at);
+    const rawSpace = observation.currentSpace?.trim();
+    const observedSpace = rawSpace && rawSpace.toLowerCase() !== "unknown" ? rawSpace : undefined;
+    if (observedSpace !== undefined) {
+      if (!seenNamedSpace) {
+        seenNamedSpace = true;
+        visitedSectorsBySpace.delete("");
+      }
+      sessionSpace = observedSpace;
+      lastSpaceAt = at;
+    } else if (lastSpaceAt !== undefined && overlapsOffline(lastSpaceAt)) {
+      sessionSpace = undefined;
+      latestSpace = undefined;
+      lastSpaceAt = undefined;
+    }
+    const space = observedSpace ?? (visitWorkspaceId === stageId ? latestSpace : undefined) ?? sessionSpace;
+    const recordStandaloneVisit = () => {
+      if (!observation.currentPosition?.every(Number.isFinite)) return;
+      const visited = spaceVisitedSet(space);
+      if (visited) {
+        const [x, , z] = observation.currentPosition;
+        if (recordVisitedSector(visited, `${Math.floor(x / 16)},${Math.floor(z / 16)}`)) markVisitedDirty();
+      }
+    };
+    if (ledger && (ledger.carriedCounts || ledger.carriedDurability)) {
+      sessionLedgerStartedAt ??= at;
+      const baseline = prevLedger;
+      if (!baseline || overlapsOffline(baseline.at)) {
+        onlineSegmentLedgerStartedAt = at;
+      } else if (
+        at >= baseline.at &&
+        onlineSegmentLedgerStartedAt !== undefined &&
+        computeOnlineElapsedMs(onlineSegmentLedgerStartedAt, at, offlineIntervals) > 0
+      ) {
+        const losses = ledgerLosses(baseline.value, ledger);
+        if (losses.length) {
+          let entry = sessionBurnEntries.at(-1);
+          if (entry?.at !== at) {
+            entry = { at, totals: new Map() };
+            sessionBurnEntries.push(entry);
+          }
+          const stageElapsed = stageId !== null && baseline.workspaceId === stageId && baseline.space === space &&
+            computeOnlineElapsedMs(stageSpaceStartedAt, at, offlineIntervals) > 0;
+          for (const loss of losses) {
+            addConsumption(entry.totals, loss);
+            if (stageElapsed) addConsumption(stageDrainTotals, loss);
+          }
+        }
+      }
+    }
+    if (!ledger) {
+      onlineSegmentLedgerStartedAt = undefined;
+    }
+    prevLedger = ledger && { at, value: ledger, workspaceId: stageId, space };
+    pruneConsumption(at, offlineIntervals);
+    if (ws === null || ws.lifecycle !== "open") {
+      recordStandaloneVisit();
+      clearStageVisit();
+      return;
+    }
+    if (ws.horizon === "project") {
+      recordStandaloneVisit();
+      if (visitWorkspaceId !== ws.workspaceId) {
+        clearStageVisit();
+        visitWorkspaceId = ws.workspaceId;
+        visitHorizon = "project";
+        stageSpaceStartedAt = at;
+        stageStartedAt = at;
+      }
+      activeWorkspace = ws;
+      return;
+    }
+    if (visitWorkspaceId !== ws.workspaceId) {
+      clearStageVisit();
+      visitWorkspaceId = ws.workspaceId;
+      visitHorizon = ws.horizon;
+      stageSpaceStartedAt = at;
+      stageStartedAt = at;
+    }
+    activeWorkspace = ws;
+    visitHorizon = ws.horizon;
+    recentStageNeeds.delete(ws.workspaceId);
+    recentStageNeeds.set(ws.workspaceId, ws.needs ?? []);
+    if (recentStageNeeds.size > 12) recentStageNeeds.delete(recentStageNeeds.keys().next().value!);
+    if (observedSpace !== undefined && observedSpace !== latestSpace) {
+      latestSpace = observedSpace;
+      stageSpaceStartedAt = at;
+      route = undefined;
+      lastPositionAt = undefined;
+      stageDrainTotals.clear();
+    }
+    if (seenNamedSpace && space === undefined) {
+      route = undefined;
+      lastPositionAt = undefined;
+      stageDrainTotals.clear();
+    } else if (observation.currentPosition?.every(Number.isFinite)) {
+      if (lastPositionAt !== undefined && overlapsOffline(lastPositionAt)) route = undefined;
+      route = observePosition(route, observation.currentPosition, spaceVisitedSet(space), markVisitedDirty);
+      lastPositionAt = at;
+    }
+  };
+
   return {
+    observeWorld(observation) {
+      ingestWorldSample(observation);
+    },
+
     recordRun(observation) {
       if (observation.hasToolCalls) {
         totalRuns += 1;
@@ -619,56 +810,9 @@ export function createGoalProgressTracker(
         unfinishedSwitchRuns = unfinishedSwitchRuns.filter(run => run > cutoff);
         survivalUrgentExemptionRuns = survivalUrgentExemptionRuns.filter(run => run > cutoff);
       }
+      ingestWorldSample(observation);
       const ws = observation.workspace;
       const activeId = ws?.lifecycle === "open" ? ws.workspaceId : null;
-      const ledger = observation.worldLedger;
-      const { at, offlineIntervals } = observation;
-      const stageId = ws?.horizon === "project" ? null : activeId;
-      const overlapsOffline = (since: number) => offlineIntervals?.some(interval => (interval.to ?? Infinity) > since && interval.from <= at);
-      const rawSpace = observation.currentSpace?.trim();
-      const observedSpace = rawSpace && rawSpace.toLowerCase() !== "unknown" ? rawSpace : undefined;
-      if (observedSpace !== undefined) {
-        if (!seenNamedSpace) {
-          seenNamedSpace = true;
-          visitedSectorsBySpace.delete("");
-        }
-        sessionSpace = observedSpace;
-        lastSpaceAt = at;
-      } else if (lastSpaceAt !== undefined && overlapsOffline(lastSpaceAt)) {
-        sessionSpace = undefined;
-        latestSpace = undefined;
-        lastSpaceAt = undefined;
-      }
-      const space = observedSpace ?? (trackedWorkspaceId === stageId ? latestSpace : undefined) ?? sessionSpace;
-      const recordStandaloneVisit = () => {
-        if (!observation.currentPosition?.every(Number.isFinite)) return;
-        const visited = spaceVisitedSet(space);
-        if (visited) {
-          const [x, , z] = observation.currentPosition;
-          recordVisitedSector(visited, `${Math.floor(x / 16)},${Math.floor(z / 16)}`);
-        }
-      };
-      if (ledger && (ledger.carriedCounts || ledger.carriedDurability)) {
-        sessionLedgerStartedAt ??= at;
-        const baseline = prevLedger;
-        if (baseline && !overlapsOffline(baseline.at) &&
-          computeOnlineElapsedMs(baseline.at, at, offlineIntervals) > 0) {
-          const losses = ledgerLosses(baseline.value, ledger);
-          if (losses.length) {
-            let entry = sessionBurnEntries.at(-1);
-            if (entry?.at !== at) {
-              entry = { at, totals: new Map() };
-              sessionBurnEntries.push(entry);
-            }
-            for (const loss of losses) {
-              addConsumption(entry.totals, loss);
-              if (stageId !== null && baseline.workspaceId === stageId && baseline.space === space) addConsumption(stageDrainTotals, loss);
-            }
-          }
-        }
-      }
-      prevLedger = ledger && { at, value: ledger, workspaceId: stageId, space };
-      pruneConsumption(at, offlineIntervals);
       let completedStage = false;
       if (trackedWorkspaceId !== null && trackedHorizon !== "project" && trackedWorkspaceId !== activeId) {
         const final = observation.previousWorkspace?.workspaceId === trackedWorkspaceId
@@ -693,7 +837,6 @@ export function createGoalProgressTracker(
         milestoneDone = done;
       }
       if (ws === null || ws.lifecycle !== "open") {
-        recordStandaloneVisit();
         clearStagnation();
         escalatedProjectWorkspaceId = null;
         if (hasSeenOpenWorkspace && !escalatedEmptyWorkspace) {
@@ -705,7 +848,6 @@ export function createGoalProgressTracker(
       hasSeenOpenWorkspace = true;
       escalatedEmptyWorkspace = false;
       if (ws.horizon === "project") {
-        recordStandaloneVisit();
         if (escalatedProjectWorkspaceId !== ws.workspaceId) {
           pendingPlanningEscalation = true;
           escalatedProjectWorkspaceId = ws.workspaceId;
@@ -735,32 +877,7 @@ export function createGoalProgressTracker(
             (lastProgressAt === undefined || sig.lastProgressAt > lastProgressAt)));
 
       if (switchedWorkspace) {
-        clearStageVisit();
-        stageSpaceStartedAt = observation.at;
-        stageStartedAt = observation.at;
         stageRuns = 0;
-      }
-      activeWorkspace = ws;
-      if (ws.horizon !== "project") {
-        recentStageNeeds.delete(ws.workspaceId);
-        recentStageNeeds.set(ws.workspaceId, ws.needs ?? []);
-        if (recentStageNeeds.size > 12) recentStageNeeds.delete(recentStageNeeds.keys().next().value!);
-        if (observedSpace !== undefined && observedSpace !== latestSpace) {
-          latestSpace = observedSpace;
-          stageSpaceStartedAt = observation.at;
-          route = undefined;
-          lastPositionAt = undefined;
-          stageDrainTotals.clear();
-        }
-        if (seenNamedSpace && space === undefined) {
-          route = undefined;
-          lastPositionAt = undefined;
-          stageDrainTotals.clear();
-        } else if (observation.currentPosition?.every(Number.isFinite)) {
-          if (lastPositionAt !== undefined && overlapsOffline(lastPositionAt)) route = undefined;
-          route = observePosition(route, observation.currentPosition, spaceVisitedSet(space));
-          lastPositionAt = at;
-        }
       }
       if (observation.hasToolCalls) stageRuns += 1;
       trackedHorizon = ws.horizon;
@@ -834,7 +951,7 @@ export function createGoalProgressTracker(
     },
 
     recordExecution(event) {
-      if (trackedWorkspaceId === null || trackedHorizon === "project" ||
+      if (visitWorkspaceId === null || visitHorizon === "project" ||
         !event.actions.some(action => MOVEMENT_ACTION_RE.test(action))) return;
       stageMovementExecutions++;
       if (event.startedAt !== undefined && event.endedAt !== undefined && event.endedAt > event.startedAt) {
@@ -845,7 +962,7 @@ export function createGoalProgressTracker(
     recordAction(action) {
       const normalized = action.trim();
       if (normalized.length === 0) return;
-      if (trackedWorkspaceId !== null && trackedHorizon !== "project") {
+      if (visitWorkspaceId !== null && visitHorizon !== "project") {
         if (/(?:^|[._/-])explore_toward$/i.test(normalized)) explored = true;
         if (/(?:^|[._/-])craft(?:$|[._/-])/i.test(normalized)) crafted = true;
         if (/(?:^|[._/-])(?:build|place)(?:$|[._/-])/i.test(normalized)) buildingActions++;
@@ -911,16 +1028,20 @@ export function createGoalProgressTracker(
         activeWorkspace?.needs ?? []);
       const sessionFacts = sessionRates && { sessionBurnRates: sessionRates };
       const snap = this.snapshot(now, offlineIntervals);
-      if (snap === undefined) {
+      const hasMidRunStageVisit = visitWorkspaceId !== null && visitHorizon !== "project" && snap?.workspaceId !== visitWorkspaceId;
+      if (snap === undefined && !hasMidRunStageVisit) {
         const project = projectFacts();
         return unfinishedSwitchRuns.length > 0
           ? { recentUnfinishedSwitches: unfinishedSwitchRuns.length, switchWindowRuns, ...project, ...sessionFacts }
           : sessionFacts || project ? { ...sessionFacts, ...project } : undefined;
       }
-      const drain = trackedHorizon === "project" ? undefined : consumptionRates([...stageDrainTotals.values()],
+      const effectiveHorizon = hasMidRunStageVisit ? visitHorizon : trackedHorizon;
+      const effectiveStageWorkspaceId = hasMidRunStageVisit ? visitWorkspaceId! : snap!.workspaceId;
+      const effectiveStageRuns = hasMidRunStageVisit ? 0 : stageRuns;
+      const drain = effectiveHorizon === "project" ? undefined : consumptionRates([...stageDrainTotals.values()],
         currentLedger, Math.max(1, computeOnlineElapsedMs(stageSpaceStartedAt, now, offlineIntervals)));
       let inferredGoalKind: WorkingContext["goalKind"];
-      if (trackedHorizon !== "project" && activeWorkspace?.goalKind === undefined) {
+      if (effectiveHorizon !== "project" && activeWorkspace?.goalKind === undefined) {
         const needs = activeWorkspace?.needs?.length ?? 0;
         const enteredUnvisited = route !== undefined &&
           (route.unvisitedSectors.size > 0 || route.priorVisitedSectors.size === 0);
@@ -949,37 +1070,42 @@ export function createGoalProgressTracker(
         ...(inferredGoalKind && { inferredGoalKind }),
         ...(recurringResupplyFacts.length > 0 && { recurringResupplyFacts }),
         onlineNowMs:
+          hasMidRunStageVisit ||
           lastProgressAt === undefined ||
-          snap.onlineMsSinceLastProgress === undefined
+          snap?.onlineMsSinceLastProgress === undefined
             ? now
             : lastProgressAt + snap.onlineMsSinceLastProgress,
-        runsSinceLastProgress: snap.runsSinceLastProgress,
-        ...(snap.methodRevisionsSinceProgress === undefined
-          ? {}
-          : { methodRevisionsSinceProgress: snap.methodRevisionsSinceProgress }),
-        ...(snap.recentActionCounts === undefined
-          ? {}
-          : { recentActionCounts: snap.recentActionCounts }),
-        activeStageRuns: snap.activeStageRuns,
-        stageWorkspaceId: snap.workspaceId,
-        ...(trackedHorizon !== "project" && { stageMovementExecutions, stageMovementOnlineMs }),
-        ...(trackedHorizon !== "project" && route && { stageRouteFacts: {
+        runsSinceLastProgress: hasMidRunStageVisit ? 0 : snap!.runsSinceLastProgress,
+        ...(!hasMidRunStageVisit && snap?.methodRevisionsSinceProgress !== undefined
+          ? { methodRevisionsSinceProgress: snap.methodRevisionsSinceProgress }
+          : {}),
+        ...(!hasMidRunStageVisit && snap?.recentActionCounts !== undefined
+          ? { recentActionCounts: snap.recentActionCounts }
+          : {}),
+        activeStageRuns: hasMidRunStageVisit ? 0 : snap!.activeStageRuns,
+        stageWorkspaceId: effectiveStageWorkspaceId,
+        ...(effectiveHorizon !== "project" && { stageMovementExecutions, stageMovementOnlineMs }),
+        ...(effectiveHorizon !== "project" && route && { stageRouteFacts: {
           cumulativePathM: route.cumulativePathM, netDisplacementM: route.netDisplacementM,
           maxFrontierRadiusM: route.maxFrontierRadiusM, furthestPosition: route.furthestPosition,
           revisitedSectors: route.revisitedSectors,
           ...(route.unvisitedSectors.size + route.priorVisitedSectors.size > 0 && {
             unvisitedSectors: route.unvisitedSectors.size,
             priorVisitedSectors: route.priorVisitedSectors.size,
+            knownCommuteM: route.knownCommuteM,
+            unvisitedPathM: route.unvisitedPathM,
+            unvisitedSpanM: route.unvisitedSpanM,
+            ...(route.furthestUnvisitedPosition && { furthestUnvisitedPosition: route.furthestUnvisitedPosition }),
           }),
         } }),
-        stageRuns,
+        stageRuns: effectiveStageRuns,
         stageOnlineMs: computeOnlineElapsedMs(stageStartedAt, now, offlineIntervals),
-        recentUnfinishedSwitches: snap.recentUnfinishedSwitches,
-        switchWindowRuns: snap.switchWindowRuns,
+        recentUnfinishedSwitches: unfinishedSwitchRuns.length,
+        switchWindowRuns,
         ...projectFacts(),
-        ...(snap.detourOnlineMs === undefined
-          ? {}
-          : { detourOnlineMs: snap.detourOnlineMs }),
+        ...(!hasMidRunStageVisit && snap?.detourOnlineMs !== undefined
+          ? { detourOnlineMs: snap.detourOnlineMs }
+          : {}),
       };
     },
 
@@ -1080,6 +1206,20 @@ export function createGoalProgressTracker(
         return true;
       }
       return false;
+    },
+
+    exportVisitedSectors() {
+      const out: Record<string, string[]> = {};
+      for (const [space, set] of visitedSectorsBySpace) {
+        if (set.size > 0) out[space] = [...set];
+      }
+      return out;
+    },
+
+    consumeVisitedDirty() {
+      const wasDirty = visitedDirty;
+      visitedDirty = false;
+      return wasDirty;
     },
 
     reset() {
