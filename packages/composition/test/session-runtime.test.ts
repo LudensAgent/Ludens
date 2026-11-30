@@ -4484,7 +4484,7 @@ describe("createSessionRuntime", () => {
         const firstSystemPrompt = seenRequests[0]?.messages[0]?.content ?? "";
         assert.match(
           firstSystemPrompt,
-          /Base skills \(call by skillId[\s\S]*- grid\.move_step\(target\):/
+          /Base skills \(call by skillId[\s\S]*- grid\.move_step\(target:str\):/
         );
         const skillExecTool = seenRequests[0]?.tools.find(
           (t) => t.name === "skill__execute"
@@ -4573,18 +4573,30 @@ describe("createSessionRuntime", () => {
         expected: "",
       },
       {
-        label: "orders required fields before optional fields with ?",
+        label: "orders required fields before optional fields with ? and concise type tags",
         schema: {
           type: "object",
           fields: {
             timeoutMs: { type: "number" },
             item: { type: "string" },
-            inventorySlot: { type: "number" },
-            destination: { type: "string" },
+            slot: { type: "object", fields: {} },
+            flags: { type: "array", items: { type: "string" } },
+            sprint: { type: "boolean" },
+            empty: { type: "null" },
           },
-          optional: ["timeoutMs", "inventorySlot"],
+          optional: ["timeoutMs", "sprint", "empty"],
         },
-        expected: "item, destination, timeoutMs?, inventorySlot?",
+        expected: "item:str, slot:obj, flags:arr, timeoutMs?:num, sprint?:bool, empty?:null",
+      },
+      {
+        label: "omits type suffix when a field schema has an unrecognized type",
+        schema: {
+          type: "object",
+          fields: {
+            raw: { type: "unknown" as unknown as "string" },
+          },
+        },
+        expected: "raw",
       },
       {
         label: "truncates beyond maxFields with ellipsis",
@@ -4599,7 +4611,7 @@ describe("createSessionRuntime", () => {
           optional: ["c", "d"],
         },
         maxFields: 2,
-        expected: "a, b, ...",
+        expected: "a:str, b:str, ...",
       },
     ];
     for (const entry of paramCases) {

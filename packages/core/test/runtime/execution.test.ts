@@ -2940,26 +2940,66 @@ test("ExecutionToolsContext.hasPendingUrgentEvent filters by urgency, sinceMs, a
   );
 });
 
-test("multi-step Run yields after a tool batch only when a high or critical event is waiting in the priority queue", async (t) => {
+test("multi-step Run yields after a tool batch only when a higher-priority urgent event is waiting in the priority queue", async (t) => {
   const cases: ReadonlyArray<{
     readonly label: string;
+    readonly runTrigger:
+      | { readonly type: "user_input"; readonly content: string }
+      | {
+          readonly type: "game_event";
+          readonly event: string;
+          readonly payload: { readonly urgency: "high" | "critical" };
+        };
     readonly urgency: "normal" | "high" | "critical";
     readonly expectYieldAfterFirstTool: boolean;
   }> = [
     {
       label: "normal event does not interrupt a multi-step Run between tool batches",
+      runTrigger: { type: "user_input", content: "do multi-step work" },
       urgency: "normal",
       expectYieldAfterFirstTool: false,
     },
     {
-      label: "high event yields the Run after the tool batch and delivers immediately on wakeup",
+      label: "high event yields a user_input Run after the tool batch and delivers immediately on wakeup",
+      runTrigger: { type: "user_input", content: "do multi-step work" },
       urgency: "high",
       expectYieldAfterFirstTool: true,
     },
     {
-      label: "critical event yields the Run after the tool batch and delivers immediately on wakeup",
+      label: "critical event yields a user_input Run after the tool batch and delivers immediately on wakeup",
+      runTrigger: { type: "user_input", content: "do multi-step work" },
       urgency: "critical",
       expectYieldAfterFirstTool: true,
+    },
+    {
+      label: "another high event does not cut short an active high game_event Run (allows retry/counterattack)",
+      runTrigger: {
+        type: "game_event",
+        event: "player.hurt",
+        payload: { urgency: "high" },
+      },
+      urgency: "high",
+      expectYieldAfterFirstTool: false,
+    },
+    {
+      label: "critical event still yields an active high game_event Run between tool batches",
+      runTrigger: {
+        type: "game_event",
+        event: "player.hurt",
+        payload: { urgency: "high" },
+      },
+      urgency: "critical",
+      expectYieldAfterFirstTool: true,
+    },
+    {
+      label: "critical event does not cut short an active critical game_event Run between tool batches",
+      runTrigger: {
+        type: "game_event",
+        event: "player.death",
+        payload: { urgency: "critical" },
+      },
+      urgency: "critical",
+      expectYieldAfterFirstTool: false,
     },
   ];
 
@@ -3016,7 +3056,7 @@ test("multi-step Run yields after a tool batch only when a high or critical even
     sessionId = session.id;
 
     const firstRun = await runtime.run({
-      trigger: { type: "user_input", content: "do multi-step work" },
+      trigger: entry.runTrigger,
     });
     assert.equal(firstRun.status, "completed", entry.label);
 

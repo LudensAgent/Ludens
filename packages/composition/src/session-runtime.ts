@@ -935,6 +935,27 @@ function resolveBlueprintDesignerReasoning(
   return { enabled: true, effort: "low" };
 }
 
+function compactSchemaTypeTag(
+  schema: ContractDefinition["input"] | undefined,
+): string {
+  switch (schema?.type) {
+    case "string":
+      return ":str";
+    case "number":
+      return ":num";
+    case "boolean":
+      return ":bool";
+    case "object":
+      return ":obj";
+    case "array":
+      return ":arr";
+    case "null":
+      return ":null";
+    default:
+      return "";
+  }
+}
+
 export function formatCompactInputParams(
   schema: ContractDefinition["input"] | undefined,
   maxFields = 7,
@@ -943,12 +964,15 @@ export function formatCompactInputParams(
   const fieldNames = Object.keys(schema.fields);
   if (fieldNames.length === 0) return "";
   const optionalSet = new Set(schema.optional ?? []);
-  const required = fieldNames.filter((name) => !optionalSet.has(name));
-  const optional = fieldNames.filter((name) => optionalSet.has(name));
-  const ordered = [
-    ...required,
-    ...optional.map((name) => `${name}?`),
-  ];
+  const formatField = (name: string, isOptional: boolean): string =>
+    `${name}${isOptional ? "?" : ""}${compactSchemaTypeTag(schema.fields[name])}`;
+  const required = fieldNames
+    .filter((name) => !optionalSet.has(name))
+    .map((name) => formatField(name, false));
+  const optional = fieldNames
+    .filter((name) => optionalSet.has(name))
+    .map((name) => formatField(name, true));
+  const ordered = [...required, ...optional];
   if (ordered.length <= maxFields) {
     return ordered.join(", ");
   }
