@@ -668,6 +668,7 @@ async function loadVisitedSectors(
 const RESOURCE_COLLECTION_KEY = /^(?:items|slots|inventory|resources|assets|counts|stock|holdings|contents)$/i;
 const NON_HOLDING_KEY = /^(?:requirements?|costs?|inputs?|outputs?|recipes?|drops?|loot|rewards?|trades?|offers?|summary|status|meta|metadata|config|schema|capacity)$/i;
 const STORAGE_FACT_CACHE_MS = 5_000;
+const STORAGE_SCAN_TIMEOUT_MS = 500;
 
 type SessionWorldLedgerSnapshot = Pick<GoalProgressRunObservation, "currentPosition" | "currentSpace"> & {
   readonly worldLedger: WorldLedger;
@@ -715,10 +716,12 @@ export async function readSessionWorldLedgerSnapshot(
   session: Pick<SessionStateRecord, "world" | "sessionKey">,
   environment: Pick<AdapterEnvironmentFacts, "adapterId" | "stateSnapshot">,
   offlineSinceMs?: number,
+  options?: { readonly includeStorage?: boolean },
 ): Promise<SessionWorldLedgerSnapshot> {
   const provider = stores.openWorldProvider(session.world.worldKey);
   const world = { worldId: session.world.worldId, generation: session.world.generation, adapterId: environment.adapterId };
-  const signal = AbortSignal.timeout(2_500);
+  const includeStorage = options?.includeStorage ?? true;
+  const signal = AbortSignal.timeout(STORAGE_SCAN_TIMEOUT_MS);
   const timeout = new Promise<false>(resolve => signal.addEventListener("abort", () => resolve(false), { once: true }));
   const scope = { type: "agent", agentId: session.sessionKey } as const;
   const self = environment.stateSnapshot?.selfSubject;
@@ -833,9 +836,47 @@ export async function readSessionWorldLedgerSnapshot(
     }
     return false;
   };
-  const [, storageComplete] = await Promise.all((["self", "objects"] as const).map(source =>
-    Promise.race([scan(source), timeout]).catch(() => false)));
-  if (!selfSpace && !worldSpace && declaredDimension !== undefined && !signal.aborted) {
+  const [, storageComplete] = includeStorage
+    ? await Promise.all((["self", "objects"] as const).map(source =>
+        Promise.race([scan(source), timeout]).catch(() => false)))
+    : [await Promise.race([scan("self"), timeout]).catch(() => false), false];
+  if (!includeStorage && !selfSpace && declaredDimension !== undefined && !signal.aborted) {
+    const dimName = declaredDimension.includes(":")
+      ? declaredDimension.slice(declaredDimension.indexOf(":") + 1)
+      : declaredDimension;
+    await Promise.race([
+      provider
+        .getCurrent(
+          { world, propertyName: dimName, origins: ["observed", "reported"], statuses: ["known"], limit: 16 },
+          { scope, signal },
+        )
+        .then((result) => {
+          for (const { subject, state, property } of result.items) {
+            if (state.status !== "known" || (state.origin !== "observed" && state.origin !== "reported")) continue;
+            if (!matchesDeclaredDimension(property)) continue;
+            const freshness = state.freshness;
+            const recent = freshness.status === "current" || freshness.status === "recent";
+            const isFresh = recent &&
+              (offlineSinceMs === undefined || (freshness.verifiedAt !== undefined && freshness.verifiedAt >= offlineSinceMs));
+            if (!isFresh) continue;
+            const value = state.value;
+            if (value.type !== "string" && value.type !== "enum") continue;
+            const space = typeof value.value === "string" ? value.value.trim() : "";
+            if (space && space.toLowerCase() !== "unknown") {
+              const verifiedAt = freshness.verifiedAt ?? -Infinity;
+              const subjectKey = subject.kind === "object" ? `object:${subject.objectId}` : `entity:${subject.entityId}`;
+              if (!worldSpace || verifiedAt > worldSpace.verifiedAt ||
+                (verifiedAt === worldSpace.verifiedAt && subjectKey < worldSpace.subjectKey)) {
+                worldSpace = { space, verifiedAt, subjectKey };
+              }
+            }
+          }
+          return true;
+        }),
+      timeout,
+    ]).catch(() => false);
+  }
+  if (includeStorage && !selfSpace && !worldSpace && declaredDimension !== undefined && !signal.aborted) {
     await Promise.race([scan("entities"), timeout]).catch(() => false);
   }
   const currentSpace = selfSpace ?? worldSpace?.space;
@@ -843,6 +884,26 @@ export async function readSessionWorldLedgerSnapshot(
     carriedOrigin, carriedCounts, carriedDurability, carriedDurabilityCoveredCounts, storageComplete,
     ...(storageComplete && { verifiedContainers: verifiedContainers.size ? verifiedContainers : undefined, rememberedContainerKeys, verifiedStorageCounts: verified, rememberedStorageCounts: remembered, verifiedStorageDurability: storedDurability }),
   } };
+}
+
+function mergeWorldLedgerWithCachedStorage(
+  freshSelf: SessionWorldLedgerSnapshot,
+  cachedStorage: SessionWorldLedgerSnapshot,
+): SessionWorldLedgerSnapshot {
+  const prev = cachedStorage.worldLedger;
+  return {
+    currentPosition: freshSelf.currentPosition ?? cachedStorage.currentPosition,
+    currentSpace: freshSelf.currentSpace ?? cachedStorage.currentSpace,
+    worldLedger: {
+      ...freshSelf.worldLedger,
+      storageComplete: prev.storageComplete,
+      ...(prev.verifiedContainers !== undefined ? { verifiedContainers: prev.verifiedContainers } : {}),
+      ...(prev.rememberedContainerKeys !== undefined ? { rememberedContainerKeys: prev.rememberedContainerKeys } : {}),
+      ...(prev.verifiedStorageCounts !== undefined ? { verifiedStorageCounts: prev.verifiedStorageCounts } : {}),
+      ...(prev.rememberedStorageCounts !== undefined ? { rememberedStorageCounts: prev.rememberedStorageCounts } : {}),
+      ...(prev.verifiedStorageDurability !== undefined ? { verifiedStorageDurability: prev.verifiedStorageDurability } : {}),
+    },
+  };
 }
 
 /** Owns this live session's projection cache and catalog of adapter-observed spaces. */
@@ -864,28 +925,63 @@ export function createSessionWorldLedger(
   observeSpace(spatialSpaceId);
   let cached: { offlineSinceMs?: number; snapshot: SessionWorldLedgerSnapshot } | undefined;
   let refreshAt = -Infinity;
-  let pending: Promise<SessionWorldLedgerSnapshot> | undefined;
-  const read = (offlineSinceMs?: number) => {
+  let readGen = 0;
+  let pending: { offlineSinceMs?: number; promise: Promise<SessionWorldLedgerSnapshot> } | undefined;
+  const readFull = (offlineSinceMs?: number) => {
+    const gen = ++readGen;
     refreshAt = clock() + STORAGE_FACT_CACHE_MS;
-    pending = readSessionWorldLedgerSnapshot(stores, session, environment, offlineSinceMs)
+    const promise = readSessionWorldLedgerSnapshot(stores, session, environment, offlineSinceMs)
       .catch((): SessionWorldLedgerSnapshot => ({ worldLedger: { storageComplete: false } }))
       .then(snapshot => {
         observeSpace(snapshot.currentSpace);
-        cached = { offlineSinceMs, snapshot };
-        pending = undefined;
+        if (gen === readGen) {
+          cached = { offlineSinceMs, snapshot };
+        }
+        if (pending?.promise === promise) pending = undefined;
         return snapshot;
       });
-    return pending;
+    pending = { offlineSinceMs, promise };
+    return promise;
   };
   return {
     observeSpace,
     async refresh(offlineSinceMs?: number) {
-      // A model-call read can predate the action. Sample again at the run boundary.
-      if (pending) await pending;
-      return read(offlineSinceMs);
+      // Initial, post-offline-boundary, or TTL-expired refresh performs one
+      // bounded full scan (reusing an identical in-flight scan rather than
+      // waiting and immediately starting a second full scan).
+      if (
+        cached === undefined ||
+        cached.offlineSinceMs !== offlineSinceMs ||
+        clock() >= refreshAt
+      ) {
+        if (pending !== undefined && pending.offlineSinceMs === offlineSinceMs) {
+          return pending.promise;
+        }
+        return readFull(offlineSinceMs);
+      }
+      // Steady-state run boundaries within the cache TTL scan only the bounded
+      // `self` subject (plus an indexed dimension lookup when needed) so large
+      // object tables never stall urgent event wakeups.
+      const gen = ++readGen;
+      const baseStorage = cached.snapshot;
+      const freshSelf = await readSessionWorldLedgerSnapshot(
+        stores,
+        session,
+        environment,
+        offlineSinceMs,
+        { includeStorage: false },
+      ).catch((): SessionWorldLedgerSnapshot => ({ worldLedger: { storageComplete: false } }));
+      observeSpace(freshSelf.currentSpace);
+      const merged = mergeWorldLedgerWithCachedStorage(freshSelf, baseStorage);
+      if (gen === readGen) {
+        cached = { offlineSinceMs, snapshot: merged };
+      }
+      return merged;
     },
     runtimeFacts(offlineSinceMs?: number) {
-      if (!pending && (clock() >= refreshAt || cached?.offlineSinceMs !== offlineSinceMs)) void read(offlineSinceMs);
+      if (pending === undefined && (clock() >= refreshAt || cached?.offlineSinceMs !== offlineSinceMs)) {
+        void readFull(offlineSinceMs);
+      }
       const snapshot = cached?.offlineSinceMs === offlineSinceMs ? cached?.snapshot : undefined;
       const ledger = snapshot?.worldLedger;
       return {
