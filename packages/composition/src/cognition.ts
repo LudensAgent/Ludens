@@ -68,6 +68,7 @@ import type {
   WorldFreshnessPolicy,
   WorldIdentity,
   WorldModelProvider,
+  WorldPropertyValue,
   WorldStateItem,
   WorldStateQuery,
 } from "@ludens/cognitive-resources/world";
@@ -174,13 +175,24 @@ export const DEFAULT_WORLD_FRESHNESS_POLICY: WorldFreshnessPolicy = {
   ],
 };
 
+export interface CognitionObjectSnapshot {
+  readonly items: Iterable<WorldStateItem>;
+  readonly truncated: boolean;
+}
+
+/** Enables session-local snapshot wiring through the runtime's stores dependency. */
+export const readCognitionObjectSnapshot = Symbol("readCognitionObjectSnapshot");
+
 export interface CognitionOptions {
   readonly readAffectState?: () => AffectCognitionState | undefined;
   readonly dataDir: string;
   readonly profileId: string;
   /** Cognitive asset partition (world/<key> or shared). */
   readonly partition: string;
-  readonly stores: DeploymentStores;
+  readonly stores: DeploymentStores & {
+    readonly [readCognitionObjectSnapshot]?: CognitionOptions["readObjectSnapshot"];
+  };
+  readonly readObjectSnapshot?: () => CognitionObjectSnapshot | undefined;
   readonly host: GameAdapterHost;
   readonly scope: ResourceScope;
   readonly memoryScope: MemoryPartitionScope;
@@ -761,7 +773,8 @@ export async function createCognitionLayer(
             options.selfSubject,
             await options.offlineSince?.(),
             signal,
-            options.maxLiveWorldPages
+            options.maxLiveWorldPages,
+            (options.readObjectSnapshot ?? options.stores[readCognitionObjectSnapshot])?.()
           );
           truncatedEconomics = liveEconomics.truncated;
           holdingReferencesTruncated = liveEconomics.referencesTruncated;
@@ -781,7 +794,8 @@ export async function createCognitionLayer(
             clock,
             readBlueprintIntegrityAlerts(),
             signal,
-            options.maxLiveWorldPages
+            options.maxLiveWorldPages,
+            (options.readObjectSnapshot ?? options.stores[readCognitionObjectSnapshot])?.()
           );
           facilityRefs = liveEnvironment.retrievedRefs;
           truncatedEnvironment = liveEnvironment.truncated;
@@ -1822,7 +1836,8 @@ async function deriveLiveEconomicState(
   selfSubject: WorldSelfSubject | undefined,
   offlineSinceMs?: number,
   signal?: AbortSignal,
-  maxObjectPages = MAX_LIVE_OBJECT_WORLD_PAGES
+  maxObjectPages = MAX_LIVE_OBJECT_WORLD_PAGES,
+  objectSnapshot?: CognitionObjectSnapshot,
 ) {
   const self = selfSubject === undefined ? undefined : selfSubject.kind === "entity"
     ? { kind: "entity" as const, entityId: selfSubject.id, worldId: world.worldId }
@@ -1831,7 +1846,7 @@ async function deriveLiveEconomicState(
   // unrelated entity rows are neither scanned nor counted as truncation.
   const [carried, storage] = await Promise.all([
     self && readCurrentWorldFacts(worldProvider, { world, subjects: [self] }, scope, signal, MAX_LIVE_SELF_WORLD_PAGES),
-    readCurrentWorldFacts(worldProvider, { world, subjectKind: "object" }, scope, signal, maxObjectPages),
+    objectSnapshot ?? readCurrentWorldFacts(worldProvider, { world, subjectKind: "object" }, scope, signal, maxObjectPages),
   ]);
   const facts = new Map(carried?.items.map((item) => [item.ref.resourceId, item]));
   for (const item of storage.items) {
@@ -2017,6 +2032,26 @@ const MAX_ALERT_CONDITION_BYTES = 3584;
 const FACILITY_PROPERTY = /(?:^|[.:/_-])(?:container|facility|station|storage|depot|workstation|machine|fixture)(?:$|[.:/_-])/i;
 const FACILITY_SCHEMA = /(?:^|[.:/_-])(?:container|facility|station|storage|stock)(?:$|[.:/_-])/i;
 
+function facilityPayload(value: WorldPropertyValue, property: string) {
+  if (value.type !== "json" || value.value === null || typeof value.value !== "object" ||
+        Array.isArray(value.value) || /^(?:self|view|inventory)(?:\.|$)/i.test(property)) return undefined;
+  if (!FACILITY_PROPERTY.test(property) && !FACILITY_SCHEMA.test(value.schemaId) &&
+        !Object.entries(value.value).some(([key, child]) => RESOURCE_COLLECTION_KEYS.has(key.toLowerCase()) &&
+          (Array.isArray(child) ? child.every((entry) => extractStack(entry).length > 0) :
+            child !== null && typeof child === "object" && Object.values(child).every((count) =>
+              typeof count === "number" && Number.isFinite(count) && count >= 0))) &&
+        !(HOLDING_PROPERTY.test(property) && extractStack(value.value).length > 0) &&
+        !(RESOURCE_COLLECTION_KEYS.has(property.toLowerCase()) &&
+          extractCountMap(value.value as Record<string, unknown>).length > 0)) return undefined;
+  return value.value as Record<string, unknown>;
+}
+
+/** Filters object projections before moving them from the producer to the consumer. */
+export function isCognitionObjectFact(value: WorldPropertyValue, property: string, located: boolean) {
+  return value.type === "json" &&
+    (extractResourcePairs(value.value, property).length > 0 || (located && facilityPayload(value, property) !== undefined));
+}
+
 /** Derive facility state only from structured, located observations or observed integrity alerts. */
 async function deriveLiveEnvironmentState(
   worldProvider: WorldModelProvider | undefined,
@@ -2025,15 +2060,16 @@ async function deriveLiveEnvironmentState(
   clock: () => number,
   integrityAlerts: readonly BlueprintIntegrityAlert[],
   signal?: AbortSignal,
-  maxObjectPages = MAX_LIVE_OBJECT_WORLD_PAGES
+  maxObjectPages = MAX_LIVE_OBJECT_WORLD_PAGES,
+  objectSnapshot?: CognitionObjectSnapshot,
 ): Promise<{
   readonly state: EnvironmentCognitionState | undefined;
   readonly retrievedRefs: readonly ResourceRef[];
   readonly truncated: boolean;
   readonly componentsTruncated: boolean;
 }> {
-  const result = worldProvider === undefined ? { items: [], truncated: false }
-    : await readCurrentWorldFacts(worldProvider, { world, subjectKind: "object" }, scope, signal, maxObjectPages);
+  const result = objectSnapshot ?? (worldProvider === undefined ? { items: [], truncated: false }
+    : await readCurrentWorldFacts(worldProvider, { world, subjectKind: "object" }, scope, signal, maxObjectPages));
   const byObject = new Map<string, FacilityComponent & { evidence: EvidenceRef[] }>();
   let componentsTruncated = false;
   for (const item of result.items) {
@@ -2043,16 +2079,8 @@ async function deriveLiveEnvironmentState(
       continue;
     }
     const value = item.state.value;
-    if (value.type !== "json" || value.value === null || typeof value.value !== "object" ||
-        Array.isArray(value.value) || /^(?:self|view|inventory)(?:\.|$)/i.test(item.property.name)) continue;
-    if (!FACILITY_PROPERTY.test(item.property.name) && !FACILITY_SCHEMA.test(value.schemaId) &&
-        !Object.entries(value.value).some(([key, child]) => RESOURCE_COLLECTION_KEYS.has(key.toLowerCase()) &&
-          (Array.isArray(child) ? child.every((entry) => extractStack(entry).length > 0) :
-            child !== null && typeof child === "object" && Object.values(child).every((count) =>
-              typeof count === "number" && Number.isFinite(count) && count >= 0))) &&
-        !(HOLDING_PROPERTY.test(item.property.name) && extractStack(value.value).length > 0) &&
-        !(RESOURCE_COLLECTION_KEYS.has(item.property.name.toLowerCase()) &&
-          extractCountMap(value.value as Record<string, unknown>).length > 0)) continue;
+    const payload = facilityPayload(value, item.property.name);
+    if (payload === undefined) continue;
     const existing = byObject.get(item.subject.objectId);
     if (existing === undefined && byObject.size >= MAX_ENVIRONMENT_COMPONENTS) {
       componentsTruncated = true;
@@ -2064,7 +2092,6 @@ async function deriveLiveEnvironmentState(
       relation: "observed_at",
     };
     if (existing === undefined) {
-      const payload = value.value as Record<string, unknown>;
       const label = (typeof payload.block === "string" && payload.block) ||
         (typeof payload.name === "string" && payload.name) || item.property.name;
       const { status } = item.state.freshness;

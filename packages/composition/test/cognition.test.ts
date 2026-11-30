@@ -57,7 +57,7 @@ async function withCognition(
     layer: Awaited<ReturnType<typeof createCognitionLayer>>,
     stores: Awaited<ReturnType<typeof createDeploymentStores>>
   ) => Promise<void>,
-  options: Pick<CognitionOptions, "blueprintDesigner" | "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "offlineSince" | "worldFreshnessPolicy" | "maxLiveWorldPages"> & {
+  options: Pick<CognitionOptions, "blueprintDesigner" | "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "offlineSince" | "worldFreshnessPolicy" | "maxLiveWorldPages" | "readObjectSnapshot"> & {
     observeSpatialRegion?: CognitionOptions["host"]["observeSpatialRegion"];
     useSpatialMemory?: boolean;
   } = {},
@@ -1216,6 +1216,28 @@ describe("createCognitionLayer", () => {
       assert.deepEqual(facilities.value.structure?.components.map((component) => component.id).sort(),
         ["obj:aggregate", "obj:depot", "obj:empty-crate", "obj:empty-slots", "obj:fixture", "obj:station"]);
     }, { cognitiveStates: new Map() });
+  });
+
+  it("uses cached world objects for economics and environment without querying object pages", async (t) => {
+    const locationRef = { providerId: "gridworld", resourceType: "position", resourceId: "site" };
+    const item = {
+      ref: { providerId: "world:sqlite", resourceType: "world-state", resourceId: "depot-stock" },
+      subject: { kind: "object", objectId: "depot", worldId: WORLD.worldId, locationRef },
+      property: { namespace: "game", name: "container.contents" },
+      state: { status: "known", origin: "observed", confidence: { kind: "qualitative", level: "high" }, assertions: [], evidenceRefs: [],
+        freshness: { status: "current", verifiedAt: 1000 },
+        value: { type: "json", schemaId: "container", value: { items: { supply: 4 } } } },
+    } as const;
+    await withCognition(async (layer) => {
+      const read = t.mock.method(layer.worldProvider!, "getCurrent");
+      const analyze = layer.tools.find((tool) => tool.name === "cognitive__analyze")!;
+      for (const [moduleId, expected] of [["economics", "4 in observed storage"], ["environment", "depot"]] as const) {
+        const result = await analyze.handler({ operation: "context", moduleIds: [moduleId] }, TOOL_CONTEXT);
+        assert.equal(result.status, "completed", moduleId);
+        assert.ok(result.content.includes(expected), result.content);
+      }
+      assert.equal(read.mock.calls.filter(call => call.arguments[0].subjectKind === "object").length, 0);
+    }, { cognitiveStates: new Map(), readObjectSnapshot: () => ({ items: [item], truncated: false }) });
   });
 
   it("reports a bounded world scan even when it finds no available stock before the last page", async () => {
