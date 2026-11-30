@@ -13,7 +13,10 @@ import {
   type WorkspaceRuntimeFacts,
 } from "@ludens/core/context-state/workspace-overview.ts";
 import type { ResourceService } from "@ludens/core/extensions/resources.ts";
+import { worldStateEntryFromDomain } from "@ludens/core/extensions/cognitive-resource-mapping.ts";
+import type { OfflineSinceResolver } from "@ludens/core/extensions/types.ts";
 import {
+  metadataField,
   worldObservedAt,
   worldProperty,
   worldSubject,
@@ -23,6 +26,13 @@ import {
 import { errorMessage } from "@ludens/core/protocol/errors.ts";
 import { isRecord } from "@ludens/core/protocol/guards.ts";
 import type { ExecutionRef } from "@ludens/core/session/types.ts";
+import {
+  worldPropertyKeyText,
+  worldSubjectId,
+  type WorldFreshnessPolicy,
+  type WorldIngestionResult,
+  type WorldObservationBatch,
+} from "@ludens/cognitive-resources/world";
 
 /**
  * P2: one bounded, facts-only state snapshot for the next Model Call.
@@ -527,9 +537,186 @@ export function buildStateSnapshotSignals(input: StateSnapshotInput): {
   return renderSnapshot(input, true);
 }
 
+interface CachedSnapshotField {
+  readonly entry: ContextEntry;
+  readonly verifiedAt?: number;
+  readonly observationId?: string;
+  readonly recentAfterMs?: number;
+  readonly maxAgeMs?: number;
+}
+
+interface StateSnapshotCacheReader {
+  isWarm(): boolean;
+  seed(facts: readonly ContextEntry[]): void;
+  read(now: number, online: boolean | undefined): Promise<readonly ContextEntry[] | undefined>;
+}
+
+export interface StateSnapshotCache {
+  readonly declaration: StateSnapshotDeclaration;
+  ingest(batch: WorldObservationBatch, result: WorldIngestionResult, providerId: string): void;
+}
+
+// The runtime passes through the declaration object. Keep storage associated
+// with a session-owned copy without adding fields to the adapter declaration.
+const snapshotCaches = new WeakMap<StateSnapshotDeclaration, StateSnapshotCacheReader>();
+
+/**
+ * Creates a session-local declaration and caches at most one fact per slot.
+ * Pass the returned declaration to the reader and feed the cache trusted
+ * observations after ingestion in that session's world generation. Warm reads
+ * project freshness and availability from retained evidence.
+ */
+export function createStateSnapshotCache(
+  declaration: StateSnapshotDeclaration,
+  options: {
+    readonly freshnessPolicy?: WorldFreshnessPolicy;
+    readonly offlineSince?: OfflineSinceResolver;
+  } = {},
+): StateSnapshotCache {
+  const { selfSubject, fields } = declaration;
+  const cachedDeclaration = {
+    ...(selfSubject === undefined ? {} : { selfSubject: { ...selfSubject } }),
+    ...(fields === undefined ? {} : { fields: { ...fields } }),
+  };
+  const slotsByName = new Map<string, { slot: StateSnapshotField; property: string }[]>();
+  for (const slot of STATE_SNAPSHOT_FIELDS) {
+    const property = cachedDeclaration.fields?.[slot];
+    if (property === undefined) continue;
+    const name = property.slice(property.indexOf(":") + 1);
+    const matches = slotsByName.get(name) ?? [];
+    matches.push({ slot, property });
+    slotsByName.set(name, matches);
+  }
+  const slots = [...slotsByName.values()].flat();
+  const facts = new Map<StateSnapshotField, CachedSnapshotField>();
+  let warm = false;
+  let offlineBoundary: number | undefined;
+  let wasOffline = false;
+
+  function retain(slot: StateSnapshotField, entry: ContextEntry, observationId?: string, sourceId?: string) {
+    const verifiedAt = observedTimestamp(entry);
+    const subject = worldSubjectIdentity(entry);
+    const property = worldProperty(entry);
+    const origin = metadataField(entry.metadata, "origin");
+    const rule = options.freshnessPolicy?.rules.find((candidate) =>
+      (candidate.property === undefined || worldPropertyKeyText(candidate.property) === property) &&
+      (candidate.subjectKind === undefined || candidate.subjectKind === subject?.kind) &&
+      (candidate.origin === undefined || candidate.origin === origin) &&
+      (candidate.sourceId === undefined || candidate.sourceId === sourceId)
+    );
+    facts.set(slot, {
+      entry,
+      verifiedAt,
+      observationId,
+      recentAfterMs: rule?.recentAfterMs,
+      maxAgeMs: rule?.maxAgeMs,
+    });
+  }
+
+  if (fields !== undefined) {
+    snapshotCaches.set(cachedDeclaration, {
+      isWarm: () => warm,
+      seed(entries) {
+        if (warm) return;
+        for (const { slot, property } of slots) {
+          if (facts.has(slot)) continue;
+          const entry = fieldFact(entries, slot, property, selfSubject);
+          if (entry !== undefined) retain(slot, entry);
+        }
+        warm = true;
+      },
+      async read(now, online) {
+        if (!warm && facts.size === 0) return undefined;
+        const offline = online === false;
+        if (offline && !wasOffline) offlineBoundary = Math.max(offlineBoundary ?? now, now);
+        wasOffline = offline;
+        const reportedBoundary = await options.offlineSince?.();
+        if (reportedBoundary !== undefined) {
+          offlineBoundary = Math.max(offlineBoundary ?? reportedBoundary, reportedBoundary);
+        }
+        return [...facts.values()].map(({ entry, verifiedAt, recentAfterMs, maxAgeMs }) => {
+          if (entry.freshness !== "current" && entry.freshness !== "recent") return entry;
+          const age = verifiedAt === undefined ? 0 : now - verifiedAt;
+          const missedOffline = offline || (offlineBoundary !== undefined &&
+            (verifiedAt === undefined || verifiedAt < offlineBoundary));
+          if (missedOffline || (maxAgeMs !== undefined && age > maxAgeMs)) {
+            return {
+              ...entry,
+              content: `${entry.title === undefined ? "" : `${entry.title}: `}stale; last known ${worldValue(entry)}`,
+              freshness: "unknown",
+              metadata: {
+                ...entry.metadata,
+                stateStatus: "stale",
+                ...(verifiedAt === undefined ? {} : { lastVerifiedAt: verifiedAt }),
+                reason: missedOffline ? "offline_gap" : "freshness_window_exceeded",
+              },
+            };
+          }
+          return recentAfterMs !== undefined && age > recentAfterMs && entry.freshness === "current"
+            ? { ...entry, freshness: "recent" }
+            : entry;
+        });
+      },
+    });
+  }
+
+  return {
+    declaration: cachedDeclaration,
+    ingest(batch, result, providerId) {
+      if (slots.length === 0) return;
+      batch.observations.forEach((observation, index) => {
+        if (result.results[index]?.status !== "accepted") return;
+        const { subject, property, origin } = observation;
+        if (origin !== "observed" && origin !== "reported") return;
+        const candidates = slotsByName.get(property.name);
+        if (candidates === undefined) return;
+        const qualifiedProperty = worldPropertyKeyText(property);
+        const subjectId = worldSubjectId(subject);
+        const isSelf = selfSubject === undefined ||
+          (subject.kind === selfSubject.kind && subjectId === selfSubject.id);
+
+        const verifiedAt = observation.observedAt ?? observation.assertedAt ?? observation.recordedAt;
+        const { observationId, evidenceRefs } = observation;
+        for (const { slot, property: name } of candidates) {
+          if ((name !== property.name && name !== qualifiedProperty) || (!isSelf && !WORLD_SCOPED_FIELDS.has(slot))) continue;
+          const previous = facts.get(slot);
+          if (observation.kind === "retraction") {
+            if (previous !== undefined &&
+                (previous.observationId === observation.targetObservationId ||
+                  (previous.observationId === undefined && worldProperty(previous.entry) === qualifiedProperty &&
+                    matchesSelf(previous.entry, { kind: subject.kind, id: subjectId })))) {
+              facts.delete(slot);
+            }
+            continue;
+          }
+          if (previous?.verifiedAt !== undefined && previous.verifiedAt > verifiedAt &&
+              (previous.observationId === undefined || previous.observationId !== observation.supersedesObservationId)) continue;
+          const entry = worldStateEntryFromDomain({
+            subject,
+            property,
+            ref: { providerId, resourceType: "world-assertion", resourceId: observationId },
+            state: {
+              status: "known",
+              value: observation.value,
+              origin,
+              freshness: { status: "current", verifiedAt },
+              confidence: observation.confidence ?? { kind: "unknown" },
+              evidenceRefs,
+              assertions: [],
+            },
+          }, observation.recordedAt);
+          retain(slot, entry, observationId, observation.source.sourceId);
+        }
+      });
+      warm ||= facts.size === slots.length;
+    },
+  };
+}
+
 export interface StateSnapshotReadInput {
-  /** Committed resource view; absent means no world facts are available. */
+  /** Committed resource view used when a warm cache is unavailable. */
   readonly service: ResourceService | undefined;
+  /** Pass the cache's declaration to enable warm in-memory reads. */
   readonly declaration?: StateSnapshotDeclaration;
   readonly online?: () => boolean | undefined | Promise<boolean | undefined>;
   readonly executions: () => Promise<readonly StateSnapshotExecution[]>;
@@ -593,8 +780,9 @@ export function extractWorkspaceRuntimeFacts(
     posProp === undefined
       ? undefined
       : fieldFact(facts, "position", posProp, declaration?.selfSubject);
-  const currentPosition =
-    posFact === undefined ? undefined : parsePosition3D(worldValue(posFact));
+  const currentPosition = posFact === undefined || posFact.metadata?.stateStatus === "stale"
+    ? undefined
+    : parsePosition3D(worldValue(posFact));
 
   const invProp = fields.inventory;
   const invFact =
@@ -641,7 +829,8 @@ async function readSnapshot(
   }
   let facts: readonly ContextEntry[] = [];
   let unavailable: string | undefined;
-  if (input.service !== undefined) {
+  const cache = input.declaration === undefined ? undefined : snapshotCaches.get(input.declaration);
+  if (!cache?.isWarm() && input.service !== undefined) {
     const timeout = AbortSignal.timeout(STATE_SNAPSHOT_TIMEOUT_MS);
     const signal =
       input.signal === undefined
@@ -712,6 +901,7 @@ async function readSnapshot(
     if (timeout.aborted && !isAborted(input.signal)) {
       unavailable = "state snapshot timed out";
     }
+    if (unavailable === undefined && !isAborted(input.signal)) cache?.seed(facts);
   }
   if (isAborted(input.signal)) {
     return { signal: undefined, runtimeFacts: undefined };
@@ -734,6 +924,14 @@ async function readSnapshot(
       online = await input.online();
     } catch {
       online = undefined;
+    }
+  }
+  if (cache !== undefined && !isAborted(input.signal)) {
+    try {
+      facts = (await cache.read(input.now, online)) ?? facts;
+    } catch (error) {
+      facts = [];
+      unavailable = errorMessage(error);
     }
   }
   if (isAborted(input.signal)) {

@@ -28,6 +28,7 @@ import {
   formatCompactInputParams,
   normalizeRunObservationIds,
   type CreateSessionRuntimeInput,
+  type SessionObserverEvent,
 } from "@ludens/composition/session-runtime";
 import { createDeploymentStores } from "@ludens/composition/stores";
 import { deriveEnvironmentBindingId } from "@ludens/composition/events";
@@ -64,6 +65,7 @@ import {
   createWorkingContextStore,
 } from "@ludens/core/context-state";
 import type { ContextSignal } from "@ludens/core/context";
+import type { WorldIngestionResult, WorldObservationBatch } from "@ludens/cognitive-resources/world";
 
 const IDENTITIES = new Map<string, BaseImplementationIdentity>(
   GRIDWORLD_BASE_SKILLS.map((skill, index) => [
@@ -1717,6 +1719,108 @@ describe("createSessionRuntime", () => {
       },
       { ...WORLD, generation: "gen-1" }
     );
+  });
+
+  it("builds state snapshots from live ingested observations without querying the world store", async () => {
+    await withRuntime(async (input) => {
+      const host: GameAdapterHost = Object.create(input.host);
+      host.readEnvironmentIdentity = async () => ({
+        ...(await input.host.readEnvironmentIdentity()),
+        stateSnapshot: {
+          selfSubject: { kind: "entity", id: "agent" },
+          fields: { health: "gridworld:health", dimension: "gridworld:dimension" },
+        },
+      });
+      let receive: ((batch: WorldObservationBatch) => void) | undefined;
+      host.subscribeObservations = (listener) => {
+        receive = listener;
+        return () => { receive = undefined; };
+      };
+      const requests: ModelRequest[] = [];
+      let worldQueries = 0;
+      const handle = await createSessionRuntime({
+        ...input,
+        host,
+        leaseManager: createLeaseManager(host),
+        stores: {
+          ...input.stores,
+          openWorldProvider(worldKey, options) {
+            const provider = input.stores.openWorldProvider(worldKey, options);
+            return {
+              ...provider,
+              getCurrent(query, call) {
+                worldQueries += 1;
+                return provider.getCurrent(query, call);
+              },
+            };
+          },
+        },
+        model: {
+          id: "recording",
+          async generate(request) {
+            requests.push(request);
+            return { finishReason: "stop", content: "done", metadata: { providerId: "recording", model: "fast-model" } };
+          },
+        },
+      });
+      const feed = new EventEmitter();
+      const unsubscribe = handle.observer.subscribe((event) => {
+        if (["observation_ingested", "observation_ingest_failed", "observation_rejected"].includes(event.kind)) {
+          feed.emit("ingest-result", event);
+        }
+      });
+      try {
+        assert.ok(receive);
+        const address = { worldId: WORLD.worldId, generation: WORLD.generation };
+        const world = { ...address, adapterId: "gridworld", gameId: "gridworld" };
+        for (const { observedAt, health, dimension } of [
+          { observedAt: 800, health: 9, dimension: "surface" },
+          { observedAt: 900, health: 7, dimension: "underground" },
+        ]) {
+          const ingested = once(feed, "ingest-result", { signal: AbortSignal.timeout(5_000) });
+          const assertion = {
+            kind: "assertion",
+            world,
+            origin: "observed",
+            observedAt,
+            recordedAt: observedAt,
+            source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: observedAt },
+            evidenceRefs: [],
+          } as const;
+          receive({
+            world,
+            observations: [
+              {
+                ...assertion,
+                observationId: `health-${observedAt}`,
+                subject: { ...address, kind: "entity", entityId: "agent" },
+                property: { namespace: "gridworld", name: "health" },
+                value: { type: "number", value: health },
+              },
+              {
+                ...assertion,
+                observationId: `dimension-${observedAt}`,
+                subject: { ...address, kind: "object", objectId: "world" },
+                property: { namespace: "gridworld", name: "dimension" },
+                value: { type: "string", value: dimension },
+              },
+            ],
+          });
+          const [event] = await ingested as [SessionObserverEvent];
+          assert.equal(event.kind, "observation_ingested", JSON.stringify(event.payload));
+          const { result } = event.payload as { result: WorldIngestionResult };
+          assert.deepEqual(result.results.map(({ status }) => status), ["accepted", "accepted"]);
+          await handle.runtime.run({ trigger: { type: "user_input", content: "observe the state" } });
+          const context = requests.at(-1)?.messages.find(({ content }) => content?.includes("[signal:session.state-snapshot]"))?.content;
+          assert.ok(context?.includes(`- health: ${health}`), `health at ${observedAt}`);
+          assert.ok(context?.includes(`- dimension: ${dimension}`), `dimension at ${observedAt}`);
+          assert.equal(worldQueries, 0, `world queries at ${observedAt}`);
+        }
+      } finally {
+        unsubscribe();
+        await handle.close();
+      }
+    });
   });
 
   it("fails closed when the adapter environment is not trusted", async () => {
