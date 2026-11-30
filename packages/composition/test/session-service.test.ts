@@ -1028,11 +1028,21 @@ describe("SessionService", () => {
     assert.match(tails.at(-1) ?? "", /overworld \(100,70,-268\) \[space: overworld\]/);
     assert.match(tails.at(-1) ?? "", /the_nether \(15,64,-32\) \[~32m, dy=0\]/);
     assert.match(tails.at(-1) ?? "",
-      /Exploration route fact: ~32m net new-territory span @\(15,64,-64\) \(~32m in unvisited area, ~32m net from stage start\)\./);
+      /Exploration route fact: ~32m net new-territory span @\(15,64,-64\) \(~32m in 2 new 16m sectors, ~32m net from stage start\)\./);
+    await fx.service.recordRunFinished("session-1");
+    // Restart while firstStage is STILL OPEN to prove activeStage route + stage duration survive daemon restarts!
+    await fx.service.stop("session-1");
+    await fx.service.start("session-1");
+    port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+    await ingestStep("the_nether", 15, 64, -64);
+    await port.runtime.run({ trigger: { type: "user_input", content: "Resume open stage after restart." } });
+    assert.match(tails.at(-1) ?? "",
+      /Exploration route fact: ~32m net new-territory span @\(15,64,-64\) \(~32m in 2 new 16m sectors, ~32m net from stage start\)\./);
     await fx.service.recordRunFinished("session-1");
     await store.setLifecycle({ sessionId: port.sessionId, workspaceId: firstStage.workspaceId, expectedRevision: firstStage.revision,
       operationId: "close-first", lifecycle: "closed" });
-    // Restart the live session to prove visited-sectors.json survives process/session restarts!
+    // Restart again and open a new stage to prove visited-sectors.json marks prior sectors as known!
     await fx.service.stop("session-1");
     await fx.service.start("session-1");
     port = await fx.service.driverPort("session-1");
@@ -1043,11 +1053,11 @@ describe("SessionService", () => {
     await ingestStep("the_nether", 15, 64, -64);
     await port.runtime.run({ trigger: { type: "user_input", content: "Repeat Nether route after restart." } });
     assert.match(tails.at(-1) ?? "",
-      /Exploration route fact: 0m in unvisited area \(~32m travelled within previously explored area, furthest @\(15,64,-64\)\)\./);
+      /Exploration route fact: 0m in unvisited area \(~32m travelled across 3 previously visited 16m sectors, ~32m net from stage start, furthest @\(15,64,-64\)\)\./);
     await ingestStep("the_nether", 15, 64, -80);
     await port.runtime.run({ trigger: { type: "user_input", content: "Extend beyond known corridor." } });
     assert.match(tails.at(-1) ?? "",
-      /Exploration route fact: ~16m net new-territory span @\(15,64,-80\) \(~16m in unvisited area after ~32m across previously explored area; ~48m from stage start\)\./);
+      /Exploration route fact: ~16m net new-territory span @\(15,64,-80\) \(~16m in 1 new 16m sector, ~32m in known\/revisited area \(3 prior sectors\); ~48m net from stage start\)\./);
   });
   it("includes older projects beyond the Agent's 32-entry workspace list in the operator view", async (t) => {
     const fx = await fixture();

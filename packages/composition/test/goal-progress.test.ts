@@ -5,6 +5,7 @@ import type { WorkingContext } from "@ludens/core/context-state";
 import {
   computeOnlineElapsedMs,
   createGoalProgressTracker,
+  parseExplorationLedgerFile,
   type WorldLedger,
   extractObservedExecutionActions,
 } from "@ludens/composition/goal-progress";
@@ -108,18 +109,18 @@ it("tracks terminal movement and observed routes independently for each stage an
   tracker.recordExecution({ actions: ["path/navigate"], status: "cancelled" });
   tracker.recordExecution({ actions: ["move_to"], status: "failed", startedAt: 10, endedAt: 9 });
   tracker.recordExecution({ actions: ["move.inspect"], status: "completed" });
-  for (const [position, path, displacement, frontier, furthest, revisits, unvisitedSectors] of [
-    [[0.25, 0, 0], 0, 0.25, 0.25, [0.25, 0, 0], 0, 1],
-    [[16, 0, 0], 16, 16, 16, [16, 0, 0], 0, 2],
-    [[32, 0, 0], 32, 32, 32, [32, 0, 0], 0, 3],
-    [[16, 0, 0], 48, 16, 32, [32, 0, 0], 1, 3],
-    [[0, 0, 0], 64, 0, 32, [32, 0, 0], 2, 3],
+  for (const [position, path, displacement, frontier, furthest, revisits, unvisitedSectors, knownCommuteM, unvisitedPathM] of [
+    [[0.25, 0, 0], 0, 0.25, 0.25, [0.25, 0, 0], 0, 1, 0, 0],
+    [[16, 0, 0], 16, 16, 16, [16, 0, 0], 0, 2, 0, 16],
+    [[32, 0, 0], 32, 32, 32, [32, 0, 0], 0, 3, 0, 32],
+    [[16, 0, 0], 48, 16, 32, [32, 0, 0], 1, 3, 16, 32],
+    [[0, 0, 0], 64, 0, 32, [32, 0, 0], 2, 3, 32, 32],
   ] as const) {
     observe(8_000, position);
     const facts = tracker.runtimeFacts(8_000);
     assert.deepEqual(facts?.stageRouteFacts, { cumulativePathM: path, netDisplacementM: displacement,
       maxFrontierRadiusM: frontier, furthestPosition: furthest, revisitedSectors: revisits,
-      unvisitedSectors, priorVisitedSectors: 0, knownCommuteM: 0, unvisitedPathM: path,
+      unvisitedSectors, priorVisitedSectors: 0, knownCommuteM, unvisitedPathM,
       unvisitedSpanM: frontier, furthestUnvisitedPosition: furthest }, String(position));
     assert.equal(facts?.stageMovementExecutions, 3);
     assert.equal(facts?.stageMovementOnlineMs, 5_000);
@@ -130,6 +131,17 @@ it("tracks terminal movement and observed routes independently for each stage an
     unvisitedSectors: 1, priorVisitedSectors: 0, knownCommuteM: 0, unvisitedPathM: 0,
     unvisitedSpanM: 0, furthestUnvisitedPosition: [200, 3, 5] });
   assert.equal(tracker.runtimeFacts(9_000)?.stageMovementExecutions, 3);
+  // Returning to "lower" within the same open stage resumes "lower"'s trajectory without adding a cross-space jump step!
+  observe(9_500, [16, 0, 0], "lower");
+  assert.deepEqual(tracker.runtimeFacts(9_500)?.stageRouteFacts, { cumulativePathM: 64, netDisplacementM: 16,
+    maxFrontierRadiusM: 32, furthestPosition: [32, 0, 0], revisitedSectors: 2,
+    unvisitedSectors: 3, priorVisitedSectors: 0, knownCommuteM: 32, unvisitedPathM: 32,
+    unvisitedSpanM: 32, furthestUnvisitedPosition: [32, 0, 0] });
+  // Returning to "upper" at a distant portal [900, 3, 5] must NOT attribute the 700m cross-space jump to maxFrontierRadiusM or cumulativePathM!
+  observe(9_800, [900, 3, 5], "upper");
+  assert.equal(tracker.runtimeFacts(9_800)?.stageRouteFacts?.cumulativePathM, 0);
+  assert.equal(tracker.runtimeFacts(9_800)?.stageRouteFacts?.maxFrontierRadiusM, 0);
+  assert.equal(tracker.runtimeFacts(9_800)?.stageRouteFacts?.netDisplacementM, 0);
   observe(10_000, [-5, 1, -20], "upper", workspace({ workspaceId: "next" }));
   assert.equal(tracker.runtimeFacts(10_000)?.stageMovementExecutions, 0);
   assert.equal(tracker.runtimeFacts(10_000)?.stageMovementOnlineMs, 0);
@@ -319,22 +331,72 @@ it("combines unambiguous stack aliases and withholds current balances when a sub
   assert.equal(tracker.runtimeFacts(2_000)?.sessionBurnRates, undefined);
 });
 
-it("starts a new route after an offline relocation and withholds unverified spaces across disconnects", () => {
+it("preserves prior online route totals across disconnects, withholds offline relocation jumps, and persists active stage state with throttled flushes", () => {
   const tracker = createGoalProgressTracker({ sessionKey: "paused-route" });
-  const common = { workspace: workspace(), hasToolCalls: false, currentSpace: "lower" };
+  const stageWs = workspace({ goalKind: "exploration" });
+  const common = { workspace: stageWs, hasToolCalls: false, currentSpace: "lower" };
   tracker.recordRun({ ...common, at: 1, currentPosition: [0, 0, 0] });
   tracker.recordRun({ ...common, at: 10, offlineIntervals: [{ from: 2, to: 9 }], currentPosition: [100, 0, 0] });
   const facts = tracker.runtimeFacts(10);
-  assert.equal(facts?.stageRouteFacts?.cumulativePathM, 0);
-  assert.equal(facts?.stageRouteFacts?.maxFrontierRadiusM, 0);
+  assert.equal(facts?.stageRouteFacts?.cumulativePathM, 0, "offline jump never counts as walked path");
+  assert.equal(facts?.stageRouteFacts?.maxFrontierRadiusM, 0, "offline relocation never inflates frontier radius");
   assert.equal(facts?.inferredGoalKind, undefined);
-  tracker.recordRun({ workspace: workspace(), hasToolCalls: false, at: 20,
-    offlineIntervals: [{ from: 12, to: 18 }], currentPosition: [300, 0, 0] });
-  assert.equal(tracker.runtimeFacts(20)?.stageRouteFacts, undefined);
-  tracker.recordRun({ workspace: workspace({ workspaceId: "check-lower" }), hasToolCalls: false,
-    at: 25, currentSpace: "lower", currentPosition: [300, 0, 0] });
-  assert.equal(tracker.runtimeFacts(25)?.stageRouteFacts?.unvisitedSectors, 1);
-  assert.equal(tracker.runtimeFacts(25)?.stageRouteFacts?.priorVisitedSectors, 0);
+
+  // Online walk after reconnect accumulates, and a subsequent brief disconnect at the same spot keeps those totals!
+  tracker.recordRun({ ...common, hasToolCalls: true, at: 20_000, offlineIntervals: [{ from: 2, to: 9 }], currentPosition: [116, 0, 0] });
+  tracker.recordExecution({ actions: ["move.explore_toward"], status: "completed", startedAt: 12_000, endedAt: 18_000 });
+  tracker.consumeVisitedDirty({ force: true, now: 20_000 });
+  // Micro-pacing within the same 2m cell sets stage-state dirty (throttled before 15s, flushed after 15s or force).
+  tracker.observeWorld({ ...common, at: 22_000, offlineIntervals: [{ from: 2, to: 9 }], currentPosition: [117, 0, 0] });
+  for (let i = 0; i < 6; i += 1) {
+    tracker.observeWorld({ ...common, at: 22_500 + i * 100, offlineIntervals: [{ from: 2, to: 9 }],
+      currentPosition: [i % 2 === 0 ? 116.2 : 117.4, 0, 0] });
+  }
+  assert.equal(tracker.consumeVisitedDirty({ now: 25_000 }), false, "throttles non-sector intra-stage updates within 15s");
+  assert.equal(tracker.consumeVisitedDirty({ now: 36_000 }), true, "flushes stage progress once interval elapses");
+  // Brief bridge hiccup [40_000, 42_000] without relocation keeps accumulated path & frontier intact!
+  const offline2 = [{ from: 2, to: 9 }, { from: 40_000, to: 42_000 }];
+  tracker.recordRun({ ...common, hasToolCalls: true, at: 45_000, offlineIntervals: offline2, currentPosition: [117.4, 0, 0] });
+  const afterHiccup = tracker.runtimeFacts(45_000, offline2);
+  assert.ok(Math.abs((afterHiccup?.stageRouteFacts?.cumulativePathM ?? 0) - 23.8) < 1e-6, "brief hiccup preserves 23.8m online travel");
+  assert.ok(Math.abs((afterHiccup?.stageRouteFacts?.unvisitedPathM ?? 0) - 20) < 1e-6, "16m + 4m cell allowance in [116,118) = 20m unvisited");
+  assert.ok(Math.abs((afterHiccup?.stageRouteFacts?.knownCommuteM ?? 0) - 3.8) < 1e-6, "excess 3.8m micro-pacing in [116,118) overflows into knownCommuteM");
+  assert.equal(afterHiccup?.stageRuns, 2);
+
+  // Export & hydrate full ledger file (spaces + activeStage) across daemon restart.
+  const ledgerFile = tracker.exportExplorationLedger(45_000);
+  const parsed = parseExplorationLedgerFile(ledgerFile);
+  assert.equal(parseExplorationLedgerFile(null), undefined);
+  assert.equal(parseExplorationLedgerFile({ spaces: "bad" }), undefined);
+  assert.deepEqual(parseExplorationLedgerFile({ spaces: { s: [123, "bad"] }, activeStage: {
+    workspaceId: "ws_1", startedAt: 1, spaceStartedAt: 1, runs: 1, movementExecutions: 0, movementOnlineMs: 0,
+    routes: { bad: { origin: "bad" } },
+  } })?.initialActiveStage?.routes, {});
+  const hydrated = createGoalProgressTracker({ sessionKey: "paused-route", ...parsed });
+  assert.equal(hydrated.consumeVisitedDirty(), false, "hydrated state starts clean");
+  // Post-restart position jump (while daemon was stopped) is discontinuous: does not add fake walk distance, keeps prior totals!
+  hydrated.recordRun({ ...common, hasToolCalls: true, at: 60_000, offlineIntervals: offline2, currentPosition: [117.4, 0, 0] });
+  const resumed = hydrated.runtimeFacts(60_000, offline2);
+  assert.equal(resumed?.stageRuns, 3, "preserves stageRuns across restart");
+  assert.equal(resumed?.stageMovementExecutions, 1, "preserves movement executions across restart");
+  assert.equal(resumed?.stageMovementOnlineMs, 6_000, "preserves movement online ms across restart");
+  assert.equal(resumed?.stageRouteFacts?.cumulativePathM, afterHiccup?.stageRouteFacts?.cumulativePathM);
+
+  // Unverified space across disconnect still withholds route facts until space is observed again, and marks recovery discontinuous.
+  hydrated.recordRun({ workspace: stageWs, hasToolCalls: false, at: 70_000,
+    offlineIntervals: [...offline2, { from: 62_000, to: 68_000 }], currentPosition: [300, 0, 0] });
+  assert.equal(hydrated.runtimeFacts(70_000)?.stageRouteFacts, undefined);
+  hydrated.recordRun({ workspace: stageWs, hasToolCalls: false, at: 72_000,
+    offlineIntervals: [...offline2, { from: 62_000, to: 68_000 }], currentSpace: "lower", currentPosition: [500, 0, 0] });
+  assert.equal(hydrated.runtimeFacts(72_000)?.stageRouteFacts?.cumulativePathM, afterHiccup?.stageRouteFacts?.cumulativePathM,
+    "reconnect after withheld-space gap does not count relocation as walked path");
+  assert.equal(hydrated.runtimeFacts(72_000)?.stageRouteFacts?.netDisplacementM, 0);
+  hydrated.recordRun({ workspace: workspace({ workspaceId: "check-lower" }), hasToolCalls: false,
+    at: 75_000, currentSpace: "lower", currentPosition: [300, 0, 0] });
+  assert.equal(hydrated.runtimeFacts(75_000)?.stageRouteFacts?.unvisitedSectors, 1);
+  assert.equal(hydrated.runtimeFacts(75_000)?.stageRouteFacts?.priorVisitedSectors, 0);
+  hydrated.recordRun({ workspace: null, hasToolCalls: false, at: 80_000 });
+  assert.equal(hydrated.exportExplorationLedger(80_000).activeStage, undefined, "closed/empty stage omits activeStage");
 });
 
 it("keeps transition losses in session burn and out of the incoming stage or space", () => {
