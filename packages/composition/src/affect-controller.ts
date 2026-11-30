@@ -444,11 +444,21 @@ export class AffectSessionController {
         cooldownOnlineMs: computeNextReviewCooldownMs(this.config, this.options.rand),
       };
       this.pendingEscalation = true;
-      const pendingMilestones = (input.parentProject?.milestones ?? [])
+      const parentMilestones = input.parentProject?.milestones ?? [];
+      const pendingMilestones = parentMilestones
         .filter((item) => item.status !== "done" && item.status !== "dropped")
         .slice(0, 6)
         .map(({ id, title, status }) => ({ id, title: title.slice(0, 120), status }));
       const isMilestoneStalled = assessment.triggers.includes("milestone_stalled");
+      const completedParentMilestones = isMilestoneStalled
+        ? parentMilestones
+            .filter((item) => item.status === "done")
+            .slice(-4)
+            .map(({ id, title, status, evidence }) => ({
+              id, title: title.slice(0, 120), status,
+              ...(evidence ? { evidence: evidence.slice(0, 120) } : {}),
+            }))
+        : [];
       signal = {
         id: `session:${this.options.sessionKey}:stage-review:${++this.sequence}`,
         kind: "event",
@@ -462,6 +472,7 @@ export class AffectSessionController {
           affect: { labels: assessment.labels, vector: this.vector },
           currentStage: this.stage,
           ...(pendingMilestones.length > 0 ? { parentMilestones: pendingMilestones } : {}),
+          ...(completedParentMilestones.length > 0 ? { completedParentMilestones } : {}),
           ...(input.parentProject?.constraints.length
             ? {
                 projectConstraints: input.parentProject.constraints.slice(0, 6).map(({ id, text, appliesWhen, revisitWhen }) => ({
@@ -475,7 +486,7 @@ export class AffectSessionController {
           candidateAgendas: input.openAgendas.slice(0, 6),
           suspendedStages: input.suspendedStages.slice(0, 3),
           note: isMilestoneStalled
-            ? "Factual stage review (milestone_stalled): consecutive stages closed without advancing any parent project milestone. You decide whether to mark an achieved milestone done, retire outdated projectConstraints via removeConstraintIds, pursue a different activity/milestone, or scope a fuller stage with a concrete outcome instead of repeating brief micro-stages."
+            ? "Factual stage review (milestone_stalled): consecutive stages closed without advancing any parent project milestone. You decide whether to mark an achieved milestone done, defer a blocked milestone and add/activate an intermediate prerequisite milestone via milestoneOps when current capabilities or reserves prove insufficient, retire outdated projectConstraints via removeConstraintIds, pursue a different activity/milestone, or scope a fuller stage with a concrete outcome instead of repeating brief micro-stages."
             : "Factual stage review only; you decide whether to adjust your method, suspend this stage and switch to another agenda/stage, or keep going.",
         }),
       };

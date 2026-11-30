@@ -397,6 +397,74 @@ test("stage history records transitions and progress is independent of tool comp
   assert.equal(controller.readCognitionState(1100, [], []).recentStages?.length, 12);
 });
 
+test("stage reviews include the latest four completed parent milestones only on milestone stalls", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "affect-milestone-review-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence() });
+  const title = "T".repeat(120);
+  const evidence = "E".repeat(120);
+  const project = await store.create({
+    sessionId: "s", horizon: "project",
+    milestones: ["Outline", title + " extra", "Sample", "Verify", "Compare", "Report", "Retired check"],
+  });
+  const withHistory = await store.update({
+    sessionId: "s", workspaceId: project.workspaceId, expectedRevision: project.revision,
+    operationId: "record-review", revisionReason: "Retire the duplicate check",
+    milestoneOps: [
+      { op: "mark_done", id: "ms_1" },
+      { op: "mark_done", id: "ms_2", evidence: evidence + " extra" },
+      { op: "mark_done", id: "ms_3", evidence: "One observation" },
+      { op: "mark_done", id: "ms_5" },
+      { op: "mark_done", id: "ms_6", evidence: "Filed" },
+      { op: "drop", id: "ms_7" },
+    ],
+  });
+  const stage = await store.create({
+    sessionId: "s", horizon: "stage", parentWorkspaceId: project.workspaceId, checklist: ["Observe"],
+  });
+  const closed: WorkingContext = {
+    ...stage, lifecycle: "closed", checklist: stage.checklist!.map(item => ({ ...item, status: "done" })),
+  };
+  const latestFour = [
+    { id: "ms_2", title, status: "done", evidence },
+    { id: "ms_3", title: "Sample", status: "done", evidence: "One observation" },
+    { id: "ms_5", title: "Compare", status: "done" },
+    { id: "ms_6", title: "Report", status: "done", evidence: "Filed" },
+  ];
+  for (const [label, parentProject, workspace, trigger, expected] of [
+    ["stall with history", withHistory, closed, "milestone_stalled", latestFour],
+    ["stall without history", project, closed, "milestone_stalled", undefined],
+    ["overdue with history", withHistory, stage, "stage_overdue", undefined],
+  ] as const) {
+    const controller = new AffectSessionController({
+      sessionDir: join(dir, label), sessionKey: "s", clock: () => 0,
+      config: { enabled: true, overdueStageMinutes: 5 },
+    });
+    const input = {
+      parentProject, hasToolCalls: true, isWaiting: false, offlineIntervals: [], pausedIntervals: [],
+      openAgendas: [], suspendedStages: [],
+    };
+    for (const workspaceId of ["prior-1", "prior-2", "prior-3", "prior-4"]) {
+      await controller.recordRun({ ...input, at: 0, workspace: { ...stage, workspaceId } });
+      await controller.recordRun({ ...input, at: 0, workspace: { ...closed, workspaceId } });
+    }
+    assert.equal(await controller.recordRun({ ...input, workspace: stage, at: 0 }), undefined, label);
+    const review = await controller.recordRun({ ...input, workspace, at: 300_000 });
+    assert.equal(review?.source, "stage_review", label);
+    const facts = JSON.parse(review.summary);
+    assert.deepEqual(facts.triggers, [trigger], label);
+    if (expected) {
+      assert.deepEqual(facts.completedParentMilestones, expected, label);
+      assert.deepEqual(facts.parentMilestones, [{ id: "ms_4", title: "Verify", status: "pending" }], label);
+    } else {
+      assert.equal(Object.hasOwn(facts, "completedParentMilestones"), false, label);
+    }
+    if (trigger === "milestone_stalled") {
+      assert.match(facts.note, /defer a blocked milestone and add\/activate an intermediate prerequisite milestone via milestoneOps/, label);
+    }
+  }
+});
+
 test("short stages accumulate boredom and retain milestone review evidence across restarts", async (t) => {
   const sessionDir = await mkdtemp(join(tmpdir(), "affect-milestones-"));
   t.after(() => rm(sessionDir, { recursive: true, force: true }));
