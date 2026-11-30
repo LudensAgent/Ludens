@@ -28,7 +28,7 @@ import { createSessionGrantAuthority } from "@ludens/composition/grants";
 import { createToolAccessPolicy } from "@ludens/composition/access-policy";
 import { ACTION_THOUGHT_TOOL_NAMES } from "@ludens/composition/action-thought";
 import type { CognitionSpatialOptions } from "@ludens/composition/cognition";
-import { createCognitionLayer } from "@ludens/composition/cognition";
+import { createCognitionLayer, DEFAULT_WORLD_FRESHNESS_POLICY } from "@ludens/composition/cognition";
 import {
   deriveEnvironmentBindingId,
   stampedSourcesForSession,
@@ -106,6 +106,7 @@ import {
   aggregatePlacedBlueprintMaterials,
   createResourceService,
   createResourceTools,
+  createStateSnapshotCache,
   deriveExecutionBindingKey,
   formatActiveBlueprintsTail,
   formatBlueprintDesignJobsTail,
@@ -2309,10 +2310,18 @@ export async function createSessionRuntime(
   };
 
   const observer = observerState;
-  if (cognition.worldProvider !== undefined) {
+  const worldProvider = cognition.worldProvider;
+  const snapshotDeclaration = environmentFacts.stateSnapshot;
+  const snapshotCache = worldProvider !== undefined && snapshotDeclaration?.fields !== undefined
+    ? createStateSnapshotCache(snapshotDeclaration, {
+        freshnessPolicy: DEFAULT_WORLD_FRESHNESS_POLICY,
+        offlineSince: input.offlineSince,
+      })
+    : undefined;
+  if (worldProvider !== undefined) {
     stopObservations = startObservationFeed({
       host: input.host,
-      provider: cognition.worldProvider,
+      provider: worldProvider,
       scope: input.resourceScope,
       expectedAdapterId: input.module.descriptor.adapterId,
       world: {
@@ -2320,8 +2329,9 @@ export async function createSessionRuntime(
         generation: input.world.generation,
       },
       onIngested: (result: WorldIngestionResult, batch: WorldObservationBatch) => {
-        const self = environmentFacts.stateSnapshot?.selfSubject;
-        const dimension = environmentFacts.stateSnapshot?.fields?.dimension;
+        snapshotCache?.ingest(batch, result, worldProvider.identity.providerId);
+        const self = snapshotDeclaration?.selfSubject;
+        const dimension = snapshotDeclaration?.fields?.dimension;
         const onSpace = input.onObservedSpace;
         if (onSpace && (dimension !== undefined || self !== undefined)) {
           batch.observations.forEach((observation, index) => {
@@ -2971,9 +2981,9 @@ export async function createSessionRuntime(
       },
     },
     stateSnapshot: {
-      ...(environmentFacts.stateSnapshot === undefined
+      ...(snapshotDeclaration === undefined
         ? {}
-        : { declaration: environmentFacts.stateSnapshot }),
+        : { declaration: snapshotCache?.declaration ?? snapshotDeclaration }),
       // Ready is observing; connecting is unknown; every other state is
       // offline. This is adapter availability, not a gameplay judgement.
       online: () => {

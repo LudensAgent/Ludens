@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import type {
+  WorldIngestionResult,
+  WorldObservationInput,
+  WorldPropertyValue,
+} from "@ludens/cognitive-resources/world";
 import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
 import type {
   ContextEntry,
@@ -14,6 +19,7 @@ import {
   STATE_SNAPSHOT_MAX_VALUE_CHARS,
   STATE_SNAPSHOT_TIMEOUT_MS,
   buildStateSnapshotSignals,
+  createStateSnapshotCache,
   createStateSnapshotSignal,
   extractWorkspaceRuntimeFacts,
   readStateSnapshotSignal,
@@ -359,6 +365,220 @@ const RESULT: ResourceQueryResult = {
   issues: [],
   truncated: false,
 };
+
+test("a cold snapshot seeds the cache with one world-state query", async () => {
+  const cache = createStateSnapshotCache({ selfSubject: SELF, fields: { health: "self.health" } });
+  let queries = 0;
+  const input = {
+    service: service(async () => {
+      queries += 1;
+      return RESULT;
+    }),
+    declaration: cache.declaration,
+    executions: async () => [],
+    now: 2_000,
+  };
+
+  for (const label of ["cold", "warm"]) {
+    const signal = await readStateSnapshotSignal(input);
+    assert.match(signal?.summary ?? "", /- health: 20 \(observedAt 1000\)/, label);
+    assert.equal(queries, 1, label);
+  }
+});
+
+test("a partial live snapshot backfills missing slots once and keeps fresher evidence", async () => {
+  const cache = createStateSnapshotCache({
+    selfSubject: SELF,
+    fields: { health: "self.health", food: "self.food" },
+  });
+  const world = { worldId: "world", generation: "generation", adapterId: "sample", gameId: "sample" };
+  cache.ingest({
+    world,
+    observations: [{
+      kind: "assertion",
+      observationId: "new-health",
+      world,
+      subject: { kind: "object", worldId: world.worldId, objectId: SELF.id },
+      property: { namespace: "minecraft", name: "self.health" },
+      value: { type: "number", value: 17 },
+      origin: "observed",
+      observedAt: 1_100,
+      recordedAt: 1_100,
+      source: { kind: "direct_observation", sourceId: world.adapterId, recordedAt: 1_100 },
+      evidenceRefs: [],
+    }],
+  }, {
+    revision: "r1",
+    results: [{ status: "accepted", observationId: "new-health" }],
+    diagnostics: { completeness: "complete", failedProviderIds: [], notQueriedProviderIds: [], truncated: false, issues: [] },
+  }, "world-provider");
+
+  let queries = 0;
+  const input = {
+    service: service(async () => {
+      queries += 1;
+      return { ...RESULT, entries: [...RESULT.entries, fact(SELF, "self.food", "18")] };
+    }),
+    declaration: cache.declaration,
+    executions: async () => [],
+    now: 2_000,
+  };
+  for (const label of ["backfill", "warm"]) {
+    const signal = await readStateSnapshotSignal(input);
+    assert.equal(queries, 1, label);
+    assert.match(signal?.summary ?? "", /- health: 17 \(observedAt 1100\)/, label);
+    assert.match(signal?.summary ?? "", /- food meter: 18 \(observedAt 1000\)/, label);
+  }
+});
+
+test("a live snapshot retains only declared fields and projects their freshness at read time", async () => {
+  let offlineSince: number | undefined;
+  const cache = createStateSnapshotCache({
+    selfSubject: SELF,
+    fields: {
+      health: "self.health",
+      position: "self.position",
+      dimension: "world:space",
+      inventory: "inventory.slots",
+    },
+  }, {
+    freshnessPolicy: { rules: [{ origin: "observed", recentAfterMs: 10, maxAgeMs: 100 }] },
+    offlineSince: () => offlineSince,
+  });
+  const world = { worldId: "world", generation: "generation", adapterId: "sample", gameId: "sample" };
+  const self = { kind: "object", objectId: SELF.id, worldId: world.worldId } as const;
+  const other = { kind: "object", objectId: "other", worldId: world.worldId } as const;
+  const region = { kind: "object", objectId: "world", worldId: world.worldId } as const;
+  let observationSequence = 0;
+  const assertion = (
+    subject: { kind: "object"; objectId: string; worldId: string },
+    property: string,
+    value: WorldPropertyValue,
+    observedAt: number,
+    origin: "observed" | "reported" = "observed",
+  ) => ({
+    kind: "assertion",
+    observationId: `obs-${++observationSequence}`,
+    world,
+    subject,
+    property: { namespace: "world", name: property },
+    value,
+    origin,
+    observedAt,
+    recordedAt: observedAt + 1,
+    source: { kind: "direct_observation", sourceId: "sample", recordedAt: observedAt + 1 },
+    evidenceRefs: [],
+  } as const);
+  const initialHealth = assertion(self, "self.health", { type: "number", value: 20 }, 100);
+  const nextHealth = assertion(self, "self.health", { type: "number", value: 17 }, 120);
+  const retracted: WorldObservationInput = {
+    ...nextHealth,
+    kind: "retraction",
+    observationId: "retraction",
+    targetObservationId: nextHealth.observationId,
+    observedAt: 125,
+  };
+  const diagnostics = { completeness: "complete", failedProviderIds: [], notQueriedProviderIds: [], truncated: false, issues: [] } as const;
+  const cases: readonly {
+    label: string;
+    observations?: readonly WorldObservationInput[];
+    statuses?: readonly WorldIngestionResult["results"][number]["status"][];
+    now: number;
+    online?: boolean;
+    offlineSince?: number;
+    health?: string;
+    dimension: string;
+    space?: string;
+    position?: readonly [number, number, number];
+  }[] = [
+    {
+      label: "initial observations",
+      observations: [
+        initialHealth,
+        assertion(self, "self.position", { type: "string", value: "x: 1, y: 2, z: 3" }, 100),
+        assertion(region, "space", { type: "string", value: "surface" }, 100),
+        assertion(self, "inventory.slots", { type: "string", value: "fiber x4" }, 100, "reported"),
+      ],
+      now: 100, health: "20", dimension: "surface", space: "surface", position: [1, 2, 3],
+    },
+    {
+      label: "unrelated subjects, properties and rejected observations",
+      observations: [
+        assertion(other, "self.health", { type: "number", value: 1 }, 110),
+        assertion(self, "views", { type: "number", value: 2 }, 110),
+        assertion(region, "space", { type: "string", value: "rejected" }, 110),
+      ],
+      statuses: ["accepted", "accepted", "rejected"],
+      now: 115, health: "20", dimension: "surface", space: "surface", position: [1, 2, 3],
+    },
+    {
+      label: "a reported offline boundary makes older evidence stale even while online",
+      now: 116, offlineSince: 110, health: "stale; last known 20", dimension: "stale; last known surface",
+    },
+    {
+      label: "incremental replacement and independent world-scoped update",
+      observations: [
+        nextHealth,
+        assertion(region, "space", { type: "string", value: "underground" }, 120),
+        assertion(self, "self.health", { type: "number", value: 19 }, 115),
+      ],
+      now: 125, health: "17", dimension: "underground", space: "underground",
+    },
+    {
+      label: "disconnect makes the last known values stale",
+      now: 130, online: false, health: "stale; last known 17", dimension: "stale; last known underground",
+    },
+    {
+      label: "reconnect keeps evidence from before the gap stale",
+      now: 131, offlineSince: 130, health: "stale; last known 17", dimension: "stale; last known underground",
+    },
+    {
+      label: "re-observation restores freshness and retraction removes the prior health assertion",
+      observations: [retracted, assertion(region, "space", { type: "string", value: "exit" }, 140)],
+      now: 145, dimension: "exit", space: "exit",
+    },
+    {
+      label: "freshness policy expiration preserves the last known value",
+      now: 241, dimension: "stale; last known exit",
+    },
+  ];
+
+  let queries = 0;
+  for (const row of cases) {
+    const observations = row.observations ?? [];
+    cache.ingest({ world, observations }, {
+      revision: "r1",
+      results: observations.map(({ observationId }, index) => ({
+        observationId,
+        status: row.statuses?.[index] ?? "accepted",
+      })),
+      diagnostics,
+    }, "world-provider");
+    offlineSince = row.offlineSince;
+    const result = await readStateSnapshotWithFacts({
+      service: service(async () => {
+        queries += 1;
+        return RESULT;
+      }),
+      declaration: cache.declaration,
+      executions: async () => [],
+      online: () => row.online ?? true,
+      now: row.now,
+    });
+    const lines = result.signal?.summary.split("\n") ?? [];
+    const health = lines.find((line) => line.startsWith("- health: "));
+    assert.equal(health?.split(" (observedAt")[0], row.health === undefined ? undefined : `- health: ${row.health}`, row.label);
+    const dimension = result.inventorySignal?.summary.split("\n").find((line) => line.startsWith("- dimension: "));
+    assert.equal(dimension?.split(" (observedAt")[0], `- dimension: ${row.dimension}`, row.label);
+    assert.equal(result.runtimeFacts?.currentSpace, row.space, row.label);
+    assert.deepEqual(result.runtimeFacts?.currentPosition, row.position, row.label);
+    assert.equal(queries, 0, row.label);
+    if (row.now === 100) {
+      assert.match(result.signal?.summary ?? "", /observedAt 100\b/, row.label);
+      assert.deepEqual(result.runtimeFacts?.reportedAssetCounts, new Map([["fiber", 4]]), row.label);
+    }
+  }
+});
 
 test("the reader adds world facts, executions and online state", async () => {
   const signal = await readStateSnapshotSignal({

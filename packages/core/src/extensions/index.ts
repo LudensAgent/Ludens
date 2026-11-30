@@ -8,6 +8,10 @@ export * from "@ludens/core/extensions/knowledge-context-adapter.ts";
 export * from "@ludens/core/extensions/context-port-resource-provider.ts";
 export * from "@ludens/core/extensions/world-state-context-adapter.ts";
 export * from "@ludens/core/extensions/world-state-resource-provider.ts";
+export {
+  createStateSnapshotCache,
+  type StateSnapshotCache,
+} from "@ludens/core/extensions/state-snapshot.ts";
 export * from "@ludens/core/extensions/spatial-facts-bridge.ts";
 export * from "@ludens/core/extensions/spatial-context-adapter.ts";
 export * from "@ludens/core/extensions/spatial-resource-provider.ts";
