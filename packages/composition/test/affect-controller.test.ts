@@ -115,7 +115,7 @@ test("stalled runs and repeated actions accumulate affect, bounded reviews leave
   assert.equal(facts.candidateAgendas.length, 6);
   assert.match(facts.reason, /stalled with frustration/);
   assert.equal(facts.recentStages.length, 0);
-  assert.ok(Math.abs(controller.readStatus(0, [], []).vector.frustration - 0.33) < 1e-9, "setback and one stalled run");
+  assert.ok(Math.abs(controller.readStatus(0, [], []).vector.frustration - 0.195) < 1e-9, "setback and one stalled run");
   assert.match(controller.readOverviewSummary(0, [], []), /0m online \/ 2 runs without checklist progress/);
   assert.equal(controller.consumeEscalation(), true);
   assert.equal(controller.consumeEscalation(), false);
@@ -128,9 +128,9 @@ test("stalled runs and repeated actions accumulate affect, bounded reviews leave
     });
   }
   const beforeTime = controller.readStatus(0, [], []);
-  assert.ok(Math.abs(beforeTime.vector.frustration - 0.425) < 1e-9,
+  assert.ok(Math.abs(beforeTime.vector.frustration - 0.27) < 1e-9,
     "failure, repetition and two stalled streak completions");
-  assert.ok(Math.abs(beforeTime.vector.boredom - 0.31) < 1e-9,
+  assert.ok(Math.abs(beforeTime.vector.boredom - 0.29) < 1e-9,
     "one stalled run, one repetition and two stalled streak completions");
   assert.match(controller.readOverviewSummary(0, [], []), /recent failures/);
   assert.equal(
@@ -141,7 +141,7 @@ test("stalled runs and repeated actions accumulate affect, bounded reviews leave
   await controller.recordSignal(signal("fatal", "critical", 500_000), [], []);
   const second = await controller.recordRun({ ...input, at: 600_000 });
   assert.equal(second?.id, "session:s:stage-review:2");
-  assert.ok(Math.abs(controller.readStatus(600_000, [], []).vector.frustration - 0.94) < 1e-9,
+  assert.ok(Math.abs(controller.readStatus(600_000, [], []).vector.frustration - 0.62) < 1e-9,
     "five online minutes, three stalled runs and a second severe setback");
   assert.doesNotMatch(second!.summary, /you should|failing approach|does not work|行不通/i);
   assert.deepEqual(await store.getActive("s"), workspace);
@@ -235,8 +235,8 @@ test("repetition affects non-completed executions once per 90 online seconds", a
     await controller.recordExecution({ ...input, at: 0, status });
   }
   const initial = controller.readCognitionState(0, [], []);
-  assert.ok(Math.abs(initial.vector.frustration - 0.06) < 1e-9, "two failures, one repetition and one completion");
-  assert.ok(Math.abs(initial.vector.boredom - 0.21) < 1e-9, "one repetition and one short-streak completion");
+  assert.ok(Math.abs(initial.vector.frustration - 0.03) < 1e-9, "two failures, one repetition and one completion");
+  assert.ok(Math.abs(initial.vector.boredom - 0.205) < 1e-9, "one repetition and one short-streak completion");
 
   const before = controller.readCognitionState(139_999, offlineIntervals, pausedIntervals);
   await controller.recordExecution({ ...input, at: 139_999, status: "budget_stopped" });
@@ -305,13 +305,13 @@ test("signal throttle and recent execution history survive restart", async (t) =
     snap.recentDrivers?.map((d) => d.kind),
     ["minor_setback", "minor_setback", "novelty"],
   );
-  for (let i = 0; i < 13; i++) {
+  for (let i = 0; i < 17; i++) {
     await restored.recordExecution({
       at: 6000,
       offlineIntervals: [],
       pausedIntervals: [],
       skillId: "observe-" + i,
-      status: i === 12 ? "completed" : "failed",
+      status: i === 16 ? "completed" : "failed",
       repetitionDetected: false,
     });
   }
@@ -329,15 +329,15 @@ test("signal throttle and recent execution history survive restart", async (t) =
     suspendedStages: [],
   });
   const state = restored.readCognitionState(6000, [], []);
-  assert.equal(state.stage?.recentExecutionsCount, 12);
-  assert.equal(state.stage?.recentFailuresCount, 11);
+  assert.equal(state.stage?.recentExecutionsCount, 16);
+  assert.equal(state.stage?.recentFailuresCount, 15);
   assert.equal(state.recentDrivers?.length, 8);
   await restored.recordExecution({
     at: 6001, offlineIntervals: [], pausedIntervals: [], skillId: "observe", status: "unknown", repetitionDetected: true,
   });
   const repeated = restored.readCognitionState(6001, [], []);
   assert.equal(repeated.recentDrivers?.at(-1)?.kind, "repetition_detected");
-  assert.equal(repeated.stage?.recentFailuresCount, 11, "an unknown terminal state is not evidence of failure");
+  assert.equal(repeated.stage?.recentFailuresCount, 15, "an unknown terminal state is not evidence of failure");
 });
 
 test("stage history records transitions and progress is independent of tool completion", async (t) => {
@@ -647,9 +647,11 @@ test("empty session status, blocked stage and suspended summary use only observe
   assert.equal(await controller.recordRun(input), undefined, "first blocked run");
   assert.equal(controller.readStatus(at, [], []).stalled, false);
   assert.match(controller.readOverviewSummary(at, [], []), /0m online \/ 1 runs without checklist progress/);
-  assert.equal(await controller.recordRun(input), undefined, "second blocked run");
+  for (const run of [2, 3, 4, 5]) {
+    assert.equal(await controller.recordRun(input), undefined, `blocked run ${run}`);
+  }
   const signalDue = await controller.recordRun(input);
-  assert.ok(signalDue, "third blocked run");
+  assert.ok(signalDue, "sixth blocked run");
   assert.match(signalDue.summary, /all 2 remaining items blocked/);
   const [summary] = await store.list("s");
   await controller.recordRun({
@@ -780,7 +782,7 @@ test("legacy open project workspaces track stall clocks and emit factual stage_r
     parentWorkspaceId: legacyProject.workspaceId,
     goal: "Complete Phase 1 step",
     summary: "Bounded stage under legacy project",
-    checklist: [{ id: "s1", text: "Collect initial batch", status: "active", updatedAt: 180_000 }],
+    checklist: [{ id: "s1", text: "Collect initial batch", status: "active", updatedAt: 130_000 }],
     milestones: undefined,
   };
   await controller.recordRun({
@@ -788,9 +790,9 @@ test("legacy open project workspaces track stall clocks and emit factual stage_r
     workspace: childStage,
     previousWorkspace: legacyProject,
     parentProject: legacyProject,
-    at: 180_000,
+    at: 130_000,
   });
-  const afterSwitch = controller.readCognitionState(180_000, [], []);
+  const afterSwitch = controller.readCognitionState(130_000, [], []);
   assert.equal(afterSwitch.stage?.workspaceId, "ws_child_stage");
   assert.equal(afterSwitch.stage?.horizon, "stage");
   assert.equal(afterSwitch.stage?.runsSinceLastProgress, 1);

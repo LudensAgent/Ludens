@@ -33,11 +33,11 @@ const RESERVE_HOLDINGS_BUDGET = 96;
 const RESERVE_BASIS_BUDGET = 64;
 export const STALE_SUMMARY_REVISION_LAG = 3;
 const STALE_SUMMARY_NEWER_FINDINGS = 2;
-const PROGRESS_FACT_RUN_THRESHOLD = 30;
+const PROGRESS_FACT_RUN_THRESHOLD = 100;
 const DETOUR_AGE_FACT_MIN_MS = 5 * 60_000;
 const COMMITMENT_DWELL_HINT_RUNS = 3;
 const SWITCH_FACT_MIN_COUNT = 2;
-const DEFAULT_SWITCH_WINDOW_RUNS = 30;
+const DEFAULT_SWITCH_WINDOW_RUNS = 60;
 
 function progressStatusGlyph(
   status: WorkingContextChecklistStatus | WorkingContextMilestoneStatus

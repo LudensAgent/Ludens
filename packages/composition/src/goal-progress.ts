@@ -724,12 +724,12 @@ export interface GoalProgressTracker {
   reset(): void;
 }
 
-const DEFAULT_STAGNATION_RUNS = 30;
-const DEFAULT_DETOUR_RUNS = 10;
-const DEFAULT_ALL_BLOCKED_RUNS = 4;
-const DEFAULT_SIGNAL_COOLDOWN_RUNS = 10;
-const DEFAULT_ESCALATION_COOLDOWN_RUNS = 12;
-const DEFAULT_SWITCH_WINDOW_RUNS = 30;
+const DEFAULT_STAGNATION_RUNS = 100;
+const DEFAULT_DETOUR_RUNS = 25;
+const DEFAULT_ALL_BLOCKED_RUNS = 8;
+const DEFAULT_SIGNAL_COOLDOWN_RUNS = 30;
+const DEFAULT_ESCALATION_COOLDOWN_RUNS = 30;
+const DEFAULT_SWITCH_WINDOW_RUNS = 60;
 const DEFAULT_THRASHING_SWITCHES = 3;
 const MOVEMENT_ACTION_RE = /(?:^|[._/-])(?:travel_to|walk_waypoints|move(?:[._-]?step|[._-]?to)?|approach|explore_toward|descend|ascend|swim|pillar|navigate)$/i;
 
