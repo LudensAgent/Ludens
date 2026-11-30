@@ -515,17 +515,26 @@ interface ActiveRun {
   controller: AbortController;
   preemptController: AbortController;
   triggerUrgent: boolean;
+  triggerGameUrgency: "high" | "critical" | undefined;
+}
+
+function gameEventTriggerUrgency(
+  trigger: MindTrigger
+): "high" | "critical" | undefined {
+  if (trigger.type === "game_event" && isRecord(trigger.payload)) {
+    const urgency = trigger.payload.urgency;
+    if (urgency === "high" || urgency === "critical") {
+      return urgency;
+    }
+  }
+  return undefined;
 }
 
 function isUrgentRunTrigger(trigger: MindTrigger): boolean {
-  if (trigger.type === "user_input") {
-    return true;
-  }
-  if (trigger.type === "game_event" && isRecord(trigger.payload)) {
-    const urgency = trigger.payload.urgency;
-    return urgency === "high" || urgency === "critical";
-  }
-  return false;
+  return (
+    trigger.type === "user_input" ||
+    gameEventTriggerUrgency(trigger) !== undefined
+  );
 }
 
 interface WakeupRunInput {
@@ -4783,18 +4792,28 @@ export function createMindRuntimeInst(
         ) {
           return { endRun: true };
         }
-        // Yield a multi-step Run between tool batches when a high/critical
-        // event is waiting in the priority queue so Run finalization drains
-        // and delivers it immediately instead of delaying it until Run end.
-        if (!results.some((result) => result.status === "running")) {
+        // Yield a multi-step Run between tool batches when a higher-priority
+        // urgent event is waiting in the priority queue so Run finalization
+        // drains and delivers it immediately instead of delaying it until Run
+        // end. Never cut short a Run already responding to a high/critical
+        // game event on another same-or-lower urgency event (e.g. a second
+        // damage tick while retrying or counterattacking).
+        const activeGameUrgency =
+          activeRun?.runId === runId ? activeRun.triggerGameUrgency : undefined;
+        if (
+          activeGameUrgency !== "critical" &&
+          !results.some((result) => result.status === "running")
+        ) {
           try {
             const pending = await events.peekPending(sessionId, 8);
-            if (
-              pending.some(
-                (event) =>
-                  event.urgency === "high" || event.urgency === "critical"
-              )
-            ) {
+            const shouldYield =
+              activeGameUrgency === "high"
+                ? pending.some((event) => event.urgency === "critical")
+                : pending.some(
+                    (event) =>
+                      event.urgency === "high" || event.urgency === "critical"
+                  );
+            if (shouldYield) {
               return { endRun: true };
             }
           } catch {
@@ -6460,6 +6479,7 @@ export function createMindRuntimeInst(
           controller,
           preemptController,
           triggerUrgent: isUrgentRunTrigger(activeTurn.trigger),
+          triggerGameUrgency: gameEventTriggerUrgency(activeTurn.trigger),
         };
         if (shuttingDown) {
           controller.abort("runtime shutdown");
