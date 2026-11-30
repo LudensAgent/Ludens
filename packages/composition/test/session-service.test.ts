@@ -907,6 +907,77 @@ describe("SessionService", () => {
       "undeclared dimension never reads non-self space properties");
   });
 
+  it("publishes partial world ledger inventory with provenance until it is replaced or stale", async (t) => {
+    const memory = createInMemoryWorldStore({ providerId: "world:partial" });
+    t.after(() => memory.close?.());
+    const world = { worldId: "ledger", generation: "one", adapterId: "sensor" };
+    const session = { sessionKey: "sampler", world: { ...world, worldKey: "ledger" } };
+    const scope = { type: "agent", agentId: session.sessionKey } as const;
+    const provider = createWorldModelProvider({ store: memory, trustedSourceIds: ["sensor"], clock: () => 5_000 });
+    const stores = { openWorldProvider: () => provider };
+    const environment = { adapterId: world.adapterId, stateSnapshot: { selfSubject: { kind: "object", id: "self" } } } as const;
+    const ledger = createSessionWorldLedger(stores, session, environment, undefined, () => 5_000);
+    t.after(() => ledger.close());
+    const publish = async (at: number, value: string, origin: "observed" | "reported") => {
+      const batch = { world, observations: [{
+        kind: "assertion", world, observationId: `inventory-${at}`, origin, observedAt: at, recordedAt: at,
+        source: { kind: origin === "observed" ? "direct_observation" : "adapter_report", sourceId: "sensor", recordedAt: at },
+        subject: { kind: "object", objectId: "self", worldId: world.worldId },
+        property: { namespace: "sensor", name: "inventory" }, value: { type: "string", value }, evidenceRefs: [],
+      }] } as const;
+      const result = await provider.ingest(batch, { scope });
+      assert.equal(result.results[0]?.status, "accepted", value);
+      return { batch, result };
+    };
+    const counts = new Map([["pick", 1], ["ingot", 3]]);
+    const wear = new Map([["pick", { remaining: 12, maximum: 250, stacks: 1 }]]);
+    const assertPartial = (snapshot: Awaited<ReturnType<typeof ledger.refresh>>, origin: string) => {
+      assert.deepEqual(snapshot.worldLedger.partialCarriedCounts, counts, origin);
+      assert.deepEqual(snapshot.worldLedger.partialCarriedDurability, wear, origin);
+      assert.equal(snapshot.worldLedger.carriedCounts, undefined, origin);
+      assert.equal(snapshot.worldLedger.carriedDurability, undefined, origin);
+    };
+    await ledger.refresh();
+    for (const [at, suffix, origin] of [[1_000, ", +2 more (2 empty)", "observed"], [2_000, "…", "reported"]] as const) {
+      const { batch, result } = await publish(at, `pick x1 (12/250), ingot x3${suffix}`, origin);
+      await ledger.observe(batch, result);
+      assertPartial(await ledger.refresh(), origin);
+      assertPartial(await readSessionWorldLedgerSnapshot(stores, session, environment), origin);
+      assert.deepEqual(ledger.runtimeFacts(), { partialAssetCounts: counts, partialCarriedDurability: wear, carriedOrigin: origin });
+    }
+    const countOnly = await publish(2_500, "ingot x3, +2 more", "observed");
+    await ledger.observe(countOnly.batch, countOnly.result);
+    assert.deepEqual(ledger.runtimeFacts(), { partialAssetCounts: new Map([["ingot", 3]]), carriedOrigin: "observed" });
+    assert.equal(Object.hasOwn((await ledger.refresh()).worldLedger, "partialCarriedDurability"), false);
+    const wearOnly = JSON.stringify([{ id: "pick", durability: 12, maxDurability: 250 }]);
+    for (const [at, value, expected] of [
+      [2_600, wearOnly, { carriedDurability: wear, carriedOrigin: "observed" }],
+      [2_700, `${wearOnly}…`, { partialCarriedDurability: wear, carriedOrigin: "observed" }],
+      [2_800, "…", {}],
+    ] as const) {
+      const reading = await publish(at, value, "observed");
+      await ledger.observe(reading.batch, reading.result);
+      assert.deepEqual(ledger.runtimeFacts(), expected, value);
+    }
+    const beforeReplacement = await publish(2_900, "pick x1 (12/250), ingot x3…", "observed");
+    await ledger.observe(beforeReplacement.batch, beforeReplacement.result);
+    await publish(3_000, "ingot x3", "observed");
+    await ledger.sampleExternalSelf();
+    assert.deepEqual(ledger.runtimeFacts(), { assetCounts: new Map([["ingot", 3]]) });
+    const replaced = await ledger.refresh();
+    assert.equal(Object.hasOwn(replaced.worldLedger, "partialCarriedCounts"), false);
+    assert.equal(Object.hasOwn(replaced.worldLedger, "partialCarriedDurability"), false);
+    const { batch, result } = await publish(4_000, "pick x1 (12/250), ingot x3…", "observed");
+    await ledger.observe(batch, result);
+    assertPartial(await ledger.refresh(), "before offline boundary");
+    await ledger.observe(batch, result, 4_500);
+    for (const snapshot of [await ledger.refresh(4_500), await readSessionWorldLedgerSnapshot(stores, session, environment, 4_500)]) {
+      assert.equal(Object.hasOwn(snapshot.worldLedger, "partialCarriedCounts"), false);
+      assert.equal(Object.hasOwn(snapshot.worldLedger, "partialCarriedDurability"), false);
+    }
+    assert.deepEqual(ledger.runtimeFacts(4_500), {});
+  });
+
   it("publishes incremental world ledger facts and ignores unrelated object writes", async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "ludens-ledger-memory-"));
     const memory = createInMemoryWorldStore({ providerId: "world:memory" });

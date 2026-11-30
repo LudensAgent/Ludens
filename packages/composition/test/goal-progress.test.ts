@@ -502,6 +502,218 @@ it("infers only evidenced stage kinds and counts declared resupply targets once 
 });
 
 describe("createGoalProgressTracker", () => {
+  it("does not infer consumption or remaining stock from partial carried counts or wear", () => {
+    const ws = workspace({ goalKind: "exploration" });
+    const wear = (remaining: number) => new Map([["pick", { remaining, maximum: 40, stacks: 1 }]]);
+    const complete = (ration: number, remaining: number): WorldLedger => ({
+      carriedCounts: new Map([["ration", ration], ["pick", 1]]),
+      carriedDurability: wear(remaining),
+    });
+    const partialCounts = new Map([["ration", 1]]);
+    for (const [label, partial] of [
+      ["count and wear", { partialCarriedCounts: partialCounts, partialCarriedDurability: wear(5) }],
+      ["count only", { partialCarriedCounts: partialCounts }],
+      ["wear only", { partialCarriedDurability: wear(5) }],
+    ] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: label });
+      for (const [at, worldLedger, expected] of [
+        [1_000, complete(6, 30), undefined],
+        [2_000, partial, undefined],
+        [3_000, complete(4, 26), undefined],
+        [4_000, complete(3, 20), [["pick", 6, 20], ["ration", 1, 3]]],
+        [5_000, partial, [["pick", 6, undefined], ["ration", 1, undefined]]],
+      ] as const) {
+        tracker.observeWorld({ workspace: ws, at, worldLedger });
+        const facts = tracker.runtimeFacts(at);
+        for (const rates of [facts?.explorationDrainRates, facts?.sessionBurnRates]) {
+          assert.deepEqual(rates?.map(r => [r.resource, r.consumed, r.remainingCarried]), expected, `${label} at ${at}`);
+        }
+      }
+    }
+  });
+
+  it("validates persisted history sections independently and bounds their windows", () => {
+    const stagnation = { zeroNewSectorStages: 2, cumulativeKnownPathM: 64 };
+    const need = { resource: "ore", quantity: 2 };
+    const closed = { workspaceId: "gather", goalKind: "gathering", onlineMs: 60_000 };
+    for (const [label, raw, expected] of [
+      ["malformed JSON text", "{", undefined],
+      ["invalid section types", { spaceStagnation: [], recentStageNeeds: {}, recentClosedStages: "invalid" }, undefined],
+      ["valid stagnation only", { spaceStagnation: { " CAVERN ": stagnation } }, { initialSpaceStagnation: { cavern: stagnation } }],
+      ["valid needs only", { recentStageNeeds: [{ workspaceId: "gather", needs: [need] }] },
+        { initialRecentStageNeeds: [{ workspaceId: "gather", needs: [need] }] }],
+      ["valid closed stage only", { recentClosedStages: [closed] }, { initialRecentClosedStages: [closed] }],
+      ["invalid stagnation", { spaceStagnation: Object.fromEntries([
+        null, stagnation, { ...stagnation, zeroNewSectorStages: "2" }, { ...stagnation, zeroNewSectorStages: 1.5 },
+        { ...stagnation, zeroNewSectorStages: 0 }, { ...stagnation, cumulativeKnownPathM: "64" },
+        { ...stagnation, cumulativeKnownPathM: Infinity }, { ...stagnation, cumulativeKnownPathM: -1 },
+      ].map((value, i) => [i === 1 ? " " : `space-${i}`, value])) }, undefined],
+      ["invalid needs", { recentStageNeeds: [
+        null, { workspaceId: 1, needs: [] }, { workspaceId: " ", needs: [] }, { workspaceId: "invalid", needs: {} },
+        { workspaceId: "gather", needs: [null, { ...need, resource: 1 }, { ...need, resource: " " },
+          { ...need, quantity: "2" }, { ...need, quantity: Infinity }, { ...need, quantity: 0 }, { ...need, note: 1 }] },
+      ] }, undefined],
+      ["invalid closed stages", { recentClosedStages: [
+        null, { ...closed, workspaceId: 1 }, { ...closed, workspaceId: "" }, { ...closed, onlineMs: "60000" },
+        { ...closed, onlineMs: NaN }, { ...closed, onlineMs: -1 }, { ...closed, goalKind: "invalid" },
+      ] }, undefined],
+    ] as const) assert.deepEqual(parseExplorationLedgerFile(raw), expected, label);
+
+    const parsed = parseExplorationLedgerFile({
+      spaceStagnation: Object.fromEntries(Array.from({ length: 34 }, (_, i) => [`space-${i}`, stagnation])),
+      recentStageNeeds: Array.from({ length: 14 }, (_, i) => ({ workspaceId: `stage-${i}`, needs: [] })),
+      recentClosedStages: Array.from({ length: 10 }, (_, i) => ({ workspaceId: `stage-${i}`, onlineMs: 15_000 })),
+    });
+    assert.ok(parsed);
+    assert.deepEqual(Object.keys(parsed.initialSpaceStagnation ?? {}).slice(0, 1), ["space-2"]);
+    assert.equal(Object.keys(parsed.initialSpaceStagnation ?? {}).length, 32);
+    assert.equal(parsed.initialRecentStageNeeds?.[0]?.workspaceId, "stage-2");
+    assert.equal(parsed.initialRecentStageNeeds?.length, 12);
+    assert.equal(parsed.initialRecentClosedStages?.[0]?.workspaceId, "stage-2");
+    assert.equal(parsed.initialRecentClosedStages?.length, 8);
+
+    const tracker = createGoalProgressTracker({ sessionKey: "bounded", ...parsed,
+      initialVisitedSectors: { cavern: ["0,0", "2,0"] } });
+    const resumed = workspace({ workspaceId: "stage-2", goalKind: "exploration" });
+    const fresh = workspace({ workspaceId: "fresh", goalKind: "gathering" });
+    tracker.observeWorld({ workspace: resumed, at: 1_000, currentSpace: "cavern", currentPosition: [0, 0, 0] });
+    tracker.observeWorld({ workspace: resumed, at: 2_000, currentPosition: [32, 0, 0] });
+    tracker.observeWorld({ workspace: fresh, at: 16_000 });
+    tracker.observeWorld({ workspace: null, at: 31_000 });
+    const bounded = tracker.exportExplorationLedger(31_000);
+    assert.equal(Object.keys(bounded.spaceStagnation ?? {}).length, 32);
+    assert.equal(bounded.spaceStagnation?.["space-2"], undefined);
+    assert.deepEqual(bounded.spaceStagnation?.cavern, { zeroNewSectorStages: 1, cumulativeKnownPathM: 32 });
+    assert.equal(bounded.recentStageNeeds?.length, 12);
+    assert.equal(bounded.recentStageNeeds?.[0]?.workspaceId, "stage-4");
+    assert.equal(bounded.recentClosedStages?.length, 8);
+    assert.equal(bounded.recentClosedStages?.[0]?.workspaceId, "stage-4");
+    assert.deepEqual(bounded.recentClosedStages?.slice(-2), [
+      { workspaceId: "stage-2", goalKind: "exploration", onlineMs: 30_000 },
+      { workspaceId: "fresh", goalKind: "gathering", onlineMs: 15_000 },
+    ]);
+  });
+
+  it("round-trips exploration history with or without an open stage", () => {
+    for (const open of [true, false]) {
+      const tracker = createGoalProgressTracker({ sessionKey: "persist", initialVisitedSectors: { cavern: ["0,0", "2,0"] } });
+      const first = workspace({ workspaceId: "first", goalKind: "gathering", needs: [{ resource: "ore", quantity: 3 }] });
+      const second = workspace({ workspaceId: "second", goalKind: "production", needs: [{ resource: "ore", quantity: 6 }] });
+      const third = workspace({ workspaceId: "third", needs: [{ resource: "ore", quantity: 9, note: "reserve" }] });
+      const revised = { ...third, needs: [{ resource: "ore", quantity: 9, note: "survey kit" }] };
+      for (const [at, ws] of [[1_000, first], [61_000, second]] as const) {
+        tracker.observeWorld({ workspace: ws, at, currentSpace: "cavern", currentPosition: [0, 0, 0] });
+        tracker.observeWorld({ workspace: ws, at: at + 1_000, currentPosition: [32, 0, 0] });
+      }
+      tracker.observeWorld({ workspace: third, at: 121_000, currentPosition: [0, 0, 0] });
+      assert.equal(tracker.consumeVisitedDirty({ force: true }), true);
+      tracker.observeWorld({ workspace: { ...third, needs: [{ resource: "ore", quantity: 9, note: "reserve" }] }, at: 121_500 });
+      assert.equal(tracker.consumeVisitedDirty({ force: true }), false, "identical needs leave the ledger clean");
+      tracker.observeWorld({ workspace: revised, at: 121_600 });
+      assert.equal(tracker.consumeVisitedDirty({ force: true }), true, "updated note is persisted");
+      if (!open) tracker.observeWorld({ workspace: null, at: 122_000 });
+
+      const file = tracker.exportExplorationLedger(122_000);
+      assert.equal(file.activeStage?.workspaceId, open ? "third" : undefined);
+      assert.deepEqual(file.spaceStagnation, { cavern: { zeroNewSectorStages: 2, cumulativeKnownPathM: 64 } });
+      assert.deepEqual(file.recentClosedStages, [
+        { workspaceId: "first", goalKind: "gathering", onlineMs: 60_000 },
+        { workspaceId: "second", goalKind: "production", onlineMs: 60_000 },
+      ]);
+      const parsed = parseExplorationLedgerFile(JSON.parse(JSON.stringify(file)));
+      assert.ok(parsed);
+      const restored = createGoalProgressTracker({ sessionKey: "restored", ...parsed });
+      assert.deepEqual(restored.exportExplorationLedger(122_000), file);
+      restored.observeWorld({ workspace: open ? revised : null, at: 123_000, currentSpace: "cavern" });
+      const facts = restored.runtimeFacts(123_000);
+      assert.deepEqual(facts?.recurringResupplyFacts, [{ resource: "ore", stageCount: 3, quantities: [9, 6, 3] }]);
+      assert.deepEqual(facts?.recentStageMixFact, { resupplyStages: 2, resupplyOnlineMs: 120_000,
+        explorationStages: 0, explorationOnlineMs: 0, windowStages: 2 });
+      assert.deepEqual(facts?.spaceFrontierStagnation, { space: "cavern", zeroNewSectorStages: 2,
+        cumulativeKnownPathM: 64, totalVisitedSectors: 2 });
+      restored.reset();
+      assert.deepEqual(restored.exportExplorationLedger(124_000), { formatVersion: 1, updatedAt: 124_000, spaces: {} });
+    }
+  });
+
+  it("reports recent stage mix from distinct closed stages and online time", () => {
+    const gather = workspace({ workspaceId: "gather", needs: [{ resource: "ore", quantity: 3 }] });
+    const inspection = workspace({ workspaceId: "inspection", goalKind: "gathering" });
+    const produce = workspace({ workspaceId: "produce", goalKind: "production" });
+    const explore = workspace({ workspaceId: "explore", goalKind: "exploration" });
+    const resumed = workspace({ workspaceId: "gather" });
+    for (const [label, finish, expected] of [
+      ["threshold reached", 165_000, { resupplyStages: 2, resupplyOnlineMs: 120_000,
+        explorationStages: 1, explorationOnlineMs: 15_000, windowStages: 3 }],
+      ["below threshold", 164_999, undefined],
+    ] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: label });
+      const offlineIntervals = [{ from: 30_000, to: 50_000 }];
+      tracker.recordRun({ workspace: gather, at: 1_000, hasToolCalls: true });
+      for (const [at, ws] of [[11_000, inspection], [20_000, produce], [100_000, explore], [115_000, resumed]] as const) {
+        tracker.observeWorld({ workspace: ws, at, offlineIntervals });
+        assert.equal(tracker.runtimeFacts(at, offlineIntervals)?.recentStageMixFact, undefined, ws.workspaceId);
+      }
+      tracker.recordRun({ workspace: null, at: finish, hasToolCalls: false, offlineIntervals });
+      assert.deepEqual(tracker.runtimeFacts(finish, offlineIntervals)?.recentStageMixFact, expected, label);
+    }
+    const tracker = createGoalProgressTracker({ sessionKey: "single-stage" });
+    tracker.observeWorld({ workspace: produce, at: 1_000 });
+    tracker.observeWorld({ workspace: null, at: 122_000 });
+    assert.equal(tracker.runtimeFacts(122_000)?.recentStageMixFact, undefined, "one long resupply stage");
+  });
+
+  it("counts only substantial known-space routes and resets stagnation on a fresh sector", () => {
+    for (const [label, firstDistance, reset, expected] of [
+      ["qualifying closed and open stages", 32, "stage", { space: "cavern", zeroNewSectorStages: 2, cumulativeKnownPathM: 80, totalVisitedSectors: 4 }],
+      ["qualifying stages with standalone reset", 32, "standalone", { space: "cavern", zeroNewSectorStages: 2, cumulativeKnownPathM: 80, totalVisitedSectors: 4 }],
+      ["subthreshold closed stage", 31, "stage", undefined],
+    ] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: label, initialVisitedSectors: { cavern: ["0,0", "1,0", "2,0", "3,0"] } });
+      const first = workspace({ workspaceId: "known-one" });
+      const second = workspace({ workspaceId: "known-two" });
+      tracker.observeWorld({ workspace: first, at: 1, currentSpace: " CAVERN ", currentPosition: [0, 0, 0] });
+      tracker.observeWorld({ workspace: first, at: 2, currentPosition: [firstDistance, 0, 0] });
+      assert.equal(tracker.runtimeFacts(2)?.spaceFrontierStagnation, undefined, label);
+      tracker.observeWorld({ workspace: second, at: 3, currentPosition: [0, 0, 0] });
+      tracker.observeWorld({ workspace: second, at: 4, currentPosition: [48, 0, 0] });
+      assert.deepEqual(tracker.runtimeFacts(4)?.spaceFrontierStagnation, expected, label);
+      if (reset === "stage") {
+        tracker.observeWorld({ workspace: second, at: 5, currentSpace: "surface", currentPosition: [80, 0, 0] });
+        tracker.observeWorld({ workspace: second, at: 6, currentSpace: "cavern", currentPosition: [48, 0, 0] });
+        assert.deepEqual(tracker.runtimeFacts(6)?.spaceFrontierStagnation, expected, label);
+        tracker.observeWorld({ workspace: second, at: 7, currentPosition: [64, 0, 0] });
+      } else {
+        tracker.observeWorld({ workspace: null, at: 7 });
+        assert.deepEqual(tracker.runtimeFacts(7)?.spaceFrontierStagnation, expected, label);
+        tracker.observeWorld({ workspace: null, at: 8, currentPosition: [64, 0, 0] });
+      }
+      assert.equal(tracker.runtimeFacts(8)?.spaceFrontierStagnation, undefined, label);
+      assert.equal(tracker.exportExplorationLedger(8).spaceStagnation?.cavern, undefined, label);
+    }
+  });
+
+  it("reports qualifying prior-space routes only within a stage with a known active space", () => {
+    for (const [label, horizon, nextSpace, offlineIntervals, expected] of [
+      ["known space", "stage", "surface", [], [["cavern", 48], ["hollow", 48], ["loft", 32]]],
+      ["offline with no fresh space", "stage", undefined, [{ from: 20, to: 30 }], undefined],
+      ["project", "project", "surface", [], undefined],
+    ] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: label });
+      const ws = workspace({ horizon });
+      tracker.recordRun({ workspace: ws, at: 0, hasToolCalls: false });
+      for (const [i, [currentSpace, distance]] of ([["loft", 32], ["hollow", 48], [" Cavern ", 48], ["cellar", 31]] as const).entries()) {
+        tracker.observeWorld({ workspace: ws, at: i * 4 + 1, currentSpace, currentPosition: [0, 0, 0] });
+        tracker.observeWorld({ workspace: ws, at: i * 4 + 2, currentSpace, currentPosition: [distance, 0, 0] });
+      }
+      tracker.observeWorld({ workspace: ws, at: 18, currentSpace: "surface", currentPosition: [0, 0, 0] });
+      tracker.observeWorld({ workspace: ws, at: 19, currentSpace: "surface", currentPosition: [64, 0, 0] });
+      if (offlineIntervals.length) assert.equal(tracker.runtimeFacts(40, offlineIntervals)?.priorStageSpaceRoutes, undefined, label);
+      tracker.observeWorld({ workspace: ws, at: 40, currentSpace: nextSpace, offlineIntervals });
+      assert.deepEqual(tracker.runtimeFacts(40, offlineIntervals)?.priorStageSpaceRoutes?.map(r => [r.space, r.cumulativePathM]), expected, label);
+    }
+  });
+
   it("reports stagnation and deliberate escalation on independent run cooldowns", () => {
     const ws = workspace();
     for (const { label, options, signalRuns, escalationRuns, lastRun } of [
