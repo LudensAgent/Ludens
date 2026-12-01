@@ -476,6 +476,16 @@ export interface SpatialAnchorFact {
   readonly category: SpatialAnchorCategory;
   readonly label: string;
   readonly coordinates: readonly number[];
+  /**
+   * A positive radius in spatial units marks `coordinates` as the reference
+   * for an approximate area within that radius. Exact targets omit this field.
+   */
+  readonly approximateRadius?: number;
+  /**
+   * Positive integer count of observed units aggregated into this anchor.
+   * A count of `1` indicates an isolated unit. Larger counts indicate a cluster or patch.
+   */
+  readonly observedCount?: number;
   readonly observedAt: number;
   readonly stale?: boolean;
   /**
@@ -492,6 +502,8 @@ export const SPATIAL_ANCHOR_FACT_KEYS = [
   "category",
   "label",
   "coordinates",
+  "approximateRadius",
+  "observedCount",
   "observedAt",
   "stale",
   "origin",

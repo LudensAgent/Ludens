@@ -1465,6 +1465,24 @@ export function parseSpatialAnchorFact(
   ).map((entry, index) =>
     readFiniteNumber(entry, `${path}.coordinates[${index}]`, invalidResult),
   );
+  const approximateRadius = record.approximateRadius;
+  if (
+    approximateRadius !== undefined &&
+    (typeof approximateRadius !== "number" ||
+      !Number.isFinite(approximateRadius) ||
+      approximateRadius <= 0)
+  ) {
+    throw invalidResult(`${path}.approximateRadius`, "must be a positive finite number");
+  }
+  const observedCount = record.observedCount;
+  if (
+    observedCount !== undefined &&
+    (typeof observedCount !== "number" ||
+      !Number.isSafeInteger(observedCount) ||
+      observedCount < 1)
+  ) {
+    throw invalidResult(`${path}.observedCount`, "must be a positive safe integer");
+  }
   const stale =
     record.stale === undefined
       ? undefined
@@ -1487,6 +1505,8 @@ export function parseSpatialAnchorFact(
     ),
     label: readNonEmptyString(record.label, `${path}.label`, invalidResult),
     coordinates,
+    ...(approximateRadius === undefined ? {} : { approximateRadius }),
+    ...(observedCount === undefined ? {} : { observedCount }),
     observedAt: readNonNegativeInteger(record.observedAt, `${path}.observedAt`, invalidResult),
     ...(stale === undefined ? {} : { stale }),
     ...(origin === undefined ? {} : { origin }),

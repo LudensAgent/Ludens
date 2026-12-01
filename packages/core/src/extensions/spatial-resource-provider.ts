@@ -984,9 +984,23 @@ function summarizeSpatialAnchors(
     }
     const originTag = anchor.origin === "self_placed" ? "[self-placed]" : "";
     const staleTag = anchor.stale === true ? "[stale]" : "";
-    const noteTag = anchor.note ? ` (${anchor.note})` : "";
+    const { approximateRadius, observedCount } = anchor;
+    const isApproximate = approximateRadius !== undefined && approximateRadius > 0;
+    const coords = anchor.coordinates.join(",");
+    const location = isApproximate ? `~near(${coords})±${approximateRadius}m` : `@(${coords})`;
+    const countTag = observedCount !== undefined && observedCount >= 1 ? `[${observedCount} observed]` : "";
+    let note = anchor.note;
+    if (!note && isApproximate) {
+      const observation = observedCount === 1
+        ? ", only 1 isolated unit observed so far"
+        : observedCount !== undefined && observedCount > 1
+          ? `, ~${observedCount} observed`
+          : " only";
+      note = `approximate ±${approximateRadius}m area${observation}, not exact coordinate`;
+    }
+    const noteTag = note ? ` (${note})` : "";
     lines.push(
-      `- [${anchor.category}] ${anchor.label} @(${anchor.coordinates.join(",")})${distTag}${originTag}${staleTag}${noteTag}`,
+      `- [${anchor.category}] ${anchor.label} ${location}${distTag}${countTag}${originTag}${staleTag}${noteTag}`,
     );
   }
   return lines.join("\n");

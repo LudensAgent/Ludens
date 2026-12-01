@@ -11,8 +11,53 @@ import { createSpatialResourceProvider } from "@ludens/core/extensions/spatial-r
 import {
   createFakeGridProvider, emptyDiagnostics, makeBinding, makeScope, metricFrame3D, resourceRef,
 } from "../../../cognitive-resources/test/spatial-fake-providers.ts";
+import { createFakeVoxelProvider } from "../../../cognitive-resources/test/spatial-fake-voxel.ts";
 import { TEST_ACCESS } from "./helpers.ts";
 import { resourceView } from "./resource-helpers.ts";
+
+test("spatial queries show location precision and how many units were observed", async () => {
+  const providerId = "spatial:survey";
+  const frameRef = resourceRef(providerId, "spatial-frame", "frame-1", "f1");
+  const voxel = createFakeVoxelProvider({ providerId, frameRef });
+  const scope = makeScope({ providerId, spaceId: voxel.spaceId, representation: "voxel-3d", frameRef });
+  const anchor = { category: "place", coordinates: [0, 3, 4], observedAt: 1 } as const;
+  const facts = createSpatialFactsBridge({
+    binding: makeBinding({ providerId }),
+    port: {
+      ...voxel,
+      async searchAnchors() {
+        return {
+          anchors: [
+            { ...anchor, id: "a1", label: "survey datum", observedCount: 1, origin: "self_placed", stale: true },
+            { ...anchor, id: "a2", label: "survey area", approximateRadius: 6, observedCount: 1 },
+            { ...anchor, id: "a3", label: "survey region", approximateRadius: 16, observedCount: 248, note: "Estimated from a distance." },
+            { ...anchor, id: "a4", label: "survey zone", approximateRadius: 4, observedCount: 248, note: "" },
+            { ...anchor, id: "a5", label: "survey patch", approximateRadius: 8 },
+          ],
+          truncated: false,
+          diagnostics: emptyDiagnostics(),
+        };
+      },
+    },
+  });
+  const spatial = createSpatialResourceProvider({
+    provider: createSpatialCognitionProvider({ facts }),
+    facts, scope, resourceScope: { type: "world", worldId: scope.worldId },
+    target: { kind: "metric-window", bounds: { kind: "bounds-3d", frameRef, min: [0, 0, 0], max: [0, 0, 0] } },
+    limits: SPATIAL_DEFAULT_LIMITS,
+  });
+  const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([spatial]) });
+  const result = await service.query({ source: "spatial", query: "survey" }, service.createCallContext());
+  const lines = result.entries[0]?.content.split("\n") ?? [];
+
+  assert.deepEqual(lines.filter(line => line.startsWith("- [place] survey ")), [
+    "- [place] survey datum @(0,3,4) 5m[1 observed][self-placed][stale]",
+    "- [place] survey area ~near(0,3,4)±6m 5m[1 observed] (approximate ±6m area, only 1 isolated unit observed so far, not exact coordinate)",
+    "- [place] survey region ~near(0,3,4)±16m 5m[248 observed] (Estimated from a distance.)",
+    "- [place] survey zone ~near(0,3,4)±4m 5m[248 observed] (approximate ±4m area, ~248 observed, not exact coordinate)",
+    "- [place] survey patch ~near(0,3,4)±8m 5m (approximate ±8m area only, not exact coordinate)",
+  ]);
+});
 
 test("spatial queries identify self-placed routes within the returned anchor sample", async () => {
   const providerId = "spatial:survey";
