@@ -27,7 +27,7 @@ import type { SessionGrantConfig } from "@ludens/composition/grants";
 import { createSessionGrantAuthority } from "@ludens/composition/grants";
 import { createToolAccessPolicy } from "@ludens/composition/access-policy";
 import { ACTION_THOUGHT_TOOL_NAMES } from "@ludens/composition/action-thought";
-import type { CognitionSpatialOptions } from "@ludens/composition/cognition";
+import type { CognitionSpatialOptions, FacilityApronReport } from "@ludens/composition/cognition";
 import { createCognitionLayer, DEFAULT_WORLD_FRESHNESS_POLICY } from "@ludens/composition/cognition";
 import {
   deriveEnvironmentBindingId,
@@ -115,6 +115,7 @@ import {
   isSkillHandle,
   WORLD_STATUS_TOOL_NAME,
   type BlueprintDesignJobRecord,
+  type FacilityApronMaterialCell,
   type L3SpatialEnvironmentIdentity,
   type OfflineSinceResolver,
   type ResourceBinding,
@@ -738,6 +739,36 @@ function truncateHandoffText(text: string, maxChars: number): string {
   return text.length <= maxChars
     ? text
     : `${text.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd()}…`;
+}
+
+function formatMaterialCell(cell: FacilityApronMaterialCell): string {
+  return `${cell.material ? `${cell.material}@` : ""}(${cell.x},${cell.y},${cell.z})`;
+}
+
+function formatFacilityApronDetails(report: FacilityApronReport, compact = false): string {
+  const { pitCount, pillarCount, floatingRemnantCount, priorityPatch } = report;
+  const samples = compact ? 1 : 3;
+  const sampleIntro = compact ? " " : " at e.g. ";
+  const details: string[] = [];
+  if (pitCount > 0) {
+    if (priorityPatch === undefined) {
+      details.push(`${pitCount} pit cols${sampleIntro}${report.pitSampleCoords.slice(0, samples).map(formatMaterialCell).join(", ")}`);
+    } else {
+      const { min, max } = priorityPatch.bounds;
+      const patchColumns = compact ? "" : `${priorityPatch.pitColumns} cols / `;
+      details.push(`${pitCount} pit cols (nearest patch siteBounds=${formatMaterialCell(min)}..${formatMaterialCell(max)}, ` +
+        `rim y=${priorityPatch.rimY}, ${patchColumns}~${priorityPatch.fillCellsEstimate} backfill cells)`);
+    }
+  }
+  if (pillarCount > 0) {
+    details.push(`${pillarCount} 1x1 pillar col${pillarCount === 1 ? "" : "s"}${sampleIntro}` +
+      report.pillarSampleCoords.slice(0, samples).map(formatMaterialCell).join(", "));
+  }
+  if (floatingRemnantCount > 0) {
+    details.push(`${floatingRemnantCount} floating remnant${floatingRemnantCount === 1 ? "" : "s"}${sampleIntro}` +
+      report.floatingSampleCoords.slice(0, samples).map(formatMaterialCell).join(", "));
+  }
+  return details.join(", ");
 }
 
 function normalizeHandoffNote(content: string | undefined): string | undefined {
@@ -2491,7 +2522,11 @@ export async function createSessionRuntime(
         }),
     });
   }
+  let lastExecutionFailedAt = -Infinity;
   stopExecution = input.stores.l4.subscribe((event) => {
+    if (event.type === "failed" || event.status === "failed") {
+      lastExecutionFailedAt = event.occurredAt ?? clock();
+    }
     if (
       event.type === "completed" ||
       event.type === "failed" ||
@@ -2513,6 +2548,18 @@ export async function createSessionRuntime(
       payload: event,
     });
   });
+
+  const readNearbyApronReports = (): readonly FacilityApronReport[] => {
+    if (input.host.readHealth().state !== "ready" || lastActorPosition === undefined ||
+      clock() - lastActorPosition.observedAt > 300_000 ||
+      (lastActorPosition.spaceId !== undefined && lastDimension !== undefined && lastDimension !== "unknown" &&
+        lastActorPosition.spaceId !== lastDimension)
+    ) return [];
+    return cognition.readFacilityApronReports({
+      ...(lastDimension === undefined ? {} : { spaceId: lastDimension }),
+      actorPosition: lastActorPosition,
+    });
+  };
 
   const resourceBinding: ResourceBinding = {
     adapterId: input.module.descriptor.adapterId,
@@ -2982,36 +3029,20 @@ export async function createSessionRuntime(
             createdAt: Math.max(...integrityAlerts.map(({ detectedAt }) => detectedAt)),
           });
         }
-        if (ready && lastActorPosition !== undefined && clock() - lastActorPosition.observedAt <= 300_000 &&
-          (lastActorPosition.spaceId === undefined || lastDimension === undefined || lastDimension === "unknown" ||
-            lastActorPosition.spaceId === lastDimension)
-        ) {
-          const apronReports = cognition.readFacilityApronReports({
-            ...(lastDimension === undefined ? {} : { spaceId: lastDimension }),
-            actorPosition: lastActorPosition,
+        const apronReports = readNearbyApronReports();
+        if (apronReports.length > 0) {
+          const lines = apronReports.slice(0, 3).map((report) =>
+            `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatFacilityApronDetails(report)}`);
+          const more = apronReports.length > lines.length ? ` (+${apronReports.length - lines.length} more facilities)` : "";
+          out.push({
+            id: "blueprint:apron_terrain",
+            kind: "observation",
+            source: "spatial_blueprint_apron",
+            summary: "Observed rough perimeter terrain (1..6 cells outside completed facility bounds): " +
+              `${lines.join(" | ")}${more}. Optional if you choose to address it: blueprint__design on a bounded patch siteBounds, ` +
+              "direct block placement/removal, setDetour, or context__agenda.",
+            createdAt: Math.max(...apronReports.map(({ detectedAt }) => detectedAt)),
           });
-          if (apronReports.length > 0) {
-            const lines = apronReports.slice(0, 3).map((report) => {
-              const terrain = [
-                ["pit", report.pitCount, report.pitSampleCoords],
-                ["pillar", report.pillarCount, report.pillarSampleCoords],
-              ] as const;
-              const details = terrain.filter(([, count]) => count > 0).map(([kind, count, coords]) => {
-                const samples = coords.slice(0, 3).map(({ x, y, z }) => `(${x},${y},${z})`).join(", ");
-                return `${count} ${kind} column${count === 1 ? "" : "s"} at e.g. ${samples}`;
-              });
-              return `${report.blueprintId} ${JSON.stringify(report.title)}: ${details.join(", ")}`;
-            });
-            const more = apronReports.length > lines.length ? ` (+${apronReports.length - lines.length} more facilities)` : "";
-            out.push({
-              id: "blueprint:apron_terrain",
-              kind: "observation",
-              source: "spatial_blueprint_apron",
-              summary: "Nearby facility perimeter terrain (1..6 cells outside completed bounds, reference facts only — not a mandatory task): " +
-                `${lines.join(" | ")}${more}. If you choose to tidy or grade the area, context__agenda, setDetour, or blueprint__design remain optional.`,
-              createdAt: Math.max(...apronReports.map(({ detectedAt }) => detectedAt)),
-            });
-          }
         }
         const designJobs = cognition.readBlueprintDesignJobs();
         const designJobsTail = formatBlueprintDesignJobsTail(designJobs);
@@ -3333,12 +3364,26 @@ export async function createSessionRuntime(
         const placed = aggregatePlacedBlueprintMaterials(
           cognition.readActiveBlueprints()
         );
-        if (placed.size === 0) {
-          return baseFacts;
+        const apronReports = readNearbyApronReports();
+        let facilityPerimeterFact: string | undefined;
+        if (apronReports.length > 0 && baseFacts?.facilityPerimeterFact === undefined) {
+          const prefix = "Facility perimeter terrain fact: ";
+          const suffix = "; blueprint__design (bounded patch), direct block ops, or context__agenda remain optional.";
+          const budget = 300 - prefix.length - suffix.length;
+          const lines = apronReports.slice(0, 2).map((report) =>
+            `${report.blueprintId}: ${formatFacilityApronDetails(report, true)}`.replace(/\s+/g, " "));
+          const combined = lines.join(" | ");
+          const detail = combined.length <= budget ? combined : truncateHandoffText(lines[0]!, budget);
+          facilityPerimeterFact = `${prefix}${detail}${suffix}`;
         }
+        if (placed.size === 0 && facilityPerimeterFact === undefined) return baseFacts;
         return {
           ...baseFacts,
-          placedAssetCounts: baseFacts?.placedAssetCounts ?? placed,
+          ...(placed.size === 0 ? {} : { placedAssetCounts: baseFacts?.placedAssetCounts ?? placed }),
+          ...(facilityPerimeterFact === undefined ? {} : {
+            facilityPerimeterFact,
+            showFacilityPerimeterInActiveStage: clock() - lastExecutionFailedAt <= 90_000,
+          }),
         };
       };
       if (input.contextState === undefined) {

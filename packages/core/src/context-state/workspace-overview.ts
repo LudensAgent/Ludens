@@ -158,6 +158,8 @@ export interface WorkspaceResourceRateEntry {
  */
 export interface WorkspaceRuntimeFacts {
   readonly affectSummary?: string;
+  readonly facilityPerimeterFact?: string;
+  readonly showFacilityPerimeterInActiveStage?: boolean;
   readonly openAgendas?: readonly AgendaItemSummary[];
   readonly maxOpenAgendas?: number;
   readonly openAgendaCount?: number;
@@ -562,6 +564,11 @@ function resourceRateFact(
   });
   const label = { exploration: "Exploration drain", gathering: "Gathering burn-rate", recent: "Recent consumption" }[view];
   return `${label} fact: ${entries.join("; ")}.`;
+}
+
+function facilityPerimeterFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
+  const fact = runtimeFacts?.facilityPerimeterFact?.trim();
+  return fact ? truncateOverviewText(fact, 320) : undefined;
 }
 
 function goalSwitchingFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
@@ -1520,6 +1527,12 @@ function workingContextLines(
   if (switchFact) focus(switchFact);
   const allBlocked = checklist.some(item => item.status === "blocked") &&
     checklist.every(item => item.status === "blocked" || item.status === "done" || item.status === "dropped");
+  const perimeterFact = facilityPerimeterFact(runtimeFacts);
+  if (perimeterFact && workspace.horizon !== "project" &&
+    (checklistComplete || allBlocked || workspace.detour !== undefined ||
+      (stageFacts?.runsSinceLastProgress ?? 0) >= PROGRESS_FACT_RUN_THRESHOLD ||
+      runtimeFacts?.showFacilityPerimeterInActiveStage === true)
+  ) focus(perimeterFact);
   const compactContinuity = workspace.lifecycle === "open" && workspace.horizon === "stage" &&
     !checklistComplete && !allBlocked && (stageFacts?.runsSinceLastProgress ?? 0) < PROGRESS_FACT_RUN_THRESHOLD;
   continuityBody(limits, runtimeFacts, compactContinuity).forEach(body);
@@ -1722,7 +1735,8 @@ export function mergeNoActiveWorkspaceFocus(
 ): ContextFocus {
   const parent = runtimeFacts?.parentProject;
   const switchFact = goalSwitchingFact(runtimeFacts);
-  if (!parent && !runtimeFacts?.suspendedStages?.length && !runtimeFacts?.openAgendas?.length && !switchFact) {
+  const perimeterFact = facilityPerimeterFact(runtimeFacts);
+  if (!parent && !runtimeFacts?.suspendedStages?.length && !runtimeFacts?.openAgendas?.length && !switchFact && !perimeterFact) {
     return base;
   }
   const header = parent && renderProjectHeader(parent, runtimeFacts, false, Math.min(MAX_PROJECT_HEADER_CHARS, limits.maxOverviewChars));
@@ -1734,7 +1748,7 @@ export function mergeNoActiveWorkspaceFocus(
   return {
     ...base,
     ...(body ? { stateBody: [base.stateBody, body].filter(Boolean).join("\n\n") } : {}),
-    stateSummary: [base.stateSummary, [guidance, header?.liveFocus, readiness, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
+    stateSummary: [base.stateSummary, [guidance, header?.liveFocus, readiness, perimeterFact, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
   };
 }
 

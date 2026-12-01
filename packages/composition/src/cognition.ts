@@ -114,6 +114,8 @@ import {
   type BlueprintDesignDomainSpec,
   type BlueprintDesignJobRecord,
   type BlueprintDesignJobStore,
+  type FacilityApronMaterialCell,
+  type FacilityApronPitPatch,
   type L3SpatialEnvironmentIdentity,
   type LearningEvidenceReader,
   type ResolveCognitiveInputsRequest,
@@ -265,8 +267,11 @@ export interface FacilityApronReport {
   readonly apronWidth: number;
   readonly pitCount: number;
   readonly pillarCount: number;
+  readonly floatingRemnantCount: number;
   readonly pitSampleCoords: readonly SpatialCellCoord[];
-  readonly pillarSampleCoords: readonly SpatialCellCoord[];
+  readonly pillarSampleCoords: readonly FacilityApronMaterialCell[];
+  readonly floatingSampleCoords: readonly FacilityApronMaterialCell[];
+  readonly priorityPatch?: FacilityApronPitPatch;
   readonly detectedAt: number;
 }
 
@@ -1199,14 +1204,20 @@ export async function createCognitionLayer(
           )) continue;
           const summary = summarizeFacilityApronTerrain(record, inSpace, terrain, integrityOptions);
           const { blueprintId, title, bounds, revision } = record;
-          const { eligible, apronWidth, pitCount, pillarCount, pitSampleCoords, pillarSampleCoords } = summary;
+          const {
+            eligible, apronWidth, pitCount, pillarCount, floatingRemnantCount,
+            pitSampleCoords, pillarSampleCoords, floatingSampleCoords, priorityPatch,
+          } = summary;
           const hasReport = apronReports.has(blueprintId);
-          if (eligible && (pitCount >= (hasReport ? 2 : 4) || pillarCount >= (hasReport ? 1 : 2))) {
+          const remnantTotal = pillarCount + floatingRemnantCount;
+          if (eligible && (pitCount >= (hasReport ? 2 : 4) || remnantTotal >= (hasReport ? 1 : 2))) {
             const spaceId = record.spaceId ?? liveSpaceId;
             apronReports.set(blueprintId, {
               revision,
               report: {
-                blueprintId, title, bounds, apronWidth, pitCount, pillarCount, pitSampleCoords, pillarSampleCoords,
+                blueprintId, title, bounds, apronWidth, pitCount, pillarCount, floatingRemnantCount,
+                pitSampleCoords, pillarSampleCoords, floatingSampleCoords,
+                ...(priorityPatch === undefined ? {} : { priorityPatch }),
                 detectedAt: clock(),
                 ...(spaceId === undefined ? {} : { spaceId }),
               },
@@ -2271,11 +2282,16 @@ async function deriveLiveEnvironmentState(
   const improvements: ImprovementCandidate[] = [];
   let bytes = serializedBytes(conditions);
   for (const report of apronReports.slice(0, 4)) {
+    const patch = report.priorityPatch;
+    const bounds = patch === undefined ? "" :
+      `; nearest patch siteBounds=(${patch.bounds.min.x},${patch.bounds.min.y},${patch.bounds.min.z})` +
+      `..(${patch.bounds.max.x},${patch.bounds.max.y},${patch.bounds.max.z}), rim y=${patch.rimY}`;
     const candidate: ImprovementCandidate = {
       id: `apron:${report.blueprintId}`,
       kind: "layout",
       description: `${report.blueprintId} ${JSON.stringify(report.title)} perimeter terrain: ` +
-        `${report.pitCount} pit column(s), ${report.pillarCount} isolated pillar column(s).`,
+        `${report.pitCount} pit column(s), ${report.pillarCount} isolated pillar column(s), ` +
+        `${report.floatingRemnantCount} floating remnant(s)${bounds}.`,
       references: [],
       evidence: [],
       status: "suggested",

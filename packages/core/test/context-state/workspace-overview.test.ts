@@ -12,6 +12,7 @@ import {
   renderWorkingContextSplit,
   resolveParentProject,
   workspaceCarriedNeeds,
+  type WorkspaceRuntimeFacts,
 } from "@ludens/core/context-state/workspace-overview.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
@@ -990,6 +991,42 @@ test("stage and project anchors show distances only within comparable spaces", (
     const split = renderWorkingContextSplit(stage, undefined, runtime);
     assert.equal(split.activeFocus.split("\n").find(line => line.startsWith("Project anchors:")),
       tag ? `Project anchors: a1${tag}` : undefined, label);
+  }
+});
+
+test("perimeter facts enter focus during stage transitions and friction", () => {
+  const fact = "Facility perimeter terrain fact: hall has 4 pit cols.";
+  const base = { stateSummary: "Existing state." };
+  assert.equal(mergeNoActiveWorkspaceFocus(base, undefined, { facilityPerimeterFact: " \n " }), base);
+  const gap = mergeNoActiveWorkspaceFocus(base, undefined, { facilityPerimeterFact: `  ${fact}  ` });
+  assert.equal(gap.stateSummary?.split("\n").at(-1), fact);
+  const long = mergeNoActiveWorkspaceFocus(base, undefined, { facilityPerimeterFact: "x".repeat(400) });
+  assert.equal(long.stateSummary?.split("\n").at(-1), `${"x".repeat(320)}...`);
+
+  const cases: readonly [string, Partial<WorkingContext>, WorkspaceRuntimeFacts, boolean][] = [
+    ["ordinary progress", {}, { runsSinceLastProgress: 99 }, false],
+    ["completed checklist", { checklist: [{ id: "c", text: "Survey", status: "done", updatedAt: 1 }] }, {}, true],
+    ["all remaining steps blocked", {
+      checklist: [{ id: "c", text: "Survey", status: "blocked", updatedAt: 1 }],
+    }, {}, true],
+    ["some unblocked work", { checklist: [
+      { id: "c", text: "Survey", status: "blocked", updatedAt: 1 },
+      { id: "d", text: "Record", status: "pending", updatedAt: 1 },
+    ] }, {}, false],
+    ["active detour", { detour: { reason: "survey", startedAt: 1 } }, {}, true],
+    ["stall threshold", {}, { runsSinceLastProgress: 100 }, true],
+    ["previous stage stalled", {}, { stageWorkspaceId: "ws_previous", runsSinceLastProgress: 100 }, false],
+    ["runtime visibility flag", {}, { showFacilityPerimeterInActiveStage: true }, true],
+    ["project horizon", { horizon: "project" }, { showFacilityPerimeterInActiveStage: true }, false],
+  ];
+  for (const [label, overrides, facts, expected] of cases) {
+    const { activeFocus, body } = renderWorkingContextSplit(workspaceOf({
+      horizon: "stage",
+      checklist: [{ id: "c", text: "Survey", status: "pending", updatedAt: 1 }],
+      ...overrides,
+    }), undefined, { facilityPerimeterFact: `  ${fact}  `, ...facts });
+    assert.equal(activeFocus.split("\n").includes(fact), expected, label);
+    assert.ok(!body?.includes(fact), label);
   }
 });
 
