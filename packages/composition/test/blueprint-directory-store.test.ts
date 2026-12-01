@@ -85,6 +85,20 @@ function makeLargeBuilding(width: number, depth: number, height: number): Spatia
 }
 
 describe("createDirectorySpatialBlueprintStore", () => {
+  it("round-trips explicit space metadata and reads records without it", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-bp-space-"));
+    t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+    const store = createDirectorySpatialBlueprintStore(dir);
+    const building = makeLargeBuilding(2, 2, 2);
+    await store.save({ ...building, spaceId: "space-a" });
+    await store.save({ ...building, blueprintId: "legacy" });
+    const reopened = createDirectorySpatialBlueprintStore(dir);
+    assert.equal((await reopened.get(building.blueprintId))?.spaceId, "space-a");
+    const legacy = await reopened.get("legacy");
+    assert.ok(legacy);
+    assert.ok(!Object.hasOwn(legacy, "spaceId"));
+  });
+
   it("synchronizes completed progress with the record, metadata and index", async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "ludens-bp-complete-"));
     t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
