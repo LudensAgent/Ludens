@@ -20,11 +20,11 @@ const AFFECT_DIMENSIONS: readonly {
   readonly label: string;
   readonly description: string;
 }[] = [
-  { key: "energy", label: "精力 (energy)", description: "随持续在线工作消耗，休整时缓慢恢复" },
-  { key: "boredom", label: "无聊 (boredom)", description: "重复动作、等待或缺少新奇变化时上升" },
-  { key: "frustration", label: "烦躁 (frustration)", description: "失败、受挫或长期停滞无进展时累积" },
-  { key: "satisfaction", label: "满足 (satisfaction)", description: "完成检查项、阶段或里程碑时提升" },
-  { key: "curiosity", label: "好奇 (curiosity)", description: "遇到新发现或切换新方向时提升" },
+  { key: "energy", label: "精力 (energy)", description: "专注耐力：停滞、高频失败或重大受挫时消耗，平稳推进、休整或切出卡关阶段时恢复" },
+  { key: "boredom", label: "无聊 (boredom)", description: "重复动作、等待或长期无进展时上升，切换新方向或完成阶段时回落" },
+  { key: "frustration", label: "烦躁 (frustration)", description: "连续失败、受挫或停滞时累积，推进进展或切换阶段后逐步释放" },
+  { key: "satisfaction", label: "满足 (satisfaction)", description: "完成检查项、实质阶段或里程碑时提升，并维持一段正向余温" },
+  { key: "curiosity", label: "好奇 (curiosity)", description: "遇到新发现或新里程碑时提升（带冷却防刷屏），随后自然回归基线" },
 ];
 
 const DEFAULT_AFFECT_VALUES: AffectVectorView = {
