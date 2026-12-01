@@ -1,4 +1,28 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
+
+function browserZlibStubPlugin(): Plugin {
+  const stubId = "\0virtual:browser-zlib-stub";
+
+  return {
+    name: "browser-zlib-stub",
+    enforce: "pre",
+    resolveId(id) {
+      if (id === "node:zlib" || id === "zlib") return stubId;
+    },
+    load(id) {
+      if (id !== stubId) return;
+
+      return `
+export function deflateRawSync() {
+  throw new Error("node:zlib deflateRawSync is not supported in browser builds");
+}
+export function inflateRawSync() {
+  throw new Error("node:zlib inflateRawSync is not supported in browser builds");
+}
+`;
+    },
+  };
+}
 
 const isolationHeaders = {
   "Cross-Origin-Opener-Policy": "same-origin",
@@ -11,6 +35,7 @@ const isolationHeaders = {
  * control plane so relative URLs work in both modes.
  */
 export default defineConfig({
+  plugins: [browserZlibStubPlugin()],
   server: {
     headers: isolationHeaders,
     proxy: {
@@ -27,6 +52,7 @@ export default defineConfig({
   },
   worker: {
     format: "es",
+    plugins: () => [browserZlibStubPlugin()],
   },
   build: {
     outDir: "dist",

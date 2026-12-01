@@ -826,6 +826,19 @@ export function mountVoxelAtlas(
           fact.radius === undefined ? "未记录" : `${fact.radius} 格`
         );
       }
+      const hostData = fact.data.hostData;
+      if (
+        fact.type === "resource" &&
+        hostData !== null &&
+        typeof hostData === "object" &&
+        !Array.isArray(hostData) &&
+        "count" in hostData &&
+        typeof hostData.count === "number" &&
+        Number.isFinite(hostData.count) &&
+        hostData.count >= 1
+      ) {
+        row("观测格数", `${hostData.count} 格`);
+      }
       row("最后观测", timestamp(fact.observedAt));
       row("来源", fact.source);
       row(

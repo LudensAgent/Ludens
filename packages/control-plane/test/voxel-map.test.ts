@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 
 import type { AgentProfileDraft } from "@ludens/composition/profiles";
 import {
@@ -127,6 +128,47 @@ function buildModernV2SectionPayload(input: {
     evidence,
     revision: evidence.length,
   });
+}
+
+function buildV3SectionFixture() {
+  const payload = JSON.parse(
+    buildModernV2SectionPayload({
+      dim: "overworld",
+      cx: 6,
+      cz: -13,
+      sy: -4,
+      entries: [
+        { lx: 6, ly: 5, lz: 3, state: "minecraft:deepslate", observedAt: 10, traversed: true },
+        { lx: 7, ly: 5, lz: 3, state: "minecraft:air", observedAt: 20, freshness: "STALE", modified: true, risk: true },
+      ],
+    })
+  ) as Record<string, unknown>;
+  const columns = Buffer.alloc(126);
+  columns.writeUInt16LE(1334, 0);
+  columns.writeUInt16LE(1335, 2);
+  columns.set([1, 0], 4);
+  [0, 1, 2, 3, 4, 4, -1, 5, 6, 7, -1, 8].forEach((value, index) =>
+    columns.writeInt16LE(value, 6 + index * 2)
+  );
+  [
+    1_700_000_020_250.5, 1_700_000_099_000,
+    NaN, 110.5,
+    NaN, 42,
+    1, 2,
+    11, 12,
+    1_700_000_080_000, 1_700_000_159_000,
+  ].forEach((value, index) => columns.writeDoubleLE(value, 30 + index * 8));
+  return {
+    ...payload,
+    v: 3,
+    evidence: {
+      strings: [
+        "seen", "confirmed_effect", "vision", "agent_action", "sess-1",
+        "dig-1", "FRESH", "STALE", "observation_gap",
+      ],
+      columns: deflateRawSync(columns).toString("base64"),
+    },
+  };
 }
 
 function createSampleSpatialDb(dbPath: string, walMode = false): DatabaseSync {
@@ -427,6 +469,171 @@ describe("voxel-map-reader", () => {
       });
     } finally {
       writerDb.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("finds the most recent columnar section and projects its observations", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-voxel-columnar-"));
+    const dbPath = join(dir, "spatial.sqlite");
+    const db = createSampleSpatialDb(dbPath);
+    try {
+      const section = buildV3SectionFixture();
+      const payload = JSON.stringify({ ...section, evidence: { ...section.evidence, at: 1 } });
+      db.prepare(
+        "INSERT INTO spatial_sections (world_id, dimension, cx, cz, sy, payload, observed_cells) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      ).run("world-1", "overworld", 6, -13, -4, payload, 2);
+      const summary = await readSessionVoxelSummary(dbPath, "spatial.sqlite");
+      assert.deepEqual(summary.scopes[0]?.suggestedCenter, { x: 104, y: -56, z: -200 });
+
+      const region = await readSessionVoxelRegion(dbPath, {
+        worldId: "world-1",
+        dimension: "overworld",
+        bounds: { minX: 96, maxX: 111, minY: -64, maxY: -49, minZ: -208, maxZ: -193 },
+      });
+      assert.deepEqual(region.stats, {
+        sections: 1,
+        observedCells: 2,
+        solidCells: 1,
+        airCells: 1,
+        staleCells: 1,
+        latestObservedAt: 1_700_000_099_000,
+      });
+      const [stone, air] = region.cells;
+      assert.deepEqual(
+        region.cells.map(({ x, y, z, state, traversed, modified, risk }) =>
+          ({ x, y, z, state, traversed, modified, risk })
+        ),
+        [
+          { x: 102, y: -59, z: -205, state: "minecraft:deepslate", traversed: true, modified: false, risk: false },
+          { x: 103, y: -59, z: -205, state: "minecraft:air", traversed: false, modified: true, risk: true },
+        ]
+      );
+      assert.equal(stone?.observedAt, 1_700_000_020_250.5);
+      assert.equal(air?.source, "agent_action");
+      assert.equal(air?.freshness, "STALE");
+      assert.equal(air?.staleReason, "observation_gap");
+      assert.deepEqual(stone?.snapshotEvidence, {
+        stateComplete: true,
+        evidence: "seen",
+        observedAt: 1_700_000_020_250.5,
+        source: "vision",
+        sessionId: "sess-1",
+        sequence: 1,
+        revision: 11,
+        freshness: "FRESH",
+        validUntil: 1_700_000_080_000,
+      });
+      assert.deepEqual(air?.snapshotEvidence, {
+        stateComplete: false,
+        evidence: "confirmed_effect",
+        observedAt: 1_700_000_099_000,
+        observedWorldTick: 110.5,
+        source: "agent_action",
+        sessionId: "sess-1",
+        originObservationId: 42,
+        sequence: 2,
+        actionId: "dig-1",
+        revision: 12,
+        freshness: "STALE",
+        staleReason: "observation_gap",
+        validUntil: 1_700_000_159_000,
+      });
+    } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects malformed columnar sections with read_failed and unknown versions with voxel_map_unsupported", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-voxel-malformed-columnar-"));
+    const dbPath = join(dir, "spatial.sqlite");
+    const db = createSampleSpatialDb(dbPath);
+    try {
+      const valid = buildV3SectionFixture();
+      const { evidence } = valid;
+      const insert = db.prepare(
+        "INSERT INTO spatial_sections (world_id, dimension, cx, cz, sy, payload, observed_cells) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      );
+      insert.run("world-1", "overworld", 6, -13, -4, JSON.stringify(valid), 2);
+      const update = db.prepare("UPDATE spatial_sections SET payload = ? WHERE cx = 6");
+      const withColumns = (edit: (columns: Buffer) => void) => {
+        const columns = inflateRawSync(Buffer.from(evidence.columns, "base64"));
+        edit(columns);
+        return { evidence: { ...evidence, columns: deflateRawSync(columns).toString("base64") } };
+      };
+      const corruptDeflate = { evidence: { ...evidence, columns: "/w==" } };
+      const cases = [
+        { name: "corrupt deflate", patch: corruptDeflate, message: /inflate|deflate/i },
+        { name: "invalid evidence shape", patch: { evidence: [] }, message: /evidence/i },
+        { name: "invalid column length", patch: { evidence: { ...evidence, columns: deflateRawSync(Buffer.alloc(62)).toString("base64") } }, message: /column length/i },
+        { name: "oversized decompressed columns", patch: { evidence: { ...evidence, columns: deflateRawSync(Buffer.alloc(4096 * 63 + 1)).toString("base64") } }, message: /inflate/i },
+        { name: "out-of-range string index", patch: { evidence: { ...evidence, strings: ["seen", "confirmed_effect"] } }, message: /string index/i },
+        { name: "invalid observation source", patch: withColumns((columns) => columns.writeInt16LE(4, 10)), message: /\.s must be one of/i },
+        { name: "invalid complete flag", patch: withColumns((columns) => columns.writeUInt8(2, 4)), message: /stateComplete/i },
+        { name: "non-finite timestamp", patch: withColumns((columns) => columns.writeDoubleLE(Infinity, 30)), message: /\.at must be a finite number/i },
+        { name: "out-of-range cell", patch: withColumns((columns) => columns.writeUInt16LE(4096, 0)), message: /evidence index.*out of range/i },
+        { name: "duplicate cell", patch: withColumns((columns) => columns.writeUInt16LE(1334, 2)), message: /duplicate evidence index/i },
+        { name: "missing explored bitmap", patch: { explored: undefined }, message: /explored/i },
+        { name: "wrong risk bitmap length", patch: { risk: "AA==" }, message: /risk bitmap/i },
+        { name: "mismatched explored bitmap", patch: { explored: Buffer.alloc(512).toString("base64") }, message: /explored bitmap/i },
+        { name: "unknown version", patch: { v: 99 }, message: /version 99/i, unsupported: true },
+      ];
+      update.run(JSON.stringify({ ...valid, ...corruptDeflate }));
+      const summary = await readSessionVoxelSummary(dbPath, "spatial.sqlite");
+      assert.deepEqual(summary.scopes[0]?.suggestedCenter, { x: 8, y: 72, z: 8 });
+      for (const { name, patch, message, unsupported } of cases) {
+        update.run(JSON.stringify({ ...valid, ...patch }));
+        await assert.rejects(
+          () => readSessionVoxelRegion(dbPath, {
+            worldId: "world-1",
+            dimension: "overworld",
+            bounds: { minX: 96, maxX: 111, minY: -64, maxY: -49, minZ: -208, maxZ: -193 },
+          }),
+          { status: unsupported ? 422 : 500, code: unsupported ? "voxel_map_unsupported" : "read_failed", message },
+          name
+        );
+      }
+    } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("projects positive resource patch radii and preserves exact resource points", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-voxel-resource-patches-"));
+    const dbPath = join(dir, "spatial.sqlite");
+    const db = createSampleSpatialDb(dbPath);
+    try {
+      const insert = db.prepare(
+        "INSERT INTO fact_resources (world_id, dim, source_x, source_y, source_z, observed_at, revoked, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+      );
+      for (const radius of [6, 16]) {
+        insert.run("world-1", "overworld", 3, 64, 3, 1_700_000_002_000, 0, JSON.stringify({
+          id: `patch-${radius}`,
+          label: "iron_ore",
+          source: "scan",
+          hostData: { patchVersion: 1, mergeRadius: radius, count: 42 },
+        }));
+      }
+      const region = await readSessionVoxelRegion(dbPath, {
+        worldId: "world-1",
+        dimension: "overworld",
+        bounds: { minX: 0, maxX: 15, minY: 64, maxY: 79, minZ: 0, maxZ: 15 },
+      });
+      const resources = region.markers.filter((marker) => marker.type === "resource");
+      assert.equal(resources.length, 3);
+      for (const radius of [6, 16]) {
+        const patch = resources.find((marker) => marker.id === `patch-${radius}`);
+        assert.equal(patch?.locationKind, "area", `R=${radius}`);
+        assert.equal(patch?.radius, radius);
+        assert.deepEqual(patch?.data["hostData"], { patchVersion: 1, mergeRadius: radius, count: 42 });
+      }
+      const exact = resources.find((marker) => marker.id === "res-1");
+      assert.equal(exact?.locationKind, "exact");
+      assert.equal(exact?.radius, undefined);
+    } finally {
+      db.close();
       await rm(dir, { recursive: true, force: true });
     }
   });
