@@ -49,6 +49,7 @@ import {
   createFileWorkingContextPersistence,
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
+  resolveSuspendedStages,
 } from "@ludens/core/context-state";
 import type { ModelProvider } from "@ludens/core/providers";
 import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
@@ -1455,6 +1456,43 @@ describe("SessionService", () => {
       assert.deepEqual((await store.get(sessionId, parent.workspaceId))?.milestones, parent.milestones);
     });
   }
+
+  it("archives suspended stages on run finish after 90 online minutes", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    await seedProfile(fx);
+    const key = "session-1";
+    await fx.service.createSession(spec({ affect: { enabled: true } }));
+    const record = await fx.service.start(key);
+    const sessionId = record.coreSessionId;
+    assert.ok(sessionId);
+    const store = createWorkingContextStore({
+      persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", key, "workspace"),
+      }),
+      clock: () => fx.now.value,
+    });
+    const stage = await store.create({ sessionId, horizon: "stage", summary: "Survey the area" });
+    const suspended = await store.setLifecycle({
+      sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision,
+      operationId: "suspend-survey", lifecycle: "suspended",
+    });
+    const from = suspended.updatedAt;
+    const minute = 60_000;
+    await fx.states.save({
+      ...record,
+      offlineIntervals: [{ from: from + 10 * minute, to: from + 310 * minute }],
+      pausedIntervals: [{ from: from + 320 * minute, to: from + 620 * minute }],
+    });
+    fx.now.value = from + 689 * minute;
+    await fx.service.recordRunFinished(key);
+    assert.deepEqual((await resolveSuspendedStages(store, sessionId)).map(ws => ws.workspaceId), [stage.workspaceId]);
+
+    fx.now.value += minute;
+    await fx.service.recordRunFinished(key);
+    assert.deepEqual(await resolveSuspendedStages(store, sessionId), []);
+    assert.equal((await store.get(sessionId, stage.workspaceId))?.lifecycle, "closed");
+  });
 
   it("only counts a future wakeup as waiting during a tool-free run without active execution", async (t) => {
     const fx = await fixture({ modelFor: () => alternatingWorldStatusModel({ calls: 0 }) });

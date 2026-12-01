@@ -44,6 +44,7 @@
     "./skill-metrics": "./src/skill-metrics.ts",
     "./skills": "./src/skills.ts",
     "./stores": "./src/stores.ts",
+    "./suspended-stages": "./src/suspended-stages.ts",
     "./wakeups": "./src/wakeups.ts",
     "./llm-trace": "./src/llm-trace.ts"
   },
