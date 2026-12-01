@@ -2727,14 +2727,28 @@ export interface FacilityApronRoughnessOptions {
   readonly nonSupportingLabels?: ReadonlySet<string>;
 }
 
+export interface FacilityApronMaterialCell extends SpatialCellCoord {
+  readonly material?: string;
+}
+
+export interface FacilityApronPitPatch {
+  readonly bounds: SpatialBlueprintBounds;
+  readonly pitColumns: number;
+  readonly rimY: number;
+  readonly fillCellsEstimate: number;
+}
+
 export interface FacilityApronRoughnessSummary {
   readonly eligible: boolean;
   readonly apronWidth: number;
   readonly observedApronColumns: number;
   readonly pitCount: number;
   readonly pillarCount: number;
+  readonly floatingRemnantCount: number;
   readonly pitSampleCoords: readonly SpatialCellCoord[];
-  readonly pillarSampleCoords: readonly SpatialCellCoord[];
+  readonly pillarSampleCoords: readonly FacilityApronMaterialCell[];
+  readonly floatingSampleCoords: readonly FacilityApronMaterialCell[];
+  readonly priorityPatch?: FacilityApronPitPatch;
 }
 
 /** Summarizes observed surface geometry around a completed facility. */
@@ -2751,7 +2765,8 @@ export function summarizeFacilityApronTerrain(
   if (!isFacilityApronEligible(record)) {
     return {
       eligible: false, apronWidth, observedApronColumns: 0,
-      pitCount: 0, pillarCount: 0, pitSampleCoords: [], pillarSampleCoords: [],
+      pitCount: 0, pillarCount: 0, floatingRemnantCount: 0,
+      pitSampleCoords: [], pillarSampleCoords: [], floatingSampleCoords: [],
     };
   }
 
@@ -2767,6 +2782,7 @@ export function summarizeFacilityApronTerrain(
     (record.spaceId === undefined || other.spaceId === undefined || other.spaceId === record.spaceId)
   )];
   const occupancy = new Map<string, "solid" | "passable">();
+  const materials = new Map<string, string>();
   const columns = new Map<string, Pick<SpatialCellCoord, "x" | "z">>();
   for (const { x, y, z, status, actual, empty } of observations) {
     if (status !== "observed" || y < bandMinY - 1 || y > bandMaxY + 1 ||
@@ -2774,9 +2790,11 @@ export function summarizeFacilityApronTerrain(
     const key = cellKey(x, y, z);
     if (empty || actual === "empty" || (actual !== null && nonSupportingLabels?.has(actual))) {
       occupancy.set(key, "passable");
-    } else if (actual !== null) {
+    } else {
       occupancy.set(key, "solid");
     }
+    if (actual !== null && actual !== "empty") materials.set(key, actual);
+    else materials.delete(key);
     columns.set(columnKey(x, z), { x, z });
   }
 
@@ -2794,7 +2812,13 @@ export function summarizeFacilityApronTerrain(
     }
   }
 
+  const directions = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
+  const materialCell = (x: number, y: number, z: number): FacilityApronMaterialCell => {
+    const material = materials.get(cellKey(x, y, z));
+    return { x, y, z, ...(material === undefined ? {} : { material }) };
+  };
   const apron: Surface[] = [];
+  const floatingRemnants: FacilityApronMaterialCell[] = [];
   for (const [key, { x, z }] of columns) {
     if (surfaces.has(key)) continue;
     if (footprints.some(({ bounds }) =>
@@ -2807,10 +2831,30 @@ export function summarizeFacilityApronTerrain(
       }
       continue;
     }
+    const inApron = distance({ x, z }) <= apronWidth;
+    const floating = new Set<number>();
+    if (inApron) {
+      const scanMinY = Math.max(bandMinY, min.y - 2);
+      for (let y = bandMaxY; y >= scanMinY; y--) {
+        if (occupancy.get(cellKey(x, y, z)) !== "solid") continue;
+        const top = y;
+        while (y > scanMinY && occupancy.get(cellKey(x, y - 1, z)) === "solid") y--;
+        if (top - y >= 3 || occupancy.get(cellKey(x, top + 1, z)) === "solid" ||
+          occupancy.get(cellKey(x, y - 1, z)) !== "passable" ||
+          directions.filter(([dx, dz]) => occupancy.get(cellKey(x + dx, top, z + dz)) === "solid").length > 1
+        ) continue;
+        for (let lower = y - 2; lower >= bandMinY; lower--) {
+          if (occupancy.get(cellKey(x, lower, z)) !== "solid") continue;
+          floatingRemnants.push(materialCell(x, top, z));
+          for (let remnant = y; remnant <= top; remnant++) floating.add(remnant);
+          break;
+        }
+      }
+    }
     let surface: Surface | undefined;
     let hasSolid = false;
     for (let y = bandMaxY; y >= bandMinY; y--) {
-      if (occupancy.get(cellKey(x, y, z)) !== "solid") continue;
+      if (floating.has(y) || occupancy.get(cellKey(x, y, z)) !== "solid") continue;
       hasSolid = true;
       const above = occupancy.get(cellKey(x, y + 1, z));
       if (above === "passable" || (y === bandMaxY && above !== "solid")) {
@@ -2825,10 +2869,9 @@ export function summarizeFacilityApronTerrain(
     }
     if (surface === undefined) continue;
     surfaces.set(key, surface);
-    if (distance(surface) <= apronWidth) apron.push(surface);
+    if (inApron) apron.push(surface);
   }
 
-  const directions = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
   const neighbors = ({ x, z }: SpatialCellCoord) =>
     directions.map(([dx, dz]) => surfaces.get(columnKey(x + dx, z + dz)));
   const isRaisedEdge = (neighbor: Surface | undefined, y: number) =>
@@ -2861,21 +2904,89 @@ export function summarizeFacilityApronTerrain(
 
   const pillars = apron.filter((surface) => {
     const { x, y, z, kind } = surface;
-    if (kind !== "solid" || !occupancy.has(cellKey(x, y - 1, z))) return false;
+    if (kind !== "solid" || occupancy.get(cellKey(x, y - 1, z)) !== "solid") return false;
     const adjacent = neighbors(surface).filter((neighbor) => neighbor !== undefined);
     return adjacent.filter((neighbor) => y - neighbor.y >= 2).length >= 3 &&
       adjacent.every((neighbor) => neighbor.y <= y);
   });
   pits.sort((a, b) => distance(a) - distance(b) || a.y - b.y || a.x - b.x || a.z - b.z);
-  pillars.sort((a, b) => distance(a) - distance(b) || b.y - a.y || a.x - b.x || a.z - b.z);
+  const nearestTallest = (a: SpatialCellCoord, b: SpatialCellCoord) =>
+    distance(a) - distance(b) || b.y - a.y || a.x - b.x || a.z - b.z;
+  pillars.sort(nearestTallest);
+  floatingRemnants.sort(nearestTallest);
+
+  let priorityPatch: FacilityApronPitPatch | undefined;
+  const seed = pits[0];
+  if (seed !== undefined) {
+    const patchPits = [seed];
+    const pitByCol = new Map(pits.map((pit) => [columnKey(pit.x, pit.z), pit]));
+    pitByCol.delete(columnKey(seed.x, seed.z));
+    let minPitX = seed.x;
+    let maxPitX = seed.x;
+    let minPitZ = seed.z;
+    let maxPitZ = seed.z;
+    const addToPatch = (key: string, pit: Surface) => {
+      const nextMinX = Math.min(minPitX, pit.x);
+      const nextMaxX = Math.max(maxPitX, pit.x);
+      const nextMinZ = Math.min(minPitZ, pit.z);
+      const nextMaxZ = Math.max(maxPitZ, pit.z);
+      // A component can wrap around a corner. Its rectangular patch stays on one side of the facility.
+      if (nextMaxX - nextMinX + 1 > 8 || nextMaxZ - nextMinZ + 1 > 8 ||
+        (nextMaxX >= min.x && nextMinX <= max.x && nextMaxZ >= min.z && nextMinZ <= max.z)
+      ) return;
+      patchPits.push(pit);
+      pitByCol.delete(key);
+      minPitX = nextMinX;
+      maxPitX = nextMaxX;
+      minPitZ = nextMinZ;
+      maxPitZ = nextMaxZ;
+    };
+    for (let i = 0; i < patchPits.length; i++) {
+      const { x, z } = patchPits[i]!;
+      for (const [dx, dz] of directions) {
+        const key = columnKey(x + dx, z + dz);
+        const pit = pitByCol.get(key);
+        if (pit !== undefined) addToPatch(key, pit);
+      }
+    }
+    for (const [key, pit] of pitByCol) {
+      if (patchPits.length >= 4) break;
+      addToPatch(key, pit);
+    }
+    const rimYs = patchPits.flatMap((member) => neighbors(member)
+      .filter((neighbor): neighbor is Surface => isRaisedEdge(neighbor, member.y))
+      .map(({ y }) => y)).sort((a, b) => a - b);
+    const rimY = rimYs[Math.floor((rimYs.length - 1) / 2)] ?? min.y;
+    const minPitY = Math.max(bandMinY, Math.min(...patchPits.map(({ y }) => y)));
+    priorityPatch = {
+      bounds: {
+        min: {
+          x: minPitX > max.x ? minPitX : Math.max(minPitX - 1, min.x - apronWidth),
+          y: minPitY,
+          z: minPitZ > max.z ? minPitZ : Math.max(minPitZ - 1, min.z - apronWidth),
+        },
+        max: {
+          x: maxPitX < min.x ? maxPitX : Math.min(maxPitX + 1, max.x + apronWidth),
+          y: Math.max(rimY + 1, minPitY + 1),
+          z: maxPitZ < min.z ? maxPitZ : Math.min(maxPitZ + 1, max.z + apronWidth),
+        },
+      },
+      pitColumns: patchPits.length,
+      rimY,
+      fillCellsEstimate: patchPits.reduce((sum, { y }) => sum + Math.max(1, rimY - Math.max(y, bandMinY)), 0),
+    };
+  }
   return {
     eligible: true,
     apronWidth,
     observedApronColumns: apron.length,
     pitCount: pits.length,
     pillarCount: pillars.length,
+    floatingRemnantCount: floatingRemnants.length,
     pitSampleCoords: pits.slice(0, 6).map(({ x, y, z }) => ({ x, y: Math.max(y, bandMinY), z })),
-    pillarSampleCoords: pillars.slice(0, 6).map(({ x, y, z }) => ({ x, y, z })),
+    pillarSampleCoords: pillars.slice(0, 6).map(({ x, y, z }) => materialCell(x, y, z)),
+    floatingSampleCoords: floatingRemnants.slice(0, 6),
+    ...(priorityPatch === undefined ? {} : { priorityPatch }),
   };
 }
 

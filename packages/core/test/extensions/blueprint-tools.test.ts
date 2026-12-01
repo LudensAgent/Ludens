@@ -95,7 +95,8 @@ describe("summarizeFacilityApronTerrain", () => {
     const terrain = [
       observed(5, -8, 2, "support"), observed(5, -7, 2, "empty"),
       observed(5, 0, 2, "support"), observed(5, 1, 2, "empty"), observed(5, 6, 2, "support"),
-      observed(6, 2, 2, "support"), observed(6, 1, 2, "cover"), observed(6, 3, 2, "cover"),
+      observed(6, 2, 2, "support"), observed(6, 3, 2, "cover"),
+      { x: 6, y: 1, z: 2, status: "observed" as const, actual: null, empty: false },
       observed(7, 0, 2, "support"), observed(7, 1, 2, "empty"),
       observed(6, 0, 1, "support"), observed(6, 1, 1, "empty"),
       observed(6, 0, 3, "support"), observed(6, 1, 3, "empty"),
@@ -105,7 +106,7 @@ describe("summarizeFacilityApronTerrain", () => {
       spaceId: "space-a", cells: [{ x: 6, y: 2, z: 2, expect: "support" }],
     });
     for (const { name, others, pillars } of [
-      { name: "isolated pillar with passable cover", others: [], pillars: 1 },
+      { name: "pillar with redacted solid support and passable cover", others: [], pillars: 1 },
       { name: "planned footprint", others: [overlap], pillars: 0 },
       { name: "abandoned footprint", others: [{ ...overlap, status: "abandoned" as const }], pillars: 1 },
       { name: "different space", others: [{ ...overlap, spaceId: "space-b" }], pillars: 1 },
@@ -116,8 +117,54 @@ describe("summarizeFacilityApronTerrain", () => {
       assert.equal(summary.pitCount, 0, name);
       assert.equal(summary.observedApronColumns, pillars + 4, name);
       assert.equal(summary.pillarCount, pillars, name);
-      assert.deepEqual(summary.pillarSampleCoords, pillars ? [{ x: 6, y: 2, z: 2 }] : [], name);
+      assert.deepEqual(summary.pillarSampleCoords, pillars ? [{ x: 6, y: 2, z: 2, material: "support" }] : [], name);
     }
+  });
+
+  it("distinguishes short floating runs with observed ground from grounded pillars and roof eaves", () => {
+    const facility = { ...record, bounds: { ...record.bounds, max: { x: 4, y: 3, z: 4 } } };
+    const ground = [5, 6, 7].flatMap(x => [1, 2, 3].flatMap(z =>
+      [observed(x, 0, z, "surface"), observed(x, 1, z, "empty")]));
+    const center = (y: number, actual: string) => observed(6, y, 2, actual);
+    for (const [label, floor, overhead, expected] of [
+      ["two-cell floating run", ground, [center(2, "frame"), center(3, "cap"), center(4, "empty")],
+        [{ x: 6, y: 3, z: 2, material: "cap" }]],
+      ["band-top remnant with redacted material", ground,
+        [{ x: 6, y: 4, z: 2, status: "observed", actual: null, empty: false }, center(3, "empty")],
+        [{ x: 6, y: 4, z: 2 }]],
+      ["unknown gap", ground, [center(3, "cap"), center(4, "empty")], []],
+      ["unobserved ground", ground.filter(({ x, z }) => x !== 6 || z !== 2),
+        [center(1, "empty"), center(2, "frame"), center(3, "empty")], []],
+      ["wide eave", ground, [5, 6, 7].flatMap(x => [1, 2, 3].map(z => observed(x, 2, z, "cap"))), []],
+      ["four-cell run", ground, [center(1, "frame"), center(2, "frame"), center(3, "frame"), center(4, "cap")], []],
+      ["run continues above the band", ground, [center(4, "frame"), center(5, "cap"), center(3, "empty")], []],
+    ] as const) {
+      const summary = summarizeFacilityApronTerrain(facility, [], [...floor, ...overhead]);
+      assert.deepEqual(summary.floatingSampleCoords, expected, label);
+      assert.equal(summary.floatingRemnantCount, expected.length, label);
+      if (expected.length > 0) {
+        assert.equal(summary.pillarCount, 0, label);
+        assert.equal(summary.observedApronColumns, 9, label);
+      }
+    }
+  });
+
+  it("resolves a depression under a floating remnant at its observed ground height", () => {
+    const terrain = [5, 6, 7].flatMap(x => [1, 2, 3].flatMap(z => {
+      if (x === 6 && z === 2) return [
+        observed(x, -3, z, "surface"), observed(x, -2, z, "empty"),
+        observed(x, 1, z, "empty"), observed(x, 2, z, "frame"),
+      ];
+      const rimY = x === 7 || z === 3 ? 1 : 0;
+      return [observed(x, rimY, z, "surface"), observed(x, rimY + 1, z, "empty")];
+    }));
+    const summary = summarizeFacilityApronTerrain(record, [], terrain);
+    assert.deepEqual(summary.pitSampleCoords, [{ x: 6, y: -3, z: 2 }]);
+    assert.deepEqual(summary.floatingSampleCoords, [{ x: 6, y: 2, z: 2, material: "frame" }]);
+    assert.deepEqual(summary.priorityPatch, {
+      bounds: { min: { x: 6, y: -3, z: 1 }, max: { x: 7, y: 1, z: 3 } },
+      pitColumns: 1, rimY: 0, fillCellsEstimate: 3,
+    });
   });
 
   it("counts all columns of a broad deep pit and bounds its samples to the observed band", () => {
@@ -131,12 +178,52 @@ describe("summarizeFacilityApronTerrain", () => {
     const summary = summarizeFacilityApronTerrain(record, [], terrain);
     assert.equal(summary.observedApronColumns, 30);
     assert.equal(summary.pitCount, 16);
+    assert.deepEqual(summary.priorityPatch, {
+      bounds: { min: { x: 5, y: -5, z: -1 }, max: { x: 9, y: 1, z: 4 } },
+      pitColumns: 16, rimY: 0, fillCellsEstimate: 80,
+    });
     assert.deepEqual(summary.pitSampleCoords, [
       { x: 5, y: -5, z: 0 }, { x: 5, y: -5, z: 1 }, { x: 5, y: -5, z: 2 },
       { x: 5, y: -5, z: 3 }, { x: 6, y: -5, z: 0 }, { x: 6, y: -5, z: 1 },
     ]);
     const partial = terrain.filter(({ x, y, z }) => x !== 5 || y !== -4 || z !== 0);
     assert.equal(summarizeFacilityApronTerrain(record, [], partial).pitCount, 15);
+  });
+
+  it("keeps a 100-column depression in the count while bounding the nearest patch to 8 by 8 pit columns", () => {
+    const terrain = Array.from({ length: 12 }, (_, i) => i + 4).flatMap(x =>
+      Array.from({ length: 12 }, (_, i) => i - 1).flatMap(z => {
+        const y = x >= 5 && x <= 14 && z >= 0 && z <= 9 ? -3 : 1;
+        return [
+          { x, y, z, status: "observed" as const, actual: null, empty: false },
+          observed(x, y + 1, z, "empty"),
+        ];
+      }));
+    const summary = summarizeFacilityApronTerrain(record, [], terrain, { apronWidth: 12 });
+    assert.equal(summary.pitCount, 100);
+    assert.deepEqual(summary.priorityPatch, {
+      bounds: { min: { x: 5, y: -3, z: -1 }, max: { x: 13, y: 2, z: 8 } },
+      pitColumns: 64, rimY: 1, fillCellsEstimate: 256,
+    });
+  });
+
+  it("grows local patches without cutting across a facility corner", () => {
+    for (const [label, low, bounds, pitColumns, fillCellsEstimate] of [
+      ["connected pits wrap around a corner", ["-1,-1", "-1,0", "-1,1", "0,-1", "1,-1"],
+        { min: { x: -2, y: -3, z: -2 }, max: { x: 2, y: 1, z: -1 } }, 3, 9],
+      ["separate pits supplement the nearest component", ["5,0", "5,2", "6,4", "9,1", "9,3"],
+        { min: { x: 5, y: -3, z: -1 }, max: { x: 10, y: 1, z: 5 } }, 4, 12],
+    ] as const) {
+      const depressions = new Set<string>(low);
+      const terrain = Array.from({ length: 13 }, (_, i) => i - 2).flatMap(x =>
+        Array.from({ length: 8 }, (_, i) => i - 2).flatMap(z => {
+          const y = depressions.has(`${x},${z}`) ? -3 : 0;
+          return [observed(x, y, z, "surface"), observed(x, y + 1, z, "empty")];
+        }));
+      const summary = summarizeFacilityApronTerrain(record, [], terrain);
+      assert.equal(summary.pitCount, 5, label);
+      assert.deepEqual(summary.priorityPatch, { bounds, pitColumns, rimY: 0, fillCellsEstimate }, label);
+    }
   });
 
   it("filters by completion, footprint, and solid scale and validates collar width", () => {
@@ -147,7 +234,8 @@ describe("summarizeFacilityApronTerrain", () => {
     ]) {
       assert.deepEqual(summarizeFacilityApronTerrain(candidate, [], [], { apronWidth: 1 }), {
         eligible: false, apronWidth: 1, observedApronColumns: 0,
-        pitCount: 0, pillarCount: 0, pitSampleCoords: [], pillarSampleCoords: [],
+        pitCount: 0, pillarCount: 0, floatingRemnantCount: 0,
+        pitSampleCoords: [], pillarSampleCoords: [], floatingSampleCoords: [],
       });
     }
     for (const apronWidth of [0, 1.5, 13]) {

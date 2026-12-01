@@ -2214,6 +2214,7 @@ describe("createCognitionLayer", () => {
     let spaceId: string | undefined;
     let switchOnRead = false;
     let pillars = 1;
+    let floating = 0;
     await withCognition(async (layer) => {
       const plan = layer.tools.find(({ name }) => name === "blueprint__plan")!;
       const analyze = layer.tools.find(({ name }) => name === "cognitive__analyze")!;
@@ -2247,11 +2248,13 @@ describe("createCognitionLayer", () => {
       ]);
       assert.deepEqual(layer.readFacilityApronReports(), [], "one pillar cannot activate a report");
 
-      pillars = 2;
+      floating = 1;
       await patrol();
       assert.partialDeepStrictEqual(layer.readFacilityApronReports(), [{
-        blueprintId: "facility", spaceId: "space-a", pitCount: 0, pillarCount: 2, detectedAt: 1_000,
-        pillarSampleCoords: [{ x: 5, y: 2, z: 1 }, { x: 5, y: 2, z: 3 }],
+        blueprintId: "facility", spaceId: "space-a", pitCount: 0, pillarCount: 1, floatingRemnantCount: 1,
+        detectedAt: 1_000,
+        pillarSampleCoords: [{ x: 5, y: 2, z: 1, material: "panel" }],
+        floatingSampleCoords: [{ x: 5, y: 2, z: 3, material: "frame" }],
       }]);
       for (const [label, filter, count] of [
         ["edge of range", { spaceId, actorPosition: { x: 24, y: -8, z: 4 } }, 1],
@@ -2264,6 +2267,7 @@ describe("createCognitionLayer", () => {
       const survey = await readEnvironment();
       assert.equal(survey.status, "completed", survey.content);
       assert.match(survey.content, /facility\.improvement\.suggested/);
+      assert.match(survey.content, /1 floating remnant/);
       assert.doesNotMatch(survey.content, /facility\.operational\.degraded|facility\.maintenance\.repair-required/);
       spaceId = "space-b";
       await patrol();
@@ -2271,14 +2275,19 @@ describe("createCognitionLayer", () => {
       assert.equal(layer.readFacilityApronReports().length, 1);
 
       spaceId = "space-a";
-      pillars = 1;
-      await patrol();
-      assert.equal(layer.readFacilityApronReports()[0]?.pillarCount, 1);
-      pillars = 0;
-      await patrol();
-      assert.deepEqual(layer.readFacilityApronReports(), []);
-      pillars = 2;
-      await patrol();
+      for (const [label, pillarCount, floatingCount, active] of [
+        ["one floating remnant retains the report", 0, 1, true],
+        ["no remnants clears the report", 0, 0, false],
+        ["one floating remnant cannot activate a report", 0, 1, false],
+        ["two floating remnants activate the report", 0, 2, true],
+      ] as const) {
+        pillars = pillarCount;
+        floating = floatingCount;
+        await patrol();
+        const report = layer.readFacilityApronReports()[0];
+        assert.equal(report !== undefined, active, label);
+        if (active) assert.equal(report?.floatingRemnantCount, floatingCount, label);
+      }
       await callPlan({ operation: "abandon", blueprintId: "facility", reason: "retired" });
       assert.deepEqual(layer.readFacilityApronReports(), []);
     }, {
@@ -2294,8 +2303,10 @@ describe("createCognitionLayer", () => {
       async observeSpatialRegion(bounds) {
         reads.push(bounds);
         if (bounds.min.x > 0) return [];
-        const terrain = [1, 3].flatMap((z, i) => i >= pillars ? [] : [
-          observed(5, 1, z, "empty"), observed(5, 2, z, "panel"),
+        const terrain = [1, 3].flatMap((z, i) => i >= pillars + floating ? [] : [
+          observed(5, 0, z, "panel"),
+          observed(5, 1, z, i < pillars ? "panel" : "empty"),
+          observed(5, 2, z, i < pillars ? "panel" : "frame"),
           observed(6, 0, z, "panel"), observed(6, 1, z, "empty"),
           ...[z - 1, z + 1].flatMap((side) => [observed(5, 0, side, "panel"), observed(5, 1, side, "empty")]),
         ]);
@@ -2338,7 +2349,17 @@ describe("createCognitionLayer", () => {
         if (apronBounds === undefined) {
           assert.deepEqual(layer.readFacilityApronReports(), [], name);
         } else {
-          assert.equal(layer.readFacilityApronReports()[0]?.pitCount, 4, name);
+          assert.partialDeepStrictEqual(layer.readFacilityApronReports()[0], {
+            pitCount: 4,
+            priorityPatch: {
+              bounds: { min: { x: 5, y: -3, z: 0 }, max: { x: 7, y: 1, z: 3 } },
+              pitColumns: 4, rimY: 0, fillCellsEstimate: 12,
+            },
+          }, name);
+          const analyze = layer.tools.find(({ name }) => name === "cognitive__analyze")!;
+          const survey = await analyze.handler({ operation: "context", moduleIds: ["environment"] }, TOOL_CONTEXT);
+          assert.equal(survey.status, "completed", survey.content);
+          assert.match(survey.content, /nearest patch siteBounds=\(5,-3,0\)\.\.\(7,1,3\), rim y=0/);
           damaged = true;
           reads.length = 0;
           const alerts = await layer.patrolCompletedBlueprints({ force: true });

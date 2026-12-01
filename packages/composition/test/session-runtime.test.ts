@@ -1991,7 +1991,7 @@ describe("createSessionRuntime", () => {
     });
   });
 
-  it("shows apron terrain only near a fresh same-space actor observation without creating work", async () => {
+  it("shows nearby apron terrain and surfaces it in focus at stage gaps and after failures without creating work", async () => {
     await withRuntime(async (input) => {
       let now = 10_000;
       let dimension = "room-a";
@@ -2022,6 +2022,9 @@ describe("createSessionRuntime", () => {
             return [observed(x, floor, z, floor), observed(x, floor + 1, z, floor)];
           }),
         ),
+        { x: 8, y: 1, z: 1, status: "observed", actual: "panel", empty: false },
+        { x: 8, y: 2, z: 1, status: "observed", actual: "cap", empty: false },
+        { x: 8, y: 2, z: 3, status: "observed", actual: "frame", empty: false },
       ];
       const blueprints = createDirectorySpatialBlueprintStore(
         join(input.stores.dataDir, "profiles", input.profileId, "cognitive", input.partition, "blueprints")
@@ -2034,9 +2037,22 @@ describe("createSessionRuntime", () => {
         persistence: createInMemoryWorkingContextPersistence(), clock: () => now,
       });
       const agendaStore = createAgendaStore({ clock: () => now });
+      const executionEvents = new Set<(event: SkillExecutionLifecycleEvent) => void>();
+      const l4: typeof input.stores.l4 = {
+        ...input.stores.l4,
+        subscribe(listener) {
+          executionEvents.add(listener);
+          const unsubscribe = input.stores.l4.subscribe(listener);
+          return () => {
+            executionEvents.delete(listener);
+            unsubscribe();
+          };
+        },
+      };
       let context = "";
       const handle = await createSessionRuntime({
         ...input,
+        stores: { ...input.stores, l4 },
         host,
         leaseManager: createLeaseManager(host),
         clock: () => now,
@@ -2064,12 +2080,6 @@ describe("createSessionRuntime", () => {
         }
       });
       try {
-        await workspaceStore.create({
-          sessionId: handle.sessionId, goal: "Survey the route", horizon: "stage",
-          checklist: ["Record the route"],
-        });
-        const workspace = await workspaceStore.getActive(handle.sessionId);
-        assert.ok(workspace);
         const ingest = async (property: string, value: string | { x: number; y: number; z: number }) => {
           now += 100;
           const address = { worldId: WORLD.worldId, generation: WORLD.generation };
@@ -2100,8 +2110,37 @@ describe("createSessionRuntime", () => {
         const deadline = AbortSignal.timeout(2_000);
         while (!signal.test(await read()) && !deadline.aborted) await delay(10);
         assert.match(context, signal, "nearby actor with a fresh position");
-        assert.match(context, /facility "Hall".*4 pit columns.*\(5,-3,1\)/);
-        assert.match(context, /reference facts only.*remain optional/);
+        assert.match(context, /facility "Hall".*4 pit cols \(nearest patch siteBounds=\(5,-3,0\)\.\.\(7,1,3\), rim y=0, 4 cols \/ ~12 backfill cells\)/);
+        assert.match(context, /1 1x1 pillar col at e.g. cap@\(8,2,1\), 1 floating remnant at e.g. frame@\(8,2,3\)/);
+        assert.match(context, /Optional if you choose to address it: blueprint__design/);
+        assert.doesNotMatch(context, /not a mandatory task/);
+        const focusFact = /\[state:summary\][^\n]*\n(?:[^\n]+\n)*?Facility perimeter terrain fact:/;
+        assert.match(context, focusFact, "between stages");
+        const perimeterLine = context.split("\n").find((line) => line.startsWith("Facility perimeter terrain fact:"));
+        assert.ok(perimeterLine && perimeterLine.length <= 300);
+        assert.match(perimeterLine, /facility.*siteBounds=\(5,-3,0\)\.\.\(7,1,3\).*rim y=0.*~12 backfill cells/);
+        assert.match(perimeterLine, /cap@\(8,2,1\).*frame@\(8,2,3\).*remain optional\.$/);
+        assert.deepEqual(await workspaceStore.list(handle.sessionId), []);
+        assert.deepEqual(await agendaStore.list(), []);
+
+        await workspaceStore.create({
+          sessionId: handle.sessionId, goal: "Survey the route", horizon: "stage",
+          checklist: ["Record the route"],
+        });
+        const workspace = await workspaceStore.getActive(handle.sessionId);
+        assert.ok(workspace);
+        assert.doesNotMatch(await read(), focusFact, "ordinary stage progress");
+        for (const listener of executionEvents) listener({
+          eventId: "apron-failure", executionId: "survey-failure", revision: 1, occurredAt: now,
+          type: "important_event", status: "failed", summary: "Route survey stopped.", resultRefs: [],
+        });
+        assert.match(await read(), focusFact, "recent execution failure");
+        await ingest("position", "(25, 0, 0)");
+        assert.doesNotMatch(await read(), focusFact, "recent failure with no nearby facility");
+        await ingest("position", "(5, 0, 2)");
+        now += 90_001;
+        assert.doesNotMatch(await read(), focusFact, "execution failure expired");
+        assert.match(context, signal, "the actor position is still fresh");
 
         for (const [label, position] of [
           ["horizontal range", "(25, 0, 0)"],
@@ -4334,6 +4373,8 @@ describe("createSessionRuntime", () => {
             maxModelCalls: 8,
             context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
           },
+          // The scripted retry runs can enter deliberate mode after repeated failures.
+          deliberate: { ...input.profiles.deliberate, maxModelCalls: 8 },
         },
         shortActionWaitMs: 500,
         stores: {
