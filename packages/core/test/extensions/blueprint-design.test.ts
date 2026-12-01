@@ -897,7 +897,7 @@ test("blueprint__design invokes isolated subagent with domainPrompt, repairs dom
   assert.match(terrain, /Clearable cover \/ non-supporting cells: .*leaves/);
   assert.match(terrain, /Observed perimeter apron .*\(20,67,0:rock\)/);
   assert.match(terrain, /z=20: \?(?: \?){18}$/m);
-  assert.match(requests[0]!.messages[1]!.content ?? "", /Actor position: \(0.5,71.0,1.0\)/);
+  assert.match(terrain, /Actor position: \(0.5,71.0,1.0\) \(standing surface block y=70\)/);
   assert.match(requests[1]!.messages.at(-1)!.content ?? "", /missing_water/);
   assert.equal(changedCalls, 1);
 
@@ -916,6 +916,80 @@ test("blueprint__design invokes isolated subagent with domainPrompt, repairs dom
   const reparsed = parseSpatialBlueprintRecord(saved);
   assert.equal(reparsed.status, "planned");
   assert.equal(reparsed.route?.phases.length, 2);
+});
+
+test("design can use observed footing within four cells below the site's horizontal footprint", async () => {
+  for (const [label, max, expectExpansion] of [
+    ["room to expand", { x: 1, y: 8, z: 1 }, true],
+    ["volume limit", { x: 127, y: 8, z: 127 }, false],
+  ] as const) {
+    const siteBounds = { min: { x: 0, y: 7, z: 0 }, max };
+    const expectedBounds = { min: { x: 0, y: expectExpansion ? 3 : 7, z: 0 }, max };
+    const footing = { x: 0, y: 3, z: 0, expect: "footing" };
+    const observed = { ...footing, actual: "soil", status: "observed", empty: false };
+    const { provider, requests } = fakeModel([JSON.stringify({
+      title: "Footing",
+      cells: [[0, expectExpansion ? 3 : 7, 0, "footing", "base"]],
+      route: { phases: [{ phaseId: "base", title: "Place footing" }] },
+    })]);
+    const { tool, completed } = makeDesigner({
+      store: createInMemorySpatialBlueprintStore(), model: provider, modelName: "test",
+      readObservedRegion: async () => [
+        observed,
+        { ...observed, x: -1, y: 4 },
+        { ...observed, y: 2 },
+        { ...observed, y: 5, status: "stale" },
+      ],
+      domainSpec: {
+        domainId: "test.geometry", representation: "voxel-3d", designPrompt: "Footing needs a site.",
+        validateDesign: ({ siteBounds: validatedBounds }) => {
+          assert.deepEqual(validatedBounds, expectedBounds, label);
+          return [];
+        },
+      },
+    });
+    await startDesign(tool, { ...panelRequest, siteBounds });
+    const { job, blueprint } = await completed;
+    assert.equal(job.status, "completed", `${label}: ${job.errorMessage}`);
+    assert.equal(requests.length, 1, label);
+    assert.match(requests[0]!.messages[1]!.content ?? "",
+      expectExpansion ? /Site bounds: min=\(0,3,0\) max=\(1,8,1\)/ : /Site bounds: min=\(0,7,0\) max=\(127,8,127\)/,
+      label);
+    assert.deepEqual(blueprint?.cells, [{ ...footing, y: expectExpansion ? 3 : 7 }], label);
+  }
+});
+
+test("design prunes overwritten phases and normalizes optional text in one attempt", async () => {
+  const store = createInMemorySpatialBlueprintStore();
+  const { provider, requests } = fakeModel([JSON.stringify({
+    title: "Panel and fixture",
+    note: `  ${"n".repeat(502)}  `,
+    regions: [
+      { min: [0, 0, 0], max: [1, 0, 0], expect: "soil", phaseId: " grading " },
+      { min: [0, 0, 0], max: [0, 0, 0], expect: "panel", phaseId: "assembly" },
+    ],
+    cells: [[1, 0, 0, "fixture", "finish"]],
+    route: { phases: [
+      { phaseId: "grading", title: "Grade the site" },
+      { phaseId: "assembly", title: "Place panel", goal: "  ", dependsOn: ["grading"] },
+      { phaseId: "finish", title: "Place fixture", goal: ` ${"g".repeat(301)} `,
+        note: ` ${"p".repeat(501)} `, dependsOn: [" grading ", "assembly"] },
+    ] },
+  })]);
+  const { tool, completed } = makeDesigner({ store, model: provider, modelName: "test" });
+  await startDesign(tool, {
+    ...panelRequest, siteBounds: { ...panelRequest.siteBounds, max: { x: 1, y: 0, z: 0 } },
+  });
+  const { job, blueprint } = await completed;
+  assert.equal(job.status, "completed", job.errorMessage);
+  assert.equal(requests.length, 1);
+  const saved = parseSpatialBlueprintRecord(blueprint);
+  assert.equal(saved.note, "n".repeat(500));
+  assert.deepEqual(saved.route?.phases, [
+    { phaseId: "assembly", title: "Place panel", cells: [{ x: 0, y: 0, z: 0 }] },
+    { phaseId: "finish", title: "Place fixture", goal: "g".repeat(300), note: "p".repeat(500),
+      dependsOn: ["assembly"], cells: [{ x: 1, y: 0, z: 0 }] },
+  ]);
 });
 
 test("failed repairs report the last validation error and leave the blueprint store untouched", async () => {
@@ -940,6 +1014,12 @@ test("failed repairs report the last validation error and leave the blueprint st
     ["empty layout", { cells: [] }, /at least one cell/],
     ["missing route", { route: undefined }, /route.phases .* required/],
     ["unassigned phase", { route: { phases: [{ phaseId: "unused", title: "Unused" }] } }, /0 assigned cells/],
+    ["unreferenced phase alongside assigned phase", {
+      route: { phases: [...route.phases, { phaseId: "unused", title: "Unused" }] },
+    }, /0 assigned cells/],
+    ["all assigned phases overwritten", {
+      regions: [region], cells: [[0, 0, 0, "fixture"]],
+    }, /0 assigned cells/],
   ] as const) {
     const store = createInMemorySpatialBlueprintStore();
     const { provider, requests } = fakeModel(["{}", JSON.stringify({ ...valid, ...invalid })]);

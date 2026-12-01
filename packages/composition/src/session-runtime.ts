@@ -2510,7 +2510,7 @@ export async function createSessionRuntime(
       version: "1.0.0",
       title: "Spatial blueprint planning",
       description:
-        "Design 3D pads, terraces, irrigated plots, enclosures, paths, structures and frames. blueprint__design runs in the background without blocking ongoing actions and notifies you automatically on completion. Include a 1–2 cell margin and pit depth in siteBounds for grading near foundations or doorways. blueprint__plan defines layouts, reconciles observations, and tracks resumable construction.",
+        "Design 3D pads, terraces, irrigated plots, enclosures, paths, structures and frames. blueprint__design runs in the background without blocking ongoing actions and notifies you automatically on completion. Include a 1–2 cell margin and pit depth in siteBounds for grading near foundations or doorways. blueprint__plan slices reachable steps, reconciles observations, and tracks resumable construction and repairs.",
       tags: [
         "blueprint",
         "design",
@@ -2528,14 +2528,13 @@ export async function createSessionRuntime(
       ],
       toolNames: ["blueprint__design", "blueprint__plan"],
       quickGuide:
-        "blueprint__design delegates layout planning for shelters, buildings, irrigated or terraced plots, enclosures, or site clearing/leveling. " +
+        "blueprint__design delegates layout planning for shelters, buildings, irrigated or terraced plots, enclosures, portals, frames, or site clearing/leveling. " +
         "The architect runs in the background without blocking ongoing actions and notifies you automatically on completion. It uses observed site terrain and game rules to validate and save a multi-material 3D blueprint (up to 16,384 cells, optional properties) and ordered resumable route.phases. " +
         "Include a 1–2 cell margin and the observed pit depth in siteBounds to level mounds, clear obstructions or backfill depressions around foundations and doorways. " +
         "status/list_jobs inspect prior or interrupted jobs. " +
         'blueprint__plan(operation:"next_batch") slices reachable work (default 8, max 16) with visible {support, face} given actorEyePosition, needsVantageSample, and materialProgress. ' +
         'If you place temporary step-up supports or pillars for upper layers, remove them all in a final cleanup pass. Re-observe their cells and verify blueprint__plan(operation:"reconcile") reports counts.misplaced = 0 (misplacedCells: 0 in saved progress) before finishing. ' +
-        "get_phase inspects phases, reconcile/pause/resume track progress across interruptions, and abandon/delete drop a plan. " +
-        "define calculates ordered local placements for a small frame or patch (<=128 cells, single-material hollow_frame/box or explicit cells, no subagent).",
+        'get_phase inspects phases, reconcile/pause/resume/complete track progress and verification across interruptions, and abandon/delete drop a plan.',
       documents: [],
     },
     documents: [],

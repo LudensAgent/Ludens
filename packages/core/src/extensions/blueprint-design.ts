@@ -477,6 +477,7 @@ export interface BlueprintDesignDomainSpec {
     readonly cells: readonly SpatialBlueprintCell[];
     readonly phases?: readonly SpatialConstructionPhase[];
     readonly observedCells?: readonly SpatialBlueprintObservedCell[];
+    readonly siteBounds?: SpatialBlueprintBounds;
   }) => readonly BlueprintDesignValidationIssue[];
   /**
    * Optional adapter-supplied blueprint serialization codec (for example,
@@ -540,6 +541,25 @@ function readString(value: unknown, label: string, maxLength: number): string {
     throw new DesignInputError(`${label} must be 1..${maxLength} characters`);
   }
   return trimmed;
+}
+
+function normalizeOptionalText(value: unknown, label: string, maxLength: number): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw new DesignInputError(`${label} must be a non-empty string`);
+  }
+  return value.trim().slice(0, maxLength).trimEnd() || undefined;
+}
+
+function normalizeOptionalStringList(value: unknown, label: string, maxLength: number, maxItems = 24): unknown {
+  if (!Array.isArray(value)) return value;
+  const out = value
+    .flatMap((item, index) => {
+      const normalized = normalizeOptionalText(item, `${label}[${index}]`, maxLength);
+      return normalized === undefined ? [] : [normalized];
+    })
+    .slice(0, maxItems);
+  return out.length === 0 ? undefined : out;
 }
 
 function readIntCoord(value: unknown, label: string): SpatialCellCoord {
@@ -755,10 +775,7 @@ function parseSubagentDesignOutput(
     throw new Error("design JSON root must be an object");
   }
   const title = readString(parsed.title, "title", 160);
-  const note =
-    parsed.note === undefined
-      ? undefined
-      : readString(parsed.note, "note", 500);
+  const note = normalizeOptionalText(parsed.note, "note", 500);
 
   // Build cell map from optional compact `regions[]` (earlier entries can be
   // overridden by later `regions[]` or `cells[]`), tracking optional `phaseId`
@@ -767,6 +784,7 @@ function parseSubagentDesignOutput(
     string,
     { readonly cell: SpatialBlueprintCell; readonly phaseId?: string }
   >();
+  const referencedPhaseIds = new Set<string>();
 
   if (parsed.regions !== undefined) {
     if (!Array.isArray(parsed.regions) || parsed.regions.length > MAX_DESIGN_REGIONS) {
@@ -796,6 +814,7 @@ function parseSubagentDesignOutput(
         reg.phaseId === undefined
           ? undefined
           : readString(reg.phaseId, `regions[${r}].phaseId`, 64);
+      if (phaseId !== undefined) referencedPhaseIds.add(phaseId);
       const properties =
         isRecord(reg.properties) && Object.keys(reg.properties).length > 0
           ? (reg.properties as Readonly<Record<string, string | number | boolean>>)
@@ -877,6 +896,7 @@ function parseSubagentDesignOutput(
         throw new Error(`cells[${i}] duplicates coordinate (${k})`);
       }
       explicitSeen.add(k);
+      if (phaseId !== undefined) referencedPhaseIds.add(phaseId);
       cellMap.set(k, {
         cell: {
           x: coord.x,
@@ -918,34 +938,55 @@ function parseSubagentDesignOutput(
 
   // Hydrate phase.cells automatically from tagged regions/cells when a phase
   // omits explicit `cells[]` (eliminating duplicate coordinate serialization).
-  const normalizedPhases = parsed.route.phases.map((rawPhase, idx) => {
-    if (!isRecord(rawPhase)) return rawPhase;
+  const overwrittenPhases = new Set<string>();
+  let hasAssignedPhase = false;
+  const normalizedPhases = parsed.route.phases.flatMap((rawPhase: unknown, idx: number) => {
+    if (!isRecord(rawPhase)) return [rawPhase];
     const pid = typeof rawPhase.phaseId === "string" ? rawPhase.phaseId.trim() : "";
     const derivedCells = taggedByPhase.get(pid);
     const hasExplicitCells =
       Array.isArray(rawPhase.cells) && rawPhase.cells.length > 0;
-    if (!hasExplicitCells && (derivedCells === undefined || derivedCells.length === 0)) {
+    if (!hasExplicitCells && derivedCells === undefined) {
+      if (referencedPhaseIds.has(pid)) {
+        overwrittenPhases.add(pid);
+        return [];
+      }
       throw new Error(
-        `route.phases[${idx}] ("${pid}") has 0 assigned cells (earlier regions tagged with "${pid}" may have been completely overwritten by later regions[]/cells[]); remove the unused phase or assign distinct cells to it`
+        `route.phases[${idx}] ("${pid}") has 0 assigned cells; remove the unused phase or assign distinct cells to it`
       );
     }
+    hasAssignedPhase = true;
     const normalizedVantage =
       rawPhase.suggestedVantage === undefined
         ? undefined
         : readFlexCoord(rawPhase.suggestedVantage, `phase(${pid}).suggestedVantage`);
-    return {
+    return [{
       ...rawPhase,
+      goal: normalizeOptionalText(rawPhase.goal, `route.phases[${idx}].goal`, 300),
+      note: normalizeOptionalText(rawPhase.note, `route.phases[${idx}].note`, 500),
       ...(normalizedVantage === undefined
         ? {}
         : { suggestedVantage: normalizedVantage }),
-      ...(!hasExplicitCells && derivedCells !== undefined && derivedCells.length > 0
-        ? { cells: derivedCells }
-        : {}),
-    };
+      cells: hasExplicitCells ? rawPhase.cells : derivedCells,
+    }];
   });
+  if (!hasAssignedPhase && overwrittenPhases.size > 0) {
+    throw new Error("route.phases has 0 assigned cells after later regions[]/cells[] overwrote all tagged coordinates");
+  }
+  const phases = overwrittenPhases.size === 0 ? normalizedPhases : normalizedPhases.map((phase: unknown) =>
+    isRecord(phase) && Array.isArray(phase.dependsOn)
+      ? { ...phase, dependsOn: phase.dependsOn.filter((dep: unknown) =>
+          typeof dep !== "string" || !overwrittenPhases.has(dep.trim())) }
+      : phase
+  );
 
   const parsedRoute = parseSpatialConstructionRoute(
-    { ...parsed.route, phases: normalizedPhases },
+    {
+      ...parsed.route,
+      phases,
+      prerequisites: normalizeOptionalStringList(parsed.route.prerequisites, "route.prerequisites", 200),
+      warnings: normalizeOptionalStringList(parsed.route.warnings, "route.warnings", 300),
+    },
     validKeys
   );
   return {
@@ -1560,6 +1601,18 @@ export function createBlueprintDesignSubagent(
         readObservedRegion !== undefined
           ? await readUntilAborted(signal, () => readObservedRegion(siteBounds, signal))
           : [];
+      const { min, max } = siteBounds;
+      let footingY = min.y;
+      for (const { x, y, z, status } of observedCells) {
+        if (status === "observed" && x >= min.x && x <= max.x && z >= min.z && z <= max.z &&
+            y >= min.y - 4 && y < footingY) {
+          footingY = y;
+        }
+      }
+      const expandedVolume = (max.x - min.x + 1) * (max.y - footingY + 1) * (max.z - min.z + 1);
+      const effectiveSiteBounds = footingY < min.y && expandedVolume <= MAX_DESIGN_SITE_VOLUME
+        ? { min: { ...min, y: footingY }, max }
+        : siteBounds;
       const siteSummary = summarizeObservedSiteForDesign(
         siteBounds,
         observedCells,
@@ -1569,11 +1622,11 @@ export function createBlueprintDesignSubagent(
       const briefLines: string[] = [
         `Blueprint ID: ${blueprintId}`,
         `Design intent: ${intent}`,
-        `Site bounds: min=(${siteBounds.min.x},${siteBounds.min.y},${siteBounds.min.z}) max=(${siteBounds.max.x},${siteBounds.max.y},${siteBounds.max.z})`,
+        `Site bounds: min=(${min.x},${effectiveSiteBounds.min.y},${min.z}) max=(${max.x},${max.y},${max.z})`,
         ...(actorPosition === undefined
           ? []
           : [
-              `Actor position: (${actorPosition.x.toFixed(1)},${actorPosition.y.toFixed(1)},${actorPosition.z.toFixed(1)})`,
+              `Actor position: (${actorPosition.x.toFixed(1)},${actorPosition.y.toFixed(1)},${actorPosition.z.toFixed(1)}) (standing surface block y=${Math.floor(actorPosition.y - 1e-4)})`,
             ]),
         ...(availableMaterials === undefined || availableMaterials.length === 0
           ? []
@@ -1690,7 +1743,7 @@ export function createBlueprintDesignSubagent(
         }
         let candidate: ParsedSubagentDesign;
         try {
-          candidate = parseSubagentDesignOutput(rawOutput, siteBounds);
+          candidate = parseSubagentDesignOutput(rawOutput, effectiveSiteBounds);
         } catch (parseError) {
           const msg = errorMessage(parseError);
           lastErrors = [`schema_error: ${msg}`];
@@ -1708,6 +1761,7 @@ export function createBlueprintDesignSubagent(
             cells: candidate.cells,
             phases: candidate.route.phases,
             observedCells,
+            siteBounds: effectiveSiteBounds,
           }) ?? [];
         const blockingErrors = domainIssues.filter(
           (issue) => issue.severity === "error"

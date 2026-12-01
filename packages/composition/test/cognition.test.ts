@@ -2298,15 +2298,38 @@ describe("createCognitionLayer", () => {
   });
 
   it("forwards the blueprint design domain's non-supporting labels to the planning tool", async () => {
+    const events = new EventEmitter();
     await withCognition(async (layer) => {
       const plan = layer.tools.find((tool) => tool.name === "blueprint__plan");
+      const design = layer.tools.find((tool) => tool.name === "blueprint__design");
       assert.ok(plan);
+      assert.ok(design);
       const blueprintId = "domain-panel";
-      const defined = await plan.handler({
-        operation: "define", blueprintId, title: "Panel", observed: [],
-        cells: [{ x: 0, y: 1, z: 0, expect: "panel" }],
+      const properties = plan.parameters.properties as Record<string, { enum?: string[] }>;
+      assert.ok(properties.operation?.enum?.includes("next_batch"));
+      assert.ok(!properties.operation?.enum?.includes("define"));
+      assert.ok(plan.validateArguments);
+      for (const field of ["title", "note", "shape", "cells", "route"]) {
+        assert.ok(!(field in properties), field);
+        assert.ok(plan.validateArguments({ operation: "list", [field]: "" }, plan).length, field);
+      }
+      assert.doesNotMatch(plan.description, /define/);
+      assert.ok(plan.validateArguments({ operation: "define", blueprintId }, plan).length);
+      const disabled = await plan.handler({
+        operation: "define", blueprintId, title: "Panel", cells: [{ x: 0, y: 1, z: 0, expect: "panel" }],
+      }, TOOL_CONTEXT);
+      assert.partialDeepStrictEqual(disabled, {
+        status: "failed", metadata: { errorCode: "manual_define_disabled" },
+      });
+
+      const completed = once(events, "completed", { signal: AbortSignal.timeout(5_000) });
+      const defined = await design.handler({
+        blueprintId, intent: "Design a panel",
+        siteBounds: { min: { x: 0, y: 1, z: 0 }, max: { x: 0, y: 1, z: 0 } },
       }, TOOL_CONTEXT);
       assert.equal(defined.status, "completed", defined.content);
+      const [job] = await completed;
+      assert.equal(job.status, "completed", job.errorMessage);
       for (const [actual, expected] of [["cover", 0], ["footing", 1]] as const) {
         const result = await plan.handler({
           operation: "next_batch", blueprintId, observed: [
@@ -2321,6 +2344,7 @@ describe("createCognitionLayer", () => {
     }, {
       blueprintDesigner: {
         modelName: "architect",
+        onJobCompleted: (job, blueprint) => events.emit("completed", job, blueprint),
         domainSpec: {
           domainId: "test.geometry",
           representation: "voxel-3d",
@@ -2329,7 +2353,17 @@ describe("createCognitionLayer", () => {
         },
         model: {
           id: "test-architect",
-          async generate() { throw new Error("Planning must not invoke the architect"); },
+          async generate(request) {
+            return {
+              finishReason: "stop",
+              content: JSON.stringify({
+                title: "Panel",
+                cells: [[0, 1, 0, "panel", "assembly"]],
+                route: { phases: [{ phaseId: "assembly", title: "Place panel" }] },
+              }),
+              metadata: { providerId: "test-architect", model: request.model },
+            };
+          },
         },
       },
     });
@@ -2410,40 +2444,79 @@ describe("createCognitionLayer", () => {
     });
   });
 
-  it("forwards the blueprint design domain's in-place transformations to the planning tool", async () => {
+  it("uses the design domain's transformations for planning and integrity patrol", async () => {
+    const events = new EventEmitter();
+    const blueprintId = "domain-surface";
+    const target = { x: 0, y: 0, z: 0, expect: "tilled_soil" };
+    const observeSurface = (actual: string) => ({ ...target, actual, empty: actual === "empty", status: "observed" });
+    const intact = observeSurface("tilled_soil");
+    let live = [observeSurface("empty")];
     await withCognition(async (layer) => {
       const plan = layer.tools.find((tool) => tool.name === "blueprint__plan");
+      const design = layer.tools.find((tool) => tool.name === "blueprint__design");
       assert.ok(plan);
-      const blueprintId = "domain-surface";
-      const target = { x: 0, y: 0, z: 0, expect: "tilled_soil" };
-      const defined = await plan.handler({
-        operation: "define", blueprintId, title: "Surface", observed: [], cells: [target],
+      assert.ok(design);
+      const completed = once(events, "completed", { signal: AbortSignal.timeout(5_000) });
+      const defined = await design.handler({
+        blueprintId, intent: "Design a surface",
+        siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 0, y: 0, z: 0 } },
       }, TOOL_CONTEXT);
       assert.equal(defined.status, "completed", defined.content);
+      const [job] = await completed;
+      assert.equal(job.status, "completed", job.errorMessage);
+      const callPlan = async (operation: string, observed: readonly unknown[]) => {
+        const result = await plan.handler({ operation, blueprintId, observed }, TOOL_CONTEXT);
+        assert.equal(result.status, "completed", result.content);
+        return JSON.parse(result.content);
+      };
+      const base = await callPlan("next_batch", [live[0], { x: 0, y: -1, z: 0, actual: "footing" }]);
+      assert.partialDeepStrictEqual(base.batch, [{
+        ...target, expect: "soil", targetExpect: "tilled_soil", action: "place_or_set",
+      }]);
       for (const [actual, action] of [
         ["soil", "transform_in_place"],
         ["turf", "transform_in_place"],
         ["coarse_soil", "clear_then_place"],
       ] as const) {
-        const result = await plan.handler({
-          operation: "next_batch", blueprintId, observed: [{ ...target, actual }],
-        }, TOOL_CONTEXT);
-        assert.equal(result.status, "completed", result.content);
-        assert.deepEqual(JSON.parse(result.content).batch, [{ ...target, actual, action }], actual);
+        const result = await callPlan("next_batch", [observeSurface(actual)]);
+        assert.deepEqual(result.batch, [{ ...target, actual, action }], actual);
       }
+      await callPlan("complete", [intact]);
+      live = [observeSurface("soil")];
+      const expectedAlert = [{ blueprintId, breachedSolidCount: 1, missingByMaterial: { tilled_soil: 1 } }];
+      assert.partialDeepStrictEqual(await layer.patrolCompletedBlueprints({ force: true }), expectedAlert);
+      const repair = await callPlan("next_batch", live);
+      assert.deepEqual(repair.batch, [{ ...target, actual: "soil", action: "transform_in_place" }]);
+      assert.partialDeepStrictEqual(layer.readBlueprintIntegrityAlerts(), expectedAlert);
+      live = [intact];
+      await callPlan("complete", live);
+      assert.deepEqual(layer.readBlueprintIntegrityAlerts(), []);
       await layer.disposeBlueprintDesigner();
     }, {
+      useSpatialMemory: false,
+      async observeSpatialRegion() { return live; },
       blueprintDesigner: {
         modelName: "architect",
+        onJobCompleted: (job, blueprint) => events.emit("completed", job, blueprint),
         domainSpec: {
           domainId: "test.geometry",
           representation: "voxel-3d",
           designPrompt: "Surface types can change in place.",
-          inPlaceTransformations: [{ from: ["soil", "turf"], to: "tilled_soil" }],
+          inPlaceTransformations: [{ from: ["soil", "turf"], to: "tilled_soil", placeWhenEmpty: "soil" }],
         },
         model: {
           id: "test-architect",
-          async generate() { throw new Error("Planning must not invoke the architect"); },
+          async generate(request) {
+            return {
+              finishReason: "stop",
+              content: JSON.stringify({
+                title: "Surface",
+                cells: [[0, 0, 0, "tilled_soil", "surface"]],
+                route: { phases: [{ phaseId: "surface", title: "Finish surface" }] },
+              }),
+              metadata: { providerId: "test-architect", model: request.model },
+            };
+          },
         },
       },
     });

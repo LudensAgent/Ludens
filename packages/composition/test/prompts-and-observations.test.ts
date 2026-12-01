@@ -11,34 +11,29 @@ test("output rules allow parallel read-only Skill calls and limit mutating calls
   assert.match(prompt, /at most one mutating action execution call \(skill__execute or skill__sequence\) per turn/i);
 });
 
-test("spatial blueprint guidance offers direct and delegated planning while preserving agent choice", () => {
+test("spatial blueprint guidance delegates layout design while preserving agent choice", () => {
   const prompts = createCompositionPrompts();
   const fast = prompts.systemPrompt({ profile: { mode: "fast" } } as ContextPromptInput);
   const deliberate = prompts.systemPrompt({ profile: { mode: "deliberate" } } as ContextPromptInput);
   assert.equal(fast, deliberate);
   assert.equal(fast.match(/blueprint__\w+/)?.[0], "blueprint__design", "lead with delegated design");
   for (const [label, pattern] of [
-    ["optional architect", /you may delegate layout geometry and phased build planning to blueprint__design.*architect/i],
-    ["validated design", /validated 3D blueprint.*16,384 cells.*properties.*resumable route\.phases/i],
+    ["delegated layouts", /delegate layout geometry and phased build planning to blueprint__design for multi-block structures, enclosures, farms, portals, and site grading/i],
+    ["validated design", /validated 3D blueprint.*resumable route\.phases/i],
     ["background handoff", /background and notifies you when it saves/i],
-    ["site grading", /grading around foundations and doorways.*1[–-]2 cell margin.*pit depth.*siteBounds/i],
-    ["reachable work", /blueprint__plan\(operation:"next_batch"\) slices reachable steps/i],
-    ["small optional build", /small single-material frame or patch.*<=128 cells.*blueprint__plan\(operation:"define"\)/i],
-    ["local calculation", /blueprint__plan\(operation:"define"\).*locally in one call/],
-    ["compact geometry", /hollow_frame.*box.*cells/],
-    ["observed build steps", /observations and actorEyePosition.*ordered steps.*visible \{support, face\}/i],
-    ["vantage and temporary supports", /needsVantage.*eye heights.*temporarySupportCandidates/],
-    ["post-build cleanup", /remove temporary pillars and supports/i],
-    ["verify cleanup", /re-observe them.*blueprint__plan\(operation:"reconcile"\).*counts\.misplaced.*misplacedCells/i],
-    ["resumable targets", /target coordinates.*placed.*remaining.*interrupt/i],
-    ["bounded completion", /verifying the build.*blueprint__plan\(operation:"complete"\).*bounded tolerance.*rejects unfinished shells and excess scaffolding/i],
-    ["optional repair", /reports structural damage, you may use setDetour or a repair stage with blueprint__plan\(operation:"next_batch"\).*operation:"abandon"/i],
+    ["site grading", /siteBounds.*1[–-]2 cell horizontal margin.*pit depth below ground \(Math\.floor\(feet\.y\) - 1\).*headroom/i],
+    ["reachable work", /blueprint__plan\(operation:"next_batch"\).*observations and actorEyePosition.*reachable steps.*visible \{support, face\}/i],
+    ["vantage and temporary supports", /needsVantage.*temporarySupportCandidates/],
+    ["verify cleanup", /Verify temporary support removal with operation:"reconcile"/i],
+    ["verified completion", /finish verified builds with operation:"complete"/i],
+    ["optional repair", /may use next_batch to plan repairs when integrity alerts report damage/i],
     ["agent autonomy", /You choose goals, methods, trade-offs, and when to continue, pause, or change direction\./],
   ] as const) {
     assert.match(fast, pattern, label);
   }
   const designGuidance = fast.split("\n").filter((line) => line.includes("blueprint__design"));
   assert.doesNotMatch(designGuidance.join("\n"), /synchronous call/i);
+  assert.doesNotMatch(fast, /blueprint__plan\(operation:"define"\)/);
 });
 
 test("parameter reasoning permits precise quantities independently of audience action thoughts", () => {

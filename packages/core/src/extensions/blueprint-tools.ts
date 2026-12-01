@@ -109,6 +109,8 @@ export interface SpatialBlueprintProgress {
   readonly materialProgress?: Readonly<Record<string, SpatialMaterialProgress>>;
   /** Last reconciled outcomes by coordinate, used to update overlapping phases and layers. */
   readonly observedCellStatuses?: Readonly<Record<string, ObservedCellStatus>>;
+  /** Misplaced coordinates last observed with a source that can transform in place. */
+  readonly observedInPlaceTransforms?: Readonly<Record<string, true>>;
   readonly completionBaseline?: SpatialBlueprintCompletionBaseline;
   readonly phases?: readonly SpatialPhaseProgressSnapshot[];
   readonly updatedAt: number;
@@ -260,10 +262,14 @@ export interface BlueprintInPlaceTransformation {
   readonly from: readonly string[];
   /** Target blueprint `expect` label produced by the in-place transformation. */
   readonly to: string;
+  /** Optional placeable source label from `from` used to fill an `"empty"` cell before transforming it into `to` in place. */
+  readonly placeWhenEmpty?: string;
 }
 
 export interface BlueprintToolsOptions {
   readonly store: SpatialBlueprintStore;
+  /** Expose local definition when a designer is unavailable. Defaults to true. */
+  readonly allowManualDefine?: boolean;
   readonly sessionId?: string;
   readonly maxResponseBytes?: number;
   readonly clock?: () => number;
@@ -289,12 +295,16 @@ export interface BlueprintToolsOptions {
 
 /** Validates domain declarations and indexes the observed sources by target label. */
 export function compileBlueprintInPlaceTransformations(transformations?: readonly BlueprintInPlaceTransformation[]) {
-  const lookup = new Map<string, Set<string>>();
-  if (transformations === undefined) return lookup;
-  if (!Array.isArray(transformations)) {
+  return compileBlueprintTransformationRules(transformations).inPlaceTransformations;
+}
+
+function compileBlueprintTransformationRules(transformations?: readonly BlueprintInPlaceTransformation[]) {
+  const inPlaceTransformations = new Map<string, Set<string>>();
+  const emptyPlacementByTarget = new Map<string, string>();
+  if (transformations !== undefined && !Array.isArray(transformations)) {
     throw new BlueprintInputError("inPlaceTransformations must be an array");
   }
-  for (const [index, transformation] of transformations.entries()) {
+  for (const [index, transformation] of (transformations ?? []).entries()) {
     const path = `inPlaceTransformations[${index}]`;
     if (!isRecord(transformation)) {
       throw new BlueprintInputError(`${path} must be an object`);
@@ -306,7 +316,9 @@ export function compileBlueprintInPlaceTransformations(transformations?: readonl
     if (!Array.isArray(transformation.from) || transformation.from.length === 0) {
       throw new BlueprintInputError(`${path}.from must be a non-empty array`);
     }
-    const sources = lookup.get(to) ?? new Set<string>();
+    const { placeWhenEmpty } = transformation;
+    const sources = inPlaceTransformations.get(to) ?? new Set<string>();
+    let hasPlacementSource = false;
     for (const [sourceIndex, label] of transformation.from.entries()) {
       const from = typeof label === "string" ? label.trim() : "";
       if (from === "" || from === "empty" || from === to) {
@@ -315,14 +327,37 @@ export function compileBlueprintInPlaceTransformations(transformations?: readonl
         );
       }
       sources.add(from);
+      if (from === placeWhenEmpty) hasPlacementSource = true;
     }
-    lookup.set(to, sources);
+    if (placeWhenEmpty !== undefined) {
+      if (typeof placeWhenEmpty !== "string" || !hasPlacementSource) {
+        throw new BlueprintInputError(`${path}.placeWhenEmpty must be a non-empty trimmed label in from`);
+      }
+      emptyPlacementByTarget.set(to, placeWhenEmpty);
+    }
+    inPlaceTransformations.set(to, sources);
   }
-  return lookup;
+  return { inPlaceTransformations, emptyPlacementByTarget };
 }
 
 function cellKey(x: number, y: number, z: number): string {
   return `${x},${y},${z}`;
+}
+
+function canTransformInPlace(
+  transformations: ReadonlyMap<string, ReadonlySet<string>> | undefined,
+  actual: string | null | undefined,
+  expect: string,
+): boolean {
+  return actual != null && transformations?.get(expect)?.has(actual) === true;
+}
+
+function isBaselineBreach(
+  evidence: Pick<SpatialBlueprintProgress, "observedCellStatuses" | "observedInPlaceTransforms">,
+  key: string,
+): boolean {
+  const status = evidence.observedCellStatuses?.[key];
+  return status === "missing" || (status === "misplaced" && evidence.observedInPlaceTransforms?.[key] === true);
 }
 
 function readNonEmptyString(
@@ -538,7 +573,7 @@ export function parseSpatialConstructionRoute(
     const note =
       entry.note === undefined
         ? undefined
-        : readNonEmptyString(entry.note, `${label}.phases[${i}].note`, 300);
+        : readNonEmptyString(entry.note, `${label}.phases[${i}].note`, 500);
     let dependsOn: string[] | undefined;
     if (entry.dependsOn !== undefined) {
       if (!Array.isArray(entry.dependsOn) || entry.dependsOn.length > MAX_ROUTE_PHASES) {
@@ -890,6 +925,12 @@ function parseBlueprintProgress(raw: unknown, label: string): SpatialBlueprintPr
   if (raw.observedCellStatuses !== undefined && (!isRecord(raw.observedCellStatuses) ||
     !Object.values(raw.observedCellStatuses).every((status) => status === "matched" || status === "missing" || status === "misplaced"))) {
     throw new Error(`${label}.observedCellStatuses is invalid`);
+  }
+  const statuses = raw.observedCellStatuses;
+  if (raw.observedInPlaceTransforms !== undefined && (!isRecord(raw.observedInPlaceTransforms) ||
+    !isRecord(statuses) || !Object.entries(raw.observedInPlaceTransforms).every(([key, value]) =>
+      value === true && statuses[key] === "misplaced"))) {
+    throw new Error(`${label}.observedInPlaceTransforms is invalid`);
   }
   if (raw.materialProgress !== undefined && (!isRecord(raw.materialProgress) ||
     !Object.values(raw.materialProgress).every((value) =>
@@ -1315,8 +1356,9 @@ function readObservedRegion(
 
 // The dispatcher validates its JSON Schema subset inline. The model can share
 // named coordinate/observation types and read a single type for related fields.
-function planParameters(compact: boolean): Record<string, unknown> {
+function planParameters(compact: boolean, allowManualDefine: boolean): Record<string, unknown> {
   type Schema = Record<string, unknown>;
+  const compactExecution = compact && !allowManualDefine;
   const integer = { type: "integer" };
   const number = { type: "number" };
   const string = { type: "string" };
@@ -1324,7 +1366,7 @@ function planParameters(compact: boolean): Record<string, unknown> {
   const array = (items: Schema) => ({ type: "array", items });
   const strings = array(string);
   const reference = (pointer: string, schema: Schema) => compact ? { $ref: pointer } : schema;
-  const stringList = reference("#/$defs/strings", strings);
+  const stringList = compactExecution ? strings : reference("#/$defs/strings", strings);
   const object = (fields: Record<string, Schema>, required: string[], open = false) => {
     const properties: Record<string, Schema> = {};
     const patternProperties: Record<string, Schema> = {};
@@ -1344,7 +1386,10 @@ function planParameters(compact: boolean): Record<string, unknown> {
       ...(open || compact ? {} : { additionalProperties: false }),
     };
   };
-  const point = (type: Schema) => object({ x: type, y: type, z: type }, ["x", "y", "z"]);
+  const point = (type: Schema) => object(
+    compactExecution ? { "x|y|z": type } : { x: type, y: type, z: type },
+    ["x", "y", "z"]
+  );
   const cell = point(integer);
   const xyz = reference("#/$defs/xyz", cell);
   const position = point(number);
@@ -1366,31 +1411,40 @@ function planParameters(compact: boolean): Record<string, unknown> {
   const parameters = object({
     operation: {
       type: "string",
-      enum: ["define", "reconcile", "next_batch", "get_phase", "get", "list", "delete", "pause", "resume", "abandon", "complete"],
+      enum: [
+        ...(allowManualDefine ? ["define"] : []),
+        "reconcile", "next_batch", "get_phase", "get", "list", "delete", "pause", "resume", "abandon", "complete",
+      ],
     },
-    blueprintId: string,
-    phaseId: string,
-    sliceY: integer,
-    offset: integer,
-    limit: integer,
-    maxCells: integer,
-    title: string,
-    note: string,
-    reason: string,
-    route: object({
-      phases: array(object({
-        "phaseId|title|goal|note": string,
-        dependsOn: stringList,
-        cells: compact ? array(xyz) : { ...array(xyz), minItems: 1, maxItems: MAX_BLUEPRINT_CELLS },
-        suggestedVantage: xyz,
-      }, ["phaseId", "title", "cells"])),
-      prerequisites: stringList,
-      warnings: stringList,
-    }, ["phases"]),
-    // P0 ignores patternProperties. Defer the closed shape's field checks
-    // to the expanded schema used by the dispatcher's validateArguments hook.
-    shape: compact ? { allOf: [shape] } : shape,
-    cells: array(object({ "x|y|z": integer, expect: string }, ["x", "y", "z", "expect"])),
+    ...(compactExecution ? {
+      "blueprintId|phaseId|reason": string,
+      "sliceY|offset|limit|maxCells|maxItems": integer,
+    } : {
+      blueprintId: string,
+      phaseId: string,
+      sliceY: integer,
+      offset: integer,
+      limit: integer,
+      maxCells: integer,
+      ...(allowManualDefine ? { title: string, note: string } : {}),
+      reason: string,
+    }),
+    ...(allowManualDefine ? {
+      route: object({
+        phases: array(object({
+          "phaseId|title|goal|note": string,
+          dependsOn: stringList,
+          cells: compact ? array(xyz) : { ...array(xyz), minItems: 1, maxItems: MAX_BLUEPRINT_CELLS },
+          suggestedVantage: xyz,
+        }, ["phaseId", "title", "cells"])),
+        prerequisites: stringList,
+        warnings: stringList,
+      }, ["phases"]),
+      // P0 ignores patternProperties. Defer the closed shape's field checks
+      // to the expanded schema used by the dispatcher's validateArguments hook.
+      shape: compact ? { allOf: [shape] } : shape,
+      cells: array(object({ "x|y|z": integer, expect: string }, ["x", "y", "z", "expect"])),
+    } : {}),
     observed,
     observedRegion: object({
       min: xyz,
@@ -1402,13 +1456,10 @@ function planParameters(compact: boolean): Record<string, unknown> {
     actorPosition: position,
     actorEyePosition: reference("#/properties/actorPosition", position),
     reachLimit: number,
-    maxItems: integer,
+    ...(compactExecution ? {} : { maxItems: integer }),
   }, ["operation"]);
-  return compact ? { ...parameters, $defs: { xyz: cell, strings } } : parameters;
+  return compact ? { ...parameters, $defs: { xyz: cell, ...(compactExecution ? {} : { strings }) } } : parameters;
 }
-
-const BLUEPRINT_PLAN_PARAMETERS = planParameters(true);
-const BLUEPRINT_DISPATCH_PARAMETERS = planParameters(false);
 
 type OrthogonalFace = "up" | "down" | "east" | "west" | "south" | "north";
 
@@ -1734,8 +1785,6 @@ function reconcileBlueprint(
   preservePriorObservations = false,
   toleratedEmptyLabels?: ReadonlySet<string>,
 ) {
-  const canTransformInPlace = (actual: string | null | undefined, expect: string): boolean =>
-    actual != null && inPlaceTransformations?.get(expect)?.has(actual) === true;
   const emptyLabels = new Set<string>(["empty"]);
   if (args.emptyLabels !== undefined) {
     if (!Array.isArray(args.emptyLabels) || args.emptyLabels.length > 16) {
@@ -1851,6 +1900,7 @@ function reconcileBlueprint(
     args.sliceY === undefined && args.observedRegion === undefined &&
     Array.isArray(args.observed) && args.observed.length > 0;
   const observedCellStatuses: Record<string, ObservedCellStatus> = {};
+  const observedInPlaceTransforms: Record<string, true> = {};
   const overall = { matched: 0, missing: 0, misplaced: 0, unobserved: 0 };
   const missing: Array<{
     readonly x: number;
@@ -1888,17 +1938,21 @@ function reconcileBlueprint(
     const obs = observedMap.get(key);
     const outsideScope = scoped && !solidTargetMap.has(key) && !requiredEmptyKeys.has(key);
     const observed = obs?.status === "observed" && (target.expect === "empty" || obs.empty || obs.actual !== null);
+    const preserveStatus = (outsideScope && args.operation === "reconcile") ||
+      (!observed && (preservePriorObservations || (obs === undefined && (outsideScope || spotCheck))));
     let status: ObservedCellStatus | "unobserved" = "unobserved";
-    if (outsideScope && args.operation === "reconcile") {
+    if (preserveStatus) {
       status = wholeBlueprint.progress?.observedCellStatuses?.[key] ?? "unobserved";
     } else if (observed) {
       const matches = target.expect === "empty"
         ? obs.empty || (obs.actual !== null && toleratedEmptyLabels?.has(obs.actual) === true)
         : !obs.empty && obs.actual === target.expect;
       status = matches ? "matched" : obs.empty ? "missing" : "misplaced";
-    } else if (preservePriorObservations || (obs === undefined && (outsideScope || spotCheck))) {
-      status = wholeBlueprint.progress?.observedCellStatuses?.[key] ?? "unobserved";
     }
+    const inPlaceTransform = status === "misplaced" && (preserveStatus
+      ? wholeBlueprint.progress?.observedInPlaceTransforms?.[key] === true
+      : canTransformInPlace(inPlaceTransformations, obs?.actual, target.expect));
+    if (inPlaceTransform) observedInPlaceTransforms[key] = true;
     overall[status] += 1;
     if (status !== "unobserved") observedCellStatuses[key] = status;
     if (target.expect !== "empty") {
@@ -1993,7 +2047,7 @@ function reconcileBlueprint(
         expect: target.expect,
         actual: obs.actual ?? "unknown",
         reason: "wrong_material",
-        ...(canTransformInPlace(obs.actual, target.expect) ? { inPlaceTransform: true } : {}),
+        ...(inPlaceTransform ? { inPlaceTransform: true } : {}),
         ...(dist === undefined ? {} : { distance: dist }),
         ...(withinReach === undefined ? {} : { withinReach }),
       });
@@ -2302,7 +2356,7 @@ function reconcileBlueprint(
       unobserved.length > maxItems,
   };
   return {
-    data, observedCellStatuses, overall,
+    data, observedCellStatuses, observedInPlaceTransforms, overall,
     geometry: {
       actorPosition, actorEyePosition, reachLimit, observedMap, observedSolidKeys,
       missing, misplaced, unobserved, readyNow, needsVantage,
@@ -2386,7 +2440,7 @@ function lastMaterialProgress(record: SpatialBlueprintRecord): Readonly<Record<s
 
 function reconciliationProgress(
   record: SpatialBlueprintRecord,
-  { data, observedCellStatuses, overall }: ReturnType<typeof reconcileBlueprint>,
+  { data, observedCellStatuses, observedInPlaceTransforms, overall }: ReturnType<typeof reconcileBlueprint>,
   now: number,
 ): SpatialBlueprintProgress {
   const status = record.status === "abandoned" || record.status === "completed" ? record.status
@@ -2407,6 +2461,7 @@ function reconciliationProgress(
     unobservedCells: overall.unobserved,
     materialProgress: data.materialProgress,
     observedCellStatuses,
+    ...(Object.keys(observedInPlaceTransforms).length === 0 ? {} : { observedInPlaceTransforms }),
     ...(record.progress?.completionBaseline === undefined ? {} : { completionBaseline: record.progress.completionBaseline }),
     ...(data.phaseProgress === undefined ? {} : { phases: data.phaseProgress }),
     updatedAt: now,
@@ -2437,7 +2492,10 @@ export function auditBlueprintIntegrity(
   }
   const observed = new Map(observations.filter((obs) => obs.status === "observed")
     .map((obs) => [cellKey(obs.x, obs.y, obs.z), obs]));
-  const breachedCells = baseline.filter(({ x, y, z }) => observed.get(cellKey(x, y, z))?.empty === true);
+  const breachedCells = baseline.filter(({ x, y, z, expect }) => {
+    const obs = observed.get(cellKey(x, y, z));
+    return obs?.empty === true || canTransformInPlace(options.inPlaceTransformations, obs?.actual, expect);
+  });
   const breachedSolidCount = breachedCells.length;
   const integrityRatio = (baselineSolidCount - breachedSolidCount) / baselineSolidCount;
   const degraded = baselineSolidCount <= 12 ? breachedSolidCount >= 1
@@ -2485,8 +2543,9 @@ export function createBlueprintTools(
   );
   const clock = options.clock ?? Date.now;
   const boundSessionId = options.sessionId;
+  const allowManualDefine = options.allowManualDefine ?? true;
   const nonSupportingLabels = new Set(options.nonSupportingLabels);
-  const inPlaceTransformations = compileBlueprintInPlaceTransformations(options.inPlaceTransformations);
+  const { inPlaceTransformations, emptyPlacementByTarget } = compileBlueprintTransformationRules(options.inPlaceTransformations);
   const declaredLabels = options.toleratedEmptyLabels;
   if (declaredLabels !== undefined && !Array.isArray(declaredLabels)) {
     throw new BlueprintInputError("toleratedEmptyLabels must be an array");
@@ -2577,14 +2636,16 @@ export function createBlueprintTools(
     };
   };
 
+  const dispatchParameters = planParameters(false, allowManualDefine);
   const tool: RegisteredTool = {
     name: BLUEPRINT_TOOL_NAMES.plan,
-    description:
-      `Fast, single-call local 3D placement calculator. define (<=${MAX_BLUEPRINT_CELLS} cells, no subagent) uses title, cells or single-material shape(hollow_frame/box), route,note. ` +
-      "Use blueprintId except list (see blueprint__design). next_batch gives reachable steps (actorPosition/actorEyePosition,reachLimit,maxCells). " +
-      "reconcile(phaseId/sliceY,observed/observedRegion,emptyLabels,maxItems), get_phase(phaseId,sliceY,offset/limit), get/list/delete, pause/resume/abandon(reason). complete verified builds (optional reason, 1–300 chars).",
-    parameters: BLUEPRINT_PLAN_PARAMETERS,
-    validateArguments: (args) => validateToolArguments(BLUEPRINT_DISPATCH_PARAMETERS, args),
+    description: allowManualDefine
+      ? `Fast, single-call local 3D placement calculator. define (<=${MAX_BLUEPRINT_CELLS} cells, no subagent) uses title, cells or single-material shape(hollow_frame/box), route,note. ` +
+        "Use blueprintId except list (see blueprint__design). next_batch gives reachable steps (actorPosition/actorEyePosition,reachLimit,maxCells). " +
+        "reconcile(phaseId/sliceY,observed/observedRegion,emptyLabels,maxItems), get_phase(phaseId,sliceY,offset/limit), get/list/delete, pause/resume/abandon(reason). complete verified builds (optional reason, 1–300 chars)."
+      : "blueprint__design creates and revises blueprints. Use blueprintId except list. next_batch plans reachable steps, reconcile verifies progress, get_phase/get/list inspect, pause/resume/abandon/delete manage, and complete verifies finished builds.",
+    parameters: planParameters(true, allowManualDefine),
+    validateArguments: (args) => validateToolArguments(dispatchParameters, args),
     category: "cognition",
     executionMode: "immediate",
     sideEffect: "session",
@@ -2612,6 +2673,13 @@ export function createBlueprintTools(
       }
       try {
         const operation = args.operation;
+        if (operation === "define" && !allowManualDefine) {
+          return {
+            status: "failed",
+            content: "Manual blueprint definition is disabled when blueprint__design is available; delegate layout creation or revision to blueprint__design.",
+            metadata: { toolName: BLUEPRINT_TOOL_NAMES.plan, errorCode: "manual_define_disabled" },
+          };
+        }
         if (operation === "list") {
           const all = await options.store.list();
           return boundedResponse(
@@ -2644,7 +2712,7 @@ export function createBlueprintTools(
             };
           }
           const inlineCells = record.cells.length <= LARGE_BLUEPRINT_INLINE_THRESHOLD;
-          const { observedCellStatuses: _omit, ...progress } = record.progress ?? {};
+          const { observedCellStatuses: _omit, observedInPlaceTransforms: _transforms, ...progress } = record.progress ?? {};
           return boundedResponse(
             BLUEPRINT_TOOL_NAMES.plan,
             {
@@ -2796,7 +2864,7 @@ export function createBlueprintTools(
             return phases.find((phase) => phase.cells.some(({ x, y, z }) => {
               const key = cellKey(x, y, z);
               return (sliceY === undefined || y === sliceY) && intactKeys.has(key) &&
-                progress.observedCellStatuses?.[key] === "missing";
+                isBaselineBreach(progress, key);
             }));
           };
           let activePhase =
@@ -2872,10 +2940,11 @@ export function createBlueprintTools(
             const { actorPosition, actorEyePosition, observedSolidKeys, misplaced, readyNow, missing } = geometry;
             const baselineKeys = new Set(progress.completionBaseline?.intactSolidKeys);
             const isBaselineCell = ({ x, y, z }: SpatialCellCoord) => baselineKeys.has(cellKey(x, y, z));
-            const breaches = missing.filter(isBaselineCell);
+            const missingBreaches = missing.filter(isBaselineCell);
+            const transformBreaches = misplaced.filter((item) => item.inPlaceTransform === true && isBaselineCell(item));
             const repairScope = progress.status === "in_progress" && cells.some(({ x, y, z }) => {
               const key = cellKey(x, y, z);
-              return baselineKeys.has(key) && progress.observedCellStatuses?.[key] === "missing";
+              return baselineKeys.has(key) && isBaselineBreach(progress, key);
             });
             const overlapsHorizontally = ({ x, z }: SpatialCellCoord) =>
               actorPosition !== undefined &&
@@ -2907,8 +2976,14 @@ export function createBlueprintTools(
                 simulatedSolidKeys.add(key);
               }
             };
+            const placementTarget = (key: string, expect: string) => {
+              const base = emptyPlacementByTarget.get(expect);
+              if (base !== undefined) return { expect: base, targetExpect: expect };
+              const properties = cellByKey.get(key)?.properties;
+              return { expect, ...(properties === undefined ? {} : { properties }) };
+            };
 
-            const cleanup = repairScope ? [] : [...misplaced].sort((left, right) =>
+            const cleanup = (repairScope ? transformBreaches : [...misplaced]).sort((left, right) =>
               Number(isStandingSupport(left)) - Number(isStandingSupport(right)) ||
               right.y - left.y || (left.distance ?? 0) - (right.distance ?? 0) ||
               left.x - right.x || left.z - right.z
@@ -2923,11 +2998,14 @@ export function createBlueprintTools(
               const overheadPending = pendingClears.has(aboveKey);
               // Exclude blocked transformations even from the out-of-reach and overlap suggestions.
               if (item.inPlaceTransform && overheadPending) continue;
+              const action = expect === "empty" ? "clear" : item.inPlaceTransform ? "transform_in_place" : "clear_then_place";
               const properties = cellByKey.get(key)?.properties;
-              const entry = {
-                x, y, z, expect, actual,
-                action: expect === "empty" ? "clear" : item.inPlaceTransform ? "transform_in_place" : "clear_then_place",
+              const target = action === "clear_then_place" ? placementTarget(key, expect) : {
+                expect,
                 ...(properties === undefined ? {} : { properties }),
+              };
+              const entry = {
+                x, y, z, ...target, actual, action,
                 ...(distance === undefined ? {} : { distance }),
                 ...(withinReach === undefined ? {} : { withinReach }),
               };
@@ -2951,19 +3029,18 @@ export function createBlueprintTools(
                 batch.push(entry);
                 pendingClears.delete(key);
                 if (!item.inPlaceTransform || nonSupportingLabels.has(expect)) simulatedSolidKeys.delete(key);
-                if (expect !== "empty") recordPlacement(key, expect);
+                if (expect !== "empty") recordPlacement(key, target.expect);
               }
             }
 
             const placements = [];
             for (const item of readyNow) {
               if (repairScope && !isBaselineCell(item)) continue;
-              const properties = cellByKey.get(cellKey(item.x, item.y, item.z))?.properties;
               const entry = {
                 ...item,
+                ...placementTarget(cellKey(item.x, item.y, item.z), item.expect),
                 action: "place_or_set",
                 actual: "empty",
-                ...(properties === undefined ? {} : { properties }),
               };
               if (overlapsActor(item)) {
                 deferredOverlap.push({ ...entry, overlapsActor: true });
@@ -2997,7 +3074,7 @@ export function createBlueprintTools(
 
             // Recheck adjacent cells each wave. A placement changes only the
             // sightlines and solid supports available to steps that follow it.
-            const chainCandidates = (repairScope ? breaches : missing).filter((item) =>
+            const chainCandidates = (repairScope ? missingBreaches : missing).filter((item) =>
               item.withinReach !== false && !overlapsActor(item) &&
               !plannedPlacementKeys.has(cellKey(item.x, item.y, item.z))
             ).sort(comparePlacementOrder);
@@ -3014,14 +3091,13 @@ export function createBlueprintTools(
                 )) continue;
                 const placement = findPlacementSupport(item, simulatedSolidKeys, actorEyePosition);
                 if (placement === undefined) continue;
-                const properties = cellByKey.get(key)?.properties;
+                const target = placementTarget(key, expect);
                 batch.push({
-                  x, y, z, expect, actual: "empty", action: "place_or_set", ...placement, chainedFromBatch: true,
-                  ...(properties === undefined ? {} : { properties }),
+                  x, y, z, ...target, actual: "empty", action: "place_or_set", ...placement, chainedFromBatch: true,
                   ...(distance === undefined ? {} : { distance }),
                   ...(withinReach === undefined ? {} : { withinReach }),
                 });
-                recordPlacement(key, expect);
+                recordPlacement(key, target.expect);
                 if (item.observedSupports === undefined) chainedWithoutObservedSupport += 1;
               }
               if (batch.length === beforeWave) break;
@@ -3038,7 +3114,8 @@ export function createBlueprintTools(
             const reachableNowCount = batch.length;
             const candidateVantages = reachableNowCount === 0 && !reconciled.complete
               ? findCandidateVantages(repairScope
-                ? { ...geometry, missing: breaches, misplaced: [], unobserved: geometry.unobserved.filter(isBaselineCell) }
+                ? { ...geometry, missing: missingBreaches, misplaced: transformBreaches,
+                    unobserved: geometry.unobserved.filter(isBaselineCell) }
                 : geometry, cellByKey)
               : [];
             // If no cells are currently within reach, surface the nearest out-of-reach
@@ -3060,7 +3137,8 @@ export function createBlueprintTools(
 
             return {
               reconciliation, progress, batch, candidateVantages, needsVantageCount, needsVantageItems, needsSupportCount,
-              actorOverlapSkipped, reachableNowCount, sealedClearCount, repairScope, breaches,
+              actorOverlapSkipped, reachableNowCount, sealedClearCount, repairScope,
+              observedBreachCount: missingBreaches.length + transformBreaches.length,
               occludedClearCount: deferredCleanup.length - sealedClearCount,
             };
           };
@@ -3115,7 +3193,8 @@ export function createBlueprintTools(
 
           const {
             reconciliation: { data: reconciled, geometry }, batch, candidateVantages, needsVantageCount,
-            needsVantageItems, needsSupportCount, actorOverlapSkipped, reachableNowCount, sealedClearCount, occludedClearCount, repairScope, breaches,
+            needsVantageItems, needsSupportCount, actorOverlapSkipped, reachableNowCount, sealedClearCount, occludedClearCount,
+            repairScope, observedBreachCount,
           } = served;
           const phaseProgress = reconciled.phaseProgress?.find((phase) => phase.phaseId === activePhase?.phaseId);
           const phaseComplete = phaseProgress === undefined ? reconciled.complete : phaseProgress.status === "completed";
@@ -3180,7 +3259,7 @@ export function createBlueprintTools(
                     ? "This phase is complete! Call operation:\"next_batch\" (without phaseId) to advance to the next incomplete phase."
                     : reconciled.complete
                       ? "This layer matches its targets. Other targets in this phase still lack a confirmed match."
-                      : repairScope && breaches.length === 0
+                      : repairScope && observedBreachCount === 0
                         ? "Re-observe the known breaches before planning placements."
                       : cleanupHint.length > 0
                         ? cleanupHint
@@ -3254,11 +3333,12 @@ export function createBlueprintTools(
                   baselineKeys.length > 0, toleratedEmptyLabels)
               : undefined;
             if (reconciliation !== undefined) {
-              const { geometry, observedCellStatuses } = reconciliation;
+              const { geometry, observedCellStatuses, observedInPlaceTransforms } = reconciliation;
               const solidKeys = existing.cells.filter((cell) => cell.expect !== "empty")
                 .map(({ x, y, z }) => cellKey(x, y, z));
               const matchedKeys = solidKeys.filter((key) => observedCellStatuses[key] === "matched");
               const substitutedKeys = solidKeys.filter((key) => observedCellStatuses[key] === "misplaced");
+              const intactSubstitutedKeys = substitutedKeys.filter((key) => !observedInPlaceTransforms[key]);
               const wrongMaterial = geometry.misplaced.filter((cell) => cell.expect !== "empty");
               const exposedOccupied = geometry.misplaced.filter(({ reason, x, y, z }) =>
                 reason === "occupied_required_empty" && !ORTHOGONAL_DIRECTIONS.every(({ dx, dy, dz }) =>
@@ -3286,9 +3366,10 @@ export function createBlueprintTools(
               };
               const repairEvidence = baselineKeys.some((key) => {
                 const cell = geometry.observedMap.get(key);
-                return cell?.status === "observed" && !cell.empty && cell.actual !== null;
+                return cell?.status === "observed" && !cell.empty && cell.actual !== null &&
+                  !observedInPlaceTransforms[key];
               });
-              const breachedBaselineSolids = baselineKeys.filter((key) => observedCellStatuses[key] === "missing").length;
+              const breachedBaselineSolids = baselineKeys.filter((key) => isBaselineBreach(reconciliation, key)).length;
               const maxBreachedBaselineSolids = baselineKeys.length <= 12
                 ? 0
                 : Math.min(2, Math.max(0, Math.ceil(baselineKeys.length * 0.08) - 1));
@@ -3310,7 +3391,8 @@ export function createBlueprintTools(
                     statusReason: `Completion tolerance exceeded: ${counts.intactSolids}/${solidCount} intact solids, ${counts.missingSolids} open holes, ${counts.exposedOccupiedEmpty} exposed occupied clearances.`,
                   } : {}),
                 });
-                const guidance = "Finish placements or remove scaffolding via next_batch, revise the blueprint with define or design, or use abandon to retire it.";
+                const revisionTool = allowManualDefine ? "define or blueprint__design" : "blueprint__design";
+                const guidance = `Finish placements or remove scaffolding via next_batch, revise the blueprint with ${revisionTool}, or use abandon to retire it.`;
                 const diagnostics = {
                   blueprintId, solidCount, emptyCount, counts, limits, guidance,
                   ...(baselineKeys.length === 0 ? {} : {
@@ -3336,9 +3418,9 @@ export function createBlueprintTools(
               const { statusReason: _oldProgressReason, ...checkpoint } = progress;
               const completionBaseline: SpatialBlueprintCompletionBaseline = {
                 completedAt: lifecycle.updatedAt,
-                intactSolidKeys: [...matchedKeys, ...substitutedKeys].sort(),
+                intactSolidKeys: [...matchedKeys, ...intactSubstitutedKeys].sort(),
                 matchedSolidCount: counts.matchedSolids,
-                toleratedWrongMaterialCount: counts.wrongMaterialSolids,
+                toleratedWrongMaterialCount: intactSubstitutedKeys.length,
                 toleratedOccupiedEmptyCount: counts.exposedOccupiedEmpty,
               };
               const completed: SpatialBlueprintRecord = {
