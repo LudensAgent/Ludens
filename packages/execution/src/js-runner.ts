@@ -52,13 +52,17 @@ export async function runJsPhase(
   const { signal } = controller;
   let inFlight: Promise<unknown> | undefined;
   const result = await new Promise<NodeOutcome>((resolve) => {
+    let settled = false;
     let ready = false;
     let sequence = 0;
     let totalSleep = 0;
     let pong: NodeJS.Timeout | undefined;
     const settle = (outcome: NodeOutcome) => {
-      if (signal.aborted) return;
-      controller.abort();
+      if (settled) return;
+      settled = true;
+      // A completed child call can leave a sustained control active.
+      if (outcome.status !== "completed" || inFlight !== undefined)
+        controller.abort();
       clearInterval(interval);
       clearTimeout(pong);
       clearTimeout(wall);
@@ -107,7 +111,7 @@ export async function runJsPhase(
         id: number;
         data: string;
       }) => {
-        if (signal.aborted) return;
+        if (settled) return;
         try {
           if (type === "ready") {
             ready = true;
@@ -177,7 +181,7 @@ export async function runJsPhase(
             value = await inFlight;
             inFlight = undefined;
           }
-          if (!signal.aborted)
+          if (!settled)
             worker.postMessage({
               id,
               ok: true,
