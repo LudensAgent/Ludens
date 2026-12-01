@@ -47,6 +47,7 @@ import type {
   BaseImplementationIdentity,
   SkillExecutionLifecycleEvent,
 } from "@ludens/execution";
+import type { SkillRef } from "@ludens/capabilities/contracts";
 import type { ModelProvider } from "@ludens/core/providers";
 import { createInMemoryExecutionJournal } from "@ludens/core/execution";
 import type {
@@ -2471,6 +2472,94 @@ describe("createSessionRuntime", () => {
     assert.deepEqual(resolveWithShadowed("game.a/move.descend@1.1.0#sha256:bbb"), shadowedCandidate);
   });
 
+  it("selects a bound current base registration for startup resolution and the prompt catalog", async () => {
+    await withRuntime(async (input) => {
+      const skill = GRIDWORLD_BASE_SKILLS.find((entry) => entry.skillId === "grid.move_step");
+      assert.ok(skill);
+      const definition = gridworldBaseDefinitionFor(skill.skillId);
+      const historicalInput = gridworldBaseDefinitionFor("grid.pick").inputContract;
+      const context = {
+        actorId: "installer", source: "test", providerId: "gridworld-package",
+        permissions: ["registry.read", "registry.base.register", "registry.evidence.validation", "registry.publish"],
+        readableNamespaces: ["gridworld"],
+      } as const;
+      let currentRegistrationId: string | undefined;
+      for (const [version, description, inputContract, implementationVersion, revision] of [
+        ["1.0.1", "Historical movement description.", historicalInput, "0.0.1", 0],
+        ["1.0.2", "Current movement description.", definition.inputContract, skill.implementationVersion, 3],
+      ] as const) {
+        const { ref } = await input.stores.registry.registerBase({
+          definition: { ...definition, version, description, inputContract },
+          providerRegistrationRevision: "r1",
+          contract: definition.execution.contract,
+          implementation: { bindingKey: skill.bindingKey, implementationId: skill.implementationId, implementationVersion },
+          mutationId: version,
+          expectedRevision: revision,
+        }, context);
+        await input.stores.registry.recordValidation({
+          ref, validatorId: "fixture", validatorVersion: "1", status: "passed",
+          mutationId: "validate-" + version, expectedRevision: revision + 1,
+        }, context);
+        await input.stores.registry.publish({
+          target: { type: "base", ref }, mutationId: "publish-" + version, expectedRevision: revision + 2,
+        }, context);
+        if (version === "1.0.2") {
+          const view = await input.stores.registry.getExact(ref, context);
+          currentRegistrationId = view.baseRegistration?.registrationId;
+          assert.ok(currentRegistrationId);
+        }
+      }
+      assert.ok(currentRegistrationId);
+      const registrationId = currentRegistrationId;
+      const requests: ModelRequest[] = [];
+      const handle = await createSessionRuntime({
+        ...input,
+        baseImplementations: {
+          entries: input.baseImplementations.entries.map(entry => entry.identity.bindingKey === skill.bindingKey
+            ? { ...entry, identity: { ...entry.identity, registrationId } }
+            : entry),
+        },
+        model: {
+          id: "fake",
+          async generate(request) {
+            requests.push(request);
+            return { finishReason: "stop", content: "done", metadata: { providerId: "fake", model: request.model } };
+          },
+        },
+      });
+      try {
+        for (const [identifier, version] of [
+          ["grid.move_step", "1.0.2"],
+          ["gridworld/grid.move_step", "1.0.2"],
+          ["grid.move_step@1.0.1", "1.0.1"],
+        ] as const) {
+          assert.equal(handle.resolveSkillHandle?.(identifier)?.version, version, identifier);
+        }
+        await handle.runtime.run({ trigger: { type: "user_input", content: "survey" } });
+        const prompt = requests[0]?.messages[0]?.content ?? "";
+        assert.match(prompt, /grid\.move_step\(target:str\): Current movement description/);
+        assert.doesNotMatch(prompt, /Historical movement description|grid\.move_step\(item:str\)/);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
+  it("resolves historical active skills only through version-qualified identifiers", () => {
+    const old = { namespace: "game.a", skillId: "survey", version: "1.0.1", contentHash: "sha256:old" };
+    const current = { ...old, version: "1.0.2", contentHash: "sha256:current" };
+    const resolve = buildInstalledSkillResolver([current], [], [old]);
+    for (const [identifier, expected] of [
+      ["survey", current],
+      ["game.a/survey", current],
+      ["survey@1.0.1", old],
+      ["game.a/survey@1.0.1", old],
+      ["game.a/survey@1.0.1#sha256:old", old],
+    ] as const) {
+      assert.deepEqual(resolve(identifier), expected, identifier);
+    }
+  });
+
   for (const [root, delivery, status, expectedHint] of [
     ["candidate", "start", "completed", "exact"],
     ["candidate", "notice", "completed", "exact"],
@@ -3549,6 +3638,7 @@ describe("createSessionRuntime", () => {
           },
         },
       });
+      let upgradeRef: SkillRef | undefined;
       let step = 0;
       const toolReplies: string[] = [];
       const handle = await createSessionRuntime({
@@ -3613,14 +3703,14 @@ describe("createSessionRuntime", () => {
                 metadata: { providerId: "fake", model: request.model },
               };
             }
-            if (step === 9) {
+            if (step === 9 || step === 15) {
               return {
                 finishReason: "tool_calls",
                 toolCalls: [
                   {
-                    id: "tc_pub",
+                    id: step === 9 ? "tc_pub" : "tc_publish_upgrade",
                     name: "skill__manage",
-                    arguments: { op: "publish", payload: { ref: "grid.step_revised" } },
+                    arguments: { op: "publish", payload: { ref: step === 9 ? "grid.step_revised" : upgradeRef } },
                   },
                 ],
                 metadata: { providerId: "fake", model: request.model },
@@ -3636,6 +3726,17 @@ describe("createSessionRuntime", () => {
                     arguments: { op: "revise", payload: derivedPayload("1.1.0", "west") },
                   },
                 ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            if (step === 13) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [{
+                  id: "tc_validate_upgrade",
+                  name: "skill__manage",
+                  arguments: { op: "validate", payload: { ref: upgradeRef } },
+                }],
                 metadata: { providerId: "fake", model: request.model },
               };
             }
@@ -3745,8 +3846,47 @@ describe("createSessionRuntime", () => {
           undefined,
           "post-publish draft candidate must not be promoted into active index"
         );
+        const context = {
+          actorId: "test", source: "test", readableNamespaces: ["gridworld"],
+          permissions: ["registry.read", "registry.candidate.read", "registry.evidence.trial"],
+        } as const;
+        const candidates = await input.stores.registry.listAuthorized({
+          namespaces: ["gridworld"], includeCandidates: true,
+        }, context);
+        const candidate = candidates.find(item => item.skillId === "grid.step_revised" && item.version === "1.1.0");
+        assert.ok(candidate);
+        const { namespace, skillId, version, contentHash } = candidate;
+        upgradeRef = { namespace, skillId, version, contentHash };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "validate upgrade" } });
+        const upgrade = await input.stores.registry.getExact(upgradeRef, context);
+        await input.stores.registry.recordTrial({
+          ref: upgradeRef, outcome: "observed",
+          environment: { gameVersion: { scheme: "gridworld.semver", value: "1.0.0" }, environmentRevision: "rev-1" },
+          mutationId: "m-trial-upgrade", expectedRevision: upgrade.aggregateRevision,
+        }, context);
+        await handle.runtime.run({ trigger: { type: "user_input", content: "publish upgrade" } });
+        assert.match(toolReplies[7] ?? "", /"operation":"publish"/);
+        for (const [identifier, expected] of [
+          ["grid.step_revised", upgradeRef],
+          ["gridworld/grid.step_revised", upgradeRef],
+          ["grid.step_revised@1.0.2", v102Ref],
+        ] as const) {
+          assert.deepEqual(handle.resolveSkillHandle?.(identifier), expected, identifier);
+        }
       } finally {
         await handle.close();
+      }
+      const restarted = await createSessionRuntime({ ...input, session: { sessionId: handle.sessionId } });
+      try {
+        for (const [identifier, expected] of [
+          ["grid.step_revised", "1.1.0"],
+          ["gridworld/grid.step_revised", "1.1.0"],
+          ["grid.step_revised@1.0.2", "1.0.2"],
+        ] as const) {
+          assert.equal(restarted.resolveSkillHandle?.(identifier)?.version, expected, identifier);
+        }
+      } finally {
+        await restarted.close();
       }
     });
   });

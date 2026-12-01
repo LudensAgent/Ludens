@@ -3,7 +3,7 @@ import test from "node:test";
 
 import {
   SPATIAL_DEFAULT_LIMITS, createSpatialCognitionProvider, createSpatialFactsBridge,
-  type SpatialAnchorFact, type SpatialAnchorSearchQuery,
+  type SpatialAnchorFact, type SpatialAnchorSearchQuery, type SpatialElementFact,
 } from "@ludens/cognitive-resources/spatial";
 import { createResourceService } from "@ludens/core/extensions/resources.ts";
 import { createSectionedVoxelSpatialFactsPort } from "@ludens/core/extensions/spatial-facts-bridge.ts";
@@ -33,6 +33,10 @@ test("spatial queries show location precision and how many units were observed",
             { ...anchor, id: "a3", label: "survey region", approximateRadius: 16, observedCount: 248, note: "Estimated from a distance." },
             { ...anchor, id: "a4", label: "survey zone", approximateRadius: 4, observedCount: 248, note: "" },
             { ...anchor, id: "a5", label: "survey patch", approximateRadius: 8 },
+            { ...anchor, id: "a6", label: "survey north", note: "North reading; estimated area" },
+            { ...anchor, id: "a7", label: "survey south", note: "South reading; estimated area" },
+            { ...anchor, id: "a8", label: "survey east", note: "East reading; separate estimate" },
+            { ...anchor, id: "a9", label: "survey west", approximateRadius: 4, note: "; estimated area" },
           ],
           truncated: false,
           diagnostics: emptyDiagnostics(),
@@ -56,6 +60,10 @@ test("spatial queries show location precision and how many units were observed",
     "- [place] survey region ~near(0,3,4)±16m 5m[248 observed] (Estimated from a distance.)",
     "- [place] survey zone ~near(0,3,4)±4m 5m[248 observed] (approximate ±4m area, ~248 observed, not exact coordinate)",
     "- [place] survey patch ~near(0,3,4)±8m 5m (approximate ±8m area only, not exact coordinate)",
+    "- [place] survey north @(0,3,4) 5m (North reading; estimated area)",
+    "- [place] survey south @(0,3,4) 5m (South reading)",
+    "- [place] survey east @(0,3,4) 5m (East reading; separate estimate)",
+    "- [place] survey west ~near(0,3,4)±4m 5m",
   ]);
 });
 
@@ -198,6 +206,65 @@ test("spatial queries center and filter remembered anchors", async (t) => {
       if (mode !== "empty") {
         assert.ok(lines.includes(`- [place] resource_node @(${coordinates.join(",")}) ${distance}m`));
       }
+    });
+  }
+});
+
+test("spatial query budgets prioritize matched anchors over local detail", async (t) => {
+  const providerId = "spatial:survey";
+  const frameRef = resourceRef(providerId, "spatial-frame", "frame-1", "f1");
+  const voxel = createFakeVoxelProvider({ providerId, frameRef });
+  const scope = makeScope({ providerId, spaceId: voxel.spaceId, representation: "voxel-3d", frameRef });
+  const elements = [-8, -4, 0, 4, 8].flatMap(x =>
+    Array.from({ length: 4 }, (_, z): SpatialElementFact[] => [
+      { partitionId: "p0", coordinates: [x, 0, z], state: "empty" },
+      { partitionId: "p0", coordinates: [x, 2, z], state: "occupied", material: "survey_roof" },
+      { partitionId: "p0", coordinates: [x, -1, z], state: "occupied", material: "survey_floor" },
+      { partitionId: "p0", coordinates: [x + 1, 0, z], state: "occupied", material: "survey_wall" },
+    ]).flat());
+  const facts = createSpatialFactsBridge({
+    binding: makeBinding({ providerId }),
+    port: {
+      ...voxel,
+      async readWindow(request, context) {
+        const result = await voxel.readWindow(request, context);
+        return { ...result, snapshot: { ...result.snapshot, elements } };
+      },
+      async searchAnchors() {
+        return {
+          anchors: ["north", "south", "east", "west"].map(label => ({
+            id: label, category: "place", label, coordinates: [0, 0, 4], observedAt: 1,
+            note: "Survey marker with a recorded reference point.",
+          })),
+          truncated: false,
+          diagnostics: emptyDiagnostics(),
+        };
+      },
+    },
+  });
+  const provider = createSpatialCognitionProvider({ facts });
+  for (const [label, maxContentChars] of [["full detail", 5_500], ["tight budget", 1_000]] as const) {
+    await t.test(label, async () => {
+      const spatial = createSpatialResourceProvider({
+        provider, facts, scope, resourceScope: { type: "world", worldId: scope.worldId },
+        target: { kind: "metric-window", bounds: { kind: "bounds-3d", frameRef, min: [-10, -2, 0], max: [10, 2, 4] } },
+        limits: SPATIAL_DEFAULT_LIMITS, maxContentChars,
+      });
+      const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([spatial]) });
+      const result = await service.query({ source: "spatial", query: "survey" }, service.createCallContext());
+      const content = result.entries[0]?.content ?? "";
+      assert.ok(content.length <= maxContentChars);
+      if (label === "full detail") {
+        assert.match(content, /observed roofed cavities:[\s\S]*matching materials:[\s\S]*remembered anchors/);
+      } else {
+        assert.equal(result.truncated, true);
+      }
+      assert.deepEqual(content.split("\n").filter(line => line.startsWith("- [place]")), [
+        "- [place] north @(0,0,4) 2m (Survey marker with a recorded reference point.)",
+        "- [place] south @(0,0,4) 2m (Survey marker with a recorded reference point.)",
+        "- [place] east @(0,0,4) 2m (Survey marker with a recorded reference point.)",
+        "- [place] west @(0,0,4) 2m (Survey marker with a recorded reference point.)",
+      ]);
     });
   }
 });

@@ -574,7 +574,8 @@ function skillRefIdentityKey(ref: SkillRef): string {
  */
 export function buildInstalledSkillResolver(
   refs: readonly SkillRef[],
-  versionedOnlyRefs: readonly SkillRef[] = []
+  versionedOnlyRefs: readonly SkillRef[] = [],
+  historicalActiveRefs: readonly SkillRef[] = []
 ): (identifier: string) => SkillRef | undefined {
   const index = new Map<string, SkillRef | typeof AMBIGUOUS_SKILL_KEY>();
   const register = (key: string, ref: SkillRef): void => {
@@ -600,6 +601,11 @@ export function buildInstalledSkillResolver(
   }
   for (const ref of versionedOnlyRefs) {
     register(`${ref.namespace}/${ref.skillId}@${ref.version}#${ref.contentHash}`, ref);
+  }
+  for (const ref of historicalActiveRefs) {
+    register(`${ref.namespace}/${ref.skillId}@${ref.version}#${ref.contentHash}`, ref);
+    register(`${ref.namespace}/${ref.skillId}@${ref.version}`, ref);
+    register(`${ref.skillId}@${ref.version}`, ref);
   }
   return (identifier: string): SkillRef | undefined => {
     if (
@@ -1304,18 +1310,19 @@ export async function createSessionRuntime(
       "an explicit enabled namespace scope is required"
     );
   }
-  const activeSkillRefsByIdentity = new Map<string, SkillRef>();
+  const primaryActiveRefByKey = new Map<string, SkillRef>();
+  const historicalActiveRefsByIdentity = new Map<string, SkillRef>();
   const openCandidateHeadByKey = new Map<string, SkillRef>();
   const shadowedCandidateHeadByKey = new Map<string, SkillRef>();
-  const activeSkillKeys = new Set<string>();
   let resolveInstalledSkillImpl = buildInstalledSkillResolver([]);
   const rebuildInstalledSkillResolver = (): void => {
     resolveInstalledSkillImpl = buildInstalledSkillResolver(
       [
-        ...activeSkillRefsByIdentity.values(),
+        ...primaryActiveRefByKey.values(),
         ...openCandidateHeadByKey.values(),
       ],
-      [...shadowedCandidateHeadByKey.values()]
+      [...shadowedCandidateHeadByKey.values()],
+      [...historicalActiveRefsByIdentity.values()]
     );
   };
   let projectPublishedSkill:
@@ -1336,10 +1343,15 @@ export async function createSessionRuntime(
   ): void => {
     const key = `${ref.namespace}/${ref.skillId}`;
     if (kind === "release") {
-      activeSkillKeys.add(key);
       openCandidateHeadByKey.delete(key);
       shadowedCandidateHeadByKey.delete(key);
-      activeSkillRefsByIdentity.set(skillRefIdentityKey(ref), ref);
+      const previous = primaryActiveRefByKey.get(key);
+      const identity = skillRefIdentityKey(ref);
+      if (previous !== undefined && skillRefIdentityKey(previous) !== identity) {
+        historicalActiveRefsByIdentity.set(skillRefIdentityKey(previous), previous);
+      }
+      historicalActiveRefsByIdentity.delete(identity);
+      primaryActiveRefByKey.set(key, ref);
       const formattedSig =
         details?.inputSignature === undefined
           ? undefined
@@ -1352,7 +1364,7 @@ export async function createSessionRuntime(
           ...(formattedSig === undefined ? {} : { signature: formattedSig }),
         });
       }
-    } else if (!activeSkillKeys.has(key)) {
+    } else if (!primaryActiveRefByKey.has(key)) {
       // L6.1 keeps at most one open candidate head per (namespace, skillId);
       // revising supersedes prior revisions, so replace instead of appending
       // to avoid self-poisoning the bare skill name as ambiguous.
@@ -1421,6 +1433,69 @@ export async function createSessionRuntime(
     readonly params?: string;
   }[] = [];
   {
+    type DiscoveryItem = Awaited<ReturnType<typeof skills.discovery.list>>["items"][number];
+    const rankActive = (item: DiscoveryItem) => {
+      const registration = item.owner.registration;
+      const bound = executionBindings.length > 0 && (item.kind === "base"
+        ? registration?.status === "registered" && executionBindings.some(binding =>
+            binding.bindingKey === registration.implementation.bindingKey &&
+            binding.implementationId === registration.implementation.implementationId &&
+            binding.implementationVersion === registration.implementation.implementationVersion &&
+            (binding.registrationId === undefined || binding.registrationId === registration.registrationId) &&
+            (binding.providerRegistrationRevision === undefined || binding.providerRegistrationRevision === registration.providerRegistrationRevision))
+        : item.requiredImplementations !== undefined && item.requiredImplementations.every(required =>
+            executionBindings.some(binding =>
+              binding.bindingKey === required.bindingKey &&
+              binding.implementationId === required.implementationId &&
+              binding.implementationVersion === required.implementationVersion)));
+      const release = item.release?.status === "active" ? item.release : undefined;
+      return {
+        item,
+        bound: Number(bound),
+        compatible: Number(item.compatibility.status === "compatible"),
+        isDefault: Number(release?.isDefault === true),
+        revision: release?.releaseRevision ?? -1,
+        version: /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(item.ref.version),
+        identity: skillRefIdentityKey(item.ref),
+      };
+    };
+    const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+    const compareActive = (a: ReturnType<typeof rankActive>, b: ReturnType<typeof rankActive>) => {
+      const rank = a.bound - b.bound || a.compatible - b.compatible ||
+        a.isDefault - b.isDefault || a.revision - b.revision;
+      if (rank !== 0) return rank;
+      if (a.version === null || b.version === null) {
+        return compareText(a.item.ref.version, b.item.ref.version) || compareText(a.identity, b.identity);
+      }
+      for (const index of [1, 2, 3]) {
+        const difference = BigInt(a.version[index]!) - BigInt(b.version[index]!);
+        if (difference !== 0n) return difference > 0n ? 1 : -1;
+      }
+      const aPrerelease = a.version[4];
+      const bPrerelease = b.version[4];
+      if (aPrerelease === undefined || bPrerelease === undefined) {
+        return Number(aPrerelease === undefined) - Number(bPrerelease === undefined) ||
+          compareText(a.identity, b.identity);
+      }
+      const aParts = aPrerelease.split(".");
+      const bParts = bPrerelease.split(".");
+      for (let index = 0; index < Math.min(aParts.length, bParts.length); index += 1) {
+        const left = aParts[index]!;
+        const right = bParts[index]!;
+        const leftNumeric = /^\d+$/.test(left);
+        const rightNumeric = /^\d+$/.test(right);
+        if (leftNumeric && rightNumeric) {
+          const difference = BigInt(left) - BigInt(right);
+          if (difference !== 0n) return difference > 0n ? 1 : -1;
+        } else {
+          const difference = Number(rightNumeric) - Number(leftNumeric) || compareText(left, right);
+          if (difference !== 0) return difference;
+        }
+      }
+      return aParts.length - bParts.length || compareText(a.identity, b.identity);
+    };
+    const primaryActive = new Map<string, ReturnType<typeof rankActive>>();
+    const primaryBase = new Map<string, ReturnType<typeof rankActive>>();
     const openCandidates: {
       readonly ref: SkillRef;
       readonly revision: number;
@@ -1440,21 +1515,21 @@ export async function createSessionRuntime(
         const isActiveRelease =
           item.release !== null && item.release.status === "active";
         if (isActiveBase || isActiveRelease) {
-          activeSkillKeys.add(`${item.ref.namespace}/${item.ref.skillId}`);
-          activeSkillRefsByIdentity.set(skillRefIdentityKey(item.ref), item.ref);
-          if (isActiveBase) {
-            const contract =
-              item.inputContract === undefined
-                ? undefined
-                : contractsByRef.get(
-                    `${item.inputContract.id}@${item.inputContract.version}`,
-                  );
-            const params = formatCompactInputParams(contract?.input);
-            activeBaseCatalogEntries.push({
-              skillId: item.ref.skillId,
-              description: item.description,
-              ...(params === undefined ? {} : { params }),
-            });
+          const key = `${item.ref.namespace}/${item.ref.skillId}`;
+          const ranked = rankActive(item);
+          const previous = primaryActive.get(key);
+          if (previous === undefined || compareActive(ranked, previous) > 0) {
+            if (previous !== undefined && previous.identity !== ranked.identity) {
+              historicalActiveRefsByIdentity.set(previous.identity, previous.item.ref);
+            }
+            historicalActiveRefsByIdentity.delete(ranked.identity);
+            primaryActive.set(key, ranked);
+          } else if (previous.identity !== ranked.identity) {
+            historicalActiveRefsByIdentity.set(ranked.identity, item.ref);
+          }
+          const previousBase = primaryBase.get(key);
+          if (isActiveBase && (previousBase === undefined || compareActive(ranked, previousBase) > 0)) {
+            primaryBase.set(key, ranked);
           }
         } else if (item.candidate !== null) {
           openCandidates.push({
@@ -1466,13 +1541,27 @@ export async function createSessionRuntime(
       if (page.nextCursor === undefined) break;
       cursor = page.nextCursor;
     }
+    for (const [key, { item }] of primaryActive) {
+      primaryActiveRefByKey.set(key, item.ref);
+    }
+    for (const { item } of primaryBase.values()) {
+      const contract = item.inputContract === undefined
+        ? undefined
+        : contractsByRef.get(`${item.inputContract.id}@${item.inputContract.version}`);
+      const params = formatCompactInputParams(contract?.input);
+      activeBaseCatalogEntries.push({
+        skillId: item.ref.skillId,
+        description: item.description,
+        ...(params === undefined ? {} : { params }),
+      });
+    }
     const highestOpenCandidateRevision = new Map<string, number>();
     for (const entry of openCandidates) {
       const key = `${entry.ref.namespace}/${entry.ref.skillId}`;
       const previousRevision = highestOpenCandidateRevision.get(key) ?? -1;
       if (entry.revision >= previousRevision) {
         highestOpenCandidateRevision.set(key, entry.revision);
-        if (activeSkillKeys.has(key)) {
+        if (primaryActiveRefByKey.has(key)) {
           shadowedCandidateHeadByKey.set(key, entry.ref);
         } else {
           openCandidateHeadByKey.set(key, entry.ref);
