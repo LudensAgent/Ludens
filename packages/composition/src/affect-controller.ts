@@ -24,6 +24,9 @@ import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
 import { CompositionStoreError, type SessionAffectConfig } from "@ludens/composition/profiles";
 
 const REPETITION_AFFECT_COOLDOWN_MS = 90_000;
+const MINOR_SETBACK_COOLDOWN_MS = 15_000;
+const NOVELTY_COOLDOWN_MS = 120_000;
+const DIMENSION_NOVELTY_COOLDOWN_MS = 600_000;
 
 type Intervals = readonly OfflineTimeInterval[];
 interface Observation {
@@ -34,16 +37,16 @@ interface Observation {
 
 export function classifySignalForAffect(signal: GameSignal) {
   const type = signal.type;
-  const driverKind =
-    (signal.urgency === "critical" || signal.urgency === "high") && /(?:^|\.)(?:death|died|defeated|fatal)$/i.test(type)
-      ? "severe_setback"
-      : /(?:^|\.)(?:hurt|damage|damaged|injured)$/i.test(type)
-        ? "minor_setback"
-        : /(?:^|\.)(?:discovery|discovered|milestone|advancement|dimension_changed)$/i.test(type)
-          ? "novelty"
-          : undefined;
-  if (driverKind === undefined) return undefined;
-  return { event: { type: driverKind }, driverKind, detail: signal.summary } as const;
+  const detail = signal.summary;
+  if ((signal.urgency === "critical" || signal.urgency === "high") && /(?:^|\.)(?:death|died|defeated|fatal)$/i.test(type))
+    return { event: { type: "severe_setback" }, driverKind: "severe_setback", detail } as const;
+  if (/(?:^|\.)(?:hurt|damage|damaged|injured)$/i.test(type))
+    return { event: { type: "minor_setback" }, driverKind: "minor_setback", detail } as const;
+  if (/(?:^|\.)dimension_changed$/i.test(type))
+    return { event: { type: "novelty", strength: 0.35 }, driverKind: "novelty", noveltyScope: "dimension", detail } as const;
+  if (/(?:^|\.)(?:discovery|discovered|milestone|advancement)$/i.test(type))
+    return { event: { type: "novelty", strength: 1 }, driverKind: "novelty", noveltyScope: "general", detail } as const;
+  return undefined;
 }
 
 export interface AffectControllerOptions {
@@ -66,6 +69,7 @@ export class AffectSessionController {
   private readonly path: string;
   private readonly config;
   private vector: AffectVector = DEFAULT_AFFECT_VECTOR;
+  private lastMode: AffectMode = "idle";
   private updatedAt: number;
   private stage: AffectStageSnapshot | undefined;
   private recentStages: readonly AffectStageHistoryEntry[] = [];
@@ -76,6 +80,7 @@ export class AffectSessionController {
   private milestoneDone = 0;
   private milestoneWorkspaceId?: string;
   private stagesCompletedSinceMilestoneProgress = 0;
+  private lastMilestoneReviewStages = 0;
   private reviewClock: AffectReviewClock = {
     lastReviewOnlineMs: 0,
     lastReviewTotalRuns: 0,
@@ -84,6 +89,8 @@ export class AffectSessionController {
     totalRuns: 0,
   };
   private lastMinorSetbackAt: number | undefined;
+  private lastNoveltyAt: number | undefined;
+  private lastDimensionNoveltyAt: number | undefined;
   private lastRepetitionAffectAt: number | undefined;
   private lastReviewAt: number | undefined;
   private sequence = 0;
@@ -139,6 +146,7 @@ export class AffectSessionController {
     this.milestoneWorkspaceId = row.milestoneWorkspaceId;
     this.stagesCompletedSinceMilestoneProgress = row.stagesCompletedSinceMilestoneProgress === undefined
       ? 0 : counter(row.stagesCompletedSinceMilestoneProgress, "stagesCompletedSinceMilestoneProgress");
+    this.lastMilestoneReviewStages = state.lastMilestoneReviewStages ?? 0;
     this.sequence = counter(row.sequence, "sequence");
     this.lastReviewAt =
       row.lastReviewAt === undefined ? undefined : counter(row.lastReviewAt, "lastReviewAt");
@@ -146,6 +154,10 @@ export class AffectSessionController {
       row.lastMinorSetbackAt === undefined
         ? undefined
         : counter(row.lastMinorSetbackAt, "lastMinorSetbackAt");
+    this.lastNoveltyAt =
+      row.lastNoveltyAt === undefined ? undefined : counter(row.lastNoveltyAt, "lastNoveltyAt");
+    this.lastDimensionNoveltyAt =
+      row.lastDimensionNoveltyAt === undefined ? undefined : counter(row.lastDimensionNoveltyAt, "lastDimensionNoveltyAt");
     this.lastRepetitionAffectAt =
       row.lastRepetitionAffectAt === undefined
         ? undefined
@@ -164,6 +176,7 @@ export class AffectSessionController {
       vector: this.vector,
       config: this.config,
       stagesCompletedSinceMilestoneProgress: this.stagesCompletedSinceMilestoneProgress,
+      lastMilestoneReviewStages: this.lastMilestoneReviewStages,
       ...(stage && { stage }),
       ...(this.lastReviewAt !== undefined && { reviewClock }),
       recentDrivers: this.recentDrivers,
@@ -171,9 +184,12 @@ export class AffectSessionController {
       now,
     };
     const { stalled } = evaluateAffectReview(state);
+    const highFailureRate = this.executions.length >= 4 &&
+      this.executions.filter((sample) => !sample.ok).length * 2 >= this.executions.length;
     const vector = relaxAffect(this.vector, delta / 1000, mode, {
       stalled,
       allBlocked: !!stage && stage.blockedCount > 0 && !stage.pendingCount,
+      highFailureRate,
     });
     return { state: { ...state, vector }, stage, reviewClock, stalled };
   }
@@ -197,6 +213,7 @@ export class AffectSessionController {
         recentStages: this.recentStages,
         recentDrivers: this.recentDrivers,
         reviewClock: this.reviewClock,
+        lastMilestoneReviewStages: this.lastMilestoneReviewStages,
         now: this.updatedAt,
       },
       executions: this.executions,
@@ -208,6 +225,8 @@ export class AffectSessionController {
       sequence: this.sequence,
       lastReviewAt: this.lastReviewAt,
       lastMinorSetbackAt: this.lastMinorSetbackAt,
+      lastNoveltyAt: this.lastNoveltyAt,
+      lastDimensionNoveltyAt: this.lastDimensionNoveltyAt,
       lastRepetitionAffectAt: this.lastRepetitionAffectAt,
       pendingEscalation: this.pendingEscalation,
     };
@@ -236,12 +255,20 @@ export class AffectSessionController {
     if (classified.driverKind === "minor_setback") {
       if (
         this.lastMinorSetbackAt !== undefined &&
-        computeOnlineElapsedMs(this.lastMinorSetbackAt, at, [...offline, ...paused]) < 5000
+        computeOnlineElapsedMs(this.lastMinorSetbackAt, at, [...offline, ...paused]) < MINOR_SETBACK_COOLDOWN_MS
       )
         return;
       this.lastMinorSetbackAt = at;
+    } else if (classified.driverKind === "novelty") {
+      const dimension = classified.noveltyScope === "dimension";
+      const lastAt = dimension ? this.lastDimensionNoveltyAt : this.lastNoveltyAt;
+      const cooldownMs = dimension ? DIMENSION_NOVELTY_COOLDOWN_MS : NOVELTY_COOLDOWN_MS;
+      if (lastAt !== undefined && computeOnlineElapsedMs(lastAt, at, [...offline, ...paused]) < cooldownMs)
+        return;
+      if (dimension) this.lastDimensionNoveltyAt = at;
+      else this.lastNoveltyAt = at;
     }
-    this.advance(at, offline, paused, "idle");
+    this.advance(at, offline, paused, this.lastMode);
     this.vector = applyAffectEvent(this.vector, classified.event);
     this.driver(classified.driverKind, classified.detail, at);
     return this.save();
@@ -259,7 +286,8 @@ export class AffectSessionController {
           [...input.offlineIntervals, ...input.pausedIntervals],
         ) >= REPETITION_AFFECT_COOLDOWN_MS);
     if (!definitive && !shouldApplyRepetition) return;
-    const stalled = this.advance(input.at, input.offlineIntervals, input.pausedIntervals, "working");
+    this.lastMode = "working";
+    const stalled = this.advance(input.at, input.offlineIntervals, input.pausedIntervals, this.lastMode);
     if (definitive) {
       const ok = input.status === "completed";
       this.executions = [...this.executions, { ok, skillId: input.skillId }].slice(
@@ -269,12 +297,10 @@ export class AffectSessionController {
         (count, sample) => (sample.skillId === input.skillId ? count + 1 : 0),
         0,
       );
-      const milestoneStalled =
-        this.stagesCompletedSinceMilestoneProgress >= this.config.milestoneStallStagesThreshold - 1;
       this.vector = applyAffectEvent(
         this.vector,
         ok ? { type: "execution_completed", sameActionStreak } : { type: "execution_failed" },
-        { stalled, ...(milestoneStalled ? { milestoneStalled: true } : {}) },
+        { stalled },
       );
       if (!ok) this.driver("execution_failed", input.skillId, input.at);
     }
@@ -304,12 +330,9 @@ export class AffectSessionController {
     },
   ): Promise<ContextSignal | undefined> {
     const { at, hasToolCalls, offlineIntervals, pausedIntervals } = input;
-    this.advance(
-      at,
-      offlineIntervals,
-      pausedIntervals,
-      input.isWaiting ? "waiting" : hasToolCalls ? "working" : "idle",
-    );
+    const mode: AffectMode = input.isWaiting ? "waiting" : hasToolCalls ? "working" : "idle";
+    this.lastMode = mode;
+    const previousStalled = this.advance(at, offlineIntervals, pausedIntervals, mode);
     this.reviewClock = { ...this.reviewClock, totalRuns: this.reviewClock.totalRuns + Number(hasToolCalls) };
     const ws = input.workspace?.lifecycle === "open" ? input.workspace : null;
     const previous = this.stage;
@@ -323,8 +346,10 @@ export class AffectSessionController {
         ? previousWorkspace.parentWorkspaceId ?? previousWorkspace.workspaceId : undefined);
     const sameProject = milestoneWorkspace !== null && milestoneWorkspace.workspaceId === previousMilestoneWorkspaceId;
     const progressedMilestoneNow = sameProject && milestoneDone > this.milestoneDone;
-    if (milestoneWorkspace && (!sameProject || progressedMilestoneNow))
+    if (milestoneWorkspace && (!sameProject || progressedMilestoneNow)) {
       this.stagesCompletedSinceMilestoneProgress = 0;
+      this.lastMilestoneReviewStages = 0;
+    }
     const hasPendingMilestones = input.parentProject?.milestones?.some(item => item.status !== "done" && item.status !== "dropped");
     const withoutMilestoneProgress = hasPendingMilestones && sameProject && !progressedMilestoneNow;
     if (switched && previous) {
@@ -367,16 +392,17 @@ export class AffectSessionController {
       if (outcome === "completed") {
         const countStage = previous.horizon !== "project" && withoutMilestoneProgress;
         const priorClosures = this.stagesCompletedSinceMilestoneProgress;
-        const microStageChurn = countStage && (
-          (priorClosures >= 2 && (previous.stageOnlineMs < 180_000 || previous.stageRuns <= 2)) ||
-          priorClosures >= this.config.milestoneStallStagesThreshold - 1
-        );
+        const microStageChurn = countStage && priorClosures >= 2 &&
+          (previous.stageOnlineMs < 180_000 || previous.stageRuns <= 2);
         this.vector = applyAffectEvent(this.vector, {
           type: "stage_completed", ...(microStageChurn ? { microStageChurn: true } : {}),
         });
         if (countStage) this.stagesCompletedSinceMilestoneProgress += 1;
       } else {
-        this.vector = applyAffectEvent(this.vector, { type: "stage_switched" });
+        const fromStruggle = previousStalled || this.vector.energy < 0.45 || this.vector.frustration >= 0.5;
+        this.vector = applyAffectEvent(this.vector, {
+          type: "stage_switched", ...(fromStruggle ? { fromStruggle: true } : {}),
+        });
       }
       this.stage = undefined;
       this.executions = [];
@@ -450,6 +476,8 @@ export class AffectSessionController {
         .slice(0, 6)
         .map(({ id, title, status }) => ({ id, title: title.slice(0, 120), status }));
       const isMilestoneStalled = assessment.triggers.includes("milestone_stalled");
+      if (isMilestoneStalled)
+        this.lastMilestoneReviewStages = this.stagesCompletedSinceMilestoneProgress;
       const completedParentMilestones = isMilestoneStalled
         ? parentMilestones
             .filter((item) => item.status === "done")
@@ -496,7 +524,7 @@ export class AffectSessionController {
   }
 
   readCognitionState(now: number, offline: Intervals, paused: Intervals): AffectCognitionState {
-    return this.project(now, offline, paused, "idle").state;
+    return this.project(now, offline, paused, this.lastMode).state;
   }
 
   readStatus(now: number, offline: Intervals, paused: Intervals) {
