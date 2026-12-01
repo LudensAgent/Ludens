@@ -759,8 +759,8 @@ test("anchor search forwards the scoped request and validates the returned evide
   const context = makeContext(scope);
   const result = {
     anchors: [
-      { id: "station-1", category: "station", label: "survey_datum", coordinates: [2, 3], observedAt: 0, origin: "self_placed" },
-      { id: "station-2", category: "station", label: "survey_marker", coordinates: [4, 3], observedAt: 5, origin: "observed" },
+      { id: "station-1", category: "station", label: "survey_datum", coordinates: [2, 3], approximateRadius: 6, observedCount: 1, observedAt: 0, origin: "self_placed" },
+      { id: "station-2", category: "station", label: "survey_marker", coordinates: [4, 3], approximateRadius: 16, observedCount: 248, observedAt: 5, origin: "observed" },
       { id: "station-3", category: "station", label: "survey_station", coordinates: [6, 3], observedAt: 10 },
     ],
     truncated: true,
@@ -816,6 +816,56 @@ test("anchor search forwards the scoped request and validates the returned evide
     );
   }
   assert.equal(requests.length, 2, "invalid requests must stay at the bridge");
+});
+
+test("anchor search rejects malformed radii and observed counts", async () => {
+  const { providerId, port, scope } = gridFixture();
+  for (const [field, message, cases] of [
+    ["approximateRadius", "must be a positive finite number", [
+      ["zero", 0],
+      ["negative", -4],
+      ["NaN", Number.NaN],
+      ["infinite", Number.POSITIVE_INFINITY],
+      ["numeric string", "6"],
+      ["null", null],
+    ]],
+    ["observedCount", "must be a positive safe integer", [
+      ["zero", 0],
+      ["negative", -2],
+      ["fraction", 1.5],
+      ["NaN", Number.NaN],
+      ["unsafe integer", Number.MAX_SAFE_INTEGER + 1],
+      ["numeric string", "3"],
+      ["null", null],
+    ]],
+  ] as const) {
+    const path = `result.anchors[0].${field}`;
+    for (const [label, value] of cases) {
+      const result = {
+        anchors: [{ id: "a1", category: "place", label: "survey area", coordinates: [2, 3], observedAt: 1, [field]: value }],
+        truncated: false,
+        diagnostics: emptyDiagnostics(),
+      };
+      const bridge = createSpatialFactsBridge({
+        binding: makeBinding({ providerId }),
+        port: {
+          ...port,
+          async searchAnchors() {
+            return result as unknown as SpatialAnchorSearchResult;
+          },
+        },
+      });
+      await assert.rejects(
+        bridge.searchAnchors!({ scope }, makeContext(scope)),
+        (error: unknown) => isDomainProviderError(error) &&
+          error.code === "provider_degraded" &&
+          error.details?.kind === "provider_invalid_result" &&
+          error.details?.field === path &&
+          error.message === `${path} ${message}`,
+        `${field}: ${label}`,
+      );
+    }
+  }
 });
 
 test("anchor search cancels before or during the backend call and releases admission", async () => {
