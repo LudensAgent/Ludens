@@ -2010,14 +2010,22 @@ test("prioritizes unfinished checklist items and milestones over earlier complet
   }
 });
 
-test("stage overview shows the milestone, affect and up to six ordered agenda entries", () => {
+test("stage overview shows full continuity when choosing a stage and a compact agenda during active work", () => {
   const workspace = workspaceOf({ horizon: "stage", parentMilestoneId: "ms_4" });
   const openAgendas = Array.from({ length: 7 }, (_, i) => ({
     id: "ag_" + (i + 1), kind: "idea" as const, status: "open" as const, attempts: 0,
     text: i === 6 ? "x".repeat(180) : "Later", horizon: i === 6 ? "soon" as const : "later" as const,
     ...(i === 6 ? { note: "remember" } : {}),
   }));
-  const facts = { openAgendas, maxOpenAgendas: 9, affectSummary: "curious" };
+  const facts = {
+    openAgendas, maxOpenAgendas: 9, affectSummary: "curious",
+    suspendedStages: [{
+      ...workspaceOf({ workspaceId: "ws_paused", lifecycle: "suspended", goal: "Inspect the crossing" }),
+      checklistDone: 1, checklistTotal: 3,
+      switchKind: "blocked" as const, switchReason: "Crossing flooded",
+    }],
+  };
+  const suspendedLines = ["Suspended stages (1/3):", "- ws_paused: Inspect the crossing (1/3 done) [blocked: Crossing flooded]"];
   for (const [label, statuses, runs, compact, progress] of [
     ["working below threshold", ["active", "blocked"], 99, true, undefined],
     ["stalled at threshold", ["active"], 100, false,
@@ -2025,6 +2033,7 @@ test("stage overview shows the milestone, affect and up to six ordered agenda en
     ["stalled above threshold with a blocker", ["pending", "blocked"], 101, false,
       "Progress fact: 101 run(s) (~2m online) since last checklist/milestone completion, 1 blocked."],
     ["all blocked below threshold", ["blocked"], 0, false, undefined],
+    ["all remaining items blocked below threshold", ["done", "blocked", "dropped"], 0, false, undefined],
     ["complete below threshold", ["done"], 1, false, undefined],
     ["complete at threshold", ["done"], 100, false, undefined],
   ] as const) {
@@ -2037,15 +2046,23 @@ test("stage overview shows the milestone, affect and up to six ordered agenda en
       ...facts, runsSinceLastProgress: runs, onlineNowMs: 180_000,
     });
     const lines = overview.split("\n");
+    assert.deepEqual(lines.filter(line => /^(?:Suspended stages|- ws_paused:)/.test(line)), compact ? [] : suspendedLines, label);
     assert.equal(lines.find((line) => line.startsWith("Next-stage agenda")), compact
       ? "Next-stage agenda: 7/9 open (query context__agenda when choosing the next stage)."
       : "Next-stage agenda (open 7/9):", label);
     assert.equal(lines.filter((line) => line.startsWith("- ag_")).length, compact ? 0 : 6, label);
     assert.equal(lines.find((line) => line.startsWith("Progress fact:")), progress, label);
   }
-  assert.match(renderWorkingContextOverview({ ...workspace, horizon: "project" }, undefined, facts),
-    /Next-stage agenda \(open 7\/9\):\n- ag_7 /);
+  for (const [label, overrides] of [
+    ["project", { horizon: "project" }],
+    ["closed stage", { lifecycle: "closed" }],
+  ] as const) {
+    const overview = renderWorkingContextOverview({ ...workspace, ...overrides }, undefined, facts);
+    assert.ok(overview.includes(suspendedLines.join("\n")), label);
+    assert.match(overview, /Next-stage agenda \(open 7\/9\):\n- ag_7 /, label);
+  }
   const overview = renderWorkingContextOverview({ ...workspace, lifecycle: "suspended" }, undefined, facts);
+  assert.ok(overview.includes(suspendedLines.join("\n")));
   assert.match(overview, /Status fact: this workspace is suspended; resume with context__workspace/);
   assert.match(overview, /Workspace [^\n]*milestone ms_4/);
   assert.match(overview, /^Affect: curious$/m);
@@ -2121,7 +2138,11 @@ test("changing live distance preserves the workspace body across moves and goal 
 });
 
 test("shows suspended stage switch facts while preserving workspace state and the active goal", () => {
-  const stage = workspaceOf({ horizon: "stage", goal: "Take measurements" });
+  const stage = workspaceOf({
+    horizon: "stage",
+    goal: "Take measurements",
+    checklist: [{ id: "measure", text: "Read the gauge", status: "done", updatedAt: 1 }],
+  });
   const parentProject = workspaceOf({ workspaceId: "ws_project", horizon: "project" });
   for (const [label, metadata, expected] of [
     ["kind and long reason", {
@@ -2169,12 +2190,18 @@ test("a gap between stages preserves the caller focus and shows only available c
   }
   const parentProject = workspaceOf({ horizon: "project", goal: "Survey region" });
   const gap = mergeNoActiveWorkspaceFocus(base, undefined, { parentProject,
-    suspendedStages: [{ ...workspaceOf(), workspaceId: "ws_paused", lifecycle: "suspended", goal: "Inspect site" }],
+    suspendedStages: [{
+      ...workspaceOf({ workspaceId: "ws_paused", lifecycle: "suspended", goal: "Inspect site" }),
+      checklistDone: 2, checklistTotal: 3,
+      switchKind: "reprioritize", switchReason: "Survey first",
+    }],
     openAgendas: [{ id: "ag_1", kind: "idea", status: "open", text: "Return to ridge", horizon: "soon", attempts: 0 }],
     openAgendaCount: 8, maxOpenAgendas: 10,
   });
   assert.match(gap.stateBody!, /^Caller body\n\nLong-horizon project .*Survey region/);
-  assert.match(gap.stateBody!, /Suspended stages \(1\/3\):\n- ws_paused: Inspect site/);
+  assert.ok(gap.stateBody?.includes(
+    "Suspended stages (1/3):\n- ws_paused: Inspect site (2/3 done) [reprioritize: Survey first]"
+  ));
   assert.match(gap.stateBody!, /Next-stage agenda \(open 8\/10\):\n- ag_1 \[idea, soon\]: Return to ridge/);
   assert.match(gap.stateSummary!, /^Caller summary\n\nNo active stage workspace/);
   assert.deepEqual(gap.activeTaskIds, ["t"]);
