@@ -122,7 +122,8 @@ function parseClock(value: unknown, path: string): AffectReviewClock {
 export function parseAffectCognitionState(value: unknown, path = "affect"): AffectCognitionState {
   const row = readRecord(value, path);
   assertKnownKeys(row, [
-    "vector", "config", "stage", "stagesCompletedSinceMilestoneProgress", "recentStages", "recentDrivers", "reviewClock", "now",
+    "vector", "config", "stage", "stagesCompletedSinceMilestoneProgress", "lastMilestoneReviewStages",
+    "recentStages", "recentDrivers", "reviewClock", "now",
   ], path);
   return {
     vector: parseAffectVector(row.vector, `${path}.vector`),
@@ -132,6 +133,9 @@ export function parseAffectCognitionState(value: unknown, path = "affect"): Affe
       stagesCompletedSinceMilestoneProgress: readNonNegativeInteger(
         row.stagesCompletedSinceMilestoneProgress, `${path}.stagesCompletedSinceMilestoneProgress`,
       ),
+    }),
+    ...(row.lastMilestoneReviewStages === undefined ? {} : {
+      lastMilestoneReviewStages: readNonNegativeInteger(row.lastMilestoneReviewStages, `${path}.lastMilestoneReviewStages`),
     }),
     ...(row.reviewClock === undefined ? {} : { reviewClock: parseClock(row.reviewClock, `${path}.reviewClock`) }),
     ...(row.now === undefined ? {} : { now: readNonNegativeNumber(row.now, `${path}.now`) }),

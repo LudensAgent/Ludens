@@ -11,56 +11,56 @@ function expectVector(actual: affect.AffectVector, expected: readonly number[], 
 }
 
 test("online relaxation follows the supplied activity and progress facts", () => {
-  for (const [mode, opts, expected] of [
-    ["working", {}, [0.495, 0.50375, 0.464, 0.47975, 0.5]],
-    ["working", { stalled: true }, [0.495, 0.51125, 0.5225, 0.47975, 0.5]],
-    ["working", { stalled: true, allBlocked: true }, [0.495, 0.51125, 0.545, 0.47975, 0.5]],
-    ["waiting", {}, [0.56, 0.545, 0.464, 0.47975, 0.5]],
-    ["idle", {}, [0.56, 0.455, 0.464, 0.47975, 0.5]],
-  ] as const) expectVector(affect.relaxAffect(middle, 54, mode, opts), expected, mode + JSON.stringify(opts));
+  for (const [name, mode, energy, opts, expected] of [
+    ["healthy work recovers low energy", "working", 0.5, undefined, [0.509, 0.5, 0.48425, 0.49325, 0.4964]],
+    ["healthy work slowly drains high energy", "working", 0.9, {}, [0.8975, 0.5, 0.48425, 0.49325, 0.4964]],
+    ["healthy work floors energy at baseline", "working", 0.751, {}, [0.75, 0.5, 0.48425, 0.49325, 0.4964]],
+    ["stalled work", "working", 0.5, { stalled: true }, [0.495, 0.51125, 0.5225, 0.49325, 0.4964]],
+    ["all-blocked stalled work", "working", 0.5, { stalled: true, allBlocked: true }, [0.495, 0.51125, 0.545, 0.49325, 0.4964]],
+    ["frequent failures", "working", 0.5, { highFailureRate: true }, [0.49625, 0.5, 0.48425, 0.49325, 0.4964]],
+    ["stall takes precedence over frequent failures", "working", 0.5, { stalled: true, highFailureRate: true },
+      [0.495, 0.51125, 0.5225, 0.49325, 0.4964]],
+    ["waiting", "waiting", 0.5, {}, [0.53, 0.545, 0.48425, 0.49325, 0.4964]],
+    ["idle", "idle", 0.5, {}, [0.53, 0.455, 0.48425, 0.49325, 0.4964]],
+  ] as const) expectVector(affect.relaxAffect({ ...middle, energy }, 54, mode, opts), expected, name);
   for (const dt of [0, -1, NaN, Infinity]) {
     expectVector(affect.relaxAffect({ ...middle, energy: Infinity, boredom: -1, curiosity: 2 }, dt, "working"),
       [0, 0, 0.5, 0.5, 1], String(dt));
   }
-  expectVector(affect.relaxAffect({ ...middle, curiosity: 1 }, 10800, "working"), [0, 1, 0.1, 0.275, 0.85], "long online interval");
+  expectVector(affect.relaxAffect({ ...middle, curiosity: 1 }, 10800, "working"), [0.6, 0.5, 0.325, 0.425, 0.56], "long online interval");
 });
 
 test("events change only their specified dimensions", () => {
-  const cases: readonly [affect.AffectEvent, boolean, readonly number[]][] = [
-    [{ type: "execution_completed" }, false, [0.5, 0.49, 0.48, 0.5, 0.5]],
-    [{ type: "execution_completed", sameActionStreak: 5 }, false, [0.5, 0.49, 0.48, 0.5, 0.5]],
-    [{ type: "execution_completed", sameActionStreak: 5 }, true, [0.5, 0.5, 0.5, 0.5, 0.5]],
-    [{ type: "execution_completed", sameActionStreak: 6 }, false, [0.5, 0.51, 0.48, 0.5, 0.5]],
-    [{ type: "execution_completed", sameActionStreak: 6 }, true, [0.5, 0.53, 0.52, 0.5, 0.5]],
-    [{ type: "execution_failed" }, false, [0.5, 0.5, 0.515, 0.495, 0.5]],
-    [{ type: "repetition_detected" }, false, [0.5, 0.515, 0.52, 0.5, 0.5]],
-    [{ type: "severe_setback" }, false, [0.44, 0.5, 0.68, 0.38, 0.5]],
-    [{ type: "minor_setback" }, false, [0.48, 0.5, 0.54, 0.5, 0.5]],
-    [{ type: "novelty" }, false, [0.5, 0.32, 0.5, 0.54, 0.65]],
-    [{ type: "novelty", strength: 0.5 }, false, [0.5, 0.41, 0.5, 0.52, 0.575]],
-    [{ type: "novelty", strength: -1 }, false, [0.5, 0.5, 0.5, 0.5, 0.5]],
-    [{ type: "stagnant_run" }, true, [0.5, 0.515, 0.515, 0.5, 0.5]],
-    [{ type: "stagnant_run", allBlocked: true }, true, [0.5, 0.515, 0.54, 0.5, 0.5]],
-    [{ type: "checklist_progress" }, false, [0.58, 0.38, 0.3, 0.65, 0.5]],
-    [{ type: "checklist_progress", microStageChurn: true }, false, [0.5, 0.5, 0.47, 0.5, 0.5]],
-    [{ type: "stage_completed" }, false, [0.65, 0.30, 0.25, 0.75, 0.5]],
-    [{ type: "stage_completed", microStageChurn: true }, false, [0.5, 0.58, 0.475, 0.5, 0.5]],
-    [{ type: "milestone_completed" }, false, [0.70, 0.25, 0.5, 0.8, 0.6]],
-    [{ type: "stage_switched" }, true, [0.5, 0.52, 0.45, 0.5, 0.5]],
+  const cases: readonly [affect.AffectEvent, Parameters<typeof affect.applyAffectEvent>[2], readonly number[]][] = [
+    [{ type: "execution_completed" }, undefined, [0.5, 0.49, 0.48, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 4 }, undefined, [0.5, 0.49, 0.48, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 4 }, { stalled: true }, [0.5, 0.5, 0.5, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 5 }, undefined, [0.5, 0.515, 0.48, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 5 }, { stalled: true }, [0.5, 0.53, 0.52, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 4 }, { milestoneStalled: true }, [0.5, 0.5, 0.48, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 6 }, { milestoneStalled: true }, [0.5, 0.515, 0.48, 0.5, 0.5]],
+    [{ type: "execution_failed" }, undefined, [0.5, 0.5, 0.525, 0.495, 0.5]],
+    [{ type: "repetition_detected" }, undefined, [0.5, 0.515, 0.52, 0.5, 0.5]],
+    [{ type: "severe_setback" }, undefined, [0.42, 0.5, 0.68, 0.38, 0.5]],
+    [{ type: "minor_setback" }, undefined, [0.5, 0.5, 0.54, 0.5, 0.5]],
+    [{ type: "novelty" }, undefined, [0.5, 0.44, 0.5, 0.53, 0.58]],
+    [{ type: "novelty", strength: 0.5 }, undefined, [0.5, 0.47, 0.5, 0.515, 0.54]],
+    [{ type: "novelty", strength: -1 }, undefined, [0.5, 0.5, 0.5, 0.5, 0.5]],
+    [{ type: "novelty", strength: 2 }, undefined, [0.5, 0.44, 0.5, 0.53, 0.58]],
+    [{ type: "stagnant_run" }, { stalled: true }, [0.5, 0.515, 0.515, 0.5, 0.5]],
+    [{ type: "stagnant_run", allBlocked: true }, { stalled: true }, [0.5, 0.515, 0.54, 0.5, 0.5]],
+    [{ type: "checklist_progress" }, undefined, [0.55, 0.38, 0.32, 0.65, 0.5]],
+    [{ type: "checklist_progress", microStageChurn: true }, undefined, [0.5, 0.5, 0.47, 0.5, 0.5]],
+    [{ type: "stage_completed" }, undefined, [0.62, 0.30, 0.25, 0.72, 0.5]],
+    [{ type: "stage_completed", microStageChurn: true }, undefined, [0.5, 0.58, 0.475, 0.5, 0.5]],
+    [{ type: "milestone_completed" }, undefined, [0.70, 0.25, 0.5, 0.8, 0.6]],
+    [{ type: "stage_switched" }, { stalled: true }, [0.5, 0.45, 0.325, 0.5, 0.5]],
+    [{ type: "stage_switched", fromStruggle: false }, undefined, [0.5, 0.45, 0.325, 0.5, 0.5]],
+    [{ type: "stage_switched", fromStruggle: true }, undefined, [0.6, 0.35, 0.325, 0.5, 0.5]],
   ];
-  for (const [event, stalled, expected] of cases) {
-    expectVector(affect.applyAffectEvent(middle, event, stalled ? { stalled } : undefined), expected, JSON.stringify({ event, stalled }));
+  for (const [event, opts, expected] of cases) {
+    expectVector(affect.applyAffectEvent(middle, event, opts), expected, JSON.stringify({ event, opts }));
   }
-  expectVector(
-    affect.applyAffectEvent(middle, { type: "execution_completed", sameActionStreak: 1 }, { milestoneStalled: true }),
-    [0.5, 0.5, 0.48, 0.5, 0.5],
-    "execution_completed preserves boredom while milestone-stalled",
-  );
-  expectVector(
-    affect.applyAffectEvent(middle, { type: "execution_completed", sameActionStreak: 6 }, { milestoneStalled: true }),
-    [0.5, 0.51, 0.48, 0.5, 0.5],
-    "sameActionStreak still raises boredom while milestone-stalled",
-  );
 });
 
 const vector = affect.DEFAULT_AFFECT_VECTOR;
@@ -113,18 +113,20 @@ test("affect summaries report progress delays on stalls or when all remaining it
   }
 });
 
-test("affect summaries surface the milestone count one stage before review, after at least three closures", () => {
-  for (const [name, count, config, expected] of [
-    ["below default", 3, {}, "steady"],
-    ["approaching default", 4, {}, "steady — 4 stages closed without milestone progress"],
-    ["below configured threshold", 6, { milestoneStallStagesThreshold: 8 }, "steady"],
-    ["approaching configured threshold", 7, { milestoneStallStagesThreshold: 8 }, "steady — 7 stages closed without milestone progress"],
-    ["below minimum count", 2, { milestoneStallStagesThreshold: 2 }, "steady"],
-    ["minimum count reached", 3, { milestoneStallStagesThreshold: 2 }, "steady — 3 stages closed without milestone progress"],
+test("affect overviews omit milestone stall evidence before and during review", () => {
+  for (const [name, count, config] of [
+    ["below default", 3, {}],
+    ["approaching default", 5, {}],
+    ["at default", 6, {}],
+    ["below configured threshold", 6, { milestoneStallStagesThreshold: 8 }],
+    ["approaching configured threshold", 7, { milestoneStallStagesThreshold: 8 }],
+    ["at lower configured threshold", 2, { milestoneStallStagesThreshold: 2 }],
+    ["above lower configured threshold", 3, { milestoneStallStagesThreshold: 2 }],
   ] as const) {
     const progress = { stagesCompletedSinceMilestoneProgress: count };
-    assert.equal(affect.describeAffect(vector, { ...progress, ...config }), expected, name);
-    assert.equal(affect.evaluateAffectReview({ vector, ...progress, config }).summary, expected, name);
+    const context = { stage, ...progress, ...config };
+    assert.equal(affect.describeAffect(vector, context), "steady", name);
+    assert.equal(affect.evaluateAffectReview({ vector, ...progress, config }).summary, "steady", name);
   }
 });
 
@@ -173,20 +175,45 @@ test("review triggers use supplied stage facts at exact thresholds", () => {
   }
 });
 
-test("milestone reviews use completed stages across stage switches and respect both cooldown clocks", () => {
-  for (const [name, count, config, reviewClock, triggered, due] of [
-    ["below default", 4, {}, clock, false, false],
-    ["at default with no active stage", 5, {}, clock, true, true],
-    ["one online millisecond short", 5, {}, { ...clock, totalOnlineMs: 2_700_099 }, true, false],
-    ["one active run short", 74, {}, { ...clock, totalRuns: 49 }, true, false],
-    ["lower configured threshold", 2, { milestoneStallStagesThreshold: 2 }, clock, true, true],
-    ["higher configured threshold", 5, { milestoneStallStagesThreshold: 6 }, clock, false, false],
+test("milestone reviews count closures since the last milestone review and respect both cooldown clocks", () => {
+  for (const [name, count, lastMilestoneReviewStages, config, reviewClock, triggered, due] of [
+    ["below default", 5, undefined, {}, clock, false, false],
+    ["at default with no prior review", 6, undefined, {}, clock, true, true],
+    ["explicitly no prior review", 6, 0, {}, clock, true, true],
+    ["same closure count as last review", 6, 6, {}, clock, false, false],
+    ["one closure short of another review", 11, 6, {}, clock, false, false],
+    ["enough new closures for another review", 12, 6, {}, clock, true, true],
+    ["one online millisecond short", 6, undefined, {}, { ...clock, totalOnlineMs: 2_700_099 }, true, false],
+    ["one active run short", 74, undefined, {}, { ...clock, totalRuns: 49 }, true, false],
+    ["lower configured threshold", 2, undefined, { milestoneStallStagesThreshold: 2 }, clock, true, true],
+    ["higher configured threshold", 6, undefined, { milestoneStallStagesThreshold: 7 }, clock, false, false],
   ] as const) {
-    const result = affect.evaluateAffectReview({ vector, stagesCompletedSinceMilestoneProgress: count, config, reviewClock });
+    const result = affect.evaluateAffectReview({
+      vector, stagesCompletedSinceMilestoneProgress: count, lastMilestoneReviewStages, config, reviewClock,
+    });
     assert.deepEqual(result.triggers, triggered ? ["milestone_stalled"] : [], name);
     assert.equal(result.reason, triggered ? `${count} stages closed without milestone progress` : undefined, name);
     assert.equal(result.reviewDue, due, name);
     assert.equal(result.stalled, false, name);
+  }
+});
+
+test("a fresh active stage defers milestone review unless another review trigger is present", () => {
+  const fresh = { ...stage, horizon: "stage", stageOnlineMs: 899_999, stageRuns: 9 } as const;
+  for (const [name, activeStage, triggers, reason] of [
+    ["below both grace limits", fresh, [], undefined],
+    ["stage with no explicit horizon", { ...fresh, horizon: undefined }, [], undefined],
+    ["exactly 15 minutes", { ...fresh, stageOnlineMs: 900_000 }, ["milestone_stalled"], "6 stages closed without milestone progress"],
+    ["exactly 10 runs", { ...fresh, stageRuns: 10 }, ["milestone_stalled"], "6 stages closed without milestone progress"],
+    ["no active stage", undefined, ["milestone_stalled"], "6 stages closed without milestone progress"],
+    ["legacy project scope", { ...fresh, horizon: "project" }, ["milestone_stalled"], "6 stages closed without milestone progress"],
+    ["all work blocked", { ...fresh, pendingCount: 0, blockedCount: 1, runsSinceLastProgress: 6 },
+      ["all_blocked", "milestone_stalled"], "all 1 remaining items blocked, 6 stages closed without milestone progress"],
+  ] as const) {
+    const result = affect.evaluateAffectReview({ vector, stage: activeStage, stagesCompletedSinceMilestoneProgress: 6 });
+    assert.deepEqual(result.triggers, triggers, name);
+    assert.equal(result.reason, reason, name);
+    assert.equal(result.reviewDue, triggers.length > 0, name);
   }
 });
 
@@ -209,9 +236,13 @@ test("boundary parsers preserve supplied facts and reject malformed nested input
   assert.deepEqual(affect.parseAffectConfig(affect.DEFAULT_AFFECT_CONFIG), affect.DEFAULT_AFFECT_CONFIG);
   assert.deepEqual(affect.parseAffectCognitionState(full), full);
   assert.deepEqual(affect.parseAffectCognitionState({ vector }), { vector });
-  assert.equal(affect.resolveAffectConfig(full.config).milestoneStallStagesThreshold, 5, "legacy config");
+  assert.deepEqual(affect.parseAffectCognitionState({ vector, lastMilestoneReviewStages: undefined }), { vector });
+  assert.equal(affect.resolveAffectConfig(full.config).milestoneStallStagesThreshold, 6, "legacy config");
   for (const [count, threshold] of [[0, 1], [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]] as const) {
-    const state = { ...full, stagesCompletedSinceMilestoneProgress: count, config: { milestoneStallStagesThreshold: threshold } };
+    const state = {
+      ...full, stagesCompletedSinceMilestoneProgress: count, lastMilestoneReviewStages: count,
+      config: { milestoneStallStagesThreshold: threshold },
+    };
     assert.deepEqual(affect.parseAffectCognitionState(state), state, `count ${count}, threshold ${threshold}`);
   }
   const { horizon, ...unscoped } = history;
@@ -227,6 +258,10 @@ test("boundary parsers preserve supplied facts and reject malformed nested input
     ["negative stage count", { stagesCompletedSinceMilestoneProgress: -1 }, /affect\.stagesCompletedSinceMilestoneProgress/],
     ["fractional stage count", { stagesCompletedSinceMilestoneProgress: 1.5 }, /affect\.stagesCompletedSinceMilestoneProgress/],
     ["unsafe stage count", { stagesCompletedSinceMilestoneProgress: 2 ** 53 }, /affect\.stagesCompletedSinceMilestoneProgress/],
+    ["negative milestone review count", { lastMilestoneReviewStages: -1 }, /affect\.lastMilestoneReviewStages/],
+    ["fractional milestone review count", { lastMilestoneReviewStages: 1.5 }, /affect\.lastMilestoneReviewStages/],
+    ["unsafe milestone review count", { lastMilestoneReviewStages: 2 ** 53 }, /affect\.lastMilestoneReviewStages/],
+    ["non-numeric milestone review count", { lastMilestoneReviewStages: "6" }, /affect\.lastMilestoneReviewStages/],
     ["zero stage threshold", { config: { milestoneStallStagesThreshold: 0 } }, /config\.milestoneStallStagesThreshold/],
     ["fractional stage threshold", { config: { milestoneStallStagesThreshold: 1.5 } }, /config\.milestoneStallStagesThreshold/],
     ["unsafe stage threshold", { config: { milestoneStallStagesThreshold: 2 ** 53 } }, /config\.milestoneStallStagesThreshold/],
