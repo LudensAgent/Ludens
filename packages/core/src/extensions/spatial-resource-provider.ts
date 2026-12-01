@@ -972,6 +972,7 @@ function summarizeSpatialAnchors(
     });
     lines.push(`counts: ${counts.join(", ")}`);
   }
+  const seenNoteTails = new Set<string>();
   for (const anchor of anchors) {
     let distTag = "";
     if (center !== undefined && center.length === anchor.coordinates.length) {
@@ -997,6 +998,12 @@ function summarizeSpatialAnchors(
           ? `, ~${observedCount} observed`
           : " only";
       note = `approximate ±${approximateRadius}m area${observation}, not exact coordinate`;
+    }
+    const separator = anchor.note?.indexOf("; ") ?? -1;
+    if (anchor.note !== undefined && separator >= 0) {
+      const tail = anchor.note.slice(separator);
+      if (seenNoteTails.has(tail)) note = anchor.note.slice(0, separator).trim();
+      seenNoteTails.add(tail);
     }
     const noteTag = note ? ` (${note})` : "";
     lines.push(
@@ -1306,6 +1313,7 @@ export function createSpatialResourceProvider(
         const beforeAnchors = [openSpaceSummary, cavitySummary, materials?.matchingMaterialsSummary];
         const afterAnchors = [materials?.materialSummary, surfaceSummary];
         let anchorSummary: string | undefined;
+        let matchedQueryAnchors = false;
         if (facts.searchAnchors !== undefined) {
           checkCancellation(call);
           try {
@@ -1331,6 +1339,7 @@ export function createSpatialResourceProvider(
             if (anchorResult.truncated) {
               factsTruncated = true;
             }
+            matchedQueryAnchors = anchorQuery !== undefined && anchorResult.anchors.length > 0;
             anchorSummary = summarizeSpatialAnchors(anchorResult, anchorCenter);
             if (anchorSummary === undefined && anchorQuery !== undefined) {
               // No anchor matched the query tokens; surface a clearly labeled
@@ -1383,6 +1392,39 @@ export function createSpatialResourceProvider(
               message: errorMessage(error),
             });
           }
+        }
+
+        const entryContent = entry.content;
+        const anchorPrefixLength = () => [entryContent, ...beforeAnchors, anchorSummary]
+          .filter(section => section !== undefined).join("\n").length;
+        if (matchedQueryAnchors && anchorSummary !== undefined && anchorPrefixLength() > factsMaxChars) {
+          for (const [index, minimumLines] of [[1, 2], [2, 3]] as const) {
+            const lines = beforeAnchors[index]?.split("\n");
+            if (lines === undefined) continue;
+            while (anchorPrefixLength() > factsMaxChars && lines.length > minimumLines && lines.at(-1)?.startsWith("- ")) {
+              lines.pop();
+              beforeAnchors[index] = lines.join("\n");
+              factsTruncated = true;
+            }
+            if (anchorPrefixLength() > factsMaxChars) {
+              beforeAnchors[index] = undefined;
+              factsTruncated = true;
+            }
+            if (anchorPrefixLength() <= factsMaxChars) break;
+          }
+          if (anchorPrefixLength() > factsMaxChars && openSpaceSummary !== undefined) {
+            const compact = openSpaceSummary.split("\n")
+              .filter((line, index) => index === 0 || line.startsWith("open frontiers "))
+              .join("\n");
+            if (compact !== openSpaceSummary) {
+              beforeAnchors[0] = compact;
+              factsTruncated = true;
+            }
+          }
+        }
+        if (matchedQueryAnchors && anchorPrefixLength() === factsMaxChars && afterAnchors.some(section => section !== undefined)) {
+          afterAnchors.fill(undefined);
+          factsTruncated = true;
         }
 
         const extraSections = [...beforeAnchors, anchorSummary, ...afterAnchors].filter(section => section !== undefined);
