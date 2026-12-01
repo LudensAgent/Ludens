@@ -517,7 +517,7 @@ test("dual-horizon project + linked stage workspaces, milestoneOps, stale summar
     {
       parentProject: parent,
       onlineNowMs: now + 10 * 60_000,
-      runsSinceLastProgress: 9,
+      runsSinceLastProgress: 100,
       detourOnlineMs: 7 * 60_000,
     }
   );
@@ -527,7 +527,7 @@ test("dual-horizon project + linked stage workspaces, milestoneOps, stale summar
   assert.match(overview, /\[ \] ms_4: Map surrounding biome/);
   assert.doesNotMatch(overview, /ms_3/);
   assert.match(overview, /Detour age fact: active detour has remained open for ~7m online/);
-  assert.match(overview, /Progress fact: 9 run\(s\).*since last checklist\/milestone completion/);
+  assert.match(overview, /Progress fact: 100 run\(s\).*since last checklist\/milestone completion/);
   assert.match(overview, /Summary \(stale: rev 1, 3 newer revision\(s\), 3 newer finding\(s\) — verify against live observations\):/);
 
   // Refreshing summary clears the stale tag.
@@ -729,31 +729,32 @@ test("stage switching enforces commitment gate, 3-suspended-stage cap, atomic pr
     farmActive.workspaceId
   );
   assert.equal(suspendedStages.length, 1);
-  const overview = renderWorkingContextOverview(
-    farmActive,
-    DEFAULT_WORKING_CONTEXT_LIMITS,
-    {
-      parentProject: project,
-      suspendedStages,
-      maxSuspendedStages: DEFAULT_WORKING_CONTEXT_LIMITS.maxSuspendedStages,
-      activeStageRuns: 1,
-      recentUnfinishedSwitches: 2,
-      switchWindowRuns: 20,
-    }
-  );
+  const facts = {
+    parentProject: project,
+    suspendedStages,
+    maxSuspendedStages: DEFAULT_WORKING_CONTEXT_LIMITS.maxSuspendedStages,
+    activeStageRuns: 1,
+    recentUnfinishedSwitches: 2,
+    switchWindowRuns: 20,
+  };
+  const overview = renderWorkingContextOverview(farmActive, undefined, facts);
   const [projectLine, milestonesLine, anchorsLine, constraintsLine, findingsLine, stageLine] = overview.split("\n");
   assert.ok(projectLine?.startsWith(`Long-horizon project (background) ${project.workspaceId} `));
   assert.equal(anchorsLine, "- Project anchors: anc_2 [B] @ (1, 2, 3); anc_3 [C] @ (1, 2, 3); anc_4 [D] @ (1, 2, 3); anc_5 [E] @ (1, 2, 3) (+1 more)");
-  assert.equal(constraintsLine, "- Project constraints: North [revisit: Map changes]; South [revisit: Map changes]; East [revisit: Map changes]");
+  assert.equal(constraintsLine, "- Project constraints: North [revisit: Map changes]; South [revisit: Map changes]; East [revisit: Map changes]; West [revisit: Map changes]");
   assert.equal(findingsLine, "- Project findings: (extracted) Second; (extracted) Third");
-  const before = renderWorkingContextSplit(farmActive, undefined, { parentProject: project, currentPosition: [1, 2, 3] });
-  const after = renderWorkingContextSplit(farmActive, undefined, { parentProject: project, currentPosition: [99, 2, 3] });
+  const before = renderWorkingContextSplit(farmActive, undefined, { ...facts, currentPosition: [1, 2, 3] });
+  const after = renderWorkingContextSplit(farmActive, undefined, { ...facts, currentPosition: [99, 2, 3] });
   assert.equal(after.body, before.body);
   assert.ok(stageLine?.startsWith(`Workspace ${farmActive.workspaceId} `));
   assert.match(overview, /Stage scope: mode=prerequisite \| exit when: 12 wheat planted and 16 food items stored \| resume after exit:/);
   assert.match(overview, /Commitment fact: active stage has run 1 run\(s\) with 0 completed steps/);
   assert.match(overview, /Goal switching fact: 2 unfinished stage switch\(es\) in the last 20 run\(s\)/);
-  assert.match(overview, /Suspended stages \(1\/3\):/);
+  for (const [label, text] of [
+    ["overview", overview], ["split body", before.body ?? ""], ["split focus", before.activeFocus],
+  ] as const) {
+    assert.doesNotMatch(text, /Suspended stages|Mine iron ore underground/, label);
+  }
   assert.match(milestonesLine, /\[ \] ms_1: Iron gear/);
 
   // 4. Fill up to 3 suspended stages, then verify a 4th suspended stage is rejected with suspended_stage_limit_reached.

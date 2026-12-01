@@ -575,9 +575,10 @@ function goalSwitchingFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undef
   return undefined;
 }
 
-function continuityBody(limits: WorkingContextLimits, runtimeFacts?: WorkspaceRuntimeFacts, compactAgenda = false) {
+function continuityBody(limits: WorkingContextLimits, runtimeFacts?: WorkspaceRuntimeFacts, compactContinuity = false) {
   const lines: string[] = [];
   if (
+    !compactContinuity &&
     runtimeFacts?.suspendedStages !== undefined &&
     runtimeFacts.suspendedStages.length > 0
   ) {
@@ -613,7 +614,7 @@ function continuityBody(limits: WorkingContextLimits, runtimeFacts?: WorkspaceRu
       lines.push(`Next-stage agenda: ${occupancy} open (use context__agenda to record future goals, ideas, or questions).`);
       return lines;
     }
-    if (compactAgenda) {
+    if (compactContinuity) {
       lines.push(`Next-stage agenda: ${occupancy} open (query context__agenda when choosing the next stage).`);
       return lines;
     }
@@ -1519,9 +1520,9 @@ function workingContextLines(
   if (switchFact) focus(switchFact);
   const allBlocked = checklist.some(item => item.status === "blocked") &&
     checklist.every(item => item.status === "blocked" || item.status === "done" || item.status === "dropped");
-  const compactAgenda = workspace.lifecycle === "open" && workspace.horizon === "stage" &&
+  const compactContinuity = workspace.lifecycle === "open" && workspace.horizon === "stage" &&
     !checklistComplete && !allBlocked && (stageFacts?.runsSinceLastProgress ?? 0) < PROGRESS_FACT_RUN_THRESHOLD;
-  continuityBody(limits, runtimeFacts, compactAgenda).forEach(body);
+  continuityBody(limits, runtimeFacts, compactContinuity).forEach(body);
   body(
     `Findings: ${workspace.findings.length}; Uncertainties: ${workspace.uncertainties.length}; Conflicts: ${workspace.conflicts.length}; Pending queries: ${workspace.pendingQueries.length}.`
   );
