@@ -227,6 +227,48 @@ test("abort wakes a sleeping worker", async () => {
   assert.equal(result.status, "cancelled");
 });
 
+for (const [label, source, expectedStatus, expectedCode] of [
+  ["normal completion", "return {};", "completed", undefined],
+  ["cancellation", "api.log('ready'); return {};", "cancelled", "cancelled"],
+  [
+    "wall timeout",
+    "await api.sleep(4000); return {};",
+    "failed",
+    "js_timeout",
+  ],
+  [
+    "runtime error",
+    "throw new Error('skill failed');",
+    "failed",
+    "js_runtime_error",
+  ],
+  ["invalid output", "return undefined;", "failed", "invalid_output"],
+] as const) {
+  test(`sustained child signal on ${label}`, async () => {
+    const controller = new AbortController();
+    let childSignal: AbortSignal | undefined;
+    let abortCount = 0;
+    const result = await runJsPhase({
+      phase: "code",
+      source: `await api.call('hold'); ${source}`,
+      inputs: {},
+      signal: controller.signal,
+      maxDurationMs: expectedCode === "js_timeout" ? 750 : 3000,
+      onLog: () => controller.abort(),
+      call: async (_alias, _args, signal) => {
+        childSignal = signal;
+        signal.addEventListener("abort", () => abortCount++);
+        return {};
+      },
+    });
+    assert.equal(result.status, expectedStatus);
+    assert.equal("code" in result ? result.code : undefined, expectedCode);
+    assert.ok(childSignal);
+    assert.equal(childSignal.aborted, expectedStatus !== "completed");
+    assert.equal(abortCount, expectedStatus === "completed" ? 0 : 1);
+  });
+}
+
 for (const [label, source, maxTotalSleepMs] of [
   ["negative sleep", "try {await api.sleep(-1)} catch {return true}", 100],
   [
