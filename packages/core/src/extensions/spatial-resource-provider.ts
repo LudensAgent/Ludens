@@ -67,11 +67,16 @@ export interface SpatialResourceProviderOptions extends ResolvedSpatialResourceC
 const DEFAULT_FACTS_MAX_CHARS = 5_500;
 const MAX_MATCHED_MATERIALS = 8;
 const MAX_MATCHED_COORDS_PER_MATERIAL = 6;
+const MAX_MATCHED_CLUSTERS_PER_MATERIAL = 3;
+const MIN_MATERIAL_CELLS_FOR_GEOMETRY = 12;
 const MAX_SUMMARY_MATERIALS = 16;
 const MAX_SUMMARY_COORDS_PER_MATERIAL = 3;
 const MAX_SUMMARY_ANCHOR_COUNTS = 8;
 const MAX_ANCHOR_COUNT_LABEL_CHARS = 64;
+const VOXEL_ANCHOR_SAMPLE_LIMIT = 64;
+const ANCHOR_CLUSTER_RADIUS = 10;
 const MAX_FLAT_PLATEAUS = 6;
+const MAX_ADDITIONAL_PLATEAU_MATERIALS = 2;
 const MAX_OPEN_LAYERS = 6;
 const LOWER_ELEVATION_OFFSET = 6;
 const VOXEL_FACES = [
@@ -603,6 +608,22 @@ function formatCoords(coords: readonly number[], stale: boolean): string {
   return `(${coords.join(",")})${stale ? "[stale]" : ""}`;
 }
 
+function coordinateSpans(points: readonly (readonly number[])[], axes: readonly string[]) {
+  return axes.map((axis, index) => {
+    let min = Infinity;
+    let max = -Infinity;
+    for (const point of points) {
+      min = Math.min(min, point[index]!);
+      max = Math.max(max, point[index]!);
+    }
+    return { extent: `${axis}=${min}..${max}`, size: max - min + 1 };
+  });
+}
+
+function coordinateDistance(a: readonly number[], b: readonly number[]): number {
+  return Math.hypot(...a.map((value, index) => value - b[index]!));
+}
+
 function faceNeighborKeys(coords: readonly number[], dimensions: number): string[] {
   const point = coords.slice(0, dimensions);
   const neighbor = [...point];
@@ -616,11 +637,13 @@ function faceNeighborKeys(coords: readonly number[], dimensions: number): string
   });
 }
 
-function formatMatchedMaterialCoords(
+function formatMatchedMaterialSamples(
   group: ObservedMaterialGroup,
-  dimensions: number,
+  axes: readonly string[],
   occupiedByKey: ReadonlyMap<string, string>,
+  emptyKeys?: ReadonlySet<string>,
 ): string[] {
+  const dimensions = axes.length;
   type Sample = ObservedMaterialGroup["samples"][number];
   type Cluster = { nearest: Sample; samples: Sample[] };
   type Cell = { sample: Sample; cluster?: Cluster };
@@ -633,7 +656,7 @@ function formatMatchedMaterialCoords(
   const clusters: Cluster[] = [];
   for (const cell of cells.values()) {
     if (cell.cluster !== undefined) continue;
-    // Samples are ordered by freshness and distance, so each seed is its cluster's nearest.
+    // Each seed is the first sample in freshness and distance order.
     const cluster: Cluster = { nearest: cell.sample, samples: [] };
     clusters.push(cluster);
     cell.cluster = cluster;
@@ -649,6 +672,26 @@ function formatMatchedMaterialCoords(
   }
   for (const { sample, cluster } of cells.values()) {
     cluster!.samples.push(sample);
+  }
+
+  if (emptyKeys !== undefined) {
+    return clusters
+      .sort((a, b) => b.samples.length - a.samples.length || a.nearest.distSq - b.nearest.distSq)
+      .slice(0, MAX_MATCHED_CLUSTERS_PER_MATERIAL)
+      .map(({ samples }) => {
+        const spans = coordinateSpans(samples.map(({ coords }) => coords), axes);
+        const horizontalSpan = Math.max(spans[0]!.size, spans[2]!.size);
+        const height = spans[1]!.size;
+        const shape = height >= 3 && height > horizontalSpan ? "vertical"
+          : height <= 2 && horizontalSpan >= 3 ? "horizontal" : "volume";
+        let openY = -Infinity;
+        for (const { coords: [x, y, z], stale } of samples) {
+          if (!stale && emptyKeys.has(`${x},${y! + 1},${z}`)) openY = Math.max(openY, y!);
+        }
+        const top = openY === -Infinity ? "top_unconfirmed" : `top_open@y=${openY}`;
+        const stale = samples.some((sample) => sample.stale) ? " [includes stale]" : "";
+        return `${shape} ${samples.length} cells ${spans.map(({ extent }) => extent).join(" ")} (${spans.map(({ size }) => size).join("x")}) ${top}${stale}`;
+      });
   }
 
   const representatives = clusters.slice(0, MAX_MATCHED_COORDS_PER_MATERIAL);
@@ -689,22 +732,17 @@ function formatMatchedMaterialCoords(
 
 function formatMaterialGroup(
   group: ObservedMaterialGroup,
-  match?: { axes: readonly string[]; occupiedByKey: ReadonlyMap<string, string> },
+  match?: { axes: readonly string[]; occupiedByKey: ReadonlyMap<string, string>; emptyKeys?: ReadonlySet<string> },
 ): string {
-  const extent = match && group.count >= 2 ? match.axes.map((axis, index) => {
-    let min = Infinity;
-    let max = -Infinity;
-    for (const { coords } of group.samples) {
-      min = Math.min(min, coords[index]!);
-      max = Math.max(max, coords[index]!);
-    }
-    return `${axis}=${min}..${max}`;
-  }).join(" ") : "";
-  const coords = match
-    ? formatMatchedMaterialCoords(group, match.axes.length, match.occupiedByKey)
+  const emptyKeys = group.count >= MIN_MATERIAL_CELLS_FOR_GEOMETRY ? match?.emptyKeys : undefined;
+  const extent = match && emptyKeys === undefined && group.count >= 2
+    ? coordinateSpans(group.samples.map(({ coords }) => coords), match.axes).map(({ extent }) => extent).join(" ")
+    : "";
+  const samples = match
+    ? formatMatchedMaterialSamples(group, match.axes, match.occupiedByKey, emptyKeys)
     : group.samples.slice(0, MAX_SUMMARY_COORDS_PER_MATERIAL)
       .map((sample) => formatCoords(sample.coords, sample.stale));
-  return `- ${group.material} (${group.count}${extent ? `, ${extent}` : ""}): ${match ? "" : "nearest "}${coords.join(", ")}`;
+  return `- ${group.material} (${group.count}${extent ? `, ${extent}` : ""}): ${match ? "" : "nearest "}${samples.join(emptyKeys === undefined ? ", " : "; ")}`;
 }
 
 function summarizeObservedMaterials(
@@ -775,6 +813,10 @@ function summarizeObservedMaterials(
   let matchingMaterialsSummary: string | undefined;
   if (matched.length > 0) {
     const axes = ["x", "y", "z"].slice(0, dimensions);
+    const emptyKeys = dimensions === 3 && matched.some(({ count }) => count >= MIN_MATERIAL_CELLS_FOR_GEOMETRY)
+      ? new Set(elements.filter(({ state }) => state === "empty")
+        .map(({ coordinates }) => coordinates.slice(0, 3).join(",")))
+      : undefined;
     const occupiedByKey = new Map<string, string>();
     for (const { material, samples } of groups.values()) {
       for (const { coords } of samples) {
@@ -782,7 +824,7 @@ function summarizeObservedMaterials(
       }
     }
     matchingMaterialsSummary = ["matching materials:", ...matched.map((group) =>
-      formatMaterialGroup(group, { axes, occupiedByKey }))].join("\n");
+      formatMaterialGroup(group, { axes, occupiedByKey, ...(emptyKeys === undefined ? {} : { emptyKeys }) }))].join("\n");
   }
 
   lines.push(`observed materials (${groups.size} kinds):`);
@@ -931,11 +973,20 @@ function summarizeObservedSurfaces(
       const scoreA = a.count * 2 - a.dist;
       const scoreB = b.count * 2 - b.dist;
       return scoreB - scoreA || b.count - a.count || a.dist - b.dist;
-    })
-    .slice(0, MAX_FLAT_PLATEAUS);
-  if (rankedPlateaus.length > 0) {
+    });
+  const selected = rankedPlateaus.slice(0, MAX_FLAT_PLATEAUS);
+  const represented = new Set(selected.map(({ materials }) => materials[0]));
+  for (let index = MAX_FLAT_PLATEAUS; index < rankedPlateaus.length; index += 1) {
+    if (selected.length >= MAX_FLAT_PLATEAUS + MAX_ADDITIONAL_PLATEAU_MATERIALS) break;
+    const plateau = rankedPlateaus[index]!;
+    const primary = plateau.materials[0];
+    if (plateau.count < 3 || primary === undefined || represented.has(primary)) continue;
+    selected.push(plateau);
+    represented.add(primary);
+  }
+  if (selected.length > 0) {
     lines.push("observed flat surfaces (occupied with empty above):");
-    for (const p of rankedPlateaus) {
+    for (const p of selected) {
       const w = p.maxX - p.minX + 1;
       const d = p.maxZ - p.minZ + 1;
       const fillPct = Math.round((p.count / (w * d)) * 100);
@@ -952,6 +1003,7 @@ function summarizeSpatialAnchors(
   { anchors, truncated, totalMatched, labelCounts }: SpatialAnchorSearchResult,
   center: readonly number[] | undefined,
   unmatchedQuery?: string,
+  maxEntries = 12,
 ): string | undefined {
   if (anchors.length === 0 && !totalMatched && !labelCounts?.length) return undefined;
   const countDescription = totalMatched === undefined
@@ -972,17 +1024,48 @@ function summarizeSpatialAnchors(
     });
     lines.push(`counts: ${counts.join(", ")}`);
   }
-  const seenNoteTails = new Set<string>();
+  type Anchor = SpatialAnchorSearchResult["anchors"][number];
+  const clusters: [Anchor, ...Anchor[]][] = [];
   for (const anchor of anchors) {
-    let distTag = "";
-    if (center !== undefined && center.length === anchor.coordinates.length) {
-      let distSq = 0;
-      for (let axis = 0; axis < center.length; axis += 1) {
-        const delta = anchor.coordinates[axis]! - center[axis]!;
-        distSq += delta * delta;
-      }
-      distTag = ` ${Math.round(Math.sqrt(distSq))}m`;
+    // Approximate and already aggregated anchors retain their own evidence.
+    const cluster = anchor.coordinates.length === 3 && !anchor.approximateRadius && (anchor.observedCount ?? 1) <= 1
+      ? clusters.find(([seed]) => seed.coordinates.length === 3
+        && !seed.approximateRadius && (seed.observedCount ?? 1) <= 1
+        && seed.label === anchor.label && seed.category === anchor.category
+        && seed.origin === anchor.origin && Boolean(seed.stale) === Boolean(anchor.stale)
+        && coordinateDistance(anchor.coordinates, seed.coordinates) <= ANCHOR_CLUSTER_RADIUS)
+      : undefined;
+    if (cluster) cluster.push(anchor);
+    else clusters.push([anchor]);
+  }
+  let displayed = clusters;
+  if (clusters.length > maxEntries) {
+    const bySize = [...clusters].sort((a, b) => b.length - a.length);
+    const largestByLabel = new Map<string, (typeof clusters)[number]>();
+    for (const cluster of bySize) {
+      const { label } = cluster[0];
+      if (!largestByLabel.has(label)) largestByLabel.set(label, cluster);
     }
+    const representatives = clusters.filter((cluster) => largestByLabel.get(cluster[0].label) === cluster);
+    displayed = [...new Set([...representatives, ...bySize])].slice(0, maxEntries);
+  }
+  const seenNoteTails = new Set<string>();
+  for (const cluster of displayed) {
+    let anchor = cluster[0];
+    let distance: number | undefined;
+    if (center !== undefined && center.length === anchor.coordinates.length) {
+      distance = coordinateDistance(anchor.coordinates, center);
+      for (const member of cluster.slice(1)) {
+        const memberDistance = coordinateDistance(member.coordinates, center);
+        if (memberDistance >= distance) continue;
+        anchor = member;
+        distance = memberDistance;
+      }
+    }
+    const distTag = distance === undefined ? "" : ` ${Math.round(distance)}m`;
+    const clusterTag = cluster.length <= 1 ? "" : ` (x${cluster.length}, ${coordinateSpans(
+      cluster.map(({ coordinates }) => coordinates), ["x", "y", "z"],
+    ).map(({ extent }) => extent).join(" ")})`;
     const originTag = anchor.origin === "self_placed" ? "[self-placed]" : "";
     const staleTag = anchor.stale === true ? "[stale]" : "";
     const { approximateRadius, observedCount } = anchor;
@@ -1007,7 +1090,7 @@ function summarizeSpatialAnchors(
     }
     const noteTag = note ? ` (${note})` : "";
     lines.push(
-      `- [${anchor.category}] ${anchor.label} ${location}${distTag}${countTag}${originTag}${staleTag}${noteTag}`,
+      `- [${anchor.category}] ${anchor.label} ${location}${distTag}${clusterTag}${countTag}${originTag}${staleTag}${noteTag}`,
     );
   }
   return lines.join("\n");
@@ -1327,12 +1410,13 @@ export function createSpatialResourceProvider(
               : undefined;
             const anchorCenter = coordinateQuery?.center ?? windowCenter;
             const anchorQuery = coordinateQuery === undefined ? trimmedQuery : coordinateQuery.query;
+            const voxelAnchors = scope.representation === "voxel-3d";
             const anchorResult = await facts.searchAnchors(
               {
                 scope,
                 ...(anchorQuery === undefined ? {} : { query: anchorQuery }),
                 ...(anchorCenter === undefined ? {} : { center: anchorCenter }),
-                limit: 12,
+                limit: voxelAnchors ? VOXEL_ANCHOR_SAMPLE_LIMIT : 12,
               },
               callContext,
             );
@@ -1350,7 +1434,7 @@ export function createSpatialResourceProvider(
                 {
                   scope,
                   ...(anchorCenter === undefined ? {} : { center: anchorCenter }),
-                  limit: 10,
+                  limit: voxelAnchors ? VOXEL_ANCHOR_SAMPLE_LIMIT : 10,
                 },
                 callContext,
               );
@@ -1360,7 +1444,7 @@ export function createSpatialResourceProvider(
               const prioritized = [...fallbackResult.anchors].sort(
                 (a, b) => Number(b.origin === "self_placed") - Number(a.origin === "self_placed"),
               );
-              anchorSummary = summarizeSpatialAnchors({ ...fallbackResult, anchors: prioritized }, anchorCenter, anchorQuery);
+              anchorSummary = summarizeSpatialAnchors({ ...fallbackResult, anchors: prioritized }, anchorCenter, anchorQuery, 10);
               if (anchorSummary && fallbackResult.anchors.length > 6) {
                 const otherChars = [...beforeAnchors, ...afterAnchors].reduce(
                   (sum, section) => sum + (section ? section.length + 1 : 0), entry.content.length + 1,
@@ -1368,8 +1452,8 @@ export function createSpatialResourceProvider(
                 // Keep the compact preview when extra anchors would displace the local observations.
                 if (otherChars + anchorSummary.length > factsMaxChars) {
                   anchorSummary = summarizeSpatialAnchors({
-                    ...fallbackResult, anchors: prioritized.slice(0, 6), truncated: true,
-                  }, anchorCenter, anchorQuery);
+                    ...fallbackResult, anchors: voxelAnchors ? prioritized : prioritized.slice(0, 6), truncated: true,
+                  }, anchorCenter, anchorQuery, 6);
                   factsTruncated = true;
                 }
               }

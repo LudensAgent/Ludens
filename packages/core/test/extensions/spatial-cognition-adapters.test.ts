@@ -523,6 +523,80 @@ test("spatial material matches use query terms and bound all observed coordinate
   }
 });
 
+test("large 3D material matches show component geometry and observed openings", async () => {
+  for (const { name, empty, extra, total, expectedTop, expectedExtra } of [
+    {
+      name: "observed empty cells above both components",
+      empty: [[0, 8, 0], [7, 11, 0]], extra: [], total: 14,
+      expectedTop: ["top_open@y=7", "top_open@y=10"], expectedExtra: "",
+    },
+    {
+      name: "unknown above pillar and observed empty beside deck",
+      empty: [[7, 10, 3]], extra: [], total: 14,
+      expectedTop: ["top_unconfirmed", "top_unconfirmed"], expectedExtra: "",
+    },
+    {
+      name: "retain the three largest components and mark historical geometry",
+      empty: [[2, 2, 4]],
+      extra: [[2, 0, 4], [2, 1, 4], [3, 0, 4], [3, 1, 4], [10, 0, 10]],
+      total: 19, expectedTop: ["top_unconfirmed", "top_unconfirmed"],
+      expectedExtra: "; volume 4 cells x=2..3 y=0..1 z=4..4 (2x2x1) top_unconfirmed [includes stale]",
+    },
+  ]) {
+    const occupied = [
+      ...Array.from({ length: 8 }, (_, y) => [0, y, 0]),
+      ...[7, 8, 9].flatMap((x) => [0, 1].map((z) => [x, 10, z])),
+    ];
+    const elements: SpatialElementFact[] = [
+      ...occupied.map((coordinates) => ({ partitionId: "p0", coordinates, state: "occupied" as const, material: "survey_tile" })),
+      ...extra.map((coordinates) => ({ partitionId: "p0", coordinates, state: "partial" as const, material: "survey_tile" })),
+      ...empty.map((coordinates) => ({ partitionId: "p0", coordinates, state: "empty" as const })),
+    ];
+    const { lines } = await voxelFactsQuery(elements, {
+      bounds: { min: [0, 0, 0], max: [12, 14, 10] },
+    })("tile");
+    assert.equal(lines[lines.indexOf("matching materials:") + 1],
+      `- survey_tile (${total}): vertical 8 cells x=0..0 y=0..7 z=0..0 (1x8x1) ${expectedTop[0]}; horizontal 6 cells x=7..9 y=10..10 z=0..1 (3x1x2) ${expectedTop[1]}${expectedExtra}`,
+      name);
+  }
+});
+
+test("flat surface summaries keep ranked plateaus and up to two additional primary materials", async () => {
+  for (const { name, features, expected } of [
+    { name: "lower-ranked deck remains visible", features: [[18, "survey_deck", 4]], expected: [18] },
+    {
+      name: "extra slots skip repeated and undersized plateaus and stop at two",
+      features: [[12, "survey_deck", 2], [14, "survey_panel", 3], [16, "survey_deck", 3],
+        [18, "survey_deck", 4], [20, "survey_mesh", 3]],
+      expected: [18, 14],
+    },
+    {
+      name: "an extra slot stays empty when no new primary material has three cells",
+      features: [[12, "survey_panel", 2], [14, "coarse_fill", 3]],
+      expected: [],
+    },
+  ] as const) {
+    const plateaus: ReadonlyArray<readonly [number, string, number]> = [
+      ...[0, 2, 4, 6, 8, 10].map((y) => [y, "coarse_fill", 16] as const),
+      ...features,
+    ];
+    const elements = plateaus.flatMap(([y, material, count]) =>
+      Array.from({ length: count }, (_, x): SpatialElementFact[] => [
+        { partitionId: "p0", coordinates: [x, y, 0], state: "occupied", material },
+        { partitionId: "p0", coordinates: [x, y + 1, 0], state: "empty" },
+      ]).flat());
+    const { lines } = await voxelFactsQuery(elements, {
+      bounds: { min: [0, -1, -2], max: [18, 23, 2] },
+    })("surface");
+    const elevations = lines.flatMap((line) => {
+      const match = /^- y=(\d+) x=.* cells/.exec(line);
+      return match ? [Number(match[1])] : [];
+    });
+    assert.deepEqual(elevations.slice(0, 6).sort((a, b) => a - b), [0, 2, 4, 6, 8, 10], name);
+    assert.deepEqual(elevations.slice(6), expected, name);
+  }
+});
+
 test("spatial previews put matching coordinates before remembered anchors and keep flat surfaces visible", async () => {
   const elements = [0, 1].flatMap((x): SpatialElementFact[] => [
     { partitionId: "p0", coordinates: [x, 0, 0], state: "occupied", material: "survey_tile" },
@@ -597,6 +671,63 @@ test("spatial anchor previews label verified self-placement in filtered and fall
         );
       }
     }
+  }
+});
+
+test("remembered voxel anchors represent dense regions and distinct labels", async () => {
+  for (const { name, features, scattered, expected, count } of [
+    {
+      name: "separate dense regions of one material",
+      features: [],
+      scattered: [],
+      count: 2,
+      expected: [
+        "- [place] survey_column @(1,0,0) 1m (x6, x=1..6 y=0..0 z=0..0)[self-placed]",
+        "- [place] survey_column @(20,0,0) 20m (x7, x=20..26 y=0..0 z=0..0)",
+      ],
+    },
+    {
+      name: "rare label survives a crowded nearest sample",
+      features: [[37, 0, 0], [37, 1, 0]],
+      scattered: [],
+      count: 3,
+      expected: [
+        "- [place] survey_column @(1,0,0) 1m (x6, x=1..6 y=0..0 z=0..0)[self-placed]",
+        "- [place] survey_column @(20,0,0) 20m (x7, x=20..26 y=0..0 z=0..0)",
+        "- [place] survey_panel @(37,0,0) 37m (x2, x=37..37 y=0..1 z=0..0)",
+      ],
+    },
+    {
+      name: "a distant major cluster and rare label survive the display cap",
+      features: [[400, 0, 0]],
+      scattered: Array.from({ length: 13 }, (_, index) => [40 + index * 12, 0, 0]),
+      count: 12,
+      expected: [
+        "- [place] survey_column @(300,0,0) 300m (x7, x=300..306 y=0..0 z=0..0)",
+        "- [place] survey_panel @(400,0,0) 400m",
+        "- [place] survey_column @(1,0,0) 1m (x6, x=1..6 y=0..0 z=0..0)[self-placed]",
+      ],
+    },
+  ]) {
+    const mainX = scattered.length === 0 ? 20 : 300;
+    const anchors = [
+      ...Array.from({ length: 6 }, (_, index) => ({
+        label: "survey_column", coordinates: [1 + index, 0, 0], origin: "self_placed" as const,
+      })),
+      ...scattered.map((coordinates) => ({ label: "survey_column", coordinates })),
+      ...Array.from({ length: 7 }, (_, index) => ({ label: "survey_column", coordinates: [mainX + index, 0, 0] })),
+      ...features.map((coordinates) => ({ label: "survey_panel", coordinates })),
+    ].map((anchor, index) => ({ ...anchor, id: `site-${index}`, category: "place" as const, observedAt: 10 }));
+    const { lines } = await voxelFactsQuery([], {
+      bounds: { min: [-2, -2, -2], max: [2, 2, 2] },
+      async searchAnchors({ limit }) {
+        const results = anchors.slice(0, limit);
+        return { anchors: results, truncated: results.length < anchors.length, diagnostics: DIAGNOSTICS };
+      },
+    })("survey");
+    const entries = lines.filter((line) => line.startsWith("- [place]"));
+    assert.equal(entries.length, count, name);
+    assert.deepEqual(entries.slice(0, expected.length), expected, name);
   }
 });
 
