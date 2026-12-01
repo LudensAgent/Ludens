@@ -11,6 +11,7 @@ import { readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parentPort } from "node:worker_threads";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { inflateRawSync } from "node:zlib";
 
 import type {
   VoxelBoundsView,
@@ -33,6 +34,24 @@ import {
 const SECTION_SIZE = 16;
 const SECTION_CELL_COUNT = SECTION_SIZE * SECTION_SIZE * SECTION_SIZE;
 const SECTION_BITMAP_BYTES = SECTION_CELL_COUNT / 8;
+const V3_COLUMN = {
+  index: 0,
+  stateComplete: 2,
+  kind: 3,
+  source: 5,
+  sessionId: 7,
+  actionId: 9,
+  freshness: 11,
+  staleReason: 13,
+  observedAt: 15,
+  worldTick: 23,
+  observationId: 31,
+  sequence: 39,
+  revision: 47,
+  validUntil: 55,
+} as const;
+const EVIDENCE_BYTES_PER_CELL = V3_COLUMN.validUntil + 8;
+const EVIDENCE_STRING_COLUMNS = 6;
 const MAX_FACT_CANDIDATES = 50_000;
 
 export type VoxelRead =
@@ -298,6 +317,67 @@ function decodeLegacyCell(
   );
 }
 
+function inflateV3Evidence(raw: unknown, where: string) {
+  if (!isRecord(raw) || !Array.isArray(raw["strings"])) {
+    throw new VoxelMapReaderError(500, "read_failed", `${where}: invalid v3 evidence object`);
+  }
+  const label = `${where}.evidence.columns`;
+  const encoded = decodeBase64(requirePayloadString(raw["columns"], label), label);
+  let data: Buffer;
+  try {
+    data = inflateRawSync(encoded, {
+      maxOutputLength: SECTION_CELL_COUNT * EVIDENCE_BYTES_PER_CELL,
+    });
+  } catch (error) {
+    throw new VoxelMapReaderError(500, "read_failed", `${label} could not inflate: ${errorMessage(error)}`);
+  }
+  const count = data.byteLength / EVIDENCE_BYTES_PER_CELL;
+  if (!Number.isInteger(count) || raw["strings"].length > count * EVIDENCE_STRING_COLUMNS) {
+    throw new VoxelMapReaderError(500, "read_failed", `${where}: invalid v3 evidence column length or string table size`);
+  }
+  const strings = raw["strings"].map((value) => requirePayloadString(value, `${where}.evidence.strings entry`));
+  return { data, count, strings };
+}
+
+function decodeV3Evidence(raw: unknown, where: string): DecodedSection["evidence"] {
+  const { data, count, strings } = inflateV3Evidence(raw, where);
+  // Each column occupies its full row count before the next column begins.
+  const readString = (column: number, row: number, optional = false) => {
+    const index = data.readInt16LE(column * count + row * 2);
+    if (optional && index === -1) return undefined;
+    const value = strings[index];
+    if (value === undefined) {
+      throw new VoxelMapReaderError(500, "read_failed", `${where}: v3 evidence string index ${index} out of range`);
+    }
+    return value;
+  };
+  return Array.from({ length: count }, (_, row) => {
+    const stateComplete = data.readUInt8(V3_COLUMN.stateComplete * count + row);
+    if (stateComplete > 1) {
+      throw new VoxelMapReaderError(500, "read_failed", `${where}: v3 stateComplete must be 0 or 1`);
+    }
+    const readNumber = (column: number) => data.readDoubleLE(column * count + row * 8);
+    const worldTick = readNumber(V3_COLUMN.worldTick);
+    const observationId = readNumber(V3_COLUMN.observationId);
+    return decodeCompactV2Cell({
+      i: data.readUInt16LE(V3_COLUMN.index * count + row * 2),
+      sc: stateComplete === 1,
+      e: readString(V3_COLUMN.kind, row),
+      s: readString(V3_COLUMN.source, row),
+      ses: readString(V3_COLUMN.sessionId, row),
+      act: readString(V3_COLUMN.actionId, row, true),
+      f: readString(V3_COLUMN.freshness, row),
+      sr: readString(V3_COLUMN.staleReason, row, true),
+      at: readNumber(V3_COLUMN.observedAt),
+      wt: Number.isNaN(worldTick) ? undefined : worldTick,
+      oid: Number.isNaN(observationId) ? undefined : observationId,
+      seq: readNumber(V3_COLUMN.sequence),
+      r: readNumber(V3_COLUMN.revision),
+      vu: readNumber(V3_COLUMN.validUntil),
+    }, where);
+  });
+}
+
 function decodeSectionPayload(
   payload: unknown,
   where: string,
@@ -323,7 +403,7 @@ function decodeSectionPayload(
     throw new VoxelMapReaderError(500, "read_failed", `${where}: payload must be a JSON object`);
   }
   const version = raw["v"];
-  if (version !== 1 && version !== 2) {
+  if (version !== 1 && version !== 2 && version !== 3) {
     throw new VoxelMapReaderError(
       422,
       "voxel_map_unsupported",
@@ -362,12 +442,27 @@ function decodeSectionPayload(
       `${where}: cells byte length ${cells.length} does not match expected ${expectedCellBytes}`
     );
   }
-  if (!Array.isArray(raw["evidence"])) {
-    throw new VoxelMapReaderError(500, "read_failed", `${where}: evidence must be an array`);
+  const modern = version === 3 || (version === 2 && typeof raw["explored"] === "string");
+  const rawEvidence = raw["evidence"];
+  let evidence: DecodedSection["evidence"];
+  if (version === 3) {
+    optionalPayloadInteger(raw["rr"], `${where}.rr`);
+    evidence = decodeV3Evidence(rawEvidence, where);
+  } else {
+    if (!Array.isArray(rawEvidence)) {
+      throw new VoxelMapReaderError(500, "read_failed", `${where}: evidence must be an array`);
+    }
+    evidence = rawEvidence.map((cell) => modern
+      ? decodeCompactV2Cell(cell, where)
+      : decodeLegacyCell(cell, cells, bits, palette, where, version === 1)
+    );
   }
 
-  if (version === 2 && typeof raw["explored"] === "string") {
-    const explored = decodeBase64(raw["explored"], `${where}.explored`);
+  if (modern) {
+    const explored = decodeBase64(
+      requirePayloadString(raw["explored"], `${where}.explored`),
+      `${where}.explored`
+    );
     const traversed = decodeBase64(
       requirePayloadString(raw["traversed"], `${where}.traversed`),
       `${where}.traversed`
@@ -399,7 +494,6 @@ function decodeSectionPayload(
         );
       }
     }
-    const evidence = raw["evidence"].map((cell) => decodeCompactV2Cell(cell, where));
     const seen = new Set<number>();
     for (const entry of evidence) {
       if (entry.index < 0 || entry.index >= SECTION_CELL_COUNT) {
@@ -451,9 +545,6 @@ function decodeSectionPayload(
     };
   }
 
-  const evidence = raw["evidence"].map((cell) =>
-    decodeLegacyCell(cell, cells, bits, palette, where, version === 1)
-  );
   return { dim, cx, cz, sy, palette, bits, cells, evidence };
 }
 
@@ -687,9 +778,23 @@ const PAYLOAD_TIMESTAMP_RE = /"(?:at|observedAt)":(-?\d+(?:\.\d+)?)/g;
 function maxObservedAtInPayload(payload: unknown): number {
   if (typeof payload !== "string" || payload.length === 0) return -Infinity;
   let maxAt = -Infinity;
-  PAYLOAD_TIMESTAMP_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = PAYLOAD_TIMESTAMP_RE.exec(payload)) !== null) {
+  if (/"v"\s*:\s*3\b/.test(payload)) {
+    try {
+      const raw: unknown = JSON.parse(payload);
+      if (isRecord(raw) && raw["v"] === 3) {
+        const { data, count } = inflateV3Evidence(raw["evidence"], "suggested center");
+        for (let row = 0; row < count; row += 1) {
+          const ts = data.readDoubleLE(V3_COLUMN.observedAt * count + row * 8);
+          if (Number.isFinite(ts) && ts > maxAt) maxAt = ts;
+        }
+        return maxAt;
+      }
+    } catch {
+      // Summary can still suggest a center when a candidate payload is corrupt.
+      return -Infinity;
+    }
+  }
+  for (const match of payload.matchAll(PAYLOAD_TIMESTAMP_RE)) {
     const ts = Number(match[1]);
     if (Number.isFinite(ts) && ts > maxAt) maxAt = ts;
   }
@@ -1016,6 +1121,8 @@ function readFacts(
         typeof payload["resourceType"] === "string" && payload["resourceType"].length > 0
           ? payload["resourceType"]
           : "resource";
+      const hostData = isRecord(payload["hostData"]) ? payload["hostData"] : undefined;
+      const radius = hostData?.["mergeRadius"];
       markers.push({
         id,
         type: "resource",
@@ -1024,7 +1131,9 @@ function readFacts(
         worldId,
         dimension,
         pos: { x, y, z },
-        locationKind: "exact",
+        ...(typeof radius === "number" && Number.isFinite(radius) && radius > 0
+          ? { locationKind: "area", radius }
+          : { locationKind: "exact" }),
         observedAt: readDbFiniteNumber(row["observed_at"], `fact_resources ${id}.observed_at`),
         source: readFactSource(payload),
         gone: readDbFlag(row["revoked"], `fact_resources ${id}.revoked`),

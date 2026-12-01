@@ -1,8 +1,4 @@
 import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
-import {
-  decodeVoxelSectionPayload,
-  type VoxelSectionSnapshot,
-} from "curio-minecraft-3d-memory";
 import { getBit, readCell } from "../palette-bits";
 import {
   DEFAULT_REGION_LIMIT_PRESET,
@@ -22,10 +18,10 @@ import type {
 } from "../types";
 import { ReaderError } from "./errors";
 import type { WorkerRequest, WorkerResponse } from "./protocol";
+import { decodeSectionPayload, maxObservedAtInPayload } from "./section-payload";
 
 const SECTION_SIZE = 16;
 const SECTION_CELL_COUNT = SECTION_SIZE * SECTION_SIZE * SECTION_SIZE;
-const SECTION_BITMAP_BYTES = SECTION_CELL_COUNT / 8;
 const MAX_FACT_CANDIDATES = 50_000;
 const OPFS_DIRECTORY = "voxel-atlas";
 const SQLITE_HEADER = "SQLite format 3\u0000";
@@ -163,7 +159,7 @@ async function handleOpen(id: number, file: File): Promise<void> {
 
     emitProgress(id, "校验数据库结构");
     const schemaVersion = inspectSchema(db);
-    const summary = readSummary(db, schemaVersion, file.name, file.size);
+    const summary = await readSummary(db, schemaVersion, file.name, file.size);
 
     const message: WorkerResponse = { type: "opened", id, summary };
     workerScope.postMessage(message);
@@ -183,7 +179,7 @@ async function handleLoadRegion(id: number, rawQuery: RegionQuery): Promise<void
   }
   const query = validateRegionQuery(rawQuery);
   emitProgress(id, "读取区域");
-  const data = readRegion(currentDb, query);
+  const data = await readRegion(currentDb, query);
   const message: WorkerResponse = { type: "region", id, data };
   workerScope.postMessage(message);
 }
@@ -435,20 +431,6 @@ interface CandidateCenterRow extends CenterRow {
   payload: unknown;
 }
 
-const PAYLOAD_TIMESTAMP_RE = /"(?:at|observedAt)":(-?\d+(?:\.\d+)?)/g;
-
-function maxObservedAtInPayload(payload: unknown): number {
-  if (typeof payload !== "string" || payload.length === 0) return -Infinity;
-  let maxAt = -Infinity;
-  PAYLOAD_TIMESTAMP_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = PAYLOAD_TIMESTAMP_RE.exec(payload)) !== null) {
-    const ts = Number(match[1]);
-    if (Number.isFinite(ts) && ts > maxAt) maxAt = ts;
-  }
-  return maxAt;
-}
-
 function sectionColumnsOf(db: OpfsDatabase): Set<string> {
   const rows = db.selectObjects('PRAGMA table_info("spatial_sections")') as unknown as {
     name: unknown;
@@ -458,12 +440,12 @@ function sectionColumnsOf(db: OpfsDatabase): Set<string> {
   );
 }
 
-function readSummary(
+async function readSummary(
   db: OpfsDatabase,
   schemaVersion: number,
   fileName: string,
   fileBytes: number
-): DatabaseSummary {
+): Promise<DatabaseSummary> {
   const sectionColumns = sectionColumnsOf(db);
   const hasSeqAndRevision =
     sectionColumns.has("seq") && sectionColumns.has("revision");
@@ -474,7 +456,8 @@ function readSummary(
       "FROM spatial_sections GROUP BY world_id, dimension ORDER BY world_id, dimension"
   ) as unknown as ScopeRow[];
 
-  const scopes = scopeRows.map((row): ScopeSummary => {
+  const scopes: ScopeSummary[] = [];
+  for (const row of scopeRows) {
     const worldId = readDbString(row.world_id, "spatial_sections.world_id");
     const dimension = readDbString(row.dimension, "spatial_sections.dimension");
     const sections = readDbCount(row.sections, "spatial_sections.sections");
@@ -529,7 +512,7 @@ function readSummary(
       const cz = readDbInteger(candidate.cz, "spatial_sections.cz");
       const sy = readDbInteger(candidate.sy, "spatial_sections.sy");
       const cells = readDbCount(candidate.observed_cells, "spatial_sections.observed_cells");
-      const maxAt = maxObservedAtInPayload(candidate.payload);
+      const maxAt = await maxObservedAtInPayload(candidate.payload);
       if (!Number.isFinite(maxAt)) continue;
       if (
         best === null ||
@@ -568,7 +551,7 @@ function readSummary(
       centerSy = readDbInteger(centerRow.sy, "spatial_sections.sy");
     }
 
-    return {
+    scopes.push({
       worldId,
       dimension,
       sections,
@@ -587,8 +570,8 @@ function readSummary(
         z: centerCz * SECTION_SIZE + SECTION_SIZE / 2,
       },
       chunks,
-    };
-  });
+    });
+  }
 
   return { fileName, fileBytes, schemaVersion, scopes };
 }
@@ -661,7 +644,7 @@ function capacityHint(preset: RegionLimitPreset, fitsExpanded: boolean): string 
     : "请缩小 XZ 选区或 Y 高度范围后重试。";
 }
 
-function readRegion(db: OpfsDatabase, query: Required<RegionQuery>): RegionData {
+async function readRegion(db: OpfsDatabase, query: Required<RegionQuery>): Promise<RegionData> {
   const bounds = query.bounds;
   const limits = REGION_LIMITS[query.limitPreset];
   const minCx = Math.floor(bounds.minX / SECTION_SIZE);
@@ -726,7 +709,7 @@ function readRegion(db: OpfsDatabase, query: Required<RegionQuery>): RegionData 
     while (statement.step()) {
       const row = statement.get({}) as unknown as SectionRow;
       accumulator.sections += 1;
-      appendSectionCells(row, query, accumulator);
+      await appendSectionCells(row, query, accumulator);
     }
   } finally {
     statement.finalize();
@@ -749,16 +732,16 @@ function readRegion(db: OpfsDatabase, query: Required<RegionQuery>): RegionData 
   };
 }
 
-function appendSectionCells(
+async function appendSectionCells(
   row: SectionRow,
   query: Required<RegionQuery>,
   accumulator: RegionAccumulator
-): void {
+): Promise<void> {
   const cx = readDbInteger(row.cx, "spatial_sections.cx");
   const cz = readDbInteger(row.cz, "spatial_sections.cz");
   const sy = readDbInteger(row.sy, "spatial_sections.sy");
   const where = `${query.worldId}/${query.dimension} 区块段（Section）(${cx}, ${sy}, ${cz})`;
-  const section = decodeSection(row.payload, where, cx, cz, sy, query.dimension);
+  const section = await decodeSection(row.payload, where, cx, cz, sy, query.dimension);
   const { maxObservedCells } = REGION_LIMITS[query.limitPreset];
 
   for (const cell of section.evidence) {
@@ -832,14 +815,14 @@ function appendSectionCells(
   }
 }
 
-function decodeSection(
+async function decodeSection(
   payload: unknown,
   where: string,
   cx: number,
   cz: number,
   sy: number,
   dimension: string
-): VoxelSectionSnapshot {
+) {
   if (typeof payload !== "string" || payload.length === 0) {
     throw new ReaderError("read_failed", `${where} 的 payload 为空，无法读取区块。`);
   }
@@ -852,9 +835,9 @@ function decodeSection(
       `${where} 的 payload 不是有效 JSON：${errorMessage(error)}`
     );
   }
-  let section: VoxelSectionSnapshot;
+  let section;
   try {
-    section = decodeVoxelSectionPayload(raw);
+    section = await decodeSectionPayload(raw);
   } catch (error) {
     throw new ReaderError(
       "read_failed",
@@ -873,76 +856,7 @@ function decodeSection(
         `(${section.dim}, ${section.cx}, ${section.sy}, ${section.cz}) 不一致。`
     );
   }
-  if (isModernV2Payload(raw)) {
-    validateExploredBitmap(raw.explored, section, where);
-  }
   return section;
-}
-
-function isModernV2Payload(payload: unknown): payload is { explored: string } {
-  return isRecord(payload) && payload.v === 2 && typeof payload.explored === "string";
-}
-
-function validateExploredBitmap(
-  encoded: string,
-  section: VoxelSectionSnapshot,
-  where: string
-): void {
-  const explored = decodeExploredBitmap(encoded, where);
-  if (explored.length !== SECTION_BITMAP_BYTES) {
-    throw new ReaderError(
-      "read_failed",
-      `${where} 的 explored 位图长度为 ${explored.length} 字节，应为 ${SECTION_BITMAP_BYTES} 字节。`
-    );
-  }
-  const evidenceIndices = new Set<number>();
-  for (const cell of section.evidence) {
-    if (!Number.isInteger(cell.index) || cell.index < 0 || cell.index >= SECTION_CELL_COUNT) {
-      throw new ReaderError(
-        "read_failed",
-        `${where} 的 evidence 索引 ${String(cell.index)} 超出 0-4095 范围。`
-      );
-    }
-    if (evidenceIndices.has(cell.index)) {
-      throw new ReaderError("read_failed", `${where} 的 evidence 包含重复格 ${cell.index}。`);
-    }
-    evidenceIndices.add(cell.index);
-    if (!getBit(explored, cell.index)) {
-      throw new ReaderError(
-        "read_failed",
-        `${where} 的 explored 位图与 evidence 不一致：格 ${cell.index} 有 evidence 但未标记为已探索；` +
-          "不会用默认值补成空气。"
-      );
-    }
-  }
-  let exploredCount = 0;
-  for (let index = 0; index < SECTION_CELL_COUNT; index += 1) {
-    if (getBit(explored, index)) exploredCount += 1;
-  }
-  if (exploredCount !== evidenceIndices.size) {
-    throw new ReaderError(
-      "read_failed",
-      `${where} 的 explored 位图与 evidence 不一致：位图有 ${exploredCount} 个已探索格，` +
-        `evidence 有 ${evidenceIndices.size} 个；无法确定哪些格真正被观测。`
-    );
-  }
-}
-
-function decodeExploredBitmap(encoded: string, where: string): Uint8Array {
-  let binary: string;
-  try {
-    binary = atob(encoded);
-  } catch (error) {
-    throw new ReaderError(
-      "read_failed",
-      `${where} 的 explored 位图不是有效 base64：${errorMessage(error)}`
-    );
-  }
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-  return bytes;
 }
 
 function hasHistoryBit(bitmap: Uint8Array | undefined, index: number): boolean {
@@ -1102,6 +1016,8 @@ function markerFromResource(row: Record<string, unknown>): FactMarker {
     typeof payload.resourceType === "string" && payload.resourceType.length > 0
       ? payload.resourceType
       : "resource";
+  const hostData = isRecord(payload.hostData) ? payload.hostData : undefined;
+  const radius = hostData?.mergeRadius;
   return {
     id,
     type: "resource",
@@ -1110,7 +1026,9 @@ function markerFromResource(row: Record<string, unknown>): FactMarker {
     worldId,
     dimension,
     pos: { x, y, z },
-    locationKind: "exact",
+    ...(typeof radius === "number" && Number.isFinite(radius) && radius > 0
+      ? { locationKind: "area", radius }
+      : { locationKind: "exact" }),
     observedAt: readDbFiniteNumber(row.observed_at, `fact_resources ${id}.observed_at`),
     source: readFactSource(payload),
     gone: readDbFlag(row.revoked, `fact_resources ${id}.revoked`),
