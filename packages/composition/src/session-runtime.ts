@@ -123,6 +123,7 @@ import {
 } from "@ludens/core/extensions";
 import {
   DEFAULT_AGENDA_LIMITS,
+  parsePosition3D,
   resolveOpenProject,
   resolveParentProject,
   type WorkingContext,
@@ -1135,15 +1136,27 @@ export async function createSessionRuntime(
       environmentFacts.spatialSourceEpoch ?? environmentFacts.sourceEpoch,
   };
   let lastDimension = environmentFacts.dimension;
+  let lastActorPosition: {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly observedAt: number;
+    readonly spaceId?: string;
+  } | undefined;
+  const observeSpaceId = (raw: string | undefined) => {
+    const nextSpace = raw?.trim();
+    if (!nextSpace || nextSpace.toLowerCase() === "unknown") return;
+    if (lastDimension !== undefined && lastDimension !== "unknown" && lastDimension !== nextSpace) {
+      lastActorPosition = undefined;
+    }
+    lastDimension = nextSpace;
+    input.onObservedSpace?.(nextSpace);
+  };
   let lastSpatialEpoch = spatialEnvironment.sourceEpoch;
   const resolveSpaceId = async () => {
     try {
       const live = await input.host.readEnvironmentIdentity();
-      const dimension = live.dimension?.trim();
-      if (dimension && dimension !== "unknown") {
-        lastDimension = dimension;
-        input.onObservedSpace?.(dimension);
-      }
+      observeSpaceId(live.dimension);
       lastSpatialEpoch = live.spatialSourceEpoch ?? live.sourceEpoch;
     } catch {
       // The host can lose observation during reconnect. Retain its last spatial identity.
@@ -1164,8 +1177,10 @@ export async function createSessionRuntime(
   const spatial =
     input.spatial ??
     (wantsSpatialBinding ? resolveDynamicSpatialOptions() : undefined);
-  const cognitionEnvironment =
-    spatial === undefined ? input.environment : spatialEnvironment;
+  const cognitionEnvironment = {
+    ...(spatial === undefined ? input.environment : spatialEnvironment),
+    ...(environmentFacts.dimension === undefined ? {} : { dimension: environmentFacts.dimension }),
+  };
   // Echo the adapter-owned spatial scope when it exposes one; this carries
   // the adapter's session token and numeric epoch, which composition cannot
   // derive from package data. Falling back to the L3 scope is the existing
@@ -1599,6 +1614,7 @@ export async function createSessionRuntime(
     memoryScope: input.memoryScope,
     world: input.world,
     environment: cognitionEnvironment,
+    ...(hasAdapterSpatialHooks || input.host.observeSpatialRegion === undefined ? {} : { resolveSpaceId }),
     ...(knowledgeDomains === undefined ? {} : { knowledgeDomains }),
     ...(spatial === undefined
       ? {}
@@ -2426,21 +2442,35 @@ export async function createSessionRuntime(
         snapshotCache?.ingest(batch, result, worldProvider.identity.providerId);
         const self = snapshotDeclaration?.selfSubject;
         const dimension = snapshotDeclaration?.fields?.dimension;
-        const onSpace = input.onObservedSpace;
-        if (onSpace && (dimension !== undefined || self !== undefined)) {
-          batch.observations.forEach((observation, index) => {
-            const { subject, property, origin } = observation;
-            if (result.results[index]?.status !== "accepted" || observation.kind !== "assertion" ||
-              (origin !== "observed" && origin !== "reported")) return;
-            const subjectId = subject.kind === "object" ? subject.objectId : subject.entityId;
-            const onSelf = self !== undefined && subject.kind === self.kind && subjectId === self.id;
-            const isSpace = dimension !== undefined
-              ? property.name === dimension || `${property.namespace}:${property.name}` === dimension
-              : onSelf && (property.name === "dimension" || property.name === "space");
-            const { value } = observation;
-            if (isSpace && "value" in value && typeof value.value === "string") onSpace(value.value);
-          });
-        }
+        const posField = snapshotDeclaration?.fields?.position;
+        batch.observations.forEach((observation, index) => {
+          const { subject, property, origin } = observation;
+          if (result.results[index]?.status !== "accepted" || observation.kind !== "assertion" ||
+            (origin !== "observed" && origin !== "reported")) return;
+          const subjectId = subject.kind === "object" ? subject.objectId : subject.entityId;
+          const onSelf = self !== undefined && subject.kind === self.kind && subjectId === self.id;
+          const qualifiedName = `${property.namespace}:${property.name}`;
+          const isSpace = dimension !== undefined
+            ? property.name === dimension || qualifiedName === dimension
+            : onSelf && (property.name === "dimension" || property.name === "space");
+          const { value } = observation;
+          if (isSpace && "value" in value && typeof value.value === "string") observeSpaceId(value.value);
+          const isPosition = posField !== undefined
+            ? (self === undefined || onSelf) && (property.name === posField || qualifiedName === posField)
+            : onSelf && property.name === "position";
+          if (!isPosition) return;
+          const coords = value.type === "string" ? parsePosition3D(value.value)
+            : value.type === "json" && value.value !== null && typeof value.value === "object"
+              ? parsePosition3D(JSON.stringify(value.value))
+              : undefined;
+          if (coords === undefined) return;
+          const [x, y, z] = coords;
+          lastActorPosition = {
+            x, y, z,
+            observedAt: observation.observedAt ?? observation.recordedAt,
+            ...(lastDimension === undefined || lastDimension === "unknown" ? {} : { spaceId: lastDimension }),
+          };
+        });
         observer.push({
           kind: "observation_ingested",
           at: clock(),
@@ -2835,7 +2865,8 @@ export async function createSessionRuntime(
     // caches (emits 0 signals when healthy).
     runObservations: {
       read: (): readonly ContextSignal[] => {
-        if (input.host.readHealth().state === "ready") {
+        const ready = input.host.readHealth().state === "ready";
+        if (ready) {
           void cognition.patrolCompletedBlueprints().catch(() => undefined);
         }
         const out: ContextSignal[] =
@@ -2950,6 +2981,37 @@ export async function createSessionRuntime(
             source: "spatial_blueprint_integrity",
             createdAt: Math.max(...integrityAlerts.map(({ detectedAt }) => detectedAt)),
           });
+        }
+        if (ready && lastActorPosition !== undefined && clock() - lastActorPosition.observedAt <= 300_000 &&
+          (lastActorPosition.spaceId === undefined || lastDimension === undefined || lastDimension === "unknown" ||
+            lastActorPosition.spaceId === lastDimension)
+        ) {
+          const apronReports = cognition.readFacilityApronReports({
+            ...(lastDimension === undefined ? {} : { spaceId: lastDimension }),
+            actorPosition: lastActorPosition,
+          });
+          if (apronReports.length > 0) {
+            const lines = apronReports.slice(0, 3).map((report) => {
+              const terrain = [
+                ["pit", report.pitCount, report.pitSampleCoords],
+                ["pillar", report.pillarCount, report.pillarSampleCoords],
+              ] as const;
+              const details = terrain.filter(([, count]) => count > 0).map(([kind, count, coords]) => {
+                const samples = coords.slice(0, 3).map(({ x, y, z }) => `(${x},${y},${z})`).join(", ");
+                return `${count} ${kind} column${count === 1 ? "" : "s"} at e.g. ${samples}`;
+              });
+              return `${report.blueprintId} ${JSON.stringify(report.title)}: ${details.join(", ")}`;
+            });
+            const more = apronReports.length > lines.length ? ` (+${apronReports.length - lines.length} more facilities)` : "";
+            out.push({
+              id: "blueprint:apron_terrain",
+              kind: "observation",
+              source: "spatial_blueprint_apron",
+              summary: "Nearby facility perimeter terrain (1..6 cells outside completed bounds, reference facts only — not a mandatory task): " +
+                `${lines.join(" | ")}${more}. If you choose to tidy or grade the area, context__agenda, setDetour, or blueprint__design remain optional.`,
+              createdAt: Math.max(...apronReports.map(({ detectedAt }) => detectedAt)),
+            });
+          }
         }
         const designJobs = cognition.readBlueprintDesignJobs();
         const designJobsTail = formatBlueprintDesignJobsTail(designJobs);

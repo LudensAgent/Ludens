@@ -49,6 +49,7 @@ import {
   type EconomicCognitionState,
   type EnvironmentCognitionState,
   type FacilityComponent,
+  type ImprovementCandidate,
   type MaintenanceCandidate,
   type ResourceAssetSnapshot,
   type ResourceAmountSource,
@@ -85,6 +86,7 @@ import {
   assertSafePathSegment,
 } from "@ludens/composition/stores";
 import {
+  FACILITY_APRON_WIDTH,
   auditBlueprintIntegrity,
   compileBlueprintEquivalentMaterials,
   compileBlueprintInPlaceTransformations,
@@ -102,9 +104,12 @@ import {
   createMemoryTools,
   createSpatialResourceProvider,
   createWorldStateResourceProvider,
+  isFacilityApronEligible,
   mapL3SpatialWorldBinding,
+  normalizeBlueprintSpaceId,
   parseBlueprintDesignJobRecord,
   parseSpatialBlueprintRecord,
+  summarizeFacilityApronTerrain,
   withBlueprintProgress,
   type BlueprintDesignDomainSpec,
   type BlueprintDesignJobRecord,
@@ -199,9 +204,11 @@ export interface CognitionOptions {
   readonly scope: ResourceScope;
   readonly memoryScope: MemoryPartitionScope;
   readonly world: AdapterHostInput["worldIdentity"];
-  readonly environment: L3SpatialEnvironmentIdentity;
+  readonly environment: L3SpatialEnvironmentIdentity & { readonly dimension?: string };
   readonly knowledgeDomains?: readonly string[];
   readonly spatial?: CognitionSpatialOptions;
+  /** Live space identity for hosts that expose region reads without a spatial provider. */
+  readonly resolveSpaceId?: NonNullable<CognitionSpatialOptions["resolveSpaceId"]>;
   /** Trusted module states supplied by the caller; never inferred here. */
   readonly cognitiveStates?: ReadonlyMap<string, unknown>;
   /** Current Agent-declared requirements, read for economics when no stock targets override them. */
@@ -250,6 +257,19 @@ export interface BlueprintIntegrityAlert {
   readonly detectedAt: number;
 }
 
+export interface FacilityApronReport {
+  readonly blueprintId: string;
+  readonly title: string;
+  readonly spaceId?: string;
+  readonly bounds: SpatialBlueprintBounds;
+  readonly apronWidth: number;
+  readonly pitCount: number;
+  readonly pillarCount: number;
+  readonly pitSampleCoords: readonly SpatialCellCoord[];
+  readonly pillarSampleCoords: readonly SpatialCellCoord[];
+  readonly detectedAt: number;
+}
+
 export interface CognitionLayer {
   readonly contextPorts: ContextPorts;
   readonly providers: readonly ResourceProvider[];
@@ -264,6 +284,10 @@ export interface CognitionLayer {
   /** Synchronous snapshot of active spatial blueprints for ephemeral tail projection. */
   readonly readActiveBlueprints: () => readonly SpatialBlueprintRecord[];
   readonly readBlueprintIntegrityAlerts: () => readonly BlueprintIntegrityAlert[];
+  readonly readFacilityApronReports: (filter?: {
+    readonly spaceId?: string;
+    readonly actorPosition?: SpatialCellCoord;
+  }) => readonly FacilityApronReport[];
   readonly patrolCompletedBlueprints: (options?: { readonly force?: boolean; readonly signal?: AbortSignal }) =>
     Promise<readonly BlueprintIntegrityAlert[]>;
   /** Synchronous snapshot of tracked blueprint-design subagent jobs for ephemeral tail projection. */
@@ -763,7 +787,8 @@ export async function createCognitionLayer(
       for (const moduleId of moduleIds) {
         if (moduleId === "affect" && options.readAffectState) {
           selected.set(moduleId, options.readAffectState());
-        } else if (states.has(moduleId) && (moduleId !== "environment" || integrityAlerts.size === 0)) {
+        } else if (states.has(moduleId) && (moduleId !== "environment" ||
+          (integrityAlerts.size === 0 && apronReports.size === 0))) {
           selected.set(moduleId, states.get(moduleId));
         } else if (moduleId === "economics" && worldProvider !== undefined) {
           const liveEconomics = await deriveLiveEconomicState(
@@ -788,6 +813,7 @@ export async function createCognitionLayer(
             holdingRefs = liveEconomics.retrievedRefs;
           }
         } else if (moduleId === "environment") {
+          const spaceId = apronReports.size === 0 ? undefined : await resolveSpaceId?.();
           const liveEnvironment = await deriveLiveEnvironmentState(
             worldProvider,
             {
@@ -798,6 +824,7 @@ export async function createCognitionLayer(
             options.scope,
             clock,
             readBlueprintIntegrityAlerts(),
+            readFacilityApronReports(spaceId === undefined ? undefined : { spaceId }),
             signal,
             options.maxLiveWorldPages,
             (options.readObjectSnapshot ?? options.stores[readCognitionObjectSnapshot])?.()
@@ -808,6 +835,8 @@ export async function createCognitionLayer(
           if (liveEnvironment.state !== undefined) {
             const supplied = states.get(moduleId) as EnvironmentCognitionState | undefined;
             selected.set(moduleId, { ...supplied, ...liveEnvironment.state });
+          } else if (states.has(moduleId)) {
+            selected.set(moduleId, states.get(moduleId));
           }
         }
       }
@@ -958,6 +987,25 @@ export async function createCognitionLayer(
     readonly revision: number;
   }>();
   const readBlueprintIntegrityAlerts = () => [...integrityAlerts.values()].map(({ alert }) => alert);
+  const apronReports = new Map<string, { readonly report: FacilityApronReport; readonly revision: number }>();
+  const resolveSpaceId = options.spatial?.resolveSpaceId ?? options.resolveSpaceId;
+  const defaultSpaceId = normalizeBlueprintSpaceId(options.environment.dimension);
+  const isBlueprintInSpace = (recordSpaceId: string | undefined, liveSpaceId: string | undefined): boolean => {
+    const live = normalizeBlueprintSpaceId(liveSpaceId);
+    if (live === undefined) return true;
+    if (recordSpaceId !== undefined) return recordSpaceId === live;
+    return defaultSpaceId === undefined || live === defaultSpaceId;
+  };
+  const readFacilityApronReports: CognitionLayer["readFacilityApronReports"] = (filter) =>
+    [...apronReports.values()].map(({ report }) => report).filter((report) => {
+      if (filter?.spaceId !== undefined && !isBlueprintInSpace(report.spaceId, filter.spaceId)) return false;
+      const pos = filter?.actorPosition;
+      if (pos === undefined) return true;
+      const { min, max } = report.bounds;
+      const dx = Math.max(min.x - pos.x, 0, pos.x - max.x);
+      const dz = Math.max(min.z - pos.z, 0, pos.z - max.z);
+      return Math.hypot(dx, dz) <= 20 && Math.abs(pos.y - min.y) <= 8;
+    });
   const readObservedRegion =
     spatialBlueprintReader === undefined && options.host.observeSpatialRegion === undefined
       ? undefined
@@ -965,7 +1013,12 @@ export async function createCognitionLayer(
           bounds: SpatialBlueprintBounds,
           signal?: AbortSignal,
           preferLive = false,
+          expectedSpaceId?: string,
         ): Promise<readonly SpatialBlueprintObservedCell[]> => {
+          const spaceId = spatialBlueprintReader !== undefined || expectedSpaceId !== undefined
+            ? normalizeBlueprintSpaceId(await resolveSpaceId?.())
+            : undefined;
+          if (expectedSpaceId !== undefined && spaceId !== undefined && spaceId !== expectedSpaceId) return [];
           const paddedBounds = {
             min: { x: bounds.min.x - 2, y: bounds.min.y - 3, z: bounds.min.z - 2 },
             max: { x: bounds.max.x + 2, y: bounds.max.y + 1, z: bounds.max.z + 2 },
@@ -973,7 +1026,6 @@ export async function createCognitionLayer(
           const merged = new Map<string, SpatialBlueprintObservedCell>();
           if (spatialBlueprintReader !== undefined) {
             const { resolveContext, limits } = spatialBlueprintReader;
-            const spaceId = await options.spatial?.resolveSpaceId?.();
             const { bridge, scope: spatialScope } = resolveContext(spaceId);
             const { min, max } = paddedBounds;
             const snapshot = await bridge.readWindow(
@@ -1050,6 +1102,10 @@ export async function createCognitionLayer(
   const onBlueprintChanged = (records: readonly SpatialBlueprintRecord[]) => {
     hasLiveBlueprintUpdate = true;
     activeBlueprints = records;
+    for (const [blueprintId, entry] of apronReports) {
+      const record = records.find((candidate) => candidate.blueprintId === blueprintId);
+      if (record?.status !== "completed" || record.revision !== entry.revision) apronReports.delete(blueprintId);
+    }
     for (const [blueprintId, entry] of integrityAlerts) {
       const record = records.find((candidate) => candidate.blueprintId === blueprintId);
       if (record?.status !== "in_progress" || record.revision !== entry.revision) {
@@ -1093,11 +1149,13 @@ export async function createCognitionLayer(
         store: blueprintStore,
         jobStore: designJobStore,
         readObservedRegion,
+        ...(resolveSpaceId === undefined ? {} : { resolveSpaceId }),
         clock,
         onChanged: onBlueprintChanged,
         onJobChanged: onDesignJobChanged,
       });
   const domainSpec = options.blueprintDesigner?.domainSpec;
+  const maxPatrolRegionCells = 24_000;
   let patrolInFlight = false;
   let lastPatrolAt = -Infinity;
   const patrolCompletedBlueprints: CognitionLayer["patrolCompletedBlueprints"] = async (patrolOptions) => {
@@ -1109,14 +1167,55 @@ export async function createCognitionLayer(
     lastPatrolAt = now;
     try {
       await initialBlueprints.catch(() => undefined);
-      for (const record of activeBlueprints) {
+      const liveSpaceId = normalizeBlueprintSpaceId(await resolveSpaceId?.());
+      const inSpace = activeBlueprints.filter((record) => isBlueprintInSpace(record.spaceId, liveSpaceId));
+      for (const record of inSpace) {
         if (signal?.aborted) break;
         if (record.status !== "completed") continue;
-        const observations = await readObservedRegion(record.bounds, signal, true).catch(() => []);
-        if (observations.length === 0 || signal?.aborted) continue;
+        const { min, max } = record.bounds;
+        const apronEligible = isFacilityApronEligible(record);
+        // The region reader already adds two horizontal cells on each side.
+        const horizontalPadding = FACILITY_APRON_WIDTH - 1;
+        const paddedFootprint = (max.x - min.x + 1 + 2 * (FACILITY_APRON_WIDTH + 1)) *
+          (max.z - min.z + 1 + 2 * (FACILITY_APRON_WIDTH + 1));
+        const combinedRead = apronEligible && paddedFootprint * (max.y - min.y + 1 + 7) <= maxPatrolRegionCells;
+        const apronBounds = {
+          min: { x: min.x - horizontalPadding, y: min.y - 2, z: min.z - horizontalPadding },
+          max: { x: max.x + horizontalPadding, y: max.y + 1, z: max.z + horizontalPadding },
+        };
+        const observations = await readObservedRegion(combinedRead ? apronBounds : record.bounds, signal, true, liveSpaceId)
+          .catch(() => []);
+        if (signal?.aborted || (observations.length === 0 && (combinedRead || !apronEligible))) continue;
         const audit = auditBlueprintIntegrity(record, observations, integrityOptions);
         const { progress } = audit;
-        if (progress === undefined) continue;
+        if (progress === undefined) {
+          if (!apronEligible || (!combinedRead && paddedFootprint * 10 > maxPatrolRegionCells)) continue;
+          const terrain = combinedRead ? observations : await readObservedRegion({
+            ...apronBounds,
+            max: { ...apronBounds.max, y: Math.min(max.y, min.y + 3) },
+          }, signal, true, liveSpaceId).catch(() => []);
+          if (terrain.length === 0 || signal?.aborted || !activeBlueprints.some((current) =>
+            current.blueprintId === record.blueprintId && current.status === "completed" && current.revision === record.revision
+          )) continue;
+          const summary = summarizeFacilityApronTerrain(record, inSpace, terrain, integrityOptions);
+          const { blueprintId, title, bounds, revision } = record;
+          const { eligible, apronWidth, pitCount, pillarCount, pitSampleCoords, pillarSampleCoords } = summary;
+          const hasReport = apronReports.has(blueprintId);
+          if (eligible && (pitCount >= (hasReport ? 2 : 4) || pillarCount >= (hasReport ? 1 : 2))) {
+            const spaceId = record.spaceId ?? liveSpaceId;
+            apronReports.set(blueprintId, {
+              revision,
+              report: {
+                blueprintId, title, bounds, apronWidth, pitCount, pillarCount, pitSampleCoords, pillarSampleCoords,
+                detectedAt: clock(),
+                ...(spaceId === undefined ? {} : { spaceId }),
+              },
+            });
+          } else if (hasReport) {
+            apronReports.delete(blueprintId);
+          }
+          continue;
+        }
         const current = await blueprintStore.get(record.blueprintId);
         if (current?.status !== "completed" || current.revision !== record.revision || signal?.aborted) continue;
         if (blueprintStore.saveProgress !== undefined) {
@@ -1150,6 +1249,7 @@ export async function createCognitionLayer(
       allowManualDefine: designSubagent === undefined,
       clock,
       onChanged: onBlueprintChanged,
+      ...(resolveSpaceId === undefined ? {} : { resolveSpaceId }),
       ...(readObservedRegion === undefined ? {} : { readObservedRegion }),
       ...(domainSpec?.nonSupportingLabels === undefined
         ? {}
@@ -1189,6 +1289,7 @@ export async function createCognitionLayer(
     evidence,
     readActiveBlueprints: () => activeBlueprints,
     readBlueprintIntegrityAlerts,
+    readFacilityApronReports,
     patrolCompletedBlueprints,
     readBlueprintDesignJobs: () => activeDesignJobs,
     disposeBlueprintDesigner: () => designSubagent?.dispose() ?? Promise.resolve(),
@@ -2067,13 +2168,14 @@ export function isCognitionObjectFact(value: WorldPropertyValue, property: strin
     (extractResourcePairs(value.value, property).length > 0 || (located && facilityPayload(value, property) !== undefined));
 }
 
-/** Derive facility state only from structured, located observations or observed integrity alerts. */
+/** Derive facility state from located observations and blueprint patrol findings. */
 async function deriveLiveEnvironmentState(
   worldProvider: WorldModelProvider | undefined,
   world: WorldIdentity,
   scope: ResourceScope,
   clock: () => number,
   integrityAlerts: readonly BlueprintIntegrityAlert[],
+  apronReports: readonly FacilityApronReport[],
   signal?: AbortSignal,
   maxObjectPages = MAX_LIVE_OBJECT_WORLD_PAGES,
   objectSnapshot?: CognitionObjectSnapshot,
@@ -2125,7 +2227,7 @@ async function deriveLiveEnvironmentState(
       else componentsTruncated = true;
     }
   }
-  if (byObject.size === 0 && integrityAlerts.length === 0) {
+  if (byObject.size === 0 && integrityAlerts.length === 0 && apronReports.length === 0) {
     return { state: undefined, retrievedRefs: [], truncated: result.truncated, componentsTruncated: false };
   }
   const asOf = clock();
@@ -2166,7 +2268,24 @@ async function deriveLiveEnvironmentState(
   }
   componentsTruncated ||= observations.length < integrityAlerts.length;
   const components: FacilityComponent[] = [];
+  const improvements: ImprovementCandidate[] = [];
   let bytes = serializedBytes(conditions);
+  for (const report of apronReports.slice(0, 4)) {
+    const candidate: ImprovementCandidate = {
+      id: `apron:${report.blueprintId}`,
+      kind: "layout",
+      description: `${report.blueprintId} ${JSON.stringify(report.title)} perimeter terrain: ` +
+        `${report.pitCount} pit column(s), ${report.pillarCount} isolated pillar column(s).`,
+      references: [],
+      evidence: [],
+      status: "suggested",
+    };
+    const size = serializedBytes(candidate) + 1;
+    if (bytes + size > MAX_FACILITY_COMPONENT_BYTES) break;
+    bytes += size;
+    improvements.push(candidate);
+  }
+  componentsTruncated ||= improvements.length < apronReports.length;
   for (const component of byObject.values()) {
     const size = serializedBytes(component) + 1;
     if (bytes + size > MAX_FACILITY_COMPONENT_BYTES) {
@@ -2190,6 +2309,7 @@ async function deriveLiveEnvironmentState(
     state: {
       facilityId,
       ...conditions,
+      ...(improvements.length === 0 ? {} : { improvements }),
       ...(byObject.size === 0 ? {} : { structure: {
         facilityId,
         components,

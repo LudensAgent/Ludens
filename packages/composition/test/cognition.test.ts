@@ -61,9 +61,11 @@ async function withCognition(
   options: Pick<CognitionOptions, "blueprintDesigner" | "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "offlineSince" | "worldFreshnessPolicy" | "maxLiveWorldPages" | "readObjectSnapshot"> & {
     observeSpatialRegion?: CognitionOptions["host"]["observeSpatialRegion"];
     useSpatialMemory?: boolean;
+    defaultSpaceId?: string;
+    resolveSpaceId?: NonNullable<CognitionOptions["spatial"]>["resolveSpaceId"];
   } = {},
 ): Promise<void> {
-  const { observeSpatialRegion, useSpatialMemory = true, ...cognitionOptions } = options;
+  const { observeSpatialRegion, useSpatialMemory = true, defaultSpaceId, resolveSpaceId, ...cognitionOptions } = options;
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-"));
   const stores = await createDeploymentStores({ dataDir });
   const module = createGridworldAdapterModule();
@@ -84,7 +86,7 @@ async function withCognition(
       scope: { type: "agent", agentId: "agent-1" },
       memoryScope: { kind: "shared", profileId: "profile-1" },
       world: WORLD,
-      environment: environment(),
+      environment: { ...environment(), ...(defaultSpaceId === undefined ? {} : { dimension: defaultSpaceId }) },
       knowledgeDomains: ["gridworld.mechanics", "other.domain"],
       ...(useSpatialMemory ? {
         spatial: {
@@ -99,6 +101,7 @@ async function withCognition(
             },
           },
           sourceProviderId: "gridworld.spatial",
+          ...(resolveSpaceId === undefined ? {} : { resolveSpaceId }),
         },
       } : {}),
       cognitiveStates: new Map<string, unknown>([
@@ -2199,6 +2202,158 @@ describe("createCognitionLayer", () => {
           });
         }
       }, { async observeSpatialRegion() { return live; } }));
+    }
+  });
+
+  it("patrols only the current space and reports terrain with hysteresis and proximity", async () => {
+    const cells = Array.from({ length: 25 }, (_, i) => ({ x: i % 5, y: 0, z: Math.floor(i / 5), expect: "panel" }));
+    const observed = (x: number, y: number, z: number, actual: string) =>
+      ({ x, y, z, status: "observed", actual, empty: actual === "empty" });
+    const intact = cells.map(({ x, y, z }) => observed(x, y, z, "panel"));
+    const reads: unknown[] = [];
+    let spaceId: string | undefined;
+    let switchOnRead = false;
+    let pillars = 1;
+    await withCognition(async (layer) => {
+      const plan = layer.tools.find(({ name }) => name === "blueprint__plan")!;
+      const analyze = layer.tools.find(({ name }) => name === "cognitive__analyze")!;
+      const callPlan = async (args: Record<string, unknown>) => {
+        const reply = await plan.handler(args, TOOL_CONTEXT);
+        assert.equal(reply.status, "completed", reply.content);
+      };
+      // Legacy belongs to the default space, as does the explicitly stamped facility.
+      for (const [blueprintId, space, offset] of [["legacy", undefined, 30], ["facility", "space-a", 0]] as const) {
+        spaceId = space;
+        await callPlan({
+          operation: "define", blueprintId, title: "Hall",
+          cells: cells.map((cell) => ({ ...cell, x: cell.x + offset })),
+          observed: intact.map((cell) => ({ ...cell, x: cell.x + offset })),
+        });
+      }
+      const patrol = () => layer.patrolCompletedBlueprints({ force: true });
+      spaceId = "space-b";
+      await patrol();
+      assert.deepEqual(reads, [], "explicit and legacy records in space-a must be skipped");
+      spaceId = "space-a";
+      switchOnRead = true;
+      await patrol();
+      assert.deepEqual(reads, [], "space changed between patrol selection and observation");
+      switchOnRead = false;
+      spaceId = "space-a";
+      await patrol();
+      assert.deepEqual(reads, [
+        { min: { x: -7, y: -5, z: -7 }, max: { x: 11, y: 2, z: 11 } },
+        { min: { x: 23, y: -5, z: -7 }, max: { x: 41, y: 2, z: 11 } },
+      ]);
+      assert.deepEqual(layer.readFacilityApronReports(), [], "one pillar cannot activate a report");
+
+      pillars = 2;
+      await patrol();
+      assert.partialDeepStrictEqual(layer.readFacilityApronReports(), [{
+        blueprintId: "facility", spaceId: "space-a", pitCount: 0, pillarCount: 2, detectedAt: 1_000,
+        pillarSampleCoords: [{ x: 5, y: 2, z: 1 }, { x: 5, y: 2, z: 3 }],
+      }]);
+      for (const [label, filter, count] of [
+        ["edge of range", { spaceId, actorPosition: { x: 24, y: -8, z: 4 } }, 1],
+        ["diagonal out of range", { actorPosition: { x: 24, y: 0, z: 5 } }, 0],
+        ["below range", { actorPosition: { x: 0, y: -9, z: 0 } }, 0],
+        ["other space", { spaceId: "space-b" }, 0],
+      ] as const) assert.equal(layer.readFacilityApronReports(filter).length, count, label);
+
+      const readEnvironment = () => analyze.handler({ operation: "context", moduleIds: ["environment"] }, TOOL_CONTEXT);
+      const survey = await readEnvironment();
+      assert.equal(survey.status, "completed", survey.content);
+      assert.match(survey.content, /facility\.improvement\.suggested/);
+      assert.doesNotMatch(survey.content, /facility\.operational\.degraded|facility\.maintenance\.repair-required/);
+      spaceId = "space-b";
+      await patrol();
+      assert.doesNotMatch((await readEnvironment()).content, /facility\.improvement\.suggested/);
+      assert.equal(layer.readFacilityApronReports().length, 1);
+
+      spaceId = "space-a";
+      pillars = 1;
+      await patrol();
+      assert.equal(layer.readFacilityApronReports()[0]?.pillarCount, 1);
+      pillars = 0;
+      await patrol();
+      assert.deepEqual(layer.readFacilityApronReports(), []);
+      pillars = 2;
+      await patrol();
+      await callPlan({ operation: "abandon", blueprintId: "facility", reason: "retired" });
+      assert.deepEqual(layer.readFacilityApronReports(), []);
+    }, {
+      defaultSpaceId: "space-a",
+      resolveSpaceId: () => {
+        if (switchOnRead) {
+          switchOnRead = false;
+          spaceId = "space-b";
+          return "space-a";
+        }
+        return spaceId;
+      },
+      async observeSpatialRegion(bounds) {
+        reads.push(bounds);
+        if (bounds.min.x > 0) return [];
+        const terrain = [1, 3].flatMap((z, i) => i >= pillars ? [] : [
+          observed(5, 1, z, "empty"), observed(5, 2, z, "panel"),
+          observed(6, 0, z, "panel"), observed(6, 1, z, "empty"),
+          ...[z - 1, z + 1].flatMap((side) => [observed(5, 0, side, "panel"), observed(5, 1, side, "empty")]),
+        ]);
+        return [...intact, ...terrain];
+      },
+    });
+  });
+
+  it("uses a bounded ground read for tall facilities and skips it after damage or beyond the volume cap", async () => {
+    const floor = Array.from({ length: 25 }, (_, i) => ({ x: i % 5, y: 0, z: Math.floor(i / 5), expect: "panel" }));
+    const obs = (x: number, y: number, z: number, actual: string) =>
+      ({ x, y, z, status: "observed", actual, empty: actual === "empty" });
+    const pit = [5, 6, 7].flatMap(x => [0, 1, 2, 3].flatMap(z => {
+      const y = x < 7 && z >= 1 && z <= 2 ? -3 : 0;
+      return [obs(x, y, z, "panel"), obs(x, y + 1, z, "empty")];
+    }));
+    for (const { name, farCell, integrityBounds, apronBounds } of [
+      {
+        name: "tall facility", farCell: { x: 4, y: 60, z: 4 },
+        integrityBounds: { min: { x: -2, y: -3, z: -2 }, max: { x: 6, y: 61, z: 6 } },
+        apronBounds: { min: { x: -7, y: -5, z: -7 }, max: { x: 11, y: 4, z: 11 } },
+      },
+      {
+        name: "wide facility", farCell: { x: 41, y: 0, z: 41 },
+        integrityBounds: { min: { x: -2, y: -3, z: -2 }, max: { x: 43, y: 1, z: 43 } },
+      },
+    ]) {
+      let damaged = false;
+      const reads: unknown[] = [];
+      await withCognition(async (layer) => {
+        const plan = layer.tools.find(({ name }) => name === "blueprint__plan")!;
+        const cells = [...floor, { ...farCell, expect: "panel" }];
+        const reply = await plan.handler({
+          operation: "define", blueprintId: "facility", title: name,
+          cells, observed: cells.map(({ x, y, z }) => obs(x, y, z, "panel")),
+        }, TOOL_CONTEXT);
+        assert.equal(reply.status, "completed", reply.content);
+        assert.deepEqual(await layer.patrolCompletedBlueprints({ force: true }), [], name);
+        assert.deepEqual(reads, apronBounds === undefined ? [integrityBounds] : [integrityBounds, apronBounds], name);
+        if (apronBounds === undefined) {
+          assert.deepEqual(layer.readFacilityApronReports(), [], name);
+        } else {
+          assert.equal(layer.readFacilityApronReports()[0]?.pitCount, 4, name);
+          damaged = true;
+          reads.length = 0;
+          const alerts = await layer.patrolCompletedBlueprints({ force: true });
+          assert.equal(alerts[0]?.breachedSolidCount, 4, name);
+          assert.deepEqual(reads, [integrityBounds], name);
+          assert.deepEqual(layer.readFacilityApronReports(), [], name);
+        }
+      }, {
+        useSpatialMemory: false,
+        async observeSpatialRegion(bounds) {
+          reads.push(bounds);
+          if (bounds.min.y === -5) return pit;
+          return damaged ? floor.slice(0, 4).map(({ x, y, z }) => obs(x, y, z, "empty")) : [];
+        },
+      });
     }
   });
 

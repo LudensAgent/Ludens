@@ -36,6 +36,7 @@ import {
   buildBlueprintMetadata,
   compileBlueprintEquivalentMaterials,
   compileBlueprintInPlaceTransformations,
+  normalizeBlueprintSpaceId,
   parseSpatialConstructionRoute,
   reconcileBlueprintData,
   summarizeObservedSiteForDesign,
@@ -492,6 +493,7 @@ export interface BlueprintDesignDomainSpec {
 
 export interface BlueprintDesignToolOptions {
   readonly store: SpatialBlueprintStore;
+  readonly resolveSpaceId?: () => string | undefined | Promise<string | undefined>;
   readonly jobStore?: BlueprintDesignJobStore;
   readonly model: ModelProvider;
   readonly modelName: string;
@@ -1842,11 +1844,16 @@ export function createBlueprintDesignSubagent(
       if (latestExisting === null && (await readUntilAborted(signal, () => options.store.list())).length >= MAX_SPATIAL_BLUEPRINTS) {
         throw Object.assign(new Error(blueprintLimitMessage), { code: "limit_reached" });
       }
+      const rawSpaceId = options.resolveSpaceId === undefined
+        ? undefined
+        : await readUntilAborted(signal, async () => options.resolveSpaceId?.());
+      const spaceId = normalizeBlueprintSpaceId(rawSpaceId) ?? latestExisting?.spaceId;
       const savedAt = clock();
       const baseRecord: SpatialBlueprintRecord = {
         blueprintId,
         revision: (latestExisting?.revision ?? 0) + 1,
         title: accepted.title,
+        ...(spaceId === undefined ? {} : { spaceId }),
         ...(accepted.note === undefined ? {} : { note: accepted.note }),
         status: "planned",
         bounds: derived.bounds,

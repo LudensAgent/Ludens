@@ -13,6 +13,7 @@ import {
   createInMemorySpatialBlueprintStore,
   formatActiveBlueprintsTail,
   parseSpatialBlueprintRecord,
+  summarizeFacilityApronTerrain,
   summarizeObservedSiteForDesign,
   type BlueprintEquivalentMaterialGroup,
   type BlueprintInPlaceTransformation,
@@ -55,6 +56,147 @@ function parseBody<T>(result: ToolHandlerResult): T {
   );
   return JSON.parse(result.content) as T;
 }
+
+describe("summarizeFacilityApronTerrain", () => {
+  const record = parseSpatialBlueprintRecord({
+    blueprintId: "facility", revision: 1, title: "Facility", status: "completed", updatedAt: 1,
+    spaceId: "space-a",
+    cells: Array.from({ length: 25 }, (_, i) => ({ x: i % 5, y: 0, z: Math.floor(i / 5), expect: "support" })),
+  });
+  const observed = (x: number, y: number, z: number, actual: string): SpatialBlueprintObservedCell =>
+    ({ x, y, z, status: "observed", actual, empty: actual === "empty" });
+
+  it("distinguishes enclosed, abrupt depressions from ledges and smooth slopes", () => {
+    const terrain = (height: (x: number, z: number) => number) =>
+      Array.from({ length: 7 }, (_, x) => x + 4).flatMap(x =>
+        Array.from({ length: 9 }, (_, z) => z - 2).flatMap(z => {
+          const y = height(x, z);
+          return [observed(x, y, z, "support"), observed(x, y + 1, z, "empty")];
+        }),
+      );
+    const cases = [
+      { name: "2x2 pit against the facility sill", height: (x: number, z: number) =>
+        x <= 6 && z >= 1 && z <= 2 ? -3 : 0,
+        pits: [{ x: 5, y: -3, z: 1 }, { x: 5, y: -3, z: 2 }, { x: 6, y: -3, z: 1 }, { x: 6, y: -3, z: 2 }] },
+      { name: "one-sided cliff", height: (x: number) => x >= 6 ? -3 : 0, pits: [] },
+      { name: "two-sided ledge", height: (_x: number, z: number) => z === -1 ? -3 : 0, pits: [] },
+      { name: "smooth bowl", height: (x: number, z: number) =>
+        Math.min(0, Math.max(Math.abs(x - 7), Math.abs(z - 2)) - 3), pits: [] },
+    ];
+    for (const { name, height, pits } of cases) {
+      const summary = summarizeFacilityApronTerrain(record, [record], terrain(height));
+      assert.equal(summary.eligible, true, name);
+      assert.equal(summary.pitCount, pits.length, name);
+      assert.deepEqual(summary.pitSampleCoords, pits, name);
+    }
+  });
+
+  it("uses only surface evidence in the collar and excludes occupied same-space footprints", () => {
+    const terrain = [
+      observed(5, -8, 2, "support"), observed(5, -7, 2, "empty"),
+      observed(5, 0, 2, "support"), observed(5, 1, 2, "empty"), observed(5, 6, 2, "support"),
+      observed(6, 2, 2, "support"), observed(6, 1, 2, "cover"), observed(6, 3, 2, "cover"),
+      observed(7, 0, 2, "support"), observed(7, 1, 2, "empty"),
+      observed(6, 0, 1, "support"), observed(6, 1, 1, "empty"),
+      observed(6, 0, 3, "support"), observed(6, 1, 3, "empty"),
+    ];
+    const overlap = parseSpatialBlueprintRecord({
+      blueprintId: "other", title: "Overlap", revision: 1, status: "planned", updatedAt: 1,
+      spaceId: "space-a", cells: [{ x: 6, y: 2, z: 2, expect: "support" }],
+    });
+    for (const { name, others, pillars } of [
+      { name: "isolated pillar with passable cover", others: [], pillars: 1 },
+      { name: "planned footprint", others: [overlap], pillars: 0 },
+      { name: "abandoned footprint", others: [{ ...overlap, status: "abandoned" as const }], pillars: 1 },
+      { name: "different space", others: [{ ...overlap, spaceId: "space-b" }], pillars: 1 },
+    ]) {
+      const summary = summarizeFacilityApronTerrain(record, [record, ...others], terrain, {
+        nonSupportingLabels: new Set(["cover"]),
+      });
+      assert.equal(summary.pitCount, 0, name);
+      assert.equal(summary.observedApronColumns, pillars + 4, name);
+      assert.equal(summary.pillarCount, pillars, name);
+      assert.deepEqual(summary.pillarSampleCoords, pillars ? [{ x: 6, y: 2, z: 2 }] : [], name);
+    }
+  });
+
+  it("counts all columns of a broad deep pit and bounds its samples to the observed band", () => {
+    const terrain = Array.from({ length: 5 }, (_, i) => i + 5).flatMap(x =>
+      Array.from({ length: 6 }, (_, i) => i - 1).flatMap(z =>
+        x <= 8 && z >= 0 && z <= 3
+          ? [-8, -5, -4, -3].map(y => observed(x, y, z, y === -8 ? "support" : "empty"))
+          : [observed(x, 0, z, "support"), observed(x, 1, z, "empty")],
+      ),
+    );
+    const summary = summarizeFacilityApronTerrain(record, [], terrain);
+    assert.equal(summary.observedApronColumns, 30);
+    assert.equal(summary.pitCount, 16);
+    assert.deepEqual(summary.pitSampleCoords, [
+      { x: 5, y: -5, z: 0 }, { x: 5, y: -5, z: 1 }, { x: 5, y: -5, z: 2 },
+      { x: 5, y: -5, z: 3 }, { x: 6, y: -5, z: 0 }, { x: 6, y: -5, z: 1 },
+    ]);
+    const partial = terrain.filter(({ x, y, z }) => x !== 5 || y !== -4 || z !== 0);
+    assert.equal(summarizeFacilityApronTerrain(record, [], partial).pitCount, 15);
+  });
+
+  it("filters by completion, footprint, and solid scale and validates collar width", () => {
+    for (const candidate of [
+      { ...record, status: "planned" as const },
+      { ...record, solidCount: 24 },
+      { ...record, bounds: { ...record.bounds, max: { x: 3, y: 0, z: 4 } } },
+    ]) {
+      assert.deepEqual(summarizeFacilityApronTerrain(candidate, [], [], { apronWidth: 1 }), {
+        eligible: false, apronWidth: 1, observedApronColumns: 0,
+        pitCount: 0, pillarCount: 0, pitSampleCoords: [], pillarSampleCoords: [],
+      });
+    }
+    for (const apronWidth of [0, 1.5, 13]) {
+      assert.throws(() => summarizeFacilityApronTerrain(record, [record], [], { apronWidth }), /1\.\.12/);
+    }
+  });
+});
+
+it("stamps blueprint definitions and legacy completions with the resolved space", async () => {
+  let spaceId: string | undefined;
+  const store = createInMemorySpatialBlueprintStore();
+  const [tool] = createBlueprintTools({ store, resolveSpaceId: async () => spaceId });
+  const cell = { x: 1, y: 2, z: 3, expect: "support" };
+  const define = { operation: "define", blueprintId: "panel", title: "Panel", cells: [cell] };
+  parseBody(await tool!.handler(define, CTX));
+  assert.equal((await store.get("panel"))?.spaceId, undefined);
+
+  spaceId = "  space-a ";
+  parseBody(await tool!.handler({
+    operation: "complete", blueprintId: "panel",
+    observed: [{ ...cell, status: "observed", actual: "support", empty: false }],
+  }, CTX));
+  assert.equal((await store.get("panel"))?.spaceId, "space-a");
+  spaceId = "space-b";
+  parseBody(await tool!.handler({
+    operation: "complete", blueprintId: "panel",
+    observed: [{ ...cell, status: "observed", actual: "support", empty: false }],
+  }, CTX));
+  assert.equal((await store.get("panel"))?.spaceId, "space-a");
+
+  spaceId = undefined;
+  parseBody(await tool!.handler({ ...define, blueprintId: "unobserved-panel" }, CTX));
+  spaceId = "space-a";
+  parseBody(await tool!.handler({ operation: "complete", blueprintId: "unobserved-panel" }, CTX));
+  assert.equal((await store.get("unobserved-panel"))?.spaceId, "space-a");
+
+  for (const [live, expected] of [[" Unknown ", "space-a"], ["space-b", "space-b"]] as const) {
+    spaceId = live;
+    parseBody(await tool!.handler(define, CTX));
+    assert.equal((await store.get("panel"))?.spaceId, expected);
+  }
+  const stored = await store.get("panel");
+  assert.ok(stored);
+  for (const [raw, expected] of [["  space-c ", "space-c"], ["   ", undefined], ["UNKNOWN", undefined]] as const) {
+    assert.equal(parseSpatialBlueprintRecord({ ...stored, spaceId: raw }).spaceId, expected);
+  }
+  assert.throws(() => parseSpatialBlueprintRecord({ ...stored, spaceId: 1 }), /blueprint.spaceId must be a string/);
+  assert.throws(() => parseSpatialBlueprintRecord({ ...stored, spaceId: "a".repeat(121) }), /spaceId exceeds max length 120/);
+});
 
 describe("summarizeObservedSiteForDesign", () => {
   it("maps all 399 compound-site columns and distinguishes solid bottoms, open pits, cover and apron drops", () => {

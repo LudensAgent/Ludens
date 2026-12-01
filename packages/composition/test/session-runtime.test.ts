@@ -62,6 +62,7 @@ import {
 } from "@ludens/core/reasoning";
 import { buildBlueprintMetadata, type BlueprintDesignJobRecord, type L3SpatialEnvironmentIdentity } from "@ludens/core/extensions";
 import {
+  createAgendaStore,
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
 } from "@ludens/core/context-state";
@@ -1983,6 +1984,149 @@ describe("createSessionRuntime", () => {
         assert.doesNotMatch(context, /panel-4 "Panel" reopened/);
         assert.match(context, /\[signal:blueprint:active\] from spatial_blueprint \(observation, current, source\)\nActive spatial blueprints\.\npanel-1 \[in_progress\] 0\/1 matched/);
         assert.deepEqual(await workspaceStore.getActive(handle.sessionId), workspace);
+      } finally {
+        unsubscribe();
+        await handle.close();
+      }
+    });
+  });
+
+  it("shows apron terrain only near a fresh same-space actor observation without creating work", async () => {
+    await withRuntime(async (input) => {
+      let now = 10_000;
+      let dimension = "room-a";
+      let ready = true;
+      let receive: ((batch: WorldObservationBatch) => void) | undefined;
+      const host: GameAdapterHost = Object.create(input.host);
+      host.readHealth = () => ({ state: ready ? "ready" : "disconnected", since: now });
+      host.readEnvironmentIdentity = async () => ({
+        ...(await input.host.readEnvironmentIdentity()),
+        dimension,
+        stateSnapshot: {
+          selfSubject: { kind: "entity", id: "agent" },
+          fields: { position: "gridworld:position", dimension: "gridworld:dimension" },
+        },
+      });
+      host.subscribeObservations = (listener) => {
+        receive = listener;
+        return () => { receive = undefined; };
+      };
+      const cells = Array.from({ length: 25 }, (_, i) => ({ x: i % 5, y: 0, z: Math.floor(i / 5), expect: "panel" }));
+      const observed = (x: number, y: number, z: number, ySurface: number) =>
+        ({ x, y, z, status: "observed", actual: y <= ySurface ? "panel" : "empty", empty: y > ySurface });
+      host.observeSpatialRegion = async () => [
+        ...cells.map(({ x, y, z }) => observed(x, y, z, 0)),
+        ...Array.from({ length: 4 }, (_, i) => i + 5).flatMap(x =>
+          Array.from({ length: 5 }, (_, z) => z).flatMap(z => {
+            const floor = x < 7 && z >= 1 && z <= 2 ? -3 : 0;
+            return [observed(x, floor, z, floor), observed(x, floor + 1, z, floor)];
+          }),
+        ),
+      ];
+      const blueprints = createDirectorySpatialBlueprintStore(
+        join(input.stores.dataDir, "profiles", input.profileId, "cognitive", input.partition, "blueprints")
+      );
+      await blueprints.save({
+        blueprintId: "facility", title: "Hall", spaceId: dimension, revision: 1, status: "completed",
+        cells, ...buildBlueprintMetadata(cells), updatedAt: 1_000,
+      });
+      const workspaceStore = createWorkingContextStore({
+        persistence: createInMemoryWorkingContextPersistence(), clock: () => now,
+      });
+      const agendaStore = createAgendaStore({ clock: () => now });
+      let context = "";
+      const handle = await createSessionRuntime({
+        ...input,
+        host,
+        leaseManager: createLeaseManager(host),
+        clock: () => now,
+        lease: { ttlMs: 600_000 },
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+          },
+        },
+        contextState: { enabled: true, workspace: { store: workspaceStore }, agenda: { store: agendaStore } },
+        model: {
+          id: "apron-observations",
+          async generate(request) {
+            context = request.messages.filter(({ role }) => role === "user").map(({ content }) => content ?? "").join("\n");
+            return { finishReason: "stop", content: "Observed.", metadata: { providerId: "fake", model: request.model } };
+          },
+        },
+      });
+      const feed = new EventEmitter();
+      const unsubscribe = handle.observer.subscribe((event) => {
+        if (["observation_ingested", "observation_ingest_failed", "observation_rejected"].includes(event.kind)) {
+          feed.emit("ingested", event);
+        }
+      });
+      try {
+        await workspaceStore.create({
+          sessionId: handle.sessionId, goal: "Survey the route", horizon: "stage",
+          checklist: ["Record the route"],
+        });
+        const workspace = await workspaceStore.getActive(handle.sessionId);
+        assert.ok(workspace);
+        const ingest = async (property: string, value: string | { x: number; y: number; z: number }) => {
+          now += 100;
+          const address = { worldId: WORLD.worldId, generation: WORLD.generation };
+          const world = { ...address, adapterId: "gridworld", gameId: "gridworld" };
+          const ingested = once(feed, "ingested", { signal: AbortSignal.timeout(5_000) });
+          assert.ok(receive);
+          receive({ world, observations: [{
+            observationId: `apron-${now}`, kind: "assertion", world, origin: "observed",
+            observedAt: now, recordedAt: now,
+            source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: now },
+            evidenceRefs: [],
+            subject: { ...address, kind: "entity", entityId: "agent" },
+            property: { namespace: "gridworld", name: property },
+            value: typeof value === "string" ? { type: "string", value } : { type: "json", schemaId: "position-v1", value },
+          }] });
+          const [event] = await ingested as [SessionObserverEvent];
+          assert.equal(event.kind, "observation_ingested", JSON.stringify(event.payload));
+          const { result } = event.payload as { result: WorldIngestionResult };
+          assert.deepEqual(result.results.map(({ status }) => status), ["accepted"]);
+        };
+        const signal = /\[signal:blueprint:apron_terrain\]/;
+        const read = async () => {
+          const result = await handle.runtime.run({ trigger: { type: "user_input", content: "Check observations." } });
+          assert.equal(result.status, "completed", result.endReason);
+          return context;
+        };
+        await ingest("position", { x: 5, y: 1, z: 2 });
+        const deadline = AbortSignal.timeout(2_000);
+        while (!signal.test(await read()) && !deadline.aborted) await delay(10);
+        assert.match(context, signal, "nearby actor with a fresh position");
+        assert.match(context, /facility "Hall".*4 pit columns.*\(5,-3,1\)/);
+        assert.match(context, /reference facts only.*remain optional/);
+
+        for (const [label, position] of [
+          ["horizontal range", "(25, 0, 0)"],
+          ["vertical range", { x: 5, y: -9, z: 2 }],
+        ] as const) {
+          await ingest("position", position);
+          assert.doesNotMatch(await read(), signal, label);
+        }
+        await ingest("position", "(5, 0, 2)");
+        assert.match(await read(), signal);
+        now += 300_001;
+        assert.doesNotMatch(await read(), signal, "stale position");
+        await ingest("position", "(5, 0, 2)");
+        ready = false;
+        assert.doesNotMatch(await read(), signal, "disconnected");
+        ready = true;
+        assert.match(await read(), signal);
+        for (const nextSpace of ["room-b", "room-a"]) {
+          dimension = nextSpace;
+          await ingest("dimension", dimension);
+          assert.doesNotMatch(await read(), signal, `dimension transition to ${nextSpace}`);
+        }
+        assert.deepEqual(await workspaceStore.getActive(handle.sessionId), workspace);
+        assert.equal((await workspaceStore.list(handle.sessionId)).length, 1);
+        assert.deepEqual(await agendaStore.list(), []);
       } finally {
         unsubscribe();
         await handle.close();

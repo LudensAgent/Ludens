@@ -123,6 +123,24 @@ test("exposes all operations and inputs within the prefix budget", () => {
   assert.ok(chars <= 1800, `tool definition is ${chars} characters`);
 });
 
+test("design saves the resolved space and retains it when the resolver is unknown", async () => {
+  const store = createInMemorySpatialBlueprintStore();
+  for (const [liveSpace, expectedSpace] of [["  room-a ", "room-a"], ["unknown", "room-a"], ["room-b", "room-b"]]) {
+    const designer = makeDesigner({
+      store, model: fakeModel([panelDesign]).provider, modelName: "test",
+      resolveSpaceId: async () => liveSpace,
+    });
+    try {
+      await startDesign(designer.tool, panelRequest);
+      const { blueprint } = await designer.completed;
+      assert.equal(blueprint?.spaceId, expectedSpace, liveSpace);
+      assert.equal((await store.get("panel"))?.spaceId, expectedSpace, liveSpace);
+    } finally {
+      await designer.dispose();
+    }
+  }
+});
+
 test("invalid or unauthorized requests never start a background job", async () => {
   const jobStore = createInMemoryBlueprintDesignJobStore();
   const { provider, requests } = fakeModel([panelDesign]);

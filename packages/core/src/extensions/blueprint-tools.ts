@@ -52,6 +52,14 @@ class BlueprintInputError extends Error {
   }
 }
 
+export function normalizeBlueprintSpaceId(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.toLowerCase() === "unknown") return undefined;
+  if (trimmed.length > 120) throw new BlueprintInputError("spaceId exceeds max length 120");
+  return trimmed;
+}
+
 export interface SpatialCellCoord {
   readonly x: number;
   readonly y: number;
@@ -155,6 +163,7 @@ export interface SpatialConstructionRoute {
 
 export interface SpatialBlueprintRecord {
   readonly blueprintId: string;
+  readonly spaceId?: string;
   readonly revision: number;
   readonly title: string;
   readonly note?: string;
@@ -281,6 +290,7 @@ export interface BlueprintEquivalentMaterialGroup {
 
 export interface BlueprintToolsOptions {
   readonly store: SpatialBlueprintStore;
+  readonly resolveSpaceId?: () => string | undefined | Promise<string | undefined>;
   /** Expose local definition when a designer is unavailable. Defaults to true. */
   readonly allowManualDefine?: boolean;
   readonly sessionId?: string;
@@ -1037,6 +1047,10 @@ export function parseSpatialBlueprintRecord(
       80
     );
     const title = readNonEmptyString(raw.title, `${label}.title`, 160);
+    if (raw.spaceId !== undefined && typeof raw.spaceId !== "string") {
+      throw new Error(`${label}.spaceId must be a string`);
+    }
+    const spaceId = normalizeBlueprintSpaceId(raw.spaceId);
     const note =
       raw.note === undefined
         ? undefined
@@ -1075,6 +1089,7 @@ export function parseSpatialBlueprintRecord(
       blueprintId,
       revision: raw.revision,
       title,
+      ...(spaceId === undefined ? {} : { spaceId }),
       ...(note === undefined ? {} : { note }),
       ...(status === undefined ? {} : { status }),
       ...(statusReason === undefined ? {} : { statusReason }),
@@ -2694,6 +2709,176 @@ export function auditBlueprintIntegrity(
   };
 }
 
+export const FACILITY_APRON_WIDTH = 6;
+export const MIN_FACILITY_APRON_FOOTPRINT = 25;
+export const MIN_FACILITY_APRON_SOLIDS = 25;
+
+export function isFacilityApronEligible(
+  record: Pick<SpatialBlueprintRecord, "status" | "bounds" | "solidCount">,
+): boolean {
+  const { min, max } = record.bounds;
+  return record.status === "completed" &&
+    (max.x - min.x + 1) * (max.z - min.z + 1) >= MIN_FACILITY_APRON_FOOTPRINT &&
+    record.solidCount >= MIN_FACILITY_APRON_SOLIDS;
+}
+
+export interface FacilityApronRoughnessOptions {
+  readonly apronWidth?: number;
+  readonly nonSupportingLabels?: ReadonlySet<string>;
+}
+
+export interface FacilityApronRoughnessSummary {
+  readonly eligible: boolean;
+  readonly apronWidth: number;
+  readonly observedApronColumns: number;
+  readonly pitCount: number;
+  readonly pillarCount: number;
+  readonly pitSampleCoords: readonly SpatialCellCoord[];
+  readonly pillarSampleCoords: readonly SpatialCellCoord[];
+}
+
+/** Summarizes observed surface geometry around a completed facility. */
+export function summarizeFacilityApronTerrain(
+  record: SpatialBlueprintRecord,
+  allRecords: readonly SpatialBlueprintRecord[],
+  observations: readonly SpatialBlueprintObservedCell[],
+  options?: FacilityApronRoughnessOptions,
+): FacilityApronRoughnessSummary {
+  const apronWidth = options?.apronWidth ?? FACILITY_APRON_WIDTH;
+  if (!Number.isInteger(apronWidth) || apronWidth < 1 || apronWidth > 12) {
+    throw new BlueprintInputError("apronWidth must be an integer in 1..12");
+  }
+  if (!isFacilityApronEligible(record)) {
+    return {
+      eligible: false, apronWidth, observedApronColumns: 0,
+      pitCount: 0, pillarCount: 0, pitSampleCoords: [], pillarSampleCoords: [],
+    };
+  }
+
+  const { min, max } = record.bounds;
+  const bandMinY = min.y - 5;
+  const bandMaxY = Math.min(max.y + 2, min.y + 4);
+  const nonSupportingLabels = options?.nonSupportingLabels;
+  const columnKey = (x: number, z: number) => `${x},${z}`;
+  const distance = ({ x, z }: Pick<SpatialCellCoord, "x" | "z">) =>
+    Math.max(min.x - x, x - max.x, min.z - z, z - max.z, 0);
+  const footprints = [record, ...allRecords.filter((other) =>
+    other.blueprintId !== record.blueprintId && other.status !== "abandoned" &&
+    (record.spaceId === undefined || other.spaceId === undefined || other.spaceId === record.spaceId)
+  )];
+  const occupancy = new Map<string, "solid" | "passable">();
+  const columns = new Map<string, Pick<SpatialCellCoord, "x" | "z">>();
+  for (const { x, y, z, status, actual, empty } of observations) {
+    if (status !== "observed" || y < bandMinY - 1 || y > bandMaxY + 1 ||
+      distance({ x, z }) > apronWidth + 1) continue;
+    const key = cellKey(x, y, z);
+    if (empty || actual === "empty" || (actual !== null && nonSupportingLabels?.has(actual))) {
+      occupancy.set(key, "passable");
+    } else if (actual !== null) {
+      occupancy.set(key, "solid");
+    }
+    columns.set(columnKey(x, z), { x, z });
+  }
+
+  type Surface = SpatialCellCoord & { readonly kind: "solid" | "open_drop" | "sill" };
+  const surfaces = new Map<string, Surface>();
+  const sillMinY = min.y - 1;
+  const sillMaxY = min.y + 1;
+  // Target cells supply sill heights even where the live read omitted the footprint.
+  for (const blueprint of footprints) {
+    for (const { x, y, z, expect } of blueprint.cells) {
+      if (y < sillMinY || y > sillMaxY || distance({ x, z }) > apronWidth + 1 ||
+        expect === "empty" || nonSupportingLabels?.has(expect)) continue;
+      const key = columnKey(x, z);
+      if (y < (surfaces.get(key)?.y ?? Infinity)) surfaces.set(key, { x, y, z, kind: "sill" });
+    }
+  }
+
+  const apron: Surface[] = [];
+  for (const [key, { x, z }] of columns) {
+    if (surfaces.has(key)) continue;
+    if (footprints.some(({ bounds }) =>
+      x >= bounds.min.x && x <= bounds.max.x && z >= bounds.min.z && z <= bounds.max.z
+    )) {
+      for (let y = sillMaxY; y >= sillMinY; y--) {
+        if (occupancy.get(cellKey(x, y, z)) !== "solid") continue;
+        surfaces.set(key, { x, y, z, kind: "sill" });
+        break;
+      }
+      continue;
+    }
+    let surface: Surface | undefined;
+    let hasSolid = false;
+    for (let y = bandMaxY; y >= bandMinY; y--) {
+      if (occupancy.get(cellKey(x, y, z)) !== "solid") continue;
+      hasSolid = true;
+      const above = occupancy.get(cellKey(x, y + 1, z));
+      if (above === "passable" || (y === bandMaxY && above !== "solid")) {
+        surface = { x, y, z, kind: "solid" };
+        break;
+      }
+    }
+    if (!hasSolid && [bandMinY, bandMinY + 1, bandMinY + 2].every((y) =>
+      occupancy.get(cellKey(x, y, z)) === "passable"
+    )) {
+      surface = { x, y: bandMinY - 1, z, kind: "open_drop" };
+    }
+    if (surface === undefined) continue;
+    surfaces.set(key, surface);
+    if (distance(surface) <= apronWidth) apron.push(surface);
+  }
+
+  const directions = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
+  const neighbors = ({ x, z }: SpatialCellCoord) =>
+    directions.map(([dx, dz]) => surfaces.get(columnKey(x + dx, z + dz)));
+  const isRaisedEdge = (neighbor: Surface | undefined, y: number) =>
+    neighbor !== undefined && neighbor.kind !== "open_drop" && neighbor.y - y >= 2;
+  const candidates = new Map(apron.filter(({ x, y, z }) => directions.filter(([dx, dz]) => {
+    for (let step = 1; step <= apronWidth; step++) {
+      if (isRaisedEdge(surfaces.get(columnKey(x + dx * step, z + dz * step)), y)) return true;
+    }
+    return false;
+  }).length >= 3).map((surface) => [columnKey(surface.x, surface.z), surface]));
+
+  const pits: Surface[] = [];
+  for (const [key, seed] of candidates) {
+    const component = [seed];
+    let hasAbruptEdge = false;
+    candidates.delete(key);
+    for (let i = 0; i < component.length; i++) {
+      const member = component[i]!;
+      hasAbruptEdge ||= neighbors(member).some((neighbor) => isRaisedEdge(neighbor, member.y));
+      for (const [dx, dz] of directions) {
+        const neighborKey = columnKey(member.x + dx, member.z + dz);
+        const neighbor = candidates.get(neighborKey);
+        if (neighbor === undefined) continue;
+        candidates.delete(neighborKey);
+        component.push(neighbor);
+      }
+    }
+    if (hasAbruptEdge) for (const member of component) pits.push(member);
+  }
+
+  const pillars = apron.filter((surface) => {
+    const { x, y, z, kind } = surface;
+    if (kind !== "solid" || !occupancy.has(cellKey(x, y - 1, z))) return false;
+    const adjacent = neighbors(surface).filter((neighbor) => neighbor !== undefined);
+    return adjacent.filter((neighbor) => y - neighbor.y >= 2).length >= 3 &&
+      adjacent.every((neighbor) => neighbor.y <= y);
+  });
+  pits.sort((a, b) => distance(a) - distance(b) || a.y - b.y || a.x - b.x || a.z - b.z);
+  pillars.sort((a, b) => distance(a) - distance(b) || b.y - a.y || a.x - b.x || a.z - b.z);
+  return {
+    eligible: true,
+    apronWidth,
+    observedApronColumns: apron.length,
+    pitCount: pits.length,
+    pillarCount: pillars.length,
+    pitSampleCoords: pits.slice(0, 6).map(({ x, y, z }) => ({ x, y: Math.max(y, bandMinY), z })),
+    pillarSampleCoords: pillars.slice(0, 6).map(({ x, y, z }) => ({ x, y, z })),
+  };
+}
+
 export function createBlueprintTools(
   options: BlueprintToolsOptions
 ): RegisteredTool[] {
@@ -3569,6 +3754,8 @@ export function createBlueprintTools(
                 };
               }
               const { statusReason: _oldReason, ...record } = existing;
+              const spaceId = record.spaceId ?? normalizeBlueprintSpaceId(await options.resolveSpaceId?.());
+              if (context.signal.aborted) return cancelled();
               const { statusReason: _oldProgressReason, ...checkpoint } = progress;
               const completionBaseline: SpatialBlueprintCompletionBaseline = {
                 completedAt: lifecycle.updatedAt,
@@ -3579,6 +3766,7 @@ export function createBlueprintTools(
               };
               const completed: SpatialBlueprintRecord = {
                 ...record, ...lifecycle, progress: { ...checkpoint, ...lifecycle, completionBaseline },
+                ...(spaceId === undefined ? {} : { spaceId }),
               };
               const { intactSolidKeys, ...baselineSummary } = completionBaseline;
               const summary = {
@@ -3605,7 +3793,11 @@ export function createBlueprintTools(
             }
           }
           const { statusReason: _oldReason, ...record } = existing;
-          let updated = { ...record, ...lifecycle };
+          const spaceId = operation === "complete" && record.spaceId === undefined
+            ? normalizeBlueprintSpaceId(await options.resolveSpaceId?.())
+            : record.spaceId;
+          if (context.signal.aborted) return cancelled();
+          let updated = { ...record, ...lifecycle, ...(spaceId === undefined ? {} : { spaceId }) };
           if (record.progress !== undefined && operation === "resume") {
             const { statusReason: _oldProgressReason, completionBaseline: _oldBaseline, ...checkpoint } = record.progress;
             updated = { ...updated, progress: { ...checkpoint, ...lifecycle } };
@@ -3670,11 +3862,14 @@ export function createBlueprintTools(
           }
           const derived = buildBlueprintMetadata(cells);
           const revision = (existing?.revision ?? 0) + 1;
+          const spaceId = normalizeBlueprintSpaceId(await options.resolveSpaceId?.()) ?? existing?.spaceId;
+          if (context.signal.aborted) return cancelled();
           const updatedAt = clock();
           const record: SpatialBlueprintRecord = {
             blueprintId,
             revision,
             title,
+            ...(spaceId === undefined ? {} : { spaceId }),
             ...(note === undefined ? {} : { note }),
             status: "planned",
             bounds: derived.bounds,

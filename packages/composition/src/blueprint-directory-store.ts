@@ -43,6 +43,7 @@ export interface DirectorySpatialBlueprintStoreOptions {
 interface BlueprintDirectoryMeta {
   readonly version: 1;
   readonly blueprintId: string;
+  readonly spaceId?: string;
   readonly revision: number;
   readonly title: string;
   readonly note?: string;
@@ -180,6 +181,7 @@ export function createDirectorySpatialBlueprintStore(
     return parseSpatialBlueprintRecord(
       {
         blueprintId: meta.blueprintId,
+        ...(meta.spaceId === undefined ? {} : { spaceId: meta.spaceId }),
         revision: meta.revision,
         title: meta.title,
         ...(meta.note === undefined ? {} : { note: meta.note }),
@@ -304,6 +306,7 @@ export function createDirectorySpatialBlueprintStore(
       blueprintId: record.blueprintId,
       revision: record.revision,
       title: record.title,
+      ...(record.spaceId === undefined ? {} : { spaceId: record.spaceId }),
       ...(record.note === undefined ? {} : { note: record.note }),
       ...(record.status === undefined ? {} : { status: record.status }),
       ...(record.statusReason === undefined
