@@ -10,7 +10,7 @@ export const DEFAULT_AFFECT_VECTOR = Object.freeze({
 export const DEFAULT_AFFECT_CONFIG: AffectConfig = Object.freeze({
   stallOnlineMinutes: 60,
   stallRuns: 100,
-  milestoneStallStagesThreshold: 5,
+  milestoneStallStagesThreshold: 6,
   frustrationReviewThreshold: 0.85,
   boredomReviewThreshold: 0.85,
   reviewCooldownMinMinutes: 45,
@@ -44,20 +44,34 @@ function clampVector({ energy, boredom, frustration, satisfaction, curiosity }: 
 /** Advance the model using only time spent online and observing. */
 export function relaxAffect(
   vector: AffectVector, onlineSeconds: number, mode: AffectMode,
-  opts?: { readonly stalled?: boolean; readonly allBlocked?: boolean },
+  opts?: { readonly stalled?: boolean; readonly allBlocked?: boolean; readonly highFailureRate?: boolean },
 ): AffectVector {
   if (!Number.isFinite(onlineSeconds) || onlineSeconds <= 0) return clampVector(vector);
   const k = Math.min(1, onlineSeconds / 600);
-  const boredomRate = mode === "waiting" ? 1 / 1200
-    : mode === "idle" ? -1 / 1200 : 1 / (opts?.stalled ? 4800 : 14400);
+  let { energy, boredom } = vector;
+  if (mode === "working") {
+    if (opts?.stalled) {
+      energy -= onlineSeconds / 10800;
+      boredom += onlineSeconds / 4800;
+    } else if (opts?.highFailureRate) {
+      energy -= onlineSeconds / 14400;
+    } else if (energy < 0.75) {
+      energy += (0.75 - energy) * k * 0.4;
+    } else {
+      energy = Math.max(0.75, energy - onlineSeconds / 21600);
+    }
+  } else {
+    energy += onlineSeconds / 1800;
+    boredom += onlineSeconds / (mode === "waiting" ? 1200 : -1200);
+  }
   return clampVector({
-    energy: vector.energy + onlineSeconds / (mode === "working" ? -10800 : 900),
-    boredom: vector.boredom + onlineSeconds * boredomRate,
+    energy,
+    boredom,
     frustration: opts?.stalled
       ? vector.frustration + onlineSeconds / (opts.allBlocked ? 1200 : 2400)
-      : vector.frustration * (1 - k * 0.8),
-    satisfaction: vector.satisfaction + (0.35 - vector.satisfaction) * k * 1.5,
-    curiosity: vector.curiosity + (0.5 - vector.curiosity) * k * 0.3,
+      : vector.frustration * (1 - k * 0.35),
+    satisfaction: vector.satisfaction + (0.35 - vector.satisfaction) * k * 0.5,
+    curiosity: vector.curiosity + (0.45 - vector.curiosity) * k * 0.8,
   });
 }
 
@@ -70,15 +84,15 @@ export function applyAffectEvent(
   switch (event.type) {
     case "execution_completed":
       if (!opts?.stalled) frustration -= 0.02;
-      if ((event.sameActionStreak ?? 0) >= 6) {
-        boredom += opts?.stalled ? 0.03 : 0.01;
+      if ((event.sameActionStreak ?? 0) >= 5) {
+        boredom += opts?.stalled ? 0.03 : 0.015;
         if (opts?.stalled) frustration += 0.02;
       } else if (!opts?.stalled && !opts?.milestoneStalled) {
         boredom -= 0.01;
       }
       break;
     case "execution_failed":
-      frustration += 0.015;
+      frustration += 0.025;
       satisfaction -= 0.005;
       break;
     case "repetition_detected":
@@ -88,17 +102,16 @@ export function applyAffectEvent(
     case "severe_setback":
       frustration += 0.18;
       satisfaction -= 0.12;
-      energy -= 0.06;
+      energy -= 0.08;
       break;
     case "minor_setback":
       frustration += 0.04;
-      energy -= 0.02;
       break;
     case "novelty": {
       const strength = clamp01(event.strength ?? 1);
-      curiosity += 0.15 * strength;
-      boredom -= 0.18 * strength;
-      satisfaction += 0.04 * strength;
+      curiosity += 0.08 * strength;
+      boredom -= 0.06 * strength;
+      satisfaction += 0.03 * strength;
       break;
     }
     case "stagnant_run":
@@ -110,9 +123,9 @@ export function applyAffectEvent(
         frustration -= 0.03;
         break;
       }
-      energy += 0.08;
+      energy += 0.05;
       satisfaction += 0.15;
-      frustration -= 0.20;
+      frustration -= 0.18;
       boredom -= 0.12;
       break;
     case "stage_completed":
@@ -121,8 +134,8 @@ export function applyAffectEvent(
         frustration *= 0.95;
         break;
       }
-      energy += 0.15;
-      satisfaction += 0.25;
+      energy += 0.12;
+      satisfaction += 0.22;
       frustration -= 0.25;
       boredom -= 0.20;
       break;
@@ -133,8 +146,13 @@ export function applyAffectEvent(
       curiosity += 0.10;
       break;
     case "stage_switched":
-      frustration *= 0.90;
-      boredom += 0.02;
+      frustration *= 0.65;
+      if (event.fromStruggle) {
+        energy += 0.10;
+        boredom -= 0.15;
+      } else {
+        boredom -= 0.05;
+      }
       break;
   }
   return clampVector({ energy, boredom, frustration, satisfaction, curiosity });
@@ -166,8 +184,6 @@ export function describeAffect(
     readonly stage?: AffectStageSnapshot;
     readonly recentDrivers?: readonly AffectDriver[];
     readonly stalled?: boolean;
-    readonly stagesCompletedSinceMilestoneProgress?: number;
-    readonly milestoneStallStagesThreshold?: number;
   },
 ): string {
   const mood = affectSignals(vector).map(({ label, value }) => `${label} (${value.toFixed(2)})`).join(", ") || "steady";
@@ -183,9 +199,6 @@ export function describeAffect(
     }
     if (stage.recentFailuresCount > 0) facts.push(`${stage.recentFailuresCount} recent failures`);
   }
-  const closedStages = context?.stagesCompletedSinceMilestoneProgress ?? 0;
-  const threshold = context?.milestoneStallStagesThreshold ?? DEFAULT_AFFECT_CONFIG.milestoneStallStagesThreshold;
-  if (closedStages >= Math.max(3, threshold - 1)) facts.push(milestoneStallFact(closedStages));
   const latest = context?.recentDrivers?.reduce<AffectDriver | undefined>(
     (previous, driver) => !previous || driver.at >= previous.at ? driver : previous, undefined,
   );
@@ -234,14 +247,20 @@ export function evaluateAffectReview(state: AffectCognitionState): AffectReviewA
     }
   }
   const closedStages = state.stagesCompletedSinceMilestoneProgress ?? 0;
-  if (closedStages >= cfg.milestoneStallStagesThreshold) {
+  const lastReviewed = state.lastMilestoneReviewStages ?? 0;
+  const milestoneDueByCount = lastReviewed === 0
+    ? closedStages >= cfg.milestoneStallStagesThreshold
+    : closedStages - lastReviewed >= cfg.milestoneStallStagesThreshold;
+  const freshActiveStage = stage !== undefined && stage.horizon !== "project" &&
+    stage.stageOnlineMs < 15 * 60_000 && stage.stageRuns < 10 && triggers.length === 0;
+  if (milestoneDueByCount && !freshActiveStage) {
     triggers.push("milestone_stalled");
     reasons.push(milestoneStallFact(closedStages));
   }
   return {
     stalled, cooldownElapsed, reviewDue: cooldownElapsed && triggers.length > 0, triggers,
     labels: affectLabels(vector),
-    summary: describeAffect(vector, { ...state, stalled, milestoneStallStagesThreshold: cfg.milestoneStallStagesThreshold }),
+    summary: describeAffect(vector, { stage, recentDrivers: state.recentDrivers, stalled }),
     ...(reasons.length ? { reason: reasons.join(", ") } : {}),
   };
 }

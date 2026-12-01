@@ -36,7 +36,7 @@ export type AffectEvent =
   | { readonly type: "checklist_progress"; readonly microStageChurn?: boolean }
   | { readonly type: "stage_completed"; readonly microStageChurn?: boolean }
   | { readonly type: "milestone_completed" }
-  | { readonly type: "stage_switched" };
+  | { readonly type: "stage_switched"; readonly fromStruggle?: boolean };
 
 export interface AffectDriver {
   readonly kind: string;
@@ -104,6 +104,7 @@ export interface AffectCognitionState {
   readonly config?: Partial<AffectConfig>;
   readonly stage?: AffectStageSnapshot;
   readonly stagesCompletedSinceMilestoneProgress?: number;
+  readonly lastMilestoneReviewStages?: number;
   readonly recentStages?: readonly AffectStageHistoryEntry[];
   readonly recentDrivers?: readonly AffectDriver[];
   readonly reviewClock?: AffectReviewClock;
