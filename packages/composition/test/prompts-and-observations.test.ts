@@ -20,13 +20,13 @@ test("spatial blueprint guidance delegates layout design while preserving agent 
   for (const [label, pattern] of [
     ["delegated layouts", /delegate layout geometry and phased build planning to blueprint__design for multi-block structures, enclosures, farms, portals, and site grading/i],
     ["validated design", /validated 3D blueprint.*resumable route\.phases/i],
-    ["background handoff", /background and notifies you when it saves/i],
+    ["background handoff", /saves a validated 3D blueprint.*in the background and notifies you/i],
     ["site grading", /siteBounds.*1[–-]2 cell horizontal margin.*pit depth below ground \(Math\.floor\(feet\.y\) - 1\).*headroom/i],
     ["reachable work", /blueprint__plan\(operation:"next_batch"\).*observations and actorEyePosition.*reachable steps.*visible \{support, face\}/i],
     ["vantage and temporary supports", /needsVantage.*temporarySupportCandidates/],
     ["verify cleanup", /Verify temporary support removal with operation:"reconcile"/i],
-    ["verified completion", /finish verified builds with operation:"complete"/i],
-    ["optional repair", /may use next_batch to plan repairs when integrity alerts report damage/i],
+    ["optional isolated cells", /reconcile or next_batch reports canComplete: true.*operation:"complete".*isolated sealed or minor unreachable cells/],
+    ["optional repair", /use next_batch to plan optional repairs/i],
     ["agent autonomy", /You choose goals, methods, trade-offs, and when to continue, pause, or change direction\./],
   ] as const) {
     assert.match(fast, pattern, label);

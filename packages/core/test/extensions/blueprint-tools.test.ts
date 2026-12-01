@@ -484,6 +484,53 @@ describe("blueprint__plan", () => {
     }
   });
 
+  it("advances past blocked near-complete phases and reports whole-blueprint readiness", async (t) => {
+    const footing = Array.from({ length: 74 }, (_, x) => ({ x, y: 0, z: 0, expect: "panel" }));
+    const apron = footing.slice(0, 10).map((cell) => ({ ...cell, x: cell.x + 80 }));
+    const wall = { x: 101, y: 0, z: 0, expect: "panel" };
+    for (const [label, scope, actorEyePosition, unfinished, phaseId, canComplete] of [
+      ["two blocked dependencies", {}, { x: 102.5, y: 1.62, z: 0.5 }, [], "wall", true],
+      ["unfinished work outside the phase", { phaseId: "footing" }, { x: 102.5, y: 1.62, z: 0.5 },
+        Array.from({ length: 12 }, (_, index) => ({ ...wall, x: index + 103 })), "footing", false],
+      ["explicit slice", { sliceY: 0 }, { x: 102.5, y: 1.62, z: 0.5 }, [], "footing", true],
+      ["reachable footing", {}, { x: 1.5, y: 1.62, z: 0.5 }, [], "footing", true],
+    ] as const) {
+      await t.test(label, async () => {
+        const { tool } = toolWithClock();
+        const blueprintId = "footing";
+        const cells = [...footing, ...apron, wall, ...unfinished];
+        parseBody(await tool.handler({
+          operation: "define", blueprintId, title: "Footing and wall", cells,
+          route: { phases: [
+            { phaseId: "footing", title: "Footing", cells: footing },
+            { phaseId: "apron", title: "Apron", cells: apron, dependsOn: ["footing"] },
+            { phaseId: "wall", title: "Wall", cells: [wall, ...unfinished], dependsOn: ["apron"] },
+          ] },
+        }, CTX));
+        const observed = [
+          ...cells.map((cell) => ({
+            ...cell, actual: [0, 1, 80].includes(cell.x) || cell.x >= wall.x ? "empty" : "panel",
+          })),
+          { x: 100, y: 0, z: 0, actual: "panel" },
+        ];
+        const result = parseBody<{ phase: { phaseId: string }; batch: unknown[]; canComplete: boolean; hint: string; deferredBlockedPhases?: string[] }>(
+          await tool.handler({ operation: "next_batch", blueprintId, observed, actorEyePosition, ...scope }, CTX)
+        );
+        assert.equal(result.phase.phaseId, phaseId);
+        assert.equal(result.canComplete, canComplete);
+        assert.equal(result.hint.includes("canComplete: true"), canComplete);
+        if (phaseId === "wall") {
+          assert.partialDeepStrictEqual(result.batch[0], { x: 101, action: "place_or_set" });
+          assert.deepEqual(result.deferredBlockedPhases, ["footing", "apron"]);
+        } else if (label === "reachable footing") {
+          assert.partialDeepStrictEqual(result.batch[0], { x: 1, action: "place_or_set" });
+        } else {
+          assert.deepEqual(result.batch, []);
+        }
+      });
+    }
+  });
+
   it("pages solids before required-empty cells within the selected phase slice", async () => {
     const { tool } = toolWithClock();
     const blueprintId = "phase-pages";
@@ -543,10 +590,13 @@ describe("blueprint__plan", () => {
     for (const { label, solids, empties, wrong, holes, unseen, occupied, expected } of [
       { label: "furniture, substitutions, and occlusion", solids: 50, empties: 50, wrong: 5, holes: 0, unseen: 2, occupied: 4, expected: "completed" },
       { label: "unfinished shell", solids: 50, empties: 50, wrong: 0, holes: 11, unseen: 0, occupied: 0, expected: "failed" },
-      { label: "excess open holes despite high match", solids: 50, empties: 50, wrong: 0, holes: 3, unseen: 0, occupied: 0, expected: "failed" },
+      { label: "three open holes", solids: 50, empties: 50, wrong: 0, holes: 3, unseen: 0, occupied: 0, expected: "completed" },
+      { label: "excess open holes despite high match", solids: 50, empties: 50, wrong: 0, holes: 4, unseen: 0, occupied: 0, expected: "failed" },
       { label: "excess substitutions", solids: 50, empties: 50, wrong: 6, holes: 0, unseen: 0, occupied: 0, expected: "failed" },
       { label: "excess occlusion", solids: 50, empties: 50, wrong: 0, holes: 0, unseen: 11, occupied: 0, expected: "failed" },
       { label: "exterior scaffolding", solids: 50, empties: 50, wrong: 0, holes: 0, unseen: 0, occupied: 5, expected: "failed" },
+      { label: "eight solids tolerate two isolated holes", solids: 8, empties: 0, wrong: 0, holes: 2, unseen: 0, occupied: 0, expected: "completed" },
+      { label: "seven solids keep the stricter minimum", solids: 7, empties: 0, wrong: 0, holes: 2, unseen: 0, occupied: 0, expected: "failed" },
       { label: "clearing with two occupied cells", solids: 0, empties: 10, wrong: 0, holes: 0, unseen: 2, occupied: 2, expected: "completed" },
       { label: "clearing with three occupied cells", solids: 0, empties: 10, wrong: 0, holes: 0, unseen: 0, occupied: 3, expected: "failed" },
       { label: "clearing with three occluded cells", solids: 0, empties: 10, wrong: 0, holes: 0, unseen: 3, occupied: 0, expected: "failed" },
@@ -573,7 +623,7 @@ describe("blueprint__plan", () => {
           assert.partialDeepStrictEqual(record, {
             status: "planned", progress: { missingCells: holes, misplacedCells: wrong + occupied, unobservedCells: unseen },
           });
-        } else if (solids === 50) {
+        } else if (label === "furniture, substitutions, and occlusion") {
           assert.partialDeepStrictEqual(record, {
             status: "completed",
             progress: { completionBaseline: { matchedSolidCount: 43, toleratedWrongMaterialCount: 5, toleratedOccupiedEmptyCount: 4 } },
@@ -584,6 +634,11 @@ describe("blueprint__plan", () => {
           assert.partialDeepStrictEqual(JSON.parse(result.content), {
             completionBaseline: { matchedSolidCount: 43 },
             reconciliation: { counts: { matched: 89, unobserved: 2 } },
+          });
+        } else if (label === "three open holes") {
+          assert.partialDeepStrictEqual(JSON.parse(result.content), {
+            completionBaseline: { matchedSolidCount: 47, intactSolidCount: 47 },
+            reconciliation: { counts: { missing: 3 } },
           });
         }
       });
@@ -659,6 +714,53 @@ describe("blueprint__plan", () => {
     });
   });
 
+  it("reports sealed missing pockets and excludes them from the open-hole limit", async (t) => {
+    const pocket = { x: 0, y: 2, z: 0, expect: "panel" };
+    const panels = Array.from({ length: 39 }, (_, index) => ({ ...pocket, x: index + 10 }));
+    const shell = [
+      { x: -1, y: 2, z: 0 }, { x: 1, y: 2, z: 0 },
+      { x: 0, y: 1, z: 0 }, { x: 0, y: 3, z: 0 },
+      { x: 0, y: 2, z: -1 }, { x: 0, y: 2, z: 1 },
+    ].map((cell) => ({ ...cell, actual: "panel" }));
+    for (const [label, walls, canComplete] of [
+      ["six solid neighbors", shell, true],
+      ["one open side", shell.slice(0, -1), false],
+    ] as const) {
+      await t.test(label, async () => {
+        const { tool } = toolWithClock();
+        const blueprintId = "buried-panels";
+        const cells = [pocket, ...panels];
+        const observed = [
+          ...cells.map((cell, index) => ({ ...cell, actual: index < 4 ? "empty" : "panel" })),
+          ...walls,
+        ];
+        const actorEyePosition = { x: 0.5, y: 2.5, z: 9.5 };
+        parseBody(await tool.handler({ operation: "define", blueprintId, title: "Buried panels", cells }, CTX));
+        const reconciled = parseBody<ReturnType<typeof reconcileBlueprintData>>(
+          await tool.handler({ operation: "reconcile", blueprintId, observed, actorEyePosition, reachLimit: 4.2 }, CTX)
+        );
+        assert.equal(reconciled.constructionAnalysis.needsVantage.some((cell) => cell.x === pocket.x), !canComplete);
+        assert.equal(reconciled.canComplete, canComplete);
+        const batch = parseBody<{ canComplete: boolean; hint: string; needsVantageSample?: Array<{ x: number; reason?: string }> }>(
+          await tool.handler({ operation: "next_batch", blueprintId, observed, actorEyePosition }, CTX)
+        );
+        assert.equal(batch.canComplete, canComplete);
+        assert.equal(batch.needsVantageSample?.find((cell) => cell.x === pocket.x)?.reason, canComplete ? "sealed" : undefined);
+        if (canComplete) {
+          assert.match(batch.hint, /canComplete: true.*operation:"complete"/);
+          assert.doesNotMatch(batch.hint, /reposition before placing/);
+          const reachable = parseBody<typeof batch & { batch: unknown[] }>(await tool.handler({
+            operation: "next_batch", blueprintId, observed, actorEyePosition: { x: 12.5, y: 2.62, z: 0.5 },
+          }, CTX));
+          assert.partialDeepStrictEqual(reachable.batch[0], { x: 12, action: "place_or_set" });
+          assert.equal(reachable.needsVantageSample?.some((cell) => cell.reason === "sealed") ?? false, false);
+        }
+        const completed = await tool.handler({ operation: "complete", blueprintId, observed }, CTX);
+        assert.equal(completed.status, canComplete ? "completed" : "failed", completed.content);
+      });
+    }
+  });
+
   it("preserves explicit completion during observation and clears it on resume", async (t) => {
     const cells = Array.from({ length: 20 }, (_, x) => ({ x, y: 0, z: 0, expect: "panel" }));
     const observed = cells.map((cell) => cell.x === 19 ? { ...cell, status: "occluded" }
@@ -696,14 +798,21 @@ describe("blueprint__plan", () => {
     for (const [label, size, baseline, freshEmpty, expectedBreaches, degraded] of [
       ["pure clearing", 0, "all", 1, 0, false],
       ["occlusion, confirmed occupied substitution, and an unfinished target", 20, "partial", 1, 0, false],
-      ["one fresh hole in a small structure", 12, "all", 1, 1, true],
-      ["one fresh hole stays within large-structure tolerance", 13, "all", 1, 1, false],
-      ["two fresh holes fall below 92 percent", 20, "all", 2, 2, true],
-      ["two fresh holes at exactly 92 percent", 25, "all", 2, 2, false],
-      ["three fresh holes with integrity above 92 percent", 100, "all", 3, 3, true],
+      ["one fresh hole in a tiny structure", 3, "all", 1, 1, true],
+      ["three of four solids breached", 4, "all", 3, 3, false],
+      ["four of four solids breached", 4, "all", 4, 4, true],
+      ["three fresh holes in 66 solids", 66, "all", 3, 3, false],
+      ["four fresh holes in 66 solids", 66, "all", 4, 4, true],
+      ["four fresh holes in 78 solids", 78, "all", 4, 4, false],
+      ["five fresh holes in 78 solids", 78, "all", 5, 5, true],
+      ["five fresh holes in 100 solids", 100, "all", 5, 5, false],
+      ["six fresh holes in 100 solids", 100, "all", 6, 6, true],
+      ["eleven fresh holes in 200 solids", 200, "all", 11, 11, false],
+      ["twelve fresh holes in 200 solids", 200, "all", 12, 12, true],
+      ["twelve fresh holes in 500 solids", 500, "all", 12, 12, true],
       ["legacy checkpoint ignores an unfinished target", 20, "legacy", 1, 0, false],
-      ["legacy checkpoint reopens for damage to a matched cell", 13, "legacy", 2, 1, true],
-      ["missing legacy checkpoint falls back to full geometry", 12, "none", 1, 1, true],
+      ["legacy checkpoint reopens for damage to a matched cell", 4, "legacy", 2, 1, true],
+      ["missing legacy checkpoint falls back to full geometry", 12, "none", 4, 4, true],
     ] as const) {
       const cells = Array.from({ length: size || 1 }, (_, x) => ({ x, y: 0, z: 0, expect: size === 0 ? "empty" : "panel" }));
       const priorKeys = cells.slice(baseline === "legacy" || baseline === "partial" ? 1 : 0)
@@ -724,8 +833,8 @@ describe("blueprint__plan", () => {
       };
       const observations = [
         ...cells.slice(0, freshEmpty).map((cell) => ({ ...cell, status: "observed", actual: null, empty: true })),
-        { x: 4, y: 0, z: 0, status: "occluded", actual: null, empty: true },
-        { x: 6, y: 0, z: 0, status: "observed", actual: "trim", empty: false },
+        { x: 13, y: 0, z: 0, status: "occluded", actual: null, empty: true },
+        { x: 14, y: 0, z: 0, status: "observed", actual: "trim", empty: false },
       ];
       const audit = auditBlueprintIntegrity(record, observations, { clock: () => 200 });
       assert.equal(audit.degraded, degraded, label);
@@ -742,7 +851,9 @@ describe("blueprint__plan", () => {
           assert.deepEqual(audit.progress?.completionBaseline?.intactSolidKeys, [...priorKeys].sort(), label);
         }
         assert.match(audit.progress?.statusReason ?? "", /Observed structural damage/);
-        if (record.progress !== undefined) assert.equal(audit.progress?.observedCellStatuses?.["4,0,0"], "matched");
+        if (record.progress !== undefined && size > 13) {
+          assert.equal(audit.progress?.observedCellStatuses?.["13,0,0"], "matched", label);
+        }
       } else {
         assert.equal(audit.progress, undefined, label);
       }
@@ -787,27 +898,43 @@ describe("blueprint__plan", () => {
   it("requires enough observed repairs before completing a reopened blueprint", async (t) => {
     for (const [label, size, breaches, remaining] of [
       ["small blueprint with one breach", 2, 1, 0],
-      ["larger blueprint below 92% integrity", 20, 2, 1],
+      ["four to reopen and two to complete", 20, 4, 2],
+      ["six to reopen and three to complete", 100, 6, 3],
+      ["twelve to reopen and six to complete", 200, 12, 6],
     ] as const) {
       await t.test(label, async () => {
         const { tool, store } = toolWithClock();
         const blueprintId = "reopened-panels";
         const cells = Array.from({ length: size }, (_, x) => ({ x, y: 0, z: 0, expect: "panel" }));
         const observe = (holes: number) => cells.map((cell) => ({ ...cell, actual: cell.x < holes ? "empty" : "panel" }));
-        parseBody(await tool.handler({ operation: "define", blueprintId, title: "Panels", cells, observed: observe(0) }, CTX));
+        await store.save({
+          blueprintId, title: "Panels", cells, revision: 1, status: "in_progress",
+          ...buildBlueprintMetadata(cells), updatedAt: 100,
+        });
         parseBody(await tool.handler({ operation: "complete", blueprintId, observed: observe(0) }, CTX));
         parseBody(await tool.handler({ operation: "reconcile", blueprintId, observed: observe(breaches) }, CTX));
         const reopened = await store.get(blueprintId);
         assert.equal(reopened?.status, "in_progress");
         assert.equal(reopened?.progress?.completionBaseline?.intactSolidKeys.length, size);
 
-        const refused = await tool.handler({ operation: "complete", blueprintId, observed: observe(breaches) }, CTX);
+        const insufficient = parseBody(await tool.handler({
+          operation: "reconcile", blueprintId, observed: observe(remaining + 1),
+        }, CTX));
+        assert.partialDeepStrictEqual(insufficient, { canComplete: false });
+        const refused = await tool.handler({ operation: "complete", blueprintId, observed: observe(remaining + 1) }, CTX);
         assert.equal(refused.status, "failed", refused.content);
         assert.equal(refused.metadata?.errorCode, "incomplete_blueprint");
+        assert.partialDeepStrictEqual(JSON.parse(refused.content), {
+          repair: { breachedBaselineSolids: remaining + 1, maxBreachedBaselineSolids: remaining },
+        });
         const stillReopened = await store.get(blueprintId);
         assert.equal(stillReopened?.status, "in_progress");
         assert.deepEqual(stillReopened?.progress?.completionBaseline, reopened?.progress?.completionBaseline);
 
+        const ready = parseBody(await tool.handler({
+          operation: "next_batch", blueprintId, observed: observe(remaining),
+        }, CTX));
+        assert.partialDeepStrictEqual(ready, { canComplete: true });
         const completed = parseBody(await tool.handler({
           operation: "complete", blueprintId, observed: observe(remaining),
         }, CTX));
@@ -820,6 +947,23 @@ describe("blueprint__plan", () => {
     }
   });
 
+  it("requires whole-build integrity even after baseline breaches fall within repair tolerance", async () => {
+    const { tool } = toolWithClock();
+    const blueprintId = "repair-integrity-floor";
+    const cells = Array.from({ length: 20 }, (_, x) => ({ x, y: 0, z: 0, expect: "panel" }));
+    const observe = (holes: number) => cells.map((cell) => ({ ...cell, actual: cell.x < holes ? "empty" : "panel" }));
+    parseBody(await tool.handler({ operation: "define", blueprintId, title: "Panels", cells }, CTX));
+    parseBody(await tool.handler({ operation: "complete", blueprintId, observed: observe(2) }, CTX));
+    const damaged = parseBody(await tool.handler({ operation: "reconcile", blueprintId, observed: observe(6) }, CTX));
+    assert.partialDeepStrictEqual(damaged, { status: "in_progress" });
+    const refused = await tool.handler({ operation: "complete", blueprintId, observed: observe(3) }, CTX);
+    assert.equal(refused.metadata?.errorCode, "incomplete_blueprint", refused.content);
+    assert.partialDeepStrictEqual(JSON.parse(refused.content), {
+      counts: { intactSolids: 17 }, limits: { minIntactSolids: 18 },
+      repair: { breachedBaselineSolids: 1, maxBreachedBaselineSolids: 2, repairEvidence: true },
+    });
+  });
+
   it("repairs a regressed transformation before tolerated work in earlier phases", async () => {
     const store = createInMemorySpatialBlueprintStore();
     const [plan] = createBlueprintTools({
@@ -828,25 +972,27 @@ describe("blueprint__plan", () => {
     });
     const blueprintId = "terrace";
     const surface = { x: 20, y: 0, z: 0, expect: "tilled_soil" };
+    const otherSurfaces = [40, 60, 80].map((x) => ({ ...surface, x }));
     const panels = Array.from({ length: 7 }, (_, x) => ({ x, y: 0, z: 0, expect: "panel" }));
     const clearance = { x: 20, y: 0, z: 2, expect: "empty" };
     const intact = [
       ...panels.map((cell) => ({ ...cell, actual: cell.x === 0 ? "trim" : "panel" })),
-      { ...surface, actual: "tilled_soil" },
+      ...[surface, ...otherSurfaces].map((cell) => ({ ...cell, actual: "tilled_soil" })),
       { ...clearance, actual: "fixture" },
     ];
     const callPlan = (operation: string, args: Record<string, unknown>) =>
       plan!.handler({ operation, blueprintId, ...args }, CTX);
     parseBody(await callPlan("define", {
-      title: "Terrace", cells: [...panels, surface, clearance],
+      title: "Terrace", cells: [...panels, surface, clearance, ...otherSurfaces],
       route: { phases: [
         { phaseId: "panels", title: "Fit panels", cells: panels },
         { phaseId: "surface", title: "Finish surface", cells: [surface, clearance, panels[0]] },
+        { phaseId: "other-surfaces", title: "Finish remaining surfaces", cells: otherSurfaces },
       ] },
     }));
     parseBody(await callPlan("complete", { observed: intact }));
     const regressed = { ...surface, actual: "soil" };
-    const damaged = [...intact.filter(({ x, z }) => x !== surface.x || z !== surface.z), regressed];
+    const damaged = intact.map((cell) => cell.expect === "tilled_soil" ? { ...cell, actual: "soil" } : cell);
     const repair = parseBody<{ batch: readonly unknown[] }>(await callPlan("next_batch", { observed: damaged }));
     assert.partialDeepStrictEqual(repair, { status: "in_progress", phase: { phaseId: "surface" } });
     assert.deepEqual(repair.batch, [{ ...regressed, action: "transform_in_place" }]);
@@ -875,7 +1021,7 @@ describe("blueprint__plan", () => {
     for (const [observed, repairEvidence] of [[[regressed], false], [damaged, true], [[intact[0]], true]] as const) {
       const refused = await callPlan("complete", { observed });
       assert.equal(refused.metadata?.errorCode, "incomplete_blueprint", refused.content);
-      assert.partialDeepStrictEqual(JSON.parse(refused.content), { repair: { repairEvidence, breachedBaselineSolids: 1 } });
+      assert.partialDeepStrictEqual(JSON.parse(refused.content), { repair: { repairEvidence, breachedBaselineSolids: 4 } });
     }
     const restored = parseBody(await callPlan("complete", { observed: intact }));
     assert.partialDeepStrictEqual(restored, { blueprint: { status: "completed" } });
@@ -932,10 +1078,17 @@ describe("blueprint__plan", () => {
     }, CTX));
     assert.partialDeepStrictEqual(occluded, { phase: { phaseId: "wall" }, batch: [] });
     const repaired = [{ ...wall, actual: "wall" }, damaged[1]];
-    const closed = parseBody(await tool.handler({ operation: "complete", blueprintId, observed: repaired }, CTX));
+    const refused = await tool.handler({ operation: "complete", blueprintId, observed: repaired }, CTX);
+    assert.equal(refused.metadata?.errorCode, "incomplete_blueprint", refused.content);
+    assert.partialDeepStrictEqual(JSON.parse(refused.content), {
+      counts: { matchedSolids: 1 }, limits: { minMatchedSolids: 2 }, repair: { breachedBaselineSolids: 0 },
+    });
+    const closed = parseBody(await tool.handler({
+      operation: "complete", blueprintId, observed: [repaired[0], { ...roof, actual: "roof" }],
+    }, CTX));
     assert.partialDeepStrictEqual(closed, {
       blueprint: { status: "completed" },
-      completionBaseline: { intactSolidCount: 2, matchedSolidCount: 1, toleratedWrongMaterialCount: 1 },
+      completionBaseline: { intactSolidCount: 2, matchedSolidCount: 2, toleratedWrongMaterialCount: 0 },
     });
   });
 
@@ -946,10 +1099,10 @@ describe("blueprint__plan", () => {
     const observed = cells.map((cell) => ({ ...cell, actual: cell.x === 12 ? "empty" : "panel" }));
     parseBody(await tool.handler({ operation: "define", blueprintId, title: "Panels", cells, observed }, CTX));
     parseBody(await tool.handler({ operation: "complete", blueprintId, observed }, CTX));
-    const damage = { ...cells[0]!, actual: "empty" };
-    parseBody(await tool.handler({ operation: "reconcile", blueprintId, observed: [damage] }, CTX));
+    const damage = cells.slice(0, 4).map((cell) => ({ ...cell, actual: "empty" }));
+    parseBody(await tool.handler({ operation: "reconcile", blueprintId, observed: damage }, CTX));
 
-    const obscured = [{ ...damage, status: "occluded" }, ...observed.slice(1)];
+    const obscured = [...damage.map((cell) => ({ ...cell, status: "occluded" })), ...observed.slice(4)];
     const batch = parseBody(await tool.handler({ operation: "next_batch", blueprintId, observed: obscured }, CTX));
     assert.partialDeepStrictEqual(batch, {
       status: "in_progress", batch: [], hint: "Re-observe the known breaches before planning placements.",
