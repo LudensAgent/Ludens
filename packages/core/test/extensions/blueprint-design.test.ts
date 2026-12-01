@@ -764,6 +764,53 @@ test("the architect's compact example saves a multi-material layout with clear s
   }
 });
 
+test("blueprint__design saves initial matches for equivalent materials", async () => {
+  const store = createInMemorySpatialBlueprintStore();
+  const targets = [
+    ["turf", "soil"],
+    ["soil", "turf"],
+    ["tilled_soil", "soil"],
+  ] as const;
+  const { provider } = fakeModel([JSON.stringify({
+    title: "Garden",
+    cells: targets.map(([expect], x) => [x, 0, 0, expect, "surface"]),
+    route: { phases: [{ phaseId: "surface", title: "Prepare the surface" }] },
+  })]);
+  const domainSpec = {
+    domainId: "test.geometry", representation: "voxel-3d", designPrompt: "Surface types can change in place.",
+    inPlaceTransformations: [{ from: ["soil", "turf"], to: "tilled_soil" }],
+    equivalentMaterialGroups: [{ members: ["soil", "turf"] }],
+  };
+  const { tool, completed } = makeDesigner({
+    store, model: provider, modelName: "test", domainSpec,
+    readObservedRegion: async () => targets.map(([, actual], x) =>
+      ({ x, y: 0, z: 0, actual, status: "observed" as const, empty: false })),
+  });
+  await startDesign(tool, {
+    blueprintId: "garden", intent: "Design a garden surface",
+    siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 2, y: 0, z: 0 } },
+  });
+  const { job } = await completed;
+  assert.equal(job.status, "completed", job.errorMessage);
+  assert.partialDeepStrictEqual((await store.get("garden"))?.progress, {
+    matchedCells: 2,
+    misplacedCells: 1,
+    phases: [{ phaseId: "surface", matched: 2, misplaced: 1 }],
+  });
+});
+
+test("blueprint__design rejects equivalent groups containing a transformation target", () => {
+  const { provider } = fakeModel([]);
+  assert.throws(() => createBlueprintDesignSubagent({
+    store: createInMemorySpatialBlueprintStore(), model: provider, modelName: "test",
+    domainSpec: {
+      domainId: "test.geometry", representation: "voxel-3d", designPrompt: "Surface types can change in place.",
+      inPlaceTransformations: [{ from: ["soil"], to: "tilled_soil" }],
+      equivalentMaterialGroups: [{ members: ["soil", "tilled_soil"] }],
+    },
+  }), { name: "BlueprintInputError", message: /inPlaceTransformations target "tilled_soil"/ });
+});
+
 test("blueprint__design invokes isolated subagent with domainPrompt, repairs domain errors once, and saves resumable route", async () => {
   const store = createInMemorySpatialBlueprintStore();
   let changedCalls = 0;

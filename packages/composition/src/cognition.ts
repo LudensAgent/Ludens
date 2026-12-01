@@ -86,6 +86,7 @@ import {
 } from "@ludens/composition/stores";
 import {
   auditBlueprintIntegrity,
+  compileBlueprintEquivalentMaterials,
   compileBlueprintInPlaceTransformations,
   createBlueprintDesignSubagent,
   createBlueprintTools,
@@ -1156,16 +1157,24 @@ export async function createCognitionLayer(
       ...(domainSpec?.inPlaceTransformations === undefined
         ? {}
         : { inPlaceTransformations: domainSpec.inPlaceTransformations }),
+      ...(domainSpec?.equivalentMaterialGroups === undefined
+        ? {}
+        : { equivalentMaterialGroups: domainSpec.equivalentMaterialGroups }),
       ...(domainSpec?.toleratedEmptyLabels === undefined
         ? {}
         : { toleratedEmptyLabels: domainSpec.toleratedEmptyLabels }),
     }),
     ...(designSubagent === undefined ? [] : [designSubagent.tool]),
   ];
+  const integrityInPlaceTransformations = compileBlueprintInPlaceTransformations(domainSpec?.inPlaceTransformations);
   const integrityOptions = {
     clock,
     nonSupportingLabels: new Set(domainSpec?.nonSupportingLabels),
-    inPlaceTransformations: compileBlueprintInPlaceTransformations(domainSpec?.inPlaceTransformations),
+    inPlaceTransformations: integrityInPlaceTransformations,
+    equivalentMaterials: compileBlueprintEquivalentMaterials(
+      domainSpec?.equivalentMaterialGroups,
+      integrityInPlaceTransformations,
+    ),
     toleratedEmptyLabels: new Set(domainSpec?.toleratedEmptyLabels),
   };
 

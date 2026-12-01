@@ -34,10 +34,12 @@ import {
   MAX_LARGE_BLUEPRINT_CELLS,
   MAX_SPATIAL_BLUEPRINTS,
   buildBlueprintMetadata,
+  compileBlueprintEquivalentMaterials,
   compileBlueprintInPlaceTransformations,
   parseSpatialConstructionRoute,
   reconcileBlueprintData,
   summarizeObservedSiteForDesign,
+  type BlueprintEquivalentMaterialGroup,
   type BlueprintInPlaceTransformation,
   type SpatialBlueprintBounds,
   type SpatialBlueprintCell,
@@ -465,6 +467,7 @@ export interface BlueprintDesignDomainSpec {
   /** Observed domain labels for cover that provides no structural support. */
   readonly nonSupportingLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
+  readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
   /** Occupied fixture/furnishing labels that satisfy `"empty"` blueprint clearance cells without being flagged as misplaced or scheduled for removal. */
   readonly toleratedEmptyLabels?: readonly string[];
   /**
@@ -1217,6 +1220,10 @@ export function createBlueprintDesignSubagent(
   const boundSessionId = options.sessionId;
   const systemPrompt = buildDesignSystemPrompt(options.domainSpec);
   const inPlaceTransformations = compileBlueprintInPlaceTransformations(options.domainSpec?.inPlaceTransformations);
+  const equivalentMaterials = compileBlueprintEquivalentMaterials(
+    options.domainSpec?.equivalentMaterialGroups,
+    inPlaceTransformations,
+  );
   const jobStore = options.jobStore ?? createInMemoryBlueprintDesignJobStore();
   const blueprintLimitMessage = `blueprint limit (${MAX_SPATIAL_BLUEPRINTS}) reached; delete an unused blueprint first`;
   const activeControllers = new Map<string, ActiveDesignJob>();
@@ -1860,7 +1867,8 @@ export function createBlueprintDesignSubagent(
                 ? undefined
                 : new Set(options.domainSpec.nonSupportingLabels),
               inPlaceTransformations,
-              new Set(options.domainSpec?.toleratedEmptyLabels)
+              new Set(options.domainSpec?.toleratedEmptyLabels),
+              equivalentMaterials,
             )
           : undefined;
       const initialProgress: SpatialBlueprintProgress = {

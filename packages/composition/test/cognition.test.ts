@@ -2444,13 +2444,15 @@ describe("createCognitionLayer", () => {
     });
   });
 
-  it("uses the design domain's transformations for planning and integrity patrol", async () => {
+  it("uses the design domain's equivalent materials and transformations for planning and integrity patrol", async () => {
     const events = new EventEmitter();
     const blueprintId = "domain-surface";
     const target = { x: 0, y: 0, z: 0, expect: "tilled_soil" };
+    const ground = { x: 1, y: 0, z: 0, expect: "turf" };
     const observeSurface = (actual: string) => ({ ...target, actual, empty: actual === "empty", status: "observed" });
     const intact = observeSurface("tilled_soil");
-    let live = [observeSurface("empty")];
+    const changedGround = { ...ground, actual: "soil", empty: false, status: "observed" };
+    let live = [observeSurface("empty"), changedGround];
     await withCognition(async (layer) => {
       const plan = layer.tools.find((tool) => tool.name === "blueprint__plan");
       const design = layer.tools.find((tool) => tool.name === "blueprint__design");
@@ -2459,7 +2461,7 @@ describe("createCognitionLayer", () => {
       const completed = once(events, "completed", { signal: AbortSignal.timeout(5_000) });
       const defined = await design.handler({
         blueprintId, intent: "Design a surface",
-        siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 0, y: 0, z: 0 } },
+        siteBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 1, y: 0, z: 0 } },
       }, TOOL_CONTEXT);
       assert.equal(defined.status, "completed", defined.content);
       const [job] = await completed;
@@ -2469,28 +2471,35 @@ describe("createCognitionLayer", () => {
         assert.equal(result.status, "completed", result.content);
         return JSON.parse(result.content);
       };
-      const base = await callPlan("next_batch", [live[0], { x: 0, y: -1, z: 0, actual: "footing" }]);
+      const base = await callPlan("next_batch", [...live, { x: 0, y: -1, z: 0, actual: "footing" }]);
       assert.partialDeepStrictEqual(base.batch, [{
         ...target, expect: "soil", targetExpect: "tilled_soil", action: "place_or_set",
       }]);
-      for (const [actual, action] of [
-        ["soil", "transform_in_place"],
-        ["turf", "transform_in_place"],
-        ["coarse_soil", "clear_then_place"],
+      for (const [actual, placement] of [
+        ["soil", { expect: "tilled_soil", action: "transform_in_place" }],
+        ["turf", { expect: "tilled_soil", action: "transform_in_place" }],
+        ["coarse_soil", { expect: "soil", targetExpect: "tilled_soil", action: "clear_then_place" }],
       ] as const) {
-        const result = await callPlan("next_batch", [observeSurface(actual)]);
-        assert.deepEqual(result.batch, [{ ...target, actual, action }], actual);
+        const result = await callPlan("next_batch", [observeSurface(actual), changedGround]);
+        assert.deepEqual(result.batch, [{ ...target, actual, ...placement }], actual);
       }
-      await callPlan("complete", [intact]);
-      live = [observeSurface("soil")];
+      await callPlan("complete", [intact, { ...changedGround, actual: "turf" }]);
+      live = [intact, changedGround];
+      assert.deepEqual(await layer.patrolCompletedBlueprints({ force: true }), []);
       const expectedAlert = [{ blueprintId, breachedSolidCount: 1, missingByMaterial: { tilled_soil: 1 } }];
-      assert.partialDeepStrictEqual(await layer.patrolCompletedBlueprints({ force: true }), expectedAlert);
-      const repair = await callPlan("next_batch", live);
-      assert.deepEqual(repair.batch, [{ ...target, actual: "soil", action: "transform_in_place" }]);
-      assert.partialDeepStrictEqual(layer.readBlueprintIntegrityAlerts(), expectedAlert);
-      live = [intact];
-      await callPlan("complete", live);
-      assert.deepEqual(layer.readBlueprintIntegrityAlerts(), []);
+      for (const actual of ["soil", "turf"]) {
+        live = [observeSurface(actual), changedGround];
+        assert.partialDeepStrictEqual(await layer.patrolCompletedBlueprints({ force: true }), expectedAlert, actual);
+        assert.partialDeepStrictEqual(layer.readActiveBlueprints(), [{ blueprintId, progress: {
+          observedCellStatuses: { "0,0,0": "misplaced", "1,0,0": "matched" },
+        } }], actual);
+        const repair = await callPlan("next_batch", live);
+        assert.deepEqual(repair.batch, [{ ...target, actual, action: "transform_in_place" }], actual);
+        assert.partialDeepStrictEqual(layer.readBlueprintIntegrityAlerts(), expectedAlert, actual);
+        live = [intact, changedGround];
+        await callPlan("complete", live);
+        assert.deepEqual(layer.readBlueprintIntegrityAlerts(), [], actual);
+      }
       await layer.disposeBlueprintDesigner();
     }, {
       useSpatialMemory: false,
@@ -2503,6 +2512,7 @@ describe("createCognitionLayer", () => {
           representation: "voxel-3d",
           designPrompt: "Surface types can change in place.",
           inPlaceTransformations: [{ from: ["soil", "turf"], to: "tilled_soil", placeWhenEmpty: "soil" }],
+          equivalentMaterialGroups: [{ members: ["soil", "turf"], placeWith: "soil" }],
         },
         model: {
           id: "test-architect",
@@ -2511,7 +2521,7 @@ describe("createCognitionLayer", () => {
               finishReason: "stop",
               content: JSON.stringify({
                 title: "Surface",
-                cells: [[0, 0, 0, "tilled_soil", "surface"]],
+                cells: [[0, 0, 0, "tilled_soil", "surface"], [1, 0, 0, "turf", "surface"]],
                 route: { phases: [{ phaseId: "surface", title: "Finish surface" }] },
               }),
               metadata: { providerId: "test-architect", model: request.model },
