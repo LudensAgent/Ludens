@@ -171,6 +171,7 @@ import {
   type TimeInterval,
 } from "@ludens/composition/session-state";
 import type { DeploymentStores } from "@ludens/composition/stores";
+import { archiveStaleSuspendedStages } from "@ludens/composition/suspended-stages";
 import {
   SCHEDULE_WAKEUP_TOOL_NAME,
   createScheduleWakeupTool,
@@ -1780,7 +1781,8 @@ export function createSessionService(
     record: SessionStateRecord,
     spec: PersistedSessionSpec,
     restarting = false,
-    previousCoreSessionId?: string
+    previousCoreSessionId?: string,
+    startupOfflineFrom?: number
   ): Promise<LiveSession> => {
     if (
       record.profileId !== spec.profileId ||
@@ -2508,15 +2510,31 @@ export function createSessionService(
           ? {}
           : { generateId: options.generateId }),
       });
-      if (
+      const carryOverFrom =
         previousCoreSessionId !== undefined &&
         previousCoreSessionId !== handle.sessionId &&
         workspaceStore.carryOverSession !== undefined
-      ) {
-        await workspaceStore.carryOverSession(
-          previousCoreSessionId as SessionId,
-          handle.sessionId
-        );
+          ? previousCoreSessionId
+          : undefined;
+      if (record.phase === "starting") {
+        // Check the source workspaces before carry-over refreshes their timestamps.
+        const sessionId = carryOverFrom ?? handle.sessionId;
+        await workspaceStore.getActive(sessionId).then(active =>
+          archiveStaleSuspendedStages({
+            store: workspaceStore,
+            sessionId,
+            now: clock(),
+            // A stopped Session can have a gap without an open offline interval.
+            offlineIntervals: startupOfflineFrom === undefined
+              ? record.offlineIntervals
+              : [...record.offlineIntervals, { from: startupOfflineFrom }],
+            pausedIntervals: record.pausedIntervals,
+            activeWorkspaceId: active?.workspaceId,
+          })
+        ).catch(() => undefined);
+      }
+      if (carryOverFrom !== undefined) {
+        await workspaceStore.carryOverSession?.(carryOverFrom, handle.sessionId);
       }
       if (persistedGoal !== undefined) {
         const existing = await workspaceStore.getActive(handle.sessionId);
@@ -3480,7 +3498,8 @@ export function createSessionService(
           starting,
           persisted,
           restarting,
-          previousCoreSessionId
+          previousCoreSessionId,
+          restarting ? (record.lastObservedAt ?? record.updatedAt) : undefined
         );
       } catch (error) {
         await recordFailure(starting, error);
@@ -4413,6 +4432,16 @@ export function createSessionService(
           };
           session.goalProgress.recordRun(run);
           await session.flushVisitedSectors();
+          if (activeWorkspace !== undefined) {
+            await archiveStaleSuspendedStages({
+              store: session.workspaceStore,
+              sessionId: sid,
+              now,
+              offlineIntervals,
+              pausedIntervals,
+              activeWorkspaceId: activeWorkspace?.workspaceId,
+            }).catch(() => undefined);
+          }
           if (session.affectController) {
             const [openAgendas, suspendedStages, wakeup] = await Promise.all([
               session.agendaStore.listOpen(6),
