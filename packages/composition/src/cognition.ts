@@ -1055,10 +1055,11 @@ export async function createCognitionLayer(
         integrityAlerts.delete(blueprintId);
         continue;
       }
-      const statuses = record.progress?.observedCellStatuses;
+      const { observedCellStatuses, observedInPlaceTransforms } = record.progress ?? {};
       const remaining = entry.breachedCells.filter(({ x, y, z }) => {
-        const status = statuses?.[`${x},${y},${z}`];
-        return status !== "matched" && status !== "misplaced";
+        const key = `${x},${y},${z}`;
+        const status = observedCellStatuses?.[key];
+        return status !== "matched" && (status !== "misplaced" || observedInPlaceTransforms?.[key] === true);
       });
       if (remaining.length === 0) {
         integrityAlerts.delete(blueprintId);
@@ -1145,6 +1146,7 @@ export async function createCognitionLayer(
   const blueprintTools = [
     ...createBlueprintTools({
       store: blueprintStore,
+      allowManualDefine: designSubagent === undefined,
       clock,
       onChanged: onBlueprintChanged,
       ...(readObservedRegion === undefined ? {} : { readObservedRegion }),

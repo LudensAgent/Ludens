@@ -2362,7 +2362,8 @@ describe("createSessionRuntime", () => {
         assert.match(blueprint, /status.*list_jobs.*interrupted jobs/);
         assert.match(blueprint, /blueprint__plan.*next_batch.*default 8.*max 16.*\{support, face\}.*needsVantage.*materialProgress/);
         assert.match(blueprint, /temporary step-up supports or pillars.*remove them all in a final cleanup pass.*blueprint__plan\(operation:"reconcile"\).*misplacedCells: 0.*before finishing/i);
-        assert.match(blueprint, /get_phase.*reconcile.*pause.*resume.*abandon.*delete.*define.*<=128 cells.*no subagent/);
+        assert.match(blueprint, /get_phase.*reconcile.*pause.*resume.*complete.*abandon.*delete/);
+        assert.doesNotMatch(blueprint, /\bdefine\b/);
         assert.doesNotMatch(blueprint, /synchronous call/i);
         assert.ok(
           seenByCall[0]?.includes("extra__note"),
@@ -3639,106 +3640,81 @@ describe("createSessionRuntime", () => {
         },
       });
       let upgradeRef: SkillRef | undefined;
-      let step = 0;
-      const toolReplies: string[] = [];
+      const dispatchedPrompts = new Set<string>();
+      const seenToolCallIds = new Set<string>();
+      const toolRepliesByCallId = new Map<string, string>();
       const handle = await createSessionRuntime({
         ...input,
         model: {
           id: "fake",
           async generate(request) {
-            step += 1;
-            const lastTool = [...request.messages].reverse().find((m) => m.role === "tool");
-            if (lastTool !== undefined && step % 2 === 0) {
-              toolReplies.push(String(lastTool.content ?? ""));
+            for (const msg of request.messages) {
+              if (
+                msg.role === "tool" &&
+                typeof msg.toolCallId === "string" &&
+                !seenToolCallIds.has(msg.toolCallId)
+              ) {
+                seenToolCallIds.add(msg.toolCallId);
+                toolRepliesByCallId.set(msg.toolCallId, String(msg.content ?? ""));
+              }
             }
-            if (step === 1) {
-              return {
-                finishReason: "tool_calls",
-                toolCalls: [
-                  {
-                    id: "tc_d1",
-                    name: "skill__manage",
-                    arguments: { op: "derive", payload: derivedPayload("1.0.0", "east") },
-                  },
-                ],
-                metadata: { providerId: "fake", model: request.model },
-              };
-            }
-            if (step === 3) {
-              return {
-                finishReason: "tool_calls",
-                toolCalls: [
-                  {
-                    id: "tc_r1",
-                    name: "skill__manage",
-                    arguments: { op: "revise", payload: derivedPayload("1.0.1", "north") },
-                  },
-                ],
-                metadata: { providerId: "fake", model: request.model },
-              };
-            }
-            if (step === 5) {
-              return {
-                finishReason: "tool_calls",
-                toolCalls: [
-                  {
-                    id: "tc_r2",
-                    name: "skill__manage",
-                    arguments: { op: "revise", payload: derivedPayload("1.0.2", "south") },
-                  },
-                ],
-                metadata: { providerId: "fake", model: request.model },
-              };
-            }
-            if (step === 7) {
-              return {
-                finishReason: "tool_calls",
-                toolCalls: [
-                  {
-                    id: "tc_val",
-                    name: "skill__manage",
-                    arguments: { op: "validate", payload: { ref: "grid.step_revised" } },
-                  },
-                ],
-                metadata: { providerId: "fake", model: request.model },
-              };
-            }
-            if (step === 9 || step === 15) {
-              return {
-                finishReason: "tool_calls",
-                toolCalls: [
-                  {
-                    id: step === 9 ? "tc_pub" : "tc_publish_upgrade",
-                    name: "skill__manage",
-                    arguments: { op: "publish", payload: { ref: step === 9 ? "grid.step_revised" : upgradeRef } },
-                  },
-                ],
-                metadata: { providerId: "fake", model: request.model },
-              };
-            }
-            if (step === 11) {
-              return {
-                finishReason: "tool_calls",
-                toolCalls: [
-                  {
-                    id: "tc_draft_post_pub",
-                    name: "skill__manage",
-                    arguments: { op: "revise", payload: derivedPayload("1.1.0", "west") },
-                  },
-                ],
-                metadata: { providerId: "fake", model: request.model },
-              };
-            }
-            if (step === 13) {
-              return {
-                finishReason: "tool_calls",
-                toolCalls: [{
+            const lastUserPrompt = [...request.messages]
+              .reverse()
+              .map((m) => (m.role === "user" ? String(m.content ?? "") : ""))
+              .find((text) => text.length > 0 && !text.startsWith("<runtime_context>"));
+            if (lastUserPrompt !== undefined && !dispatchedPrompts.has(lastUserPrompt)) {
+              dispatchedPrompts.add(lastUserPrompt);
+              const callForPrompt: Record<
+                string,
+                { id: string; arguments: Record<string, unknown> }
+              > = {
+                "derive v1.0.0": {
+                  id: "tc_d1",
+                  arguments: { op: "derive", payload: derivedPayload("1.0.0", "east") },
+                },
+                "revise v1.0.1": {
+                  id: "tc_r1",
+                  arguments: { op: "revise", payload: derivedPayload("1.0.1", "north") },
+                },
+                "revise v1.0.2": {
+                  id: "tc_r2",
+                  arguments: { op: "revise", payload: derivedPayload("1.0.2", "south") },
+                },
+                "validate v1.0.2": {
+                  id: "tc_val",
+                  arguments: { op: "validate", payload: { ref: "grid.step_revised" } },
+                },
+                "publish v1.0.2": {
+                  id: "tc_pub",
+                  arguments: { op: "publish", payload: { ref: "grid.step_revised" } },
+                },
+                "draft v1.1.0 after publish": {
+                  id: "tc_draft_post_pub",
+                  arguments: { op: "revise", payload: derivedPayload("1.1.0", "west") },
+                },
+                "validate upgrade": {
                   id: "tc_validate_upgrade",
-                  name: "skill__manage",
                   arguments: { op: "validate", payload: { ref: upgradeRef } },
-                }],
-                metadata: { providerId: "fake", model: request.model },
+                },
+                "publish upgrade": {
+                  id: "tc_publish_upgrade",
+                  arguments: { op: "publish", payload: { ref: upgradeRef } },
+                },
               };
+              const spec = callForPrompt[lastUserPrompt];
+              if (spec !== undefined) {
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [
+                    {
+                      id: spec.id,
+                      name: "skill__manage",
+                      arguments: spec.arguments,
+                    },
+                  ],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
             }
             return {
               finishReason: "stop",
@@ -3824,9 +3800,9 @@ describe("createSessionRuntime", () => {
           trigger: { type: "user_input", content: "publish v1.0.2" },
         });
         assert.match(
-          toolReplies[4] ?? "",
+          toolRepliesByCallId.get("tc_pub") ?? "",
           /"operation":"publish"/,
-          `publish must succeed: replies=${JSON.stringify(toolReplies)}`
+          `publish must succeed: replies=${JSON.stringify([...toolRepliesByCallId.entries()])}`
         );
         assert.equal(
           handle.resolveSkillHandle?.("grid.step_revised")?.version,
@@ -3865,7 +3841,11 @@ describe("createSessionRuntime", () => {
           mutationId: "m-trial-upgrade", expectedRevision: upgrade.aggregateRevision,
         }, context);
         await handle.runtime.run({ trigger: { type: "user_input", content: "publish upgrade" } });
-        assert.match(toolReplies[7] ?? "", /"operation":"publish"/);
+        assert.match(
+          toolRepliesByCallId.get("tc_publish_upgrade") ?? "",
+          /"operation":"publish"/,
+          `upgrade publish must succeed: replies=${JSON.stringify([...toolRepliesByCallId.entries()])}`
+        );
         for (const [identifier, expected] of [
           ["grid.step_revised", upgradeRef],
           ["gridworld/grid.step_revised", upgradeRef],

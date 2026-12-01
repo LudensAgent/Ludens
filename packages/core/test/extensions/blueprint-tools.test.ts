@@ -817,6 +817,84 @@ describe("blueprint__plan", () => {
     }
   });
 
+  it("repairs a regressed transformation before tolerated work in earlier phases", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const [plan] = createBlueprintTools({
+      store,
+      inPlaceTransformations: [{ from: ["soil"], to: "tilled_soil" }],
+    });
+    const blueprintId = "terrace";
+    const surface = { x: 20, y: 0, z: 0, expect: "tilled_soil" };
+    const panels = Array.from({ length: 7 }, (_, x) => ({ x, y: 0, z: 0, expect: "panel" }));
+    const clearance = { x: 20, y: 0, z: 2, expect: "empty" };
+    const intact = [
+      ...panels.map((cell) => ({ ...cell, actual: cell.x === 0 ? "trim" : "panel" })),
+      { ...surface, actual: "tilled_soil" },
+      { ...clearance, actual: "fixture" },
+    ];
+    const callPlan = (operation: string, args: Record<string, unknown>) =>
+      plan!.handler({ operation, blueprintId, ...args }, CTX);
+    parseBody(await callPlan("define", {
+      title: "Terrace", cells: [...panels, surface, clearance],
+      route: { phases: [
+        { phaseId: "panels", title: "Fit panels", cells: panels },
+        { phaseId: "surface", title: "Finish surface", cells: [surface, clearance, panels[0]] },
+      ] },
+    }));
+    parseBody(await callPlan("complete", { observed: intact }));
+    const regressed = { ...surface, actual: "soil" };
+    const damaged = [...intact.filter(({ x, z }) => x !== surface.x || z !== surface.z), regressed];
+    const repair = parseBody<{ batch: readonly unknown[] }>(await callPlan("next_batch", { observed: damaged }));
+    assert.partialDeepStrictEqual(repair, { status: "in_progress", phase: { phaseId: "surface" } });
+    assert.deepEqual(repair.batch, [{ ...regressed, action: "transform_in_place" }]);
+    const distant = parseBody(await callPlan("next_batch", {
+      actorPosition: { x: 0.5, y: 1, z: 0.5 },
+      observed: [...damaged, ...[-1, 0, 1].map((y) => ({ x: 22, y, z: 0, actual: y === -1 ? "panel" : "empty" }))],
+    }));
+    assert.partialDeepStrictEqual(distant, {
+      batch: [{ ...regressed, action: "transform_in_place", withinReach: false }],
+      candidateVantages: [{ x: 22, y: 0, z: 0, reachableTargets: 1 }],
+    });
+    const sealed = [
+      { x: 19, y: 0, z: 0 }, { x: 21, y: 0, z: 0 },
+      { x: 20, y: -1, z: 0 }, { x: 20, y: 1, z: 0 },
+      { x: 20, y: 0, z: -1 }, { x: 20, y: 0, z: 1 },
+    ].map((cell) => ({ ...cell, actual: "panel" }));
+    const blocked = parseBody<{ hint: string }>(await callPlan("next_batch", { observed: [...damaged, ...sealed] }));
+    assert.partialDeepStrictEqual(blocked, {
+      batch: [], needsVantageSample: [{ ...regressed, action: "transform_in_place", reason: "sealed" }],
+    });
+    assert.match(blocked.hint, /completely enclosed/);
+    const unobserved = parseBody<{ hint: string }>(await callPlan("next_batch", { observed: [intact[0]] }));
+    assert.partialDeepStrictEqual(unobserved, { phase: { phaseId: "surface" }, batch: [] });
+    assert.match(unobserved.hint, /Re-observe the known breaches/);
+
+    for (const [observed, repairEvidence] of [[[regressed], false], [damaged, true], [[intact[0]], true]] as const) {
+      const refused = await callPlan("complete", { observed });
+      assert.equal(refused.metadata?.errorCode, "incomplete_blueprint", refused.content);
+      assert.partialDeepStrictEqual(JSON.parse(refused.content), { repair: { repairEvidence, breachedBaselineSolids: 1 } });
+    }
+    const restored = parseBody(await callPlan("complete", { observed: intact }));
+    assert.partialDeepStrictEqual(restored, { blueprint: { status: "completed" } });
+  });
+
+  it("excludes unfinished transformations from a completion baseline", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const [plan] = createBlueprintTools({
+      store,
+      inPlaceTransformations: [{ from: ["soil"], to: "tilled_soil" }],
+    });
+    const blueprintId = "terrace";
+    const cells = Array.from({ length: 14 }, (_, x) => ({ x, y: 0, z: 0, expect: x === 0 ? "tilled_soil" : "panel" }));
+    parseBody(await plan!.handler({ operation: "define", blueprintId, title: "Terrace", cells }, CTX));
+    const observed = cells.map((cell) => ({ ...cell, actual: cell.x === 0 ? "soil" : cell.x === 1 ? "trim" : "panel" }));
+    parseBody(await plan!.handler({ operation: "complete", blueprintId, observed }, CTX));
+    const baseline = (await store.get(blueprintId))?.progress?.completionBaseline;
+    assert.equal(baseline?.intactSolidKeys.length, 13);
+    assert.ok(baseline?.intactSolidKeys.includes("1,0,0"), "keep tolerated structural substitution");
+    assert.ok(!baseline.intactSolidKeys.includes("0,0,0"), "exclude unfinished transformation");
+  });
+
   it("repairs a legacy completion before revisiting earlier wrong-material roof cells", async () => {
     const { tool, store } = toolWithClock();
     const blueprintId = "legacy-repair";
@@ -1079,6 +1157,56 @@ describe("blueprint__plan", () => {
         store: createInMemorySpatialBlueprintStore(),
         inPlaceTransformations: inPlaceTransformations as readonly BlueprintInPlaceTransformation[],
       }), { name: "BlueprintInputError" }, label);
+    }
+    for (const placeWhenEmpty of [null, "", " soil ", "turf"]) {
+      assert.throws(() => createBlueprintTools({
+        store: createInMemorySpatialBlueprintStore(),
+        inPlaceTransformations: [
+          { from: ["turf"], to: "tilled_soil" },
+          { from: ["soil"], to: "tilled_soil", placeWhenEmpty: placeWhenEmpty as string },
+        ],
+      }), { name: "BlueprintInputError", message: /^inPlaceTransformations\[1\]\.placeWhenEmpty\b/ },
+      String(placeWhenEmpty));
+    }
+  });
+
+  it("places a configured base before transforming, using the base's actual support", async () => {
+    for (const [label, first, nonSupportingLabels, expectedMaterials] of [
+      ["supported base in both waves", "tilled_soil", [], ["soil", "soil", "soil"]],
+      ["unsupported ready base", "tilled_soil", ["soil"], ["soil"]],
+      ["unsupported chained base", "panel", ["soil"], ["panel", "soil"]],
+    ] as const) {
+      const [plan] = createBlueprintTools({
+        store: createInMemorySpatialBlueprintStore(), nonSupportingLabels,
+        inPlaceTransformations: [{ from: ["soil"], to: "tilled_soil", placeWhenEmpty: "soil" }],
+      });
+      const blueprintId = "surface";
+      const cells = [first, "tilled_soil", "tilled_soil"].map((expect, x) => ({ x, y: 1, z: 0, expect }));
+      const callPlan = async (operation: string, args: Record<string, unknown>) =>
+        parseBody<{ batch: Array<{ expect: string; targetExpect?: string; chainedFromBatch?: boolean }> }>(
+          await plan!.handler({ operation, blueprintId, ...args }, CTX)
+        );
+      await callPlan("define", { title: "Surface", cells });
+      const support = { x: 0, y: 0, z: 0, actual: "footing" };
+      const observed = cells.map((cell) => ({ ...cell, actual: "empty" }));
+      const { batch } = await callPlan("next_batch", { observed: [support, ...observed] });
+      assert.deepEqual(batch.map(({ expect }) => expect), expectedMaterials, label);
+      assert.deepEqual(batch.map(({ targetExpect }) => targetExpect),
+        expectedMaterials.map((material) => material === "soil" ? "tilled_soil" : undefined), label);
+      assert.deepEqual(batch.map(({ chainedFromBatch }) => chainedFromBatch),
+        [undefined, true, true].slice(0, expectedMaterials.length), label);
+      const placed = observed.map((cell, i) => ({ ...cell, actual: expectedMaterials[i] ?? "empty" }));
+      const followUp = await callPlan("next_batch", { observed: [support, ...placed] });
+      const soilIndex = first === "panel" ? 1 : 0;
+      assert.partialDeepStrictEqual(followUp.batch[0], {
+        ...cells[soilIndex], actual: "soil", action: "transform_in_place",
+      }, label);
+      const wrongNonSource = await callPlan("next_batch", {
+        observed: [support, ...cells.map((cell, i) => ({ ...cell, actual: i === soilIndex ? "gravel" : expectedMaterials[i] ?? "empty" }))],
+      });
+      assert.partialDeepStrictEqual(wrongNonSource.batch[0], {
+        ...cells[soilIndex], expect: "soil", targetExpect: "tilled_soil", actual: "gravel", action: "clear_then_place",
+      }, `${label}: wrong non-source block uses placeWhenEmpty on clear_then_place`);
     }
   });
 
