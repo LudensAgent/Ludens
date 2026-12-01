@@ -266,6 +266,19 @@ export interface BlueprintInPlaceTransformation {
   readonly placeWhenEmpty?: string;
 }
 
+export interface BlueprintEquivalentMaterialGroup {
+  /**
+   * At least two distinct, trimmed, non-empty solid material labels.
+   * Groups are disjoint and exclude "empty" and in-place transformation targets.
+   */
+  readonly members: readonly string[];
+  /**
+   * Optional member used for placement or replacement. When it differs from
+   * the blueprint label, the batch includes the original label as `targetExpect`.
+   */
+  readonly placeWith?: string;
+}
+
 export interface BlueprintToolsOptions {
   readonly store: SpatialBlueprintStore;
   /** Expose local definition when a designer is unavailable. Defaults to true. */
@@ -276,6 +289,7 @@ export interface BlueprintToolsOptions {
   /** Occupied labels that do not provide solid support or occlude sightlines. */
   readonly nonSupportingLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
+  readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
   /** Trimmed occupied labels that satisfy clearance targets while retaining their physical occupancy. */
   readonly toleratedEmptyLabels?: readonly string[];
   /** Horizontal half-width of the actor's hitbox in cell units. Defaults to 0.3. */
@@ -338,6 +352,57 @@ function compileBlueprintTransformationRules(transformations?: readonly Blueprin
     inPlaceTransformations.set(to, sources);
   }
   return { inPlaceTransformations, emptyPlacementByTarget };
+}
+
+/** Validates domain declarations and indexes equivalent labels by member. */
+export function compileBlueprintEquivalentMaterials(
+  groups?: readonly BlueprintEquivalentMaterialGroup[],
+  inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>,
+): ReadonlyMap<string, ReadonlySet<string>> {
+  return compileBlueprintEquivalentMaterialRules(groups, inPlaceTransformations).equivalentMaterials;
+}
+
+function compileBlueprintEquivalentMaterialRules(
+  groups?: readonly BlueprintEquivalentMaterialGroup[],
+  inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>,
+) {
+  const equivalentMaterials = new Map<string, ReadonlySet<string>>();
+  const equivalentPlaceWithByTarget = new Map<string, string>();
+  if (groups !== undefined && !Array.isArray(groups)) {
+    throw new BlueprintInputError("equivalentMaterialGroups must be an array");
+  }
+  for (const [index, group] of (groups ?? []).entries()) {
+    const path = `equivalentMaterialGroups[${index}]`;
+    if (!isRecord(group)) {
+      throw new BlueprintInputError(`${path} must be an object`);
+    }
+    if (!Array.isArray(group.members) || group.members.length < 2) {
+      throw new BlueprintInputError(`${path}.members must be an array of at least two labels`);
+    }
+    const members = new Set<string>();
+    for (const [memberIndex, member] of group.members.entries()) {
+      const memberPath = `${path}.members[${memberIndex}]`;
+      if (typeof member !== "string" || member.length === 0 || member.trim() !== member || member === "empty") {
+        throw new BlueprintInputError(`${memberPath} must be a non-empty trimmed label other than "empty"`);
+      }
+      if (equivalentMaterials.has(member)) {
+        throw new BlueprintInputError(`${memberPath} duplicates equivalent material "${member}"`);
+      }
+      if (inPlaceTransformations?.has(member)) {
+        throw new BlueprintInputError(`${memberPath} cannot include inPlaceTransformations target "${member}"`);
+      }
+      members.add(member);
+      equivalentMaterials.set(member, members);
+    }
+    const { placeWith } = group;
+    if (placeWith !== undefined) {
+      if (typeof placeWith !== "string" || !members.has(placeWith)) {
+        throw new BlueprintInputError(`${path}.placeWith must be a non-empty trimmed label in members`);
+      }
+      for (const member of members) equivalentPlaceWithByTarget.set(member, placeWith);
+    }
+  }
+  return { equivalentMaterials, equivalentPlaceWithByTarget };
 }
 
 function cellKey(x: number, y: number, z: number): string {
@@ -1770,9 +1835,10 @@ export function reconcileBlueprintData(
   nonSupportingLabels?: ReadonlySet<string>,
   inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>,
   toleratedEmptyLabels?: ReadonlySet<string>,
+  equivalentMaterials?: ReadonlyMap<string, ReadonlySet<string>>,
 ) {
   return reconcileBlueprint(record, args, autoObserved, record, nonSupportingLabels, inPlaceTransformations,
-    false, toleratedEmptyLabels).data;
+    false, toleratedEmptyLabels, equivalentMaterials).data;
 }
 
 function reconcileBlueprint(
@@ -1784,6 +1850,7 @@ function reconcileBlueprint(
   inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>,
   preservePriorObservations = false,
   toleratedEmptyLabels?: ReadonlySet<string>,
+  equivalentMaterials?: ReadonlyMap<string, ReadonlySet<string>>,
 ) {
   const emptyLabels = new Set<string>(["empty"]);
   if (args.emptyLabels !== undefined) {
@@ -1946,7 +2013,8 @@ function reconcileBlueprint(
     } else if (observed) {
       const matches = target.expect === "empty"
         ? obs.empty || (obs.actual !== null && toleratedEmptyLabels?.has(obs.actual) === true)
-        : !obs.empty && obs.actual === target.expect;
+        : !obs.empty && obs.actual !== null &&
+          (obs.actual === target.expect || equivalentMaterials?.get(target.expect)?.has(obs.actual) === true);
       status = matches ? "matched" : obs.empty ? "missing" : "misplaced";
     }
     const inPlaceTransform = status === "misplaced" && (preserveStatus
@@ -2477,6 +2545,7 @@ export function auditBlueprintIntegrity(
     readonly nonSupportingLabels?: ReadonlySet<string>;
     readonly inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>;
     readonly toleratedEmptyLabels?: ReadonlySet<string>;
+    readonly equivalentMaterials?: ReadonlyMap<string, ReadonlySet<string>>;
   } = {},
 ): BlueprintIntegrityAuditResult {
   const solids = record.cells.filter((cell) => cell.expect !== "empty");
@@ -2509,7 +2578,8 @@ export function auditBlueprintIntegrity(
   if (!degraded) return result;
 
   const reconciliation = reconcileBlueprint(record, {}, [...observed.values()], record,
-    options.nonSupportingLabels, options.inPlaceTransformations, true, options.toleratedEmptyLabels);
+    options.nonSupportingLabels, options.inPlaceTransformations, true,
+    options.toleratedEmptyLabels, options.equivalentMaterials);
   const materials = [...missingCounts].map(([label, count]) => `${label} x${count}`).join(", ");
   const statusReason = (
     `Observed structural damage: ${breachedSolidCount}/${baselineSolidCount} intact solid cells breached ` +
@@ -2546,6 +2616,8 @@ export function createBlueprintTools(
   const allowManualDefine = options.allowManualDefine ?? true;
   const nonSupportingLabels = new Set(options.nonSupportingLabels);
   const { inPlaceTransformations, emptyPlacementByTarget } = compileBlueprintTransformationRules(options.inPlaceTransformations);
+  const { equivalentMaterials, equivalentPlaceWithByTarget } =
+    compileBlueprintEquivalentMaterialRules(options.equivalentMaterialGroups, inPlaceTransformations);
   const declaredLabels = options.toleratedEmptyLabels;
   if (declaredLabels !== undefined && !Array.isArray(declaredLabels)) {
     throw new BlueprintInputError("toleratedEmptyLabels must be an array");
@@ -2566,7 +2638,7 @@ export function createBlueprintTools(
   const reconcileProgress = (record: SpatialBlueprintRecord, reconciliation: ReturnType<typeof reconcileBlueprint>) => {
     const damage = record.status === "completed"
       ? auditBlueprintIntegrity(record, [...reconciliation.geometry.observedMap.values()], {
-          clock, nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels,
+          clock, nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels, equivalentMaterials,
         }).progress
       : undefined;
     return damage ?? reconciliationProgress(record, reconciliation, clock());
@@ -2607,7 +2679,7 @@ export function createBlueprintTools(
       ? await options.readObservedRegion?.(expandBoundsForEye(record.bounds, args), signal) : undefined;
     const reconciliation = checkProgress && (explicitObservation || autoObserved !== undefined)
       ? reconcileBlueprint(record, args, autoObserved, record, nonSupportingLabels, inPlaceTransformations,
-          false, toleratedEmptyLabels)
+          false, toleratedEmptyLabels, equivalentMaterials)
       : undefined;
 
     const progress = reconciliation === undefined ? undefined : reconciliationProgress(record, reconciliation, clock());
@@ -2934,6 +3006,7 @@ export function createBlueprintTools(
               inPlaceTransformations,
               wholeBlueprint.status === "in_progress" && wholeBlueprint.progress?.completionBaseline !== undefined,
               toleratedEmptyLabels,
+              equivalentMaterials,
             );
             const progress = reconcileProgress(wholeBlueprint, reconciliation);
             const { data: reconciled, geometry } = reconciliation;
@@ -2979,6 +3052,8 @@ export function createBlueprintTools(
             const placementTarget = (key: string, expect: string) => {
               const base = emptyPlacementByTarget.get(expect);
               if (base !== undefined) return { expect: base, targetExpect: expect };
+              const placeWith = equivalentPlaceWithByTarget.get(expect);
+              if (placeWith !== undefined && placeWith !== expect) return { expect: placeWith, targetExpect: expect };
               const properties = cellByKey.get(key)?.properties;
               return { expect, ...(properties === undefined ? {} : { properties }) };
             };
@@ -3330,7 +3405,7 @@ export function createBlueprintTools(
               args.observedRegion !== undefined || existing.progress !== undefined ||
               options.readObservedRegion !== undefined || solidCount === 0
               ? reconcileBlueprint(existing, args, autoObserved, existing, nonSupportingLabels, inPlaceTransformations,
-                  baselineKeys.length > 0, toleratedEmptyLabels)
+                  baselineKeys.length > 0, toleratedEmptyLabels, equivalentMaterials)
               : undefined;
             if (reconciliation !== undefined) {
               const { geometry, observedCellStatuses, observedInPlaceTransforms } = reconciliation;
@@ -3605,7 +3680,8 @@ export function createBlueprintTools(
             : { ...record, ...buildBlueprintMetadata(scopedCells), cells: scopedCells };
           const autoObserved = await readPlanningObservations(scopedRecord.bounds, args, context.signal);
           const reconciliation = reconcileBlueprint(scopedRecord, args, autoObserved, record, nonSupportingLabels, inPlaceTransformations,
-            record.status === "in_progress" && record.progress?.completionBaseline !== undefined, toleratedEmptyLabels);
+            record.status === "in_progress" && record.progress?.completionBaseline !== undefined,
+            toleratedEmptyLabels, equivalentMaterials);
           const progress = reconcileProgress(record, reconciliation);
           await persistProgress(record, progress);
           const reconciled = { ...reconciliation.data, status: progress.status, statusReason: progress.statusReason };

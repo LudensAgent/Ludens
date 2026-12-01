@@ -7,11 +7,14 @@ import {
   aggregatePlacedBlueprintMaterials,
   auditBlueprintIntegrity,
   buildBlueprintMetadata,
+  compileBlueprintEquivalentMaterials,
+  compileBlueprintInPlaceTransformations,
   createBlueprintTools,
   createInMemorySpatialBlueprintStore,
   formatActiveBlueprintsTail,
   parseSpatialBlueprintRecord,
   summarizeObservedSiteForDesign,
+  type BlueprintEquivalentMaterialGroup,
   type BlueprintInPlaceTransformation,
   type reconcileBlueprintData,
   type SpatialBlueprintProgress,
@@ -1167,6 +1170,122 @@ describe("blueprint__plan", () => {
         ],
       }), { name: "BlueprintInputError", message: /^inPlaceTransformations\[1\]\.placeWhenEmpty\b/ },
       String(placeWhenEmpty));
+    }
+  });
+
+  it("rejects invalid equivalent material groups at tool creation", () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const inPlaceTransformations = [{ from: ["soil", "turf"], to: "tilled_soil" }];
+    for (const [label, groups, message] of [
+      ["non-array groups", null, /^equivalentMaterialGroups must be an array/],
+      ["non-record group", [null], /\[0\] must be an object/],
+      ["non-array members", [{ members: "soil" }], /members must be an array/],
+      ["one member", [{ members: ["soil"] }], /members must be an array of at least two/],
+      ...[42, "", " ", " turf ", "empty"].map(member =>
+        [`invalid member ${JSON.stringify(member)}`, [{ members: ["soil", member] }], /members\[1\] must be a non-empty trimmed label/] as const),
+      ["duplicate in group", [{ members: ["soil", "soil"] }], /\[0\]\.members\[1\] duplicates/],
+      ["overlapping groups", [{ members: ["soil", "turf"] }, { members: ["peat", "turf"] }], /\[1\]\.members\[1\] duplicates/],
+      ...[null, " soil ", "peat"].map(placeWith =>
+        [`invalid placeWith ${JSON.stringify(placeWith)}`, [{ members: ["soil", "turf"], placeWith }], /placeWith must be a non-empty trimmed label in members/] as const),
+      ["transformation target", [{ members: ["soil", "tilled_soil"] }], /inPlaceTransformations target "tilled_soil"/],
+    ] as const) {
+      assert.throws(() => createBlueprintTools({
+        store, inPlaceTransformations,
+        equivalentMaterialGroups: groups as readonly BlueprintEquivalentMaterialGroup[],
+      }), { name: "BlueprintInputError", message }, label);
+    }
+  });
+
+  it("reconciles equivalent materials as matched through completion and integrity audits", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const equivalentMaterialGroups = [{ members: ["soil", "turf"], placeWith: "soil" }];
+    const inPlaceTransformations = [{ from: ["soil", "turf"], to: "tilled_soil", placeWhenEmpty: "soil" }];
+    const [plan] = createBlueprintTools({ store, equivalentMaterialGroups, inPlaceTransformations });
+    const blueprintId = "garden";
+    const cells = ["turf", "soil", "tilled_soil"].map((expect, x) => ({ x, y: 0, z: 0, expect }));
+    const callPlan = async <T>(operation: string, args: Record<string, unknown>) =>
+      parseBody<T>(await plan!.handler({ operation, blueprintId, ...args }, CTX));
+    await callPlan("define", { title: "Garden", cells, route: {
+      phases: [{ phaseId: "ground", title: "Prepare the ground", cells }],
+    } });
+    const observed = ["soil", "turf", "tilled_soil"].map((actual, x) =>
+      ({ ...cells[x]!, actual, empty: false, status: "observed" as const }));
+    const reconciled = await callPlan<ReturnType<typeof reconcileBlueprintData>>("reconcile", { observed });
+    assert.partialDeepStrictEqual(reconciled, {
+      complete: true,
+      counts: { total: 3, matched: 3, missing: 0, misplaced: 0, unobserved: 0 },
+      materialProgress: {
+        soil: { total: 1, matched: 1, remaining: 0 },
+        turf: { total: 1, matched: 1, remaining: 0 },
+        tilled_soil: { total: 1, matched: 1, remaining: 0 },
+      },
+      phaseProgress: [{ phaseId: "ground", status: "completed", matched: 3 }],
+    });
+    await callPlan("complete", { observed });
+    const completed = await store.get(blueprintId);
+    assert.ok(completed);
+    assert.partialDeepStrictEqual(completed, { status: "completed", progress: {
+      observedCellStatuses: { "0,0,0": "matched", "1,0,0": "matched", "2,0,0": "matched" },
+      completionBaseline: { matchedSolidCount: 3, intactSolidKeys: ["0,0,0", "1,0,0", "2,0,0"] },
+    } });
+
+    const transformations = compileBlueprintInPlaceTransformations(inPlaceTransformations);
+    const auditOptions = {
+      inPlaceTransformations: transformations,
+      equivalentMaterials: compileBlueprintEquivalentMaterials(equivalentMaterialGroups, transformations),
+    };
+    for (const [actual, degraded, breachedSolidCount] of [
+      ["tilled_soil", false, 0],
+      ["soil", true, 1],
+      ["turf", true, 1],
+    ] as const) {
+      const audit = auditBlueprintIntegrity(
+        completed, [...observed.slice(0, 2), { ...observed[2]!, actual }], auditOptions,
+      );
+      assert.partialDeepStrictEqual(audit, { degraded, baselineSolidCount: 3, breachedSolidCount }, actual);
+      if (degraded) {
+        assert.deepEqual(audit.breachedCells, [cells[2]], actual);
+        assert.partialDeepStrictEqual(audit.progress, {
+          observedCellStatuses: { "0,0,0": "matched", "1,0,0": "matched", "2,0,0": "misplaced" },
+          observedInPlaceTransforms: { "2,0,0": true },
+        }, actual);
+      }
+    }
+  });
+
+  it("uses equivalent material placement labels while keeping transformations directional", async () => {
+    const [plan] = createBlueprintTools({
+      store: createInMemorySpatialBlueprintStore(),
+      equivalentMaterialGroups: [{ members: ["soil", "turf"], placeWith: "soil" }, { members: ["ore", "nodule"] }],
+      inPlaceTransformations: [{ from: ["soil", "turf"], to: "tilled_soil", placeWhenEmpty: "soil" }],
+    });
+    const blueprintId = "surface";
+    for (const [expect, actual, action, placement, targetExpect, inPlaceTransform] of [
+      ["turf", "empty", "place_or_set", "soil", "turf", undefined],
+      ["turf", "gravel", "clear_then_place", "soil", "turf", undefined],
+      ["turf", "tilled_soil", "clear_then_place", "soil", "turf", undefined],
+      ["soil", "tilled_soil", "clear_then_place", "soil", undefined, undefined],
+      ["ore", "empty", "place_or_set", "ore", undefined, undefined],
+      ["tilled_soil", "empty", "place_or_set", "soil", "tilled_soil", undefined],
+      ["tilled_soil", "soil", "transform_in_place", "tilled_soil", undefined, true],
+      ["tilled_soil", "turf", "transform_in_place", "tilled_soil", undefined, true],
+    ] as const) {
+      const label = `${actual} to ${expect}`;
+      const cell = { x: 0, y: 1, z: 0, expect };
+      parseBody(await plan!.handler({ operation: "define", blueprintId, title: "Surface", cells: [cell] }, CTX));
+      const observed = [{ ...cell, actual }, { x: 0, y: 0, z: 0, actual: "footing" }];
+      const reconciled = parseBody<ReturnType<typeof reconcileBlueprintData>>(
+        await plan!.handler({ operation: "reconcile", blueprintId, observed }, CTX),
+      );
+      if (actual !== "empty") {
+        assert.partialDeepStrictEqual(reconciled.misplaced, [{ ...cell, actual, reason: "wrong_material" }], label);
+        assert.equal(reconciled.misplaced[0]?.inPlaceTransform, inPlaceTransform, label);
+      }
+      const { batch } = parseBody<{ batch: Array<Record<string, unknown>> }>(
+        await plan!.handler({ operation: "next_batch", blueprintId, observed }, CTX),
+      );
+      assert.partialDeepStrictEqual(batch, [{ ...cell, action, actual, expect: placement }], label);
+      assert.equal(batch[0]?.targetExpect, targetExpect, label);
     }
   });
 
