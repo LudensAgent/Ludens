@@ -1447,7 +1447,7 @@ describe("SessionService", () => {
           lifecycle: "closed", checklistOps: [{ op: "mark_done", id: stage.checklist![0]!.id }], operationId: `close-${index}` });
         assert.equal(await fx.service.workspace(key), null);
         await fx.service.recordRunFinished(key);
-        if (enabled) assert.equal((await fx.service.affectStatus(key))?.vector.satisfaction, index < 3 ? 0.5 : 0.25);
+        if (enabled) assert.equal((await fx.service.affectStatus(key))?.vector.satisfaction, index < 3 ? 0.47 : 0.25);
         const fact = fx.service.drainSignals(key).filter(item => item.source === "goal_progress_facts")
           .map(item => JSON.parse(item.summary)).find(item => item.fact === "project_milestone_stagnation");
         assert.equal(fact?.stagesCompletedSinceMilestoneProgress, index === 3 ? 3 : undefined);
@@ -1472,7 +1472,7 @@ describe("SessionService", () => {
       ["idle with scheduled wakeup", [], [], 0.501],
       ["still running", ["exec"], [], 0.499],
       ["still open", [], ["exec"], 0.499],
-      ["used tools", [], [], 0.5000833333],
+      ["used tools", [], [], 0.5],
     ] as const) {
       port.runtime.getSessionStatus = async () => ({ ...status, runningExecutionIds: running, openExecutionIds: open });
       await fx.service.updateAffect(key, { boredom: 0.5 });
