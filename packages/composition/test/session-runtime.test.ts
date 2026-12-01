@@ -2361,8 +2361,9 @@ describe("createSessionRuntime", () => {
         assert.match(blueprint, /multi-material 3D blueprint.*16,384 cells.*properties.*route\.phases/);
         assert.match(blueprint, /status.*list_jobs.*interrupted jobs/);
         assert.match(blueprint, /blueprint__plan.*next_batch.*default 8.*max 16.*\{support, face\}.*needsVantage.*materialProgress/);
-        assert.match(blueprint, /temporary step-up supports or pillars.*remove them all in a final cleanup pass.*blueprint__plan\(operation:"reconcile"\).*misplacedCells: 0.*before finishing/i);
-        assert.match(blueprint, /get_phase.*reconcile.*pause.*resume.*complete.*abandon.*delete/);
+        assert.match(blueprint, /remove temporary step-up supports or pillars in final cleanup.*re-observe and verify.*blueprint__plan\(operation:"reconcile"\).*misplacedCells: 0/i);
+        assert.match(blueprint, /get_phase.*pause.*resume.*abandon.*delete/);
+        assert.match(blueprint, /reconcile or next_batch reports canComplete: true.*operation:"complete".*isolated sealed or minor unreachable cells/);
         assert.doesNotMatch(blueprint, /\bdefine\b/);
         assert.doesNotMatch(blueprint, /synchronous call/i);
         assert.ok(

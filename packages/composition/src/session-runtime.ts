@@ -2533,8 +2533,9 @@ export async function createSessionRuntime(
         "Include a 1–2 cell margin and the observed pit depth in siteBounds to level mounds, clear obstructions or backfill depressions around foundations and doorways. " +
         "status/list_jobs inspect prior or interrupted jobs. " +
         'blueprint__plan(operation:"next_batch") slices reachable work (default 8, max 16) with visible {support, face} given actorEyePosition, needsVantageSample, and materialProgress. ' +
-        'If you place temporary step-up supports or pillars for upper layers, remove them all in a final cleanup pass. Re-observe their cells and verify blueprint__plan(operation:"reconcile") reports counts.misplaced = 0 (misplacedCells: 0 in saved progress) before finishing. ' +
-        'get_phase inspects phases, reconcile/pause/resume/complete track progress and verification across interruptions, and abandon/delete drop a plan.',
+        'Remove temporary step-up supports or pillars in final cleanup. Re-observe and verify with blueprint__plan(operation:"reconcile") (counts.misplaced = 0, saved misplacedCells: 0). ' +
+        "get_phase inspects phases, pause/resume manage interruptions, and abandon/delete retire plans. " +
+        'If reconcile or next_batch reports canComplete: true, operation:"complete" allows isolated sealed or minor unreachable cells.',
       documents: [],
     },
     documents: [],
