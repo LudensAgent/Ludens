@@ -127,6 +127,7 @@ import {
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
   extractWorkspaceAnchorLocations,
+  parseAssetCounts,
   parsePosition3D,
   resolveOpenProject,
   resolveParentProject,
@@ -776,7 +777,38 @@ function formatFacilityApronDetails(report: FacilityApronReport, compact = false
   return details.join(", ");
 }
 
-function formatBlueprintCultivationDetails(report: BlueprintCultivationReport, compact = false): string {
+const BLUEPRINT_OBSERVATION_MAX_AGE_MS = 300_000;
+
+function parseCarriedInventory(raw: unknown) {
+  let inventory: Parameters<typeof parseAssetCounts>[0];
+  if (typeof raw === "string" || Array.isArray(raw)) {
+    inventory = raw;
+  } else {
+    if (raw === null || typeof raw !== "object") return undefined;
+    const fields = raw as Readonly<Record<string, unknown>>;
+    if (fields.stale === true || fields.fromPriorSession === true) return undefined;
+    inventory = fields;
+  }
+  return parseAssetCounts(inventory, "complete") ?? parseAssetCounts(inventory);
+}
+
+function resolveCarriedPlantables(
+  report: BlueprintCultivationReport,
+  carried?: ReadonlyMap<string, number>,
+): readonly { readonly item: string; readonly count: number }[] {
+  if (report.bareCount === 0 || report.plantableItems.length === 0 || carried === undefined) return [];
+  return report.plantableItems
+    .map((item) => ({ item, count: carried.get(item) ?? 0 }))
+    .filter(({ count }) => count > 0)
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 3);
+}
+
+function formatBlueprintCultivationDetails(
+  report: BlueprintCultivationReport,
+  compact = false,
+  carriedCounts?: ReadonlyMap<string, number>,
+): string {
   const {
     observedSubstrateCount, substrateTotal, bareCount, bareSampleCoords, reachableBareCount,
     matureCount, matureByCrop, growingCount, unverifiedStageCount, minorMissingCount, minorMissingCells,
@@ -786,12 +818,16 @@ function formatBlueprintCultivationDetails(report: BlueprintCultivationReport, c
   const bare = bareSamples.length === 0 ? `bare ${bareCount}` : `bare ${bareCount} (${reach}; ${bareSamples})`;
   const crops = compact ? "" : Object.entries(matureByCrop).map(([crop, count]) => `${crop} x${count}`).join(", ");
   const mature = crops.length === 0 ? `mature ${matureCount}` : `mature ${matureCount} (${crops})`;
+  const growing = bareCount > 0 && growingCount === 0 ? "growing 0 (no crops regenerating)" : `growing ${growingCount}`;
+  const plantables = resolveCarriedPlantables(report, carriedCounts);
+  const stock = plantables.length === 0 ? "" :
+    `, carried plantables: ${plantables.map(({ item, count }) => `${item} x${count}`).join(", ")}`;
   const defects = minorMissingCount === 0 ? "" : `, minor missing solid cells ${minorMissingCount} at ` +
     (compact ? minorMissingCells.slice(0, 1) : minorMissingCells)
       .map((cell) => `${cell.expect}@${formatMaterialCell(cell)}`).join(", ");
   return compact
-    ? `${bare}${defects}, tilled ${observedSubstrateCount}/${substrateTotal}, ${mature}, growing ${growingCount}, unverified ${unverifiedStageCount}`
-    : `tilled ${observedSubstrateCount}/${substrateTotal}, ${bare}, ${mature}, growing ${growingCount}, unverified ${unverifiedStageCount}${defects}`;
+    ? `${bare}${defects}, tilled ${observedSubstrateCount}/${substrateTotal}, ${mature}, ${growing}, unverified ${unverifiedStageCount}${stock}`
+    : `tilled ${observedSubstrateCount}/${substrateTotal}, ${bare}, ${mature}, ${growing}, unverified ${unverifiedStageCount}${defects}${stock}`;
 }
 
 function normalizeHandoffNote(content: string | undefined): string | undefined {
@@ -1393,6 +1429,29 @@ export async function createSessionRuntime(
     readonly observedAt: number;
     readonly spaceId?: string;
   } | undefined;
+  let carriedInventory: {
+    readonly counts: ReadonlyMap<string, number>;
+    readonly observedAt: number;
+    readonly observationId: string;
+  } | undefined;
+  let verifiedCarriedInventory: typeof carriedInventory;
+  let lastInventoryObservedAt = -Infinity;
+  // Both context readers are synchronous. Verify the latest reading on ingestion and again before a run.
+  const verifyCarriedInventory = async () => {
+    const reading = carriedInventory;
+    if (reading === undefined || input.offlineSince === undefined) return;
+    try {
+      const boundary = await input.offlineSince();
+      if (reading !== carriedInventory) return;
+      if (boundary !== undefined && reading.observedAt <= boundary) carriedInventory = undefined;
+      verifiedCarriedInventory = carriedInventory;
+    } catch {
+      if (reading === carriedInventory) verifiedCarriedInventory = undefined;
+    }
+  };
+  const readFreshCarriedCounts = () => carriedInventory !== undefined &&
+    (input.offlineSince === undefined || carriedInventory === verifiedCarriedInventory) &&
+    clock() - carriedInventory.observedAt <= BLUEPRINT_OBSERVATION_MAX_AGE_MS ? carriedInventory.counts : undefined;
   const observeSpaceId = (raw: string | undefined) => {
     const nextSpace = raw?.trim();
     if (!nextSpace || nextSpace.toLowerCase() === "unknown") return;
@@ -2061,7 +2120,8 @@ export async function createSessionRuntime(
         ...(space === undefined ? {} : { spaceId: space }),
       }));
   };
-  const refreshDwellWorkspaceBeforeRun = async (sid: SessionId) => {
+  const refreshObservationsBeforeRun = async (sid: SessionId) => {
+    await verifyCarriedInventory();
     if (workspaceStore !== undefined && spatialDwellTracker.evaluate(clock()) !== undefined) {
       await observeOpenWorkspaces(workspaceStore, sid).catch(() => undefined);
     }
@@ -2757,17 +2817,32 @@ export async function createSessionRuntime(
         const self = snapshotDeclaration?.selfSubject;
         const dimension = snapshotDeclaration?.fields?.dimension;
         const posField = snapshotDeclaration?.fields?.position;
+        const inventoryField = snapshotDeclaration?.fields?.inventory;
+        const previousInventory = carriedInventory;
         batch.observations.forEach((observation, index) => {
           const { subject, property, origin } = observation;
-          if (result.results[index]?.status !== "accepted" || observation.kind !== "assertion" ||
+          if (result.results[index]?.status !== "accepted" ||
             (origin !== "observed" && origin !== "reported")) return;
           const subjectId = subject.kind === "object" ? subject.objectId : subject.entityId;
           const onSelf = self !== undefined && subject.kind === self.kind && subjectId === self.id;
           const qualifiedName = `${property.namespace}:${property.name}`;
+          const isInventory = onSelf && (inventoryField === qualifiedName || inventoryField === property.name);
+          if (observation.kind === "retraction") {
+            if (isInventory && observation.targetObservationId === carriedInventory?.observationId) carriedInventory = undefined;
+            return;
+          }
           const isSpace = dimension !== undefined
             ? property.name === dimension || qualifiedName === dimension
             : onSelf && (property.name === "dimension" || property.name === "space");
           const { value } = observation;
+          if (isInventory) {
+            const observedAt = observation.observedAt ?? observation.assertedAt ?? observation.recordedAt;
+            if (observedAt >= lastInventoryObservedAt) {
+              lastInventoryObservedAt = observedAt;
+              const counts = value.type === "string" || value.type === "json" ? parseCarriedInventory(value.value) : undefined;
+              carriedInventory = counts === undefined ? undefined : { counts, observedAt, observationId: observation.observationId };
+            }
+          }
           if (isSpace && "value" in value && typeof value.value === "string") observeSpaceId(value.value);
           const isPosition = posField !== undefined
             ? (self === undefined || onSelf) && (property.name === posField || qualifiedName === posField)
@@ -2785,6 +2860,7 @@ export async function createSessionRuntime(
             ...(lastDimension === undefined || lastDimension === "unknown" ? {} : { spaceId: lastDimension }),
           };
         });
+        if (previousInventory !== carriedInventory) void verifyCarriedInventory();
         observer.push({
           kind: "observation_ingested",
           at: clock(),
@@ -2834,7 +2910,7 @@ export async function createSessionRuntime(
 
   const readNearbyBlueprintFilter = () => {
     if (input.host.readHealth().state !== "ready" || lastActorPosition === undefined ||
-      clock() - lastActorPosition.observedAt > 300_000 ||
+      clock() - lastActorPosition.observedAt > BLUEPRINT_OBSERVATION_MAX_AGE_MS ||
       (lastActorPosition.spaceId !== undefined && lastDimension !== undefined && lastDimension !== "unknown" &&
         lastActorPosition.spaceId !== lastDimension)
     ) return undefined;
@@ -3336,8 +3412,9 @@ export async function createSessionRuntime(
         }
         const cultivationReports = readNearbyCultivationReports();
         if (cultivationReports.length > 0) {
+          const carriedCounts = readFreshCarriedCounts();
           const lines = cultivationReports.slice(0, 3).map((report) =>
-            `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatBlueprintCultivationDetails(report)}`);
+            `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatBlueprintCultivationDetails(report, false, carriedCounts)}`);
           const more = cultivationReports.length > lines.length ? ` (+${cultivationReports.length - lines.length} more locations)` : "";
           out.push({
             id: "blueprint:cultivation",
@@ -3545,7 +3622,7 @@ export async function createSessionRuntime(
           at: clock(),
           payload: observation,
         });
-        await refreshDwellWorkspaceBeforeRun(observation.sessionId);
+        await refreshObservationsBeforeRun(observation.sessionId);
       },
       onWakeupRunFinished: async (observation) => {
         if (activeWakeupSignals?.runId === observation.runId) {
@@ -3694,8 +3771,10 @@ export async function createSessionRuntime(
           return Math.hypot(dx, dz) <= 12;
         });
         const plot = closeMaintenancePlot ?? cultivationReports[0];
+        const carriedCounts = baseFacts?.assetCounts ?? baseFacts?.reportedAssetCounts ?? baseFacts?.partialAssetCounts ??
+          readFreshCarriedCounts();
         const cultivatedPlotFact = baseFacts?.cultivatedPlotFact ?? (plot === undefined ? undefined :
-          `Cultivated plot fact: ${plot.blueprintId}: ${formatBlueprintCultivationDetails(plot, true)}.`);
+          `Cultivated plot fact: ${plot.blueprintId}: ${formatBlueprintCultivationDetails(plot, true, carriedCounts)}.`);
         if (placed.size === 0 && facilityPerimeterFact === undefined && accessFact === undefined && cultivatedPlotFact === undefined) {
           return baseFacts;
         }
@@ -4240,7 +4319,7 @@ export async function createSessionRuntime(
               acceptedRunId = accepted.runId;
               beginRunHandoffTrace(accepted.runId, runInput.trigger);
               await callerOnAccepted?.(accepted);
-              await refreshDwellWorkspaceBeforeRun(sessionId);
+              await refreshObservationsBeforeRun(sessionId);
             },
           });
           finishRunHandoffTrace(

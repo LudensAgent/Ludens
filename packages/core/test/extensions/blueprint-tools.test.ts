@@ -46,12 +46,30 @@ describe("blueprint cultivation", () => {
   const rules = {
     substrateLabels: ["bed"],
     crops: [
-      { crop: "grain", property: "stage", matureValue: 3 },
-      { crop: "shoot", property: "ripe", matureValue: true },
-      { crop: "herb" },
+      { crop: "grain", property: "stage", matureValue: 3, plantWith: "kernel" },
+      { crop: "shoot", property: "ripe", matureValue: true, plantWith: "bud" },
+      { crop: "herb", plantWith: "kernel" },
       { crop: "__proto__", property: "stage", matureValue: "ready" },
     ],
   };
+
+  it("preserves declared planting items in crop order and rejects invalid labels", () => {
+    const compiled = compileBlueprintCultivationRules(rules)!;
+    assert.deepEqual([...compiled.crops.values()], rules.crops);
+    assert.deepEqual(compiled.plantableItems, ["kernel", "bud"]);
+    assert.ok(Object.isFrozen(compiled.plantableItems));
+
+    for (const [label, plantWith] of [
+      ["blank", ""], ["reserved", "empty"], ["leading space", " bud"],
+      ["trailing space", "bud "], ["non-string", 1],
+    ] as const) {
+      const input = { ...rules, crops: [rules.crops[0]!, { crop: "sprig", plantWith }] };
+      assert.throws(() => compileBlueprintCultivationRules(input as BlueprintCultivationRules), {
+        name: "BlueprintInputError",
+        message: 'cultivationRules.crops[1].plantWith must be a non-empty trimmed label other than "empty"',
+      }, label);
+    }
+  });
 
   it("fails closed on malformed cultivation rules", () => {
     for (const [name, invalid] of [
@@ -81,7 +99,7 @@ describe("blueprint cultivation", () => {
       assert.throws(() => compileBlueprintCultivationRules(input as BlueprintCultivationRules), /cultivationRules/, name);
     }
     assert.equal(compileBlueprintCultivationRules(), undefined);
-    assert.ok(compileBlueprintCultivationRules({ substrateLabels: ["bed"], crops: [] }));
+    assert.deepEqual(compileBlueprintCultivationRules({ substrateLabels: ["bed"], crops: [] })?.plantableItems, []);
   });
 
   it("counts only observed plot states and reports a sub-threshold breach", () => {
@@ -124,14 +142,22 @@ describe("blueprint cultivation", () => {
     };
     assert.deepEqual(summarizeBlueprintCultivation(record, observations, options), {
       substrateTotal: 16, observedSubstrateCount: 13,
-      bareCount: 2, bareCoords: [{ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }],
+      bareCount: 2, bareCoords: [{ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }], plantableItems: ["kernel", "bud"],
       matureCount: 5, matureByCrop: { grain: 2, shoot: 1, herb: 1, ["__proto__"]: 1 },
       growingCount: 1, unverifiedStageCount: 2,
       minorMissingCount: 1, minorMissingCells: [{ x: 14, y: 0, z: 12, expect: "upright" }],
     });
     assert.partialDeepStrictEqual(summarizeBlueprintCultivation(record, observations), {
-      substrateTotal: 0, minorMissingCount: 1, minorMissingCells: [{ x: 14, y: 0, z: 12, expect: "post" }],
+      substrateTotal: 0, plantableItems: [], minorMissingCount: 1, minorMissingCells: [{ x: 14, y: 0, z: 12, expect: "post" }],
     });
+    for (const [label, readings, expected] of [
+      ["observed bare substrate", observations, ["kernel", "bud"]],
+      ["unobserved crop layer", observations.filter(({ y }) => y === 0), []],
+    ] as const) {
+      const { plantableItems } = summarizeBlueprintCultivation(record, readings, options);
+      assert.deepEqual(plantableItems, expected, label);
+      assert.ok(Object.isFrozen(plantableItems), label);
+    }
     const degraded = observations.map((cell) => cell.z === 12 ? { ...cell, actual: "empty", empty: true } : cell);
     assert.partialDeepStrictEqual(summarizeBlueprintCultivation(record, degraded, options), {
       minorMissingCount: 0, minorMissingCells: [],

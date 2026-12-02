@@ -302,6 +302,8 @@ export interface BlueprintCropMaturityRule {
   readonly crop: string;
   readonly property?: string;
   readonly matureValue?: string | number | boolean;
+  /** Canonical item label used to plant this crop on bare substrate. */
+  readonly plantWith?: string;
 }
 
 export interface BlueprintCultivationRules {
@@ -312,6 +314,7 @@ export interface BlueprintCultivationRules {
 export interface CompiledBlueprintCultivationRules {
   readonly substrateLabels: ReadonlySet<string>;
   readonly crops: ReadonlyMap<string, BlueprintCropMaturityRule>;
+  readonly plantableItems: readonly string[];
 }
 
 export interface BlueprintToolsOptions {
@@ -346,7 +349,7 @@ export interface BlueprintToolsOptions {
   ) => Promise<readonly SpatialBlueprintObservedCell[]>;
 }
 
-/** Validates the adapter's substrate labels and optional crop maturity properties. */
+/** Indexes the adapter's substrate labels, crop maturity rules, and planting items. */
 export function compileBlueprintCultivationRules(
   rules?: BlueprintCultivationRules,
 ): CompiledBlueprintCultivationRules | undefined {
@@ -367,15 +370,23 @@ export function compileBlueprintCultivationRules(
   }
   if (!Array.isArray(rules.crops)) throw new BlueprintInputError("cultivationRules.crops must be an array");
   const crops = new Map<string, BlueprintCropMaturityRule>();
+  const plantableItems = new Set<string>();
   for (const [index, rule] of rules.crops.entries()) {
     const path = `cultivationRules.crops[${index}]`;
     if (!isRecord(rule)) throw new BlueprintInputError(`${path} must be an object`);
-    const { crop, property, matureValue } = rule;
+    const { crop, property, matureValue, plantWith } = rule;
     if (typeof crop !== "string" || crop.length === 0 || crop.trim() !== crop || crop === "empty" || crops.has(crop)) {
       throw new BlueprintInputError(`${path}.crop must be a unique non-empty trimmed label other than "empty"`);
     }
+    if (plantWith !== undefined) {
+      if (typeof plantWith !== "string" || plantWith.length === 0 || plantWith.trim() !== plantWith || plantWith === "empty") {
+        throw new BlueprintInputError(`${path}.plantWith must be a non-empty trimmed label other than "empty"`);
+      }
+      plantableItems.add(plantWith);
+    }
+    const compiledCrop = plantWith === undefined ? { crop } : { crop, plantWith };
     if (property === undefined && matureValue === undefined) {
-      crops.set(crop, { crop });
+      crops.set(crop, compiledCrop);
       continue;
     }
     if (typeof property !== "string" || property.length === 0 || property.trim() !== property) {
@@ -385,9 +396,9 @@ export function compileBlueprintCultivationRules(
       (typeof matureValue === "string" && matureValue.length > 0 && matureValue.trim() === matureValue))) {
       throw new BlueprintInputError(`${path}.matureValue must be a boolean, finite number, or non-empty trimmed string`);
     }
-    crops.set(crop, { crop, property, matureValue });
+    crops.set(crop, { ...compiledCrop, property, matureValue });
   }
-  return { substrateLabels, crops };
+  return { substrateLabels, crops, plantableItems: Object.freeze([...plantableItems]) };
 }
 
 /** Validates domain declarations and indexes the observed sources by target label. */
@@ -2926,6 +2937,8 @@ export interface BlueprintCultivationSummary {
   readonly observedSubstrateCount: number;
   readonly bareCount: number;
   readonly bareCoords: readonly SpatialCellCoord[];
+  /** Declared planting items when the plot has directly observed bare substrate. */
+  readonly plantableItems: readonly string[];
   readonly matureCount: number;
   readonly matureByCrop: Readonly<Record<string, number>>;
   readonly growingCount: number;
@@ -2988,6 +3001,7 @@ export function summarizeBlueprintCultivation(
     .map(({ x, y, z, expect }) => ({ x, y, z, expect: equivalentPlaceWithByTarget?.get(expect) ?? expect }));
   return {
     substrateTotal, observedSubstrateCount, bareCount, bareCoords, matureCount,
+    plantableItems: bareCount > 0 && cultivationRules !== undefined ? cultivationRules.plantableItems : Object.freeze([]),
     matureByCrop: Object.fromEntries(matureByCrop), growingCount, unverifiedStageCount, minorMissingCount, minorMissingCells,
   };
 }
