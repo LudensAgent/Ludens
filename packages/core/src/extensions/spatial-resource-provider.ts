@@ -228,8 +228,163 @@ function formatVoxelCell({ x, y, z }: VoxelCell) {
   return `(${x},${y},${z})`;
 }
 
+function compareVoxelCells(a: VoxelCell, b: VoxelCell) {
+  return compareOpenCells(a, b) || a.y - b.y;
+}
+
+function voxelDistanceSquared(a: VoxelCell, b: VoxelCell) {
+  return (a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2;
+}
+
+function collectVerticalLinks(cells: readonly VoxelCell[], spacing: number) {
+  const byPosition = new Map(cells.map(cell => [`${cell.x},${cell.y},${cell.z}`, cell]));
+  const seen = new Set<VoxelCell>();
+  const chains: { low: VoxelCell; high: VoxelCell; nearest: VoxelCell }[] = [];
+  for (const seed of cells) {
+    if (seen.has(seed)) continue;
+    seen.add(seed);
+    const chain = [seed];
+    let low = seed;
+    let high = seed;
+    let nearest = seed;
+    for (let index = 0; index < chain.length; index += 1) {
+      const cell = chain[index]!;
+      const { x, y, z } = cell;
+      if (y < low.y || (y === low.y && compareVoxelCells(cell, low) < 0)) low = cell;
+      if (y > high.y || (y === high.y && compareVoxelCells(cell, high) < 0)) high = cell;
+      if (compareVoxelCells(cell, nearest) < 0) nearest = cell;
+      // Level edges can connect separate stair runs within the same passage.
+      for (const [dx, , dz] of CARDINAL_FACES) {
+        for (const dy of [-1, 1]) {
+          const neighbor = byPosition.get(`${x + dx},${y + dy},${z + dz}`);
+          if (neighbor === undefined || seen.has(neighbor)) continue;
+          seen.add(neighbor);
+          chain.push(neighbor);
+        }
+      }
+    }
+    if (high.y - low.y >= 2) chains.push({ low, high, nearest });
+  }
+  chains.sort((a, b) => compareVoxelCells(a.nearest, b.nearest));
+  const links: typeof chains = [];
+  for (const chain of chains) {
+    if (links.every(link => [chain.low, chain.high].every(endpoint =>
+      voxelDistanceSquared(endpoint, link.low) >= spacing ** 2 &&
+      voxelDistanceSquared(endpoint, link.high) >= spacing ** 2
+    ))) {
+      links.push(chain);
+      if (links.length === 3) break;
+    }
+  }
+  return links;
+}
+
+function formatVerticalLink({ low, high }: { low: VoxelCell; high: VoxelCell }) {
+  return `${formatVoxelCell(low)}->${formatVoxelCell(high)}`;
+}
+
 function inVoxelWindow({ min, max }: SpatialBounds3, x: number, y: number, z: number) {
   return x >= min[0] && x <= max[0] && y >= min[1] && y <= max[1] && z >= min[2] && z <= max[2];
+}
+
+function summarizeLocalRoom(
+  standable: ReadonlyMap<string, VoxelCell>,
+  isUnknown: (x: number, y: number, z: number) => boolean,
+  centerX: number,
+  centerY: number,
+  centerZ: number,
+  visited: ReadonlySet<string> | undefined,
+) {
+  let seed: VoxelCell | undefined;
+  for (const cell of standable.values()) {
+    if (Math.max(Math.abs(cell.x - centerX), Math.abs(cell.z - centerZ)) <= 4 &&
+        Math.abs(cell.y - Math.round(centerY)) <= 3 &&
+        (seed === undefined || compareVoxelCells(cell, seed) < 0)) {
+      seed = cell;
+    }
+  }
+  if (seed === undefined) return undefined;
+  const localSeed = seed;
+  const inLocalBox = (x: number, z: number) =>
+    Math.abs(x - centerX) <= 12 && Math.abs(z - centerZ) <= 12;
+  const reachableWithin = (elevation: number) => {
+    const cells = [localSeed];
+    const seen = new Set(cells);
+    for (let index = 0; index < cells.length; index += 1) {
+      const { x, y, z } = cells[index]!;
+      for (const [dx, , dz] of CARDINAL_FACES) {
+        const nx = x + dx;
+        const nz = z + dz;
+        if (!inLocalBox(nx, nz)) continue;
+        for (const dy of STEP_ELEVATIONS) {
+          const ny = y + dy;
+          if (Math.abs(ny - localSeed.y) > elevation) continue;
+          const neighbor = standable.get(`${nx},${ny},${nz}`);
+          if (neighbor === undefined || seen.has(neighbor)) continue;
+          seen.add(neighbor);
+          cells.push(neighbor);
+        }
+      }
+    }
+    return cells;
+  };
+  const cells = reachableWithin(4);
+  if (cells.length < 4) return undefined;
+
+  const nearTrail = ({ x, y, z }: VoxelCell) => {
+    for (let dx = -2; dx <= 2; dx += 1) {
+      const reachZ = 2 - Math.abs(dx);
+      for (let dz = -reachZ; dz <= reachZ; dz += 1) {
+        if (STEP_ELEVATIONS.some(dy => visited?.has(`${x + dx},${y + dy},${z + dz}`))) return true;
+      }
+    }
+    return false;
+  };
+  const exits = new Map<string, { cell: VoxelCell; outer?: VoxelCell; rank: number }>();
+  let minY = localSeed.y;
+  let maxY = localSeed.y;
+  for (const cell of cells) {
+    const { x, y, z } = cell;
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
+    for (const [dx, , dz, direction] of CARDINAL_FACES) {
+      const nx = x + dx;
+      const nz = z + dz;
+      const outside = !inLocalBox(nx, nz);
+      const bearing = x === centerX && z === centerZ ? direction : compassBearing(x - centerX, z - centerZ);
+      for (const dy of STEP_ELEVATIONS) {
+        const ny = y + dy;
+        const outer = outside ? standable.get(`${nx},${ny},${nz}`) : undefined;
+        if (outer === undefined && !isUnknown(nx, ny, nz)) continue;
+        const rank = outer !== undefined ? 0 : dy === 0 ? 1 : 2;
+        const current = exits.get(bearing);
+        if (current === undefined || rank < current.rank ||
+            (rank === current.rank && compareVoxelCells(cell, current.cell) < 0)) {
+          exits.set(bearing, { cell, outer, rank });
+        }
+      }
+    }
+  }
+  const exitDetails = [...exits]
+    .sort(([a, left], [b, right]) => left.rank - right.rank || compareVoxelCells(left.cell, right.cell) || a.localeCompare(b))
+    .slice(0, 6)
+    .map(([bearing, { cell, outer }]) => {
+      const exit = `${bearing}@${formatVoxelCell(cell)}`;
+      if (visited === undefined) return exit;
+      const onTrail = nearTrail(cell) && (outer === undefined || nearTrail(outer));
+      return `${exit}${onTrail ? "[visited]" : "[unvisited]"}`;
+    });
+  const vertical = collectVerticalLinks(reachableWithin(8), 4).map(link => {
+    const endpoint = link.high.y > localSeed.y ? link.high : link.low;
+    const tag = visited === undefined ? "" : nearTrail(endpoint) ? "[visited]" : "[unvisited]";
+    return `${formatVerticalLink(link)}${tag}`;
+  });
+  if (exitDetails.length === 0 && vertical.length === 0) return undefined;
+  return [
+    `local room/junction (R<=12m): ${cells.length} walkable cells, y=${elevationRange(minY, maxY)}`,
+    exitDetails.length > 0 && `exits: ${exitDetails.join(", ")}`,
+    vertical.length > 0 && `vertical: ${vertical.join(", ")}`,
+  ].filter(Boolean).join(" | ");
 }
 
 function summarizeOpenFrontiers(
@@ -316,22 +471,21 @@ function summarizeOpenFrontiers(
     });
     lines.push(`walkable frontiers (standable adjacent to unknown): ${summaries.join("; ")}`);
   }
-  return {
-    lines,
-    walkablePassages: summarizeWalkablePassages(standable, observed, bounds, centerX, centerZ, visited),
-  };
+  const localRoom = summarizeLocalRoom(standable, isUnknown, centerX, centerY, centerZ, visited);
+  const passages = summarizeWalkablePassages(standable, isUnknown, bounds, centerX, centerY, centerZ, visited);
+  return { lines, walkablePassages: passages && [localRoom, passages].filter(Boolean).join("\n") };
 }
 
 function summarizeWalkablePassages(
   standable: ReadonlyMap<string, VoxelCell>,
-  observed: ReadonlyMap<string, SpatialElementFact["state"]>,
+  isUnknown: (x: number, y: number, z: number) => boolean,
   bounds: SpatialBounds3,
   centerX: number,
+  centerY: number,
   centerZ: number,
   visited: ReadonlySet<string> | undefined,
 ) {
   if (standable.size < 4) return undefined;
-  const compareCells = (a: VoxelCell, b: VoxelCell) => compareOpenCells(a, b) || a.y - b.y;
   const seen = new Set<string>();
   const components: {
     cells: VoxelCell[];
@@ -358,7 +512,7 @@ function summarizeWalkablePassages(
     for (let index = 0; index < cells.length; index += 1) {
       const cell = cells[index]!;
       const { x, y, z } = cell;
-      if (compareCells(cell, nearest) < 0) nearest = cell;
+      if (compareVoxelCells(cell, nearest) < 0) nearest = cell;
       minY = Math.min(minY, y);
       maxY = Math.max(maxY, y);
       let degree = 0;
@@ -384,47 +538,78 @@ function summarizeWalkablePassages(
       if (degree >= 3) junctions.push(cell);
       if (alongX !== alongZ) narrowCount += 1;
       // A dead end requires observed neighboring step positions.
-      if (degree === 1 && CARDINAL_FACES.every(([dx, , dz]) => STEP_ELEVATIONS.every((dy) => {
-        if (!inVoxelWindow(bounds, x + dx, y + dy, z + dz)) return false;
-        const state = observed.get(`${x + dx},${y + dy},${z + dz}`);
-        return state === "empty" || state === "occupied";
-      }))) {
+      if (degree === 1 && CARDINAL_FACES.every(([dx, , dz]) => STEP_ELEVATIONS.every(dy =>
+        inVoxelWindow(bounds, x + dx, y + dy, z + dz) && !isUnknown(x + dx, y + dy, z + dz)
+      ))) {
         deadEnds.push(cell);
       }
     }
     const steps = minStepY <= maxStepY ? `steps y=${elevationRange(minStepY, maxStepY)}` : undefined;
     components.push({ cells, nearest, minY, maxY, steps, junctions, narrowCount, deadEnds });
-    components.sort((a, b) => compareCells(a.nearest, b.nearest));
+    components.sort((a, b) => compareVoxelCells(a.nearest, b.nearest));
     if (components.length > 4) components.pop();
   }
 
   const lines = components.map(({ cells, minY, maxY, steps, junctions, narrowCount, deadEnds }) => {
     const { x: xExtent, z: zExtent } = horizontalExtent(cells)!;
-    let visitedCount = 0;
-    const arms = new Map<string, boolean>();
+    const unvisited: VoxelCell[] = [];
+    const arms = new Map<string, { total: number; unvisited: number }>();
+    const innerArms = new Map<string, { total: number; unvisited: number }>();
     if (visited?.size) {
-      for (const { x, y, z } of cells) {
+      for (const cell of cells) {
+        const { x, y, z } = cell;
         const onTrail = STEP_ELEVATIONS.some(dx => STEP_ELEVATIONS.some(dy =>
           STEP_ELEVATIONS.some(dz => visited.has(`${x + dx},${y + dy},${z + dz}`))));
-        if (onTrail) visitedCount += 1;
+        if (!onTrail) unvisited.push(cell);
         const dx = x - centerX;
         const dz = z - centerZ;
         if (dx === 0 && dz === 0) continue;
         const arm = CARDINAL_FACES[(Math.round(Math.atan2(dx, -dz) / (Math.PI / 2)) + 4) % 4]![3];
-        arms.set(arm, onTrail || arms.get(arm) === true);
+        const byArm = Math.abs(dx) + Math.abs(dz) > 2 ? arms : innerArms;
+        const counts = byArm.get(arm) ?? { total: 0, unvisited: 0 };
+        counts.total += 1;
+        if (!onTrail) counts.unvisited += 1;
+        byArm.set(arm, counts);
       }
     }
-    const armDetails = CARDINAL_FACES.flatMap(([, , , arm]) => arms.has(arm)
-      ? [`${arm}=${arms.get(arm) ? "visited" : "unvisited"}`]
-      : []);
+    const armDetails = CARDINAL_FACES.flatMap(([, , , arm]) => {
+      const counts = arms.get(arm) ?? innerArms.get(arm);
+      if (counts === undefined) return [];
+      const status = counts.unvisited === 0 ? "visited" : counts.unvisited === counts.total ? "unvisited"
+        : `partial(${counts.unvisited}/${counts.total} unvisited)`;
+      return [`${arm}=${status}`];
+    });
+    const branches: VoxelCell[] = [];
+    if (unvisited.length > 0) {
+      const junctionCells = new Set(junctions);
+      const candidates = unvisited.map(cell => ({
+        cell,
+        preferred: junctionCells.has(cell) || CARDINAL_FACES.some(([dx, , dz]) =>
+          STEP_ELEVATIONS.some(dy => isUnknown(cell.x + dx, cell.y + dy, cell.z + dz))),
+      })).sort((a, b) => Number(b.preferred) - Number(a.preferred) || compareVoxelCells(a.cell, b.cell));
+      for (const { cell } of candidates) {
+        if (branches.every(other => voxelDistanceSquared(cell, other) >= 36)) {
+          branches.push(cell);
+          if (branches.length === 4) break;
+        }
+      }
+    }
+    const branchDetails = branches.map(cell => {
+      const dy = cell.y - Math.round(centerY);
+      const dyTag = Math.abs(dy) < 2 ? "" : `,${dy > 0 ? "+" : ""}${dy}y`;
+      return `${formatVoxelCell(cell)}[${compassBearing(cell.x - centerX, cell.z - centerZ)}${dyTag}]`;
+    });
+    const verticalLinks = steps === undefined ? [] : collectVerticalLinks(cells, 6);
     return [
       `- ${cells.length} ${cells.length === 1 ? "cell" : "cells"}, y=${elevationRange(minY, maxY)} x=${xExtent.join("..")} z=${zExtent.join("..")}`,
       steps,
-      junctions.length > 0 && `junctions=${junctions.sort(compareCells).slice(0, 2).map(formatVoxelCell).join(", ")}`,
+      verticalLinks.length > 0 && `verticalLinks=${verticalLinks.map(formatVerticalLink).join(", ")}`,
+      junctions.length > 0 && `junctions=${junctions.sort(compareVoxelCells).slice(0, 2).map(formatVoxelCell).join(", ")}`,
       narrowCount > 0 && `narrow spans=${narrowCount} ${narrowCount === 1 ? "cell" : "cells"} (1-wide)`,
-      deadEnds.length > 0 && `dead-ends=${deadEnds.sort(compareCells).slice(0, 2).map(formatVoxelCell).join(", ")}`,
-      visited?.size && `visited=${visitedCount}/${cells.length} cells`,
+      deadEnds.length > 0 && `dead-ends=${deadEnds.sort(compareVoxelCells).slice(0, 2).map(formatVoxelCell).join(", ")}`,
+      visited?.size && `visited=${cells.length - unvisited.length}/${cells.length} cells`,
       armDetails.length > 0 && `armsFromCenter: ${armDetails.join(", ")}`,
+      branchDetails.length > 0 && `unvisitedBranches=${branchDetails.join(", ")}`,
     ].filter(Boolean).join(" | ");
   });
   return ["walkable passages:", ...lines].join("\n");
