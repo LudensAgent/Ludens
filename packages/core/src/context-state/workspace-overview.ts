@@ -153,12 +153,13 @@ export interface WorkspaceResourceRateEntry {
 
 /**
  * Optional read-only runtime facts observed for the current model call.
- * Used strictly for factual arithmetic, parent-project recall, and elapsed
- * online duration; never creates goals, tasks, or strategies.
+ * Used for factual arithmetic, parent-project recall, elapsed online duration,
+ * and local observations. These facts do not change workspace records.
  */
 export interface WorkspaceRuntimeFacts {
   readonly affectSummary?: string;
   readonly facilityPerimeterFact?: string;
+  readonly localAccessFrictionFact?: string;
   readonly showFacilityPerimeterInActiveStage?: boolean;
   readonly openAgendas?: readonly AgendaItemSummary[];
   readonly maxOpenAgendas?: number;
@@ -569,6 +570,11 @@ function resourceRateFact(
 function facilityPerimeterFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
   const fact = runtimeFacts?.facilityPerimeterFact?.trim();
   return fact ? truncateOverviewText(fact, 320) : undefined;
+}
+
+function localAccessFrictionFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
+  const fact = runtimeFacts?.localAccessFrictionFact?.trim();
+  return fact ? truncateOverviewText(fact, 317) : undefined;
 }
 
 function goalSwitchingFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
@@ -1012,6 +1018,33 @@ function sameSpace(anchorSpace: SpaceIdentity, currentSpace: SpaceIdentity) {
     (anchorSpace.ns === undefined || currentSpace.ns === undefined || anchorSpace.ns === currentSpace.ns);
 }
 
+export interface ExtractedWorkspaceAnchorLocation {
+  readonly id: string;
+  readonly label: string;
+  readonly location: string;
+  readonly coord: readonly [number, number, number];
+  readonly space?: string;
+}
+
+/** Extracts static coordinates in workspace priority order, without changing the workspaces. */
+export function extractWorkspaceAnchorLocations(
+  workspaces: readonly (WorkingContext | undefined)[],
+  options?: { readonly currentSpace?: string; readonly knownSpaces?: readonly string[] },
+): readonly ExtractedWorkspaceAnchorLocation[] {
+  const currentSpace = normalizeSpace(options?.currentSpace?.trim() || undefined);
+  const seen = new Set<string>();
+  return workspaces.flatMap((workspace) => (workspace?.anchors ?? []).flatMap(({ id, label, location }) => {
+    if (seen.has(id)) return [];
+    seen.add(id);
+    const coord = parsePosition3D(location);
+    if (coord === undefined) return [];
+    const space = parseAnchorSpace(location, options?.knownSpaces);
+    const identity = normalizeSpace(space);
+    if (currentSpace && identity && !sameSpace(identity, currentSpace)) return [];
+    return [{ id, label, location, coord, ...(space === undefined ? {} : { space }) }];
+  }));
+}
+
 function formatAnchorLocationTag(
   location: string,
   currentPosition: WorkspaceRuntimeFacts["currentPosition"],
@@ -1099,6 +1132,10 @@ function workingContextLines(
     focus('Status fact: this workspace is suspended; resume with context__workspace (operation: select, reopen: true) or update lifecycle:"open".');
   }
   if (runtimeFacts?.affectSummary?.trim()) focus(`Affect: ${truncateOverviewText(runtimeFacts.affectSummary.trim().replace(/\s+/g, " "), MAX_OVERVIEW_LINE_CHARS)}`);
+  if (workspace.lifecycle === "open") {
+    const access = localAccessFrictionFact(runtimeFacts);
+    if (access) focus(access);
+  }
   const stageFacts =
     runtimeFacts?.stageWorkspaceId === undefined || runtimeFacts.stageWorkspaceId === workspace.workspaceId
       ? runtimeFacts
@@ -1789,10 +1826,11 @@ export function mergeNoActiveWorkspaceFocus(
   const body = [header?.bodyText, continuity].filter(Boolean).join("\n");
   const guidance = 'No active stage workspace. Use context__workspace to resume a suspended stage (operation: select, reopen: true) or create a bounded horizon:"stage" workspace.';
   const readiness = carriedReadinessFact(runtimeFacts);
+  const access = parent?.lifecycle === "open" ? localAccessFrictionFact(runtimeFacts) : undefined;
   return {
     ...base,
     ...(body ? { stateBody: [base.stateBody, body].filter(Boolean).join("\n\n") } : {}),
-    stateSummary: [base.stateSummary, [guidance, header?.liveFocus, readiness, perimeterFact, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
+    stateSummary: [base.stateSummary, [guidance, header?.liveFocus, readiness, perimeterFact, access, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
   };
 }
 
