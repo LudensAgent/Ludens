@@ -97,13 +97,14 @@ $$\text{ETok}_i = w_{\text{hit}} \cdot T_{\text{hit}, i} + w_{\text{miss}} \cdot
 
 $$\mathbf{STEH} = 0.25 \cdot \widehat{R}_{\text{cruise}} + 0.55 \cdot \widehat{R}_{\text{normal}} + 0.20 \cdot \widehat{R}_{\text{burst}}$$
 
-其中各档代表值 $\widehat{R}_g$ 按如下完备性规则取值：
-- 若该档至少有 3 个有效窗口，取本档速率的中四分位均值 $\widehat{R}_g = \operatorname{IQM}(G_g)$。恰好 3 个窗口时，按第 3.3 节取三者的算术平均。
-- 若该档只有 0、1 或 2 个有效窗口，取全局有效窗口速率的中四分位均值 $\widehat{R}_g = \operatorname{IQM}(G_{\text{active}})$，仍使用该档的标准权重。
+各档的最小有效窗口数为 $\text{minRegimeWindows} = \max(3, \lceil 0.02 \cdot |G_{\text{active}}| \rceil)$。有效窗口总数不超过 150 时，门槛仍为 3 个窗口；超过 150 时，每档至少要占有效窗口的 2%。这可以防止超长跨天会话中仅占约 0.1% 的偶发极值窗口接管固定档位权重。
+
+- 若该档达到最小窗口数，取本档速率的中四分位均值 $\widehat{R}_g = \operatorname{IQM}(G_g)$。恰好 3 个窗口且达到门槛时，按第 3.3 节取三者的算术平均。
+- 若该档低于最小窗口数，取全局有效窗口速率的中四分位均值 $\widehat{R}_g = \operatorname{IQM}(G_{\text{active}})$，仍使用该档的标准权重。
 
 **数据置信度分级（Confidence Tier）**：
-- **`standard`（正式验收级）**：有效窗口总数至少为 10（约 20 分钟有效在线作业），且巡航、常规、突发三档各至少有 3 个窗口。版本性能对比结论应以 `standard` 级为准。
-- **`provisional`（快速冒烟级）**：有效窗口总数少于 10，或任一档少于 3 个窗口，仅作开发期快速方向参考。
+- **`standard`（正式验收级）**：有效窗口总数至少为 10（约 20 分钟有效在线作业），且巡航、常规、突发三档各至少有 `minRegimeWindows` 个窗口。版本性能对比结论应以 `standard` 级为准。
+- **`provisional`（快速冒烟级）**：有效窗口总数少于 10，或任一档少于 `minRegimeWindows` 个窗口，仅作开发期快速方向参考。
 
 > [!NOTE]
 > **跨品类游戏扩展约定（对齐 `AGENTS.md` §4）**：上述 $(90, 480, 780)\text{ actions/h}$ 分档阈值对应实时自治游戏工况集 `STEH-RT-v1`；未来接入纯回合制或慢速策略类适配器时，可在适配器评测配置中声明专属分档阈值向量（如 `STEH-TB-v1`），四步数学框架与 `M ETok/h` 量纲完全共用。
@@ -228,6 +229,7 @@ const STANDBY_FLOOR_ACTIONS_PER_HOUR = 90;
 const CRUISE_MAX_ACTIONS_PER_HOUR = 480;
 const NORMAL_MAX_ACTIONS_PER_HOUR = 780;
 const STEH_MIN_REGIME_WINDOWS = 3;
+const STEH_MIN_REGIME_SHARE = 0.02;
 
 /** Computes the interquartile mean (25%..75% slice) of a numeric sample array. */
 export function interquartileMean(values: readonly number[]): number {
@@ -329,6 +331,10 @@ export function computeSteh(
 
   const active = windows.filter((w) => w.actionsPerHour >= STANDBY_FLOOR_ACTIONS_PER_HOUR);
   const standbyWindows = windows.length - active.length;
+  const minRegimeWindows = Math.max(
+    STEH_MIN_REGIME_WINDOWS,
+    Math.ceil(active.length * STEH_MIN_REGIME_SHARE)
+  );
   const fallbackRate = interquartileMean(active.map((w) => w.eTokPerHour));
 
   const cruise = active.filter((w) => w.actionsPerHour <= CRUISE_MAX_ACTIONS_PER_HOUR);
@@ -340,7 +346,7 @@ export function computeSteh(
   const burst = active.filter((w) => w.actionsPerHour > NORMAL_MAX_ACTIONS_PER_HOUR);
 
   const regimeRate = (regime: typeof active) =>
-    regime.length >= STEH_MIN_REGIME_WINDOWS
+    regime.length >= minRegimeWindows
       ? interquartileMean(regime.map((w) => w.eTokPerHour))
       : fallbackRate;
   const cruiseRate = regimeRate(cruise);
@@ -349,9 +355,9 @@ export function computeSteh(
 
   const stehRate = 0.25 * cruiseRate + 0.55 * normalRate + 0.20 * burstRate;
   const hasAllRegimes =
-    cruise.length >= STEH_MIN_REGIME_WINDOWS &&
-    normal.length >= STEH_MIN_REGIME_WINDOWS &&
-    burst.length >= STEH_MIN_REGIME_WINDOWS;
+    cruise.length >= minRegimeWindows &&
+    normal.length >= minRegimeWindows &&
+    burst.length >= minRegimeWindows;
 
   return {
     stehMegaETokPerHour: Number((stehRate / 1_000_000).toFixed(3)),
