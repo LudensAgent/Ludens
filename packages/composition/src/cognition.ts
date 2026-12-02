@@ -106,6 +106,7 @@ import {
   createWorldStateResourceProvider,
   isFacilityApronEligible,
   mapL3SpatialWorldBinding,
+  matchesBlueprintSpaceEvidence,
   normalizeBlueprintSpaceId,
   parseBlueprintDesignJobRecord,
   parseSpatialBlueprintRecord,
@@ -994,16 +995,10 @@ export async function createCognitionLayer(
   const readBlueprintIntegrityAlerts = () => [...integrityAlerts.values()].map(({ alert }) => alert);
   const apronReports = new Map<string, { readonly report: FacilityApronReport; readonly revision: number }>();
   const resolveSpaceId = options.spatial?.resolveSpaceId ?? options.resolveSpaceId;
-  const defaultSpaceId = normalizeBlueprintSpaceId(options.environment.dimension);
-  const isBlueprintInSpace = (recordSpaceId: string | undefined, liveSpaceId: string | undefined): boolean => {
-    const live = normalizeBlueprintSpaceId(liveSpaceId);
-    if (live === undefined) return true;
-    if (recordSpaceId !== undefined) return recordSpaceId === live;
-    return defaultSpaceId === undefined || live === defaultSpaceId;
-  };
-  const readFacilityApronReports: CognitionLayer["readFacilityApronReports"] = (filter) =>
-    [...apronReports.values()].map(({ report }) => report).filter((report) => {
-      if (filter?.spaceId !== undefined && !isBlueprintInSpace(report.spaceId, filter.spaceId)) return false;
+  const readFacilityApronReports: CognitionLayer["readFacilityApronReports"] = (filter) => {
+    const liveSpaceId = normalizeBlueprintSpaceId(filter?.spaceId);
+    return [...apronReports.values()].map(({ report }) => report).filter((report) => {
+      if (liveSpaceId !== undefined && report.spaceId !== liveSpaceId) return false;
       const pos = filter?.actorPosition;
       if (pos === undefined) return true;
       const { min, max } = report.bounds;
@@ -1011,6 +1006,7 @@ export async function createCognitionLayer(
       const dz = Math.max(min.z - pos.z, 0, pos.z - max.z);
       return Math.hypot(dx, dz) <= 20 && Math.abs(pos.y - min.y) <= 8;
     });
+  };
   const readObservedRegion =
     spatialBlueprintReader === undefined && options.host.observeSpatialRegion === undefined
       ? undefined
@@ -1173,10 +1169,10 @@ export async function createCognitionLayer(
     try {
       await initialBlueprints.catch(() => undefined);
       const liveSpaceId = normalizeBlueprintSpaceId(await resolveSpaceId?.());
-      const inSpace = activeBlueprints.filter((record) => isBlueprintInSpace(record.spaceId, liveSpaceId));
-      for (const record of inSpace) {
+      const candidates = activeBlueprints.filter((record) => record.status === "completed" &&
+        (liveSpaceId === undefined || record.spaceId === undefined || record.spaceId === liveSpaceId));
+      for (let record of candidates) {
         if (signal?.aborted) break;
-        if (record.status !== "completed") continue;
         const { min, max } = record.bounds;
         const apronEligible = isFacilityApronEligible(record);
         // The region reader already adds two horizontal cells on each side.
@@ -1191,6 +1187,16 @@ export async function createCognitionLayer(
         const observations = await readObservedRegion(combinedRead ? apronBounds : record.bounds, signal, true, liveSpaceId)
           .catch(() => []);
         if (signal?.aborted || (observations.length === 0 && (combinedRead || !apronEligible))) continue;
+        if (liveSpaceId !== undefined && record.spaceId === undefined) {
+          if (!matchesBlueprintSpaceEvidence(record, observations, integrityOptions)) continue;
+          const latest = await blueprintStore.get(record.blueprintId);
+          if (latest?.status !== "completed" || latest.revision !== record.revision ||
+            latest.spaceId !== undefined || signal?.aborted) continue;
+          record = { ...latest, spaceId: liveSpaceId };
+          await blueprintStore.save(record);
+          onBlueprintChanged(await blueprintStore.list());
+          if (signal?.aborted) continue;
+        }
         const audit = auditBlueprintIntegrity(record, observations, integrityOptions);
         const { progress } = audit;
         if (progress === undefined) {
@@ -1202,6 +1208,8 @@ export async function createCognitionLayer(
           if (terrain.length === 0 || signal?.aborted || !activeBlueprints.some((current) =>
             current.blueprintId === record.blueprintId && current.status === "completed" && current.revision === record.revision
           )) continue;
+          const inSpace = activeBlueprints.filter((other) => other.status !== "abandoned" &&
+            (liveSpaceId === undefined || other.spaceId === undefined || other.spaceId === liveSpaceId));
           const summary = summarizeFacilityApronTerrain(record, inSpace, terrain, integrityOptions);
           const { blueprintId, title, bounds, revision } = record;
           const {
@@ -1232,7 +1240,7 @@ export async function createCognitionLayer(
         if (blueprintStore.saveProgress !== undefined) {
           await blueprintStore.saveProgress(progress);
         } else {
-          await blueprintStore.save(withBlueprintProgress(record, progress));
+          await blueprintStore.save(withBlueprintProgress(current, progress));
         }
         const records = await blueprintStore.list();
         onBlueprintChanged(records);

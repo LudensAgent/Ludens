@@ -427,6 +427,34 @@ function canTransformInPlace(
   return actual != null && transformations?.get(expect)?.has(actual) === true;
 }
 
+export function matchesBlueprintSpaceEvidence(
+  record: Pick<SpatialBlueprintRecord, "cells">,
+  observations: readonly SpatialBlueprintObservedCell[],
+  options?: {
+    readonly inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly equivalentMaterials?: ReadonlyMap<string, ReadonlySet<string>>;
+  },
+): boolean {
+  const solids = record.cells.filter((cell) => cell.expect !== "empty");
+  if (solids.length === 0) return false;
+  const observed = new Map(observations
+    .filter((cell) => cell.status === "observed")
+    .map((cell) => [cellKey(cell.x, cell.y, cell.z), cell] as const));
+  let observedSolids = 0;
+  let matchedSolids = 0;
+  for (const { x, y, z, expect } of solids) {
+    const cell = observed.get(cellKey(x, y, z));
+    if (cell === undefined) continue;
+    observedSolids++;
+    const { actual, empty } = cell;
+    if (!empty && actual !== null && (actual === expect ||
+      options?.equivalentMaterials?.get(expect)?.has(actual) === true ||
+      canTransformInPlace(options?.inPlaceTransformations, actual, expect)
+    )) matchedSolids++;
+  }
+  return observedSolids > 0 && matchedSolids >= 1 && matchedSolids >= Math.ceil(observedSolids * 0.25);
+}
+
 function isBaselineBreach(
   evidence: Pick<SpatialBlueprintProgress, "observedCellStatuses" | "observedInPlaceTransforms">,
   key: string,
@@ -3039,14 +3067,31 @@ export function createBlueprintTools(
 
   const persistProgress = async (
     record: SpatialBlueprintRecord,
-    progress: SpatialBlueprintProgress
+    progress: SpatialBlueprintProgress,
+    evidence?: {
+      readonly observedMap: ReadonlyMap<string, SpatialBlueprintObservedCell>;
+      readonly signal: AbortSignal;
+    },
   ) => {
-    if (options.store.saveProgress === undefined) {
+    if (evidence?.signal.aborted) return false;
+    const liveSpaceId = evidence !== undefined && record.spaceId === undefined && options.resolveSpaceId !== undefined
+      ? normalizeBlueprintSpaceId(await options.resolveSpaceId())
+      : undefined;
+    if (evidence?.signal.aborted) return false;
+    if (evidence !== undefined && liveSpaceId !== undefined && matchesBlueprintSpaceEvidence(
+      record, [...evidence.observedMap.values()], { inPlaceTransformations, equivalentMaterials },
+    )) {
+      const latest = await options.store.get(record.blueprintId);
+      if (evidence.signal.aborted) return false;
+      if (latest?.revision !== record.revision) return true;
+      await options.store.save({ ...withBlueprintProgress(latest, progress), spaceId: latest.spaceId ?? liveSpaceId });
+    } else if (options.store.saveProgress === undefined) {
       await options.store.save(withBlueprintProgress(record, progress));
     } else {
       await options.store.saveProgress(progress);
     }
     if (options.onChanged !== undefined) options.onChanged(await options.store.list());
+    return true;
   };
 
   const readPlanningObservations = (bounds: SpatialBlueprintBounds, args: Record<string, unknown>, signal: AbortSignal) =>
@@ -3675,7 +3720,9 @@ export function createBlueprintTools(
               }
             }
           }
-          await persistProgress(record, progress);
+          if (!await persistProgress(record, progress, {
+            observedMap: served.reconciliation.geometry.observedMap, signal: context.signal,
+          })) return cancelled();
 
           const {
             reconciliation: { data: reconciled, geometry }, batch, candidateVantages,
@@ -4071,7 +4118,9 @@ export function createBlueprintTools(
             record.status === "in_progress" && record.progress?.completionBaseline !== undefined,
             toleratedEmptyLabels, equivalentMaterials);
           const { progress, canComplete } = reconcileProgress(record, reconciliation);
-          await persistProgress(record, progress);
+          if (!await persistProgress(record, progress, {
+            observedMap: reconciliation.geometry.observedMap, signal: context.signal,
+          })) return cancelled();
           const reconciled = { ...reconciliation.data, canComplete, status: progress.status, statusReason: progress.statusReason };
           return boundedResponse(BLUEPRINT_TOOL_NAMES.plan, reconciled, maxResponseBytes, {
             operation, blueprintId, complete: reconciled.complete,

@@ -10,6 +10,7 @@ import {
   createFileSpatialBlueprintStore,
   type CognitionOptions,
 } from "@ludens/composition/cognition";
+import { createDirectorySpatialBlueprintStore } from "@ludens/composition/blueprint-directory-store";
 import { createDeploymentStores } from "@ludens/composition/stores";
 import { deriveEnvironmentBindingId } from "@ludens/composition/events";
 import {
@@ -19,12 +20,14 @@ import {
   GRIDWORLD_SPATIAL_SPACE,
 } from "@ludens/gridworld-adapter";
 import {
+  buildBlueprintMetadata,
   createResourceService,
   createResourceTools,
   createToolHandleStore,
   DEFAULT_RESOURCE_QUERY_LIMITS,
   type CognitiveAnalysisResult,
   type L3SpatialEnvironmentIdentity,
+  type SpatialBlueprintRecord,
 } from "@ludens/core/extensions";
 import type { ModelRequest } from "@ludens/core/protocol";
 import type { ToolCallContext } from "@ludens/core/tools/types.ts";
@@ -61,11 +64,12 @@ async function withCognition(
   options: Pick<CognitionOptions, "blueprintDesigner" | "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "offlineSince" | "worldFreshnessPolicy" | "maxLiveWorldPages" | "readObjectSnapshot"> & {
     observeSpatialRegion?: CognitionOptions["host"]["observeSpatialRegion"];
     useSpatialMemory?: boolean;
-    defaultSpaceId?: string;
+    bootSpaceId?: string;
+    initialBlueprints?: readonly SpatialBlueprintRecord[];
     resolveSpaceId?: NonNullable<CognitionOptions["spatial"]>["resolveSpaceId"];
   } = {},
 ): Promise<void> {
-  const { observeSpatialRegion, useSpatialMemory = true, defaultSpaceId, resolveSpaceId, ...cognitionOptions } = options;
+  const { observeSpatialRegion, useSpatialMemory = true, bootSpaceId, initialBlueprints = [], resolveSpaceId, ...cognitionOptions } = options;
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-"));
   const stores = await createDeploymentStores({ dataDir });
   const module = createGridworldAdapterModule();
@@ -77,6 +81,10 @@ async function withCognition(
   });
   if (observeSpatialRegion !== undefined) host.observeSpatialRegion = observeSpatialRegion;
   try {
+    if (initialBlueprints.length > 0) {
+      const blueprintStore = createDirectorySpatialBlueprintStore(join(dataDir, "profiles", "profile-1", "cognitive", "shared", "blueprints"));
+      for (const record of initialBlueprints) await blueprintStore.save(record);
+    }
     const layer = await createCognitionLayer({
       dataDir,
       profileId: "profile-1",
@@ -86,7 +94,7 @@ async function withCognition(
       scope: { type: "agent", agentId: "agent-1" },
       memoryScope: { kind: "shared", profileId: "profile-1" },
       world: WORLD,
-      environment: { ...environment(), ...(defaultSpaceId === undefined ? {} : { dimension: defaultSpaceId }) },
+      environment: { ...environment(), ...(bootSpaceId === undefined ? {} : { dimension: bootSpaceId }) },
       knowledgeDomains: ["gridworld.mechanics", "other.domain"],
       ...(useSpatialMemory ? {
         spatial: {
@@ -103,7 +111,7 @@ async function withCognition(
           sourceProviderId: "gridworld.spatial",
           ...(resolveSpaceId === undefined ? {} : { resolveSpaceId }),
         },
-      } : {}),
+      } : resolveSpaceId === undefined ? {} : { resolveSpaceId }),
       cognitiveStates: new Map<string, unknown>([
         ["economics", { snapshots: [] }],
         ["environment", { facilityId: "facility-1" }],
@@ -2205,7 +2213,7 @@ describe("createCognitionLayer", () => {
     }
   });
 
-  it("patrols only the current space and reports terrain with hysteresis and proximity", async () => {
+  it("verifies legacy spaces and reports terrain with hysteresis and proximity", async () => {
     const cells = Array.from({ length: 25 }, (_, i) => ({ x: i % 5, y: 0, z: Math.floor(i / 5), expect: "panel" }));
     const observed = (x: number, y: number, z: number, actual: string) =>
       ({ x, y, z, status: "observed", actual, empty: actual === "empty" });
@@ -2215,14 +2223,16 @@ describe("createCognitionLayer", () => {
     let switchOnRead = false;
     let pillars = 1;
     let floating = 0;
-    await withCognition(async (layer) => {
+    await withCognition(async (layer, stores) => {
       const plan = layer.tools.find(({ name }) => name === "blueprint__plan")!;
       const analyze = layer.tools.find(({ name }) => name === "cognitive__analyze")!;
       const callPlan = async (args: Record<string, unknown>) => {
         const reply = await plan.handler(args, TOOL_CONTEXT);
         assert.equal(reply.status, "completed", reply.content);
       };
-      // Legacy belongs to the default space, as does the explicitly stamped facility.
+      const readLegacy = () => createDirectorySpatialBlueprintStore(
+        join(stores.dataDir, "profiles", "profile-1", "cognitive", "shared", "blueprints")
+      ).get("legacy");
       for (const [blueprintId, space, offset] of [["legacy", undefined, 30], ["facility", "space-a", 0]] as const) {
         spaceId = space;
         await callPlan({
@@ -2233,8 +2243,12 @@ describe("createCognitionLayer", () => {
       }
       const patrol = () => layer.patrolCompletedBlueprints({ force: true });
       spaceId = "space-b";
-      await patrol();
-      assert.deepEqual(reads, [], "explicit and legacy records in space-a must be skipped");
+      assert.deepEqual(await patrol(), []);
+      const legacyBounds = { min: { x: 23, y: -5, z: -7 }, max: { x: 41, y: 2, z: 11 } };
+      assert.deepEqual(reads.splice(0), [legacyBounds], "only the legacy record needs a probe");
+      const unverified = await readLegacy();
+      assert.equal(unverified?.status, "completed");
+      assert.equal(unverified.spaceId, undefined);
       spaceId = "space-a";
       switchOnRead = true;
       await patrol();
@@ -2242,10 +2256,11 @@ describe("createCognitionLayer", () => {
       switchOnRead = false;
       spaceId = "space-a";
       await patrol();
-      assert.deepEqual(reads, [
+      assert.deepEqual(reads.splice(0), [
         { min: { x: -7, y: -5, z: -7 }, max: { x: 11, y: 2, z: 11 } },
-        { min: { x: 23, y: -5, z: -7 }, max: { x: 41, y: 2, z: 11 } },
+        legacyBounds,
       ]);
+      assert.partialDeepStrictEqual(await readLegacy(), { spaceId: "space-a", status: "completed" });
       assert.deepEqual(layer.readFacilityApronReports(), [], "one pillar cannot activate a report");
 
       floating = 1;
@@ -2270,7 +2285,9 @@ describe("createCognitionLayer", () => {
       assert.match(survey.content, /1 floating remnant/);
       assert.doesNotMatch(survey.content, /facility\.operational\.degraded|facility\.maintenance\.repair-required/);
       spaceId = "space-b";
+      reads.length = 0;
       await patrol();
+      assert.deepEqual(reads, [], "both verified records are now skipped in space-b");
       assert.doesNotMatch((await readEnvironment()).content, /facility\.improvement\.suggested/);
       assert.equal(layer.readFacilityApronReports().length, 1);
 
@@ -2291,7 +2308,7 @@ describe("createCognitionLayer", () => {
       await callPlan({ operation: "abandon", blueprintId: "facility", reason: "retired" });
       assert.deepEqual(layer.readFacilityApronReports(), []);
     }, {
-      defaultSpaceId: "space-a",
+      bootSpaceId: "space-a",
       resolveSpaceId: () => {
         if (switchOnRead) {
           switchOnRead = false;
@@ -2302,7 +2319,8 @@ describe("createCognitionLayer", () => {
       },
       async observeSpatialRegion(bounds) {
         reads.push(bounds);
-        if (bounds.min.x > 0) return [];
+        if (bounds.min.x > 0) return intact.map(({ x, y, z }) =>
+          observed(x + 30, y, z, spaceId === "space-a" ? "panel" : "empty"));
         const terrain = [1, 3].flatMap((z, i) => i >= pillars + floating ? [] : [
           observed(5, 0, z, "panel"),
           observed(5, 1, z, i < pillars ? "panel" : "empty"),
@@ -2313,6 +2331,61 @@ describe("createCognitionLayer", () => {
         return [...intact, ...terrain];
       },
     });
+  });
+
+  it("backfills a legacy facility after booting in another dimension", async (t) => {
+    const cells = Array.from({ length: 25 }, (_, i) => ({ x: i % 5, y: 0, z: Math.floor(i / 5), expect: "panel" }));
+    const observed = (x: number, y: number, z: number, actual: string) =>
+      ({ x, y, z, status: "observed", actual, empty: actual === "empty" });
+    const terrain = [1, 3].flatMap((z) => [
+      observed(5, 0, z, "panel"), observed(5, 1, z, "empty"), observed(5, 2, z, "frame"),
+    ]);
+    const facility = {
+      blueprintId: "legacy-facility", title: "Hall", status: "completed", revision: 1, updatedAt: 700,
+      cells, ...buildBlueprintMetadata(cells),
+    } as const;
+
+    for (const [label, breached] of [["intact facility", 0], ["damaged facility", 12]] as const) {
+      await t.test(label, async () => {
+        let spaceId = "space-nether";
+        await withCognition(async (layer, stores) => {
+          const readFacility = () => createDirectorySpatialBlueprintStore(
+            join(stores.dataDir, "profiles", "profile-1", "cognitive", "shared", "blueprints")
+          ).get(facility.blueprintId);
+          const patrol = () => layer.patrolCompletedBlueprints({ force: true });
+          assert.deepEqual(await patrol(), [], "unrelated terrain cannot trigger repairs");
+          assert.deepEqual(layer.readFacilityApronReports(), []);
+          assert.deepEqual(await readFacility(), facility);
+
+          spaceId = "space-overworld";
+          const alerts = await patrol();
+          const after = await readFacility();
+          assert.partialDeepStrictEqual(after, { spaceId: "space-overworld", revision: 1 });
+          if (breached === 0) {
+            assert.deepEqual(alerts, []);
+            assert.partialDeepStrictEqual(after, { status: "completed", updatedAt: 700 });
+            assert.partialDeepStrictEqual(layer.readFacilityApronReports({ spaceId: "space-overworld" }), [{
+              blueprintId: facility.blueprintId, spaceId: "space-overworld", floatingRemnantCount: 2,
+            }]);
+          } else {
+            assert.partialDeepStrictEqual(alerts, [{ blueprintId: facility.blueprintId, breachedSolidCount: 12 }]);
+            assert.partialDeepStrictEqual(after, { status: "in_progress" });
+            assert.deepEqual(layer.readFacilityApronReports(), []);
+          }
+        }, {
+          bootSpaceId: "space-nether",
+          initialBlueprints: [facility],
+          useSpatialMemory: false,
+          resolveSpaceId: () => spaceId,
+          async observeSpatialRegion() {
+            return [
+              ...cells.map(({ x, y, z }, i) => observed(x, y, z, spaceId === "space-nether" || i < breached ? "empty" : "panel")),
+              ...terrain,
+            ];
+          },
+        });
+      });
+    }
   });
 
   it("uses a bounded ground read for tall facilities and skips it after damage or beyond the volume cap", async () => {
@@ -2356,6 +2429,7 @@ describe("createCognitionLayer", () => {
               pitColumns: 4, rimY: 0, fillCellsEstimate: 12,
             },
           }, name);
+          assert.deepEqual(layer.readFacilityApronReports({ spaceId: "space-a" }), [], "a space filter requires a verified report");
           const analyze = layer.tools.find(({ name }) => name === "cognitive__analyze")!;
           const survey = await analyze.handler({ operation: "context", moduleIds: ["environment"] }, TOOL_CONTEXT);
           assert.equal(survey.status, "completed", survey.content);
