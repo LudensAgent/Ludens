@@ -2361,7 +2361,7 @@ describe("createCognitionLayer", () => {
       assert.deepEqual(layer.readActiveBlueprints(), [blueprint]);
       assert.deepEqual(readPlot({ spaceId, actorPosition }), [{
         blueprintId: "plot", title: "Cultivation plot", bounds: blueprint.bounds, spaceId,
-        substrateTotal: 5, observedSubstrateCount: 5, bareCount: 2,
+        substrateTotal: 5, observedSubstrateCount: 5, bareCount: 2, plantableItems: ["kernel"],
         bareSampleCoords: [{ x: 10, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }], reachableBareCount: 1,
         matureCount: 1, matureByCrop: { grain: 1 }, growingCount: 1, unverifiedStageCount: 1,
         minorMissingCount: 1, minorMissingCells: [{ x: 14, y: 0, z: 12, expect: "post" }],
@@ -2384,9 +2384,17 @@ describe("createCognitionLayer", () => {
       assert.match(environment.content, /facility.improvement.suggested/);
       assert.match(environment.content, /2 bare substrate cells, 1 minor missing solid cell/);
 
-      harvested = false;
-      await patrol();
-      assert.partialDeepStrictEqual(readPlot(), [{ bareCount: 0, matureCount: 0, minorMissingCount: 1 }]);
+      for (const [label, isHarvested, expected] of [
+        ["bare substrate", true, { bareCount: 2, matureCount: 1, plantableItems: ["kernel"] }],
+        ["all substrate occupied", false, { bareCount: 0, matureCount: 0, plantableItems: [] }],
+      ] as const) {
+        harvested = isHarvested;
+        await patrol();
+        const plots = readPlot().map(({ bareCount, matureCount, plantableItems, minorMissingCount }) =>
+          ({ bareCount, matureCount, plantableItems, minorMissingCount }));
+        assert.deepEqual(plots, [{ ...expected, minorMissingCount: 1 }], label);
+        assert.deepEqual(layer.readActiveBlueprints(), [blueprint], label);
+      }
       missing = 0;
       await patrol();
       assert.deepEqual(readPlot(), [], "growing crops and intact solids clear the report");
@@ -2433,7 +2441,7 @@ describe("createCognitionLayer", () => {
         model: { id: "unused-architect", async generate() { throw new Error("Unexpected design request"); } },
         domainSpec: {
           domainId: "test.geometry", representation: "voxel-3d", designPrompt: "Beds support crops.",
-          cultivationRules: { substrateLabels: ["bed"], crops: [{ crop: "grain", property: "stage", matureValue: 3 }] },
+          cultivationRules: { substrateLabels: ["bed"], crops: [{ crop: "grain", property: "stage", matureValue: 3, plantWith: "kernel" }] },
         },
       },
       async observeSpatialRegion({ max }) {

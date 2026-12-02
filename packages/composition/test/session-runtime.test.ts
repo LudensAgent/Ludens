@@ -68,9 +68,10 @@ import {
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
   type ExtractedWorkspaceAnchorLocation,
+  type WorkspaceRuntimeFacts,
 } from "@ludens/core/context-state";
 import type { ContextSignal } from "@ludens/core/context";
-import type { WorldIngestionResult, WorldObservationBatch } from "@ludens/cognitive-resources/world";
+import type { WorldIngestionResult, WorldObservationBatch, WorldPropertyValue } from "@ludens/cognitive-resources/world";
 
 const IDENTITIES = new Map<string, BaseImplementationIdentity>(
   GRIDWORLD_BASE_SKILLS.map((skill, index) => [
@@ -2642,6 +2643,12 @@ describe("createSessionRuntime", () => {
       let now = 10_000;
       let ready = true;
       let harvested = false;
+      let bareAfterHarvest = 2;
+      let growing = true;
+      let baseFacts: WorkspaceRuntimeFacts | undefined;
+      let offlineSince: number | undefined;
+      let offlineHistoryAvailable = true;
+      let nextOfflineRead: Promise<number> | undefined;
       let receive: ((batch: WorldObservationBatch) => void) | undefined;
       const host: GameAdapterHost = Object.create(input.host);
       host.readHealth = () => ({ state: ready ? "ready" : "disconnected", since: now });
@@ -2650,7 +2657,7 @@ describe("createSessionRuntime", () => {
         dimension: "room-a",
         stateSnapshot: {
           selfSubject: { kind: "entity", id: "agent" },
-          fields: { position: "gridworld:position", dimension: "gridworld:dimension" },
+          fields: { position: "gridworld:position", dimension: "gridworld:dimension", inventory: "gridworld:pack" },
         },
       });
       host.subscribeObservations = (listener) => {
@@ -2662,12 +2669,12 @@ describe("createSessionRuntime", () => {
       }));
       host.observeSpatialRegion = async () => cells.flatMap(({ x, y, z, expect }, i) => {
         const missing = harvested && i === 194;
-        const bare = harvested && i < 2;
+        const bare = harvested && i < bareAfterHarvest;
         return [
           { x, y, z, actual: missing ? "empty" : expect, status: "observed", empty: missing },
           ...(expect !== "bed" ? [] : [{
             x, y: y + 1, z, actual: bare ? "empty" : "grain", status: "observed", empty: bare,
-            ...(i === 4 ? {} : { properties: { stage: i === 3 ? 1 : "3" } }),
+            ...(i === 4 ? {} : { properties: { stage: i === 3 && growing ? 1 : "3" } }),
           }]),
         ];
       });
@@ -2690,10 +2697,24 @@ describe("createSessionRuntime", () => {
           ...input.module,
           blueprintDesign: {
             domainId: "test.geometry", representation: "voxel-3d", designPrompt: "Beds support crops.",
-            cultivationRules: { substrateLabels: ["bed"], crops: [{ crop: "grain", property: "stage", matureValue: 3 }] },
+            cultivationRules: {
+              substrateLabels: ["bed"],
+              crops: [
+                { crop: "grain", property: "stage", matureValue: 3, plantWith: "kernel" },
+                { crop: "shoot", plantWith: "flora:bud" },
+                { crop: "frond", plantWith: "spore" },
+                { crop: "bloom", plantWith: "pip" },
+              ],
+            },
           },
         },
         host, leaseManager: createLeaseManager(host), clock: () => now, lease: { ttlMs: 600_000 },
+        offlineSince: async () => {
+          if (!offlineHistoryAvailable) throw new Error("Offline history unavailable");
+          const boundary = nextOfflineRead ?? offlineSince;
+          nextOfflineRead = undefined;
+          return boundary;
+        },
         profiles: {
           ...input.profiles,
           fast: {
@@ -2701,7 +2722,9 @@ describe("createSessionRuntime", () => {
             context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
           },
         },
-        contextState: { enabled: true, workspace: { store: workspaceStore }, agenda: { store: agendaStore } },
+        contextState: {
+          enabled: true, workspace: { store: workspaceStore, readRuntimeFacts: () => baseFacts }, agenda: { store: agendaStore },
+        },
         model: {
           id: "cultivation-observations",
           async generate(request) {
@@ -2717,24 +2740,34 @@ describe("createSessionRuntime", () => {
         }
       });
       try {
-        const ingestPosition = async (x: number) => {
+        const ingest = async (name: string, value: WorldPropertyValue | { retract: string }, options: {
+          entityId?: string; namespace?: string; observedAt?: number; origin?: "observed" | "reported";
+        } = {}) => {
           now += 100;
           const address = { worldId: WORLD.worldId, generation: WORLD.generation };
           const world = { ...address, adapterId: "gridworld", gameId: "gridworld" };
           const ingested = once(feed, "ingested", { signal: AbortSignal.timeout(5_000) });
           assert.ok(receive);
+          const observationId = `plot-${name}-${now}`;
           receive({ world, observations: [{
-            observationId: `plot-position-${now}`, kind: "assertion", world, origin: "observed",
-            observedAt: now, recordedAt: now,
-            source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: now },
+            observationId, world, origin: options.origin ?? "observed",
+            observedAt: options.observedAt, assertedAt: options.origin === "reported" ? now : undefined,
+            recordedAt: now, sourceSequence: now,
+            source: { kind: options.origin === "reported" ? "adapter_report" : "direct_observation", sourceId: "gridworld", recordedAt: now },
             evidenceRefs: [],
-            subject: { ...address, kind: "entity", entityId: "agent" },
-            property: { namespace: "gridworld", name: "position" },
-            value: { type: "json", schemaId: "position-v1", value: { x, y: 1, z: 0.5 } },
+            subject: { ...address, kind: "entity", entityId: options.entityId ?? "agent" },
+            property: { namespace: options.namespace ?? "gridworld", name },
+            ...("retract" in value ? { kind: "retraction" as const, targetObservationId: value.retract } : { kind: "assertion" as const, value }),
           }] });
           const [event] = await ingested as [SessionObserverEvent];
           assert.equal(event.kind, "observation_ingested", JSON.stringify(event.payload));
+          const { result } = event.payload as { result: WorldIngestionResult };
+          assert.equal(result.results[0]?.status, "accepted", observationId);
+          return observationId;
         };
+        const ingestPosition = (x: number) => ingest("position", {
+          type: "json", schemaId: "position-v1", value: { x, y: 1, z: 0.5 },
+        });
         await workspaceStore.create({
           sessionId: handle.sessionId, goal: "Defend the approach", horizon: "stage", goalKind: "combat",
           checklist: ["Observe the approach"],
@@ -2742,6 +2775,8 @@ describe("createSessionRuntime", () => {
         const previousWorkspaces = await workspaceStore.list(handle.sessionId);
         const activeWorkspace = await workspaceStore.getActive(handle.sessionId);
         assert.equal(activeWorkspace?.goalKind, "combat");
+        await agendaStore.add([{ text: "Survey the boundary." }]);
+        const previousAgenda = await agendaStore.list({ status: "all" });
         const signal = /\[signal:blueprint:cultivation\] from spatial_blueprint_cultivation \(observation, current, source\)/;
         const focus = /\[state:summary\][^\n]*\n(?:[^\n]+\n)*?(Cultivated plot fact:[^\n]*)/;
         const read = async () => {
@@ -2771,6 +2806,109 @@ describe("createSessionRuntime", () => {
         assert.ok(focusLine && focusLine.length <= 320);
         assert.doesNotMatch(context, /\[signal:blueprint:integrity\]/);
 
+        growing = false;
+        now += 15_001;
+        const full = /Observed completed blueprint plot state:[^\n]*/;
+        await waitFor(/Observed completed blueprint plot state:[^\n]*mature 2 \(grain x2\)/);
+        const stock = /carried plantables: ([^.\n]+)/;
+        const assertStock = (signalStock: string | undefined, focusStock: string | undefined, label: string) => {
+          const signalLine = context.match(full)?.[0];
+          const plotFact = context.match(focus)?.[1];
+          assert.ok(signalLine && plotFact, label);
+          assert.deepEqual([signalLine.match(stock)?.[1], plotFact.match(stock)?.[1]], [signalStock, focusStock], label);
+        };
+        await ingest("pack", {
+          type: "json", schemaId: "pack-v1", value: [
+            { item: "pip", count: 4 }, { item: "flora:bud", count: 7 }, { item: "spore", count: 4 }, { item: "kernel", count: 4 },
+          ],
+        }, { origin: "reported" });
+        const carried = "flora:bud x7, kernel x4, spore x4";
+        await read();
+        assertStock(carried, carried, "fresh self inventory on both surfaces");
+        const ranked = new Map([["pip", 5], ["spore", 5], ["flora:bud", 8], ["kernel", 5], ["other", 99]]);
+        const reported = new Map([["spore", 3]]);
+        const partial = new Map([["pip", 2]]);
+        for (const [label, facts, expected] of [
+          ["observed, ranked and capped", { assetCounts: ranked, reportedAssetCounts: reported, partialAssetCounts: partial },
+            "flora:bud x8, kernel x5, spore x5"],
+          ["reported before partial", { reportedAssetCounts: reported, partialAssetCounts: partial }, "spore x3"],
+          ["partial", { partialAssetCounts: partial }, "pip x2"],
+          ["observed zero", { assetCounts: new Map([["kernel", 0]]), reportedAssetCounts: reported }, undefined],
+        ] as const) {
+          baseFacts = facts;
+          await read();
+          const signalLine = context.match(full)?.[0] ?? "";
+          const plotFact = context.match(focus)?.[1] ?? "";
+          assert.match(signalLine, /growing 0 \(no crops regenerating\)/, label);
+          assert.match(plotFact, /growing 0 \(no crops regenerating\)/, label);
+          assertStock(carried, expected, label);
+        }
+        baseFacts = undefined;
+        const otherStock = { type: "string", value: "kernel x99" } as const;
+        for (const [label, field, options] of [
+          ["another entity", "pack", { entityId: "neighbor" }],
+          ["another namespace", "pack", { namespace: "other" }],
+          ["undeclared inventory name", "inventory", {}],
+          ["older observation", "pack", { observedAt: now - 1 }],
+        ] as const) {
+          await ingest(field, otherStock, options);
+          await read();
+          assertStock(carried, carried, label);
+        }
+        offlineHistoryAvailable = false;
+        await read();
+        assertStock(undefined, undefined, "unavailable offline history leaves stock unverified");
+        offlineHistoryAvailable = true;
+        offlineSince = now;
+        await read();
+        assertStock(undefined, undefined, "an offline gap invalidates retained counts without another inventory update");
+        for (const [label, value, observedAt, expected] of [
+          ["before the offline boundary", otherStock, offlineSince - 1, undefined],
+          ["at the offline boundary", otherStock, offlineSince, undefined],
+          ["payload from a prior session", { type: "json", schemaId: "pack-v1", value: { kernel: 99, fromPriorSession: true } }, undefined, undefined],
+          ["payload marked stale", { type: "json", schemaId: "pack-v1", value: { kernel: 99, stale: true } }, undefined, undefined],
+          ["fresh after reconnect", { type: "string", value: "kernel x3" }, undefined, "kernel x3"],
+          ["unknown inventory", { type: "json", schemaId: "pack-v1", value: null }, undefined, undefined],
+          ["late reading superseded by unknown inventory", otherStock, offlineSince + 1, undefined],
+          ["observed count map", { type: "json", schemaId: "pack-v1", value: { pip: 1 } }, undefined, "pip x1"],
+          ["non-inventory scalar", { type: "number", value: 9 }, undefined, undefined],
+          ["partial inventory", { type: "json", schemaId: "pack-v1", value: [{ item: "spore", count: 2 }, {}] }, undefined, "spore x2"],
+          ["zero matching stock", { type: "string", value: "kernel x0, other x4" }, undefined, undefined],
+        ] as const) {
+          await ingest("pack", value, { observedAt });
+          await read();
+          assertStock(expected, expected, label);
+        }
+        nextOfflineRead = new Promise<number>((resolve) => feed.once("offlineBoundary", resolve));
+        const firstReading = await ingest("pack", otherStock);
+        const firstObservedAt = now;
+        const latestReading = await ingest("pack", { type: "string", value: "kernel x6" });
+        feed.emit("offlineBoundary", firstObservedAt);
+        await read();
+        assertStock("kernel x6", "kernel x6", "delayed verification cannot clear a newer reading");
+        for (const [label, retract, expected] of [
+          ["retract superseded inventory", firstReading, "kernel x6"],
+          ["retract current inventory", latestReading, undefined],
+        ] as const) {
+          await ingest("pack", { retract });
+          await read();
+          assertStock(expected, expected, label);
+        }
+        await ingest("pack", otherStock);
+        now += 300_001;
+        await ingestPosition(1.5);
+        await read();
+        assertStock(undefined, undefined, "new position cannot refresh old inventory");
+        await ingest("pack", otherStock);
+        bareAfterHarvest = 0;
+        baseFacts = { assetCounts: ranked };
+        now += 15_001;
+        await waitFor(/Observed completed blueprint plot state:[^\n]*bare 0/);
+        for (const line of [context.match(full)?.[0], context.match(focus)?.[1]]) {
+          assert.match(line ?? "", /growing 0, unverified 1/);
+          assert.doesNotMatch(line!, stock);
+        }
+
         await ingestPosition(26);
         assert.match(await read(), focus, "the 12-cell visibility boundary is inclusive");
         await ingestPosition(27);
@@ -2784,9 +2922,11 @@ describe("createSessionRuntime", () => {
         ready = false;
         assert.doesNotMatch(await read(), signal, "a disconnected host hides the observation");
         assert.doesNotMatch(context, focus);
-        assert.deepEqual(await workspaceStore.getActive(handle.sessionId), activeWorkspace);
+        const currentWorkspace = await workspaceStore.getActive(handle.sessionId);
+        assert.deepEqual(currentWorkspace, activeWorkspace);
         assert.deepEqual(await workspaceStore.list(handle.sessionId), previousWorkspaces);
-        assert.deepEqual(await agendaStore.list(), []);
+        assert.equal(currentWorkspace?.detour, undefined);
+        assert.deepEqual(await agendaStore.list({ status: "all" }), previousAgenda);
         assert.deepEqual(await blueprints.list(), previousBlueprints);
       } finally {
         unsubscribe();
