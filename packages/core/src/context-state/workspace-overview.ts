@@ -1065,6 +1065,9 @@ function workingContextLines(
   const marker = `...[workspace overview truncated; read ${workspace.workspaceId} for details]`;
   const truncatedBudget = Math.max(0, limits.maxOverviewChars - marker.length - 1);
   const focus = (text: string, budgetChars?: number) => lines.push({ text, section: "focus", budgetChars });
+  let elidedFocusHeader:
+    | { line: (typeof lines)[number]; text: string; activeRow?: (typeof lines)[number] }
+    | undefined;
   const body = (text: string) => lines.push({ text, section: "body" });
   const completed = (text: string) => lines.push({ text, section: "completed" });
   if (
@@ -1207,7 +1210,8 @@ function workingContextLines(
     const stagnation = stageFacts?.spaceFrontierStagnation;
     if (stagnation && stagnation.zeroNewSectorStages >= 2) {
       const { space, zeroNewSectorStages, cumulativeKnownPathM, totalVisitedSectors } = stagnation;
-      focus(`Space frontier fact (${space}): 0 new 16m sectors across the last ${zeroNewSectorStages} stages (~${Math.round(cumulativeKnownPathM)}m travelled within ${totalVisitedSectors} already-visited sectors).`);
+      const renderFrontier = effectiveGoalKind === "exploration" ? focus : orientation;
+      renderFrontier(`Space frontier fact (${space}): 0 new 16m sectors across the last ${zeroNewSectorStages} stages (~${Math.round(cumulativeKnownPathM)}m travelled within ${totalVisitedSectors} already-visited sectors).`);
     }
     const mix = runtimeFacts?.recentStageMixFact;
     if (workspace.horizon !== "project" && mix && mix.resupplyStages >= 2 && mix.resupplyOnlineMs >= 120_000) {
@@ -1308,9 +1312,14 @@ function workingContextLines(
     const firstActionable = actionable[0];
     if (firstActionable?.status === "active") {
       const text = truncateOverviewText(firstActionable.text, MAX_OVERVIEW_LINE_CHARS);
-      focus(
-        `Current focus item: ${progressStatusGlyph(firstActionable.status)} ${firstActionable.id}: ${text}`
-      );
+      const headerText = `Current focus item: ${progressStatusGlyph(firstActionable.status)} ${firstActionable.id}: ${text}`;
+      if (matureProgressingStage && selection.visible.some((item) => item.id === firstActionable.id)) {
+        const entry = { text: "", section: "focus" as const, budgetChars: headerText.length };
+        lines.push(entry);
+        elidedFocusHeader = { line: entry, text: headerText };
+      } else {
+        focus(headerText);
+      }
     }
     lines.push({
       text: `Checklist (${done.length}/${activeItems.length} done):`,
@@ -1324,8 +1333,16 @@ function workingContextLines(
           : item.note !== undefined
             ? ` (${truncateOverviewText(item.note, MAX_OVERVIEW_EVIDENCE_CHARS)})`
             : "";
-      const progress = item.status === "done" ? completed : focus;
-      progress(`- ${box} ${item.id}: ${item.text}${detail}`);
+      const rowText = `- ${box} ${item.id}: ${item.text}${detail}`;
+      if (item.status === "done") {
+        completed(rowText);
+      } else {
+        const rowEntry = { text: rowText, section: "focus" as const };
+        lines.push(rowEntry);
+        if (elidedFocusHeader !== undefined && item.id === firstActionable?.id) {
+          elidedFocusHeader.activeRow = rowEntry;
+        }
+      }
     }
     if (selection.omittedTrailingCount > 0) {
       focus(`- ... ${selection.omittedTrailingCount} more checklist items`);
@@ -1407,7 +1424,7 @@ function workingContextLines(
     runtimeFacts?.recurringResupplyFacts?.length) {
     const entries = runtimeFacts.recurringResupplyFacts.slice(0, 4).map(({ resource, stageCount, quantities }) =>
       `${resource} declared in needs across ${stageCount} recent stages (targets: ${quantities.join(", ")})`);
-    focus(`Recurring resupply fact: ${entries.join("; ")}.`);
+    orientation(`Recurring resupply fact: ${entries.join("; ")}.`);
   }
   if ((workspace.unfinishedRevisions ?? 0) >= 2) {
     focus(
@@ -1558,7 +1575,11 @@ function workingContextLines(
   if (length <= limits.maxOverviewChars) return lines.filter(line => line.text.length > 0);
   let remaining = truncatedBudget;
   const kept: typeof lines = [];
+  let focusHeaderFallback: { index: number; remaining: number } | undefined;
   for (const line of lines) {
+    if (elidedFocusHeader !== undefined && line === elidedFocusHeader.line && remaining > 0) {
+      focusHeaderFallback = { index: kept.length, remaining };
+    }
     if (line.text.length <= remaining) {
       if (line.text.length > 0) kept.push(line);
     } else if (remaining > 0) {
@@ -1566,6 +1587,16 @@ function workingContextLines(
     }
     remaining -= (line.budgetChars ?? line.text.length) + 1;
     if (remaining <= 0) break;
+  }
+  if (
+    elidedFocusHeader?.activeRow !== undefined &&
+    focusHeaderFallback !== undefined &&
+    !kept.includes(elidedFocusHeader.activeRow)
+  ) {
+    kept.splice(focusHeaderFallback.index, 0, {
+      text: elidedFocusHeader.text.slice(0, focusHeaderFallback.remaining),
+      section: "focus",
+    });
   }
   kept.push({ text: marker, section: "focus" });
   return kept;
