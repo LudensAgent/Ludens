@@ -43,6 +43,7 @@ import {
   reconcileBlueprintInitialProgress,
   summarizeObservedSiteForDesign,
   withBlueprintProgress,
+  type BlueprintCultivationRules,
   type BlueprintEquivalentMaterialGroup,
   type BlueprintInPlaceTransformation,
   type SpatialBlueprintBounds,
@@ -476,6 +477,7 @@ export interface BlueprintDesignDomainSpec {
   readonly nonSupportingLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
+  readonly cultivationRules?: BlueprintCultivationRules;
   /** Additional observed material labels accepted for cells with role "subgrade". */
   readonly subgradeMaterialGroup?: BlueprintEquivalentMaterialGroup;
   /** Occupied fixture/furnishing labels that satisfy `"empty"` blueprint clearance cells without being flagged as misplaced or scheduled for removal. */

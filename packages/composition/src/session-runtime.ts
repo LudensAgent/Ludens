@@ -27,7 +27,7 @@ import type { SessionGrantConfig } from "@ludens/composition/grants";
 import { createSessionGrantAuthority } from "@ludens/composition/grants";
 import { createToolAccessPolicy } from "@ludens/composition/access-policy";
 import { ACTION_THOUGHT_TOOL_NAMES } from "@ludens/composition/action-thought";
-import type { CognitionSpatialOptions, FacilityApronReport } from "@ludens/composition/cognition";
+import type { BlueprintCultivationReport, CognitionSpatialOptions, FacilityApronReport } from "@ludens/composition/cognition";
 import { createCognitionLayer, DEFAULT_WORLD_FRESHNESS_POLICY } from "@ludens/composition/cognition";
 import {
   deriveEnvironmentBindingId,
@@ -774,6 +774,24 @@ function formatFacilityApronDetails(report: FacilityApronReport, compact = false
       report.floatingSampleCoords.slice(0, samples).map(formatMaterialCell).join(", "));
   }
   return details.join(", ");
+}
+
+function formatBlueprintCultivationDetails(report: BlueprintCultivationReport, compact = false): string {
+  const {
+    observedSubstrateCount, substrateTotal, bareCount, bareSampleCoords, reachableBareCount,
+    matureCount, matureByCrop, growingCount, unverifiedStageCount, minorMissingCount, minorMissingCells,
+  } = report;
+  const bareSamples = (compact ? bareSampleCoords.slice(0, 2) : bareSampleCoords).map(formatMaterialCell).join(", ");
+  const reach = `${reachableBareCount} within reach${bareCount > 32 ? " among sampled cells" : ""}`;
+  const bare = bareSamples.length === 0 ? `bare ${bareCount}` : `bare ${bareCount} (${reach}; ${bareSamples})`;
+  const crops = compact ? "" : Object.entries(matureByCrop).map(([crop, count]) => `${crop} x${count}`).join(", ");
+  const mature = crops.length === 0 ? `mature ${matureCount}` : `mature ${matureCount} (${crops})`;
+  const defects = minorMissingCount === 0 ? "" : `, minor missing solid cells ${minorMissingCount} at ` +
+    (compact ? minorMissingCells.slice(0, 1) : minorMissingCells)
+      .map((cell) => `${cell.expect}@${formatMaterialCell(cell)}`).join(", ");
+  return compact
+    ? `${bare}${defects}, tilled ${observedSubstrateCount}/${substrateTotal}, ${mature}, growing ${growingCount}, unverified ${unverifiedStageCount}`
+    : `tilled ${observedSubstrateCount}/${substrateTotal}, ${bare}, ${mature}, growing ${growingCount}, unverified ${unverifiedStageCount}${defects}`;
 }
 
 function normalizeHandoffNote(content: string | undefined): string | undefined {
@@ -2814,16 +2832,24 @@ export async function createSessionRuntime(
     });
   });
 
-  const readNearbyApronReports = (): readonly FacilityApronReport[] => {
+  const readNearbyBlueprintFilter = () => {
     if (input.host.readHealth().state !== "ready" || lastActorPosition === undefined ||
       clock() - lastActorPosition.observedAt > 300_000 ||
       (lastActorPosition.spaceId !== undefined && lastDimension !== undefined && lastDimension !== "unknown" &&
         lastActorPosition.spaceId !== lastDimension)
-    ) return [];
-    return cognition.readFacilityApronReports({
+    ) return undefined;
+    return {
       ...(lastDimension === undefined ? {} : { spaceId: lastDimension }),
       actorPosition: lastActorPosition,
-    });
+    };
+  };
+  const readNearbyApronReports = (): readonly FacilityApronReport[] => {
+    const filter = readNearbyBlueprintFilter();
+    return filter === undefined ? [] : cognition.readFacilityApronReports(filter);
+  };
+  const readNearbyCultivationReports = (): readonly BlueprintCultivationReport[] => {
+    const filter = readNearbyBlueprintFilter();
+    return filter === undefined ? [] : cognition.readBlueprintCultivationReports(filter);
   };
 
   const resourceBinding: ResourceBinding = {
@@ -3308,6 +3334,20 @@ export async function createSessionRuntime(
             createdAt: Math.max(...apronReports.map(({ detectedAt }) => detectedAt)),
           });
         }
+        const cultivationReports = readNearbyCultivationReports();
+        if (cultivationReports.length > 0) {
+          const lines = cultivationReports.slice(0, 3).map((report) =>
+            `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatBlueprintCultivationDetails(report)}`);
+          const more = cultivationReports.length > lines.length ? ` (+${cultivationReports.length - lines.length} more locations)` : "";
+          out.push({
+            id: "blueprint:cultivation",
+            kind: "observation",
+            source: "spatial_blueprint_cultivation",
+            summary: `Observed completed blueprint plot state: ${lines.join(" | ")}${more}. ` +
+              "Factual facility state only; replanting bare substrate cells, harvesting mature crops, restoring minor missing cells, setDetour, or context__agenda is optional.",
+            createdAt: Math.max(...cultivationReports.map(({ detectedAt }) => detectedAt)),
+          });
+        }
         const designJobs = cognition.readBlueprintDesignJobs();
         const designJobsTail = formatBlueprintDesignJobsTail(designJobs, clock());
         if (designJobsTail !== undefined) {
@@ -3644,7 +3684,21 @@ export async function createSessionRuntime(
           const detail = combined.length <= budget ? combined : truncateHandoffText(lines[0]!, budget);
           facilityPerimeterFact = `${prefix}${detail}${suffix}`;
         }
-        if (placed.size === 0 && facilityPerimeterFact === undefined && accessFact === undefined) return baseFacts;
+        const cultivationReports = readNearbyCultivationReports();
+        const pos = lastActorPosition;
+        const closeMaintenancePlot = pos === undefined ? undefined : cultivationReports.find((report) => {
+          if (report.bareCount === 0 && report.minorMissingCount === 0) return false;
+          const { min, max } = report.bounds;
+          const dx = Math.max(min.x - pos.x, 0, pos.x - max.x);
+          const dz = Math.max(min.z - pos.z, 0, pos.z - max.z);
+          return Math.hypot(dx, dz) <= 12;
+        });
+        const plot = closeMaintenancePlot ?? cultivationReports[0];
+        const cultivatedPlotFact = baseFacts?.cultivatedPlotFact ?? (plot === undefined ? undefined :
+          `Cultivated plot fact: ${plot.blueprintId}: ${formatBlueprintCultivationDetails(plot, true)}.`);
+        if (placed.size === 0 && facilityPerimeterFact === undefined && accessFact === undefined && cultivatedPlotFact === undefined) {
+          return baseFacts;
+        }
         return {
           ...baseFacts,
           ...(accessFact === undefined ? {} : { localAccessFrictionFact: accessFact }),
@@ -3652,6 +3706,10 @@ export async function createSessionRuntime(
           ...(facilityPerimeterFact === undefined ? {} : {
             facilityPerimeterFact,
             showFacilityPerimeterInActiveStage: clock() - lastExecutionFailedAt <= 90_000,
+          }),
+          ...(cultivatedPlotFact === undefined ? {} : {
+            cultivatedPlotFact,
+            showCultivatedPlotInActiveStage: closeMaintenancePlot !== undefined || baseFacts?.showCultivatedPlotInActiveStage === true,
           }),
         };
       };

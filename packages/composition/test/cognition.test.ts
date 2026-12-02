@@ -2333,6 +2333,128 @@ describe("createCognitionLayer", () => {
     });
   });
 
+  it("tracks observed plot maintenance while a completed blueprint remains intact enough", async () => {
+    const cells = Array.from({ length: 195 }, (_, i) => ({
+      x: i % 15, y: 0, z: Math.floor(i / 15), expect: i < 4 || i === 10 ? "bed" : "post",
+    }));
+    const blueprint = {
+      blueprintId: "plot", title: "Cultivation plot", status: "completed", revision: 1,
+      updatedAt: 1, spaceId: "space-a", cells, ...buildBlueprintMetadata(cells),
+    } as const;
+    let spaceId = "space-a";
+    let harvested = true;
+    let hasObservations = true;
+    let missing = 1;
+    await withCognition(async (layer) => {
+      const patrol = () => layer.patrolCompletedBlueprints({ force: true });
+      const readPlot = layer.readBlueprintCultivationReports;
+      const plan = layer.tools.find(({ name }) => name === "blueprint__plan")!;
+      const callPlan = async (operation: string) => {
+        const result = await plan.handler({ operation, blueprintId: "plot" }, TOOL_CONTEXT);
+        assert.equal(result.status, "completed", result.content);
+      };
+      const analyze = layer.tools.find(({ name }) => name === "cognitive__analyze")!;
+      const readEnvironment = () => analyze.handler({ operation: "context", moduleIds: ["environment"] }, TOOL_CONTEXT);
+      const actorPosition = { x: 10.5, y: 1, z: 0.5 };
+
+      assert.deepEqual(await patrol(), []);
+      assert.deepEqual(layer.readActiveBlueprints(), [blueprint]);
+      assert.deepEqual(readPlot({ spaceId, actorPosition }), [{
+        blueprintId: "plot", title: "Cultivation plot", bounds: blueprint.bounds, spaceId,
+        substrateTotal: 5, observedSubstrateCount: 5, bareCount: 2,
+        bareSampleCoords: [{ x: 10, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }], reachableBareCount: 1,
+        matureCount: 1, matureByCrop: { grain: 1 }, growingCount: 1, unverifiedStageCount: 1,
+        minorMissingCount: 1, minorMissingCells: [{ x: 14, y: 0, z: 12, expect: "post" }],
+        detectedAt: 1_000,
+      }]);
+      assert.partialDeepStrictEqual(readPlot(), [{
+        reachableBareCount: 0, bareSampleCoords: [{ x: 0, y: 0, z: 0 }, { x: 10, y: 0, z: 0 }],
+      }]);
+      for (const [x, reachableBareCount] of [[14.6, 1], [14.8, 0]]) {
+        assert.partialDeepStrictEqual(readPlot({ actorPosition: { x, y: 1, z: 0.5 } }), [{ reachableBareCount }]);
+      }
+      for (const [label, filter, expected] of [
+        ["at both limits", { actorPosition: { x: 38, y: 10, z: 0 } }, 1],
+        ["diagonal beyond horizontal range", { actorPosition: { x: 38, y: 0, z: -1 } }, 0],
+        ["above vertical range", { actorPosition: { x: 0, y: 11, z: 0 } }, 0],
+        ["other space", { spaceId: "space-b" }, 0],
+      ] as const) assert.equal(readPlot(filter).length, expected, label);
+      const environment = await readEnvironment();
+      assert.equal(environment.status, "completed", environment.content);
+      assert.match(environment.content, /facility.improvement.suggested/);
+      assert.match(environment.content, /2 bare substrate cells, 1 minor missing solid cell/);
+
+      harvested = false;
+      await patrol();
+      assert.partialDeepStrictEqual(readPlot(), [{ bareCount: 0, matureCount: 0, minorMissingCount: 1 }]);
+      missing = 0;
+      await patrol();
+      assert.deepEqual(readPlot(), [], "growing crops and intact solids clear the report");
+
+      harvested = true;
+      await patrol();
+      assert.equal(readPlot().length, 1);
+      hasObservations = false;
+      await patrol();
+      assert.deepEqual(readPlot(), [], "a patrol without observations clears the factual report");
+      hasObservations = true;
+      await patrol();
+      assert.equal(readPlot().length, 1);
+      spaceId = "space-b";
+      await patrol();
+      assert.deepEqual(readPlot(), [], "switching spaces clears the report");
+      assert.doesNotMatch((await readEnvironment()).content, /facility.improvement.suggested/);
+      spaceId = "space-a";
+      await patrol();
+      assert.equal(readPlot().length, 1);
+
+      await callPlan("complete");
+      assert.partialDeepStrictEqual(layer.readActiveBlueprints(), [{ revision: 2, status: "completed" }]);
+      assert.deepEqual(readPlot(), [], "a new revision invalidates the previous report");
+      await patrol();
+      assert.equal(readPlot().length, 1);
+      missing = 12;
+      assert.partialDeepStrictEqual(await patrol(), [{ blueprintId: "plot", breachedSolidCount: 12 }]);
+      assert.deepEqual(readPlot(), [], "reopening clears the report");
+      assert.partialDeepStrictEqual(layer.readActiveBlueprints(), [{ blueprintId: "plot", status: "in_progress" }]);
+      missing = 0;
+      await callPlan("complete");
+      await patrol();
+      assert.equal(readPlot().length, 1);
+      await callPlan("delete");
+      assert.deepEqual(readPlot(), [], "deleting the blueprint clears the report");
+    }, {
+      initialBlueprints: [blueprint],
+      useSpatialMemory: false,
+      bootSpaceId: spaceId,
+      resolveSpaceId: () => spaceId,
+      blueprintDesigner: {
+        modelName: "architect",
+        model: { id: "unused-architect", async generate() { throw new Error("Unexpected design request"); } },
+        domainSpec: {
+          domainId: "test.geometry", representation: "voxel-3d", designPrompt: "Beds support crops.",
+          cultivationRules: { substrateLabels: ["bed"], crops: [{ crop: "grain", property: "stage", matureValue: 3 }] },
+        },
+      },
+      async observeSpatialRegion({ max }) {
+        assert.ok(max.y >= 1, "patrol reads the cell above the highest substrate");
+        if (!hasObservations) return [];
+        return cells.flatMap(({ x, y, z, expect }, i) => {
+          const breached = i >= 195 - missing;
+          return [
+            { x, y, z, status: "observed", actual: breached ? "empty" : expect, empty: breached },
+            ...(expect !== "bed" ? [] : [{
+              x, y: y + 1, z, status: "observed",
+              actual: harvested && (x === 0 || x === 10) ? "empty" : "grain",
+              empty: harvested && (x === 0 || x === 10),
+              ...(harvested && x === 3 ? {} : { properties: { stage: harvested && x === 1 ? 3 : 1 } }),
+            }]),
+          ];
+        });
+      },
+    });
+  });
+
   it("backfills a legacy facility after booting in another dimension", async (t) => {
     const cells = Array.from({ length: 25 }, (_, i) => ({ x: i % 5, y: 0, z: Math.floor(i / 5), expect: "panel" }));
     const observed = (x: number, y: number, z: number, actual: string) =>

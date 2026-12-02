@@ -88,6 +88,7 @@ import {
 import {
   FACILITY_APRON_WIDTH,
   auditBlueprintIntegrity,
+  compileBlueprintCultivationRules,
   compileBlueprintEquivalentMaterialRules,
   compileBlueprintInPlaceTransformations,
   compileBlueprintSubgradeMaterialRules,
@@ -112,8 +113,10 @@ import {
   parseBlueprintDesignJobRecord,
   parseSpatialBlueprintRecord,
   summarizeAnchorApronTerrain,
+  summarizeBlueprintCultivation,
   summarizeFacilityApronTerrain,
   withBlueprintProgress,
+  type BlueprintCultivationSummary,
   type BlueprintDesignDomainSpec,
   type BlueprintDesignJobRecord,
   type BlueprintDesignJobStore,
@@ -279,6 +282,17 @@ export interface FacilityApronReport {
   readonly detectedAt: number;
 }
 
+export interface BlueprintCultivationReport extends Omit<BlueprintCultivationSummary, "bareCoords"> {
+  readonly blueprintId: string;
+  readonly title: string;
+  readonly bounds: SpatialBlueprintBounds;
+  readonly spaceId?: string;
+  readonly bareSampleCoords: readonly SpatialCellCoord[];
+  /** Retained bare substrate coordinates within reach of the supplied actor position. */
+  readonly reachableBareCount: number;
+  readonly detectedAt: number;
+}
+
 export interface CognitionLayer {
   readonly contextPorts: ContextPorts;
   readonly providers: readonly ResourceProvider[];
@@ -297,6 +311,10 @@ export interface CognitionLayer {
     readonly spaceId?: string;
     readonly actorPosition?: SpatialCellCoord;
   }) => readonly FacilityApronReport[];
+  readonly readBlueprintCultivationReports: (filter?: {
+    readonly spaceId?: string;
+    readonly actorPosition?: SpatialCellCoord;
+  }) => readonly BlueprintCultivationReport[];
   readonly patrolCompletedBlueprints: (options?: {
     readonly force?: boolean;
     readonly signal?: AbortSignal;
@@ -807,7 +825,7 @@ export async function createCognitionLayer(
         if (moduleId === "affect" && options.readAffectState) {
           selected.set(moduleId, options.readAffectState());
         } else if (states.has(moduleId) && (moduleId !== "environment" ||
-          (integrityAlerts.size === 0 && apronReports.size === 0))) {
+          (integrityAlerts.size === 0 && apronReports.size === 0 && cultivationReports.size === 0))) {
           selected.set(moduleId, states.get(moduleId));
         } else if (moduleId === "economics" && worldProvider !== undefined) {
           const liveEconomics = await deriveLiveEconomicState(
@@ -832,7 +850,7 @@ export async function createCognitionLayer(
             holdingRefs = liveEconomics.retrievedRefs;
           }
         } else if (moduleId === "environment") {
-          const spaceId = apronReports.size === 0 ? undefined : await resolveSpaceId?.();
+          const spaceId = apronReports.size === 0 && cultivationReports.size === 0 ? undefined : await resolveSpaceId?.();
           const liveEnvironment = await deriveLiveEnvironmentState(
             worldProvider,
             {
@@ -844,6 +862,7 @@ export async function createCognitionLayer(
             clock,
             readBlueprintIntegrityAlerts(),
             readFacilityApronReports(spaceId === undefined ? undefined : { spaceId }),
+            readBlueprintCultivationReports(spaceId === undefined ? undefined : { spaceId }),
             signal,
             options.maxLiveWorldPages,
             (options.readObjectSnapshot ?? options.stores[readCognitionObjectSnapshot])?.()
@@ -1007,6 +1026,11 @@ export async function createCognitionLayer(
   }>();
   const readBlueprintIntegrityAlerts = () => [...integrityAlerts.values()].map(({ alert }) => alert);
   const apronReports = new Map<string, { readonly report: FacilityApronReport; readonly revision?: number }>();
+  const cultivationReports = new Map<string, {
+    readonly report: Omit<BlueprintCultivationReport, "bareSampleCoords" | "reachableBareCount">;
+    readonly bareCoords: readonly SpatialCellCoord[];
+    readonly revision: number;
+  }>();
   const updateApronReport = (
     site: Pick<FacilityApronReport, "blueprintId" | "title" | "bounds" | "spaceId">,
     summary: ReturnType<typeof summarizeFacilityApronTerrain>,
@@ -1045,6 +1069,25 @@ export async function createCognitionLayer(
       const dx = Math.max(min.x - pos.x, 0, pos.x - max.x);
       const dz = Math.max(min.z - pos.z, 0, pos.z - max.z);
       return Math.hypot(dx, dz) <= 20 && Math.abs(pos.y - min.y) <= 8;
+    });
+  };
+  const readBlueprintCultivationReports: CognitionLayer["readBlueprintCultivationReports"] = (filter) => {
+    const liveSpaceId = normalizeBlueprintSpaceId(filter?.spaceId);
+    const pos = filter?.actorPosition;
+    return [...cultivationReports.values()].flatMap(({ report, bareCoords }) => {
+      if (liveSpaceId !== undefined && report.spaceId !== liveSpaceId) return [];
+      if (pos === undefined) return [{ ...report, bareSampleCoords: bareCoords.slice(0, 8), reachableBareCount: 0 }];
+      const { min, max } = report.bounds;
+      const dx = Math.max(min.x - pos.x, 0, pos.x - max.x);
+      const dy = Math.max(min.y - pos.y, 0, pos.y - max.y);
+      const dz = Math.max(min.z - pos.z, 0, pos.z - max.z);
+      if (Math.hypot(dx, dz) > 24 || dy > 10) return [];
+      const distance = ({ x, y, z }: SpatialCellCoord) => Math.hypot(x - pos.x, y - pos.y, z - pos.z);
+      const bareSampleCoords = [...bareCoords].sort((a, b) => distance(a) - distance(b)).slice(0, 8);
+      const reachableBareCount = bareCoords.filter(({ x, y, z }) =>
+        Math.hypot(x + 0.5 - pos.x, y + 1 - (pos.y + 1.62), z + 0.5 - pos.z) <= 4.5
+      ).length;
+      return [{ ...report, bareSampleCoords, reachableBareCount }];
     });
   };
   const readObservedRegion =
@@ -1141,6 +1184,7 @@ export async function createCognitionLayer(
     })
     .catch(() => undefined);
   const domainSpec = options.blueprintDesigner?.domainSpec;
+  const cultivationRules = compileBlueprintCultivationRules(domainSpec?.cultivationRules);
   const integrityInPlaceTransformations = compileBlueprintInPlaceTransformations(domainSpec?.inPlaceTransformations);
   const equivalentRules = compileBlueprintEquivalentMaterialRules(
     domainSpec?.equivalentMaterialGroups, integrityInPlaceTransformations,
@@ -1164,6 +1208,10 @@ export async function createCognitionLayer(
       if (entry.revision === undefined) continue;
       const record = records.find((candidate) => candidate.blueprintId === blueprintId);
       if (record?.status !== "completed" || record.revision !== entry.revision) apronReports.delete(blueprintId);
+    }
+    for (const [blueprintId, entry] of cultivationReports) {
+      const record = records.find((candidate) => candidate.blueprintId === blueprintId);
+      if (record?.status !== "completed" || record.revision !== entry.revision) cultivationReports.delete(blueprintId);
     }
     for (const [blueprintId, entry] of integrityAlerts) {
       const record = records.find((candidate) => candidate.blueprintId === blueprintId);
@@ -1229,13 +1277,18 @@ export async function createCognitionLayer(
     try {
       await initialBlueprints.catch(() => undefined);
       const liveSpaceId = normalizeBlueprintSpaceId(await resolveSpaceId?.());
+      if (liveSpaceId !== undefined) {
+        for (const [blueprintId, { report }] of cultivationReports) {
+          if (report.spaceId !== liveSpaceId) cultivationReports.delete(blueprintId);
+        }
+      }
       const candidates = activeBlueprints.filter((record) => record.status === "completed" &&
         (liveSpaceId === undefined || record.spaceId === undefined || record.spaceId === liveSpaceId));
       for (let record of candidates) {
         if (signal?.aborted) break;
         const { min, max } = record.bounds;
         const apronEligible = isFacilityApronEligible(record);
-        // The region reader already adds two horizontal cells on each side.
+        // The region reader adds two horizontal cells on each side and includes the cell above max.y.
         const horizontalPadding = FACILITY_APRON_WIDTH - 1;
         const paddedFootprint = (max.x - min.x + 1 + 2 * (FACILITY_APRON_WIDTH + 1)) *
           (max.z - min.z + 1 + 2 * (FACILITY_APRON_WIDTH + 1));
@@ -1246,7 +1299,11 @@ export async function createCognitionLayer(
         };
         const observations = await readObservedRegion(combinedRead ? apronBounds : record.bounds, signal, true, liveSpaceId)
           .catch(() => []);
-        if (signal?.aborted || (observations.length === 0 && (combinedRead || !apronEligible))) continue;
+        if (signal?.aborted) break;
+        if (observations.length === 0) {
+          cultivationReports.delete(record.blueprintId);
+          if (combinedRead || !apronEligible) continue;
+        }
         if (liveSpaceId !== undefined && record.spaceId === undefined) {
           if (!matchesBlueprintSpaceEvidence(record, observations, integrityOptions)) continue;
           const latest = await blueprintStore.get(record.blueprintId);
@@ -1259,7 +1316,23 @@ export async function createCognitionLayer(
         }
         const audit = auditBlueprintIntegrity(record, observations, integrityOptions);
         const { progress } = audit;
+        const { blueprintId, title, bounds, revision } = record;
         if (progress === undefined) {
+          if (!activeBlueprints.some((current) =>
+            current.blueprintId === blueprintId && current.status === "completed" && current.revision === revision
+          )) continue;
+          const spaceId = record.spaceId ?? liveSpaceId;
+          const site = { blueprintId, title, bounds, ...(spaceId === undefined ? {} : { spaceId }) };
+          if (observations.length > 0) {
+            const { bareCoords, ...summary } = summarizeBlueprintCultivation(record, observations, {
+              ...integrityOptions, cultivationRules,
+            });
+            if (summary.bareCount > 0 || summary.matureCount > 0 || summary.minorMissingCount > 0) {
+              cultivationReports.set(blueprintId, { revision, bareCoords, report: { ...site, ...summary, detectedAt: clock() } });
+            } else {
+              cultivationReports.delete(blueprintId);
+            }
+          }
           if (!apronEligible || (!combinedRead && paddedFootprint * 10 > maxPatrolRegionCells)) continue;
           const terrain = combinedRead ? observations : await readObservedRegion({
             ...apronBounds,
@@ -1271,11 +1344,10 @@ export async function createCognitionLayer(
           const inSpace = activeBlueprints.filter((other) => other.status !== "abandoned" &&
             (liveSpaceId === undefined || other.spaceId === undefined || other.spaceId === liveSpaceId));
           const summary = summarizeFacilityApronTerrain(record, inSpace, terrain, integrityOptions);
-          const { blueprintId, title, bounds, revision } = record;
-          const spaceId = record.spaceId ?? liveSpaceId;
-          updateApronReport({ blueprintId, title, bounds, ...(spaceId === undefined ? {} : { spaceId }) }, summary, revision);
+          updateApronReport(site, summary, revision);
           continue;
         }
+        cultivationReports.delete(blueprintId);
         const current = await blueprintStore.get(record.blueprintId);
         if (current?.status !== "completed" || current.revision !== record.revision || signal?.aborted) continue;
         if (blueprintStore.saveProgress !== undefined) {
@@ -1287,7 +1359,6 @@ export async function createCognitionLayer(
         onBlueprintChanged(records);
         if (!records.some((entry) => entry.blueprintId === record.blueprintId &&
           entry.status === "in_progress" && entry.progress?.updatedAt === progress.updatedAt)) continue;
-        const { blueprintId, title, bounds, revision } = record;
         const { baselineSolidCount, breachedSolidCount, integrityRatio, breachedCells, missingByMaterial } = audit;
         integrityAlerts.set(blueprintId, {
           revision, breachedCells,
@@ -1374,6 +1445,7 @@ export async function createCognitionLayer(
     readActiveBlueprints: () => activeBlueprints,
     readBlueprintIntegrityAlerts,
     readFacilityApronReports,
+    readBlueprintCultivationReports,
     patrolCompletedBlueprints,
     readBlueprintDesignJobs: () => activeDesignJobs,
     disposeBlueprintDesigner: () => designSubagent?.dispose() ?? Promise.resolve(),
@@ -2260,6 +2332,7 @@ async function deriveLiveEnvironmentState(
   clock: () => number,
   integrityAlerts: readonly BlueprintIntegrityAlert[],
   apronReports: readonly FacilityApronReport[],
+  cultivationReports: readonly BlueprintCultivationReport[],
   signal?: AbortSignal,
   maxObjectPages = MAX_LIVE_OBJECT_WORLD_PAGES,
   objectSnapshot?: CognitionObjectSnapshot,
@@ -2311,7 +2384,9 @@ async function deriveLiveEnvironmentState(
       else componentsTruncated = true;
     }
   }
-  if (byObject.size === 0 && integrityAlerts.length === 0 && apronReports.length === 0) {
+  const cultivationMaintenance = cultivationReports.filter(({ bareCount, minorMissingCount }) =>
+    bareCount > 0 || minorMissingCount > 0);
+  if (byObject.size === 0 && integrityAlerts.length === 0 && apronReports.length === 0 && cultivationMaintenance.length === 0) {
     return { state: undefined, retrievedRefs: [], truncated: result.truncated, componentsTruncated: false };
   }
   const asOf = clock();
@@ -2353,13 +2428,12 @@ async function deriveLiveEnvironmentState(
   componentsTruncated ||= observations.length < integrityAlerts.length;
   const components: FacilityComponent[] = [];
   const improvements: ImprovementCandidate[] = [];
-  let bytes = serializedBytes(conditions);
-  for (const report of apronReports.slice(0, 4)) {
+  const apronCandidates = apronReports.slice(0, 4).map((report): ImprovementCandidate => {
     const patch = report.priorityPatch;
     const bounds = patch === undefined ? "" :
       `; nearest patch siteBounds=(${patch.bounds.min.x},${patch.bounds.min.y},${patch.bounds.min.z})` +
       `..(${patch.bounds.max.x},${patch.bounds.max.y},${patch.bounds.max.z}), rim y=${patch.rimY}`;
-    const candidate: ImprovementCandidate = {
+    return {
       id: `apron:${report.blueprintId}`,
       kind: "layout",
       description: `${report.blueprintId} ${JSON.stringify(report.title)} perimeter terrain: ` +
@@ -2369,12 +2443,24 @@ async function deriveLiveEnvironmentState(
       evidence: [],
       status: "suggested",
     };
+  });
+  const cultivationCandidates = cultivationMaintenance.slice(0, 4).map((report): ImprovementCandidate => ({
+    id: `cultivation:${report.blueprintId}`,
+    kind: "maintenance",
+    description: `${report.blueprintId} ${JSON.stringify(report.title)} plot state: ` +
+      `${report.bareCount} bare substrate cells, ${report.minorMissingCount} minor missing solid cells.`,
+    references: [],
+    evidence: [],
+    status: "suggested",
+  }));
+  let bytes = serializedBytes(conditions);
+  for (const candidate of [...apronCandidates, ...cultivationCandidates]) {
     const size = serializedBytes(candidate) + 1;
     if (bytes + size > MAX_FACILITY_COMPONENT_BYTES) break;
     bytes += size;
     improvements.push(candidate);
   }
-  componentsTruncated ||= improvements.length < apronReports.length;
+  componentsTruncated ||= improvements.length < apronReports.length + cultivationMaintenance.length;
   for (const component of byObject.values()) {
     const size = serializedBytes(component) + 1;
     if (bytes + size > MAX_FACILITY_COMPONENT_BYTES) {
