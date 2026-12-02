@@ -5124,6 +5124,61 @@ describe("createSessionRuntime", () => {
         maxFields: 2,
         expected: "a:str, b:str, ...",
       },
+      {
+        label: "promotes optional field paired with boolean sibling via ', or <flag>=true' description",
+        schema: {
+          type: "object",
+          fields: {
+            target: {
+              type: "object",
+              fields: {
+                kind: { type: "string" },
+                a: { type: "string" },
+                b: { type: "string" },
+                c: { type: "string" },
+                d: { type: "string" },
+              },
+            },
+            item: { type: "string", description: "selection value, or emptyHand=true" },
+            emptyHand: { type: "boolean" },
+            slot: { type: "number", integer: true, minimum: 0, maximum: 45 },
+          },
+          optional: ["item", "emptyHand", "slot"],
+        },
+        expected: "target:obj, item:str|emptyHand=true, slot?:int[0..45]",
+      },
+      {
+        label: "does not pair optional field when description only states mutual exclusion or default",
+        schema: {
+          type: "object",
+          fields: {
+            limit: {
+              type: "number",
+              integer: true,
+              description: "default 8; mutually exclusive with unbounded=true",
+            },
+            unbounded: { type: "boolean" },
+          },
+          optional: ["limit", "unbounded"],
+        },
+        expected: "limit?:int, unbounded?:bool",
+      },
+      {
+        label: "does not pair when referenced sibling is non-boolean, required, self, or missing",
+        schema: {
+          type: "object",
+          fields: {
+            reqFlag: { type: "boolean" },
+            a: { type: "string", description: "value, or mode=true" },
+            mode: { type: "string" },
+            b: { type: "string", description: "value, or reqFlag=true" },
+            c: { type: "string", description: "value, or missingFlag=true" },
+            selfBool: { type: "boolean", description: "value, or selfBool=true" },
+          },
+          optional: ["a", "mode", "b", "c", "selfBool"],
+        },
+        expected: "reqFlag:bool, a?:str, mode?:str, b?:str, c?:str, selfBool?:bool",
+      },
     ];
     for (const entry of paramCases) {
       assert.equal(
