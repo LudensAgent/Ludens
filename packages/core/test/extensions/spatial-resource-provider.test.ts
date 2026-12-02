@@ -3,7 +3,7 @@ import test from "node:test";
 
 import {
   SPATIAL_DEFAULT_LIMITS, createSpatialCognitionProvider, createSpatialFactsBridge,
-  type SpatialAnchorFact, type SpatialAnchorSearchQuery, type SpatialElementFact,
+  type SpatialAnchorFact, type SpatialAnchorSearchQuery, type SpatialBounds3, type SpatialElementFact,
 } from "@ludens/cognitive-resources/spatial";
 import { createResourceService } from "@ludens/core/extensions/resources.ts";
 import { createSectionedVoxelSpatialFactsPort } from "@ludens/core/extensions/spatial-facts-bridge.ts";
@@ -14,6 +14,237 @@ import {
 import { createFakeVoxelProvider } from "../../../cognitive-resources/test/spatial-fake-voxel.ts";
 import { TEST_ACCESS } from "./helpers.ts";
 import { resourceView } from "./resource-helpers.ts";
+
+function voxelCell(coordinates: readonly number[], state: SpatialElementFact["state"]): SpatialElementFact {
+  return { partitionId: "p0", coordinates, state };
+}
+
+function standableColumn([x, y, z]: readonly [number, number, number]) {
+  return [
+    voxelCell([x, y - 1, z], "occupied"),
+    voxelCell([x, y, z], "empty"),
+    voxelCell([x, y + 1, z], "empty"),
+  ];
+}
+
+function observedVoxelWindow(
+  { min, max }: Pick<SpatialBounds3, "min" | "max">,
+  feet: ReadonlyArray<readonly [number, number, number]>,
+) {
+  const cells = new Map<string, SpatialElementFact>();
+  for (let x = min[0]; x <= max[0]; x += 1) {
+    for (let y = min[1]; y <= max[1]; y += 1) {
+      for (let z = min[2]; z <= max[2]; z += 1) {
+        cells.set(`${x},${y},${z}`, voxelCell([x, y, z], "occupied"));
+      }
+    }
+  }
+  for (const cell of feet.flatMap(standableColumn)) cells.set(cell.coordinates.join(","), cell);
+  return cells;
+}
+
+async function voxelSummary(
+  elements: readonly SpatialElementFact[],
+  bounds: Pick<SpatialBounds3, "min" | "max">,
+  visitedCells?: ReadonlyArray<readonly number[]>,
+  liveVisitedCells?: ReadonlyArray<readonly number[]>,
+) {
+  const providerId = "spatial:survey";
+  const frameRef = resourceRef(providerId, "spatial-frame", "frame-1", "f1");
+  const voxel = createFakeVoxelProvider({ providerId, frameRef });
+  const scope = makeScope({ providerId, spaceId: voxel.spaceId, representation: "voxel-3d", frameRef });
+  const facts = createSpatialFactsBridge({
+    binding: makeBinding({ providerId }),
+    port: {
+      ...voxel,
+      async readWindow(request, context) {
+        const result = await voxel.readWindow(request, context);
+        return { ...result, snapshot: { ...result.snapshot, elements } };
+      },
+    },
+  });
+  const context = { provider: createSpatialCognitionProvider({ facts }), facts, scope, visitedCells };
+  const spatial = createSpatialResourceProvider({
+    ...context,
+    resourceScope: { type: "world", worldId: scope.worldId },
+    target: { kind: "metric-window", bounds: { kind: "bounds-3d", frameRef, ...bounds } },
+    limits: SPATIAL_DEFAULT_LIMITS,
+    resolveContext: liveVisitedCells === undefined ? undefined : () => ({ ...context, visitedCells: liveVisitedCells }),
+  });
+  const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([spatial]) });
+  const result = await service.query({ source: "spatial", query: "overview" }, service.createCallContext());
+  assert.ok(result.entries[0]);
+  return result.entries[0].content.split("\n");
+}
+
+test("walkable frontiers require observed support and clearance beside an in-window unknown step", async (t) => {
+  const bounds = { min: [-2, -1, -2], max: [2, 2, 2] } as const;
+  for (const { label, feet, missing = [], unknown = [], blocked = [], visitedCells, expected } of [
+    {
+      label: "potential step down from the horizontal center", feet: [[0, 0, 0]], missing: ["1,-1,0"],
+      expected: "E(1 cell, y=0, near (0,0,0))",
+    },
+    {
+      label: "explicitly unknown level neighbor", feet: [[0, 0, 0]], unknown: ["0,0,-1"],
+      expected: "N(1 cell, y=0, near (0,0,0))",
+    },
+    {
+      label: "supplied empty trail labels the frontier unvisited",
+      feet: [[0, 0, 0]], missing: ["1,0,0"], visitedCells: [],
+      expected: "E(1 cell, y=0, near (0,0,0)[unvisited])",
+    },
+    {
+      label: "ranked bearings, elevation span, and visits within two horizontal cells",
+      feet: [[1, 0, 0], [2, 1, 0], [0, 0, -1]], missing: ["1,1,1", "2,2,1", "0,-1,-2"],
+      visitedCells: [[3.25, 0.8, 0.25], [0, 1, -1]],
+      expected: "E(2 cells, y=0..1, near (1,0,0)[visited]); N(1 cell, y=0, near (0,0,-1)[unvisited])",
+    },
+    {
+      label: "eight bearings capped to six by distance and bearing",
+      feet: [[1, 0, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, -1], [-1, 0, -1], [1, 0, 1], [-1, 0, 1]],
+      missing: ["2,1,0", "0,1,-2", "0,1,2", "-2,1,0", "1,1,-2", "-1,1,-2", "1,1,2", "-1,1,2"],
+      expected: [
+        "E(1 cell, y=0, near (1,0,0))", "N(1 cell, y=0, near (0,0,-1))",
+        "S(1 cell, y=0, near (0,0,1))", "W(1 cell, y=0, near (-1,0,0))",
+        "NE(1 cell, y=0, near (1,0,-1))", "NW(1 cell, y=0, near (-1,0,-1))",
+      ].join("; "),
+    },
+    { label: "unknown floor", feet: [[0, 0, 0]], missing: ["0,-1,0", "1,0,0"] },
+    { label: "blocked headroom", feet: [[0, 0, 0]], blocked: ["0,1,0"], missing: ["1,0,0"] },
+    { label: "diagonal gap only", feet: [[0, 0, 0]], missing: ["1,0,1"] },
+    { label: "window edge alone", feet: [[2, 0, 0]] },
+    { label: "clearance extends above window", feet: [[2, 2, 0]], missing: ["1,2,0"] },
+  ] satisfies ReadonlyArray<{
+    label: string;
+    feet: ReadonlyArray<readonly [number, number, number]>;
+    missing?: readonly string[];
+    unknown?: readonly string[];
+    blocked?: readonly string[];
+    visitedCells?: ReadonlyArray<readonly number[]>;
+    expected?: string;
+  }>) {
+    await t.test(label, async () => {
+      const cells = observedVoxelWindow(bounds, feet);
+      const elements = [...cells].flatMap(([key, cell]) => {
+        if (missing.includes(key)) return [];
+        if (unknown.includes(key)) return [{ ...cell, state: "unknown" as const }];
+        if (blocked.includes(key)) return [{ ...cell, state: "occupied" as const }];
+        return [cell];
+      });
+      const lines = await voxelSummary(elements, bounds, visitedCells);
+      assert.equal(
+        lines.find(line => line.startsWith("walkable frontiers ")),
+        expected === undefined ? undefined : `walkable frontiers (standable adjacent to unknown): ${expected}`,
+      );
+    });
+  }
+});
+
+test("walkable passages describe connected steps, junctions, narrow spans, and observed tips", async (t) => {
+  const bounds = { min: [-4, -2, -4], max: [4, 3, 4] } as const;
+  const branch = [
+    [0, 0, -3], [0, 0, -2], [0, 0, -1], [0, 0, 0], [0, 0, 1], [0, 0, 2],
+    [1, 1, 0], [2, 2, 0], [3, 2, 0],
+  ] as const;
+  const passage = "- 9 cells, y=0..2 x=0..3 z=-3..2 | steps y=0..2 | junctions=(0,0,0)"
+    + " | narrow spans=8 cells (1-wide) | dead-ends=(0,0,2), (3,2,0)";
+  for (const { label, feet, missing, visitedCells, liveVisitedCells, expected } of [
+    {
+      label: "stair branch and two observed dead-ends beside an unresolved tip",
+      feet: branch, missing: "1,-1,-3", expected: [passage],
+    },
+    {
+      label: "live fractional trail matches standable cells within one voxel per axis",
+      feet: branch, missing: "1,-1,-3", visitedCells: [[0, 0, -3]],
+      liveVisitedCells: [[0.3, 0.8, 2.2], [2.2, 2.6, 0.9], [2.3, 2.8, 0.1], [Infinity, 0, 0], [0, -3]],
+      expected: [`${passage} | visited=5/9 cells | armsFromCenter: N=unvisited, E=visited, S=visited`],
+    },
+    {
+      label: "wide surface reports the two nearest junctions",
+      feet: [-1, 0, 1].flatMap(x => [-1, 0, 1].map(z => [x, 0, z] as const)),
+      expected: ["- 9 cells, y=0 x=-1..1 z=-1..1 | junctions=(0,0,0), (-1,0,0)"],
+    },
+    {
+      label: "clipped tips remain unresolved",
+      feet: [...branch, [4, 2, 0]], missing: "1,-1,-3",
+      expected: [
+        "- 10 cells, y=0..2 x=0..4 z=-3..2 | steps y=0..2 | junctions=(0,0,0)"
+          + " | narrow spans=9 cells (1-wide) | dead-ends=(0,0,2)",
+      ],
+    },
+    {
+      label: "near-center cap and separation across diagonal and tall steps",
+      feet: [[0, 0, 0], [1, 2, 0], [1, 0, 1], [-1, 0, 1], [3, 0, 3]],
+      expected: [
+        "- 1 cell, y=0 x=0..0 z=0..0",
+        "- 1 cell, y=0 x=-1..-1 z=1..1",
+        "- 1 cell, y=0 x=1..1 z=1..1",
+        "- 1 cell, y=2 x=1..1 z=0..0",
+      ],
+    },
+    { label: "fewer than four standable cells", feet: [[0, 0, 0], [1, 0, 0], [2, 0, 0]], expected: [] },
+  ] satisfies ReadonlyArray<{
+    label: string;
+    feet: ReadonlyArray<readonly [number, number, number]>;
+    missing?: string;
+    visitedCells?: ReadonlyArray<readonly number[]>;
+    liveVisitedCells?: ReadonlyArray<readonly number[]>;
+    expected: readonly string[];
+  }>) {
+    await t.test(label, async () => {
+      const cells = observedVoxelWindow(bounds, feet);
+      if (missing !== undefined) cells.delete(missing);
+      const lines = await voxelSummary([...cells.values()], bounds, visitedCells, liveVisitedCells);
+      const header = lines.indexOf("walkable passages:");
+      if (expected.length === 0) {
+        assert.equal(header, -1);
+      } else {
+        assert.ok(header >= 0);
+        const nextSection = lines.findIndex((line, index) => index > header && !line.startsWith("- "));
+        assert.deepEqual(lines.slice(header + 1, nextSection < 0 ? undefined : nextSection), expected);
+      }
+    });
+  }
+});
+
+test("roofed cavities separate local ceilings from distant overhead observations", async (t) => {
+  const bounds = { min: [0, 0, 0], max: [15, 12, 0] } as const;
+  for (const [label, roofLevels, expected] of [
+    ["adjacent interior and larger high-ceiling void", [8, 5, 5, 5, 9, 9, 9, 9, 9, 9], [
+      "- 4 cells x=0..3 y=0..0 z=0..0 (4x1x1, center Y offset=-6) | enclosure=enclosed",
+      "- 6 cells x=4..9 y=0..0 z=0..0 (6x1x1, center Y offset=-6) | enclosure=high-ceiling",
+    ]],
+    ["high-ceiling only beside open sky", [9, 9, 9, 9, 0, 0], [
+      "- 4 cells x=0..3 y=0..0 z=0..0 (4x1x1, center Y offset=-6) | enclosure=high-ceiling",
+    ]],
+    ["local ceilings only", [8, 8, 8, 8], [
+      "- 4 cells x=0..3 y=0..0 z=0..0 (4x1x1, center Y offset=-6)",
+    ]],
+    ["near-center corridor precedes larger enclosed and high-ceiling cavities", [
+      8, 8, 8, 8, 8, 0, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9,
+    ], [
+      "- 4 cells x=6..9 y=0..0 z=0..0 (4x1x1, center Y offset=-6) | enclosure=enclosed",
+      "- 5 cells x=0..4 y=0..0 z=0..0 (5x1x1, center Y offset=-6) | enclosure=enclosed",
+      "- 6 cells x=10..15 y=0..0 z=0..0 (6x1x1, center Y offset=-6) | enclosure=high-ceiling",
+    ]],
+  ] as const) {
+    await t.test(label, async () => {
+      const elements = roofLevels.flatMap((roof, x) => [
+        voxelCell([x, 0, 0], "empty"),
+        ...(roof === 0 ? [] : [voxelCell([x, roof, 0], "occupied"), voxelCell([x, 12, 0], "occupied")]),
+      ]);
+      const lines = await voxelSummary(elements, bounds);
+      const header = lines.indexOf("observed roofed cavities:");
+      assert.ok(header >= 0);
+      const nextSection = lines.findIndex((line, index) => index > header && !line.startsWith("- "));
+      assert.deepEqual(
+        lines.slice(header + 1, nextSection < 0 ? undefined : nextSection)
+          .map(line => line.replace(/ \| frontiers=.*$/, "")),
+        expected,
+      );
+    });
+  }
+});
 
 test("spatial queries show location precision and how many units were observed", async () => {
   const providerId = "spatial:survey";
@@ -55,15 +286,15 @@ test("spatial queries show location precision and how many units were observed",
   const lines = result.entries[0]?.content.split("\n") ?? [];
 
   assert.deepEqual(lines.filter(line => line.startsWith("- [place] survey ")), [
-    "- [place] survey datum @(0,3,4) 5m[1 observed][self-placed][stale]",
-    "- [place] survey area ~near(0,3,4)±6m 5m[1 observed] (approximate ±6m area, only 1 isolated unit observed so far, not exact coordinate)",
-    "- [place] survey region ~near(0,3,4)±16m 5m[248 observed] (Estimated from a distance.)",
-    "- [place] survey zone ~near(0,3,4)±4m 5m[248 observed] (approximate ±4m area, ~248 observed, not exact coordinate)",
-    "- [place] survey patch ~near(0,3,4)±8m 5m (approximate ±8m area only, not exact coordinate)",
-    "- [place] survey north @(0,3,4) 5m (North reading; estimated area)",
-    "- [place] survey south @(0,3,4) 5m (South reading)",
-    "- [place] survey east @(0,3,4) 5m (East reading; separate estimate)",
-    "- [place] survey west ~near(0,3,4)±4m 5m",
+    "- [place] survey datum @(0,3,4) 5m S +3y[1 observed][self-placed][stale]",
+    "- [place] survey area ~near(0,3,4)±6m 5m S +3y[1 observed] (approximate ±6m area, only 1 isolated unit observed so far, not exact coordinate)",
+    "- [place] survey region ~near(0,3,4)±16m 5m S +3y[248 observed] (Estimated from a distance.)",
+    "- [place] survey zone ~near(0,3,4)±4m 5m S +3y[248 observed] (approximate ±4m area, ~248 observed, not exact coordinate)",
+    "- [place] survey patch ~near(0,3,4)±8m 5m S +3y (approximate ±8m area only, not exact coordinate)",
+    "- [place] survey north @(0,3,4) 5m S +3y (North reading; estimated area)",
+    "- [place] survey south @(0,3,4) 5m S +3y (South reading)",
+    "- [place] survey east @(0,3,4) 5m S +3y (East reading; separate estimate)",
+    "- [place] survey west ~near(0,3,4)±4m 5m S +3y",
   ]);
 });
 
@@ -148,19 +379,20 @@ test("spatial queries center and filter remembered anchors", async (t) => {
     "near (31, 10, -9007199254740992)",
     "surface  around  outcrop",
   ];
-  for (const [query, center, filter, coordinates, distance, mode] of [
-    ["resource_node near (75, 67, -240)", [75, 67, -240], "resource_node", [78, 67, -236], 5],
-    ["(80, 47, -195)", [80, 47, -195], undefined, [80, 53, -195], 6],
-    ["resource_node near -99 69 -48 passages", [-99, 69, -48], "resource_node passages", [-99, 69, -45], 3],
-    ["station_alpha 31 10 -195", [31, 10, -195], "station_alpha", [34, 14, -195], 5],
-    ["near 96 67 -239", [96, 67, -239], undefined, [96, 63, -239], 4],
-    ["At 96 67 -239", [96, 67, -239], undefined, [96, 63, -239], 4, "empty"],
-    ["resource_node AT 31 10 -195  passages AROUND (75, 67, -240)", [31, 10, -195], "resource_node passages", [34, 14, -195], 5],
-    ["9007199254740992 10 -195 station_at (75, 67, -240)", [75, 67, -240], "9007199254740992 10 -195 station_at", [78, 67, -236], 5],
-    ["unknown_tag near 96 67 -239", [96, 67, -239], "unknown_tag", [96, 67, -247], 8, "unmatched"],
-    ["resource_node near 96 67 -239", [2, 2], "resource_node near 96 67 -239", [5, 6], 5, "grid"],
-    ["", [2, 2, 2], undefined, [2, 2, 4], 2],
-    ...windowQueries.map((query) => [query, [2, 2, 2], query, [2, 2, 4], 2] as const),
+  for (const [query, center, filter, coordinates, distanceTag, mode] of [
+    ["resource_node near (75, 67, -240)", [75, 67, -240], "resource_node", [78, 67, -236], "5m SE"],
+    ["(80, 47, -195)", [80, 47, -195], undefined, [80, 53, -195], "6m +6y"],
+    ["resource_node near -99 69 -48 passages", [-99, 69, -48], "resource_node passages", [-99, 69, -45], "3m S"],
+    ["station_alpha 31 10 -195", [31, 10, -195], "station_alpha", [34, 14, -195], "5m E +4y"],
+    ["near 96 67 -239", [96, 67, -239], undefined, [96, 63, -239], "4m -4y"],
+    ["At 96 67 -239", [96, 67, -239], undefined, [96, 63, -239], undefined, "empty"],
+    ["resource_node AT 31 10 -195  passages AROUND (75, 67, -240)", [31, 10, -195], "resource_node passages", [34, 14, -195], "5m E +4y"],
+    ["9007199254740992 10 -195 station_at (75, 67, -240)", [75, 67, -240], "9007199254740992 10 -195 station_at", [78, 67, -236], "5m SE"],
+    ["unknown_tag near 96 67 -239", [96, 67, -239], "unknown_tag", [96, 67, -247], "8m N", "unmatched"],
+    ["resource_node near 96 67 -239", [2, 2], "resource_node near 96 67 -239", [5, 6], "5m", "grid"],
+    ["resource_node near (2,2,2)", [2, 2, 2], "resource_node", [2.25, 4.6, 2.25], "3m +3y"],
+    ["", [2, 2, 2], undefined, [2, 2, 4], "2m S"],
+    ...windowQueries.map((query) => [query, [2, 2, 2], query, [2, 2, 4], "2m S"] as const),
   ] as const) {
     await t.test(query || "empty query", async () => {
       const isGrid = mode === "grid";
@@ -204,7 +436,10 @@ test("spatial queries center and filter remembered anchors", async (t) => {
       const unmatched = mode === "unmatched" ? 'no anchors matched "unknown_tag"; other ' : "";
       assert.equal(header, mode === "empty" ? undefined : `${unmatched}remembered anchors (cross-distance, observed only, 1):`);
       if (mode !== "empty") {
-        assert.ok(lines.includes(`- [place] resource_node @(${coordinates.join(",")}) ${distance}m`));
+        assert.equal(
+          lines.find(line => line.startsWith("- [place] resource_node ")),
+          `- [place] resource_node @(${coordinates.join(",")}) ${distanceTag}`,
+        );
       }
     });
   }
@@ -218,6 +453,7 @@ test("spatial query budgets prioritize matched anchors over local detail", async
   const elements = [-8, -4, 0, 4, 8].flatMap(x =>
     Array.from({ length: 4 }, (_, z): SpatialElementFact[] => [
       { partitionId: "p0", coordinates: [x, 0, z], state: "empty" },
+      { partitionId: "p0", coordinates: [x, 1, z], state: "empty" },
       { partitionId: "p0", coordinates: [x, 2, z], state: "occupied", material: "survey_roof" },
       { partitionId: "p0", coordinates: [x, -1, z], state: "occupied", material: "survey_floor" },
       { partitionId: "p0", coordinates: [x + 1, 0, z], state: "occupied", material: "survey_wall" },
@@ -243,7 +479,12 @@ test("spatial query budgets prioritize matched anchors over local detail", async
     },
   });
   const provider = createSpatialCognitionProvider({ facts });
-  for (const [label, maxContentChars] of [["full detail", 5_500], ["tight budget", 1_000]] as const) {
+  for (const [label, maxContentChars, frontierLines] of [
+    ["full detail", 5_500, 2],
+    ["tight budget", 1_000, 2],
+    ["nearest frontier groups only", 850, 2],
+    ["anchors fit without frontiers", 700, 0],
+  ] as const) {
     await t.test(label, async () => {
       const spatial = createSpatialResourceProvider({
         provider, facts, scope, resourceScope: { type: "world", worldId: scope.worldId },
@@ -254,16 +495,24 @@ test("spatial query budgets prioritize matched anchors over local detail", async
       const result = await service.query({ source: "spatial", query: "survey" }, service.createCallContext());
       const content = result.entries[0]?.content ?? "";
       assert.ok(content.length <= maxContentChars);
+      const frontiers = content.split("\n").filter(line => /^(?:open|walkable) frontiers /.test(line));
+      assert.equal(frontiers.length, frontierLines, content);
+      if (label === "nearest frontier groups only") {
+        assert.deepEqual(frontiers.map(line => line.split("; ").length), [1, 1]);
+      }
       if (label === "full detail") {
+        assert.equal(content.split("\n").filter(line => line.includes("(1-wide)")).length, 4);
+        assert.match(content, /\nwalkable passages:/);
         assert.match(content, /observed roofed cavities:[\s\S]*matching materials:[\s\S]*remembered anchors/);
       } else {
         assert.equal(result.truncated, true);
+        assert.doesNotMatch(content, /\nwalkable passages:/);
       }
       assert.deepEqual(content.split("\n").filter(line => line.startsWith("- [place]")), [
-        "- [place] north @(0,0,4) 2m (Survey marker with a recorded reference point.)",
-        "- [place] south @(0,0,4) 2m (Survey marker with a recorded reference point.)",
-        "- [place] east @(0,0,4) 2m (Survey marker with a recorded reference point.)",
-        "- [place] west @(0,0,4) 2m (Survey marker with a recorded reference point.)",
+        "- [place] north @(0,0,4) 2m S (Survey marker with a recorded reference point.)",
+        "- [place] south @(0,0,4) 2m S (Survey marker with a recorded reference point.)",
+        "- [place] east @(0,0,4) 2m S (Survey marker with a recorded reference point.)",
+        "- [place] west @(0,0,4) 2m S (Survey marker with a recorded reference point.)",
       ]);
     });
   }
