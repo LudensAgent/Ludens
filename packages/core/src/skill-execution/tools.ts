@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 
 import type {
   FixedExecutionDescription,
@@ -8,6 +9,7 @@ import type {
   TrustedResolveEnvironment,
 } from "@ludens/capabilities/resolution";
 import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillValueExpression } from "@ludens/capabilities/ir/types";
 import {
   createExecutionMaterial,
   deriveMaterialRef,
@@ -18,14 +20,16 @@ import { ExecutionError } from "@ludens/core/execution/errors.ts";
 import { isRecord } from "@ludens/core/protocol/guards.ts";
 import { deriveIdempotencyKey } from "@ludens/core/execution/journal.ts";
 import { createLongRunningToolHandler } from "@ludens/core/execution/tool-handler.ts";
-import type {
-  ExecutionRuntime,
-  ExecutionSnapshot,
-  ExecutionStartRequest,
+import {
+  isExecutionTerminalStatus,
+  type ExecutionAccessContext,
+  type ExecutionSnapshot,
+  type ExecutionStartRequest,
 } from "@ludens/core/execution/types.ts";
 import type {
   RegisteredTool,
   ToolArgumentValidator,
+  ToolHandler,
   ToolHandlerResult,
 } from "@ludens/core/tools/types.ts";
 import {
@@ -115,11 +119,23 @@ function resolutionDiagnosticDetail(
   return { suffix: ` at ${first.path}: ${first.message}` };
 }
 
+type AdapterInputTarget = {
+  readonly ref: SkillRef;
+  readonly inputs: Readonly<Record<string, unknown>>;
+};
+
+function usesComputedInput(expression: SkillValueExpression): boolean {
+  if (expression.type === "ref") return true;
+  if (expression.type === "array") return expression.items.some(usesComputedInput);
+  return expression.type === "object" &&
+    Object.values(expression.fields).some(usesComputedInput);
+}
+
 /**
- * Read-only Adapter input check before any execution id or material exists.
- * Only a base root can be validated here; a derived root's child inputs are
- * computed during interpretation. A rejection is a synchronous input error
- * and does not reserve an execution.
+ * Read-only Adapter input check before persistence and admission.
+ * Derived child inputs are computed during interpretation. An explicit
+ * replacement sequence can also preflight unconditional Base calls whose
+ * inputs are already known.
  */
 async function validateAdapterInputs(
   adapter: SkillAdapterPort,
@@ -127,71 +143,65 @@ async function validateAdapterInputs(
   signal?: AbortSignal,
   inputSignature?: string,
   handles?: SkillExecutionToolOptions["handles"],
+  stepInputs?: readonly AdapterInputTarget[],
 ): Promise<void> {
   if (adapter.validateInputs === undefined) {
     return;
   }
-  const root = description.root;
-  const rootNode = description.nodes.find(
-    (node) =>
-      node.ref.namespace === root.namespace &&
-      node.ref.skillId === root.skillId &&
-      node.ref.version === root.version &&
-      node.ref.contentHash === root.contentHash,
-  );
-  if (rootNode === undefined) {
+  const targets = stepInputs ?? [{
+    ref: description.root,
+    inputs: isRecord(description.inputs) ? description.inputs : undefined,
+  }];
+  for (const { ref, inputs } of targets) {
+    const node = description.nodes.find(
+      (node) =>
+        node.ref.namespace === ref.namespace &&
+        node.ref.skillId === ref.skillId &&
+        node.ref.version === ref.version &&
+        node.ref.contentHash === ref.contentHash,
+    );
+    if (node === undefined) {
+      throw new ExecutionError(
+        "invalid_input",
+        stepInputs === undefined
+          ? "the fixed execution closure does not contain its root Skill"
+          : `the fixed execution closure does not contain step Skill ${formatSkillLabel(ref)}`,
+      );
+    }
+    if (node.kind !== "base" || inputs === undefined) continue;
+    const { base } = node;
+    const result = await adapter.validateInputs({
+      implementation: {
+        registrationId: base.registrationId,
+        providerRegistrationRevision: base.providerRegistrationRevision,
+        bindingKey: base.implementation.bindingKey,
+        implementationId: base.implementation.implementationId,
+        implementationVersion: base.implementation.implementationVersion,
+      },
+      inputs,
+      ...(signal === undefined ? {} : { signal }),
+    });
+    if (result.valid) continue;
+    const first = result.issues[0];
+    const skillLabel = formatSkillLabel(ref);
+    if (inputSignature) {
+      handles?.projectSkillRef?.(ref, inputSignature, { markUsed: true });
+    }
+    const sigHint = inputSignature ? `; expected inputContract: ${inputSignature}` : "";
     throw new ExecutionError(
       "invalid_input",
-      "the fixed execution closure does not contain its root Skill",
+      first === undefined
+        ? `the Adapter rejected the Skill inputs for ${skillLabel}${sigHint}`
+        : `the Adapter rejected inputs for ${skillLabel} at ${first.path}: ${first.message}${sigHint}`,
+      {
+        details: {
+          issues: result.issues.slice(0, 8),
+          skill: skillLabel,
+          ...(inputSignature ? { inputSignature } : {}),
+        },
+      },
     );
   }
-  if (rootNode.kind !== "base") {
-    return;
-  }
-  const inputs = description.inputs;
-  if (!isRecord(inputs)) {
-    return;
-  }
-  const result = await adapter.validateInputs({
-    implementation: {
-      registrationId: rootNode.base.registrationId,
-      providerRegistrationRevision:
-        rootNode.base.providerRegistrationRevision,
-      bindingKey: rootNode.base.implementation.bindingKey,
-      implementationId: rootNode.base.implementation.implementationId,
-      implementationVersion:
-        rootNode.base.implementation.implementationVersion,
-    },
-    inputs,
-    ...(signal === undefined ? {} : { signal }),
-  });
-  if (result.valid) {
-    return;
-  }
-  const first = result.issues[0];
-  const skillLabel = formatSkillLabel(root);
-  if (inputSignature) {
-    handles?.projectSkillRef?.(root, inputSignature, { markUsed: true });
-  }
-  const sigHint =
-    typeof inputSignature === "string" && inputSignature.length > 0
-      ? `; expected inputContract: ${inputSignature}`
-      : "";
-  throw new ExecutionError(
-    "invalid_input",
-    first === undefined
-      ? `the Adapter rejected the Skill inputs for ${skillLabel}${sigHint}`
-      : `the Adapter rejected inputs for ${skillLabel} at ${first.path}: ${first.message}${sigHint}`,
-    {
-      details: {
-        issues: result.issues.slice(0, 8),
-        skill: skillLabel,
-        ...(typeof inputSignature === "string" && inputSignature.length > 0
-          ? { inputSignature }
-          : {}),
-      },
-    },
-  );
 }
 
 function resolutionError(
@@ -349,6 +359,44 @@ function sequencePlanId(args: SkillSequenceArguments): string {
   return `seq-${digest.slice(0, 32)}`;
 }
 
+type ReplacedExecution = Pick<ExecutionSnapshot, "executionId" | "status"> |
+  { readonly executionId: string; readonly status: "stopped" };
+
+type PrepareExecution = (
+  request: ExecutionStartRequest,
+  recordReplacement: (execution: ReplacedExecution) => void,
+  signal?: AbortSignal,
+) => Promise<{ request: ExecutionStartRequest; idempotencyKey: string }>;
+
+async function waitForStop<T>(
+  read: (signal: AbortSignal) => T | undefined | Promise<T | undefined>,
+  settleWaitMs: number,
+  signal?: AbortSignal,
+): Promise<T | undefined> {
+  if (settleWaitMs <= 0 || signal?.aborted) return undefined;
+  const controller = new AbortController();
+  const waitSignal = signal === undefined
+    ? controller.signal
+    : AbortSignal.any([signal, controller.signal]);
+  const poll = async () => {
+    while (!waitSignal.aborted) {
+      const stopped = await read(waitSignal);
+      if (stopped !== undefined) return stopped;
+      await delay(50, undefined, { signal: waitSignal });
+    }
+  };
+  try {
+    return await Promise.race([
+      delay(settleWaitMs, undefined, { signal: waitSignal }),
+      poll(),
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    controller.abort();
+  }
+}
+
 /**
  * Create the small stable Skill bridge tool set. The execute tool resolves the
  * exact Skill, persists L4 material, then hands off to P6; status/cancel use
@@ -360,6 +408,51 @@ export function createSkillExecutionTools(
 ): RegisteredTool[] {
   const clock = options.clock ?? (() => Date.now());
   const actor = options.actor ?? "agent";
+  const cancelSettleWaitMs =
+    options.cancelSettleWaitMs !== undefined &&
+    Number.isFinite(options.cancelSettleWaitMs) &&
+    options.cancelSettleWaitMs > 0
+      ? Math.min(2_000, Math.floor(options.cancelSettleWaitMs))
+      : 0;
+  const replaceSettleWaitMs = cancelSettleWaitMs || 1_500;
+  // A continuation tracker can clear as soon as cancellation is requested.
+  // Keep the ID available to both start tools until L4 confirms it stopped.
+  const pendingContinuationStops = new Map<string, {
+    readonly executionId: string;
+    readonly skillLabel: string;
+  }>();
+  const readContinuationStop = async (executionId: string) => {
+    if (options.getActiveContinuation?.()?.executionId === executionId) {
+      return undefined;
+    }
+    if (options.runtime.getStatus === undefined) {
+      return { executionId, status: "stopped" as const };
+    }
+    const snapshot = await options.runtime.getStatus(executionId);
+    return snapshot && isExecutionTerminalStatus(snapshot.status)
+      ? snapshot
+      : undefined;
+  };
+  const replaceActiveProperty = {
+    type: "boolean",
+    description:
+      "When true, cancel any currently running mutating execution (waiting briefly for confirmed stop) before starting this action in the same turn.",
+  };
+  const cancelAndWait = async (
+    executionId: string,
+    request: { requestId: string; reason: string },
+    access: ExecutionAccessContext,
+    settleWaitMs: number,
+    signal?: AbortSignal,
+  ) => {
+    const outcome = await options.execution.cancel(executionId, request, access, signal);
+    if (outcome.kind !== "requested") return outcome;
+    const snapshot = await waitForStop(async (waitSignal) => {
+      const snap = await options.execution.getStatus(executionId, access, waitSignal);
+      return isExecutionTerminalStatus(snap.status) ? snap : undefined;
+    }, settleWaitMs, signal);
+    return snapshot === undefined ? outcome : { kind: "confirmed" as const, snapshot };
+  };
   // When focusRef is unadvertised, the argument readers enforce the allowed
   // keys so the dispatcher's schema check can pass the annotation through.
   const advertiseFocusRef = options.includeFocusRefArgument === true;
@@ -398,14 +491,17 @@ export function createSkillExecutionTools(
   };
 
   const prepareMaterial = async (
-    request: Parameters<ExecutionRuntime["start"]>[0],
+    request: ExecutionStartRequest,
     ref: SkillRef,
     describe: (
       env: TrustedResolveEnvironment,
     ) => Promise<{
       readonly description: FixedExecutionDescription;
       readonly inputSignature?: string;
+      readonly stepInputs?: readonly AdapterInputTarget[];
     }>,
+    replaceActive: boolean | undefined,
+    recordReplacement: (execution: ReplacedExecution) => void,
     signal?: AbortSignal,
   ): Promise<string> => {
     const env = await options.environmentFor({
@@ -415,13 +511,24 @@ export function createSkillExecutionTools(
       toolCallId: request.toolCallId,
       ref,
     });
-    const { description, inputSignature } = await describe(env);
-    if (!isReadOnlyClosure(description, env)) {
-      const inFlight = options.getActiveContinuation?.() ?? null;
-      if (inFlight !== null) {
+    const { description, inputSignature, stepInputs } = await describe(env);
+    const mutating = !isReadOnlyClosure(description, env);
+    if (mutating && !replaceActive) {
+      let inFlight = options.getActiveContinuation?.() ?? undefined;
+      const pending = pendingContinuationStops.get(request.sessionId);
+      if (inFlight === undefined && pending !== undefined) {
+        const stopped = await readContinuationStop(pending.executionId)
+          .catch(() => undefined);
+        if (stopped === undefined) {
+          inFlight = pending;
+        } else {
+          pendingContinuationStops.delete(request.sessionId);
+        }
+      }
+      if (inFlight !== undefined) {
         throw new ExecutionError(
           "resource_busy",
-          `your staged continuation ${inFlight.executionId} (${inFlight.skillLabel}) is already running in flight; wait for its automatic completion notification (do not poll ${SKILL_STATUS_TOOL_NAME} or schedule a wakeup merely to wait), or cancel it first with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${inFlight.executionId}" })`,
+          `your staged continuation ${inFlight.executionId} (${inFlight.skillLabel}) is already running in flight; wait for its automatic completion notification (do not poll ${SKILL_STATUS_TOOL_NAME} or schedule a wakeup merely to wait), cancel it with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${inFlight.executionId}" }), or pass replaceActive: true to cancel and replace it in one call`,
         );
       }
       const active = (await options.getActiveExecution?.()) ?? null;
@@ -433,7 +540,7 @@ export function createSkillExecutionTools(
             : `, stage the follow-up with ${options.queueNextToolName}`;
         throw new ExecutionError(
           "resource_busy",
-          `execution ${active.executionId}${label} is already running in flight; wait for its automatic completion notification (do not poll ${SKILL_STATUS_TOOL_NAME} or schedule a wakeup merely to wait)${queueHint}, or cancel it first with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${active.executionId}" })`,
+          `execution ${active.executionId}${label} is already running in flight; wait for its automatic completion notification (do not poll ${SKILL_STATUS_TOOL_NAME} or schedule a wakeup merely to wait)${queueHint}, cancel it with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${active.executionId}" }), or pass replaceActive: true to cancel and replace it in one call`,
         );
       }
     }
@@ -465,6 +572,20 @@ export function createSkillExecutionTools(
           "the idempotency key was used with different execution material",
         );
       }
+      // An unbound material may have been saved before an interrupted start.
+      // A retry can still reach the Adapter, so it must respect a busy session.
+      if (mutating && replaceActive && existing.executionId === null) {
+        const active =
+          options.getActiveContinuation?.() ??
+          pendingContinuationStops.get(request.sessionId) ??
+          (await options.getActiveExecution?.());
+        if (active != null) {
+          throw new ExecutionError(
+            "resource_busy",
+            `Cannot retry this start while execution ${active.executionId} is running.`,
+          );
+        }
+      }
       return idempotencyKey;
     }
     // A duplicate request reuses the admitted execution; only a new request
@@ -475,6 +596,7 @@ export function createSkillExecutionTools(
       signal,
       inputSignature,
       options.handles,
+      mutating && replaceActive ? stepInputs : undefined,
     );
     const material = createExecutionMaterial({
       materialRef,
@@ -493,6 +615,76 @@ export function createSkillExecutionTools(
         : { expectedEffects: options.expectedEffects }),
       clock,
     });
+    if (mutating && replaceActive) {
+      const throwIfAborted = () => {
+        if (signal?.aborted) {
+          throw new ExecutionError("cancelled", "replacement was cancelled before start");
+        }
+      };
+      throwIfAborted();
+      const tracked = options.getActiveContinuation?.();
+      const inFlight = pendingContinuationStops.get(request.sessionId) ?? tracked;
+      if (inFlight != null) {
+        if (options.cancelActiveContinuation === undefined) {
+          throw new ExecutionError(
+            "resource_busy",
+            `Staged continuation ${inFlight.executionId} is running and cancellation is unavailable.`,
+          );
+        }
+        if (tracked?.executionId === inFlight.executionId) {
+          if (options.runtime.getStatus !== undefined) {
+            pendingContinuationStops.set(request.sessionId, inFlight);
+          }
+          await options.cancelActiveContinuation(inFlight.executionId, "replaced by agent");
+        }
+        const stopped = await waitForStop(
+          () => readContinuationStop(inFlight.executionId),
+          replaceSettleWaitMs,
+          signal,
+        );
+        if (stopped === undefined) {
+          throw new ExecutionError(
+            "resource_busy",
+            `Cancellation was requested for staged continuation ${inFlight.executionId}, but its stop is not confirmed.`,
+          );
+        }
+        pendingContinuationStops.delete(request.sessionId);
+        recordReplacement(stopped);
+        const next = options.getActiveContinuation?.() ?? null;
+        if (next !== null) {
+          throw new ExecutionError(
+            "resource_busy",
+            `Staged continuation ${next.executionId} is already running.`,
+          );
+        }
+      }
+      const active = (await options.getActiveExecution?.()) ?? null;
+      throwIfAborted();
+      if (active !== null) {
+        const outcome = await cancelAndWait(
+          active.executionId,
+          { requestId: request.toolCallId, reason: "replaced by agent" },
+          { sessionId: request.sessionId, actor },
+          replaceSettleWaitMs,
+          signal,
+        );
+        if (outcome.kind !== "confirmed" && outcome.kind !== "already_terminal") {
+          throw new ExecutionError(
+            "resource_busy",
+            `Cancellation of ${active.executionId} was not confirmed.`,
+          );
+        }
+        recordReplacement(outcome.snapshot);
+      }
+      const continuation = options.getActiveContinuation?.() ?? null;
+      if (continuation !== null) {
+        throw new ExecutionError(
+          "resource_busy",
+          `Staged continuation ${continuation.executionId} is already running.`,
+        );
+      }
+      throwIfAborted();
+    }
     let created;
     try {
       created = await options.materialStore.create(material);
@@ -511,33 +703,6 @@ export function createSkillExecutionTools(
     }
     return idempotencyKey;
   };
-
-  const preparingRuntime = (
-    capability: string,
-    prepare: (
-      request: Parameters<ExecutionRuntime["start"]>[0],
-      signal?: AbortSignal,
-    ) => Promise<{
-      readonly request: Parameters<ExecutionRuntime["start"]>[0];
-      readonly idempotencyKey: string;
-    }>,
-  ): Pick<ExecutionRuntime, "start" | "getStatus"> => ({
-    async start(request, access, signal) {
-      const prepared = await prepare(request, signal);
-      return options.execution.start(
-        {
-          ...prepared.request,
-          capability,
-          idempotencyKey: prepared.idempotencyKey,
-        },
-        access,
-        signal,
-      );
-    },
-    getStatus(executionId, access, signal) {
-      return options.execution.getStatus(executionId, access, signal);
-    },
-  });
 
   const resolveSkillHandle =
     options.handles === undefined
@@ -562,18 +727,12 @@ export function createSkillExecutionTools(
     }
   };
 
-  const prepareSingle = async (
-    request: Parameters<ExecutionRuntime["start"]>[0],
-    signal?: AbortSignal,
-  ): Promise<{
-    readonly request: Parameters<ExecutionRuntime["start"]>[0];
-    readonly idempotencyKey: string;
-  }> => {
+  const prepareSingle: PrepareExecution = async (request, recordReplacement, signal) => {
     const args = readSkillStartArguments(request.arguments, resolveSkillHandle);
     observeFocusRef(request, SKILL_EXECUTE_TOOL_NAME, args.skill, args.focusRef);
     // Resolve short Session handles once at the tool boundary so P6 journal
     // records, idempotency keys, and durable recovery see canonical SkillRefs.
-    const canonicalRequest: Parameters<ExecutionRuntime["start"]>[0] = {
+    const canonicalRequest: ExecutionStartRequest = {
       ...request,
       arguments: {
         skill: args.skill,
@@ -602,29 +761,24 @@ export function createSkillExecutionTools(
             : { inputSignature: resolved.inputSignature }),
         };
       },
+      args.replaceActive,
+      recordReplacement,
       signal,
     );
     return { request: canonicalRequest, idempotencyKey };
   };
 
-  const prepareSequence = async (
-    request: Parameters<ExecutionRuntime["start"]>[0],
-    signal?: AbortSignal,
-  ): Promise<{
-    readonly request: Parameters<ExecutionRuntime["start"]>[0];
-    readonly idempotencyKey: string;
-  }> => {
+  const prepareSequence: PrepareExecution = async (request, recordReplacement, signal) => {
     const args = readSkillSequenceArguments(
       request.arguments,
       resolveSkillHandle,
     );
     const first = args.steps[0]!;
     observeFocusRef(request, SKILL_SEQUENCE_TOOL_NAME, first.skill, args.focusRef);
-    const rawSteps = request.arguments.steps as readonly Record<
-      string,
-      unknown
-    >[];
-    const canonicalRequest: Parameters<ExecutionRuntime["start"]>[0] = {
+    const rawSteps = request.arguments.steps as readonly {
+      readonly inputs: Readonly<Record<string, unknown>>;
+    }[];
+    const canonicalRequest: ExecutionStartRequest = {
       ...request,
       arguments: {
         steps: rawSteps.map((step, index) => ({
@@ -660,48 +814,81 @@ export function createSkillExecutionTools(
             handles: options.handles,
           });
         }
-        return { description: resolved.description };
+        return {
+          description: resolved.description,
+          ...(args.replaceActive === true ? {
+            stepInputs: args.steps.flatMap((step, index) =>
+              step.condition === undefined &&
+              !Object.values(step.inputs).some(usesComputedInput)
+                ? [{ ref: step.skill, inputs: rawSteps[index]!.inputs }]
+                : [],
+            ),
+          } : {}),
+        };
       },
+      args.replaceActive,
+      recordReplacement,
       signal,
     );
     return { request: canonicalRequest, idempotencyKey };
   };
 
-  const execute = createLongRunningToolHandler({
-    runtime: preparingRuntime(SKILL_EXECUTE_TOOL_NAME, prepareSingle),
-    toolName: SKILL_EXECUTE_TOOL_NAME,
-    statusToolName: SKILL_STATUS_TOOL_NAME,
-    resultToolName: SKILL_RESULT_TOOL_NAME,
-    ...(options.queueNextToolName === undefined
-      ? {}
-      : { queueNextToolName: options.queueNextToolName }),
-    ...(options.terminalWaitMs === undefined
-      ? {}
-      : { terminalWaitMs: options.terminalWaitMs }),
-    ...(options.shouldYieldWait === undefined
-      ? {}
-      : { shouldYieldWait: options.shouldYieldWait }),
-    ...(options.clock === undefined ? {} : { clock: options.clock }),
-    actor,
-  });
-
-  const executeSequence = createLongRunningToolHandler({
-    runtime: preparingRuntime(SKILL_SEQUENCE_TOOL_NAME, prepareSequence),
-    toolName: SKILL_SEQUENCE_TOOL_NAME,
-    statusToolName: SKILL_STATUS_TOOL_NAME,
-    resultToolName: SKILL_RESULT_TOOL_NAME,
-    ...(options.queueNextToolName === undefined
-      ? {}
-      : { queueNextToolName: options.queueNextToolName }),
-    ...(options.terminalWaitMs === undefined
-      ? {}
-      : { terminalWaitMs: options.terminalWaitMs }),
-    ...(options.shouldYieldWait === undefined
-      ? {}
-      : { shouldYieldWait: options.shouldYieldWait }),
-    ...(options.clock === undefined ? {} : { clock: options.clock }),
-    actor,
-  });
+  const executionHandler = (toolName: string, prepare: PrepareExecution): ToolHandler =>
+    async (args, context) => {
+      const replacements: ReplacedExecution[] = [];
+      let startAccepted = false;
+      const handler = createLongRunningToolHandler({
+        runtime: {
+          async start(request, access, signal) {
+            const prepared = await prepare(
+              request,
+              (prior) => replacements.push(prior),
+              signal,
+            );
+            const started = await options.execution.start(
+              { ...prepared.request, idempotencyKey: prepared.idempotencyKey },
+              access,
+              signal,
+            );
+            startAccepted = started.kind === "accepted";
+            return started;
+          },
+          getStatus(executionId, access, signal) {
+            return options.execution.getStatus(executionId, access, signal);
+          },
+        },
+        toolName,
+        statusToolName: SKILL_STATUS_TOOL_NAME,
+        resultToolName: SKILL_RESULT_TOOL_NAME,
+        ...(options.queueNextToolName === undefined
+          ? {}
+          : { queueNextToolName: options.queueNextToolName }),
+        ...(options.terminalWaitMs === undefined
+          ? {}
+          : { terminalWaitMs: options.terminalWaitMs }),
+        ...(options.shouldYieldWait === undefined
+          ? {}
+          : { shouldYieldWait: options.shouldYieldWait }),
+        ...(options.clock === undefined ? {} : { clock: options.clock }),
+        actor,
+      });
+      const result = await handler(args, context);
+      const prior = replacements.at(-1);
+      if (prior === undefined) return result;
+      const action = startAccepted ? "Replaced" : "Stopped";
+      const evidence = replacements.map(
+        ({ executionId, status }) => `${action} prior execution ${executionId} (${status}).`,
+      ).join(" ");
+      return {
+        ...result,
+        content: bounded(`${evidence} ${result.content}`),
+        metadata: {
+          ...result.metadata,
+          replacedExecutionId: prior.executionId,
+          replacedExecutionStatus: prior.status,
+        },
+      };
+    };
 
   let lastStatusPollTurnId: string | null = null;
   const runningPolledInTurn = new Set<string>();
@@ -810,13 +997,6 @@ export function createSkillExecutionTools(
     },
   };
 
-  const cancelSettleWaitMs =
-    options.cancelSettleWaitMs !== undefined &&
-    Number.isFinite(options.cancelSettleWaitMs) &&
-    options.cancelSettleWaitMs > 0
-      ? Math.min(2_000, Math.floor(options.cancelSettleWaitMs))
-      : 0;
-
   const cancelTool: RegisteredTool = {
     name: SKILL_CANCEL_TOOL_NAME,
     description:
@@ -863,61 +1043,28 @@ export function createSkillExecutionTools(
             };
           }
         }
-        const outcome = await options.execution.cancel(
+        const outcome = await cancelAndWait(
           executionId,
           { requestId: context.toolCallId, reason: "agent requested" },
           { sessionId: context.sessionId, actor },
+          cancelSettleWaitMs,
           context.signal,
         );
+        if (outcome.kind === "confirmed") {
+          const snap = outcome.snapshot;
+          return {
+            status: "completed",
+            content: bounded(
+              `Execution ${snap.executionId} stopped (${snap.status}). ${snap.summary}`,
+            ),
+            externalExecutionId: snap.executionId,
+            metadata: {
+              cancelState: "confirmed",
+              executionStatus: snap.status,
+            },
+          };
+        }
         if (outcome.kind === "requested") {
-          if (cancelSettleWaitMs > 0 && !context.signal.aborted) {
-            const deadline = Date.now() + cancelSettleWaitMs;
-            while (!context.signal.aborted) {
-              try {
-                const snap = await options.execution.getStatus(
-                  executionId,
-                  { sessionId: context.sessionId, actor },
-                  context.signal,
-                );
-                if (
-                  snap.status === "cancelled" ||
-                  snap.status === "completed" ||
-                  snap.status === "failed"
-                ) {
-                  return {
-                    status: "completed",
-                    content: bounded(
-                      `Execution ${snap.executionId} stopped (${snap.status}). ${snap.summary}`,
-                    ),
-                    externalExecutionId: snap.executionId,
-                    metadata: {
-                      cancelState: "confirmed",
-                      executionStatus: snap.status,
-                    },
-                  };
-                }
-              } catch {
-                break;
-              }
-              const remaining = deadline - Date.now();
-              if (remaining <= 0) {
-                break;
-              }
-              await new Promise<void>((resolve) => {
-                const onAbort = (): void => {
-                  clearTimeout(timer);
-                  resolve();
-                };
-                const timer = setTimeout(() => {
-                  context.signal.removeEventListener("abort", onAbort);
-                  resolve();
-                }, Math.min(50, remaining));
-                context.signal.addEventListener("abort", onAbort, {
-                  once: true,
-                });
-              });
-            }
-          }
           return {
             status: "completed",
             content: bounded(
@@ -1078,7 +1225,7 @@ export function createSkillExecutionTools(
     {
       name: SKILL_EXECUTE_TOOL_NAME,
       description:
-        "Start one pinned Skill execution. Pass skill (discovered Skill name like domain.action, sk_... handle, or exact SkillRef) and inputs. When multiple already-decided Skills follow back-to-back, use skill__sequence to run 1-16 steps continuously without inter-step turn pauses.",
+        "Start one pinned Skill execution. Pass skill (discovered Skill name like domain.action, sk_... handle, or exact SkillRef) and inputs. When multiple already-decided Skills follow back-to-back, use skill__sequence to run 1-16 steps continuously without inter-step turn pauses. Pass replaceActive: true to cancel and replace an in-flight execution.",
       parameters: {
         type: "object",
         properties: {
@@ -1101,6 +1248,7 @@ export function createSkillExecutionTools(
             ],
           },
           inputs: { type: "object" },
+          replaceActive: replaceActiveProperty,
           ...focusRefProperty,
           ...(options.includeThoughtArgument === true
             ? {
@@ -1123,12 +1271,12 @@ export function createSkillExecutionTools(
       externalExecutionOwner: "p6",
       timeoutMs: 30_000,
       validateArguments: validateSkillArguments(readSkillStartArguments),
-      handler: execute,
+      handler: executionHandler(SKILL_EXECUTE_TOOL_NAME, prepareSingle),
     },
     {
       name: SKILL_SEQUENCE_TOOL_NAME,
       description:
-        "Run 1-16 ordered Skills back-to-back in one continuous execution without pausing for an LLM turn between steps (e.g., move -> multiple actions -> move). Stops on failure or false/unknown `when`. Later inputs may reference prior step outputs with {\"$from\":{\"step\":\"<id>\",\"path\":\"<field>\"}}.",
+        "Run 1-16 ordered Skills back-to-back in one continuous execution without pausing for an LLM turn between steps (e.g., move -> multiple actions -> move). Pass replaceActive: true to cancel and replace an in-flight execution. Stops on failure or false/unknown `when`. Later inputs may reference prior step outputs with {\"$from\":{\"step\":\"<id>\",\"path\":\"<field>\"}}.",
       parameters: {
         type: "object",
         properties: {
@@ -1175,6 +1323,7 @@ export function createSkillExecutionTools(
             type: "object",
             description: "Tighter { maxCalls, maxDepth, maxLoopIterations }.",
           },
+          replaceActive: replaceActiveProperty,
           ...focusRefProperty,
           ...(options.includeThoughtArgument === true
             ? {
@@ -1197,7 +1346,7 @@ export function createSkillExecutionTools(
       externalExecutionOwner: "p6",
       timeoutMs: 30_000,
       validateArguments: validateSkillArguments(readSkillSequenceArguments),
-      handler: executeSequence,
+      handler: executionHandler(SKILL_SEQUENCE_TOOL_NAME, prepareSequence),
     },
     statusTool,
     cancelTool,

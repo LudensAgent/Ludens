@@ -25,6 +25,14 @@ export interface SkillStartArguments {
   readonly skill: SkillRef;
   readonly inputs: Record<string, unknown>;
   readonly focusRef?: string;
+  readonly replaceActive?: boolean;
+}
+
+function readReplaceActive(value: unknown): boolean {
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new ExecutionError("invalid_input", "replaceActive must be a boolean");
+  }
+  return value === true;
 }
 
 /** Keep an optional focus annotation to one line and 64 Unicode characters. */
@@ -127,7 +135,7 @@ export function readSkillStartArguments(
   resolveSkillHandle?: SkillHandleResolver,
 ): SkillStartArguments {
   for (const key of Object.keys(value)) {
-    if (!["skill", "inputs", "thought", "focusRef"].includes(key)) {
+    if (!["skill", "inputs", "thought", "focusRef", "replaceActive"].includes(key)) {
       throw new ExecutionError(
         "invalid_input",
         `argument ${key} is not accepted by the skill bridge`,
@@ -145,6 +153,7 @@ export function readSkillStartArguments(
     skill: readSkillRef(value.skill, resolveSkillHandle),
     inputs: value.inputs,
     ...(focusRef === undefined ? {} : { focusRef }),
+    ...(readReplaceActive(value.replaceActive) ? { replaceActive: true } : {}),
   };
 }
 
@@ -165,6 +174,7 @@ export interface SkillSequenceArguments {
   readonly steps: readonly SkillSequenceStepArguments[];
   readonly limits?: SkillSequenceLimits;
   readonly focusRef?: string;
+  readonly replaceActive?: boolean;
 }
 
 const MAX_EXPRESSION_DEPTH = 8;
@@ -421,7 +431,7 @@ export function readSkillSequenceArguments(
   resolveSkillHandle?: SkillHandleResolver,
 ): SkillSequenceArguments {
   for (const key of Object.keys(value)) {
-    if (!["steps", "limits", "thought", "focusRef"].includes(key)) {
+    if (!["steps", "limits", "thought", "focusRef", "replaceActive"].includes(key)) {
       throw new ExecutionError(
         "invalid_input",
         `argument ${key} is not accepted by the skill bridge`,
@@ -483,6 +493,7 @@ export function readSkillSequenceArguments(
     steps,
     ...(limits === undefined ? {} : { limits }),
     ...(focusRef === undefined ? {} : { focusRef }),
+    ...(readReplaceActive(value.replaceActive) ? { replaceActive: true } : {}),
   };
 }
 
