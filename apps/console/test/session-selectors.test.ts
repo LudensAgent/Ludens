@@ -1298,13 +1298,24 @@ describe("stehSummary real-time estimation", () => {
     { cruise: 4, normal: 2, burst: 4, rate: 2.78, confidence: "provisional" }, // Normal uses 2.6.
     { cruise: 3, normal: 3, burst: 3, rate: 2.01, confidence: "provisional" },
     { cruise: 4, normal: 3, burst: 3, rate: 2.01, confidence: "standard" },
+    // With three qualifying regimes, their contributions are 0.15 + 0.66 + 1.20.
+    { cruise: 74, normal: 73, burst: 3, standby: 1, rate: 2.01, confidence: "standard" },
+    // At 151 active windows the middle 77 rates include 38 Cruise and 39 Normal.
+    // Burst contributes 0.2 × (22.8 + 46.8) / 77, giving 0.99 after rounding.
+    { cruise: 75, normal: 73, burst: 3, rate: 0.99, confidence: "provisional" },
+    // At 500 active windows the middle 250 rates split equally between 0.6 and 1.2.
+    // Three Burst windows contribute 0.18 via the fallback, for 0.15 + 0.66 + 0.18 = 0.99.
+    { cruise: 250, normal: 247, burst: 3, rate: 0.99, confidence: "provisional" },
+    // Ten Burst windows meet the 2% minimum and contribute 1.20 in place of 0.18.
+    { cruise: 250, normal: 240, burst: 10, rate: 2.01, confidence: "standard" },
   ])("reports $rate and $confidence for cruise=$cruise, normal=$normal, burst=$burst", ({
-    cruise, normal, burst, rate, confidence,
+    cruise, normal, burst, standby = 0, rate, confidence,
   }) => {
     const windows = [
       { count: cruise, actions: 4, inputTokens: 20_000 },
       { count: normal, actions: 20, inputTokens: 40_000 },
       { count: burst, actions: 30, inputTokens: 200_000 },
+      { count: standby, actions: 1, inputTokens: 10_000 },
     ].flatMap((regime) => Array.from({ length: regime.count }, () => regime));
     const modelCalls = windows.map(({ inputTokens }, i) => ({
       id: i + 1, at: i * 120_000, inputTokens, paired: true,
@@ -1316,7 +1327,8 @@ describe("stehSummary real-time estimation", () => {
       toolNames: Array.from({ length: actions }, () => "skill__execute"),
     }));
     const summary = stehSummary({ modelCalls, toolBatches });
-    expect(summary.activeWindows).toBe(windows.length);
+    expect(summary.activeWindows).toBe(cruise + normal + burst);
+    expect(summary.standbyWindows).toBe(standby);
     expect(summary.averageMegaETokPerHour).toBe(rate);
     expect(summary.confidence).toBe(confidence);
   });
