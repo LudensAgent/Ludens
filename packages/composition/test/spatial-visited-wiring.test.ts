@@ -138,7 +138,11 @@ test("spatial queries render the current session trail across space and namespac
 
   const northTrail = "2/9 cells | armsFromCenter: N=visited, E=unvisited, S=unvisited";
   const southTrail = "2/9 cells | armsFromCenter: N=unvisited, E=unvisited, S=visited";
-  for (const [label, scope, observed, pose, tag, passage] of [
+  const mergedTrail = "4/9 cells | armsFromCenter: N=visited, E=unvisited, S=visited";
+  const footprints = {
+    overworld: [[0.25, 0, -2.75], [0, 0, 2], [0, 0, 2], null, [1, 1, 0, 0]],
+  } as const;
+  for (const [label, scope, observed, pose, tag, passage, historical] of [
     ["empty initial trail", "overworld", undefined, undefined, "unvisited", undefined],
     ["new observation in the same space", "overworld", "overworld", "(0,0,-3)", "visited", northTrail],
     ["space switch with no recorded trail", "minecraft:the_nether", undefined, undefined, "unvisited", undefined],
@@ -148,8 +152,23 @@ test("spatial queries render the current session trail across space and namespac
     ["bare scope and qualified observation", "the_end", "minecraft:the_end", "(0,0,-3)", "visited", northTrail],
     ["different namespace cannot inherit the bare trail", "other_ns:the_nether", undefined, undefined, "unvisited", undefined],
     ["qualified trail from a different space", "cavern", undefined, undefined, "unvisited", undefined],
+    ["historical adapter cells merge with the live trail", "overworld", "overworld", "(0,0,-3)", "visited", mergedTrail, footprints],
+    ["qualified scope aliases both readers", "minecraft:overworld", undefined, undefined, "visited", mergedTrail, footprints],
+    ["different qualified namespace stays isolated", "other:overworld", "minecraft:overworld", "(0,0,-3)", "unvisited", undefined,
+      { ...footprints, "minecraft:overworld": [[0, 0, 2]] }],
+    ["bare scope aliases a matching qualified adapter history", "overworld", undefined, undefined, "visited", mergedTrail,
+      { "minecraft:overworld": [[0, 0, 2]] }],
+    ["non-array adapter response leaves the live trail readable", "overworld", undefined, undefined, "visited", northTrail,
+      { overworld: { x: 0, y: 0, z: 2 } }],
   ] as const) {
     spaceId = scope;
+    if (historical) {
+      assert.ok(sessionHost);
+      Object.defineProperty(sessionHost, "readVisitedSpatialCells", {
+        configurable: true,
+        value: (id?: string) => id === undefined ? [] : (historical as Readonly<Record<string, unknown>>)[id] ?? [],
+      });
+    }
     if (observed !== undefined) {
       now += 1_000;
       const reading = {
@@ -166,7 +185,7 @@ test("spatial queries render the current session trail across space and namespac
       assert.deepEqual(result.results.map(entry => entry.status), ["accepted", "accepted"], label);
       await service.recordRunFinished(sessionKey);
     }
-    const queryId = `query-${now}-${scope}`;
+    const queryId = `query-${label}`;
     nextQuery = queryId;
     await port.runtime.run({ trigger: { type: "user_input", content: "Survey the passage." } });
     const receipt = receipts.get(queryId);

@@ -207,6 +207,12 @@ export interface GameAdapterHost {
   /** Absence means spatial capability is unsupported, never fabricated. */
   readonly spatialFacts?: SpatialFactsPort;
   /**
+   * Optional synchronous read of grounded integer [x, y, z] positions previously
+   * visited in `spaceId` and persisted by the adapter, oldest first. Must be zero-I/O
+   * and factual. Adapters without persistent spatial footprints omit it.
+   */
+  readVisitedSpatialCells?(spaceId?: string): ReadonlyArray<readonly [number, number, number]>;
+  /**
    * Optional bounded live line-of-sight region observation for spatial blueprints.
    * Returns only cells within `bounds` that are directly observed in the live view
    * (including confirmed empty cells and visible solid materials), omitting occluded,

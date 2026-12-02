@@ -2292,24 +2292,42 @@ export function createSessionService(
         },
         onObservedSpace: worldLedger.observeSpace,
         readVisitedSpatialCells(spaceId) {
-          const visited = goalProgress.readVisitedPositions(spaceId);
-          if (visited.length > 0 || spaceId === undefined) return visited;
-          // Require a matching self observation before using a space alias.
-          const observedSpace = worldLedger.runtimeFacts(latestOfflineBoundary(offlineIntervalsRef.current)).currentSpace;
-          if (observedSpace === undefined) return visited;
-          const separator = spaceId.indexOf(":");
-          const observedSeparator = observedSpace.indexOf(":");
-          if (separator >= 0) {
-            const bare = spaceId.slice(separator + 1).trim();
-            return bare.length > 0 && observedSeparator < 0 &&
-              observedSpace.trim().toLowerCase() === bare.toLowerCase()
-              ? goalProgress.readVisitedPositions(observedSpace)
+          type SpatialCell = readonly [number, number, number];
+          const readScoped = (reader: (id?: string) => ReadonlyArray<SpatialCell>) => {
+            const visited = reader(spaceId);
+            if (visited.length > 0 || spaceId === undefined) return visited;
+            // Require a matching self observation before using a space alias.
+            const observedSpace = worldLedger.runtimeFacts(latestOfflineBoundary(offlineIntervalsRef.current)).currentSpace;
+            if (observedSpace === undefined) return visited;
+            const separator = spaceId.indexOf(":");
+            const observedSeparator = observedSpace.indexOf(":");
+            if (separator >= 0) {
+              const bare = spaceId.slice(separator + 1).trim().toLowerCase();
+              return bare && observedSeparator < 0 && observedSpace.trim().toLowerCase() === bare
+                ? reader(observedSpace)
+                : visited;
+            }
+            const bare = spaceId.trim().toLowerCase();
+            return bare && observedSeparator >= 0 && observedSpace.slice(observedSeparator + 1).trim().toLowerCase() === bare
+              ? reader(observedSpace)
               : visited;
+          };
+          const trail = readScoped(id => goalProgress.readVisitedPositions(id));
+          const readAdapterCells = host.readVisitedSpatialCells;
+          if (readAdapterCells === undefined) return trail;
+          const adapterCells = readScoped(id => {
+            const cells: unknown = readAdapterCells.call(host, id);
+            return Array.isArray(cells) ? cells.filter((cell: unknown): cell is SpatialCell =>
+              Array.isArray(cell) && cell.length === 3 &&
+              Number.isFinite(cell[0]) && Number.isFinite(cell[1]) && Number.isFinite(cell[2])
+            ) : [];
+          });
+          const byCell = new Map<string, SpatialCell>();
+          for (const [x, y, z] of [...adapterCells, ...trail]) {
+            const cell = [Math.floor(x), Math.floor(y), Math.floor(z)] as const;
+            byCell.set(cell.join(","), cell);
           }
-          return observedSeparator >= 0 &&
-            observedSpace.slice(observedSeparator + 1).toLowerCase() === spaceId.trim().toLowerCase()
-            ? goalProgress.readVisitedPositions(observedSpace)
-            : visited;
+          return [...byCell.values()];
         },
         host,
         leaseManager: createLeaseManager(host),
