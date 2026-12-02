@@ -129,6 +129,9 @@ test("context retrieval options are bounded", () => {
 });
 
 test("default policy decisions follow urgency, evidence, and runtime facts", async (t) => {
+  const highEvent = event({ urgency: "high" });
+  const inFlightExecution = { runningExecutionIds: ["exec_active"] };
+  const recentInFlightWakeup = { ...inFlightExecution, lastWakeupAt: 4_500 };
   const cases: Array<{
     name: string;
     events: MindEvent[];
@@ -554,6 +557,90 @@ test("default policy decisions follow urgency, evidence, and runtime facts", asy
       },
     },
     {
+      name: "high urgency within the in-flight cooldown defers with its context and event IDs",
+      events: [
+        event({
+          urgency: "high",
+          contextRequirements: { worldState: ["nearby"] },
+        }),
+      ],
+      context: recentInFlightWakeup,
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: true,
+        contextRequirements: { worldState: ["nearby"] },
+        eventIds: ["evt_1"],
+        reason: "in-flight execution wakeup cooldown active",
+      },
+    },
+    {
+      name: "high urgency wakes at the 2,500 ms cooldown boundary",
+      events: [highEvent],
+      context: { ...inFlightExecution, lastWakeupAt: 2_500 },
+      expected: { wakeup: true, handling: "fast_wakeup" },
+    },
+    {
+      name: "the first high urgency event during execution wakes immediately",
+      events: [highEvent],
+      context: inFlightExecution,
+      expected: { wakeup: true, handling: "fast_wakeup" },
+    },
+    {
+      name: "critical urgency bypasses the in-flight cooldown",
+      events: [event({ urgency: "critical", evidence: directEvidence })],
+      context: recentInFlightWakeup,
+      expected: { wakeup: true, handling: "deliberate_wakeup" },
+    },
+    ...["execution_completed", "execution_failed", "execution_cancelled"].map(
+      (type) => ({
+        name: `${type} for the running execution wakes with the queued high urgency event`,
+        events: [
+          highEvent,
+          event({
+            id: "evt_terminal",
+            source: "execution",
+            category: "execution",
+            type,
+            handlingHint: "fast_wakeup",
+            payload: { executionId: "exec_active" },
+          }),
+        ],
+        context: recentInFlightWakeup,
+        expected: {
+          wakeup: true,
+          deferred: false,
+          eventIds: ["evt_1", "evt_terminal"],
+        },
+      })
+    ),
+    {
+      name: "a recent wakeup leaves high urgency eligible without running executions",
+      events: [highEvent],
+      context: { runningExecutionIds: [], lastWakeupAt: 4_500 },
+      expected: { wakeup: true, handling: "fast_wakeup" },
+    },
+    {
+      name: "zero disables the in-flight cooldown",
+      events: [highEvent],
+      context: recentInFlightWakeup,
+      options: { inFlightWakeupCooldownMs: 0 },
+      expected: { wakeup: true, handling: "fast_wakeup" },
+    },
+    {
+      name: "a configured cooldown can expire before the default boundary",
+      events: [highEvent],
+      context: recentInFlightWakeup,
+      options: { inFlightWakeupCooldownMs: 400 },
+      expected: { wakeup: true, handling: "fast_wakeup" },
+    },
+    {
+      name: "a last wakeup ahead of the current clock leaves high urgency eligible",
+      events: [highEvent],
+      context: { ...inFlightExecution, lastWakeupAt: 5_500 },
+      expected: { wakeup: true, handling: "fast_wakeup" },
+    },
+    {
       name: "superseded execution_completed defers when another execution is running",
       events: [
         event({
@@ -830,6 +917,22 @@ test("policy options and inputs are validated", async (t) => {
       error instanceof EventError &&
       error.code === "invalid_input"
   );
+
+  const invalidCooldowns = [
+    { name: "negative", value: -1 },
+    { name: "fractional", value: 1.5 },
+    { name: "NaN", value: NaN },
+    { name: "infinite", value: Infinity },
+  ];
+  for (const { name, value } of invalidCooldowns) {
+    await t.test(`${name} in-flight cooldown is rejected`, () => {
+      assert.throws(
+        () => createDefaultEventPolicy({ inFlightWakeupCooldownMs: value }),
+        (error: unknown) =>
+          error instanceof EventError && error.code === "invalid_input"
+      );
+    });
+  }
 
   const policy = createDefaultEventPolicy();
   const invalidEvents: Array<{ name: string; events: unknown }> = [

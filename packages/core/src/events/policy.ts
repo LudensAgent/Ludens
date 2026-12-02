@@ -14,7 +14,11 @@ import {
   validateMindEvent,
   validateMindEventContext,
 } from "@ludens/core/events/validation.ts";
-import { isPositiveInteger, isRecord } from "@ludens/core/protocol/guards.ts";
+import {
+  isNonNegativeInteger,
+  isPositiveInteger,
+  isRecord,
+} from "@ludens/core/protocol/guards.ts";
 import type {
   ReasoningMode,
   RunStatus,
@@ -40,9 +44,16 @@ export interface DefaultEventPolicyOptions {
 
   /** Lowest urgency an explicit interrupt hint may act on. */
   interruptUrgency?: EventUrgency;
+
+  /**
+   * Defers non-critical wakeups while an execution is running and the Session
+   * has no active Run. Defaults to 2,500 ms. Zero disables it.
+   */
+  inFlightWakeupCooldownMs?: number;
 }
 
 const DEFAULT_MAX_EVENTS_PER_DECISION = 32;
+const DEFAULT_IN_FLIGHT_WAKEUP_COOLDOWN_MS = 2_500;
 
 const HANDLING_RANK: Record<EventHandling, number> = {
   passive: 0,
@@ -253,6 +264,13 @@ export function createDefaultEventPolicy(
   ) {
     throw invalidEventInput("interruptUrgency is invalid");
   }
+  const { inFlightWakeupCooldownMs = DEFAULT_IN_FLIGHT_WAKEUP_COOLDOWN_MS } =
+    options ?? {};
+  if (!isNonNegativeInteger(inFlightWakeupCooldownMs)) {
+    throw invalidEventInput(
+      "inFlightWakeupCooldownMs must be a non-negative integer"
+    );
+  }
 
   const evaluate = async (
     events: MindEvent[],
@@ -382,6 +400,25 @@ export function createDefaultEventPolicy(
         contextRequirements,
         eventIds,
         reason: "deferred while a run is active",
+      });
+    }
+
+    const { lastWakeupAt, now } = validatedContext;
+    if (
+      inFlightWakeupCooldownMs > 0 &&
+      !activeRun &&
+      hasOtherRunningExecution &&
+      urgency !== "critical" &&
+      lastWakeupAt !== undefined &&
+      now >= lastWakeupAt &&
+      now - lastWakeupAt < inFlightWakeupCooldownMs
+    ) {
+      return passiveDecision({
+        urgency,
+        deferred: true,
+        contextRequirements,
+        eventIds,
+        reason: "in-flight execution wakeup cooldown active",
       });
     }
 
