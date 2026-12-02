@@ -500,6 +500,8 @@ interface LearningRuntime {
 }
 
 const MAX_PENDING_DELIBERATE_LEARNING_PREFIXES = 32;
+const MAX_PENDING_REFLEX_TERMINAL_SIGNALS = 2;
+const REFLEX_TERMINAL_SIGNAL_PREFIX = "reflex:terminal:";
 
 function emitLearningWakeups(
   learning: LearningRuntime,
@@ -2682,7 +2684,7 @@ export function createSessionService(
         handle.standingOrderResults.subscribe((event) => {
           releaseStanding(event.executionId);
           signals.push({
-            id: `reflex:terminal:${event.executionId}:${event.revision}`,
+            id: `${REFLEX_TERMINAL_SIGNAL_PREFIX}${event.executionId}:${event.revision}`,
             kind: "event",
             source: "reflex_result",
             summary: JSON.stringify({
@@ -2694,6 +2696,15 @@ export function createSessionService(
             }),
             createdAt: event.occurredAt,
           });
+          let excess = signals.filter(({ id }) =>
+            id.startsWith(REFLEX_TERMINAL_SIGNAL_PREFIX)
+          ).length -
+            MAX_PENDING_REFLEX_TERMINAL_SIGNALS;
+          while (excess > 0) {
+            const oldest = signals.findIndex(({ id }) => id.startsWith(REFLEX_TERMINAL_SIGNAL_PREFIX));
+            signals.splice(oldest, 1);
+            excess -= 1;
+          }
           options.onReflexTriggered?.(record.sessionKey);
           for (const listener of reflexTriggerListeners) {
             listener(record.sessionKey);

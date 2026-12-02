@@ -520,8 +520,20 @@ describe("createSessionRuntime", () => {
         const events = new EventEmitter();
         const release = once(events, "release");
         const notifications: BlueprintDesignJobRecord[] = [];
+        const session = panelDesignSession(input);
+        let now = 1_000;
+        let context = "";
         const handle = await createSessionRuntime({
-          ...panelDesignSession(input),
+          ...session,
+          clock: () => now,
+          lease: { ttlMs: 2_000_000 },
+          model: {
+            ...session.model,
+            generate(request, signal) {
+              context = request.messages.filter(({ content }) => content?.startsWith("<runtime_context>")).map(({ content }) => content).join("\n");
+              return session.model.generate(request, signal);
+            },
+          },
           blueprintModel: {
             id: "gated-architect",
             async generate(request) {
@@ -576,6 +588,11 @@ describe("createSessionRuntime", () => {
             assert.match(summary, /stage=generating/);
             assert.ok(summary.includes(error!.slice(0, 16)), summary);
             assert.match(summary, /blueprint__design\(\{ operation: "status", jobId \}\).*before retrying/);
+            assert.match(context, /\[signal:blueprint:design_jobs\]/);
+            now += 1_800_001;
+            const followup = await handle.runtime.run({ trigger: { type: "user_input", content: "Inspect the current state." } });
+            assert.equal(followup.status, "completed", followup.endReason);
+            assert.doesNotMatch(context, /\[signal:blueprint:design_jobs\] from/);
           }
           assert.equal(handle.observer.history().filter(event => event.kind === "wakeup_run_accepted").length, 1);
         } finally {
@@ -688,33 +705,53 @@ describe("createSessionRuntime", () => {
     });
   }
 
-  it("shows positive preemption counts beside the corresponding active standing orders", async () => {
-    await withRuntime(async (input) => {
-      const order = { id: "a", eventType: "alarm", skill: { skillId: "inspect" }, expiresAt: 10_000, maxTriggers: 8, triggerCount: 3 };
-      const orders = [{ ...order, preemptedCount: 3 }, { ...order, id: "b", eventType: "arrival" },
-        { ...order, id: "c", eventType: "change", preemptedCount: 0 }, { ...order, expiresAt: 1_000, preemptedCount: 7 }];
-      let context = "";
-      const handle = await createSessionRuntime({
-        ...input,
-        additionalTools: [{
-          name: "reflex__list", description: "List standing orders", parameters: { type: "object" },
-          category: "information", executionMode: "immediate", sideEffect: "none", availability: "available", version: "1", permissions: [],
-          async handler() { return { status: "completed", content: JSON.stringify({ orders }) }; },
-        }],
-        model: { id: "probe", async generate(request) {
-          context = request.messages.filter(message => message.role === "user").map(message => message.content).join("\n");
-          return { finishReason: "stop", content: "observed", metadata: { providerId: "probe", model: request.model } };
-        } },
+  for (const [label, active, observedAt, slots, expectReflexes, expectStorage] of [
+    ["active orders outrank older observations", true, 999, 3, true, false],
+    ["newer observations outrank active orders", true, 1_001, 3, false, true],
+    ["a dated observation outranks the empty summary", false, 1, 3, false, true],
+    ["the empty summary fills a spare slot", false, 1, 4, true, true],
+  ] as const) {
+    it(label, async () => {
+      await withRuntime(async (input) => {
+        const order = { id: "a", eventType: "alarm", skill: { skillId: "inspect" }, expiresAt: 10_000, maxTriggers: 8, triggerCount: 3 };
+        const orders = active ? [
+          { ...order, preemptedCount: 3 }, { ...order, id: "b", eventType: "arrival" },
+          { ...order, id: "c", eventType: "change", preemptedCount: 0 }, { ...order, expiresAt: 1_000, preemptedCount: 7 },
+        ] : [];
+        let context = "";
+        const { fast } = input.profiles;
+        const handle = await createSessionRuntime({
+          ...input,
+          profiles: { ...input.profiles, fast: { ...fast, context: { ...fast.context, maxDynamicEntries: slots } } },
+          additionalTools: [{
+            name: "reflex__list", description: "List standing orders", parameters: { type: "object" },
+            category: "information", executionMode: "immediate", sideEffect: "none", availability: "available", version: "1", permissions: [],
+            async handler() { return { status: "completed", content: JSON.stringify({ orders }) }; },
+          }],
+          model: { id: "probe", async generate(request) {
+            context = request.messages.filter(message => message.role === "user").map(message => message.content).join("\n");
+            return { finishReason: "stop", content: "observed", metadata: { providerId: "probe", model: request.model } };
+          } },
+        });
+        try {
+          await handle.runtime.run({
+            trigger: { type: "user_input", content: "Inspect standing orders and storage" },
+            signals: [{ id: "storage-probe", kind: "observation", source: "storage", summary: "Observed contents.", createdAt: observedAt }],
+          });
+          assert.equal(context.includes("[signal:storage-probe]"), expectStorage, context);
+          assert.equal(context.includes("[signal:session:reflexes]"), expectReflexes, context);
+          if (expectReflexes && active) {
+            assert.match(context, /\[signal:session:reflexes\][\s\S]*3 active\): alarm->inspect, preempted=3, arrival->inspect, change->inspect/);
+            assert.doesNotMatch(context, /preempted=[07]/);
+          } else if (expectReflexes) {
+            assert.match(context, /Standing reflexes: none active/);
+          }
+        } finally {
+          await handle.close();
+        }
       });
-      try {
-        await handle.runtime.run({ trigger: { type: "user_input", content: "Inspect standing orders" } });
-        assert.match(context, /\[signal:session:reflexes\][\s\S]*3 active\): alarm->inspect, preempted=3, arrival->inspect, change->inspect/);
-        assert.doesNotMatch(context, /preempted=[07]/);
-      } finally {
-        await handle.close();
-      }
     });
-  });
+  }
 
   it("delivers candidate reminders from learning triage to the main model", async () => {
     await withRuntime(async (input) => {

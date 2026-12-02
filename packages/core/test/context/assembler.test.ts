@@ -399,7 +399,7 @@ test("one-shot runtime signals leave the volatile tail without clearing the Epoc
   // A single cleared entry fits the delta budget while this catalog stays pinned.
   const catalog = entry("signal:catalog", { origin: "signal", content: "Available capabilities. ".repeat(50) });
   const focus = entry("state:summary");
-  for (const [id, pinned, source = "runtime"] of [
+  for (const [id, pinned, source = "runtime", content] of [
     ["signal:external:http_inbox:1000:1", false, "external"],
     ["signal:continuation:started:exec1:10", false],
     ["signal:continuation:terminal:exec1:2", false],
@@ -411,6 +411,16 @@ test("one-shot runtime signals leave the volatile tail without clearing the Epoc
     ["signal:session:s1:idle_heartbeat", false],
     ["signal:session:s1:pre_plan", false],
     ["signal:session:s1:goal-progress-facts:4", false],
+    ["signal:session:s1:agent_wakeup:8", false],
+    ["signal:session:s1:stage-review:9", false],
+    ["signal:session:s1:offline:10", false],
+    ["signal:reflex:order_1:1", false],
+    ["signal:reflex:terminal:exec1:2", false],
+    ["signal:session:reflexes", true],
+    ["signal:adapter:sound", false, "runtime", "Heard footsteps (0.2s ago)."],
+    ["signal:adapter:chat", false, "runtime", "Received a message 4s ago."],
+    ["signal:adapter:old-sound", true, "runtime", "Heard footsteps (5m ago)."],
+    ["signal:adapter:older-sound", true, "runtime", "Heard footsteps (2h ago)."],
     ["signal:session.active-skill-handles", true],
     ["signal:session.skill-contracts-read", true],
     ["signal:pending_event_history", true],
@@ -421,7 +431,10 @@ test("one-shot runtime signals leave the volatile tail without clearing the Epoc
     ["signal:session:s1:pre_plan:history", true],
     ["signal:adapter:goal-progress-facts:4", true],
   ] as const) {
-    const signal = entry(id, { origin: "signal", source, type: "observation" });
+    const signal = entry(id, {
+      origin: "signal", source, type: "observation",
+      ...(content === undefined ? {} : { content }),
+    });
     const input = assemblyRequest({ history: [user()], dynamicEntries: [catalog, focus, signal] });
     const opening = assembleContext({ ...input, splitVolatileTail: true });
     const { runAnchor, tail } = opening.layout;

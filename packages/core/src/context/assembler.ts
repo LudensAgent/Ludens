@@ -315,13 +315,14 @@ const CROSS_RUN_DELTA_AMORTIZATION_CALLS = 4;
 // The cache discount cancels on both sides: rotate for a persistent delta when
 // persistentDeltaTokens * K > postAnchorHistoryTokens + newAnchorTokens.
 const PERSISTENT_DELTA_AMORTIZATION_CALLS = 16;
+const SUB_MINUTE_RELATIVE_AGE_RE = /\b\d+(?:\.\d+)?s ago\b/;
 
 function isUntrustedEntry(entry: ContextEntry): boolean {
   // External sources stay untrusted even if a caller marks another origin.
   return EXTERNAL_SOURCES.has(entry.source) || entry.origin === "retrieval";
 }
 
-function isVolatileAnchorExcluded({ id, origin, source }: ContextEntry): boolean {
+function isVolatileAnchorExcluded({ id, origin, source, content }: ContextEntry): boolean {
   return (
     source === "external" ||
     origin === "focus" ||
@@ -334,10 +335,15 @@ function isVolatileAnchorExcluded({ id, origin, source }: ContextEntry): boolean
     id === "signal:session.focus-alignment-facts" ||
     id.startsWith("signal:continuation:") ||
     id.startsWith("signal:pending_event:") ||
+    id.startsWith("signal:reflex:") ||
     (id.startsWith("signal:session:") &&
       (id.endsWith(":idle_heartbeat") ||
         id.endsWith(":pre_plan") ||
-        id.includes(":goal-progress-facts:")))
+        id.includes(":goal-progress-facts:") ||
+        id.includes(":agent_wakeup:") ||
+        id.includes(":stage-review:") ||
+        id.includes(":offline:"))) ||
+    (origin === "signal" && SUB_MINUTE_RELATIVE_AGE_RE.test(content))
   );
 }
 

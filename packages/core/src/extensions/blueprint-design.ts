@@ -71,6 +71,7 @@ export const DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS = 360_000;
 export const DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS = 210_000;
 const MAX_STORED_DESIGN_JOBS = 32;
 const RECENT_DESIGN_FAILURE_MS = 2 * 60_000;
+const RECENT_TERMINAL_DESIGN_JOB_WINDOW_MS = 30 * 60_000;
 const DESIGN_NOTIFICATION_GUIDANCE =
   'You are automatically notified on completion or failure. Do not poll blueprint__design(operation:"status") to check progress. Use status for details after a notice or to diagnose a specific issue.';
 const MAX_DESIGN_REGIONS = 64;
@@ -1157,7 +1158,8 @@ const BLUEPRINT_DESIGN_PARAMETERS: Record<string, unknown> = {
  * Mind never guesses whether a design subagent is running, failed, or disconnected.
  */
 export function formatBlueprintDesignJobsTail(
-  jobs: readonly BlueprintDesignJobRecord[]
+  jobs: readonly BlueprintDesignJobRecord[],
+  now?: number
 ): string | undefined {
   if (jobs.length === 0) return undefined;
   const latestByBlueprint = new Map<string, BlueprintDesignJobRecord>();
@@ -1168,7 +1170,11 @@ export function formatBlueprintDesignJobsTail(
     }
   }
   const notable = [...latestByBlueprint.values()]
-    .filter((job) => job.status !== "completed")
+    .filter((job) =>
+      job.status !== "completed" &&
+      (now === undefined || job.status === "running" ||
+        now - job.updatedAt <= RECENT_TERMINAL_DESIGN_JOB_WINDOW_MS)
+    )
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, 3);
   if (notable.length === 0) return undefined;

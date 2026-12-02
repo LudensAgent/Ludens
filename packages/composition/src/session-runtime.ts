@@ -3133,7 +3133,7 @@ export async function createSessionRuntime(
           });
         }
         const designJobs = cognition.readBlueprintDesignJobs();
-        const designJobsTail = formatBlueprintDesignJobsTail(designJobs);
+        const designJobsTail = formatBlueprintDesignJobsTail(designJobs, clock());
         if (designJobsTail !== undefined) {
           const latestJobUpdatedAt = designJobs.reduce(
             (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
@@ -3192,7 +3192,7 @@ export async function createSessionRuntime(
             kind: "observation",
             source: "reflex",
             summary,
-            createdAt: now,
+            createdAt: activeOrders.length === 0 ? 0 : now,
           });
         }
         if (
