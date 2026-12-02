@@ -29,6 +29,7 @@ import type {
   AdapterOperationResult,
   BaseImplementationIdentity,
   SkillAdapterPort,
+  SkillExecutionRuntime,
   SkillGrantAuthority,
 } from "@ludens/execution";
 import {
@@ -199,6 +200,9 @@ function fixture(
     readonly materialConflict?: boolean;
     readonly cancelOutcome?: "unconfirmed" | "unsupported";
     readonly cancelError?: Error;
+    readonly executionOverrides?: Partial<Pick<ExecutionRuntime, "cancel" | "getStatus" | "start">>;
+    readonly cancelSettleWaitMs?: number;
+    readonly continuationStatus?: SkillExecutionRuntime["getStatus"];
     readonly noClock?: boolean;
     readonly clock?: () => number;
     readonly terminalWaitMs?: number;
@@ -368,9 +372,14 @@ function fixture(
             },
           };
   const tools = createSkillExecutionTools({
-    execution: toolExecution,
+    execution: { ...toolExecution, ...options.executionOverrides },
+    ...(options.cancelSettleWaitMs === undefined
+      ? {}
+      : { cancelSettleWaitMs: options.cancelSettleWaitMs }),
     includeFocusRefArgument: options.includeFocusRefArgument,
-    runtime: l4,
+    runtime: options.continuationStatus === undefined
+      ? { readResult: l4.readResult }
+      : { readResult: l4.readResult, getStatus: options.continuationStatus },
     materialStore: store,
     adapter,
     ...(options.getActiveContinuation === undefined
@@ -1343,6 +1352,7 @@ const DIAGNOSTIC_INPUT_SCHEMA: SkillDataSchema = {
 async function createInputDiagnosticSetup(): Promise<{
   readonly ref: SkillRef;
   readonly resolve: ReturnType<typeof createSkillResolver>["resolve"];
+  readonly resolveSequence: ReturnType<typeof createSkillResolver>["resolveSequence"];
   readonly close: () => Promise<void>;
 }> {
   const registry = createSkillRegistry({
@@ -1413,7 +1423,7 @@ async function createInputDiagnosticSetup(): Promise<{
       {
         ref: { id: "example.gather.output", version: "1" },
         input: { type: "null" },
-        output: { type: "null" },
+        output: { type: "object", fields: { distance: { type: "number" } } },
       },
     ],
   ]);
@@ -1432,7 +1442,12 @@ async function createInputDiagnosticSetup(): Promise<{
       },
     },
   });
-  return { ref, resolve: resolver.resolve, close: () => registry.close() };
+  return {
+    ref,
+    resolve: resolver.resolve,
+    resolveSequence: resolver.resolveSequence,
+    close: () => registry.close(),
+  };
 }
 
 test("skill__execute reports the failing input path and reason", async () => {
@@ -1738,7 +1753,15 @@ test("canonical argument comparison is order-independent and array-safe", () => 
 });
 
 test("the same logical retry reuses the persisted material and P6 record", async () => {
-  const value = fixture();
+  let active: string | undefined;
+  const value = fixture({
+    getActiveExecution: () => active === undefined ? null : { executionId: active },
+    executionOverrides: {
+      async cancel() {
+        assert.fail("A replay must never cancel the active execution");
+      },
+    },
+  });
   const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
   const first = await execute.handler(
     { skill: REF, inputs: { target: "tree" } },
@@ -1750,6 +1773,14 @@ test("the same logical retry reuses the persisted material and P6 record", async
   );
   assert.equal(second.externalExecutionId, first.externalExecutionId);
   await waitForStatus(value, first.externalExecutionId!, "completed");
+  active = "unrelated-execution";
+  const replay = await execute.handler(
+    { skill: REF, inputs: { target: "tree" }, replaceActive: true },
+    context(),
+  );
+  assert.equal(replay.externalExecutionId, first.externalExecutionId);
+  assert.equal(replay.metadata?.replacedExecutionId, undefined);
+  assert.equal(value.invocations.length, 1);
   await value.execution.shutdown();
 });
 
@@ -3295,7 +3326,7 @@ test("createSkillExecutionTools forwards shouldYieldWait and clock to both skill
     });
     try {
       const startedAt = Date.now();
-      const result = await tool(baseFx.tools, entry.toolName).handler(entry.args, {
+      const result = await tool(baseFx.tools, entry.toolName).handler({ ...entry.args, replaceActive: true }, {
         ...context(),
         toolCallId: entry.callId,
       });
@@ -3317,6 +3348,343 @@ test("createSkillExecutionTools forwards shouldYieldWait and clock to both skill
       { tool: SKILL_SEQUENCE_TOOL_NAME, sinceMs: 3_000 },
     ],
   );
+});
+
+const replacementTools = [
+  {
+    name: SKILL_EXECUTE_TOOL_NAME,
+    args: { skill: REF, inputs: { target: "tree" } },
+  },
+  {
+    name: SKILL_SEQUENCE_TOOL_NAME,
+    args: { steps: [{ id: "first", skill: REF, inputs: { target: "tree" } }] },
+  },
+];
+
+const completedReplacement = {
+  kind: "accepted",
+  executionId: "new",
+  deduplicated: false,
+  refSync: "synced",
+  snapshot: {
+    executionId: "new",
+    status: "completed",
+    summary: "replacement finished",
+    observedAt: 3_000,
+  },
+} as const;
+
+test("execution tools can explicitly replace a finished execution in one call", async (t) => {
+  for (const entry of replacementTools) {
+    await t.test(entry.name, async (t) => {
+      const events: string[] = [];
+      const value = fixture({
+        getActiveExecution: () => ({ executionId: "prior" }),
+        executionOverrides: {
+          async cancel(id, request, access) {
+            assert.equal(id, "prior");
+            assert.deepEqual(request, { requestId: context().toolCallId, reason: "replaced by agent" });
+            assert.deepEqual(access, { sessionId: SESSION, actor: "agent" });
+            events.push("cancel");
+            return {
+              kind: "already_terminal",
+              snapshot: { executionId: id, status: "completed", summary: "finished", observedAt: 3_000 },
+            };
+          },
+          async start(request) {
+            assert.deepEqual(request.arguments, entry.args);
+            events.push("start");
+            return completedReplacement;
+          },
+        },
+      });
+      t.after(() => value.execution.shutdown());
+      const registered = tool(value.tools, entry.name);
+      const schema = registered.parameters as {
+        properties: Record<string, { type?: string }>;
+        required: string[];
+      };
+      assert.equal(schema.properties.replaceActive?.type, "boolean");
+      assert.ok(!schema.required.includes("replaceActive"));
+      const result = await registered.handler({ ...entry.args, replaceActive: true }, context());
+      assert.equal(result.status, "completed", result.content);
+      assert.equal(result.metadata?.replacedExecutionId, "prior");
+      assert.equal(result.metadata?.replacedExecutionStatus, "completed");
+      assert.match(result.content, /Replaced prior execution prior \(completed\)/);
+      assert.deepEqual(events, ["cancel", "start"]);
+      const replay = await registered.handler({ ...entry.args, replaceActive: true }, context());
+      assert.equal(replay.metadata?.errorCode, "resource_busy", replay.content);
+      assert.deepEqual(events, ["cancel", "start"], "unbound replay cannot cancel or start");
+    });
+  }
+});
+
+test("explicit replacement starts only after validation and confirmed stop", async (t) => {
+  for (const entry of replacementTools) {
+    for (const scenario of [
+      { name: "omitted flag", flag: {}, error: "resource_busy", events: [] },
+      { name: "false flag", flag: { replaceActive: false }, error: "resource_busy", events: [] },
+      { name: "non-boolean flag", flag: { replaceActive: "true" }, error: "invalid_input", events: [] },
+      { name: "no active execution", idle: true, events: ["validate", "start"] },
+      { name: "read-only execution", readOnly: true, events: ["validate", "start"] },
+      { name: "Adapter rejects inputs", invalid: true, error: "invalid_input", events: ["validate"] },
+      { name: "confirmed cancellation", stopped: true, events: ["validate", "cancel", "poll", "poll", "start"] },
+      { name: "unconfirmed cancellation", cancelKind: "unconfirmed", error: "resource_busy", events: ["validate", "cancel"] },
+      { name: "unsupported cancellation", cancelKind: "unsupported", error: "resource_busy", events: ["validate", "cancel"] },
+      { name: "stop timeout", hung: true, error: "resource_busy", events: ["validate", "cancel", "poll"] },
+      { name: "signal interrupts wait", abort: true, error: "resource_busy", events: ["validate", "cancel", "poll"] },
+      { name: "caller already aborted", preAborted: true, error: "cancelled", events: ["validate"] },
+    ] as const) {
+      await t.test(`${entry.name} / ${scenario.name}`, async (t) => {
+        const events: string[] = [];
+        const controller = new AbortController();
+        if ("preAborted" in scenario) controller.abort();
+        let polls = 0;
+        const value = fixture({
+          bindingReadOnly: "readOnly" in scenario,
+          getActiveExecution: () => "idle" in scenario ? null : { executionId: "prior" },
+          cancelSettleWaitMs: "hung" in scenario ? 20 : 0,
+          async validateInputs() {
+            events.push("validate");
+            return { valid: !("invalid" in scenario), issues: [] };
+          },
+          executionOverrides: {
+            async cancel(id) {
+              events.push("cancel");
+              if (scenario.cancelKind === "unconfirmed") {
+                return { kind: "unconfirmed", executionId: id, reason: "test cancellation" };
+              }
+              if (scenario.cancelKind === "unsupported") {
+                return { kind: "unsupported", reason: "test cancellation" };
+              }
+              return { kind: "requested", executionId: id };
+            },
+            async getStatus(id, _access, signal) {
+              events.push("poll");
+              polls += 1;
+              if ("abort" in scenario) controller.abort();
+              if ("hung" in scenario) {
+                assert.equal(signal?.aborted, false);
+                return new Promise(() => undefined);
+              }
+              return {
+                executionId: id,
+                status: "stopped" in scenario && polls === 2 ? "cancelled" : "running",
+                summary: "prior execution",
+                observedAt: 3_000,
+              };
+            },
+            async start(request) {
+              assert.deepEqual(request.arguments, entry.args);
+              events.push("start");
+              return completedReplacement;
+            },
+          },
+        });
+        t.after(() => value.execution.shutdown());
+        const registered = tool(value.tools, entry.name);
+        const args = { ...entry.args, ...("flag" in scenario ? scenario.flag : { replaceActive: true }) };
+        const result = await registered.handler(args, { ...context(), signal: controller.signal });
+        if ("error" in scenario) {
+          assert.equal(result.status, scenario.error === "cancelled" ? "cancelled" : "failed");
+          assert.equal(result.metadata?.errorCode, scenario.error, result.content);
+          assert.equal(result.metadata?.replacedExecutionId, undefined);
+        } else {
+          assert.equal(result.status, "completed", result.content);
+          assert.equal(result.externalExecutionId, "new");
+          if ("stopped" in scenario) {
+            assert.equal(result.metadata?.replacedExecutionId, "prior");
+            assert.equal(result.metadata?.replacedExecutionStatus, "cancelled");
+            assert.match(result.content, /Replaced prior execution prior \(cancelled\)/);
+          } else {
+            assert.equal(result.metadata?.replacedExecutionId, undefined);
+          }
+        }
+        if (scenario.name === "non-boolean flag") {
+          assert.match(result.content, /replaceActive must be a boolean/);
+          assert.match(registered.validateArguments?.(args, registered)?.[0]?.message ?? "", /replaceActive must be a boolean/);
+        }
+        assert.deepEqual(events, scenario.events);
+      });
+    }
+  }
+});
+
+test("a replacement sequence with invalid static inputs leaves the active execution running", async (t) => {
+  const setup = await createInputDiagnosticSetup();
+  t.after(setup.close);
+  for (const scenario of [
+    { distance: "far", checked: 0, diagnostic: /steps\[0\]\.inputs\.distance/ },
+    { distance: 8, checked: 1, diagnostic: /the Adapter rejected inputs/ },
+  ]) {
+    await t.test(`distance ${scenario.distance}`, async (t) => {
+      const inputs = { direction: "north", distance: scenario.distance };
+      let checked = 0;
+      const value = fixture({
+        resolveSequence: setup.resolveSequence,
+        getActiveExecution: () => ({ executionId: "prior" }),
+        async validateInputs(request) {
+          checked += 1;
+          assert.deepEqual(request.inputs, inputs);
+          return { valid: false, issues: [{ path: "distance", message: "outside Adapter limits" }] };
+        },
+        executionOverrides: {
+          async cancel() {
+            assert.fail("An invalid sequence must never cancel the active execution");
+          },
+          async start() {
+            assert.fail("An invalid sequence must never start");
+          },
+        },
+      });
+      t.after(() => value.execution.shutdown());
+      const result = await tool(value.tools, SKILL_SEQUENCE_TOOL_NAME).handler({
+        steps: [{ id: "first", skill: setup.ref, inputs }],
+        replaceActive: true,
+      }, context());
+      assert.equal(result.metadata?.errorCode, "invalid_input", result.content);
+      assert.match(result.content, scenario.diagnostic);
+      assert.equal(checked, scenario.checked);
+    });
+  }
+});
+
+test("sequence replacement preflights static inputs and leaves dependent steps for execution", async (t) => {
+  const setup = await createInputDiagnosticSetup();
+  t.after(setup.close);
+  const validated: unknown[] = [];
+  const first = {
+    direction: "north",
+    distance: 8,
+    waypoints: [{ x: 1, y: 2, z: 3 }],
+  };
+  const value = fixture({
+    resolveSequence: setup.resolveSequence,
+    async validateInputs(request) {
+      validated.push(request.inputs);
+      return { valid: true, issues: [] };
+    },
+    executionOverrides: { async start() { return completedReplacement; } },
+  });
+  t.after(() => value.execution.shutdown());
+  const result = await tool(value.tools, SKILL_SEQUENCE_TOOL_NAME).handler({
+    replaceActive: true,
+    steps: [
+      { id: "first", skill: setup.ref, inputs: first },
+      {
+        id: "computed",
+        skill: setup.ref,
+        inputs: {
+          direction: "west",
+          distance: 4,
+          waypoints: [{ x: { $from: { step: "first", path: "distance" } }, y: 0, z: 0 }],
+        },
+      },
+      {
+        id: "conditional",
+        skill: setup.ref,
+        inputs: { direction: "east", distance: 16 },
+        when: { step: "first", path: "distance", cmp: "exists" },
+      },
+    ],
+  }, context());
+  assert.equal(result.status, "completed", result.content);
+  assert.deepEqual(validated, [first]);
+});
+
+test("explicit replacement waits for a staged continuation to stop", async (t) => {
+  for (const entry of replacementTools) {
+    for (const scenario of [
+      { name: "marker clears", clears: true, expected: "stopped" },
+      { name: "L4 confirms stop after the marker clears", clears: true, l4: "cancelled", expected: "cancelled" },
+      { name: "L4 is still running after the marker clears", clears: true, l4: "running" },
+      { name: "L4 has no status after the marker clears", clears: true, l4: "missing" },
+      { name: "marker never clears", clears: false },
+      { name: "cancellation unavailable", clears: false, unsupported: true },
+      { name: "another continuation takes over", clears: true, next: true },
+    ] as const) {
+      await t.test(`${entry.name} / ${scenario.name}`, async (t) => {
+        const prior = { executionId: "queued_prior", skillLabel: "example.game/gather" };
+        let current: typeof prior | null = prior;
+        let requested = false;
+        let checks = 0;
+        let statusReads = 0;
+        let started = 0;
+        let finishedAfterTimeout = false;
+        const value = fixture({
+          cancelSettleWaitMs: "expected" in scenario ? 400 : 65,
+          getActiveContinuation: () => {
+            if (requested && scenario.clears && ++checks >= 2) {
+              current = "next" in scenario ? { ...prior, executionId: "queued_next" } : null;
+            }
+            return current;
+          },
+          ...("unsupported" in scenario ? {} : {
+            cancelActiveContinuation: async (id, reason) => {
+              assert.equal(id, prior.executionId);
+              assert.equal(reason, "replaced by agent");
+              return requested = true;
+            },
+          }),
+          ...("l4" in scenario ? {
+            continuationStatus: async (executionId) => {
+              assert.equal(executionId, prior.executionId);
+              if (scenario.l4 === "missing") return null;
+              return {
+                executionId,
+                status: ++statusReads > 1 && (finishedAfterTimeout || scenario.l4 === "cancelled")
+                  ? "cancelled"
+                  : "running",
+                summary: "staged continuation",
+                updatedAt: 3_000,
+                resultRefs: [],
+                completeness: "complete",
+              };
+            },
+          } : {}),
+          executionOverrides: {
+            async start() {
+              started += 1;
+              assert.equal(current, null);
+              if (scenario.name === "L4 confirms stop after the marker clears") {
+                assert.equal(statusReads, 2);
+              }
+              return completedReplacement;
+            },
+          },
+        });
+        t.after(() => value.execution.shutdown());
+        const result = await tool(value.tools, entry.name).handler({ ...entry.args, replaceActive: true }, context());
+        assert.equal(requested, !("unsupported" in scenario));
+        if ("expected" in scenario) {
+          assert.equal(started, 1);
+          assert.equal(result.metadata?.replacedExecutionId, prior.executionId, result.content);
+          assert.equal(result.metadata?.replacedExecutionStatus, scenario.expected);
+        } else {
+          assert.equal(started, 0);
+          assert.equal(result.metadata?.errorCode, "resource_busy", result.content);
+          if ("next" in scenario) {
+            assert.match(result.content, /Stopped prior execution queued_prior/);
+          }
+          if (scenario.name === "L4 is still running after the marker clears") {
+            const retry = await tool(value.tools, entry.name).handler(entry.args, {
+              ...context(),
+              toolCallId: "retry-after-unconfirmed-stop",
+            });
+            assert.equal(retry.metadata?.errorCode, "resource_busy", retry.content);
+            assert.equal(started, 0);
+            finishedAfterTimeout = true;
+            const afterStop = await tool(value.tools, entry.name).handler(entry.args, {
+              ...context(),
+              toolCallId: "retry-after-confirmed-stop",
+            });
+            assert.equal(afterStop.externalExecutionId, "new", afterStop.content);
+            assert.equal(started, 1);
+          }
+        }
+      });
+    }
+  }
 });
 
 test("skill__cancel waits briefly to confirm stop and stays requested when unconfirmed", async () => {

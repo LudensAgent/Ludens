@@ -64,8 +64,9 @@ export interface SkillFocusRefObservation {
 export interface SkillExecutionToolOptions {
   /** Existing Core P6 runtime; it remains the handoff/Journal authority. */
   readonly execution: ExecutionRuntime;
-  /** L4 authorized result read; execution starts through the P6 runtime. */
-  readonly runtime: Pick<SkillExecutionRuntime, "readResult">;
+  /** L4 result read and direct status evidence for staged continuations. */
+  readonly runtime: Pick<SkillExecutionRuntime, "readResult"> &
+    Partial<Pick<SkillExecutionRuntime, "getStatus">>;
   readonly materialStore: ExecutionMaterialStore;
   readonly adapter: SkillAdapterPort;
   readonly resolve: SkillExecutionResolver;
@@ -84,7 +85,8 @@ export interface SkillExecutionToolOptions {
    * Bounded synchronous window for `skill__cancel` to confirm that a requested
    * cancellation reached a terminal state before returning so a follow-up
    * `skill__execute` in the same turn can proceed immediately. `0` (default)
-   * disables the wait.
+   * disables the stand-alone cancel wait. Replacement uses 1,500 ms when
+   * no positive window is configured.
    */
   readonly cancelSettleWaitMs?: number;
   /**
@@ -106,7 +108,9 @@ export interface SkillExecutionToolOptions {
   /**
    * Optional read-only inspection of an already-dispatched staged continuation
    * so `skill__execute` / `skill__sequence` report the live in-flight fact
-   * instead of colliding with the Agent's own queued execution.
+   * instead of colliding with the Agent's own queued execution. If the L4
+   * status reader is unavailable, clearing this marker must mean the
+   * continuation has stopped.
    */
   readonly getActiveContinuation?: () => {
     readonly executionId: string;
