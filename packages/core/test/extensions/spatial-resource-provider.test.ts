@@ -201,8 +201,114 @@ test("walkable passages describe connected steps, junctions, narrow spans, and o
       } else {
         assert.ok(header >= 0);
         const nextSection = lines.findIndex((line, index) => index > header && !line.startsWith("- "));
-        assert.deepEqual(lines.slice(header + 1, nextSection < 0 ? undefined : nextSection), expected);
+        const summaries = lines.slice(header + 1, nextSection < 0 ? undefined : nextSection)
+          .map(line => line.split(" | ").filter(detail => !/^(?:verticalLinks|unvisitedBranches)=/.test(detail)).join(" | "));
+        assert.deepEqual(summaries, expected);
       }
+    });
+  }
+});
+
+test("local junctions and passages report the trail beyond the center and across elevations", async (t) => {
+  const bounds = { min: [-15, -9, -15], max: [15, 9, 15] } as const;
+  const steps = Array.from({ length: 14 }, (_, index) => index + 1);
+  const feet = [
+    [0, 0, 0] as const,
+    ...steps.flatMap(distance => [
+      [distance, 0, 0], [-distance, 0, 0], [0, 0, distance], [0, Math.min(distance, 7), -distance],
+    ] as const),
+  ];
+  const elements = observedVoxelWindow(bounds, feet);
+  elements.set("1,7,-8", voxelCell([1, 7, -8], "unknown"));
+  elements.delete("2,0,1");
+  elements.delete("15,0,0");
+  const localSummary = "local room/junction (R<=12m): 41 walkable cells, y=0..4";
+  const vertical = "(0,0,0)->(0,7,-7)";
+  for (const { label, trail, arms, tag, branches } of [
+    {
+      label: "inner trail leaves outer corridors and the upper landing unvisited",
+      trail: [
+        ...feet.filter(([x, , z]) => Math.abs(x) + Math.abs(z) <= 3),
+        [10, 0, 0],
+      ],
+      arms: "N=partial(10/12 unvisited), E=partial(7/12 unvisited), S=partial(10/12 unvisited), W=partial(10/12 unvisited)",
+      tag: "unvisited",
+      branches: "unvisitedBranches=(0,7,-8)[N,+7y], (14,0,0)[E], (-5,0,0)[W], (0,0,5)[S]",
+    },
+    {
+      label: "fully visited component omits unvisited branch samples",
+      trail: feet,
+      arms: "N=visited, E=visited, S=visited, W=visited",
+      tag: "visited",
+      branches: undefined,
+    },
+  ]) {
+    await t.test(label, async () => {
+      const lines = await voxelSummary([...elements.values()], bounds, trail);
+      const header = lines.indexOf("walkable passages:");
+      assert.ok(header >= 0, lines.join("\n"));
+      const passage = lines[header + 1]!;
+      const details = passage.split(" | ");
+      assert.ok(details.includes(`armsFromCenter: ${arms}`), passage);
+      assert.equal(details[details.indexOf("steps y=0..7") + 1], `verticalLinks=${vertical}`);
+      assert.equal(details.find(detail => detail.startsWith("unvisitedBranches=")), branches);
+      const local = lines[header - 1]!;
+      assert.ok(local.startsWith(`${localSummary} | exits: `), local);
+      for (const exit of ["E@(12,0,0)", "S@(0,0,12)", "W@(-12,0,0)"]) {
+        assert.ok(local.includes(`${exit}[${tag}]`), local);
+      }
+      assert.ok(local.endsWith(` | vertical: ${vertical}[${tag}]`), local);
+    });
+  }
+});
+
+test("local summaries distinguish unknown exits, separate stair runs, and single-step bumps", async (t) => {
+  const bounds = { min: [-11, -4, -3], max: [11, 4, 3] } as const;
+  const floor = Array.from({ length: 21 }, (_, index) => [index - 10, 0, 0] as const);
+  for (const { label, feet, gaps, trail, local, links } of [
+    {
+      label: "level gap wins its bearing over a nearer elevation-only gap",
+      feet: [[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],
+      gaps: [[0, 1, -1], [1, 1, -1], [2, 0, -1]],
+      trail: [[3, 1, 0]],
+      local: "local room/junction (R<=12m): 4 walkable cells, y=0 | exits: E@(2,0,0)[visited], N@(0,0,0)[unvisited]",
+    },
+    {
+      label: "separate one-step rises and drops on a level floor do not form a stair run",
+      feet: [[-4, -1, 0], [-3, 0, 0], [-2, 0, 0], [-1, 0, 0], [0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0], [4, 1, 0]],
+    },
+    {
+      label: "a component outside the seed radius only appears in the passage summary",
+      feet: [[5, 0, 0], [6, 0, 0], [7, 0, 0], [8, 0, 0]],
+      gaps: [[9, 0, 0]],
+    },
+    {
+      label: "local and passage stair runs use their own spacing, and descent tags the lower endpoint",
+      feet: [
+        ...floor, [0, -1, 1], [0, -2, 2],
+        ...[-10, -5, 5, 10].flatMap(x => [[x, 1, 1], [x, 2, 2]] as const),
+      ],
+      trail: [[0, 0, 0], [5, 1, 1]],
+      local: "local room/junction (R<=12m): 31 walkable cells, y=-2..2"
+        + " | vertical: (0,-2,2)->(0,0,0)[unvisited], (-5,0,0)->(-5,2,2)[unvisited], (5,0,0)->(5,2,2)[visited]",
+      links: "verticalLinks=(0,-2,2)->(0,0,0), (-10,0,0)->(-10,2,2), (10,0,0)->(10,2,2)",
+    },
+  ] satisfies ReadonlyArray<{
+    label: string;
+    feet: ReadonlyArray<readonly [number, number, number]>;
+    gaps?: ReadonlyArray<readonly [number, number, number]>;
+    trail?: ReadonlyArray<readonly number[]>;
+    local?: string;
+    links?: string;
+  }>) {
+    await t.test(label, async () => {
+      const elements = observedVoxelWindow(bounds, feet);
+      for (const gap of gaps ?? []) elements.set(gap.join(","), voxelCell(gap, "unknown"));
+      const lines = await voxelSummary([...elements.values()], bounds, trail);
+      assert.equal(lines.find(line => line.startsWith("local room/junction ")), local);
+      const header = lines.indexOf("walkable passages:");
+      assert.ok(header >= 0, lines.join("\n"));
+      assert.equal(lines[header + 1]?.split(" | ").find(detail => detail.startsWith("verticalLinks=")), links);
     });
   }
 });
