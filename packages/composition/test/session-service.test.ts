@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
@@ -41,7 +42,7 @@ import {
   type SessionStateRecord,
   type SessionStateStore,
 } from "@ludens/composition/session-state";
-import type { SessionObserver } from "@ludens/composition/session-runtime";
+import type { SessionObserver, StandingOrderExecutionResult } from "@ludens/composition/session-runtime";
 import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts";
 import { createWorldModelProvider, type WorldAssertionObservation, type WorldObservationBatch } from "@ludens/cognitive-resources/world";
 import { createInMemoryWorldStore } from "@ludens/cognitive-resources/world/in-memory";
@@ -4168,8 +4169,9 @@ describe("SessionService", () => {
     });
   });
 
-  it("executes a recorded standing order through L4", async () => {
-    await fixture().then(async (fx) => {
+  it("executes standing orders through L4 and bounds pending terminal notices", async () => {
+    const notices = new EventEmitter();
+    await fixture({ onReflexTriggered: (key) => notices.emit(key) }).then(async (fx) => {
       try {
         await seedProfile(fx);
         const skill = GRIDWORLD_BASE_SKILLS.find(
@@ -4298,6 +4300,40 @@ describe("SessionService", () => {
           );
         }
         assert.equal(fx.service.standingOrderExecutor("missing"), null);
+
+        fx.service.drainSignals("session-1");
+        for (const [burst, expectedCount] of [[1, 1], [2, 2], [4, 2]] as const) {
+          const executionIds: string[] = [];
+          for (let index = 0; index < burst; index++) {
+            const orderId = `burst-${burst}-${index}`;
+            await reflexStore.create("session-1", { ...order, id: orderId }, "agent_tool");
+            const finished = once(notices, "session-1", { signal: AbortSignal.timeout(5_000) });
+            const [execution]: [StandingOrderExecutionResult, unknown] = await Promise.all([
+              executor({ orderId, triggerIndex: 1, skill: skillRef, inputs: order.inputs }),
+              finished,
+            ]);
+            assert.ok(execution.ok && execution.executionId, orderId);
+            executionIds.push(execution.executionId);
+            if (index === 0) {
+              await fx.service.pause("session-1");
+              fx.now.value += 1;
+              await fx.service.resume("session-1");
+            }
+          }
+          const pending = fx.service.drainSignals("session-1");
+          const terminal = pending.filter(({ id }) => id.startsWith("reflex:terminal:"));
+          assert.deepEqual(
+            terminal.map(({ id }) => id.split(":")[2]),
+            executionIds.slice(-expectedCount),
+            `terminal notices after ${burst} completions`
+          );
+          assert.deepEqual(
+            pending.filter(({ source }) => source === "session_paused" || source === "session_offline")
+              .map(({ source }) => source),
+            ["session_paused", "session_offline"],
+            `session notices after ${burst} completions`
+          );
+        }
       } finally {
         await fx.cleanup();
       }

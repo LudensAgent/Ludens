@@ -1337,6 +1337,35 @@ test("blueprint__design tracks job status, blocks duplicate concurrent requests,
   assert.match(formatBlueprintDesignJobsTail(reconciled) ?? "", /orphaned_bp/);
 });
 
+test("the blueprint design tail expires terminal notices after 30 minutes", () => {
+  const updatedAt = 1_000;
+  for (const [status, now, visible] of [
+    ["failed", undefined, true],
+    ["failed", updatedAt - 1, true],
+    ["failed", updatedAt, true],
+    ["failed", updatedAt + 1_800_000, true],
+    ["failed", updatedAt + 1_800_001, false],
+    ["cancelled", updatedAt + 1_800_000, true],
+    ["cancelled", updatedAt + 1_800_001, false],
+    ["disconnected", updatedAt + 1_800_000, true],
+    ["disconnected", updatedAt + 1_800_001, false],
+    ["running", updatedAt + 1_800_001, true],
+    ["completed", updatedAt, false],
+  ] as const) {
+    const job: BlueprintDesignJobRecord = {
+      ...panelRequest, jobId: "architect-job", status, stage: "generating",
+      startedAt: 500, updatedAt, attemptsUsed: 1,
+    };
+    const tail = formatBlueprintDesignJobsTail([job], now);
+    const label = `${status} at ${now}`;
+    if (visible) {
+      assert.ok(tail?.includes(`job=architect-job blueprint=panel status=${status}`), label);
+    } else {
+      assert.equal(tail, undefined, label);
+    }
+  }
+});
+
 test("persisted terminal evidence round-trips and corrupt job fields are rejected on load", () => {
   const terminal = {
     ...panelRequest, jobId: "archived", status: "disconnected", stage: "persisting",
