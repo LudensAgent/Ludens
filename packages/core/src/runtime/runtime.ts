@@ -508,14 +508,18 @@ interface CompositionContext {
   ) => Promise<T>;
 }
 
+const HIGH_RUN_FRESH_URGENT_YIELD_MS = 5_000;
+
 interface ActiveRun {
   sessionId: SessionId;
   turnId: TurnId;
   runId: RunId;
+  startedAt: number;
   controller: AbortController;
   preemptController: AbortController;
   triggerUrgent: boolean;
   triggerGameUrgency: "high" | "critical" | undefined;
+  triggerGameEventType: string | undefined;
 }
 
 function gameEventTriggerUrgency(
@@ -4796,20 +4800,33 @@ export function createMindRuntimeInst(
         // Yield a multi-step Run between tool batches when a higher-priority
         // urgent event is waiting in the priority queue so Run finalization
         // drains and delivers it immediately instead of delaying it until Run
-        // end. Never cut short a Run already responding to a high/critical
-        // game event on another same-or-lower urgency event (e.g. a second
-        // damage tick while retrying or counterattacking).
-        const activeGameUrgency =
-          activeRun?.runId === runId ? activeRun.triggerGameUrgency : undefined;
+        // end. For a Run already responding to a high-urgency game event, keep
+        // brief same-type retries intact (< 5s), but yield when a different
+        // high-urgency event type arrives (e.g. damage during an approach check)
+        // or when a fresh high-urgency event arrives after 5s so a long Run
+        // never goes blind to new threats.
+        const currentActiveRun =
+          activeRun?.runId === runId ? activeRun : undefined;
+        const activeGameUrgency = currentActiveRun?.triggerGameUrgency;
         if (
           activeGameUrgency !== "critical" &&
           !results.some((result) => result.status === "running")
         ) {
           try {
             const pending = await events.peekPending(sessionId, 8);
+            const now = clock();
             const shouldYield =
               activeGameUrgency === "high"
-                ? pending.some((event) => event.urgency === "critical")
+                ? pending.some(
+                    (event) =>
+                      event.urgency === "critical" ||
+                      (event.urgency === "high" &&
+                        currentActiveRun !== undefined &&
+                        event.createdAt >= currentActiveRun.startedAt &&
+                        (event.type !== currentActiveRun.triggerGameEventType ||
+                          now - currentActiveRun.startedAt >=
+                            HIGH_RUN_FRESH_URGENT_YIELD_MS))
+                  )
                 : pending.some(
                     (event) =>
                       event.urgency === "high" || event.urgency === "critical"
@@ -6477,10 +6494,15 @@ export function createMindRuntimeInst(
           sessionId: input.sessionId,
           turnId: activeTurn.id,
           runId: activeRunRecord.id,
+          startedAt: clock(),
           controller,
           preemptController,
           triggerUrgent: isUrgentRunTrigger(activeTurn.trigger),
           triggerGameUrgency: gameEventTriggerUrgency(activeTurn.trigger),
+          triggerGameEventType:
+            activeTurn.trigger.type === "game_event"
+              ? activeTurn.trigger.event
+              : undefined,
         };
         if (shuttingDown) {
           controller.abort("runtime shutdown");

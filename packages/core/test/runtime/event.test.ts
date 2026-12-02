@@ -1958,3 +1958,126 @@ test("high-urgency events deferred during an active multi-step Run surface on th
   assert.equal(await runtime.getPendingEventCount(session.id), 0);
   await runtime.closeSession(session.id);
 });
+
+test("high-urgency game_event Runs yield on a new high event type or fresh high event after 5s, while keeping brief same-type retries intact", async (t) => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly triggerEventType: string;
+    readonly midRunEventType: string;
+    readonly elapsedMs: number;
+    readonly expectYield: boolean;
+  }> = [
+    {
+      label: "different high event type yields immediately",
+      triggerEventType: "entity.approached",
+      midRunEventType: "player.hurt",
+      elapsedMs: 1_000,
+      expectYield: true,
+    },
+    {
+      label: "same high event type after 5s yields",
+      triggerEventType: "entity.approached",
+      midRunEventType: "entity.approached",
+      elapsedMs: 5_000,
+      expectYield: true,
+    },
+    {
+      label: "same high event type within 5s does not yield",
+      triggerEventType: "player.hurt",
+      midRunEventType: "player.hurt",
+      elapsedMs: 1_000,
+      expectYield: false,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      let nowMs = 200_000;
+      let toolStarted!: () => void;
+      const onToolStarted = new Promise<void>((resolve) => {
+        toolStarted = resolve;
+      });
+      let releaseTool!: () => void;
+      const toolGate = new Promise<void>((resolve) => {
+        releaseTool = resolve;
+      });
+
+      const provider = createFakeProvider([
+        toolResponse([
+          {
+            id: "call_probe_1",
+            name: "test__probe_step",
+            arguments: {},
+          },
+        ]),
+        textResponse("continued inside same run"),
+      ]);
+      const harness = await createRuntimeHarness(provider, profiles, {
+        clock: () => nowMs,
+        tools: {
+          initial: [
+            {
+              name: "test__probe_step",
+              description: "Wait for test gate",
+              parameters: { type: "object", properties: {} },
+              category: "information",
+              executionMode: "immediate",
+              sideEffect: "none",
+              availability: "available",
+              version: "1.0.0",
+              permissions: [],
+              handler: async () => {
+                toolStarted();
+                await toolGate;
+                return { status: "completed", content: "probe done" };
+              },
+            },
+          ],
+        },
+      });
+      t.after(harness.cleanup);
+      const runtime = createMindRuntimeInst(harness.options);
+      t.after(() => runtime.shutdown());
+
+      const session = await runtime.createSession({
+        worldSessionId: `world_high_yield_${row.elapsedMs}_${row.midRunEventType}`,
+      });
+      const activeRunPromise = runtime.run({
+        sessionId: session.id,
+        trigger: {
+          type: "game_event",
+          event: row.triggerEventType,
+          payload: {
+            eventIds: ["evt_initial"],
+            summary: `${row.triggerEventType} initial`,
+            urgency: "high",
+          },
+        },
+      });
+
+      await onToolStarted;
+      nowMs += row.elapsedMs;
+      await runtime.publishEvent({
+        signal: signal(session.id, {
+          id: `evt_mid_${row.elapsedMs}`,
+          timestamp: nowMs,
+          type: row.midRunEventType,
+          urgency: "high",
+          handlingHint: "fast_wakeup",
+          summary: `${row.midRunEventType} mid-run`,
+        }),
+      });
+
+      releaseTool();
+      await activeRunPromise;
+
+      assert.equal(
+        provider.requests.length,
+        row.expectYield ? 1 : 2,
+        row.label
+      );
+      assert.equal(await runtime.getPendingEventCount(session.id), 1);
+      await runtime.closeSession(session.id);
+    });
+  }
+});
