@@ -96,6 +96,148 @@ describe("computeOnlineElapsedMs", () => {
   }
 });
 
+it("tracks exploration and revisits across elevation bands at the same horizontal position", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "elevation" });
+  const currentSpace = "cavern";
+  tracker.observeWorld({ workspace: null, at: 1, currentSpace, currentPosition: [0, 51, 0] });
+  tracker.observeWorld({ workspace: null, at: 2, currentSpace, currentPosition: [32, 51, 0] });
+  for (const at of [3, 5]) {
+    const known = workspace({ workspaceId: `known-${at}` });
+    tracker.observeWorld({ workspace: known, at, currentSpace, currentPosition: [0, 51, 0] });
+    tracker.observeWorld({ workspace: known, at: at + 1, currentSpace, currentPosition: [32, 51, 0] });
+  }
+  const survey = workspace({ workspaceId: "survey" });
+  tracker.observeWorld({ workspace: survey, at: 7, currentSpace, currentPosition: [32, 51, 0] });
+  assert.deepEqual(tracker.runtimeFacts(7)?.spaceFrontierStagnation, {
+    space: currentSpace, zeroNewSectorStages: 2, cumulativeKnownPathM: 64, totalVisitedSectors: 2,
+  });
+
+  for (const [i, [label, y, sectors, fresh, commute]] of ([
+    ["new level", 67, 1, 16, 0],
+    ["new subcell within the level", 68, 1, 17, 0],
+    ["upper level", 75, 2, 24, 0],
+    ["reentered upper subcell", 67, 2, 24, 8],
+    ["reentered interpolated subcell in a new sector", 63, 3, 24, 12],
+    ["negative elevation", -54, 4, 141, 12],
+  ] as const).entries()) {
+    const at = 8 + i;
+    tracker.observeWorld({ workspace: survey, at, currentSpace, currentPosition: [32, y, 0] });
+    const facts = tracker.runtimeFacts(at);
+    assert.deepEqual([facts?.stageRouteFacts?.unvisitedSectors, facts?.stageRouteFacts?.unvisitedPathM,
+      facts?.stageRouteFacts?.knownCommuteM, facts?.spaceFrontierStagnation], [sectors, fresh, commute, undefined], label);
+  }
+  assert.deepEqual(tracker.exportVisitedSectors(), { cavern: ["0,6,0", "2,6,0", "2,8,0", "2,9,0", "2,7,0", "2,-7,0"] });
+});
+
+it("samples the recent trail across online movement and records only endpoints after gaps", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "trail" });
+  const stage = workspace();
+  tracker.observeWorld({ workspace: null, at: 1, currentPosition: [-1, 0, 0] });
+  assert.deepEqual(tracker.readVisitedPositions(), [[-1, 0, 0]], "unnamed fallback");
+  tracker.observeWorld({ workspace: null, at: 2, currentSpace: " CaVeRn ", currentPosition: [0.25, 51.25, -0.25] });
+  tracker.recordRun({ workspace: stage, at: 3, hasToolCalls: false, currentPosition: [3.25, 54.25, -0.25] });
+  const expected = [[0, 51, -1], [1, 52, -1], [2, 53, -1], [3, 54, -1]];
+  assert.deepEqual(tracker.readVisitedPositions(" CAVERN "), expected, "continuous 3D movement across a stage change");
+  assert.deepEqual(tracker.readVisitedPositions(""), [], "named spaces clear the fallback");
+  assert.deepEqual(tracker.readVisitedPositions("missing"), []);
+
+  for (const [label, observation, endpoint] of [
+    ["position while offline", { at: 4, currentPosition: [4, 54, -1], offlineIntervals: [{ from: 4 }] }, undefined],
+    ["first online position after an offline sample", { at: 6, currentPosition: [7, 54, -1] }, [7, 54, -1]],
+    ["closed offline interval", { at: 9, currentPosition: [11, 54, -1], offlineIntervals: [{ from: 7, to: 8 }] }, [11, 54, -1]],
+    ["leave with no position", { at: 10, currentSpace: "other" }, undefined],
+    ["return to cavern", { at: 11, currentPosition: [15, 54, -1] }, [15, 54, -1]],
+    ["step beyond 32m", { at: 12, currentPosition: [48, 54, -1] }, [48, 54, -1]],
+    ["endpoint of sub-threshold movement", { at: 13, currentPosition: [47.75, 54, -1] }, [47, 54, -1]],
+    ["invalid position", { at: 14, currentPosition: [49, Infinity, -1] }, undefined],
+  ] as const) {
+    tracker.observeWorld({ workspace: stage, currentSpace: "cavern", ...observation });
+    if (endpoint) expected.push([...endpoint]);
+    assert.deepEqual(tracker.readVisitedPositions("cavern"), expected, label);
+  }
+  assert.deepEqual(tracker.readVisitedPositions(), expected, "defaults to the active space");
+  assert.deepEqual(tracker.readVisitedPositions("other"), []);
+  tracker.observeWorld({ workspace: stage, at: 15, currentSpace: "other", currentPosition: [0, 0, 0] });
+  tracker.observeWorld({ workspace: stage, at: 16, currentPosition: [22, 0, 0] });
+  assert.deepEqual(tracker.readVisitedPositions(), Array.from({ length: 23 }, (_, x) => [x, 0, 0]),
+    "an integer-aligned corridor has no missing cells");
+  assert.deepEqual(tracker.readVisitedPositions("cavern"), expected, "visits are isolated by space");
+});
+
+it("round-trips mixed elevation keys and recent trail cells and accepts older ledgers", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "mixed-ledger" });
+  const stage = workspace();
+  tracker.observeWorld({ workspace: stage, at: 1, currentSpace: "cavern", currentPosition: [-1, 0, 17] });
+  tracker.observeWorld({ workspace: stage, at: 2, currentPosition: [-1, 8, 17] });
+  tracker.observeWorld({ workspace: stage, at: 3, currentPosition: [-1, 12, 17] });
+  const file = tracker.exportExplorationLedger(3);
+  const active = file.activeStage!;
+  const route = active.routes.cavern;
+  assert.deepEqual(file.spaces, { cavern: ["-1,1", "-1,1,1"] });
+  assert.deepEqual(route.exitedSubcells, ["-1,8", "-1,1,8", "-1,2,8"]);
+  assert.equal(route.lastSubcell, "-1,3,8");
+  const trail = Array.from({ length: 13 }, (_, y) => [-1, y, 17]);
+  assert.deepEqual(route.recentVisitedPositions, trail);
+
+  for (const [label, changes, expectedTrail] of [
+    ["mixed keys and trail", {}, trail],
+    ["older file with no trail or last subcell", { recentVisitedPositions: undefined, lastSubcell: undefined }, []],
+    ["malformed trail field", { recentVisitedPositions: "invalid" }, []],
+    ["invalid entries among valid cells", {
+      recentVisitedPositions: [[0, 0], [1, 2, 3, 4], [1, 2.5, 3], [0, "1", 0], [Infinity, 0, 0], [-1, 12, 17]],
+    }, [[-1, 12, 17]]],
+  ] as const) {
+    const parsed = parseExplorationLedgerFile({
+      ...file, activeStage: { ...active, routes: { cavern: { ...route, ...changes } } },
+    });
+    const restored = createGoalProgressTracker({ sessionKey: "mixed-ledger", ...parsed });
+    assert.deepEqual(restored.exportVisitedSectors(), file.spaces, label);
+    assert.deepEqual(restored.readVisitedPositions(), expectedTrail, label);
+    const exported = restored.exportExplorationLedger(3).activeStage?.routes.cavern;
+    assert.deepEqual(exported?.sectorEntries, [["-1,1", 1], ["-1,1,1", 1]], label);
+    assert.deepEqual(exported?.exitedSubcells, route.exitedSubcells, label);
+    assert.equal(exported?.lastSubcell, "-1,3,8", label);
+    restored.observeWorld({ workspace: stage, at: 4, currentPosition: [-1, 18, 17] });
+    assert.deepEqual(restored.readVisitedPositions(), [...expectedTrail, [-1, 18, 17]], label);
+  }
+});
+
+it("bounds recent trail cells and spaces, refreshes revisits, and clears the trail on reset", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "bounded-trail" });
+  const stage = workspace();
+  for (let x = 0; x <= 512; x += 32) {
+    tracker.observeWorld({ workspace: stage, at: x + 1, currentSpace: "cavern", currentPosition: [x, 0, 0] });
+  }
+  assert.equal(tracker.readVisitedPositions().length, 512);
+  assert.deepEqual(tracker.readVisitedPositions()[0], [1, 0, 0], "32m steps include intermediate cells");
+  tracker.observeWorld({ workspace: stage, at: 514, currentPosition: [1, 0, 0] });
+  tracker.observeWorld({ workspace: stage, at: 515, currentPosition: [-32, 0, 0] });
+  const trail = tracker.readVisitedPositions();
+  assert.equal(trail.length, 512);
+  assert.deepEqual(trail[0], [3, 0, 0], "revisiting the oldest cell refreshes it before eviction");
+  assert.deepEqual(trail.slice(-3), [[512, 0, 0], [1, 0, 0], [-32, 0, 0]]);
+  const file = tracker.exportExplorationLedger(515);
+  const active = file.activeStage!;
+  const route = active.routes.cavern;
+  const persistedTrail = route.recentVisitedPositions;
+  assert.equal(persistedTrail?.length, 256);
+  assert.deepEqual(persistedTrail[0], [259, 0, 0]);
+  const parsed = parseExplorationLedgerFile({
+    ...file, activeStage: { ...active, routes: { cavern: { ...route, recentVisitedPositions: trail } } },
+  });
+  assert.deepEqual(parsed?.initialActiveStage?.routes.cavern.recentVisitedPositions, persistedTrail, "bounds imported trail");
+
+  for (let i = 0; i < 32; i += 1) {
+    tracker.observeWorld({ workspace: null, at: 516 + i, currentSpace: `space-${i}`, currentPosition: [0, 0, 0] });
+  }
+  assert.deepEqual(tracker.readVisitedPositions("cavern"), [], "evicts the oldest space");
+  assert.deepEqual(tracker.readVisitedPositions("space-0"), [[0, 0, 0]]);
+  assert.deepEqual(tracker.readVisitedPositions(), [[0, 0, 0]]);
+  tracker.reset();
+  assert.deepEqual(tracker.readVisitedPositions("space-0"), []);
+  assert.deepEqual(tracker.readVisitedPositions(), []);
+});
+
 it("tracks terminal movement and observed routes independently for each stage and space", () => {
   const tracker = createGoalProgressTracker({ sessionKey: "survey" });
   const stage = workspace();

@@ -42,6 +42,7 @@ export interface PersistedStageRoute {
   readonly priorVisitedSectors: readonly string[];
   readonly exitedSubcells?: readonly string[];
   readonly lastSubcell?: string;
+  readonly recentVisitedPositions?: ReadonlyArray<Position>;
 }
 
 export interface PersistedActiveStageState {
@@ -295,12 +296,16 @@ function consumptionRates(events: readonly ConsumptionTotal[], latest: WorldLedg
 
 const MAX_TRACKED_SPACES = 32;
 const MAX_VISITED_SECTORS_PER_SPACE = 16_384;
+const MAX_RECENT_VISITED_POSITIONS_PER_SPACE = 512;
+const MAX_PERSISTED_VISITED_POSITIONS = 256;
 const MAX_STAGE_ROUTE_SPACES = 8;
 const MAX_STAGE_SECTORS = 4_096;
 const MAX_PERSISTED_STAGE_SECTORS = 1_024;
 const MAX_STAGE_SUBCELLS = 1_024;
 const MAX_PERSISTED_SUBCELLS = 512;
+const SECTOR_VERTICAL_BAND_M = 8;
 const SUBCELL_SIZE_M = 2;
+const SUBCELL_VERTICAL_BAND_M = 4;
 const SUBCELL_FRESH_ALLOWANCE_M = 4;
 const MAX_MIDPOINT_SUBCELL_SAMPLES = 64;
 const DEFAULT_STAGE_FLUSH_INTERVAL_MS = 15_000;
@@ -308,7 +313,7 @@ const MIN_SPACE_ROUTE_M = 32;
 const MAX_RECENT_STAGE_NEEDS = 12;
 const MAX_RECENT_CLOSED_STAGES = 8;
 const MIN_CLOSED_STAGE_ONLINE_MS = 15_000;
-const SECTOR_KEY_RE = /^-?\d+,-?\d+$/;
+const SECTOR_KEY_RE = /^-?\d+,-?\d+(?:,-?\d+)?$/;
 
 function setBoundedRecent<T>(map: Map<string, T>, key: string, value: T, cap: number) {
   map.delete(key);
@@ -398,6 +403,12 @@ export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrack
       const exitedSubcells = Array.isArray(r.exitedSubcells)
         ? r.exitedSubcells.filter((s): s is string => typeof s === "string" && SECTOR_KEY_RE.test(s)).slice(-MAX_PERSISTED_SUBCELLS)
         : undefined;
+      const recentVisitedPositions = Array.isArray(r.recentVisitedPositions)
+        ? r.recentVisitedPositions
+            .filter((p): p is Position => isPosition(p) && p.every(Number.isInteger))
+            .slice(-MAX_PERSISTED_VISITED_POSITIONS)
+            .map(([x, y, z]) => [x, y, z] as const)
+        : undefined;
       routes[spaceKey.trim().toLowerCase()] = {
         origin: [r.origin[0], r.origin[1], r.origin[2]],
         last: [r.last[0], r.last[1], r.last[2]],
@@ -417,6 +428,7 @@ export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrack
         priorVisitedSectors,
         ...(exitedSubcells?.length && { exitedSubcells }),
         ...(typeof r.lastSubcell === "string" && SECTOR_KEY_RE.test(r.lastSubcell) && { lastSubcell: r.lastSubcell }),
+        ...(recentVisitedPositions?.length && { recentVisitedPositions }),
       };
     }
     initialActiveStage = {
@@ -528,8 +540,18 @@ function qualifiesKnownRoute(route: StageTrajectory) {
   return route.cumulativePathM >= MIN_SPACE_ROUTE_M && route.unvisitedSectors.size === 0 && route.priorVisitedSectors.size > 0;
 }
 
-function subcellKey(x: number, z: number): string {
-  return `${Math.floor(x / SUBCELL_SIZE_M)},${Math.floor(z / SUBCELL_SIZE_M)}`;
+function sectorKey(x: number, y: number, z: number): string {
+  const sx = Math.floor(x / 16);
+  const band = Math.floor(y / SECTOR_VERTICAL_BAND_M);
+  const sz = Math.floor(z / 16);
+  return band === 0 ? `${sx},${sz}` : `${sx},${band},${sz}`;
+}
+
+function subcellKey(x: number, y: number, z: number): string {
+  const sx = Math.floor(x / SUBCELL_SIZE_M);
+  const band = Math.floor(y / SUBCELL_VERTICAL_BAND_M);
+  const sz = Math.floor(z / SUBCELL_SIZE_M);
+  return band === 0 ? `${sx},${sz}` : `${sx},${band},${sz}`;
 }
 
 function observePosition(
@@ -541,8 +563,8 @@ function observePosition(
   onRouteChanged?: () => void
 ): StageTrajectory {
   const [x, y, z] = position;
-  const sector = `${Math.floor(x / 16)},${Math.floor(z / 16)}`;
-  const subcell = subcellKey(x, z);
+  const sector = sectorKey(x, y, z);
+  const subcell = subcellKey(x, y, z);
   const classifySector = (unvisited: Set<string>, priorVisited: Set<string>): boolean => {
     if (!spaceVisited) return true;
     if (unvisited.has(sector)) return true;
@@ -621,7 +643,11 @@ function observePosition(
       const samples = Math.min(MAX_MIDPOINT_SUBCELL_SAMPLES, Math.floor(step / SUBCELL_SIZE_M));
       for (let i = 1; i < samples; i += 1) {
         const t = i / samples;
-        const midCell = subcellKey(prevLast[0] + (x - prevLast[0]) * t, prevLast[2] + (z - prevLast[2]) * t);
+        const midCell = subcellKey(
+          prevLast[0] + (x - prevLast[0]) * t,
+          prevLast[1] + (y - prevLast[1]) * t,
+          prevLast[2] + (z - prevLast[2]) * t,
+        );
         if (midCell !== subcell) recordBoundedSet(route.exitedSubcells, midCell, MAX_STAGE_SUBCELLS);
       }
       route.lastSubcell = subcell;
@@ -714,6 +740,8 @@ export interface GoalProgressTracker {
     offlineIntervals?: readonly OfflineTimeInterval[]
   ): ContextSignal | undefined;
   consumeEscalation(): boolean;
+  /** Returns recent observed and interpolated integer cells, most recent last, in the requested or active space. */
+  readVisitedPositions(space?: string): ReadonlyArray<Position>;
   exportVisitedSectors(): Record<string, string[]>;
   exportExplorationLedger(updatedAt: number): ExplorationLedgerFile;
   consumeVisitedDirty(options?: {
@@ -905,6 +933,8 @@ export function createGoalProgressTracker(
   let visitWorkspaceId: string | null = null;
   let visitHorizon: WorkingContext["horizon"];
   const visitedSectorsBySpace = new Map<string, Set<string>>();
+  const recentVisitedPositionsBySpace = new Map<string, Map<string, Position>>();
+  let lastTrailSample: { at: number; spaceKey: string; position: Position } | undefined;
   const spaceStagnation = new Map<string, PersistedSpaceStagnation>();
   let seenNamedSpace = false;
   let visitedDirty = false;
@@ -1021,17 +1051,24 @@ export function createGoalProgressTracker(
         revisitedSectors: r.revisitedSectors,
         unvisitedSectors: new Set(r.unvisitedSectors),
         priorVisitedSectors: new Set(r.priorVisitedSectors),
-        lastSubcell: r.lastSubcell ?? subcellKey(r.last[0], r.last[2]),
+        lastSubcell: r.lastSubcell ?? subcellKey(...r.last),
         currentSubcellPathM: 0,
         exitedSubcells: new Set(r.exitedSubcells ?? []),
         pendingDiscontinuity: "offline",
       });
+      if (r.recentVisitedPositions?.length) {
+        const cells = new Map<string, Position>();
+        for (const [x, y, z] of r.recentVisitedPositions.slice(-MAX_PERSISTED_VISITED_POSITIONS)) {
+          setBoundedRecent(cells, `${x},${y},${z}`, [x, y, z], MAX_PERSISTED_VISITED_POSITIONS);
+        }
+        recentVisitedPositionsBySpace.set(key, cells);
+      }
     }
+    if (seenNamedSpace) recentVisitedPositionsBySpace.delete("");
     const activeKey = s.latestSpace?.trim().toLowerCase() ?? (seenNamedSpace ? undefined : "");
     route = activeKey === undefined ? undefined : routesBySpace.get(activeKey);
   }
-  const spaceVisitedSet = (rawSpace: string | undefined): Set<string> | undefined => {
-    const key = rawSpace?.trim().toLowerCase();
+  const spaceVisitedSet = (key: string): Set<string> | undefined => {
     if (key) {
       let set = visitedSectorsBySpace.get(key);
       if (!set) {
@@ -1055,6 +1092,8 @@ export function createGoalProgressTracker(
   const clearState = (): void => {
     clearStagnation();
     visitedSectorsBySpace.clear();
+    recentVisitedPositionsBySpace.clear();
+    lastTrailSample = undefined;
     seenNamedSpace = false;
     visitedDirty = false;
     stageStateDirty = false;
@@ -1147,6 +1186,7 @@ export function createGoalProgressTracker(
       if (!seenNamedSpace) {
         seenNamedSpace = true;
         visitedSectorsBySpace.delete("");
+        recentVisitedPositionsBySpace.delete("");
       }
       sessionSpace = observedSpace;
       lastSpaceAt = at;
@@ -1156,15 +1196,44 @@ export function createGoalProgressTracker(
       lastSpaceAt = undefined;
     }
     const space = observedSpace ?? (visitWorkspaceId === stageId ? latestSpace : undefined) ?? sessionSpace;
-    const recordStandaloneVisit = () => {
-      if (!observation.currentPosition?.every(Number.isFinite)) return;
-      const visited = spaceVisitedSet(space);
-      if (visited) {
-        const [x, , z] = observation.currentPosition;
-        if (recordVisitedSector(visited, `${Math.floor(x / 16)},${Math.floor(z / 16)}`)) {
-          markSectorAdded(space?.trim().toLowerCase() ?? "");
+    const spaceKey = space?.trim().toLowerCase() ?? "";
+    const position = observation.currentPosition?.every(Number.isFinite) ? observation.currentPosition : undefined;
+    if (lastTrailSample && (lastTrailSample.spaceKey !== spaceKey || overlapsOffline(lastTrailSample.at))) {
+      lastTrailSample = undefined;
+    }
+    if (position && (spaceKey || !seenNamedSpace) &&
+      !offlineIntervals?.some(interval => interval.from <= at && at < (interval.to ?? Infinity))) {
+      const cells = recentVisitedPositionsBySpace.get(spaceKey) ?? new Map<string, Position>();
+      let mostRecentCell = lastTrailSample?.position.map(Math.floor).join(",");
+      const remember = (x: number, y: number, z: number) => {
+        const cell = [Math.floor(x), Math.floor(y), Math.floor(z)] as const;
+        const key = cell.join(",");
+        if (key === mostRecentCell) return;
+        setBoundedRecent(cells, key, cell, MAX_RECENT_VISITED_POSITIONS_PER_SPACE);
+        mostRecentCell = key;
+        if (stageId !== null) markStageStateDirty();
+      };
+      if (lastTrailSample) {
+        const [x, y, z] = lastTrailSample.position;
+        const dx = position[0] - x;
+        const dy = position[1] - y;
+        const dz = position[2] - z;
+        const step = Math.hypot(dx, dy, dz);
+        if (step >= 0.5 && step <= 32) {
+          const samples = Math.min(MAX_MIDPOINT_SUBCELL_SAMPLES, Math.ceil(step));
+          for (let i = 1; i < samples; i += 1) {
+            remember(x + dx * i / samples, y + dy * i / samples, z + dz * i / samples);
+          }
         }
       }
+      remember(...position);
+      setBoundedRecent(recentVisitedPositionsBySpace, spaceKey, cells, MAX_TRACKED_SPACES);
+      lastTrailSample = { at, spaceKey, position };
+    }
+    const recordStandaloneVisit = () => {
+      if (!position) return;
+      const visited = spaceVisitedSet(spaceKey);
+      if (visited && recordVisitedSector(visited, sectorKey(...position))) markSectorAdded(spaceKey);
     };
     if (ledger && (ledger.carriedCounts || ledger.carriedDurability)) {
       sessionLedgerStartedAt ??= at;
@@ -1244,8 +1313,7 @@ export function createGoalProgressTracker(
       route = undefined;
       lastPositionAt = undefined;
       stageDrainTotals.clear();
-    } else if (observation.currentPosition?.every(Number.isFinite)) {
-      const spaceKey = space?.trim().toLowerCase() ?? "";
+    } else if (position) {
       if (spaceKey) routesBySpace.delete("");
       const existingRoute = routesBySpace.get(spaceKey);
       const offlineGap = lastPositionAt !== undefined && overlapsOffline(lastPositionAt);
@@ -1256,8 +1324,8 @@ export function createGoalProgressTracker(
           : undefined;
       const updated = observePosition(
         existingRoute,
-        observation.currentPosition,
-        spaceVisitedSet(space),
+        position,
+        spaceVisitedSet(spaceKey),
         () => markSectorAdded(spaceKey),
         discontinuity,
         markStageStateDirty
@@ -1269,7 +1337,7 @@ export function createGoalProgressTracker(
       route = updated;
       lastPositionAt = at;
     } else if (space !== undefined) {
-      route = routesBySpace.get(space.trim().toLowerCase());
+      route = routesBySpace.get(spaceKey);
     }
   };
 
@@ -1712,6 +1780,11 @@ export function createGoalProgressTracker(
       return false;
     },
 
+    readVisitedPositions(space = latestSpace ?? sessionSpace) {
+      const key = space?.trim().toLowerCase() ?? "";
+      return [...(recentVisitedPositionsBySpace.get(key)?.values() ?? [])].map(([x, y, z]) => [x, y, z]);
+    },
+
     exportVisitedSectors() {
       const out: Record<string, string[]> = {};
       for (const [space, set] of visitedSectorsBySpace) {
@@ -1730,6 +1803,7 @@ export function createGoalProgressTracker(
       if (visitWorkspaceId === null || visitHorizon === "project") return history;
       const routes: Record<string, PersistedStageRoute> = {};
       for (const [spaceKey, r] of routesBySpace) {
+        const recentVisitedPositions = this.readVisitedPositions(spaceKey).slice(-MAX_PERSISTED_VISITED_POSITIONS);
         routes[spaceKey] = {
           origin: [r.origin[0], r.origin[1], r.origin[2]],
           last: [r.last[0], r.last[1], r.last[2]],
@@ -1749,6 +1823,7 @@ export function createGoalProgressTracker(
           priorVisitedSectors: [...r.priorVisitedSectors].slice(-MAX_PERSISTED_STAGE_SECTORS),
           ...(r.exitedSubcells.size > 0 && { exitedSubcells: [...r.exitedSubcells].slice(-MAX_PERSISTED_SUBCELLS) }),
           lastSubcell: r.lastSubcell,
+          ...(recentVisitedPositions.length && { recentVisitedPositions }),
         };
       }
       return {
