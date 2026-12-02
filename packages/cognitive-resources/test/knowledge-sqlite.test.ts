@@ -2278,6 +2278,187 @@ test("omitting updatePolicy keeps the stored value without a write", async () =>
   });
 });
 
+test("schema version 2 rolls back a failed migration and backfills current revisions on retry", async () => {
+  await withProvider(async (provider, filePath) => {
+    const previous = await provider.ingest(
+      ingestionInput(
+        "## Obsoleteheading\n\nPrevious text.\n\n## Search terms\n\nobsoletealias",
+        { title: "Obsoletetitle" },
+      ),
+      CONTEXT,
+    );
+    const body = "The original instructions remain readable.";
+    const current = await provider.update(
+      ingestionInput(
+        `## Headingtoken\n\n${body}\n\n## Search terms\n\naliastoken`,
+        { title: "Titletoken" },
+      ),
+      CONTEXT,
+    );
+    const before = await provider.search({ query: "instructions" }, CONTEXT);
+    assert.equal(before.items.length, 1);
+    await provider.close?.();
+
+    const legacy = new DatabaseSync(filePath);
+    try {
+      legacy.exec(`
+        UPDATE knowledge_meta SET value = '2' WHERE key = 'schema_version';
+        DROP TABLE knowledge_chunk_fts;
+        CREATE VIRTUAL TABLE knowledge_chunk_fts USING fts5(chunk_hash UNINDEXED, content);
+        INSERT INTO knowledge_chunk_fts SELECT chunk_hash, content FROM knowledge_chunk_contents;
+        UPDATE knowledge_chunks SET heading_path_json = '[42]' WHERE heading_path_json = '["Headingtoken"]';
+      `);
+    } finally {
+      legacy.close();
+    }
+
+    await assert.rejects(createSqliteKnowledgeProvider({ filePath }), expectCode("storage_error"));
+    const rolledBack = new DatabaseSync(filePath);
+    try {
+      const version = rolledBack.prepare("SELECT value FROM knowledge_meta WHERE key = 'schema_version'").get();
+      assert.equal(version?.value, "2");
+      assert.deepEqual(
+        rolledBack.prepare("SELECT content FROM knowledge_chunk_fts WHERE knowledge_chunk_fts MATCH 'instructions'")
+          .all().map((row) => row.content),
+        [body],
+      );
+      rolledBack.exec(`
+        UPDATE knowledge_chunks SET heading_path_json = '["Headingtoken"]' WHERE heading_path_json = '[42]';
+      `);
+    } finally {
+      rolledBack.close();
+    }
+
+    const migrated = await createSqliteKnowledgeProvider({ filePath });
+    try {
+      for (const query of ["Titletoken", "Headingtoken", "aliastoken"]) {
+        const result = await migrated.search({ query }, CONTEXT);
+        assert.deepEqual(result.items[0]?.headingPath, ["Headingtoken"], query);
+        assert.deepEqual(result.items[0]?.ref, before.items[0]?.ref, query);
+        assert.equal(result.items[0]?.ref.revision, current.document.revision, query);
+        assert.equal(result.items[0]?.snippet, body, query);
+      }
+      for (const query of ["Obsoletetitle", "Obsoleteheading", "obsoletealias"]) {
+        assert.deepEqual((await migrated.search({ query }, CONTEXT)).items, [], query);
+      }
+      const prior = await migrated.read({ ref: previous.document.ref }, CONTEXT);
+      assert.equal(prior?.title, "Obsoletetitle");
+    } finally {
+      await migrated.close?.();
+    }
+  });
+});
+
+test("mixed-language search ranks body chunks before auxiliary sections and keeps short snippets whole", async () => {
+  await withProvider(async (provider) => {
+    const heading = "piglin-bartering | 谁能交换、给什么以及金甲的边界";
+    const title = "末影珍珠和猪灵交换";
+    const opening = "成年猪灵可以用金锭交换物品。";
+    const details = "幼年猪灵不参与交换。穿戴金甲会影响敌意，打开容器则可能引起攻击。";
+    const notes = "Observe the local conditions before interpreting the behaviour described in this reference. " +
+      "Edition differences may affect how the interaction is observed in the current world. ";
+    const terms = "piglin barter trade flee retreat attracted by gold ingot";
+    const content = [
+      `# ${title}`,
+      "## Applicability\n\nJava Edition.",
+      `## SeArCh TeRmS\n\n${terms}`,
+      `## ${heading}\n\n${opening}${details} ${notes}https://example.invalid/gold`,
+      "## Version Notes\n\nVerify the edition.",
+      "## Sources\n\nhttps://sources.example.invalid/piglin/barter/trade/flee/retreat/attracted/by/gold/ingot",
+    ].join("\n\n");
+    await provider.ingest(ingestionInput(content), CONTEXT);
+
+    for (const query of [terms, `${terms} nonexistenttoken`, "gold"]) {
+      const result = await provider.search({ query }, CONTEXT);
+      assert.deepEqual(
+        result.items.map((item) => item.headingPath?.at(-1)).sort(),
+        ["SeArCh TeRmS", "Sources", heading],
+        query,
+      );
+      assert.deepEqual(result.items[0]?.headingPath, [title, heading], query);
+      assert.equal(
+        result.items[0]?.snippet,
+        `${opening}${details} ${notes}https://example.invalid/[gold]`,
+        query,
+      );
+    }
+    const sources = await provider.search({ query: "sources" }, CONTEXT);
+    assert.deepEqual(sources.items.map((item) => item.headingPath?.at(-1)), ["Sources"]);
+  });
+});
+
+test("snippet windows depend on where a ranked query matched", async () => {
+  await withProvider(async (provider) => {
+    const start = "Start of the long body. ";
+    const body = `${start}${"baseline ".repeat(60)}needle ${"tail ".repeat(45)}`;
+    const short = `needle ${"x".repeat(313)}`;
+    await provider.ingest(
+      ingestionInput(`${short}\n\n## Headingtoken\n\n${body}`, { title: "Titletoken" }),
+      CONTEXT,
+    );
+
+    for (const query of ["Headingtoken", "Titletoken", "needle"]) {
+      const result = await provider.search({ query }, CONTEXT);
+      const longSnippet = result.items.find((item) => item.headingPath?.at(-1) === "Headingtoken")?.snippet;
+      assert.ok(longSnippet, query);
+      if (query === "needle") {
+        assert.match(longSnippet, /^….*\[needle\]/u);
+        assert.equal(result.items.find((item) => item.headingPath?.length === 0)?.snippet, short);
+      } else {
+        assert.equal(longSnippet, `${start}${"baseline ".repeat(32)}baselin…`, query);
+      }
+      assert.ok(Array.from(longSnippet).length <= 320, query);
+    }
+  });
+});
+
+test("ranked searches paginate single terms and AND matches in the same order as an unpaged search", async () => {
+  await withProvider(async (provider) => {
+    await provider.ingest(ingestionInput(`# Trial
+
+## Topic
+
+Compass points north.
+
+## Landmark
+
+Compass always points north.
+
+## Sources
+
+Compass points north.`), CONTEXT);
+
+    for (const query of ["compass", "compass north"]) {
+      const result = await provider.search({ query }, CONTEXT);
+      assert.deepEqual(
+        result.items.map((item) => item.headingPath?.at(-1)),
+        ["Topic", "Landmark", "Sources"],
+        query,
+      );
+      const first = await provider.search({ query, limit: 1 }, CONTEXT);
+      assert.ok(first.diagnostics.nextCursor, query);
+      const rest = await provider.search({ query, limit: 2, cursor: first.diagnostics.nextCursor }, CONTEXT);
+      assert.deepEqual([...first.items, ...rest.items], result.items, query);
+      assert.equal(rest.diagnostics.truncated, false, query);
+    }
+
+    const legacyOr = Buffer.from(JSON.stringify({ mode: "or", offset: 1 })).toString("base64url");
+    const rest = await provider.search({ query: "compass", cursor: legacyOr }, CONTEXT);
+    assert.deepEqual(rest.items.map((item) => item.headingPath?.at(-1)), ["Landmark", "Sources"]);
+    await assert.rejects(provider.search({ query: " ", cursor: legacyOr }, CONTEXT), expectCode("invalid_input"));
+    for (const offset of ["1", -1, 1.5]) {
+      const cursor = Buffer.from(JSON.stringify({ mode: "and", offset })).toString("base64url");
+      await assert.rejects(provider.search({ query: "compass", cursor }, CONTEXT), expectCode("invalid_input"));
+    }
+    const keyset = await provider.search({ query: "", limit: 1 }, CONTEXT);
+    assert.ok(keyset.diagnostics.nextCursor);
+    await assert.rejects(
+      provider.search({ query: "compass", cursor: keyset.diagnostics.nextCursor }, CONTEXT),
+      expectCode("invalid_input"),
+    );
+  });
+});
+
 test("multi-term search falls back to BM25-ranked OR matching with pagination when AND matches nothing", async () => {
   await withProvider(async (provider) => {
     await provider.ingest(

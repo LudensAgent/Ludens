@@ -318,8 +318,17 @@ test("removing a shared chunk does not remove another document's search entry", 
         CONTEXT,
       );
       assert.equal(before.items.length, 2);
+      const alpha = before.items.find(
+        (item) => item.provenance.sourceId === "repo:alpha.md",
+      );
+      const beta = before.items.find(
+        (item) => item.provenance.sourceId === "repo:beta.md",
+      );
+      assert.ok(alpha && beta);
+      assert.equal(alpha.ref.contentHash, beta.ref.contentHash);
+      assert.equal((await provider.rebuildSearchIndex(CONTEXT)).indexedChunks, 2);
       const removed = await provider.removeSearchIndexRefs(
-        [before.items[0]?.ref as KnowledgeExactRef],
+        [alpha.ref as KnowledgeExactRef],
         CONTEXT,
       );
       assert.equal(removed.removedChunks, 0);
@@ -328,11 +337,65 @@ test("removing a shared chunk does not remove another document's search entry", 
           .length,
         2,
       );
+      await provider.update(
+        {
+          domain: DOMAIN,
+          source: { ...SOURCE, canonicalId: "repo:alpha.md" },
+          content: "# Shared\n\nReplacement text.",
+        },
+        CONTEXT,
+      );
+      for (const { name, ref, expected } of [
+        {
+          name: "mismatched hash",
+          ref: { ...alpha.ref, contentHash: `sha256:${"0".repeat(64)}` },
+          expected: 0,
+        },
+        { name: "historical reference", ref: alpha.ref, expected: 1 },
+        { name: "repeated removal", ref: alpha.ref, expected: 0 },
+      ]) {
+        const result = await provider.removeSearchIndexRefs([ref as KnowledgeExactRef], CONTEXT);
+        assert.equal(result.removedChunks, expected, name);
+      }
+      const after = await provider.search({ query: "searchable" }, CONTEXT);
+      assert.deepEqual(after.items.map((item) => item.ref), [beta.ref]);
+      const historical = await provider.read({ ref: alpha.ref as KnowledgeExactRef }, CONTEXT);
+      assert.equal(historical?.content, "Same searchable text.");
     } finally {
       await provider.close?.();
     }
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("indexing a subset inherits aliases from all stored search terms in that revision", async () => {
+  const backend = await createSqliteKnowledgeBackend({ filePath: ":memory:" });
+  try {
+    const input = commitInputFor(
+      "The body has no aliases.\n\n## Search terms\n\nfirstalias\n\n## SEARCH TERMS\n\nsecondalias",
+    );
+    const [body, firstTerms] = input.chunks;
+    assert.ok(body && firstTerms);
+    const partial = {
+      providerId: backend.providerId,
+      document: input.document,
+      chunks: [body, firstTerms, body],
+    };
+    await backend.documentStore.transaction(async (tx) => {
+      await backend.documentStore.commitRevision(input, tx);
+      assert.deepEqual(await backend.searchIndex.index(partial, tx), { indexedChunkCount: 2 });
+      assert.deepEqual(await backend.searchIndex.index(partial, tx), { indexedChunkCount: 0 });
+    });
+    for (const { query, refs } of [
+      { query: "firstalias", refs: [body.ref, firstTerms.ref] },
+      { query: "secondalias", refs: [body.ref] },
+    ]) {
+      const result = await backend.searchIndex.search({ query, limit: 10 });
+      assert.deepEqual(result.items.map((item) => item.ref), refs, query);
+    }
+  } finally {
+    await backend.close();
   }
 });
 
@@ -684,7 +747,7 @@ test("schema version 1 migrates revision metadata before serving reads", async (
       )
       .get() as Record<string, unknown>;
     database.close();
-    assert.equal(migratedVersion, "2");
+    assert.equal(migratedVersion, "3");
     assert.equal(revision.title, "Legacy Title");
     assert.equal(revision.source_provider_id, "legacy");
     assert.equal(revision.canonical_url, "https://example.invalid/legacy");

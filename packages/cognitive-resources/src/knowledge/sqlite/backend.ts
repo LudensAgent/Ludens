@@ -56,8 +56,12 @@ import type {
 } from "@ludens/cognitive-resources/knowledge/ports";
 import { knowledgeHash } from "@ludens/cognitive-resources/knowledge/hash";
 import {
+  INSERT_KNOWLEDGE_FTS_SQL,
   KnowledgeSchemaVersionError,
+  SELECT_KNOWLEDGE_FTS_CHUNKS_SQL,
   applyKnowledgeStoreSchema,
+  insertKnowledgeFtsChunks,
+  readKnowledgeFtsChunks,
 } from "@ludens/cognitive-resources/knowledge/sqlite/schema";
 import { DEFAULT_KNOWLEDGE_PROVIDER_ID } from "@ludens/cognitive-resources/knowledge/sqlite/shared";
 import {
@@ -351,7 +355,7 @@ function encodeSearchCursor(
         readonly chunkId: string;
       }
     | {
-        readonly mode: "or";
+        readonly mode: "and" | "or";
         readonly offset: number;
       },
 ): string {
@@ -368,7 +372,7 @@ function decodeSearchCursor(cursor: string):
       readonly chunkId: string;
     }
   | {
-      readonly mode: "or";
+      readonly mode: "and" | "or";
       readonly offset: number;
     } {
   let parsed: unknown;
@@ -383,15 +387,15 @@ function decodeSearchCursor(cursor: string):
     throw invalidCursor("search");
   }
   const object = parsed as Record<string, unknown>;
-  if (object.mode === "or") {
+  if (object.mode === "and" || object.mode === "or") {
     if (
       typeof object.offset !== "number" ||
-      !Number.isInteger(object.offset) ||
+      !Number.isSafeInteger(object.offset) ||
       object.offset < 0
     ) {
       throw invalidCursor("search");
     }
-    return { mode: "or", offset: object.offset };
+    return { mode: object.mode, offset: object.offset };
   }
   const documentKey = object.documentKey;
   const revision = object.revision;
@@ -399,6 +403,7 @@ function decodeSearchCursor(cursor: string):
   const orderIndex = object.orderIndex;
   const chunkId = object.chunkId;
   if (
+    object.mode !== undefined ||
     typeof documentKey !== "string" ||
     documentKey.length === 0 ||
     typeof revision !== "string" ||
@@ -604,24 +609,24 @@ export async function createSqliteKnowledgeBackend(
   const selectChunkIds = database.prepare(
     "SELECT chunk_id FROM knowledge_chunks WHERE document_key = ? AND revision = ?",
   );
-  const selectChunkHashForRef = database.prepare(
-    "SELECT chunk_hash FROM knowledge_chunks WHERE chunk_id = ? AND revision = ?",
-  );
-  const selectFtsHash = database.prepare(
-    "SELECT 1 AS present FROM knowledge_chunk_fts WHERE chunk_hash = ? LIMIT 1",
-  );
-  const selectCurrentHashReference = database.prepare(`
-    SELECT 1 AS present
+  const selectChunkForRemoval = database.prepare(`
+    SELECT c.chunk_hash, r.is_current
     FROM knowledge_chunks c
     JOIN knowledge_document_revisions r
       ON r.document_key = c.document_key
      AND r.revision = c.revision
-     AND r.is_current = 1
-    WHERE c.chunk_hash = ?
-    LIMIT 1
+    WHERE c.chunk_id = ? AND c.revision = ?
   `);
-  const deleteFtsByHash = database.prepare(
-    "DELETE FROM knowledge_chunk_fts WHERE chunk_hash = ?",
+  const selectIndexedChunkIds = database.prepare(
+    "SELECT chunk_id FROM knowledge_chunk_fts WHERE revision = ?",
+  );
+  const selectAdditionalChunk = database.prepare(`
+    SELECT 1 FROM knowledge_chunks WHERE document_key = ? AND revision = ?
+    LIMIT 1 OFFSET ?
+  `);
+  const selectFtsChunks = database.prepare(SELECT_KNOWLEDGE_FTS_CHUNKS_SQL);
+  const deleteFtsChunk = database.prepare(
+    "DELETE FROM knowledge_chunk_fts WHERE chunk_id = ? AND revision = ?",
   );
   const upsertDomainStatement = database.prepare(`
     INSERT INTO knowledge_domains (
@@ -680,9 +685,7 @@ export async function createSqliteKnowledgeBackend(
       heading_path_json, order_index, char_count
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  const insertFts = database.prepare(
-    "INSERT INTO knowledge_chunk_fts(chunk_hash, content) VALUES (?, ?)",
-  );
+  const insertFts = database.prepare(INSERT_KNOWLEDGE_FTS_SQL);
   const clearFts = database.prepare("DELETE FROM knowledge_chunk_fts");
   const insertResourceId = database.prepare(
     "INSERT INTO knowledge_resource_ids(resource_id, revision, resource_type, document_key) VALUES (?, ?, ?, ?)",
@@ -904,15 +907,25 @@ export async function createSqliteKnowledgeBackend(
   const searchIndex: KnowledgeSearchIndex = {
     index(input) {
       ensureOpen();
-      let indexedChunkCount = 0;
-      for (const chunk of input.chunks) {
-        if (selectFtsHash.get(chunk.contentHash) !== undefined) {
-          continue;
-        }
-        insertFts.run(chunk.contentHash, chunk.content);
-        indexedChunkCount += 1;
+      const document = input.document;
+      const chunksById = new Map(input.chunks.map((chunk) => [chunk.chunkId, chunk]));
+      const indexedIds = new Set(
+        selectIndexedChunkIds.all(document.revision).map((row) => row.chunk_id),
+      );
+      const chunks = [...chunksById.values()];
+      const missing = chunks.filter((chunk) => !indexedIds.has(chunk.chunkId));
+      if (missing.length > 0) {
+        const additionalChunk = selectAdditionalChunk.get(
+          document.documentKey,
+          document.revision,
+          chunks.length,
+        );
+        const revisionChunks = additionalChunk === undefined
+          ? chunks
+          : readKnowledgeFtsChunks(selectFtsChunks, document.documentKey, document.revision);
+        insertKnowledgeFtsChunks(insertFts, document.title, missing, revisionChunks);
       }
-      return Promise.resolve({ indexedChunkCount });
+      return Promise.resolve({ indexedChunkCount: missing.length });
     },
 
     search(query) {
@@ -923,16 +936,10 @@ export async function createSqliteKnowledgeBackend(
     rebuild(revisions) {
       ensureOpen();
       clearFts.run();
-      const seen = new Set<string>();
       let indexedChunkCount = 0;
       for (const revision of revisions) {
-        for (const chunk of revision.chunks) {
-          if (!seen.has(chunk.contentHash)) {
-            seen.add(chunk.contentHash);
-            insertFts.run(chunk.contentHash, chunk.content);
-            indexedChunkCount += 1;
-          }
-        }
+        insertKnowledgeFtsChunks(insertFts, revision.document.title, revision.chunks);
+        indexedChunkCount += revision.chunks.length;
       }
       return Promise.resolve({ indexedChunkCount });
     },
@@ -944,10 +951,10 @@ export async function createSqliteKnowledgeBackend(
         if (ref.resourceType !== "chunk" || ref.revision === undefined) {
           continue;
         }
-        const row = selectChunkHashForRef.get(
+        const row = selectChunkForRemoval.get(
           ref.resourceId,
           ref.revision,
-        ) as Record<string, unknown> | undefined;
+        );
         if (row === undefined) {
           continue;
         }
@@ -956,12 +963,10 @@ export async function createSqliteKnowledgeBackend(
           // An unverified anchor must not remove content it does not name.
           continue;
         }
-        if (selectCurrentHashReference.get(hash) !== undefined) {
-          // Shared/current content remains searchable; removal is only for
-          // derived rows with no current authority.
+        if (readStoredNumber(row, "is_current") === 1) {
           continue;
         }
-        const result = deleteFtsByHash.run(hash);
+        const result = deleteFtsChunk.run(ref.resourceId, ref.revision);
         removedChunkCount += Number(result.changes);
       }
       return Promise.resolve({ removedChunkCount });
@@ -1756,19 +1761,23 @@ export async function createSqliteKnowledgeBackend(
     const orQuery = ftsOrQuery(query.query);
     const decodedCursor =
       query.cursor === undefined ? undefined : decodeSearchCursor(query.cursor);
-    if (decodedCursor?.mode === "or" && orQuery === undefined) {
+    if (
+      decodedCursor !== undefined &&
+      (decodedCursor.mode === "keyset") !== (matchQuery === undefined)
+    ) {
       throw invalidCursor("search");
     }
+    const offset = decodedCursor && decodedCursor.mode !== "keyset"
+      ? decodedCursor.offset
+      : 0;
 
     const executeSearch = (
       activeMatch: string | undefined,
-      useOrRanking: boolean,
-      orOffset: number,
     ): Record<string, unknown>[] => {
       const clauses: string[] = [];
       const parameters: (string | number)[] = [];
       if (activeMatch !== undefined) {
-        clauses.push("f.content MATCH ?");
+        clauses.push("knowledge_chunk_fts MATCH ?");
         parameters.push(activeMatch);
       }
       if (query.domainId !== undefined) {
@@ -1784,7 +1793,7 @@ export async function createSqliteKnowledgeBackend(
         parameters.push(query.documentId);
       }
       applicabilityClauses(query.applicability, "r", clauses, parameters);
-      if (!useOrRanking && decodedCursor?.mode === "keyset") {
+      if (decodedCursor?.mode === "keyset") {
         clauses.push(
           "(c.document_key, c.revision, c.section_id, c.order_index, c.chunk_id) > (?, ?, ?, ?, ?)",
         );
@@ -1796,9 +1805,9 @@ export async function createSqliteKnowledgeBackend(
           decodedCursor.chunkId,
         );
       }
-      const orderBy = useOrRanking
-        ? "bm25(knowledge_chunk_fts), c.document_key, c.revision, c.section_id, c.order_index, c.chunk_id"
-        : "c.document_key, c.revision, c.section_id, c.order_index, c.chunk_id";
+      const rankOrder = activeMatch === undefined
+        ? ""
+        : "CAST(f.aux_rank AS INTEGER) ASC, bm25(knowledge_chunk_fts, 0, 0, 0, 0, 4.0, 6.0, 1.5, 3.0) ASC, ";
       const sql = `
         SELECT c.chunk_id, c.document_key, c.revision, c.section_id,
                c.chunk_hash, c.heading_path_json, c.order_index,
@@ -1806,12 +1815,13 @@ export async function createSqliteKnowledgeBackend(
                r.source_authority, r.source_provider_id,
                r.fetched_at, r.source_revision, r.applicability_json,
                r.verification,
-               cc.content AS content,
+               cc.content AS content
                ${
                  activeMatch === undefined
-                   ? "substr(cc.content, 1, 500)"
-                   : "snippet(knowledge_chunk_fts, 1, '[', ']', '…', 24)"
-               } AS snippet
+                   ? ""
+                   : `, highlight(knowledge_chunk_fts, 7, '[', ']') AS highlighted_content,
+                       snippet(knowledge_chunk_fts, 7, '[', ']', '…', 32) AS fts_snippet`
+               }
         FROM knowledge_chunks c
         JOIN knowledge_document_revisions r
           ON r.document_key = c.document_key
@@ -1819,33 +1829,31 @@ export async function createSqliteKnowledgeBackend(
          AND r.is_current = 1
         JOIN knowledge_documents d ON d.document_key = c.document_key
         JOIN knowledge_chunk_contents cc ON cc.chunk_hash = c.chunk_hash
-        ${activeMatch === undefined ? "" : "JOIN knowledge_chunk_fts f ON f.chunk_hash = c.chunk_hash"}
+        ${activeMatch === undefined ? "" : "JOIN knowledge_chunk_fts f ON f.chunk_id = c.chunk_id AND f.revision = c.revision"}
         WHERE ${clauses.length === 0 ? "1 = 1" : clauses.join(" AND ")}
-        ORDER BY ${orderBy}
-        LIMIT ?${useOrRanking ? " OFFSET ?" : ""}
+        ORDER BY ${rankOrder}c.document_key, c.revision, c.section_id, c.order_index, c.chunk_id
+        LIMIT ?${activeMatch === undefined ? "" : " OFFSET ?"}
       `;
       return readDatabase
         .prepare(sql)
         .all(
           ...parameters,
           query.limit + 1,
-          ...(useOrRanking ? [orOffset] : []),
+          ...(activeMatch === undefined ? [] : [offset]),
         ) as Record<string, unknown>[];
     };
 
-    let usedOrFallback = decodedCursor?.mode === "or";
-    const orOffset = decodedCursor?.mode === "or" ? decodedCursor.offset : 0;
-    let rows = usedOrFallback
-      ? executeSearch(orQuery, true, orOffset)
-      : executeSearch(matchQuery, false, 0);
+    let mode: "and" | "or" = decodedCursor?.mode === "or" ? "or" : "and";
+    let activeMatch = mode === "or" ? orQuery ?? matchQuery : matchQuery;
+    let rows = executeSearch(activeMatch);
     if (
-      !usedOrFallback &&
       decodedCursor === undefined &&
       rows.length === 0 &&
       orQuery !== undefined
     ) {
-      rows = executeSearch(orQuery, true, 0);
-      usedOrFallback = rows.length > 0;
+      mode = "or";
+      activeMatch = orQuery;
+      rows = executeSearch(activeMatch);
     }
     const truncated = rows.length > query.limit;
     const page = truncated ? rows.slice(0, query.limit) : rows;
@@ -1860,7 +1868,20 @@ export async function createSqliteKnowledgeBackend(
         ),
         "heading_path_json",
       );
-      const snippet = boundSnippet(readStoredString(row, "snippet"));
+      const content = readStoredString(row, "content");
+      let snippet: string;
+      if (activeMatch === undefined) {
+        snippet = boundSnippet(content);
+      } else if (Array.from(content).length <= SNIPPET_MAX_CHARS) {
+        const highlighted = readStoredString(row, "highlighted_content");
+        snippet =
+          highlighted.includes("[") && Array.from(highlighted).length <= SNIPPET_MAX_CHARS
+            ? highlighted
+            : content;
+      } else {
+        const excerpt = readStoredString(row, "fts_snippet");
+        snippet = boundSnippet(excerpt.includes("[") ? excerpt : content);
+      }
       const verification = parseStoredVerification(
         row.verification,
         "verification",
@@ -1900,10 +1921,10 @@ export async function createSqliteKnowledgeBackend(
       truncated,
       ...(truncated && last !== undefined
         ? {
-            nextCursor: usedOrFallback
+            nextCursor: activeMatch !== undefined
               ? encodeSearchCursor({
-                  mode: "or",
-                  offset: orOffset + page.length,
+                  mode,
+                  offset: offset + page.length,
                 })
               : encodeSearchCursor({
                   documentKey: readStoredString(last, "document_key"),
