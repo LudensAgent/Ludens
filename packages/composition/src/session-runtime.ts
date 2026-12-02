@@ -974,25 +974,70 @@ function resolveBlueprintDesignerReasoning(
   return { enabled: true, effort: "low" };
 }
 
+const MAX_COMPACT_ENUM_VALUES = 6;
+const MAX_COMPACT_ENUM_TAG_CHARS = 42;
+const MAX_COMPACT_OBJECT_FIELDS = 4;
+const MAX_COMPACT_OBJECT_SUMMARY_CHARS = 48;
+
 function compactSchemaTypeTag(
-  schema: ContractDefinition["input"] | undefined,
+  schema: ContractDefinition["input"],
 ): string {
-  switch (schema?.type) {
+  let tag: string;
+  switch (schema.type) {
     case "string":
-      return ":str";
-    case "number":
-      return ":num";
+      tag = ":str";
+      break;
+    case "number": {
+      tag = schema.integer === true ? ":int" : ":num";
+      const { minimum, maximum } = schema;
+      const hasMinimum = Number.isFinite(minimum);
+      const hasMaximum = Number.isFinite(maximum);
+      if (hasMinimum && hasMaximum) {
+        tag += `[${minimum}..${maximum}]`;
+      } else if (hasMinimum) {
+        tag += `>=${minimum}`;
+      } else if (hasMaximum) {
+        tag += `<=${maximum}`;
+      }
+      break;
+    }
     case "boolean":
-      return ":bool";
+      tag = ":bool";
+      break;
     case "object":
       return ":obj";
     case "array":
-      return ":arr";
+      return typeof schema.maxItems === "number" && Number.isFinite(schema.maxItems)
+        ? `:arr<=${schema.maxItems}`
+        : ":arr";
     case "null":
       return ":null";
     default:
       return "";
   }
+  const values = schema.enum;
+  if (
+    Array.isArray(values) &&
+    values.length > 0 &&
+    values.length <= MAX_COMPACT_ENUM_VALUES
+  ) {
+    const enumTag = `{${values.map((value) => JSON.stringify(value)).join("|")}}`;
+    if (enumTag.length <= MAX_COMPACT_ENUM_TAG_CHARS) return tag + enumTag;
+  }
+  return tag;
+}
+
+function compactObjectFieldEntries(
+  schema: Extract<ContractDefinition["input"], { type: "object" }>,
+) {
+  const optional = new Set(schema.optional);
+  const fields = Object.entries(schema.fields);
+  return [
+    ...fields.filter(([name]) => !optional.has(name)),
+    ...fields
+      .filter(([name]) => optional.has(name))
+      .map(([name, field]) => [`${name}?`, field] as const),
+  ];
 }
 
 export function formatCompactInputParams(
@@ -1000,19 +1045,19 @@ export function formatCompactInputParams(
   maxFields = 7,
 ): string | undefined {
   if (schema === undefined || schema.type !== "object") return undefined;
-  const fieldNames = Object.keys(schema.fields);
-  if (fieldNames.length === 0) return "";
-  const optionalSet = new Set(schema.optional ?? []);
-  const formatField = (name: string, isOptional: boolean): string =>
-    `${name}${isOptional ? "?" : ""}${compactSchemaTypeTag(schema.fields[name])}`;
-  const required = fieldNames
-    .filter((name) => !optionalSet.has(name))
-    .map((name) => formatField(name, false));
-  const optional = fieldNames
-    .filter((name) => optionalSet.has(name))
-    .map((name) => formatField(name, true));
-  const ordered = [...required, ...optional];
-  if (ordered.length <= maxFields) {
+  const ordered = compactObjectFieldEntries(schema).map(([name, field]) => {
+    if (field.type === "object") {
+      const fieldCount = Object.keys(field.fields).length;
+      if (fieldCount > 0 && fieldCount <= MAX_COMPACT_OBJECT_FIELDS) {
+        const fields = compactObjectFieldEntries(field)
+          .map(([key, value]) => `${key}${compactSchemaTypeTag(value)}`);
+        const summary = `:{${fields.join(",")}}`;
+        if (summary.length <= MAX_COMPACT_OBJECT_SUMMARY_CHARS) return name + summary;
+      }
+    }
+    return name + compactSchemaTypeTag(field);
+  });
+  if (ordered.length === 0 || ordered.length <= maxFields) {
     return ordered.join(", ");
   }
   return `${ordered.slice(0, maxFields).join(", ")}, ...`;

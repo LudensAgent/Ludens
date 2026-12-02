@@ -4962,7 +4962,9 @@ describe("createSessionRuntime", () => {
       lines[3],
       "- shield.guard(state, hand?, maxDurationMs?): Raise or lower a shield in off-hand."
     );
+  });
 
+  it("formats compact catalog parameters with bounded contract constraints", () => {
     const paramCases: ReadonlyArray<{
       readonly label: string;
       readonly schema: Parameters<typeof formatCompactInputParams>[0];
@@ -4999,6 +5001,103 @@ describe("createSessionRuntime", () => {
           optional: ["timeoutMs", "sprint", "empty"],
         },
         expected: "item:str, slot:obj, flags:arr, timeoutMs?:num, sprint?:bool, empty?:null",
+      },
+      {
+        label: "shows integer and finite numeric constraints, including zero bounds",
+        schema: {
+          type: "object",
+          fields: {
+            count: { type: "number", integer: true },
+            limit: { type: "number", integer: true, minimum: 1, maximum: 16 },
+            offset: { type: "number", integer: true, minimum: 0, maximum: Infinity },
+            fraction: { type: "number", minimum: -Infinity, maximum: 0 },
+            duration: { type: "number", minimum: NaN, maximum: Infinity },
+          },
+        },
+        expected: "count:int, limit:int[1..16], offset:int>=0, fraction:num<=0, duration:num",
+      },
+      {
+        label: "shows short scalar enums in contract order after the type and bounds",
+        schema: {
+          type: "object",
+          fields: {
+            mode: { type: "string", enum: ["b", "a", "c", "d", "e", "f"] },
+            level: { type: "number", integer: true, minimum: 1, maximum: 3, enum: [1, 3] },
+            active: { type: "boolean", enum: [false] },
+          },
+        },
+        expected: 'mode:str{"b"|"a"|"c"|"d"|"e"|"f"}, level:int[1..3]{1|3}, active:bool{false}',
+      },
+      {
+        label: "omits empty and oversize enums and keeps the 42-character boundary",
+        schema: {
+          type: "object",
+          fields: {
+            level: { type: "number", minimum: 1, maximum: 7, enum: [1, 2, 3, 4, 5, 6, 7] },
+            long: { type: "string", enum: ["012345678901234567890123456789012345678"] },
+            fits: { type: "string", enum: ["01234567890123456789012345678901234567"] },
+            empty: { type: "string", enum: [] },
+          },
+        },
+        expected: 'level:num[1..7], long:str, fits:str{"01234567890123456789012345678901234567"}, empty:str',
+      },
+      {
+        label: "shows finite array limits and omits nonfinite limits",
+        schema: {
+          type: "object",
+          fields: {
+            values: { type: "array", items: { type: "number" }, maxItems: 4 },
+            empty: { type: "array", items: { type: "string" }, maxItems: 0 },
+            unlimited: { type: "array", items: { type: "boolean" }, maxItems: Infinity },
+          },
+        },
+        expected: "values:arr<=4, empty:arr<=0, unlimited:arr",
+      },
+      {
+        label: "summarizes four object fields in required-first order at one level",
+        schema: {
+          type: "object",
+          fields: {
+            options: {
+              type: "object",
+              fields: {
+                n: { type: "number", integer: true },
+                child: { type: "object", fields: { value: { type: "string" } } },
+                tags: { type: "array", items: { type: "string" }, maxItems: 3 },
+                rest: { type: "array", items: { type: "number" } },
+              },
+              optional: ["n"],
+            },
+          },
+        },
+        expected: "options:{child:obj,tags:arr<=3,rest:arr,n?:int}",
+      },
+      {
+        label: "falls back for wide objects and caps the rendered suffix at 48 characters",
+        schema: {
+          type: "object",
+          fields: {
+            wide: {
+              type: "object",
+              fields: {
+                a: { type: "null" },
+                b: { type: "null" },
+                c: { type: "null" },
+                d: { type: "null" },
+                e: { type: "null" },
+              },
+            },
+            long: {
+              type: "object",
+              fields: { abcdefghijklmnopqrstuvwxyzabcdefghijklmnop: { type: "string" } },
+            },
+            fits: {
+              type: "object",
+              fields: { abcdefghijklmnopqrstuvwxyzabcdefghijklmno: { type: "string" } },
+            },
+          },
+        },
+        expected: "wide:obj, long:obj, fits:{abcdefghijklmnopqrstuvwxyzabcdefghijklmno:str}",
       },
       {
         label: "omits type suffix when a field schema has an unrecognized type",
