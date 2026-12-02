@@ -12,6 +12,7 @@ import {
   createBlueprintTools,
   createInMemorySpatialBlueprintStore,
   formatActiveBlueprintsTail,
+  matchesBlueprintSpaceEvidence,
   parseSpatialBlueprintRecord,
   summarizeFacilityApronTerrain,
   summarizeObservedSiteForDesign,
@@ -284,6 +285,83 @@ it("stamps blueprint definitions and legacy completions with the resolved space"
   }
   assert.throws(() => parseSpatialBlueprintRecord({ ...stored, spaceId: 1 }), /blueprint.spaceId must be a string/);
   assert.throws(() => parseSpatialBlueprintRecord({ ...stored, spaceId: "a".repeat(121) }), /spaceId exceeds max length 120/);
+});
+
+it("verifies legacy blueprint spaces from observed solid targets", () => {
+  const solids = Array.from({ length: 8 }, (_, x) => ({ x, y: 0, z: 0, expect: "panel" }));
+  const observed = (actuals: readonly (string | null)[]): SpatialBlueprintObservedCell[] =>
+    actuals.map((actual, x) => ({ x, y: 0, z: 0, status: "observed", actual, empty: actual === "empty" }));
+  const options = {
+    equivalentMaterials: new Map([["panel", new Set(["equivalent"])]]),
+    inPlaceTransformations: new Map([["panel", new Set(["unfinished"])]]),
+  };
+  for (const [label, cells, observations, expected] of [
+    ["empty-only blueprint", [{ ...solids[0]!, expect: "empty" }], observed(["panel"]), false],
+    ["unobserved or out of bounds", solids, [
+      { ...observed(["panel"])[0]!, status: "stale" },
+      { ...observed(["panel"])[0]!, x: 8 },
+    ], false],
+    ["empty, redacted and unrelated terrain", solids, observed(["empty", null, "terrain"]), false],
+    ["one out of five needs another match", solids, observed(["panel", "empty", "empty", "empty", "empty"]), false],
+    ["only observed solid targets count toward the threshold", solids, observed(["panel", "empty", "terrain", null]), true],
+    ["equivalent and in-place source reach the threshold", solids,
+      observed(["equivalent", "unfinished", "empty", "empty", "empty", "empty", "empty", "empty"]), true],
+  ] as const) {
+    assert.equal(matchesBlueprintSpaceEvidence({ cells }, observations, options), expected, label);
+  }
+});
+
+it("backfills legacy in-progress blueprints only with matching reconciliation evidence", async (t) => {
+  const cells = [0, 1, 2, 3].map((x) => ({ x, y: 0, z: 0, expect: "panel" }));
+  for (const [operation, actual, liveSpaceId, expectedSpaceId] of [
+    ["reconcile", "panel", "  space-a ", "space-a"],
+    ["reconcile", "terrain", "space-b", undefined],
+    ["reconcile", "panel", "unknown", undefined],
+    ["next_batch", "panel", "space-a", "space-a"],
+    ["next_batch", "terrain", "space-b", undefined],
+  ] as const) {
+    await t.test(`${operation} with ${actual} in ${liveSpaceId.trim()}`, async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      const record = parseSpatialBlueprintRecord({
+        blueprintId: "legacy-panel", title: "Panel", revision: 1, status: "in_progress", updatedAt: 100,
+        cells,
+      });
+      await store.save(record);
+      const [tool] = createBlueprintTools({ store, resolveSpaceId: async () => liveSpaceId });
+      const observed = cells.map((cell, index) => ({
+        ...cell, status: "observed", actual: index === 0 ? actual : "empty", empty: index > 0,
+      }));
+      parseBody(await tool!.handler({ operation, blueprintId: record.blueprintId, observed }, CTX));
+      const saved = await store.get(record.blueprintId);
+      assert.ok(saved?.progress);
+      assert.equal(saved.spaceId, expectedSpaceId);
+      assert.equal(saved.revision, 1);
+    });
+  }
+});
+
+it("leaves legacy blueprint metadata and progress untouched when reconciliation is cancelled during space resolution", async () => {
+  const store = createInMemorySpatialBlueprintStore();
+  const cell = { x: 0, y: 0, z: 0, expect: "panel" };
+  const record = parseSpatialBlueprintRecord({
+    blueprintId: "legacy-panel", title: "Panel", revision: 1, status: "in_progress", updatedAt: 100,
+    cells: [cell],
+  });
+  await store.save(record);
+  const controller = new AbortController();
+  const [tool] = createBlueprintTools({
+    store,
+    async resolveSpaceId() {
+      controller.abort();
+      return "space-a";
+    },
+  });
+  const result = await tool!.handler({
+    operation: "reconcile", blueprintId: record.blueprintId,
+    observed: [{ ...cell, status: "observed", actual: "panel", empty: false }],
+  }, { ...CTX, signal: controller.signal });
+  assert.equal(result.status, "cancelled");
+  assert.deepEqual(await store.get(record.blueprintId), record);
 });
 
 describe("summarizeObservedSiteForDesign", () => {
