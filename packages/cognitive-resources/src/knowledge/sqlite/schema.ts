@@ -7,9 +7,11 @@
  * created; an unknown newer version fails closed.
  */
 
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 
-export const KNOWLEDGE_STORE_SCHEMA_VERSION = 2;
+import type { KnowledgeChunkDescriptor } from "@ludens/cognitive-resources/knowledge/ingestion";
+
+export const KNOWLEDGE_STORE_SCHEMA_VERSION = 3;
 
 const KNOWLEDGE_META_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS knowledge_meta (
@@ -133,10 +135,91 @@ CREATE INDEX IF NOT EXISTS knowledge_chunks_hash
 
 CREATE INDEX IF NOT EXISTS knowledge_resource_document
   ON knowledge_resource_ids(document_key, revision);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunk_fts
-  USING fts5(chunk_hash UNINDEXED, content);
 `;
+
+const KNOWLEDGE_FTS_SCHEMA_SQL = `
+CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunk_fts
+  USING fts5(chunk_id UNINDEXED, revision UNINDEXED, chunk_hash UNINDEXED,
+             aux_rank UNINDEXED, title, heading_path, search_terms, content);
+`;
+
+export const INSERT_KNOWLEDGE_FTS_SQL = `
+  INSERT INTO knowledge_chunk_fts
+    (chunk_id, revision, chunk_hash, aux_rank, title, heading_path, search_terms, content)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`;
+
+export const SELECT_KNOWLEDGE_FTS_CHUNKS_SQL = `
+  SELECT c.chunk_id, c.revision, c.chunk_hash, c.heading_path_json, cc.content
+  FROM knowledge_chunks c
+  JOIN knowledge_chunk_contents cc ON cc.chunk_hash = c.chunk_hash
+  WHERE c.document_key = ? AND c.revision = ?
+  ORDER BY c.section_id, c.order_index
+`;
+
+type FtsChunk = Pick<
+  KnowledgeChunkDescriptor,
+  "chunkId" | "revision" | "contentHash" | "headingPath" | "content"
+>;
+
+export function readKnowledgeFtsChunks(
+  select: StatementSync,
+  documentKey: string,
+  revision: string,
+): FtsChunk[] {
+  return select.all(documentKey, revision).map((row) => {
+    const headingPath: unknown = JSON.parse(row.heading_path_json as string);
+    if (
+      !Array.isArray(headingPath) ||
+      !headingPath.every((heading: unknown) => typeof heading === "string")
+    ) {
+      throw new Error("stored knowledge record is invalid at heading_path_json");
+    }
+    return {
+      chunkId: row.chunk_id as string,
+      revision: row.revision as string,
+      contentHash: row.chunk_hash as string,
+      headingPath,
+      content: row.content as string,
+    };
+  });
+}
+
+const AUXILIARY_HEADINGS = new Set([
+  "sources",
+  "search terms",
+  "applicability",
+  "version notes",
+]);
+
+function leafHeading(chunk: FtsChunk): string {
+  return (chunk.headingPath.at(-1) ?? "").trim().toLowerCase();
+}
+
+export function insertKnowledgeFtsChunks(
+  insert: StatementSync,
+  title: string,
+  chunks: readonly FtsChunk[],
+  revisionChunks: readonly FtsChunk[] = chunks,
+): void {
+  const searchTerms = revisionChunks
+    .filter((chunk) => leafHeading(chunk) === "search terms")
+    .map((chunk) => chunk.content)
+    .join("\n");
+  for (const chunk of chunks) {
+    const auxiliary = AUXILIARY_HEADINGS.has(leafHeading(chunk));
+    insert.run(
+      chunk.chunkId,
+      chunk.revision,
+      chunk.contentHash,
+      auxiliary ? 1 : 0,
+      title,
+      chunk.headingPath.join(" > "),
+      auxiliary ? "" : searchTerms,
+      chunk.content,
+    );
+  }
+}
 
 /** Raised when a database was created by an unsupported schema version. */
 export class KnowledgeSchemaVersionError extends Error {}
@@ -181,7 +264,41 @@ function migrateVersion1ToVersion2(database: DatabaseSync): void {
       .prepare(
         "UPDATE knowledge_meta SET value = ? WHERE key = 'schema_version'",
       )
-      .run(String(KNOWLEDGE_STORE_SCHEMA_VERSION));
+      .run("2");
+    database.exec("COMMIT");
+  } catch (error) {
+    try {
+      database.exec("ROLLBACK");
+    } catch {
+      // The original migration failure is the useful one.
+    }
+    throw error;
+  }
+}
+
+/** v2 -> v3: rebuild the derived index with revision-specific metadata. */
+function migrateVersion2ToVersion3(database: DatabaseSync): void {
+  database.exec("BEGIN IMMEDIATE");
+  try {
+    database.exec(KNOWLEDGE_RECORDS_SCHEMA_SQL);
+    database.exec("DROP TABLE IF EXISTS knowledge_chunk_fts");
+    database.exec(KNOWLEDGE_FTS_SCHEMA_SQL);
+    const selectChunks = database.prepare(SELECT_KNOWLEDGE_FTS_CHUNKS_SQL);
+    const insert = database.prepare(INSERT_KNOWLEDGE_FTS_SQL);
+    const currentRevisions = database.prepare(`
+      SELECT document_key, revision, title
+      FROM knowledge_document_revisions
+      WHERE is_current = 1
+    `);
+    for (const row of currentRevisions.iterate()) {
+      const chunks = readKnowledgeFtsChunks(
+        selectChunks,
+        row.document_key as string,
+        row.revision as string,
+      );
+      insertKnowledgeFtsChunks(insert, row.title as string, chunks);
+    }
+    database.exec("UPDATE knowledge_meta SET value = '3' WHERE key = 'schema_version'");
     database.exec("COMMIT");
   } catch (error) {
     try {
@@ -214,10 +331,12 @@ export function applyKnowledgeStoreSchema(database: DatabaseSync): void {
     const value = row.value;
     if (value === "1") {
       migrateVersion1ToVersion2(database);
-    } else if (
-      typeof value !== "string" ||
-      value !== String(KNOWLEDGE_STORE_SCHEMA_VERSION)
-    ) {
+    }
+    if (value === "1" || value === "2") {
+      migrateVersion2ToVersion3(database);
+      return;
+    }
+    if (value !== String(KNOWLEDGE_STORE_SCHEMA_VERSION)) {
       throw new KnowledgeSchemaVersionError(
         `unsupported knowledge store schema version ${String(value)}; expected ${KNOWLEDGE_STORE_SCHEMA_VERSION}`,
       );
@@ -225,4 +344,5 @@ export function applyKnowledgeStoreSchema(database: DatabaseSync): void {
   }
 
   database.exec(KNOWLEDGE_RECORDS_SCHEMA_SQL);
+  database.exec(KNOWLEDGE_FTS_SCHEMA_SQL);
 }
