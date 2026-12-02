@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import { createToolHandleStore } from "@ludens/core/extensions";
+import { validateToolArguments } from "@ludens/core/tools";
 import {
   SKILL_QUEUE_NEXT_TOOL_NAME,
   createContinuationQueue,
@@ -120,6 +121,92 @@ describe("continuation queue and skill__queue_next", () => {
       ["set while idle without a dispatcher", idle, undefined],
     ] as const) {
       assert.equal(result.metadata?.yieldTurn, expected, operation);
+    }
+  });
+
+  it("accepts either input property without guessing when both are supplied", async () => {
+    const cases = [
+      {
+        label: "stages alias inputs while an execution is active",
+        active: true,
+        args: { input: { dir: "N" } },
+        expected: { status: "completed", queued: { dir: "N" }, dispatched: [] },
+      },
+      {
+        label: "dispatches alias inputs immediately while idle",
+        active: false,
+        args: { input: { dir: "E" } },
+        expected: { status: "completed", queued: null, dispatched: [{ dir: "E" }] },
+      },
+      {
+        label: "rejects missing inputs",
+        active: true,
+        args: {},
+        expected: {
+          status: "failed",
+          message: "skill__queue_next 'set' requires an inputs object",
+          errorCode: "invalid_input",
+          queued: null,
+          dispatched: [],
+        },
+      },
+      {
+        label: "rejects a non-object input alias",
+        active: true,
+        args: { input: ["N"] },
+        expected: {
+          status: "failed",
+          message: "skill__queue_next 'set' requires an inputs object",
+          errorCode: "invalid_input",
+          queued: null,
+          dispatched: [],
+        },
+      },
+      {
+        label: "rejects simultaneous inputs and input without dispatching",
+        active: false,
+        args: { inputs: { dir: "N" }, input: { dir: "E" } },
+        expected: {
+          status: "failed",
+          message: "skill__queue_next 'set' accepts either 'inputs' or 'input', not both",
+          errorCode: "invalid_input",
+          queued: null,
+          dispatched: [],
+        },
+      },
+    ];
+    for (const row of cases) {
+      const queue = createContinuationQueue();
+      const dispatched: unknown[] = [];
+      const tool = createQueueNextTool({
+        queue,
+        sessionKey: "s1",
+        resolveHandle: (handle) => (handle === "sk_1" ? SAMPLE_SKILL : undefined),
+        validateSkill: async () => ({ ok: true }),
+        currentScopeEpoch: () => "epoch-1",
+        hasActiveExecution: async () => row.active,
+        dispatchImmediately: async (item) => {
+          dispatched.push(item.inputs);
+          return { ok: true, executionId: "execution_1", summary: "running" };
+        },
+      });
+      const args = { skill: "sk_1", ...row.args };
+      if (row.expected.status === "completed") {
+        assert.deepEqual(validateToolArguments(tool.parameters, args), [], row.label);
+      }
+      const result = await tool.handler(args, TOOL_CTX);
+      assert.deepEqual(
+        {
+          status: result.status,
+          ...(result.status === "failed"
+            ? { message: result.content, errorCode: result.metadata?.errorCode }
+            : {}),
+          queued: queue.peek("s1")?.inputs ?? null,
+          dispatched,
+        },
+        row.expected,
+        row.label,
+      );
     }
   });
 

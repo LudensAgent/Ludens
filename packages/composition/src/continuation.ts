@@ -218,7 +218,11 @@ export function createQueueNextTool(
         },
         inputs: {
           type: "object",
-          description: "Skill inputs. Required for operation 'set'.",
+          description: "Skill inputs. Required for operation 'set' unless 'input' is provided.",
+        },
+        input: {
+          type: "object",
+          description: "Optional alias for inputs when inputs is omitted.",
         },
         note: {
           type: "string",
@@ -287,6 +291,13 @@ export function createQueueNextTool(
           metadata: { errorCode: "invalid_input" },
         };
       }
+      if (args.inputs !== undefined && args.input !== undefined) {
+        return {
+          status: "failed",
+          content: "skill__queue_next 'set' accepts either 'inputs' or 'input', not both",
+          metadata: { errorCode: "invalid_input" },
+        };
+      }
       const resolved = readSkillRef(args.skill, options.resolveHandle);
       if ("error" in resolved) {
         return {
@@ -295,10 +306,11 @@ export function createQueueNextTool(
           metadata: { errorCode: "invalid_input" },
         };
       }
-      if (!isRecord(args.inputs)) {
+      const rawInputs = args.inputs ?? args.input;
+      if (!isRecord(rawInputs)) {
         return {
           status: "failed",
-          content: "inputs must be an object",
+          content: "skill__queue_next 'set' requires an inputs object",
           metadata: { errorCode: "invalid_input" },
         };
       }
@@ -308,7 +320,7 @@ export function createQueueNextTool(
           : typeof args.note === "string"
             ? args.note.slice(0, 200)
             : undefined;
-      const validation = await options.validateSkill(resolved, args.inputs);
+      const validation = await options.validateSkill(resolved, rawInputs);
       if (!validation.ok) {
         return {
           status: "failed",
@@ -320,7 +332,7 @@ export function createQueueNextTool(
       const item: QueuedContinuation = {
         id: generateId("next"),
         skill: resolved,
-        inputs: { ...args.inputs },
+        inputs: { ...rawInputs },
         ...(note === undefined || note.length === 0 ? {} : { note }),
         queuedAt: clock(),
         ...(scopeEpoch === undefined ? {} : { scopeEpoch }),
