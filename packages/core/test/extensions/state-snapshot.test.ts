@@ -6,6 +6,7 @@ import type {
   WorldObservationInput,
   WorldPropertyValue,
 } from "@ludens/cognitive-resources/world";
+import { parseAssetCounts } from "@ludens/core/context-state";
 import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
 import type {
   ContextEntry,
@@ -1090,6 +1091,7 @@ test("inventory slot coalesces duplicate qualifier-free stacks while preserving 
     readonly raw: string;
     readonly expected: string;
     readonly structure?: string;
+    readonly counts?: Readonly<Record<string, number>>;
   }> = [
     {
       label: "coalesces repeated stacks and keeps durability-qualified items and empty suffix",
@@ -1097,6 +1099,21 @@ test("inventory slot coalesces duplicate qualifier-free stacks while preserving 
       expected:
         "gauge x1 (240/250) [s36], strip x17 [s11:16,s16:1], fiber x136 [s19:10,s39:64,s44:62], lamp x12 [s37] (2 empty, e.g. s30,s33)",
       structure: "multi-stack items: fiber (3 slots, x136), strip (2 slots, x17)",
+      counts: { gauge: 1, strip: 17, fiber: 136, lamp: 12 },
+    },
+    {
+      label: "four stacks show three slots and one omitted slot",
+      raw: "fiber x10 [s1], fiber x64 [s2], fiber x62 [s3], fiber x12 [s4] (1 empty)",
+      expected: "fiber x148 [s1:10,s2:64,s3:62,+1 slots] (1 empty)",
+      structure: "multi-stack items: fiber (4 slots, x148)",
+      counts: { fiber: 148 },
+    },
+    {
+      label: "six stacks show the first three slots in observation order and three omitted slots",
+      raw: "fiber x10 [s3], fiber x64 [s1], lamp x1 [s8], fiber x62 [s2], fiber x12 [s4], fiber x56 [s5], fiber x7 [s6] (0 empty)",
+      expected: "fiber x211 [s3:10,s1:64,s2:62,+3 slots], lamp x1 [s8] (0 empty)",
+      structure: "multi-stack items: fiber (6 slots, x211)",
+      counts: { fiber: 211, lamp: 1 },
     },
     {
       label: "unique stacks stay unchanged",
@@ -1120,10 +1137,11 @@ test("inventory slot coalesces duplicate qualifier-free stacks while preserving 
     },
   ];
 
+  const declaration = { selfSubject: SELF, fields: { inventory: "inventory.slots" } };
   for (const tc of cases) {
     const entry = fact(SELF, "inventory.slots", tc.raw, 1_000);
     const signal = createStateSnapshotSignal({
-      declaration: { selfSubject: SELF, fields: { inventory: "inventory.slots" } },
+      declaration,
       facts: [entry],
       executions: [],
       online: true,
@@ -1135,6 +1153,12 @@ test("inventory slot coalesces duplicate qualifier-free stacks while preserving 
         (tc.structure === undefined ? "" : `\n- inventory_structure: ${tc.structure}`),
       tc.label
     );
+    if (tc.counts !== undefined) {
+      const expectedCounts = new Map(Object.entries(tc.counts));
+      const displayed = signal?.summary.split("\n")[1]?.match(/^- inventory: (.+) \(observedAt 1000\)$/)?.[1] ?? "";
+      assert.deepEqual(parseAssetCounts(displayed, "complete"), expectedCounts, `${tc.label}: displayed counts`);
+      assert.deepEqual(extractWorkspaceRuntimeFacts([entry], declaration)?.assetCounts, expectedCounts, `${tc.label}: raw counts`);
+    }
   }
 
   const multiStackEntry = fact(

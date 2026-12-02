@@ -1530,6 +1530,9 @@ test("mature progressing exploration stages compact orientation while retaining 
       assert.equal(activeFocus.includes(fragment), showOrientation, `${label}: ${fragment}`);
     }
     assert.equal(activeFocus.includes(needsHint), showNeedsHint, `${label}: empty needs hint`);
+    assert.equal(activeFocus.includes("Current focus item: [>] survey: Survey the ridge"),
+      status === "active" && showOrientation, `${label}: focus header`);
+    assert.equal(activeFocus.includes("- [>] survey: Survey the ridge"), status === "active", `${label}: active checklist row`);
     for (const fragment of [
       "Stage duration fact: ~2m online", "Exploration route fact: ~40m cumulative travel",
       "Space frontier fact (ridge): 0 new 16m sectors", "Carried supplies & gear fact (observed): stacks fiber x3; low gear gauge 5/50",
@@ -1548,6 +1551,58 @@ test("mature progressing exploration stages compact orientation while retaining 
   const mature = renderWorkingContextSplit(stage, tightLimits, { ...facts, stageRuns: 6, runsSinceLastProgress: 2 });
   assert.match(early.activeFocus, /workspace overview truncated/, "tight limit clips the full overview");
   assert.equal(mature.body, early.body, "tight limit preserves the cached body across compaction");
+});
+
+test("resupply stages compact cross-stage facts and duplicate focus while progressing", () => {
+  const facts = {
+    spaceFrontierStagnation: { space: "ridge", zeroNewSectorStages: 2, cumulativeKnownPathM: 80, totalVisitedSectors: 7 },
+    recurringResupplyFacts: [{ resource: "fiber", stageCount: 2, quantities: [6, 10] }],
+  };
+  const frontier = "Space frontier fact (ridge): 0 new 16m sectors across the last 2 stages (~80m travelled within 7 already-visited sectors).";
+  const recurring = "Recurring resupply fact: fiber declared in needs across 2 recent stages (targets: 6, 10).";
+  const focusHeader = "Current focus item: [>] stock: Count supplies";
+  for (const goalKind of ["gathering", "production"] as const) {
+    const stage = workspaceOf({
+      horizon: "stage", goalKind, taskRef: "stock",
+      checklist: [{ id: "stock", text: "Count supplies", status: "active", updatedAt: 1 }],
+    });
+    for (const [label, stageRuns, runsSinceLastProgress, status, detour, showOrientation] of [
+      ["unknown stage age", undefined, 5, "active", undefined, true],
+      ["five runs", 5, 5, "active", undefined, true],
+      ["six runs", 6, 5, "active", undefined, false],
+      ["six runs without progress", 6, 6, "active", undefined, true],
+      ["active detour", 6, 5, "active", { reason: "Check another site", startedAt: 1 }, true],
+      ["all blocked", 6, 5, "blocked", undefined, true],
+      ["checklist complete", 6, 5, "done", undefined, true],
+    ] as const) {
+      const { activeFocus } = renderWorkingContextSplit({
+        ...stage, detour,
+        checklist: [{ id: "stock", text: "Count supplies", status, updatedAt: 1 }],
+      }, undefined, { ...facts, stageRuns, runsSinceLastProgress });
+      const lines = activeFocus.split("\n");
+      const caseLabel = `${goalKind}, ${label}`;
+      assert.equal(lines.includes(frontier), showOrientation, `${caseLabel}: frontier`);
+      assert.equal(lines.includes(recurring), showOrientation, `${caseLabel}: resupply`);
+      assert.equal(lines.includes(focusHeader), status === "active" && showOrientation, `${caseLabel}: focus header`);
+      assert.equal(lines.includes("- [>] stock: Count supplies"), status === "active", `${caseLabel}: active checklist row`);
+    }
+
+    const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 670 };
+    const early = renderWorkingContextSplit(stage, limits, { ...facts, stageRuns: 5, runsSinceLastProgress: 5 });
+    const mature = renderWorkingContextSplit(stage, limits, { ...facts, stageRuns: 6, runsSinceLastProgress: 5 });
+    assert.match(early.activeFocus, /workspace overview truncated/, goalKind);
+    assert.ok(early.body?.includes("Constraints:"), goalKind);
+    assert.equal(mature.body, early.body, goalKind);
+    assert.ok(mature.activeFocus.includes("- [>] stock: Count supplies"), `${goalKind}: keeps active row at 670`);
+    assert.ok(!mature.activeFocus.includes(focusHeader), `${goalKind}: omits duplicate focus header at 670`);
+
+    const checklistClippedLimits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 375 };
+    const earlyClipped = renderWorkingContextSplit(stage, checklistClippedLimits, { ...facts, stageRuns: 5, runsSinceLastProgress: 5 });
+    const matureClipped = renderWorkingContextSplit(stage, checklistClippedLimits, { ...facts, stageRuns: 6, runsSinceLastProgress: 5 });
+    assert.ok(!matureClipped.activeFocus.includes("- [>] stock: Count supplies"), `${goalKind}: checklist row clipped at 375`);
+    assert.ok(matureClipped.activeFocus.includes(focusHeader), `${goalKind}: restores focus header when checklist row is clipped`);
+    assert.equal(matureClipped.body, earlyClipped.body, `${goalKind}: preserves cached body at 375`);
+  }
 });
 
 test("mature exploration focus distinguishes hidden intact gear from empty carried inventory", () => {

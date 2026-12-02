@@ -119,12 +119,14 @@ function formatScalarFloat(raw: string): string | undefined {
 const QUALIFIER_FREE_STACK_RE =
   /^([A-Za-z0-9_.: -]+?)\s+x(\d+)\s+\[([A-Za-z0-9_.:-]+)\]$/;
 const TRAILING_EMPTY_SLOTS_RE = /\s+\(\s*(\d+)\s+empty\b.*\)\s*$/i;
+const MAX_COMPACTED_SLOT_BREAKDOWN = 3;
 
 /**
  * Coalesces duplicate qualifier-free `<item> x<qty> [<slot>]` entries in a
  * comma-separated inventory summary into `<item> x<total> [<slot>:<qty>,...]`,
- * preserving order of first appearance, per-slot quantities, qualified items
- * (such as durability annotations), and trailing capacity notes.
+ * preserving order of first appearance, qualified items (such as durability
+ * annotations), and trailing capacity notes. Shows quantities for the first
+ * three slots and counts any additional slots.
  */
 function compactInventorySummary(raw: string): string {
   if (
@@ -194,8 +196,9 @@ function compactInventorySummary(raw: string): string {
       return stacks[0]!.rawSegment;
     }
     const total = stacks.reduce((sum, item) => sum + item.qty, 0);
-    const slots = stacks.map((item) => `${item.slot}:${item.qty}`).join(",");
-    return `${node.label} x${total} [${slots}]`;
+    const slots = stacks.slice(0, MAX_COMPACTED_SLOT_BREAKDOWN).map((item) => `${item.slot}:${item.qty}`).join(",");
+    const omitted = stacks.length - MAX_COMPACTED_SLOT_BREAKDOWN;
+    return `${node.label} x${total} [${slots}${omitted > 0 ? `,+${omitted} slots` : ""}]`;
   });
 
   return `${rendered.join(", ")}${trailingSuffix}`;
