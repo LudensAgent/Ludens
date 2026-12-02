@@ -78,6 +78,7 @@ export interface ExplorationLedgerFile {
   readonly formatVersion: 1;
   readonly updatedAt: number;
   readonly spaces: Record<string, string[]>;
+  readonly visitedPositions?: Readonly<Record<string, ReadonlyArray<Position>>>;
   readonly activeStage?: PersistedActiveStageState;
   readonly spaceStagnation?: Readonly<Record<string, PersistedSpaceStagnation>>;
   readonly recentStageNeeds?: readonly PersistedStageNeeds[];
@@ -102,6 +103,7 @@ export interface GoalProgressTrackerOptions {
   readonly sessionKey: string;
   /** Previously persisted visited coarse sectors keyed by normalized space id. */
   readonly initialVisitedSectors?: Readonly<Record<string, readonly string[]>>;
+  readonly initialVisitedPositions?: Readonly<Record<string, ReadonlyArray<Position>>>;
   /** Previously persisted open-stage route and duration state. */
   readonly initialActiveStage?: PersistedActiveStageState;
   readonly initialSpaceStagnation?: ExplorationLedgerFile["spaceStagnation"];
@@ -296,7 +298,7 @@ function consumptionRates(events: readonly ConsumptionTotal[], latest: WorldLedg
 
 const MAX_TRACKED_SPACES = 32;
 const MAX_VISITED_SECTORS_PER_SPACE = 16_384;
-const MAX_RECENT_VISITED_POSITIONS_PER_SPACE = 512;
+const MAX_PERSISTED_SPACE_VISITED_POSITIONS = 2_048;
 const MAX_PERSISTED_VISITED_POSITIONS = 256;
 const MAX_STAGE_ROUTE_SPACES = 8;
 const MAX_STAGE_SECTORS = 4_096;
@@ -345,7 +347,7 @@ function recordVisitedSector(spaceVisited: Set<string>, sector: string): boolean
 
 function isPosition(value: unknown): value is Position {
   return Array.isArray(value) && value.length === 3 &&
-    value.every((n) => typeof n === "number" && Number.isFinite(n));
+    Number.isFinite(value[0]) && Number.isFinite(value[1]) && Number.isFinite(value[2]);
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -354,7 +356,8 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 /** Validates and extracts persisted exploration ledger data from untrusted JSON. */
 export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrackerOptions,
-  "initialVisitedSectors" | "initialActiveStage" | "initialSpaceStagnation" | "initialRecentStageNeeds" | "initialRecentClosedStages"
+  "initialVisitedSectors" | "initialVisitedPositions" | "initialActiveStage" |
+  "initialSpaceStagnation" | "initialRecentStageNeeds" | "initialRecentClosedStages"
 > | undefined {
   if (!isPlainRecord(raw)) return undefined;
   let initialVisitedSectors: Record<string, readonly string[]> | undefined;
@@ -367,6 +370,12 @@ export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrack
     }
     if (Object.keys(spaces).length > 0) initialVisitedSectors = spaces;
   }
+  const visitedPositions = isPlainRecord(raw.visitedPositions)
+    ? Object.entries(raw.visitedPositions).flatMap(([space, entries]) => {
+        const positions = Array.isArray(entries) ? entries.filter(isPosition) : [];
+        return positions.length ? [[space, positions] as const] : [];
+      })
+    : [];
   let initialActiveStage: PersistedActiveStageState | undefined;
   const stage = raw.activeStage;
   if (isPlainRecord(stage) && typeof stage.workspaceId === "string" && stage.workspaceId.trim().length > 0 &&
@@ -483,11 +492,13 @@ export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrack
       setBoundedRecent(recentClosedStages, workspaceId, { workspaceId, onlineMs, ...(goalKind && { goalKind }) }, MAX_RECENT_CLOSED_STAGES);
     }
   }
-  if (!initialVisitedSectors && !initialActiveStage && !spaceStagnation.size && !recentStageNeeds.size && !recentClosedStages.size) {
+  if (!initialVisitedSectors && !visitedPositions.length && !initialActiveStage &&
+    !spaceStagnation.size && !recentStageNeeds.size && !recentClosedStages.size) {
     return undefined;
   }
   return {
     ...(initialVisitedSectors && { initialVisitedSectors }),
+    ...(visitedPositions.length > 0 && { initialVisitedPositions: Object.fromEntries(visitedPositions) }),
     ...(initialActiveStage && { initialActiveStage }),
     ...(spaceStagnation.size > 0 && { initialSpaceStagnation: Object.fromEntries(spaceStagnation) }),
     ...(recentStageNeeds.size > 0 && { initialRecentStageNeeds: [...recentStageNeeds.values()] }),
@@ -1003,6 +1014,27 @@ export function createGoalProgressTracker(
     }
     if (seenNamedSpace) visitedSectorsBySpace.delete("");
   }
+  const restoreVisitedPositions = (spaceKey: string, positions: ReadonlyArray<Position>) => {
+    if (!spaceKey && seenNamedSpace) return;
+    const existing = recentVisitedPositionsBySpace.get(spaceKey);
+    const cells = existing ?? new Map<string, Position>();
+    for (const position of positions) {
+      if (!isPosition(position)) continue;
+      const [x, y, z] = position;
+      const cell = [Math.floor(x), Math.floor(y), Math.floor(z)] as const;
+      setBoundedRecent(cells, cell.join(","), cell, MAX_PERSISTED_SPACE_VISITED_POSITIONS);
+    }
+    if (cells.size === 0) return;
+    if (spaceKey && !seenNamedSpace) {
+      seenNamedSpace = true;
+      recentVisitedPositionsBySpace.delete("");
+      visitedSectorsBySpace.delete("");
+    }
+    if (!existing) setBoundedRecent(recentVisitedPositionsBySpace, spaceKey, cells, MAX_TRACKED_SPACES);
+  };
+  for (const [space, positions] of Object.entries(options.initialVisitedPositions ?? {})) {
+    restoreVisitedPositions(space.trim().toLowerCase(), positions);
+  }
   for (const [space, entry] of Object.entries(options.initialSpaceStagnation ?? {})) {
     const key = space.trim().toLowerCase();
     if (key) setBoundedRecent(spaceStagnation, key, entry, MAX_TRACKED_SPACES);
@@ -1057,17 +1089,13 @@ export function createGoalProgressTracker(
         pendingDiscontinuity: "offline",
       });
       if (r.recentVisitedPositions?.length) {
-        const cells = new Map<string, Position>();
-        for (const [x, y, z] of r.recentVisitedPositions.slice(-MAX_PERSISTED_VISITED_POSITIONS)) {
-          setBoundedRecent(cells, `${x},${y},${z}`, [x, y, z], MAX_PERSISTED_VISITED_POSITIONS);
-        }
-        recentVisitedPositionsBySpace.set(key, cells);
+        restoreVisitedPositions(key, r.recentVisitedPositions.slice(-MAX_PERSISTED_VISITED_POSITIONS));
       }
     }
-    if (seenNamedSpace) recentVisitedPositionsBySpace.delete("");
     const activeKey = s.latestSpace?.trim().toLowerCase() ?? (seenNamedSpace ? undefined : "");
     route = activeKey === undefined ? undefined : routesBySpace.get(activeKey);
   }
+  if (seenNamedSpace) recentVisitedPositionsBySpace.delete("");
   const spaceVisitedSet = (key: string): Set<string> | undefined => {
     if (key) {
       let set = visitedSectorsBySpace.get(key);
@@ -1186,7 +1214,7 @@ export function createGoalProgressTracker(
       if (!seenNamedSpace) {
         seenNamedSpace = true;
         visitedSectorsBySpace.delete("");
-        recentVisitedPositionsBySpace.delete("");
+        if (recentVisitedPositionsBySpace.delete("")) markStageStateDirty();
       }
       sessionSpace = observedSpace;
       lastSpaceAt = at;
@@ -1209,9 +1237,9 @@ export function createGoalProgressTracker(
         const cell = [Math.floor(x), Math.floor(y), Math.floor(z)] as const;
         const key = cell.join(",");
         if (key === mostRecentCell) return;
-        setBoundedRecent(cells, key, cell, MAX_RECENT_VISITED_POSITIONS_PER_SPACE);
+        setBoundedRecent(cells, key, cell, MAX_PERSISTED_SPACE_VISITED_POSITIONS);
         mostRecentCell = key;
-        if (stageId !== null) markStageStateDirty();
+        markStageStateDirty();
       };
       if (lastTrailSample) {
         const [x, y, z] = lastTrailSample.position;
@@ -1794,8 +1822,11 @@ export function createGoalProgressTracker(
     },
 
     exportExplorationLedger(updatedAt) {
+      const visitedPositions = [...recentVisitedPositionsBySpace.keys()]
+        .map(space => [space, this.readVisitedPositions(space)] as const);
       const history: ExplorationLedgerFile = {
         formatVersion: 1, updatedAt, spaces: this.exportVisitedSectors(),
+        ...(visitedPositions.length > 0 && { visitedPositions: Object.fromEntries(visitedPositions) }),
         ...(spaceStagnation.size > 0 && { spaceStagnation: Object.fromEntries(spaceStagnation) }),
         ...(recentStageNeeds.size > 0 && { recentStageNeeds: [...recentStageNeeds].map(([workspaceId, needs]) => ({ workspaceId, needs })) }),
         ...(recentClosedStages.size > 0 && { recentClosedStages: [...recentClosedStages.values()] }),
