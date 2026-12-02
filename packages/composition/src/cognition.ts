@@ -153,6 +153,7 @@ export interface CognitionSpatialOptions {
   readonly readSourceEpoch?: () => string;
   /** Optional live target resolver for the bound space. */
   readonly resolveTarget?: (spaceId?: string, sourceEpoch?: string) => SpatialReadTarget;
+  readonly readVisitedCells?: (spaceId?: string) => ReadonlyArray<readonly number[]>;
   readonly limits?: SpatialWorkLimits;
   readonly sourceProviderId: string;
   /**
@@ -537,6 +538,7 @@ export async function createCognitionLayer(
         scope: cached.scope,
         resourceScope: options.scope,
         target: spatial.target,
+        ...(spatial.readVisitedCells === undefined ? {} : { visitedCells: spatial.readVisitedCells(cached.scope.spaceId) }),
         resolveContext: async () => {
           const { bridge, provider, scope } = resolveContext(await spatial.resolveSpaceId?.());
           return {
@@ -544,6 +546,7 @@ export async function createCognitionLayer(
             scope,
             facts: bridge,
             target: spatial.resolveTarget?.(scope.spaceId, scope.sourceEpoch) ?? spatial.target,
+            ...(spatial.readVisitedCells === undefined ? {} : { visitedCells: spatial.readVisitedCells(scope.spaceId) }),
           };
         },
         limits,

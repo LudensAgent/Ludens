@@ -2291,6 +2291,26 @@ export function createSessionService(
             : latestOfflineBoundary(current.offlineIntervals);
         },
         onObservedSpace: worldLedger.observeSpace,
+        readVisitedSpatialCells(spaceId) {
+          const visited = goalProgress.readVisitedPositions(spaceId);
+          if (visited.length > 0 || spaceId === undefined) return visited;
+          // Require a matching self observation before using a space alias.
+          const observedSpace = worldLedger.runtimeFacts(latestOfflineBoundary(offlineIntervalsRef.current)).currentSpace;
+          if (observedSpace === undefined) return visited;
+          const separator = spaceId.indexOf(":");
+          const observedSeparator = observedSpace.indexOf(":");
+          if (separator >= 0) {
+            const bare = spaceId.slice(separator + 1).trim();
+            return bare.length > 0 && observedSeparator < 0 &&
+              observedSpace.trim().toLowerCase() === bare.toLowerCase()
+              ? goalProgress.readVisitedPositions(observedSpace)
+              : visited;
+          }
+          return observedSeparator >= 0 &&
+            observedSpace.slice(observedSeparator + 1).toLowerCase() === spaceId.trim().toLowerCase()
+            ? goalProgress.readVisitedPositions(observedSpace)
+            : visited;
+        },
         host,
         leaseManager: createLeaseManager(host),
         stores: sessionStores,

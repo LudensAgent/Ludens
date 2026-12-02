@@ -462,6 +462,7 @@ export interface CreateSessionRuntimeInput {
   readonly onExecutionOutcome?: (outcome: { skillId: string; status: string; repetitionDetected: boolean; at: number }) => void;
   /** Adapter-observed self spaces for this session's anchor catalog. */
   readonly onObservedSpace?: (space: string) => void;
+  readonly readVisitedSpatialCells?: (spaceId?: string) => ReadonlyArray<readonly number[]>;
   readonly contextState?: MindRuntimeContextStateOptions;
   readonly reasoning?: MindRuntimeReasoningOptions;
   readonly lease?: MindRuntimeLeaseOptions;
@@ -1740,6 +1741,7 @@ export async function createSessionRuntime(
       : {
           spatial: {
             ...spatial,
+            ...(input.readVisitedSpatialCells === undefined ? {} : { readVisitedCells: input.readVisitedSpatialCells }),
             ...(hasAdapterSpatialHooks
               ? {
                   resolveSpaceId,
