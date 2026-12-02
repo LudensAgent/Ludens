@@ -159,8 +159,10 @@ export interface WorkspaceResourceRateEntry {
 export interface WorkspaceRuntimeFacts {
   readonly affectSummary?: string;
   readonly facilityPerimeterFact?: string;
+  readonly cultivatedPlotFact?: string;
   readonly localAccessFrictionFact?: string;
   readonly showFacilityPerimeterInActiveStage?: boolean;
+  readonly showCultivatedPlotInActiveStage?: boolean;
   readonly openAgendas?: readonly AgendaItemSummary[];
   readonly maxOpenAgendas?: number;
   readonly openAgendaCount?: number;
@@ -1147,6 +1149,13 @@ function workingContextLines(
     checklist.length > 0 && checklist.every((item) => item.status === "done" || item.status === "dropped");
   const allBlocked = checklist.some(item => item.status === "blocked") &&
     checklist.every(item => item.status === "blocked" || item.status === "done" || item.status === "dropped");
+  const cultivatedPlotFact = runtimeFacts?.cultivatedPlotFact?.trim();
+  if (cultivatedPlotFact && workspace.lifecycle === "open" &&
+    (workspace.horizon === "project" || checklistComplete || allBlocked || workspace.detour !== undefined ||
+      isResupplyStage || runtimeFacts?.showCultivatedPlotInActiveStage === true)
+  ) {
+    focus(cultivatedPlotFact.length <= 320 ? cultivatedPlotFact : truncateOverviewText(cultivatedPlotFact, 317));
+  }
   if (checklistComplete) {
     const dropped = checklist.filter((item) => item.status === "dropped").length;
     const outcome = dropped > 0 ? ` (${checklist.length - dropped} done, ${dropped} dropped)` : "";

@@ -2637,6 +2637,164 @@ describe("createSessionRuntime", () => {
     });
   });
 
+  it("surfaces nearby plot observations after harvest during combat without creating work", async () => {
+    await withRuntime(async (input) => {
+      let now = 10_000;
+      let ready = true;
+      let harvested = false;
+      let receive: ((batch: WorldObservationBatch) => void) | undefined;
+      const host: GameAdapterHost = Object.create(input.host);
+      host.readHealth = () => ({ state: ready ? "ready" : "disconnected", since: now });
+      host.readEnvironmentIdentity = async () => ({
+        ...(await input.host.readEnvironmentIdentity()),
+        dimension: "room-a",
+        stateSnapshot: {
+          selfSubject: { kind: "entity", id: "agent" },
+          fields: { position: "gridworld:position", dimension: "gridworld:dimension" },
+        },
+      });
+      host.subscribeObservations = (listener) => {
+        receive = listener;
+        return () => { receive = undefined; };
+      };
+      const cells = Array.from({ length: 195 }, (_, i) => ({
+        x: i % 15, y: 0, z: Math.floor(i / 15), expect: i < 5 ? "bed" : "post",
+      }));
+      host.observeSpatialRegion = async () => cells.flatMap(({ x, y, z, expect }, i) => {
+        const missing = harvested && i === 194;
+        const bare = harvested && i < 2;
+        return [
+          { x, y, z, actual: missing ? "empty" : expect, status: "observed", empty: missing },
+          ...(expect !== "bed" ? [] : [{
+            x, y: y + 1, z, actual: bare ? "empty" : "grain", status: "observed", empty: bare,
+            ...(i === 4 ? {} : { properties: { stage: i === 3 ? 1 : "3" } }),
+          }]),
+        ];
+      });
+      const blueprints = createDirectorySpatialBlueprintStore(
+        join(input.stores.dataDir, "profiles", input.profileId, "cognitive", input.partition, "blueprints")
+      );
+      await blueprints.save({
+        blueprintId: "plot", title: "Cultivation plot", spaceId: "room-a", revision: 1, status: "completed",
+        cells, ...buildBlueprintMetadata(cells), updatedAt: 1_000,
+      });
+      const previousBlueprints = await blueprints.list();
+      const workspaceStore = createWorkingContextStore({
+        persistence: createInMemoryWorkingContextPersistence(), clock: () => now,
+      });
+      const agendaStore = createAgendaStore({ clock: () => now });
+      let context = "";
+      const handle = await createSessionRuntime({
+        ...input,
+        module: {
+          ...input.module,
+          blueprintDesign: {
+            domainId: "test.geometry", representation: "voxel-3d", designPrompt: "Beds support crops.",
+            cultivationRules: { substrateLabels: ["bed"], crops: [{ crop: "grain", property: "stage", matureValue: 3 }] },
+          },
+        },
+        host, leaseManager: createLeaseManager(host), clock: () => now, lease: { ttlMs: 600_000 },
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+          },
+        },
+        contextState: { enabled: true, workspace: { store: workspaceStore }, agenda: { store: agendaStore } },
+        model: {
+          id: "cultivation-observations",
+          async generate(request) {
+            context = request.messages.filter(({ role }) => role === "user").map(({ content }) => content ?? "").join("\n");
+            return { finishReason: "stop", content: "Observed.", metadata: { providerId: "fake", model: request.model } };
+          },
+        },
+      });
+      const feed = new EventEmitter();
+      const unsubscribe = handle.observer.subscribe((event) => {
+        if (["observation_ingested", "observation_ingest_failed", "observation_rejected"].includes(event.kind)) {
+          feed.emit("ingested", event);
+        }
+      });
+      try {
+        const ingestPosition = async (x: number) => {
+          now += 100;
+          const address = { worldId: WORLD.worldId, generation: WORLD.generation };
+          const world = { ...address, adapterId: "gridworld", gameId: "gridworld" };
+          const ingested = once(feed, "ingested", { signal: AbortSignal.timeout(5_000) });
+          assert.ok(receive);
+          receive({ world, observations: [{
+            observationId: `plot-position-${now}`, kind: "assertion", world, origin: "observed",
+            observedAt: now, recordedAt: now,
+            source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: now },
+            evidenceRefs: [],
+            subject: { ...address, kind: "entity", entityId: "agent" },
+            property: { namespace: "gridworld", name: "position" },
+            value: { type: "json", schemaId: "position-v1", value: { x, y: 1, z: 0.5 } },
+          }] });
+          const [event] = await ingested as [SessionObserverEvent];
+          assert.equal(event.kind, "observation_ingested", JSON.stringify(event.payload));
+        };
+        await workspaceStore.create({
+          sessionId: handle.sessionId, goal: "Defend the approach", horizon: "stage", goalKind: "combat",
+          checklist: ["Observe the approach"],
+        });
+        const previousWorkspaces = await workspaceStore.list(handle.sessionId);
+        const activeWorkspace = await workspaceStore.getActive(handle.sessionId);
+        assert.equal(activeWorkspace?.goalKind, "combat");
+        const signal = /\[signal:blueprint:cultivation\] from spatial_blueprint_cultivation \(observation, current, source\)/;
+        const focus = /\[state:summary\][^\n]*\n(?:[^\n]+\n)*?(Cultivated plot fact:[^\n]*)/;
+        const read = async () => {
+          const result = await handle.runtime.run({ trigger: { type: "user_input", content: "Check observations." } });
+          assert.equal(result.status, "completed", result.endReason);
+          return context;
+        };
+        const waitFor = async (evidence: RegExp) => {
+          const deadline = AbortSignal.timeout(1_500);
+          while (!evidence.test(await read()) && !deadline.aborted) await delay(10);
+          assert.match(context, evidence);
+        };
+
+        await ingestPosition(1.5);
+        await waitFor(/mature 3 \(grain x3\)/);
+        assert.match(context, signal);
+        assert.doesNotMatch(context, focus, "mature crops alone stay out of combat focus");
+
+        harvested = true;
+        now += 15_001;
+        await waitFor(/Observed completed blueprint plot state:[^\n]*minor missing solid cells 1.*post@\(14,0,12\)/);
+        assert.match(context, signal);
+        assert.match(context, /tilled 5\/5, bare 2 \(2 within reach; \(1,0,0\), \(0,0,0\)\), mature 1 \(grain x1\), growing 1, unverified 1/);
+        assert.match(context, /Factual facility state only; replanting bare substrate cells, harvesting mature crops, restoring minor missing cells, setDetour, or context__agenda is optional\./);
+        const focusLine = context.match(focus)?.[1];
+        assert.match(focusLine ?? "", /bare 2.*\(1,0,0\).*post@\(14,0,12\)/);
+        assert.ok(focusLine && focusLine.length <= 320);
+        assert.doesNotMatch(context, /\[signal:blueprint:integrity\]/);
+
+        await ingestPosition(26);
+        assert.match(await read(), focus, "the 12-cell visibility boundary is inclusive");
+        await ingestPosition(27);
+        assert.match(await read(), signal);
+        assert.doesNotMatch(context, focus);
+        await ingestPosition(1.5);
+        now += 300_001;
+        assert.doesNotMatch(await read(), signal, "a stale actor position hides the observation");
+        assert.doesNotMatch(context, focus);
+        await ingestPosition(1.5);
+        ready = false;
+        assert.doesNotMatch(await read(), signal, "a disconnected host hides the observation");
+        assert.doesNotMatch(context, focus);
+        assert.deepEqual(await workspaceStore.getActive(handle.sessionId), activeWorkspace);
+        assert.deepEqual(await workspaceStore.list(handle.sessionId), previousWorkspaces);
+        assert.deepEqual(await agendaStore.list(), []);
+        assert.deepEqual(await blueprints.list(), previousBlueprints);
+      } finally {
+        unsubscribe();
+        await handle.close();
+      }
+    });
+  });
+
   it("applies default (30/60s) and explicit wakeupRateLimit overrides", async () => {
     for (const [label, wakeupRateLimit, expectedRuns] of [
       ["default allows >4 wakeups per minute", undefined, 5],

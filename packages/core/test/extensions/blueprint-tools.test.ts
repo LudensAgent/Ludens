@@ -7,6 +7,7 @@ import {
   aggregatePlacedBlueprintMaterials,
   auditBlueprintIntegrity,
   buildBlueprintMetadata,
+  compileBlueprintCultivationRules,
   compileBlueprintEquivalentMaterialRules,
   compileBlueprintEquivalentMaterials,
   compileBlueprintInPlaceTransformations,
@@ -19,8 +20,10 @@ import {
   parseSpatialBlueprintRecord,
   reconcileBlueprintData,
   summarizeAnchorApronTerrain,
+  summarizeBlueprintCultivation,
   summarizeFacilityApronTerrain,
   summarizeObservedSiteForDesign,
+  type BlueprintCultivationRules,
   type BlueprintEquivalentMaterialGroup,
   type BlueprintInPlaceTransformation,
   type SpatialBlueprintProgress,
@@ -38,6 +41,137 @@ const CTX: ToolCallContext = {
   toolCallId: "call_1",
   signal: new AbortController().signal,
 };
+
+describe("blueprint cultivation", () => {
+  const rules = {
+    substrateLabels: ["bed"],
+    crops: [
+      { crop: "grain", property: "stage", matureValue: 3 },
+      { crop: "shoot", property: "ripe", matureValue: true },
+      { crop: "herb" },
+      { crop: "__proto__", property: "stage", matureValue: "ready" },
+    ],
+  };
+
+  it("fails closed on malformed cultivation rules", () => {
+    for (const [name, invalid] of [
+      ["not an object", null],
+      ["not a substrate array", { substrateLabels: "bed" }],
+      ["no substrates", { substrateLabels: [] }],
+      ["duplicate substrates", { substrateLabels: ["bed", "bed"] }],
+      ["empty substrate", { substrateLabels: ["empty"] }],
+      ["untrimmed substrate", { substrateLabels: [" bed"] }],
+      ["non-string substrate", { substrateLabels: [1] }],
+      ["not a crop array", { crops: null }],
+      ["non-object crop rule", { crops: [null] }],
+      ["duplicate crops", { crops: [{ crop: "herb" }, { crop: "herb" }] }],
+      ["blank crop", { crops: [{ crop: "" }] }],
+      ["empty crop", { crops: [{ crop: "empty" }] }],
+      ["untrimmed crop", { crops: [{ crop: " grain" }] }],
+      ["value without property", { crops: [{ crop: "grain", matureValue: 3 }] }],
+      ["property without value", { crops: [{ crop: "grain", property: "stage" }] }],
+      ["invalid property", { crops: [{ crop: "grain", property: 3, matureValue: 3 }] }],
+      ["blank property", { crops: [{ crop: "grain", property: "", matureValue: 3 }] }],
+      ["untrimmed property", { crops: [{ crop: "grain", property: "stage ", matureValue: 3 }] }],
+      ["nonfinite mature value", { crops: [{ crop: "grain", property: "stage", matureValue: Infinity }] }],
+      ["blank mature value", { crops: [{ crop: "grain", property: "stage", matureValue: "" }] }],
+      ["untrimmed mature value", { crops: [{ crop: "grain", property: "stage", matureValue: " 3" }] }],
+    ] as const) {
+      const input = invalid === null ? invalid : { ...rules, ...invalid };
+      assert.throws(() => compileBlueprintCultivationRules(input as BlueprintCultivationRules), /cultivationRules/, name);
+    }
+    assert.equal(compileBlueprintCultivationRules(), undefined);
+    assert.ok(compileBlueprintCultivationRules({ substrateLabels: ["bed"], crops: [] }));
+  });
+
+  it("counts only observed plot states and reports a sub-threshold breach", () => {
+    const cases: readonly (Pick<SpatialBlueprintObservedCell, "actual"> &
+      Partial<SpatialBlueprintObservedCell> | undefined)[] = [
+      { actual: null, empty: true },
+      { actual: "empty" },
+      { actual: "grain", properties: { stage: 3 } },
+      { actual: "grain", properties: { stage: "3" } },
+      { actual: "shoot", properties: { ripe: true } },
+      { actual: "herb" },
+      { actual: "__proto__", properties: { stage: "ready" } },
+      { actual: "grain", properties: { stage: 2 } },
+      { actual: "grain" },
+      { actual: "grain", properties: { unrelated: 3 } },
+      { actual: "empty", status: "occluded" },
+      { actual: "cover" },
+      undefined,
+      { actual: "empty" },
+      { actual: "empty" },
+      { actual: "empty" },
+    ];
+    const cells = Array.from({ length: 195 }, (_, i) => ({
+      x: i % 15, y: 0, z: Math.floor(i / 15), expect: i < cases.length ? "bed" : "post",
+    }));
+    const record = parseSpatialBlueprintRecord({
+      blueprintId: "plot", revision: 1, title: "Plot", status: "completed", updatedAt: 1, cells,
+    });
+    const observations = cells.flatMap(({ x, y, z, expect }, i): SpatialBlueprintObservedCell[] => {
+      const above = cases[i];
+      return [
+        { x, y, z, status: i === 14 ? "stale" : "observed",
+          actual: i === 13 ? "loam" : i === 15 ? null : i === 194 ? "empty" : expect, empty: i === 194 },
+        ...(above === undefined ? [] : [{ x, y: y + 1, z, status: "observed", empty: false, ...above }]),
+      ];
+    });
+    const options = {
+      cultivationRules: compileBlueprintCultivationRules(rules),
+      equivalentPlaceWithByTarget: new Map([["post", "upright"]]),
+    };
+    assert.deepEqual(summarizeBlueprintCultivation(record, observations, options), {
+      substrateTotal: 16, observedSubstrateCount: 13,
+      bareCount: 2, bareCoords: [{ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }],
+      matureCount: 5, matureByCrop: { grain: 2, shoot: 1, herb: 1, ["__proto__"]: 1 },
+      growingCount: 1, unverifiedStageCount: 2,
+      minorMissingCount: 1, minorMissingCells: [{ x: 14, y: 0, z: 12, expect: "upright" }],
+    });
+    assert.partialDeepStrictEqual(summarizeBlueprintCultivation(record, observations), {
+      substrateTotal: 0, minorMissingCount: 1, minorMissingCells: [{ x: 14, y: 0, z: 12, expect: "post" }],
+    });
+    const degraded = observations.map((cell) => cell.z === 12 ? { ...cell, actual: "empty", empty: true } : cell);
+    assert.partialDeepStrictEqual(summarizeBlueprintCultivation(record, degraded, options), {
+      minorMissingCount: 0, minorMissingCells: [],
+    });
+    const bare = observations.map((cell) => cell.y === 1 ? { ...cell, status: "observed", actual: "empty" } : cell);
+    const strip = parseSpatialBlueprintRecord({
+      ...record, cells: cells.map((cell) => ({ ...cell, expect: "bed" })),
+    });
+    const fullStrip = cells.flatMap(({ x, y, z }) => [
+      { x, y, z, status: "observed", actual: "bed", empty: false },
+      { x, y: y + 1, z, status: "observed", actual: "empty", empty: true },
+    ]);
+    assert.equal(summarizeBlueprintCultivation(record, bare, options).bareCount, 12);
+    const bounded = summarizeBlueprintCultivation(strip, fullStrip, options);
+    assert.equal(bounded.bareCount, 195);
+    assert.equal(bounded.bareCoords.length, 32);
+  });
+
+  it("accepts scalar state properties on explicit observations", () => {
+    const cell = { x: 0, y: 0, z: 0, expect: "bed" };
+    const record = parseSpatialBlueprintRecord({
+      blueprintId: "plot", revision: 1, title: "Plot", status: "planned", updatedAt: 1, cells: [cell],
+    });
+    const observed = { ...cell, actual: "bed", properties: { stage: 3, damp: true, texture: "fine" } };
+    for (const args of [
+      { observed: [observed] },
+      { observedRegion: { min: cell, max: cell, solidCells: [observed] } },
+    ]) {
+      assert.partialDeepStrictEqual(reconcileBlueprintData(record, args), {
+        counts: { matched: 1, missing: 0 },
+      });
+    }
+    for (const [properties, error] of [
+      [[], /properties must be an object/],
+      [{ stage: { value: 3 } }, /properties.stage must be a string, finite number, or boolean/],
+    ] as const) {
+      assert.throws(() => reconcileBlueprintData(record, { observed: [{ ...observed, properties }] }), error);
+    }
+  });
+});
 
 function toolWithClock(now = 1_000) {
   let tick = now;

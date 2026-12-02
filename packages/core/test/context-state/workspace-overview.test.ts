@@ -1096,6 +1096,41 @@ test("perimeter facts enter focus during stage transitions and friction", () => 
   }
 });
 
+test("cultivation facts enter focus in eligible open workspaces", () => {
+  const fact = "Cultivated plot fact: 2 bare substrate cells at (1,0,2), (2,0,2).";
+  const cases: readonly [string, Partial<WorkingContext>, WorkspaceRuntimeFacts, boolean][] = [
+    ["active combat", {}, {}, false],
+    ["active combat with nearby maintenance", {}, { showCultivatedPlotInActiveStage: true }, true],
+    ["completed checklist", { checklist: [{ id: "c", text: "Patrol", status: "done", updatedAt: 1 }] }, {}, true],
+    ["blocked checklist", { checklist: [{ id: "c", text: "Patrol", status: "blocked", updatedAt: 1 }] }, {}, true],
+    ["active detour", { detour: { reason: "Survey", startedAt: 1 } }, {}, true],
+    ["gathering", { goalKind: "gathering" }, {}, true],
+    ["production", { goalKind: "production" }, {}, true],
+    ["inferred gathering", { goalKind: undefined }, { inferredGoalKind: "gathering" }, true],
+    ["active project", { horizon: "project" }, {}, true],
+    ["suspended project", { horizon: "project", lifecycle: "suspended" }, {}, false],
+    ["suspended stage", { lifecycle: "suspended" }, { showCultivatedPlotInActiveStage: true }, false],
+  ];
+  for (const [label, overrides, facts, expected] of cases) {
+    const { activeFocus, body } = renderWorkingContextSplit(workspaceOf({
+      horizon: "stage",
+      goalKind: "combat",
+      checklist: [{ id: "c", text: "Patrol", status: "pending", updatedAt: 1 }],
+      ...overrides,
+    }), undefined, { cultivatedPlotFact: `  ${fact}  `, ...facts });
+    assert.equal(activeFocus.split("\n").includes(fact), expected, label);
+    assert.ok(!body?.includes(fact), label);
+  }
+  const project = workspaceOf({ horizon: "project" });
+  const exactLimit = "x".repeat(320);
+  const exact = renderWorkingContextSplit(project, undefined, { cultivatedPlotFact: exactLimit });
+  assert.ok(exact.activeFocus.split("\n").includes(exactLimit));
+  const long = renderWorkingContextSplit(project, undefined, { cultivatedPlotFact: "x".repeat(400) });
+  assert.ok(long.activeFocus.split("\n").includes(`${"x".repeat(317)}...`));
+  const blank = renderWorkingContextSplit(project, undefined, { cultivatedPlotFact: "  \n  " });
+  assert.deepEqual(blank, renderWorkingContextSplit(project));
+});
+
 test("the four newest same-space project anchors stay in the cached body across observer positions and spaces", () => {
   const locations = ["old", "workshop", "storage", "crossing", "ridge", "gateway", "trunk"];
   const parentProject = workspaceOf({

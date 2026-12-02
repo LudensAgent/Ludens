@@ -264,6 +264,7 @@ export interface SpatialBlueprintObservedCell extends SpatialCellCoord {
   readonly status: string;
   readonly actual: string | null;
   readonly empty: boolean;
+  readonly properties?: Readonly<Record<string, string | number | boolean>>;
 }
 
 export interface BlueprintIntegrityAuditResult {
@@ -297,6 +298,22 @@ export interface BlueprintEquivalentMaterialGroup {
   readonly placeWith?: string;
 }
 
+export interface BlueprintCropMaturityRule {
+  readonly crop: string;
+  readonly property?: string;
+  readonly matureValue?: string | number | boolean;
+}
+
+export interface BlueprintCultivationRules {
+  readonly substrateLabels: readonly string[];
+  readonly crops: readonly BlueprintCropMaturityRule[];
+}
+
+export interface CompiledBlueprintCultivationRules {
+  readonly substrateLabels: ReadonlySet<string>;
+  readonly crops: ReadonlyMap<string, BlueprintCropMaturityRule>;
+}
+
 export interface BlueprintToolsOptions {
   readonly store: SpatialBlueprintStore;
   readonly resolveSpaceId?: () => string | undefined | Promise<string | undefined>;
@@ -309,6 +326,7 @@ export interface BlueprintToolsOptions {
   readonly nonSupportingLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
+  readonly cultivationRules?: BlueprintCultivationRules;
   /** Additional observed material labels accepted for cells with role "subgrade". */
   readonly subgradeMaterialGroup?: BlueprintEquivalentMaterialGroup;
   /** Trimmed occupied labels that satisfy clearance targets while retaining their physical occupancy. */
@@ -326,6 +344,50 @@ export interface BlueprintToolsOptions {
     bounds: SpatialBlueprintBounds,
     signal?: AbortSignal
   ) => Promise<readonly SpatialBlueprintObservedCell[]>;
+}
+
+/** Validates the adapter's substrate labels and optional crop maturity properties. */
+export function compileBlueprintCultivationRules(
+  rules?: BlueprintCultivationRules,
+): CompiledBlueprintCultivationRules | undefined {
+  if (rules === undefined) return undefined;
+  if (!isRecord(rules)) throw new BlueprintInputError("cultivationRules must be an object");
+  if (!Array.isArray(rules.substrateLabels) || rules.substrateLabels.length === 0) {
+    throw new BlueprintInputError("cultivationRules.substrateLabels must be a non-empty array");
+  }
+  const substrateLabels = new Set<string>();
+  for (const [index, label] of rules.substrateLabels.entries()) {
+    if (typeof label !== "string" || label.length === 0 || label.trim() !== label || label === "empty" ||
+      substrateLabels.has(label)) {
+      throw new BlueprintInputError(
+        `cultivationRules.substrateLabels[${index}] must be a unique non-empty trimmed label other than "empty"`,
+      );
+    }
+    substrateLabels.add(label);
+  }
+  if (!Array.isArray(rules.crops)) throw new BlueprintInputError("cultivationRules.crops must be an array");
+  const crops = new Map<string, BlueprintCropMaturityRule>();
+  for (const [index, rule] of rules.crops.entries()) {
+    const path = `cultivationRules.crops[${index}]`;
+    if (!isRecord(rule)) throw new BlueprintInputError(`${path} must be an object`);
+    const { crop, property, matureValue } = rule;
+    if (typeof crop !== "string" || crop.length === 0 || crop.trim() !== crop || crop === "empty" || crops.has(crop)) {
+      throw new BlueprintInputError(`${path}.crop must be a unique non-empty trimmed label other than "empty"`);
+    }
+    if (property === undefined && matureValue === undefined) {
+      crops.set(crop, { crop });
+      continue;
+    }
+    if (typeof property !== "string" || property.length === 0 || property.trim() !== property) {
+      throw new BlueprintInputError(`${path}.property must be a non-empty trimmed string when a maturity rule is declared`);
+    }
+    if (!(typeof matureValue === "boolean" || (typeof matureValue === "number" && Number.isFinite(matureValue)) ||
+      (typeof matureValue === "string" && matureValue.length > 0 && matureValue.trim() === matureValue))) {
+      throw new BlueprintInputError(`${path}.matureValue must be a boolean, finite number, or non-empty trimmed string`);
+    }
+    crops.set(crop, { crop, property, matureValue });
+  }
+  return { substrateLabels, crops };
 }
 
 /** Validates domain declarations and indexes the observed sources by target label. */
@@ -1211,16 +1273,10 @@ export function parseSpatialBlueprintRecord(
   }
 }
 
-interface ParsedObservedCell extends SpatialCellCoord {
-  readonly status: string;
-  readonly actual: string | null;
-  readonly empty: boolean;
-}
-
 function readObservedCells(
   value: unknown,
   emptyLabels: ReadonlySet<string>
-): Map<string, ParsedObservedCell> {
+): Map<string, SpatialBlueprintObservedCell> {
   if (!Array.isArray(value)) {
     throw new BlueprintInputError("observed must be an array");
   }
@@ -1229,7 +1285,7 @@ function readObservedCells(
       `observed must not exceed ${MAX_OBSERVED_CELLS} entries`
     );
   }
-  const map = new Map<string, ParsedObservedCell>();
+  const map = new Map<string, SpatialBlueprintObservedCell>();
   for (let index = 0; index < value.length; index += 1) {
     const entry = value[index];
     if (!isRecord(entry)) {
@@ -1270,6 +1326,17 @@ function readObservedCells(
     if (existing !== undefined && existing.status === "observed" && status !== "observed") {
       continue;
     }
+    const properties = entry.properties;
+    if (properties !== undefined && !isRecord(properties)) {
+      throw new BlueprintInputError(`observed[${index}].properties must be an object`);
+    }
+    const propertyEntries = properties === undefined ? undefined : Object.entries(properties).map(([name, value]) => {
+      if (typeof value !== "string" && typeof value !== "boolean" &&
+        !(typeof value === "number" && Number.isFinite(value))) {
+        throw new BlueprintInputError(`observed[${index}].properties.${name} must be a string, finite number, or boolean`);
+      }
+      return [name, value] as const;
+    });
     map.set(key, {
       x: coord.x,
       y: coord.y,
@@ -1277,6 +1344,7 @@ function readObservedCells(
       status,
       actual,
       empty,
+      ...(propertyEntries === undefined ? {} : { properties: Object.fromEntries(propertyEntries) }),
     });
   }
   return map;
@@ -1469,7 +1537,7 @@ function expandShapeToCells(raw: unknown): readonly SpatialBlueprintCell[] {
 function readObservedRegion(
   value: unknown,
   emptyLabels: ReadonlySet<string>
-): Map<string, ParsedObservedCell> {
+): Map<string, SpatialBlueprintObservedCell> {
   if (!isRecord(value)) {
     throw new BlueprintInputError("observedRegion must be an object");
   }
@@ -1487,7 +1555,7 @@ function readObservedRegion(
       `observedRegion volume ${volume} exceeds max ${MAX_OBSERVED_CELLS}`
     );
   }
-  const map = new Map<string, ParsedObservedCell>();
+  const map = new Map<string, SpatialBlueprintObservedCell>();
   for (let x = min.x; x <= max.x; x += 1) {
     for (let y = min.y; y <= max.y; y += 1) {
       for (let z = min.z; z <= max.z; z += 1) {
@@ -1957,7 +2025,7 @@ function evaluateCompletionReadiness(
   record: SpatialBlueprintRecord,
   observedCellStatuses: Readonly<Record<string, ObservedCellStatus>>,
   observedInPlaceTransforms: Readonly<Record<string, true>>,
-  observedMap: ReadonlyMap<string, ParsedObservedCell>,
+  observedMap: ReadonlyMap<string, SpatialBlueprintObservedCell>,
   observedSolidKeys: ReadonlySet<string>,
 ) {
   const { solidCount, emptyCount } = record;
@@ -2085,7 +2153,7 @@ function reconcileBlueprint(
     }
   }
   const observedMap = args.observedRegion === undefined
-    ? new Map<string, ParsedObservedCell>()
+    ? new Map<string, SpatialBlueprintObservedCell>()
     : readObservedRegion(args.observedRegion, emptyLabels);
   if (args.observedRegion === undefined && autoObserved !== undefined) {
     for (const entry of autoObserved) {
@@ -2853,6 +2921,77 @@ export function auditBlueprintIntegrity(
   };
 }
 
+export interface BlueprintCultivationSummary {
+  readonly substrateTotal: number;
+  readonly observedSubstrateCount: number;
+  readonly bareCount: number;
+  readonly bareCoords: readonly SpatialCellCoord[];
+  readonly matureCount: number;
+  readonly matureByCrop: Readonly<Record<string, number>>;
+  readonly growingCount: number;
+  readonly unverifiedStageCount: number;
+  readonly minorMissingCount: number;
+  readonly minorMissingCells: readonly (SpatialCellCoord & { readonly expect: string })[];
+}
+
+/** Summarizes directly observed substrate, crop stages, and breaches below the reopening threshold. */
+export function summarizeBlueprintCultivation(
+  record: SpatialBlueprintRecord,
+  observations: readonly SpatialBlueprintObservedCell[],
+  options: BlueprintObservationRules & { readonly cultivationRules?: CompiledBlueprintCultivationRules } = {},
+): BlueprintCultivationSummary {
+  let substrateTotal = 0;
+  let observedSubstrateCount = 0;
+  let bareCount = 0;
+  let matureCount = 0;
+  let growingCount = 0;
+  let unverifiedStageCount = 0;
+  const bareCoords: SpatialCellCoord[] = [];
+  const matureByCrop = new Map<string, number>();
+  const { cultivationRules, equivalentPlaceWithByTarget } = options;
+  if (cultivationRules !== undefined) {
+    const observedByKey = new Map(observations.filter(({ status }) => status === "observed")
+      .map((cell) => [cellKey(cell.x, cell.y, cell.z), cell] as const));
+    for (const { x, y, z, expect } of record.cells) {
+      if (!cultivationRules.substrateLabels.has(expect)) continue;
+      substrateTotal++;
+      const substrate = observedByKey.get(cellKey(x, y, z));
+      if (substrate === undefined || substrate.empty || substrate.actual !== expect) continue;
+      observedSubstrateCount++;
+      const above = observedByKey.get(cellKey(x, y + 1, z));
+      if (above === undefined) continue;
+      if (above.empty || above.actual === "empty") {
+        bareCount++;
+        if (bareCoords.length < 32) bareCoords.push({ x, y, z });
+        continue;
+      }
+      const crop = above.actual === null ? undefined : cultivationRules.crops.get(above.actual);
+      if (crop === undefined) continue;
+      if (crop.property !== undefined) {
+        if (above.properties === undefined || !Object.prototype.hasOwnProperty.call(above.properties, crop.property)) {
+          unverifiedStageCount++;
+          continue;
+        }
+        if (String(above.properties[crop.property]) !== String(crop.matureValue)) {
+          growingCount++;
+          continue;
+        }
+      }
+      matureCount++;
+      matureByCrop.set(crop.crop, (matureByCrop.get(crop.crop) ?? 0) + 1);
+    }
+  }
+
+  const audit = auditBlueprintIntegrity(record, observations, options);
+  const minorMissingCount = audit.degraded ? 0 : audit.breachedSolidCount;
+  const minorMissingCells = minorMissingCount === 0 ? [] : audit.breachedCells.slice(0, 4)
+    .map(({ x, y, z, expect }) => ({ x, y, z, expect: equivalentPlaceWithByTarget?.get(expect) ?? expect }));
+  return {
+    substrateTotal, observedSubstrateCount, bareCount, bareCoords, matureCount,
+    matureByCrop: Object.fromEntries(matureByCrop), growingCount, unverifiedStageCount, minorMissingCount, minorMissingCells,
+  };
+}
+
 export const FACILITY_APRON_WIDTH = 6;
 export const MIN_FACILITY_APRON_FOOTPRINT = 25;
 export const MIN_FACILITY_APRON_SOLIDS = 25;
@@ -3182,6 +3321,7 @@ export function createBlueprintTools(
   const boundSessionId = options.sessionId;
   const allowManualDefine = options.allowManualDefine ?? true;
   const nonSupportingLabels = new Set(options.nonSupportingLabels);
+  compileBlueprintCultivationRules(options.cultivationRules);
   const { inPlaceTransformations, emptyPlacementByTarget } = compileBlueprintTransformationRules(options.inPlaceTransformations);
   const { equivalentMaterials, equivalentPlaceWithByTarget } =
     compileBlueprintEquivalentMaterialRules(options.equivalentMaterialGroups, inPlaceTransformations);
