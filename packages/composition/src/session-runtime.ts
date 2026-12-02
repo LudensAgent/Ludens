@@ -978,6 +978,7 @@ const MAX_COMPACT_ENUM_VALUES = 6;
 const MAX_COMPACT_ENUM_TAG_CHARS = 42;
 const MAX_COMPACT_OBJECT_FIELDS = 4;
 const MAX_COMPACT_OBJECT_SUMMARY_CHARS = 48;
+const OPTIONAL_BOOL_ALTERNATIVE_RE = /,\s*or\s+([A-Za-z_][A-Za-z0-9_]*)=true\s*$/;
 
 function compactSchemaTypeTag(
   schema: ContractDefinition["input"],
@@ -1045,18 +1046,60 @@ export function formatCompactInputParams(
   maxFields = 7,
 ): string | undefined {
   if (schema === undefined || schema.type !== "object") return undefined;
-  const ordered = compactObjectFieldEntries(schema).map(([name, field]) => {
+  const optional = new Set(schema.optional);
+  const fields = Object.entries(schema.fields);
+  const altFlagByField = new Map<string, string>();
+  const pairedFlags = new Set<string>();
+  for (const [name, field] of fields) {
+    if (!optional.has(name) || typeof field.description !== "string") continue;
+    const flag = OPTIONAL_BOOL_ALTERNATIVE_RE.exec(field.description)?.[1];
+    if (
+      flag !== undefined &&
+      flag !== name &&
+      optional.has(flag) &&
+      !pairedFlags.has(flag) &&
+      schema.fields[flag]?.type === "boolean"
+    ) {
+      altFlagByField.set(name, flag);
+      pairedFlags.add(flag);
+    }
+  }
+  const formatField = (
+    name: string,
+    field: ContractDefinition["input"],
+    suffix = "",
+  ): string => {
     if (field.type === "object") {
       const fieldCount = Object.keys(field.fields).length;
       if (fieldCount > 0 && fieldCount <= MAX_COMPACT_OBJECT_FIELDS) {
-        const fields = compactObjectFieldEntries(field)
+        const nested = compactObjectFieldEntries(field)
           .map(([key, value]) => `${key}${compactSchemaTypeTag(value)}`);
-        const summary = `:{${fields.join(",")}}`;
-        if (summary.length <= MAX_COMPACT_OBJECT_SUMMARY_CHARS) return name + summary;
+        const summary = `:{${nested.join(",")}}`;
+        if (summary.length <= MAX_COMPACT_OBJECT_SUMMARY_CHARS) {
+          return name + summary + suffix;
+        }
       }
     }
-    return name + compactSchemaTypeTag(field);
-  });
+    return name + compactSchemaTypeTag(field) + suffix;
+  };
+  const ordered = [
+    ...fields
+      .filter(([name]) => !optional.has(name))
+      .map(([name, field]) => formatField(name, field)),
+    ...fields
+      .filter(([name]) => altFlagByField.has(name))
+      .map(([name, field]) =>
+        formatField(name, field, `|${altFlagByField.get(name)!}=true`),
+      ),
+    ...fields
+      .filter(
+        ([name]) =>
+          optional.has(name) &&
+          !altFlagByField.has(name) &&
+          !pairedFlags.has(name),
+      )
+      .map(([name, field]) => formatField(`${name}?`, field)),
+  ];
   if (ordered.length === 0 || ordered.length <= maxFields) {
     return ordered.join(", ");
   }
