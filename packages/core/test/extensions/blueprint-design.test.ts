@@ -7,6 +7,9 @@ import {
   DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS,
   DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS,
   DEFAULT_GENERIC_BLUEPRINT_CODEC,
+  MAX_LARGE_BLUEPRINT_CELLS,
+  auditBlueprintIntegrity,
+  augmentDesignWithObservedSubgrade,
   createBlueprintDesignSubagent,
   createBlueprintDesignTool,
   createBlueprintTools,
@@ -797,7 +800,7 @@ test("blueprint__design saves initial matches for equivalent materials", async (
   const domainSpec = {
     domainId: "test.geometry", representation: "voxel-3d", designPrompt: "Surface types can change in place.",
     inPlaceTransformations: [{ from: ["soil", "turf"], to: "tilled_soil" }],
-    equivalentMaterialGroups: [{ members: ["soil", "turf"] }],
+    equivalentMaterialGroups: [{ members: ["soil", "turf"], placeWith: "soil" }],
   };
   const { tool, completed } = makeDesigner({
     store, model: provider, modelName: "test", domainSpec,
@@ -810,11 +813,188 @@ test("blueprint__design saves initial matches for equivalent materials", async (
   });
   const { job } = await completed;
   assert.equal(job.status, "completed", job.errorMessage);
+  assert.deepEqual((await store.get("garden"))?.countsByExpect, { soil: 2, tilled_soil: 1 });
   assert.partialDeepStrictEqual((await store.get("garden"))?.progress, {
     matchedCells: 2,
     misplacedCells: 1,
     phases: [{ phaseId: "surface", matched: 2, misplaced: 1 }],
   });
+});
+
+test("the architect validates roles on regions, objects and six-element tuples", async (t) => {
+  for (const [name, field, entry, valid] of [
+    ["region", "regions", { min: [0, 0, 0], max: [0, 0, 0], expect: "panel", phaseId: "assembly", role: "subgrade" }, true],
+    ["object", "cells", { x: 0, y: 0, z: 0, expect: "panel", phaseId: "assembly", role: "subgrade" }, true],
+    ["tuple", "cells", [0, 0, 0, "panel", "assembly", "subgrade"], true],
+    ["invalid region", "regions", { min: [0, 0, 0], max: [0, 0, 0], expect: "panel", phaseId: "assembly", role: null }, false],
+    ["invalid object", "cells", { x: 0, y: 0, z: 0, expect: "empty", phaseId: "assembly", role: "subgrade" }, false],
+    ["invalid tuple", "cells", [0, 0, 0, "panel", "assembly", "frame"], false],
+  ] as const) {
+    await t.test(name, async () => {
+      const { provider } = fakeModel([JSON.stringify({
+        title: "Panel", [field]: [entry], route: { phases: [{ phaseId: "assembly", title: "Place panel" }] },
+      })]);
+      const { tool, completed } = makeDesigner({
+        store: createInMemorySpatialBlueprintStore(), model: provider, modelName: "test",
+      });
+      await startDesign(tool, panelRequest);
+      const { job, blueprint } = await completed;
+      assert.equal(job.status, valid ? "completed" : "failed", job.errorMessage);
+      if (valid) assert.equal(blueprint?.cells[0]?.role, "subgrade");
+      else assert.match(job.errorMessage ?? "", /role.*subgrade|role.*empty/);
+    });
+  }
+});
+
+test("RLE distinguishes subgrade and structural cells with the same material and properties", () => {
+  const blueprint = parseSpatialBlueprintRecord({
+    blueprintId: "pair", title: "Pair", revision: 1, updatedAt: 1,
+    cells: [
+      { x: 0, y: 0, z: 0, expect: "panel", properties: { axis: "x" } },
+      { x: 1, y: 0, z: 0, expect: "panel", properties: { axis: "x" }, role: "subgrade" },
+    ],
+  });
+  const bytes = DEFAULT_GENERIC_BLUEPRINT_CODEC.encode(blueprint);
+  assert.deepEqual(DEFAULT_GENERIC_BLUEPRINT_CODEC.decode(bytes).cells, blueprint.cells);
+  for (const [expect, role] of [["panel", "other"], ["empty", "subgrade"]] as const) {
+    const payload = JSON.parse(new TextDecoder().decode(bytes));
+    payload.palette[1] = { expect, role };
+    assert.throws(() => DEFAULT_GENERIC_BLUEPRINT_CODEC.decode(new TextEncoder().encode(JSON.stringify(payload))), /role/);
+  }
+});
+
+test("subgrade capture stays inside the observed footing, depth, and cell limits", () => {
+  const siteBounds = { min: { x: 0, y: 0, z: 0 }, max: { x: 5, y: 5, z: 0 } };
+  const column = (x: number, y: number, expect: string) => ({ x, y, z: 0, expect });
+  const observe = (x: number, y: number, actual: string | null, status = "observed"): SpatialBlueprintObservedCell =>
+    ({ x, y, z: 0, actual, empty: actual === "empty", status });
+  const cells = [
+    column(0, 5, "panel"), column(1, 5, "empty"), column(2, 5, "panel"), column(2, 4, "cover"),
+    column(3, 5, "panel"), column(4, 5, "cover"), column(5, 5, "panel"), column(6, 5, "panel"),
+  ];
+  const route = { phases: [
+    { phaseId: "finish", title: "Finish", dependsOn: ["base"], cells: [cells[0]!] },
+    { phaseId: "base", title: "Base", cells: cells.slice(1) },
+  ] };
+  const observedCells = [
+    ...[0, 1, 2, 3, 4].map((y) => observe(0, y, "crust")), observe(1, 4, "grit"), observe(1, 3, null),
+    observe(1, 2, "crust"), observe(2, 3, "crust"), observe(3, 4, "crust", "stale"),
+    observe(4, 4, "crust"), observe(5, 4, "cover"), observe(5, 3, "grit"), observe(6, 4, "crust"),
+  ];
+  for (const [name, limits, expected] of [
+    ["canonical observed family", {
+      subgradeMaterials: new Set(["crust", "grit"]), equivalentPlaceWithByTarget: new Map([["crust", "fill"]]),
+      defaultSubgradePlaceWith: "grit",
+    }, ["fill", "fill", "fill", "fill", "grit"]],
+    ["domain default without a material filter", { defaultSubgradePlaceWith: "fill" }, Array(5).fill("fill")],
+  ] as const) {
+    const augmented = augmentDesignWithObservedSubgrade({
+      cells, route, siteBounds, observedCells, nonSupportingLabels: new Set(["cover"]), ...limits,
+    });
+    const expectedCoords = [
+      { x: 0, y: 4, z: 0 }, { x: 0, y: 3, z: 0 }, { x: 0, y: 2, z: 0 },
+      { x: 0, y: 1, z: 0 }, { x: 1, y: 4, z: 0 },
+    ];
+    assert.deepEqual(augmented.cells.slice(cells.length), expectedCoords.map((coord, i) =>
+      ({ ...coord, expect: expected[i], role: "subgrade" })), name);
+    assert.deepEqual(augmented.route.phases[0], route.phases[0], name);
+    assert.deepEqual(augmented.route.phases[1]?.cells.slice(cells.length - 1), expectedCoords, name);
+  }
+  const nearLimit = Array.from({ length: MAX_LARGE_BLUEPRINT_CELLS - 1 }, (_, x) => column(x, 5, "panel"));
+  const capped = augmentDesignWithObservedSubgrade({
+    route, cells: nearLimit, siteBounds: { ...siteBounds, max: { ...siteBounds.max, x: nearLimit.length - 1 } },
+    observedCells,
+  });
+  assert.equal(capped.cells.length, MAX_LARGE_BLUEPRINT_CELLS);
+  assert.deepEqual(capped.cells.at(-1), { x: 0, y: 4, z: 0, expect: "crust", role: "subgrade" });
+});
+
+test("a spot check can complete the step using the architect's saved footing evidence", async () => {
+  const store = createInMemorySpatialBlueprintStore();
+  const { provider } = fakeModel([panelDesign]);
+  const { tool, completed } = makeDesigner({
+    store, model: provider, modelName: "test",
+    readObservedRegion: async () => [
+      { x: 0, y: 0, z: 0, status: "observed", actual: "empty", empty: true },
+      { x: 0, y: -1, z: 0, status: "observed", actual: "fill", empty: false },
+    ],
+  });
+  await startDesign(tool, panelRequest);
+  const { job, blueprint } = await completed;
+  assert.equal(job.status, "completed", job.errorMessage);
+  assert.partialDeepStrictEqual(blueprint, { status: "planned", progress: {
+    matchedCells: 1, missingCells: 1, materialProgress: { fill: { total: 1, matched: 1, remaining: 0 } },
+  } });
+  const [plan] = createBlueprintTools({ store });
+  const spotCheck = await plan!.handler({
+    operation: "reconcile", blueprintId: panelRequest.blueprintId, observed: [
+      { x: 0, y: 0, z: 0, actual: "panel" },
+    ],
+  }, makeContext());
+  assert.equal(spotCheck.status, "completed", spotCheck.content);
+  assert.partialDeepStrictEqual(await store.get(panelRequest.blueprintId), {
+    status: "completed", progress: { completionBaseline: { intactSolidKeys: ["0,-1,0", "0,0,0"] } },
+  });
+});
+
+test("observed subgrade adds no initial work and repairs below an access step after damage", async () => {
+  const store = createInMemorySpatialBlueprintStore();
+  const { provider, requests } = fakeModel([JSON.stringify({
+    title: "Access step",
+    cells: [[0, 1, 0, "step", "access"], [1, 1, 0, "empty", "access"]],
+    route: { phases: [{ phaseId: "access", title: "Finish access" }] },
+  })]);
+  const equivalentMaterialGroups = [{ members: ["crust", "fill"], placeWith: "fill" }];
+  const subgradeMaterialGroup = { members: ["crust", "fill", "grit"], placeWith: "grit" };
+  const observe = (x: number, y: number, actual: string): SpatialBlueprintObservedCell =>
+    ({ x, y, z: 0, actual, empty: actual === "empty", status: "observed" });
+  const ground = observe(0, -1, "machine");
+  const intact = [observe(0, 1, "step"), observe(0, 0, "crust"), ground,
+    observe(1, 1, "empty"), observe(1, 0, "grit")];
+  const { tool, completed } = makeDesigner({
+    store, model: provider, modelName: "test", readObservedRegion: async () => intact,
+    domainSpec: {
+      domainId: "test.geometry", representation: "voxel-3d", designPrompt: "",
+      equivalentMaterialGroups, subgradeMaterialGroup,
+    },
+  });
+  await startDesign(tool, { ...panelRequest, intent: "Preserve walkable access",
+    siteBounds: { min: { x: 0, y: -1, z: 0 }, max: { x: 1, y: 1, z: 0 } } });
+  const { job, blueprint } = await completed;
+  assert.equal(job.status, "completed", job.errorMessage);
+  assert.match(requests[0]!.messages[0]!.content ?? "", /completionBaseline/);
+  assert.deepEqual(blueprint?.cells.filter(({ role }) => role === "subgrade"), [
+    { x: 0, y: 0, z: 0, expect: "fill", role: "subgrade" },
+    { x: 1, y: 0, z: 0, expect: "grit", role: "subgrade" },
+  ]);
+  assert.partialDeepStrictEqual(blueprint?.progress, { matchedCells: 4, missingCells: 0, misplacedCells: 0,
+    phases: [{ phaseId: "access", status: "completed", matched: 4 }] });
+  assert.equal(blueprint?.status, "completed");
+  assert.deepEqual(blueprint?.progress?.completionBaseline?.intactSolidKeys, ["0,0,0", "0,1,0", "1,0,0"]);
+  const [plan] = createBlueprintTools({ store, equivalentMaterialGroups, subgradeMaterialGroup });
+  const call = async (operation: string, observed: readonly SpatialBlueprintObservedCell[]) => {
+    const result = await plan!.handler({ operation, blueprintId: panelRequest.blueprintId, observed }, makeContext());
+    assert.equal(result.status, "completed", result.content);
+    return JSON.parse(result.content);
+  };
+  assert.deepEqual((await call("next_batch", intact)).batch, []);
+  await call("complete", intact);
+  const finished = await store.get(panelRequest.blueprintId);
+  assert.ok(finished);
+  assert.deepEqual(finished.progress?.completionBaseline?.intactSolidKeys, ["0,0,0", "0,1,0", "1,0,0"]);
+  const damaged = [observe(0, 0, "empty"), observe(0, 1, "empty"), ...intact.slice(2)];
+  const audit = auditBlueprintIntegrity(finished, damaged, { subgradeMaterials: new Set(subgradeMaterialGroup.members) });
+  assert.partialDeepStrictEqual(audit, { degraded: true, breachedSolidCount: 2, missingByMaterial: { fill: 1, step: 1 } });
+  const repair = await call("next_batch", damaged);
+  assert.partialDeepStrictEqual(repair.batch, [
+    { x: 0, y: 0, z: 0, expect: "fill", role: "subgrade", action: "place_or_set" },
+    { x: 0, y: 1, z: 0, expect: "step", action: "place_or_set", chainedFromBatch: true },
+  ]);
+  const restored = [observe(0, 1, "step"), observe(0, 0, "grit"), ...intact.slice(2)];
+  await call("complete", restored);
+  assert.equal((await store.get(panelRequest.blueprintId))?.status, "completed");
+  assert.equal(auditBlueprintIntegrity(finished, restored, { subgradeMaterials: new Set(subgradeMaterialGroup.members) })
+    .breachedSolidCount, 0);
 });
 
 test("blueprint__design rejects equivalent groups containing a transformation target", () => {
@@ -1497,7 +1677,7 @@ test("blueprint__design preserves region properties and replaces them at an expl
   ]);
 });
 
-test("supports 16x16 large blueprints (512 cells) with properties, codec round-trip, get_phase pagination, next_batch slicing, and compact tail", async () => {
+test("supports 16x16 large blueprints with captured footing, codec round-trip, phase pagination, and compact batches", async () => {
   const store = createInMemorySpatialBlueprintStore();
   const model: ModelProvider = {
     id: "large-architect",
@@ -1567,14 +1747,15 @@ test("supports 16x16 large blueprints (512 cells) with properties, codec round-t
   );
   const { job, blueprint } = await completed;
   assert.equal(job.status, "completed", job.errorMessage);
-  assert.equal(blueprint?.cells.length, 512);
+  assert.equal(blueprint?.cells.length, 768);
+  assert.equal(blueprint?.cells.filter(({ role }) => role === "subgrade").length, 256);
 
-  // Ephemeral tail stays ultra-compact (does not dump 512 coordinates).
+  // The ephemeral tail summarizes the full cell count.
   const tail = formatActiveBlueprintsTail(await store.list()) ?? "";
-  assert.match(tail, /large blueprint: 512 cells persisted on disk/);
+  assert.match(tail, /large blueprint: 768 cells persisted on disk/);
   assert.ok(tail.length < 600, `expected compact tail, got ${tail.length} chars`);
 
-  // Codec round-trip preserves all 512 cells including door properties.
+  // Codec round-trip preserves the door properties and captured footing.
   const saved = await store.get("hall_16x16");
   assert.ok(saved !== null);
   const encoded = DEFAULT_GENERIC_BLUEPRINT_CODEC.encode({
@@ -1584,7 +1765,8 @@ test("supports 16x16 large blueprints (512 cells) with properties, codec round-t
     cells: saved.cells,
   });
   const decoded = DEFAULT_GENERIC_BLUEPRINT_CODEC.decode(encoded);
-  assert.equal(decoded.cells.length, 512);
+  assert.equal(decoded.cells.length, 768);
+  assert.equal(decoded.cells.find(({ x, y, z }) => x === 0 && y === 63 && z === 0)?.role, "subgrade");
   const decodedDoor = decoded.cells.find((c) => c.x === 7 && c.y === 65 && c.z === 0);
   assert.deepEqual(decodedDoor?.properties, { facing: "north", half: "lower" });
 
