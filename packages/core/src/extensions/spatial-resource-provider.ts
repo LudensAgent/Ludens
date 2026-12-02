@@ -49,12 +49,14 @@ export interface ResolvedSpatialResourceContext {
   readonly target?: SpatialReadTarget;
   /** Read-only facts for bounded observed material, coordinate and anchor lookup. */
   readonly facts?: Pick<SpatialFactsPort, "readWindow" | "searchAnchors">;
+  /** Previously visited grounded [x, y, z] positions in this scope's space. */
+  readonly visitedCells?: ReadonlyArray<readonly number[]>;
 }
 
 export interface SpatialResourceProviderOptions extends ResolvedSpatialResourceContext {
   readonly resourceScope: ResourceScope;
   readonly target: SpatialReadTarget;
-  /** Trusted provider and scope for this call, with optional live window and facts. */
+  /** Trusted provider and scope for this call, with optional live window, facts and trail. */
   readonly resolveContext?: () => ResolvedSpatialResourceContext | Promise<ResolvedSpatialResourceContext>;
   /** Optional dynamic target resolver (e.g. following the actor's live position). */
   readonly resolveTarget?: () => SpatialReadTarget;
@@ -79,10 +81,13 @@ const MAX_FLAT_PLATEAUS = 6;
 const MAX_ADDITIONAL_PLATEAU_MATERIALS = 2;
 const MAX_OPEN_LAYERS = 6;
 const LOWER_ELEVATION_OFFSET = 6;
-const VOXEL_FACES = [
+const LOCAL_CEILING_MAX_CLEARANCE = 8;
+const COMPASS_BEARINGS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const;
+const CARDINAL_FACES = [
   [0, 0, -1, "N"], [1, 0, 0, "E"], [0, 0, 1, "S"], [-1, 0, 0, "W"],
-  [0, 1, 0, "UP"], [0, -1, 0, "DOWN"],
 ] as const;
+const VOXEL_FACES = [...CARDINAL_FACES, [0, 1, 0, "UP"], [0, -1, 0, "DOWN"]] as const;
+const STEP_ELEVATIONS = [-1, 0, 1] as const;
 
 interface ObservedMaterialGroup {
   readonly material: string;
@@ -164,6 +169,10 @@ function compareOpenCells(a: OpenCell, b: OpenCell) {
   return a.distSq - b.distSq || a.x - b.x || a.z - b.z;
 }
 
+function compassBearing(dx: number, dz: number) {
+  return COMPASS_BEARINGS[(Math.round(Math.atan2(dx, -dz) / (Math.PI / 4)) + 8) % 8]!;
+}
+
 function describeOpenCells(cells: readonly OpenCell[], y: number, limit: number, spacing: number) {
   const bounds = horizontalExtent(cells);
   const nearest: OpenCell[] = [];
@@ -179,80 +188,246 @@ function describeOpenCells(cells: readonly OpenCell[], y: number, limit: number,
   };
 }
 
+interface VoxelCell extends OpenCell {
+  readonly y: number;
+}
+
+interface FrontierGroup {
+  count: number;
+  minY: number;
+  maxY: number;
+  near: VoxelCell;
+  nearHorizontalGap: boolean;
+}
+
+function recordFrontier(
+  groups: Map<string, FrontierGroup>,
+  bearing: string,
+  cell: VoxelCell,
+  horizontalGap: boolean,
+) {
+  const group = groups.get(bearing) ?? {
+    count: 0, minY: cell.y, maxY: cell.y, near: cell, nearHorizontalGap: horizontalGap,
+  };
+  group.count += 1;
+  group.minY = Math.min(group.minY, cell.y);
+  group.maxY = Math.max(group.maxY, cell.y);
+  if (cell.distSq < group.near.distSq ||
+      (cell.distSq === group.near.distSq && horizontalGap && !group.nearHorizontalGap)) {
+    group.near = cell;
+    group.nearHorizontalGap = horizontalGap;
+  }
+  groups.set(bearing, group);
+}
+
+function elevationRange(minY: number, maxY: number) {
+  return minY === maxY ? `${minY}` : `${minY}..${maxY}`;
+}
+
+function formatVoxelCell({ x, y, z }: VoxelCell) {
+  return `(${x},${y},${z})`;
+}
+
+function inVoxelWindow({ min, max }: SpatialBounds3, x: number, y: number, z: number) {
+  return x >= min[0] && x <= max[0] && y >= min[1] && y <= max[1] && z >= min[2] && z <= max[2];
+}
+
 function summarizeOpenFrontiers(
   emptyByY: ReadonlyMap<number, readonly OpenCell[]>,
-  observed: ReadonlySet<string>,
-  { min, max }: SpatialBounds3,
+  observed: ReadonlyMap<string, SpatialElementFact["state"]>,
+  bounds: SpatialBounds3,
+  visitedCells: ResolvedSpatialResourceContext["visitedCells"],
 ) {
+  const { min, max } = bounds;
   const centerX = (min[0] + max[0]) / 2;
   const centerY = (min[1] + max[1]) / 2;
   const centerZ = (min[2] + max[2]) / 2;
   const lowerMaxY = Math.floor(centerY) - LOWER_ELEVATION_OFFSET;
-  const inWindow = (x: number, y: number, z: number) =>
-    x >= min[0] && x <= max[0] && y >= min[1] && y <= max[1] && z >= min[2] && z <= max[2];
   const isUnknown = (x: number, y: number, z: number) =>
-    inWindow(x, y, z) && !observed.has(`${x},${y},${z}`);
-  const bearings = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const;
-  // At the horizontal center, use an unknown face for the bearing, preferring horizontal faces.
-  interface FrontierGroup {
-    count: number;
-    minY: number;
-    maxY: number;
-    near: string;
-    distSq: number;
-    nearHorizontalGap: boolean;
-  }
+    inVoxelWindow(bounds, x, y, z) && !observed.has(`${x},${y},${z}`);
+  const visited = visitedCells && new Set(visitedCells
+    .filter(point => point.length === 3 && point.every(Number.isFinite))
+    .map(point => point.map(Math.floor).join(",")));
   const groups = new Map<string, FrontierGroup>();
   const lowerGroups = new Map<string, FrontierGroup>();
+  const walkableGroups = new Map<string, FrontierGroup>();
+  const standable = new Map<string, VoxelCell>();
   for (const [y, cells] of emptyByY) {
     const layerGroups = y <= lowerMaxY ? [groups, lowerGroups] : [groups];
     for (const { x, z } of cells) {
-      if (!inWindow(x, y, z)) continue;
-      const face = VOXEL_FACES.find(([dx, dy, dz]) => isUnknown(x + dx, y + dy, z + dz));
-      if (!face) continue;
+      if (!inVoxelWindow(bounds, x, y, z)) continue;
+      const face = VOXEL_FACES.find(([nx, ny, nz]) => isUnknown(x + nx, y + ny, z + nz));
+      const canStand = y - 1 >= min[1] && y + 1 <= max[1] &&
+        observed.get(`${x},${y - 1},${z}`) === "occupied" &&
+        observed.get(`${x},${y + 1},${z}`) === "empty";
+      if (!face && !canStand) continue;
       const dx = x - centerX;
       const dz = z - centerZ;
-      const bearing = dx === 0 && dz === 0
-        ? face[3]
-        : bearings[(Math.round(Math.atan2(dx, -dz) / (Math.PI / 4)) + 8) % 8]!;
-      const distSq = dx * dx + (y - centerY) ** 2 + dz * dz;
-      const horizontal = face[1] === 0;
-      for (const layerGroup of layerGroups) {
-        const group = layerGroup.get(bearing) ?? {
-          count: 0, minY: y, maxY: y, near: "", distSq: Infinity, nearHorizontalGap: false,
-        };
-        group.count += 1;
-        group.minY = Math.min(group.minY, y);
-        group.maxY = Math.max(group.maxY, y);
-        if (distSq < group.distSq || (distSq === group.distSq && horizontal && !group.nearHorizontalGap)) {
-          group.near = `(${x},${y},${z})`;
-          group.distSq = distSq;
-          group.nearHorizontalGap = horizontal;
+      // At the horizontal center, use the bearing of the first unknown face.
+      const bearing = dx === 0 && dz === 0 ? undefined : compassBearing(dx, dz);
+      const cell = { x, y, z, distSq: dx * dx + (y - centerY) ** 2 + dz * dz };
+      if (face) {
+        for (const layerGroup of layerGroups) {
+          recordFrontier(layerGroup, bearing ?? face[3], cell, face[1] === 0);
         }
-        layerGroup.set(bearing, group);
+      }
+      if (!canStand) continue;
+      standable.set(`${x},${y},${z}`, cell);
+      const step = CARDINAL_FACES.find(([nx, , nz]) =>
+        STEP_ELEVATIONS.some(ny => isUnknown(x + nx, y + ny, z + nz)));
+      if (step) {
+        recordFrontier(walkableGroups, bearing ?? step[3], cell, true);
       }
     }
   }
   const rankGroups = (byBearing: ReadonlyMap<string, FrontierGroup>) =>
     [...byBearing].sort(([a, left], [b, right]) =>
-      right.count - left.count || left.distSq - right.distSq || a.localeCompare(b));
-  const describeGroup = ([bearing, { count, minY, maxY, near }]: [string, FrontierGroup]) => {
-    const elevation = minY === maxY ? minY : `${minY}..${maxY}`;
-    return `${bearing}(${count} ${count === 1 ? "cell" : "cells"}, y=${elevation}, near ${near})`;
+      right.count - left.count || left.near.distSq - right.near.distSq || a.localeCompare(b));
+  const describeGroup = ([bearing, { count, minY, maxY, near }]: [string, FrontierGroup], visitTag = "") => {
+    return `${bearing}(${count} ${count === 1 ? "cell" : "cells"}, y=${elevationRange(minY, maxY)}, near ${formatVoxelCell(near)}${visitTag})`;
   };
   const primary = rankGroups(groups).slice(0, 6);
   const displayed = new Map(primary);
   const lower = rankGroups(lowerGroups)
-    .filter(([bearing, { near }]) => displayed.get(bearing)?.near !== near)
+    .filter(([bearing, { near }]) => {
+      const primaryNear = displayed.get(bearing)?.near;
+      return primaryNear?.x !== near.x || primaryNear.y !== near.y || primaryNear.z !== near.z;
+    })
     .slice(0, 4);
   const lines: string[] = [];
   if (primary.length > 0) {
-    lines.push(`open frontiers (adjacent to unknown): ${primary.map(describeGroup).join("; ")}`);
+    lines.push(`open frontiers (adjacent to unknown): ${primary.map(group => describeGroup(group)).join("; ")}`);
   }
   if (lower.length > 0) {
-    lines.push(`lower open frontiers (y<=${lowerMaxY}): ${lower.map(describeGroup).join("; ")}`);
+    lines.push(`lower open frontiers (y<=${lowerMaxY}): ${lower.map(group => describeGroup(group)).join("; ")}`);
   }
-  return lines;
+  if (walkableGroups.size > 0) {
+    const summaries = rankGroups(walkableGroups).slice(0, 6).map((group) => {
+      if (visited === undefined) return describeGroup(group);
+      const { x, y, z } = group[1].near;
+      let nearTrail = false;
+      for (let dx = -2; dx <= 2 && !nearTrail; dx += 1) {
+        const reachZ = 2 - Math.abs(dx);
+        for (let dz = -reachZ; dz <= reachZ && !nearTrail; dz += 1) {
+          nearTrail = visited.has(`${x + dx},${y},${z + dz}`);
+        }
+      }
+      return describeGroup(group, nearTrail ? "[visited]" : "[unvisited]");
+    });
+    lines.push(`walkable frontiers (standable adjacent to unknown): ${summaries.join("; ")}`);
+  }
+  return {
+    lines,
+    walkablePassages: summarizeWalkablePassages(standable, observed, bounds, centerX, centerZ, visited),
+  };
+}
+
+function summarizeWalkablePassages(
+  standable: ReadonlyMap<string, VoxelCell>,
+  observed: ReadonlyMap<string, SpatialElementFact["state"]>,
+  bounds: SpatialBounds3,
+  centerX: number,
+  centerZ: number,
+  visited: ReadonlySet<string> | undefined,
+) {
+  if (standable.size < 4) return undefined;
+  const compareCells = (a: VoxelCell, b: VoxelCell) => compareOpenCells(a, b) || a.y - b.y;
+  const seen = new Set<string>();
+  const components: {
+    cells: VoxelCell[];
+    nearest: VoxelCell;
+    minY: number;
+    maxY: number;
+    steps?: string;
+    junctions: VoxelCell[];
+    narrowCount: number;
+    deadEnds: VoxelCell[];
+  }[] = [];
+  for (const [key, seed] of standable) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const cells = [seed];
+    const junctions: VoxelCell[] = [];
+    const deadEnds: VoxelCell[] = [];
+    let nearest = seed;
+    let narrowCount = 0;
+    let minY = seed.y;
+    let maxY = seed.y;
+    let minStepY = Infinity;
+    let maxStepY = -Infinity;
+    for (let index = 0; index < cells.length; index += 1) {
+      const cell = cells[index]!;
+      const { x, y, z } = cell;
+      if (compareCells(cell, nearest) < 0) nearest = cell;
+      minY = Math.min(minY, y);
+      maxY = Math.max(maxY, y);
+      let degree = 0;
+      let alongX = false;
+      let alongZ = false;
+      for (const [dx, , dz] of CARDINAL_FACES) {
+        for (const dy of STEP_ELEVATIONS) {
+          const neighborKey = `${x + dx},${y + dy},${z + dz}`;
+          const neighbor = standable.get(neighborKey);
+          if (neighbor === undefined) continue;
+          degree += 1;
+          alongX ||= dx !== 0;
+          alongZ ||= dz !== 0;
+          if (dy !== 0) {
+            minStepY = Math.min(minStepY, y, neighbor.y);
+            maxStepY = Math.max(maxStepY, y, neighbor.y);
+          }
+          if (seen.has(neighborKey)) continue;
+          seen.add(neighborKey);
+          cells.push(neighbor);
+        }
+      }
+      if (degree >= 3) junctions.push(cell);
+      if (alongX !== alongZ) narrowCount += 1;
+      // A dead end requires observed neighboring step positions.
+      if (degree === 1 && CARDINAL_FACES.every(([dx, , dz]) => STEP_ELEVATIONS.every((dy) => {
+        if (!inVoxelWindow(bounds, x + dx, y + dy, z + dz)) return false;
+        const state = observed.get(`${x + dx},${y + dy},${z + dz}`);
+        return state === "empty" || state === "occupied";
+      }))) {
+        deadEnds.push(cell);
+      }
+    }
+    const steps = minStepY <= maxStepY ? `steps y=${elevationRange(minStepY, maxStepY)}` : undefined;
+    components.push({ cells, nearest, minY, maxY, steps, junctions, narrowCount, deadEnds });
+    components.sort((a, b) => compareCells(a.nearest, b.nearest));
+    if (components.length > 4) components.pop();
+  }
+
+  const lines = components.map(({ cells, minY, maxY, steps, junctions, narrowCount, deadEnds }) => {
+    const { x: xExtent, z: zExtent } = horizontalExtent(cells)!;
+    let visitedCount = 0;
+    const arms = new Map<string, boolean>();
+    if (visited?.size) {
+      for (const { x, y, z } of cells) {
+        const onTrail = STEP_ELEVATIONS.some(dx => STEP_ELEVATIONS.some(dy =>
+          STEP_ELEVATIONS.some(dz => visited.has(`${x + dx},${y + dy},${z + dz}`))));
+        if (onTrail) visitedCount += 1;
+        const dx = x - centerX;
+        const dz = z - centerZ;
+        if (dx === 0 && dz === 0) continue;
+        const arm = CARDINAL_FACES[(Math.round(Math.atan2(dx, -dz) / (Math.PI / 2)) + 4) % 4]![3];
+        arms.set(arm, onTrail || arms.get(arm) === true);
+      }
+    }
+    const armDetails = CARDINAL_FACES.flatMap(([, , , arm]) => arms.has(arm)
+      ? [`${arm}=${arms.get(arm) ? "visited" : "unvisited"}`]
+      : []);
+    return [
+      `- ${cells.length} ${cells.length === 1 ? "cell" : "cells"}, y=${elevationRange(minY, maxY)} x=${xExtent.join("..")} z=${zExtent.join("..")}`,
+      steps,
+      junctions.length > 0 && `junctions=${junctions.sort(compareCells).slice(0, 2).map(formatVoxelCell).join(", ")}`,
+      narrowCount > 0 && `narrow spans=${narrowCount} ${narrowCount === 1 ? "cell" : "cells"} (1-wide)`,
+      deadEnds.length > 0 && `dead-ends=${deadEnds.sort(compareCells).slice(0, 2).map(formatVoxelCell).join(", ")}`,
+      visited?.size && `visited=${visitedCount}/${cells.length} cells`,
+      armDetails.length > 0 && `armsFromCenter: ${armDetails.join(", ")}`,
+    ].filter(Boolean).join(" | ");
+  });
+  return ["walkable passages:", ...lines].join("\n");
 }
 
 interface ParsedSliceQuery {
@@ -346,7 +521,8 @@ function summarizeObservedOpenSpace(
   target: Extract<SpatialReadTarget, { kind: "metric-window" }>,
   parsed: ParsedSliceQuery,
   supplement: SliceReadSupplement = {},
-): string | undefined {
+  visitedCells?: ResolvedSpatialResourceContext["visitedCells"],
+) {
   if (target.bounds.kind !== "bounds-3d") return undefined;
   const { min, max } = target.bounds;
   const { coordinates, requestedY, xBounds, zBounds } = parsed;
@@ -362,7 +538,7 @@ function summarizeObservedOpenSpace(
     (zBounds === undefined || (z >= zBounds[0] && z <= zBounds[1]));
   const centerY = (min[1] + max[1]) / 2;
   const emptyByY = new Map<number, OpenCell[]>();
-  const observed = new Set<string>();
+  const observed = new Map<string, SpatialElementFact["state"]>();
   const sliceEmptyByY = new Map<number, OpenCell[]>();
   const sliceObservedInBoundsByY = new Map<number, number>();
   const sliceSeen = new Set<string>();
@@ -398,7 +574,7 @@ function summarizeObservedOpenSpace(
   for (const element of elements) {
     if (element.coordinates.length < 3) continue;
     const [x, y, z] = element.coordinates as readonly [number, number, number];
-    if (element.state !== "unknown") observed.add(`${x},${y},${z}`);
+    if (element.state !== "unknown") observed.set(`${x},${y},${z}`, element.state);
     if (element.state === "empty") {
       totalEmpty += 1;
       const cell = { x, z, distSq: (x - refX) ** 2 + (z - refZ) ** 2 };
@@ -416,6 +592,7 @@ function summarizeObservedOpenSpace(
 
   if (totalEmpty === 0 && requestedY.length === 0) return undefined;
   const lines: string[] = [];
+  let walkablePassages: string | undefined;
   if (requestedY.length > 0) {
     const filter = [
       xBounds && `x=${xBounds.join("..")}`,
@@ -457,7 +634,8 @@ function summarizeObservedOpenSpace(
     const closest = layersByDistance.slice(0, MAX_OPEN_LAYERS);
     // Preserve primary frontier ties by sorting the same layers as the nearest-only summary.
     for (const [, cells] of closest) cells.sort(compareOpenCells);
-    const frontierLines = summarizeOpenFrontiers(emptyByY, observed, target.bounds);
+    const frontiers = summarizeOpenFrontiers(emptyByY, observed, target.bounds, visitedCells);
+    walkablePassages = frontiers.walkablePassages;
     let nearLayers = closest;
     let elevationSpan = "";
     if (layersByDistance.length > MAX_OPEN_LAYERS) {
@@ -479,9 +657,9 @@ function summarizeObservedOpenSpace(
       return `y=${y}(${cells.length} open,${extent}; nearest ${nearest})`;
     });
     lines.push(`observed open space (empty cells=${totalEmpty}${elevationSpan}): ${parts.join("; ")}`);
-    lines.push(...frontierLines);
+    lines.push(...frontiers.lines);
   }
-  return lines.join("\n");
+  return { overview: lines.join("\n"), walkablePassages };
 }
 
 function summarizeObservedCavities(
@@ -490,8 +668,6 @@ function summarizeObservedCavities(
 ): string | undefined {
   if (bounds.kind !== "bounds-3d") return undefined;
   const { min, max } = bounds;
-  const inWindow = (x: number, y: number, z: number) =>
-    x >= min[0] && x <= max[0] && y >= min[1] && y <= max[1] && z >= min[2] && z <= max[2];
   const centerY = (min[1] + max[1]) / 2;
   const centerX = (min[0] + max[0]) / 2;
   const centerZ = (min[2] + max[2]) / 2;
@@ -505,24 +681,33 @@ function summarizeObservedCavities(
   for (const { coordinates, state, material } of elements) {
     if (state === "unknown" || coordinates.length < 3) continue;
     const [x, y, z] = coordinates as Cell;
-    if (!inWindow(x, y, z)) continue;
+    if (!inVoxelWindow(bounds, x, y, z)) continue;
     observed.set(`${x},${y},${z}`, { coords: [x, y, z], state, material });
     if (state === "occupied") {
       const column = `${x},${z}`;
       roofByColumn.set(column, Math.max(y, roofByColumn.get(column) ?? -Infinity));
     }
   }
-  const roofed = new Map<string, Cell>();
+  type Enclosure = "enclosed" | "high-ceiling";
+  const roofed = new Map<string, { coords: Cell; enclosure: Enclosure }>();
+  let hasHighCeiling = false;
   for (const [key, { coords, state }] of observed) {
     const [x, y, z] = coords;
-    if (state === "empty" && y < (roofByColumn.get(`${x},${z}`) ?? -Infinity)) {
-      roofed.set(key, coords);
+    if (state !== "empty" || y >= (roofByColumn.get(`${x},${z}`) ?? -Infinity)) continue;
+    let enclosure: Enclosure = "high-ceiling";
+    for (let clearance = 1; clearance <= LOCAL_CEILING_MAX_CLEARANCE; clearance += 1) {
+      if (observed.get(`${x},${y + clearance},${z}`)?.state === "occupied") {
+        enclosure = "enclosed";
+        break;
+      }
     }
+    if (enclosure === "high-ceiling") hasHighCeiling = true;
+    roofed.set(key, { coords, enclosure });
   }
 
   // Flood only observed cells so sparse windows cost work proportional to the snapshot.
-  const cavities: { cells: Cell[]; nearest: Cell }[] = [];
-  for (const [key, seed] of roofed) {
+  const cavities: { cells: Cell[]; nearest: Cell; enclosure: Enclosure }[] = [];
+  for (const [key, { coords: seed, enclosure }] of roofed) {
     roofed.delete(key);
     const cells = [seed];
     let nearest = seed;
@@ -533,19 +718,26 @@ function summarizeObservedCavities(
       for (const [dx, dy, dz] of VOXEL_FACES) {
         const neighborKey = `${x + dx},${y + dy},${z + dz}`;
         const neighbor = roofed.get(neighborKey);
-        if (neighbor === undefined) continue;
+        if (neighbor?.enclosure !== enclosure) continue;
         roofed.delete(neighborKey);
-        cells.push(neighbor);
+        cells.push(neighbor.coords);
       }
     }
     if (cells.length < 4) continue;
-    cavities.push({ cells, nearest });
-    cavities.sort((a, b) => b.cells.length - a.cells.length || compareCells(a.nearest, b.nearest));
+    cavities.push({ cells, nearest, enclosure });
+    cavities.sort((a, b) => {
+      const byEnclosure = Number(a.enclosure === "high-ceiling") - Number(b.enclosure === "high-ceiling");
+      const bySize = b.cells.length - a.cells.length;
+      const byDistance = compareCells(a.nearest, b.nearest);
+      return byEnclosure || (hasHighCeiling && a.enclosure === "enclosed"
+        ? byDistance
+        : bySize || byDistance);
+    });
     if (cavities.length > 4) cavities.pop();
   }
   if (cavities.length === 0) return undefined;
 
-  const lines = cavities.map(({ cells }) => {
+  const lines = cavities.map(({ cells, enclosure }) => {
     const lo = [...cells[0]!];
     const hi = [...lo];
     const floors: Cell[] = [];
@@ -565,7 +757,7 @@ function summarizeObservedCavities(
         const nz = z + dz;
         const key = `${nx},${ny},${nz}`;
         const neighbor = observed.get(key);
-        if (neighbor === undefined && inWindow(nx, ny, nz)) frontiers.add(direction);
+        if (neighbor === undefined && inVoxelWindow(bounds, nx, ny, nz)) frontiers.add(direction);
         if (neighbor?.state !== "occupied") continue;
         if (direction === "DOWN") floors.push(neighbor.coords);
         if (boundary.has(key)) continue;
@@ -596,6 +788,7 @@ function summarizeObservedCavities(
       .join(", ");
     return [
       `- ${cells.length} cells ${extent} (${span}, center Y offset=${offsetY})`,
+      hasHighCeiling && `enclosure=${enclosure}`,
       floor,
       directions.length > 0 && `frontiers=${directions.join(",")}`,
       exposed && `exposed=${exposed}`,
@@ -1062,7 +1255,14 @@ function summarizeSpatialAnchors(
         distance = memberDistance;
       }
     }
-    const distTag = distance === undefined ? "" : ` ${Math.round(distance)}m`;
+    let distTag = distance === undefined ? "" : ` ${Math.round(distance)}m`;
+    if (center?.length === 3 && anchor.coordinates.length === 3) {
+      const dx = anchor.coordinates[0]! - center[0]!;
+      const dy = Math.round(anchor.coordinates[1]! - center[1]!);
+      const dz = anchor.coordinates[2]! - center[2]!;
+      if (Math.hypot(dx, dz) >= 0.5) distTag += ` ${compassBearing(dx, dz)}`;
+      if (dy !== 0) distTag += ` ${dy > 0 ? "+" : ""}${dy}y`;
+    }
     const clusterTag = cluster.length <= 1 ? "" : ` (x${cluster.length}, ${coordinateSpans(
       cluster.map(({ coordinates }) => coordinates), ["x", "y", "z"],
     ).map(({ extent }) => extent).join(" ")})`;
@@ -1165,6 +1365,7 @@ export function createSpatialResourceProvider(
       provider,
       target: live?.target,
       facts: live?.facts ?? options.facts,
+      visitedCells: (live ?? options).visitedCells,
       callContext: {
         scope: options.resourceScope,
         spatialScope: scope,
@@ -1194,7 +1395,7 @@ export function createSpatialResourceProvider(
       request: ResourceSearchRequest,
       call: ResourceCallContext,
     ): Promise<ResourceQueryResult> {
-      const { provider, target: liveTarget, facts, callContext } =
+      const { provider, target: liveTarget, facts, visitedCells, callContext } =
         resolveLiveCall ? await resolveLiveCall(call) : bindCall(call);
       const scope = callContext.spatialScope;
       const providerId = provider.identity.providerId;
@@ -1241,7 +1442,7 @@ export function createSpatialResourceProvider(
         target.kind === "metric-window" &&
         (scope.representation === "voxel-3d" || scope.representation === "grid-2d")
       ) {
-        let openSpaceSummary: string | undefined;
+        let openSpace: ReturnType<typeof summarizeObservedOpenSpace>;
         let cavitySummary: string | undefined;
         let materials: ReturnType<typeof summarizeObservedMaterials>;
         let surfaceSummary: string | undefined;
@@ -1361,17 +1562,18 @@ export function createSpatialResourceProvider(
               }
             }
           }
-          openSpaceSummary = summarizeObservedOpenSpace(
-            snapshotResult.snapshot.elements,
-            target,
-            parsedSlice,
-            {
-              coverageComplete: snapshotResult.snapshot.coverage.complete,
-              ...(sliceElements === undefined ? {} : { sliceElements }),
-              ...(sliceCompleteByY === undefined ? {} : { sliceCompleteByY }),
-            },
-          );
           if (scope.representation === "voxel-3d") {
+            openSpace = summarizeObservedOpenSpace(
+              snapshotResult.snapshot.elements,
+              target,
+              parsedSlice,
+              {
+                coverageComplete: snapshotResult.snapshot.coverage.complete,
+                ...(sliceElements === undefined ? {} : { sliceElements }),
+                ...(sliceCompleteByY === undefined ? {} : { sliceCompleteByY }),
+              },
+              visitedCells,
+            );
             cavitySummary = summarizeObservedCavities(snapshotResult.snapshot.elements, target);
           }
         } catch (error) {
@@ -1393,7 +1595,8 @@ export function createSpatialResourceProvider(
           });
         }
 
-        const beforeAnchors = [openSpaceSummary, cavitySummary, materials?.matchingMaterialsSummary];
+        const openSpaceSummary = openSpace?.overview;
+        const beforeAnchors = [openSpaceSummary, openSpace?.walkablePassages, cavitySummary, materials?.matchingMaterialsSummary];
         const afterAnchors = [materials?.materialSummary, surfaceSummary];
         let anchorSummary: string | undefined;
         let matchedQueryAnchors = false;
@@ -1482,7 +1685,7 @@ export function createSpatialResourceProvider(
         const anchorPrefixLength = () => [entryContent, ...beforeAnchors, anchorSummary]
           .filter(section => section !== undefined).join("\n").length;
         if (matchedQueryAnchors && anchorSummary !== undefined && anchorPrefixLength() > factsMaxChars) {
-          for (const [index, minimumLines] of [[1, 2], [2, 3]] as const) {
+          for (const [index, minimumLines] of [[1, 2], [2, 2], [3, 3]] as const) {
             const lines = beforeAnchors[index]?.split("\n");
             if (lines === undefined) continue;
             while (anchorPrefixLength() > factsMaxChars && lines.length > minimumLines && lines.at(-1)?.startsWith("- ")) {
@@ -1497,12 +1700,18 @@ export function createSpatialResourceProvider(
             if (anchorPrefixLength() <= factsMaxChars) break;
           }
           if (anchorPrefixLength() > factsMaxChars && openSpaceSummary !== undefined) {
-            const compact = openSpaceSummary.split("\n")
-              .filter((line, index) => index === 0 || line.startsWith("open frontiers "))
-              .join("\n");
-            if (compact !== openSpaceSummary) {
-              beforeAnchors[0] = compact;
+            const [firstLine, ...details] = openSpaceSummary.split("\n");
+            const frontiers = details.filter(line =>
+              line.startsWith("open frontiers ") || line.startsWith("walkable frontiers "));
+            for (const compact of [
+              [firstLine, ...frontiers].join("\n"),
+              frontiers.join("\n"),
+              frontiers.map(line => line.split("; ", 1)[0]).join("\n"),
+              undefined,
+            ]) {
+              beforeAnchors[0] = compact || undefined;
               factsTruncated = true;
+              if (anchorPrefixLength() <= factsMaxChars) break;
             }
           }
         }

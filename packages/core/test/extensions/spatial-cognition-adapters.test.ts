@@ -635,13 +635,13 @@ test("spatial previews put matching coordinates before remembered anchors and ke
 
 test("spatial anchor previews label verified self-placement in filtered and fallback results", async () => {
   for (const [label, evidence, expected] of [
-    ["origin omitted", {}, "- [station] survey_datum @(2,64,2) 62m"],
-    ["observed", { origin: "observed" }, "- [station] survey_datum @(2,64,2) 62m"],
-    ["self-placed", { origin: "self_placed" }, "- [station] survey_datum @(2,64,2) 62m[self-placed]"],
+    ["origin omitted", {}, "- [station] survey_datum @(2,64,2) 62m +62y"],
+    ["observed", { origin: "observed" }, "- [station] survey_datum @(2,64,2) 62m +62y"],
+    ["self-placed", { origin: "self_placed" }, "- [station] survey_datum @(2,64,2) 62m +62y[self-placed]"],
     [
       "stale self-placement",
       { origin: "self_placed", stale: true, note: "last survey" },
-      "- [station] survey_datum @(2,64,2) 62m[self-placed][stale] (last survey)",
+      "- [station] survey_datum @(2,64,2) 62m +62y[self-placed][stale] (last survey)",
     ],
   ] as const) {
     const query = voxelFactsQuery([], {
@@ -682,8 +682,8 @@ test("remembered voxel anchors represent dense regions and distinct labels", asy
       scattered: [],
       count: 2,
       expected: [
-        "- [place] survey_column @(1,0,0) 1m (x6, x=1..6 y=0..0 z=0..0)[self-placed]",
-        "- [place] survey_column @(20,0,0) 20m (x7, x=20..26 y=0..0 z=0..0)",
+        "- [place] survey_column @(1,0,0) 1m E (x6, x=1..6 y=0..0 z=0..0)[self-placed]",
+        "- [place] survey_column @(20,0,0) 20m E (x7, x=20..26 y=0..0 z=0..0)",
       ],
     },
     {
@@ -692,9 +692,9 @@ test("remembered voxel anchors represent dense regions and distinct labels", asy
       scattered: [],
       count: 3,
       expected: [
-        "- [place] survey_column @(1,0,0) 1m (x6, x=1..6 y=0..0 z=0..0)[self-placed]",
-        "- [place] survey_column @(20,0,0) 20m (x7, x=20..26 y=0..0 z=0..0)",
-        "- [place] survey_panel @(37,0,0) 37m (x2, x=37..37 y=0..1 z=0..0)",
+        "- [place] survey_column @(1,0,0) 1m E (x6, x=1..6 y=0..0 z=0..0)[self-placed]",
+        "- [place] survey_column @(20,0,0) 20m E (x7, x=20..26 y=0..0 z=0..0)",
+        "- [place] survey_panel @(37,0,0) 37m E (x2, x=37..37 y=0..1 z=0..0)",
       ],
     },
     {
@@ -703,9 +703,9 @@ test("remembered voxel anchors represent dense regions and distinct labels", asy
       scattered: Array.from({ length: 13 }, (_, index) => [40 + index * 12, 0, 0]),
       count: 12,
       expected: [
-        "- [place] survey_column @(300,0,0) 300m (x7, x=300..306 y=0..0 z=0..0)",
-        "- [place] survey_panel @(400,0,0) 400m",
-        "- [place] survey_column @(1,0,0) 1m (x6, x=1..6 y=0..0 z=0..0)[self-placed]",
+        "- [place] survey_column @(300,0,0) 300m E (x7, x=300..306 y=0..0 z=0..0)",
+        "- [place] survey_panel @(400,0,0) 400m E",
+        "- [place] survey_column @(1,0,0) 1m E (x6, x=1..6 y=0..0 z=0..0)[self-placed]",
       ],
     },
   ]) {
