@@ -7,18 +7,22 @@ import {
   aggregatePlacedBlueprintMaterials,
   auditBlueprintIntegrity,
   buildBlueprintMetadata,
+  compileBlueprintEquivalentMaterialRules,
   compileBlueprintEquivalentMaterials,
   compileBlueprintInPlaceTransformations,
+  compileBlueprintSubgradeMaterialRules,
   createBlueprintTools,
   createInMemorySpatialBlueprintStore,
   formatActiveBlueprintsTail,
+  isFacilityApronEligible,
   matchesBlueprintSpaceEvidence,
   parseSpatialBlueprintRecord,
+  reconcileBlueprintData,
+  summarizeAnchorApronTerrain,
   summarizeFacilityApronTerrain,
   summarizeObservedSiteForDesign,
   type BlueprintEquivalentMaterialGroup,
   type BlueprintInPlaceTransformation,
-  type reconcileBlueprintData,
   type SpatialBlueprintProgress,
   type SpatialBlueprintObservedCell,
   type SpatialBlueprintRecord,
@@ -58,6 +62,108 @@ function parseBody<T>(result: ToolHandlerResult): T {
   return JSON.parse(result.content) as T;
 }
 
+describe("subgrade material rules", () => {
+  it("validates distinct solid labels and compiles ordered placeable alternatives", () => {
+    const transforms = compileBlueprintInPlaceTransformations([{ from: ["fill"], to: "finished" }]);
+    const { equivalentPlaceWithByTarget } = compileBlueprintEquivalentMaterialRules(
+      [{ members: ["crust", "fill"], placeWith: "fill" }], transforms,
+    );
+    for (const [name, group] of [
+      ["null group", null], ["missing members", {}], ["one member", { members: ["fill"] }],
+      ["duplicates", { members: ["fill", "fill"] }],
+      ["non-string", { members: ["fill", 2] }], ["untrimmed", { members: ["fill", " grit"] }],
+      ["empty", { members: ["fill", "empty"] }], ["blank", { members: ["fill", ""] }],
+      ["transformation target", { members: ["fill", "finished"] }],
+      ["foreign default", { members: ["fill", "grit"], placeWith: "other" }],
+    ] as const) {
+      assert.throws(() => compileBlueprintSubgradeMaterialRules(
+        group as BlueprintEquivalentMaterialGroup, transforms,
+      ), /subgradeMaterialGroup/, name);
+    }
+    assert.deepEqual(compileBlueprintSubgradeMaterialRules({
+      members: ["crust", "fill", "grit", "loam", "sand", "silt", "rubble", "pebbles", "clay", "ash"],
+      placeWith: "crust",
+    }, transforms, equivalentPlaceWithByTarget)?.acceptedPlaceableMaterials,
+    ["fill", "grit", "loam", "sand", "silt", "rubble", "pebbles", "clay"]);
+  });
+
+  it("rejects invalid roles in definitions and stored records", async () => {
+    const { tool } = toolWithClock();
+    for (const [expect, role] of [["fill", "foundation"], ["fill", null], ["empty", "subgrade"]] as const) {
+      const cells = [{ x: 0, y: 0, z: 0, expect, role }];
+      const input = { blueprintId: "footing", title: "Footing", cells };
+      const result = await tool.handler({ operation: "define", ...input }, CTX);
+      assert.equal(result.metadata?.errorCode, "invalid_arguments", JSON.stringify(cells));
+      assert.throws(() => parseSpatialBlueprintRecord({ ...input, revision: 1, updatedAt: 1 }),
+        { name: "BlueprintInputError", message: /role/ });
+    }
+  });
+
+  it("places and reconciles subgrade with alternatives while structural cells stay strict", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const group = { members: ["crust", "fill", "grit", "loam"], placeWith: "fill" };
+    const equivalentMaterialGroups = [{ members: ["crust", "fill"], placeWith: "fill" }];
+    const [plan] = createBlueprintTools({ store, subgradeMaterialGroup: group, equivalentMaterialGroups });
+    const call = async <T>(operation: string, args: Record<string, unknown>) =>
+      parseBody<T>(await plan!.handler({ operation, blueprintId: "steps", ...args }, CTX));
+    await call("define", { title: "Steps", cells: [
+      { x: 0, y: 1, z: 0, expect: "loam", role: "subgrade" },
+      { x: 1, y: 1, z: 0, expect: "crust" },
+    ] });
+    for (const [actual, matched, misplaced, action] of [
+      ["grit", 1, 1, undefined], ["empty", 0, 1, "place_or_set"], ["panel", 0, 2, "clear_then_place"],
+    ] as const) {
+      const observed = [
+        { x: 0, y: 0, z: 0, actual: "footing" },
+        { x: 0, y: 1, z: 0, actual }, { x: 1, y: 1, z: 0, actual: "grit" },
+      ];
+      const report = await call<ReturnType<typeof reconcileBlueprintData>>("reconcile", { observed });
+      assert.partialDeepStrictEqual(report, { counts: { matched, misplaced },
+        misplaced: [{ x: action === "clear_then_place" ? 0 : 1 }] }, actual);
+      const { batch } = await call<{ batch: Array<Record<string, unknown>> }>("next_batch", { observed });
+      const step = batch.find(({ x }) => x === 0);
+      if (action === undefined) assert.equal(step, undefined, actual);
+      else assert.partialDeepStrictEqual(step, { expect: "loam", role: "subgrade", action,
+        acceptedMaterials: ["loam", "fill", "grit"] }, actual);
+      assert.equal(batch.find(({ x }) => x === 1)?.role, undefined, actual);
+    }
+    const record = await store.get("steps");
+    assert.deepEqual(record?.countsByExpect, { loam: 1, fill: 1 });
+    const evidence = [{ x: 0, y: 1, z: 0, actual: "grit", status: "observed", empty: false }];
+    assert.ok(record);
+    assert.equal(matchesBlueprintSpaceEvidence(record, evidence, { subgradeMaterials: new Set(group.members) }), true);
+    assert.equal(matchesBlueprintSpaceEvidence(record, [{ ...evidence[0]!, x: 1 }],
+      { subgradeMaterials: new Set(group.members) }), false);
+  });
+
+  it("reports canonical material labels for legacy reconcile and patrol", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const equivalentMaterialGroups = [{ members: ["crust", "fill"], placeWith: "fill" }];
+    const [plan] = createBlueprintTools({ store, equivalentMaterialGroups });
+    const record = parseSpatialBlueprintRecord({
+      blueprintId: "legacy", title: "Legacy", status: "completed", revision: 1, updatedAt: 1,
+      cells: [{ x: 0, y: 1, z: 0, expect: "crust", role: "subgrade" }],
+    });
+    await store.save(record);
+    const rules = compileBlueprintEquivalentMaterialRules(equivalentMaterialGroups);
+    const subgradeMaterials = new Set(["fill", "grit"]);
+    const alternative = { x: 0, y: 1, z: 0, status: "observed", actual: "grit", empty: false };
+    assert.deepEqual(reconcileBlueprintData(record, {}, [alternative], undefined, undefined, undefined,
+      rules.equivalentMaterials, subgradeMaterials, rules.equivalentPlaceWithByTarget).materialProgress,
+    { fill: { total: 1, matched: 1, remaining: 0 } });
+    for (const [actual, field] of [["empty", "missing"], ["panel", "misplaced"]] as const) {
+      const observed = [{ x: 0, y: 1, z: 0, status: "observed", actual, empty: actual === "empty" }];
+      const report = parseBody<ReturnType<typeof reconcileBlueprintData>>(await plan!.handler({
+        operation: "reconcile", blueprintId: "legacy", observed,
+      }, CTX));
+      assert.partialDeepStrictEqual(report, { [field]: [{ expect: "fill" }],
+        materialProgress: { fill: { total: 1, matched: 0, remaining: 1 } } }, actual);
+      const audit = auditBlueprintIntegrity(record, observed, { ...rules, subgradeMaterials });
+      assert.deepEqual(audit.missingByMaterial, actual === "empty" ? { fill: 1 } : {}, actual);
+    }
+  });
+});
+
 describe("summarizeFacilityApronTerrain", () => {
   const record = parseSpatialBlueprintRecord({
     blueprintId: "facility", revision: 1, title: "Facility", status: "completed", updatedAt: 1,
@@ -66,6 +172,55 @@ describe("summarizeFacilityApronTerrain", () => {
   });
   const observed = (x: number, y: number, z: number, actual: string): SpatialBlueprintObservedCell =>
     ({ x, y, z, status: "observed", actual, empty: actual === "empty" });
+
+  it("includes compact completed frames and deduplicates nearby point anchors in the same space", () => {
+    const frame = parseSpatialBlueprintRecord({
+      blueprintId: "frame", title: "4 by 5 frame", revision: 1, updatedAt: 1,
+      status: "completed", spaceId: "space-a",
+      cells: Array.from({ length: 20 }, (_, i) => ({ x: 2 + i % 4, y: Math.floor(i / 4), z: 0, expect: "frame" }))
+        .filter(({ x, y }) => x === 2 || x === 5 || y === 0 || y === 4),
+    });
+    assert.equal(frame.solidCount, 14);
+    for (const [name, facility, eligible] of [
+      ["completed compact frame", frame, true],
+      ["planned frame", { ...frame, status: "planned" }, false],
+      ["tiny vertical structure", { ...frame, solidCount: 3 }, false],
+      ["flat walkway", { ...frame, bounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 2, y: 0, z: 1 } } }, true],
+    ] as const) {
+      assert.equal(isFacilityApronEligible(facility), eligible, name);
+    }
+    const anchor = { anchorId: "threshold", label: "Threshold", spaceId: "space-a", coord: { x: 0, y: 1, z: 0 } };
+    const terrain = Array.from({ length: 7 }, (_, i) => i - 3).flatMap((x) =>
+      Array.from({ length: 7 }, (_, i) => i - 3).flatMap((z) => {
+        if (x === 0 && z === 0) return [];
+        if (x === -1 && z === 0) return [
+          observed(x, 0, z, "terrain"), observed(x, 1, z, "terrain"),
+          observed(x, 2, z, "pillar"), observed(x, 3, z, "empty"),
+        ];
+        const y = x === 1 && z === 0 ? -3 : 0;
+        return [observed(x, y, z, "terrain"), observed(x, y + 1, z, "empty")];
+      }),
+    );
+    const options = { apronWidth: 2 };
+    const summary = summarizeAnchorApronTerrain(anchor, [], terrain, options);
+    assert.partialDeepStrictEqual(summary, {
+      eligible: true, pitCount: 1, pillarCount: 1,
+      pitSampleCoords: [{ x: 1, y: -3, z: 0 }],
+      pillarSampleCoords: [{ x: -1, y: 2, z: 0, material: "pillar" }],
+      priorityPatch: {
+        bounds: { min: { x: 1, y: -3, z: -1 }, max: { x: 2, y: 1, z: 1 } },
+        rimY: 0, pitColumns: 1, fillCellsEstimate: 3,
+      },
+    });
+    for (const [name, facility, eligible] of [
+      ["within two cells", frame, false],
+      ["different space", { ...frame, spaceId: "space-b" }, true],
+      ["abandoned", { ...frame, status: "abandoned" }, true],
+      ["beyond two cells", { ...frame, bounds: { ...frame.bounds, min: { x: 3, y: 0, z: 0 } } }, true],
+    ] as const) {
+      assert.equal(summarizeAnchorApronTerrain(anchor, [facility], terrain, options).eligible, eligible, name);
+    }
+  });
 
   it("distinguishes enclosed, abrupt depressions from ledges and smooth slopes", () => {
     const terrain = (height: (x: number, z: number) => number) =>
@@ -230,8 +385,8 @@ describe("summarizeFacilityApronTerrain", () => {
   it("filters by completion, footprint, and solid scale and validates collar width", () => {
     for (const candidate of [
       { ...record, status: "planned" as const },
-      { ...record, solidCount: 24 },
-      { ...record, bounds: { ...record.bounds, max: { x: 3, y: 0, z: 4 } } },
+      { ...record, solidCount: 3 },
+      { ...record, bounds: { ...record.bounds, max: { x: 3, y: 0, z: 0 } }, solidCount: 4 },
     ]) {
       assert.deepEqual(summarizeFacilityApronTerrain(candidate, [], [], { apronWidth: 1 }), {
         eligible: false, apronWidth: 1, observedApronColumns: 0,
@@ -1676,8 +1831,7 @@ describe("blueprint__plan", () => {
       complete: true,
       counts: { total: 3, matched: 3, missing: 0, misplaced: 0, unobserved: 0 },
       materialProgress: {
-        soil: { total: 1, matched: 1, remaining: 0 },
-        turf: { total: 1, matched: 1, remaining: 0 },
+        soil: { total: 2, matched: 2, remaining: 0 },
         tilled_soil: { total: 1, matched: 1, remaining: 0 },
       },
       phaseProgress: [{ phaseId: "ground", status: "completed", matched: 3 }],
@@ -1722,9 +1876,9 @@ describe("blueprint__plan", () => {
     });
     const blueprintId = "surface";
     for (const [expect, actual, action, placement, targetExpect, inPlaceTransform] of [
-      ["turf", "empty", "place_or_set", "soil", "turf", undefined],
-      ["turf", "gravel", "clear_then_place", "soil", "turf", undefined],
-      ["turf", "tilled_soil", "clear_then_place", "soil", "turf", undefined],
+      ["turf", "empty", "place_or_set", "soil", undefined, undefined],
+      ["turf", "gravel", "clear_then_place", "soil", undefined, undefined],
+      ["turf", "tilled_soil", "clear_then_place", "soil", undefined, undefined],
       ["soil", "tilled_soil", "clear_then_place", "soil", undefined, undefined],
       ["ore", "empty", "place_or_set", "ore", undefined, undefined],
       ["tilled_soil", "empty", "place_or_set", "soil", "tilled_soil", undefined],
@@ -1739,7 +1893,8 @@ describe("blueprint__plan", () => {
         await plan!.handler({ operation: "reconcile", blueprintId, observed }, CTX),
       );
       if (actual !== "empty") {
-        assert.partialDeepStrictEqual(reconciled.misplaced, [{ ...cell, actual, reason: "wrong_material" }], label);
+        assert.partialDeepStrictEqual(reconciled.misplaced, [{ ...cell, expect: expect === "turf" ? "soil" : expect,
+          actual, reason: "wrong_material" }], label);
         assert.equal(reconciled.misplaced[0]?.inPlaceTransform, inPlaceTransform, label);
       }
       const { batch } = parseBody<{ batch: Array<Record<string, unknown>> }>(

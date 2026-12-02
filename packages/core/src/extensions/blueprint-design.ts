@@ -34,12 +34,15 @@ import {
   MAX_LARGE_BLUEPRINT_CELLS,
   MAX_SPATIAL_BLUEPRINTS,
   buildBlueprintMetadata,
-  compileBlueprintEquivalentMaterials,
+  compileBlueprintEquivalentMaterialRules,
   compileBlueprintInPlaceTransformations,
+  compileBlueprintSubgradeMaterialRules,
   normalizeBlueprintSpaceId,
   parseSpatialConstructionRoute,
-  reconcileBlueprintData,
+  readBlueprintCellRole,
+  reconcileBlueprintInitialProgress,
   summarizeObservedSiteForDesign,
+  withBlueprintProgress,
   type BlueprintEquivalentMaterialGroup,
   type BlueprintInPlaceTransformation,
   type SpatialBlueprintBounds,
@@ -111,10 +114,7 @@ export const DEFAULT_GENERIC_BLUEPRINT_CODEC: BlueprintFormatCodec = Object.free
     const sizeX = max.x - min.x + 1;
     const sizeY = max.y - min.y + 1;
     const sizeZ = max.z - min.z + 1;
-    const palette: Array<{
-      readonly expect: string;
-      readonly properties?: Readonly<Record<string, string | number | boolean>>;
-    }> = [];
+    const palette: Pick<SpatialBlueprintCell, "expect" | "properties" | "role">[] = [];
     const paletteKeyToIndex = new Map<string, number>();
     const cellMap = new Map<string, number>();
     for (const cell of blueprint.cells) {
@@ -126,13 +126,14 @@ export const DEFAULT_GENERIC_BLUEPRINT_CODEC: BlueprintFormatCodec = Object.free
                 .sort()
                 .map((k) => [k, cell.properties![k]])
             );
-      const pKey = `${cell.expect}|${propKey}`;
+      const pKey = JSON.stringify([cell.expect, propKey, cell.role]);
       let idx = paletteKeyToIndex.get(pKey);
       if (idx === undefined) {
         idx = palette.length + 1; // 0 = omitted cell
         paletteKeyToIndex.set(pKey, idx);
         palette.push({
           expect: cell.expect,
+          ...(cell.role === undefined ? {} : { role: cell.role }),
           ...(cell.properties === undefined ? {} : { properties: cell.properties }),
         });
       }
@@ -190,10 +191,18 @@ export const DEFAULT_GENERIC_BLUEPRINT_CODEC: BlueprintFormatCodec = Object.free
     }
     const [minX, minY, minZ] = raw.origin as [number, number, number];
     const [sizeX, sizeY, sizeZ] = raw.size as [number, number, number];
-    const palette = raw.palette as Array<{
-      readonly expect: string;
-      readonly properties?: Readonly<Record<string, string | number | boolean>>;
-    }>;
+    const palette = raw.palette.map((entry, index) => {
+      if (!isRecord(entry) || typeof entry.expect !== "string") {
+        throw new Error(`palette[${index}].expect must be a material label`);
+      }
+      const { expect, properties } = entry;
+      const role = readBlueprintCellRole(entry.role, expect, `palette[${index}].role`, "storage");
+      return {
+        expect,
+        ...(role === undefined ? {} : { role }),
+        ...(properties === undefined ? {} : { properties: properties as SpatialBlueprintCell["properties"] }),
+      };
+    });
     const cells: SpatialBlueprintCell[] = [];
     for (const layer of raw.layers as Array<{
       readonly y: number;
@@ -214,10 +223,7 @@ export const DEFAULT_GENERIC_BLUEPRINT_CODEC: BlueprintFormatCodec = Object.free
               x: minX + dx,
               y: layer.y,
               z: minZ + dz,
-              expect: entry.expect,
-              ...(entry.properties === undefined
-                ? {}
-                : { properties: entry.properties }),
+              ...entry,
             });
           }
         }
@@ -470,6 +476,8 @@ export interface BlueprintDesignDomainSpec {
   readonly nonSupportingLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
+  /** Additional observed material labels accepted for cells with role "subgrade". */
+  readonly subgradeMaterialGroup?: BlueprintEquivalentMaterialGroup;
   /** Occupied fixture/furnishing labels that satisfy `"empty"` blueprint clearance cells without being flagged as misplaced or scheduled for removal. */
   readonly toleratedEmptyLabels?: readonly string[];
   /**
@@ -663,6 +671,78 @@ function cellKey(x: number, y: number, z: number): string {
   return `${x},${y},${z}`;
 }
 
+/** Captures observed footing inside the delegated site so structural damage can be verified later. */
+export function augmentDesignWithObservedSubgrade(input: {
+  cells: readonly SpatialBlueprintCell[];
+  route: SpatialConstructionRoute;
+  observedCells: readonly SpatialBlueprintObservedCell[];
+  siteBounds: SpatialBlueprintBounds;
+  nonSupportingLabels?: ReadonlySet<string>;
+  equivalentPlaceWithByTarget?: ReadonlyMap<string, string>;
+  subgradeMaterials?: ReadonlySet<string>;
+  defaultSubgradePlaceWith?: string;
+}): { cells: readonly SpatialBlueprintCell[]; route: SpatialConstructionRoute } {
+  const { route, siteBounds: { min, max }, nonSupportingLabels, equivalentPlaceWithByTarget,
+    subgradeMaterials, defaultSubgradePlaceWith } = input;
+  const cells = input.cells.map((cell) => {
+    const expect = cell.expect === "empty" ? cell.expect : equivalentPlaceWithByTarget?.get(cell.expect) ?? cell.expect;
+    return expect === cell.expect ? cell : { ...cell, expect };
+  });
+  const plannedKeys = new Set(cells.map(({ x, y, z }) => cellKey(x, y, z)));
+  const observedByKey = new Map(input.observedCells.filter(({ status }) => status === "observed")
+    .map((cell) => [cellKey(cell.x, cell.y, cell.z), cell]));
+  const supportingMaterial = (key: string): string | undefined => {
+    const cell = observedByKey.get(key);
+    return cell === undefined || cell.empty || cell.actual === null || cell.actual === "empty" ||
+      nonSupportingLabels?.has(cell.actual)
+      ? undefined : cell.actual;
+  };
+
+  const columns = new Map<string, { x: number; z: number; solidY: number; emptyY: number }>();
+  for (const { x, y, z, expect } of cells) {
+    if (x < min.x || x > max.x || y < min.y || y > max.y || z < min.z || z > max.z) continue;
+    const key = `${x},${z}`;
+    const column = columns.get(key) ?? { x, z, solidY: Infinity, emptyY: Infinity };
+    if (expect === "empty") {
+      const below = cellKey(x, y - 1, z);
+      if (plannedKeys.has(below) || supportingMaterial(below) === undefined) continue;
+      column.emptyY = Math.min(column.emptyY, y);
+    } else {
+      if (nonSupportingLabels?.has(expect)) continue;
+      column.solidY = Math.min(column.solidY, y);
+    }
+    columns.set(key, column);
+  }
+
+  const rootIndex = route.phases.findIndex(({ dependsOn }) => (dependsOn?.length ?? 0) === 0);
+  const phaseIndex = Math.max(0, rootIndex);
+  const phase = route.phases[phaseIndex];
+  if (phase === undefined) return { cells, route };
+  const phaseKeys = new Set(phase.cells.map(({ x, y, z }) => cellKey(x, y, z)));
+  const captured: SpatialCellCoord[] = [];
+  for (const { x, z, solidY, emptyY } of [...columns.values()].sort((a, b) => a.x - b.x || a.z - b.z)) {
+    const startY = (solidY === Infinity ? emptyY : solidY) - 1;
+    for (let y = startY; y >= Math.max(min.y, startY - 3) && cells.length < MAX_LARGE_BLUEPRINT_CELLS; y--) {
+      const key = cellKey(x, y, z);
+      if (plannedKeys.has(key)) break;
+      const actual = supportingMaterial(key);
+      if (actual === undefined) break;
+      if (subgradeMaterials !== undefined && !subgradeMaterials.has(actual)) continue;
+      const expect = equivalentPlaceWithByTarget?.get(actual) ??
+        (subgradeMaterials === undefined ? defaultSubgradePlaceWith ?? actual : actual);
+      const coord = { x, y, z };
+      cells.push({ ...coord, expect, role: "subgrade" });
+      if (!phaseKeys.has(key)) captured.push(coord);
+    }
+  }
+  if (captured.length === 0) return { cells, route };
+  return {
+    cells,
+    route: { ...route, phases: route.phases.map((entry, index) =>
+      index === phaseIndex ? { ...entry, cells: [...entry.cells, ...captured] } : entry) },
+  };
+}
+
 const DISCONNECT_PATTERN =
   /\b(econnreset|econnrefused|etimedout|enotfound|epipe|ehostunreach|enetunreach|socket|disconnect|disconnected|network|fetch failed|timed out|timeout|502|503|504|gateway|connection closed|stream closed|unavailable)\b/i;
 
@@ -816,6 +896,7 @@ function parseSubagentDesignOutput(
         );
       }
       const expect = readString(reg.expect, `regions[${r}].expect`, 80);
+      const role = readBlueprintCellRole(reg.role, expect, `regions[${r}].role`);
       const phaseId =
         reg.phaseId === undefined
           ? undefined
@@ -847,6 +928,7 @@ function parseSubagentDesignOutput(
                 y,
                 z,
                 expect,
+                ...(role === undefined ? {} : { role }),
                 ...(properties === undefined ? {} : { properties }),
               },
               ...(phaseId === undefined ? {} : { phaseId }),
@@ -871,11 +953,13 @@ function parseSubagentDesignOutput(
       const entry = parsed.cells[i];
       let coord: SpatialCellCoord;
       let expect: string;
+      let role: SpatialBlueprintCell["role"];
       let phaseId: string | undefined;
       let properties: Readonly<Record<string, string | number | boolean>> | undefined;
-      if (Array.isArray(entry) && (entry.length === 4 || entry.length === 5)) {
+      if (Array.isArray(entry) && entry.length >= 4 && entry.length <= 6) {
         coord = readFlexCoord(entry.slice(0, 3), `cells[${i}]`);
         expect = readString(entry[3], `cells[${i}][3]`, 80);
+        role = readBlueprintCellRole(entry[5], expect, `cells[${i}][5] (role)`);
         phaseId =
           entry[4] === undefined
             ? undefined
@@ -883,6 +967,7 @@ function parseSubagentDesignOutput(
       } else if (isRecord(entry)) {
         coord = readIntCoord(entry, `cells[${i}]`);
         expect = readString(entry.expect, `cells[${i}].expect`, 80);
+        role = readBlueprintCellRole(entry.role, expect, `cells[${i}].role`);
         phaseId =
           entry.phaseId === undefined
             ? undefined
@@ -893,7 +978,7 @@ function parseSubagentDesignOutput(
             : undefined;
       } else {
         throw new Error(
-          `cells[${i}] must be {x,y,z,expect,phaseId?,properties?} or [x,y,z,expect,phaseId?]`
+          `cells[${i}] must be {x,y,z,expect,phaseId?,properties?,role?} or [x,y,z,expect,phaseId?,role?]`
         );
       }
       assertInBounds(coord, siteBounds, `cells[${i}]`);
@@ -909,6 +994,7 @@ function parseSubagentDesignOutput(
           y: coord.y,
           z: coord.z,
           expect,
+          ...(role === undefined ? {} : { role }),
           ...(properties === undefined ? {} : { properties }),
         },
         ...(phaseId === undefined ? {} : { phaseId }),
@@ -1016,7 +1102,9 @@ function buildDesignSystemPrompt(
     "You cannot execute game actions, mutate the world, or alter the Agent's goal.",
     "Inspect the ground heightmap, depressions/pits, clearable cover and perimeter apron drops. Flag out-of-bounds perimeter drops and assumptions about unobserved terrain in route.warnings.",
     `Keep all 1..${MAX_LARGE_BLUEPRINT_CELLS} expanded unique cells inside siteBounds. Use exact domain labels for solids, fluids and features, and "empty" for required clearance and openings.`,
-    "Use compact inclusive box regions[] and point cells[] for details. A hollow box includes all six faces. Later regions, then cells, replace earlier entries at the same coordinate. Both regions and object cells accept optional properties. A point without properties can use [x,y,z,expect,phaseId].",
+    "Use compact inclusive box regions[] and point cells[] for details. A hollow box includes all six faces. Later regions, then cells, replace earlier entries at the same coordinate. Regions and object cells accept optional properties and role. A point without properties can use [x,y,z,expect,phaseId,role?].",
+    'For repairs, extensions or new walkable access (stairs, ramps, walkways, bridges, landings) to an existing structure, portal or threshold, include retained structure, frame and walkway cells inside siteBounds in regions[] or cells[]. Initial reconciliation matches existing cells at zero build cost and keeps them in completionBaseline for future damage patrol. Tag rough pit backfill and subgrade footing with "role": "subgrade".',
+    "Provide continuous walkable access from observed perimeter ground to elevated thresholds, doorways, portals and platforms inside siteBounds, with at most one cell of rise per horizontal step and unobstructed headroom.",
     "Tag each region and cell with phaseId. In route.phases give 1..8 ordered, resumable phases with explicit dependsOn edges. The tags supply each phase's cells.",
     'In p1_clear_level, backfill pits under foundations, floors and thresholds down to observed solid ground. Mark required clearance with expect: "empty" and describe clearing an obstructed future solid in phase.note. Build supported layers bottom-up and preserve access for requested coverings and interior details.',
     "Give each phase a suggestedVantage outside its target cells, with unobstructed standing space, headroom and footing on observed terrain or a completed support. In phase.note identify where upper layers require stepping onto an elevated vantage or temporary support. Flag unverified access or support in route.warnings.",
@@ -1228,10 +1316,14 @@ export function createBlueprintDesignSubagent(
   const boundSessionId = options.sessionId;
   const systemPrompt = buildDesignSystemPrompt(options.domainSpec);
   const inPlaceTransformations = compileBlueprintInPlaceTransformations(options.domainSpec?.inPlaceTransformations);
-  const equivalentMaterials = compileBlueprintEquivalentMaterials(
+  const { equivalentMaterials, equivalentPlaceWithByTarget } = compileBlueprintEquivalentMaterialRules(
     options.domainSpec?.equivalentMaterialGroups,
     inPlaceTransformations,
   );
+  const { subgradeMaterials, defaultPlaceWith: defaultSubgradePlaceWith } = compileBlueprintSubgradeMaterialRules(
+    options.domainSpec?.subgradeMaterialGroup, inPlaceTransformations, equivalentPlaceWithByTarget,
+  ) ?? {};
+  const nonSupportingLabels = new Set(options.domainSpec?.nonSupportingLabels);
   const jobStore = options.jobStore ?? createInMemoryBlueprintDesignJobStore();
   const blueprintLimitMessage = `blueprint limit (${MAX_SPATIAL_BLUEPRINTS}) reached; delete an unused blueprint first`;
   const activeControllers = new Map<string, ActiveDesignJob>();
@@ -1833,19 +1925,23 @@ export function createBlueprintDesignSubagent(
         updatedAt: clock(),
       });
 
+      const { cells, route } = augmentDesignWithObservedSubgrade({
+        cells: accepted.cells, route: accepted.route, observedCells, siteBounds: effectiveSiteBounds,
+        nonSupportingLabels, equivalentPlaceWithByTarget, subgradeMaterials, defaultSubgradePlaceWith,
+      });
       const mergedWarnings = [
-        ...(accepted.route.warnings ?? []),
+        ...(route.warnings ?? []),
         ...finalWarnings,
       ].slice(0, 16);
       const finalRoute: SpatialConstructionRoute = {
-        phases: accepted.route.phases,
-        ...(accepted.route.prerequisites === undefined
+        phases: route.phases,
+        ...(route.prerequisites === undefined
           ? {}
-          : { prerequisites: accepted.route.prerequisites }),
+          : { prerequisites: route.prerequisites }),
         ...(mergedWarnings.length === 0 ? {} : { warnings: mergedWarnings }),
         designedBy: "subagent:blueprint__design",
       };
-      const derived = buildBlueprintMetadata(accepted.cells);
+      const derived = buildBlueprintMetadata(cells);
       const latestExisting = await readUntilAborted(signal, () => options.store.get(blueprintId));
       if (latestExisting === null && (await readUntilAborted(signal, () => options.store.list())).length >= MAX_SPATIAL_BLUEPRINTS) {
         throw Object.assign(new Error(blueprintLimitMessage), { code: "limit_reached" });
@@ -1863,62 +1959,47 @@ export function createBlueprintDesignSubagent(
         ...(accepted.note === undefined ? {} : { note: accepted.note }),
         status: "planned",
         bounds: derived.bounds,
-        cells: accepted.cells,
+        cells,
         solidCount: derived.solidCount,
         emptyCount: derived.emptyCount,
         countsByExpect: derived.countsByExpect,
         route: finalRoute,
         updatedAt: savedAt,
       };
-      const liveReconcile =
+      const initialProgress: SpatialBlueprintProgress =
         observedCells.length > 0
-          ? reconcileBlueprintData(
+          ? reconcileBlueprintInitialProgress(
               baseRecord,
               actorPosition === undefined ? {} : { actorPosition },
               observedCells,
-              options.domainSpec?.nonSupportingLabels === undefined
-                ? undefined
-                : new Set(options.domainSpec.nonSupportingLabels),
-              inPlaceTransformations,
-              new Set(options.domainSpec?.toleratedEmptyLabels),
-              equivalentMaterials,
+              {
+                nonSupportingLabels, inPlaceTransformations, equivalentMaterials, subgradeMaterials,
+                equivalentPlaceWithByTarget, toleratedEmptyLabels: new Set(options.domainSpec?.toleratedEmptyLabels),
+              },
             )
-          : undefined;
-      const initialProgress: SpatialBlueprintProgress = {
-        blueprintId,
-        revision: baseRecord.revision,
-        status: liveReconcile?.complete ? "completed" : "planned",
-        ...(liveReconcile?.resumePhase !== undefined
-          ? { currentPhaseId: liveReconcile.resumePhase.phaseId }
-          : finalRoute.phases[0] !== undefined
-            ? { currentPhaseId: finalRoute.phases[0].phaseId }
-            : {}),
-        ...(liveReconcile !== undefined ? { lastReconciledAt: savedAt } : {}),
-        totalCells: baseRecord.cells.length,
-        matchedCells: liveReconcile?.counts.matched ?? 0,
-        missingCells: liveReconcile?.counts.missing ?? 0,
-        misplacedCells: liveReconcile?.counts.misplaced ?? 0,
-        unobservedCells: liveReconcile?.counts.unobserved ?? baseRecord.cells.length,
-        ...(liveReconcile?.phaseProgress !== undefined
-          ? { phases: liveReconcile.phaseProgress }
           : {
-              phases: finalRoute.phases.map((p) => ({
-                phaseId: p.phaseId,
-                title: p.title,
-                status: "pending" as const,
-                total: p.cells.length,
+              blueprintId,
+              revision: baseRecord.revision,
+              status: "planned",
+              ...(finalRoute.phases[0] === undefined ? {} : { currentPhaseId: finalRoute.phases[0].phaseId }),
+              totalCells: cells.length,
+              matchedCells: 0,
+              missingCells: 0,
+              misplacedCells: 0,
+              unobservedCells: cells.length,
+              phases: finalRoute.phases.map((phase) => ({
+                phaseId: phase.phaseId,
+                title: phase.title,
+                status: "pending",
+                total: phase.cells.length,
                 matched: 0,
                 missing: 0,
                 misplaced: 0,
-                unobserved: p.cells.length,
+                unobserved: phase.cells.length,
               })),
-            }),
-        updatedAt: savedAt,
-      };
-      const record: SpatialBlueprintRecord = {
-        ...baseRecord,
-        progress: initialProgress,
-      };
+              updatedAt: savedAt,
+            };
+      const record = withBlueprintProgress(baseRecord, initialProgress);
       // Serialize the blueprint save and its terminal job record with cancellation.
       await withJobLock(async () => {
         signal.throwIfAborted();

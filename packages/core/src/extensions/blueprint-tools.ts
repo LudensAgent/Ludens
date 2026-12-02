@@ -52,6 +52,15 @@ class BlueprintInputError extends Error {
   }
 }
 
+class BlueprintCellRoleError extends BlueprintInputError {
+  readonly stored: boolean;
+
+  constructor(message: string, stored = false) {
+    super(message);
+    this.stored = stored;
+  }
+}
+
 export function normalizeBlueprintSpaceId(raw: string | undefined): string | undefined {
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
@@ -69,6 +78,7 @@ export interface SpatialCellCoord {
 export interface SpatialBlueprintCell extends SpatialCellCoord {
   /** Expected material label, or `"empty"` for a required-empty opening/clearance. */
   readonly expect: string;
+  readonly role?: "subgrade";
   /** Optional game-agnostic block/cell state properties (e.g. facing, half, axis). */
   readonly properties?: Readonly<Record<string, string | number | boolean>>;
 }
@@ -278,12 +288,11 @@ export interface BlueprintInPlaceTransformation {
 export interface BlueprintEquivalentMaterialGroup {
   /**
    * At least two distinct, trimmed, non-empty solid material labels.
-   * Groups are disjoint and exclude "empty" and in-place transformation targets.
+   * Equivalent groups are disjoint. All groups exclude "empty" and in-place transformation targets.
    */
   readonly members: readonly string[];
   /**
-   * Optional member used for placement or replacement. When it differs from
-   * the blueprint label, the batch includes the original label as `targetExpect`.
+   * Optional canonical material label used for placement and saved targets.
    */
   readonly placeWith?: string;
 }
@@ -300,6 +309,8 @@ export interface BlueprintToolsOptions {
   readonly nonSupportingLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
+  /** Additional observed material labels accepted for cells with role "subgrade". */
+  readonly subgradeMaterialGroup?: BlueprintEquivalentMaterialGroup;
   /** Trimmed occupied labels that satisfy clearance targets while retaining their physical occupancy. */
   readonly toleratedEmptyLabels?: readonly string[];
   /** Horizontal half-width of the actor's hitbox in cell units. Defaults to 0.3. */
@@ -372,7 +383,7 @@ export function compileBlueprintEquivalentMaterials(
   return compileBlueprintEquivalentMaterialRules(groups, inPlaceTransformations).equivalentMaterials;
 }
 
-function compileBlueprintEquivalentMaterialRules(
+export function compileBlueprintEquivalentMaterialRules(
   groups?: readonly BlueprintEquivalentMaterialGroup[],
   inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>,
 ) {
@@ -382,37 +393,81 @@ function compileBlueprintEquivalentMaterialRules(
     throw new BlueprintInputError("equivalentMaterialGroups must be an array");
   }
   for (const [index, group] of (groups ?? []).entries()) {
-    const path = `equivalentMaterialGroups[${index}]`;
-    if (!isRecord(group)) {
-      throw new BlueprintInputError(`${path} must be an object`);
-    }
-    if (!Array.isArray(group.members) || group.members.length < 2) {
-      throw new BlueprintInputError(`${path}.members must be an array of at least two labels`);
-    }
-    const members = new Set<string>();
-    for (const [memberIndex, member] of group.members.entries()) {
-      const memberPath = `${path}.members[${memberIndex}]`;
-      if (typeof member !== "string" || member.length === 0 || member.trim() !== member || member === "empty") {
-        throw new BlueprintInputError(`${memberPath} must be a non-empty trimmed label other than "empty"`);
-      }
+    const { members, placeWith } = readBlueprintMaterialGroup(
+      group, `equivalentMaterialGroups[${index}]`, inPlaceTransformations,
+    );
+    for (const [memberIndex, member] of [...members].entries()) {
       if (equivalentMaterials.has(member)) {
-        throw new BlueprintInputError(`${memberPath} duplicates equivalent material "${member}"`);
+        throw new BlueprintInputError(
+          `equivalentMaterialGroups[${index}].members[${memberIndex}] duplicates equivalent material "${member}"`,
+        );
       }
-      if (inPlaceTransformations?.has(member)) {
-        throw new BlueprintInputError(`${memberPath} cannot include inPlaceTransformations target "${member}"`);
-      }
-      members.add(member);
       equivalentMaterials.set(member, members);
-    }
-    const { placeWith } = group;
-    if (placeWith !== undefined) {
-      if (typeof placeWith !== "string" || !members.has(placeWith)) {
-        throw new BlueprintInputError(`${path}.placeWith must be a non-empty trimmed label in members`);
-      }
-      for (const member of members) equivalentPlaceWithByTarget.set(member, placeWith);
+      if (placeWith !== undefined) equivalentPlaceWithByTarget.set(member, placeWith);
     }
   }
   return { equivalentMaterials, equivalentPlaceWithByTarget };
+}
+
+function readBlueprintMaterialGroup(
+  group: unknown,
+  path: string,
+  inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>,
+) {
+  if (!isRecord(group)) throw new BlueprintInputError(`${path} must be an object`);
+  if (!Array.isArray(group.members) || group.members.length < 2) {
+    throw new BlueprintInputError(`${path}.members must be an array of at least two labels`);
+  }
+  const members = new Set<string>();
+  for (const [index, member] of group.members.entries()) {
+    const memberPath = `${path}.members[${index}]`;
+    if (typeof member !== "string" || member.length === 0 || member.trim() !== member || member === "empty") {
+      throw new BlueprintInputError(`${memberPath} must be a non-empty trimmed label other than "empty"`);
+    }
+    if (members.has(member)) throw new BlueprintInputError(`${memberPath} duplicates material "${member}"`);
+    if (inPlaceTransformations?.has(member)) {
+      throw new BlueprintInputError(`${memberPath} cannot include inPlaceTransformations target "${member}"`);
+    }
+    members.add(member);
+  }
+  const { placeWith } = group;
+  if (placeWith !== undefined && (typeof placeWith !== "string" || !members.has(placeWith))) {
+    throw new BlueprintInputError(`${path}.placeWith must be a non-empty trimmed label in members`);
+  }
+  return { members, placeWith };
+}
+
+export function compileBlueprintSubgradeMaterialRules(
+  group?: BlueprintEquivalentMaterialGroup,
+  inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>,
+  equivalentPlaceWithByTarget?: ReadonlyMap<string, string>,
+): {
+  readonly subgradeMaterials: ReadonlySet<string>;
+  readonly defaultPlaceWith?: string;
+  readonly acceptedPlaceableMaterials: readonly string[];
+} | undefined {
+  if (group === undefined) return undefined;
+  const { members, placeWith } = readBlueprintMaterialGroup(group, "subgradeMaterialGroup", inPlaceTransformations);
+  const acceptedPlaceableMaterials = [...new Set([...members].map(
+    (member) => equivalentPlaceWithByTarget?.get(member) ?? member,
+  ))].slice(0, 8);
+  return {
+    subgradeMaterials: members,
+    ...(placeWith === undefined ? {} : {
+      defaultPlaceWith: equivalentPlaceWithByTarget?.get(placeWith) ?? placeWith,
+    }),
+    acceptedPlaceableMaterials,
+  };
+}
+
+function matchesSolidBlueprintCell(
+  { expect, role }: SpatialBlueprintCell,
+  actual: string,
+  equivalentMaterials?: ReadonlyMap<string, ReadonlySet<string>>,
+  subgradeMaterials?: ReadonlySet<string>,
+): boolean {
+  return actual === expect || equivalentMaterials?.get(expect)?.has(actual) === true ||
+    (role === "subgrade" && subgradeMaterials?.has(actual) === true);
 }
 
 function cellKey(x: number, y: number, z: number): string {
@@ -433,6 +488,7 @@ export function matchesBlueprintSpaceEvidence(
   options?: {
     readonly inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>;
     readonly equivalentMaterials?: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly subgradeMaterials?: ReadonlySet<string>;
   },
 ): boolean {
   const solids = record.cells.filter((cell) => cell.expect !== "empty");
@@ -442,14 +498,14 @@ export function matchesBlueprintSpaceEvidence(
     .map((cell) => [cellKey(cell.x, cell.y, cell.z), cell] as const));
   let observedSolids = 0;
   let matchedSolids = 0;
-  for (const { x, y, z, expect } of solids) {
-    const cell = observed.get(cellKey(x, y, z));
+  for (const target of solids) {
+    const cell = observed.get(cellKey(target.x, target.y, target.z));
     if (cell === undefined) continue;
     observedSolids++;
     const { actual, empty } = cell;
-    if (!empty && actual !== null && (actual === expect ||
-      options?.equivalentMaterials?.get(expect)?.has(actual) === true ||
-      canTransformInPlace(options?.inPlaceTransformations, actual, expect)
+    if (!empty && actual !== null && (
+      matchesSolidBlueprintCell(target, actual, options?.equivalentMaterials, options?.subgradeMaterials) ||
+      canTransformInPlace(options?.inPlaceTransformations, actual, target.expect)
     )) matchedSolids++;
   }
   return observedSolids > 0 && matchedSolids >= 1 && matchedSolids >= Math.ceil(observedSolids * 0.25);
@@ -545,7 +601,20 @@ function readOptionalCellProperties(
   return out;
 }
 
-function readBlueprintCells(
+export function readBlueprintCellRole(
+  value: unknown, expect: string, label: string, source: "input" | "storage" = "input",
+): SpatialBlueprintCell["role"] {
+  if (value === undefined) return undefined;
+  if (value !== "subgrade") {
+    throw new BlueprintCellRoleError(`${label} must be "subgrade" when provided`, source === "storage");
+  }
+  if (expect === "empty") {
+    throw new BlueprintCellRoleError(`${label} cannot be used with expect "empty"`, source === "storage");
+  }
+  return value;
+}
+
+export function parseSpatialBlueprintCells(
   value: unknown,
   maxCells = MAX_BLUEPRINT_CELLS
 ): readonly SpatialBlueprintCell[] {
@@ -564,6 +633,7 @@ function readBlueprintCells(
     const coord = readIntegerCoord(entry, `cells[${index}]`);
     const rec = entry as Record<string, unknown>;
     const expect = readNonEmptyString(rec.expect, `cells[${index}].expect`, 80);
+    const role = readBlueprintCellRole(rec.role, expect, `cells[${index}].role`);
     const properties = readOptionalCellProperties(
       rec.properties,
       `cells[${index}].properties`
@@ -580,6 +650,7 @@ function readBlueprintCells(
       y: coord.y,
       z: coord.z,
       expect,
+      ...(role === undefined ? {} : { role }),
       ...(properties === undefined ? {} : { properties }),
     });
   }
@@ -1105,7 +1176,7 @@ export function parseSpatialBlueprintRecord(
     if (typeof raw.updatedAt !== "number" || !Number.isFinite(raw.updatedAt)) {
       throw new Error(`${label}.updatedAt must be a finite timestamp`);
     }
-    const cells = readBlueprintCells(raw.cells, MAX_LARGE_BLUEPRINT_CELLS);
+    const cells = parseSpatialBlueprintCells(raw.cells, MAX_LARGE_BLUEPRINT_CELLS);
     const validKeys = new Set(cells.map((c) => cellKey(c.x, c.y, c.z)));
     const route =
       raw.route === undefined
@@ -1131,8 +1202,8 @@ export function parseSpatialBlueprintRecord(
       updatedAt: raw.updatedAt,
     };
   } catch (error) {
-    // Never propagate BlueprintInputError from storage parsing so corrupt
-    // persisted records are not misclassified as caller invalid_arguments.
+    // Storage corruption must stay distinct from invalid planning arguments.
+    if (error instanceof BlueprintCellRoleError) throw new BlueprintCellRoleError(error.message, true);
     if (error instanceof BlueprintInputError) {
       throw new Error(error.message);
     }
@@ -1551,7 +1622,8 @@ function planParameters(compact: boolean, allowManualDefine: boolean): Record<st
       // P0 ignores patternProperties. Defer the closed shape's field checks
       // to the expanded schema used by the dispatcher's validateArguments hook.
       shape: compact ? { allOf: [shape] } : shape,
-      cells: array(object({ "x|y|z": integer, expect: string }, ["x", "y", "z", "expect"])),
+      cells: array(object({ "x|y|z": integer, expect: string, role: { type: "string", enum: ["subgrade"] } },
+        ["x", "y", "z", "expect"])),
     } : {}),
     observed,
     observedRegion: object({
@@ -1960,22 +2032,45 @@ export function reconcileBlueprintData(
   inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>,
   toleratedEmptyLabels?: ReadonlySet<string>,
   equivalentMaterials?: ReadonlyMap<string, ReadonlySet<string>>,
+  subgradeMaterials?: ReadonlySet<string>,
+  equivalentPlaceWithByTarget?: ReadonlyMap<string, string>,
 ) {
-  return reconcileBlueprint(record, args, autoObserved, record, nonSupportingLabels, inPlaceTransformations,
-    false, toleratedEmptyLabels, equivalentMaterials).data;
+  return reconcileBlueprint(record, args, autoObserved, record, {
+    nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels,
+    equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget,
+  }).data;
+}
+
+interface BlueprintObservationRules {
+  readonly nonSupportingLabels?: ReadonlySet<string>;
+  readonly inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly toleratedEmptyLabels?: ReadonlySet<string>;
+  readonly equivalentMaterials?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly subgradeMaterials?: ReadonlySet<string>;
+  readonly equivalentPlaceWithByTarget?: ReadonlyMap<string, string>;
+}
+
+/** Captures the initial observation ledger and completion evidence for a new revision. */
+export function reconcileBlueprintInitialProgress(
+  record: SpatialBlueprintRecord,
+  args: Record<string, unknown>,
+  observations: readonly SpatialBlueprintObservedCell[],
+  options: BlueprintObservationRules,
+): SpatialBlueprintProgress {
+  const reconciliation = reconcileBlueprint(record, args, observations, record, options);
+  return reconciliationProgress(record, reconciliation, record.updatedAt);
 }
 
 function reconcileBlueprint(
   record: SpatialBlueprintRecord,
   args: Record<string, unknown>,
-  autoObserved?: readonly SpatialBlueprintObservedCell[],
-  wholeBlueprint = record,
-  nonSupportingLabels?: ReadonlySet<string>,
-  inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>,
+  autoObserved: readonly SpatialBlueprintObservedCell[] | undefined,
+  wholeBlueprint: SpatialBlueprintRecord,
+  rules: BlueprintObservationRules,
   preservePriorObservations = false,
-  toleratedEmptyLabels?: ReadonlySet<string>,
-  equivalentMaterials?: ReadonlyMap<string, ReadonlySet<string>>,
 ) {
+  const { nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels,
+    equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget } = rules;
   const emptyLabels = new Set<string>(["empty"]);
   if (args.emptyLabels !== undefined) {
     if (!Array.isArray(args.emptyLabels) || args.emptyLabels.length > 16) {
@@ -2127,6 +2222,7 @@ function reconcileBlueprint(
 
   for (const target of wholeBlueprint.cells) {
     const key = cellKey(target.x, target.y, target.z);
+    const canonicalExpect = equivalentPlaceWithByTarget?.get(target.expect) ?? target.expect;
     const obs = observedMap.get(key);
     const outsideScope = scoped && !solidTargetMap.has(key) && !requiredEmptyKeys.has(key);
     const observed = obs?.status === "observed" && (target.expect === "empty" || obs.empty || obs.actual !== null);
@@ -2139,7 +2235,7 @@ function reconcileBlueprint(
       const matches = target.expect === "empty"
         ? obs.empty || (obs.actual !== null && toleratedEmptyLabels?.has(obs.actual) === true)
         : !obs.empty && obs.actual !== null &&
-          (obs.actual === target.expect || equivalentMaterials?.get(target.expect)?.has(obs.actual) === true);
+          matchesSolidBlueprintCell(target, obs.actual, equivalentMaterials, subgradeMaterials);
       status = matches ? "matched" : obs.empty ? "missing" : "misplaced";
     }
     const inPlaceTransform = status === "misplaced" && (preserveStatus
@@ -2149,10 +2245,10 @@ function reconcileBlueprint(
     overall[status] += 1;
     if (status !== "unobserved") observedCellStatuses[key] = status;
     if (target.expect !== "empty") {
-      const prior = materials.get(target.expect);
+      const prior = materials.get(canonicalExpect);
       const total = (prior?.total ?? 0) + 1;
       const matched = (prior?.matched ?? 0) + Number(status === "matched");
-      materials.set(target.expect, { total, matched, remaining: total - matched });
+      materials.set(canonicalExpect, { total, matched, remaining: total - matched });
     }
     if (outsideScope) continue;
     scopedCounts[status] += 1;
@@ -2161,7 +2257,7 @@ function reconcileBlueprint(
         x: target.x,
         y: target.y,
         z: target.z,
-        expect: target.expect,
+        expect: canonicalExpect,
         status: obs?.status ?? "not_provided",
       });
       continue;
@@ -2227,7 +2323,7 @@ function reconcileBlueprint(
         x: target.x,
         y: target.y,
         z: target.z,
-        expect: target.expect,
+        expect: canonicalExpect,
         actual: obs.actual ?? "empty",
         ...(dist === undefined ? {} : { distance: dist }),
         ...(withinReach === undefined ? {} : { withinReach }),
@@ -2240,7 +2336,7 @@ function reconcileBlueprint(
         x: target.x,
         y: target.y,
         z: target.z,
-        expect: target.expect,
+        expect: inPlaceTransform ? target.expect : canonicalExpect,
         actual: obs.actual ?? "unknown",
         reason: "wrong_material",
         ...(inPlaceTransform ? { inPlaceTransform: true } : {}),
@@ -2631,23 +2727,47 @@ function findCandidateVantages(
   return candidateVantages.slice(0, 3);
 }
 
-function lastMaterialProgress(record: SpatialBlueprintRecord): Readonly<Record<string, SpatialMaterialProgress>> {
-  return record.progress?.materialProgress ?? Object.fromEntries(
+function lastMaterialProgress(
+  record: SpatialBlueprintRecord,
+  equivalentPlaceWithByTarget: ReadonlyMap<string, string>,
+): Readonly<Record<string, SpatialMaterialProgress>> {
+  const progress = record.progress?.materialProgress ?? Object.fromEntries(
     Object.entries(record.countsByExpect)
       .filter(([material]) => material !== "empty")
       .map(([material, total]) => [material, { total, matched: 0, remaining: total }])
   );
+  const canonical = new Map<string, SpatialMaterialProgress>();
+  for (const [label, { total, matched, remaining }] of Object.entries(progress)) {
+    const material = equivalentPlaceWithByTarget.get(label) ?? label;
+    const prior = canonical.get(material);
+    canonical.set(material, {
+      total: total + (prior?.total ?? 0), matched: matched + (prior?.matched ?? 0),
+      remaining: remaining + (prior?.remaining ?? 0),
+    });
+  }
+  return Object.fromEntries(canonical);
 }
 
 function reconciliationProgress(
   record: SpatialBlueprintRecord,
-  { data, observedCellStatuses, observedInPlaceTransforms, overall }: ReturnType<typeof reconcileBlueprint>,
+  { data, observedCellStatuses, observedInPlaceTransforms, overall, completion }: ReturnType<typeof reconcileBlueprint>,
   now: number,
 ): SpatialBlueprintProgress {
   const status = record.status === "abandoned" || record.status === "completed" ? record.status
     : overall.matched === record.cells.length ? "completed" : record.status ?? "in_progress";
   const statusReason = status === "completed" && record.status !== "completed" &&
     record.statusReason?.startsWith("Observed structural damage:") ? undefined : record.statusReason;
+  const completionBaseline = record.progress?.completionBaseline ?? (
+    status === "completed" && overall.matched === record.cells.length
+      ? {
+          completedAt: now,
+          intactSolidKeys: [...completion.matchedKeys].sort(),
+          matchedSolidCount: completion.counts.matchedSolids,
+          toleratedWrongMaterialCount: 0,
+          toleratedOccupiedEmptyCount: 0,
+        }
+      : undefined
+  );
   return {
     blueprintId: record.blueprintId,
     revision: record.revision,
@@ -2663,7 +2783,7 @@ function reconciliationProgress(
     materialProgress: data.materialProgress,
     observedCellStatuses,
     ...(Object.keys(observedInPlaceTransforms).length === 0 ? {} : { observedInPlaceTransforms }),
-    ...(record.progress?.completionBaseline === undefined ? {} : { completionBaseline: record.progress.completionBaseline }),
+    ...(completionBaseline === undefined ? {} : { completionBaseline }),
     ...(data.phaseProgress === undefined ? {} : { phases: data.phaseProgress }),
     updatedAt: now,
   };
@@ -2673,13 +2793,7 @@ function reconciliationProgress(
 export function auditBlueprintIntegrity(
   record: SpatialBlueprintRecord,
   observations: readonly SpatialBlueprintObservedCell[],
-  options: {
-    readonly clock?: () => number;
-    readonly nonSupportingLabels?: ReadonlySet<string>;
-    readonly inPlaceTransformations?: ReadonlyMap<string, ReadonlySet<string>>;
-    readonly toleratedEmptyLabels?: ReadonlySet<string>;
-    readonly equivalentMaterials?: ReadonlyMap<string, ReadonlySet<string>>;
-  } = {},
+  options: BlueprintObservationRules & { readonly clock?: () => number } = {},
 ): BlueprintIntegrityAuditResult {
   const solids = record.cells.filter((cell) => cell.expect !== "empty");
   const savedKeys = new Set(record.progress?.completionBaseline?.intactSolidKeys);
@@ -2694,24 +2808,26 @@ export function auditBlueprintIntegrity(
   }
   const observed = new Map(observations.filter((obs) => obs.status === "observed")
     .map((obs) => [cellKey(obs.x, obs.y, obs.z), obs]));
-  const breachedCells = baseline.filter(({ x, y, z, expect }) => {
-    const obs = observed.get(cellKey(x, y, z));
-    return obs?.empty === true || canTransformInPlace(options.inPlaceTransformations, obs?.actual, expect);
+  const breachedCells = baseline.filter((target) => {
+    const obs = observed.get(cellKey(target.x, target.y, target.z));
+    if (obs === undefined) return false;
+    return obs.empty || (obs.actual !== null &&
+      !matchesSolidBlueprintCell(target, obs.actual, options.equivalentMaterials, options.subgradeMaterials) &&
+      canTransformInPlace(options.inPlaceTransformations, obs.actual, target.expect));
   });
   const breachedSolidCount = breachedCells.length;
   const integrityRatio = (baselineSolidCount - breachedSolidCount) / baselineSolidCount;
   const degraded = baselineSolidCount > 0 && breachedSolidCount >= minBreachesForDegradation(baselineSolidCount);
   const missingCounts = new Map<string, number>();
   for (const { expect } of breachedCells) {
-    missingCounts.set(expect, (missingCounts.get(expect) ?? 0) + 1);
+    const canonicalExpect = options.equivalentPlaceWithByTarget?.get(expect) ?? expect;
+    missingCounts.set(canonicalExpect, (missingCounts.get(canonicalExpect) ?? 0) + 1);
   }
   const missingByMaterial = Object.fromEntries(missingCounts);
   const result = { degraded, baselineSolidCount, breachedSolidCount, integrityRatio, breachedCells, missingByMaterial };
   if (!degraded) return result;
 
-  const reconciliation = reconcileBlueprint(record, {}, [...observed.values()], record,
-    options.nonSupportingLabels, options.inPlaceTransformations, true,
-    options.toleratedEmptyLabels, options.equivalentMaterials);
+  const reconciliation = reconcileBlueprint(record, {}, [...observed.values()], record, options, true);
   const materials = [...missingCounts].map(([label, count]) => `${label} x${count}`).join(", ");
   const statusReason = (
     `Observed structural damage: ${breachedSolidCount}/${baselineSolidCount} intact solid cells breached ` +
@@ -2745,9 +2861,10 @@ export function isFacilityApronEligible(
   record: Pick<SpatialBlueprintRecord, "status" | "bounds" | "solidCount">,
 ): boolean {
   const { min, max } = record.bounds;
+  const footprint = (max.x - min.x + 1) * (max.z - min.z + 1);
   return record.status === "completed" &&
-    (max.x - min.x + 1) * (max.z - min.z + 1) >= MIN_FACILITY_APRON_FOOTPRINT &&
-    record.solidCount >= MIN_FACILITY_APRON_SOLIDS;
+    ((footprint >= MIN_FACILITY_APRON_FOOTPRINT && record.solidCount >= MIN_FACILITY_APRON_SOLIDS) ||
+      (record.solidCount >= 4 && (max.y - min.y + 1 >= 3 || footprint >= 6)));
 }
 
 export interface FacilityApronRoughnessOptions {
@@ -2786,11 +2903,45 @@ export function summarizeFacilityApronTerrain(
   observations: readonly SpatialBlueprintObservedCell[],
   options?: FacilityApronRoughnessOptions,
 ): FacilityApronRoughnessSummary {
+  return summarizeApronTerrain(record, allRecords, observations, isFacilityApronEligible(record), options);
+}
+
+/** Summarizes the terrain around a point where the actor stands. */
+export function summarizeAnchorApronTerrain(
+  anchor: { readonly anchorId: string; readonly label: string; readonly coord: SpatialCellCoord; readonly spaceId?: string },
+  allRecords: readonly SpatialBlueprintRecord[],
+  observations: readonly SpatialBlueprintObservedCell[],
+  options?: FacilityApronRoughnessOptions,
+): FacilityApronRoughnessSummary {
+  const { x, y, z } = anchor.coord;
+  const sill = { x, y: y - 1, z };
+  const bounds = { min: sill, max: { x, y: y + 1, z } };
+  const coveredByFacility = allRecords.some((record) => {
+    if (!isFacilityApronEligible(record) || !sharesBlueprintSpace(anchor.spaceId, record.spaceId)) return false;
+    const { min, max } = record.bounds;
+    return Math.max(min.x - x, x - max.x, min.y - y, y - max.y, min.z - z, z - max.z, 0) <= 2;
+  });
+  return summarizeApronTerrain({ bounds, cells: [], spaceId: anchor.spaceId },
+    allRecords, observations, !coveredByFacility, options, sill);
+}
+
+function sharesBlueprintSpace(left: string | undefined, right: string | undefined): boolean {
+  return left === undefined || right === undefined || right === left;
+}
+
+function summarizeApronTerrain(
+  record: Pick<SpatialBlueprintRecord, "bounds" | "cells" | "spaceId"> & { readonly blueprintId?: string },
+  allRecords: readonly SpatialBlueprintRecord[],
+  observations: readonly SpatialBlueprintObservedCell[],
+  eligible: boolean,
+  options?: FacilityApronRoughnessOptions,
+  pointSill?: SpatialCellCoord,
+): FacilityApronRoughnessSummary {
   const apronWidth = options?.apronWidth ?? FACILITY_APRON_WIDTH;
   if (!Number.isInteger(apronWidth) || apronWidth < 1 || apronWidth > 12) {
     throw new BlueprintInputError("apronWidth must be an integer in 1..12");
   }
-  if (!isFacilityApronEligible(record)) {
+  if (!eligible) {
     return {
       eligible: false, apronWidth, observedApronColumns: 0,
       pitCount: 0, pillarCount: 0, floatingRemnantCount: 0,
@@ -2807,7 +2958,7 @@ export function summarizeFacilityApronTerrain(
     Math.max(min.x - x, x - max.x, min.z - z, z - max.z, 0);
   const footprints = [record, ...allRecords.filter((other) =>
     other.blueprintId !== record.blueprintId && other.status !== "abandoned" &&
-    (record.spaceId === undefined || other.spaceId === undefined || other.spaceId === record.spaceId)
+    sharesBlueprintSpace(record.spaceId, other.spaceId)
   )];
   const occupancy = new Map<string, "solid" | "passable">();
   const materials = new Map<string, string>();
@@ -2838,6 +2989,9 @@ export function summarizeFacilityApronTerrain(
       const key = columnKey(x, z);
       if (y < (surfaces.get(key)?.y ?? Infinity)) surfaces.set(key, { x, y, z, kind: "sill" });
     }
+  }
+  if (pointSill !== undefined) {
+    surfaces.set(columnKey(pointSill.x, pointSill.z), { ...pointSill, kind: "sill" });
   }
 
   const directions = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
@@ -3031,6 +3185,10 @@ export function createBlueprintTools(
   const { inPlaceTransformations, emptyPlacementByTarget } = compileBlueprintTransformationRules(options.inPlaceTransformations);
   const { equivalentMaterials, equivalentPlaceWithByTarget } =
     compileBlueprintEquivalentMaterialRules(options.equivalentMaterialGroups, inPlaceTransformations);
+  const subgradeRules = compileBlueprintSubgradeMaterialRules(
+    options.subgradeMaterialGroup, inPlaceTransformations, equivalentPlaceWithByTarget,
+  );
+  const { subgradeMaterials, acceptedPlaceableMaterials = [] } = subgradeRules ?? {};
   const declaredLabels = options.toleratedEmptyLabels;
   if (declaredLabels !== undefined && !Array.isArray(declaredLabels)) {
     throw new BlueprintInputError("toleratedEmptyLabels must be an array");
@@ -3043,6 +3201,10 @@ export function createBlueprintTools(
     }
     return label;
   }));
+  const observationRules = {
+    nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels,
+    equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget,
+  };
   const actorHorizontalRadius = options.actorHorizontalRadius ?? 0.3;
   if (!Number.isFinite(actorHorizontalRadius) || actorHorizontalRadius < 0 || actorHorizontalRadius > 2) {
     throw new BlueprintInputError("actorHorizontalRadius must be finite and between 0 and 2");
@@ -3050,9 +3212,7 @@ export function createBlueprintTools(
 
   const reconcileProgress = (record: SpatialBlueprintRecord, reconciliation: ReturnType<typeof reconcileBlueprint>) => {
     const damage = record.status === "completed"
-      ? auditBlueprintIntegrity(record, [...reconciliation.geometry.observedMap.values()], {
-          clock, nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels, equivalentMaterials,
-        }).progress
+      ? auditBlueprintIntegrity(record, [...reconciliation.geometry.observedMap.values()], { ...observationRules, clock }).progress
       : undefined;
     if (damage === undefined) {
       return { progress: reconciliationProgress(record, reconciliation, clock()), canComplete: reconciliation.data.canComplete };
@@ -3079,7 +3239,7 @@ export function createBlueprintTools(
       : undefined;
     if (evidence?.signal.aborted) return false;
     if (evidence !== undefined && liveSpaceId !== undefined && matchesBlueprintSpaceEvidence(
-      record, [...evidence.observedMap.values()], { inPlaceTransformations, equivalentMaterials },
+      record, [...evidence.observedMap.values()], observationRules,
     )) {
       const latest = await options.store.get(record.blueprintId);
       if (evidence.signal.aborted) return false;
@@ -3116,8 +3276,7 @@ export function createBlueprintTools(
     const autoObserved = checkProgress && !explicitObservation
       ? await options.readObservedRegion?.(expandBoundsForEye(record.bounds, args), signal) : undefined;
     const reconciliation = checkProgress && (explicitObservation || autoObserved !== undefined)
-      ? reconcileBlueprint(record, args, autoObserved, record, nonSupportingLabels, inPlaceTransformations,
-          false, toleratedEmptyLabels, equivalentMaterials)
+      ? reconcileBlueprint(record, args, autoObserved, record, observationRules)
       : undefined;
 
     const progress = reconciliation === undefined ? undefined : reconciliationProgress(record, reconciliation, clock());
@@ -3150,9 +3309,9 @@ export function createBlueprintTools(
   const tool: RegisteredTool = {
     name: BLUEPRINT_TOOL_NAMES.plan,
     description: allowManualDefine
-      ? `Fast, single-call local 3D placement calculator. define (<=${MAX_BLUEPRINT_CELLS} cells, no subagent) uses title, cells or single-material shape(hollow_frame/box), route,note. ` +
+      ? `Fast, single-call local 3D placement calculator. define (<=${MAX_BLUEPRINT_CELLS} cells, no subagent) uses title, cells or single-material shape, route,note. ` +
         "Use blueprintId except list (see blueprint__design). next_batch gives reachable steps (actorPosition/actorEyePosition,reachLimit,maxCells). " +
-        "reconcile(phaseId/sliceY,observed/observedRegion,emptyLabels,maxItems), get_phase(phaseId,sliceY,offset/limit), get/list/delete, pause/resume/abandon(reason). complete verified builds (optional reason, 1–300 chars)."
+        "reconcile(phaseId/sliceY,observed/observedRegion,emptyLabels,maxItems), get_phase(phaseId,sliceY,offset/limit), get/list/delete, pause/resume/abandon(reason). complete verifies builds."
       : "blueprint__design creates and revises blueprints. Use blueprintId except list. next_batch plans reachable steps, reconcile verifies progress, get_phase/get/list inspect, pause/resume/abandon/delete manage, and complete verifies finished builds.",
     parameters: planParameters(true, allowManualDefine),
     validateArguments: (args) => validateToolArguments(dispatchParameters, args),
@@ -3405,8 +3564,9 @@ export function createBlueprintTools(
           const scopedCells = cellsForPhase(activePhase);
           const completionHint = 'canComplete: true. You may call blueprint__plan(operation:"complete") now.';
           if (scopedCells.length === 0) {
-            const { data: { canComplete } } = reconcileBlueprint({ ...record, cells: [] }, args, undefined, record,
-              nonSupportingLabels, inPlaceTransformations, false, toleratedEmptyLabels, equivalentMaterials);
+            const { data: { canComplete } } = reconcileBlueprint(
+              { ...record, cells: [] }, args, undefined, record, observationRules,
+            );
             return boundedResponse(
               BLUEPRINT_TOOL_NAMES.plan,
               {
@@ -3417,7 +3577,7 @@ export function createBlueprintTools(
                 complete: true,
                 canComplete,
                 ...(canComplete ? { hint: completionHint } : {}),
-                materialProgress: lastMaterialProgress(record),
+                materialProgress: lastMaterialProgress(record, equivalentPlaceWithByTarget),
                 note: "No target cells match the requested phase/slice filter.",
               },
               maxResponseBytes,
@@ -3445,11 +3605,8 @@ export function createBlueprintTools(
               batchArgs,
               autoObserved === undefined ? undefined : observations,
               wholeBlueprint,
-              nonSupportingLabels,
-              inPlaceTransformations,
+              observationRules,
               wholeBlueprint.status === "in_progress" && wholeBlueprint.progress?.completionBaseline !== undefined,
-              toleratedEmptyLabels,
-              equivalentMaterials,
             );
             const { progress, canComplete } = reconcileProgress(wholeBlueprint, reconciliation);
             const { data: reconciled, geometry } = reconciliation;
@@ -3494,11 +3651,20 @@ export function createBlueprintTools(
             };
             const placementTarget = (key: string, expect: string) => {
               const base = emptyPlacementByTarget.get(expect);
-              if (base !== undefined) return { expect: base, targetExpect: expect };
-              const placeWith = equivalentPlaceWithByTarget.get(expect);
-              if (placeWith !== undefined && placeWith !== expect) return { expect: placeWith, targetExpect: expect };
-              const properties = cellByKey.get(key)?.properties;
-              return { expect, ...(properties === undefined ? {} : { properties }) };
+              const cell = cellByKey.get(key);
+              const properties = cell?.properties;
+              const target = base === undefined
+                ? { expect, ...(properties === undefined ? {} : { properties }) }
+                : { expect: base, targetExpect: expect };
+              if (cell?.role !== "subgrade") return target;
+              return {
+                ...target,
+                role: cell.role,
+                ...(acceptedPlaceableMaterials.length === 0 ? {} : {
+                  acceptedMaterials: [target.expect, ...acceptedPlaceableMaterials.filter((label) => label !== target.expect)]
+                    .slice(0, 8),
+                }),
+              };
             };
 
             const cleanup = (repairScope ? transformBreaches : [...misplaced]).sort((left, right) =>
@@ -3870,9 +4036,8 @@ export function createBlueprintTools(
             const reconciliation = autoObserved !== undefined || args.observed !== undefined ||
               args.observedRegion !== undefined || existing.progress !== undefined ||
               options.readObservedRegion !== undefined || solidCount === 0
-              ? reconcileBlueprint(existing, args, autoObserved, existing, nonSupportingLabels, inPlaceTransformations,
-                  (existing.progress?.completionBaseline?.intactSolidKeys.length ?? 0) > 0,
-                  toleratedEmptyLabels, equivalentMaterials)
+              ? reconcileBlueprint(existing, args, autoObserved, existing, observationRules,
+                  (existing.progress?.completionBaseline?.intactSolidKeys.length ?? 0) > 0)
               : undefined;
             if (reconciliation !== undefined) {
               const { geometry, completion: { canComplete, counts, limits, matchedKeys, intactSubstitutedKeys, repair } } = reconciliation;
@@ -3967,7 +4132,7 @@ export function createBlueprintTools(
               operation,
               blueprint: summarizeBlueprint(saved),
               ...(operation === "resume" && reconciliation === undefined ? {
-                materialProgress: lastMaterialProgress(updated),
+                materialProgress: lastMaterialProgress(updated, equivalentPlaceWithByTarget),
                 lastReconciledAt: updated.progress?.lastReconciledAt,
               } : {}),
               reconciliation,
@@ -3993,10 +4158,16 @@ export function createBlueprintTools(
               "provide either shape or cells for operation:\"define\", not both"
             );
           }
-          const cells =
+          const requestedCells =
             args.shape !== undefined
               ? expandShapeToCells(args.shape)
-              : readBlueprintCells(args.cells);
+              : parseSpatialBlueprintCells(args.cells);
+          const cells = requestedCells.map((cell) => {
+            const canonicalExpect = equivalentPlaceWithByTarget.get(cell.expect);
+            return canonicalExpect === undefined || canonicalExpect === cell.expect
+              ? cell
+              : { ...cell, expect: canonicalExpect };
+          });
           const validKeys = new Set(cells.map((c) => cellKey(c.x, c.y, c.z)));
           const route =
             args.route === undefined
@@ -4100,23 +4271,23 @@ export function createBlueprintTools(
                 (sliceY === undefined || y === sliceY) && (phaseKeys?.has(cellKey(x, y, z)) ?? true)
               );
           if (scopedCells.length === 0) {
-            const { data: { canComplete } } = reconcileBlueprint({ ...record, cells: [] }, args, undefined, record,
-              nonSupportingLabels, inPlaceTransformations, false, toleratedEmptyLabels, equivalentMaterials);
+            const { data: { canComplete } } = reconcileBlueprint(
+              { ...record, cells: [] }, args, undefined, record, observationRules,
+            );
             return boundedResponse(BLUEPRINT_TOOL_NAMES.plan, {
               operation, blueprintId, revision: record.revision,
               complete: true,
               canComplete,
               counts: { total: 0, matched: 0, missing: 0, misplaced: 0, unobserved: 0 },
-              materialProgress: lastMaterialProgress(record),
+              materialProgress: lastMaterialProgress(record, equivalentPlaceWithByTarget),
               note: "No target cells match the requested phase/slice filter.",
             }, maxResponseBytes, { operation, blueprintId, complete: true });
           }
           const scopedRecord = scopedCells === record.cells ? record
             : { ...record, ...buildBlueprintMetadata(scopedCells), cells: scopedCells };
           const autoObserved = await readPlanningObservations(scopedRecord.bounds, args, context.signal);
-          const reconciliation = reconcileBlueprint(scopedRecord, args, autoObserved, record, nonSupportingLabels, inPlaceTransformations,
-            record.status === "in_progress" && record.progress?.completionBaseline !== undefined,
-            toleratedEmptyLabels, equivalentMaterials);
+          const reconciliation = reconcileBlueprint(scopedRecord, args, autoObserved, record, observationRules,
+            record.status === "in_progress" && record.progress?.completionBaseline !== undefined);
           const { progress, canComplete } = reconcileProgress(record, reconciliation);
           if (!await persistProgress(record, progress, {
             observedMap: reconciliation.geometry.observedMap, signal: context.signal,
@@ -4142,7 +4313,7 @@ export function createBlueprintTools(
         };
       } catch (error) {
         if (context.signal.aborted) return cancelled();
-        if (error instanceof BlueprintInputError) {
+        if (error instanceof BlueprintInputError && !(error instanceof BlueprintCellRoleError && error.stored)) {
           return {
             status: "failed",
             content: `Blueprint planning arguments are invalid: ${boundedMessage(error.message)}`,
@@ -4322,7 +4493,7 @@ export function formatActiveBlueprintsTail(
     // slices on demand via blueprint__plan(operation:"next_batch"|"get_phase").
     if (record.cells.length > 32) {
       lines.push(
-        `  (large blueprint: ${record.cells.length} cells persisted on disk; use blueprint__plan(operation:"next_batch", blueprintId:"${record.blueprintId}") to read the next reachable batch)`
+        `  (large blueprint: ${record.cells.length} cells persisted on disk; use blueprint__plan(operation:"next_batch", blueprintId:"${record.blueprintId}"))`
       );
       continue;
     }
