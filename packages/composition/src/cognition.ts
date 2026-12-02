@@ -88,8 +88,9 @@ import {
 import {
   FACILITY_APRON_WIDTH,
   auditBlueprintIntegrity,
-  compileBlueprintEquivalentMaterials,
+  compileBlueprintEquivalentMaterialRules,
   compileBlueprintInPlaceTransformations,
+  compileBlueprintSubgradeMaterialRules,
   createBlueprintDesignSubagent,
   createBlueprintTools,
   createCognitiveAnalysisPort,
@@ -110,6 +111,7 @@ import {
   normalizeBlueprintSpaceId,
   parseBlueprintDesignJobRecord,
   parseSpatialBlueprintRecord,
+  summarizeAnchorApronTerrain,
   summarizeFacilityApronTerrain,
   withBlueprintProgress,
   type BlueprintDesignDomainSpec,
@@ -295,8 +297,16 @@ export interface CognitionLayer {
     readonly spaceId?: string;
     readonly actorPosition?: SpatialCellCoord;
   }) => readonly FacilityApronReport[];
-  readonly patrolCompletedBlueprints: (options?: { readonly force?: boolean; readonly signal?: AbortSignal }) =>
-    Promise<readonly BlueprintIntegrityAlert[]>;
+  readonly patrolCompletedBlueprints: (options?: {
+    readonly force?: boolean;
+    readonly signal?: AbortSignal;
+    readonly anchors?: readonly {
+      readonly anchorId: string;
+      readonly label: string;
+      readonly coord: SpatialCellCoord;
+      readonly spaceId?: string;
+    }[];
+  }) => Promise<readonly BlueprintIntegrityAlert[]>;
   /** Synchronous snapshot of tracked blueprint-design subagent jobs for ephemeral tail projection. */
   readonly readBlueprintDesignJobs: () => readonly BlueprintDesignJobRecord[];
   disposeBlueprintDesigner(): Promise<void>;
@@ -996,7 +1006,34 @@ export async function createCognitionLayer(
     readonly revision: number;
   }>();
   const readBlueprintIntegrityAlerts = () => [...integrityAlerts.values()].map(({ alert }) => alert);
-  const apronReports = new Map<string, { readonly report: FacilityApronReport; readonly revision: number }>();
+  const apronReports = new Map<string, { readonly report: FacilityApronReport; readonly revision?: number }>();
+  const updateApronReport = (
+    site: Pick<FacilityApronReport, "blueprintId" | "title" | "bounds" | "spaceId">,
+    summary: ReturnType<typeof summarizeFacilityApronTerrain>,
+    revision?: number,
+  ) => {
+    const { blueprintId, spaceId } = site;
+    const {
+      eligible, apronWidth, pitCount, pillarCount, floatingRemnantCount,
+      pitSampleCoords, pillarSampleCoords, floatingSampleCoords, priorityPatch,
+    } = summary;
+    const previous = apronReports.get(blueprintId);
+    const hasReport = previous !== undefined && previous.report.spaceId === spaceId;
+    const remnantTotal = pillarCount + floatingRemnantCount;
+    if (eligible && (pitCount >= (hasReport ? 2 : 4) || remnantTotal >= (hasReport ? 1 : 2))) {
+      apronReports.set(blueprintId, {
+        revision,
+        report: {
+          ...site, apronWidth, pitCount, pillarCount, floatingRemnantCount,
+          pitSampleCoords, pillarSampleCoords, floatingSampleCoords,
+          ...(priorityPatch === undefined ? {} : { priorityPatch }),
+          detectedAt: clock(),
+        },
+      });
+    } else {
+      apronReports.delete(blueprintId);
+    }
+  };
   const resolveSpaceId = options.spatial?.resolveSpaceId ?? options.resolveSpaceId;
   const readFacilityApronReports: CognitionLayer["readFacilityApronReports"] = (filter) => {
     const liveSpaceId = normalizeBlueprintSpaceId(filter?.spaceId);
@@ -1103,10 +1140,28 @@ export async function createCognitionLayer(
       }
     })
     .catch(() => undefined);
+  const domainSpec = options.blueprintDesigner?.domainSpec;
+  const integrityInPlaceTransformations = compileBlueprintInPlaceTransformations(domainSpec?.inPlaceTransformations);
+  const equivalentRules = compileBlueprintEquivalentMaterialRules(
+    domainSpec?.equivalentMaterialGroups, integrityInPlaceTransformations,
+  );
+  const subgradeRules = compileBlueprintSubgradeMaterialRules(
+    domainSpec?.subgradeMaterialGroup, integrityInPlaceTransformations, equivalentRules.equivalentPlaceWithByTarget,
+  );
+  const integrityOptions = {
+    clock,
+    nonSupportingLabels: new Set(domainSpec?.nonSupportingLabels),
+    inPlaceTransformations: integrityInPlaceTransformations,
+    equivalentMaterials: equivalentRules.equivalentMaterials,
+    equivalentPlaceWithByTarget: equivalentRules.equivalentPlaceWithByTarget,
+    subgradeMaterials: subgradeRules?.subgradeMaterials,
+    toleratedEmptyLabels: new Set(domainSpec?.toleratedEmptyLabels),
+  };
   const onBlueprintChanged = (records: readonly SpatialBlueprintRecord[]) => {
     hasLiveBlueprintUpdate = true;
     activeBlueprints = records;
     for (const [blueprintId, entry] of apronReports) {
+      if (entry.revision === undefined) continue;
       const record = records.find((candidate) => candidate.blueprintId === blueprintId);
       if (record?.status !== "completed" || record.revision !== entry.revision) apronReports.delete(blueprintId);
     }
@@ -1126,7 +1181,10 @@ export async function createCognitionLayer(
         integrityAlerts.delete(blueprintId);
       } else if (remaining.length !== entry.breachedCells.length) {
         const counts = new Map<string, number>();
-        for (const { expect } of remaining) counts.set(expect, (counts.get(expect) ?? 0) + 1);
+        for (const { expect } of remaining) {
+          const material = equivalentRules.equivalentPlaceWithByTarget.get(expect) ?? expect;
+          counts.set(material, (counts.get(material) ?? 0) + 1);
+        }
         const { baselineSolidCount } = entry.alert;
         integrityAlerts.set(blueprintId, {
           ...entry,
@@ -1158,7 +1216,6 @@ export async function createCognitionLayer(
         onChanged: onBlueprintChanged,
         onJobChanged: onDesignJobChanged,
       });
-  const domainSpec = options.blueprintDesigner?.domainSpec;
   const maxPatrolRegionCells = 24_000;
   let patrolInFlight = false;
   let lastPatrolAt = -Infinity;
@@ -1215,27 +1272,8 @@ export async function createCognitionLayer(
             (liveSpaceId === undefined || other.spaceId === undefined || other.spaceId === liveSpaceId));
           const summary = summarizeFacilityApronTerrain(record, inSpace, terrain, integrityOptions);
           const { blueprintId, title, bounds, revision } = record;
-          const {
-            eligible, apronWidth, pitCount, pillarCount, floatingRemnantCount,
-            pitSampleCoords, pillarSampleCoords, floatingSampleCoords, priorityPatch,
-          } = summary;
-          const hasReport = apronReports.has(blueprintId);
-          const remnantTotal = pillarCount + floatingRemnantCount;
-          if (eligible && (pitCount >= (hasReport ? 2 : 4) || remnantTotal >= (hasReport ? 1 : 2))) {
-            const spaceId = record.spaceId ?? liveSpaceId;
-            apronReports.set(blueprintId, {
-              revision,
-              report: {
-                blueprintId, title, bounds, apronWidth, pitCount, pillarCount, floatingRemnantCount,
-                pitSampleCoords, pillarSampleCoords, floatingSampleCoords,
-                ...(priorityPatch === undefined ? {} : { priorityPatch }),
-                detectedAt: clock(),
-                ...(spaceId === undefined ? {} : { spaceId }),
-              },
-            });
-          } else if (hasReport) {
-            apronReports.delete(blueprintId);
-          }
+          const spaceId = record.spaceId ?? liveSpaceId;
+          updateApronReport({ blueprintId, title, bounds, ...(spaceId === undefined ? {} : { spaceId }) }, summary, revision);
           continue;
         }
         const current = await blueprintStore.get(record.blueprintId);
@@ -1260,6 +1298,39 @@ export async function createCognitionLayer(
           },
         });
       }
+      if (patrolOptions?.anchors !== undefined && !signal?.aborted) {
+        const anchors = patrolOptions.anchors.flatMap(({ anchorId, label, coord, spaceId: rawSpaceId }) => {
+          const spaceId = normalizeBlueprintSpaceId(rawSpaceId);
+          if (liveSpaceId !== undefined && spaceId !== undefined && spaceId !== liveSpaceId) return [];
+          const reportSpaceId = spaceId ?? liveSpaceId;
+          return [{ anchorId, label, coord, ...(reportSpaceId === undefined ? {} : { spaceId: reportSpaceId }) }];
+        });
+        const anchorSpaces = new Map(anchors.map(({ anchorId, spaceId }) => [`anchor:${anchorId}`, spaceId]));
+        for (const [id, entry] of apronReports) {
+          if (entry.revision === undefined && (!anchorSpaces.has(id) || anchorSpaces.get(id) !== entry.report.spaceId)) {
+            apronReports.delete(id);
+          }
+        }
+        const padding = FACILITY_APRON_WIDTH - 1;
+        for (const anchor of anchors.slice(0, 4)) {
+          const { anchorId, label, coord: { x, y, z }, spaceId } = anchor;
+          const terrain = await readObservedRegion({
+            min: { x: x - padding, y: y - 3, z: z - padding },
+            max: { x: x + padding, y: y + 2, z: z + padding },
+          }, signal, true, liveSpaceId).catch(() => []);
+          if (signal?.aborted) break;
+          const inSpace = activeBlueprints.filter((other) => other.status !== "abandoned" &&
+            (liveSpaceId === undefined || other.spaceId === undefined || other.spaceId === liveSpaceId));
+          const summary = summarizeAnchorApronTerrain(anchor, inSpace, terrain, integrityOptions);
+          if (terrain.length === 0 && summary.eligible) continue;
+          updateApronReport({
+            blueprintId: `anchor:${anchorId}`,
+            title: label,
+            bounds: { min: { x, y: y - 1, z }, max: { x, y: y + 1, z } },
+            ...(spaceId === undefined ? {} : { spaceId }),
+          }, summary);
+        }
+      }
       return readBlueprintIntegrityAlerts();
     } finally {
       patrolInFlight = false;
@@ -1282,24 +1353,15 @@ export async function createCognitionLayer(
       ...(domainSpec?.equivalentMaterialGroups === undefined
         ? {}
         : { equivalentMaterialGroups: domainSpec.equivalentMaterialGroups }),
+      ...(domainSpec?.subgradeMaterialGroup === undefined
+        ? {}
+        : { subgradeMaterialGroup: domainSpec.subgradeMaterialGroup }),
       ...(domainSpec?.toleratedEmptyLabels === undefined
         ? {}
         : { toleratedEmptyLabels: domainSpec.toleratedEmptyLabels }),
     }),
     ...(designSubagent === undefined ? [] : [designSubagent.tool]),
   ];
-  const integrityInPlaceTransformations = compileBlueprintInPlaceTransformations(domainSpec?.inPlaceTransformations);
-  const integrityOptions = {
-    clock,
-    nonSupportingLabels: new Set(domainSpec?.nonSupportingLabels),
-    inPlaceTransformations: integrityInPlaceTransformations,
-    equivalentMaterials: compileBlueprintEquivalentMaterials(
-      domainSpec?.equivalentMaterialGroups,
-      integrityInPlaceTransformations,
-    ),
-    toleratedEmptyLabels: new Set(domainSpec?.toleratedEmptyLabels),
-  };
-
   return {
     contextPorts,
     providers,

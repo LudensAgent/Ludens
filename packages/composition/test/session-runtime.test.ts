@@ -2286,6 +2286,175 @@ describe("createSessionRuntime", () => {
     });
   });
 
+  it("reports rough terrain at a Workspace route anchor until a completed facility covers it", async () => {
+    await withRuntime(async (input) => {
+      let now = 10_000;
+      let dimension = "upper";
+      let receive: ((batch: WorldObservationBatch) => void) | undefined;
+      const host: GameAdapterHost = Object.create(input.host);
+      host.readEnvironmentIdentity = async () => ({
+        ...(await input.host.readEnvironmentIdentity()),
+        dimension,
+        stateSnapshot: {
+          selfSubject: { kind: "entity", id: "agent" },
+          fields: { position: "gridworld:position", dimension: "gridworld:dimension" },
+        },
+      });
+      host.subscribeObservations = (listener) => {
+        receive = listener;
+        return () => { receive = undefined; };
+      };
+      const observed = (x: number, y: number, z: number, actual: string) =>
+        ({ x, y, z, status: "observed", actual, empty: actual === "empty" });
+      const cells = [[99, 69], [99, 70], [99, 71], [100, 69]] as const;
+      const frame = cells.map(([x, y]) => ({ x, y, z: -268, expect: "frame" }));
+      const intact = frame.map(({ x, y, z, expect }) => observed(x, y, z, expect));
+      const terrain = Array.from({ length: 9 }, (_, i) => 96 + i).flatMap((x) =>
+        Array.from({ length: 8 }, (_, i) => -272 + i).flatMap((z) => {
+          if (z === -268 && (x === 99 || x === 100)) return [];
+          const floor = x >= 102 && x <= 103 && z >= -268 && z <= -267 ? 65 : 69;
+          if ((x === 97 && z === -269) || (x === 103 && z === -266)) {
+            return [observed(x, 69, z, "soil"), observed(x, 70, z, "soil"),
+              observed(x, 71, z, "pillar"), observed(x, 72, z, "empty")];
+          }
+          return [observed(x, floor, z, "soil"), observed(x, floor + 1, z, "empty")];
+        }),
+      );
+      host.observeSpatialRegion = async ({ min, max }) => dimension === "upper"
+        ? [...intact, ...terrain].filter(({ x, y, z }) =>
+            x >= min.x && x <= max.x && y >= min.y && y <= max.y && z >= min.z && z <= max.z)
+        : [];
+      const blueprints = createDirectorySpatialBlueprintStore(
+        join(input.stores.dataDir, "profiles", input.profileId, "cognitive", input.partition, "blueprints")
+      );
+      await blueprints.save({
+        blueprintId: "frame", title: "Portal frame", status: "planned", spaceId: dimension, revision: 1,
+        cells: frame, ...buildBlueprintMetadata(frame), updatedAt: now,
+      });
+      const workspaceStore = createWorkingContextStore({
+        persistence: createInMemoryWorkingContextPersistence(), clock: () => now,
+      });
+      let context = "";
+      let completeFacility = false;
+      const handle = await createSessionRuntime({
+        ...input,
+        host,
+        leaseManager: createLeaseManager(host),
+        clock: () => now,
+        lease: { ttlMs: 600_000 },
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+          },
+        },
+        contextState: { enabled: true, workspace: { store: workspaceStore } },
+        model: {
+          id: "route-apron-observations",
+          async generate(request) {
+            const metadata = { providerId: "fake", model: request.model };
+            context = request.messages.filter(({ role }) => role === "user").map(({ content }) => content ?? "").join("\n");
+            if (completeFacility) {
+              completeFacility = false;
+              return { finishReason: "tool_calls", metadata, toolCalls: [{
+                id: "complete-frame", name: "blueprint__plan",
+                arguments: { operation: "complete", blueprintId: "frame", observed: intact },
+              }] };
+            }
+            return { finishReason: "stop", content: "Observed.", metadata };
+          },
+        },
+      });
+      const feed = new EventEmitter();
+      const unsubscribe = handle.observer.subscribe((event) => {
+        if (["observation_ingested", "observation_ingest_failed", "observation_rejected"].includes(event.kind)) {
+          feed.emit("ingested", event);
+        }
+      });
+      try {
+        const workspace = await workspaceStore.create({
+          sessionId: handle.sessionId, horizon: "project", select: false, goal: "Survey the portal approach",
+          anchors: [{ label: "Portal rim", location: "(100, 70, -268)" }],
+        });
+        const anchor = workspace.anchors?.[0];
+        assert.ok(anchor);
+        const anchorId = `anchor:${anchor.id}`;
+        const ingest = async (property: string, value: string) => {
+          now += 100;
+          const address = { worldId: WORLD.worldId, generation: WORLD.generation };
+          const world = { ...address, adapterId: "gridworld", gameId: "gridworld" };
+          const ingested = once(feed, "ingested", { signal: AbortSignal.timeout(5_000) });
+          assert.ok(receive);
+          receive({ world, observations: [{
+            observationId: `route-apron-${now}`, kind: "assertion", world, origin: "observed",
+            observedAt: now, recordedAt: now,
+            source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: now },
+            evidenceRefs: [],
+            subject: { ...address, kind: "entity", entityId: "agent" },
+            property: { namespace: "gridworld", name: property },
+            value: { type: "string", value },
+          }] });
+          const [event] = await ingested as [SessionObserverEvent];
+          assert.equal(event.kind, "observation_ingested", JSON.stringify(event.payload));
+        };
+        const read = async () => {
+          const result = await handle.runtime.run({ trigger: { type: "user_input", content: "Check route observations." } });
+          assert.equal(result.status, "completed", result.endReason);
+          return context;
+        };
+        const apronSignal = /\[signal:blueprint:apron_terrain\][^\n]*\n[^\n]*/;
+        const siteBounds = "siteBounds=(102,65,-269)..(104,70,-266)";
+        const readUntil = async (expected: (line: string) => boolean) => {
+          const deadline = AbortSignal.timeout(2_000);
+          let line: string;
+          do {
+            line = (await read()).match(apronSignal)?.[0] ?? "";
+            if (expected(line)) return line;
+            await delay(10);
+          } while (!deadline.aborted);
+          assert.fail(`Expected apron signal, last seen: ${line}`);
+        };
+
+        const position = () => ingest("position", "(100, 70, -268)");
+        await position();
+        await read();
+        now += 15_000;
+        const anchorSignal = await readUntil((line) => line.includes(anchorId));
+        assert.match(anchorSignal, /completed facility or route anchor bounds/);
+        assert.ok(anchorSignal.includes(siteBounds), anchorSignal);
+        assert.match(anchorSignal, /4 pit cols.*2 1x1 pillar cols/);
+        const fact = context.split("\n").find((line) => line.startsWith("Facility perimeter terrain fact:"));
+        assert.ok(fact?.includes(anchorId) && fact.includes(siteBounds), fact);
+
+        dimension = "lower";
+        await ingest("dimension", dimension);
+        await position();
+        now += 15_000;
+        assert.doesNotMatch(await read(), apronSignal);
+        assert.doesNotMatch(context, /Facility perimeter terrain fact:/);
+
+        dimension = "upper";
+        await ingest("dimension", dimension);
+        await position();
+        assert.doesNotMatch(await read(), apronSignal, "the prior space's patrol cleared the old anchor report");
+        now += 15_000;
+        await readUntil((line) => line.includes(anchorId));
+        completeFacility = true;
+        await read();
+        const transcript = await input.stores.sessionStorage.read((stores) => stores.transcript.read(handle.sessionId));
+        const result = transcript.find(({ message }) => message.toolCallId === "complete-frame")?.message;
+        assert.equal(result?.metadata?.toolResultStatus, "completed", result?.content);
+        now += 15_000;
+        const facilitySignal = await readUntil((line) => line.includes('frame "Portal frame"'));
+        assert.ok(!facilitySignal.includes(anchorId), facilitySignal);
+      } finally {
+        unsubscribe();
+        await handle.close();
+      }
+    });
+  });
+
   it("shows nearby apron terrain and surfaces it in focus at stage gaps and after failures without creating work", async () => {
     await withRuntime(async (input) => {
       let now = 10_000;

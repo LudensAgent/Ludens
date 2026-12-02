@@ -2026,6 +2026,23 @@ export async function createSessionRuntime(
     );
     return spatialDwellTracker.evaluate(clock(), anchors);
   };
+  const readNearbyPatrolAnchors = (sid: SessionId) => {
+    const position = lastActorPosition;
+    if (position === undefined || clock() - position.observedAt > 300_000) return [];
+    const snapshot = workspaceSnapshots.get(sid);
+    if (snapshot === undefined) return [];
+    return extractWorkspaceAnchorLocations([snapshot.active, snapshot.project], { currentSpace: position.spaceId })
+      .map((anchor) => ({ ...anchor, distance: Math.hypot(anchor.coord[0] - position.x, anchor.coord[2] - position.z) }))
+      .filter(({ distance }) => distance <= 24)
+      .sort((a, b) => a.distance - b.distance)
+      .slice(0, 4)
+      .map(({ id, label, coord: [x, y, z], space }) => ({
+        anchorId: id,
+        label,
+        coord: { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) },
+        ...(space === undefined ? {} : { spaceId: space }),
+      }));
+  };
   const refreshDwellWorkspaceBeforeRun = async (sid: SessionId) => {
     if (workspaceStore !== undefined && spatialDwellTracker.evaluate(clock()) !== undefined) {
       await observeOpenWorkspaces(workspaceStore, sid).catch(() => undefined);
@@ -3161,7 +3178,7 @@ export async function createSessionRuntime(
       read: ({ sessionId }): readonly ContextSignal[] => {
         const ready = input.host.readHealth().state === "ready";
         if (ready) {
-          void cognition.patrolCompletedBlueprints().catch(() => undefined);
+          void cognition.patrolCompletedBlueprints({ anchors: readNearbyPatrolAnchors(sessionId) }).catch(() => undefined);
         }
         const out: ContextSignal[] =
           readRunObservations === undefined
@@ -3280,12 +3297,12 @@ export async function createSessionRuntime(
         if (apronReports.length > 0) {
           const lines = apronReports.slice(0, 3).map((report) =>
             `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatFacilityApronDetails(report)}`);
-          const more = apronReports.length > lines.length ? ` (+${apronReports.length - lines.length} more facilities)` : "";
+          const more = apronReports.length > lines.length ? ` (+${apronReports.length - lines.length} more locations)` : "";
           out.push({
             id: "blueprint:apron_terrain",
             kind: "observation",
             source: "spatial_blueprint_apron",
-            summary: "Observed rough perimeter terrain (1..6 cells outside completed facility bounds): " +
+            summary: "Observed rough perimeter terrain (1..6 cells outside completed facility or route anchor bounds): " +
               `${lines.join(" | ")}${more}. Optional if you choose to address it: blueprint__design on a bounded patch siteBounds, ` +
               "direct block placement/removal, setDetour, or context__agenda.",
             createdAt: Math.max(...apronReports.map(({ detectedAt }) => detectedAt)),
@@ -3481,7 +3498,7 @@ export async function createSessionRuntime(
         activeWakeupSignals = { runId: observation.runId };
         const { trigger } = observation;
         const force = trigger.type === "game_event" && trigger.event.toLowerCase().includes("explosion");
-        void cognition.patrolCompletedBlueprints({ force }).catch(() => undefined);
+        void cognition.patrolCompletedBlueprints({ force, anchors: readNearbyPatrolAnchors(observation.sessionId) }).catch(() => undefined);
         beginRunHandoffTrace(observation.runId, observation.trigger);
         observer.push({
           kind: "wakeup_run_accepted",

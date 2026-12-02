@@ -2782,6 +2782,62 @@ describe("createCognitionLayer", () => {
     });
   });
 
+  it("accepts subgrade substitutes and reports canonical repair materials for completed blueprints", async () => {
+    const blueprintId = "legacy-footing";
+    const cells = [
+      { x: 0, y: 0, z: 0, expect: "tilled", role: "subgrade" },
+      { x: 1, y: 0, z: 0, expect: "crust", role: "subgrade" },
+    ] as const;
+    const intact = cells.map(({ x, y, z }) => ({ x, y, z, actual: "grit", status: "observed", empty: false }));
+    let live = intact;
+    let spaceId: string | undefined;
+    await withCognition(async (layer) => {
+      const patrol = () => layer.patrolCompletedBlueprints({ force: true });
+      assert.deepEqual(await patrol(), [], "subgrade substitutes do not degrade the blueprint");
+      spaceId = "room-a";
+      assert.deepEqual(await patrol(), []);
+      assert.partialDeepStrictEqual(layer.readActiveBlueprints(), [{ blueprintId, status: "completed", spaceId }]);
+
+      const plan = layer.tools.find(({ name }) => name === "blueprint__plan")!;
+      const reconciled = await plan.handler({ operation: "reconcile", blueprintId, observed: intact }, TOOL_CONTEXT);
+      assert.equal(reconciled.status, "completed", reconciled.content);
+      assert.partialDeepStrictEqual(JSON.parse(reconciled.content), {
+        materialProgress: { tilled: { matched: 1 }, fill: { matched: 1 } },
+      });
+
+      live = intact.map((cell) => ({ ...cell, actual: "empty", empty: true }));
+      const alerts = await patrol();
+      assert.partialDeepStrictEqual(alerts, [{ blueprintId, breachedSolidCount: 2 }]);
+      assert.deepEqual(alerts[0]?.missingByMaterial, { tilled: 1, fill: 1 });
+      live = [intact[0]!, live[1]!];
+      const partial = await plan.handler({ operation: "reconcile", blueprintId, observed: live }, TOOL_CONTEXT);
+      assert.equal(partial.status, "completed", partial.content);
+      const remaining = layer.readBlueprintIntegrityAlerts();
+      assert.partialDeepStrictEqual(remaining, [{ blueprintId, breachedSolidCount: 1 }]);
+      assert.deepEqual(remaining[0]?.missingByMaterial, { fill: 1 });
+    }, {
+      useSpatialMemory: false,
+      resolveSpaceId: () => spaceId,
+      async observeSpatialRegion() { return live; },
+      initialBlueprints: [{
+        blueprintId, title: "Legacy footing", status: "completed", revision: 1, updatedAt: 1,
+        cells, ...buildBlueprintMetadata(cells),
+      }],
+      blueprintDesigner: {
+        modelName: "architect",
+        model: { id: "unused-architect", async generate() { throw new Error("Unexpected design request"); } },
+        domainSpec: {
+          domainId: "test.geometry",
+          representation: "voxel-3d",
+          designPrompt: "Grit and fill can be used as subgrade.",
+          equivalentMaterialGroups: [{ members: ["crust", "fill"], placeWith: "fill" }],
+          inPlaceTransformations: [{ from: ["grit"], to: "tilled" }],
+          subgradeMaterialGroup: { members: ["fill", "grit"], placeWith: "fill" },
+        },
+      },
+    });
+  });
+
   it("forwards optional blueprint designer reasoning to the architect model", async () => {
     for (const [label, reasoning] of [
       ["explicit effort", { enabled: true, effort: "high" }],
