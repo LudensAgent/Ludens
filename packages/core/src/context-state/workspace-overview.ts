@@ -1064,7 +1064,7 @@ function workingContextLines(
   }[] = [];
   const marker = `...[workspace overview truncated; read ${workspace.workspaceId} for details]`;
   const truncatedBudget = Math.max(0, limits.maxOverviewChars - marker.length - 1);
-  const focus = (text: string) => lines.push({ text, section: "focus" });
+  const focus = (text: string, budgetChars?: number) => lines.push({ text, section: "focus", budgetChars });
   const body = (text: string) => lines.push({ text, section: "body" });
   const completed = (text: string) => lines.push({ text, section: "completed" });
   if (
@@ -1105,6 +1105,8 @@ function workingContextLines(
   const checklist = workspace.checklist ?? [];
   const checklistComplete = workspace.lifecycle === "open" && workspace.horizon !== "project" &&
     checklist.length > 0 && checklist.every((item) => item.status === "done" || item.status === "dropped");
+  const allBlocked = checklist.some(item => item.status === "blocked") &&
+    checklist.every(item => item.status === "blocked" || item.status === "done" || item.status === "dropped");
   if (checklistComplete) {
     const dropped = checklist.filter((item) => item.status === "dropped").length;
     const outcome = dropped > 0 ? ` (${checklist.length - dropped} done, ${dropped} dropped)` : "";
@@ -1141,6 +1143,16 @@ function workingContextLines(
     focus(`Stage scope: ${parts.join(" | ")}`);
   }
   const { stageOnlineMs, stageRuns, stageMovementOnlineMs: moveMs = 0, stageMovementExecutions: execs = 0 } = stageFacts ?? {};
+  const matureProgressingStage =
+    workspace.lifecycle === "open" &&
+    workspace.horizon !== "project" &&
+    !checklistComplete &&
+    !allBlocked &&
+    workspace.detour === undefined &&
+    (stageRuns ?? 0) > 5 &&
+    (stageFacts?.runsSinceLastProgress ?? 0) < 6;
+  // Keep the original clipping budget so eliding focus cannot shift the cached body.
+  const orientation = (text: string) => focus(matureProgressingStage ? "" : text, text.length);
   const moveTrigger = moveMs >= 30_000 || execs >= 3;
   if (
     workspace.lifecycle === "open" &&
@@ -1178,9 +1190,10 @@ function workingContextLines(
     }
     if (effectiveGoalKind === "exploration") {
       const prior = stageFacts?.priorStageSpaceRoutes?.find(route => route.cumulativePathM >= 32);
-      if (prior) focus(`Prior-space stage route (${prior.space}): ${formatExplorationRouteFact(prior).replace(/^Exploration route fact:\s*/, "")}`);
-      const readiness = carriedReadinessFact(runtimeFacts);
-      if (readiness) focus(readiness);
+      if (prior) orientation(`Prior-space stage route (${prior.space}): ${formatExplorationRouteFact(prior).replace(/^Exploration route fact:\s*/, "")}`);
+      const readiness = carriedReadinessFact(runtimeFacts, !matureProgressingStage);
+      const fullReadiness = matureProgressingStage ? carriedReadinessFact(runtimeFacts) : readiness;
+      if (fullReadiness) focus(readiness ?? "", fullReadiness.length);
     }
     const rates = effectiveGoalKind === "exploration" ? stageFacts?.explorationDrainRates : runtimeFacts?.sessionBurnRates;
     const rateFact = resourceRateFact(effectiveGoalKind, rates);
@@ -1200,7 +1213,7 @@ function workingContextLines(
     if (workspace.horizon !== "project" && mix && mix.resupplyStages >= 2 && mix.resupplyOnlineMs >= 120_000) {
       const resupplyMinutes = Math.max(1, Math.round(mix.resupplyOnlineMs / 60_000));
       const explorationMinutes = Math.round(mix.explorationOnlineMs / 60_000);
-      focus(`Recent stage time fact: ~${resupplyMinutes}m online across ${mix.resupplyStages} gathering/production stages vs ~${explorationMinutes}m across ${mix.explorationStages} exploration ${mix.explorationStages === 1 ? "stage" : "stages"} in the last ${mix.windowStages} closed stages.`);
+      orientation(`Recent stage time fact: ~${resupplyMinutes}m online across ${mix.resupplyStages} gathering/production stages vs ~${explorationMinutes}m across ${mix.explorationStages} exploration ${mix.explorationStages === 1 ? "stage" : "stages"} in the last ${mix.windowStages} closed stages.`);
     }
   }
   if (workspace.lifecycle === "open" && workspace.horizon === "project") {
@@ -1388,7 +1401,7 @@ function workingContextLines(
     });
     focus(`Declared needs (${basis}): ${formattedNeeds.join(", ")}`);
   } else if (workspace.lifecycle === "open" && workspace.horizon === "stage" && !checklistComplete) {
-    focus("For supply targets, needs can record each resource and quantity.");
+    orientation("For supply targets, needs can record each resource and quantity.");
   }
   if (workspace.lifecycle === "open" && workspace.horizon !== "project" && isResupplyStage &&
     runtimeFacts?.recurringResupplyFacts?.length) {
@@ -1525,8 +1538,6 @@ function workingContextLines(
   }
   const switchFact = goalSwitchingFact(runtimeFacts);
   if (switchFact) focus(switchFact);
-  const allBlocked = checklist.some(item => item.status === "blocked") &&
-    checklist.every(item => item.status === "blocked" || item.status === "done" || item.status === "dropped");
   const perimeterFact = facilityPerimeterFact(runtimeFacts);
   if (perimeterFact && workspace.horizon !== "project" &&
     (checklistComplete || allBlocked || workspace.detour !== undefined ||
@@ -1544,12 +1555,12 @@ function workingContextLines(
   );
   // Clip in the original presentation order so both views retain the same facts.
   const length = lines.reduce((sum, line) => sum + (line.budgetChars ?? line.text.length) + 1, -1);
-  if (length <= limits.maxOverviewChars) return lines;
+  if (length <= limits.maxOverviewChars) return lines.filter(line => line.text.length > 0);
   let remaining = truncatedBudget;
   const kept: typeof lines = [];
   for (const line of lines) {
     if (line.text.length <= remaining) {
-      kept.push(line);
+      if (line.text.length > 0) kept.push(line);
     } else if (remaining > 0) {
       kept.push({ text: line.text.slice(0, remaining), section: line.section });
     }
@@ -1695,7 +1706,7 @@ function lowDurabilityGearFact(runtimeFacts?: WorkspaceRuntimeFacts): string | u
   return undefined;
 }
 
-function carriedReadinessFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
+function carriedReadinessFact(runtimeFacts?: WorkspaceRuntimeFacts, includeIntactGear = true): string | undefined {
   const { counts, basisTag, isPartial, localOf, displayOf, gearIds, gearUniqueLocals, lowGear, intactGear } = carriedGear(runtimeFacts);
   const stackAgg = new Map<string, number>();
   for (const [rawKey, rawVal] of counts ?? []) {
@@ -1717,13 +1728,15 @@ function carriedReadinessFact(runtimeFacts?: WorkspaceRuntimeFacts): string | un
   const lowPart = lowGear.length === 0
     ? undefined
     : `low gear ${formatGearList(lowGear, 3)}`;
-  const intactPart = intactGear.length === 0
+  const intactPart = !includeIntactGear || intactGear.length === 0
     ? undefined
     : `intact gear ${formatGearList(intactGear, 4)}`;
 
   const parts = [stackPart, lowPart, intactPart].filter(Boolean);
   if (parts.length === 0) {
-    return !isPartial && counts !== undefined ? `Carried supplies & gear fact${basisTag}: 0 carried items.` : undefined;
+    return !isPartial && counts !== undefined && intactGear.length === 0
+      ? `Carried supplies & gear fact${basisTag}: 0 carried items.`
+      : undefined;
   }
   return `Carried supplies & gear fact${basisTag}: ${parts.join("; ")}.`;
 }

@@ -1493,6 +1493,79 @@ test("cross-stage route, frontier, and time evidence appear only in eligible wor
   }
 });
 
+test("mature progressing exploration stages compact orientation while retaining live focus facts", () => {
+  const route = { cumulativePathM: 40, netDisplacementM: 8, maxFrontierRadiusM: 10, revisitedSectors: 0 };
+  const facts = {
+    stageWorkspaceId: "ws_1",
+    stageOnlineMs: 120_000,
+    stageRouteFacts: route,
+    priorStageSpaceRoutes: [{ ...route, space: "valley" }],
+    spaceFrontierStagnation: { space: "ridge", zeroNewSectorStages: 2, cumulativeKnownPathM: 80, totalVisitedSectors: 7 },
+    recentStageMixFact: { resupplyStages: 2, resupplyOnlineMs: 120_000, explorationStages: 1, explorationOnlineMs: 60_000, windowStages: 4 },
+    assetCounts: new Map([["fiber", 3], ["probe", 1], ["gauge", 1]]),
+    carriedDurability: new Map([
+      ["probe", { remaining: 40, maximum: 50, stacks: 1 }],
+      ["gauge", { remaining: 5, maximum: 50, stacks: 1 }],
+    ]),
+  };
+  const orientation = ["Prior-space stage route (valley):", "Recent stage time fact:", "intact gear probe 40/50"];
+  const needsHint = "For supply targets, needs can record each resource and quantity.";
+  for (const [label, stageRuns, runsSinceLastProgress, status, detour, showOrientation, showNeedsHint] of [
+    ["unknown stage age", undefined, 2, "active", undefined, true, true],
+    ["five runs", 5, 2, "active", undefined, true, true],
+    ["six runs", 6, 2, "active", undefined, false, false],
+    ["fifty runs", 50, 2, "active", undefined, false, false],
+    ["five runs without progress", 20, 5, "active", undefined, false, false],
+    ["stalled at six runs without progress", 20, 6, "active", undefined, true, true],
+    ["active detour", 20, 2, "active", { reason: "Inspect another route", startedAt: 1 }, true, true],
+    ["all blocked", 20, 2, "blocked", undefined, true, true],
+    ["checklist complete", 20, 2, "done", undefined, true, false],
+  ] as const) {
+    const stage = workspaceOf({
+      horizon: "stage", goalKind: "exploration", detour,
+      checklist: [{ id: "survey", text: "Survey the ridge", status, updatedAt: 1 }],
+    });
+    const { activeFocus, body } = renderWorkingContextSplit(stage, undefined, { ...facts, stageRuns, runsSinceLastProgress });
+    for (const fragment of orientation) {
+      assert.equal(activeFocus.includes(fragment), showOrientation, `${label}: ${fragment}`);
+    }
+    assert.equal(activeFocus.includes(needsHint), showNeedsHint, `${label}: empty needs hint`);
+    for (const fragment of [
+      "Stage duration fact: ~2m online", "Exploration route fact: ~40m cumulative travel",
+      "Space frontier fact (ridge): 0 new 16m sectors", "Carried supplies & gear fact (observed): stacks fiber x3; low gear gauge 5/50",
+    ]) {
+      assert.ok(activeFocus.includes(fragment), `${label}: ${fragment}`);
+    }
+    assert.equal(body, renderWorkingContextSplit(stage).body, `${label}: cached body`);
+  }
+
+  const stage = workspaceOf({
+    horizon: "stage", goalKind: "exploration",
+    checklist: [{ id: "survey", text: "Survey the ridge", status: "active", updatedAt: 1 }],
+  });
+  const tightLimits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 850 };
+  const early = renderWorkingContextSplit(stage, tightLimits, { ...facts, stageRuns: 5, runsSinceLastProgress: 2 });
+  const mature = renderWorkingContextSplit(stage, tightLimits, { ...facts, stageRuns: 6, runsSinceLastProgress: 2 });
+  assert.match(early.activeFocus, /workspace overview truncated/, "tight limit clips the full overview");
+  assert.equal(mature.body, early.body, "tight limit preserves the cached body across compaction");
+});
+
+test("mature exploration focus distinguishes hidden intact gear from empty carried inventory", () => {
+  const stage = workspaceOf({ horizon: "stage", goalKind: "exploration" });
+  for (const [label, inventory, expected] of [
+    ["intact gear only", {
+      assetCounts: new Map([["probe", 1]]),
+      carriedDurability: new Map([["probe", { remaining: 40, maximum: 50, stacks: 1 }]]),
+    }, undefined],
+    ["observed empty inventory", { assetCounts: new Map<string, number>() },
+      "Carried supplies & gear fact (observed): 0 carried items."],
+    ["partial inventory with no visible items", { partialAssetCounts: new Map([["probe", 0]]) }, undefined],
+  ] as const) {
+    const { activeFocus } = renderWorkingContextSplit(stage, undefined, { stageRuns: 20, runsSinceLastProgress: 2, ...inventory });
+    assert.equal(activeFocus.split("\n").find(line => line.startsWith("Carried supplies & gear fact")), expected, label);
+  }
+});
+
 test("stage routes and rates respect measurement thresholds, missing stock, and the four-resource limit", () => {
   const rates = [
     { resource: "partial", kind: "count", consumed: 1, onlineWindowMs: 0 },
