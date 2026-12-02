@@ -24,11 +24,13 @@ import {
   buildInstalledSkillResolver,
   createExecutionRepetitionTracker,
   createSessionRuntime,
+  createSpatialDwellTracker,
   formatBaseSkillCatalog,
   formatCompactInputParams,
   normalizeRunObservationIds,
   type CreateSessionRuntimeInput,
   type SessionObserverEvent,
+  type SpatialDwellSample,
 } from "@ludens/composition/session-runtime";
 import { createDeploymentStores } from "@ludens/composition/stores";
 import { deriveEnvironmentBindingId } from "@ludens/composition/events";
@@ -65,6 +67,7 @@ import {
   createAgendaStore,
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
+  type ExtractedWorkspaceAnchorLocation,
 } from "@ludens/core/context-state";
 import type { ContextSignal } from "@ludens/core/context";
 import type { WorldIngestionResult, WorldObservationBatch } from "@ludens/cognitive-resources/world";
@@ -84,6 +87,67 @@ const IDENTITIES = new Map<string, BaseImplementationIdentity>(
 
 const BINDING = { portId: "gridworld-port", scopeId: "world-1" };
 const WORLD = { worldKey: "world-1", worldId: "world-1", generation: "gen-1" };
+
+it("reports bounded dwell with local friction evidence from the trailing execution cluster", () => {
+  const probe = { skillId: "world.inspect_box", readOnly: true, status: "completed" } as const;
+  const place = { skillId: "block.place", readOnly: false, status: "failed" } as const;
+  const craft = { skillId: "item.craft", readOnly: false, status: "completed" } as const;
+  const budget = { ...place, reason: "edit_budget_exhausted" };
+  const unknown = { ...place, status: "unknown" } as const;
+  const probes = [probe, probe, probe, probe];
+  const anchor = { id: "entry", label: "Portal rim", location: "(100,70,-268)", coord: [100, 70, -268] } as const;
+  const now = 601_000;
+  for (const [label, actions, overrides, expected] of [
+    ["four probes and failed placement", [...probes, place], [], true],
+    ["three probes and unconfirmed execution", [probe, probe, probe, craft, unknown], [], true],
+    ["two hard failures", [craft, craft, place, craft, unknown], [], true],
+    ["four probes and a bounded stop", [...probes, budget], [], true],
+    ["three probes and bounded stops", [probe, probe, probe, budget, budget], [], false],
+    ["three probes and one hard failure after expiry", [...probes, place], [{ at: 999 }], false],
+    ["read-only probes interleaved with successful work", [...probes, craft], [], false],
+    ["stationary crafting and smelting", [craft, craft, { ...craft, skillId: "item.smelt" }, craft, craft], [], false],
+    ["cross-country movement", [...probes, place], [{ position: { x: 95, y: 68, z: -280 } }], false],
+    ["space change", [...probes, place], [{ spaceId: "lower" }], false],
+    ["construction", [...probes, place], [undefined, undefined, undefined, undefined, { insideActiveBlueprint: true }], false],
+    ["blueprint sample interrupts a longer cluster", [...probes, place, probe], [undefined, undefined, undefined, undefined, { insideActiveBlueprint: true }], false],
+    ["moving within the cluster", [...probes, place], [{ position: { x: 87, y: 66, z: -268 } }], true],
+    ["fractional coordinates at the cluster boundary", [...probes, place], [{ position: { x: 87.2, y: 66.8, z: -268 } }], true],
+  ] satisfies readonly [string, readonly Pick<SpatialDwellSample, "skillId" | "readOnly" | "status" | "reason">[], readonly (Partial<SpatialDwellSample> | undefined)[], boolean][]) {
+    const tracker = createSpatialDwellTracker();
+    actions.forEach((action, index) => tracker.record({
+      ...action, at: index === 0 ? 1_000 : now - actions.length + index + 1,
+      spaceId: "upper", position: { x: 95, y: 68, z: -268 }, ...overrides[index],
+    }));
+    const result = tracker.evaluate(now, [anchor]);
+    assert.equal(result !== undefined, expected, label);
+    if (label === "four probes and failed placement") {
+      assert.equal(result?.signal.id, "session:spatial-dwell");
+      assert.equal(result?.signal.kind, "observation");
+      assert.equal(result?.signal.source, "spatial_dwell");
+      assert.equal(result?.signal.createdAt, now);
+      assert.match(result?.signal.summary ?? "", /5 samples.*horizontal span ≤0m.*y=68\.\.68.*1 hard failure.*4 read-only probes.*entry Portal rim @\(100,70,-268\), Δy=\+2.*siteBounds=\(94,66,-269\)\.\.\(101,73,-267\)/);
+      assert.match(result?.signal.summary ?? "", /Optional if local terrain\/access is the bottleneck:.*blueprint__design.*setDetour.*context__agenda/);
+      assert.match(result?.localAccessFrictionFact ?? "", /Local access friction fact:.*Δy=\+2.*siteBounds=/);
+      assert.ok(result!.localAccessFrictionFact.length <= 300);
+      const farther: ExtractedWorkspaceAnchorLocation = { ...anchor, id: "farther", coord: [104, 60, -268] };
+      assert.match(tracker.evaluate(now, [farther, anchor])?.signal.summary ?? "", /entry Portal rim/);
+      assert.match(tracker.evaluate(now, [farther])?.signal.summary ?? "", /Δy=-8.*siteBounds=\(94,66,-269\)\.\.\(96,71,-267\)/);
+      assert.doesNotMatch(tracker.evaluate(now, [{ ...anchor, coord: [110, 70, -268] }])?.signal.summary ?? "", /Portal rim/);
+      assert.equal(tracker.evaluate(now + 600_001), undefined);
+    }
+    if (label === "moving within the cluster") {
+      assert.match(result?.signal.summary ?? "", /horizontal span ≤8m.*siteBounds=\(91,64,-269\)\.\.\(101,73,-267\)/);
+    }
+    if (label === "fractional coordinates at the cluster boundary") {
+      assert.match(tracker.evaluate(now)?.signal.summary ?? "", /horizontal span ≤8m.*siteBounds=\(86,64,-269\)\.\.\(96,71,-267\)/);
+    }
+  }
+  for (const [windowSize, expected] of [[4, false], [5, true]] as const) {
+    const tracker = createSpatialDwellTracker(windowSize);
+    [craft, ...probes, probe].forEach(action => tracker.record({ ...action, at: now, position: { x: 0, y: 0, z: 0 } }));
+    assert.equal(tracker.evaluate(now) !== undefined, expected, String(windowSize));
+  }
+});
 
 function environment(
   world: typeof WORLD = WORLD
@@ -265,6 +329,200 @@ async function registerMoveStep(stores: CreateSessionRuntimeInput["stores"]) {
   );
   return ref;
 }
+
+describe("local access friction in model requests", () => {
+  for (const scenario of ["portal pit", "default workspace store", "configured default workspace store", "cross-country", "crafting and smelting", "active construction", "stale position", "disconnected"] as const) {
+    it(`observes ${scenario} without creating gameplay work`, async () => {
+      await withRuntime(async (input) => {
+        const base = GRIDWORLD_BASE_SKILLS[0];
+        const definition = gridworldBaseDefinitionFor(base.skillId);
+        const skills = new Map<string, SkillRef>();
+        for (const skillId of ["world.inspect_box", "block.place", "item.craft", "item.smelt"]) {
+          const { ref } = await input.stores.registry.registerBase({
+            definition: { ...definition, skillId },
+            providerRegistrationRevision: "r1", contract: definition.execution.contract,
+            implementation: { bindingKey: base.bindingKey, implementationId: base.implementationId, implementationVersion: base.implementationVersion },
+            mutationId: `dwell-${skillId}`, expectedRevision: 0,
+          }, {
+            actorId: "installer", source: "test", providerId: "gridworld-package",
+            permissions: ["registry.read", "registry.base.register"], readableNamespaces: ["gridworld"],
+          });
+          skills.set(skillId, ref);
+        }
+
+        let now = 10_000;
+        let ready = true;
+        const space = "upper";
+        let receive: ((batch: WorldObservationBatch) => void) | undefined;
+        const host: GameAdapterHost = Object.create(input.host);
+        host.readHealth = () => ({ state: ready ? "ready" : "disconnected", since: now });
+        host.readEnvironmentIdentity = async () => ({
+          ...(await input.host.readEnvironmentIdentity()), dimension: space,
+          stateSnapshot: { selfSubject: { kind: "entity", id: "agent" }, fields: { position: "gridworld:position" } },
+        });
+        host.subscribeObservations = (listener) => {
+          receive = listener;
+          return () => { receive = undefined; };
+        };
+        const blueprints = createDirectorySpatialBlueprintStore(
+          join(input.stores.dataDir, "profiles", input.profileId, "cognitive", input.partition, "blueprints")
+        );
+        if (scenario === "active construction") {
+          const cells = [{ x: 99, y: 72, z: -268, expect: "panel" }];
+          await blueprints.save({
+            blueprintId: "panel", title: "Panel", spaceId: space, revision: 1, status: "in_progress",
+            cells, ...buildBlueprintMetadata(cells), updatedAt: now,
+          });
+        }
+        const workspaceStore = scenario === "default workspace store" || scenario === "configured default workspace store" ? undefined
+          : createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence(), clock: () => now });
+        const agendaStore = createAgendaStore({ clock: () => now });
+        let createStageWithAnchor = workspaceStore === undefined;
+        let context = "";
+        const handle = await createSessionRuntime({
+          ...input, host, leaseManager: createLeaseManager(host), clock: () => now, lease: { ttlMs: 600_000 },
+          stores: {
+            ...input.stores,
+            l4: {
+              ...input.stores.l4,
+              async start({ executionId }) {
+                const failed = executionId.endsWith("_place");
+                return {
+                  kind: "accepted", executionId, revision: 1,
+                  status: failed ? "failed" : "completed",
+                  summary: failed ? "blocked: placement could not reach target" : "completed",
+                };
+              },
+            },
+          },
+          ...(workspaceStore !== undefined ? {
+            contextState: { enabled: true, workspace: { store: workspaceStore }, agenda: { store: agendaStore } },
+          } : scenario === "configured default workspace store" ? {
+            contextState: { enabled: true, workspace: { limits: { maxStageChecklistItems: 1 } } },
+          } : {}),
+          profiles: {
+            ...input.profiles,
+            fast: {
+              ...input.profiles.fast,
+              context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+            },
+          },
+          model: {
+            id: "observe-dwell",
+            async generate(request) {
+              context = request.messages.filter(message => message.role === "user").map(message => message.content ?? "").join("\n");
+              if (createStageWithAnchor) {
+                createStageWithAnchor = false;
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [{
+                    id: "create-dwell-stage", name: "context__workspace",
+                    arguments: {
+                      operation: "create", horizon: "stage", goal: "Verify local access",
+                      checklist: ["Survey the approach"], activateFirst: true,
+                      anchors: [{ label: "Portal rim", location: "upper: (100,70,-268)" }],
+                    },
+                  }],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
+              return { finishReason: "stop", content: "Observed.", metadata: { providerId: "fake", model: request.model } };
+            },
+          },
+        });
+        const feed = new EventEmitter();
+        const unsubscribe = handle.observer.subscribe(event => {
+          if (["observation_ingested", "observation_ingest_failed", "observation_rejected"].includes(event.kind)) feed.emit("ingested", event);
+        });
+        const sessionId = handle.sessionId;
+        try {
+          const [agenda] = await agendaStore.add([{ text: "Read the route" }]);
+          const project = await workspaceStore?.create({
+            sessionId, horizon: "project", goal: "Survey gateway access", select: false,
+            anchors: [
+              { label: "Far marker", location: "upper: (150,70,-268)" },
+              { label: "Portal rim", location: "upper: (100,70,-268)" },
+            ],
+          });
+          const stage = project && await workspaceStore?.create({
+            sessionId, horizon: "stage", parentWorkspaceId: project.workspaceId, agendaItemId: agenda!.id,
+            goal: "Verify local access", checklist: ["Survey the approach"], activateFirst: true,
+            anchors: [{ label: "Far approach", location: "upper: (122,68,-268)" }],
+          });
+          const workspaceList = await workspaceStore?.list(sessionId);
+          const agendaList = await agendaStore.list();
+          const blueprintList = await blueprints.list();
+          const ingestPosition = async (x: number) => {
+            now += 100;
+            const address = { worldId: WORLD.worldId, generation: WORLD.generation };
+            const world = { ...address, adapterId: "gridworld", gameId: "gridworld" };
+            const ingested = once(feed, "ingested", { signal: AbortSignal.timeout(5_000) });
+            assert.ok(receive);
+            receive({ world, observations: [{
+              observationId: `dwell-${now}`, kind: "assertion", world, origin: "observed",
+              observedAt: now, recordedAt: now, source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: now },
+              evidenceRefs: [], subject: { ...address, kind: "entity", entityId: "agent" },
+              property: { namespace: "gridworld", name: "position" },
+              value: { type: "json", schemaId: "position-v1", value: { x, y: 68, z: -268 } },
+            }] });
+            const [event] = await ingested as [SessionObserverEvent];
+            assert.equal(event.kind, "observation_ingested", JSON.stringify(event.payload));
+            assert.deepEqual((event.payload as { result: WorldIngestionResult }).result.results.map(({ status }) => status), ["accepted"]);
+          };
+          const run = async () => {
+            const result = await handle.runtime.run({ trigger: { type: "user_input", content: "Check local observations." } });
+            assert.equal(result.status, "completed", result.endReason);
+          };
+          if (workspaceStore === undefined) {
+            await run();
+            assert.match(context, /Portal rim.*100,70,-268/);
+          }
+          await ingestPosition(95);
+          if (scenario === "stale position") now += 120_001;
+          if (scenario === "disconnected") ready = false;
+          const actions = scenario === "crafting and smelting"
+            ? ["item.craft", "item.smelt", "item.craft", "item.smelt", "item.craft"]
+            : ["world.inspect_box", "world.inspect_box", "world.inspect_box", "world.inspect_box", "block.place"];
+          assert.ok(handle.dispatchQueuedSkill);
+          for (const [index, skillId] of actions.entries()) {
+            if (scenario === "cross-country") await ingestPosition(55 + index * 10);
+            if (scenario === "portal pit" && index === 0) {
+              assert.ok(handle.standingOrderExecutor);
+              const result = await handle.standingOrderExecutor({
+                orderId: "dwell-probe", triggerIndex: 1, skill: skills.get(skillId)!, inputs: { target: "east" },
+              });
+              assert.ok(result.ok, JSON.stringify(result));
+              continue;
+            }
+            const result = await handle.dispatchQueuedSkill({
+              id: `dwell-${index}${skillId === "block.place" ? "_place" : ""}`,
+              skill: skills.get(skillId)!, inputs: { target: "east" },
+            });
+            assert.ok(result.ok, JSON.stringify(result));
+          }
+          ready = true;
+          await run();
+          if (scenario === "portal pit" || workspaceStore === undefined) {
+            assert.match(context, /\[signal:session:spatial-dwell\] from spatial_dwell \(observation, current, source\)\nLocal dwell: 5 samples.*4 read-only probes.*Portal rim @\(100,70,-268\), Δy=\+2.*siteBounds=\(94,66,-269\)\.\.\(101,73,-267\)/);
+            assert.match(context, /\[state:summary\][^\n]*\n(?:[^\n]+\n)*?Local access friction fact:.*Δy=\+2/);
+          } else {
+            assert.doesNotMatch(context, /session:spatial-dwell|Local access friction fact/);
+          }
+          if (workspaceStore !== undefined && project) {
+            assert.deepEqual(await workspaceStore.list(sessionId), workspaceList);
+            assert.deepEqual(await workspaceStore.getActive(sessionId), stage);
+            assert.deepEqual(await workspaceStore.get(sessionId, project.workspaceId), project);
+          }
+          assert.deepEqual(await agendaStore.list(), agendaList);
+          assert.deepEqual(await blueprints.list(), blueprintList);
+        } finally {
+          unsubscribe();
+          await handle.close();
+        }
+      });
+    });
+  }
+});
 
 const panelDesign = JSON.stringify({
   title: "Panel", cells: [[0, 0, 0, "panel", "assembly"]],
@@ -2558,6 +2816,7 @@ describe("createSessionRuntime", () => {
         });
         assert.equal(seenByCall.length, 2);
         assert.match(systemPrompt, /delegate layout geometry and phased build planning to blueprint__design/);
+        assert.match(systemPrompt, /access stairs\/ramps\/bridges\/landing pads/);
         assert.match(systemPrompt, /active workspace goal and checklist.*explicit reason/);
         assert.ok(seenByCall[0]!.length <= 48);
         const planning = guides.find((line) => line.startsWith("[workspace-planning@")) ?? "";
@@ -2575,6 +2834,8 @@ describe("createSessionRuntime", () => {
           assert.match(guide, /promoteToParent/);
         }
         assert.match(blueprint, /^\[spatial-blueprint@[^\]]+\] blueprint__design\b/);
+        assert.match(blueprint, /access stairs, ramps, bridges, portal\/anchor landing pads/);
+        assert.match(blueprint, /existing portal\/frame\/support blocks in siteBounds.*reconcile as matched.*structure and subgrade.*future damage patrol/);
         assert.match(blueprint, /background without blocking ongoing actions.*notif\w*.*automatically.*completion/i);
         assert.match(blueprint, /observed site terrain.*game rules/i);
         assert.match(blueprint, /1[–-]2 cell margin.*pit depth.*siteBounds.*foundations.*doorways/i);

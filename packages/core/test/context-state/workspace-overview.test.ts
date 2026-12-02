@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { parseAssetDurability, resolveEffectiveGoalKind } from "@ludens/core/context-state";
+import { extractWorkspaceAnchorLocations, parseAssetDurability, resolveEffectiveGoalKind } from "@ludens/core/context-state";
 import {
   mergeNoActiveWorkspaceFocus,
   mergeWorkingContextFocus,
@@ -55,6 +55,72 @@ function workspaceOf(
     ...overrides,
   };
 }
+
+test("extracts typed anchors in workspace order and filters declared spaces", () => {
+  const stage = workspaceOf({
+    horizon: "stage",
+    anchors: [
+      { id: "gate", label: "Stage gate", location: "survey:the_upper @ (100, 70, -268)", createdAt: 1 },
+      { id: "note", label: "Unlocated", location: "near the ridge", createdAt: 1 },
+      { id: "shelf", label: "Shelf", location: "x=104..106, y=68, z=-267", createdAt: 1 },
+    ],
+  });
+  const project = workspaceOf({
+    horizon: "project",
+    anchors: [
+      { id: "gate", label: "Project gate", location: "(90, 75, -270)", createdAt: 1 },
+      { id: "lower", label: "Lower gate", location: '{"dimension":"lower","x":100,"y":68,"z":-268}', createdAt: 1 },
+      { id: "foreign", label: "Other upper", location: "in other:upper (100, 70, -268)", createdAt: 1 },
+      { id: "marker", label: "Marker", location: "marker @ (99, 67, -269)", createdAt: 1 },
+    ],
+  });
+  for (const [label, options, expected] of [
+    ["all spaces", undefined, ["gate", "shelf", "lower", "foreign", "marker"]],
+    ["same and unqualified", { currentSpace: " SURVEY:UPPER ", knownSpaces: ["upper", "lower"] }, ["gate", "shelf", "marker"]],
+    ["explicit mismatch", { currentSpace: "lower", knownSpaces: ["upper", "lower"] }, ["shelf", "lower", "marker"]],
+    ["blank current space", { currentSpace: " " }, ["gate", "shelf", "lower", "foreign", "marker"]],
+  ] as const) {
+    assert.deepEqual(extractWorkspaceAnchorLocations([stage, undefined, project], options).map(({ id }) => id), expected, label);
+  }
+  const [gate, shelf, marker] = extractWorkspaceAnchorLocations([stage, project], {
+    currentSpace: "survey:upper", knownSpaces: ["upper", "lower"],
+  });
+  assert.deepEqual(gate, {
+    id: "gate", label: "Stage gate", location: "survey:the_upper @ (100, 70, -268)",
+    coord: [100, 70, -268], space: "survey:the_upper",
+  });
+  assert.deepEqual(shelf?.coord, [105, 68, -267]);
+  assert.equal(marker?.space, undefined);
+});
+
+test("renders a bounded local access fact in open workspace focus", () => {
+  const fact = `Local access friction fact: ${"x".repeat(310)}`;
+  const agenda = [{ id: "agenda_1", text: "Survey route", status: "open", horizon: "soon", kind: "goal", attempts: 0 }] as const;
+  for (const [horizon, lifecycle, expected] of [
+    ["stage", "open", true],
+    ["project", "open", true],
+    ["stage", "suspended", false],
+    ["project", "closed", false],
+  ] as const) {
+    const workspace = workspaceOf({
+      horizon, lifecycle, agendaItemId: "agenda_1",
+      checklist: horizon === "stage" ? [{ id: "step", text: "Survey route", status: "active", updatedAt: 1 }] : undefined,
+    });
+    const before = structuredClone({ workspace, agenda });
+    const facts = { localAccessFrictionFact: `  ${fact}\n `, openAgendas: agenda };
+    const line = renderWorkingContextOverview(workspace, undefined, facts)
+      .split("\n").find((text) => text.startsWith("Local access friction fact"));
+    assert.equal(line, expected ? `${fact.slice(0, 317)}...` : undefined, `${horizon} ${lifecycle}`);
+    const split = renderWorkingContextSplit(workspace, undefined, facts);
+    assert.equal(split.activeFocus.includes("Local access friction fact"), expected);
+    assert.doesNotMatch(split.body ?? "", /Local access friction fact/);
+    assert.deepEqual({ workspace, agenda }, before);
+  }
+  assert.match(mergeNoActiveWorkspaceFocus({}, undefined, {
+    parentProject: workspaceOf({ horizon: "project" }), localAccessFrictionFact: "Local access friction fact: 5 nearby executions.",
+  }).stateSummary ?? "", /Local access friction fact: 5 nearby executions/);
+  assert.doesNotMatch(renderWorkingContextOverview(workspaceOf(), undefined, { localAccessFrictionFact: " \n " }), /Local access friction fact/);
+});
 
 test("renders a bounded overview with the workspace revision", () => {
   const text = renderWorkingContextOverview(

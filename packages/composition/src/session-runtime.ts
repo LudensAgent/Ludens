@@ -124,9 +124,13 @@ import {
 } from "@ludens/core/extensions";
 import {
   DEFAULT_AGENDA_LIMITS,
+  createInMemoryWorkingContextPersistence,
+  createWorkingContextStore,
+  extractWorkspaceAnchorLocations,
   parsePosition3D,
   resolveOpenProject,
   resolveParentProject,
+  type ExtractedWorkspaceAnchorLocation,
   type WorkingContext,
   type WorkingContextStore,
 } from "@ludens/core/context-state";
@@ -839,6 +843,113 @@ function isHardFailureSample(entry: ExecutionRepetitionSample): boolean {
   return entry.reason === undefined || !BOUNDED_BUDGET_STOP_REASONS.has(entry.reason);
 }
 
+export interface SpatialDwellSample extends ExecutionRepetitionSample {
+  readonly spaceId?: string;
+  readonly position: { readonly x: number; readonly y: number; readonly z: number };
+  readonly readOnly: boolean;
+  readonly status: "completed" | "failed" | "cancelled" | "unknown";
+  readonly insideActiveBlueprint?: boolean;
+}
+
+const SPATIAL_DWELL_MAX_AGE_MS = 10 * 60_000;
+const SPATIAL_DWELL_MIN_SAMPLES = 5;
+const SPATIAL_DWELL_MAX_SPAN = 8;
+const SPATIAL_DWELL_ANCHOR_RADIUS = 14;
+const SPATIAL_DWELL_MAX_SITE_SPAN = 10;
+
+/** Reports execution evidence in a local cluster. Caller supplies observations and time. */
+export function createSpatialDwellTracker(windowSize = 12): {
+  record(sample: SpatialDwellSample): void;
+  evaluate(now: number, nearbyAnchors?: readonly ExtractedWorkspaceAnchorLocation[]):
+    { readonly signal: ContextSignal; readonly localAccessFrictionFact: string } | undefined;
+} {
+  const samples: SpatialDwellSample[] = [];
+  return {
+    record(sample) {
+      samples.push(sample);
+      if (samples.length > windowSize) samples.shift();
+    },
+    evaluate(now, nearbyAnchors = []) {
+      const recent = samples.filter(sample => now - sample.at <= SPATIAL_DWELL_MAX_AGE_MS);
+      const latest = recent.at(-1);
+      if (!latest || latest.insideActiveBlueprint) return undefined;
+      const { x, y, z } = latest.position;
+      let minX = x, maxX = x, minY = y, maxY = y, minZ = z, maxZ = z;
+      let start = recent.length - 1;
+      while (start > 0) {
+        const previous = recent[start - 1]!;
+        if (previous.spaceId !== latest.spaceId || previous.insideActiveBlueprint) break;
+        const point = previous.position;
+        const lowX = Math.min(minX, point.x), highX = Math.max(maxX, point.x);
+        const lowZ = Math.min(minZ, point.z), highZ = Math.max(maxZ, point.z);
+        if (Math.max(highX - lowX, highZ - lowZ) > SPATIAL_DWELL_MAX_SPAN) break;
+        minX = lowX;
+        maxX = highX;
+        minZ = lowZ;
+        maxZ = highZ;
+        minY = Math.min(minY, point.y);
+        maxY = Math.max(maxY, point.y);
+        start -= 1;
+      }
+      const cluster = recent.slice(start);
+      if (cluster.length < SPATIAL_DWELL_MIN_SAMPLES) return undefined;
+      const hardFailures = cluster.filter(isHardFailureSample).length;
+      const readOnlyProbes = cluster.filter(sample => sample.readOnly).length;
+      const mutatingCompleted = cluster.filter(sample => !sample.readOnly && sample.status === "completed").length;
+      if (hardFailures < 2 && !(readOnlyProbes >= 3 && hardFailures >= 1) &&
+          !(readOnlyProbes >= 4 && mutatingCompleted === 0)) return undefined;
+
+      let anchor: ExtractedWorkspaceAnchorLocation | undefined;
+      let anchorDistance = Infinity;
+      for (const candidate of nearbyAnchors) {
+        const distance = Math.hypot(candidate.coord[0] - x, candidate.coord[2] - z);
+        if (distance <= SPATIAL_DWELL_ANCHOR_RADIUS && distance < anchorDistance) {
+          anchor = candidate;
+          anchorDistance = distance;
+        }
+      }
+      const included = anchorDistance <= SPATIAL_DWELL_MAX_SPAN ? anchor?.coord : undefined;
+      const siteAxis = (min: number, max: number, actor: number, target = actor) => {
+        const low = Math.floor(Math.min(min, target));
+        const high = Math.ceil(Math.max(max, target));
+        const span = SPATIAL_DWELL_MAX_SITE_SPAN;
+        if (high - low + 2 <= span) return [low - 1, high + 1] as const;
+        // Keep the entire integer box when it fits, otherwise keep the actor and anchor.
+        const first = high - low <= span ? low : Math.floor(Math.min(actor, target));
+        const last = high - low <= span ? high : Math.ceil(Math.max(actor, target));
+        const preferred = Math.floor((actor + target) / 2) - span / 2;
+        const lower = Math.max(low - 1, last - span);
+        const upper = Math.min(high + 1 - span, first);
+        const clipped = Math.min(upper, Math.max(lower, preferred));
+        return [clipped, clipped + span] as const;
+      };
+      const [siteMinX, siteMaxX] = siteAxis(minX, maxX, x, included?.[0]);
+      const [siteMinZ, siteMaxZ] = siteAxis(minZ, maxZ, z, included?.[2]);
+      const siteMinY = Math.floor(Math.min(minY, included?.[1] ?? minY)) - 2;
+      const siteMaxY = Math.ceil(Math.max(maxY, included?.[1] ?? maxY)) + 3;
+      const span = Math.ceil(Math.max(maxX - minX, maxZ - minZ));
+      const evidence = `${cluster.length} samples, horizontal span ≤${span}m, y=${minY}..${maxY}, ${hardFailures} hard failure${hardFailures === 1 ? "" : "s"}, ${readOnlyProbes} read-only probe${readOnlyProbes === 1 ? "" : "s"}`;
+      const siteBounds = `siteBounds=(${siteMinX},${siteMinY},${siteMinZ})..(${siteMaxX},${siteMaxY},${siteMaxZ})`;
+      let nearby = "";
+      if (anchor) {
+        const dy = Math.round(anchor.coord[1] - y);
+        const name = truncateHandoffText(`${anchor.id} ${anchor.label}`.replace(/\s+/g, " "), 60);
+        nearby = `; nearby anchor [${name} @(${anchor.coord.join(",")}), Δy=${dy > 0 ? "+" : ""}${dy}]`;
+      }
+      return {
+        signal: {
+          id: "session:spatial-dwell",
+          kind: "observation",
+          source: "spatial_dwell",
+          createdAt: latest.at,
+          summary: `Local dwell: ${evidence}${nearby}; ${siteBounds}. Optional if local terrain/access is the bottleneck: blueprint__design for stairs/ramp/bridge/landing pad on bounded siteBounds, setDetour, context__agenda, or another route/method.`,
+        },
+        localAccessFrictionFact: truncateHandoffText(`Local access friction fact: ${evidence}${nearby}; ${siteBounds}.`, 300),
+      };
+    },
+  };
+}
+
 /**
  * Game-agnostic sliding-window tracker that surfaces purely factual repetition
  * and failure-burst counts into `<runtime_context>` when recent executions
@@ -1256,6 +1367,7 @@ export async function createSessionRuntime(
       environmentFacts.spatialSourceEpoch ?? environmentFacts.sourceEpoch,
   };
   let lastDimension = environmentFacts.dimension;
+  let spatialDwellTracker = createSpatialDwellTracker();
   let lastActorPosition: {
     readonly x: number;
     readonly y: number;
@@ -1266,6 +1378,7 @@ export async function createSessionRuntime(
   const observeSpaceId = (raw: string | undefined) => {
     const nextSpace = raw?.trim();
     if (!nextSpace || nextSpace.toLowerCase() === "unknown") return;
+    if (lastDimension !== nextSpace) spatialDwellTracker = createSpatialDwellTracker();
     if (lastDimension !== undefined && lastDimension !== "unknown" && lastDimension !== nextSpace) {
       lastActorPosition = undefined;
     }
@@ -1340,15 +1453,14 @@ export async function createSessionRuntime(
   let disposeBlueprintDesigner: (() => Promise<void>) | undefined;
   const blueprintDesignListeners = new Set<(signal: GameSignal) => void>();
   let runtime: MindRuntimeInst | undefined;
-  const activeExecMeta = new Map<
-    string,
-    {
-      readonly skillId: string;
-      readonly targetKey?: string;
-      readonly includesChatSend?: boolean;
-      readonly originRunId?: string;
-    }
-  >();
+  interface ActiveExecutionMeta {
+    readonly skillId: string;
+    readonly targetKey?: string;
+    readonly includesChatSend?: boolean;
+    readonly originRunId?: string;
+    readonly standingOrder?: true;
+  }
+  const activeExecMeta = new Map<string, ActiveExecutionMeta>();
   // The L4 observer consumes repetition metadata independently of P6 completion delivery.
   const trialRoots = new Map<string, SkillRef>();
   let runningSkill: { executionId: string; skillLabel: string } | undefined;
@@ -1718,10 +1830,17 @@ export async function createSessionRuntime(
     },
     normalizer: { normalize: validateGameSignal },
   } satisfies MindRuntimeSessionEventSource;
+  const workspaceOptions = input.contextState?.workspace;
   const workspaceStore =
     input.contextState?.enabled === false
       ? undefined
-      : input.contextState?.workspace?.store;
+      : workspaceOptions?.store ?? createWorkingContextStore({
+          persistence: createInMemoryWorkingContextPersistence(),
+          limits: workspaceOptions?.limits,
+          clock,
+          generateId: input.generateId,
+          worldBindingKey: input.contextState?.worldBindingKey ?? input.world.worldKey,
+        });
   let activeDocumentHandles: Pick<ToolHandleStore, "resolveDocumentRef"> | undefined;
   const cognition = await createCognitionLayer({
     ...(input.readAffectState && { readAffectState: input.readAffectState }),
@@ -1887,6 +2006,31 @@ export async function createSessionRuntime(
     )?.id;
   };
   const agenda = input.contextState?.enabled === false ? undefined : input.contextState?.agenda?.store;
+  const workspaceSnapshots = new Map<SessionId, { active?: WorkingContext; project?: WorkingContext }>();
+  const observeOpenWorkspaces = async (store: WorkingContextStore, sid: SessionId) => {
+    // Each refresh owns its snapshot, so a slower read cannot replace a newer refresh.
+    const snapshot = { ...workspaceSnapshots.get(sid) };
+    workspaceSnapshots.set(sid, snapshot);
+    const active = await store.getActive(sid);
+    const project = await (active === null ? resolveOpenProject(store, sid) : resolveParentProject(store, sid, active))
+      .catch(() => undefined);
+    snapshot.active = active?.lifecycle === "open" ? active : undefined;
+    snapshot.project = project?.lifecycle === "open" ? project : undefined;
+    return active;
+  };
+  const readSpatialDwell = (sid: SessionId) => {
+    if (input.host.readHealth().state !== "ready") return undefined;
+    const snapshot = workspaceSnapshots.get(sid);
+    const anchors = snapshot === undefined ? undefined : extractWorkspaceAnchorLocations(
+      [snapshot.active, snapshot.project], { currentSpace: lastActorPosition?.spaceId },
+    );
+    return spatialDwellTracker.evaluate(clock(), anchors);
+  };
+  const refreshDwellWorkspaceBeforeRun = async (sid: SessionId) => {
+    if (workspaceStore !== undefined && spatialDwellTracker.evaluate(clock()) !== undefined) {
+      await observeOpenWorkspaces(workspaceStore, sid).catch(() => undefined);
+    }
+  };
   async function syncWorkspaceAgenda(updated: WorkingContext, previous: WorkingContext | null = null) {
     if (!agenda || updated.horizon === "project") return;
     const { agendaItemId, workspaceId } = updated;
@@ -1931,6 +2075,7 @@ export async function createSessionRuntime(
             if (createInput.select !== false) {
               syncActiveChecklistItem(created, true);
             }
+            await observeOpenWorkspaces(workspaceStore, createInput.sessionId).catch(() => undefined);
             return created;
           },
           async update(updateInput) {
@@ -1940,12 +2085,14 @@ export async function createSessionRuntime(
             const updated = await workspaceStore.update(updateInput);
             if (syncAgenda) await syncWorkspaceAgenda(updated, previous).catch(() => undefined);
             syncActiveChecklistItem(updated, false);
+            await observeOpenWorkspaces(workspaceStore, updateInput.sessionId).catch(() => undefined);
             return updated;
           },
           async setLifecycle(lifecycleInput) {
             const updated = await workspaceStore.setLifecycle(lifecycleInput);
             await syncWorkspaceAgenda(updated).catch(() => undefined);
             syncActiveChecklistItem(updated, false);
+            await observeOpenWorkspaces(workspaceStore, lifecycleInput.sessionId).catch(() => undefined);
             return updated;
           },
           async select(sid, wid, options) {
@@ -1959,10 +2106,11 @@ export async function createSessionRuntime(
               await agenda?.activateForWorkspace(selected.agendaItemId, wid).catch(() => undefined);
             }
             syncActiveChecklistItem(selected, true);
+            await observeOpenWorkspaces(workspaceStore, sid).catch(() => undefined);
             return selected;
           },
           async getActive(sid) {
-            const active = await workspaceStore.getActive(sid);
+            const active = await observeOpenWorkspaces(workspaceStore, sid);
             syncActiveChecklistItem(active, true);
             return active;
           },
@@ -1974,6 +2122,7 @@ export async function createSessionRuntime(
               receipt
             );
             syncActiveChecklistItem(updated, false);
+            await observeOpenWorkspaces(workspaceStore, sid).catch(() => undefined);
             return updated;
           },
         };
@@ -2185,19 +2334,14 @@ export async function createSessionRuntime(
   };
   const registerActiveExecMeta = (
     executionId: string,
-    meta: {
-      readonly skillId: string;
-      readonly targetKey?: string;
-      readonly includesChatSend?: boolean;
-      readonly originRunId?: string;
-    }
+    meta: ActiveExecutionMeta
   ): void => {
     if (activeExecMeta.size >= MAX_TRACKED_EXECUTIONS) {
       const oldest = activeExecMeta.keys().next().value;
       if (oldest !== undefined) activeExecMeta.delete(oldest);
     }
     activeExecMeta.set(executionId, meta);
-    if (activeRunTrace !== undefined) {
+    if (!meta.standingOrder && activeRunTrace !== undefined) {
       if (activeRunTrace.actions.length >= 8) {
         activeRunTrace.actions.shift();
       }
@@ -2249,19 +2393,32 @@ export async function createSessionRuntime(
     const meta = activeExecMeta.get(executionId);
     if (meta === undefined) return;
     activeExecMeta.delete(executionId);
-    const { includesChatSend, originRunId, ...sampleMeta } = meta;
-    if (
-      status === "completed" &&
-      (isChatSendSkillId(meta.skillId) || includesChatSend === true)
-    ) {
-      retirePeerChatForActiveRun(originRunId);
-    }
+    const { includesChatSend, originRunId, standingOrder, ...sampleMeta } = meta;
     const sample = {
       ...sampleMeta,
       status,
       ...(failureReason === undefined ? {} : { reason: failureReason }),
       at,
     };
+    const position = lastActorPosition;
+    if (position !== undefined && input.host.readHealth().state === "ready" &&
+        clock() - position.observedAt <= 120_000) {
+      const insideActiveBlueprint = cognition.readActiveBlueprints().some(({ status, spaceId, bounds }) => {
+        if (status !== "in_progress" ||
+            (spaceId !== undefined && position.spaceId !== undefined && spaceId !== position.spaceId)) return false;
+        return position.x >= bounds.min.x - 4 && position.x <= bounds.max.x + 4 &&
+          position.y >= bounds.min.y - 4 && position.y <= bounds.max.y + 4 &&
+          position.z >= bounds.min.z - 4 && position.z <= bounds.max.z + 4;
+      });
+      spatialDwellTracker.record({
+        ...sample, status, position, spaceId: position.spaceId, insideActiveBlueprint,
+        readOnly: isReadOnlyProbeSkillId(meta.skillId),
+      });
+    }
+    if (standingOrder) return;
+    if (status === "completed" && (isChatSendSkillId(meta.skillId) || includesChatSend === true)) {
+      retirePeerChatForActiveRun(originRunId);
+    }
     repetitionTracker.record(sample);
     input.onExecutionOutcome?.({
       skillId: meta.skillId,
@@ -2271,7 +2428,7 @@ export async function createSessionRuntime(
     });
   };
   const READ_ONLY_PROBE_SKILL_PATTERN =
-    /(?:^|[._-])(?:status|observe|inspect|query|list|read|find|facts)$/i;
+    /(?:^|[._-])(?:status|observe|inspect(?:[._-]box)?|query|list|read|find|facts)$/i;
   const isReadOnlyProbeSkillId = (skillId: string): boolean =>
     READ_ONLY_PROBE_SKILL_PATTERN.test(skillId);
   let consecutiveIdleWakeups = 0;
@@ -2464,6 +2621,7 @@ export async function createSessionRuntime(
       }
       if (runningSkill?.executionId === executionId) runningSkill = undefined;
       if (reply.kind === "known") {
+        consumeTerminalExecMeta(executionId, reply.snapshot.status, reply.snapshot.summary, clock());
         recordTerminalExecution(executionId);
         if (reply.snapshot.status === "completed" || reply.snapshot.status === "failed" || reply.snapshot.status === "cancelled") {
           reply = { ...reply, snapshot: await withTerminalFacts(reply.snapshot, reply.snapshot.status === "completed" ? root : undefined) };
@@ -2677,7 +2835,7 @@ export async function createSessionRuntime(
       version: "1.0.0",
       title: "Spatial blueprint planning",
       description:
-        "Design 3D pads, terraces, irrigated plots, enclosures, paths, structures and frames. blueprint__design runs in the background without blocking ongoing actions and notifies you automatically on completion. Include a 1–2 cell margin and pit depth in siteBounds for grading near foundations or doorways. blueprint__plan slices reachable steps, reconciles observations, and tracks resumable construction and repairs.",
+        "Design 3D terraces, enclosures, frames, access stairs, ramps, bridges, and portal/anchor landing pads. blueprint__design runs in the background. blueprint__plan slices reachable steps and reconciles construction and repairs.",
       tags: [
         "blueprint",
         "design",
@@ -2695,13 +2853,14 @@ export async function createSessionRuntime(
       ],
       toolNames: ["blueprint__design", "blueprint__plan"],
       quickGuide:
-        "blueprint__design delegates layout planning for shelters, buildings, irrigated or terraced plots, enclosures, portals, frames, or site clearing/leveling. " +
-        "The architect runs in the background without blocking ongoing actions and notifies you automatically on completion. It uses observed site terrain and game rules to validate and save a multi-material 3D blueprint (up to 16,384 cells, optional properties) and ordered resumable route.phases. " +
-        "Include a 1–2 cell margin and the observed pit depth in siteBounds to level mounds, clear obstructions or backfill depressions around foundations and doorways. " +
-        "status/list_jobs inspect prior or interrupted jobs. " +
-        'blueprint__plan(operation:"next_batch") slices reachable work (default 8, max 16) with visible {support, face} given actorEyePosition, needsVantageSample, and materialProgress. ' +
+        "blueprint__design plans shelters, enclosures, irrigated plots, access stairs, ramps, bridges, portal/anchor landing pads, and grading. " +
+        "Runs in the background without blocking ongoing actions and notifies automatically on completion. Uses observed site terrain and game rules to validate a multi-material 3D blueprint (≤16,384 cells, optional properties) with resumable route.phases. " +
+        "Use a 1–2 cell margin and observed pit depth in siteBounds near foundations and doorways. " +
+        "Include existing portal/frame/support blocks in siteBounds and the layout so observed cells reconcile as matched when they agree and the full structure and subgrade support future damage patrol. " +
+        "status/list_jobs inspect interrupted jobs. " +
+        'blueprint__plan(operation:"next_batch") gives reachable steps (default 8, max 16), visible {support, face}, needsVantageSample, and materialProgress using actorEyePosition. ' +
         'Remove temporary step-up supports or pillars in final cleanup. Re-observe and verify with blueprint__plan(operation:"reconcile") (counts.misplaced = 0, saved misplacedCells: 0). ' +
-        "get_phase inspects phases, pause/resume manage interruptions, and abandon/delete retire plans. " +
+        "get_phase inspects phases, pause/resume manage interruptions, abandon/delete retire plans. " +
         'If reconcile or next_batch reports canComplete: true, operation:"complete" allows isolated sealed or minor unreachable cells.',
       documents: [],
     },
@@ -2997,11 +3156,9 @@ export async function createSessionRuntime(
       formatBaseSkillCatalog(activeBaseCatalogEntries),
     ),
     profiles: input.profiles,
-    // Always supply runObservations so game-agnostic repetition facts can
-    // surface into the ephemeral runtime context tail without breaking prompt
-    // caches (emits 0 signals when healthy).
+    // Repetition and spatial dwell observations are available in the runtime context tail.
     runObservations: {
-      read: (): readonly ContextSignal[] => {
+      read: ({ sessionId }): readonly ContextSignal[] => {
         const ready = input.host.readHealth().state === "ready";
         if (ready) {
           void cognition.patrolCompletedBlueprints().catch(() => undefined);
@@ -3173,6 +3330,8 @@ export async function createSessionRuntime(
         if (repetitionSignal !== undefined) {
           out.push(repetitionSignal);
         }
+        const dwell = readSpatialDwell(sessionId);
+        if (dwell !== undefined) out.push(dwell.signal);
         if (reflexListTool !== undefined && cachedReflexOrders !== undefined) {
           const now = clock();
           const activeOrders = cachedReflexOrders.filter(
@@ -3318,7 +3477,7 @@ export async function createSessionRuntime(
         }
         return ids;
       },
-      onWakeupRunAccepted: (observation) => {
+      onWakeupRunAccepted: async (observation) => {
         activeWakeupSignals = { runId: observation.runId };
         const { trigger } = observation;
         const force = trigger.type === "game_event" && trigger.event.toLowerCase().includes("explosion");
@@ -3329,6 +3488,7 @@ export async function createSessionRuntime(
           at: clock(),
           payload: observation,
         });
+        await refreshDwellWorkspaceBeforeRun(observation.sessionId);
       },
       onWakeupRunFinished: async (observation) => {
         if (activeWakeupSignals?.runId === observation.runId) {
@@ -3451,6 +3611,7 @@ export async function createSessionRuntime(
       const baseReadRuntimeFacts = input.contextState?.workspace?.readRuntimeFacts;
       const readRuntimeFacts = (sid: string) => {
         const baseFacts = baseReadRuntimeFacts?.(sid);
+        const accessFact = baseFacts?.localAccessFrictionFact ?? readSpatialDwell(sid)?.localAccessFrictionFact;
         const placed = aggregatePlacedBlueprintMaterials(
           cognition.readActiveBlueprints()
         );
@@ -3466,9 +3627,10 @@ export async function createSessionRuntime(
           const detail = combined.length <= budget ? combined : truncateHandoffText(lines[0]!, budget);
           facilityPerimeterFact = `${prefix}${detail}${suffix}`;
         }
-        if (placed.size === 0 && facilityPerimeterFact === undefined) return baseFacts;
+        if (placed.size === 0 && facilityPerimeterFact === undefined && accessFact === undefined) return baseFacts;
         return {
           ...baseFacts,
+          ...(accessFact === undefined ? {} : { localAccessFrictionFact: accessFact }),
           ...(placed.size === 0 ? {} : { placedAssetCounts: baseFacts?.placedAssetCounts ?? placed }),
           ...(facilityPerimeterFact === undefined ? {} : {
             facilityPerimeterFact,
@@ -3479,7 +3641,7 @@ export async function createSessionRuntime(
       if (input.contextState === undefined) {
         return {
           enabled: true,
-          workspace: { readRuntimeFacts },
+          workspace: { store: observedWorkspaceStore, readRuntimeFacts },
           projection: { minProjectedChars: 100 },
         };
       }
@@ -3489,10 +3651,9 @@ export async function createSessionRuntime(
       return {
         ...input.contextState,
         workspace: {
-          ...input.contextState.workspace,
-          ...(observedWorkspaceStore === undefined
-            ? {}
-            : { store: observedWorkspaceStore }),
+          // The default store already owns the configured storage limits.
+          ...(workspaceOptions?.store === undefined ? {} : workspaceOptions),
+          store: observedWorkspaceStore,
           readRuntimeFacts,
         },
       };
@@ -3629,13 +3790,18 @@ export async function createSessionRuntime(
         };
       }
       const executionId = `standing_${sessionId}_${request.orderId}_${request.triggerIndex}`;
+      registerActiveExecMeta(executionId, { skillId: request.skill.skillId, standingOrder: true });
       const outcome = await input.stores.l4.start({
         executionId,
         materialRef,
         adapter: lease.skillAdapterPort,
         grantAuthority,
+      }).catch(error => {
+        activeExecMeta.delete(executionId);
+        throw error;
       });
       if (outcome.kind === "rejected") {
+        activeExecMeta.delete(executionId);
         if (
           input.skillMetrics !== undefined &&
           markMetricExecutionRecorded(executionId)
@@ -3654,6 +3820,7 @@ export async function createSessionRuntime(
           reason: outcome.reason,
         };
       }
+      consumeTerminalExecMeta(executionId, outcome.status, outcome.summary, clock());
       if (
         outcome.status === "completed" ||
         outcome.status === "failed" ||
@@ -3998,6 +4165,7 @@ export async function createSessionRuntime(
               acceptedRunId = accepted.runId;
               beginRunHandoffTrace(accepted.runId, runInput.trigger);
               await callerOnAccepted?.(accepted);
+              await refreshDwellWorkspaceBeforeRun(sessionId);
             },
           });
           finishRunHandoffTrace(
