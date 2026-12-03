@@ -83,6 +83,10 @@ export function createFocusAlignmentTracker(
       const focusLabel = detourActive
         ? `${activeChecklistItemId} (active detour)`
         : activeChecklistItemId;
+      const detourNote =
+        detourCount > 0
+          ? " No active workspace detour is declared (setDetour marks intentional bounded side-trips as aligned)."
+          : "";
       return {
         id: "session.focus-alignment-facts",
         kind: "observation",
@@ -92,7 +96,8 @@ export function createFocusAlignmentTracker(
           `Focus alignment facts for active item ${focusLabel} over the last ${total} skill requests. ` +
           `${alignedCount}/${total} aligned, ${unaligned.length}/${total} other ` +
           `(detour=${detourCount}, survival=${survivalCount}, other ref=${otherRefCount}, ` +
-          `omitted=${omittedCount}, trailing unaligned streak=${trailingUnalignedStreak}).`,
+          `omitted=${omittedCount}, trailing unaligned streak=${trailingUnalignedStreak}).` +
+          detourNote,
       };
     },
     clear(sessionId) {

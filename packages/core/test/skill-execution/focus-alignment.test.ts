@@ -46,14 +46,21 @@ test("focus signals treat focusRef='detour' as aligned only while detourActive i
     ["all detour with active detour suppresses signal", true, ["detour", "detour", "detour", "detour"], undefined],
     ["mixed active item and detour with active detour suppresses signal", true, [item, "detour", item, "detour"], undefined],
     ["active detour still flags omitted streak", true, ["detour", undefined, undefined, undefined],
-      ["active item chk_1 (active detour)", "1/4 aligned", "3/4 other", "detour=0", "omitted=3", "trailing unaligned streak=3"]],
+      ["active item chk_1 (active detour)", "1/4 aligned", "3/4 other", "detour=0", "omitted=3", "trailing unaligned streak=3"],
+      ["No active workspace detour is declared"]],
     ["active detour still flags survival + other-ref majority", true, ["detour", "survival", "chk_2", "chk_2", "detour"],
-      ["active item chk_1 (active detour)", "2/5 aligned", "3/5 other", "detour=0", "survival=1", "other ref=2", "trailing unaligned streak=0"]],
-    ["inactive detour still flags detour streak", false, ["detour", "detour", "detour", "detour"],
-      ["active item chk_1 over", "0/4 aligned", "4/4 other", "detour=4", "trailing unaligned streak=4"]],
+      ["active item chk_1 (active detour)", "2/5 aligned", "3/5 other", "detour=0", "survival=1", "other ref=2", "trailing unaligned streak=0"],
+      ["No active workspace detour is declared"]],
+    ["inactive detour with non-detour unaligned omits undeclared detour note", false, [undefined, "survival", "chk_2", undefined],
+      ["active item chk_1 over", "0/4 aligned", "4/4 other", "detour=0", "survival=1", "other ref=1", "omitted=2"],
+      ["No active workspace detour is declared"]],
+    ["inactive detour still flags detour streak with setDetour factual note", false, ["detour", "detour", "detour", "detour"],
+      ["active item chk_1 over", "0/4 aligned", "4/4 other", "detour=4", "trailing unaligned streak=4",
+        "No active workspace detour is declared (setDetour marks intentional bounded side-trips as aligned)."],
+      []],
   ] as const;
 
-  for (const [label, detourActive, refs, expected] of cases) {
+  for (const [label, detourActive, refs, expected, absent] of cases) {
     const tracker = createFocusAlignmentTracker();
     refs.forEach((focusRef, at) => tracker.record("session", { focusRef, skillLabel: "act", at }));
     const signal = tracker.signal("session", item, 90, { detourActive });
@@ -64,6 +71,9 @@ test("focus signals treat focusRef='detour' as aligned only while detourActive i
     assert.ok(signal, label);
     for (const fact of expected) {
       assert.ok(signal.summary.includes(fact), `${label}: missing "${fact}" in "${signal.summary}"`);
+    }
+    for (const unwanted of absent ?? []) {
+      assert.ok(!signal.summary.includes(unwanted), `${label}: unexpected "${unwanted}" in "${signal.summary}"`);
     }
   }
 });

@@ -21,13 +21,17 @@ import {
 } from "@ludens/core/reasoning";
 import {
   createGridworldAdapterModule,
+  createGridworldImplementations,
   GRIDWORLD_BASE_SKILLS,
   GRIDWORLD_CONTRACTS,
   GRIDWORLD_MANIFEST,
   gridworldBaseDefinitionFor,
 } from "@ludens/gridworld-adapter";
 
-async function withRuntimeFixture(run: (input: CreateSessionRuntimeInput) => Promise<void>) {
+async function withRuntimeFixture(
+  run: (input: CreateSessionRuntimeInput) => Promise<void>,
+  options?: { readonly baseImplementations?: CreateSessionRuntimeInput["baseImplementations"] }
+) {
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-trial-lifecycle-"));
   let stores: Awaited<ReturnType<typeof createDeploymentStores>>;
   stores = await createDeploymentStores({
@@ -40,7 +44,7 @@ async function withRuntimeFixture(run: (input: CreateSessionRuntimeInput) => Pro
   });
   const module = createGridworldAdapterModule();
   const world = { worldKey: "world-1", worldId: "world-1", generation: "gen-1" };
-  const baseImplementations = { entries: [] };
+  const baseImplementations = options?.baseImplementations ?? { entries: [] };
   const host = await module.createHost({
     connection: { seed: 0, tokenCount: 2 },
     dataDir: join(dataDir, "adapter"),
@@ -319,18 +323,29 @@ it("suppresses promote_after_trial hint when a derived trial returns ok=false", 
 });
 
 it("surfaces cache-stable standing reflexes and idle-wait streak facts in runtime context", async () => {
+  const baseImplementations = {
+    entries: createGridworldImplementations((bindingKey) => {
+      const entry = GRIDWORLD_BASE_SKILLS.find((skill) => skill.bindingKey === bindingKey);
+      assert.ok(entry !== undefined);
+      return {
+        bindingKey,
+        implementationId: entry.implementationId,
+        implementationVersion: entry.implementationVersion,
+      };
+    }),
+  };
   await withRuntimeFixture(async (input) => {
     const dataDir = await mkdtemp(join(tmpdir(), "ludens-reflex-idle-"));
     try {
       const { registry } = input.stores;
       const move = GRIDWORLD_BASE_SKILLS[0];
-      const observe = GRIDWORLD_BASE_SKILLS.find((entry) => entry.skillId.includes("observe")) ?? GRIDWORLD_BASE_SKILLS[1]!;
+      const moveBase = gridworldBaseDefinitionFor(move.skillId);
+      const statusBase = { ...moveBase, skillId: "grid.status", description: "Read-only status probe." };
       let moveRef!: Awaited<ReturnType<typeof registry.registerBase>>["ref"];
-      for (const [index, entry] of [move, observe].entries()) {
-        const base = gridworldBaseDefinitionFor(entry.skillId);
+      for (const [index, base] of [moveBase, statusBase].entries()) {
         const registered = await registry.registerBase({
           definition: base, contract: base.execution.contract,
-          implementation: { bindingKey: entry.bindingKey, implementationId: entry.implementationId, implementationVersion: entry.implementationVersion },
+          implementation: { bindingKey: move.bindingKey, implementationId: move.implementationId, implementationVersion: move.implementationVersion },
           providerRegistrationRevision: "1", mutationId: `register-${index}`, expectedRevision: 0,
         }, { actorId: "installer", source: "test", providerId: "gridworld", permissions: ["registry.base.register"] });
         if (index === 0) moveRef = registered.ref;
@@ -352,8 +367,21 @@ it("surfaces cache-stable standing reflexes and idle-wait streak facts in runtim
       });
       const tails: string[] = [];
       let nextCall: ToolCall | undefined;
+      const wrappedL4: typeof input.stores.l4 = {
+        ...input.stores.l4,
+        async start(startInput) {
+          return {
+            kind: "accepted",
+            executionId: startInput.executionId,
+            status: "completed",
+            summary: "moved",
+            revision: 1,
+          };
+        },
+      };
       const handle = await createSessionRuntime({
         ...input,
+        stores: { ...input.stores, l4: wrappedL4 },
         profiles: {
           ...input.profiles,
           fast: {
@@ -430,14 +458,32 @@ it("surfaces cache-stable standing reflexes and idle-wait streak facts in runtim
         assert.match(tails.at(-1)!, /Standing reflexes: none active/);
         assert.doesNotMatch(tails.at(-1)!, /Standing reflexes \(1 active\)/);
 
-        // Idle wait streak: 1st wakeup does not trigger, read-only probe does not reset, 2nd wakeup triggers
+        // Idle wait streak: short wakeup (<60s) does not trigger; non-read-only skill resets;
+        // single wakeup >=60s triggers immediately; read-only probe does not reset; 2nd wakeup accumulates plural streak.
+        nextCall = { id: "w0", name: "session__schedule_wakeup", arguments: { afterSeconds: 30, note: "short wait" } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "wait-short" } });
+        await handle.runtime.run({ trigger: { type: "user_input", content: "after-w0" } });
+        assert.doesNotMatch(tails.at(-1)!, /Idle wait fact/);
+
+        // Reset before testing single >=60s wakeup
+        nextCall = { id: "act-reset", name: "skill__execute", arguments: { skill: move.skillId, inputs: { target: "east" } } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "act-reset" } });
+        const actTranscript = await input.stores.sessionStorage.read((stores) => stores.transcript.read(handle.sessionId));
+        const actResult = actTranscript.filter(({ message }) => message.metadata?.toolName === "skill__execute").at(-1)?.message;
+        assert.equal(actResult?.metadata?.toolResultStatus, "completed", actResult?.content ?? "missing skill__execute result");
+
         nextCall = { id: "w1", name: "session__schedule_wakeup", arguments: { afterSeconds: 70, note: "wait 1" } };
         await handle.runtime.run({ trigger: { type: "user_input", content: "wait-1" } });
         await handle.runtime.run({ trigger: { type: "user_input", content: "after-w1" } });
-        assert.doesNotMatch(tails.at(-1)!, /Idle wait fact/);
+        const afterW1Context = tails.at(-1)!.slice(tails.at(-1)!.indexOf("<runtime_context>"));
+        assert.match(afterW1Context, /Idle wait fact: 1 consecutive scheduled wakeup \(~1m scheduled\)/);
+        assert.match(afterW1Context, /setDetour \/ focusRef:"detour"/);
 
-        nextCall = { id: "probe", name: "skill__execute", arguments: { skill: observe.skillId, inputs: {} } };
+        nextCall = { id: "probe", name: "skill__execute", arguments: { skill: "grid.status", inputs: { target: "east" } } };
         await handle.runtime.run({ trigger: { type: "user_input", content: "probe" } });
+        const probeTranscript = await input.stores.sessionStorage.read((stores) => stores.transcript.read(handle.sessionId));
+        const probeResult = probeTranscript.filter(({ message }) => message.metadata?.toolName === "skill__execute").at(-1)?.message;
+        assert.equal(probeResult?.metadata?.toolResultStatus, "completed", probeResult?.content ?? "missing probe result");
         nextCall = { id: "w2", name: "session__schedule_wakeup", arguments: { afterSeconds: 70, note: "wait 2" } };
         await handle.runtime.run({ trigger: { type: "user_input", content: "wait-2" } });
         await handle.runtime.run({ trigger: { type: "user_input", content: "after-w2" } });
@@ -445,16 +491,16 @@ it("surfaces cache-stable standing reflexes and idle-wait streak facts in runtim
         assert.match(tails.at(-1)!, /setDetour \/ focusRef:"detour"/);
 
         // Non-read-only skill clears the idle wait streak
-        nextCall = { id: "act", name: "skill__execute", arguments: { skill: move.skillId, inputs: { direction: "north" } } };
+        nextCall = { id: "act", name: "skill__execute", arguments: { skill: move.skillId, inputs: { target: "east" } } };
         await handle.runtime.run({ trigger: { type: "user_input", content: "act" } });
         await handle.runtime.run({ trigger: { type: "user_input", content: "after-act" } });
         const afterActTail = tails.at(-1)!.split("<runtime_context>").at(-1)!;
-        assert.doesNotMatch(afterActTail, /Idle wait fact: 2 consecutive/);
+        assert.doesNotMatch(afterActTail, /Idle wait fact:/);
       } finally {
         await handle.close();
       }
     } finally {
       await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
-  });
+  }, { baseImplementations });
 });
