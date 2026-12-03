@@ -15,7 +15,7 @@ import {
   type OperatorRef,
   type PackageLifecycle,
 } from "@ludens/composition/packages";
-import type { AdapterHostInput, GameAdapterHost, GameAdapterModule } from "@ludens/composition/adapter-module";
+import type { AdapterEventSource, AdapterHostInput, GameAdapterHost, GameAdapterModule } from "@ludens/composition/adapter-module";
 import type { MemoryPartitionScope } from "@ludens/composition/stores";
 import { createDeploymentStores } from "@ludens/composition/stores";
 import { createFileLearningOpportunityStore } from "@ludens/composition/learning-signals";
@@ -54,6 +54,7 @@ import {
 } from "@ludens/core/context-state";
 import type { ModelProvider } from "@ludens/core/providers";
 import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
+import type { TranscriptEntry } from "@ludens/core/session";
 import { REFERENCE } from "./packages-fixtures.ts";
 import { withContentHash } from "@ludens/capabilities/registry/content-hash";
 import type { RegistryContext } from "@ludens/capabilities/registry";
@@ -106,6 +107,7 @@ function stopModel(): ModelProvider {
 function observableModule(
   hosts: GameAdapterHost[],
   options: {
+    readonly eventSource?: AdapterEventSource;
     readonly stripEventSource?: boolean;
     readonly corruptEnvironmentFacts?: boolean;
     readonly secretFields?: readonly string[];
@@ -122,6 +124,7 @@ function observableModule(
       hosts.push(host);
       return new Proxy(host, {
         get(target, property, receiver) {
+          if (property === "eventSource" && options.eventSource) return options.eventSource;
           if (property === "eventSource" && options.stripEventSource === true) {
             return undefined;
           }
@@ -192,6 +195,7 @@ interface Fixture {
 
 async function fixture(
   options: {
+    readonly eventSource?: AdapterEventSource;
     readonly enable?: boolean;
     readonly memoryProvider?: (
       scope: MemoryPartitionScope
@@ -260,6 +264,7 @@ async function fixture(
   const skillCalls = { count: 0 };
   const catalog = await createAdapterCatalog([
     observableModule(hosts, {
+      eventSource: options.eventSource,
       ...(options.stripEventSource === undefined
         ? {}
         : { stripEventSource: options.stripEventSource }),
@@ -520,6 +525,106 @@ function offlineProbeFact(
 }
 
 describe("SessionService", () => {
+  it("projects observed online expenditure and severe setbacks into the live economics tool", async (t) => {
+    const key = "session-1";
+    let emit: Parameters<AdapterEventSource["source"]["subscribe"]>[0] | undefined;
+    let analyze = false;
+    let analysisCalls = 0;
+    const fx = await fixture({
+      eventSource: {
+        source: { id: "observer", async subscribe(listener) { emit = listener; return () => { emit = undefined; }; } },
+        createNormalizer: sessionId => ({ normalize: raw => ({
+          id: String(raw), type: String(raw), sessionId, gameId: "gridworld", category: "world", source: "observer",
+          timestamp: 1_000, summary: String(raw), urgency: "high", handlingHint: "passive", payload: {},
+        }) }),
+      },
+      modelFor: () => ({ id: "probe", async generate() {
+        if (!analyze) return stopResponse();
+        analyze = false;
+        return { ...stopResponse(), finishReason: "tool_calls", toolCalls: [{
+          id: "economics-" + ++analysisCalls, name: "cognitive__analyze", arguments: {
+            operation: "evaluate", moduleIds: ["economics"], inputRefs: [], subject: { kind: "project", projectId: "survey" },
+          },
+        }] };
+      } }),
+    });
+    t.after(() => fx.cleanup());
+    const { coreSessionId: sessionId } = await createAndStart(fx);
+    assert.ok(sessionId);
+    const store = createWorkingContextStore({ clock: () => fx.now.value, persistence: createFileWorkingContextPersistence({
+      dataDir: join(fx.dataDir, "sessions", key, "workspace"),
+    }) });
+    const project = await store.create({ sessionId, horizon: "project", goal: "Survey", milestones: ["Verify"],
+      approach: { summary: "Measure samples", targetMilestoneId: "ms_1", expectedStages: 2 } });
+    const stage = await store.create({ sessionId, parentWorkspaceId: project.workspaceId,
+      horizon: "stage", goalKind: "gathering", summary: "Collect a sample" });
+    await fx.service.recordRunFinished(key);
+    assert.ok(emit);
+    for (const event of ["world.defeated", "world.injured", "world.fatal"]) await emit(event);
+    fx.now.value += 1_000;
+    await fx.service.pause(key);
+    fx.now.value += 6_000;
+    await fx.service.resume(key);
+    fx.now.value += 2_000;
+    const port = await fx.service.driverPort(key);
+    assert.ok(port);
+    for (const [lifecycle, closedStagesWithoutMilestone] of [["open", 0], ["closed", 1]] as const) {
+      if (lifecycle === "closed") {
+        await store.setLifecycle({ sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision,
+          lifecycle, operationId: "finish-sample" });
+        await fx.service.recordRunFinished(key);
+      }
+      analyze = true;
+      await port.runtime.run({ trigger: { type: "user_input", content: "Inspect observed expenditure." } });
+      const transcript: TranscriptEntry[] = await fx.stores.sessionStorage.read(stores => stores.transcript.read(sessionId));
+      const reply = transcript.find(({ message }) => message.role === "tool" && message.toolCallId === "economics-" + analysisCalls)?.message;
+      assert.ok(reply?.content, lifecycle);
+      const result = JSON.parse(reply.content).result.domainResults?.[0]?.result.value;
+      assert.deepEqual(result?.observedExpenditureBaseline, {
+        projectWorkspaceId: project.workspaceId, targetMilestoneId: "ms_1", approachId: "app_1", expectedStages: 2,
+        closedStagesWithoutMilestone, totalOnlineMs: 3_000, reworkAndUpkeepOnlineMs: 3_000,
+        totalMovementOnlineMs: 0, totalKnownCommuteM: 0, detourCount: 0, setbackCount: 2, topLosses: [],
+      }, lifecycle);
+    }
+  });
+
+  for (const reflexEnabled of [false, true]) {
+    it(`releases the retrospective gate after a rejected turn with reflexEnabled=${reflexEnabled}`, async (t) => {
+      const key = "session-1";
+      const move = { skill: "grid.move_step", inputs: { target: "east" } };
+      const calls: ModelResponse["toolCalls"] = [
+        { id: "review-execute", name: "skill__execute", arguments: move },
+        { id: "review-sequence", name: "skill__sequence", arguments: { steps: [{ id: "move", ...move }] } },
+        { id: "review-next", name: "skill__queue_next", arguments: move },
+      ];
+      const responses = [calls, undefined, [{ id: "next-execute", name: "skill__execute", arguments: move }]];
+      const fx = await fixture({ observeSkillCalls: true, stripEventSource: true, modelFor: () => ({
+        id: "probe", async generate() {
+          const toolCalls = responses.shift();
+          return toolCalls ? { ...stopResponse(), finishReason: "tool_calls", toolCalls } : stopResponse();
+        },
+      }) });
+      t.after(() => fx.cleanup());
+      await seedProfile(fx);
+      await fx.service.createSession(spec({ driver: { reflexEnabled, shortActionWaitMs: 2_000 } }));
+      await fx.service.start(key);
+      const port = await fx.service.driverPort(key);
+      assert.ok(port);
+      await assert.rejects(fx.service.withMacroRetrospectiveGate(key, async () => {
+        await port.runtime.run({ trigger: { type: "scheduled", reason: "macro_retrospective" } });
+        throw new Error("review interrupted");
+      }), /review interrupted/);
+      const transcript = await fx.stores.sessionStorage.read(stores => stores.transcript.read(port.sessionId));
+      for (const call of calls) {
+        const reply = transcript.find(({ message }) => message.role === "tool" && message.toolCallId === call.id)?.message;
+        assert.match(reply?.content ?? "", /macro_retrospective turn: external action dispatch/, call.name);
+      }
+      assert.equal(fx.skillCalls.count, 0);
+      await port.runtime.run({ trigger: { type: "user_input", content: "Move east." } });
+      assert.equal(fx.skillCalls.count, 1, "the next turn dispatches through the adapter");
+    });
+  }
+
   it("keeps one-shot baseline facts fresh across offline recovery", async (t) => {
     const cases = [
       { method: "start", baselineAt: 4_100, offlineTo: 4_000 },
@@ -1495,6 +1600,58 @@ describe("SessionService", () => {
     await port.runtime.run({ trigger: { type: "user_input", content: "Read the current facts." } });
     assert.doesNotMatch(tails.at(-1) ?? "", /Project rework fact:/, "the freshly read project supersedes the previous run's baseline");
   });
+
+  for (const closeProject of [false, true]) {
+    it(`converges a milestone-stalled affect review only with a live ledger (project closed=${closeProject})`, async (t) => {
+      const fx = await fixture({ modelFor: () => alternatingWorldStatusModel({ calls: 0 }) });
+      t.after(() => fx.cleanup());
+      const key = "session-1";
+      await seedProfile(fx);
+      await fx.service.createSession(spec({ affect: { enabled: true, reviewCooldownRuns: 1 } }));
+      const { coreSessionId: sessionId } = await fx.service.start(key);
+      assert.ok(sessionId);
+      const port = await fx.service.driverPort(key);
+      assert.ok(port);
+      const store = createWorkingContextStore({ clock: () => fx.now.value, persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", key, "workspace"),
+      }) });
+      const parent = await store.create({ sessionId, horizon: "project", summary: "Survey", milestones: ["Verify"] });
+      for (let index = 1; index <= 6; index++) {
+        const stage = await store.create({ sessionId, horizon: "stage", parentWorkspaceId: parent.workspaceId,
+          summary: `Measure ${index}`, checklist: ["Record"] });
+        if (index === 1) await port.runtime.run({ trigger: { type: "user_input", content: "Observe." } });
+        await fx.service.recordRunFinished(key);
+        if (index === 6 && closeProject) {
+          const current = await store.get(sessionId, parent.workspaceId);
+          assert.ok(current);
+          await store.setLifecycle({ sessionId, workspaceId: parent.workspaceId, expectedRevision: current.revision,
+            lifecycle: "closed", operationId: "close-project" });
+        }
+        await store.update({ sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision,
+          lifecycle: "closed", checklistOps: [{ op: "mark_done", id: stage.checklist![0].id }], operationId: `close-${index}` });
+        await fx.service.recordRunFinished(key);
+      }
+      const stageReviews = fx.service.drainSignals(key).filter(s => s.source === "stage_review")
+        .map(s => JSON.parse(s.summary).triggers);
+      assert.deepEqual(stageReviews, closeProject ? [["milestone_stalled"]] : []);
+      const review = fx.service.peekMacroRetrospective?.(key);
+      assert.deepEqual(review?.triggerReasons, closeProject ? undefined : ["milestone_stalled"]);
+      if (!closeProject) {
+        const file = join(fx.dataDir, "sessions", key, "visited-sectors.json");
+        const saved = async () => JSON.parse(await readFile(file, "utf8")).approachLedger;
+        assert.deepEqual((await saved()).pendingMacroRetrospectiveReasons, ["milestone_stalled"]);
+        const receipt = fx.service.consumeMacroRetrospective?.(key);
+        assert.ok(receipt);
+        assert.equal(fx.service.peekMacroRetrospective?.(key), undefined);
+        await fx.service.recordRunFinished(key);
+        assert.partialDeepStrictEqual(await saved(), { pendingMacroRetrospectiveReasons: [], lastRetrospectiveAtStageCount: 6 });
+        receipt.restore();
+        assert.deepEqual(fx.service.peekMacroRetrospective?.(key), review);
+        await fx.service.recordRunFinished(key);
+        assert.partialDeepStrictEqual(await saved(), { pendingMacroRetrospectiveReasons: ["milestone_stalled"], lastRetrospectiveAtStageCount: 0 });
+      }
+    });
+  }
 
   it("archives suspended stages on run finish after 90 online minutes", async (t) => {
     const fx = await fixture();

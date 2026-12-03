@@ -279,6 +279,8 @@ export interface WorkspaceRuntimeFacts {
   readonly sessionBurnRates?: readonly WorkspaceResourceRateEntry[];
   /** Observed durable-copy decreases accompanied by wear loss, and subsequent count increases. */
   readonly durableDepletionFacts?: readonly WorkspaceDurableDepletionEntry[];
+  /** True during a single-turn scheduled macro retrospective run. */
+  readonly isMacroRetrospective?: boolean;
   /** Online milliseconds since this visit to the workspace was first observed. */
   readonly stageOnlineMs?: number;
   /** Runs with tool activity observed during this visit. */
@@ -1307,14 +1309,19 @@ function workingContextLines(
     (stageFacts?.runsSinceLastProgress ?? 0) < 6;
   // Keep the original clipping budget so eliding focus cannot shift the cached body.
   const orientation = (text: string) => focus(matureProgressingStage ? "" : text, text.length);
-  if (workspace.lifecycle === "open" && (checklistComplete || isResupplyStage || effectiveGoalKind === "exploration")) {
+  const isRetrospective = runtimeFacts?.isMacroRetrospective === true;
+  const hasLowDurabilityGear = workspace.horizon !== "project" && lowDurabilityGearFact(runtimeFacts) !== undefined;
+  if (workspace.lifecycle === "open" &&
+    (checklistComplete || isResupplyStage || effectiveGoalKind === "exploration" || isRetrospective || hasLowDurabilityGear)
+  ) {
     const rework = runtimeFacts?.projectReworkFact;
-    if (rework) {
-      const line = projectReworkLine(runtimeFacts, workspace.parentWorkspaceId);
-      const render = checklistComplete || rework.resupplyStagesSinceParentMilestone >= 3 ? focus : orientation;
+    if (rework && (checklistComplete || isResupplyStage || effectiveGoalKind === "exploration" || isRetrospective)) {
+      const scopeParentId = workspace.horizon === "project" ? workspace.workspaceId : workspace.parentWorkspaceId;
+      const line = projectReworkLine(runtimeFacts, scopeParentId);
+      const render = checklistComplete || isRetrospective || rework.resupplyStagesSinceParentMilestone >= 3 ? focus : orientation;
       if (line) render(line);
     }
-    if (checklistComplete || isResupplyStage) {
+    if (checklistComplete || isResupplyStage || isRetrospective || hasLowDurabilityGear) {
       const depletion = durableDepletionLine(runtimeFacts?.durableDepletionFacts);
       if (depletion) focus(depletion);
     }

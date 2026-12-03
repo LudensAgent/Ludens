@@ -6,6 +6,7 @@
  * handle exposes the runtime plus a read-only observer stream for F4.
  */
 
+import type { ObservedExpenditureBaseline } from "@ludens/cognitive-resources/cognition";
 import type { AffectCognitionState } from "@ludens/cognitive-resources/cognition/affect";
 import type {
   AdapterEnvironmentFacts,
@@ -464,6 +465,7 @@ export interface CreateSessionRuntimeInput {
   readonly wakeupRateLimit?: WakeupRateLimitOptions;
   readonly toolPackages?: MindRuntimeToolPackageOptions;
   readonly readAffectState?: () => AffectCognitionState | undefined;
+  readonly readObservedExpenditureBaseline?: () => ObservedExpenditureBaseline | undefined;
   readonly onExecutionOutcome?: (outcome: { skillId: string; status: string; repetitionDetected: boolean; at: number }) => void;
   /** Adapter-observed self spaces for this session's anchor catalog. */
   readonly onObservedSpace?: (space: string) => void;
@@ -1921,6 +1923,7 @@ export async function createSessionRuntime(
   let activeDocumentHandles: Pick<ToolHandleStore, "resolveDocumentRef"> | undefined;
   const cognition = await createCognitionLayer({
     ...(input.readAffectState && { readAffectState: input.readAffectState }),
+    readObservedExpenditureBaseline: input.readObservedExpenditureBaseline,
     dataDir: input.stores.dataDir,
     profileId: input.profileId,
     partition: input.partition,

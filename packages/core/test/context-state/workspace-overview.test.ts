@@ -1750,6 +1750,35 @@ test("renders rework and durable depletion as observation-only facts in the appl
   ] });
   assert.match(bounded.stateSummary!, /^Durable depletion fact: x+\.\.\. depleted 2x over ~0s online\.$/);
   assert.ok(!bounded.stateSummary!.includes(longId));
+
+  // Surface rework & depletion facts during macro_retrospective (any goalKind/project) and low-durability gear states.
+  const lowGear = new Map([["chestplate", { remaining: 18, maximum: 240, stacks: 1 }]]);
+  const intactGear = new Map([["chestplate", { remaining: 200, maximum: 240, stacks: 1 }]]);
+  const combatStage = workspaceOf({
+    horizon: "stage",
+    goalKind: "combat",
+    parentWorkspaceId: "project",
+    checklist: [{ id: "c", text: "Engage", status: "active", updatedAt: 1 }],
+  });
+  for (const [label, ws, extraFacts, expected] of [
+    ["combat with intact gear stays quiet", combatStage, { carriedDurability: intactGear }, []],
+    ["combat with low-durability gear surfaces depletion immediately", combatStage, { carriedDurability: lowGear }, [durable]],
+    ["mature combat during macro_retrospective surfaces both rework and depletion", combatStage, { stageRuns: 10, isMacroRetrospective: true }, [two, durable]],
+    ["open project during macro_retrospective surfaces both matching rework and depletion",
+      workspaceOf({ workspaceId: "project", horizon: "project" }), { isMacroRetrospective: true }, [two, durable]],
+    ["open project during macro_retrospective suppresses mismatched rework parent",
+      workspaceOf({ workspaceId: "other_project", horizon: "project" }), { isMacroRetrospective: true }, [durable]],
+    ["closed stage during macro_retrospective stays quiet",
+      { ...combatStage, lifecycle: "closed" as const }, { isMacroRetrospective: true }, []],
+  ] as const) {
+    const view = renderWorkingContextSplit(ws, undefined, {
+      projectReworkFact: scoped,
+      durableDepletionFacts,
+      ...extraFacts,
+    });
+    assert.deepEqual(selectFacts(view.activeFocus).sort(), [...expected].sort(), label);
+    assert.doesNotMatch(selectFacts(view.activeFocus).join(" "), /\b(?:should|must|use|craft|upgrade|tier|recipe|instead|recommend)\b/i, label);
+  }
 });
 
 test("mature progressing exploration stages compact orientation while retaining live focus facts", () => {

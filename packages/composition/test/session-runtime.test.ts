@@ -5421,7 +5421,7 @@ describe("createSessionRuntime", () => {
     }
   });
 
-  it("wires active workspace needs into cognitive__analyze economics context and advertises stockTargets/candidates", async () => {
+  it("wires current workspace needs and observed expenditure into cognitive__analyze economics context", async () => {
     await withRuntime(async (input) => {
       const persistence = createInMemoryWorkingContextPersistence();
       const workspaceStore = createWorkingContextStore({
@@ -5431,8 +5431,14 @@ describe("createSessionRuntime", () => {
       let modelCalls = 0;
       const toolResults: string[] = [];
       let systemMessages = "";
+      let observed = false;
       const handle = await createSessionRuntime({
         ...input,
+        readObservedExpenditureBaseline: () => observed ? {
+          projectWorkspaceId: "survey-project", closedStagesWithoutMilestone: 3,
+          totalOnlineMs: 90_000, reworkAndUpkeepOnlineMs: 10_000, totalMovementOnlineMs: 0,
+          totalKnownCommuteM: 0, detourCount: 0, setbackCount: 1, topLosses: [],
+        } : undefined,
         profiles: buildReasoningProfiles({
           provider: "fake",
           models: { fast: "fast-model", deliberate: "deliberate-model" },
@@ -5505,6 +5511,7 @@ describe("createSessionRuntime", () => {
         assert.match(systemMessages, /stockTargets\/candidates/);
         assert.equal(toolResults.length, 1);
         assert.doesNotMatch(toolResults[0]!, /economic-project-need-1/);
+        assert.doesNotMatch(toolResults[0]!, /economic\.expenditure\.baseline/);
 
         const parent = await workspaceStore.create({
           sessionId: handle.sessionId, horizon: "project", goal: "Maintain reserves",
@@ -5518,10 +5525,12 @@ describe("createSessionRuntime", () => {
           parentWorkspaceId: parent.workspaceId,
           needs: [{ resource: "ore", quantity: 8, note: "smelt tools" }],
         });
+        observed = true;
         await handle.runtime.run({
           trigger: { type: "user_input", content: "check economics with workspace" },
         });
         assert.equal(toolResults.length, 2);
+        assert.match(toolResults[1]!, /Observed expenditure for survey-project/);
         assert.match(toolResults[1]!, /economic-project-need-1/);
         assert.match(toolResults[1]!, /ore \(need-1\)/);
         assert.match(toolResults[1]!, /fiber \(need-2\)/);
@@ -5529,8 +5538,10 @@ describe("createSessionRuntime", () => {
         await workspaceStore.setLifecycle({ sessionId: handle.sessionId, workspaceId: stage.workspaceId,
           expectedRevision: stage.revision, lifecycle: "closed", operationId: "finish-stage" });
         assert.equal(await workspaceStore.getActive(handle.sessionId), null);
+        observed = false;
         await handle.runtime.run({ trigger: { type: "user_input", content: "Check the standing reserve." } });
         assert.match(toolResults[2]!, /fiber \(need-2\)/);
+        assert.doesNotMatch(toolResults[2]!, /economic\.expenditure\.baseline/);
       } finally {
         await handle.close();
       }

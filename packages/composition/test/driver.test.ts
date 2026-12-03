@@ -37,8 +37,9 @@ import {
   type DriverServicePort,
   type DriverTimer,
 } from "@ludens/composition/driver";
-import { createWakeupStore } from "@ludens/composition/wakeups";
+import { createWakeupStore, type WakeupStore } from "@ludens/composition/wakeups";
 import type { ContextSignal } from "@ludens/core/context";
+import { createFileWorkingContextPersistence, createWorkingContextStore } from "@ludens/core/context-state";
 import type { ModelProvider } from "@ludens/core/providers";
 import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
 import { DEFAULT_FAST_REASONING_TEMPLATE } from "@ludens/core/reasoning";
@@ -333,7 +334,7 @@ function heartbeatFacts(
   throw new Error("heartbeat signal not found in the request");
 }
 
-function signalDriverFixture(firstRunError?: Error) {
+function signalDriverFixture(firstRunError?: Error, overrides: Partial<DriverServicePort> = {}) {
   const session = spec();
   const { sessionKey, profileId, worldKey } = session;
   const memoryPartition = { kind: "world" as const, profileId, worldKey };
@@ -406,22 +407,307 @@ function signalDriverFixture(firstRunError?: Error) {
         shutdown: unexpected,
       },
     }),
+    ...overrides,
   };
+  const wakeups: WakeupStore = {
+    read: async () => null, schedule: unexpected, clear: unexpected, subscribe: () => () => undefined,
+  };
+  const delays: number[] = [];
   const driver = createSessionDriver({
-    service,
-    wakeups: {
-      read: async () => null,
-      schedule: unexpected,
-      clear: unexpected,
-      subscribe: () => () => undefined,
-    },
+    service, wakeups,
     clock: () => now.value,
-    timer: { schedule: () => () => undefined },
+    timer: { schedule(delay) { delays.push(delay); return () => undefined; } },
   });
-  return { driver, now, executionIds, arrivals, runs, service };
+  return { driver, now, executionIds, arrivals, runs, service, delays, wakeups };
+}
+
+function queueRetrospective(service: DriverServicePort) {
+  const state = { pending: true, restored: 0 };
+  const review = {
+    triggerReasons: ["high_rework_ratio"],
+    approachLedger: { projectWorkspaceId: "survey", closedStagesWithoutMilestone: 3, stagesSinceLastRetrospective: 3,
+      totalOnlineMs: 2_276_000, reworkAndUpkeepOnlineMs: 1_330_000, totalMovementOnlineMs: 0,
+      totalKnownCommuteM: 1450.4, detourCount: 0, setbackCount: 0, byGoalKind: {},
+      topLosses: [{ kind: "count" as const, resource: "sample", totalConsumed: 9, meanPerStage: 3 }] },
+  };
+  service.peekMacroRetrospective = () => state.pending ? review : undefined;
+  service.consumeMacroRetrospective = () => {
+    if (!state.pending) return undefined;
+    state.pending = false;
+    return { ...review, restore() { state.pending = true; state.restored++; } };
+  };
+  return state;
 }
 
 describe("Session Driver", () => {
+  for (const blocker of ["active Run", "running execution", "in-flight continuation", "retained events", "execution started by drain", "execution before dispatch", "sleep"] as const) {
+    it(`defers a macro retrospective during ${blocker}`, async (t) => {
+      let blocked = true;
+      const { driver, service, wakeups, runs, now } = signalDriverFixture(undefined, {
+        continuationState: () => ({ inFlight: blocked && blocker === "in-flight continuation" ? {
+          executionId: "in-flight", skill: withContentHash(gridworldBaseDefinitionFor("grid.move_step")), startedAt: 1_000,
+        } : null, queued: null }),
+      });
+      const key = "session-1";
+      const pending = queueRetrospective(service);
+      const port = await service.driverPort(key);
+      assert.ok(port);
+      service.driverPort = async () => port;
+      const status = port.runtime.getSessionStatus;
+      let running = blocker === "running execution";
+      let statusReads = 0;
+      let drains = 0;
+      let events = Number(blocker === "retained events" || blocker === "execution started by drain");
+      port.runtime.getSessionStatus = async id => {
+        statusReads++;
+        const started = blocked && blocker === "execution before dispatch" && statusReads > 1;
+        return { ...await status(id), openExecutionIds: running || started ? ["execution"] : [],
+          ...(blocked && blocker === "active Run" && { activeRun: { turnId: "turn", runId: "run" } }) };
+      };
+      port.runtime.getPendingEventCount = async () => events;
+      port.runtime.processPendingEvents = async sessionId => {
+        drains++;
+        if (blocker === "execution started by drain") {
+          events = 0;
+          running = true;
+        }
+        return { sessionId, events: [], decision: null, observations: [], consumed: !events, deferred: !!events };
+      };
+      wakeups.read = async () => blocked && blocker === "sleep" ? { id: "sleep", scheduledAt: now.value, at: now.value + 60_000 } : null;
+      t.after(() => driver.stop(key));
+      await driver.start(key);
+      assert.equal(runs.length, 0, blocker);
+      assert.equal(pending.pending, true);
+      assert.equal(drains, Number(blocker === "retained events" || blocker === "execution started by drain"));
+      blocked = false;
+      running = false;
+      events = 0;
+      await driver.tick(key);
+      assert.deepEqual(runs.map(run => run.trigger), [{ type: "scheduled", reason: "macro_retrospective" }]);
+    });
+  }
+
+  for (const priority of ["opening", "session_start", "peer_chat", "agent_wakeup", "reflex_result", "continuation_result"] as const) {
+    it(`delivers ${priority} before a pending macro retrospective`, async (t) => {
+      const key = "session-1";
+      let notify: ((key: string) => void) | undefined;
+      let opening = priority === "opening";
+      let busy = true;
+      let due = false;
+      const subscribe = (_key: string, cb: (key: string) => void) => { notify = cb; return () => { notify = undefined; }; };
+      const { driver, service, wakeups, runs, now } = signalDriverFixture(undefined, {
+        ...(priority === "continuation_result" && { subscribeContinuationTriggers: subscribe }),
+        ...(priority === "peer_chat" && { subscribePeerChatTriggers: subscribe, consumePeerChatWakeup: () => ({ eligible: true, restore() {} }) }),
+        openingRunInput: async () => ({ trigger: { type: "user_input", content: "Opening brief", opening: true } }),
+        markOpeningDelivered: async () => { opening = false; },
+      });
+      const pending = queueRetrospective(service);
+      const port = await service.driverPort(key);
+      const record = await service.get(key);
+      assert.ok(port && record);
+      service.get = async () => ({ ...record, briefDelivered: !opening });
+      service.driverPort = async () => port;
+      const status = port.runtime.getSessionStatus;
+      port.runtime.getSessionStatus = async id => ({ ...await status(id), ...(busy && { activeRun: { turnId: "turn", runId: "run" } }) });
+      wakeups.read = async () => due ? { id: "due", scheduledAt: now.value - 1, at: now.value } : null;
+      wakeups.clear = async () => { due = false; };
+      t.after(() => driver.stop(key));
+      await driver.start(key, { triggerInitialRun: priority === "session_start" });
+      if (priority === "reflex_result") await driver.notifyReflexResult(key);
+      if (priority === "continuation_result" || priority === "peer_chat") {
+        assert.ok(notify);
+        notify(key);
+        await driver.tick(key);
+      }
+      busy = false;
+      due = priority === "agent_wakeup";
+      await driver.tick(key);
+      assert.equal(runs.length, 1);
+      assert.deepEqual(runs[0].trigger, priority === "opening" ? { type: "user_input", content: "Opening brief", opening: true } :
+        { type: "scheduled", reason: priority });
+      assert.deepEqual(pending, { pending: true, restored: 0 });
+      await driver.tick(key);
+      assert.deepEqual(runs[1]?.trigger, { type: "scheduled", reason: "macro_retrospective" });
+    });
+  }
+
+  for (const reason of ["active Run race", "hourly Run limit"] as const) {
+    it(`restores a macro retrospective after an ${reason} and schedules its next eligible evaluation`, async (t) => {
+      const race = reason === "active Run race";
+      const { driver, service, now, runs, delays } = signalDriverFixture(
+        race ? new Error("session already has an active run") : undefined, { continuationState: undefined });
+      const key = "session-1";
+      const pending = queueRetrospective(service);
+      const spec = await service.spec(key);
+      assert.ok(spec);
+      service.spec = async () => ({ ...spec, limits: { maxRunsPerHour: 1 }, driver: { idleHeartbeatSeconds: 120 } });
+      t.after(() => driver.stop(key));
+      await driver.start(key, { triggerInitialRun: !race });
+      if (race) {
+        assert.equal(delays.at(-1), 3_000, "retry promptly after the racing Run");
+        now.value += 3_000;
+      } else {
+        now.value += 120_000;
+        await driver.tick(key);
+        assert.equal(driver.status(key)?.limited, true);
+        assert.equal(delays.at(-1), 3_480_000, "a due heartbeat cannot spin on a restored review while the quota is exhausted");
+        now.value += 3_480_000;
+      }
+      assert.deepEqual(pending, { pending: true, restored: 1 });
+      await driver.tick(key);
+      assert.equal(runs.length, 2);
+      const review = runs[1];
+      assert.deepEqual(review.trigger, { type: "scheduled", reason: "macro_retrospective" });
+      assert.equal(pending.pending, false);
+      assert.equal(review.signals?.[0].createdAt, now.value);
+      assert.deepEqual(JSON.parse(review.signals![0].summary).approachLedger, {
+        projectWorkspaceId: "survey", closedStagesWithoutMilestone: 3, totalOnlineMinutes: 38,
+        reworkAndUpkeepMinutes: 22, knownCommuteMeters: 1450,
+        topLosses: [{ kind: "count", resource: "sample", totalConsumed: 9, meanPerStage: 3 }],
+      });
+    });
+  }
+
+  for (const failed of [false, true]) {
+    it(`schedules a pending retrospective independently of idle heartbeats (failure limit reached=${failed})`, async (t) => {
+      const { driver, service, now, delays, runs } = signalDriverFixture();
+      const key = "session-1";
+      const pending = queueRetrospective(service);
+      const spec = await service.spec(key);
+      const port = await service.driverPort(key);
+      assert.ok(spec && port);
+      service.spec = async () => ({ ...spec, limits: { maxConsecutiveFailedRuns: 1 }, driver: { idleHeartbeatSeconds: 0 } });
+      const run = port.runtime.run;
+      port.runtime.run = async input => {
+        const result = await run(input);
+        return failed ? { ...result, status: "failed", endReason: "provider_error" } : result;
+      };
+      service.driverPort = async () => port;
+      service.recordRunFinished = async () => { if (runs.length === 1) pending.pending = true; };
+      pending.pending = false;
+      t.after(() => driver.stop(key));
+      await driver.start(key, { triggerInitialRun: true });
+      assert.equal(pending.pending, true);
+      const delay = delays.at(-1)!;
+      if (failed) assert.ok(delay >= 30_000, "a failure-limited review backs off");
+      else assert.ok(delay > 0 && delay <= 3_000, "a new review receives a prompt tick");
+      now.value += delay;
+      await driver.tick(key);
+      assert.equal(pending.pending, failed);
+      assert.equal(driver.status(key)?.failureLimited, failed);
+      if (!failed) {
+        assert.deepEqual(runs[1]?.trigger, { type: "scheduled", reason: "macro_retrospective" });
+        assert.equal(delays.at(-1), 30_000, "a completed review leaves idle heartbeats disabled");
+      }
+    });
+  }
+
+  for (const decision of ["plain text", "reaffirm approach"] as const) {
+    it(`runs one deliberate macro retrospective with a stable provider prefix and honors ${decision}`, async (t) => {
+      const key = "session-1";
+      const replies: ModelResponse[] = [];
+      const fx = await fixture({ model: () => ({ id: "probe", async generate() { return replies.shift() ?? stopResponse(); } }) });
+      t.after(() => fx.cleanup());
+      await started(fx, spec({ driver: { idleHeartbeatSeconds: 60, shortActionWaitMs: 2_000 } }));
+      await fx.service.markOpeningDelivered(key);
+      const port = await fx.service.driverPort(key);
+      assert.ok(port);
+      const sessionId = port.sessionId;
+      const store = createWorkingContextStore({ clock: () => fx.now.value, persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", key, "workspace"),
+      }) });
+      const project = await store.create({ sessionId, horizon: "project", goal: "Survey the area", milestones: ["Verify the survey"],
+        approach: { summary: "Take measurements", targetMilestoneId: "ms_1", expectedStages: 1 } });
+      const openStage = () => store.create({ sessionId, parentWorkspaceId: project.workspaceId,
+        horizon: "stage", goalKind: "exploration", summary: "Measure one area", checklist: ["Record the measurement"] });
+      const finishStage = async (stage: Awaited<ReturnType<typeof openStage>>) => {
+        await fx.service.recordRunFinished(key);
+        fx.now.value += 1_000;
+        await store.update({ sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision,
+          lifecycle: "closed", checklistOps: [{ op: "mark_done", id: stage.checklist![0].id }], operationId: "close-" + stage.workspaceId });
+        await fx.service.recordRunFinished(key);
+      };
+      for (let n = 0; n < 3; n++) await finishStage(await openStage());
+      const active = await openStage();
+      await fx.service.recordRunFinished(key);
+      const parent = await store.get(sessionId, project.workspaceId);
+      assert.ok(parent);
+      await port.runtime.run({ trigger: { type: "scheduled", reason: "idle_heartbeat" } });
+      const normal = fx.requests.at(-1)!;
+      const dispatch = ["skill__execute", "skill__sequence", "skill__queue_next"];
+      const move = { skill: "grid.move_step", inputs: { target: "east" } };
+      if (decision === "reaffirm approach") {
+        replies.push({ ...stopResponse(), finishReason: "tool_calls", toolCalls: [
+          ...dispatch.map(name => ({ id: name, name, arguments: name === "skill__sequence" ? { steps: [{ id: "move", ...move }] } : move })),
+          { id: "reaffirm", name: "context__workspace", arguments: { operation: "update", workspaceId: parent.workspaceId,
+            expectedRevision: parent.revision, reaffirmApproach: true } },
+        ] });
+      }
+      const before = fx.requests.length;
+      await fx.driver.start(key);
+      const review = fx.requests[before];
+      assert.equal(review?.model, "deliberate-model");
+      const tail = review.messages.find(message => message.role === "user" && message.content?.includes("from macro_retrospective (event"))?.content;
+      assert.ok(tail);
+      assert.match(tail, /<runtime_context>/);
+      const summary = tail.match(/from macro_retrospective \(event[^\n]*\n([^\n]+)/)?.[1];
+      assert.ok(summary);
+      assert.partialDeepStrictEqual(JSON.parse(summary), {
+        fact: "macro_retrospective", actionDispatchPausedForThisTurn: true, triggerReasons: ["expected_stages_exceeded"],
+        approachLedger: { projectWorkspaceId: parent.workspaceId, approachId: "app_1", targetMilestoneId: "ms_1",
+          closedStagesWithoutMilestone: 3, totalOnlineMinutes: 0, reworkAndUpkeepMinutes: 0, knownCommuteMeters: 0, topLosses: [] },
+      });
+      const system = (request: ModelRequest) => request.messages.filter(m => m.role === "system").map(m => m.content);
+      assert.ok(system(normal)[0]);
+      assert.equal(JSON.stringify(system(review)), JSON.stringify(system(normal)), "system prompt bytes");
+      assert.equal(JSON.stringify(review.tools), JSON.stringify(normal.tools), "ordered tool schema bytes");
+      assert.ok(dispatch.every(name => review.tools.some(tool => tool.name === name)));
+      if (decision === "reaffirm approach") {
+        const results = fx.requests.at(-1)!.messages.filter(message => message.role === "tool");
+        for (const name of dispatch) assert.match(results.find(m => m.toolCallId === name)?.content ?? "", /macro_retrospective turn:/, name);
+      } else {
+        assert.equal(fx.requests.length, before + 1, "plain text ends the review after one model call");
+      }
+      const after = await store.get(sessionId, parent.workspaceId);
+      assert.deepEqual(after?.milestones, parent.milestones);
+      assert.equal(after?.goal, parent.goal);
+      assert.equal(after?.approach?.id, parent.approach?.id);
+      assert.equal(after?.approach?.reaffirmedAt !== undefined, decision === "reaffirm approach");
+      assert.deepEqual(await fx.service.workspace(key), active);
+      assert.equal(fx.skillCalls.count, 0);
+      assert.equal(fx.timers.at(-1)?.delayMs, 3_000);
+      replies.push(toolCall("followup", "skill__execute", move));
+      fx.now.value += 3_000;
+      await fx.driver.tick(key);
+      assert.equal(fx.skillCalls.count, 1, "dispatch is available on the first follow-up");
+      for (const sinceReview of [1, 2]) {
+        await finishStage(sinceReview === 1 ? active : await openStage());
+        assert.equal(fx.service.peekMacroRetrospective?.(key), undefined, `cooldown after ${sinceReview} stages`);
+      }
+    });
+  }
+
+  it("allows the next Run to dispatch while the driver records the finished retrospective", async (t) => {
+    const key = "session-1";
+    const replies = [stopResponse(), toolCall("move", "skill__execute", { skill: "grid.move_step", inputs: { target: "east" } })];
+    const fx = await fixture({ model: () => ({ id: "probe", async generate() { return replies.shift() ?? stopResponse(); } }) });
+    t.after(() => fx.cleanup());
+    await started(fx, spec({ driver: { idleHeartbeatSeconds: 60, shortActionWaitMs: 2_000 } }));
+    await fx.service.markOpeningDelivered(key);
+    const port = await fx.service.driverPort(key);
+    assert.ok(port);
+    const service = { ...fx.service, async recordRunFinished() {
+      // The runtime accepts independent Runs as soon as the preceding Run releases its lock.
+      await port.runtime.run({ trigger: { type: "user_input", content: "Move east." } });
+    } };
+    queueRetrospective(service);
+    const driver = createSessionDriver({ service, wakeups: fx.wakeups, clock: () => fx.now.value,
+      timer: { schedule: () => () => undefined } });
+    t.after(() => driver.stop(key));
+    await driver.start(key);
+    assert.equal(fx.skillCalls.count, 1);
+  });
+
   for (const busy of [false, true]) {
     it(busy
       ? "defers peer chat during execution and skips a redundant wakeup after completion delivers it"

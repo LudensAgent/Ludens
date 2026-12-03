@@ -209,6 +209,37 @@ describe("createSessionGrantAuthority", () => {
 });
 
 describe("createToolAccessPolicy", () => {
+  it("pauses precisely the three allowlisted dispatch tools during a macro retrospective", async () => {
+    const dispatch = ["skill__execute", "skill__sequence", "skill__queue_next"];
+    const open = ["world__status", "resource__query", "resource__read", "capability__list",
+      "skill__status", "skill__result", "skill__cancel", "cognitive__analyze", "context__read",
+      "context__workspace", "context__agenda", "context__commit", "memory__record", "blueprint__plan",
+      "blueprint__design", "skill__author", "skill__manage"];
+    let active = true;
+    const policy = createToolAccessPolicy({ isMacroRetrospectiveActive: () => active });
+    const restricted = createToolAccessPolicy({ allowedTools: open, isMacroRetrospectiveActive: () => active });
+    for (active of [true, false]) {
+      for (const name of new Set([...dispatch, ...open, ...DEFAULT_ALLOWED_TOOLS, "unknown__tool"])) {
+        const request = { tool: { name } as never, context: {} as never };
+        const decision = await policy.check(request);
+        const label = `${name}, gate active=${active}`;
+        if (name === "unknown__tool") {
+          assert.equal(!decision.allowed && decision.code, "permission_denied", label);
+        } else if (dispatch.includes(name) && active) {
+          assert.ok(!decision.allowed, label);
+          assert.equal(decision.code, "unavailable", label);
+          assert.match(decision.reason, /reaffirmApproach to keep the current plan.*resume immediately on the next turn/, label);
+        } else {
+          assert.deepEqual(decision, { allowed: true }, label);
+        }
+        if (dispatch.includes(name)) {
+          const excluded = await restricted.check(request);
+          assert.equal(!excluded.allowed && excluded.code, "permission_denied", label);
+        }
+      }
+    }
+  });
+
   it("allows documented tools and denies unknown ones", async () => {
     const policy = createToolAccessPolicy();
     const allow = await policy.check({

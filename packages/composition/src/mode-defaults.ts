@@ -64,6 +64,13 @@ export function defaultModeForTrigger(
       // The adapter's EventHandling suggestion is the fact source here.
       return undefined;
     case "scheduled":
+      if (trigger.reason === "macro_retrospective") {
+        return {
+          mode: "deliberate",
+          reason: "runtime escalation: cross-stage expenditure retrospective",
+          source: "runtime",
+        };
+      }
       if (trigger.reason === "peer_chat") {
         return {
           mode: "fast",

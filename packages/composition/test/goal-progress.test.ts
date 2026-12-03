@@ -1006,28 +1006,29 @@ it("restores a bounded online durable history without comparing holdings across 
   sample(10_004_000, [["probe", 10], ["seal", 1]]);
   assert.deepEqual(entries(10_004_000), [["gauge", 3, 0, 4_000], ["cell", 2, 1, 4_000],
     ["probe", 2, 0, 4_000], ["seal", 1, 1, 4_000]], "a first sample after restart establishes fresh stock");
-  assert.equal(entries(17_201_000), undefined, "depletions age out after two online hours");
+  assert.equal(entries(53_200_000)?.length, 4, "depletions remain retained at twelve online hours");
+  assert.equal(entries(53_200_001), undefined, "depletions age out after twelve online hours");
   assert.equal(tracker.consumeVisitedDirty({ force: true }), true, "expired evidence is flushed");
-  assert.deepEqual(tracker.exportExplorationLedger(17_201_000), { formatVersion: 1, updatedAt: 17_201_000, spaces: {} });
+  assert.deepEqual(tracker.exportExplorationLedger(53_200_001), { formatVersion: 1, updatedAt: 53_200_001, spaces: {} });
   for (const [i, resource] of Array.from({ length: 17 }, (_, index) => `asset_${index}`).entries()) {
-    sample(18_000_000 + i * 2, [[resource, 2]]);
-    sample(18_000_001 + i * 2, []);
+    sample(54_000_000 + i * 2, [[resource, 2]]);
+    sample(54_000_001 + i * 2, []);
   }
-  const bounded = entries(18_000_034)!;
+  const bounded = entries(54_000_034)!;
   assert.equal(bounded.length, 16);
   assert.equal(bounded.some(([id]) => id === "asset_0"), false);
   assert.deepEqual(bounded.slice(0, 2).map(([id]) => id), ["asset_1", "asset_10"], "resource breaks equal-count ties");
   tracker.consumeVisitedDirty({ force: true });
   tracker.reset();
-  assert.equal(entries(18_000_034), undefined);
+  assert.equal(entries(54_000_034), undefined);
   assert.equal(tracker.consumeVisitedDirty({ force: true }), true, "the cleared ledger replaces the previous snapshot");
-  sample(20_000_000, [["gauge", 3]]);
-  sample(27_200_001, []);
-  assert.equal(entries(27_200_001), undefined, "a comparison spanning more than the online window cannot date the loss");
+  sample(60_000_000, [["gauge", 3]]);
+  sample(103_200_001, []);
+  assert.equal(entries(103_200_001), undefined, "a comparison spanning more than the online window cannot date the loss");
   for (let turn = 0; turn <= 130; turn++) {
-    sample(28_000_000 + turn, turn % 2 === 0 ? [["gauge", 1]] : []);
+    sample(104_000_000 + turn, turn % 2 === 0 ? [["gauge", 1]] : []);
   }
-  assert.deepEqual(entries(28_000_130), [["gauge", 64, 64, 128]], "each resource retains at most 128 comparable changes");
+  assert.deepEqual(entries(104_000_130), [["gauge", 64, 64, 128]], "each resource retains at most 128 comparable changes");
 });
 
 it("requires comparable complete counts and measured wear for durable changes", () => {

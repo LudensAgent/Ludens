@@ -97,7 +97,12 @@ import {
   type ExternalSignalTimerHost,
 } from "@ludens/composition/external-signals";
 import type { AffectVector } from "@ludens/cognitive-resources/cognition/affect";
-import { AffectSessionController, loadStoppedSessionAffect, type AffectStatusSnapshot } from "@ludens/composition/affect-controller";
+import {
+  AffectSessionController,
+  classifySignalForAffect,
+  loadStoppedSessionAffect,
+  type AffectStatusSnapshot,
+} from "@ludens/composition/affect-controller";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
 import {
   createFileLearningOpportunityStore,
@@ -405,6 +410,10 @@ export interface SessionService {
   lastModeDecision(sessionKey: string): ModeChangeRecord | null;
   /** Consumes one pending deliberate-mode escalation when goal progress stagnates. */
   consumeGoalStagnationEscalation?(sessionKey: string): boolean;
+  /** Pause external action dispatch for the duration of one scheduled review Run. */
+  withMacroRetrospectiveGate<T>(sessionKey: string, fn: () => Promise<T>): Promise<T>;
+  peekMacroRetrospective?(sessionKey: string): ReturnType<GoalProgressTracker["peekMacroRetrospective"]>;
+  consumeMacroRetrospective?(sessionKey: string): ReturnType<GoalProgressTracker["consumeMacroRetrospective"]>;
   /** Current adapter connection facts for the Driver's heartbeat signal. */
   adapterHealth(sessionKey: string): AdapterHealth | null;
   /**
@@ -1447,6 +1456,7 @@ export function createSessionService(
     });
   };
   const live = new Map<string, LiveSession>();
+  const macroRetrospectiveSessions = new Set<string>();
   const modeDecisions = new Map<string, ModeChangeRecord>();
   const continuationQueue = createContinuationQueue();
   const pauseTimeoutMs = options.pauseTimeoutMs ?? 30_000;
@@ -2249,8 +2259,9 @@ export function createSessionService(
       const readWorkspaceRuntimeFacts = () => {
         const now = clock();
         const offline = offlineIntervalsRef.current;
-        return { ...goalProgress.runtimeFacts(now, offline), ...worldLedger.runtimeFacts(latestOfflineBoundary(offline)),
-          ...(affectController && { affectSummary: affectController.readOverviewSummary(now, offline, pausedIntervalsRef.current) }) };
+        return { ...goalProgress.runtimeFacts(now, offline, pausedIntervalsRef.current), ...worldLedger.runtimeFacts(latestOfflineBoundary(offline)),
+          ...(affectController && { affectSummary: affectController.readOverviewSummary(now, offline, pausedIntervalsRef.current) }),
+          ...(macroRetrospectiveSessions.has(record.sessionKey) && { isMacroRetrospective: true }) };
       };
       const toolActivity = { seenInRun: false };
       let reflexEngine: ReflexEngine | undefined;
@@ -2357,6 +2368,24 @@ export function createSessionService(
         ...(affectController && {
           readAffectState: () => affectController.readCognitionState(clock(), offlineIntervalsRef.current, pausedIntervalsRef.current),
         }),
+        readObservedExpenditureBaseline() {
+          const ledger = goalProgress.readApproachLedger(clock(), offlineIntervalsRef.current, pausedIntervalsRef.current);
+          if (!ledger) return undefined;
+          return {
+            projectWorkspaceId: ledger.projectWorkspaceId,
+            ...(ledger.targetMilestoneId !== undefined && { targetMilestoneId: ledger.targetMilestoneId }),
+            ...(ledger.approachId !== undefined && { approachId: ledger.approachId }),
+            ...(ledger.expectedStages !== undefined && { expectedStages: ledger.expectedStages }),
+            closedStagesWithoutMilestone: ledger.closedStagesWithoutMilestone,
+            totalOnlineMs: ledger.totalOnlineMs,
+            reworkAndUpkeepOnlineMs: ledger.reworkAndUpkeepOnlineMs,
+            totalMovementOnlineMs: ledger.totalMovementOnlineMs,
+            totalKnownCommuteM: ledger.totalKnownCommuteM,
+            detourCount: ledger.detourCount,
+            setbackCount: ledger.setbackCount,
+            topLosses: ledger.topLosses,
+          };
+        },
         onExecutionOutcome: (outcome) => {
           peerChat.recordExecutionOutcome(outcome);
           affectController?.recordExecution({
@@ -2438,18 +2467,13 @@ export function createSessionService(
         readExternalSignals: () =>
           [externalSignals?.consumeForContext(), peerChat.consumeForContext()]
             .filter((signal): signal is ContextSignal => signal !== undefined),
-        ...(reflexEnabled
-          ? {
-              accessPolicy: createToolAccessPolicy({
-                allowedTools: [
-                  ...DEFAULT_ALLOWED_TOOLS,
-                  ...Object.values(REFLEX_TOOL_NAMES),
-                ],
-              }),
-            }
-          : {}),
+        accessPolicy: createToolAccessPolicy({
+          ...(reflexEnabled && { allowedTools: [...DEFAULT_ALLOWED_TOOLS, ...Object.values(REFLEX_TOOL_NAMES)] }),
+          isMacroRetrospectiveActive: () => macroRetrospectiveSessions.has(record.sessionKey),
+        }),
         onSignal: (signal) => {
           peerChat.recordSignal(signal);
+          if (classifySignalForAffect(signal)?.driverKind === "severe_setback") goalProgress.recordSetback();
           affectController?.recordSignal(signal, offlineIntervalsRef.current, pausedIntervalsRef.current);
           void (async () => {
             const observed = await learning.hub.observe(record.sessionKey, {
@@ -2794,6 +2818,7 @@ export function createSessionService(
               : "cancelled";
         const now = clock();
         const offline = offlineIntervalsRef.current;
+        const paused = pausedIntervalsRef.current;
         const [activeWs, ledgerSnap] = handle === undefined
           ? [undefined, undefined]
           : await Promise.all([
@@ -2806,13 +2831,14 @@ export function createSessionService(
             workspace: activeWs,
             parentProject: await readProgressProject(workspaceStore, handle.sessionId, activeWs),
             offlineIntervals: offline,
+            pausedIntervals: paused,
             ...ledgerSnap,
           });
         }
         const actions = extractObservedExecutionActions(material.description, status);
         for (const action of actions) goalProgress.recordAction(action);
         goalProgress.recordExecution({ actions, status, startedAt: material.report.startedAt,
-          endedAt: material.report.endedAt ?? now, offlineIntervals: offline });
+          endedAt: material.report.endedAt ?? now, offlineIntervals: offline, pausedIntervals: paused });
         void flushVisitedSectors();
         await learning.hub.observe(record.sessionKey, {
           source: "execution",
@@ -3306,6 +3332,7 @@ export function createSessionService(
       await session.learning?.pendingFlush.catch(() => undefined);
       await session.learning?.pendingWorldChanges.catch(() => undefined);
     } finally {
+      macroRetrospectiveSessions.delete(session.spec.sessionKey);
       await session.worldLedger.close();
       await session.host.shutdown().catch(() => undefined);
     }
@@ -4153,6 +4180,35 @@ export function createSessionService(
       return modeDecisions.get(session.handle.sessionId) ?? null;
     },
 
+    async withMacroRetrospectiveGate(sessionKey, fn) {
+      macroRetrospectiveSessions.add(sessionKey);
+      try {
+        return await fn();
+      } finally {
+        macroRetrospectiveSessions.delete(sessionKey);
+      }
+    },
+
+    peekMacroRetrospective(sessionKey) {
+      const session = live.get(sessionKey);
+      return session?.goalProgress.peekMacroRetrospective(clock(), session.offlineIntervals.current, session.pausedIntervals.current);
+    },
+
+    consumeMacroRetrospective(sessionKey) {
+      const session = live.get(sessionKey);
+      if (!session) return undefined;
+      const review = session.goalProgress.consumeMacroRetrospective(clock(), session.offlineIntervals.current, session.pausedIntervals.current);
+      if (!review) return undefined;
+      void session.flushVisitedSectors({ force: true });
+      return {
+        ...review,
+        restore() {
+          review.restore();
+          void session.flushVisitedSectors({ force: true });
+        },
+      };
+    },
+
     consumeGoalStagnationEscalation(sessionKey) {
       const session = live.get(sessionKey);
       const affectEscalation = session?.affectController?.consumeEscalation() ?? false;
@@ -4465,14 +4521,15 @@ export function createSessionService(
       const session = live.get(sessionKey);
       if (session !== undefined && observation !== undefined) {
         const { offlineIntervals, pausedIntervals } = observation;
+        const unobservedIntervals = [...offlineIntervals, ...pausedIntervals];
         const hadTools = session.toolActivity.seenInRun;
         session.toolActivity.seenInRun = false;
         const sid = session.handle.sessionId;
         const activeWorkspace = await session.workspaceStore.getActive(sid).catch(() => undefined);
         const now = clock();
-        const previousId = session.goalProgress.snapshot(now, offlineIntervals)?.workspaceId ??
+        const previousId = session.goalProgress.snapshot(now, unobservedIntervals)?.workspaceId ??
           session.affectController?.readCognitionState(now, offlineIntervals, pausedIntervals).stage?.workspaceId ??
-          session.goalProgress.runtimeFacts(now, offlineIntervals)?.stageWorkspaceId;
+          session.goalProgress.runtimeFacts(now, offlineIntervals, pausedIntervals)?.stageWorkspaceId;
         const previousWorkspace = previousId && previousId !== activeWorkspace?.workspaceId
           ? await session.workspaceStore.get(sid, previousId).catch(() => null) : null;
         // An unavailable active workspace read can still confirm a closure through the outgoing workspace.
@@ -4482,7 +4539,7 @@ export function createSessionService(
           if (runId === undefined) await session.worldLedger.sampleExternalSelf(offlineBoundary);
           const run = {
             at: now, workspace: activeWorkspace ?? null, previousWorkspace, parentProject,
-            hasToolCalls: hadTools, offlineIntervals,
+            hasToolCalls: hadTools, offlineIntervals, pausedIntervals,
             ...await session.worldLedger.refresh(offlineBoundary),
           };
           session.goalProgress.recordRun(run);
@@ -4511,11 +4568,19 @@ export function createSessionService(
               ...run,
               parentProject: activeWorkspace?.horizon === "project" || (activeWorkspace ?? previousWorkspace)?.parentWorkspaceId
                 ? parentProject : null,
-              pausedIntervals, openAgendas, suspendedStages, isWaiting: scheduledWait && !hasActiveExecution,
+              openAgendas, suspendedStages, isWaiting: scheduledWait && !hasActiveExecution,
             });
-            if (review) session.signals.push(review);
+            if (review) {
+              const { triggers } = JSON.parse(review.summary) as { triggers: string[] };
+              if (triggers.includes("milestone_stalled") && session.goalProgress.noteAffectMilestoneStalled()) {
+                session.affectController.consumeEscalation();
+                await session.flushVisitedSectors({ force: true });
+              } else {
+                session.signals.push(review);
+              }
+            }
           }
-          const progressSignal = session.goalProgress.signal(now, offlineIntervals);
+          const progressSignal = session.goalProgress.signal(now, unobservedIntervals);
           if (progressSignal) session.signals.push(progressSignal);
         }
       }
