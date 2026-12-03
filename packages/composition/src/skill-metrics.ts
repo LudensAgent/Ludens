@@ -9,8 +9,10 @@
  * disk without contending with `ExecutionMaterialStore` or `SessionStorage`.
  */
 
-import { appendFile, mkdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createHash, type Hash } from "node:crypto";
+import type { BigIntStats } from "node:fs";
+import { appendFile, mkdir, open, stat, type FileHandle } from "node:fs/promises";
+import { join, resolve } from "node:path";
 
 import type { SkillIrNode } from "@ludens/capabilities/ir/types";
 import type { SkillRef } from "@ludens/capabilities/contracts";
@@ -729,7 +731,7 @@ export function aggregateSkillMetrics(
       lastFailedAt: number | null;
     }
   >();
-  const failedInvocations: SkillFailedInvocation[] = [];
+  const failedInvocations: { entry: SkillMetricRecord; status: SkillFailedInvocation["status"] }[] = [];
 
   for (const entry of activeRecords) {
     addStatus(summaryBucket, entry.status);
@@ -769,25 +771,7 @@ export function aggregateSkillMetrics(
           skillGroup.lastFailedAt = entry.atMs;
         }
       }
-      failedInvocations.push({
-        id: entry.id,
-        atMs: entry.atMs,
-        ...(entry.runId === undefined ? {} : { runId: entry.runId }),
-        ...(entry.turnId === undefined ? {} : { turnId: entry.turnId }),
-        ...(entry.toolCallId === undefined ? {} : { toolCallId: entry.toolCallId }),
-        ...(entry.executionId === undefined ? {} : { executionId: entry.executionId }),
-        ...(entry.stepCallId === undefined ? {} : { stepCallId: entry.stepCallId }),
-        namespace: entry.namespace,
-        skillId: entry.skillId,
-        version: entry.version,
-        kind: entry.kind,
-        source: entry.source,
-        status: entry.status,
-        ...(entry.durationMs === undefined ? {} : { durationMs: entry.durationMs }),
-        ...(entry.errorCode === undefined ? {} : { errorCode: entry.errorCode }),
-        ...(entry.errorMessage === undefined ? {} : { errorMessage: entry.errorMessage }),
-        ...(entry.summary === undefined ? {} : { summary: entry.summary }),
-      });
+      failedInvocations.push({ entry, status: entry.status });
     }
   }
 
@@ -830,7 +814,7 @@ export function aggregateSkillMetrics(
       );
     });
 
-  failedInvocations.sort((left, right) =>
+  failedInvocations.sort(({ entry: left }, { entry: right }) =>
     right.atMs !== left.atMs
       ? right.atMs - left.atMs
       : left.id.localeCompare(right.id)
@@ -844,7 +828,25 @@ export function aggregateSkillMetrics(
     summary: finalizeCounts(summaryBucket),
     runs,
     skills,
-    failures: failedInvocations.slice(0, failureLimit),
+    failures: failedInvocations.slice(0, failureLimit).map(({ entry, status }) => ({
+      id: entry.id,
+      atMs: entry.atMs,
+      ...(entry.runId === undefined ? {} : { runId: entry.runId }),
+      ...(entry.turnId === undefined ? {} : { turnId: entry.turnId }),
+      ...(entry.toolCallId === undefined ? {} : { toolCallId: entry.toolCallId }),
+      ...(entry.executionId === undefined ? {} : { executionId: entry.executionId }),
+      ...(entry.stepCallId === undefined ? {} : { stepCallId: entry.stepCallId }),
+      namespace: entry.namespace,
+      skillId: entry.skillId,
+      version: entry.version,
+      kind: entry.kind,
+      source: entry.source,
+      status,
+      ...(entry.durationMs === undefined ? {} : { durationMs: entry.durationMs }),
+      ...(entry.errorCode === undefined ? {} : { errorCode: entry.errorCode }),
+      ...(entry.errorMessage === undefined ? {} : { errorMessage: entry.errorMessage }),
+      ...(entry.summary === undefined ? {} : { summary: entry.summary }),
+    })),
   };
 }
 
@@ -914,6 +916,163 @@ function parsePersistedRecord(line: string): SkillMetricRecord | null {
   };
 }
 
+const METRIC_BLOCK_BYTES = 256 * 1024;
+const MAX_CACHED_METRIC_FILES = 8;
+const TRUNCATED_METRIC_READ = new Error("metrics file was truncated during read");
+// The control plane creates a reader per request. Share only recently queried files.
+const metricTails = new Map<string, MetricTail>();
+
+interface MetricTail {
+  stamp: BigIntStats;
+  appendedThrough: BigIntStats;
+  limit: number;
+  records: { offset: number; value: SkillMetricRecord }[];
+  partialOffset: number;
+  partial: SkillMetricRecord | null;
+  blocks: Map<number, Hash>;
+  snapshot?: { options: SkillMetricsQueryOptions; value: SkillMetricsSnapshot };
+}
+
+function cloneSnapshot(value: SkillMetricsSnapshot): SkillMetricsSnapshot {
+  return {
+    ...value,
+    summary: { ...value.summary },
+    runs: value.runs.map((run) => ({ ...run, failedSkills: [...run.failedSkills] })),
+    skills: value.skills.map((skill) => ({
+      ...skill, topErrors: skill.topErrors.map((error) => ({ ...error })),
+    })),
+    failures: value.failures.map((failure) => ({ ...failure })),
+  };
+}
+
+function sameMetricFile(left: BigIntStats, right: BigIntStats): boolean {
+  return left.dev === right.dev && left.ino === right.ino &&
+    left.size === right.size && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
+}
+
+async function readMetricBytes(file: FileHandle, offset: number, length: number): Promise<Buffer> {
+  const bytes = Buffer.allocUnsafe(length);
+  let filled = 0;
+  while (filled < length) {
+    const { bytesRead } = await file.read(bytes, filled, length - filled, offset + filled);
+    if (!bytesRead) throw TRUNCATED_METRIC_READ;
+    filled += bytesRead;
+  }
+  return bytes;
+}
+
+async function scanMetricTail(
+  file: FileHandle,
+  stamp: BigIntStats,
+  limit: number,
+  previous?: MetricTail,
+): Promise<MetricTail> {
+  const size = Number(stamp.size);
+  const floor = previous?.partialOffset ?? 0;
+  const blocks = new Map(previous?.blocks);
+  const newest: MetricTail["records"] = [];
+  let partialOffset = size;
+  let partial: SkillMetricRecord | null = null;
+  let atEof = true;
+  let fragments: Buffer[] = [];
+  let end = size;
+  let closedLimit = limit;
+  while (end > floor && newest.length < closedLimit) {
+    const block = Math.floor((end - 1) / METRIC_BLOCK_BYTES) * METRIC_BLOCK_BYTES;
+    const start = Math.max(block, floor);
+    const bytes = await readMetricBytes(file, start, end - start);
+    const newStart = Math.max(start, Number(previous?.stamp.size ?? 0));
+    if (newStart < end) {
+      const hash = newStart === block ? createHash("sha256") : blocks.get(block)!.copy();
+      blocks.set(block, hash.update(bytes.subarray(newStart - start)));
+    }
+    let right = bytes.length;
+    while (newest.length < closedLimit) {
+      // Decode only whole lines: a block boundary can bisect a UTF-8 character.
+      const lf = right === 0 ? -1 : bytes.lastIndexOf(10, right - 1);
+      const piece = bytes.subarray(lf + 1, right);
+      if (lf < 0 && start > floor) {
+        fragments.push(piece);
+        break;
+      }
+      const line = fragments.length ? Buffer.concat([piece, ...fragments.reverse()]) : piece;
+      fragments = [];
+      const offset = start + lf + 1;
+      const value = parsePersistedRecord(line.toString("utf8").trim());
+      if (atEof) {
+        partialOffset = offset;
+        partial = value;
+        if (value !== null) closedLimit--;
+        atEof = false;
+      } else if (value !== null) {
+        newest.push({ offset, value });
+      }
+      if (lf < 0) break;
+      right = lf;
+    }
+    end = start;
+  }
+  const take = closedLimit - newest.length;
+  if (previous && previous.partial !== null && previous.records.length + 1 === limit &&
+      take > previous.records.length && (previous.records[0]?.offset ?? previous.partialOffset) > 0) {
+    // Appending invalidated a counted final line. Its predecessor was outside the cached window.
+    return scanMetricTail(file, stamp, limit);
+  }
+  const records = (take > 0 ? previous?.records.slice(-take) ?? [] : []).concat(newest.reverse());
+  if (records.length >= closedLimit) {
+    const first = (records[0]?.offset ?? partialOffset) - 1;
+    for (const block of blocks.keys()) {
+      if (block + METRIC_BLOCK_BYTES <= first) blocks.delete(block);
+    }
+  }
+  return { stamp, appendedThrough: stamp, limit, records, partialOffset, partial, blocks };
+}
+
+async function readMetricTail(path: string, limit: number, retryTruncation = true): Promise<MetricTail> {
+  let previous = retryTruncation ? metricTails.get(path) : undefined;
+  if (previous?.limit !== limit) previous = undefined;
+  if (previous && sameMetricFile(previous.stamp, await stat(path, { bigint: true }))) {
+    metricTails.delete(path);
+    metricTails.set(path, previous);
+    return previous;
+  }
+  const file = await open(path, "r");
+  try {
+    const stamp = await file.stat({ bigint: true });
+    if (previous && (stamp.dev !== previous.stamp.dev || stamp.ino !== previous.stamp.ino ||
+        stamp.size <= previous.stamp.size)) {
+      previous = undefined;
+    }
+    let tail = await scanMetricTail(file, stamp, limit, previous);
+    if (previous && !sameMetricFile(previous.appendedThrough, stamp)) {
+      // A foreign writer can rewrite and grow the same inode. Validate only the
+      // old blocks that still contribute to this window, including its leading LF.
+      const full = tail.records.length + Number(tail.partial !== null) === limit;
+      const first = full ? (tail.records[0]?.offset ?? tail.partialOffset) - 1 : 0;
+      for (const [offset, hash] of previous.blocks) {
+        const end = Math.min(offset + METRIC_BLOCK_BYTES, Number(previous.stamp.size));
+        if (end <= first) continue;
+        const bytes = await readMetricBytes(file, offset, end - offset);
+        if (!createHash("sha256").update(bytes).digest().equals(hash.copy().digest())) {
+          tail = await scanMetricTail(file, stamp, limit);
+          break;
+        }
+      }
+    }
+    metricTails.delete(path);
+    metricTails.set(path, tail);
+    if (metricTails.size > MAX_CACHED_METRIC_FILES) {
+      metricTails.delete(metricTails.keys().next().value!);
+    }
+    return tail;
+  } catch (error) {
+    if (error === TRUNCATED_METRIC_READ && retryTruncation) return readMetricTail(path, limit, false);
+    throw error;
+  } finally {
+    await file.close();
+  }
+}
+
 export function createSkillMetricsRecorder(
   options: SkillMetricsRecorderOptions
 ): SkillMetricsRecorder {
@@ -926,12 +1085,14 @@ export function createSkillMetricsRecorder(
     throw new TypeError("skill metrics requires dataDir and sessionKey");
   }
   const clock = options.clock ?? Date.now;
-  const maxReadRecords = Math.max(
+  const requested = Math.max(
     1,
     options.maxReadRecords ?? DEFAULT_MAX_READ_RECORDS
   );
+  // Preserve the former Array.slice window for fractional and unbounded options.
+  const maxReadRecords = Number.isNaN(requested) ? Infinity : Math.ceil(requested);
   const directory = metricsDir(options.dataDir, options.sessionKey);
-  const filePath = metricsFilePath(options.dataDir, options.sessionKey);
+  const filePath = resolve(metricsFilePath(options.dataDir, options.sessionKey));
   let dirCreated = false;
   let writeTail: Promise<void> = Promise.resolve();
 
@@ -944,7 +1105,16 @@ export function createSkillMetricsRecorder(
           await mkdir(directory, { recursive: true });
           dirCreated = true;
         }
+        const cached = metricTails.get(filePath);
+        const before = cached && await stat(filePath, { bigint: true }).catch(() => undefined);
         await appendFile(filePath, payload, "utf8");
+        if (cached && before && sameMetricFile(cached.appendedThrough, before)) {
+          const after = await stat(filePath, { bigint: true });
+          if (after.dev === before.dev && after.ino === before.ino &&
+              after.size === before.size + BigInt(Buffer.byteLength(payload))) {
+            cached.appendedThrough = after;
+          }
+        }
       })
       .catch(() => {
         dirCreated = false;
@@ -1086,25 +1256,25 @@ export function createSkillMetricsRecorder(
     },
 
     async query(queryOptions) {
-      let content: string;
+      let tail: MetricTail;
       try {
-        content = await readFile(filePath, "utf8");
+        tail = await readMetricTail(filePath, maxReadRecords);
       } catch {
+        metricTails.delete(filePath);
         return aggregateSkillMetrics([], queryOptions);
       }
-      const lines = content.split("\n");
-      const parsed: SkillMetricRecord[] = [];
-      for (const line of lines) {
-        const record = parsePersistedRecord(line.trim());
-        if (record !== null) {
-          parsed.push(record);
-        }
+      const cached = tail.snapshot;
+      if (cached && cached.options.scope === queryOptions?.scope &&
+          cached.options.coreSessionId === queryOptions?.coreSessionId &&
+          cached.options.runId === queryOptions?.runId &&
+          Object.is(cached.options.failureLimit, queryOptions?.failureLimit)) {
+        return cloneSnapshot(cached.value);
       }
-      const bounded =
-        parsed.length > maxReadRecords
-          ? parsed.slice(parsed.length - maxReadRecords)
-          : parsed;
-      return aggregateSkillMetrics(bounded, queryOptions);
+      const records = tail.records.map((entry) => entry.value);
+      if (tail.partial !== null) records.push(tail.partial);
+      const value = aggregateSkillMetrics(records, queryOptions);
+      tail.snapshot = { options: { ...queryOptions }, value: cloneSnapshot(value) };
+      return value;
     },
   };
 }

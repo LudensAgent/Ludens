@@ -12,9 +12,11 @@
  * read on demand by the control plane and removed with the Session.
  */
 
-import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import type { BigIntStats } from "node:fs";
+import { appendFile, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 
+import { createSerialQueue, type SerialQueue } from "@ludens/composition/packages/serialize";
 import type { ModelProvider } from "@ludens/core/providers";
 import type {
   ModelRequest,
@@ -136,10 +138,12 @@ function summaryOf(value: unknown): LlmTraceSummary | null {
   return value as LlmTraceSummary;
 }
 
-async function writeJson(path: string, value: unknown): Promise<void> {
+async function writeJson(path: string, value: unknown, published?: (json: string) => void): Promise<void> {
   const temporary = `${path}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  const json = `${JSON.stringify(value, null, 2)}\n`;
+  await writeFile(temporary, json, "utf8");
   await rename(temporary, path);
+  published?.(json);
 }
 
 function isAlreadyExists(error: unknown): boolean {
@@ -176,11 +180,187 @@ function errorCodeOf(error: unknown): string | undefined {
   return typeof code === "string" && code.length > 0 ? code : undefined;
 }
 
-async function readJson(path: string): Promise<unknown> {
+function parseJson(text: string): unknown {
   try {
-    return JSON.parse(await readFile(path, "utf8"));
+    return JSON.parse(text);
   } catch {
     return undefined;
+  }
+}
+
+function readJson(path: string): Promise<unknown> {
+  return readFile(path, "utf8").then(parseJson, () => undefined);
+}
+
+interface TraceIndex {
+  ranks: Map<string, number>;
+  pending: Set<string>;
+  summaries: Map<string, LlmTraceSummary>;
+  names: string[];
+  ranked?: string[];
+  stamp?: BigIntStats;
+  membershipChanged: boolean;
+  updates: SerialQueue;
+  journal: SerialQueue;
+}
+
+type RankChange = readonly [name: string, atMs: number | null];
+
+// HTTP requests construct separate recorders for the same session.
+const traceIndexes = new Map<string, TraceIndex>();
+const TRACE_IO_BATCH = 32;
+const MAX_CACHED_SUMMARIES = 2048;
+const MAX_TRACE_INDEXES = 8;
+// The prefix cannot collide with a directory claimed from a model request ID.
+const RANK_FILE = "@ranks-v1.jsonl";
+
+function withIndex<T>(root: string, work: (index: TraceIndex) => Promise<T>): Promise<T> {
+  const index: TraceIndex = traceIndexes.get(root) ?? {
+    ranks: new Map(), pending: new Set(), summaries: new Map(), names: [],
+    membershipChanged: false, updates: createSerialQueue(), journal: createSerialQueue(),
+  };
+  traceIndexes.delete(root);
+  traceIndexes.set(root, index);
+  if (traceIndexes.size > MAX_TRACE_INDEXES) traceIndexes.delete(traceIndexes.keys().next().value!);
+  return index.updates.serialize(() => work(index));
+}
+
+function cacheSummary(index: TraceIndex, name: string, summary: LlmTraceSummary): void {
+  index.summaries.delete(name);
+  index.summaries.set(name, summary);
+  if (index.summaries.size > MAX_CACHED_SUMMARIES) {
+    index.summaries.delete(index.summaries.keys().next().value!);
+  }
+}
+
+function recordRank(index: TraceIndex, name: string, summary: LlmTraceSummary | null, changes: RankChange[]): void {
+  const oldRank = index.ranks.get(name);
+  if (summary) {
+    index.pending.delete(name);
+    index.ranks.set(name, summary.atMs);
+    cacheSummary(index, name, summary);
+  } else {
+    index.ranks.delete(name);
+    index.summaries.delete(name);
+    index.pending.add(name);
+  }
+  if (oldRank !== summary?.atMs) {
+    index.ranked = undefined;
+    changes.push([name, summary?.atMs ?? null]);
+  }
+}
+
+async function readSummaries(root: string, index: TraceIndex, names: string[], changes: RankChange[]): Promise<void> {
+  for (let start = 0; start < names.length; start += TRACE_IO_BATCH) {
+    await Promise.all(names.slice(start, start + TRACE_IO_BATCH).map(async (name) => {
+      const value = await readJson(join(root, name, "meta.json"));
+      recordRank(index, name, summaryOf(value), changes);
+    }));
+  }
+}
+
+async function appendRanks(root: string, index: TraceIndex, changes: RankChange[]): Promise<void> {
+  if (changes.length) {
+    const rows = changes.map((row) => JSON.stringify(row)).join("\n") + "\n";
+    await index.journal.serialize(() =>
+      appendFile(join(root, RANK_FILE), rows, "utf8").catch(() => undefined));
+  }
+}
+
+async function restoreRanks(root: string, index: TraceIndex): Promise<void> {
+  const path = join(root, RANK_FILE);
+  const text = await readFile(path, "utf8").catch(() => undefined);
+  if (text !== undefined && (text === "" || text.endsWith("\n"))) {
+    const restored = new Map<string, number>();
+    let valid = true;
+    for (const line of text.split("\n")) {
+      if (!line) continue;
+      const row = parseJson(line);
+      if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== "string" ||
+          (row[1] !== null && !Number.isFinite(row[1]))) {
+        valid = false;
+        break;
+      }
+      if (row[1] === null) restored.delete(row[0]);
+      else restored.set(row[0], row[1]);
+    }
+    if (valid) {
+      // A recorder may have published traces before the first listing, including
+      // when a best-effort index append failed.
+      for (const [name, atMs] of index.ranks) restored.set(name, atMs);
+      index.ranks = restored;
+      return;
+    }
+  }
+  // Metadata is authoritative. Rebuild a missing or torn derivative from the
+  // known publications and the directory scan that follows.
+  const rows = Array.from(index.ranks, (row) => JSON.stringify(row) + "\n").join("");
+  await writeFile(path, rows, { flag: text === undefined ? "wx" : "w" }).catch(() => undefined);
+}
+
+async function listSummaries(root: string, index: TraceIndex, bounded: number): Promise<LlmTraceSummary[]> {
+  const changes: RankChange[] = [];
+  let unseen: string[];
+  try {
+    let stamp = await stat(root, { bigint: true });
+    if (index.stamp && (index.stamp.dev !== stamp.dev || index.stamp.ino !== stamp.ino)) {
+      index.ranks.clear();
+      index.pending.clear();
+      index.summaries.clear();
+      index.stamp = undefined;
+    }
+    if (!index.stamp) {
+      await index.journal.serialize(() => restoreRanks(root, index));
+      // Creating the index changes the root timestamp. Sample it before readdir
+      // so a concurrent directory addition will be discovered on the next poll.
+      stamp = await stat(root, { bigint: true });
+    }
+    if (!index.stamp || index.membershipChanged || index.stamp.mtimeNs !== stamp.mtimeNs ||
+        index.stamp.ctimeNs !== stamp.ctimeNs || index.stamp.size !== stamp.size) {
+      const entries = await readdir(root, { withFileTypes: true });
+      index.names = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+      const present = new Set(index.names);
+      for (const name of index.ranks.keys()) {
+        if (!present.has(name)) {
+          index.ranks.delete(name);
+          index.summaries.delete(name);
+          changes.push([name, null]);
+        }
+      }
+      for (const name of index.pending) {
+        if (!present.has(name)) index.pending.delete(name);
+      }
+      unseen = index.names.filter((name) => !index.ranks.has(name));
+      index.stamp = stamp;
+      index.membershipChanged = false;
+      index.ranked = undefined;
+    } else {
+      unseen = [...index.pending];
+    }
+  } catch {
+    traceIndexes.delete(root);
+    return [];
+  }
+
+  await readSummaries(root, index, unseen, changes);
+  for (;;) {
+    // Stable sort keeps directory order for equal start times, including imports.
+    const ranked = index.ranked ??= index.names.filter((name) => index.ranks.has(name))
+      .sort((a, b) => index.ranks.get(b)! - index.ranks.get(a)!);
+    const page = ranked.slice(0, bounded);
+    const missing = page.filter((name) => {
+      const cached = index.summaries.get(name);
+      if (!cached) return true;
+      cacheSummary(index, name, cached);
+      return false;
+    });
+    await readSummaries(root, index, missing, changes);
+    // A winning entry restored from disk may be unreadable. Refill the page
+    // with the next ranked trace and retry the unfinished directory next poll.
+    if (index.ranked === ranked) {
+      await appendRanks(root, index, changes);
+      return structuredClone(page.map((name) => index.summaries.get(name)!));
+    }
   }
 }
 
@@ -200,8 +380,21 @@ export function createLlmTraceRecorder(
     MAX_MAX_LIST,
     Math.max(1, options.maxList ?? DEFAULT_MAX_LIST)
   );
-  const root = traceRoot(options.dataDir, options.sessionKey);
+  const root = resolve(traceRoot(options.dataDir, options.sessionKey));
   let fallbackCounter = 0;
+
+  const writeSummary = (directory: string, summary: LlmTraceSummary): Promise<void> =>
+    writeJson(join(directory, "meta.json"), summary, (json) => {
+      const published = summaryOf(JSON.parse(json));
+      // Queue publication before generate resolves, without waiting for the index disk write.
+      void withIndex(root, async (index) => {
+        const name = summary.callId;
+        if (!index.ranks.has(name) && !index.pending.has(name)) index.membershipChanged = true;
+        const changes: RankChange[] = [];
+        recordRank(index, name, published, changes);
+        void appendRanks(root, index, changes);
+      });
+    });
 
   return {
     wrap(provider) {
@@ -273,7 +466,7 @@ export function createLlmTraceRecorder(
             await inputWrite;
             try {
               await writeJson(join(directory, "output.json"), response);
-              await writeJson(join(directory, "meta.json"), {
+              await writeSummary(directory, {
                 ...base,
                 durationMs: Math.max(0, clock() - started),
                 status: "success",
@@ -292,7 +485,7 @@ export function createLlmTraceRecorder(
                 error: errorText(error),
               });
               const errorCode = errorCodeOf(error);
-              await writeJson(join(directory, "meta.json"), {
+              await writeSummary(directory, {
                 ...base,
                 durationMs: Math.max(0, clock() - started),
                 status: signal?.aborted === true ? "cancelled" : "error",
@@ -308,27 +501,12 @@ export function createLlmTraceRecorder(
       };
     },
 
-    async list(limit) {
-      let entries;
-      try {
-        entries = await readdir(root, { withFileTypes: true });
-      } catch {
-        return [];
-      }
-      const summaries: LlmTraceSummary[] = [];
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const summary = summaryOf(
-          await readJson(join(root, entry.name, "meta.json"))
-        );
-        if (summary !== null) summaries.push(summary);
-      }
-      summaries.sort((left, right) => right.atMs - left.atMs);
-      const bounded = Math.min(
+    list(limit) {
+      const bounded = Math.trunc(Math.min(
         maxList,
         Math.max(1, typeof limit === "number" ? limit : maxList)
-      );
-      return summaries.slice(0, bounded);
+      ));
+      return withIndex(root, (index) => listSummaries(root, index, bounded));
     },
 
     async read(callId) {
