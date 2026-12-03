@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, open, readFile, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -493,6 +493,129 @@ describe("aggregateSkillMetrics pure math and grouping", () => {
 });
 
 describe("SkillMetricsRecorder material decomposition, tool wrapping, and isolation", () => {
+  it("reads the replacement tail when a truncation overtakes a backward read", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-metrics-truncate-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const directory = join(dir, "sessions", "s", "skill-metrics");
+    await mkdir(directory, { recursive: true });
+    const path = join(directory, "invocations.jsonl");
+    const line = JSON.stringify({
+      id: "after", atMs: 5, namespace: "test", skillId: "move", version: "1",
+      kind: "base", source: "execute", status: "failed",
+    }) + "\n";
+    await writeFile(path, "obsolete\n".repeat(40_000));
+    const probe = await open(path);
+    const prototype = Object.getPrototypeOf(probe) as FileHandle;
+    const stat = prototype.stat;
+    await probe.close();
+    t.mock.method(prototype, "stat", async function (this: FileHandle, ...args: Parameters<typeof stat>) {
+      const before = await stat.call(this, ...args);
+      await writeFile(path, line);
+      return before;
+    }, { times: 1 });
+    const reader = createSkillMetricsRecorder({ dataDir: dir, sessionKey: "s", maxReadRecords: 1 });
+    assert.deepEqual((await reader.query()).failures.map((f) => f.id), ["after"]);
+    await appendFile(path, line.replace("after", "newer"));
+    t.mock.method(prototype, "read", () => Promise.reject(new Error("unavailable")), { times: 1 });
+    assert.equal((await reader.query()).totalRecorded, 0);
+    assert.deepEqual((await reader.query()).failures.map((f) => f.id), ["newer"]);
+  });
+
+  it("reads the bounded valid JSONL tail and reuses it across queries and appends", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-metric-tail-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const options = { dataDir: dir, sessionKey: "s", maxReadRecords: 3 };
+    const recorder = createSkillMetricsRecorder(options);
+    const directory = join(dir, "sessions", "s", "skill-metrics");
+    await mkdir(directory, { recursive: true });
+    const path = join(directory, "invocations.jsonl");
+    const entry = (id: string, atMs: number): SkillMetricRecord => ({
+      id, atMs, namespace: "test", skillId: "move", version: "1", kind: "base",
+      source: "execute", status: "failed",
+    });
+    const oldLine = JSON.stringify({ ...entry("discarded", 0), summary: "x".repeat(2048) });
+    const unicode = { ...entry("三", 3), summary: "雪".repeat(100_000) };
+    const suffix = [JSON.stringify(entry("one", 1)), "  ", "not-json", JSON.stringify(entry("two", 2)),
+      JSON.stringify(unicode)].join("\r\n");
+    await writeFile(path, (oldLine + "\n").repeat(2048) + suffix);
+    const probe = await open(path);
+    const reads = t.mock.method(Object.getPrototypeOf(probe) as FileHandle, "read");
+    await probe.close();
+    const parses = t.mock.method(JSON, "parse");
+    const first = await recorder.query();
+    assert.deepEqual(first.failures.map((f) => f.id), ["三", "two", "one"]);
+    assert.equal(first.failures[0]?.summary, unicode.summary);
+    assert.ok(parses.mock.callCount() <= 4, "cold query parsed records before the third valid line");
+    assert.ok(reads.mock.callCount() > 0 && reads.mock.callCount() < 8, "cold query must read bounded chunks");
+    parses.mock.resetCalls();
+    reads.mock.resetCalls();
+    assert.deepEqual(await createSkillMetricsRecorder(options).query(), first);
+    assert.equal(parses.mock.callCount(), 0);
+    assert.equal(reads.mock.callCount(), 0);
+    Reflect.set(first.failures[0]!, "id", "reader mutation");
+    assert.deepEqual((await recorder.query()).failures.map((f) => f.id), ["三", "two", "one"]);
+    const query = { failureLimit: 1 };
+    assert.deepEqual((await recorder.query(query)).failures.map((f) => f.id), ["三"]);
+    query.failureLimit = 2;
+    assert.deepEqual((await recorder.query(query)).failures.map((f) => f.id), ["三", "two"]);
+
+    // Extending a formerly valid unterminated line can invalidate it.
+    await appendFile(path, 'oops\n{"id":"partial');
+    assert.deepEqual((await recorder.query()).failures.map((f) => f.id), ["two", "one", "discarded"]);
+    await appendFile(path, JSON.stringify(entry("partial", 4)).slice('{"id":"partial'.length) + "\n");
+    assert.deepEqual((await recorder.query()).failures.map((f) => f.id), ["partial", "two", "one"]);
+    parses.mock.resetCalls();
+    reads.mock.resetCalls();
+    recorder.record(entry("local", 5));
+    await recorder.flush();
+    assert.deepEqual((await createSkillMetricsRecorder(options).query()).failures.map((f) => f.id), ["local", "partial", "two"]);
+    assert.ok(parses.mock.callCount() <= 1, "local append reparsed historical records");
+    const bytesRead = await Promise.all(reads.mock.calls.map((call) => call.result));
+    assert.ok(bytesRead.reduce((n, result) => n + result!.bytesRead, 0) < 2048, "local append reread history");
+
+    // A longer in-place rewrite can share both the old head and the old EOF.
+    const one = JSON.stringify(entry("abc", 6));
+    const two = JSON.stringify(entry("def", 7));
+    const three = JSON.stringify(entry("ghi", 8));
+    await writeFile(path, [one, two, three, ""].join("\n"));
+    assert.deepEqual((await recorder.query()).failures.map((f) => f.id), ["ghi", "def", "abc"]);
+    await writeFile(path, [one, two.replace("def", "xyz"), three, "", ""].join("\n"));
+    assert.deepEqual((await recorder.query()).failures.map((f) => f.id), ["ghi", "xyz", "abc"]);
+    await writeFile(path, two);
+    assert.deepEqual((await recorder.query()).failures.map((f) => f.id), ["def"]);
+    await writeFile(path, two.replace("def", "new"));
+    assert.deepEqual((await recorder.query()).failures.map((f) => f.id), ["new"]);
+    await writeFile(path + ".replacement", three);
+    await rename(path + ".replacement", path);
+    assert.deepEqual((await recorder.query()).failures.map((f) => f.id), ["ghi"]);
+    await rm(path);
+    assert.equal((await recorder.query()).totalRecorded, 0);
+    await writeFile(path, [one, two, ""].join("\n"));
+    await recorder.query();
+    parses.mock.resetCalls();
+    await appendFile(path, three + "\n");
+    assert.deepEqual((await recorder.query()).failures.map((f) => f.id), ["ghi", "def", "abc"]);
+    assert.equal(parses.mock.callCount(), 1, "foreign append reparsed previously validated records");
+    const fresh = [10, 11, 12, 13].map((n) => JSON.stringify(entry(String(n), n))).join("\n") + "\n";
+    reads.mock.resetCalls();
+    await appendFile(path, fresh);
+    assert.deepEqual((await recorder.query()).failures.map((f) => f.id), ["13", "12", "11"]);
+    const freshReads = await Promise.all(reads.mock.calls.map((call) => call.result));
+    assert.ok(freshReads.reduce((n, result) => n + result!.bytesRead, 0) <= Buffer.byteLength(fresh),
+      "a foreign append that replaces the entire window read older bytes");
+    await rm(path);
+    recorder.record(entry("recreated", 9));
+    await recorder.flush();
+    assert.deepEqual((await recorder.query()).failures.map((f) => f.id), ["recreated"]);
+    for (let i = 0; i < 9; i++) {
+      const other = createSkillMetricsRecorder({ ...options, sessionKey: `s-${i}` });
+      other.record(entry(`elsewhere-${i}`, i));
+      await other.flush();
+      assert.equal((await other.query()).failures[0]?.id, `elsewhere-${i}`);
+    }
+    assert.deepEqual((await recorder.query()).failures.map((f) => f.id), ["recreated"]);
+  });
+
   it("records a thrown skill failure once and preserves the thrown error", async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "ludens-skill-throw-"));
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -782,6 +905,13 @@ describe("SkillMetricsRecorder material decomposition, tool wrapping, and isolat
         dataDir: notADir,
         sessionKey: "s1",
       });
+      const incomplete = fakeMaterial({ root: skillRef("gw", "move.step"), status: "failed" });
+      Reflect.deleteProperty(incomplete, "report");
+      assert.doesNotThrow(() => broken.recordMaterial(incomplete));
+      assert.doesNotThrow(() => broken.recordInvalidArguments?.(
+        { id: "bad", name: "skill__execute", arguments: { skill: "unresolved" } },
+        CALL_CONTEXT, "invalid input", () => { throw new Error("catalog unavailable"); },
+      ));
       broken.recordMaterial(
         fakeMaterial({
           root: skillRef("gw", "move.step"),

@@ -24,6 +24,8 @@ import { executionFailure } from "@ludens/execution/errors";
 
 const MATERIAL_FORMAT_VERSION = 1;
 const MAX_PENDING_PAGE = 100;
+const MAX_CACHED_TERMINAL_MATERIALS = 512;
+const MATERIAL_LOAD_BATCH = 32;
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -57,7 +59,7 @@ function cloneMaterial(material: ExecutionMaterial): ExecutionMaterial {
 }
 
 function sameMaterialIdentity(
-  left: ExecutionMaterial,
+  left: ExecutionMaterial | DurableMaterialEntry,
   right: ExecutionMaterial,
 ): boolean {
   return (
@@ -432,18 +434,26 @@ function assertMaterialShape(value: unknown): ExecutionMaterial {
 }
 
 interface MaterialPersistence {
-  load(): Promise<ExecutionMaterial[]>;
+  load(visit: (material: ExecutionMaterial, fileName: string) => void): Promise<void>;
+  loadOne(fileName: string, materialRef: string): Promise<ExecutionMaterial>;
   save(material: ExecutionMaterial): Promise<void>;
   remove(materialRef: string): Promise<void>;
 }
 
+type DurableMaterialEntry = Pick<
+  ExecutionMaterial,
+  "materialRef" | "executionId" | "version" | "sessionId" | "descriptionFingerprint" |
+  "createdAt" | "updatedAt" | "binding"
+> & { fileName: string };
+
 function createStoreWithPersistence(
-  persistence: MaterialPersistence,
+  persistence?: MaterialPersistence,
 ): ExecutionMaterialStore {
-  const materials = new Map<string, ExecutionMaterial>();
+  const materials = new Map<string, ExecutionMaterial | DurableMaterialEntry>();
   const executionIdToMaterialId = new Map<string, string>();
   const pending = new Map<string, ExecutionMaterial>();
-  let loaded = false;
+  const terminals = new Map<string, ExecutionMaterial>();
+  let loaded = persistence === undefined;
   let lifecycle: Promise<void> = Promise.resolve();
 
   const withLock = <T>(task: () => Promise<T>): Promise<T> => {
@@ -455,49 +465,90 @@ function createStoreWithPersistence(
     return run;
   };
 
-  const remember = (material: ExecutionMaterial): void => {
-    materials.set(material.materialRef, material);
-    if (material.executionId !== null) {
-      executionIdToMaterialId.set(material.executionId, material.materialRef);
-    }
-    if (isTerminalMaterial(material)) {
-      pending.delete(material.materialRef);
-    } else {
-      pending.set(material.materialRef, material);
+  const cacheTerminal = (material: ExecutionMaterial): void => {
+    terminals.delete(material.materialRef);
+    terminals.set(material.materialRef, material);
+    if (terminals.size > MAX_CACHED_TERMINAL_MATERIALS) {
+      terminals.delete(terminals.keys().next().value!);
     }
   };
 
-  const ensureLoaded = async (): Promise<void> => {
-    if (loaded) {
-      return;
+  const remember = (material: ExecutionMaterial, fileName?: string): void => {
+    // Detach index strings: a substring returned by JSON.parse can otherwise
+    // keep the backing string of the entire durable envelope alive.
+    const entry = persistence === undefined ? material : structuredClone({
+      materialRef: material.materialRef,
+      executionId: material.executionId,
+      version: material.version,
+      sessionId: material.sessionId,
+      descriptionFingerprint: material.descriptionFingerprint,
+      createdAt: material.createdAt,
+      updatedAt: material.updatedAt,
+      binding: { portId: material.binding.portId, scopeId: material.binding.scopeId },
+      fileName: fileName ?? fileNameFor(material.materialRef),
+    });
+    materials.set(entry.materialRef, entry);
+    if (entry.executionId !== null) {
+      executionIdToMaterialId.set(entry.executionId, entry.materialRef);
     }
-    const stored = await persistence.load();
+    if (isTerminalMaterial(material)) {
+      pending.delete(entry.materialRef);
+      if (persistence) cacheTerminal(material);
+    } else {
+      terminals.delete(entry.materialRef);
+      pending.set(entry.materialRef, material);
+    }
+  };
+
+  const materialFor = async (ref: string): Promise<ExecutionMaterial | undefined> => {
+    const entry = materials.get(ref);
+    if (!entry || "report" in entry) return entry;
+    const active = pending.get(ref);
+    if (active) return active;
+    let material = terminals.get(ref);
+    if (!material) {
+      material = await persistence!.loadOne(entry.fileName, ref);
+      if (!sameMaterialIdentity(entry, material) || entry.version !== material.version ||
+          entry.createdAt !== material.createdAt || entry.updatedAt !== material.updatedAt ||
+          !isTerminalMaterial(material)) {
+        throw shapeFailure(`material record ${entry.fileName} no longer matches its indexed revision`);
+      }
+    }
+    cacheTerminal(material);
+    return material;
+  };
+
+  const ensureLoaded = async (): Promise<void> => {
+    if (loaded) return;
     // Durable records created before this invariant existed must not leave
     // execution lookups ambiguous; fail closed instead of picking one.
-    materials.clear();
-    pending.clear();
-    executionIdToMaterialId.clear();
-    for (const material of stored) {
-      if (material.executionId !== null) {
-        const boundRef = executionIdToMaterialId.get(material.executionId);
-        if (boundRef !== undefined) {
-          throw executionFailure(
-            "persistence_failure",
-            "execution id is already bound to another material",
-            {
-              details: {
-                executionId: material.executionId,
-                materialRefs: [boundRef, material.materialRef],
-              },
-            },
-          );
+    let conflict: Error | undefined;
+    let count = 0;
+    try {
+      await persistence!.load((material, name) => {
+        if (!conflict && material.executionId !== null) {
+          const boundRef = executionIdToMaterialId.get(material.executionId);
+          if (boundRef !== undefined) {
+            conflict = executionFailure("persistence_failure", "execution id is already bound to another material", {
+              details: { executionId: material.executionId, materialRefs: [boundRef, material.materialRef] },
+            });
+          }
         }
-      }
-      remember(material);
+        remember(material, name);
+        count++;
+      });
+      // Unreadable envelopes take precedence over duplicate bindings.
+      if (conflict) throw conflict;
+    } catch (error) {
+      materials.clear();
+      pending.clear();
+      terminals.clear();
+      executionIdToMaterialId.clear();
+      throw error;
     }
     // Different filename encodings can restore the same material ref. As with
     // get(), its last durable record determines the surviving binding.
-    if (materials.size < stored.length) {
+    if (materials.size < count) {
       for (const [id, ref] of executionIdToMaterialId) {
         if (materials.get(ref)!.executionId !== id) executionIdToMaterialId.delete(id);
       }
@@ -517,7 +568,7 @@ function createStoreWithPersistence(
           "new execution material must start at version 0",
         );
       }
-      const existing = materials.get(material.materialRef);
+      const existing = await materialFor(material.materialRef);
       if (existing !== undefined) {
         return sameMaterialIdentity(existing, material)
           ? { kind: "existing", material: cloneMaterial(existing) }
@@ -543,7 +594,7 @@ function createStoreWithPersistence(
         };
       }
       const stored = cloneMaterial(material);
-      await persistence.save(stored);
+      await persistence?.save(stored);
       remember(stored);
       return { kind: "created", material: cloneMaterial(stored) };
     });
@@ -551,7 +602,7 @@ function createStoreWithPersistence(
   const get = (materialRef: string): Promise<ExecutionMaterial | null> =>
     withLock(async () => {
       await ensureLoaded();
-      const material = materials.get(materialRef);
+      const material = await materialFor(materialRef);
       return material === undefined ? null : cloneMaterial(material);
     });
 
@@ -561,7 +612,7 @@ function createStoreWithPersistence(
     withLock(async () => {
       await ensureLoaded();
       const ref = executionIdToMaterialId.get(executionId);
-      const material = ref === undefined ? undefined : materials.get(ref);
+      const material = ref === undefined ? undefined : await materialFor(ref);
       return material === undefined ? null : cloneMaterial(material);
     });
 
@@ -634,7 +685,7 @@ function createStoreWithPersistence(
         );
       }
       const stored = cloneMaterial(material);
-      await persistence.save(stored);
+      await persistence?.save(stored);
       remember(stored);
     });
 
@@ -665,13 +716,14 @@ function createStoreWithPersistence(
   const remove = (materialRef: string): Promise<void> =>
     withLock(async () => {
       await ensureLoaded();
-      await persistence.remove(materialRef);
+      await persistence?.remove(materialRef);
       const executionId = materials.get(materialRef)?.executionId;
       if (executionId != null) {
         executionIdToMaterialId.delete(executionId);
       }
       materials.delete(materialRef);
       pending.delete(materialRef);
+      terminals.delete(materialRef);
     });
 
   return {
@@ -685,17 +737,7 @@ function createStoreWithPersistence(
 }
 
 export function createInMemoryExecutionMaterialStore(): ExecutionMaterialStore {
-  return createStoreWithPersistence({
-    async load() {
-      return [];
-    },
-    async save() {
-      return undefined;
-    },
-    async remove() {
-      return undefined;
-    },
-  });
+  return createStoreWithPersistence();
 }
 
 export interface FileExecutionMaterialStoreOptions {
@@ -756,8 +798,26 @@ export function createFileExecutionMaterialStore(
     }
   };
 
+  const loadOne = async (name: string, materialRef: string): Promise<ExecutionMaterial> => {
+    try {
+      const raw = await readFile(join(dataDir, name), "utf8");
+      const envelope: unknown = JSON.parse(raw);
+      if (!isRecord(envelope) || envelope.formatVersion !== MATERIAL_FORMAT_VERSION) {
+        throw new Error("unsupported material record format");
+      }
+      const material = assertMaterialShape(envelope.material);
+      if (material.materialRef !== materialRef) {
+        throw new Error("material record reference does not match its file name");
+      }
+      return material;
+    } catch (error) {
+      throw executionFailure("persistence_failure", `material record ${name} is unreadable`, { cause: error });
+    }
+  };
+
   return createStoreWithPersistence({
-    async load() {
+    loadOne,
+    async load(visit) {
       let names: string[];
       try {
         await ensureDir();
@@ -769,41 +829,18 @@ export function createFileExecutionMaterialStore(
           { cause: error },
         );
       }
-      const materials: ExecutionMaterial[] = [];
-      for (const name of names) {
-        const materialRef = materialRefFromFileName(name);
-        if (materialRef === null) {
-          continue;
-        }
-        try {
-          const raw = await readFile(join(dataDir, name), "utf8");
-          const envelope = JSON.parse(raw) as unknown;
-          if (
-            typeof envelope !== "object" ||
-            envelope === null ||
-            (envelope as { formatVersion?: unknown }).formatVersion !==
-              MATERIAL_FORMAT_VERSION
-          ) {
-            throw new Error("unsupported material record format");
-          }
-          const material = assertMaterialShape(
-            (envelope as { material?: unknown }).material,
-          );
-          if (material.materialRef !== materialRef) {
-            throw new Error(
-              "material record reference does not match its file name",
-            );
-          }
-          materials.push(material);
-        } catch (error) {
-          throw executionFailure(
-            "persistence_failure",
-            `material record ${name} is unreadable`,
-            { cause: error },
-          );
+      for (let start = 0; start < names.length; start += MATERIAL_LOAD_BATCH) {
+        const batch = names.slice(start, start + MATERIAL_LOAD_BATCH).flatMap((name) => {
+          const ref = materialRefFromFileName(name);
+          return ref === null ? [] : [{ name, ref }];
+        });
+        // Apply both successes and errors in readdir order, including aliases.
+        const results = await Promise.allSettled(batch.map(({ name, ref }) => loadOne(name, ref)));
+        for (const [i, result] of results.entries()) {
+          if (result.status === "rejected") throw result.reason;
+          visit(result.value, batch[i]!.name);
         }
       }
-      return materials;
     },
 
     async save(material) {

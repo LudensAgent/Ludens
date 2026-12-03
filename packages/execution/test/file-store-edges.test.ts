@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import fs, { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -151,6 +152,114 @@ test("alternative filename encodings restore the same material and binding", asy
   assert.deepEqual(await store.findByExecutionId(restored.executionId), restored);
   const other = restored.executionId === "encoded" ? "literal" : "encoded";
   assert.equal(await store.findByExecutionId(other), null);
+});
+
+test("terminal history uses a bounded LRU while recovery, pending work and conflicts keep their identities", async (t) => {
+  const dir = await tempDir();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const base = material();
+  const terminal = (ref: string) => ({
+    ...base, materialRef: ref, executionId: `exec-${ref}`, version: 3,
+    report: { ...base.report, materialRef: ref, status: "completed" as const },
+  });
+  const persist = (name: string, value: ExecutionMaterial) =>
+    writeFile(join(dir, name), JSON.stringify({ formatVersion: 1, material: value }));
+  await persist("%61.json", terminal("a"));
+  await persist("%62.json", { ...terminal("b"), executionId: "encoded-b" });
+  await persist("b.json", { ...terminal("b"), executionId: "literal-b" });
+  const pending = { ...base, materialRef: "pending", report: { ...base.report, status: "unknown" as const } };
+  await persist("pending.json", pending);
+  for (let start = 0; start < 520; start += 20) {
+    await Promise.all(Array.from({ length: 20 }, (_, offset) => {
+      const ref = `history-${start + offset}`;
+      return persist(ref + ".json", terminal(ref));
+    }));
+  }
+  const aliases = (await readdir(dir)).filter((name) => name === "%62.json" || name === "b.json");
+  const winningName = aliases.at(-1)!;
+  const store = createFileExecutionMaterialStore({ dataDir: dir });
+  let inFlight = 0;
+  let peak = 0;
+  const readFile = fs.readFile;
+  const startup = t.mock.method(fs, "readFile", (...args: Parameters<typeof readFile>) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    return readFile(...args).finally(() => { inFlight--; });
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(await store.listPending(10), [pending]);
+    assert.ok(peak > 1 && peak <= 32, `startup had ${peak} simultaneous file reads`);
+  } finally {
+    startup.mock.restore();
+    syncBuiltinESMExports();
+  }
+  // Establish the last 512 accesses explicitly, independent of OS readdir order.
+  for (let i = 8; i < 520; i++) await store.get(`history-${i}`);
+  const reads = t.mock.method(fs, "readFile");
+  syncBuiltinESMExports();
+  t.after(() => { reads.mock.restore(); syncBuiltinESMExports(); });
+
+  assert.deepEqual(await store.get("pending"), pending);
+  assert.deepEqual(await store.findByExecutionId("exec-history-8"), terminal("history-8"));
+  assert.equal(reads.mock.callCount(), 0, "pending or recently used material was evicted");
+  const alias = await store.get("a");
+  assert.deepEqual(alias, terminal("a"));
+  assert.deepEqual(reads.mock.calls.map((call) => call.arguments[0]), [join(dir, "%61.json")]);
+  Reflect.set(alias.report, "status", "mutated-by-reader");
+  assert.deepEqual(await store.findByExecutionId("exec-a"), terminal("a"));
+  assert.deepEqual(await store.get("history-8"), terminal("history-8"));
+  assert.equal(reads.mock.callCount(), 1, "cache hit did not refresh recency");
+  assert.deepEqual(await store.findByExecutionId("exec-history-9"), terminal("history-9"));
+  assert.equal(reads.mock.callCount(), 2);
+
+  const input = { ...terminal("history-0"), version: 0 };
+  assert.deepEqual(await store.create(input), { kind: "existing", material: terminal("history-0") });
+  assert.deepEqual(await store.create({ ...terminal("history-1"), version: 0, sessionId: "other" }), {
+    kind: "conflict", reason: "material reference already exists for a different invocation",
+    executionIds: ["exec-history-1"],
+  });
+  assert.deepEqual(await store.create({ ...input, materialRef: "another" }), {
+    kind: "conflict", reason: "execution id is already bound to another material",
+    executionIds: ["exec-history-0"],
+  });
+  assert.equal(reads.mock.callCount(), 4, "evicted create checks should load only the colliding files");
+  const cold = terminal("history-2");
+  await assert.rejects(store.update({ ...cold, version: 2 }, 1), { code: "material_conflict" });
+  await assert.rejects(store.update({ ...cold, version: 4, sessionId: "other" }, 3), { code: "material_conflict" });
+  await assert.rejects(store.update({ ...cold, version: 4, updatedAt: 1 }, 3), { code: "invalid_input" });
+  await store.update({ ...cold, version: 4, report: { ...cold.report, status: "running" } }, 3);
+  assert.deepEqual((await store.listPending(10)).map((value) => value.materialRef), ["history-2", "pending"]);
+  await store.update({ ...cold, version: 5 }, 4);
+  assert.deepEqual(await store.listPending(10), [pending]);
+  await store.delete("history-3");
+  assert.equal(await store.findByExecutionId("exec-history-3"), null);
+  assert.equal(await store.get("history-3"), null);
+  assert.equal((await store.get("history-2"))?.version, 5);
+  assert.equal(reads.mock.callCount(), 4, "an indexed update or delete reread a full terminal material");
+
+  const damaged = join(dir, "history-4.json");
+  await writeFile(damaged, "{}");
+  await assert.rejects(store.get("history-4"), isPersistenceFailure);
+  const detached = terminal("history-4");
+  for (const replacement of [
+    { ...detached, executionId: "foreign" },
+    { ...detached, version: 4 },
+    { ...detached, createdAt: 0 },
+    { ...detached, updatedAt: 4000 },
+    { ...detached, report: { ...detached.report, status: "running" as const } },
+  ]) {
+    await persist("history-4.json", replacement);
+    await assert.rejects(store.findByExecutionId("exec-history-4"), isPersistenceFailure);
+  }
+  await persist("history-4.json", terminal("history-4"));
+  assert.deepEqual(await store.get("history-4"), terminal("history-4"));
+  reads.mock.resetCalls();
+  const winningId = winningName === "%62.json" ? "encoded-b" : "literal-b";
+  const otherId = winningName === "%62.json" ? "literal-b" : "encoded-b";
+  assert.equal(await store.findByExecutionId(otherId), null);
+  assert.equal((await store.findByExecutionId(winningId))?.materialRef, "b");
+  assert.deepEqual(reads.mock.calls.map((call) => call.arguments[0]), [join(dir, winningName)]);
 });
 
 test("file store reports save and remove failures instead of silently losing state", async () => {
