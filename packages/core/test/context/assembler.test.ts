@@ -352,6 +352,7 @@ test("opening an epoch splits only anchorable entries within the exact input bud
     "signal:session.active-skill-handles", "signal:spatial_memory", "signal:remembered_storage", "signal:progression",
   ].map((id) => entry(id, { origin: "signal" }));
   anchorable.push(entry("memory:route", { origin: "retrieval", source: "memory" }));
+  anchorable.push(entry("execution:pending", { type: "execution", source: "execution", origin: "runtime" }));
   const volatile = [
     entry("state:summary", { content: "Current checklist" }),
     entry("trigger:scheduled", { origin: "trigger" }),
@@ -416,7 +417,17 @@ test("one-shot runtime signals leave the volatile tail without clearing the Epoc
     ["signal:session:s1:offline:10", false],
     ["signal:reflex:order_1:1", false],
     ["signal:reflex:terminal:exec1:2", false],
-    ["signal:session:reflexes", true],
+    ["signal:session:spatial-dwell", false],
+    ["signal:session:idle-wait", false],
+    ["signal:blueprint:apron_terrain", false],
+    ["signal:blueprint:cultivation", false],
+    ["signal:learning:opp_1", false],
+    ["signal:session:reflexes", false, "runtime", "Standing reflexes: remaining=1/2, ttl=30s"],
+    ["signal:session:reflexes", false, "runtime", "Standing reflexes: remaining=1/2, ttl=5m"],
+    ["signal:session:reflexes", false, "runtime", "Standing reflexes: remaining=1/2, ttl=2h"],
+    ["signal:session:reflexes", false, "runtime", "Standing reflexes: remaining=1/2, ttl=1h30m"],
+    ["signal:session:reflexes", true, "runtime", "Standing reflexes: none active."],
+    ["signal:catalog:policy", true, "runtime", "Configured ttl=30s."],
     ["signal:adapter:sound", false, "runtime", "Heard footsteps (0.2s ago)."],
     ["signal:adapter:chat", false, "runtime", "Received a message 4s ago."],
     ["signal:adapter:old-sound", true, "runtime", "Heard footsteps (5m ago)."],
@@ -435,14 +446,15 @@ test("one-shot runtime signals leave the volatile tail without clearing the Epoc
       origin: "signal", source, type: "observation",
       ...(content === undefined ? {} : { content }),
     });
+    const label = content === undefined ? id : `${id} (${content})`;
     const input = assemblyRequest({ history: [user()], dynamicEntries: [catalog, focus, signal] });
     const opening = assembleContext({ ...input, splitVolatileTail: true });
     const { runAnchor, tail } = opening.layout;
-    assert.ok(opening.tailSnapshot && runAnchor !== undefined && tail !== undefined, id);
-    assert.equal(opening.tailSnapshot.entriesById.has(id), pinned, `opening snapshot for ${id}`);
+    assert.ok(opening.tailSnapshot && runAnchor !== undefined && tail !== undefined, label);
+    assert.equal(opening.tailSnapshot.entriesById.has(id), pinned, `opening snapshot for ${label}`);
     const anchor = opening.request.messages[runAnchor]!.content!;
-    assert.equal(anchor.includes(signal.content), pinned, `opening anchor for ${id}`);
-    assert.equal(opening.request.messages[tail]!.content!.includes(signal.content), !pinned, `opening tail for ${id}`);
+    assert.equal(anchor.includes(signal.content), pinned, `opening anchor for ${label}`);
+    assert.equal(opening.request.messages[tail]!.content!.includes(signal.content), !pinned, `opening tail for ${label}`);
 
     const next = assembleContext(assemblyRequest({
       runId: "run_2",
@@ -451,16 +463,16 @@ test("one-shot runtime signals leave the volatile tail without clearing the Epoc
       dynamicEntries: [catalog],
       runAnchor: { ...opening.tailSnapshot, splitHistoryAt: 1, maxDeltaRatio: 0.65 },
     }));
-    assert.equal(next.layout.runAnchor, runAnchor, id);
-    assert.equal(next.request.messages[runAnchor]?.content, anchor, id);
+    assert.equal(next.layout.runAnchor, runAnchor, label);
+    assert.equal(next.request.messages[runAnchor]?.content, anchor, label);
     if (pinned) {
-      assert.ok(next.request.messages.at(-1)?.content?.includes(`[${id}] (cleared`), id);
+      assert.ok(next.request.messages.at(-1)?.content?.includes(`[${id}] (cleared`), label);
     } else {
-      assert.equal(next.layout.tail, undefined, `${id} left a delta after removal`);
+      assert.equal(next.layout.tail, undefined, `${label} left a delta after removal`);
     }
 
     const unsplit = assembleContext({ ...input, splitVolatileTail: false });
-    assert.ok(unsplit.tailSnapshot?.entriesById.has(id), `unsplit snapshot for ${id}`);
+    assert.ok(unsplit.tailSnapshot?.entriesById.has(id), `unsplit snapshot for ${label}`);
   }
 });
 
@@ -473,6 +485,10 @@ test("a legacy inventory anchor is replaced once and subsequent inventory readin
     profile: { ...profile(), maxHistoryMessages: 40 },
   });
   const legacy = snapshotRenderedRuntimeTail([workspace, inventory]);
+  const uncaptured = assembleContext({
+    ...input, runAnchor: { ...legacy, splitHistoryAt: 1, captureSnapshotOnFallback: false },
+  });
+  assert.equal(uncaptured.tailSnapshot, undefined, "an explicit mid-Run fallback opt-out is honored");
   const replacement = assembleContext({
     ...input,
     runAnchor: { ...legacy, splitHistoryAt: 1, captureSnapshotOnFallback: true },
@@ -1403,7 +1419,7 @@ test("assembly validates previous delta evidence at the request boundary", () =>
   }
 });
 
-test("persistent delta pricing counts identical renderings up to sixteen calls or history trim", () => {
+test("persistent delta pricing counts identical renderings up to eight calls or history trim", () => {
   const stable = entry("catalog", { content: "a".repeat(4_000) });
   const old = entry("reading", { content: "old reading" });
   const updated = { ...old, content: "2".repeat(200) };
@@ -1419,11 +1435,11 @@ test("persistent delta pricing counts identical renderings up to sixteen calls o
   const deltaTokens = estimator.estimateMessage(first.request.messages.at(-1)!);
   const replacement = assembleContext({ ...request, runAnchor: undefined });
   const newAnchorTokens = estimator.estimateMessage(replacement.request.messages.at(-1)!);
-  // Only the tombstone repeats. Sixteen tombstones fit inside 4,000 tokens,
-  // while sixteen copies of the whole delta (including 200 digits each) do not.
+  const breakEvenAtCap = 8 * deltaTokens - newAnchorTokens;
+  // One token below break-even for the whole delta, only the tombstone repeats.
   const churn = assembleContext({
     ...request,
-    history: [user(), assistant("after", "3".repeat(4_000))],
+    history: [user(), assistant("after", "3".repeat(breakEvenAtCap - 1))],
     profile: { ...profile(), maxHistoryMessages: 80 },
     dynamicEntries: [stable, { ...updated, content: "4".repeat(200) }],
     runAnchor: { ...anchor, maxDeltaRatio: 0.65, previousDeltaRenderedById: evidence },
@@ -1433,11 +1449,13 @@ test("persistent delta pricing counts identical renderings up to sixteen calls o
     ["no runway", 0, 1, 0.65, true],
     ["one call never triggers under-ratio rotation", 1, 1, 0.65, true],
     ["new anchor alone covers two deltas", 2, 1, 0.65, true],
-    ["eight calls break even", 8, 8 * deltaTokens - newAnchorTokens, 0.65, true],
-    ["eight calls exceed cost by one", 8, 8 * deltaTokens - newAnchorTokens - 1, 0.65, false],
-    ["sixteen-call cap", 30, 16 * deltaTokens - newAnchorTokens, 0.65, true],
-    ["over-ratio persistent cost breaks even", 30, 16 * deltaTokens - newAnchorTokens, 0.01, true],
-    ["over-ratio persistent cost exceeds by one", 30, 16 * deltaTokens - newAnchorTokens - 1, 0.01, false],
+    ["seven calls break even before trim", 7, 7 * deltaTokens - newAnchorTokens, 0.65, true],
+    ["seven calls exceed cost by one before trim", 7, 7 * deltaTokens - newAnchorTokens - 1, 0.65, false],
+    ["eight calls break even", 8, breakEvenAtCap, 0.65, true],
+    ["eight calls exceed cost by one", 8, breakEvenAtCap - 1, 0.65, false],
+    ["eight-call cap", 30, breakEvenAtCap, 0.65, true],
+    ["over-ratio persistent cost breaks even", 30, breakEvenAtCap, 0.01, true],
+    ["over-ratio persistent cost exceeds by one", 30, breakEvenAtCap - 1, 0.01, false],
     ["same Run leaves persistent entries pinned", 30, 1, undefined, true],
   ] as const) {
     const result = assembleContext({
@@ -1449,6 +1467,40 @@ test("persistent delta pricing counts identical renderings up to sixteen calls o
     assert.equal(result.layout.runAnchor, pinned ? 3 : undefined, label);
     assert.deepEqual(result.reusedAnchorDeltaById, pinned ? evidence : undefined, label);
     assert.ok(result.request.messages.at(-1)?.content?.includes(updated.content), label);
+  }
+});
+
+test("a persistent delta pays only for the content it adds to the live tail", () => {
+  const previous = entry("status", { origin: "runtime", content: "Pending" });
+  const updated = { ...previous, content: "Ready" };
+  const observation = entry("signal:session.state-snapshot", { origin: "signal", content: "Current observation" });
+  const anchor = { ...snapshotRenderedRuntimeTail([previous]), splitHistoryAt: 1 };
+  const messageEstimator = createTokenEstimator();
+  const guidance = "Check current facts.";
+  // Over eight calls the update costs 144 tokens in an existing runtime section,
+  // 384 with a new section, or 1,160 as a standalone message. Rotation costs
+  // 266 or 541 tokens with the two history lengths below.
+  for (const [label, liveEntries, thinkingGuidance, historyDigits, retained] of [
+    ["existing runtime section", [observation], undefined, 150, true],
+    ["adding a runtime section to guidance exceeds the shorter history", [], guidance, 150, false],
+    ["guidance already pays for the envelope", [], guidance, 400, true],
+    ["a standalone delta pays for the envelope", [], undefined, 400, false],
+  ] as const) {
+    const request = assemblyRequest({
+      estimator: messageEstimator, runAnchor: anchor, splitVolatileTail: true,
+      reasoning: { enabled: true, effort: "low" }, thinkingGuidance,
+      history: [user(), assistant("after", "1".repeat(historyDigits))],
+      profile: { ...profile(), maxHistoryMessages: 40 },
+      dynamicEntries: [updated, ...liveEntries],
+    });
+    const first = assembleContext(request);
+    assert.ok(first.reusedAnchorDeltaById?.has(updated.id), label);
+    const result = assembleContext({
+      ...request, runAnchor: { ...anchor, previousDeltaRenderedById: first.reusedAnchorDeltaById },
+    });
+    assert.equal(result.request.messages.some(message => message.content === anchor.content), retained, label);
+    const current = retained ? result.request.messages.at(-1)?.content : result.tailSnapshot?.content;
+    assert.ok(current?.includes(updated.content), label);
   }
 });
 
