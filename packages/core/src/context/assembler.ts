@@ -339,8 +339,6 @@ function isVolatileAnchorExcluded({ id, origin, source, content }: ContextEntry)
     id === "signal:session:spatial-dwell" ||
     id === "signal:session:idle-wait" ||
     (id === "signal:session:reflexes" && REFLEX_TTL_RE.test(content)) ||
-    id === "signal:blueprint:apron_terrain" ||
-    id === "signal:blueprint:cultivation" ||
     id.startsWith("signal:learning:") ||
     id.startsWith("signal:continuation:") ||
     id.startsWith("signal:pending_event:") ||
