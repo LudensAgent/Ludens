@@ -13,6 +13,7 @@ import type { AffectDomainResults } from "@ludens/cognitive-resources/cognition/
 import type {
   EconomicCandidateComparison,
   EconomicExperience,
+  ObservedExpenditureBaseline,
   PersonalProjectCandidate,
   ProjectEconomyAssessment,
   ResourceEconomyAssessment,
@@ -38,6 +39,7 @@ export interface EconomicDomainResults {
   readonly stockGap?: StockGapAssessment;
   readonly projectEconomy?: ProjectEconomyAssessment;
   readonly opportunityCost?: EconomicCandidateComparison;
+  readonly observedExpenditureBaseline?: ObservedExpenditureBaseline;
   readonly memoryCandidates: readonly MemoryWriteInput[];
   readonly personalProjectCandidates: readonly PersonalProjectCandidate[];
   readonly traitAssessments: readonly EconomicTraitAssessment[];

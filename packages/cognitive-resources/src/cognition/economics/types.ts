@@ -134,11 +134,14 @@ export interface EconomicTimeCost {
   readonly reason?: string;
 }
 
+/** For amortization, declare upfront and per-attempt costs in matching units, including known zeros. */
 export interface EconomicCandidate {
   readonly id: string;
   readonly label: string;
   readonly resources: readonly EconomicResourceCost[];
   readonly time?: EconomicTimeCost;
+  readonly perAttemptResources?: readonly EconomicResourceCost[];
+  readonly perAttemptTime?: EconomicTimeCost;
   readonly risks: readonly string[];
   readonly durability?: string;
   readonly space?: ResourceAmount;
@@ -162,6 +165,8 @@ export interface CandidateCostBreakdown {
     readonly evidence: readonly EvidenceRef[];
   }[];
   readonly time?: EconomicTimeCost;
+  readonly perAttemptResources?: CandidateCostBreakdown["resources"];
+  readonly perAttemptTime?: EconomicTimeCost;
   readonly risks: readonly string[];
   readonly space?: ResourceAmount;
   readonly displaces?: readonly string[];
@@ -169,6 +174,18 @@ export interface CandidateCostBreakdown {
   readonly benefits: readonly string[];
   readonly assumptions: readonly string[];
   readonly unknowns: readonly string[];
+}
+
+/** Differences are candidate minus alternative. Breakevens are measured in whole attempts. */
+export interface AmortizationEntry {
+  readonly timeBreakevenAttempts?: number | "never" | "unknown";
+  readonly perAttemptTimeDifference?: number;
+  readonly resourceBreakevens: ReadonlyArray<{
+    readonly resource: ResourceRef;
+    readonly perAttemptDifference?: number;
+    readonly breakevenAttempts: number | "never" | "unknown";
+    readonly unit?: string;
+  }>;
 }
 
 export interface OpportunityCostEntry {
@@ -181,6 +198,7 @@ export interface OpportunityCostEntry {
     readonly reason?: string;
   }[];
   readonly timeDifference?: number;
+  readonly amortization?: AmortizationEntry;
   readonly riskDifferences: readonly string[];
 }
 
@@ -190,6 +208,30 @@ export interface EconomicCandidateComparison {
     readonly candidateId: string;
     readonly alternatives: readonly OpportunityCostEntry[];
   }[];
+}
+
+export interface ObservedExpenditureLossRate {
+  readonly resource: string;
+  readonly kind: "count" | "durability";
+  readonly totalConsumed: number;
+  readonly meanPerStage: number;
+  readonly verifiedStageRunway?: number;
+}
+
+/** Project ledger facts for comparison with Agent-declared candidate estimates. */
+export interface ObservedExpenditureBaseline {
+  readonly projectWorkspaceId: string;
+  readonly targetMilestoneId?: string;
+  readonly approachId?: string;
+  readonly expectedStages?: number;
+  readonly closedStagesWithoutMilestone: number;
+  readonly totalOnlineMs: number;
+  readonly reworkAndUpkeepOnlineMs: number;
+  readonly totalMovementOnlineMs: number;
+  readonly totalKnownCommuteM: number;
+  readonly detourCount: number;
+  readonly setbackCount: number;
+  readonly topLosses: readonly ObservedExpenditureLossRate[];
 }
 
 export const STOCK_POLICY_STATUSES = [

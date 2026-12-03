@@ -292,6 +292,20 @@ function parseEconomicResourceCost(
   });
 }
 
+function parseResourceCosts(value: unknown, path: string) {
+  const seen = new Set<string>();
+  return readBoundedArray(value, path, MAX_ARRAY_ENTRIES).map((entry, index) => {
+    const costPath = `${path}[${index}]`;
+    const cost = parseEconomicResourceCost(entry, costPath);
+    const key = resourceKey(cost.resource);
+    if (seen.has(key)) {
+      throw invalid(`${costPath}.resource`, "must not repeat another resource");
+    }
+    seen.add(key);
+    return cost;
+  });
+}
+
 function parseTimeCost(
   value: unknown,
   path: string,
@@ -324,6 +338,8 @@ export const ECONOMIC_CANDIDATE_KEYS = [
   "label",
   "resources",
   "time",
+  "perAttemptResources",
+  "perAttemptTime",
   "risks",
   "durability",
   "space",
@@ -353,31 +369,19 @@ export function parseEconomicCandidate(
           .map((entry, index) =>
             readBoundedString(entry, `${path}.displaces[${index}]`, MAX_ID_CHARS),
           );
-  const resources = readBoundedArray(
-    object.resources,
-    `${path}.resources`,
-    MAX_ARRAY_ENTRIES,
-  ).map((entry, index) =>
-    parseEconomicResourceCost(entry, `${path}.resources[${index}]`),
-  );
-  const resourceKeys = new Set<string>();
-  resources.forEach((entry, index) => {
-    const key = resourceKey(entry.resource);
-    if (resourceKeys.has(key)) {
-      throw invalid(
-        `${path}.resources[${index}].resource`,
-        "must not repeat another resource",
-      );
-    }
-    resourceKeys.add(key);
-  });
   return deepFreeze({
     id: readBoundedString(object.id, `${path}.id`, MAX_ID_CHARS),
     label: readBoundedString(object.label, `${path}.label`, MAX_TEXT_CHARS),
-    resources,
+    resources: parseResourceCosts(object.resources, `${path}.resources`),
     ...(object.time === undefined
       ? {}
       : { time: parseTimeCost(object.time, `${path}.time`) }),
+    ...(object.perAttemptResources === undefined
+      ? {}
+      : { perAttemptResources: parseResourceCosts(object.perAttemptResources, `${path}.perAttemptResources`) }),
+    ...(object.perAttemptTime === undefined
+      ? {}
+      : { perAttemptTime: parseTimeCost(object.perAttemptTime, `${path}.perAttemptTime`) }),
     risks: readStringArray(object.risks, `${path}.risks`),
     ...(durability === undefined ? {} : { durability }),
     ...(object.space === undefined
