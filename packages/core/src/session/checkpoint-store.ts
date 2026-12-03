@@ -224,15 +224,12 @@ export function createFileCheckpointStore(io: SessionIo): CheckpointStore {
     async latest(sessionId: SessionId) {
       const files = await listCheckpointFiles(io, sessionId);
       let latest: ContextCheckpoint | null = null;
-      for (const file of files) {
+      for (const file of files.reverse()) {
+        if (latest !== null && file.version < latest.snapshot.version) break;
         try {
           const checkpoint = await readCheckpointFile(io, sessionId, file);
-          if (
-            latest === null ||
-            checkpoint.snapshot.version > latest.snapshot.version ||
-            (checkpoint.snapshot.version === latest.snapshot.version &&
-              checkpoint.createdAt >= latest.createdAt)
-          ) {
+          // For duplicate versions the newest creation time wins, then the greater ID.
+          if (latest === null || checkpoint.createdAt > latest.createdAt) {
             latest = checkpoint;
           }
         } catch (error) {

@@ -6,6 +6,7 @@ import {
 } from "@ludens/core/protocol/guards.ts";
 import { parseActiveContextSnapshot } from "@ludens/core/session/active-context-store.ts";
 import type { RestoreRepair } from "@ludens/core/session/checkpoint-manager.ts";
+import { readTranscriptLookup } from "@ludens/core/session/transcript-index.ts";
 import {
   commitCheckpoint,
   latestValidCheckpoint,
@@ -1204,11 +1205,11 @@ export function createSessionManager(
         throw error;
       }
 
-      const transcriptEntries = await stores.transcript.read(sessionId);
+      const transcript = await readTranscriptLookup(stores.transcript, sessionId);
       await validateActiveContextSnapshot(
         parsed,
         session,
-        transcriptEntries,
+        transcript,
         stores.checkpoints
       );
 
@@ -1231,12 +1232,12 @@ export function createSessionManager(
     return withSessionTransaction(sessionId, async (stores) => {
       const session = await getSessionOrThrow(stores, sessionId);
       assertOpen(session);
-      const transcriptEntries = await stores.transcript.read(sessionId);
+      const transcript = await readTranscriptLookup(stores.transcript, sessionId);
       const checkpoint = await commitCheckpoint(
         session,
         draft,
         stores,
-        transcriptEntries,
+        transcript,
         {
           expectedVersion,
           clock,
@@ -1580,20 +1581,12 @@ export function createSessionManager(
         );
       }
 
-      const entries = await stores.transcript.read(validated.sessionId);
-      const owner = entries
-        .map((entry) => entry.message)
-        .find(
-          (message) =>
-            message.role === "assistant" &&
-            message.toolCalls?.some(
-              (call) => call.id === validated.toolCallId
-            ) === true
-        );
+      const transcript = await readTranscriptLookup(stores.transcript, validated.sessionId);
+      const owner = transcript.toolCallOwner(validated.toolCallId);
       if (
         owner === undefined ||
-        owner.metadata?.runId !== validated.runId ||
-        owner.metadata?.turnId !== validated.turnId
+        owner.runId !== validated.runId ||
+        owner.turnId !== validated.turnId
       ) {
         throw new SessionError(
           "invalid_input",

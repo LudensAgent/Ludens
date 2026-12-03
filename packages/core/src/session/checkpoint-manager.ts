@@ -12,7 +12,7 @@ import { isCheckpointReason } from "@ludens/core/session/checkpoint-utils.ts";
 import { SessionError, invalidInput } from "@ludens/core/session/errors.ts";
 import { checkToolPairing } from "@ludens/core/session/message-validation.ts";
 import { assertSafePathSegment } from "@ludens/core/session/session-io.ts";
-import type { CheckpointStore, SessionStores } from "@ludens/core/session/storage.ts";
+import type { CheckpointStore, SessionStores, TranscriptLookup } from "@ludens/core/session/storage.ts";
 import type {
   ActiveContextItem,
   ActiveContextSnapshot,
@@ -29,6 +29,14 @@ import type {
 
 export type RestoreRepair = DiagnosticNote;
 
+type TranscriptMessages = TranscriptEntry[] | Pick<TranscriptLookup, "has" | "get">;
+
+function messagesById(transcript: TranscriptMessages) {
+  if (!Array.isArray(transcript)) return transcript;
+  const messages = new Map<string, TranscriptEntry>();
+  for (const entry of transcript) messages.set(entry.message.id, entry);
+  return messages;
+}
 
 function invalidMessage(message: string): SessionError {
   return new SessionError("invalid_message", message);
@@ -125,7 +133,7 @@ function validateSummaryCoverage(items: ActiveContextItem[]): void {
 export async function validateActiveContextSnapshot(
   snapshot: ActiveContextSnapshot,
   session: MindSession,
-  transcriptEntries: TranscriptEntry[],
+  transcriptEntries: TranscriptMessages,
   checkpoints: CheckpointStore,
   options: { allowCheckpointId?: CheckpointId } = {}
 ): Promise<void> {
@@ -139,10 +147,7 @@ export async function validateActiveContextSnapshot(
     throw invalidMessage("snapshot.transcriptAnchor is out of range");
   }
 
-  const transcriptById = new Map<string, TranscriptEntry>();
-  for (const entry of transcriptEntries) {
-    transcriptById.set(entry.message.id, entry);
-  }
+  const transcriptById = messagesById(transcriptEntries);
 
   const itemIds = new Set<string>();
   for (const [index, item] of snapshot.items.entries()) {
@@ -327,7 +332,7 @@ export async function commitCheckpoint(
   session: MindSession,
   draftInput: unknown,
   stores: SessionStores,
-  transcriptEntries: TranscriptEntry[],
+  transcriptEntries: TranscriptMessages,
   options: {
     expectedVersion?: number;
     clock: () => number;
@@ -376,16 +381,14 @@ export async function commitCheckpoint(
   const parentCheckpointId =
     draft.parentCheckpointId ?? currentSnapshot?.checkpointId;
 
-  const transcriptIds = new Set(
-    transcriptEntries.map((entry) => entry.message.id)
-  );
+  const transcriptById = messagesById(transcriptEntries);
   const removed = new Set<string>();
   for (const id of draft.removedMessageIds) {
     if (removed.has(id)) {
       throw invalidMessage(`removedMessageIds contains duplicate ${id}`);
     }
     removed.add(id);
-    if (!transcriptIds.has(id)) {
+    if (!transcriptById.has(id)) {
       throw invalidMessage(`removed message ${id} is not in the transcript`);
     }
   }
@@ -429,7 +432,7 @@ export async function commitCheckpoint(
   await validateActiveContextSnapshot(
     snapshot,
     session,
-    transcriptEntries,
+    transcriptById,
     stores.checkpoints,
     { allowCheckpointId: id }
   );

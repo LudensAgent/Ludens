@@ -9,6 +9,7 @@ import {
   assistantToolCall,
   createClock,
   createIds,
+  createInMemoryHarness,
   expectSessionError,
   harnesses,
   summaryMessage,
@@ -184,6 +185,25 @@ for (const harness of harnesses) {
     } finally {
       await h.cleanup();
     }
+  });
+
+  test(`${harness.name}: limited transcript search stops matching after the first results`, async (t) => {
+    const h = await harness.create();
+    t.after(h.cleanup);
+    const { id } = await h.manager.create("search");
+    const contents = ["unrelated", "First HIT", "hit again", "unvisited suffix"];
+    await h.manager.appendMessages(id, contents.map((content, index) =>
+      userMessage(`msg_${index}`, id, { content })
+    ));
+    const lower = String.prototype.toLowerCase;
+    t.mock.method(String.prototype, "toLowerCase", function (this: string) {
+      assert.notEqual(this, "unvisited suffix", "search scanned past its limit");
+      return lower.call(this);
+    });
+    const matches = await h.manager.searchTranscript(id, " HiT ", 2);
+    assert.deepEqual(matches.map(({ sequence, snippet }) => [sequence, snippet]), [
+      [2, "First HIT"], [3, "hit again"],
+    ]);
   });
 
   test(`${harness.name}: pending tool calls block new non-tool messages`, async () => {
@@ -575,6 +595,45 @@ for (const harness of harnesses) {
     }
   });
 
+  test(`${harness.name}: execution ownership and snapshot saves leave unrelated transcript data uncopied`, async (t) => {
+    const h = await harness.create();
+    t.after(h.cleanup);
+    const { id } = await h.manager.create("lookup");
+    const turn = await h.manager.createTurn(id, { type: "user_input", content: "go" });
+    const run = await h.manager.createRun(id, turn.id, "fast");
+    const message = userMessage("keep", id);
+    await h.manager.appendMessages(id, [
+      userMessage("old", id, { metadata: { source: "unrelated-history-marker" } }),
+      message,
+      assistantToolCall("start", "call", id, { metadata: { runId: run.id, turnId: turn.id } }),
+    ]);
+    const clone = globalThis.structuredClone;
+    t.mock.method(globalThis, "structuredClone", (value: unknown) => {
+      assert.doesNotMatch(JSON.stringify(value), /unrelated-history-marker/);
+      return clone(value);
+    });
+    const ref = {
+      sessionId: id, turnId: turn.id, runId: run.id, externalExecutionId: "exec", toolCallId: "call",
+      capability: "query_state", status: "running" as const, startedAt: 2, updatedAt: 2,
+    };
+    await h.manager.recordExecutionRef(ref);
+    assert.deepEqual(await h.manager.listOpenExecutionRefs(id), [ref]);
+    const snapshot = {
+      sessionId: id, version: 0, createdAt: 1, updatedAt: 1, transcriptAnchor: 3,
+      items: [{ message, transcriptSequence: 2 }], documentRefs: [],
+    };
+    assert.deepEqual((await h.manager.saveActiveContext(id, snapshot)).items, snapshot.items);
+    const draft = {
+      reason: "manual" as const, snapshot, removedMessageIds: ["old"], preservedReferences: [],
+      tokensBefore: 2, tokensAfter: 1,
+    };
+    assert.deepEqual((await h.manager.saveCheckpoint(id, draft)).removedMessageIds, ["old"]);
+    await expectSessionError(h.manager.saveCheckpoint(id, { ...draft, removedMessageIds: ["absent"] }), "invalid_message");
+    await expectSessionError(h.manager.saveActiveContext(id, {
+      ...snapshot, items: [{ message: { ...message, content: "changed" }, transcriptSequence: 2 }],
+    }), "invalid_message");
+  });
+
   test(`${harness.name}: execution refs are recorded, scoped, and never polled`, async () => {
     const h: Harness = await harness.create();
     try {
@@ -843,6 +902,77 @@ for (const harness of harnesses) {
     }
   });
 }
+
+test("session managers accept transcript stores with only the original read interface", async (t) => {
+  const h = await createInMemoryHarness();
+  t.after(h.cleanup);
+  const manager = createSessionManager({
+    clock: createClock(), generateId: createIds(),
+    storage: {
+      ...h.storage,
+      transaction(id, work) {
+        return h.storage.transaction(id, (stores) => work({
+          ...stores, transcript: { ...stores.transcript, lookup: undefined },
+        }));
+      },
+    },
+  });
+  const { id } = await manager.create("legacy");
+  const message = userMessage("keep", id);
+  await manager.appendMessages(id, [message, userMessage("removed")]);
+  const draft = {
+    reason: "manual" as const,
+    snapshot: { transcriptAnchor: 2, items: [{ message, transcriptSequence: 1 }], documentRefs: [] },
+    removedMessageIds: ["removed"], preservedReferences: [], tokensBefore: 2, tokensAfter: 1,
+  };
+  const saved = await manager.saveCheckpoint(id, draft);
+  assert.deepEqual(saved.snapshot.items, draft.snapshot.items);
+  await expectSessionError(manager.saveCheckpoint(id, { ...draft, removedMessageIds: ["missing"] }), "invalid_message");
+});
+
+test("raw in-memory transcripts retain malformed tool calls for derived-state validation", async (t) => {
+  const h = await createInMemoryHarness();
+  t.after(h.cleanup);
+  const { id } = await h.manager.create("corrupt");
+  await h.storage.transaction(id, async ({ transcript }) => {
+    await transcript.append(id, [userMessage("valid")], 1);
+    const malformed = { ...assistantToolCall("bad", "call"), toolCalls: 7 } as unknown as MindMessage;
+    assert.deepEqual(await transcript.append(id, [userMessage("second"), malformed], 2), {
+      firstSequence: 2, lastSequence: 3, version: 3,
+    });
+    assert.equal((await transcript.read(id, { fromSequence: 3 }))[0].message.id, "bad");
+    await expectSessionError(transcript.loadDerivedState(id), "transcript_corrupt");
+  });
+});
+
+test("in-memory run history revisions follow the sessions affected by a turn or run write", async (t) => {
+  const h = await createInMemoryHarness();
+  t.after(h.cleanup);
+  const { id } = await h.manager.create("first");
+  const other = await h.manager.create("second");
+  const revision = (sessionId: string) => h.storage.read(async ({ sessions }) => {
+    assert.ok(sessions.runHistoryRevision);
+    return sessions.runHistoryRevision(sessionId);
+  });
+  const initial = await revision(id);
+  const turn = await h.manager.createTurn(id, { type: "user_input", content: "go" });
+  const withTurn = await revision(id);
+  assert.notEqual(withTurn, initial);
+  const run = await h.manager.createRun(id, turn.id, "fast");
+  const withRun = await revision(id);
+  assert.notEqual(withRun, withTurn);
+  assert.equal(await revision(other.id), initial);
+  const destination = await h.manager.createTurn(other.id, { type: "user_input", content: "continue" });
+  const beforeMove = await revision(other.id);
+  await h.storage.transaction(id, ({ sessions }) =>
+    sessions.updateRun({ ...run, sessionId: other.id, turnId: destination.id })
+  );
+  assert.notEqual(await revision(id), withRun);
+  const moved = await revision(other.id);
+  assert.notEqual(moved, beforeMove);
+  await h.manager.appendMessages(other.id, [userMessage("unrelated")]);
+  assert.equal(await revision(other.id), moved);
+});
 
 test("session error carries a code and cause", () => {
   const cause = new Error("root");

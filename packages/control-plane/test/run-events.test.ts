@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 
 import type { SessionStateRecord } from "@ludens/composition/session-state";
 import type { DeploymentStores } from "@ludens/composition/stores";
@@ -7,6 +7,7 @@ import { createEventHub } from "@ludens/control-plane/event-hub";
 import { createRunEventProjector } from "@ludens/control-plane/run-events";
 
 const START = 1_000;
+const POLL_MS = 5;
 
 function state(overrides: Partial<SessionStateRecord> = {}): SessionStateRecord {
   return {
@@ -34,9 +35,17 @@ function harness(options: {
   readonly turns?: unknown[];
   readonly transcript?: unknown[];
   readonly failStorage?: boolean;
+  readonly failFirstStateRead?: boolean;
+  readonly failTranscript?: boolean;
   readonly delayMs?: number;
+  readonly versioned?: boolean | "unavailable";
+  readonly assistantOutputs?: Record<string, { content?: string; toolCalls: { id: string; name: string }[] }>;
 }) {
   let now = START;
+  let revision = 0;
+  let failStateRead = options.failFirstStateRead;
+  const reads = { runs: 0, turns: 0 };
+  const ranges: ({ fromSequence: number; toSequence: number } | undefined)[] = [];
   const hub = createEventHub({ bufferSize: 50 });
   const data = {
     states: options.states,
@@ -55,16 +64,34 @@ function harness(options: {
         }
         return work({
           sessions: {
+            ...(options.versioned && {
+              async runHistoryRevision() {
+                if (options.versioned === "unavailable") throw new Error("revision unavailable");
+                return String(revision);
+              },
+            }),
             async listRuns() {
+              reads.runs++;
               return data.runs;
             },
             async listTurns() {
+              reads.turns++;
               return data.turns;
             },
           },
           transcript: {
-            async read() {
-              return data.transcript;
+            ...(options.assistantOutputs && {
+              async lookup() {
+                return { assistantOutput: (runId: string) => options.assistantOutputs?.[runId] };
+              },
+            }),
+            async lastSequence() {
+              if (options.failTranscript) throw new Error("transcript unavailable");
+              return data.transcript.length;
+            },
+            async read(_id: string, range?: { fromSequence: number; toSequence: number }) {
+              ranges.push(range);
+              return range ? data.transcript.slice(range.fromSequence - 1, range.toSequence) : data.transcript;
             },
           },
         });
@@ -75,20 +102,27 @@ function harness(options: {
     hub,
     states: {
       async list() {
+        if (failStateRead) {
+          failStateRead = false;
+          throw new Error("states unavailable");
+        }
         return data.states;
       },
     } as never,
     stores,
     clock: () => now,
-    pollMs: 5,
+    pollMs: POLL_MS,
     adapterHealth: (sessionKey) =>
       sessionKey === "s1" ? { state: "ready" } : null,
   });
   return {
     hub,
     projector,
+    reads,
+    ranges,
     set<K extends keyof typeof data>(key: K, value: (typeof data)[K]) {
       data[key] = value;
+      if (key === "runs" || key === "turns") revision++;
     },
     advance(ms: number) {
       now += ms;
@@ -100,7 +134,131 @@ async function settle(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 40));
 }
 
+function startPolling(t: TestContext, h: ReturnType<typeof harness>) {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  h.projector.start();
+  t.after(h.projector.close);
+  return async () => {
+    t.mock.timers.tick(POLL_MS);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+}
+
 describe("run event projection", () => {
+  it("reads indexed assistant output for each finished run without requesting historical entries", async (t) => {
+    const run = {
+      id: "has-output", turnId: "t", status: "completed", createdAt: START,
+      reasoningMode: "fast", modelCallCount: 2, toolCallCount: 1,
+    };
+    const indexed = {
+      content: "reply", toolCalls: [{ id: "call", name: "observe", arguments: { private: true } }],
+      extra: "private",
+    };
+    const h = harness({
+      states: [state()], runs: [run, { ...run, id: "tool-only" }, { ...run, id: "silent" }],
+      assistantOutputs: { "has-output": indexed, "tool-only": { toolCalls: [{ id: "c", name: "inspect" }] } },
+    });
+    const tick = startPolling(t, h);
+    await tick();
+    const events = h.hub.history({ sessionKey: "s1" });
+    assert.deepEqual(events.map(({ type }) => type), [
+      "run.started", "run.started", "run.started",
+      "run.finished", "model.output", "run.finished", "model.output", "run.finished",
+    ]);
+    assert.deepEqual(events[4].data, {
+      runId: "has-output", content: "reply", toolCalls: [{ id: "call", name: "observe" }],
+    });
+    assert.deepEqual(events[6].data, { runId: "tool-only", toolCalls: [{ id: "c", name: "inspect" }] });
+    assert.deepEqual(h.ranges, []);
+  });
+
+  it("still observes run transitions when the storage revision is unavailable", async (t) => {
+    const run = {
+      id: "r", turnId: "t", status: "running", createdAt: START,
+      reasoningMode: "fast", modelCallCount: 0, toolCallCount: 0,
+    };
+    const h = harness({ states: [state()], runs: [run], versioned: "unavailable" });
+    const tick = startPolling(t, h);
+    await tick();
+    h.set("runs", [{ ...run, status: "failed" }]);
+    await tick();
+    assert.deepEqual(h.hub.history({ sessionKey: "s1" }).map(({ type }) => type), ["run.started", "run.finished"]);
+  });
+
+  it("resumes after a state read failure and projects terminal facts even if the transcript is unavailable", async (t) => {
+    const h = harness({
+      states: [state()], failFirstStateRead: true, failTranscript: true,
+      runs: [{ id: "r", turnId: "t", status: "failed", createdAt: START, failure: {},
+        reasoningMode: "fast", startedAt: START, modelCallCount: 1, toolCallCount: 0 }],
+    });
+    const tick = startPolling(t, h);
+    await tick();
+    assert.equal(h.hub.publishedCount(), 0);
+    await tick();
+    const events = h.hub.history({ sessionKey: "s1" });
+    assert.deepEqual(events.map(({ type }) => type), ["run.started", "run.finished"]);
+    assert.deepEqual(events[1].data, {
+      runId: "r", status: "failed", modelCallCount: 1, toolCallCount: 0,
+      durationMs: null, failure: { message: null },
+    });
+  });
+
+  it("reads older transcript windows only in bounded pages and preserves all tool calls in order", async (t) => {
+    const run = {
+      id: "r", turnId: "t", status: "completed", createdAt: START,
+      reasoningMode: "fast", modelCallCount: 0, toolCallCount: 0,
+    };
+    const transcript = [
+      { message: { role: "assistant", metadata: { runId: "r" }, content: "early",
+        toolCalls: [{ id: "a", name: "first", arguments: { private: true } }, { id: "b", name: "second" }] } },
+      ...Array.from({ length: 250 }, () => ({ message: { role: "assistant", metadata: { runId: "other" }, content: "other" } })),
+      { message: { role: "user", metadata: { runId: "r" }, content: "not a reply" } },
+      { message: { role: "assistant", content: "unscoped" } },
+      { message: { role: "assistant", metadata: { runId: "r" }, content: "" } },
+      { message: { role: "assistant", metadata: { runId: "r" }, toolCalls: [{ id: "c", name: "third" }] } },
+    ];
+    const h = harness({ states: [state()], runs: [run], transcript });
+    const tick = startPolling(t, h);
+    await tick();
+    assert.deepEqual(h.hub.history({ sessionKey: "s1" }).find(({ type }) => type === "model.output")?.data, {
+      runId: "r", content: "", toolCalls: [
+        { id: "a", name: "first" }, { id: "b", name: "second" }, { id: "c", name: "third" },
+      ],
+    });
+    assert.ok(h.ranges.length > 1, "read the entire transcript in one operation");
+    assert.equal(h.ranges[0]?.toSequence, transcript.length);
+    assert.ok(h.ranges.every((range) => range && range.toSequence - range.fromSequence < 128));
+  });
+
+  it("skips unchanged histories and detects committed writes with identical session timestamps", async (t) => {
+    const run = {
+      id: "r", turnId: "t", status: "running", createdAt: START,
+      reasoningMode: "fast", modelCallCount: 0, toolCallCount: 0,
+    };
+    const h = harness({ states: [state()], runs: [run], versioned: true });
+    const tick = startPolling(t, h);
+    await tick();
+    await tick();
+    h.set("states", [state({ phase: "paused" })]);
+    await tick();
+    assert.deepEqual(h.reads, { runs: 1, turns: 1 });
+    h.set("turns", [{ id: "t", trigger: { type: "scheduled", reason: "late" } }]);
+    await tick();
+    h.set("runs", [{ ...run, status: "completed" }]);
+    await tick();
+    await tick();
+    assert.deepEqual(h.reads, { runs: 3, turns: 3 });
+    assert.deepEqual(h.hub.history({ sessionKey: "s1" }).map(({ type }) => type), [
+      "run.started", "session.state", "adapter.health", "run.finished",
+    ]);
+    h.set("states", [state({ phase: "stopped" }), state({ sessionKey: "unbound", coreSessionId: undefined })]);
+    await tick();
+    assert.deepEqual(h.reads, { runs: 3, turns: 3 });
+    h.set("states", [state()]);
+    await tick();
+    assert.deepEqual(h.reads, { runs: 4, turns: 4 }, "re-observe a reactivated session");
+  });
+
   it("projects runs that finish within one poll and sanitizes failures", async () => {
     const harnessed = harness({
       states: [state()],

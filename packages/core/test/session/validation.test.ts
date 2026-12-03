@@ -162,6 +162,38 @@ test("validates message batches and tracks tool call lifecycle", () => {
   );
 });
 
+test("batch validation checks lifetime IDs by membership and leaves state intact on failure", (t) => {
+  const state = {
+    sessionId,
+    seenMessageIds: new Set(["original"]),
+    knownToolCallIds: new Set(["pending", "resolved"]),
+    pendingToolCalls: new Set(["pending"]),
+  };
+  for (const ids of [state.seenMessageIds, state.knownToolCallIds]) {
+    t.mock.method(ids, Symbol.iterator, () => assert.fail("enumerated lifetime IDs"));
+  }
+  const prefix = [
+    toolResultMessage("result", "pending"),
+    assistantToolCall("assistant", "new"),
+    toolResultMessage("new-result", "new"),
+  ];
+  for (const [last, code] of [
+    [userMessage("original"), "duplicate_message"],
+    [userMessage("assistant"), "duplicate_message"],
+    [assistantToolCall("again", "resolved"), "tool_pairing"],
+    [assistantToolCall("again", "new"), "tool_pairing"],
+  ] as const) {
+    expectInvalid(() => validateMessageBatch([...prefix, last], state), code);
+    assert.deepEqual(Array.from(state.seenMessageIds.values()), ["original"]);
+    assert.deepEqual(Array.from(state.knownToolCallIds.values()), ["pending", "resolved"]);
+    assert.deepEqual([...state.pendingToolCalls], ["pending"]);
+  }
+  const retry = validateMessageBatch(prefix, state);
+  assert.deepEqual(retry.messageIds, ["result", "assistant", "new-result"]);
+  assert.deepEqual(retry.addedToolCallIds, ["new"]);
+  assert.deepEqual(retry.resolvedToolCallIds, ["pending", "new"]);
+});
+
 test("rejects invalid message batches", () => {
   const cases: Array<{
     name: string;

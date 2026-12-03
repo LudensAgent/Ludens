@@ -11,6 +11,7 @@ import type {
   TranscriptStore,
 } from "@ludens/core/session/storage.ts";
 import { isActiveRunStatus } from "@ludens/core/session/storage.ts";
+import { createTranscriptRecords } from "@ludens/core/session/transcript-index.ts";
 import {
   clone,
   requireBoundSession,
@@ -20,10 +21,11 @@ import {
   summarizeCheckpoint,
 } from "@ludens/core/session/store-utils.ts";
 import {
+  entriesInRange,
   normalizeSearchLimit,
   normalizeTranscriptRange,
   pendingAfter,
-  snippetFor,
+  searchTranscriptEntries,
 } from "@ludens/core/session/transcript-utils.ts";
 import type {
   ActiveContextSnapshot,
@@ -46,8 +48,10 @@ interface InMemoryState {
   sessions: Map<SessionId, MindSession>;
   turns: Map<TurnId, MindTurn>;
   runs: Map<RunId, MindRun>;
+  historyRevision: number;
+  historyRevisions: Map<SessionId, number>;
   executions: Map<ExternalExecutionId, ExecutionRef>;
-  transcripts: Map<SessionId, TranscriptEntry[]>;
+  transcripts: Map<SessionId, ReturnType<typeof createTranscriptRecords>>;
   activeContexts: Map<SessionId, ActiveContextSnapshot>;
   checkpoints: Map<SessionId, Map<CheckpointId, ContextCheckpoint>>;
 }
@@ -57,6 +61,8 @@ function createState(): InMemoryState {
     sessions: new Map(),
     turns: new Map(),
     runs: new Map(),
+    historyRevision: 0,
+    historyRevisions: new Map(),
     executions: new Map(),
     transcripts: new Map(),
     activeContexts: new Map(),
@@ -68,6 +74,15 @@ function createInMemorySessionStore(
   state: InMemoryState,
   boundSessionId?: SessionId
 ): SessionStore {
+  const writeHistory = <T extends MindTurn | MindRun>(records: Map<string, T>, record: T) => {
+    const previous = records.get(record.id);
+    records.set(record.id, clone(record));
+    const revision = ++state.historyRevision;
+    state.historyRevisions.set(record.sessionId, revision);
+    if (previous && previous.sessionId !== record.sessionId) {
+      state.historyRevisions.set(previous.sessionId, revision);
+    }
+  };
   return {
     async insert(session) {
       if (state.sessions.has(session.id)) {
@@ -107,7 +122,7 @@ function createInMemorySessionStore(
       if (state.turns.has(turn.id)) {
         throw invalidInput(`turn ${turn.id} already exists`);
       }
-      state.turns.set(turn.id, clone(turn));
+      writeHistory(state.turns, turn);
     },
 
     async getTurn(turnId) {
@@ -131,14 +146,14 @@ function createInMemorySessionStore(
       if (!state.turns.has(turn.id)) {
         throw invalidInput(`turn ${turn.id} does not exist`);
       }
-      state.turns.set(turn.id, clone(turn));
+      writeHistory(state.turns, turn);
     },
 
     async insertRun(run) {
       if (state.runs.has(run.id)) {
         throw invalidInput(`run ${run.id} already exists`);
       }
-      state.runs.set(run.id, clone(run));
+      writeHistory(state.runs, run);
     },
 
     async getRun(runId) {
@@ -158,6 +173,10 @@ function createInMemorySessionStore(
       );
     },
 
+    async runHistoryRevision(sessionId) {
+      return String(state.historyRevisions.get(sessionId) ?? 0);
+    },
+
     async findActiveRun(sessionId) {
       const runs = sortRuns(
         [...state.runs.values()]
@@ -171,7 +190,7 @@ function createInMemorySessionStore(
       if (!state.runs.has(run.id)) {
         throw invalidInput(`run ${run.id} does not exist`);
       }
-      state.runs.set(run.id, clone(run));
+      writeHistory(state.runs, run);
     },
 
     async upsertExecution(ref) {
@@ -267,8 +286,8 @@ function deriveTranscriptState(
 }
 
 function createInMemoryTranscriptStore(state: InMemoryState): TranscriptStore {
-  const entriesFor = (sessionId: SessionId): TranscriptEntry[] =>
-    state.transcripts.get(sessionId) ?? [];
+  const recordsFor = (sessionId: SessionId) =>
+    state.transcripts.get(sessionId) ?? createTranscriptRecords();
 
   return {
     async append(sessionId, messages, appendedAt) {
@@ -278,15 +297,15 @@ function createInMemoryTranscriptStore(state: InMemoryState): TranscriptStore {
           "messages must be a non-empty array"
         );
       }
-      const entries = entriesFor(sessionId);
-      const firstSequence = entries.length === 0 ? 1 : entries[entries.length - 1].sequence + 1;
+      const records = recordsFor(sessionId);
+      const firstSequence = records.entries.length + 1;
       const appended: TranscriptEntry[] = messages.map((message, index) => ({
         sequence: firstSequence + index,
         message: clone(message),
         appendedAt,
       }));
-      entries.push(...appended);
-      state.transcripts.set(sessionId, entries);
+      appended.forEach((entry) => records.entries.push(entry));
+      state.transcripts.set(sessionId, records);
       const lastSequence = appended[appended.length - 1].sequence;
       return {
         firstSequence,
@@ -297,32 +316,16 @@ function createInMemoryTranscriptStore(state: InMemoryState): TranscriptStore {
 
     async read(sessionId, range) {
       const normalized = normalizeTranscriptRange(range);
-      const entries = entriesFor(sessionId);
-      const filtered = entries.filter((entry) => {
-        if (
-          normalized.fromSequence !== undefined &&
-          entry.sequence < normalized.fromSequence
-        ) {
-          return false;
-        }
-        if (
-          normalized.toSequence !== undefined &&
-          entry.sequence > normalized.toSequence
-        ) {
-          return false;
-        }
-        return true;
-      });
-      const limited =
-        normalized.limit === undefined
-          ? filtered
-          : filtered.slice(0, normalized.limit);
-      return limited.map(clone);
+      const { entries } = recordsFor(sessionId);
+      return entriesInRange(entries, normalized).map(clone);
     },
 
     async lastSequence(sessionId) {
-      const entries = entriesFor(sessionId);
-      return entries.length === 0 ? 0 : entries[entries.length - 1].sequence;
+      return recordsFor(sessionId).entries.length;
+    },
+
+    async lookup(sessionId) {
+      return { ...recordsFor(sessionId).lookup };
     },
 
     async search(sessionId, query, limit) {
@@ -331,30 +334,11 @@ function createInMemoryTranscriptStore(state: InMemoryState): TranscriptStore {
       if (normalizedQuery.length === 0) {
         return [];
       }
-      return entriesFor(sessionId)
-        .flatMap((entry) => {
-          const content = entry.message.content;
-          if (
-            typeof content !== "string" ||
-            !content.toLowerCase().includes(normalizedQuery.toLowerCase())
-          ) {
-            return [];
-          }
-          return [
-            {
-              sequence: entry.sequence,
-              messageId: entry.message.id,
-              role: entry.message.role,
-              snippet: snippetFor(content, normalizedQuery),
-              createdAt: entry.message.createdAt,
-            },
-          ];
-        })
-        .slice(0, normalizedLimit);
+      return searchTranscriptEntries(recordsFor(sessionId).entries, normalizedQuery, normalizedLimit);
     },
 
     async loadDerivedState(sessionId) {
-      return deriveTranscriptState(sessionId, entriesFor(sessionId), false);
+      return deriveTranscriptState(sessionId, recordsFor(sessionId).entries, false);
     },
   };
 }
@@ -488,6 +472,7 @@ export function createInMemorySessionStorage(): SessionStorage {
       state.sessions.clear();
       state.turns.clear();
       state.runs.clear();
+      state.historyRevisions.clear();
       state.executions.clear();
       state.transcripts.clear();
       state.activeContexts.clear();

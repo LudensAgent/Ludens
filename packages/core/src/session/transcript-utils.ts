@@ -3,7 +3,12 @@ import {
   isPositiveInteger,
 } from "@ludens/core/protocol/guards.ts";
 import { invalidInput } from "@ludens/core/session/errors.ts";
-import type { ToolCallId, TranscriptRange } from "@ludens/core/session/types.ts";
+import type {
+  ToolCallId,
+  TranscriptEntry,
+  TranscriptRange,
+  TranscriptSearchResult,
+} from "@ludens/core/session/types.ts";
 
 export function normalizeTranscriptRange(
   range?: TranscriptRange
@@ -44,8 +49,21 @@ export function normalizeSearchLimit(limit?: number): number {
   return limit;
 }
 
-export function snippetFor(content: string, query: string): string {
-  const index = content.toLowerCase().indexOf(query.toLowerCase());
+export function entriesInRange(entries: readonly TranscriptEntry[], range: TranscriptRange) {
+  // Sequences are contiguous and start at one.
+  const start = Math.max(0, (range.fromSequence ?? 1) - 1);
+  const end = Math.min(
+    range.toSequence ?? entries.length,
+    range.limit === undefined ? entries.length : start + range.limit
+  );
+  return entries.slice(start, end);
+}
+
+export function snippetFor(
+  content: string,
+  query: string,
+  index = content.toLowerCase().indexOf(query.toLowerCase())
+): string {
   if (index === -1) {
     return "";
   }
@@ -59,6 +77,30 @@ export function snippetFor(content: string, query: string): string {
     snippet = `${snippet}…`;
   }
   return snippet;
+}
+
+export function searchTranscriptEntries(
+  entries: readonly TranscriptEntry[],
+  query: string,
+  limit: number
+): TranscriptSearchResult[] {
+  const needle = query.toLowerCase();
+  const matches: TranscriptSearchResult[] = [];
+  for (const { sequence, message } of entries) {
+    const content = message.content;
+    if (typeof content !== "string") continue;
+    const index = content.toLowerCase().indexOf(needle);
+    if (index === -1) continue;
+    matches.push({
+      sequence,
+      messageId: message.id,
+      role: message.role,
+      snippet: snippetFor(content, query, index),
+      createdAt: message.createdAt,
+    });
+    if (matches.length === limit) break;
+  }
+  return matches;
 }
 
 export function pendingAfter(

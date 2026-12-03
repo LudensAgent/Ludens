@@ -5,19 +5,19 @@ import {
   truncateTrailingPartial,
 } from "@ludens/core/session/session-io.ts";
 import type { SessionIo } from "@ludens/core/session/session-io.ts";
+import type { createTranscriptRecords } from "@ludens/core/session/transcript-index.ts";
 import type {
   ExecutionRef,
   MindRun,
   MindTurn,
   SessionId,
-  TranscriptEntry,
 } from "@ludens/core/session/types.ts";
 
-type Records = {
-  turns: MindTurn;
-  runs: MindRun;
-  executions: ExecutionRef;
-  transcript: TranscriptEntry;
+type Collections = {
+  turns: Map<string, MindTurn>;
+  runs: Map<string, MindRun>;
+  executions: Map<string, ExecutionRef>;
+  transcript: ReturnType<typeof createTranscriptRecords>;
 };
 
 type Fingerprint = {
@@ -27,7 +27,8 @@ type Fingerprint = {
 };
 
 type JsonlSnapshot<T> = {
-  entries: readonly T[];
+  collection: T;
+  lineCount: number;
   trailingPartial: boolean;
 };
 
@@ -38,7 +39,7 @@ type CacheSlot<T> = {
   };
 };
 
-type SessionSlots = { [K in keyof Records]: CacheSlot<Records[K]> };
+type SessionSlots = { [K in keyof Collections]: CacheSlot<Collections[K]> };
 
 const MAX_CACHED_SESSIONS = 16;
 
@@ -70,7 +71,7 @@ export function createSessionCache(isOpen: () => boolean) {
   };
 }
 
-async function fingerprint(io: SessionIo, path: string) {
+export async function jsonlFingerprint(io: SessionIo, path: string) {
   const stat = await statOrNull(io, path);
   if (stat === null) return null;
   const { size, mtimeMs, ctimeMs } = stat;
@@ -78,7 +79,7 @@ async function fingerprint(io: SessionIo, path: string) {
   return { size, mtimeMs, ctimeMs };
 }
 
-export function createJsonlCollection<K extends keyof Records>(
+export function createJsonlCollection<K extends keyof Collections, Entry>(
   io: SessionIo,
   cache: SessionCache | undefined,
   options: {
@@ -86,19 +87,20 @@ export function createJsonlCollection<K extends keyof Records>(
     path: (sessionId: SessionId) => string;
     corruptCode: "session_corrupt" | "transcript_corrupt";
     label: string;
-    parse: (value: unknown, sessionId: SessionId, index: number) => Records[K];
-    fold?: (entries: Records[K][]) => Records[K][];
+    create: () => Collections[K];
+    parse: (value: unknown, sessionId: SessionId, index: number) => Entry;
+    add: (collection: Collections[K], entry: Entry) => void;
   }
 ) {
-  type Entry = Records[K];
+  type Collection = Collections[K];
   const read = async (
     sessionId: SessionId,
     path: string,
-    slot: CacheSlot<Entry> | undefined
-  ): Promise<JsonlSnapshot<Entry>> => {
+    slot: CacheSlot<Collection> | undefined
+  ): Promise<JsonlSnapshot<Collection>> => {
     let current;
     if (slot) {
-      current = await fingerprint(io, path).catch((error: unknown) => {
+      current = await jsonlFingerprint(io, path).catch((error: unknown) => {
         delete slot.cached;
         throw error;
       });
@@ -112,13 +114,17 @@ export function createJsonlCollection<K extends keyof Records>(
         return cached.snapshot;
       }
       delete slot.cached;
-      if (current === null) return { entries: [], trailingPartial: false };
+      if (current === null) return { collection: options.create(), lineCount: 0, trailingPartial: false };
     }
 
     const result = await readJsonLines(io, path, options.corruptCode, options.label);
-    const entries = result.entries.map((raw, index) => options.parse(raw, sessionId, index));
+    const collection = options.create();
+    result.entries.forEach((raw, index) =>
+      options.add(collection, options.parse(raw, sessionId, index))
+    );
     const snapshot = {
-      entries: options.fold ? options.fold(entries) : entries,
+      collection,
+      lineCount: result.entries.length,
       trailingPartial: result.trailingPartial,
     };
     if (slot && current) {
@@ -133,7 +139,7 @@ export function createJsonlCollection<K extends keyof Records>(
     },
     async append<Result>(
       sessionId: SessionId,
-      prepare: (entries: readonly Entry[]) => { records: readonly unknown[]; result: Result }
+      prepare: (collection: Collection) => { records: readonly unknown[]; result: Result }
     ) {
       const path = options.path(sessionId);
       const slot = cache?.slots(sessionId)?.[options.kind];
@@ -143,8 +149,8 @@ export function createJsonlCollection<K extends keyof Records>(
       });
       if (repaired && slot) delete slot.cached;
 
-      const { entries } = await read(sessionId, path, slot);
-      const { records, result } = prepare(entries);
+      const { collection, lineCount } = await read(sessionId, path, slot);
+      const { records, result } = prepare(collection);
       const lines = await appendJsonLines(io, path, records).catch((error: unknown) => {
         if (slot) delete slot.cached;
         throw error;
@@ -153,15 +159,16 @@ export function createJsonlCollection<K extends keyof Records>(
         delete slot.cached;
         // The append already succeeded. Cache bookkeeping cannot undo it.
         try {
-          const current = await fingerprint(io, path);
+          const current = await jsonlFingerprint(io, path);
           if (current) {
             const added = lines.map((line, index) =>
-              options.parse(JSON.parse(line) as unknown, sessionId, entries.length + index)
+              options.parse(JSON.parse(line) as unknown, sessionId, lineCount + index)
             );
-            const combined = [...entries, ...added];
+            added.forEach((entry) => options.add(collection, entry));
             slot.cached = {
               snapshot: {
-                entries: options.fold ? options.fold(combined) : combined,
+                collection,
+                lineCount: lineCount + lines.length,
                 trailingPartial: false,
               },
               fingerprint: current,
