@@ -79,7 +79,7 @@ async function voxelSummary(
 
 test("walkable frontiers require observed support and clearance beside an in-window unknown step", async (t) => {
   const bounds = { min: [-2, -1, -2], max: [2, 2, 2] } as const;
-  for (const { label, feet, missing = [], unknown = [], blocked = [], visitedCells, expected } of [
+  for (const { label, feet, missing = [], unknown = [], blocked = [], materials = {}, visitedCells, expected } of [
     {
       label: "potential step down from the horizontal center", feet: [[0, 0, 0]], missing: ["1,-1,0"],
       expected: "E(1 cell, y=0, near (0,0,0))",
@@ -94,10 +94,23 @@ test("walkable frontiers require observed support and clearance beside an in-win
       expected: "E(1 cell, y=0, near (0,0,0)[unvisited])",
     },
     {
-      label: "ranked bearings, elevation span, and visits within two horizontal cells",
+      label: "mixed visited and unvisited cells prefer the nearest unvisited frontier sample",
       feet: [[1, 0, 0], [2, 1, 0], [0, 0, -1]], missing: ["1,1,1", "2,2,1", "0,-1,-2"],
       visitedCells: [[3.25, 0.8, 0.25], [0, 1, -1]],
-      expected: "E(2 cells, y=0..1, near (1,0,0)[visited]); N(1 cell, y=0, near (0,0,-1)[unvisited])",
+      expected: "E(2 cells, y=0..1, near (2,1,0)[1/2 unvisited]); N(1 cell, y=0, near (0,0,-1)[unvisited])",
+    },
+    {
+      label: "unvisited bearings rank ahead of fully visited bearings and include observed floor materials",
+      feet: [[1, 0, 0], [2, 0, 0], [0, 0, -1]], missing: ["1,1,1", "2,1,1", "0,-1,-2"],
+      materials: { "1,-1,0": "basalt", "2,-1,0": "basalt", "0,-1,-1": "masonry_brick" },
+      visitedCells: [[2, 0, 0]],
+      expected: "N(1 cell, y=0, near (0,0,-1)[unvisited, on masonry_brick]); E(2 cells, y=0, near (1,0,0)[visited, on basalt])",
+    },
+    {
+      label: "floor material appears even without a visited trail",
+      feet: [[0, 0, 0]], missing: ["1,0,0"],
+      materials: { "0,-1,0": "masonry_brick" },
+      expected: "E(1 cell, y=0, near (0,0,0)[on masonry_brick])",
     },
     {
       label: "eight bearings capped to six by distance and bearing",
@@ -120,16 +133,20 @@ test("walkable frontiers require observed support and clearance beside an in-win
     missing?: readonly string[];
     unknown?: readonly string[];
     blocked?: readonly string[];
+    materials?: Readonly<Record<string, string>>;
     visitedCells?: ReadonlyArray<readonly number[]>;
     expected?: string;
   }>) {
     await t.test(label, async () => {
+      const floorMaterials: Readonly<Record<string, string | undefined>> = materials;
       const cells = observedVoxelWindow(bounds, feet);
       const elements = [...cells].flatMap(([key, cell]) => {
         if (missing.includes(key)) return [];
-        if (unknown.includes(key)) return [{ ...cell, state: "unknown" as const }];
-        if (blocked.includes(key)) return [{ ...cell, state: "occupied" as const }];
-        return [cell];
+        const material = floorMaterials[key];
+        const withMaterial = material === undefined ? cell : { ...cell, material };
+        if (unknown.includes(key)) return [{ ...withMaterial, state: "unknown" as const }];
+        if (blocked.includes(key)) return [{ ...withMaterial, state: "occupied" as const }];
+        return [withMaterial];
       });
       const lines = await voxelSummary(elements, bounds, visitedCells);
       assert.equal(
@@ -224,7 +241,7 @@ test("local junctions and passages report the trail beyond the center and across
   elements.delete("15,0,0");
   const localSummary = "local room/junction (R<=12m): 41 walkable cells, y=0..4";
   const vertical = "(0,0,0)->(0,7,-7)";
-  for (const { label, trail, arms, tag, branches } of [
+  for (const { label, trail, floorMaterial, arms, tag, branches } of [
     {
       label: "inner trail leaves outer corridors and the upper landing unvisited",
       trail: [
@@ -236,15 +253,35 @@ test("local junctions and passages report the trail beyond the center and across
       branches: "unvisitedBranches=(0,7,-8)[N,+7y], (14,0,0)[E], (-5,0,0)[W], (0,0,5)[S]",
     },
     {
+      label: "inner trail with observed floor materials tags unvisited branches with their support material",
+      trail: [
+        ...feet.filter(([x, , z]) => Math.abs(x) + Math.abs(z) <= 3),
+        [10, 0, 0],
+      ],
+      floorMaterial: "masonry_brick",
+      arms: "N=partial(10/12 unvisited), E=partial(7/12 unvisited), S=partial(10/12 unvisited), W=partial(10/12 unvisited)",
+      tag: "unvisited",
+      branches: "unvisitedBranches=(0,7,-8)[N,+7y, on masonry_brick], (14,0,0)[E, on masonry_brick], (-5,0,0)[W, on masonry_brick], (0,0,5)[S, on masonry_brick]",
+    },
+    {
       label: "fully visited component omits unvisited branch samples",
       trail: feet,
       arms: "N=visited, E=visited, S=visited, W=visited",
       tag: "visited",
       branches: undefined,
     },
-  ]) {
+  ] satisfies ReadonlyArray<{
+    label: string;
+    trail: ReadonlyArray<readonly number[]>;
+    floorMaterial?: string;
+    arms: string;
+    tag: string;
+    branches?: string;
+  }>) {
     await t.test(label, async () => {
-      const lines = await voxelSummary([...elements.values()], bounds, trail);
+      const testElements = [...elements.values()].map(cell =>
+        floorMaterial !== undefined && cell.state === "occupied" ? { ...cell, material: floorMaterial } : cell);
+      const lines = await voxelSummary(testElements, bounds, trail);
       const header = lines.indexOf("walkable passages:");
       assert.ok(header >= 0, lines.join("\n"));
       const passage = lines[header + 1]!;
