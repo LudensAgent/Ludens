@@ -56,14 +56,14 @@ import type {
 } from "@ludens/cognitive-resources/knowledge/ports";
 import { knowledgeHash } from "@ludens/cognitive-resources/knowledge/hash";
 import {
-  INSERT_KNOWLEDGE_FTS_SQL,
   KnowledgeSchemaVersionError,
   SELECT_KNOWLEDGE_FTS_CHUNKS_SQL,
   applyKnowledgeStoreSchema,
-  insertKnowledgeFtsChunks,
+  prepareKnowledgeFtsWriter,
   readKnowledgeFtsChunks,
 } from "@ludens/cognitive-resources/knowledge/sqlite/schema";
 import { DEFAULT_KNOWLEDGE_PROVIDER_ID } from "@ludens/cognitive-resources/knowledge/sqlite/shared";
+import type { SqliteWorkerHooks } from "../../sqlite/worker-protocol.ts";
 import {
   APPLICABILITY_KEYS,
   AUTHORITIES,
@@ -440,13 +440,14 @@ function applicabilityClauses(
   }
 }
 
-function openDatabase(filePath: string): DatabaseSync {
+function openDatabase(filePath: string, configure?: (db: DatabaseSync) => void): DatabaseSync {
   let database: DatabaseSync | undefined;
   try {
     database = new DatabaseSync(filePath);
     database.exec("PRAGMA journal_mode = WAL");
     database.exec("PRAGMA synchronous = NORMAL");
     database.exec("PRAGMA busy_timeout = 5000");
+    configure?.(database);
     applyKnowledgeStoreSchema(database);
     return database;
   } catch (error) {
@@ -463,8 +464,13 @@ function openDatabase(filePath: string): DatabaseSync {
   }
 }
 
-export async function createSqliteKnowledgeBackend(
+export function createSqliteKnowledgeBackend(options: SqliteKnowledgeBackendOptions): Promise<KnowledgeBackend> {
+  return openSqliteKnowledgeBackend(options);
+}
+
+export async function openSqliteKnowledgeBackend(
   options: SqliteKnowledgeBackendOptions,
+  worker?: SqliteWorkerHooks,
 ): Promise<KnowledgeBackend> {
   if (
     typeof options !== "object" ||
@@ -480,7 +486,7 @@ export async function createSqliteKnowledgeBackend(
   }
   const filePath = options.filePath;
   const providerId = options.providerId ?? DEFAULT_KNOWLEDGE_PROVIDER_ID;
-  if (providerId.length === 0) {
+  if (typeof providerId !== "string" || providerId.length === 0) {
     throw new DomainProviderError(
       "invalid_input",
       "providerId: must be a non-empty string",
@@ -498,7 +504,7 @@ export async function createSqliteKnowledgeBackend(
     }
   }
 
-  const database = openDatabase(filePath);
+  const database = openDatabase(filePath, worker?.configure);
   // File-backed databases get a second, read-only connection so public reads
   // observe committed state only. A transaction in progress on the writer
   // cannot leak uncommitted rows to search/read/discover, and a rollback
@@ -610,24 +616,33 @@ export async function createSqliteKnowledgeBackend(
     "SELECT chunk_id FROM knowledge_chunks WHERE document_key = ? AND revision = ?",
   );
   const selectChunkForRemoval = database.prepare(`
-    SELECT c.chunk_hash, r.is_current
+    SELECT c.chunk_hash, r.is_current, m.fts_rowid
     FROM knowledge_chunks c
+    JOIN knowledge_chunk_fts_map m ON m.chunk_id = c.chunk_id AND m.revision = c.revision
     JOIN knowledge_document_revisions r
       ON r.document_key = c.document_key
      AND r.revision = c.revision
     WHERE c.chunk_id = ? AND c.revision = ?
   `);
-  const selectIndexedChunkIds = database.prepare(
-    "SELECT chunk_id FROM knowledge_chunk_fts WHERE revision = ?",
+  const selectIndexedChunkIds = database.prepare(`
+    SELECT chunk_id FROM knowledge_chunk_fts_map m WHERE document_key = ? AND revision = ?
+    AND EXISTS (SELECT 1 FROM knowledge_chunk_fts WHERE rowid = m.fts_rowid)
+  `);
+  const deleteSupersededFts = database.prepare(`
+    DELETE FROM knowledge_chunk_fts WHERE rowid IN (
+      SELECT fts_rowid FROM knowledge_chunk_fts_map WHERE document_key = ? AND revision <> ?
+    )
+  `);
+  const deleteSupersededMap = database.prepare(
+    "DELETE FROM knowledge_chunk_fts_map WHERE document_key = ? AND revision <> ?",
   );
   const selectAdditionalChunk = database.prepare(`
     SELECT 1 FROM knowledge_chunks WHERE document_key = ? AND revision = ?
     LIMIT 1 OFFSET ?
   `);
   const selectFtsChunks = database.prepare(SELECT_KNOWLEDGE_FTS_CHUNKS_SQL);
-  const deleteFtsChunk = database.prepare(
-    "DELETE FROM knowledge_chunk_fts WHERE chunk_id = ? AND revision = ?",
-  );
+  const deleteFtsChunk = database.prepare("DELETE FROM knowledge_chunk_fts WHERE rowid = ?");
+  const deleteFtsMapEntry = database.prepare("DELETE FROM knowledge_chunk_fts_map WHERE fts_rowid = ?");
   const upsertDomainStatement = database.prepare(`
     INSERT INTO knowledge_domains (
       domain_id, title, description, applicability_json,
@@ -685,8 +700,7 @@ export async function createSqliteKnowledgeBackend(
       heading_path_json, order_index, char_count
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  const insertFts = database.prepare(INSERT_KNOWLEDGE_FTS_SQL);
-  const clearFts = database.prepare("DELETE FROM knowledge_chunk_fts");
+  const writeFts = prepareKnowledgeFtsWriter(database);
   const insertResourceId = database.prepare(
     "INSERT INTO knowledge_resource_ids(resource_id, revision, resource_type, document_key) VALUES (?, ?, ?, ?)",
   );
@@ -833,6 +847,7 @@ export async function createSqliteKnowledgeBackend(
             if (isAborted(signal)) {
               throw cancelled();
             }
+            worker?.beforeCommit();
             database.exec("COMMIT");
             return result;
           } catch (error) {
@@ -910,7 +925,7 @@ export async function createSqliteKnowledgeBackend(
       const document = input.document;
       const chunksById = new Map(input.chunks.map((chunk) => [chunk.chunkId, chunk]));
       const indexedIds = new Set(
-        selectIndexedChunkIds.all(document.revision).map((row) => row.chunk_id),
+        selectIndexedChunkIds.all(document.documentKey, document.revision).map((row) => row.chunk_id),
       );
       const chunks = [...chunksById.values()];
       const missing = chunks.filter((chunk) => !indexedIds.has(chunk.chunkId));
@@ -923,7 +938,7 @@ export async function createSqliteKnowledgeBackend(
         const revisionChunks = additionalChunk === undefined
           ? chunks
           : readKnowledgeFtsChunks(selectFtsChunks, document.documentKey, document.revision);
-        insertKnowledgeFtsChunks(insertFts, document.title, missing, revisionChunks);
+        writeFts(document.documentKey, document.title, missing, revisionChunks);
       }
       return Promise.resolve({ indexedChunkCount: missing.length });
     },
@@ -935,10 +950,10 @@ export async function createSqliteKnowledgeBackend(
 
     rebuild(revisions) {
       ensureOpen();
-      clearFts.run();
+      database.exec("DELETE FROM knowledge_chunk_fts; DELETE FROM knowledge_chunk_fts_map");
       let indexedChunkCount = 0;
       for (const revision of revisions) {
-        insertKnowledgeFtsChunks(insertFts, revision.document.title, revision.chunks);
+        writeFts(revision.document.documentKey, revision.document.title, revision.chunks);
         indexedChunkCount += revision.chunks.length;
       }
       return Promise.resolve({ indexedChunkCount });
@@ -966,7 +981,8 @@ export async function createSqliteKnowledgeBackend(
         if (readStoredNumber(row, "is_current") === 1) {
           continue;
         }
-        const result = deleteFtsChunk.run(ref.resourceId, ref.revision);
+        const result = deleteFtsChunk.run(row.fts_rowid);
+        deleteFtsMapEntry.run(row.fts_rowid);
         removedChunkCount += Number(result.changes);
       }
       return Promise.resolve({ removedChunkCount });
@@ -1614,6 +1630,10 @@ export async function createSqliteKnowledgeBackend(
     const oldChunkIds = new Set<string>();
     if (previous !== undefined) {
       const oldRevision = readStoredString(previous, "revision");
+      if (oldRevision !== revision) {
+        deleteSupersededFts.run(documentKey, revision);
+        deleteSupersededMap.run(documentKey, revision);
+      }
       for (const row of selectSectionIds.all(
         documentKey,
         oldRevision,
@@ -1829,7 +1849,8 @@ export async function createSqliteKnowledgeBackend(
          AND r.is_current = 1
         JOIN knowledge_documents d ON d.document_key = c.document_key
         JOIN knowledge_chunk_contents cc ON cc.chunk_hash = c.chunk_hash
-        ${activeMatch === undefined ? "" : "JOIN knowledge_chunk_fts f ON f.chunk_id = c.chunk_id AND f.revision = c.revision"}
+        ${activeMatch === undefined ? "" : `JOIN knowledge_chunk_fts_map m ON m.chunk_id = c.chunk_id AND m.revision = c.revision
+          JOIN knowledge_chunk_fts f ON f.rowid = m.fts_rowid`}
         WHERE ${clauses.length === 0 ? "1 = 1" : clauses.join(" AND ")}
         ORDER BY ${rankOrder}c.document_key, c.revision, c.section_id, c.order_index, c.chunk_id
         LIMIT ?${activeMatch === undefined ? "" : " OFFSET ?"}

@@ -18,13 +18,13 @@ import type {
   KnowledgeIngestionProvider,
   KnowledgeProvider,
 } from "@ludens/cognitive-resources/knowledge";
-import { createSqliteKnowledgeProvider } from "@ludens/cognitive-resources/knowledge-sqlite";
+import { createWorkerSqliteKnowledgeProvider } from "@ludens/cognitive-resources/knowledge-sqlite";
 import type { MemoryProvider } from "@ludens/cognitive-resources/memory";
 import {
   createHindsightMemoryProvider,
   type HindsightRecallBudget,
 } from "@ludens/cognitive-resources/memory-hindsight";
-import { createSqliteMemoryProvider } from "@ludens/cognitive-resources/memory-sqlite";
+import { createWorkerSqliteMemoryProvider } from "@ludens/cognitive-resources/memory-sqlite";
 import type {
   WorldFreshnessPolicy,
   WorldModelProvider,
@@ -470,7 +470,7 @@ export async function createDeploymentStores(
     const injectedKnowledge = config.knowledgeProvider;
     const knowledge: KnowledgeStore =
       injectedKnowledge === undefined
-        ? await createSqliteKnowledgeProvider({
+        ? await createWorkerSqliteKnowledgeProvider({
             filePath: join(deploymentDir, "knowledge.sqlite"),
           })
         : await injectedKnowledge();
@@ -607,7 +607,7 @@ export async function createDeploymentStores(
             });
             return { provider, owned: true } as const;
           }
-          const provider = await createSqliteMemoryProvider({
+          const provider = await createWorkerSqliteMemoryProvider({
             filePath,
             clock,
           });

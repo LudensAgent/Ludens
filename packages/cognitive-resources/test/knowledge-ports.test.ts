@@ -351,7 +351,7 @@ test("removing a shared chunk does not remove another document's search entry", 
           ref: { ...alpha.ref, contentHash: `sha256:${"0".repeat(64)}` },
           expected: 0,
         },
-        { name: "historical reference", ref: alpha.ref, expected: 1 },
+        { name: "already pruned historical reference", ref: alpha.ref, expected: 0 },
         { name: "repeated removal", ref: alpha.ref, expected: 0 },
       ]) {
         const result = await provider.removeSearchIndexRefs([ref as KnowledgeExactRef], CONTEXT);
@@ -747,7 +747,7 @@ test("schema version 1 migrates revision metadata before serving reads", async (
       )
       .get() as Record<string, unknown>;
     database.close();
-    assert.equal(migratedVersion, "3");
+    assert.equal(migratedVersion, "4");
     assert.equal(revision.title, "Legacy Title");
     assert.equal(revision.source_provider_id, "legacy");
     assert.equal(revision.canonical_url, "https://example.invalid/legacy");
@@ -1650,10 +1650,20 @@ test("provider queues index removal behind a concurrent rollback", async () => {
       },
       CONTEXT,
     );
-    const oldChunk = commitInputFor(CONTENT).chunks.find((chunk) =>
+    const previous = commitInputFor(CONTENT);
+    const oldChunk = previous.chunks.find((chunk) =>
       chunk.content.includes("Torch text."),
     );
     assert.ok(oldChunk, "expected the old-only chunk");
+    // Stage a historical index entry through the maintenance port so the
+    // concurrent rollback test exercises a removal that actually changes FTS.
+    await backend.documentStore.transaction((tx) => backend.searchIndex.index({
+      providerId: backend.providerId, document: previous.document, chunks: [oldChunk],
+    }, tx));
+    assert.equal((await provider.removeSearchIndexRefs(
+      [{ ...oldChunk.ref, contentHash: "wrong" }], CONTEXT,
+    )).removedChunks, 0);
+    removeCalls = 0;
 
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -1691,6 +1701,15 @@ test("provider queues index removal behind a concurrent rollback", async () => {
       backend.searchIndex.remove([oldChunk.ref as KnowledgeExactRef], tx),
     );
     assert.equal(again.removedChunkCount, 0);
+
+    await backend.documentStore.transaction((tx) => backend.searchIndex.index({
+      providerId: backend.providerId, document: previous.document, chunks: [oldChunk],
+    }, tx));
+    await provider.update({
+      domain: DOMAIN, source: SOURCE, content: "# Third revision\n\nNew text.",
+    }, CONTEXT);
+    assert.equal((await provider.removeSearchIndexRefs([oldChunk.ref], CONTEXT)).removedChunks, 0,
+      "a new revision prunes historical entries reindexed through the maintenance port");
   } finally {
     await provider.close?.();
     await backend.close();

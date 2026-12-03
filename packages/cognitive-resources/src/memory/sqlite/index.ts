@@ -13,6 +13,7 @@ export {
   createSqliteMemoryProvider,
 } from "@ludens/cognitive-resources/memory/sqlite/provider";
 export { createSqliteMemoryBackend } from "@ludens/cognitive-resources/memory/sqlite/backend";
+export { createWorkerSqliteMemoryProvider, type WorkerSqliteMemoryProviderOptions } from "@ludens/cognitive-resources/memory/sqlite/worker-provider";
 export type {
   MemoryProviderCompositionOptions,
   SqliteMemoryProviderOptions,

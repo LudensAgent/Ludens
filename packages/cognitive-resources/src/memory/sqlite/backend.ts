@@ -53,7 +53,8 @@ import type {
   MemoryRetriever,
   MemoryStore,
 } from "@ludens/cognitive-resources/memory/ports";
-import { applyMemoryStoreSchema } from "@ludens/cognitive-resources/memory/sqlite/schema";
+import { applyMemoryStoreSchema, transaction } from "@ludens/cognitive-resources/memory/sqlite/schema";
+import type { SqliteWorkerHooks } from "../../sqlite/worker-protocol.ts";
 import {
   DEFAULT_LIMIT,
   RESOURCE_TYPE,
@@ -495,22 +496,6 @@ function toSummary(record: MemoryRecord, now: number): MemoryRecordSummary {
   };
 }
 
-function transaction<T>(database: DatabaseSync, operation: () => T): T {
-  database.exec("BEGIN IMMEDIATE");
-  try {
-    const value = operation();
-    database.exec("COMMIT");
-    return value;
-  } catch (error) {
-    try {
-      database.exec("ROLLBACK");
-    } catch {
-      // The original failure is the useful one.
-    }
-    throw error;
-  }
-}
-
 function isUniqueConstraint(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -518,13 +503,14 @@ function isUniqueConstraint(error: unknown): boolean {
   );
 }
 
-function openDatabase(filePath: string): DatabaseSync {
+function openDatabase(filePath: string, configure?: (db: DatabaseSync) => void): DatabaseSync {
   let database: DatabaseSync | undefined;
   try {
     database = new DatabaseSync(filePath);
     database.exec("PRAGMA journal_mode = WAL");
     database.exec("PRAGMA synchronous = NORMAL");
     database.exec("PRAGMA busy_timeout = 5000");
+    configure?.(database);
     applyMemoryStoreSchema(database);
     return database;
   } catch (error) {
@@ -546,8 +532,13 @@ function openDatabase(filePath: string): DatabaseSync {
   }
 }
 
-export async function createSqliteMemoryBackend(
+export function createSqliteMemoryBackend(options: SqliteMemoryBackendOptions): Promise<MemoryBackend> {
+  return openSqliteMemoryBackend(options);
+}
+
+export async function openSqliteMemoryBackend(
   options: SqliteMemoryBackendOptions,
+  worker?: SqliteWorkerHooks,
 ): Promise<MemoryBackend> {
   if (
     typeof options !== "object" ||
@@ -579,7 +570,7 @@ export async function createSqliteMemoryBackend(
     }
   }
 
-  const database = openDatabase(filePath);
+  const database = openDatabase(filePath, worker?.configure);
   let closed = false;
   const ensureOpen = (): void => {
     if (closed) {
@@ -600,14 +591,14 @@ export async function createSqliteMemoryBackend(
       content_media_type, provenance_json, evidence_json, occurred_at,
       recorded_at, applicability_json, related_entity_ids_json,
       related_goal_ids_json, confidence_json, freshness_json, supersedes_json,
-      derived_from_json, payload_hash, idempotency_key
+      supersedes_resource_id, derived_from_json, payload_hash, idempotency_key
     ) VALUES (
       ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?,
       ?, ?, ?,
       ?, ?, ?,
-      ?, ?, ?, ?
+      ?, ?, ?, ?, ?
     )
   `);
   const healthCheck = database.prepare("SELECT 1 AS ok");
@@ -710,6 +701,7 @@ export async function createSqliteMemoryBackend(
             input.supersedes === undefined
               ? null
               : JSON.stringify(input.supersedes),
+            input.supersedes?.resourceId ?? null,
             JSON.stringify(input.derivedFrom ?? []),
             payloadHash,
             idempotencyKey ?? null,
@@ -733,7 +725,7 @@ export async function createSqliteMemoryBackend(
       };
 
       try {
-        return Promise.resolve(transaction(database, write));
+        return Promise.resolve(transaction(database, write, worker?.beforeCommit));
       } catch (error) {
         if (error instanceof DomainProviderError) {
           return Promise.reject(error);
@@ -804,10 +796,6 @@ export async function createSqliteMemoryBackend(
       ensureOpen();
       const targetScopeKey = scopeKey(scope);
       const retiredAt = clock();
-      const insertRetirement = database.prepare(
-        `INSERT OR IGNORE INTO memory_retirements (resource_id, scope_key, retired_at, reason)
-         VALUES (?, ?, ?, ?)`,
-      );
       if ("ref" in input) {
         const lookup = selectById.get(input.ref.resourceId) as
           | Record<string, unknown>
@@ -833,12 +821,15 @@ export async function createSqliteMemoryBackend(
             "reference anchors do not match the stored record",
           );
         }
-        const changes = insertRetirement.run(
+        const changes = transaction(database, () => database.prepare(`
+          INSERT OR IGNORE INTO memory_retirements (resource_id, scope_key, retired_at, reason)
+          VALUES (?, ?, ?, ?)
+        `).run(
           record.ref.resourceId,
           targetScopeKey,
           retiredAt,
           input.reason ?? null,
-        ).changes;
+        ).changes, worker?.beforeCommit);
         return Promise.resolve({
           retiredCount: Number(changes),
           retiredResourceIds: Number(changes) > 0 ? [record.ref.resourceId] : [],
@@ -858,21 +849,12 @@ export async function createSqliteMemoryBackend(
           "json_extract(freshness_json, '$.status') IN ('current', 'recent') AND json_extract(freshness_json, '$.validUntil') IS NOT NULL",
         );
       }
-      const rows = database
-        .prepare(`SELECT resource_id FROM memory_records WHERE ${clauses.join(" AND ")}`)
-        .all(targetScopeKey, input.relatedGoalId) as Array<{ resource_id: string }>;
-      const retiredIds: string[] = [];
-      for (const row of rows) {
-        const changes = insertRetirement.run(
-          row.resource_id,
-          targetScopeKey,
-          retiredAt,
-          input.reason ?? null,
-        ).changes;
-        if (Number(changes) > 0) {
-          retiredIds.push(row.resource_id);
-        }
-      }
+      const retiredIds = transaction(database, () => database.prepare(`
+        INSERT OR IGNORE INTO memory_retirements (resource_id, scope_key, retired_at, reason)
+        SELECT resource_id, scope_key, ?, ? FROM memory_records WHERE ${clauses.join(" AND ")}
+        RETURNING resource_id
+      `).all(retiredAt, input.reason ?? null, targetScopeKey, input.relatedGoalId)
+        .map((row) => row.resource_id as string), worker?.beforeCommit);
       return Promise.resolve({
         retiredCount: retiredIds.length,
         retiredResourceIds: retiredIds,
@@ -899,8 +881,7 @@ export async function createSqliteMemoryBackend(
           `NOT EXISTS (
             SELECT 1 FROM memory_records AS newer
             WHERE newer.scope_key = memory_records.scope_key
-              AND newer.supersedes_json IS NOT NULL
-              AND json_extract(newer.supersedes_json, '$.resourceId') = memory_records.resource_id
+              AND newer.supersedes_resource_id = memory_records.resource_id
           )`,
         );
         clauses.push(

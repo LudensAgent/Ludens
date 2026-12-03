@@ -10,6 +10,7 @@ import {
 } from "@ludens/cognitive-resources/contracts";
 import {
   createSqliteMemoryProvider,
+  createWorkerSqliteMemoryProvider,
 } from "@ludens/cognitive-resources/memory-sqlite";
 import type {
   MemoryCallContext,
@@ -80,9 +81,82 @@ function expectCode(
   };
 }
 
+test("v1 supersessions survive migration and default retrieval probes the scoped index", async (t) => {
+  await withStore(async (filePath) => {
+    const original = await createSqliteMemoryProvider({ filePath });
+    const old = await original.store({ ...BASE_INPUT, idempotencyKey: "original" }, CONTEXT);
+    const newer = await original.store({ ...BASE_INPUT, content: "Replacement", supersedes: old.ref }, CONTEXT);
+    await original.close?.();
+
+    const db = new DatabaseSync(filePath);
+    try {
+      // Recreate the v1 on-disk layout with valid, anchored records.
+      db.exec("DROP INDEX IF EXISTS memory_records_scope_supersedes");
+      db.exec("DROP INDEX IF EXISTS memory_retirements_scope_resource");
+      if (db.prepare("PRAGMA table_info(memory_records)").all().some((row) => row.name === "supersedes_resource_id")) {
+        db.exec("ALTER TABLE memory_records DROP COLUMN supersedes_resource_id");
+      }
+      db.exec("UPDATE memory_meta SET value = '1' WHERE key = 'schema_version'");
+      db.exec(`CREATE TRIGGER interrupt_migration BEFORE UPDATE ON memory_meta
+        BEGIN SELECT RAISE(ABORT, 'interrupted migration'); END`);
+      await assert.rejects(createSqliteMemoryProvider({ filePath }).then((opened) => opened.close?.()), expectCode("storage_error"));
+      assert.equal(db.prepare("SELECT value FROM memory_meta WHERE key = 'schema_version'").get()?.value, "1");
+      assert.ok(!db.prepare("PRAGMA table_info(memory_records)").all().some((row) => row.name === "supersedes_resource_id"));
+      db.exec("DROP TRIGGER interrupt_migration");
+      const provider = await createSqliteMemoryProvider({ filePath });
+      try {
+        const prepare = t.mock.method(DatabaseSync.prototype, "prepare");
+        const active = await provider.retrieve({ query: "", scope: SCOPE }, CONTEXT);
+        prepare.mock.restore();
+        const sql = prepare.mock.calls.map((call) => call.arguments[0]).find((sql) => sql.includes("NOT EXISTS"));
+        assert.ok(sql, "captured the default retrieve statement");
+        const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((row) => row.detail).join("\n");
+        assert.match(plan, /SEARCH newer USING (?:COVERING )?INDEX memory_records_scope_supersedes \(scope_key=\? AND supersedes_resource_id=\?\)/);
+        assert.deepEqual(active.items.map((item) => item.ref), [newer.ref]);
+        assert.equal(db.prepare("SELECT value FROM memory_meta WHERE key = 'schema_version'").get()?.value, "2");
+        assert.deepEqual((await provider.read({ ref: old.ref }, CONTEXT))?.ref, old.ref);
+        assert.deepEqual((await provider.store({ ...BASE_INPUT, idempotencyKey: "original" }, CONTEXT)).ref, old.ref);
+        const latest = await provider.store({ ...BASE_INPUT, content: "Latest", supersedes: newer.ref }, CONTEXT);
+        assert.deepEqual((await provider.retrieve({ query: "", scope: SCOPE }, CONTEXT)).items.map((item) => item.ref), [latest.ref]);
+      } finally {
+        await provider.close?.();
+      }
+    } finally {
+      db.close();
+    }
+  });
+});
+
 async function closeProvider(provider: MemoryProvider): Promise<void> {
   await provider.close?.();
 }
+
+test("goal retirement rolls back the entire batch and can be retried", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    const db = new DatabaseSync(filePath);
+    try {
+      const first = await provider.store(BASE_INPUT, CONTEXT);
+      const second = await provider.store({ ...BASE_INPUT, content: "Second note" }, CONTEXT);
+      db.exec(`
+        CREATE TRIGGER reject_second BEFORE INSERT ON memory_retirements
+        WHEN EXISTS (SELECT 1 FROM memory_retirements)
+        BEGIN SELECT RAISE(ABORT, 'retirement interrupted'); END
+      `);
+      const target = { relatedGoalId: "goal-1", reason: "Goal completed" };
+      await assert.rejects(provider.retire!(target, CONTEXT), /retirement interrupted/);
+      assert.equal((await provider.retrieve({ query: "", scope: SCOPE }, CONTEXT)).items.length, 2);
+      db.exec("DROP TRIGGER reject_second");
+      const result = await provider.retire!(target, CONTEXT);
+      assert.equal(result.retiredCount, 2);
+      assert.deepEqual(new Set(result.retiredResourceIds), new Set([first.ref.resourceId, second.ref.resourceId]));
+      assert.deepEqual(await provider.retire!(target, CONTEXT), { retiredCount: 0, retiredResourceIds: [] });
+    } finally {
+      db.close();
+      await provider.close?.();
+    }
+  });
+});
 
 test("records and exact reads survive a process restart", async () => {
   await withStore(async (filePath) => {
@@ -116,6 +190,94 @@ test("records and exact reads survive a process restart", async () => {
       await closeProvider(second);
     }
   });
+});
+
+test("Memory worker shares direct records, clock, errors, request order and close semantics", async () => {
+  await withStore(async (filePath) => {
+    let now = 1234;
+    const options = { filePath, providerId: "memory:worker-test", clock: () => now };
+    const provider = await createWorkerSqliteMemoryProvider(options);
+    const direct = await createSqliteMemoryProvider(options);
+    try {
+      assert.deepEqual(provider.identity, direct.identity);
+      assert.deepEqual(await provider.health(), { status: "healthy" });
+      const input = { ...BASE_INPUT, recordedAt: undefined, idempotencyKey: "shared" };
+      const write = provider.store(input, CONTEXT);
+      const query = { query: "", scope: SCOPE };
+      const retrieved = provider.retrieve(query, CONTEXT);
+      const saved = await write;
+      assert.equal(saved.recordedAt, 1234);
+      assert.deepEqual((await retrieved).items.map((item) => item.ref), [saved.ref]);
+      assert.deepEqual(await provider.read({ ref: saved.ref }, CONTEXT), await direct.read({ ref: saved.ref }, CONTEXT));
+      now = 4567;
+      assert.deepEqual(await provider.store(input, CONTEXT), await direct.store(input, CONTEXT));
+      await assert.rejects(provider.read({ ref: saved.ref }, { scope: OTHER_SCOPE }), expectCode("permission_denied"));
+      await assert.rejects(provider.store({ ...input, content: "" }, CONTEXT), (error) =>
+        error instanceof DomainProviderError && error.code === "invalid_input" && !error.retryable && error.details?.field === "content");
+      await assert.rejects(provider.store(input, { ...CONTEXT, signal: AbortSignal.abort() }), expectCode("cancelled"));
+
+      const retirement = provider.retire({ relatedGoalId: "goal-1" }, CONTEXT);
+      const afterRetire = provider.retrieve(query, CONTEXT);
+      const close = provider.close();
+      assert.equal(provider.close(), close);
+      assert.deepEqual(await retirement, { retiredCount: 1, retiredResourceIds: [saved.ref.resourceId] });
+      assert.deepEqual(await afterRetire, await direct.retrieve(query, CONTEXT));
+      await close;
+      assert.deepEqual(await provider.health(), { status: "unavailable", reason: "provider is closed" });
+      await assert.rejects(provider.retrieve(query, CONTEXT), expectCode("provider_unavailable"));
+    } finally {
+      await provider.close();
+      await direct.close?.();
+    }
+  });
+});
+
+test("aborting a Memory worker write waiting on SQLite leaves no durable record", async () => {
+  await withStore(async (filePath) => {
+    let entered!: () => void;
+    const clockRead = new Promise<void>((resolve) => { entered = resolve; });
+    const worker = await createWorkerSqliteMemoryProvider({ filePath, clock: () => { entered(); return 1234; } });
+    const locker = new DatabaseSync(filePath);
+    try {
+      locker.exec("BEGIN IMMEDIATE");
+      const controller = new AbortController();
+      const result = worker.store({ ...BASE_INPUT, recordedAt: undefined }, { ...CONTEXT, signal: controller.signal });
+      await clockRead;
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      controller.abort();
+      locker.exec("ROLLBACK");
+      await assert.rejects(result, expectCode("cancelled"));
+      assert.deepEqual((await worker.retrieve({ query: "", scope: SCOPE }, CONTEXT)).items, []);
+    } finally {
+      locker.close();
+      await worker.close();
+    }
+  });
+});
+
+test("worker preserves caller clock errors and remains usable after a rejected request", async () => {
+  let failure: unknown;
+  const worker = await createWorkerSqliteMemoryProvider({ filePath: ":memory:", clock: () => {
+    if (failure !== undefined) throw failure;
+    return 10;
+  } });
+  const query = { query: "", scope: SCOPE };
+  try {
+    failure = new DomainProviderError("timeout", "clock unavailable", {
+      retryable: true, details: { source: "clock" }, cause: new TypeError("upstream"),
+    });
+    await assert.rejects(worker.retrieve(query, CONTEXT), (error) => error instanceof DomainProviderError &&
+      error.code === "timeout" && error.retryable && error.details?.source === "clock" && error.cause instanceof TypeError);
+    failure = new DOMException("expired", "TimeoutError");
+    await assert.rejects(worker.retrieve(query, CONTEXT), { name: "TimeoutError", message: "expired" });
+    failure = "clock stopped";
+    await assert.rejects(worker.retrieve(query, CONTEXT), (error) => error === "clock stopped");
+    failure = undefined;
+    await assert.rejects(worker.store({ ...BASE_INPUT, content: (() => "") as never }, CONTEXT), expectCode("invalid_input"));
+    assert.deepEqual((await worker.retrieve(query, CONTEXT)).items, []);
+  } finally {
+    await worker.close();
+  }
 });
 
 test("idempotency keys persist across restart and reject different payloads", async () => {

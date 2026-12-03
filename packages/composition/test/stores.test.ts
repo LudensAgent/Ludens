@@ -4,6 +4,7 @@ import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
 import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts";
@@ -207,6 +208,35 @@ describe("createDeploymentStores", () => {
         /closed/
       );
       assert.throws(() => stores.openWorldProvider("world-2"), /closed/);
+    });
+  });
+
+  it("opens and operates the default Memory and Knowledge databases off the main thread", async (t) => {
+    await withTempDir(async (dir) => {
+      const prepare = t.mock.method(DatabaseSync.prototype, "prepare");
+      const stores = await createDeploymentStores({ dataDir: dir });
+      try {
+        const memory = await stores.getMemoryProvider({ kind: "shared", profileId: "worker" });
+        const scope = { type: "agent", agentId: "worker" } as const;
+        const context = { scope };
+        const saved = await memory.store({
+          kind: "experience", claim: "fact", category: "test", content: "Recorded", scope,
+          provenance: { kind: "agent_experience", recordedAt: 1 }, evidenceRefs: [], occurredAt: 1,
+        }, context);
+        assert.deepEqual((await memory.retrieve({ query: "Recorded", scope }, context)).items[0]?.ref, saved.ref);
+        const doc = await stores.knowledge.ingest({
+          domain: { domainId: "test", authority: "unknown" },
+          source: { canonicalId: "doc", authority: "unknown", fetchedAt: 1 }, content: "Recorded",
+        }, context);
+        assert.equal((await stores.knowledge.search({ query: "Recorded" }, context)).items[0]?.ref.revision, doc.document.revision);
+        assert.deepEqual(prepare.mock.calls.map((call) => call.arguments[0])
+          .filter((sql) => /\b(?:memory_records|knowledge_chunk_fts|knowledge_meta|memory_meta)\b/.test(sql)), []);
+        await stores.close();
+        assert.equal((await memory.health()).status, "unavailable");
+        assert.equal((await stores.knowledge.health()).status, "unavailable");
+      } finally {
+        await stores.close();
+      }
     });
   });
 

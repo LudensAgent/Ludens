@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   DomainProviderError,
@@ -15,6 +16,7 @@ import {
   knowledgeDocumentRevision,
   knowledgeSectionId,
   knowledgeSectionRef,
+  KnowledgeParseError,
   parseMarkdownDocument,
 } from "@ludens/cognitive-resources/knowledge";
 import type {
@@ -27,6 +29,7 @@ import {
 } from "@ludens/cognitive-resources/knowledge-local-source";
 import {
   createSqliteKnowledgeProvider,
+  createWorkerSqliteKnowledgeProvider,
 } from "@ludens/cognitive-resources/knowledge-sqlite";
 import type {
   SqliteKnowledgeProvider,
@@ -90,6 +93,119 @@ function ingestionInput(
     ...overrides,
   };
 }
+
+test("Knowledge worker preserves reads, ingestion, maintenance, errors and ordered shutdown", async () => {
+  await withProvider(async (direct, filePath) => {
+    const worker = await createWorkerSqliteKnowledgeProvider({ filePath });
+    try {
+      assert.deepEqual(worker.identity, direct.identity);
+      assert.deepEqual(await worker.health(), { status: "healthy" });
+      const first = worker.ingest(ingestionInput(CONTENT), CONTEXT);
+      const search = worker.search({ query: "Furnaces" }, CONTEXT);
+      const created = await first;
+      assert.equal(created.status, "created");
+      assert.deepEqual(await search, await direct.search({ query: "Furnaces" }, CONTEXT));
+      assert.deepEqual(await worker.ingest(ingestionInput(CONTENT), CONTEXT), await direct.ingest(ingestionInput(CONTENT), CONTEXT));
+      const second = await worker.update(ingestionInput(UPDATED), CONTEXT);
+      assert.equal(second.status, "updated");
+      assert.deepEqual(await worker.discover({}, CONTEXT), await direct.discover({}, CONTEXT));
+      assert.deepEqual(await worker.read({ ref: created.document.ref }, CONTEXT), await direct.read({ ref: created.document.ref }, CONTEXT));
+      assert.deepEqual(await worker.readSourceSnapshot(SOURCE.canonicalId, created.document.contentHash, CONTEXT),
+        await direct.readSourceSnapshot(SOURCE.canonicalId, created.document.contentHash, CONTEXT));
+      assert.equal((await worker.removeSearchIndexRefs([created.document.ref], CONTEXT)).removedChunks, 0);
+      await assert.rejects(worker.search({ query: "" }, { scope: {} } as never), (error) =>
+        error instanceof DomainProviderError && error.code === "invalid_input" && error.details?.field === "context.scope");
+      await assert.rejects(worker.read({ ref: { ...created.document.ref, providerId: "another" } }, CONTEXT), expectCode("permission_denied"));
+      await assert.rejects(worker.rebuildSearchIndex({ ...CONTEXT, signal: AbortSignal.abort() }), expectCode("cancelled"));
+      const rebuild = worker.rebuildSearchIndex(CONTEXT);
+      const close = worker.close();
+      assert.equal(worker.close(), close);
+      assert.equal((await rebuild).indexedChunks, second.chunkCount);
+      await close;
+      assert.deepEqual(await worker.health(), { status: "unavailable", reason: "provider is closed" });
+      await assert.rejects(worker.discover({}, CONTEXT), expectCode("provider_unavailable"));
+    } finally {
+      await worker.close();
+    }
+  });
+});
+
+test("Knowledge worker honors injected parsers and rolls back a cancelled, lock-blocked ingest", async () => {
+  await withProvider(async (direct, filePath) => {
+    let parsed!: () => void;
+    const started = new Promise<void>((resolve) => { parsed = resolve; });
+    const worker = await createWorkerSqliteKnowledgeProvider({
+      filePath,
+      parser: {
+        supports: (type) => type === "text/plain",
+        async parse({ content }) {
+          await Promise.resolve();
+          if (content === "invalid") throw new KnowledgeParseError("bad custom document");
+          if (content === "unavailable") throw new DomainProviderError("timeout", "parser unavailable", {
+            retryable: true, details: { source: "custom parser" }, cause: new TypeError("upstream error"),
+          });
+          parsed();
+          return parseMarkdownDocument(content);
+        },
+      },
+    });
+    const locker = new DatabaseSync(filePath);
+    try {
+      await assert.rejects(worker.ingest(ingestionInput(CONTENT), CONTEXT), expectCode("invalid_input"));
+      const input = ingestionInput(CONTENT, { contentMediaType: "text/plain" });
+      await assert.rejects(worker.ingest({ ...input, content: "invalid" }, CONTEXT), {
+        name: "DomainProviderError", code: "invalid_input", message: "content: bad custom document", details: { field: "content" },
+      });
+      await assert.rejects(worker.ingest({ ...input, content: "unavailable" }, CONTEXT), (error) =>
+        error instanceof DomainProviderError && error.code === "timeout" && error.retryable &&
+        error.details?.source === "custom parser" && error.cause instanceof TypeError);
+      locker.exec("BEGIN IMMEDIATE");
+      const controller = new AbortController();
+      const result = worker.ingest(input, { ...CONTEXT, signal: controller.signal });
+      await started;
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      controller.abort();
+      locker.exec("ROLLBACK");
+      await assert.rejects(result, expectCode("cancelled"));
+      assert.deepEqual((await direct.discover({}, CONTEXT)).items, []);
+      assert.equal((await worker.ingest(input, CONTEXT)).status, "created");
+    } finally {
+      locker.close();
+      await worker.close();
+    }
+  });
+});
+
+test("an injected parser can read its own Knowledge provider before submitting the parsed document", async () => {
+  let readSource!: () => Promise<void>;
+  let reading!: () => void;
+  const readStarted = new Promise<void>((resolve) => { reading = resolve; });
+  const worker = await createWorkerSqliteKnowledgeProvider({
+    filePath: ":memory:",
+    parser: {
+      supports: () => true,
+      async parse({ content }) {
+        await readSource();
+        return parseMarkdownDocument(content);
+      },
+    },
+  });
+  readSource = async () => {
+    const read = worker.discover({}, CONTEXT);
+    reading();
+    const observed = await Promise.race([read, delay(1000, undefined, { ref: false })]);
+    assert.deepEqual(observed?.items, [], "parser can observe previously committed documents");
+  };
+  try {
+    const ingest = worker.ingest(ingestionInput(CONTENT), CONTEXT);
+    await readStarted;
+    const closing = worker.close();
+    assert.equal((await ingest).status, "created");
+    await closing;
+  } finally {
+    await worker.close();
+  }
+});
 
 function expectCode(
   code: ConstructorParameters<typeof DomainProviderError>[0],
@@ -1333,6 +1449,36 @@ test("content, FTS and exact reads survive a process restart", async () => {
   }
 });
 
+test("revision replacement prunes only obsolete FTS rows and uses indexed lookups", async (t) => {
+  const prepare = t.mock.method(DatabaseSync.prototype, "prepare");
+  await withProvider(async (provider, filePath) => {
+    const old = await provider.ingest(ingestionInput(CONTENT), CONTEXT);
+    const other = await provider.ingest(ingestionInput(CONTENT, {
+      source: { ...SOURCE, canonicalId: "repo:other.md" },
+    }), CONTEXT);
+    const current = await provider.update(ingestionInput(UPDATED), CONTEXT);
+    const statements = prepare.mock.calls.map((call) => call.arguments[0]);
+    prepare.mock.restore();
+    const db = new DatabaseSync(filePath, { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT count(*) AS n FROM knowledge_chunk_fts").get()?.n,
+        other.chunkCount + current.chunkCount);
+      assert.equal((await provider.read({ ref: old.document.ref }, CONTEXT))?.content, CONTENT);
+      const lookup = statements.find((sql) => sql.includes("SELECT") && sql.includes("FROM knowledge_chunk_fts_map") && sql.includes("EXISTS"));
+      const deletes = statements.filter((sql) => /DELETE FROM knowledge_chunk_fts\s+WHERE/.test(sql));
+      assert.ok(lookup, "captured revision index lookup");
+      assert.equal(deletes.length, 2, "captured revision and exact-ref FTS deletes");
+      for (const sql of [lookup, ...deletes]) {
+        const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((row) => row.detail).join("\n");
+        assert.match(plan, /VIRTUAL TABLE INDEX [\d]+:=/, plan);
+        if (sql.includes("knowledge_chunk_fts_map")) assert.match(plan, /SEARCH .+ USING (?:COVERING )?INDEX/, plan);
+      }
+    } finally {
+      db.close();
+    }
+  });
+});
+
 test("search index removal is safe and rebuild restores it", async () => {
   await withProvider(async (provider, filePath) => {
     const created = await provider.ingest(ingestionInput(CONTENT), CONTEXT);
@@ -1399,7 +1545,7 @@ test("search index removal is safe and rebuild restores it", async () => {
     assert.equal(
       (await provider.removeSearchIndexRefs([chunkRef], CONTEXT))
         .removedChunks,
-      1,
+      0,
     );
     assert.equal(
       (await provider.search({ query: "torch" }, CONTEXT)).items.length,
@@ -2345,6 +2491,48 @@ test("schema version 2 rolls back a failed migration and backfills current revis
       assert.equal(prior?.title, "Obsoletetitle");
     } finally {
       await migrated.close?.();
+    }
+  });
+});
+
+test("v3 migration preserves current FTS rowids, partial indexes and historical exact reads", async () => {
+  await withProvider(async (provider, filePath) => {
+    const old = await provider.ingest(ingestionInput("# Manual\n\nObsolete text."), CONTEXT);
+    const db = new DatabaseSync(filePath);
+    try {
+      db.exec("CREATE TEMP TABLE old_fts AS SELECT * FROM knowledge_chunk_fts");
+      const current = await provider.update(ingestionInput("# Manual\n\nCurrent text.\n\n## Extra\n\nMissing text."), CONTEXT);
+      await provider.close?.();
+      db.exec(`
+        DROP TABLE knowledge_chunk_fts_map;
+        DROP INDEX knowledge_documents_domain;
+        DROP INDEX knowledge_revisions_source_provider;
+        DELETE FROM knowledge_chunk_fts WHERE content = 'Missing text.';
+        INSERT INTO knowledge_chunk_fts SELECT * FROM old_fts;
+        UPDATE knowledge_meta SET value = '3' WHERE key = 'schema_version';
+        CREATE TRIGGER interrupt_migration BEFORE UPDATE ON knowledge_meta
+        BEGIN SELECT RAISE(ABORT, 'interrupted migration'); END;
+      `);
+      const kept = db.prepare("SELECT rowid FROM knowledge_chunk_fts WHERE content = 'Current text.'").get();
+      await assert.rejects(createSqliteKnowledgeProvider({ filePath }), expectCode("storage_error"));
+      assert.equal(db.prepare("SELECT count(*) AS n FROM knowledge_chunk_fts").get()?.n, 2);
+      assert.equal(db.prepare("SELECT value FROM knowledge_meta WHERE key = 'schema_version'").get()?.value, "3");
+      db.exec("DROP TRIGGER interrupt_migration");
+      const migrated = await createSqliteKnowledgeProvider({ filePath });
+      try {
+        assert.deepEqual(db.prepare("SELECT rowid FROM knowledge_chunk_fts").all(), [kept]);
+        assert.equal((await migrated.search({ query: "Current" }, CONTEXT)).items[0]?.ref.revision, current.document.revision);
+        assert.deepEqual((await migrated.search({ query: "Missing" }, CONTEXT)).items, []);
+        assert.equal((await migrated.read({ ref: old.document.ref }, CONTEXT))?.content, "# Manual\n\nObsolete text.");
+        for (const [table, column] of [["knowledge_documents", "domain_id"], ["knowledge_document_revisions", "source_provider_id"]]) {
+          const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT * FROM ${table} WHERE ${column} = ?`).all();
+          assert.match(String(plan[0]?.detail), /SEARCH .+ USING INDEX/, column);
+        }
+      } finally {
+        await migrated.close?.();
+      }
+    } finally {
+      db.close();
     }
   });
 });
