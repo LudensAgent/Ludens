@@ -89,15 +89,12 @@ export interface CanonicalSpatialBlueprint {
 }
 
 /**
- * Adapter-pluggable blueprint serialization codec (for example, Minecraft
- * palette + Y-layer RLE schematic or `.litematic` / `.nbt` format). Ludens
- * Core and Composition remain 100% game-agnostic and delegate encoding/decoding
- * of `blueprint.<fileExtension>` to this codec.
+ * Adapter-provided serialization for `blueprint.<fileExtension>`.
  */
 export interface BlueprintFormatCodec {
-  /** Stable codec identifier (e.g. "minecraft.palette-rle.v1"). */
+  /** Stable codec identifier (e.g. "palette-rle.v1"). */
   readonly formatId: string;
-  /** File extension without leading dot (e.g. "mcschem.json", "nbt"). */
+  /** File extension without a leading dot (e.g. "schematic.json"). */
   readonly fileExtension: string;
   encode(blueprint: CanonicalSpatialBlueprint): Uint8Array;
   decode(bytes: Uint8Array): CanonicalSpatialBlueprint;
@@ -463,7 +460,7 @@ export interface BlueprintDesignValidationIssue {
  * isolated blueprint-design Subagent.
  */
 export interface BlueprintDesignDomainSpec {
-  /** Stable domain identifier (for example "minecraft.voxel-3d"). */
+  /** Stable adapter domain identifier. */
   readonly domainId: string;
   /** Spatial representation kind (for example "voxel-3d"). */
   readonly representation: string;
@@ -475,6 +472,8 @@ export interface BlueprintDesignDomainSpec {
   readonly designPrompt: string;
   /** Observed domain labels for cover that provides no structural support. */
   readonly nonSupportingLabels?: readonly string[];
+  /** Observed fluid surfaces excluded from apron grading. */
+  readonly fluidLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
   readonly cultivationRules?: BlueprintCultivationRules;
@@ -495,9 +494,8 @@ export interface BlueprintDesignDomainSpec {
     readonly siteBounds?: SpatialBlueprintBounds;
   }) => readonly BlueprintDesignValidationIssue[];
   /**
-   * Optional adapter-supplied blueprint serialization codec (for example,
-   * Minecraft palette + Y-layer RLE schematic format) used by the directory
-   * store to persist `blueprint.<fileExtension>` independently from route/progress.
+   * Optional adapter codec used by the directory store to persist
+   * `blueprint.<fileExtension>` independently from route/progress.
    */
   readonly codec?: BlueprintFormatCodec;
 }
