@@ -1970,7 +1970,7 @@ async function createSessionComposition(
   if (context.agenda !== undefined) {
     const fence = context.workspaceFence;
     if (!fence) throw invalidConfiguration("agenda requires a session ownership fence");
-    for (const tool of createAgendaTools(context.agenda)) {
+    for (const tool of createAgendaTools({ ...context.agenda, clock })) {
       tools.register({ ...tool, handler: (args, call) =>
         args.operation === "list" ? tool.handler(args, call) : fence(session.id, () => tool.handler(args, call)) });
     }

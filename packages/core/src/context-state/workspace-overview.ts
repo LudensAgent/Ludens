@@ -399,6 +399,67 @@ export async function resolveOpenProject(
   return loaded !== null && loaded.lifecycle === "open" ? loaded : undefined;
 }
 
+const PROJECT_ANCHOR_CLUSTER_RADIUS_M = 32;
+
+function sameAnchorClusterSpace(
+  left: SpaceIdentity | undefined,
+  right: SpaceIdentity | undefined
+): boolean {
+  if (left === undefined || right === undefined) {
+    return left === right;
+  }
+  return sameSpace(left, right);
+}
+
+function isWithinAnchorCluster(
+  a: readonly [number, number, number] | undefined,
+  b: readonly [number, number, number] | undefined
+): boolean {
+  if (a === undefined || b === undefined) return false;
+  const dx = a[0] - b[0];
+  const dy = a[1] - b[1];
+  const dz = a[2] - b[2];
+  return dx * dx + dy * dy + dz * dz <= PROJECT_ANCHOR_CLUSTER_RADIUS_M * PROJECT_ANCHOR_CLUSTER_RADIUS_M;
+}
+
+function selectSpatiallyDiverseAnchors<T extends {
+  readonly tag: {
+    readonly anchorPos: readonly [number, number, number] | undefined;
+    readonly staticSpace: SpaceIdentity | undefined;
+    readonly anchorSpace: SpaceIdentity | undefined;
+  };
+}>(
+  pool: readonly T[],
+  count: number,
+  spaceMode: "static" | "resolved"
+): T[] {
+  if (count <= 0) return [];
+  if (pool.length <= count) return [...pool];
+  const spaceOf = (item: T) => spaceMode === "static" ? item.tag.staticSpace : item.tag.anchorSpace;
+  const kept: T[] = [];
+  const deferred: T[] = [];
+  for (let i = pool.length - 1; i >= 0; i--) {
+    const candidate = pool[i];
+    const space = spaceOf(candidate);
+    const crowded = kept.some(existing =>
+      sameAnchorClusterSpace(spaceOf(existing), space) &&
+      isWithinAnchorCluster(existing.tag.anchorPos, candidate.tag.anchorPos)
+    );
+    if (!crowded) {
+      kept.push(candidate);
+      if (kept.length >= count) break;
+    } else {
+      deferred.push(candidate);
+    }
+  }
+  for (const candidate of deferred) {
+    if (kept.length >= count) break;
+    kept.push(candidate);
+  }
+  const selected = new Set(kept);
+  return pool.filter(candidate => selected.has(candidate));
+}
+
 function prepareProjectAnchorLine(
   anchors: readonly WorkingContextAnchor[],
   facts: WorkspaceRuntimeFacts | undefined,
@@ -421,20 +482,25 @@ function prepareProjectAnchorLine(
     const suffix = shortNote ? ` (${truncateOverviewText(shortNote, fieldBudget)})` : "";
     return { id, description, tag, suffix, width: description.length + tag.budgetChars + suffix.length };
   });
-  const recent = candidates.slice(-count);
-  // Keep the row cached unless an older qualified anchor can displace a recent one.
-  const variesBySpace = candidates.slice(0, -count).some(({ tag }) =>
-    tag.staticSpace !== undefined && recent.some(candidate =>
-      candidate.tag.staticSpace?.id !== tag.staticSpace?.id || (tag.explicit && !candidate.tag.explicit)
+  const recent = selectSpatiallyDiverseAnchors(candidates, count, "static");
+  // Keep the row cached unless an omitted qualified anchor can displace a default one.
+  const variesBySpace = candidates.some(candidate =>
+    !recent.includes(candidate) &&
+    candidate.tag.staticSpace !== undefined &&
+    recent.some(shown =>
+      shown.tag.staticSpace?.id !== candidate.tag.staticSpace?.id || (candidate.tag.explicit && !shown.tag.explicit)
     )
   );
   let visible = recent;
   if (variesBySpace && currentSpace !== undefined) {
     const matching = candidates.filter(({ tag }) => tag.anchorSpace !== undefined && sameSpace(tag.anchorSpace, currentSpace));
     const others = candidates.filter(candidate => !matching.includes(candidate));
-    const recentMatches = matching.slice(-count);
+    const recentMatches = selectSpatiallyDiverseAnchors(matching, count, "resolved");
     const remaining = count - recentMatches.length;
-    const selected = new Set([...recentMatches, ...others.slice(others.length - remaining)]);
+    const selected = new Set([
+      ...recentMatches,
+      ...selectSpatiallyDiverseAnchors(others, remaining, "resolved"),
+    ]);
     visible = candidates.filter(candidate => selected.has(candidate));
   }
   // Reserve the widest rows so changing dimensions cannot shift later cached facts.
@@ -1339,7 +1405,7 @@ function formatAnchorLocationTag(
     const dyText = roundedDy > 0 ? `+${roundedDy}` : String(roundedDy);
     text = ` [~${dist}m, dy=${dyText}]`;
   }
-  return { text, budgetChars, anchorSpace, staticSpace, explicit: candidate?.explicit };
+  return { text, budgetChars, anchorSpace, staticSpace, anchorPos, explicit: candidate?.explicit };
 }
 
 /**

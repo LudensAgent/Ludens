@@ -538,6 +538,107 @@ test("project headers prefer the four most recent anchors in the observed space 
   }
 });
 
+test("project headers deduplicate spatially clustered same-space anchors while preserving cache invariance", () => {
+  const stage = workspaceOf({ horizon: "stage" });
+  const clusteredInCurrentSpace = [
+    "other @ (0,64,0)",
+    "region_a @ (-141,61,-357)",
+    "region_a @ (-211,41,-107)",
+    "region_a @ (18,63,-33)",
+    "region_a @ (18,64,-168)",
+    "region_a @ (16,64,-32)",
+    "region_a @ (9,57,-31)",
+  ];
+  const exactBoundary = [
+    "region_a @ (100,0,0)",
+    "region_a @ (200,0,0)",
+    "region_a @ (300,0,0)",
+    "region_a @ (0,0,0)",
+    "region_a @ (32,0,0)",
+  ];
+  const justOutsideBoundary = [
+    "region_a @ (100,0,0)",
+    "region_a @ (200,0,0)",
+    "region_a @ (300,0,0)",
+    "region_a @ (0,0,0)",
+    "region_a @ (32.1,0,0)",
+  ];
+  const verticalSeparation = [
+    "region_a @ (100,0,0)",
+    "region_a @ (200,0,0)",
+    "region_a @ (300,0,0)",
+    "region_a @ (0,30,0)",
+    "region_a @ (0,64,0)",
+  ];
+  const crossSpaceSameCoords = [
+    "region_a @ (100,0,0)",
+    "region_a @ (0,0,0)",
+    "region_b @ (0,0,0)",
+    "region_c @ (0,0,0)",
+    "region_d @ (0,0,0)",
+  ];
+  const backfillWhenFewerThanFourClusters = [
+    "other @ (0,64,0)",
+    "region_a @ (18,63,-33)",
+    "region_a @ (18,64,-168)",
+    "region_a @ (16,64,-32)",
+    "region_a @ (9,57,-31)",
+  ];
+  const unspacedAndNonCoordinate = [
+    "(100,0,0)",
+    "(200,0,0)",
+    "west ridge landmark",
+    "(0,0,0)",
+    "(5,0,0)",
+  ];
+  for (const [label, input, currentSpace, expected, overflow] of [
+    ["collapses 3 near-duplicate portal anchors to newest and reveals distant anchors",
+      clusteredInCurrentSpace, "region_a", ["a2", "a3", "a5", "a7"], " (+3 more)"],
+    ["exact 32m Euclidean distance clusters into one slot",
+      exactBoundary, "region_a", ["a1", "a2", "a3", "a5"], " (+1 more)"],
+    ["32.1m Euclidean distance remains distinct",
+      justOutsideBoundary, "region_a", ["a2", "a3", "a4", "a5"], " (+1 more)"],
+    ["34m vertical separation stays distinct even at identical XZ",
+      verticalSeparation, "region_a", ["a2", "a3", "a4", "a5"], " (+1 more)"],
+    ["different spaces at identical coordinates are not deduplicated against each other",
+      crossSpaceSameCoords, undefined, ["a2", "a3", "a4", "a5"], " (+1 more)"],
+    ["backfills newest clustered same-space anchors when fewer than 4 clusters exist",
+      backfillWhenFewerThanFourClusters, "region_a", ["a2", "a3", "a4", "a5"], " (+1 more)"],
+    ["unspaced coordinates deduplicate within 32m while non-coordinate anchors stay distinct",
+      unspacedAndNonCoordinate, undefined, ["a1", "a2", "a3", "a5"], " (+1 more)"],
+  ] as const) {
+    const anchors = input.map((location, i) => ({ id: `a${i + 1}`, label: "Marker", location, createdAt: i }));
+    const parentProject = workspaceOf({ workspaceId: "project", horizon: "project", anchors });
+    const facts = { parentProject, currentSpace };
+    const split = renderWorkingContextSplit(stage, undefined, facts);
+    const idle = mergeNoActiveWorkspaceFocus({}, undefined, facts);
+    for (const view of [
+      renderWorkingContextOverview(stage, undefined, facts),
+      [split.body, split.activeFocus].join("\n"),
+      [idle.stateBody, idle.stateSummary].join("\n"),
+    ]) {
+      const line = view.split("\n").find(row => row.includes("Project anchors:") && row.includes("[Marker]"));
+      assert.ok(line, label);
+      assert.deepEqual(Array.from(line.matchAll(/\b(a\d+) \[Marker\]/g), match => match[1]), expected, label);
+      assert.equal(line.match(/ \(\+\d+ more\)$/)?.[0], overflow, label);
+    }
+    for (const maxOverviewChars of [650, 1_200]) {
+      const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars };
+      const moved = { ...facts, currentPosition: [500, 64, -500] as const };
+      assert.equal(
+        renderWorkingContextSplit(stage, limits, moved).body,
+        renderWorkingContextSplit(stage, limits, { parentProject }).body,
+        `${label}: stage body invariant at ${maxOverviewChars}`
+      );
+      assert.equal(
+        mergeNoActiveWorkspaceFocus({}, limits, moved).stateBody,
+        mergeNoActiveWorkspaceFocus({}, limits, { parentProject }).stateBody,
+        `${label}: idle body invariant at ${maxOverviewChars}`
+      );
+    }
+  }
+});
+
 test("a bounded project anchor line reserves the omission count without splitting it", () => {
   const heading = "Long-horizon project p (rev 1, open): Map";
   const parentProject = workspaceOf({
