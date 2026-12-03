@@ -1073,7 +1073,7 @@ test("state snapshot collapses consecutive identical last executions and compact
   const summary = signal?.summary ?? "";
   assert.match(summary, /- health: 1\.17/);
   assert.match(summary, /- food meter: 16\.5/);
-  assert.match(summary, /- status: ok=1\.2345/);
+  assert.match(summary, /^- status: ok=1\.23$/m);
   assert.ok(summary.includes(`- held: ${unrepresentable}`), "retains readings outside numeric range");
   assert.match(
     summary,
@@ -1083,6 +1083,53 @@ test("state snapshot collapses consecutive identical last executions and compact
      summary.match(/- last:/g)?.length,
     1
   );
+});
+
+test("snapshot text rounds high-precision measurements before truncation and preserves other tokens", () => {
+  const padding = "x".repeat(STATE_SNAPSHOT_MAX_VALUE_CHARS - " 12.5 end".length);
+  for (const [label, slot, raw, expected = raw] of [
+    ["composite measurements", "status",
+      "health=15.34333610534668/20, speed=-0.0004, temp=12.500",
+      "health=15.34/20, speed=0, temp=12.5"],
+    ["negative rounding tie", "status", "delta=-1.125", "delta=-1.12"],
+    ["low precision and integers", "status", "15.3, 15.34, 0.0, 17/20, time=1795929722872"],
+    ["versions beside a measurement", "status",
+      "1.20.1, 1.20.100, 1.2.345, 12.3456.7, value=9.8765",
+      "1.20.1, 1.20.100, 1.2.345, 12.3456.7, value=9.88"],
+    ["adjacent dots", "status", ".12.3456 and 12.3456."],
+    ["identifier prefixes and suffixes", "status", "v1.2345, foo_1.2345, v-12.3456, 12.3456ms, 12.3456_tag"],
+    ["scientific notation", "status", "1.2345e-6, -12.3456E+03"],
+    ["JSON object", "status", '{"value":15.34333610534668}'],
+    ["JSON array", "status", "[12.500,-0.0004]"],
+    ["tagged JSON", "status", 'json reading.v1 {"value":12.500}'],
+    ["inventory slots and durability", "inventory", "gauge x1 (2.3456/12.500) [s1], clip x2 [s2]"],
+    ["tail fits after rounding", "status", `${padding} 12.50000000 end`, `${padding} 12.5 end`],
+    ["rounded text still exceeds limit", "status", `${padding} 12.50000000 end!`, `${padding} 12.5 en…`],
+  ] as const) {
+    const signal = createStateSnapshotSignal({
+      declaration: { fields: { status: "status", inventory: "inventory" } },
+      facts: [fact(SELF, slot, raw, 1_795_929_722_872)],
+      executions: [], online: true, now: 1_795_929_722_873,
+    });
+    assert.equal(signal?.summary.split("\n")[1], `- ${slot}: ${expected} (observedAt 1795929722872)`, label);
+  }
+});
+
+test("workspace extraction retains the source coordinates after snapshot rendering", async () => {
+  for (const [label, raw, displayed] of [
+    ["plain text", "x=-12.34567, y=-0.0004, z=12.500", "x=-12.35, y=0, z=12.5"],
+    ["tagged JSON", 'json point.v1 {"x":-12.34567,"y":-0.0004,"z":12.500}', "(-12.3, 0, 12.5)"],
+  ] as const) {
+    const entry = fact(SELF, "self.position", raw);
+    const sourceContent = entry.content;
+    const result = await readStateSnapshotWithFacts({
+      service: service(async () => ({ ...RESULT, entries: [entry] })),
+      declaration: DECLARATION, executions: async () => [], now: 2_000,
+    });
+    assert.equal(result.signal?.summary.split("\n")[1], `- position: ${displayed} (observedAt 1000)`, label);
+    assert.deepEqual(result.runtimeFacts?.currentPosition, [-12.34567, -0.0004, 12.5], label);
+    assert.equal(entry.content, sourceContent, label);
+  }
 });
 
 test("inventory slot coalesces duplicate qualifier-free stacks while preserving qualified items and raw runtime facts", () => {
