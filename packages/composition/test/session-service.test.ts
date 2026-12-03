@@ -1232,6 +1232,117 @@ describe("SessionService", () => {
     assert.equal(read.mock.calls.filter(call => call.arguments[0].subjectKind === "object").length, 0);
   });
 
+  it("prefilters noisy SQLite object rows without losing storage, dimension, or deduplicating dual container views", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    const world = { worldId: "noisy-ledger", generation: "one", adapterId: "sensor" };
+    const session = { sessionKey: "sampler", world: { ...world, worldKey: "noisy-ledger" } };
+    const scope = { type: "agent", agentId: session.sessionKey } as const;
+    const provider = fx.stores.openWorldProvider(session.world.worldKey, { trustedSourceIds: ["sensor"] });
+    const environment = {
+      adapterId: world.adapterId,
+      stateSnapshot: {
+        selfSubject: { kind: "object", id: "self" },
+        fields: { dimension: "environment.dimension" },
+      },
+    } as const;
+    const path = join(fx.dataDir, "deployment", "worlds", "noisy-ledger.sqlite");
+    const ledger = createSessionWorldLedger(fx.stores, session, environment, undefined, () => 2000, path);
+    t.after(() => ledger.close());
+    const reading = {
+      kind: "assertion", world, origin: "observed", observedAt: 2000, recordedAt: 2000,
+      source: { kind: "direct_observation", sourceId: "sensor", recordedAt: 2000 }, evidenceRefs: [],
+    } as const;
+    const located = (objectId: string) => ({
+      kind: "object" as const, objectId, worldId: world.worldId,
+      locationRef: { providerId: "sensor", resourceType: "location", resourceId: objectId },
+    });
+    const batch: WorldAssertionObservation[] = [
+      ...Array.from({ length: 600 }, (_, i) => ({
+        ...reading,
+        observationId: `terrain-${i}`,
+        subject: located(`cell-${i}`),
+        property: { namespace: "sensor", name: i % 2 === 0 ? "terrain.support" : "terrain.label" },
+        value: i % 2 === 0
+          ? { type: "json" as const, schemaId: "terrain.cell.v1", value: { kind: "stone", x: i, y: 0, z: 0 } }
+          : { type: "string" as const, value: "stone" },
+      })),
+      {
+        ...reading,
+        observationId: "world-dim",
+        subject: { kind: "object", objectId: "world:global", worldId: world.worldId },
+        property: { namespace: "sensor", name: "environment.dimension" },
+        value: { type: "string", value: "surface" },
+      },
+      {
+        ...reading,
+        observationId: "dual-container",
+        subject: located("crate-dual"),
+        property: { namespace: "sensor", name: "container.contents" },
+        value: {
+          type: "json",
+          schemaId: "container.v1",
+          value: {
+            items: { crystal: 3, pick: 1 },
+            slots: [
+              { slot: 0, name: "crystal", count: 3 },
+              { slot: 1, name: "pick", count: 1, durabilityUsed: 5, maxDurability: 20 },
+            ],
+          },
+        },
+      },
+      {
+        ...reading,
+        observationId: "summary-only-container",
+        subject: located("crate-summary"),
+        property: { namespace: "sensor", name: "container.contents" },
+        value: {
+          type: "json",
+          schemaId: "container.v1",
+          value: { items: { shard: 4 }, slots: [] },
+        },
+      },
+      {
+        ...reading,
+        observationId: "empty-dual-container",
+        subject: located("crate-empty"),
+        property: { namespace: "sensor", name: "container.contents" },
+        value: {
+          type: "json",
+          schemaId: "container.v1",
+          value: { items: {}, slots: [] },
+        },
+      },
+      {
+        ...reading,
+        observationId: "remembered-dual-container",
+        subject: located("crate-old"),
+        property: { namespace: "sensor", name: "container.contents" },
+        value: {
+          type: "json",
+          schemaId: "container.v1",
+          value: {
+            stale: true,
+            items: { relic: 3 },
+            slots: [{ slot: 0, name: "relic", count: 3 }],
+          },
+        },
+      },
+    ];
+    for (let i = 0; i < batch.length; i += 100) {
+      const res = await provider.ingest({ world, observations: batch.slice(i, i + 100) }, { scope });
+      assert.ok(res.results.every(entry => entry.status === "accepted"));
+    }
+    const sample = await ledger.refresh();
+    assert.equal(sample.worldLedger.storageComplete, true);
+    assert.equal(sample.currentSpace, "surface");
+    assert.deepEqual(sample.worldLedger.verifiedStorageCounts, new Map([["crystal", 3], ["pick", 1], ["shard", 4]]));
+    assert.deepEqual(sample.worldLedger.verifiedStorageDurability, new Map([["pick", { remaining: 15, maximum: 20, stacks: 1 }]]));
+    assert.deepEqual(sample.worldLedger.rememberedStorageCounts, new Map([["relic", 3]]));
+    assert.deepEqual(sample.worldLedger.verifiedContainers?.get("crate-empty\u0000container.contents")?.counts, new Map());
+    assert.equal([...ledger.readObjectSnapshot().items].length, 4);
+  });
+
 
   it("feeds terminal movement and world-ledger readings into the next gathering context", async (t) => {
     const tails: string[] = [];
