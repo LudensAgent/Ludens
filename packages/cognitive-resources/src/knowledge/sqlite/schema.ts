@@ -11,7 +11,7 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 
 import type { KnowledgeChunkDescriptor } from "@ludens/cognitive-resources/knowledge/ingestion";
 
-export const KNOWLEDGE_STORE_SCHEMA_VERSION = 3;
+export const KNOWLEDGE_STORE_SCHEMA_VERSION = 4;
 
 const KNOWLEDGE_META_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS knowledge_meta (
@@ -124,6 +124,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS knowledge_current_revision
 CREATE INDEX IF NOT EXISTS knowledge_revisions_document
   ON knowledge_document_revisions(document_key, ingested_at DESC);
 
+CREATE INDEX IF NOT EXISTS knowledge_documents_domain
+  ON knowledge_documents(domain_id);
+
+CREATE INDEX IF NOT EXISTS knowledge_revisions_source_provider
+  ON knowledge_document_revisions(source_provider_id);
+
+CREATE TABLE IF NOT EXISTS knowledge_chunk_fts_map (
+  fts_rowid INTEGER PRIMARY KEY,
+  document_key TEXT NOT NULL,
+  revision TEXT NOT NULL,
+  chunk_id TEXT NOT NULL,
+  UNIQUE(chunk_id, revision)
+);
+
+CREATE INDEX IF NOT EXISTS knowledge_fts_map_document_revision
+  ON knowledge_chunk_fts_map(document_key, revision);
+
 CREATE INDEX IF NOT EXISTS knowledge_sections_document
   ON knowledge_sections(document_key, revision);
 
@@ -141,12 +158,6 @@ const KNOWLEDGE_FTS_SCHEMA_SQL = `
 CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunk_fts
   USING fts5(chunk_id UNINDEXED, revision UNINDEXED, chunk_hash UNINDEXED,
              aux_rank UNINDEXED, title, heading_path, search_terms, content);
-`;
-
-export const INSERT_KNOWLEDGE_FTS_SQL = `
-  INSERT INTO knowledge_chunk_fts
-    (chunk_id, revision, chunk_hash, aux_rank, title, heading_path, search_terms, content)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 `;
 
 export const SELECT_KNOWLEDGE_FTS_CHUNKS_SQL = `
@@ -196,29 +207,26 @@ function leafHeading(chunk: FtsChunk): string {
   return (chunk.headingPath.at(-1) ?? "").trim().toLowerCase();
 }
 
-export function insertKnowledgeFtsChunks(
-  insert: StatementSync,
-  title: string,
-  chunks: readonly FtsChunk[],
-  revisionChunks: readonly FtsChunk[] = chunks,
-): void {
-  const searchTerms = revisionChunks
-    .filter((chunk) => leafHeading(chunk) === "search terms")
-    .map((chunk) => chunk.content)
-    .join("\n");
-  for (const chunk of chunks) {
-    const auxiliary = AUXILIARY_HEADINGS.has(leafHeading(chunk));
-    insert.run(
-      chunk.chunkId,
-      chunk.revision,
-      chunk.contentHash,
-      auxiliary ? 1 : 0,
-      title,
-      chunk.headingPath.join(" > "),
-      auxiliary ? "" : searchTerms,
-      chunk.content,
-    );
-  }
+export function prepareKnowledgeFtsWriter(database: DatabaseSync) {
+  const map = database.prepare(`
+    INSERT OR IGNORE INTO knowledge_chunk_fts_map(document_key, revision, chunk_id) VALUES (?, ?, ?)
+  `);
+  const insert = database.prepare(`
+    INSERT INTO knowledge_chunk_fts
+      (rowid, chunk_id, revision, chunk_hash, aux_rank, title, heading_path, search_terms, content)
+    SELECT fts_rowid, chunk_id, revision, ?, ?, ?, ?, ?, ? FROM knowledge_chunk_fts_map
+    WHERE chunk_id = ? AND revision = ?
+  `);
+  return (documentKey: string, title: string, chunks: readonly FtsChunk[], revisionChunks = chunks) => {
+    const searchTerms = revisionChunks.filter((chunk) => leafHeading(chunk) === "search terms")
+      .map((chunk) => chunk.content).join("\n");
+    for (const chunk of chunks) {
+      const auxiliary = AUXILIARY_HEADINGS.has(leafHeading(chunk));
+      map.run(documentKey, chunk.revision, chunk.chunkId);
+      insert.run(chunk.contentHash, auxiliary ? 1 : 0, title, chunk.headingPath.join(" > "),
+        auxiliary ? "" : searchTerms, chunk.content, chunk.chunkId, chunk.revision);
+    }
+  };
 }
 
 /** Raised when a database was created by an unsupported schema version. */
@@ -276,29 +284,36 @@ function migrateVersion1ToVersion2(database: DatabaseSync): void {
   }
 }
 
-/** v2 -> v3: rebuild the derived index with revision-specific metadata. */
-function migrateVersion2ToVersion3(database: DatabaseSync): void {
+/** Older FTS layouts need a rebuild. v3 already has the current search text and rowids. */
+function migrateSearchIndex(database: DatabaseSync, version: string): void {
   database.exec("BEGIN IMMEDIATE");
   try {
     database.exec(KNOWLEDGE_RECORDS_SCHEMA_SQL);
-    database.exec("DROP TABLE IF EXISTS knowledge_chunk_fts");
-    database.exec(KNOWLEDGE_FTS_SCHEMA_SQL);
-    const selectChunks = database.prepare(SELECT_KNOWLEDGE_FTS_CHUNKS_SQL);
-    const insert = database.prepare(INSERT_KNOWLEDGE_FTS_SQL);
-    const currentRevisions = database.prepare(`
-      SELECT document_key, revision, title
-      FROM knowledge_document_revisions
-      WHERE is_current = 1
-    `);
-    for (const row of currentRevisions.iterate()) {
-      const chunks = readKnowledgeFtsChunks(
-        selectChunks,
-        row.document_key as string,
-        row.revision as string,
-      );
-      insertKnowledgeFtsChunks(insert, row.title as string, chunks);
+    if (version === "3") {
+      database.exec(`
+        INSERT OR IGNORE INTO knowledge_chunk_fts_map(fts_rowid, document_key, revision, chunk_id)
+        SELECT f.rowid, c.document_key, c.revision, c.chunk_id
+        FROM knowledge_chunk_fts f CROSS JOIN knowledge_chunks c ON c.chunk_id = f.chunk_id AND c.revision = f.revision
+        CROSS JOIN knowledge_document_revisions r ON r.document_key = c.document_key AND r.revision = c.revision
+        WHERE r.is_current = 1;
+        DELETE FROM knowledge_chunk_fts WHERE rowid NOT IN (SELECT fts_rowid FROM knowledge_chunk_fts_map);
+      `);
+    } else {
+      database.exec("DROP TABLE IF EXISTS knowledge_chunk_fts");
+      database.exec(KNOWLEDGE_FTS_SCHEMA_SQL);
+      database.exec("DELETE FROM knowledge_chunk_fts_map");
+      const selectChunks = database.prepare(SELECT_KNOWLEDGE_FTS_CHUNKS_SQL);
+      const write = prepareKnowledgeFtsWriter(database);
+      const currentRevisions = database.prepare(`
+        SELECT document_key, revision, title FROM knowledge_document_revisions WHERE is_current = 1
+      `);
+      for (const row of currentRevisions.iterate()) {
+        const key = row.document_key as string;
+        write(key, row.title as string, readKnowledgeFtsChunks(selectChunks, key, row.revision as string));
+      }
     }
-    database.exec("UPDATE knowledge_meta SET value = '3' WHERE key = 'schema_version'");
+    database.prepare("UPDATE knowledge_meta SET value = ? WHERE key = 'schema_version'")
+      .run(String(KNOWLEDGE_STORE_SCHEMA_VERSION));
     database.exec("COMMIT");
   } catch (error) {
     try {
@@ -332,8 +347,8 @@ export function applyKnowledgeStoreSchema(database: DatabaseSync): void {
     if (value === "1") {
       migrateVersion1ToVersion2(database);
     }
-    if (value === "1" || value === "2") {
-      migrateVersion2ToVersion3(database);
+    if (value === "1" || value === "2" || value === "3") {
+      migrateSearchIndex(database, value);
       return;
     }
     if (value !== String(KNOWLEDGE_STORE_SCHEMA_VERSION)) {

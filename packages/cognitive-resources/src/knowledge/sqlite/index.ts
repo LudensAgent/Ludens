@@ -13,6 +13,7 @@ export {
   createSqliteKnowledgeProvider,
 } from "@ludens/cognitive-resources/knowledge/sqlite/provider";
 export { createSqliteKnowledgeBackend } from "@ludens/cognitive-resources/knowledge/sqlite/backend";
+export { createWorkerSqliteKnowledgeProvider, type WorkerSqliteKnowledgeProviderOptions } from "@ludens/cognitive-resources/knowledge/sqlite/worker-provider";
 export type {
   KnowledgeIndexRemovalResult,
   KnowledgeMaintenanceProvider,

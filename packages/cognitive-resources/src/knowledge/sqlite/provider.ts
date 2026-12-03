@@ -709,6 +709,34 @@ export interface KnowledgeProviderCompositionOptions {
 export function createKnowledgeProvider(
   options: KnowledgeProviderCompositionOptions,
 ): SqliteKnowledgeProvider {
+  return composeKnowledgeProvider(options).provider;
+}
+
+/** Preparation can run with an injected parser before the worker admits the SQLite transaction. */
+export async function prepareKnowledgeIngestion(rawInput: unknown, rawContext: unknown, parser: KnowledgeContentParser) {
+  const context = readContext(rawContext);
+  throwIfAborted(context.signal);
+  const input = parseIngestionInput(rawInput);
+  if (!parser.supports(input.contentMediaType)) {
+    throw invalidInput("contentMediaType", "the configured parser does not support this media type");
+  }
+  const content = input.content.replace(/\r\n?/g, "\n");
+  let parsed: ParsedKnowledgeDocument;
+  try {
+    parsed = await parser.parse({
+      content,
+      mediaType: input.contentMediaType,
+      ...(input.title === undefined ? {} : { title: input.title }),
+    });
+  } catch (error) {
+    if (error instanceof KnowledgeParseError) throw invalidInput("content", error.message);
+    throw error;
+  }
+  throwIfAborted(context.signal);
+  return { input: { ...input, content }, parsed };
+}
+
+export function composeKnowledgeProvider(options: KnowledgeProviderCompositionOptions) {
   if (
     typeof options !== "object" ||
     options === null ||
@@ -839,11 +867,11 @@ export function createKnowledgeProvider(
     },
 
     async ingest(rawInput, rawContext): Promise<KnowledgeIngestionResult> {
-      return ingestInternal(rawInput, rawContext, "ingest");
+      return persistParsed("ingest", await prepareKnowledgeIngestion(rawInput, rawContext, parser), rawContext);
     },
 
     async update(rawInput, rawContext): Promise<KnowledgeIngestionResult> {
-      return ingestInternal(rawInput, rawContext, "update");
+      return persistParsed("update", await prepareKnowledgeIngestion(rawInput, rawContext, parser), rawContext);
     },
 
     async rebuildSearchIndex(rawContext): Promise<KnowledgeMaintenanceResult> {
@@ -906,34 +934,11 @@ export function createKnowledgeProvider(
     },
   };
 
-  async function ingestInternal(
-    rawInput: unknown,
-    rawContext: unknown,
+  async function persistParsed(
     mode: "ingest" | "update",
+    { input, parsed }: Awaited<ReturnType<typeof prepareKnowledgeIngestion>>,
+    context: KnowledgeCallContext,
   ): Promise<KnowledgeIngestionResult> {
-    const context = readContext(rawContext);
-    throwIfAborted(context.signal);
-    const input = parseIngestionInput(rawInput);
-    if (!parser.supports(input.contentMediaType)) {
-      throw invalidInput(
-        "contentMediaType",
-        "the configured parser does not support this media type",
-      );
-    }
-    const normalizedContent = input.content.replace(/\r\n?/g, "\n");
-    let parsed: ParsedKnowledgeDocument;
-    try {
-      parsed = await parser.parse({
-        content: normalizedContent,
-        mediaType: input.contentMediaType,
-        ...(input.title === undefined ? {} : { title: input.title }),
-      });
-    } catch (error) {
-      if (error instanceof KnowledgeParseError) {
-        throw invalidInput("content", error.message);
-      }
-      throw error;
-    }
     throwIfAborted(context.signal);
 
     const documentKey = knowledgeDocumentKey(input.source.canonicalId);
@@ -1103,7 +1108,7 @@ export function createKnowledgeProvider(
           {
             domain: input.domain,
             document,
-            content: normalizedContent,
+            content: input.content,
             sections: descriptors.sections,
             chunks: descriptors.chunks,
             source: input.source,
@@ -1136,7 +1141,7 @@ export function createKnowledgeProvider(
           fetchedAt: input.source.fetchedAt,
           // Store the text the parser hashed (LF-normalized). Storing raw
           // CRLF text under this hash would make snapshot verification fail.
-          content: normalizedContent,
+          content: input.content,
         });
         return {
           kind: "written",
@@ -1190,7 +1195,7 @@ export function createKnowledgeProvider(
     };
   }
 
-  return provider;
+  return { provider, persistParsed };
 }
 
 /**
