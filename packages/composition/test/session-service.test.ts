@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import type { Worker } from "node:worker_threads";
 
 import {
   createAdapterCatalog,
@@ -36,6 +37,7 @@ import {
   DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD,
   SessionServiceError,
   type SessionService,
+  type SessionServiceOptions,
 } from "@ludens/composition/session-service";
 import {
   createSessionStateStore,
@@ -44,7 +46,7 @@ import {
 } from "@ludens/composition/session-state";
 import type { SessionObserver, StandingOrderExecutionResult } from "@ludens/composition/session-runtime";
 import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts";
-import { createWorldModelProvider, type WorldAssertionObservation, type WorldObservationBatch } from "@ludens/cognitive-resources/world";
+import { createWorldModelProvider, type WorldAssertionObservation, type WorldIngestionResult, type WorldObservationBatch } from "@ludens/cognitive-resources/world";
 import { createInMemoryWorldStore } from "@ludens/cognitive-resources/world/in-memory";
 import {
   createFileWorkingContextPersistence,
@@ -219,6 +221,7 @@ async function fixture(
     readonly secretFields?: readonly string[];
     readonly observeSkillCalls?: boolean;
     readonly worldLedgerFileFor?: (worldKey: string) => string | undefined;
+    readonly workspaceStoreFor?: SessionServiceOptions["workspaceStoreFor"];
     readonly hostFactory?: (input: {
       readonly module: GameAdapterModule;
       readonly host: unknown;
@@ -315,6 +318,7 @@ async function fixture(
       lifecycle,
       modelFor: () => modelFactory(),
       worldLedgerFileFor: options.worldLedgerFileFor,
+      workspaceStoreFor: options.workspaceStoreFor,
       worldIdentityFor:
         options.worldIdentityFor ??
         (({ worldKey }) => ({
@@ -419,6 +423,23 @@ async function createAndStart(fx: Fixture): Promise<SessionStateRecord> {
   await seedProfile(fx);
   await fx.service.createSession(spec());
   return fx.service.start("session-1");
+}
+
+function ingestAndWait(observer: SessionObserver, publish: (batch: WorldObservationBatch) => void, batch: WorldObservationBatch) {
+  return new Promise<WorldIngestionResult>((resolve, reject) => {
+    const stop = observer.subscribe(event => {
+      if (event.kind === "observation_ingested") {
+        const ingestion = event.payload as { batch: WorldObservationBatch; result: WorldIngestionResult };
+        if (ingestion.batch.observations[0]?.observationId !== batch.observations[0]?.observationId) return;
+        stop();
+        resolve(ingestion.result);
+      } else if (event.kind === "observation_ingest_failed" || event.kind === "observation_rejected") {
+        stop();
+        reject(new Error(JSON.stringify(event.payload)));
+      }
+    });
+    publish(batch);
+  });
 }
 
 function alternatingWorldStatusModel(state: { calls: number }): ModelProvider {
@@ -1130,6 +1151,151 @@ describe("SessionService", () => {
     }
     assert.equal(ledger.runtimeFacts().verifiedStorageAssetCounts, undefined);
     assert.equal(read.mock.calls.filter(call => call.arguments[0].subjectKind === "object").length, 0);
+  });
+
+  it("reuses the ledger worker with fresh WAL snapshots and retires it on idle, failure and close", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    const world = { worldId: "pool", generation: "one", adapterId: "sensor" };
+    const session = { sessionKey: "sampler", world: { ...world, worldKey: "pool" } };
+    const provider = fx.stores.openWorldProvider("pool", { trustedSourceIds: ["sensor"] });
+    assert.equal((await provider.health()).status, "healthy");
+    const ledger = createSessionWorldLedger(fx.stores, session, {
+      adapterId: "sensor", stateSnapshot: { selfSubject: { kind: "object", id: "self" } },
+    }, undefined, () => 1000, join(fx.dataDir, "deployment", "worlds", "pool.sqlite"));
+    t.after(() => ledger.close());
+    const threads: Worker[] = [];
+    const started = (worker: Worker) => { threads.push(worker); };
+    process.on("worker", started);
+    t.after(() => process.off("worker", started));
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    assert.equal((await ledger.refresh()).worldLedger.storageComplete, true);
+    assert.equal(threads.length, 1);
+    const result = await provider.ingest({ world, observations: [{
+      kind: "assertion", world, observationId: "new-position", origin: "observed", recordedAt: 1000, observedAt: 1000,
+      source: { kind: "direct_observation", sourceId: "sensor", recordedAt: 1000 }, evidenceRefs: [],
+      subject: { kind: "object", objectId: "self", worldId: "pool" }, property: { namespace: "sensor", name: "position" },
+      value: { type: "string", value: "(4,5,6)" },
+    }] }, { scope: { type: "agent", agentId: "sampler" } });
+    assert.equal(result.results[0]?.status, "accepted");
+    assert.deepEqual((await ledger.refresh(1)).currentPosition, [4, 5, 6]);
+    assert.equal(threads.length, 1, "both projections use the same worker");
+
+    const idleExit = once(threads[0], "exit");
+    t.mock.timers.tick(30_000);
+    await idleExit;
+    process.once("worker", (worker: Worker) => worker.once("online", () => { void worker.terminate(); }));
+    assert.equal((await ledger.refresh(2)).worldLedger.storageComplete, false, "an interrupted scan is incomplete");
+    assert.equal(threads.length, 2, "idle retirement permits a new read");
+    assert.deepEqual((await ledger.refresh(3)).currentPosition, [4, 5, 6]);
+    assert.equal(threads.length, 3, "an unexpected exit permits a new read");
+    await ledger.close();
+    assert.equal(threads[2].threadId, -1, "close waits for the active worker to exit");
+  });
+
+  it("shares one ledger worker across live Sessions and waits for its exit on service close", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    await seedProfile(fx);
+    const sessions = ["first", "second"];
+    for (const key of sessions) {
+      await fx.service.createSession(spec({ sessionKey: key, worldKey: key }));
+      assert.equal((await fx.stores.openWorldProvider(key).health()).status, "healthy");
+    }
+    const threads: Worker[] = [];
+    const started = (worker: Worker) => { threads.push(worker); };
+    process.on("worker", started);
+    t.after(() => process.off("worker", started));
+    for (const key of sessions) await fx.service.start(key);
+    await Promise.all(sessions.map(key => fx.service.recordRunFinished(key, "sample")));
+    assert.equal(threads.length, 1);
+    await fx.service.close();
+    assert.equal(threads[0].threadId, -1);
+  });
+
+  it("debounces observation persistence and flushes recent learning transitions on close", async (t) => {
+    let emit: ((batch: WorldObservationBatch) => void) | undefined;
+    const fx = await fixture({
+      async hostFactory({ module, host }) {
+        const adapter = await module.createHost(host as AdapterHostInput);
+        adapter.subscribeObservations = listener => {
+          emit = listener;
+          return () => { emit = undefined; };
+        };
+        return adapter;
+      },
+    });
+    t.after(() => fx.cleanup());
+    const session = "session-1";
+    await createAndStart(fx);
+    const port = await fx.service.driverPort(session);
+    assert.ok(port && emit);
+    const observer = port.observer;
+    const publish = emit;
+    const world = { worldId: "world-1", generation: "gen-1", adapterId: "gridworld" };
+    const ingest = async (properties: string[], value: number) => {
+      const at = ++fx.now.value;
+      const result = await ingestAndWait(observer, publish, { world, observations: properties.map(name => ({
+        kind: "assertion", observationId: `${name}-${at}`, world, origin: "observed", observedAt: at, recordedAt: at,
+        subject: { kind: "entity", entityId: "probe", worldId: world.worldId }, property: { namespace: "probe", name },
+        source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: at }, evidenceRefs: [],
+        value: { type: "number", value },
+      })) });
+      assert.ok(result.results.every(entry => entry.status === "accepted"), `observation batch at ${at}`);
+    };
+    await ingest(["retained", "evicted", "neighbor"], 0);
+    for (let start = 0; start < 4_093; start += 256) {
+      await ingest(Array.from({ length: Math.min(256, 4_093 - start) }, (_, offset) => `filler-${start + offset}`), 0);
+    }
+    await ingest(["retained"], 0);
+    await ingest(["overflow"], 0);
+    const store = createFileLearningOpportunityStore({ dataDir: fx.dataDir });
+    const before = await store.load(session);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await ingest(["retained", "neighbor", "evicted"], 1);
+    await ingest(["retained", "neighbor", "evicted"], 2);
+    t.mock.timers.tick(2_499);
+    // A subsequent hub observation completes after the preceding world changes.
+    await fx.service.recordRunFinished(session, "barrier");
+    assert.deepEqual(await store.load(session), before, "detector-only changes wait for the debounce deadline");
+    await fx.service.close();
+    const snapshot = await store.load(session);
+    const detector = snapshot?.detectors["effect-reverted"] as {
+      entries: { key: string; values: { value: { value: number } }[] }[];
+    };
+    const valuesFor = (name: string) => detector.entries.find(entry => entry.key.includes(`"name":"${name}"`))
+      ?.values.map(sample => sample.value.value);
+    assert.deepEqual(valuesFor("retained"), [0, 1, 2]);
+    assert.deepEqual(valuesFor("neighbor"), [0, 1, 2]);
+    assert.deepEqual(valuesFor("evicted"), [1, 2], "an evicted key starts a new baseline");
+  });
+
+  it("persists a learning fact from a Run that was finishing when the Session closed", async (t) => {
+    const workspace = createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence() });
+    const fx = await fixture({ workspaceStoreFor: () => workspace });
+    t.after(() => fx.cleanup());
+    await createAndStart(fx);
+    let release!: () => void;
+    let start!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { start = resolve; });
+    const read = workspace.getActive.bind(workspace);
+    t.mock.method(workspace, "getActive", async (sessionId: string) => {
+      start();
+      await gate;
+      return read(sessionId);
+    });
+    const finished = fx.service.recordRunFinished("session-1", "finishing");
+    await started;
+    try {
+      await fx.service.close();
+    } finally {
+      release();
+    }
+    await finished;
+    const snapshot = await createFileLearningOpportunityStore({ dataDir: fx.dataDir }).load("session-1");
+    assert.equal((snapshot?.detectors["untried-candidate"] as { runs: number } | undefined)?.runs, 1);
   });
 
   it("backfills file-backed world ledgers in a worker and disposes pending reconciliation", async (t) => {
@@ -6143,6 +6309,8 @@ describe("SessionService", () => {
         await fx.service.start("session-1");
         assert.ok(emitBatch !== undefined, "expected subscribeObservations listener");
         assert.ok(firstBatch !== undefined, "expected initial gridworld observation batch");
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
         const baseAssertion = firstBatch.observations.find(
           (o): o is Extract<Batch["observations"][number], { kind: "assertion" }> =>
             o.kind === "assertion"
@@ -6181,7 +6349,7 @@ describe("SessionService", () => {
         };
         const keyProp = { namespace: "probe", name: "pos" };
         const negZeroProp = { namespace: "probe", name: "negzero" };
-        emitBatch({
+        await ingestAndWait(port.observer, emitBatch, {
           ...firstBatch,
           observations: [
             makeAssertion(1, keyProp, {
@@ -6192,11 +6360,10 @@ describe("SessionService", () => {
             makeAssertion(2, negZeroProp, { type: "number", value: -0 }),
           ],
         });
-        await new Promise((resolve) => setTimeout(resolve, 40));
 
         // 2) Repeat with structurally identical fresh object (reversed key order) and same -0:
         // must NOT throw on -0 and must NOT record a world_ingest transition in effect-reverted.
-        emitBatch({
+        await ingestAndWait(port.observer, emitBatch, {
           ...firstBatch,
           observations: [
             makeAssertion(3, keyProp, {
@@ -6207,7 +6374,6 @@ describe("SessionService", () => {
             makeAssertion(4, negZeroProp, { type: "number", value: -0 }),
           ],
         });
-        await new Promise((resolve) => setTimeout(resolve, 40));
         await fx.service.flushLearning!("session-1");
 
         const beforeChange = existsSync(loPath)
@@ -6229,7 +6395,7 @@ describe("SessionService", () => {
         );
 
         // 3) Emit an actually changed value: MUST emit world_ingest with previousValue -> value.
-        emitBatch({
+        await ingestAndWait(port.observer, emitBatch, {
           ...firstBatch,
           observations: [
             makeAssertion(5, keyProp, {
@@ -6239,7 +6405,6 @@ describe("SessionService", () => {
             }),
           ],
         });
-        await new Promise((resolve) => setTimeout(resolve, 50));
         await fx.service.flushLearning!("session-1");
 
         const afterChange = JSON.parse(await readFile(loPath, "utf8")) as {
@@ -6261,8 +6426,6 @@ describe("SessionService", () => {
             { type: "json", schemaId: "probe.pos", value: { x: 3, y: 4 } },
           ]
         );
-        const port = await fx.service.driverPort("session-1");
-        assert.ok(port);
         await port.runtime.run({ trigger: { type: "user_input", content: "move east" } });
         const completion = port.observer.history().find(event => event.kind === "execution:completed");
         assert.ok(completion);
@@ -6283,15 +6446,7 @@ describe("SessionService", () => {
         // The change at 15,001 ms cannot supply evidence for the final return.
         for (const [elapsed, amount] of [[0, 0], [1, 1], [2, 0], [15_000, 1], [15_001, 0], [15_002, 1]] as const) {
           fx.now.value = completedAt + elapsed;
-          const ingested = new Promise<void>(resolve => {
-            const off = port.observer.subscribe(event => {
-              if (event.kind === "observation_ingested") {
-                off();
-                resolve();
-              }
-            });
-          });
-          emitBatch({
+          await ingestAndWait(port.observer, emitBatch, {
             ...firstBatch,
             observations: [
               ...[...attributable, ...ambient].map(name =>
@@ -6303,7 +6458,6 @@ describe("SessionService", () => {
               },
             ],
           });
-          await ingested;
         }
         await fx.service.flushLearning!("session-1");
         const snapshot: import("@ludens/composition/learning-signals").LearningHubSnapshot =

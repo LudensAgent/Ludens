@@ -10,6 +10,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { scheduler } from "node:timers/promises";
@@ -34,6 +35,7 @@ import {
   readSessionWorldLedgerProjection,
   storageCollections,
   type SessionWorldLedgerSnapshot,
+  type WorldLedgerWorkerReply,
   type WorldLedgerWorkerRequest,
 } from "./world-ledger-worker.ts";
 
@@ -108,6 +110,7 @@ import {
   createFileLearningOpportunityStore,
   createLearningSignalHub,
   type LearningDeliverable,
+  type LearningFact,
   type LearningSignalHub,
 } from "@ludens/composition/learning-signals";
 import {
@@ -493,6 +496,7 @@ export interface SessionService {
 interface LearningRuntime {
   triage?: LearningTriageSubagent;
   readonly hub: LearningSignalHub;
+  observe(fact: LearningFact): ReturnType<LearningSignalHub["observe"]>;
   readonly eventSource: LearningEventSource;
   readonly reader?: SkillLifecycleReader;
   readonly observationValues: Map<
@@ -502,13 +506,22 @@ interface LearningRuntime {
   readonly executionWorldStart: Map<string, number>;
   pendingWorldChanges: Promise<void>;
   pendingFlush: Promise<void>;
-  closing: boolean;
+  phase: "open" | "closing" | "closed";
   observationCount: number;
   pendingWakeups: LearningDeliverable[];
   readonly pendingDeliberatePrefixes: Set<string>;
 }
 
+async function flushLearningOnClose(learning: LearningRuntime | undefined) {
+  if (!learning) return;
+  await learning.pendingFlush.catch(() => undefined);
+  await learning.pendingWorldChanges.catch(() => undefined);
+  learning.phase = "closed";
+  await learning.hub.flush();
+}
+
 const MAX_PENDING_DELIBERATE_LEARNING_PREFIXES = 32;
+const MAX_OBSERVATION_VALUES = 4_096;
 const MAX_PENDING_REFLEX_TERMINAL_SIGNALS = 2;
 const REFLEX_TERMINAL_SIGNAL_PREFIX = "reflex:terminal:";
 
@@ -709,15 +722,100 @@ export async function readSessionWorldLedgerSnapshot(
   return (await readSessionWorldLedgerProjection(provider, session, environment, offlineSinceMs, options)).snapshot;
 }
 
-/** Owns the observation projection and the worker that periodically reconciles it. */
-export function createSessionWorldLedger(
+type WorldLedgerProjection = Awaited<ReturnType<typeof readSessionWorldLedgerProjection>>;
+
+function createWorldLedgerReader() {
+  const queue = createSerialQueue();
+  let client: ReturnType<typeof start> | undefined;
+  let idleTimer: NodeJS.Timeout | undefined;
+  let terminating: Promise<number> | undefined;
+  let nextId = 0;
+
+  const close = () => {
+    clearTimeout(idleTimer);
+    if (client) {
+      terminating = client.worker.terminate();
+      client = undefined;
+    }
+    return terminating;
+  };
+
+  function start() {
+    const worker = new Worker(new URL("./world-ledger-worker.ts", import.meta.url));
+    const stopped = new AbortController();
+    const fail = (error: unknown) => {
+      stopped.abort(error);
+      if (client?.worker === worker) {
+        clearTimeout(idleTimer);
+        client = undefined;
+      }
+    };
+    worker.once("error", fail);
+    worker.once("exit", code => fail(new Error(`world ledger worker exited (${code})`)));
+    worker.once("messageerror", error => {
+      if (client?.worker === worker) close();
+      fail(error);
+    });
+    return { worker, signal: stopped.signal };
+  }
+
+  return {
+    close,
+    read(request: WorldLedgerWorkerRequest, signal: AbortSignal) {
+      return new Promise<WorldLedgerProjection>((resolve, reject) => {
+        // A closing Session can leave the queue while another Session is scanning.
+        const cancelQueued = () => reject(signal.reason);
+        signal.addEventListener("abort", cancelQueued, { once: true });
+        void queue.serialize(async () => {
+          signal.removeEventListener("abort", cancelQueued);
+          signal.throwIfAborted();
+          clearTimeout(idleTimer);
+          const current = client ??= start();
+          current.worker.ref();
+          const id = ++nextId;
+          try {
+            current.worker.postMessage({ id, request });
+            const [reply] = await once(current.worker, "message", {
+              signal: AbortSignal.any([signal, current.signal]),
+            }) as [WorldLedgerWorkerReply];
+            if (reply.id !== id) throw new Error("world ledger worker replied to a different request");
+            if ("error" in reply) throw new Error(reply.error);
+            return reply.projection;
+          } finally {
+            if (client === current) {
+              // An interrupted scan must release its SQLite snapshot before the next read.
+              if (signal.aborted) await close();
+              else {
+                current.worker.unref();
+                idleTimer = setTimeout(close, 30_000).unref();
+              }
+            }
+          }
+        }).then(resolve, reject);
+      });
+    },
+  };
+}
+
+type SessionWorldLedgerInputs = [
   stores: Pick<DeploymentStores, "openWorldProvider">,
   session: Pick<SessionStateRecord, "world" | "sessionKey">,
   environment: Pick<AdapterEnvironmentFacts, "adapterId" | "stateSnapshot" | "dimension">,
   spatialSpaceId: string | undefined,
   clock: () => number,
   filePath?: string,
+];
+
+/** Creates a standalone ledger with its own reader. */
+export function createSessionWorldLedger(...inputs: SessionWorldLedgerInputs) {
+  return openSessionWorldLedger(undefined, ...inputs);
+}
+
+function openSessionWorldLedger(
+  sharedReader: ReturnType<typeof createWorldLedgerReader> | undefined,
+  ...[stores, session, environment, spatialSpaceId, clock, filePath]: SessionWorldLedgerInputs
 ) {
+  const reader = sharedReader ?? createWorldLedgerReader();
   const observedSpaces = new Set<string>();
   const observeSpace = (value?: string) => {
     const space = value?.trim();
@@ -731,14 +829,13 @@ export function createSessionWorldLedger(
   const scope = { type: "agent", agentId: session.sessionKey } as const;
   const world = { worldId: session.world.worldId, generation: session.world.generation, adapterId: environment.adapterId };
   const { selfSubject: self, fields } = environment.stateSnapshot ?? {};
-  const empty = (): Awaited<ReturnType<typeof readSessionWorldLedgerProjection>> => ({
+  const empty = (): WorldLedgerProjection => ({
     snapshot: { worldLedger: { storageComplete: false } },
     objects: new Map(),
     rememberedContainers: new Map(),
     selfSpace: undefined,
     worldSpace: undefined,
   });
-  type Projection = ReturnType<typeof empty>;
   type PointFact = Pick<WorldStateItem, "subject" | "property"> & {
     readonly field: "inventory" | "position" | "selfSpace" | "worldSpace" | "object";
     readonly refId: string;
@@ -752,7 +849,6 @@ export function createSessionWorldLedger(
   let generation = 0;
   let observationRevision = 0;
   let duringScan: Map<string, PointFact> | undefined;
-  let worker: Worker | undefined;
   let pending: Promise<void> | undefined;
   let observed: Promise<void> | undefined;
   const lifetime = new AbortController();
@@ -767,7 +863,7 @@ export function createSessionWorldLedger(
     refreshAt = -Infinity;
     generation += 1;
   };
-  const readFull = async (boundary: number | undefined): Promise<Projection> => {
+  const readFull = async (boundary: number | undefined): Promise<WorldLedgerProjection> => {
     const source = provider();
     const fromProvider = () => readSessionWorldLedgerProjection(source, session, environment, boundary, {
       captureObjects: true, signal,
@@ -793,21 +889,9 @@ export function createSessionWorldLedger(
       offlineSinceMs: boundary, now: clock(),
     };
     signal.throwIfAborted();
-    const thread = new Worker(new URL("./world-ledger-worker.ts", import.meta.url), { workerData: request });
-    worker = thread;
-    return new Promise<Projection>((resolve, reject) => {
-      let result: Projection | undefined;
-      let failure: Error | undefined;
-      thread.once("message", (message: Projection) => { result = message; });
-      thread.once("error", (error: Error) => { failure = error; });
-      thread.once("exit", code => {
-        if (worker === thread) worker = undefined;
-        if (code === 0 && result !== undefined) resolve(result);
-        else reject(failure ?? new Error(`world ledger worker exited (${code})`));
-      });
-    });
+    return reader.read(request, signal);
   };
-  const applyPoints = (base: Projection, facts: Iterable<PointFact>, boundary: number | undefined): Projection => {
+  const applyPoints = (base: WorldLedgerProjection, facts: Iterable<PointFact>, boundary: number | undefined): WorldLedgerProjection => {
     let { currentPosition, worldLedger } = base.snapshot;
     let { selfSpace, worldSpace } = base;
     let storage: {
@@ -1022,7 +1106,7 @@ export function createSessionWorldLedger(
     },
     async close() {
       lifetime.abort();
-      await worker?.terminate();
+      if (sharedReader === undefined) await reader.close();
       await pending;
       await observed;
     },
@@ -1456,6 +1540,7 @@ export function createSessionService(
     });
   };
   const live = new Map<string, LiveSession>();
+  const ledgerReader = createWorldLedgerReader();
   const macroRetrospectiveSessions = new Set<string>();
   const modeDecisions = new Map<string, ModeChangeRecord>();
   const continuationQueue = createContinuationQueue();
@@ -1881,6 +1966,7 @@ export function createSessionService(
           ].join("\n");
     let handle: SessionRuntimeHandle | undefined;
     let closeLedger: (() => Promise<void>) | undefined;
+    let openingLearning: LearningRuntime | undefined;
     let externalSignals: ExternalSignalSampler | undefined;
     const peerChatTriggerListeners = new Set<(sessionKey: string) => void>();
     const peerChat = createPeerChatCoordinator({
@@ -2055,6 +2141,7 @@ export function createSessionService(
       );
       const learningHub = createLearningSignalHub({
         clock,
+        persistDebounceMs: 2_500,
         store: createFileLearningOpportunityStore({
           dataDir: options.dataDir,
         }),
@@ -2107,17 +2194,27 @@ export function createSessionService(
       const learningPackage = createLearningToolPackage();
       const learning: LearningRuntime = {
         hub: learningHub,
+        observe(fact) {
+          const result = learningHub.observe(record.sessionKey, fact);
+          if (learning.phase !== "closed") return result;
+          // A Run or execution can finish collecting its evidence after the shutdown flush.
+          return result.then(async opportunities => {
+            await learningHub.flush(record.sessionKey);
+            return opportunities;
+          });
+        },
         eventSource: learningEventSource,
         ...(learningReader === undefined ? {} : { reader: learningReader }),
         observationValues: new Map(),
         executionWorldStart: new Map(),
         pendingWorldChanges: Promise.resolve(),
         pendingFlush: Promise.resolve(),
-        closing: false,
+        phase: "open",
         observationCount: 0,
         pendingWakeups: [],
         pendingDeliberatePrefixes: new Set(),
       };
+      openingLearning = learning;
       const signalListeners = new Set<(signal: GameSignal) => void>();
       const reflexTriggerListeners = new Set<(sessionKey: string) => void>();
       const continuationTriggerListeners = new Set<
@@ -2252,7 +2349,7 @@ export function createSessionService(
       const ledgerFile = options.worldLedgerFileFor === undefined
         ? join(options.stores.dataDir, "deployment", "worlds", `${record.world.worldKey}.sqlite`)
         : options.worldLedgerFileFor(record.world.worldKey);
-      const worldLedger = createSessionWorldLedger(options.stores, record, facts, spatial?.space.spaceId, clock, ledgerFile);
+      const worldLedger = openSessionWorldLedger(ledgerReader, options.stores, record, facts, spatial?.space.spaceId, clock, ledgerFile);
       closeLedger = worldLedger.close;
       const sessionStores = { ...options.stores,
         [readCognitionObjectSnapshot]: () => worldLedger.readObjectSnapshot(latestOfflineBoundary(offlineIntervalsRef.current)),
@@ -2478,7 +2575,7 @@ export function createSessionService(
           if (classifySignalForAffect(signal)?.driverKind === "severe_setback") goalProgress.recordSetback();
           affectController?.recordSignal(signal, offlineIntervalsRef.current, pausedIntervalsRef.current);
           void (async () => {
-            const observed = await learning.hub.observe(record.sessionKey, {
+            const observed = await learning.observe({
               source: "event",
               at: clock(),
               data: {
@@ -2698,8 +2795,8 @@ export function createSessionService(
               result.status !== "rejected" &&
               cancelledIds.length > 0;
             if (preempted) {
-              await learning.hub
-                .observe(record.sessionKey, {
+              await learning
+                .observe({
                   source: "session",
                   at: clock(),
                   data: {
@@ -2842,7 +2939,7 @@ export function createSessionService(
         goalProgress.recordExecution({ actions, status, startedAt: material.report.startedAt,
           endedAt: material.report.endedAt ?? now, offlineIntervals: offline, pausedIntervals: paused });
         void flushVisitedSectors();
-        await learning.hub.observe(record.sessionKey, {
+        await learning.observe({
           source: "execution",
           at: clock(),
           data: {
@@ -3039,6 +3136,10 @@ export function createSessionService(
             const key = `${subjectKey}|${propertyKey}`;
             const valueCanonical = safeCanonicalValue(observation.value);
             const previous = learning.observationValues.get(key);
+            if (previous !== undefined) learning.observationValues.delete(key);
+            else if (learning.observationValues.size === MAX_OBSERVATION_VALUES) {
+              learning.observationValues.delete(learning.observationValues.keys().next().value!);
+            }
             learning.observationValues.set(key, {
               value: observation.value,
               canonical: valueCanonical,
@@ -3066,7 +3167,7 @@ export function createSessionService(
               : undefined;
             learning.pendingWorldChanges = learning.pendingWorldChanges.then(async () => {
               const skillRef = await completion?.skill;
-              await learning.hub.observe(record.sessionKey, {
+              await learning.observe({
                 source: "world_ingest",
                 at,
                 data: {
@@ -3200,11 +3301,13 @@ export function createSessionService(
         ...(skillMetrics === undefined ? {} : { skillMetrics }),
       };
     } catch (error) {
+      if (openingLearning) openingLearning.phase = "closing";
       peerChat.close();
       await externalSignals?.close().catch(() => undefined);
       await handle?.close().catch(() => undefined);
       await closeLedger?.();
       await host.shutdown().catch(() => undefined);
+      await flushLearningOnClose(openingLearning);
       throw error;
     }
   };
@@ -3322,7 +3425,7 @@ export function createSessionService(
     closeOptions?: { readonly timeoutMs?: number }
   ): Promise<void> => {
     if (session.learning !== undefined) {
-      session.learning.closing = true;
+      session.learning.phase = "closing";
     }
     try {
       session.peerChat.close();
@@ -3331,12 +3434,14 @@ export function createSessionService(
       await session.handle.close(closeOptions);
       await session.affectController?.flush();
       await session.flushVisitedSectors({ force: true });
-      await session.learning?.pendingFlush.catch(() => undefined);
-      await session.learning?.pendingWorldChanges.catch(() => undefined);
     } finally {
       macroRetrospectiveSessions.delete(session.spec.sessionKey);
-      await session.worldLedger.close();
-      await session.host.shutdown().catch(() => undefined);
+      try {
+        await flushLearningOnClose(session.learning);
+      } finally {
+        await session.worldLedger.close();
+        await session.host.shutdown().catch(() => undefined);
+      }
     }
   };
 
@@ -4591,7 +4696,7 @@ export function createSessionService(
           typeof runId === "string" && runId.length > 0
             ? runId
             : `run-${clock()}`;
-        await session.learning.hub.observe(sessionKey, {
+        await session.learning.observe({
           source: "session",
           at: clock(),
           data: { kind: "run_finished", runId: resolvedRunId },
@@ -4605,18 +4710,18 @@ export function createSessionService(
       if (
         session === undefined ||
         learning === undefined ||
-        learning.closing ||
+        learning.phase !== "open" ||
         closing !== undefined
       ) {
         return;
       }
       const runFlush = learning.pendingFlush.then(async () => {
-        if (learning.closing || closing !== undefined || !live.has(sessionKey)) {
+        if (learning.phase !== "open" || closing !== undefined || !live.has(sessionKey)) {
           return;
         }
         try {
           await learning.pendingWorldChanges;
-          if (learning.closing || closing !== undefined) {
+          if (learning.phase !== "open" || closing !== undefined) {
             return;
           }
           if (learning.reader !== undefined) {
@@ -4629,10 +4734,10 @@ export function createSessionService(
               });
             }
             for (const fact of result.facts) {
-              await learning.hub.observe(sessionKey, fact);
+              await learning.observe(fact);
             }
           }
-          if (learning.closing || closing !== undefined) {
+          if (learning.phase !== "open" || closing !== undefined) {
             return;
           }
           if (learning.triage === undefined) {
@@ -4746,7 +4851,7 @@ export function createSessionService(
             await save(record);
           }
         }
-      })();
+      })().finally(() => ledgerReader.close());
       try {
         await closing;
       } finally {

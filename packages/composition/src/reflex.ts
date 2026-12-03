@@ -9,6 +9,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { SkillRef } from "@ludens/capabilities/contracts";
@@ -488,27 +489,33 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
     throw new ReflexError("invalid_input", "reflex store requires a dataDir");
   }
   const queue = createSerialQueue();
+  const cache = new Map<string, { version: string; orders: StandingOrder[] }>();
   const pathFor = (sessionKey: string): string =>
     join(options.dataDir, "sessions", sessionKey, "reflex.json");
   const key = (value: string): string => assertSafePathSegment(value, "sessionKey");
 
   const read = async (sessionKey: string): Promise<StandingOrder[]> => {
-    let raw: unknown;
+    const path = pathFor(sessionKey);
     try {
-      raw = await readJsonFile(pathFor(sessionKey));
+      const file = await stat(path, { bigint: true });
+      const version = `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`;
+      const cached = cache.get(sessionKey);
+      if (cached?.version === version) return structuredClone(cached.orders);
+      const raw = await readJsonFile(path);
+      if (raw != null && !Array.isArray(raw)) {
+        throw new ReflexError("corrupt", `reflex ${sessionKey} is not an array`);
+      }
+      const orders = raw?.map(parseOrder) ?? [];
+      cache.set(sessionKey, { version, orders });
+      return structuredClone(orders);
     } catch (error) {
+      cache.delete(sessionKey);
+      if (isRecord(error) && error.code === "ENOENT") return [];
       if (error instanceof SyntaxError) {
         throw new ReflexError("corrupt", `reflex ${sessionKey} is not JSON`);
       }
       throw error;
     }
-    if (raw === undefined || raw === null) {
-      return [];
-    }
-    if (!Array.isArray(raw)) {
-      throw new ReflexError("corrupt", `reflex ${sessionKey} is not an array`);
-    }
-    return raw.map(parseOrder);
   };
 
   const write = async (
@@ -516,6 +523,7 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
     orders: readonly StandingOrder[]
   ): Promise<void> => {
     await writeJsonAtomic(pathFor(sessionKey), orders);
+    cache.delete(sessionKey);
   };
   const changeOrder = (rawSessionKey: string, orderId: string, change: (order: StandingOrder) => StandingOrder | null) =>
     queue.serialize(async () => {
