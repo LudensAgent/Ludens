@@ -29,6 +29,11 @@ type CharacterClass = "ascii" | "cjk" | "digit" | "punctuation" | "other";
 
 type ResolvedOptions = Required<TokenEstimatorOptions>;
 
+type SerializeJson = (value: Record<string, unknown>) => string;
+const requestEstimatorFactories = new WeakMap<TokenEstimator, TokenEstimator & {
+  configure: (serialize: SerializeJson, weights: Map<string, number>) => TokenEstimator;
+}>();
+
 function isCjkCodePoint(codePoint: number): boolean {
   return (
     (codePoint >= 0x1100 && codePoint <= 0x11ff) ||
@@ -212,11 +217,11 @@ export function createTokenEstimator(
   }
 
   const weights: Record<CharacterClass, number> = {
-    ascii: resolved.asciiCharsPerToken,
-    cjk: resolved.cjkCharsPerToken,
-    digit: resolved.digitCharsPerToken,
-    punctuation: resolved.punctuationCharsPerToken,
-    other: resolved.otherCharsPerToken,
+    ascii: 1 / resolved.asciiCharsPerToken,
+    cjk: 1 / resolved.cjkCharsPerToken,
+    digit: 1 / resolved.digitCharsPerToken,
+    punctuation: 1 / resolved.punctuationCharsPerToken,
+    other: 1 / resolved.otherCharsPerToken,
   };
 
   const countText = (text: string): number => {
@@ -224,61 +229,142 @@ export function createTokenEstimator(
       throw invalidOptions("text must be a string");
     }
     let weighted = 0;
-    for (const character of text) {
-      // Iterating a string yields whole code points, so codePointAt(0) exists.
-      weighted += 1 / weights[classify(character.codePointAt(0)!)];
+    for (let index = 0; index < text.length;) {
+      const codePoint = text.codePointAt(index)!;
+      weighted += weights[classify(codePoint)];
+      index += codePoint > 0xffff ? 2 : 1;
     }
     return weighted;
   };
 
-  const countJson = (serialized: string): number =>
-    serialized.length / resolved.jsonCharsPerToken;
+  const configure = (
+    serializeJson: (value: Record<string, unknown>) => string,
+    textWeights?: Map<string, number>
+  ): TokenEstimator => {
+    const weight = (text: string) => {
+      if (textWeights === undefined) return countText(text);
+      const cached = textWeights.get(text);
+      if (cached !== undefined) return cached;
+      const value = countText(text);
+      textWeights.set(text, value);
+      return value;
+    };
+    // Each slot retains one immutable string per owner. Replacing a field on a
+    // mutable message or tool invalidates it, even when the object is reused.
+    const memoizedTextField = () => {
+      if (textWeights !== undefined) return (_owner: object, text: string) => weight(text);
+      const costs = new WeakMap<object, { text: string; weight: number }>();
+      return (owner: object, text: string) => {
+        const cached = costs.get(owner);
+        if (cached !== undefined && cached.text === text) return cached.weight;
+        const weight = countText(text);
+        costs.set(owner, { text, weight });
+        return weight;
+      };
+    };
+    const contentWeight = memoizedTextField();
+    const reasoningWeight = memoizedTextField();
+    const idWeight = memoizedTextField();
+    const nameWeight = memoizedTextField();
 
-  const estimateText = (text: string): number =>
-    Math.ceil(countText(text) * resolved.safetyRatio);
+    const countJson = (serialized: string): number =>
+      serialized.length / resolved.jsonCharsPerToken;
 
+    const estimateText = (text: string): number =>
+      Math.ceil(weight(text) * resolved.safetyRatio);
+
+    return {
+      estimateText,
+
+      estimateMessage(message: MindMessage): number {
+        if (typeof message !== "object" || message === null) {
+          throw invalidOptions("message must be an object");
+        }
+        let raw = resolved.messageOverhead;
+        if (message.content !== undefined) {
+          raw += contentWeight(message, message.content);
+        }
+        if (message.reasoningContent !== undefined) {
+          raw += reasoningWeight(message, message.reasoningContent);
+        }
+        if (message.toolCallId !== undefined) {
+          raw += idWeight(message, message.toolCallId);
+        }
+        for (const call of message.toolCalls ?? []) {
+          raw += idWeight(call, call.id);
+          raw += nameWeight(call, call.name);
+          // Mirror the provider mapper: malformed arguments are sent as their
+          // retained raw JSON, not as the empty parsed object.
+          const serialized =
+            call.argumentsError !== undefined && call.rawArguments !== undefined
+              ? call.rawArguments
+              : serializeJson(call.arguments);
+          raw += countJson(serialized);
+        }
+        return Math.ceil(raw * resolved.safetyRatio);
+      },
+
+      estimateTool(definition: ToolDefinition): number {
+        if (typeof definition !== "object" || definition === null) {
+          throw invalidOptions("tool definition must be an object");
+        }
+        const raw =
+          resolved.toolOverhead +
+          nameWeight(definition, definition.name) +
+          contentWeight(definition, definition.description) +
+          countJson(serializeJson(definition.parameters));
+        return Math.ceil(raw * resolved.safetyRatio);
+      },
+    };
+  };
+
+  const estimator = configure(JSON.stringify);
+  requestEstimatorFactories.set(estimator, { ...estimator, configure });
+  return estimator;
+}
+
+/** Only immutable text weights cross awaits. Object caches belong to the final synchronous pass. */
+export function createRequestSizing(base: TokenEstimator) {
+  const weights = new Map<string, number>();
+  const registered = requestEstimatorFactories.get(base);
+  const factory = registered !== undefined &&
+    registered.estimateMessage === base.estimateMessage &&
+    registered.estimateTool === base.estimateTool &&
+    registered.estimateText === base.estimateText
+    ? registered.configure
+    : undefined;
+  const json = new WeakMap<object, string>();
+  const serializeJson: SerializeJson = (value) => {
+    const cached = json.get(value);
+    if (cached !== undefined) return cached;
+    const serialized = JSON.stringify(value);
+    json.set(value, serialized);
+    return serialized;
+  };
+  const initial = factory?.(JSON.stringify, weights) ?? base;
+  const final = factory?.(serializeJson, weights) ?? base;
+  const memoize = <T>(
+    cache: { get(key: T): number | undefined; set(key: T, tokens: number): unknown },
+    estimate: (key: T, model?: string) => number
+  ) => (key: T, model?: string) => {
+    if (model !== undefined) return estimate(key, model);
+    const cached = cache.get(key);
+    if (cached !== undefined) return cached;
+    const tokens = estimate(key);
+    cache.set(key, tokens);
+    return tokens;
+  };
+  const estimator: TokenEstimator = {
+    estimateText: memoize(new Map<string, number>(), final.estimateText.bind(final)),
+    estimateMessage: memoize(new WeakMap<MindMessage, number>(), final.estimateMessage.bind(final)),
+    estimateTool: memoize(new WeakMap<ToolDefinition, number>(), final.estimateTool.bind(final)),
+  };
   return {
-    estimateText,
-
-    estimateMessage(message: MindMessage): number {
-      if (typeof message !== "object" || message === null) {
-        throw invalidOptions("message must be an object");
-      }
-      let raw = resolved.messageOverhead;
-      if (message.content !== undefined) {
-        raw += countText(message.content);
-      }
-      if (message.reasoningContent !== undefined) {
-        raw += countText(message.reasoningContent);
-      }
-      if (message.toolCallId !== undefined) {
-        raw += countText(message.toolCallId);
-      }
-      for (const call of message.toolCalls ?? []) {
-        raw += countText(call.id);
-        raw += countText(call.name);
-        // Mirror the provider mapper: malformed arguments are sent as their
-        // retained raw JSON, not as the empty parsed object.
-        const serialized =
-          call.argumentsError !== undefined && call.rawArguments !== undefined
-            ? call.rawArguments
-            : JSON.stringify(call.arguments);
-        raw += countJson(serialized);
-      }
-      return Math.ceil(raw * resolved.safetyRatio);
-    },
-
-    estimateTool(definition: ToolDefinition): number {
-      if (typeof definition !== "object" || definition === null) {
-        throw invalidOptions("tool definition must be an object");
-      }
-      const raw =
-        resolved.toolOverhead +
-        countText(definition.name) +
-        countText(definition.description) +
-        countJson(JSON.stringify(definition.parameters));
-      return Math.ceil(raw * resolved.safetyRatio);
-    },
+    initial,
+    estimator,
+    historicalViews: new WeakMap<MindMessage, MindMessage>(),
+    serializeJson,
+    heuristic: factory !== undefined,
   };
 }
 

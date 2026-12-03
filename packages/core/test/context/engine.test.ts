@@ -315,6 +315,180 @@ function expectEngineError(
   );
 }
 
+test("a calibrated build reuses history and tool measurements across its trace", async (t) => {
+  const messages = [
+    { ...assistant("msg_old", "雪🙂"), reasoningContent: "hidden" },
+    user(),
+    assistantToolCall("msg_call", "c", undefined, {
+      content: "雪", reasoningContent: "🧠",
+      toolCalls: [{ id: "c", name: "look", arguments: { at: "北" } }],
+    }),
+    toolResultMessage("msg_tool", "c", undefined, { content: "a\t𠀀" }),
+  ];
+  const harness = await createHarness({ messages });
+  t.after(harness.cleanup);
+  const actual = createTokenEstimator();
+  const fullCalls: string[] = [];
+  const toolCalls: ToolDefinition[] = [];
+  const engine = createEngine(harness.manager, {
+    prompts: { systemPrompt: () => "rule", runtimeInstructions: () => "" },
+    clock: () => 42,
+    generateMessageId: () => "ctx_s",
+    tokenCalibration: { factor: () => 1.25 },
+    tokenEstimator: {
+      estimateText: actual.estimateText,
+      estimateMessage(message) {
+        if (message.content) fullCalls.push(message.id);
+        return actual.estimateMessage(message);
+      },
+      estimateTool(definition) {
+        toolCalls.push(definition);
+        return actual.estimateTool(definition);
+      },
+    },
+  });
+  const input = buildInput(harness.session.id, {
+    tools: [{ name: "look", description: "map", parameters: {
+      type: "object", properties: { at: { type: "string" } },
+    } }],
+  });
+  await engine.buildRequest(input);
+  fullCalls.length = 0;
+  toolCalls.length = 0;
+  const { request, breakdown, trace } = await engine.buildRequest(input);
+  assert.deepEqual(request.messages, [
+    { id: "ctx_s", role: "system", content: "rule", createdAt: 42,
+      metadata: { sessionId: input.sessionId, synthetic: true, source: "context" } },
+    ...messages.map((message) => ({ ...message, metadata: { sessionId: input.sessionId } })),
+  ]);
+  assert.deepEqual(request.tools, input.tools);
+  assert.deepEqual(trace.tokenCalibration, { factor: 1.25, estimatedInputTokens: 116 });
+  assert.equal(request.metadata?.estimatedInputTokens, 116);
+  assert.deepEqual(breakdown, {
+    system: 8, runtime: 0, dynamic: 0, history: 49, tools: 90, total: 147, budget: 10_000,
+  });
+  assert.deepEqual(trace.cost, {
+    fixed: 98, protocol: 43, workspace: 0, readBodies: 2, recent: 4, otherDynamic: 0,
+    projection: { referenceViews: 0, distilledViews: 0, sourceTokens: 0, projectedTokens: 0, savedTokens: 0 },
+    total: 147,
+  });
+  assert.deepEqual(trace.cache, {
+    segments: {
+      model: "4b6d23785b68f6b7e1265af9458c171e73874d924d9a6cd1553a46e6ff79226d",
+      system1: "98c335550e10f840e622f4ce9d1c769c56eeffb39c70bebb457e46615cf2b1fb",
+      tools: "dc8cef764547f132fb9a096314046b7ab9e1b9c91ec4ffef9a4bd75cb183ee5b",
+      toolNames: ["look"],
+      history: [
+        "a44109b3a43c31384dee54500fc07a39d417b3bac8c227ac67664f4e54533773",
+        "0f19749a877924736ac9a54e544719d55f172775f760c92696c787b80a80e421",
+        "0e21dd73406ab436056f2b4166ceb451d58640fe93ddd1e54b1fd5d34391e678",
+        "78b100c12acdec160e4ca3fad20d96261c0e0369832636812b67c81c6b8d9901",
+      ],
+    },
+    previous: { commonPrefixTokens: 147, commonPrefixBytes: 264, commonPrefixMessages: 5, firstDivergent: "none" },
+    cacheablePrefixTokens: 147, cacheablePrefixBytes: 264, totalTokens: 147, cacheablePrefixRatio: 1,
+  });
+  for (const { id } of messages) {
+    const count = fullCalls.filter((called) => called === id).length;
+    assert.ok(count <= 2, `${id} was measured ${count} times`);
+  }
+  assert.deepEqual(toolCalls, [input.tools![0], input.tools![0], request.tools[0]]);
+  assert.equal(toolCalls.filter((definition) => definition === request.tools[0]).length, 1);
+});
+
+test("the built-in estimator scans repeated text once and shares the final JSON measurements", async (t) => {
+  const body = "AB𠀀🙂雪";
+  const harness = await createHarness({ messages: [
+    { ...assistant("msg_old", body), reasoningContent: "earlier" }, user(),
+    assistantToolCall("msg_call", "c", undefined, {
+      content: body, reasoningContent: body, toolCalls: [{ id: "c", name: "look", arguments: { at: "北" } }],
+    }),
+    toolResultMessage("msg_tool", "c", undefined, { content: body }),
+  ] });
+  t.after(harness.cleanup);
+  const input = buildInput(harness.session.id, { tools: [tool] });
+  await harness.engine.buildRequest(input);
+  const scans = t.mock.method(String.prototype, "codePointAt");
+  const encodes = t.mock.method(JSON, "stringify");
+  const { request } = await harness.engine.buildRequest(input);
+  assert.equal(scans.mock.calls.filter((call) => call.this === body).length, 5);
+  const argumentsObject = request.messages.find((message) => message.id === "msg_call")!.toolCalls![0].arguments;
+  const encoded = encodes.mock.calls.map((call) => call.arguments[0]);
+  assert.equal(encoded.filter((value) => value === argumentsObject).length, 2, "before and after awaited work");
+  assert.equal(encoded.filter((value) => value === request.tools[0].parameters).length, 1, "final tool snapshot");
+});
+
+test("builds observe nested edits across extraction and preserve custom estimator inputs", async (t) => {
+  const args = { hint: { text: "x" } };
+  const harness = await createHarness({ messages: [
+    user(),
+    assistantToolCall("msg_call", "c", undefined, { toolCalls: [{ id: "c", name: "x", arguments: args }] }),
+    toolResultMessage("msg_tool", "c"),
+  ] });
+  t.after(harness.cleanup);
+  const entries = await harness.manager.getTranscriptEntries(harness.session.id);
+  entries[1].message.toolCalls![0].arguments = args;
+  const schema = { properties: { count: { description: "x" } }, type: "object" };
+  const source = { ...tool, parameters: schema };
+  const input = buildInput(harness.session.id, { tools: [source] });
+  const engine = createEngine({ ...harness.manager, getTranscriptEntries: async () => entries }, {
+    tokenEstimator: {
+      ...estimator,
+      estimateTool(definition) {
+        // The catalog object carries an external estimate. Copies use the ordinary estimator.
+        return definition === source ? schema.properties.count.description.length : 3;
+      },
+    },
+    extractor: { async extract({ entries }) {
+      await Promise.resolve();
+      schema.properties.count.description = "updated";
+      args.hint.text = "updated";
+      return { entries, references: [], droppedEntryIds: [], dropped: [] };
+    } },
+  });
+  const result = await engine.buildRequest(input);
+  assert.equal(result.breakdown.history, 30, "final history includes the edited tool-call arguments");
+  assert.equal(result.breakdown.tools, 7, "assembly sizes the current catalog definition");
+  assert.equal(result.request.metadata?.estimatedInputTokens, 42, "the final estimate sizes the returned copy");
+  assert.equal(result.trace.cache?.totalTokens, 42);
+  assert.notEqual(result.request.tools[0], source);
+  assert.deepEqual(result.request.tools[0].parameters, schema);
+});
+
+test("the final trace prices the request returned by a host validator", async (t) => {
+  const harness = await createHarness({ messages: [assistant("msg_old", "abcd"), user()] });
+  t.after(harness.cleanup);
+  const custom = createTokenEstimator();
+  custom.estimateMessage = (message) => message.content?.length ?? 0;
+  custom.estimateTool = (definition) => String(definition.parameters.title).length;
+  let tupleTitle = "one";
+  const engine = createEngine(harness.manager, {
+    prompts: { systemPrompt: () => "r", runtimeInstructions: () => "" },
+    tokenEstimator: custom,
+    validateModelRequest(request) {
+      validateModelRequest(request);
+      request.messages[1].content = "changed";
+      request.tools[0].parameters = {
+        title: "changed",
+        toJSON: (key: string) => ({ title: key === "2" ? tupleTitle : "unchanged" }),
+      };
+    },
+  });
+  const input = buildInput(harness.session.id, {
+    tools: [{ ...tool, parameters: { type: "object", title: "x" } }],
+  });
+  const result = await engine.buildRequest(input);
+  assert.equal(result.breakdown.total, 8, "assembly priced its original system, history and tool");
+  assert.equal(result.request.metadata?.estimatedInputTokens, 17);
+  assert.equal(result.trace.cache?.totalTokens, 17);
+  assert.equal(result.trace.cost?.recent, 9);
+  assert.equal(result.trace.cache?.segments.tools, "7e1e2ae95a20b5518b8b062fe8f0b45999a85e97cf6fd8846cb6bd4f2b3aea18");
+  tupleTitle = "two";
+  const changed = await engine.buildRequest(input);
+  assert.equal(changed.trace.cache?.previous?.firstDivergent, "tools");
+  assert.equal(changed.trace.cache?.totalTokens, 17);
+});
+
 test("engine builds a provider-neutral request with trace evidence", async () => {
   const harness = await createHarness();
   try {

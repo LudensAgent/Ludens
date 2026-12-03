@@ -457,6 +457,14 @@ export function assembleContext(
   input: ContextAssemblyRequest,
   signal?: AbortSignal
 ): ContextAssemblyResult {
+  return assembleContextForBuild(input, signal);
+}
+
+export function assembleContextForBuild(
+  input: ContextAssemblyRequest,
+  signal?: AbortSignal,
+  historicalViews?: WeakMap<MindMessage, MindMessage>
+): ContextAssemblyResult {
   validateInput(input);
   if (signal !== undefined && !isAbortSignal(signal)) {
     throw invalidRequest("signal must be an AbortSignal");
@@ -540,7 +548,7 @@ export function assembleContext(
     runtimeMessage === undefined
       ? 0
       : input.estimator.estimateMessage(runtimeMessage);
-  const historyMessageTokens = messagesForContextSizing(input.history).map(
+  const historyMessageTokens = messagesForContextSizing(input.history, historicalViews).map(
     (message) => input.estimator.estimateMessage(message)
   );
   const historyTokens = historyMessageTokens.reduce((total, tokens) => total + tokens, 0);

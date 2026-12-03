@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Hash } from "node:crypto";
 import test from "node:test";
 
 import { createContextEngine } from "@ludens/core/context/context-engine.ts";
@@ -157,6 +158,41 @@ function tokensBeforeTail({ request }: ContextBuildResult, factor = 1): number {
   const tools = request.tools.map((tool) => estimator.estimateTool(tool));
   return [...messages, ...tools].reduce((total, tokens) => total + Math.ceil(tokens * factor), 0);
 }
+
+test("an unchanged prefix reuses canonical message and tool-list fingerprints across cloned requests", async (t) => {
+  const harness = await createHarness(undefined, [
+    user(), assistantToolCall("msg_call", "call_1"), toolResultMessage("msg_result", "call_1"),
+  ]);
+  t.after(harness.cleanup);
+  const parameters = { type: "object", properties: { at: { type: "string" } } };
+  const tools = [{ ...tool, parameters }];
+  const first = await harness.build({ tools });
+  const returnedCall = first.request.messages.find((message) => message.id === "msg_call")!.toolCalls![0];
+  returnedCall.arguments.changed = true;
+  const encode = t.mock.method(JSON, "stringify");
+  const digest = t.mock.method(Hash.prototype, "digest");
+  const second = await harness.build({ tools });
+  const encodings = encode.mock.calls.map((call) => call.arguments[0]);
+  const messages = encodings.filter((value) =>
+    Array.isArray(value) && value.length === 5 && Array.isArray(value[4])
+  );
+  const catalogs = encodings.filter((value) =>
+    Array.isArray(value) && Array.isArray(value[0]) && value[0][0] === tool.name
+  );
+  assert.deepEqual(second.trace.cache?.segments, first.trace.cache?.segments);
+  assert.deepEqual([messages.length, catalogs.length], [0, 0], "unchanged canonical segments encoded");
+  assert.equal(digest.mock.callCount(), 0, "identical prompt bytes reuse every SHA-256 digest");
+
+  parameters.properties.at.type = "number";
+  const changed = await harness.build({ tools });
+  assert.equal(changed.trace.cache?.previous?.firstDivergent, "tools");
+  assert.equal(changed.trace.cache?.previous?.toolsChange, "modify");
+  assert.equal(digest.mock.callCount(), 1, "a same-length nested edit rehashes only the tools");
+  assert.deepEqual(first.request.tools[0].parameters, {
+    type: "object", properties: { at: { type: "string" } },
+  }, "the returned tool definition owns its schema snapshot");
+  assert.notEqual(changed.trace.cache?.segments.tools, first.trace.cache?.segments.tools);
+});
 
 test("cache attribution distinguishes the first divergent request segment", async () => {
   const cases: Array<{

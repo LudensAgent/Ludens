@@ -54,12 +54,47 @@ test("token estimation distinguishes ASCII, CJK, digits, and punctuation", () =>
     { name: "eight digits", text: "12345678", expected: 8 },
     { name: "JSON object", text: '{"a":1}', expected: 7 },
     { name: "non-identifier symbol", text: "🙂", expected: 1 },
+    { name: "ASCII whitespace and underscore", text: " \t\r\n_", expected: 2 },
+    { name: "other whitespace", text: "\v\f\u00a0", expected: 3 },
+    { name: "adjacent astral CJK, emoji and punctuation", text: "𠀀🧠!🙂", expected: 4 },
+    { name: "unpaired high and low surrogates", text: "\ud800a\udc00", expected: 3 },
     { name: "100 ASCII chars", text: "a".repeat(100), expected: 25 },
   ];
 
   for (const { name, text, expected } of cases) {
     assert.equal(estimator.estimateText(text), expected, name);
   }
+  const fractional = createTokenEstimator({ ...UNIT_OPTIONS, asciiCharsPerToken: 10, cjkCharsPerToken: 0.5 });
+  assert.equal(fractional.estimateText("a".repeat(30)), 4, "round after accumulating each fractional weight");
+  assert.equal(fractional.estimateText("𠀀🙂"), 3, "astral CJK and emoji use distinct weights");
+});
+
+test("estimator reuses unchanged text and observes edits to mutable messages and schemas", (t) => {
+  const estimator = createTokenEstimator(UNIT_OPTIONS);
+  const message = userMessage("abcdefgh");
+  const codePoints = t.mock.method(String.prototype, "codePointAt");
+  assert.equal(estimator.estimateMessage(message), 2);
+  const firstScan = codePoints.mock.callCount();
+  assert.equal(estimator.estimateMessage(message), 2);
+  assert.equal(codePoints.mock.callCount(), firstScan, "unchanged body is not scanned again");
+  message.content = "中🙂";
+  message.reasoningContent = "abcde";
+  assert.equal(estimator.estimateMessage(message), 4);
+  message.toolCallId = "123";
+  assert.equal(estimator.estimateMessage(message), 7);
+  const args = { nested: { text: "x" } };
+  message.toolCalls = [{ id: "a", name: "b", arguments: args }];
+  assert.equal(estimator.estimateMessage(message), 30);
+  args.nested.text = "longer";
+  assert.equal(estimator.estimateMessage(message), 35);
+  message.toolCalls[0].argumentsError = "malformed";
+  message.toolCalls[0].rawArguments = "x";
+  assert.equal(estimator.estimateMessage(message), 8);
+
+  const definition = Object.freeze({ name: "a", description: "b", parameters: args });
+  assert.equal(estimator.estimateTool(definition), 29);
+  args.nested.text = "";
+  assert.equal(estimator.estimateTool(definition), 23);
 });
 
 test("default estimation does not collapse CJK to four chars per token", () => {
