@@ -189,8 +189,10 @@ describe("createDirectorySpatialBlueprintStore", () => {
       await access(join(blueprintsDir, "index.json"));
       await access(join(bpFolder, "meta.json"));
       await access(join(bpFolder, `blueprint.${DEFAULT_GENERIC_BLUEPRINT_CODEC.fileExtension}`));
-      await access(join(bpFolder, "route.json"));
-      await access(join(bpFolder, "progress.json"));
+      for (const [name, expected] of [["route", large.route], ["progress", large.progress]] as const) {
+        const bytes = await readFile(join(bpFolder, `${name}.json`), "utf8");
+        assert.ok(bytes === JSON.stringify(expected), `${name}.json uses compact JSON`);
+      }
 
       const schemBytes = await readFile(
         join(bpFolder, `blueprint.${DEFAULT_GENERIC_BLUEPRINT_CODEC.fileExtension}`)
@@ -199,7 +201,7 @@ describe("createDirectorySpatialBlueprintStore", () => {
       assert.ok(schemBytes.byteLength < 8_000, `expected compact RLE < 8KB, got ${schemBytes.byteLength}`);
 
       // Independent progress checkpoint updates progress.json & index.json without rewriting schematic.
-      await store.saveProgress!({
+      const checkpoint = {
         blueprintId: "hall-16x16",
         revision: 1,
         status: "in_progress",
@@ -210,8 +212,11 @@ describe("createDirectorySpatialBlueprintStore", () => {
         missingCells: 300,
         misplacedCells: 0,
         unobservedCells: 468,
+        observedCellStatuses: { "0,0,0": "matched", "0,1,0": "missing" },
         updatedAt: 2_500,
-      });
+      } as const;
+      await store.saveProgress!(checkpoint);
+      assert.equal(await readFile(join(bpFolder, "progress.json"), "utf8"), JSON.stringify(checkpoint));
 
       // Fresh store instance reloads every cell (including properties), route, and updated progress.
       const reloadedStore = createDirectorySpatialBlueprintStore(blueprintsDir);
@@ -227,6 +232,8 @@ describe("createDirectorySpatialBlueprintStore", () => {
         properties: { facing: "north", half: "lower" },
       });
       assert.equal(reloaded.route?.phases.length, 2);
+      assert.deepEqual(reloaded.route, large.route);
+      assert.deepEqual(reloaded.progress, checkpoint);
       assert.equal(reloaded.progress?.currentPhaseId, "p2_walls");
       assert.equal(reloaded.progress?.matchedCells, 256);
 

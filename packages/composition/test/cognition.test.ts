@@ -33,7 +33,10 @@ import {
 } from "@ludens/core/extensions";
 import type { ModelRequest } from "@ludens/core/protocol";
 import type { ToolCallContext } from "@ludens/core/tools/types.ts";
-import type { EconomicDomainResults, ObservedExpenditureBaseline } from "@ludens/cognitive-resources/cognition";
+import {
+  createInMemoryCognitiveAssetStore, createJsonFileCognitiveAssetStorage, createProject,
+  type CognitiveAssetSnapshot, type EconomicDomainResults, type ObservedExpenditureBaseline,
+} from "@ludens/cognitive-resources/cognition";
 import { SPATIAL_DEFAULT_LIMITS, type SpatialFactsPort } from "@ludens/cognitive-resources/spatial";
 import type { WorldObservationInput } from "@ludens/cognitive-resources/world";
 
@@ -65,16 +68,17 @@ async function withCognition(
   ) => Promise<void>,
   options: Pick<CognitionOptions,
     "blueprintDesigner" | "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "readObservedExpenditureBaseline" |
-    "offlineSince" | "worldFreshnessPolicy" | "maxLiveWorldPages" | "readObjectSnapshot"
+    "offlineSince" | "worldFreshnessPolicy" | "maxLiveWorldPages" | "readObjectSnapshot" | "clock"
   > & {
     observeSpatialRegion?: CognitionOptions["host"]["observeSpatialRegion"];
     useSpatialMemory?: boolean;
     bootSpaceId?: string;
     initialBlueprints?: readonly SpatialBlueprintRecord[];
+    initialAssets?: CognitiveAssetSnapshot;
     resolveSpaceId?: NonNullable<CognitionOptions["spatial"]>["resolveSpaceId"];
   } = {},
 ): Promise<void> {
-  const { observeSpatialRegion, useSpatialMemory = true, bootSpaceId, initialBlueprints = [], resolveSpaceId, ...cognitionOptions } = options;
+  const { observeSpatialRegion, useSpatialMemory = true, bootSpaceId, initialBlueprints = [], initialAssets, resolveSpaceId, ...cognitionOptions } = options;
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-"));
   const stores = await createDeploymentStores({ dataDir });
   const module = createGridworldAdapterModule();
@@ -86,6 +90,9 @@ async function withCognition(
   });
   if (observeSpatialRegion !== undefined) host.observeSpatialRegion = observeSpatialRegion;
   try {
+    if (initialAssets !== undefined) createJsonFileCognitiveAssetStorage({
+      path: join(dataDir, "profiles", "profile-1", "cognitive", "shared", "assets.json"), providerId: initialAssets.providerId,
+    }).save(initialAssets, { expectedGeneration: 0 });
     if (initialBlueprints.length > 0) {
       const blueprintStore = createDirectorySpatialBlueprintStore(join(dataDir, "profiles", "profile-1", "cognitive", "shared", "blueprints"));
       for (const record of initialBlueprints) await blueprintStore.save(record);
@@ -1247,6 +1254,40 @@ describe("createCognitionLayer", () => {
     });
   });
 
+  it("resolves exact cognitive evidence without taking a store snapshot", async (t) => {
+    let now = 10;
+    const scope = { resourceScope: { type: "agent", agentId: "agent-1" } } as const;
+    const restored = createInMemoryCognitiveAssetStore({ providerId: "cognitive:json", clock: () => now });
+    restored.put({ type: "project", value: createProject({ id: "restored", title: "Old", scope, at: 1 }) });
+    now = 20;
+    const saved = restored.put({ type: "project", value: createProject({ id: "restored", title: "New", scope, at: 2 }) });
+    now = 100;
+    await withCognition(async (layer) => {
+      const project = (at: number) => createProject({ id: "project-1", title: "Workshop", scope, at });
+      const first = layer.cognitiveStore.put({ type: "project", value: project(1) });
+      now = 200;
+      const second = layer.cognitiveStore.put({ type: "project", value: project(2) });
+      const other = layer.cognitiveStore.put({ type: "project", value: createProject({
+        id: "private", title: "Private", scope: { resourceScope: { type: "agent", agentId: "other" } }, at: 1,
+      }) });
+      const snapshot = t.mock.method(layer.cognitiveStore, "snapshot");
+      const indexedRead = t.mock.method(layer.cognitiveStore, "get");
+      for (const [label, ref, resolution, recordedAt] of [
+        ["restored later revision", saved, "resolved", 10],
+        ["earliest stored revision", first, "resolved", 100],
+        ["later revision keeps the first recording time", second, "resolved", 100],
+        ["unknown revision", { ...first, revision: "absent" }, "unavailable", 200],
+        ["outside the reader's scope", other, "unavailable", 200],
+      ] as const) {
+        const evidence = await layer.evidence.resolve({ ref, sourceKind: "cognitive-asset", relation: "supports" });
+        assert.partialDeepStrictEqual(evidence, { ref, resolution, recordedAt }, label);
+      }
+      assert.equal(snapshot.mock.callCount(), 0);
+      assert.ok(indexedRead.mock.calls.some(({ arguments: [ref, mode] }) =>
+        mode === undefined && ref.resourceId === first.resourceId && ref.revision === first.revision));
+    }, { clock: () => now, initialAssets: restored.snapshot() });
+  });
+
   it("rejects an unsafe cognitive asset partition", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-invalid-"));
     const stores = await createDeploymentStores({ dataDir });
@@ -2101,11 +2142,16 @@ describe("createCognitionLayer", () => {
       assert.equal(proposed.status, "completed", proposed.content);
       const proposedBody = JSON.parse(proposed.content) as {
         approvable: boolean;
+        recordRef: ReturnType<CognitionLayer["cognitiveStore"]["put"]>;
         evidence: Array<{ resolution: string; claimOrigin: string }>;
       };
       assert.equal(proposedBody.approvable, true);
       assert.equal(proposedBody.evidence[0]?.claimOrigin, "observed");
       assert.equal(proposedBody.evidence[0]?.resolution, "resolved");
+      const privateRecord = await layer.evidence.resolve({
+        ref: proposedBody.recordRef, sourceKind: "cognitive-asset", relation: "supports",
+      });
+      assert.equal(privateRecord.resolution, "resolved", "the owner can read its learning record as evidence");
 
       const mismatched = await propose.handler(
         {
@@ -2668,6 +2714,26 @@ describe("createCognitionLayer", () => {
         assert.deepEqual(reports.map(({ blueprintId }) => blueprintId), ids, label);
       }
     }, { useSpatialMemory: false, initialBlueprints, observeSpatialRegion: async () => terrain });
+  });
+
+  it("consumes the integrity evidence once per completed blueprint patrol", async () => {
+    const cells = [{ x: 0, y: 0, z: 0, expect: "panel" }];
+    const record = {
+      blueprintId: "panel", title: "Panel", status: "completed", revision: 1,
+      updatedAt: 1, cells, ...buildBlueprintMetadata(cells),
+    } as const;
+    let occupancyReads = 0;
+    await withCognition(async (layer) => {
+      assert.deepEqual(await layer.patrolCompletedBlueprints({ force: true }), []);
+      assert.equal(occupancyReads, 1, "the neighboring cell supplies occupancy to one integrity audit");
+      assert.deepEqual(layer.readActiveBlueprints(), [record]);
+    }, {
+      initialBlueprints: [record], useSpatialMemory: false,
+      observeSpatialRegion: async () => [
+        { x: 0, y: 0, z: 0, status: "observed", actual: "panel", empty: false },
+        { x: 1, y: 0, z: 0, status: "observed", actual: "terrain", get empty() { occupancyReads++; return false; } },
+      ],
+    });
   });
 
   it("tracks observed plot maintenance while a completed blueprint remains intact enough", async () => {

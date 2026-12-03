@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { it } from "node:test";
@@ -82,6 +82,135 @@ it("reads an empty world partition without creating cognitive storage", async (t
     designJobs: [],
   });
   assert.deepEqual(await readdir(dataDir), []);
+});
+
+it("shares validated blueprint reads across Console polls and refreshes only changed records", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-blueprint-cache-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const decoded: string[] = [];
+  const codec = { ...DEFAULT_GENERIC_BLUEPRINT_CODEC, fileExtension: "custom", decode(bytes: Uint8Array) {
+    const record = DEFAULT_GENERIC_BLUEPRINT_CODEC.decode(bytes);
+    decoded.push(record.blueprintId);
+    return record;
+  } };
+  const input = { ...session, dataDir, codec };
+  const dir = join(dataDir, "profiles", session.profileId, "cognitive", "world-a", "blueprints");
+  const store = createDirectorySpatialBlueprintStore(dir, { codec });
+  const id = arch.blueprintId;
+  const detail = (blueprintId = id) => readSessionBlueprintDetail({ ...input, blueprintId });
+  const list = () => readSessionBlueprintsList(input);
+  await store.save(arch);
+  await store.save({ ...arch, blueprintId: "second" });
+  const firstDetail = await detail();
+  assert.deepEqual(decoded.splice(0), [id], "cold detail decodes only the requested blueprint");
+  Object.assign(firstDetail.blueprint.cells[0]!, { expect: "mutated" });
+  Object.assign(firstDetail.blueprint.route!.phases[0]!, { title: "mutated" });
+  const firstList = await list();
+  assert.deepEqual(decoded.splice(0), ["second"], "the list shares the cached detail");
+  Object.assign(firstList.blueprints[0]!.bounds.min, { x: 999 });
+  Object.assign(firstList.blueprints[0]!.countsByExpect, { panel: 999 });
+  assert.deepEqual((await list()).blueprints[0]!.bounds, bounds);
+  assert.partialDeepStrictEqual((await detail()).blueprint, { cells, route, countsByExpect: arch.countsByExpect });
+  assert.deepEqual(decoded, [], "unchanged polls and caller mutations do not trigger a decode");
+
+  const folder = join(dir, id);
+  const metaPath = join(folder, "meta.json");
+  const meta = JSON.parse(await readFile(metaPath, "utf8")) as { title: string };
+  const stamp = new Date("2000-01-01T00:00:00Z");
+  await utimes(metaPath, stamp, stamp);
+  await detail();
+  decoded.length = 0;
+  await writeFile(metaPath, JSON.stringify({ ...meta, title: "South arch" }, null, 2));
+  await utimes(metaPath, stamp, stamp);
+  assert.equal((await detail()).blueprint.title, "South arch", "same-size edit with restored mtime");
+  const routePath = join(folder, "route.json");
+  await writeFile(routePath, JSON.stringify({ ...route, designedBy: "second designer" }));
+  assert.equal((await list()).blueprints.find((item) => item.blueprintId === id)?.designedBy, "second designer");
+  await rm(routePath);
+  assert.equal((await detail()).blueprint.hasRoute, false);
+  const progress = { blueprintId: id, revision: 3, status: "in_progress", totalCells: 4,
+    matchedCells: 3, missingCells: 1, misplacedCells: 0, unobservedCells: 0, updatedAt: 50 } as const;
+  const progressPath = join(folder, "progress.json");
+  await writeFile(progressPath, JSON.stringify(progress));
+  assert.deepEqual((await detail()).blueprint.progress, progress);
+  await writeFile(progressPath, JSON.stringify({ ...progress, matchedCells: 4, missingCells: 0 }));
+  assert.equal((await detail()).blueprint.matchedCells, 4);
+  await rm(progressPath);
+  assert.equal((await detail()).blueprint.progress, undefined);
+  const changedCells = cells.map((cell) => cell.expect === "brace" ? { ...cell, expect: "beam" } : cell);
+  await writeFile(join(folder, "blueprint.custom"), codec.encode({ ...arch, cells: changedCells }));
+  assert.deepEqual((await detail()).blueprint.cells, changedCells);
+  assert.ok(decoded.every((blueprintId) => blueprintId === id), "edits to one blueprint leave siblings cached");
+  decoded.length = 0;
+  await store.save({ ...arch, blueprintId: "third" });
+  await store.delete("second");
+  assert.deepEqual((await list()).blueprints.map((item) => item.blueprintId), [id, "third"]);
+  assert.deepEqual(decoded, ["third"], "membership changes preserve unchanged decodes");
+  await assert.rejects(detail("second"), { status: 404, code: "blueprint_not_found" });
+  await rm(metaPath);
+  assert.deepEqual((await list()).blueprints.map((item) => item.blueprintId), ["third"]);
+  await assert.rejects(detail(), { status: 404, code: "blueprint_not_found" });
+});
+
+it("surfaces invalidated files and recovers on the next poll after a repair", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-blueprint-cache-errors-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const input = { ...session, dataDir, blueprintId: arch.blueprintId };
+  const dir = join(dataDir, "profiles", session.profileId, "cognitive", "world-a", "blueprints");
+  const store = createDirectorySpatialBlueprintStore(dir);
+  await store.save(arch);
+  await store.save({ ...arch, blueprintId: "healthy" });
+  const detail = () => readSessionBlueprintDetail(input);
+  assert.equal((await detail()).blueprint.title, arch.title);
+  const indexPath = join(dir, "index.json");
+  const index = await readFile(indexPath);
+  for (const [invalid, message] of [
+    [{}, "corrupt blueprint directory index.json: expected an object with a blueprints array"],
+    [{ blueprints: [{}] }, "corrupt blueprint index entry: missing blueprintId"],
+  ] as const) {
+    await writeFile(indexPath, JSON.stringify(invalid));
+    await assert.rejects(detail(), { status: 500, code: "read_failed", message });
+  }
+  await writeFile(indexPath, index);
+  const metaPath = join(dir, arch.blueprintId, "meta.json");
+  const meta = JSON.parse(await readFile(metaPath, "utf8")) as { blueprintFile: string };
+  for (const [edits, message] of [
+    [{ blueprintFile: "missing" }, `missing blueprint geometry file missing for ${arch.blueprintId}`],
+    [{ codecFormatId: "absent" }, `unsupported blueprint codec "absent" for ${arch.blueprintId}`],
+  ] as const) {
+    await writeFile(metaPath, JSON.stringify({ ...meta, ...edits }));
+    await assert.rejects(detail(), { status: 500, code: "read_failed", message });
+  }
+  // This manifest points to a path that the filesystem cannot stat.
+  await writeFile(metaPath, JSON.stringify({ ...meta, blueprintFile: "x".repeat(33_000) }));
+  await assert.rejects(detail(), { status: 500, code: "read_failed" });
+  await assert.rejects(readSessionBlueprintsList(input), { status: 500, code: "read_failed" });
+  assert.deepEqual((await readSessionBlueprintDetail({ ...input, blueprintId: "healthy" })).blueprint.cells, cells);
+  await writeFile(metaPath, JSON.stringify(meta));
+  assert.deepEqual((await detail()).blueprint.cells, cells);
+});
+
+it("refreshes the legacy snapshot and follows changes to the authoritative directory index", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-blueprint-legacy-cache-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const input = { ...session, dataDir };
+  const dir = join(dataDir, "profiles", session.profileId, "cognitive", "world-a");
+  const legacy = join(dir, "spatial-blueprints.json");
+  const blueprintsDir = join(dir, "blueprints");
+  const titles = async () => (await readSessionBlueprintsList(input)).blueprints.map((item) => item.title);
+  assert.deepEqual(await titles(), []);
+  await mkdir(blueprintsDir, { recursive: true });
+  await writeFile(legacy, JSON.stringify({ records: [arch] }));
+  assert.deepEqual(await titles(), ["North arch"]);
+  await writeFile(legacy, JSON.stringify({ records: [{ ...arch, title: "Revised legacy" }] }));
+  assert.equal((await readSessionBlueprintDetail({ ...input, blueprintId: arch.blueprintId })).blueprint.title, "Revised legacy");
+  await createDirectorySpatialBlueprintStore(blueprintsDir).save({ ...arch, blueprintId: "new", title: "Directory" });
+  assert.deepEqual(await titles(), ["Directory"]);
+  await assert.rejects(readSessionBlueprintDetail({ ...input, blueprintId: arch.blueprintId }), { status: 404 });
+  await rm(join(blueprintsDir, "index.json"));
+  assert.deepEqual(await titles(), ["Revised legacy"]);
+  await rm(legacy);
+  assert.deepEqual(await titles(), []);
 });
 
 it("sorts legacy blueprints in the shared partition and summarizes unreconciled cells", async (t) => {

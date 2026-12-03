@@ -113,18 +113,17 @@ function indexEntryOf(record: SpatialBlueprintRecord): BlueprintDirectoryIndexEn
   };
 }
 
-export function createDirectorySpatialBlueprintStore(
+/** Reads the authoritative index, legacy snapshot and individual records without retaining a writer's state. */
+export function createDirectorySpatialBlueprintFiles(
   blueprintsDir: string,
   options: DirectorySpatialBlueprintStoreOptions = {}
-): SpatialBlueprintStore {
+) {
   const codec = options.codec ?? DEFAULT_GENERIC_BLUEPRINT_CODEC;
   const codecsById = new Map<string, BlueprintFormatCodec>([
     [DEFAULT_GENERIC_BLUEPRINT_CODEC.formatId, DEFAULT_GENERIC_BLUEPRINT_CODEC],
     [codec.formatId, codec],
   ]);
   const indexPath = join(blueprintsDir, "index.json");
-  let cache: Map<string, SpatialBlueprintRecord> | null = null;
-  let writeChain: Promise<void> = Promise.resolve();
 
   const blueprintDirFor = (blueprintId: string): string =>
     join(blueprintsDir, assertSafePathSegment(blueprintId, "blueprintId"));
@@ -147,11 +146,8 @@ export function createDirectorySpatialBlueprintStore(
     return meta;
   };
 
-  const loadOne = async (
-    blueprintId: string
-  ): Promise<SpatialBlueprintRecord | null> => {
-    const meta = await readMeta(blueprintId);
-    if (meta === undefined) return null;
+  const readRecord = async (meta: BlueprintDirectoryMeta): Promise<SpatialBlueprintRecord> => {
+    const { blueprintId } = meta;
     const dir = blueprintDirFor(blueprintId);
     const rawBytes = await readBytesOptional(join(dir, meta.blueprintFile));
     if (rawBytes === undefined) {
@@ -202,40 +198,23 @@ export function createDirectorySpatialBlueprintStore(
     );
   };
 
-  const loadAll = async (): Promise<Map<string, SpatialBlueprintRecord>> => {
-    if (cache !== null) {
-      return cache;
-    }
-    const map = new Map<string, SpatialBlueprintRecord>();
+  const readIndex = async () => {
     const rawIndex = await readJsonFile(indexPath);
-    if (rawIndex !== undefined) {
-      if (
-        typeof rawIndex !== "object" ||
-        rawIndex === null ||
-        Array.isArray(rawIndex) ||
-        !("blueprints" in rawIndex) ||
-        !Array.isArray((rawIndex as { blueprints?: unknown }).blueprints)
-      ) {
-        throw new Error(
-          "corrupt blueprint directory index.json: expected an object with a blueprints array"
-        );
-      }
-      const entries = (rawIndex as { blueprints: BlueprintDirectoryIndexEntry[] })
-        .blueprints;
-      for (const entry of entries) {
-        if (typeof entry?.blueprintId !== "string") {
-          throw new Error("corrupt blueprint index entry: missing blueprintId");
-        }
-        const loaded = await loadOne(entry.blueprintId);
-        if (loaded !== null) {
-          map.set(loaded.blueprintId, loaded);
-        }
-      }
-      cache = map;
-      return map;
+    if (rawIndex === undefined) return undefined;
+    if (typeof rawIndex !== "object" || rawIndex === null || Array.isArray(rawIndex) ||
+      !("blueprints" in rawIndex) || !Array.isArray(rawIndex.blueprints)) {
+      throw new Error("corrupt blueprint directory index.json: expected an object with a blueprints array");
     }
+    return new Set(rawIndex.blueprints.map((entry: unknown) => {
+      if (typeof entry !== "object" || entry === null || !("blueprintId" in entry) || typeof entry.blueprintId !== "string") {
+        throw new Error("corrupt blueprint index entry: missing blueprintId");
+      }
+      return assertSafePathSegment(entry.blueprintId, "blueprintId");
+    }));
+  };
 
-    // One-time read fallback from legacy single-file spatial-blueprints.json.
+  const readLegacy = async () => {
+    const map = new Map<string, SpatialBlueprintRecord>();
     if (options.legacyFilePath !== undefined) {
       const legacy = await readJsonFile(options.legacyFilePath);
       if (
@@ -256,8 +235,32 @@ export function createDirectorySpatialBlueprintStore(
         }
       }
     }
-    cache = map;
     return map;
+  };
+  return { indexPath, blueprintDirFor, readIndex, readMeta, readRecord, readLegacy };
+}
+
+export function createDirectorySpatialBlueprintStore(
+  blueprintsDir: string,
+  options: DirectorySpatialBlueprintStoreOptions = {}
+): SpatialBlueprintStore {
+  const codec = options.codec ?? DEFAULT_GENERIC_BLUEPRINT_CODEC;
+  const { indexPath, blueprintDirFor, readIndex, readMeta, readRecord, readLegacy } =
+    createDirectorySpatialBlueprintFiles(blueprintsDir, options);
+  let cache: Map<string, SpatialBlueprintRecord> | null = null;
+  let writeChain: Promise<void> = Promise.resolve();
+
+  const loadAll = async (): Promise<Map<string, SpatialBlueprintRecord>> => {
+    if (cache !== null) return cache;
+    const ids = await readIndex();
+    if (ids === undefined) return cache = await readLegacy();
+    const records = new Map<string, SpatialBlueprintRecord>();
+    for (const id of ids) {
+      const meta = await readMeta(id);
+      if (meta !== undefined) records.set(id, await readRecord(meta));
+    }
+    cache = records;
+    return records;
   };
 
   const persistIndex = async (
@@ -294,10 +297,10 @@ export function createDirectorySpatialBlueprintStore(
     });
     await writeBytesAtomic(join(dir, blueprintFile), encoded);
     if (record.route !== undefined) {
-      await writeJsonAtomic(join(dir, "route.json"), record.route);
+      await writeJsonAtomic(join(dir, "route.json"), record.route, { compact: true });
     }
     if (record.progress !== undefined) {
-      await writeJsonAtomic(join(dir, "progress.json"), record.progress);
+      await writeJsonAtomic(join(dir, "progress.json"), record.progress, { compact: true });
     } else {
       await rm(join(dir, "progress.json"), { force: true });
     }
@@ -365,7 +368,7 @@ export function createDirectorySpatialBlueprintStore(
           }
           await writeRecordFiles(updated);
         } else {
-          await writeJsonAtomic(join(dir, "progress.json"), progress);
+          await writeJsonAtomic(join(dir, "progress.json"), progress, { compact: true });
           if (updated.status !== existing.status) {
             await writeJsonAtomic(join(dir, "meta.json"), {
               ...meta, status: updated.status, statusReason: updated.statusReason, updatedAt: updated.updatedAt,

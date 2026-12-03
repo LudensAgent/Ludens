@@ -1,8 +1,8 @@
 /** Read-only operator views of the Session's cognitive partition. */
-import { realpath } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 
-import { createDirectorySpatialBlueprintStore } from "@ludens/composition/blueprint-directory-store";
+import { createDirectorySpatialBlueprintFiles } from "@ludens/composition/blueprint-directory-store";
 import { createFileBlueprintDesignJobStore } from "@ludens/composition/cognition";
 import { assertSafePathSegment, type MemoryPartitionScope } from "@ludens/composition/stores";
 import type {
@@ -59,6 +59,87 @@ function requireSafeSegment(value: string, field: string): void {
   }
 }
 
+async function fileStamp(path: string) {
+  try {
+    const { dev, ino, size, mtimeNs, ctimeNs } = await stat(path, { bigint: true });
+    return `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+  } catch (error) {
+    if (isMissingFileError(error)) return undefined;
+    throw error;
+  }
+}
+
+function createPartitionReader(cognitiveDir: string, codec?: BlueprintFormatCodec) {
+  const legacyFilePath = join(cognitiveDir, "spatial-blueprints.json");
+  const files = createDirectorySpatialBlueprintFiles(join(cognitiveDir, "blueprints"), { codec, legacyFilePath });
+  const records = new Map<string, {
+    metaStamp: string;
+    meta: NonNullable<Awaited<ReturnType<typeof files.readMeta>>>;
+    stamp: string;
+    record: Promise<SpatialBlueprintRecord>;
+  }>();
+  let manifest: { stamp: string; ids: Set<string>; legacy?: Map<string, SpatialBlueprintRecord> } | undefined;
+
+  const membership = async () => {
+    const indexStamp = await fileStamp(files.indexPath);
+    const stamp = indexStamp === undefined ? `legacy:${await fileStamp(legacyFilePath)}` : indexStamp;
+    if (manifest?.stamp === stamp) return manifest;
+    const ids = indexStamp === undefined ? undefined : await files.readIndex();
+    if (ids === undefined) {
+      const legacy = await files.readLegacy();
+      records.clear();
+      manifest = { stamp, ids: new Set(legacy.keys()), legacy };
+    } else {
+      for (const id of records.keys()) if (!ids.has(id)) records.delete(id);
+      manifest = { stamp, ids };
+    }
+    return manifest;
+  };
+
+  const readRecord = async (id: string) => {
+    const dir = files.blueprintDirFor(id);
+    const metaStamp = await fileStamp(join(dir, "meta.json"));
+    const previous = records.get(id);
+    const meta = metaStamp === undefined ? undefined :
+      previous?.metaStamp === metaStamp ? previous.meta : await files.readMeta(id);
+    if (meta === undefined || metaStamp === undefined) {
+      records.delete(id);
+      return null;
+    }
+    const components = await Promise.all([
+      fileStamp(join(dir, meta.blueprintFile)),
+      meta.hasRoute ? fileStamp(join(dir, "route.json")) : undefined,
+      fileStamp(join(dir, "progress.json")),
+    ]);
+    const stamp = [metaStamp, ...components].join("|");
+    const hit = records.get(id);
+    if (hit?.stamp === stamp) return hit.record;
+    const record = files.readRecord(meta);
+    records.set(id, { metaStamp, meta, stamp, record });
+    return record.catch((error: unknown) => {
+      if (records.get(id)?.record === record) records.delete(id);
+      throw error;
+    });
+  };
+  return {
+    codec,
+    async list() {
+      const { ids, legacy } = await membership();
+      if (legacy !== undefined) return [...legacy.values()];
+      const loaded = await Promise.all([...ids].map(readRecord));
+      return loaded.filter((record) => record !== null);
+    },
+    async get(id: string) {
+      const { ids, legacy } = await membership();
+      if (legacy !== undefined) return legacy.get(id) ?? null;
+      return ids.has(id) ? readRecord(id) : null;
+    },
+  };
+}
+
+const partitionReaders = new Map<string, ReturnType<typeof createPartitionReader>>();
+const maxCachedPartitions = 8;
+
 async function openSessionBlueprints({
   dataDir, sessionKey, profileId, memoryPartition, codec,
 }: BlueprintReaderInput) {
@@ -77,12 +158,14 @@ async function openSessionBlueprints({
   if (cognitiveDir === profilesDir || !cognitiveDir.startsWith(join(profilesDir, sep))) {
     throw new BlueprintReaderError(400, "invalid_input", "cognitive directory must be inside profiles");
   }
+  let blueprints = partitionReaders.get(cognitiveDir);
+  if (blueprints === undefined || blueprints.codec !== codec) blueprints = createPartitionReader(cognitiveDir, codec);
+  partitionReaders.delete(cognitiveDir);
+  partitionReaders.set(cognitiveDir, blueprints);
+  if (partitionReaders.size > maxCachedPartitions) partitionReaders.delete(partitionReaders.keys().next().value!);
   return {
     session: { sessionKey, profileId, partition },
-    blueprints: createDirectorySpatialBlueprintStore(join(cognitiveDir, "blueprints"), {
-      ...(codec === undefined ? {} : { codec }),
-      legacyFilePath: join(cognitiveDir, "spatial-blueprints.json"),
-    }),
+    blueprints,
     jobs: createFileBlueprintDesignJobStore(join(cognitiveDir, "blueprint-design-jobs.json")),
   };
 }
@@ -140,7 +223,7 @@ export async function readSessionBlueprintsList(
   const [records, designJobs] = await Promise.all([blueprints.list(), jobs.list()]).catch(readFailed);
   return {
     ...session,
-    blueprints: records.map(blueprintSummary).sort((left, right) =>
+    blueprints: structuredClone(records.map(blueprintSummary)).sort((left, right) =>
       statusPriority[left.status] - statusPriority[right.status] ||
       right.updatedAt - left.updatedAt ||
       left.blueprintId.localeCompare(right.blueprintId)
@@ -159,12 +242,12 @@ export async function readSessionBlueprintDetail(
     if (record !== null) {
       return {
         ...session,
-        blueprint: {
+        blueprint: structuredClone({
           ...blueprintSummary(record),
           cells: record.cells,
           ...(record.route === undefined ? {} : { route: record.route }),
           ...(record.progress === undefined ? {} : { progress: blueprintProgress(record.progress) }),
-        },
+        }),
       };
     }
   } catch (error) {

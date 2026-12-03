@@ -141,13 +141,18 @@ describe("blueprint cultivation", () => {
       cultivationRules: compileBlueprintCultivationRules(rules),
       equivalentPlaceWithByTarget: new Map([["post", "upright"]]),
     };
-    assert.deepEqual(summarizeBlueprintCultivation(record, observations, options), {
+    const summary = summarizeBlueprintCultivation(record, observations, options);
+    assert.deepEqual(summary, {
       substrateTotal: 16, observedSubstrateCount: 13,
       bareCount: 2, bareCoords: [{ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }], plantableItems: ["kernel", "bud"],
       matureCount: 5, matureByCrop: { grain: 2, shoot: 1, herb: 1, ["__proto__"]: 1 },
       growingCount: 1, unverifiedStageCount: 2,
       minorMissingCount: 1, minorMissingCells: [{ x: 14, y: 0, z: 12, expect: "upright" }],
     });
+    assert.deepEqual(summarizeBlueprintCultivation(record, observations, {
+      ...options, audit: auditBlueprintIntegrity(record, observations, options),
+      get nonSupportingLabels(): undefined { return assert.fail("integrity was evaluated twice"); },
+    }), summary);
     assert.partialDeepStrictEqual(summarizeBlueprintCultivation(record, observations), {
       substrateTotal: 0, plantableItems: [], minorMissingCount: 1, minorMissingCells: [{ x: 14, y: 0, z: 12, expect: "post" }],
     });
@@ -1350,6 +1355,7 @@ describe("blueprint__plan", () => {
     ] as const) {
       const store = createInMemorySpatialBlueprintStore();
       const reads: number[] = [];
+      let firstWindowReads = 0;
       const [tool] = createBlueprintTools({
         store,
         readObservedRegion: async ({ min }) => {
@@ -1358,7 +1364,13 @@ describe("blueprint__plan", () => {
             : min.x === 8
               ? [{ ...cells[2]!, actual: "panel" }, ...(actionable === "p2" ? [{ ...cells[3]!, actual: "empty" }] : [])]
               : [{ ...cells[4]!, actual: "fixture" }];
-          return observations.map((cell) => ({ ...cell, status: "observed", empty: cell.actual === "empty" }));
+          return [
+            ...observations.map((cell) => ({ ...cell, status: "observed", empty: cell.actual === "empty" })),
+            ...(min.x === 0 ? [{
+              x: -1, y: 0, z: 0, actual: "empty", status: "observed", empty: true,
+              get properties() { firstWindowReads++; return {}; },
+            }] : [{ ...cells[0]!, actual: null, status: "occluded", empty: false }]),
+          ];
         },
       });
       const blueprintId = "route";
@@ -1378,6 +1390,7 @@ describe("blueprint__plan", () => {
         observed: [{ x: actionable === "p3" ? 0 : 16, y: 0, z: 0, actual: "panel" }],
       }, CTX));
       assert.deepEqual(reads, windows, label);
+      assert.equal(firstWindowReads, 1, `${label}: normalize prior observations only once`);
       assert.equal(result.phase.phaseId, served, label);
       assert.deepEqual(result.deferredUnobservedPhases, deferred, label);
       assert.deepEqual(result.batch.map(({ action, x }) => ({ action, x })),
@@ -2985,6 +2998,99 @@ describe("blueprint__plan", () => {
     }
   });
 
+  it("matches brute-force vantage counts and ordering for dense, sparse and boundary geometry", async (t) => {
+    for (const [label, width, offset, reach, hasActor, fringe] of [
+      ["dense occluded faces", 31, 0, 4.2, true, false],
+      ["sparse negative coordinates and tied stances", 3, -301, 4.2, false, false],
+      ["large coordinates and short reach", 5, 30_000_000, 1.75, true, false],
+      ["custom reach across distant columns", 7, -30_000_000, 12.75, false, false],
+      ["face just inside a fractional reach boundary", 1, 0, 13.4999, false, true],
+    ] as const) await t.test(label, async () => {
+      const targets = fringe ? [
+        { x: 1, y: 2, z: 0, expect: "empty" }, { x: 14, y: 2, z: 0, expect: "empty" },
+      ] : Array.from({ length: width * width }, (_, i) => ({
+        x: offset + i % width, y: i % 4 === 0 ? 1 : 3, z: offset + Math.floor(i / width),
+        expect: i % 4 === 0 ? "panel" : "empty",
+      }));
+      const stand = (x: number, z: number) => [0, 1, 2].map((y) => ({
+        x, y, z, status: "observed", empty: y > 0, actual: y === 0 ? "floor" : "empty",
+      }));
+      const observations = fringe ? stand(0, 0) : [
+        ...Array.from({ length: 25 }, (_, i) => stand(offset + i % 5 - 1, offset + Math.floor(i / 5) - 1)).flat(),
+        ...stand(offset - 2, offset), ...stand(offset - 500, offset + 1000),
+        ...(width === 3 ? Array.from({ length: 2_400 }, (_, x) => (
+          { x: x + 5_000, y: 0, z: offset, status: "observed", actual: "floor", empty: false }
+        )) : []),
+        { x: offset + 1, y: 2, z: offset, status: "observed", actual: "barrier", empty: false },
+        ...targets.filter((cell, i) => cell.expect === "empty" && i % 3 === 0)
+          .map((cell) => ({ ...cell, status: "observed", actual: "obstruction", empty: false })),
+      ];
+      const key = (x: number, y: number, z: number) => [x, y, z].join(",");
+      const observed = new Map(observations.map((cell) => [key(cell.x, cell.y, cell.z), cell]));
+      const designed = new Map(targets.map((cell) => [key(cell.x, cell.y, cell.z), cell.expect]));
+      const solid = (x: number, y: number, z: number) => observed.get(key(x, y, z))?.empty === false;
+      const clear = (x: number, y: number, z: number) =>
+        observed.get(key(x, y, z))?.empty && (designed.get(key(x, y, z)) ?? "empty") === "empty";
+      const directions = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+      const actor = { x: offset - 100.5, y: 1, z: offset - 100.5 };
+      const remaining = targets.filter(({ x, y, z, expect }) => observed.get(key(x, y, z))?.actual !== expect);
+      const extent = Math.max(4.2, reach);
+      const h = Math.floor(extent + 0.5), low = Math.min(-3, Math.ceil(0.62 - extent)), high = Math.floor(1.62 + extent);
+      const expected = [...observed.values()].flatMap(({ x, y, z }) => {
+        if (!clear(x, y, z) || !clear(x, y + 1, z) || !solid(x, y - 1, z)) return [];
+        const inWindow = (cell: typeof targets[number]) => Math.abs(x - cell.x) <= h &&
+          Math.abs(z - cell.z) <= h && cell.y - y >= low && cell.y - y <= high;
+        if (!remaining.some(inWindow)) return [];
+        const eye = [x + 0.5, y + 1.62, z + 0.5];
+        const nearby = remaining.length > (2 * h + 1) ** 2 * (high - low + 1) ? remaining.filter(inWindow) : remaining;
+        const reachableTargets = nearby.filter((target) => {
+          const missing = target.expect !== "empty" && observed.get(key(target.x, target.y, target.z))?.empty;
+          return directions.some(([dx, dy, dz]) => {
+            const support = missing ? [target.x - dx, target.y - dy, target.z - dz] : [target.x, target.y, target.z];
+            const adjacent = [support[0] + dx, support[1] + dy, support[2] + dz];
+            if (missing ? !solid(support[0], support[1], support[2]) : solid(adjacent[0], adjacent[1], adjacent[2])) return false;
+            const normal = [dx, dy, dz];
+            const plane = support.map((coord, axis) => coord + (normal[axis] + 1) / 2);
+            if (normal.reduce((dot, n, axis) => dot + n * (eye[axis] - plane[axis]), 0) <= 1e-4) return false;
+            const ray = plane.map((coord, axis) => coord + normal[axis] * 0.001 - eye[axis]);
+            if (Math.hypot(...ray) > reach) return false;
+            // Enumerate all crossed grid planes, ordering simultaneous crossings X, Y, Z.
+            const crossings = ray.flatMap((delta, axis) => {
+              const events = [];
+              const start = Math.floor(eye[axis]), end = Math.floor(eye[axis] + delta), step = Math.sign(delta);
+              for (let voxel = start; voxel !== end; voxel += step) {
+                events.push({ axis, step, at: (voxel + (step > 0 ? 1 : 0) - eye[axis]) / delta });
+              }
+              return events;
+            }).sort((a, b) => a.at - b.at || a.axis - b.axis);
+            const voxel = eye.map(Math.floor);
+            return crossings.every(({ axis, step }) => {
+              voxel[axis] += step;
+              return !solid(voxel[0], voxel[1], voxel[2]) ||
+                [support, adjacent].some((endpoint) => endpoint.every((coord, i) => coord === voxel[i]));
+            });
+          });
+        }).length;
+        return reachableTargets ? [{ x, y, z, reachableTargets, ...(hasActor ? {
+          distanceFromActor: Math.hypot(x + 0.5 - actor.x, y - actor.y, z + 0.5 - actor.z),
+        } : {}) }] : [];
+      }).sort((a, b) => b.reachableTargets - a.reachableTargets ||
+        (a.distanceFromActor ?? 0) - (b.distanceFromActor ?? 0) || a.y - b.y || a.x - b.x || a.z - b.z).slice(0, 3);
+      assert.ok(expected.length > 0);
+      if (fringe) assert.equal(expected[0]!.reachableTargets, 2);
+
+      const store = createInMemorySpatialBlueprintStore();
+      await store.save({ blueprintId: "fixture", revision: 1, title: "Fixture", cells: targets,
+        ...buildBlueprintMetadata(targets), updatedAt: 1 });
+      const [tool] = createBlueprintTools({ store, readObservedRegion: async () => observations });
+      const result = parseBody<{ candidateVantages?: typeof expected }>(await tool!.handler({
+        operation: "next_batch", blueprintId: "fixture", reachLimit: reach,
+        actorEyePosition: actor, ...(hasActor ? { actorPosition: actor } : {}),
+      }, CTX));
+      assert.deepEqual(result.candidateVantages, expected);
+    });
+  });
+
   it("finds a confirmed nearby vantage even when most phase cells are far away", async () => {
     const { tool, store } = toolWithClock();
     const blueprintId = "large-cleanup";
@@ -3007,6 +3113,21 @@ describe("blueprint__plan", () => {
     );
     assert.deepEqual(result.batch, []);
     assert.deepEqual(result.candidateVantages, [{ x: -1, y: 1, z: 0, reachableTargets: 1 }]);
+  });
+
+  it("preserves counts when neighboring numeric offsets round to the same world coordinate", async () => {
+    for (const x of [2 ** 53 + 4, -(2 ** 53 + 4)]) {
+      const { tool, store } = toolWithClock();
+      const cells = Array.from({ length: 800 }, (_, i) => ({ x, y: 3, z: i === 0 ? 0 : 500 + i, expect: "empty" }));
+      await store.save({ blueprintId: "large-coordinates", revision: 1, title: "Large coordinates",
+        cells, ...buildBlueprintMetadata(cells), updatedAt: 1 });
+      const result = parseBody<{ candidateVantages: unknown[] }>(await tool.handler({
+        operation: "next_batch", blueprintId: "large-coordinates",
+        observed: [0, 1, 2].map((y) => ({ x, y, z: 0, actual: y === 0 ? "floor" : "empty" })),
+      }, CTX));
+      // The original integer neighborhood visits this target at dx = -1, 0, and +1.
+      assert.deepEqual(result.candidateVantages, [{ x, y: 1, z: 0, reachableTargets: 3 }], String(x));
+    }
   });
 
   it("defaults to phases with completed dependencies and honors an explicit phase request", async () => {
