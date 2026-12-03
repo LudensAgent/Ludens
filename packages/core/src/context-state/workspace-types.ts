@@ -70,6 +70,22 @@ export interface WorkingContextMilestoneInput {
   note?: string;
 }
 
+/** An Agent-declared approach to a project. A new declaration gets a new ID. */
+export interface WorkingContextApproachInput {
+  readonly summary: string;
+  /** Must be non-dropped when declared. A later drop preserves the original target. */
+  readonly targetMilestoneId?: string;
+  readonly expectedStages?: number;
+  readonly revisitWhen?: string;
+}
+
+export interface WorkingContextApproach extends WorkingContextApproachInput {
+  readonly id: string;
+  readonly declaredAt: number;
+  /** Time of the most recent explicit reaffirmation of this declaration. */
+  readonly reaffirmedAt?: number;
+}
+
 export type WorkingContextMilestoneOp =
   | { op: "add"; title: string; successCriterion?: string; note?: string }
   | { op: "activate"; id: string; note?: string }
@@ -198,6 +214,7 @@ export interface WorkingContext {
   /** Previously active stage workspace auto-suspended when switching into this stage. */
   resumeWorkspaceId?: string;
   milestones?: WorkingContextMilestone[];
+  approach?: WorkingContextApproach;
   checklist?: WorkingContextChecklistItem[];
   currentMethod?: string;
   currentMethodRevision?: number;
@@ -280,6 +297,7 @@ export interface CreateWorkingContextInput {
   switchKind?: WorkingContextSwitchKind;
   switchReason?: string;
   milestones?: Array<string | WorkingContextMilestoneInput>;
+  approach?: WorkingContextApproachInput;
   checklist?: string[];
   activateFirst?: boolean;
   currentMethod?: string;
@@ -320,6 +338,8 @@ export interface UpdateWorkingContextInput {
   /** Required when changing goal with unfinished checklist items or dropping an unfinished item/milestone. */
   revisionReason?: string;
   milestoneOps?: WorkingContextMilestoneOp[];
+  setApproach?: WorkingContextApproachInput | null;
+  reaffirmApproach?: boolean;
   checklistOps?: WorkingContextChecklistOp[];
   setDetour?: WorkingContextDetourInput;
   clearDetour?: boolean;

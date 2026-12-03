@@ -60,6 +60,71 @@ function parsed(result: { content: string }): Record<string, unknown> {
   return JSON.parse(result.content) as Record<string, unknown>;
 }
 
+test("workspace tool declares, reaffirms, clears and replaces a project approach", async () => {
+  const { tool } = toolOf();
+  const schema = {
+    type: "object", required: ["summary"], additionalProperties: false,
+    properties: {
+      summary: { type: "string", minLength: 1, maxLength: 240 }, targetMilestoneId: { type: "string" },
+      expectedStages: { type: "integer", minimum: 1 }, revisitWhen: { type: "string", minLength: 1, maxLength: 240 },
+    },
+  };
+  assert.partialDeepStrictEqual(tool.parameters.properties, {
+    approach: schema, setApproach: { oneOf: [schema, { type: "null" }] }, reaffirmApproach: { type: "boolean" },
+  });
+  const declaration = { summary: "Observe the site", targetMilestoneId: "ms_1", expectedStages: 2, revisitWhen: "Access changes" };
+  const approach = { ...declaration, id: "app_1", declaredAt: 1001 };
+  const update = { operation: "update", workspaceId: "ws_1" };
+  for (const [label, args, expected] of [
+    ["declare", { operation: "create", horizon: "project", milestones: ["Map"], approach: declaration }, approach],
+    ["reaffirm", { ...update, expectedRevision: 1, reaffirmApproach: true }, { ...approach, reaffirmedAt: 1002 }],
+    ["clear", { ...update, expectedRevision: 2, setApproach: null }, undefined],
+    ["replace", { ...update, expectedRevision: 3, setApproach: { summary: "Review the map" } },
+      { id: "app_2", declaredAt: 1004, summary: "Review the map" }],
+  ] as const) {
+    assert.deepEqual(validateToolArguments(tool.parameters, args), [], label);
+    const result = await tool.handler(args, contextOf(label));
+    assert.equal(result.status, "completed", `${label}: ${result.content}`);
+    const read = await tool.handler({ operation: "read", workspaceId: "ws_1" }, contextOf("read"));
+    assert.deepEqual(parsed(read).approach, expected, label);
+  }
+});
+
+test("workspace tool rejects invalid approach arguments and misplaced actions", async () => {
+  const { tool } = toolOf();
+  const create = { operation: "create", horizon: "project" };
+  const update = { operation: "update", workspaceId: "ws_1", expectedRevision: 1 };
+  const valid = { summary: "Survey" };
+  await tool.handler(create, contextOf("project"));
+  for (const [label, args] of [
+    ["create with null", { ...create, approach: null }], ["create with array", { ...create, approach: [] }],
+    ["missing summary", { ...create, approach: {} }], ["non-text summary", { ...update, setApproach: { summary: 1 } }],
+    ["invalid declaration", { ...update, setApproach: false }], ["invalid estimate", { ...update, setApproach: { ...valid, expectedStages: "2" } }],
+    ["invalid target", { ...update, setApproach: { ...valid, targetMilestoneId: 1 } }],
+    ["invalid condition", { ...create, approach: { ...valid, revisitWhen: false } }],
+    ["read-only ID", { ...update, setApproach: { ...valid, id: "app_9" } }],
+    ["invalid reaffirm", { ...update, reaffirmApproach: "yes" }], ["conflicting actions", { ...update, setApproach: null, reaffirmApproach: true }],
+    ["update field on create", { ...create, setApproach: valid }], ["reaffirm on read", { operation: "read", reaffirmApproach: true }],
+    ["create field on update", { ...update, summary: "Edit", approach: valid }],
+  ] as const) {
+    const result = await tool.handler(args, contextOf(label));
+    assert.equal(result.metadata?.errorCode, "invalid_request", `${label}: ${result.content}`);
+  }
+  for (const horizon of ["stage", undefined]) {
+    const projectOnly = "approach is only supported on horizon:'project' workspaces";
+    const rejected = await tool.handler({ operation: "create", horizon, approach: valid }, contextOf("misplaced"));
+    assert.equal(parsed(rejected).message, projectOnly, `create ${horizon}`);
+    const other = await tool.handler({ operation: "create", horizon }, contextOf("other"));
+    for (const change of [{ setApproach: valid }, { setApproach: null }, { reaffirmApproach: true }]) {
+      const result = await tool.handler({ ...update, workspaceId: parsed(other).workspaceId, ...change }, contextOf("invalid"));
+      assert.equal(parsed(result).message, projectOnly, `${horizon}: ${JSON.stringify(change)}`);
+    }
+  }
+  const read = await tool.handler({ operation: "read", workspaceId: "ws_1" }, contextOf("read"));
+  assert.equal(parsed(read).revision, 1);
+  assert.equal(parsed(read).approach, undefined);
+});
+
 test("the workspace tool accepts stage goal kinds and clears them on update", async () => {
   const { tool } = toolOf();
   const fields = tool.parameters.properties as Record<string, { description?: string }>;
