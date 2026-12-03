@@ -39,6 +39,87 @@ function store(
   });
 }
 
+test("exact snapshot reads and forward project references scale with the restored entries", () => {
+  const planValue = plan();
+  const assessmentValue = assessment("project-1");
+  const plans = Array.from({ length: 512 }, (_, i) => ({
+    ref: { providerId: "cognitive", resourceType: "plan", resourceId: `plan-${i}`, revision: "rev-1" },
+    asset: { type: "plan" as const, value: { ...planValue, id: `plan-${i}` } },
+    storedAt: i,
+  }));
+  const assessments = plans.map((entry, i) => ({
+    ref: { providerId: "cognitive", resourceType: "assessment", resourceId: `check-${i}`, revision: "a1" },
+    asset: { type: "assessment" as const, value: { ...assessmentValue, id: `check-${i}`, target: entry.ref } },
+    storedAt: i,
+  }));
+  const snapshots = [...assessments, ...plans];
+  const restored = store({ snapshot: { version: 2, providerId: "cognitive", snapshots } });
+  assert.deepEqual(restored.query({ projectId: "project-1", limit: 2 }).items.map(x => x.ref.resourceId),
+    ["plan-511", "check-511"]);
+  let idReads = 0;
+  const ref = { ...plans[511]!.ref, get resourceId() { idReads++; return "plan-511"; } };
+  const read = restored.get(ref)!;
+  assert.ok(idReads < 10, "exact lookup compared the ref against unrelated assets");
+  assert.equal(read.storedAt, 511);
+  assert.equal(read.projectId, "project-1");
+  assert.equal(read.asset.value.id, "plan-511");
+  assert.notEqual(read.asset, restored.get(ref)!.asset, "a single snapshot read is detached");
+});
+
+test("latest reads select the last visible revision while queries scope the last revision", () => {
+  const assets = store();
+  const first = plan();
+  const ref = assets.put({ type: "plan", value: first });
+  const second = revisePlan(first, {
+    id: "rev-2", revision: "v2", status: "active", activities: [], createdAt: 2,
+  }, { expectedCurrentRevisionId: "rev-1" });
+  assets.put({ type: "plan", value: { ...second, projectId: "project-2" } });
+  const scope = { type: "project", projectId: "project-1" } as const;
+  assert.equal(assets.get(ref, "latest", scope)?.ref.revision, "rev-1");
+  assert.deepEqual(assets.query({ scope }).items, []);
+});
+
+test("an exact read inherits a late owner through a deep chain of assessments", () => {
+  const assets = store();
+  const value = { ...assessment(), kind: "resource" as const };
+  const ref = (id: number) => ({
+    providerId: "cognitive", resourceType: "assessment", resourceId: String(id), revision: "a1",
+  });
+  for (let i = 0; i < 4_000; i++) {
+    assets.put({ type: "assessment", value: { ...value, id: String(i), target: ref(i + 1) } });
+  }
+  assert.equal(assets.get(ref(0), "exact")?.projectId, undefined);
+  assets.put({ type: "assessment", value: { ...value, id: "4000", projectId: "workshop" } });
+  assert.equal(assets.get(ref(0))?.projectId, "workshop");
+});
+
+test("cyclic ownership cannot supply a project on a read or query", () => {
+  const assets = store();
+  const value = { ...assessment(), kind: "resource" as const };
+  const ref = (id: string) => ({
+    providerId: "cognitive", resourceType: "assessment", resourceId: id,
+  });
+  const first = assets.put({ type: "assessment", value: { ...value, id: "a", target: ref("b") } });
+  assets.put({ type: "assessment", value: { ...value, id: "b", target: ref("a") } });
+  assert.throws(() => assets.get(first, "exact"), RangeError);
+  assert.throws(() => assets.query({}), RangeError);
+});
+
+test("immutable snapshots share their frozen history while ordinary snapshots stay detached", () => {
+  const assets = store();
+  const ref = assets.put({ type: "project", value: project() });
+  const first = assets.snapshot({ immutable: true });
+  assert.equal(assets.snapshot({ immutable: true }), first);
+  assets.put({ type: "plan", value: plan() });
+  const second = assets.snapshot({ immutable: true });
+  assert.equal(first.snapshots.length, 1);
+  assert.equal(second.snapshots[0], first.snapshots[0]);
+  assert.ok(Object.isFrozen(second.snapshots[0]!.asset.value));
+  const detached = assets.snapshot();
+  Object.assign(detached.snapshots[0]!.asset.value, { title: "edited" });
+  assert.deepEqual(assets.get(ref)?.asset.value, project());
+});
+
 test("asset store assigns exact refs and resolves every asset type", () => {
   const assetStore = store();
   const assets = allAssets();

@@ -8,19 +8,19 @@
  * a claim of production readiness.
  */
 
+import { randomUUID } from "node:crypto";
 import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
+  closeSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync,
+  statSync, writeFileSync, type BigIntStats,
 } from "node:fs";
-import { dirname } from "node:path";
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
+import fs from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { DomainProviderError, isDomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
 import { parseResourceRef } from "@ludens/cognitive-resources/contracts/validation";
 import {
   createInMemoryCognitiveAssetStore,
+  isValidatedStoreSnapshot,
   type CognitiveAssetSnapshot,
   type CognitiveAssetStore,
 } from "@ludens/cognitive-resources/cognition/store";
@@ -48,11 +48,21 @@ export interface SaveCognitiveAssetsOptions {
   readonly expectedGeneration: number;
 }
 
+interface AsyncCognitiveAssetAccess {
+  loadAsync(): Promise<StoredCognitiveAssets | undefined>;
+  saveAsync(
+    snapshot: CognitiveAssetSnapshot,
+    options: SaveCognitiveAssetsOptions,
+  ): Promise<number>;
+}
+
 /**
  * Load returns the last complete snapshot or undefined when no save exists.
- * Save is compare-and-swap and returns the next generation.
+ * Save is compare-and-swap and returns the next generation. File-backed
+ * callers with an async entry point can await loadAsync/saveAsync. A sync
+ * save overlapping an async writer on the same file reports a retryable conflict.
  */
-export interface CognitiveAssetStorage {
+export interface CognitiveAssetStorage extends Partial<AsyncCognitiveAssetAccess> {
   readonly providerId: string;
   load(): StoredCognitiveAssets | undefined;
   save(
@@ -78,6 +88,11 @@ const STORED_FILE_KEYS = [
 
 const SNAPSHOT_KEYS = ["version", "providerId", "snapshots"] as const;
 
+const validatedSnapshots = new WeakSet<CognitiveAssetSnapshot>();
+const jsonSnapshots = new WeakSet<CognitiveAssetSnapshot>();
+// Single-process CAS is shared by every handle opened on the same file.
+const fileWrites = new Map<string, Promise<number>>();
+
 function storageError(message: string, retryable = false): DomainProviderError {
   return new DomainProviderError("storage_error", message, {
     retryable,
@@ -87,13 +102,13 @@ function storageError(message: string, retryable = false): DomainProviderError {
 function parseSnapshot(
   value: unknown,
   providerId: string,
+  owned = false,
 ): CognitiveAssetSnapshot {
   const object = readRecord(value, "storage.snapshot");
   assertKnownKeys(object, SNAPSHOT_KEYS, "storage.snapshot");
   if (object.version !== 1 && object.version !== 2) {
     throw storageError("snapshot version is unsupported");
   }
-  const version = object.version as 1 | 2;
   const snapshotProviderId = readBoundedString(
     object.providerId,
     "storage.snapshot.providerId",
@@ -102,33 +117,30 @@ function parseSnapshot(
   if (snapshotProviderId !== providerId) {
     throw storageError("snapshot provider id does not match the storage");
   }
-  const snapshots = readBoundedArray(
+  const entries = readBoundedArray(
     object.snapshots,
     "storage.snapshot.snapshots",
     MAX_SNAPSHOT_ENTRIES,
-  ).map((entry, index) => {
+  );
+  const snapshot = object as unknown as CognitiveAssetSnapshot;
+  if (validatedSnapshots.has(snapshot) || isValidatedStoreSnapshot(snapshot)) {
+    return snapshot;
+  }
+  entries.forEach((entry, index) => {
     const path = `storage.snapshot.snapshots[${index}]`;
     const record = readRecord(entry, path);
     assertKnownKeys(record, ["ref", "asset", "storedAt"] as const, path);
     readNonNegativeInteger(record.storedAt, `${path}.storedAt`);
     parseResourceRef(record.ref, `${path}.ref`);
-    return record;
   });
-  const candidate = {
-    version,
-    providerId: snapshotProviderId,
-    snapshots: snapshots as unknown as CognitiveAssetSnapshot["snapshots"],
-  };
-  // Clone before validating so the returned snapshot never aliases caller
-  // records, then freeze it deeply so a later mutation cannot rewrite a
-  // generation already reported as saved.
-  const isolated = deepFreeze(structuredClone(candidate));
+  const isolated = deepFreeze(owned ? snapshot : structuredClone(snapshot));
   // The store constructor deep-validates every asset, ref and scope. Reusing
   // it keeps one restore implementation instead of a second asset parser.
   createInMemoryCognitiveAssetStore({
     providerId,
     snapshot: isolated,
   });
+  validatedSnapshots.add(isolated);
   return isolated;
 }
 
@@ -176,16 +188,10 @@ function assertInitialGeneration(value: number): number {
   return value;
 }
 
-function readStoredFile(
-  path: string,
-  providerId: string,
-): StoredCognitiveAssets | undefined {
-  if (!existsSync(path)) {
-    return undefined;
-  }
+function parseStoredFile(content: string, providerId: string): StoredCognitiveAssets {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf8"));
+    parsed = JSON.parse(content);
   } catch {
     throw storageError("stored cognitive assets are not valid JSON");
   }
@@ -198,8 +204,10 @@ function readStoredFile(
     throw storageError("stored provider id does not match the storage");
   }
   readNonNegativeInteger(object.savedAt, "stored.savedAt");
+  const snapshot = parseSnapshot(object.snapshot, providerId, true);
+  jsonSnapshots.add(snapshot);
   return {
-    snapshot: parseSnapshot(object.snapshot, providerId),
+    snapshot,
     generation: readNonNegativeInteger(
       object.generation,
       "stored.generation",
@@ -214,51 +222,201 @@ function readStoredFile(
  */
 export function createJsonFileCognitiveAssetStorage(
   options: JsonFileCognitiveAssetStorageOptions,
-): CognitiveAssetStorage {
-  const maxSnapshotChars =
-    options.maxSnapshotChars ?? DEFAULT_MAX_SNAPSHOT_CHARS;
+): CognitiveAssetStorage & AsyncCognitiveAssetAccess {
+  const maxSnapshotChars = options.maxSnapshotChars ?? DEFAULT_MAX_SNAPSHOT_CHARS;
   if (!Number.isInteger(maxSnapshotChars) || maxSnapshotChars < 1) {
     throw invalid("maxSnapshotChars", "must be a positive integer");
   }
+  const { providerId } = options;
+  const path = resolve(options.path);
+  const writeKey = process.platform === "win32" ? path.toLowerCase() : path;
   const clock = options.clock ?? Date.now;
-  const currentGeneration = (): number =>
-    readStoredFile(options.path, options.providerId)?.generation ?? 0;
-  return {
-    providerId: options.providerId,
-    load: () => readStoredFile(options.path, options.providerId),
-    save: (snapshot, saveOptions) => {
-      assertGeneration(saveOptions.expectedGeneration);
-      const current = currentGeneration();
-      if (saveOptions.expectedGeneration !== current) {
-        throw storageError(
-          `generation conflict: expected ${saveOptions.expectedGeneration}, current ${current}`,
-          true,
-        );
-      }
-      const parsed = parseSnapshot(snapshot, options.providerId);
-      const generation = current + 1;
-      const content = JSON.stringify({
-        version: 1,
-        generation,
-        providerId: options.providerId,
-        savedAt: clock(),
-        snapshot: parsed,
-      });
-      if (content.length > maxSnapshotChars) {
-        throw storageError(
-          `snapshot exceeds the ${maxSnapshotChars}-character limit`,
-        );
-      }
-      mkdirSync(dirname(options.path), { recursive: true });
-      const temp = `${options.path}.${process.pid}.${Date.now()}.tmp`;
+  let cache: { stat: BigIntStats; state: StoredCognitiveAssets } | undefined;
+
+  function cached(stat: BigIntStats) {
+    if (cache === undefined) return undefined;
+    const previous = cache.stat;
+    if (
+      previous.dev === stat.dev && previous.ino === stat.ino &&
+      previous.size === stat.size && previous.mtimeNs === stat.mtimeNs &&
+      previous.ctimeNs === stat.ctimeNs
+    ) return cache.state;
+    return undefined;
+  }
+
+  function readError(error: NodeJS.ErrnoException): undefined {
+    if (["ENOENT", "ENOTDIR", "ENAMETOOLONG"].includes(error.code ?? "")) {
+      cache = undefined;
+      return undefined;
+    }
+    throw storageError("stored cognitive assets are not valid JSON");
+  }
+
+  function readState(): StoredCognitiveAssets | undefined {
+    let stat: BigIntStats;
+    let content: string;
+    try {
+      stat = statSync(path, { bigint: true });
+      const hit = cached(stat);
+      if (hit !== undefined) return hit;
+      const fd = openSync(path, "r");
       try {
-        writeFileSync(temp, content, "utf8");
-        renameSync(temp, options.path);
-      } catch {
-        rmSync(temp, { force: true });
-        throw storageError("failed to persist cognitive assets");
+        stat = fstatSync(fd, { bigint: true });
+        content = readFileSync(fd, "utf8");
+      } finally {
+        closeSync(fd);
       }
-      return generation;
+    } catch (error) {
+      return readError(error as NodeJS.ErrnoException);
+    }
+    const state = parseStoredFile(content, providerId);
+    cache = { stat, state };
+    return state;
+  }
+
+  async function readStateAsync(): Promise<StoredCognitiveAssets | undefined> {
+    let stat: BigIntStats;
+    let content: string;
+    try {
+      stat = await fs.stat(path, { bigint: true });
+      const hit = cached(stat);
+      if (hit !== undefined) return hit;
+      const handle = await fs.open(path, "r");
+      try {
+        stat = await handle.stat({ bigint: true });
+        content = await handle.readFile("utf8");
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      return readError(error as NodeJS.ErrnoException);
+    }
+    const state = parseStoredFile(content, providerId);
+    cache = { stat, state };
+    return state;
+  }
+
+  function checkGeneration(state: StoredCognitiveAssets | undefined, expected: number): void {
+    const current = state?.generation ?? 0;
+    if (expected !== current) {
+      throw storageError(`generation conflict: expected ${expected}, current ${current}`, true);
+    }
+  }
+
+  function prepare(snapshot: CognitiveAssetSnapshot, expected: number) {
+    const parsed = parseSnapshot(snapshot, providerId);
+    const generation = expected + 1;
+    const savedAt = clock();
+    const content = JSON.stringify({
+      version: 1, generation, providerId, savedAt, snapshot: parsed,
+    });
+    if (content.length > maxSnapshotChars) {
+      throw storageError(`snapshot exceeds the ${maxSnapshotChars}-character limit`);
+    }
+    let wireSnapshot: CognitiveAssetSnapshot | undefined;
+    const state: StoredCognitiveAssets = isValidatedStoreSnapshot(parsed) || jsonSnapshots.has(parsed)
+      ? { generation, snapshot: parsed }
+      : {
+          generation,
+          get snapshot() {
+            // Arbitrary inputs may include explicit undefined properties.
+            // Decode their actual wire representation on the first public read.
+            return wireSnapshot ??= parseStoredFile(content, providerId).snapshot;
+          },
+        };
+    const cacheable = Number.isSafeInteger(generation) && Number.isSafeInteger(savedAt) && savedAt >= 0;
+    return { state, content, cacheable };
+  }
+
+  return {
+    providerId,
+    load() {
+      const state = readState();
+      return state === undefined ? undefined : { ...state };
+    },
+    async loadAsync() {
+      const state = await readStateAsync();
+      return state === undefined ? undefined : { ...state };
+    },
+    save(snapshot, { expectedGeneration }) {
+      assertGeneration(expectedGeneration);
+      checkGeneration(readState(), expectedGeneration);
+      if (fileWrites.has(writeKey)) {
+        throw storageError("generation conflict: file write in progress", true);
+      }
+      const { state, content, cacheable } = prepare(snapshot, expectedGeneration);
+      mkdirSync(dirname(path), { recursive: true });
+      const temp = `${path}.${randomUUID()}.tmp`;
+      let fd: number | undefined;
+      let renamed = false;
+      try {
+        fd = openSync(temp, "wx");
+        writeFileSync(fd, content, "utf8");
+        renameSync(temp, path);
+        renamed = true;
+        cache = undefined;
+        if (cacheable) cache = { stat: fstatSync(fd, { bigint: true }), state };
+      } catch {
+        // Failure to fingerprint an already published file only invalidates the cache.
+        if (!renamed) throw storageError("failed to persist cognitive assets");
+      } finally {
+        if (fd !== undefined) {
+          closeSync(fd);
+          if (!renamed) rmSync(temp, { force: true });
+        }
+      }
+      return state.generation;
+    },
+
+    async saveAsync(snapshot, { expectedGeneration }) {
+      assertGeneration(expectedGeneration);
+      const write = async () => {
+        checkGeneration(await readStateAsync(), expectedGeneration);
+        const { state, content, cacheable } = prepare(snapshot, expectedGeneration);
+        const temp = `${path}.${randomUUID()}.tmp`;
+        let handle: fs.FileHandle | undefined;
+        let renamed = false;
+        try {
+          await fs.mkdir(dirname(path), { recursive: true });
+          handle = await fs.open(temp, "wx");
+          await handle.writeFile(content, "utf8");
+          for (let attempt = 0; ; attempt++) {
+            // A different writer may have published during the write or a rename retry.
+            checkGeneration(await readStateAsync(), expectedGeneration);
+            try {
+              await fs.rename(temp, path);
+              renamed = true;
+              break;
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException).code;
+              if (attempt >= 8 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) {
+                throw error;
+              }
+              await delay(Math.min(2 ** (attempt + 1), 50));
+            }
+          }
+          // Stat our own file handle: another writer can replace the path after rename.
+          cache = undefined;
+          if (cacheable) cache = { stat: await handle.stat({ bigint: true }), state };
+        } catch (error) {
+          if (isDomainProviderError(error)) throw error;
+          if (!renamed) throw storageError("failed to persist cognitive assets");
+        } finally {
+          if (handle !== undefined) {
+            await handle.close();
+            if (!renamed) await fs.rm(temp, { force: true });
+          }
+        }
+        return state.generation;
+      };
+      const prior = fileWrites.get(writeKey);
+      const run = prior === undefined ? write() : prior.then(write, write);
+      fileWrites.set(writeKey, run);
+      try {
+        return await run;
+      } finally {
+        if (fileWrites.get(writeKey) === run) fileWrites.delete(writeKey);
+      }
     },
   };
 }
@@ -300,5 +458,5 @@ export function saveCognitiveAssetStore(
   storage: CognitiveAssetStorage,
   expectedGeneration: number,
 ): number {
-  return storage.save(store.snapshot(), { expectedGeneration });
+  return storage.save(store.snapshot({ immutable: true }), { expectedGeneration });
 }

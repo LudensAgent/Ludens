@@ -441,6 +441,8 @@ function createStoreWithPersistence(
   persistence: MaterialPersistence,
 ): ExecutionMaterialStore {
   const materials = new Map<string, ExecutionMaterial>();
+  const executionIdToMaterialId = new Map<string, string>();
+  const pending = new Map<string, ExecutionMaterial>();
   let loaded = false;
   let lifecycle: Promise<void> = Promise.resolve();
 
@@ -453,28 +455,31 @@ function createStoreWithPersistence(
     return run;
   };
 
-  const materialBoundElsewhere = (
-    executionId: string,
-    exceptRef: string,
-  ): ExecutionMaterial | undefined =>
-    [...materials.values()].find(
-      (candidate) =>
-        candidate.materialRef !== exceptRef &&
-        candidate.executionId === executionId,
-    );
+  const remember = (material: ExecutionMaterial): void => {
+    materials.set(material.materialRef, material);
+    if (material.executionId !== null) {
+      executionIdToMaterialId.set(material.executionId, material.materialRef);
+    }
+    if (isTerminalMaterial(material)) {
+      pending.delete(material.materialRef);
+    } else {
+      pending.set(material.materialRef, material);
+    }
+  };
 
   const ensureLoaded = async (): Promise<void> => {
     if (loaded) {
       return;
     }
     const stored = await persistence.load();
-    materials.clear();
     // Durable records created before this invariant existed must not leave
     // execution lookups ambiguous; fail closed instead of picking one.
-    const executionIds = new Map<string, string>();
+    materials.clear();
+    pending.clear();
+    executionIdToMaterialId.clear();
     for (const material of stored) {
       if (material.executionId !== null) {
-        const boundRef = executionIds.get(material.executionId);
+        const boundRef = executionIdToMaterialId.get(material.executionId);
         if (boundRef !== undefined) {
           throw executionFailure(
             "persistence_failure",
@@ -487,9 +492,15 @@ function createStoreWithPersistence(
             },
           );
         }
-        executionIds.set(material.executionId, material.materialRef);
       }
-      materials.set(material.materialRef, material);
+      remember(material);
+    }
+    // Different filename encodings can restore the same material ref. As with
+    // get(), its last durable record determines the surviving binding.
+    if (materials.size < stored.length) {
+      for (const [id, ref] of executionIdToMaterialId) {
+        if (materials.get(ref)!.executionId !== id) executionIdToMaterialId.delete(id);
+      }
     }
     loaded = true;
   };
@@ -521,23 +532,20 @@ function createStoreWithPersistence(
       // create() is part of the store contract, not only the runtime path:
       // a recovered or directly composed material may already carry an
       // execution id, so it must uphold the same binding rule as update.
-      if (material.executionId !== null) {
-        const bound = materialBoundElsewhere(
-          material.executionId,
-          material.materialRef,
-        );
-        if (bound !== undefined) {
-          return {
-            kind: "conflict",
-            reason:
-              "execution id is already bound to another material",
-            executionIds: [material.executionId],
-          };
-        }
+      if (
+        material.executionId !== null &&
+        executionIdToMaterialId.has(material.executionId)
+      ) {
+        return {
+          kind: "conflict",
+          reason: "execution id is already bound to another material",
+          executionIds: [material.executionId],
+        };
       }
-      await persistence.save(material);
-      materials.set(material.materialRef, cloneMaterial(material));
-      return { kind: "created", material: cloneMaterial(material) };
+      const stored = cloneMaterial(material);
+      await persistence.save(stored);
+      remember(stored);
+      return { kind: "created", material: cloneMaterial(stored) };
     });
 
   const get = (materialRef: string): Promise<ExecutionMaterial | null> =>
@@ -552,9 +560,8 @@ function createStoreWithPersistence(
   ): Promise<ExecutionMaterial | null> =>
     withLock(async () => {
       await ensureLoaded();
-      const material = [...materials.values()].find(
-        (candidate) => candidate.executionId === executionId,
-      );
+      const ref = executionIdToMaterialId.get(executionId);
+      const material = ref === undefined ? undefined : materials.get(ref);
       return material === undefined ? null : cloneMaterial(material);
     });
 
@@ -615,21 +622,20 @@ function createStoreWithPersistence(
           "execution material updatedAt must not move backwards",
         );
       }
-      if (material.executionId !== null) {
-        const bound = materialBoundElsewhere(
-          material.executionId,
-          material.materialRef,
+      if (
+        existing.executionId === null &&
+        material.executionId !== null &&
+        executionIdToMaterialId.has(material.executionId)
+      ) {
+        throw executionFailure(
+          "material_conflict",
+          "execution id is already bound to another material",
+          { details: { executionId: material.executionId } },
         );
-        if (bound !== undefined) {
-          throw executionFailure(
-            "material_conflict",
-            "execution id is already bound to another material",
-            { details: { executionId: material.executionId } },
-          );
-        }
       }
-      await persistence.save(material);
-      materials.set(material.materialRef, cloneMaterial(material));
+      const stored = cloneMaterial(material);
+      await persistence.save(stored);
+      remember(stored);
     });
 
   const listPending = (limit: number): Promise<ExecutionMaterial[]> =>
@@ -645,8 +651,7 @@ function createStoreWithPersistence(
           `pending material limit must be between 1 and ${MAX_PENDING_PAGE}`,
         );
       }
-      return [...materials.values()]
-        .filter((material) => !isTerminalMaterial(material))
+      return [...pending.values()]
         .sort((left, right) => {
           if (left.createdAt !== right.createdAt) {
             return left.createdAt - right.createdAt;
@@ -661,7 +666,12 @@ function createStoreWithPersistence(
     withLock(async () => {
       await ensureLoaded();
       await persistence.remove(materialRef);
+      const executionId = materials.get(materialRef)?.executionId;
+      if (executionId != null) {
+        executionIdToMaterialId.delete(executionId);
+      }
       materials.delete(materialRef);
+      pending.delete(materialRef);
     });
 
   return {

@@ -129,9 +129,28 @@ test("file store rejects two durable records bound to one execution id", async (
     }
     const store = createFileExecutionMaterialStore({ dataDir: dir });
     await assert.rejects(store.get(first.materialRef), isPersistenceFailure);
+    await rm(join(dir, `${second.materialRef}.json`));
+    assert.equal((await store.findByExecutionId("exec-loaded"))?.materialRef, first.materialRef);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("alternative filename encodings restore the same material and binding", async (t) => {
+  const dir = await tempDir();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const base = { ...material(), materialRef: "a" };
+  for (const [name, executionId] of [["%61.json", "encoded"], ["a.json", "literal"]]) {
+    await writeFile(join(dir, name!), JSON.stringify({
+      formatVersion: 1, material: { ...base, executionId },
+    }));
+  }
+  const store = createFileExecutionMaterialStore({ dataDir: dir });
+  const restored = await store.get("a");
+  assert.ok(restored?.executionId);
+  assert.deepEqual(await store.findByExecutionId(restored.executionId), restored);
+  const other = restored.executionId === "encoded" ? "literal" : "encoded";
+  assert.equal(await store.findByExecutionId(other), null);
 });
 
 test("file store reports save and remove failures instead of silently losing state", async () => {
@@ -183,4 +202,48 @@ test("in-memory store remove is a no-op persistence call", async () => {
   await store.create(value);
   await store.delete(value.materialRef);
   assert.equal(await store.get(value.materialRef), null);
+});
+
+test("material bindings survive competing updates and restart, then release on delete", async (t) => {
+  const dir = await tempDir();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createFileExecutionMaterialStore({ dataDir: dir });
+  const first = material();
+  const second = { ...first, materialRef: "second" };
+  await Promise.all([store.create(first), store.create(second)]);
+  const bind = (value: ExecutionMaterial) => ({
+    ...value, version: 1, executionId: "shared",
+  });
+  await Promise.all([
+    store.update(bind(first), 0),
+    assert.rejects(store.update(bind(second), 0), { code: "material_conflict" }),
+  ]);
+  const reopened = createFileExecutionMaterialStore({ dataDir: dir });
+  assert.equal((await reopened.findByExecutionId("shared"))?.materialRef, first.materialRef);
+  await assert.rejects(
+    reopened.update({ ...bind(first), executionId: "other", version: 2 }, 1),
+    { code: "material_conflict" },
+  );
+  await reopened.delete(first.materialRef);
+  assert.equal(await reopened.findByExecutionId("shared"), null);
+  await reopened.update(bind(second), 0);
+  assert.equal((await reopened.findByExecutionId("shared"))?.materialRef, "second");
+});
+
+test("material lookup and binding do not enumerate unrelated historical records", async (t) => {
+  const store = createInMemoryExecutionMaterialStore();
+  const base = material();
+  const history = Array.from({ length: 64 }, (_, i) => ({
+    ...base, materialRef: String(i), executionId: `exec-${i}`,
+  }));
+  await Promise.all(history.map((entry) => store.create(entry)));
+  const values = Map.prototype.values;
+  let largestEnumeration = 0;
+  t.mock.method(Map.prototype, "values", function (this: Map<unknown, unknown>) {
+    largestEnumeration = Math.max(largestEnumeration, this.size);
+    return values.call(this);
+  });
+  await store.update({ ...history[63]!, version: 1 }, 0);
+  assert.equal((await store.findByExecutionId("exec-63"))?.version, 1);
+  assert.ok(largestEnumeration < history.length, "enumerated the entire material history");
 });
