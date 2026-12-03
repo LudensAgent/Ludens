@@ -755,9 +755,27 @@ export function createReflexTools(
           description:
             "Set true to preempt an in-flight action before this Skill runs. The default false leaves that action running and the reflex can be rejected as busy.",
         },
-        expiresInSeconds: { type: "integer", minimum: 1, maximum: 86_400 },
-        maxTriggers: { type: "integer", minimum: 1, maximum: 100 },
-        cooldownSeconds: { type: "integer", minimum: 0, maximum: 3_600 },
+        expiresInSeconds: {
+          type: "integer",
+          minimum: 1,
+          maximum: 86_400,
+          description:
+            "Wall-clock validity window in seconds (1–86400, default 3600). Supports both short task-scoped windows and multi-hour or full-day (up to 86400s) standing rules across stages.",
+        },
+        maxTriggers: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description:
+            "Maximum accepted starts before automatic expiry (1–100, default 5; rejected attempts do not spend a trigger). Set higher budgets (up to 100) for recurring long-lived standing rules.",
+        },
+        cooldownSeconds: {
+          type: "integer",
+          minimum: 0,
+          maximum: 3_600,
+          description:
+            "Minimum seconds between accepted starts (0–3600, default 5 unless overridden by session config).",
+        },
       },
       required: ["eventType", "conditions", "skill", "inputs"],
       additionalProperties: false,

@@ -3540,11 +3540,23 @@ export async function createSessionRuntime(
           );
           const summary =
             activeOrders.length === 0
-              ? "Standing reflexes: none active (use reflex__set to register bounded event-triggered reactions when needed)."
+              ? "Standing reflexes: none active (use reflex__set to register short- or long-lived event-triggered reactions when needed)."
               : `Standing reflexes (${activeOrders.length} active): ${activeOrders
                   .slice(0, 4)
-                  .map((order) => `${order.eventType}->${order.skillId}${order.preemptedCount > 0 ? `, preempted=${order.preemptedCount}` : ""}`)
-                  .join(", ")}${
+                  .map((order) => {
+                    const remainingSec = Math.ceil((order.expiresAt - now) / 1_000);
+                    const mins = Math.round(remainingSec / 60);
+                    const ttl =
+                      remainingSec < 60
+                        ? `${remainingSec}s`
+                        : mins < 60
+                          ? `${mins}m`
+                          : mins % 60 === 0
+                            ? `${mins / 60}h`
+                            : `${Math.floor(mins / 60)}h${mins % 60}m`;
+                    return `${order.eventType}->${order.skillId} (remaining=${order.maxTriggers - order.triggerCount}/${order.maxTriggers}, ttl=${ttl}${order.preemptedCount > 0 ? `, preempted=${order.preemptedCount}` : ""})`;
+                  })
+                  .join("; ")}${
                   activeOrders.length > 4
                     ? ` (+${activeOrders.length - 4} more)`
                     : ""

@@ -5400,7 +5400,7 @@ describe("SessionService", () => {
         }
         assert.equal((await reflexStore.list("session-1"))[0]?.preemptedCount, 3);
         await port.runtime.run({ trigger: { type: "user_input", content: "Check standing orders" } });
-        assert.match(modelContext, /\[signal:session:reflexes\][\s\S]*entity_entered->grid\.move_step, preempted=3/);
+        assert.match(modelContext, /\[signal:session:reflexes\][\s\S]*entity_entered->grid\.move_step \(remaining=1\/5, ttl=1m, preempted=3\)/);
 
         activePreemptTarget = null;
         nextPreemptTarget = "exec-non-reflex-5";

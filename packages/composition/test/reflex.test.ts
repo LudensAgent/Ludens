@@ -419,13 +419,32 @@ describe("reflex tools and engine", () => {
               required: ["field", "op", "value"],
             },
           },
-          inputs: {
+            inputs: {
             type: "object",
             description:
               'Skill inputs with static values or { "$event": "payload.<field>" } bindings resolved from the triggering event (skipped if the bound field is absent).',
           },
+          expiresInSeconds: {
+            type: "integer",
+            minimum: 1,
+            maximum: 86_400,
+          },
+          maxTriggers: {
+            type: "integer",
+            minimum: 1,
+            maximum: 100,
+          },
+          cooldownSeconds: {
+            type: "integer",
+            minimum: 0,
+            maximum: 3_600,
+          },
         },
       });
+      const props = set.parameters.properties as Record<string, { description?: string }>;
+      assert.match(props.expiresInSeconds?.description ?? "", /wall-clock.*1[–-]86400.*default 3600.*86400s/i);
+      assert.match(props.maxTriggers?.description ?? "", /1[–-]100.*default 5.*rejected attempts do not spend.*100/i);
+      assert.match(props.cooldownSeconds?.description ?? "", /0[–-]3600.*default 5/i);
     });
   });
 
