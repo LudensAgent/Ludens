@@ -43,6 +43,7 @@ export {
 } from "@ludens/core/skill-execution/tools.ts";
 export {
   createFocusAlignmentTracker,
+  type FocusAlignmentSignalOptions,
   type FocusAlignmentTracker,
   type FocusAlignmentTrackerOptions,
 } from "@ludens/core/skill-execution/focus-alignment.ts";

@@ -442,6 +442,7 @@ it("surfaces cache-stable standing reflexes and idle-wait streak facts in runtim
         await handle.runtime.run({ trigger: { type: "user_input", content: "wait-2" } });
         await handle.runtime.run({ trigger: { type: "user_input", content: "after-w2" } });
         assert.match(tails.at(-1)!, /Idle wait fact: 2 consecutive scheduled wakeups \(~2m scheduled\)/);
+        assert.match(tails.at(-1)!, /setDetour \/ focusRef:"detour"/);
 
         // Non-read-only skill clears the idle wait streak
         nextCall = { id: "act", name: "skill__execute", arguments: { skill: move.skillId, inputs: { direction: "north" } } };

@@ -10,6 +10,11 @@ export interface FocusAlignmentTrackerOptions {
   readonly streakThreshold?: number;
 }
 
+export interface FocusAlignmentSignalOptions {
+  /** When true, the active workspace has an explicit detour, so `focusRef: "detour"` counts as aligned. */
+  readonly detourActive?: boolean;
+}
+
 export interface FocusAlignmentTracker {
   record(
     sessionId: string,
@@ -19,6 +24,7 @@ export interface FocusAlignmentTracker {
     sessionId: string,
     activeChecklistItemId: string | undefined,
     createdAt: number,
+    options?: FocusAlignmentSignalOptions,
   ): ContextSignal | undefined;
   clear(sessionId: string): void;
 }
@@ -46,16 +52,26 @@ export function createFocusAlignmentTracker(
         sessions.delete(sessions.keys().next().value!);
       }
     },
-    signal(sessionId, activeChecklistItemId, createdAt) {
+    signal(sessionId, activeChecklistItemId, createdAt, options) {
       const refs = sessions.get(sessionId);
       if (!activeChecklistItemId?.trim() || refs === undefined || refs.length < minSamples) {
         return undefined;
       }
 
+      const detourActive = options?.detourActive === true;
+      const isAligned = (ref: string | undefined): boolean =>
+        ref === activeChecklistItemId || (detourActive && ref === "detour");
       const total = refs.length;
-      const unaligned = refs.filter((ref) => ref !== activeChecklistItemId);
+      const unaligned = refs.filter((ref) => !isAligned(ref));
       const alignedCount = total - unaligned.length;
-      const trailingUnalignedStreak = total - 1 - refs.lastIndexOf(activeChecklistItemId);
+      let lastAlignedIndex = -1;
+      for (let i = total - 1; i >= 0; i -= 1) {
+        if (isAligned(refs[i])) {
+          lastAlignedIndex = i;
+          break;
+        }
+      }
+      const trailingUnalignedStreak = total - 1 - lastAlignedIndex;
       if (trailingUnalignedStreak < streakThreshold && unaligned.length <= alignedCount) {
         return undefined;
       }
@@ -64,13 +80,16 @@ export function createFocusAlignmentTracker(
       const survivalCount = unaligned.filter((ref) => ref === "survival").length;
       const omittedCount = unaligned.filter((ref) => ref === undefined).length;
       const otherRefCount = unaligned.length - detourCount - survivalCount - omittedCount;
+      const focusLabel = detourActive
+        ? `${activeChecklistItemId} (active detour)`
+        : activeChecklistItemId;
       return {
         id: "session.focus-alignment-facts",
         kind: "observation",
         source: "runtime",
         createdAt,
         summary:
-          `Focus alignment facts for active item ${activeChecklistItemId} over the last ${total} skill requests. ` +
+          `Focus alignment facts for active item ${focusLabel} over the last ${total} skill requests. ` +
           `${alignedCount}/${total} aligned, ${unaligned.length}/${total} other ` +
           `(detour=${detourCount}, survival=${survivalCount}, other ref=${otherRefCount}, ` +
           `omitted=${omittedCount}, trailing unaligned streak=${trailingUnalignedStreak}).`,

@@ -40,6 +40,34 @@ test("focus signals report recent annotations only for a trailing streak or an u
   }
 });
 
+test("focus signals treat focusRef='detour' as aligned only while detourActive is true", () => {
+  const item = "chk_1";
+  const cases = [
+    ["all detour with active detour suppresses signal", true, ["detour", "detour", "detour", "detour"], undefined],
+    ["mixed active item and detour with active detour suppresses signal", true, [item, "detour", item, "detour"], undefined],
+    ["active detour still flags omitted streak", true, ["detour", undefined, undefined, undefined],
+      ["active item chk_1 (active detour)", "1/4 aligned", "3/4 other", "detour=0", "omitted=3", "trailing unaligned streak=3"]],
+    ["active detour still flags survival + other-ref majority", true, ["detour", "survival", "chk_2", "chk_2", "detour"],
+      ["active item chk_1 (active detour)", "2/5 aligned", "3/5 other", "detour=0", "survival=1", "other ref=2", "trailing unaligned streak=0"]],
+    ["inactive detour still flags detour streak", false, ["detour", "detour", "detour", "detour"],
+      ["active item chk_1 over", "0/4 aligned", "4/4 other", "detour=4", "trailing unaligned streak=4"]],
+  ] as const;
+
+  for (const [label, detourActive, refs, expected] of cases) {
+    const tracker = createFocusAlignmentTracker();
+    refs.forEach((focusRef, at) => tracker.record("session", { focusRef, skillLabel: "act", at }));
+    const signal = tracker.signal("session", item, 90, { detourActive });
+    if (expected === undefined) {
+      assert.equal(signal, undefined, label);
+      continue;
+    }
+    assert.ok(signal, label);
+    for (const fact of expected) {
+      assert.ok(signal.summary.includes(fact), `${label}: missing "${fact}" in "${signal.summary}"`);
+    }
+  }
+});
+
 test("the sliding window is compared to the current item on every read", () => {
   const tracker = createFocusAlignmentTracker({ windowSize: 4, minSamples: 2, streakThreshold: 2 });
   const record = (focusRef?: string) => tracker.record("s", { focusRef, at: 1, skillLabel: "inspect" });
