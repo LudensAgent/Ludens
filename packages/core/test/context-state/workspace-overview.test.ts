@@ -1594,6 +1594,79 @@ test("cross-stage route, frontier, and time evidence appear only in eligible wor
   }
 });
 
+test("renders rework and durable depletion as observation-only facts in the applicable focus views", () => {
+  const durableDepletionFacts = [
+    { resource: "gauge", depletedCount: 4, replacedCount: 2, unitMaxDurability: 80, onlineWindowMs: 156_000 },
+    { resource: "probe", depletedCount: 3, replacedCount: 0, unitMaxDurability: 50, onlineWindowMs: 30_000 },
+    { resource: "seal", depletedCount: 2, replacedCount: 1, onlineWindowMs: 60_000 },
+    { resource: "cell", depletedCount: 2, replacedCount: 0, onlineWindowMs: 40_000 },
+    { resource: "spool", depletedCount: 1, replacedCount: 1, onlineWindowMs: 40_000 },
+  ];
+  const durable = "Durable depletion fact: gauge depleted 4x (replaced 2x, unit capacity 80 dur) over ~3m online; " +
+    "probe depleted 3x (unit capacity 50 dur) over ~30s online; seal depleted 2x (replaced 1x) over ~1m online; cell depleted 2x over ~40s online.";
+  const two = "Project rework fact: 2 recent gathering/production stages (~3m online) completed with 0 parent project milestones advanced.";
+  const three = "Project rework fact: 3 recent gathering/production stages (~3m online) completed with 0 parent project milestones advanced.";
+  const selectFacts = (text: string) => text.split("\n").filter(line => /^(?:Project rework|Durable depletion) fact:/.test(line));
+  for (const [label, kind, stageRuns, count, complete, expected] of [
+    ["early gathering", "gathering", 1, 2, false, [two, durable]],
+    ["mature production", "production", 6, 2, false, [durable]],
+    ["mature gathering", "gathering", 6, 3, false, [three, durable]],
+    ["early exploration", "exploration", 5, 2, false, [two]],
+    ["mature exploration", "exploration", 6, 2, false, []],
+    ["mature exploration with three completions", "exploration", 6, 3, false, [three]],
+    ["active other kind", "construction", 1, 3, false, []],
+    ["completed other kind", "construction", 20, 2, true, [two, durable]],
+    ["completed gathering", "gathering", 20, 2, true, [two, durable]],
+    ["completed exploration", "exploration", 20, 3, true, [three, durable]],
+  ] as const) {
+    const stage = workspaceOf({ horizon: "stage", goalKind: kind,
+      checklist: [{ id: "c", text: "Measure", status: complete ? "done" : "active", updatedAt: 1 }] });
+    const facts = { stageRuns, durableDepletionFacts, projectReworkFact: { resupplyStagesSinceParentMilestone: count, resupplyOnlineMs: 159_000 } };
+    const { activeFocus, body } = renderWorkingContextSplit(stage, undefined, facts);
+    assert.deepEqual(selectFacts(activeFocus).sort(), [...expected].sort(), label);
+    assert.equal(body, renderWorkingContextSplit(stage).body, label);
+    assert.doesNotMatch(selectFacts(activeFocus).join(" "), /\b(?:should|must|use|craft|upgrade|tier|recipe|instead|recommend)\b/i, label);
+    for (const overrides of [{ horizon: "project" }, { lifecycle: "suspended" }, { lifecycle: "closed" }] as const) {
+      assert.deepEqual(selectFacts(renderWorkingContextOverview({ ...stage, ...overrides }, undefined, facts)), [], label);
+    }
+  }
+  const base = { stateBody: "Caller body", stateSummary: "Caller focus" };
+  const projectReworkFact = { resupplyStagesSinceParentMilestone: 2, resupplyOnlineMs: 159_000 };
+  for (const [facts, expected] of [
+    [{ projectReworkFact }, [two]], [{ durableDepletionFacts }, [durable]],
+    [{ projectReworkFact, durableDepletionFacts }, [two, durable]],
+    [{ projectReworkFact, openAgendas: [], openAgendaCount: 0 }, [two]],
+    [{ projectReworkFact: { ...projectReworkFact, resupplyOnlineMs: 119_999 } }, []],
+    [{ projectReworkFact: { ...projectReworkFact, resupplyStagesSinceParentMilestone: 1 } }, []],
+    [{ durableDepletionFacts: [{ ...durableDepletionFacts[0], depletedCount: 1, replacedCount: 0 }] }, []],
+  ] as const) {
+    const gap = mergeNoActiveWorkspaceFocus(base, undefined, facts);
+    assert.deepEqual(selectFacts(gap.stateSummary!), expected);
+    assert.ok(gap.stateSummary!.startsWith("Caller focus"));
+    assert.equal(gap.stateBody, base.stateBody);
+    if (!expected.length) assert.equal(gap, base);
+  }
+  const scoped = { ...projectReworkFact, parent: { workspaceId: "project", completedMilestones: 0 } };
+  for (const [label, parentId, headerId, status, visible] of [
+    ["same baseline", "project", "project", "pending", true],
+    ["newer milestone", "project", "project", "done", false],
+    ["different project header", "project", "other", "pending", false],
+    ["different stage parent", "other", "project", "pending", false],
+  ] as const) {
+    const parentProject = workspaceOf({ workspaceId: headerId, horizon: "project",
+      milestones: [{ id: "m", title: "Verify", status, updatedAt: 1 }] });
+    const stage = workspaceOf({ horizon: "stage", goalKind: "gathering", parentWorkspaceId: parentId });
+    assert.deepEqual(selectFacts(renderWorkingContextSplit(stage, undefined, { parentProject, projectReworkFact: scoped }).activeFocus),
+      visible ? [two] : [], label);
+  }
+  const longId = "x".repeat(100);
+  const bounded = mergeNoActiveWorkspaceFocus({}, undefined, { durableDepletionFacts: [
+    { resource: longId, depletedCount: 2, replacedCount: 0, onlineWindowMs: 0 },
+  ] });
+  assert.match(bounded.stateSummary!, /^Durable depletion fact: x+\.\.\. depleted 2x over ~0s online\.$/);
+  assert.ok(!bounded.stateSummary!.includes(longId));
+});
+
 test("mature progressing exploration stages compact orientation while retaining live focus facts", () => {
   const route = { cumulativePathM: 40, netDisplacementM: 8, maxFrontierRadiusM: 10, revisitedSectors: 0 };
   const facts = {

@@ -1458,6 +1458,44 @@ describe("SessionService", () => {
     });
   }
 
+  it("refreshes the project rework fact between stages against the open project's milestones", async (t) => {
+    const tails: string[] = [];
+    const fx = await fixture({ modelFor: () => ({ id: "fixture", async generate(request) {
+      tails.push(request.messages.filter(message => message.role === "user").at(-1)?.content ?? "");
+      return stopResponse();
+    } }) });
+    t.after(() => fx.cleanup());
+    await seedProfile(fx);
+    const key = "session-1";
+    await fx.service.createSession(spec());
+    await fx.service.start(key);
+    const port = await fx.service.driverPort(key);
+    assert.ok(port);
+    const sessionId = port.sessionId;
+    const store = createWorkingContextStore({ persistence: createFileWorkingContextPersistence({
+      dataDir: join(fx.dataDir, "sessions", key, "workspace"),
+    }) });
+    const parent = await store.create({ sessionId, horizon: "project", summary: "Measurements", milestones: ["Verify"] });
+    for (const goalKind of ["gathering", "production"] as const) {
+      const stage = await store.create({ sessionId, horizon: "stage", goalKind, summary: goalKind, checklist: ["Record"],
+        ...(goalKind === "gathering" && { parentWorkspaceId: parent.workspaceId }) });
+      await fx.service.recordRunFinished(key);
+      for (let elapsed = 0; elapsed < 60_000; elapsed += 20_000) {
+        fx.now.value += 20_000;
+        await port.runtime.run({ trigger: { type: "user_input", content: "Read the current stage." } });
+      }
+      await store.update({ sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision, lifecycle: "closed",
+        checklistOps: [{ op: "mark_done", id: stage.checklist![0].id }], operationId: goalKind });
+      await fx.service.recordRunFinished(key);
+    }
+    await port.runtime.run({ trigger: { type: "user_input", content: "Read the stage history." } });
+    assert.match(tails.at(-1) ?? "", /Project rework fact: 2 recent gathering\/production stages \(~2m online\) completed with 0 parent project milestones advanced\./);
+    await store.update({ sessionId, workspaceId: parent.workspaceId, expectedRevision: parent.revision,
+      milestoneOps: [{ op: "mark_done", id: parent.milestones![0].id }], operationId: "advance" });
+    await port.runtime.run({ trigger: { type: "user_input", content: "Read the current facts." } });
+    assert.doesNotMatch(tails.at(-1) ?? "", /Project rework fact:/, "the freshly read project supersedes the previous run's baseline");
+  });
+
   it("archives suspended stages on run finish after 90 online minutes", async (t) => {
     const fx = await fixture();
     t.after(() => fx.cleanup());

@@ -48,6 +48,7 @@ export {
   resolveSuspendedStages,
   type AssetDurabilityReading,
   type ExtractedWorkspaceAnchorLocation,
+  type WorkspaceDurableDepletionEntry,
   type WorkspaceResourceRateEntry,
   type WorkspaceRouteLedgerFacts,
   type WorkspaceRuntimeFacts,

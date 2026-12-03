@@ -151,6 +151,14 @@ export interface WorkspaceResourceRateEntry {
   readonly storedRemembered?: number;
 }
 
+export interface WorkspaceDurableDepletionEntry {
+  readonly resource: string;
+  readonly depletedCount: number;
+  readonly replacedCount: number;
+  readonly unitMaxDurability?: number;
+  readonly onlineWindowMs: number;
+}
+
 /**
  * Optional read-only runtime facts observed for the current model call.
  * Used for factual arithmetic, parent-project recall, elapsed online duration,
@@ -227,10 +235,19 @@ export interface WorkspaceRuntimeFacts {
     readonly explorationOnlineMs: number;
     readonly windowStages: number;
   };
+  /** Consecutive completed resupply stages in the current project or unparented session streak. */
+  readonly projectReworkFact?: {
+    readonly resupplyStagesSinceParentMilestone: number;
+    readonly resupplyOnlineMs: number;
+    /** Last observed milestone baseline for a linked project, comparable with the live project header. */
+    readonly parent?: { readonly workspaceId: string; readonly completedMilestones: number };
+  };
   /** Observed stack and durability losses in this stage and space. */
   readonly explorationDrainRates?: readonly WorkspaceResourceRateEntry[];
   /** Observed stack and durability losses across the session's online windows. */
   readonly sessionBurnRates?: readonly WorkspaceResourceRateEntry[];
+  /** Observed durable-copy decreases accompanied by wear loss, and subsequent count increases. */
+  readonly durableDepletionFacts?: readonly WorkspaceDurableDepletionEntry[];
   /** Online milliseconds since this visit to the workspace was first observed. */
   readonly stageOnlineMs?: number;
   /** Runs with tool activity observed during this visit. */
@@ -528,6 +545,31 @@ function renderProjectHeader(
 
 function approximateDuration(seconds: number) {
   return seconds < 60 ? "~" + Math.max(1, Math.round(seconds)) + "s" : "~" + Math.round(seconds / 60) + "m";
+}
+
+function projectReworkLine(facts?: WorkspaceRuntimeFacts, stageParentId?: string) {
+  const fact = facts?.projectReworkFact;
+  if (!fact || fact.resupplyStagesSinceParentMilestone < 2 || fact.resupplyOnlineMs < 120_000) return undefined;
+  const parent = facts.parentProject;
+  const baseline = fact.parent;
+  if (baseline && stageParentId !== undefined && stageParentId !== baseline.workspaceId) return undefined;
+  if (baseline && parent) {
+    const completed = (parent.milestones ?? []).filter(item => item.status === "done").length;
+    if (parent.workspaceId !== baseline.workspaceId || completed !== baseline.completedMilestones) return undefined;
+  }
+  return `Project rework fact: ${fact.resupplyStagesSinceParentMilestone} recent gathering/production stages (~${Math.round(fact.resupplyOnlineMs / 60_000)}m online) completed with 0 parent project milestones advanced.`;
+}
+
+function durableDepletionLine(facts?: readonly WorkspaceDurableDepletionEntry[]) {
+  const entries = facts?.filter(({ depletedCount, replacedCount }) => depletedCount >= 2 || (depletedCount >= 1 && replacedCount >= 1))
+    .slice(0, 4).map(({ resource, depletedCount, replacedCount, unitMaxDurability, onlineWindowMs }) => {
+      const details = [replacedCount > 0 && `replaced ${replacedCount}x`,
+        unitMaxDurability !== undefined && `unit capacity ${unitMaxDurability} dur`].filter(Boolean).join(", ");
+      const label = truncateOverviewText(resource, MAX_OVERVIEW_EVIDENCE_CHARS);
+      const duration = onlineWindowMs === 0 ? "~0s" : approximateDuration(onlineWindowMs / 1_000);
+      return `${label} depleted ${depletedCount}x${details ? ` (${details})` : ""} over ${duration} online`;
+    });
+  return entries?.length ? `Durable depletion fact: ${entries.join("; ")}.` : undefined;
 }
 
 function resourceRateFact(
@@ -1165,6 +1207,29 @@ function workingContextLines(
       if (recent) focus(recent);
     }
   }
+  const { stageOnlineMs, stageRuns, stageMovementOnlineMs: moveMs = 0, stageMovementExecutions: execs = 0 } = stageFacts ?? {};
+  const matureProgressingStage =
+    workspace.lifecycle === "open" &&
+    workspace.horizon !== "project" &&
+    !checklistComplete &&
+    !allBlocked &&
+    workspace.detour === undefined &&
+    (stageRuns ?? 0) > 5 &&
+    (stageFacts?.runsSinceLastProgress ?? 0) < 6;
+  // Keep the original clipping budget so eliding focus cannot shift the cached body.
+  const orientation = (text: string) => focus(matureProgressingStage ? "" : text, text.length);
+  if (workspace.lifecycle === "open" && (checklistComplete || isResupplyStage || effectiveGoalKind === "exploration")) {
+    const rework = runtimeFacts?.projectReworkFact;
+    if (rework) {
+      const line = projectReworkLine(runtimeFacts, workspace.parentWorkspaceId);
+      const render = checklistComplete || rework.resupplyStagesSinceParentMilestone >= 3 ? focus : orientation;
+      if (line) render(line);
+    }
+    if (checklistComplete || isResupplyStage) {
+      const depletion = durableDepletionLine(runtimeFacts?.durableDepletionFacts);
+      if (depletion) focus(depletion);
+    }
+  }
   const carriedNeeds = workspaceCarriedNeeds(workspace, runtimeFacts);
   const carried = carriedNeeds?.counts;
   if (carriedNeeds?.shortfallNote !== undefined) focus(carriedNeeds.shortfallNote);
@@ -1191,17 +1256,6 @@ function workingContextLines(
     }
     focus(`Stage scope: ${parts.join(" | ")}`);
   }
-  const { stageOnlineMs, stageRuns, stageMovementOnlineMs: moveMs = 0, stageMovementExecutions: execs = 0 } = stageFacts ?? {};
-  const matureProgressingStage =
-    workspace.lifecycle === "open" &&
-    workspace.horizon !== "project" &&
-    !checklistComplete &&
-    !allBlocked &&
-    workspace.detour === undefined &&
-    (stageRuns ?? 0) > 5 &&
-    (stageFacts?.runsSinceLastProgress ?? 0) < 6;
-  // Keep the original clipping budget so eliding focus cannot shift the cached body.
-  const orientation = (text: string) => focus(matureProgressingStage ? "" : text, text.length);
   const moveTrigger = moveMs >= 30_000 || execs >= 3;
   if (
     workspace.lifecycle === "open" &&
@@ -1826,20 +1880,21 @@ export function mergeNoActiveWorkspaceFocus(
   const parent = runtimeFacts?.parentProject;
   const switchFact = goalSwitchingFact(runtimeFacts);
   const perimeterFact = facilityPerimeterFact(runtimeFacts);
-  if (!parent && !runtimeFacts?.suspendedStages?.length && !runtimeFacts?.openAgendas?.length && !switchFact && !perimeterFact) {
-    return base;
-  }
+  const rework = projectReworkLine(runtimeFacts);
+  const depletion = durableDepletionLine(runtimeFacts?.durableDepletionFacts);
+  const hasContinuity = parent || runtimeFacts?.suspendedStages?.length || runtimeFacts?.openAgendas?.length || switchFact || perimeterFact;
+  if (!hasContinuity && !rework && !depletion) return base;
   const header = parent && renderProjectHeader(parent, runtimeFacts, false, Math.min(MAX_PROJECT_HEADER_CHARS, limits.maxOverviewChars));
   const remaining = Math.max(0, limits.maxOverviewChars - (header ? header.budgetChars + 1 : 0));
-  const continuity = continuityBody(limits, runtimeFacts).join("\n").slice(0, remaining);
+  const continuity = hasContinuity && continuityBody(limits, runtimeFacts).join("\n").slice(0, remaining);
   const body = [header?.bodyText, continuity].filter(Boolean).join("\n");
   const guidance = 'No active stage workspace. Use context__workspace to resume a suspended stage (operation: select, reopen: true) or create a bounded horizon:"stage" workspace.';
-  const readiness = carriedReadinessFact(runtimeFacts);
+  const readiness = hasContinuity && carriedReadinessFact(runtimeFacts);
   const access = parent?.lifecycle === "open" ? localAccessFrictionFact(runtimeFacts) : undefined;
   return {
     ...base,
     ...(body ? { stateBody: [base.stateBody, body].filter(Boolean).join("\n\n") } : {}),
-    stateSummary: [base.stateSummary, [guidance, header?.liveFocus, readiness, perimeterFact, access, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
+    stateSummary: [base.stateSummary, [hasContinuity && guidance, header?.liveFocus, rework, depletion, readiness, perimeterFact, access, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
   };
 }
 
