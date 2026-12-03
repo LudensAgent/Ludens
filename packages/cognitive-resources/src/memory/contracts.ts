@@ -301,6 +301,14 @@ export interface MemoryQuery {
   readonly includeSuperseded?: boolean;
 
   /**
+   * When false or omitted (and `freshnessStatuses` is not explicitly set),
+   * active retrieval excludes records whose effective freshness has decayed to
+   * `"historical"` (e.g. expired volatile or stage-scoped notes). Set true to
+   * include expired/historical records.
+   */
+  readonly includeHistorical?: boolean;
+
+  /**
    * Cancellation is carried by MemoryCallContext.signal for store, read and
    * retrieve. This intentionally supersedes guide §6.4's query-level signal
    * so one trusted call context owns cancellation.
@@ -310,6 +318,26 @@ export interface MemoryQuery {
 export interface MemoryQueryResult {
   readonly items: readonly MemoryRecordSummary[];
   readonly diagnostics: ResourceDiagnostics;
+}
+
+export type MemoryRetireInput =
+  | {
+      readonly ref: MemoryExactRef;
+      readonly reason?: string;
+    }
+  | {
+      readonly relatedGoalId: string;
+      /**
+       * When true, retires only records carrying a bounded freshness window
+       * (`validUntil !== undefined`), leaving durable records untouched.
+       */
+      readonly onlyExpiring?: boolean;
+      readonly reason?: string;
+    };
+
+export interface MemoryRetireResult {
+  readonly retiredCount: number;
+  readonly retiredResourceIds: readonly string[];
 }
 
 /** Required core interface; optional extensions stay outside this shape. */
@@ -345,4 +373,14 @@ export interface MemoryProvider extends DomainProvider<"memory"> {
     input: MemoryQuery,
     context: MemoryCallContext,
   ): Promise<MemoryQueryResult>;
+
+  /**
+   * Optional soft-retirement of an outdated memory record (by anchored ref) or
+   * stage-bound expiring records (by `relatedGoalId`). Retired records are
+   * excluded from active retrieval while remaining auditable.
+   */
+  retire?(
+    input: MemoryRetireInput,
+    context: MemoryCallContext,
+  ): Promise<MemoryRetireResult>;
 }

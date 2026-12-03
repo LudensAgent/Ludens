@@ -951,4 +951,81 @@ test("supersedes invalidates Hindsight units, preserves exact-read auditability,
     coldListed.items.some((item) => item.ref.resourceId === "native_world_1"),
     false,
   );
+
+  // Explicit retirement by ref and stage-scoped batch retirement (onlyExpiring:true).
+  let retireNow = 2_000_000;
+  const retireMock = createMockHindsightFetch();
+  const retireProvider = createHindsightMemoryProvider({
+    baseUrl: "http://192.168.50.2:8888",
+    bankId: "ludens-retire-test",
+    cacheTtlMs: 0,
+    fetch: retireMock.fetch,
+    clock: () => retireNow,
+  });
+  const durable = await retireProvider.store(
+    {
+      ...BASE_INPUT,
+      category: "hazard",
+      content: "Durable hazard lesson.",
+      relatedGoalIds: ["ws_stage_9"],
+      freshness: { status: "recent", verifiedAt: retireNow },
+    },
+    CONTEXT,
+  );
+  const stageTemp = await retireProvider.store(
+    {
+      ...BASE_INPUT,
+      category: "route",
+      content: "Temporary stage attempt.",
+      relatedGoalIds: ["ws_stage_9"],
+      freshness: { status: "recent", verifiedAt: retireNow, validUntil: retireNow + 60_000 },
+    },
+    CONTEXT,
+  );
+  const expiredTemp = await retireProvider.store(
+    {
+      ...BASE_INPUT,
+      category: "resource",
+      content: "Short volatile sighting.",
+      freshness: { status: "recent", verifiedAt: retireNow, validUntil: retireNow + 5_000 },
+    },
+    CONTEXT,
+  );
+
+  retireNow += 10_000;
+  const active = await retireProvider.retrieve({ query: "", scope: SCOPE }, CONTEXT);
+  assert.deepEqual(
+    active.items.map((item) => item.ref.resourceId).sort(),
+    [durable.ref.resourceId, stageTemp.ref.resourceId].sort(),
+  );
+  const withHistorical = await retireProvider.retrieve(
+    { query: "", scope: SCOPE, includeHistorical: true },
+    CONTEXT,
+  );
+  assert.ok(withHistorical.items.some((item) => item.ref.resourceId === expiredTemp.ref.resourceId));
+
+  const batchRetired = await retireProvider.retire!(
+    { relatedGoalId: "ws_stage_9", onlyExpiring: true, reason: "stage closed" },
+    CONTEXT,
+  );
+  assert.deepEqual(batchRetired, {
+    retiredCount: 1,
+    retiredResourceIds: [stageTemp.ref.resourceId],
+  });
+  const afterStageClose = await retireProvider.retrieve({ query: "", scope: SCOPE }, CONTEXT);
+  assert.deepEqual(
+    afterStageClose.items.map((item) => item.ref.resourceId),
+    [durable.ref.resourceId],
+  );
+
+  const singleRetired = await retireProvider.retire!(
+    { ref: durable.ref, reason: "disproved" },
+    CONTEXT,
+  );
+  assert.deepEqual(singleRetired, {
+    retiredCount: 1,
+    retiredResourceIds: [durable.ref.resourceId],
+  });
+  const afterSingleRetire = await retireProvider.retrieve({ query: "", scope: SCOPE }, CONTEXT);
+  assert.equal(afterSingleRetire.items.length, 0);
 });

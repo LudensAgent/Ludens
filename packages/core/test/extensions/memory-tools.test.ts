@@ -479,4 +479,161 @@ describe("createMemoryTools (memory__record)", () => {
     assert.equal(overBudget.status, "failed");
     assert.equal(overBudget.metadata?.errorCode, "response_budget_exceeded");
   });
+
+  it("supports stage volatility, defaults omitted hypothesis volatility, and retires outdated memories via memory__retire", async () => {
+    const retires: Array<{ input: unknown; scope: ResourceScope }> = [];
+    const { provider: baseProvider, writes } = fakeMemoryProvider();
+    const provider: MemoryProvider = {
+      ...baseProvider,
+      async retire(input, callContext) {
+        retires.push({ input, scope: callContext.scope });
+        return {
+          retiredCount: 1,
+          retiredResourceIds: ["ref" in input ? input.ref.resourceId : "mem_stage_1"],
+        };
+      },
+    };
+    const handleStore = createToolHandleStore();
+    const retireHandle = handleStore.projectDocumentRef({
+      providerId: "memory:test",
+      documentId: "memory:mem_old_1",
+      version: "rev_1",
+      contentHash: "sha256:old",
+    });
+    const [recordTool, retireTool] = createMemoryTools({
+      provider,
+      scope: AGENT_SCOPE,
+      clock: () => 1_000,
+      stageWindowMs: 60_000,
+      volatileWindowMs: 10_000,
+      resolveActiveStageId: () => "ws_stage_42",
+      handles: handleStore,
+    });
+    assert.equal(retireTool?.name, MEMORY_TOOL_NAMES.retire);
+
+    const stageRes = await recordTool!.handler(
+      {
+        kind: "experience",
+        claim: "fact",
+        category: "route",
+        content: "Testing north wing corridor during current stage.",
+        volatility: "stage",
+      },
+      context(),
+    );
+    assert.equal(stageRes.status, "completed");
+    assert.deepEqual(writes[0]?.relatedGoalIds, ["ws_stage_42"]);
+    assert.deepEqual(writes[0]?.freshness, {
+      status: "recent",
+      verifiedAt: 1_000,
+      validUntil: 61_000,
+    });
+
+    const hypRes = await recordTool!.handler(
+      {
+        kind: "semantic",
+        claim: "hypothesis",
+        category: "mechanic",
+        content: "Unverified guess about north wing.",
+      },
+      context(),
+    );
+    assert.equal(hypRes.status, "completed");
+    assert.deepEqual(writes[1]?.relatedGoalIds, ["ws_stage_42"]);
+    assert.equal(writes[1]?.freshness?.status, "recent");
+    assert.equal(
+      writes[1]?.freshness?.status === "recent" ? writes[1].freshness.validUntil : undefined,
+      61_000,
+    );
+
+    const retireRes = await retireTool!.handler(
+      { target: retireHandle, reason: "Disproved by live observation." },
+      context(),
+    );
+    assert.equal(retireRes.status, "completed", retireRes.content);
+    assert.deepEqual(JSON.parse(retireRes.content), {
+      retiredCount: 1,
+      retiredResourceIds: ["mem_old_1"],
+    });
+    assert.equal(retires.length, 1);
+
+    const invalidRetire = await retireTool!.handler(
+      { target: retireHandle, reason: "   " },
+      context(),
+    );
+    assert.equal(invalidRetire.status, "failed");
+    assert.equal(invalidRetire.metadata?.errorCode, "invalid_arguments");
+
+    const [, unsupportedRetire] = createMemoryTools({
+      provider: baseProvider,
+      scope: AGENT_SCOPE,
+      handles: handleStore,
+    });
+    const unsupported = await unsupportedRetire!.handler(
+      { target: retireHandle, reason: "No retire support" },
+      context(),
+    );
+    assert.equal(unsupported.status, "failed");
+    assert.equal(unsupported.metadata?.errorCode, "unsupported_operation");
+
+    // Full relatedGoalIds (8 entries) keeps activeStageId at index 0 instead of dropping it.
+    const fullGoalsRes = await recordTool!.handler(
+      {
+        kind: "experience",
+        claim: "fact",
+        category: "route",
+        content: "Stage note with 8 existing goals.",
+        volatility: "stage",
+        relatedGoalIds: ["g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8"],
+      },
+      context(),
+    );
+    assert.equal(fullGoalsRes.status, "completed");
+    assert.equal(writes.at(-1)?.relatedGoalIds?.[0], "ws_stage_42");
+    assert.equal(writes.at(-1)?.relatedGoalIds?.length, 8);
+
+    // Stage resolution runtime failure is not misclassified as invalid_arguments.
+    const [failingStageTool] = createMemoryTools({
+      provider,
+      scope: AGENT_SCOPE,
+      resolveActiveStageId: () => {
+        throw new DomainProviderError("storage_error", "workspace store offline", { retryable: true });
+      },
+    });
+    const stageErr = await failingStageTool!.handler(
+      {
+        kind: "experience",
+        claim: "fact",
+        category: "route",
+        content: "Stage lookup fails.",
+        volatility: "stage",
+      },
+      context(),
+    );
+    assert.equal(stageErr.status, "failed");
+    assert.equal(stageErr.metadata?.errorCode, "storage_error");
+
+    // Session mismatch and cancellation on memory__retire fail closed.
+    const [, sessionRetire] = createMemoryTools({
+      provider,
+      scope: SESSION_SCOPE,
+      sessionId: SESSION_SCOPE.sessionId,
+      handles: handleStore,
+    });
+    const wrongSession = await sessionRetire!.handler(
+      { target: retireHandle, reason: "cross-session" },
+      context({ sessionId: "other-session" }),
+    );
+    assert.equal(wrongSession.status, "failed");
+    assert.equal(wrongSession.metadata?.errorCode, "memory_access_denied");
+
+    const abortController = new AbortController();
+    abortController.abort();
+    const cancelledRetire = await retireTool!.handler(
+      { target: retireHandle, reason: "aborted" },
+      context({ signal: abortController.signal }),
+    );
+    assert.equal(cancelledRetire.status, "cancelled");
+    assert.equal(cancelledRetire.metadata?.errorCode, "cancelled");
+  });
 });

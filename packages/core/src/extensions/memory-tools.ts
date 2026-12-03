@@ -45,19 +45,22 @@ import type {
 
 export const MEMORY_TOOL_NAMES = {
   record: "memory__record",
+  retire: "memory__retire",
 } as const;
 
 export const DEFAULT_MEMORY_TOOL_MAX_RESPONSE_BYTES =
   L5_TOOL_DEFAULT_MAX_RESPONSE_BYTES;
 export const MAX_MEMORY_TOOL_RESPONSE_BYTES = L5_TOOL_MAX_RESPONSE_BYTES;
 export const DEFAULT_VOLATILE_MEMORY_WINDOW_MS = 30 * 60_000;
+export const DEFAULT_STAGE_MEMORY_WINDOW_MS = 6 * 60 * 60_000;
 
 const MAX_CATEGORY_CHARS = 64;
 const MAX_CONTENT_CHARS = 1_000;
+const MAX_REASON_CHARS = 256;
 const MAX_RELATED_IDS = 8;
 const MAX_ID_CHARS = 128;
 const CONFIDENCE_LEVELS = ["low", "medium", "high", "unknown"] as const;
-const VOLATILITY_LEVELS = ["durable", "volatile"] as const;
+const VOLATILITY_LEVELS = ["durable", "stage", "volatile"] as const;
 type MemoryConfidenceInput = (typeof CONFIDENCE_LEVELS)[number];
 type MemoryVolatilityInput = (typeof VOLATILITY_LEVELS)[number];
 
@@ -73,11 +76,15 @@ export interface MemoryToolsOptions {
   readonly sessionId?: string;
   /**
    * Optional Session handle store shared with `resource__query`, allowing
-   * `supersedes` to accept short `doc_...` memory handles directly.
+   * `supersedes` and `memory__retire` to accept short `doc_...` handles directly.
    */
   readonly handles?: Pick<ToolHandleStore, "resolveDocumentRef">;
   /** Freshness window in ms for `volatility: "volatile"`. Defaults to 30m. */
   readonly volatileWindowMs?: number;
+  /** Safety freshness window in ms for `volatility: "stage"`. Defaults to 6h. */
+  readonly stageWindowMs?: number;
+  /** Optional resolver for the active stage workspace id when storing stage-scoped memories. */
+  readonly resolveActiveStageId?: () => Promise<string | undefined> | string | undefined;
   readonly clock?: () => number;
   /** Defaults to 32 KiB; never above 128 KiB. */
   readonly maxResponseBytes?: number;
@@ -249,7 +256,7 @@ const RECORD_PARAMETERS: Record<string, unknown> = {
       type: "string",
       enum: [...VOLATILITY_LEVELS],
       description:
-        "durable (landmarks, topology, mechanics, lessons) or volatile (depletable outcrops, container counts, transient sightings; ages to historical).",
+        "durable (long-term landmarks, topology, mechanics, hazard lessons), stage (working notes/route attempts tied to the active stage; auto-retired when the stage closes), or volatile (depletable outcrops, live counts, transient sightings; expires after 30m). Keep next-step plans in context__workspace rather than durable memory.",
     },
     relatedEntityIds: {
       type: "array",
@@ -284,10 +291,45 @@ const RECORD_PARAMETERS: Record<string, unknown> = {
   additionalProperties: false,
 };
 
+const ALLOWED_RETIRE_KEYS = new Set(["target", "reason"]);
+
+const RETIRE_PARAMETERS: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    target: {
+      oneOf: [
+        { type: "string" },
+        {
+          type: "object",
+          properties: {
+            providerId: { type: "string" },
+            resourceType: { type: "string", enum: ["memory"] },
+            resourceId: { type: "string" },
+            revision: { type: "string" },
+            contentHash: { type: "string" },
+          },
+          required: ["providerId", "resourceType", "resourceId"],
+          additionalProperties: false,
+        },
+      ],
+      description:
+        "Ref handle (doc_... from resource__query) or anchored memory ref of an outdated, disproved, or superseded memory to soft-retire from active recall.",
+    },
+    reason: {
+      type: "string",
+      description:
+        "Brief factual reason why this memory is outdated or disproved (stored for audit).",
+    },
+  },
+  required: ["target", "reason"],
+  additionalProperties: false,
+};
+
 function parseRecordArgs(
   args: Record<string, unknown>,
   options: MemoryToolsOptions,
   now: number,
+  activeStageId?: string,
 ): MemoryWriteInput {
   for (const key of Object.keys(args)) {
     if (!ALLOWED_RECORD_KEYS.has(key)) {
@@ -323,32 +365,54 @@ function parseRecordArgs(
     }
     confidence = toConfidence(args.confidence);
   }
-  let freshness: Freshness | undefined;
+  let effectiveVolatility: MemoryVolatilityInput | undefined;
   if (args.volatility !== undefined) {
     if (!isVolatilityInput(args.volatility)) {
       throw new Error(
         `volatility must be one of: ${VOLATILITY_LEVELS.join(", ")}`,
       );
     }
+    effectiveVolatility = args.volatility;
+  } else if (args.claim === "hypothesis") {
+    effectiveVolatility = activeStageId !== undefined ? "stage" : "volatile";
+  }
+  let freshness: Freshness | undefined;
+  if (effectiveVolatility !== undefined) {
     const volatileWindowMs =
       options.volatileWindowMs ?? DEFAULT_VOLATILE_MEMORY_WINDOW_MS;
+    const stageWindowMs =
+      options.stageWindowMs ?? DEFAULT_STAGE_MEMORY_WINDOW_MS;
     freshness =
-      args.volatility === "volatile"
+      effectiveVolatility === "volatile"
         ? {
             status: "recent",
             verifiedAt: now,
             validUntil: now + volatileWindowMs,
           }
-        : { status: "recent", verifiedAt: now };
+        : effectiveVolatility === "stage"
+          ? {
+              status: "recent",
+              verifiedAt: now,
+              validUntil: now + stageWindowMs,
+            }
+          : { status: "recent", verifiedAt: now };
   }
   const relatedEntityIds = readOptionalIdList(
     args.relatedEntityIds,
     "relatedEntityIds",
   );
-  const relatedGoalIds = readOptionalIdList(
+  const parsedGoalIds = readOptionalIdList(
     args.relatedGoalIds,
     "relatedGoalIds",
   );
+  const relatedGoalIds =
+    effectiveVolatility === "stage" && activeStageId !== undefined
+      ? parsedGoalIds === undefined
+        ? [activeStageId]
+        : parsedGoalIds.includes(activeStageId)
+          ? parsedGoalIds
+          : [activeStageId, ...parsedGoalIds].slice(0, MAX_RELATED_IDS)
+      : parsedGoalIds;
   const supersedes = readOptionalSupersedes(args.supersedes, options);
   const idempotencyKey =
     args.idempotencyKey === undefined
@@ -435,9 +499,24 @@ export function createMemoryTools(
             },
           };
         }
+        let activeStageId: string | undefined;
+        if (
+          args.volatility === "stage" ||
+          (args.volatility === undefined && args.claim === "hypothesis")
+        ) {
+          try {
+            activeStageId = await options.resolveActiveStageId?.();
+          } catch (error) {
+            return failureResult(
+              error,
+              MEMORY_TOOL_NAMES.record,
+              "Memory stage resolution",
+            );
+          }
+        }
         let writeInput: MemoryWriteInput;
         try {
-          writeInput = parseRecordArgs(args, options, clock());
+          writeInput = parseRecordArgs(args, options, clock(), activeStageId);
         } catch (error) {
           return {
             status: "failed",
@@ -476,6 +555,111 @@ export function createMemoryTools(
             error,
             MEMORY_TOOL_NAMES.record,
             "Memory write",
+          );
+        }
+      },
+    },
+    {
+      name: MEMORY_TOOL_NAMES.retire,
+      description:
+        "Soft-retire an outdated, disproved, or stale memory record by its doc_... handle (from resource__query) or anchored memory ref so it stops appearing in active recall. Use this instead of recording a placeholder when an earlier memory is no longer valid.",
+      parameters: RETIRE_PARAMETERS,
+      category: "memory",
+      executionMode: "immediate",
+      sideEffect: "external",
+      availability: "available",
+      version: "1.0.0",
+      permissions: [],
+      handler: async (
+        args: Record<string, unknown>,
+        context: ToolCallContext,
+      ): Promise<ToolHandlerResult> => {
+        if (
+          boundSessionId !== undefined &&
+          context.sessionId !== boundSessionId
+        ) {
+          return {
+            status: "failed",
+            content:
+              "Memory tool is bound to another Session and cannot use its trusted scope",
+            metadata: {
+              toolName: MEMORY_TOOL_NAMES.retire,
+              errorCode: "memory_access_denied",
+            },
+          };
+        }
+        if (context.signal.aborted) {
+          return {
+            status: "cancelled",
+            content: "Memory retire was cancelled",
+            metadata: {
+              toolName: MEMORY_TOOL_NAMES.retire,
+              errorCode: "cancelled",
+            },
+          };
+        }
+        if (options.provider.retire === undefined) {
+          return {
+            status: "failed",
+            content: "Configured memory provider does not support memory retirement",
+            metadata: {
+              toolName: MEMORY_TOOL_NAMES.retire,
+              errorCode: "unsupported_operation",
+            },
+          };
+        }
+        let targetRef: MemoryExactRef;
+        let reason: string;
+        try {
+          for (const key of Object.keys(args)) {
+            if (!ALLOWED_RETIRE_KEYS.has(key)) {
+              throw new Error(`unsupported argument: ${key}`);
+            }
+          }
+          const resolved = readOptionalSupersedes(args.target, options);
+          if (resolved === undefined) {
+            throw new Error("target is required");
+          }
+          targetRef = resolved;
+          reason = readBoundedString(args.reason, "reason", MAX_REASON_CHARS);
+        } catch (error) {
+          return {
+            status: "failed",
+            content: `Memory retire arguments are invalid: ${boundedMessage(errorMessage(error))}`,
+            metadata: {
+              toolName: MEMORY_TOOL_NAMES.retire,
+              errorCode: "invalid_arguments",
+            },
+          };
+        }
+        try {
+          const result = await options.provider.retire(
+            { ref: targetRef, reason },
+            {
+              scope: options.scope,
+              ...(options.actorId === undefined
+                ? {}
+                : { actorId: options.actorId }),
+              signal: context.signal,
+            },
+          );
+          return boundedResponse(
+            MEMORY_TOOL_NAMES.retire,
+            {
+              retiredCount: result.retiredCount,
+              retiredResourceIds: result.retiredResourceIds,
+            },
+            maxResponseBytes,
+            {
+              resourceId: targetRef.resourceId,
+              retiredCount: result.retiredCount,
+            },
+          );
+        } catch (error) {
+          return failureResult(
+            error,
+            MEMORY_TOOL_NAMES.retire,
+            "Memory retire",
           );
         }
       },
