@@ -3601,7 +3601,7 @@ export async function createSessionRuntime(
             id: "session:idle-wait",
             kind: "observation",
             source: "runtime",
-            summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled ${wakeupNoun} (${durationText} scheduled) with no non-read-only skill execution in between. Continuing to wait or choosing bounded non-conflicting work (including via setDetour / focusRef:"detour") is your choice; background world timers also advance while you act.`,
+            summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled ${wakeupNoun} (${durationText} scheduled) with no non-read-only skill execution in between. Continuing to wait, choosing bounded non-conflicting work (including via setDetour / focusRef:"detour"), or suspending the stage for another context__agenda item is your choice; background world timers also advance while you act.`,
             createdAt: clock(),
           });
         }

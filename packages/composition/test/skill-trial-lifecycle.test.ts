@@ -331,6 +331,8 @@ it("surfaces cache-stable standing reflexes and idle-wait streak facts in runtim
         bindingKey,
         implementationId: entry.implementationId,
         implementationVersion: entry.implementationVersion,
+        registrationId: `reg-${entry.skillId}`,
+        providerRegistrationRevision: "1",
       };
     }),
   };
@@ -478,6 +480,7 @@ it("surfaces cache-stable standing reflexes and idle-wait streak facts in runtim
         const afterW1Context = tails.at(-1)!.slice(tails.at(-1)!.indexOf("<runtime_context>"));
         assert.match(afterW1Context, /Idle wait fact: 1 consecutive scheduled wakeup \(~1m scheduled\)/);
         assert.match(afterW1Context, /setDetour \/ focusRef:"detour"/);
+        assert.match(afterW1Context, /suspending the stage for another context__agenda item/);
 
         nextCall = { id: "probe", name: "skill__execute", arguments: { skill: "grid.status", inputs: { target: "east" } } };
         await handle.runtime.run({ trigger: { type: "user_input", content: "probe" } });
