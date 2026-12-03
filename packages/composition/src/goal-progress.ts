@@ -64,6 +64,17 @@ interface PersistedClosedStage {
   readonly onlineMs: number;
 }
 
+interface PersistedProjectRework {
+  readonly parentWorkspaceId?: string;
+  readonly completedMilestones?: number;
+  readonly since?: number;
+  readonly stages: ReadonlyArray<{
+    readonly workspaceId: string;
+    readonly onlineMs: number;
+    readonly status: "visited" | "resupply" | "completed";
+  }>;
+}
+
 interface PersistedSpaceStagnation {
   readonly zeroNewSectorStages: number;
   readonly cumulativeKnownPathM: number;
@@ -83,6 +94,8 @@ export interface ExplorationLedgerFile {
   readonly spaceStagnation?: Readonly<Record<string, PersistedSpaceStagnation>>;
   readonly recentStageNeeds?: readonly PersistedStageNeeds[];
   readonly recentClosedStages?: readonly PersistedClosedStage[];
+  readonly projectRework?: PersistedProjectRework;
+  readonly durableDepletions?: ReadonlyArray<{ readonly resource: string; readonly changes: readonly DurableChange[] }>;
 }
 
 export interface GoalProgressTrackerOptions {
@@ -109,10 +122,14 @@ export interface GoalProgressTrackerOptions {
   readonly initialSpaceStagnation?: ExplorationLedgerFile["spaceStagnation"];
   readonly initialRecentStageNeeds?: ExplorationLedgerFile["recentStageNeeds"];
   readonly initialRecentClosedStages?: ExplorationLedgerFile["recentClosedStages"];
+  readonly initialProjectRework?: PersistedProjectRework;
+  readonly initialDurableDepletions?: ExplorationLedgerFile["durableDepletions"];
 }
 
 export interface GoalProgressWorldObservation {
   readonly workspace: WorkingContext | null;
+  readonly parentProject?: WorkingContext | null;
+  readonly previousWorkspace?: WorkingContext | null;
   readonly at: number;
   readonly offlineIntervals?: readonly OfflineTimeInterval[];
   readonly currentPosition?: Position;
@@ -121,8 +138,6 @@ export interface GoalProgressWorldObservation {
 }
 
 export interface GoalProgressRunObservation extends GoalProgressWorldObservation {
-  readonly previousWorkspace?: WorkingContext | null;
-  readonly parentProject?: WorkingContext | null;
   readonly hasToolCalls: boolean;
 }
 
@@ -155,7 +170,17 @@ interface ConsumptionTotal {
   consumed: number;
 }
 
+interface DurableChange {
+  readonly from: number;
+  readonly at: number;
+  readonly delta: number;
+  readonly unitMaxDurability?: number;
+}
+
 const BURN_WINDOW_MS = 30 * 60_000;
+const DURABLE_WINDOW_MS = 2 * 60 * 60_000;
+const MAX_TRACKED_DURABLE_DEPLETIONS = 16;
+const MAX_DURABLE_CHANGES_PER_RESOURCE = 128;
 
 function addConsumption(totals: Map<string, ConsumptionTotal>, loss: ConsumptionTotal) {
   const key = `${loss.kind}:${loss.resource}`;
@@ -215,9 +240,10 @@ function indexLedger(ledger: WorldLedger, identify: (id: string) => string | und
   };
 }
 
-function ledgerLosses(before: WorldLedger, after: WorldLedger) {
+function ledgerChanges(before: WorldLedger, after: WorldLedger) {
   const losses: ConsumptionTotal[] = [];
-  if (before.storageComplete === false || after.storageComplete === false) return losses;
+  const durable: { resource: string; delta: number; unitMaxDurability?: number }[] = [];
+  if (before.storageComplete === false || after.storageComplete === false) return { losses, durable };
   const identify = resourceIdentity([...resourceKeys(before), ...resourceKeys(after)]);
   const forTransfer = (name: string) => identify(name, true);
   const prev = indexLedger(before, forTransfer);
@@ -229,7 +255,7 @@ function ledgerLosses(before: WorldLedger, after: WorldLedger) {
     ledger.verifiedStorageCounts ? [["", { counts: ledger.verifiedStorageCounts, durability: ledger.verifiedStorageDurability }]] : []);
   const priorContainers = containers(before);
   const nextContainers = containers(after);
-  if ([...priorContainers.keys()].some(key => !nextContainers.has(key))) return losses;
+  if ([...priorContainers.keys()].some(key => !nextContainers.has(key))) return { losses, durable };
   for (const sample of [priorContainers, nextContainers]) {
     for (const [key, container] of sample) {
       for (const [name, count] of container.counts) {
@@ -249,23 +275,33 @@ function ledgerLosses(before: WorldLedger, after: WorldLedger) {
       if (id && covered < count) incompleteWear.add(id);
     }
   }
-  if (prev.carriedCounts && curr.carriedCounts) {
-    for (const id of new Set([...prev.carriedCounts.keys(), ...(prev.verifiedStorageCounts?.keys() ?? [])])) {
-      if (changingCoverage.has(id)) continue;
-      const totalBefore = (prev.carriedCounts.get(id) ?? 0) + (prev.verifiedStorageCounts?.get(id) ?? 0);
-      const totalAfter = (curr.carriedCounts.get(id) ?? 0) + (curr.verifiedStorageCounts?.get(id) ?? 0);
-      if (totalBefore > totalAfter) losses.push({ resource: id, kind: "count", consumed: totalBefore - totalAfter });
+  for (const resource of new Set([...resourceKeys(prev), ...resourceKeys(curr)])) {
+    if (changingCoverage.has(resource)) continue;
+    const delta = prev.carriedCounts && curr.carriedCounts
+      ? (curr.carriedCounts.get(resource) ?? 0) + (curr.verifiedStorageCounts?.get(resource) ?? 0)
+        - (prev.carriedCounts.get(resource) ?? 0) - (prev.verifiedStorageCounts?.get(resource) ?? 0)
+      : 0;
+    if (delta < 0) losses.push({ resource, kind: "count", consumed: -delta });
+    if (incompleteWear.has(resource)) continue;
+    const held = prev.carriedDurability?.get(resource);
+    const stored = prev.verifiedStorageDurability?.get(resource);
+    const currentHeld = curr.carriedDurability?.get(resource);
+    const currentStored = curr.verifiedStorageDurability?.get(resource);
+    const wearLoss = (held?.remaining ?? 0) + (stored?.remaining ?? 0)
+      - (currentHeld?.remaining ?? 0) - (currentStored?.remaining ?? 0);
+    if (wearLoss > 0 && prev.carriedDurability && curr.carriedDurability) {
+      losses.push({ resource, kind: "durability", consumed: wearLoss });
+    }
+    if (delta < 0 && wearLoss > 0) {
+      const stacks = (held?.stacks ?? 0) + (stored?.stacks ?? 0);
+      durable.push({ resource, delta, ...(stacks > 0 && {
+        unitMaxDurability: Math.round(((held?.maximum ?? 0) + (stored?.maximum ?? 0)) / stacks),
+      }) });
+    } else if (delta > 0 && (currentHeld || currentStored)) {
+      durable.push({ resource, delta });
     }
   }
-  if (prev.carriedDurability && curr.carriedDurability) {
-    for (const id of new Set([...prev.carriedDurability.keys(), ...(prev.verifiedStorageDurability?.keys() ?? [])])) {
-      if (changingCoverage.has(id) || incompleteWear.has(id)) continue;
-      const totalBefore = (prev.carriedDurability.get(id)?.remaining ?? 0) + (prev.verifiedStorageDurability?.get(id)?.remaining ?? 0);
-      const totalAfter = (curr.carriedDurability.get(id)?.remaining ?? 0) + (curr.verifiedStorageDurability?.get(id)?.remaining ?? 0);
-      if (totalBefore > totalAfter) losses.push({ resource: id, kind: "durability", consumed: totalBefore - totalAfter });
-    }
-  }
-  return losses;
+  return { losses, durable };
 }
 
 function consumptionRates(events: readonly ConsumptionTotal[], latest: WorldLedger | undefined, onlineWindowMs: number,
@@ -354,10 +390,52 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isNonnegative(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function parseProjectRework(value: unknown): PersistedProjectRework | undefined {
+  if (!isPlainRecord(value) || !Array.isArray(value.stages)) return undefined;
+  const { parentWorkspaceId, completedMilestones, since } = value;
+  if ((parentWorkspaceId === undefined) !== (completedMilestones === undefined) ||
+    (parentWorkspaceId !== undefined && (typeof parentWorkspaceId !== "string" || !parentWorkspaceId.trim())) ||
+    (completedMilestones !== undefined && (!isNonnegative(completedMilestones) || !Number.isSafeInteger(completedMilestones))) ||
+    (since !== undefined && !isNonnegative(since))) return undefined;
+  const stages = new Map<string, PersistedProjectRework["stages"][number]>();
+  for (const entry of value.stages) {
+    if (!isPlainRecord(entry)) continue;
+    const { workspaceId, onlineMs, status } = entry;
+    if (typeof workspaceId === "string" && workspaceId.trim() && isNonnegative(onlineMs) &&
+      (status === "visited" || status === "resupply" || status === "completed")) {
+      setBoundedRecent(stages, workspaceId, { workspaceId, onlineMs, status }, MAX_RECENT_CLOSED_STAGES);
+    }
+  }
+  return { parentWorkspaceId, completedMilestones, since, stages: [...stages.values()] };
+}
+
+function parseDurableDepletions(value: unknown) {
+  if (!Array.isArray(value)) return undefined;
+  const history = new Map<string, DurableChange[]>();
+  for (const entry of value) {
+    if (!isPlainRecord(entry) || typeof entry.resource !== "string" || !entry.resource.trim() || !Array.isArray(entry.changes)) continue;
+    const changes: DurableChange[] = [];
+    for (const sample of entry.changes.slice(-MAX_DURABLE_CHANGES_PER_RESOURCE)) {
+      if (!isPlainRecord(sample)) continue;
+      const { from, at, delta, unitMaxDurability } = sample;
+      if (!isNonnegative(from) || !isNonnegative(at) || from > at || from < (changes.at(-1)?.at ?? 0) ||
+        typeof delta !== "number" || !Number.isSafeInteger(delta) || delta === 0 || (delta > 0 && !changes.length) ||
+        (unitMaxDurability !== undefined && (!isNonnegative(unitMaxDurability) || !Number.isSafeInteger(unitMaxDurability)))) continue;
+      changes.push({ from, at, delta, ...(unitMaxDurability !== undefined && { unitMaxDurability }) });
+    }
+    if (changes.length) setBoundedRecent(history, normalizeResourceKey(entry.resource), changes, MAX_TRACKED_DURABLE_DEPLETIONS);
+  }
+  return history.size ? [...history].map(([resource, changes]) => ({ resource, changes })) : undefined;
+}
+
 /** Validates and extracts persisted exploration ledger data from untrusted JSON. */
 export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrackerOptions,
   "initialVisitedSectors" | "initialVisitedPositions" | "initialActiveStage" |
-  "initialSpaceStagnation" | "initialRecentStageNeeds" | "initialRecentClosedStages"
+  "initialSpaceStagnation" | "initialRecentStageNeeds" | "initialRecentClosedStages" | "initialProjectRework" | "initialDurableDepletions"
 > | undefined {
   if (!isPlainRecord(raw)) return undefined;
   let initialVisitedSectors: Record<string, readonly string[]> | undefined;
@@ -492,8 +570,10 @@ export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrack
       setBoundedRecent(recentClosedStages, workspaceId, { workspaceId, onlineMs, ...(goalKind && { goalKind }) }, MAX_RECENT_CLOSED_STAGES);
     }
   }
+  const initialProjectRework = parseProjectRework(raw.projectRework);
+  const initialDurableDepletions = parseDurableDepletions(raw.durableDepletions);
   if (!initialVisitedSectors && !visitedPositions.length && !initialActiveStage &&
-    !spaceStagnation.size && !recentStageNeeds.size && !recentClosedStages.size) {
+    !spaceStagnation.size && !recentStageNeeds.size && !recentClosedStages.size && !initialProjectRework && !initialDurableDepletions) {
     return undefined;
   }
   return {
@@ -503,6 +583,8 @@ export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrack
     ...(spaceStagnation.size > 0 && { initialSpaceStagnation: Object.fromEntries(spaceStagnation) }),
     ...(recentStageNeeds.size > 0 && { initialRecentStageNeeds: [...recentStageNeeds.values()] }),
     ...(recentClosedStages.size > 0 && { initialRecentClosedStages: [...recentClosedStages.values()] }),
+    ...(initialProjectRework && { initialProjectRework }),
+    ...(initialDurableDepletions && { initialDurableDepletions }),
   };
 }
 
@@ -900,6 +982,9 @@ export function createGoalProgressTracker(
   let activeWorkspace: WorkingContext | undefined;
   const recentStageNeeds = new Map<string, readonly WorkingContextNeed[]>();
   const recentClosedStages = new Map<string, PersistedClosedStage>();
+  const reworkStages = new Map(options.initialProjectRework?.stages.slice(-MAX_RECENT_CLOSED_STAGES)
+    .map(({ workspaceId, ...stage }) => [workspaceId, stage]));
+  let reworkSince = options.initialProjectRework?.since;
   let explored = false;
   let crafted = false;
   let gatheringActions = 0;
@@ -908,19 +993,29 @@ export function createGoalProgressTracker(
   let sessionLedgerStartedAt: number | undefined;
   let onlineSegmentLedgerStartedAt: number | undefined;
   const sessionBurnEntries: { at: number; totals: Map<string, ConsumptionTotal> }[] = [];
+  const durableChanges = new Map(options.initialDurableDepletions?.slice(-MAX_TRACKED_DURABLE_DEPLETIONS)
+    .map(({ resource, changes }) => [resource, changes.slice(-MAX_DURABLE_CHANGES_PER_RESOURCE)]));
   let hadPrunedBurnEntry = false;
   const pruneConsumption = (now: number, offline?: readonly OfflineTimeInterval[]) => {
     while (sessionBurnEntries.length && computeOnlineElapsedMs(sessionBurnEntries[0].at, now, offline) >= BURN_WINDOW_MS) {
       sessionBurnEntries.shift();
       hadPrunedBurnEntry = true;
     }
+    for (const [resource, changes] of durableChanges) {
+      // Both readings must fit in the window, and a replacement needs a preceding retained depletion.
+      while (changes.length && (changes[0].delta > 0 || computeOnlineElapsedMs(changes[0].from, now, offline) > DURABLE_WINDOW_MS)) {
+        changes.shift();
+        stageStateDirty = true;
+      }
+      if (!changes.length) durableChanges.delete(resource);
+    }
   };
   let stageRuns = 0;
   let totalRuns = 0;
   let unfinishedSwitchRuns: number[] = [];
   let survivalUrgentExemptionRuns: number[] = [];
-  let projectWorkspaceId: string | undefined;
-  let milestoneDone = 0;
+  let projectWorkspaceId = options.initialProjectRework?.parentWorkspaceId;
+  let milestoneDone = options.initialProjectRework?.completedMilestones;
   let pendingProjectMilestones = 0;
   let stagesCompletedSinceMilestoneProgress = 0;
   let lastProjectSignalAtRun = -Infinity;
@@ -1123,7 +1218,7 @@ export function createGoalProgressTracker(
     recentVisitedPositionsBySpace.clear();
     lastTrailSample = undefined;
     seenNamedSpace = false;
-    visitedDirty = false;
+    visitedDirty = true;
     stageStateDirty = false;
     lastFlushAt = undefined;
     sessionSpace = undefined;
@@ -1132,16 +1227,19 @@ export function createGoalProgressTracker(
     sessionLedgerStartedAt = undefined;
     onlineSegmentLedgerStartedAt = undefined;
     sessionBurnEntries.length = 0;
+    durableChanges.clear();
     hadPrunedBurnEntry = false;
     recentStageNeeds.clear();
     recentClosedStages.clear();
+    reworkStages.clear();
+    reworkSince = undefined;
     spaceStagnation.clear();
     totalRuns = 0;
     unfinishedSwitchRuns = [];
     survivalUrgentExemptionRuns = [];
     lastUnfinishedStageId = null;
     projectWorkspaceId = undefined;
-    milestoneDone = 0;
+    milestoneDone = undefined;
     pendingProjectMilestones = 0;
     stagesCompletedSinceMilestoneProgress = 0;
     lastProjectSignalAtRun = -Infinity;
@@ -1175,17 +1273,29 @@ export function createGoalProgressTracker(
     if (needs > 0 || gatheringActions > buildingActions) return "gathering";
   };
 
-  const ingestWorldSample = (observation: GoalProgressWorldObservation): void => {
+  const ingestWorldSample = (observation: GoalProgressWorldObservation, completedStage = false): void => {
     const ws = observation.workspace;
     const activeId = ws?.lifecycle === "open" ? ws.workspaceId : null;
     const ledger = observation.worldLedger;
     const { at, offlineIntervals } = observation;
     const stageId = ws?.horizon === "project" ? null : activeId;
+    const previous = observation.previousWorkspace;
+    const final = previous?.lifecycle === "closed" ? previous : ws?.lifecycle === "closed" ? ws : undefined;
     if (visitWorkspaceId !== null && visitHorizon !== "project" && visitWorkspaceId !== stageId) {
       const onlineMs = computeOnlineElapsedMs(stageStartedAt, at, offlineIntervals);
+      const prior = recentClosedStages.get(visitWorkspaceId);
+      const goalKind = activeWorkspace?.goalKind ?? inferGoalKind() ?? prior?.goalKind;
+      const outgoing = final?.workspaceId === visitWorkspaceId ? final : activeWorkspace;
+      if (!outgoing?.parentWorkspaceId || (outgoing.parentWorkspaceId === projectWorkspaceId && milestoneDone !== undefined)) {
+        const elapsed = reworkSince === undefined || reworkSince <= stageStartedAt ? onlineMs :
+          computeOnlineElapsedMs(reworkSince, at, offlineIntervals);
+        setBoundedRecent(reworkStages, visitWorkspaceId, {
+          onlineMs: (reworkStages.get(visitWorkspaceId)?.onlineMs ?? 0) + elapsed,
+          status: goalKind === "gathering" || goalKind === "production" ? "resupply" : "visited",
+        }, MAX_RECENT_CLOSED_STAGES);
+        stageStateDirty = true;
+      }
       if (stageRuns >= 1 || onlineMs >= MIN_CLOSED_STAGE_ONLINE_MS) {
-        const prior = recentClosedStages.get(visitWorkspaceId);
-        const goalKind = activeWorkspace?.goalKind ?? inferGoalKind() ?? prior?.goalKind;
         setBoundedRecent(recentClosedStages, visitWorkspaceId, {
           workspaceId: visitWorkspaceId,
           ...(goalKind && { goalKind }),
@@ -1205,6 +1315,45 @@ export function createGoalProgressTracker(
           }, MAX_TRACKED_SPACES);
           stageStateDirty = true;
         }
+      }
+    }
+    // A visit ending can also mean suspension or selection of another workspace.
+    // Only a terminal workspace snapshot can confirm that the stage closed with no unfinished steps.
+    if (final && final.horizon !== "project" && !final.checklist?.some(item => item.status !== "done" && item.status !== "dropped") &&
+      (!final.parentWorkspaceId || final.parentWorkspaceId === projectWorkspaceId)) {
+      const visit = reworkStages.get(final.workspaceId);
+      if (visit && visit.status !== "completed") {
+        if (final.goalKind === "gathering" || final.goalKind === "production" || (!final.goalKind && visit.status === "resupply")) {
+          visit.status = "completed";
+        } else {
+          reworkStages.clear();
+          reworkSince = at;
+        }
+        stageStateDirty = true;
+      }
+    }
+    const project = ws?.horizon === "project" ? ws :
+      observation.parentProject?.horizon === "project" ? observation.parentProject : undefined;
+    const parentId = project?.workspaceId ?? (ws ?? previous)?.parentWorkspaceId;
+    if (parentId !== undefined || observation.parentProject === null) {
+      const milestones = project?.milestones ?? [];
+      const done = project ? milestones.filter(item => item.status === "done").length : undefined;
+      const pending = milestones.filter(item => item.status !== "done" && item.status !== "dropped").length;
+      const scopeChanged = parentId !== projectWorkspaceId;
+      if (scopeChanged || (done !== undefined && (milestoneDone === undefined || done > milestoneDone))) {
+        reworkStages.clear();
+        reworkSince = at;
+        stagesCompletedSinceMilestoneProgress = 0;
+        lastProjectSignalAtRun = -Infinity;
+        stageStateDirty = true;
+      } else if (completedStage && pending > 0) {
+        stagesCompletedSinceMilestoneProgress += 1;
+      }
+      if (project || scopeChanged) {
+        if (done !== milestoneDone) stageStateDirty = true;
+        projectWorkspaceId = parentId;
+        milestoneDone = done;
+        pendingProjectMilestones = pending;
       }
     }
     const overlapsOffline = (since: number) => offlineIntervals?.some(interval => (interval.to ?? Infinity) > since && interval.from <= at);
@@ -1273,7 +1422,24 @@ export function createGoalProgressTracker(
         onlineSegmentLedgerStartedAt !== undefined &&
         computeOnlineElapsedMs(onlineSegmentLedgerStartedAt, at, offlineIntervals) > 0
       ) {
-        const losses = ledgerLosses(baseline.value, ledger);
+        const { losses, durable } = ledgerChanges(baseline.value, ledger);
+        if (durable.length) {
+          const identify = resourceIdentity([...durableChanges.keys(), ...resourceKeys(baseline.value), ...resourceKeys(ledger)]);
+          for (const { resource: name, ...change } of durable) {
+            const resource = identify(name, true);
+            if (!resource) continue;
+            const local = resource.slice(resource.lastIndexOf(":") + 1);
+            const priorKey = !durableChanges.has(resource) && identify(local) === resource ? local : resource;
+            const prior = durableChanges.get(priorKey);
+            if (!prior && change.delta > 0) continue;
+            const changes = prior ?? [];
+            if (priorKey !== resource) durableChanges.delete(priorKey);
+            changes.push({ ...change, from: baseline.at, at });
+            if (changes.length > MAX_DURABLE_CHANGES_PER_RESOURCE) changes.shift();
+            setBoundedRecent(durableChanges, resource, changes, MAX_TRACKED_DURABLE_DEPLETIONS);
+            stageStateDirty = true;
+          }
+        }
         if (losses.length) {
           let entry = sessionBurnEntries.at(-1);
           if (entry?.at !== at) {
@@ -1381,7 +1547,6 @@ export function createGoalProgressTracker(
         unfinishedSwitchRuns = unfinishedSwitchRuns.filter(run => run > cutoff);
         survivalUrgentExemptionRuns = survivalUrgentExemptionRuns.filter(run => run > cutoff);
       }
-      ingestWorldSample(observation);
       const ws = observation.workspace;
       const activeId = ws?.lifecycle === "open" ? ws.workspaceId : null;
       let completedStage = false;
@@ -1393,20 +1558,7 @@ export function createGoalProgressTracker(
         completedStage = outgoing.pendingCount === 0 && outgoing.blockedCount === 0 &&
           (final ? final.lifecycle === "closed" : trackedChecklistComplete);
       }
-      const project = observation.parentProject ?? (ws?.horizon === "project" ? ws : undefined);
-      if (project || activeId !== null) {
-        const milestones = project?.milestones ?? [];
-        const done = milestones.filter(item => item.status === "done").length;
-        pendingProjectMilestones = milestones.filter(item => item.status !== "done" && item.status !== "dropped").length;
-        if (project?.workspaceId !== projectWorkspaceId || done > milestoneDone) {
-          stagesCompletedSinceMilestoneProgress = 0;
-          lastProjectSignalAtRun = -Infinity;
-        } else if (completedStage && pendingProjectMilestones > 0) {
-          stagesCompletedSinceMilestoneProgress += 1;
-        }
-        projectWorkspaceId = project?.workspaceId;
-        milestoneDone = done;
-      }
+      ingestWorldSample(observation, completedStage);
       if (ws === null || ws.lifecycle !== "open") {
         clearStagnation();
         escalatedProjectWorkspaceId = null;
@@ -1601,7 +1753,23 @@ export function createGoalProgressTracker(
         sessionBurnEntries.flatMap(entry => [...entry.totals.values()]), currentLedger,
         hadPrunedBurnEntry ? BURN_WINDOW_MS : Math.max(1, Math.min(BURN_WINDOW_MS, computeOnlineElapsedMs(sessionLedgerStartedAt, now, offlineIntervals))),
         activeWorkspace?.needs ?? []);
-      const sessionFacts = sessionRates && { sessionBurnRates: sessionRates };
+      const durableDepletionFacts = [...durableChanges].flatMap(([resource, changes]) => {
+        let depletedCount = 0;
+        let replacedCount = 0;
+        let unitMaxDurability: number | undefined;
+        for (const change of changes) {
+          if (change.delta < 0) depletedCount -= change.delta;
+          else replacedCount += change.delta;
+          unitMaxDurability = change.unitMaxDurability ?? unitMaxDurability;
+        }
+        if (depletedCount < 2 && !replacedCount) return [];
+        return [{ resource, depletedCount, replacedCount, ...(unitMaxDurability !== undefined && { unitMaxDurability }),
+          onlineWindowMs: computeOnlineElapsedMs(changes[0].from, now, offlineIntervals) }];
+      }).sort((a, b) => b.depletedCount - a.depletedCount || b.replacedCount - a.replacedCount || a.resource.localeCompare(b.resource));
+      const sessionFacts = sessionRates || durableDepletionFacts.length ? {
+        ...(sessionRates && { sessionBurnRates: sessionRates }),
+        ...(durableDepletionFacts.length > 0 && { durableDepletionFacts }),
+      } : undefined;
       const snap = this.snapshot(now, offlineIntervals);
       const hasMidRunStageVisit = visitWorkspaceId !== null && visitHorizon !== "project" && snap?.workspaceId !== visitWorkspaceId;
       const effectiveHorizon = hasMidRunStageVisit ? visitHorizon : trackedHorizon;
@@ -1651,9 +1819,16 @@ export function createGoalProgressTracker(
       const recentStageMixFact = resupplyStages >= 2 && resupplyOnlineMs >= 120_000
         ? { resupplyStages, resupplyOnlineMs, explorationStages, explorationOnlineMs, windowStages: recentClosedStages.size }
         : undefined;
-      const historyFacts = recurringResupplyFacts.length > 0 || recentStageMixFact || spaceFrontierStagnation ? {
+      const completedResupply = [...reworkStages.values()].filter(stage => stage.status === "completed");
+      const reworkOnlineMs = completedResupply.reduce((sum, stage) => sum + stage.onlineMs, 0);
+      const projectReworkFact = completedResupply.length >= 2 && reworkOnlineMs >= 120_000
+        ? { resupplyStagesSinceParentMilestone: completedResupply.length, resupplyOnlineMs: reworkOnlineMs,
+          ...(projectWorkspaceId !== undefined && milestoneDone !== undefined &&
+            { parent: { workspaceId: projectWorkspaceId, completedMilestones: milestoneDone } }) } : undefined;
+      const historyFacts = recurringResupplyFacts.length > 0 || recentStageMixFact || spaceFrontierStagnation || projectReworkFact ? {
         ...(recurringResupplyFacts.length > 0 && { recurringResupplyFacts }),
         ...(recentStageMixFact && { recentStageMixFact }),
+        ...(projectReworkFact && { projectReworkFact }),
         ...(spaceFrontierStagnation && { spaceFrontierStagnation }),
       } : undefined;
       if (snap === undefined && !hasMidRunStageVisit) {
@@ -1830,6 +2005,11 @@ export function createGoalProgressTracker(
         ...(spaceStagnation.size > 0 && { spaceStagnation: Object.fromEntries(spaceStagnation) }),
         ...(recentStageNeeds.size > 0 && { recentStageNeeds: [...recentStageNeeds].map(([workspaceId, needs]) => ({ workspaceId, needs })) }),
         ...(recentClosedStages.size > 0 && { recentClosedStages: [...recentClosedStages.values()] }),
+        ...(durableChanges.size > 0 && { durableDepletions: [...durableChanges].map(([resource, changes]) => ({ resource, changes: [...changes] })) }),
+        ...((projectWorkspaceId || reworkStages.size || (visitWorkspaceId && reworkSince !== undefined)) && {
+          projectRework: { parentWorkspaceId: projectWorkspaceId, completedMilestones: milestoneDone, since: reworkSince,
+            stages: [...reworkStages].map(([workspaceId, stage]) => ({ workspaceId, ...stage })) },
+        }),
       };
       if (visitWorkspaceId === null || visitHorizon === "project") return history;
       const routes: Record<string, PersistedStageRoute> = {};

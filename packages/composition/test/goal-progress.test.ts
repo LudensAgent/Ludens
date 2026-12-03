@@ -448,6 +448,34 @@ it("accounts for online consumption separately from storage transfers, offline c
   assert.deepEqual(tracker.runtimeFacts(2_100_000, offlineIntervals)?.sessionBurnRates ?? [], []);
 });
 
+it("reports durable copies lost and reacquired across carried and verified storage observations", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "durables" });
+  const counts = (count: number) => new Map(count ? [["gauge", count]] : []);
+  const wear = (copies: number, remaining: number, maximum: number) => new Map(copies ? [
+    ["gauge", { remaining, maximum, stacks: copies }],
+  ] : []);
+  for (const [label, at, held, heldDur, heldMax, stored, storedDur, storedMax, expected] of [
+    ["first reading", 0, 2, 60, 80, 1, 15, 40, undefined],
+    ["deposit", 10_000, 1, 30, 40, 2, 45, 80, undefined],
+    ["wear without losing a copy", 20_000, 1, 20, 40, 2, 40, 80, undefined],
+    ["one depletion below threshold", 30_000, 1, 20, 40, 1, 20, 40, undefined],
+    ["withdrawal", 40_000, 2, 40, 80, 0, 0, 0, undefined],
+    ["two acquired copies", 50_000, 4, 120, 160, 0, 0, 0, [1, 2, 30_000]],
+    ["two more depleted copies", 60_000, 2, 40, 80, 0, 0, 0, [3, 2, 40_000]],
+    ["reconnect with fewer copies", 3_660_000, 0, 0, 0, 0, 0, 0, [3, 2, 40_000]],
+    ["new online acquisition", 3_670_000, 0, 0, 0, 1, 40, 40, [3, 3, 50_000]],
+  ] as const) {
+    const offlineIntervals = [{ from: 60_000, to: 3_660_000 }];
+    const bin = { counts: counts(stored), durability: wear(stored, storedDur, storedMax) };
+    tracker.observeWorld({ at, workspace: at < 50_000 ? workspace() : null, offlineIntervals: at <= 60_000 ? [] : offlineIntervals,
+      worldLedger: { carriedCounts: counts(held), carriedDurability: wear(held, heldDur, heldMax),
+        verifiedStorageCounts: bin.counts, verifiedStorageDurability: bin.durability, verifiedContainers: new Map([["bin", bin]]) } });
+    assert.deepEqual(tracker.runtimeFacts(at, offlineIntervals)?.durableDepletionFacts, expected && [{
+      resource: "gauge", depletedCount: expected[0], replacedCount: expected[1], unitMaxDurability: 40, onlineWindowMs: expected[2],
+    }], label);
+  }
+});
+
 it("attributes verified losses only across comparable container and durability observations", () => {
   const counts = (value: number) => new Map([["cell", value]]);
   const wear = (remaining: number, stacks = 1) => new Map([["cell", { remaining, maximum: 50 * stacks, stacks }]]);
@@ -488,6 +516,109 @@ it("attributes verified losses only across comparable container and durability o
       }]]) };
     assert.deepEqual(compare({ ...stored, carriedDurability: wear(30) }, { ...stored, carriedDurability: wear(10) }),
       [], `tool swap with ${measured} measured and one count-only copy in storage`);
+  }
+});
+
+it("restores a bounded online durable history without comparing holdings across a restart", () => {
+  const ledger = (stock: readonly (readonly [string, number])[]): WorldLedger => ({
+    carriedCounts: new Map(stock),
+    carriedDurability: new Map(stock.map(([id, copies]) => [id, { remaining: 12 * copies, maximum: 30 * copies, stacks: copies }])),
+  });
+  let tracker = createGoalProgressTracker({ sessionKey: "durable-window" });
+  const offlineIntervals = [{ from: 3_000, to: 10_003_000 }];
+  const sample = (at: number, stock: readonly (readonly [string, number])[]) =>
+    tracker.observeWorld({ at, workspace: null, offlineIntervals, worldLedger: ledger(stock) });
+  sample(0, [["gauge", 4], ["probe", 2], ["cell", 2], ["seal", 1]]);
+  sample(1_000, [["gauge", 1]]);
+  sample(2_000, [["gauge", 1], ["cell", 1]]);
+  assert.equal(tracker.consumeVisitedDirty({ force: true }), true);
+  const file = tracker.exportExplorationLedger(2_000);
+  tracker = createGoalProgressTracker({ sessionKey: "durable-window", ...parseExplorationLedgerFile(JSON.parse(JSON.stringify(file))) });
+  assert.deepEqual(tracker.exportExplorationLedger(2_000), file);
+  const entries = (at: number) => tracker.runtimeFacts(at, offlineIntervals)?.durableDepletionFacts?.map(entry =>
+    [entry.resource, entry.depletedCount, entry.replacedCount, entry.onlineWindowMs]);
+  assert.deepEqual(entries(10_003_000), [["gauge", 3, 0, 3_000], ["cell", 2, 1, 3_000], ["probe", 2, 0, 3_000]]);
+  sample(10_003_000, [["probe", 10]]);
+  sample(10_004_000, [["probe", 10], ["seal", 1]]);
+  assert.deepEqual(entries(10_004_000), [["gauge", 3, 0, 4_000], ["cell", 2, 1, 4_000],
+    ["probe", 2, 0, 4_000], ["seal", 1, 1, 4_000]], "a first sample after restart establishes fresh stock");
+  assert.equal(entries(17_201_000), undefined, "depletions age out after two online hours");
+  assert.equal(tracker.consumeVisitedDirty({ force: true }), true, "expired evidence is flushed");
+  assert.deepEqual(tracker.exportExplorationLedger(17_201_000), { formatVersion: 1, updatedAt: 17_201_000, spaces: {} });
+  for (const [i, resource] of Array.from({ length: 17 }, (_, index) => `asset_${index}`).entries()) {
+    sample(18_000_000 + i * 2, [[resource, 2]]);
+    sample(18_000_001 + i * 2, []);
+  }
+  const bounded = entries(18_000_034)!;
+  assert.equal(bounded.length, 16);
+  assert.equal(bounded.some(([id]) => id === "asset_0"), false);
+  assert.deepEqual(bounded.slice(0, 2).map(([id]) => id), ["asset_1", "asset_10"], "resource breaks equal-count ties");
+  tracker.consumeVisitedDirty({ force: true });
+  tracker.reset();
+  assert.equal(entries(18_000_034), undefined);
+  assert.equal(tracker.consumeVisitedDirty({ force: true }), true, "the cleared ledger replaces the previous snapshot");
+  sample(20_000_000, [["gauge", 3]]);
+  sample(27_200_001, []);
+  assert.equal(entries(27_200_001), undefined, "a comparison spanning more than the online window cannot date the loss");
+  for (let turn = 0; turn <= 130; turn++) {
+    sample(28_000_000 + turn, turn % 2 === 0 ? [["gauge", 1]] : []);
+  }
+  assert.deepEqual(entries(28_000_130), [["gauge", 64, 64, 128]], "each resource retains at most 128 comparable changes");
+});
+
+it("requires comparable complete counts and measured wear for durable changes", () => {
+  const counts = (quantity: number) => new Map([["sensor", quantity]]);
+  const wear = (remaining: number, maximum: number, stacks: number) => new Map([["sensor", { remaining, maximum, stacks }]]);
+  const before: WorldLedger = { carriedCounts: counts(3), carriedDurability: wear(30, 120, 3) };
+  const after: WorldLedger = { carriedCounts: counts(1), carriedDurability: wear(10, 40, 1) };
+  const bin = { counts: counts(1), durability: wear(10, 40, 1) };
+  for (const [label, start, end, expected] of [
+    ["prior storage incomplete", { ...before, storageComplete: false }, after, undefined],
+    ["current storage incomplete", before, { ...after, storageComplete: false }, undefined],
+    ["known container disappears", { ...before, verifiedContainers: new Map([["bin", bin]]) }, after, undefined],
+    ["new container covers the resource", { carriedCounts: counts(4), carriedDurability: wear(40, 160, 4) },
+      { ...after, verifiedStorageCounts: bin.counts, verifiedStorageDurability: bin.durability,
+      verifiedContainers: new Map([["new", bin]]) }, undefined],
+    ["carried copy lacks wear", { ...before, carriedDurabilityCoveredCounts: counts(2) }, after, undefined],
+    ["stored copy lacks wear", { ...before, verifiedStorageCounts: counts(1) }, { ...after, verifiedStorageCounts: counts(1) }, undefined],
+    ["partial counts", { ...before, carriedCounts: undefined, partialCarriedCounts: counts(3) }, after, undefined],
+    ["count loss without durability loss", before, { ...after, carriedDurability: wear(30, 40, 1) }, undefined],
+    ["acquisition without an earlier depletion", after, before, undefined],
+    ["aggregate carried and stored capacity", { carriedCounts: counts(1), carriedDurability: wear(20, 51, 1),
+      verifiedStorageCounts: counts(2), verifiedStorageDurability: wear(40, 73, 2) },
+      { ...after, verifiedStorageCounts: new Map() }, { depletedCount: 2, unitMaxDurability: 41 }],
+    ["count-only zero after depletion", before, { carriedCounts: new Map() }, { depletedCount: 3, unitMaxDurability: 40 }],
+    ["capacity unavailable", { ...before, carriedDurability: wear(30, 120, 0), carriedDurabilityCoveredCounts: counts(3) },
+      after, { depletedCount: 2 }],
+  ] as const) {
+    const tracker = createGoalProgressTracker({ sessionKey: label });
+    tracker.observeWorld({ at: 1, workspace: null, worldLedger: start });
+    tracker.observeWorld({ at: 101, workspace: null, worldLedger: end });
+    assert.deepEqual(tracker.runtimeFacts(101)?.durableDepletionFacts, expected &&
+      [{ resource: "sensor", ...expected, replacedCount: 0, onlineWindowMs: 100 }], label);
+  }
+});
+
+it("credits a reacquired durable resource only when its observed identity and copy coverage agree", () => {
+  for (const [label, lost, acquired, other, covered, expected] of [
+    ["same qualified identity", "catalog:sensor", "catalog:sensor", undefined, true, "catalog:sensor"],
+    ["qualified then local", "catalog:sensor", "sensor", undefined, true, "catalog:sensor"],
+    ["local then qualified", "sensor", "catalog:sensor", undefined, true, "catalog:sensor"],
+    ["ambiguous local identity", "catalog:sensor", "sensor", "other:sensor", true, undefined],
+    ["different qualified identity", "catalog:sensor", "other:sensor", undefined, true, undefined],
+    ["new copies have partial wear", "sensor", "sensor", undefined, false, undefined],
+  ] as const) {
+    const tracker = createGoalProgressTracker({ sessionKey: label });
+    for (const [at, names] of [[0, [lost]], [1_000, []], [2_000, [acquired]]] as const) {
+      const stock = [...names, ...(other ? [other] : [])];
+      tracker.observeWorld({ at, workspace: null, worldLedger: {
+        carriedCounts: new Map(stock.map(name => [name, name === acquired && at === 2_000 && !covered ? 2 : 1])),
+        carriedDurability: new Map(stock.map(name => [name, { remaining: 8, maximum: 10, stacks: 1 }])),
+      } });
+    }
+    assert.deepEqual(tracker.runtimeFacts(2_000)?.durableDepletionFacts, expected ? [{
+      resource: expected, depletedCount: 1, replacedCount: 1, unitMaxDurability: 10, onlineWindowMs: 2_000,
+    }] : undefined, label);
   }
 });
 
@@ -837,6 +968,132 @@ describe("createGoalProgressTracker", () => {
       restored.reset();
       assert.deepEqual(restored.exportExplorationLedger(124_000), { formatVersion: 1, updatedAt: 124_000, spaces: {} });
     }
+  });
+
+  it("counts consecutive completed resupply stages since observed parent milestone progress", () => {
+    const project = workspace({ workspaceId: "project", horizon: "project",
+      milestones: [{ id: "m", title: "Measure", status: "pending", updatedAt: 0 }] });
+    for (const [label, parentProject, secondEnd, expectedMs] of [
+      ["linked project at threshold", project, 151_000, 120_000],
+      ["session rework without a parent", null, 151_000, 120_000],
+      ["below online threshold", project, 150_999, undefined],
+    ] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: label });
+      const offlineIntervals = [{ from: 51_000, to: 81_000 }];
+      const close = (id: string, goalKind: WorkingContext["goalKind"], start: number, end: number) => {
+        const stage = workspace({ workspaceId: id, goalKind, parentWorkspaceId: parentProject?.workspaceId });
+        tracker.recordRun({ workspace: stage, parentProject, at: start, hasToolCalls: true, offlineIntervals });
+        tracker.recordRun({ workspace: null, parentProject, at: end, hasToolCalls: false, offlineIntervals,
+          previousWorkspace: { ...stage, lifecycle: "closed", checklist: [{ id: "c", text: "Record", status: "done", updatedAt: end }] } });
+      };
+      const fact = (at: number) => tracker.runtimeFacts(at, offlineIntervals)?.projectReworkFact;
+      close("first", "gathering", 1_000, 91_000);
+      assert.equal(fact(91_000), undefined, label);
+      close("second", "production", 91_000, secondEnd);
+      assert.deepEqual(fact(secondEnd), expectedMs === undefined ? undefined :
+        { resupplyStagesSinceParentMilestone: 2, resupplyOnlineMs: expectedMs,
+          ...(parentProject && { parent: { workspaceId: "project", completedMilestones: 0 } }) }, label);
+      close("third", "gathering", secondEnd, secondEnd + 60_000);
+      assert.equal(fact(secondEnd + 60_000)?.resupplyStagesSinceParentMilestone, 3, label);
+      if (parentProject) {
+        tracker.observeWorld({ workspace: { ...project, milestones: [{ ...project.milestones![0], status: "done" }] }, at: secondEnd + 60_000 });
+      } else {
+        close("survey", "exploration", secondEnd + 60_000, secondEnd + 61_000);
+      }
+      assert.equal(fact(secondEnd + 61_000), undefined, label);
+      assert.ok(tracker.runtimeFacts(secondEnd + 61_000)?.recentStageMixFact, "stage mix retains its independent history");
+    }
+  });
+
+  it("restores rework evidence and its milestone baseline without promoting unconfirmed visits", () => {
+    const parent = workspace({ workspaceId: "p", horizon: "project",
+      milestones: [{ id: "m", title: "Verify", status: "done", updatedAt: 1 }] });
+    const stage = workspace({ parentWorkspaceId: "p", goalKind: "production",
+      checklist: [{ id: "s", text: "Measure", status: "done", updatedAt: 1 }] });
+    for (const [label, terminal, expectedStages] of [
+      ["completed", { lifecycle: "closed" }, 2],
+      ["suspended", { lifecycle: "suspended" }, undefined],
+      ["selected away", { lifecycle: "open" }, undefined],
+      ["closed with pending work", { lifecycle: "closed", checklist: workspace().checklist }, undefined],
+    ] as const) {
+      let tracker = createGoalProgressTracker({ sessionKey: label });
+      tracker.observeWorld({ at: 0, workspace: parent });
+      tracker.observeWorld({ at: 1, workspace: stage });
+      tracker.observeWorld({ at: 60_001, workspace: null });
+      tracker.recordRun({ at: 60_001, workspace: null, previousWorkspace: { ...stage, ...terminal }, parentProject: parent, hasToolCalls: false });
+      const restart = (now: number) => {
+        const raw = JSON.parse(JSON.stringify(tracker.exportExplorationLedger(now)));
+        tracker = createGoalProgressTracker({ sessionKey: label, ...parseExplorationLedgerFile(raw) });
+      };
+      restart(60_001);
+      const next = { ...stage, workspaceId: "second", goalKind: "gathering" as const };
+      tracker.observeWorld({ at: 60_001, workspace: next, parentProject: parent });
+      tracker.observeWorld({ at: 120_001, workspace: { ...next, lifecycle: "closed" }, parentProject: parent });
+      assert.equal(tracker.runtimeFacts(120_001)?.projectReworkFact?.resupplyStagesSinceParentMilestone, expectedStages, label);
+      restart(120_001);
+      assert.equal(tracker.runtimeFacts(120_001)?.projectReworkFact?.resupplyStagesSinceParentMilestone, expectedStages, label);
+      tracker.observeWorld({ at: 120_002, workspace: { ...parent, workspaceId: "different" } });
+      assert.equal(tracker.runtimeFacts(120_002)?.projectReworkFact, undefined, label);
+      tracker.reset();
+      assert.deepEqual(tracker.exportExplorationLedger(120_003), { formatVersion: 1, updatedAt: 120_003, spaces: {} });
+    }
+  });
+
+  it("uses the closing stage kind and only elapsed time after parent progress", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "late-closure" });
+    const parent = workspace({ workspaceId: "p", horizon: "project", milestones: [] });
+    let parentProject = parent;
+    const stage = (id: string) => workspace({ workspaceId: id, parentWorkspaceId: "p",
+      checklist: [{ id: "c", text: "Measure", status: "done", updatedAt: 1 }] });
+    const first = stage("first");
+    tracker.observeWorld({ at: 0, workspace: first, parentProject });
+    parentProject = { ...parent, milestones: [{ id: "m", title: "Verify", status: "done", updatedAt: 60_000 }] };
+    tracker.observeWorld({ at: 60_000, workspace: first, parentProject });
+    tracker.observeWorld({ at: 90_000, workspace: null });
+    tracker.recordRun({ at: 91_000, workspace: null, parentProject, hasToolCalls: false,
+      previousWorkspace: { ...first, lifecycle: "closed", goalKind: "production" } });
+    const second = { ...stage("second"), goalKind: "gathering" as const };
+    tracker.observeWorld({ at: 100_000, workspace: second, parentProject });
+    tracker.observeWorld({ at: 190_000, workspace: { ...second, lifecycle: "closed" } });
+    assert.deepEqual(tracker.runtimeFacts(190_000)?.projectReworkFact, {
+      resupplyStagesSinceParentMilestone: 2, resupplyOnlineMs: 120_000, parent: { workspaceId: "p", completedMilestones: 1 },
+    });
+    const survey = { ...stage("survey"), goalKind: "exploration" as const };
+    tracker.observeWorld({ at: 190_000, workspace: survey });
+    tracker.observeWorld({ at: 250_000, workspace: null });
+    tracker.recordRun({ at: 250_100, workspace: null, parentProject, hasToolCalls: false,
+      previousWorkspace: { ...survey, lifecycle: "closed" } });
+    assert.equal(tracker.runtimeFacts(250_100)?.projectReworkFact, undefined);
+  });
+
+  it("ignores malformed fact history and bounds restored stage and resource records", () => {
+    const legacy = { spaces: { lab: ["0,0"] } };
+    const change = { from: 1, at: 2, delta: -2, unitMaxDurability: 12 };
+    const row = { workspaceId: "s", onlineMs: 60_000, status: "completed" };
+    for (const [label, projectRework, durableDepletions] of [
+      ["invalid scope", { parentWorkspaceId: 42, stages: [row] }, {}],
+      ["missing parent for milestone count", { completedMilestones: 1, stages: [row] }, [{ resource: "", changes: [change] }]],
+      ["invalid milestone count", { parentWorkspaceId: "p", completedMilestones: 1.5, stages: [row] }, [{ resource: "a", changes: "bad" }]],
+      ["invalid progress boundary", { since: -1, stages: [row] }, [null]],
+      ["invalid records", { stages: [null, { ...row, onlineMs: -1 }, { ...row, status: "closed" }] },
+        [{ resource: "a", changes: [null, { ...change, from: 3 }, { ...change, delta: 0 }, { ...change, delta: 1 },
+          { ...change, delta: -1.5 }, { ...change, unitMaxDurability: -1 }] }]],
+      ["missing milestone baseline", { parentWorkspaceId: "p", stages: [row, { ...row, workspaceId: "s2" }] }, []],
+    ] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: label, ...parseExplorationLedgerFile({ ...legacy, projectRework, durableDepletions }) });
+      assert.equal(tracker.runtimeFacts(3)?.projectReworkFact, undefined, label);
+      assert.equal(tracker.runtimeFacts(3)?.durableDepletionFacts, undefined, label);
+      assert.deepEqual(tracker.exportVisitedSectors(), legacy.spaces, label);
+    }
+    const raw = {
+      projectRework: { stages: Array.from({ length: 10 }, (_, i) => ({ ...row, workspaceId: `s${i}` })) },
+      durableDepletions: Array.from({ length: 18 }, (_, i) => ({ resource: `a${i}`, changes: [change, { ...change, at: 1 }] })),
+    };
+    const tracker = createGoalProgressTracker({ sessionKey: "bounded", ...parseExplorationLedgerFile(raw) });
+    assert.deepEqual(tracker.runtimeFacts(3)?.projectReworkFact, { resupplyStagesSinceParentMilestone: 8, resupplyOnlineMs: 480_000 });
+    const entries = tracker.runtimeFacts(3)?.durableDepletionFacts;
+    assert.equal(entries?.length, 16);
+    assert.ok(entries?.every(entry => entry.depletedCount === 2 && entry.resource !== "a0" && entry.resource !== "a1"));
   });
 
   it("reports recent stage mix from distinct closed stages and online time", () => {

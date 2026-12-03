@@ -202,7 +202,7 @@ import {
   CONTEXT_MANAGEMENT_PACKAGE_ID,
   CONTEXT_STATE_TOOL_NAMES,
   createAgendaStore, createFileAgendaPersistence, type AgendaItem, type AgendaItemStatus, type AgendaStore,
-  resolveSuspendedStages,
+  resolveOpenProject, resolveSuspendedStages,
   createFileWorkingContextPersistence,
   createWorkingContextStore,
   parsePosition3D,
@@ -678,6 +678,12 @@ async function loadExplorationLedger(sessionDir: string) {
   } catch {
     return undefined;
   }
+}
+
+async function readProgressProject(store: WorkingContextStore, sessionId: string, workspace: WorkingContext | null) {
+  if (workspace?.horizon === "project") return workspace;
+  const parent = workspace?.parentWorkspaceId ? store.get(sessionId, workspace.parentWorkspaceId) : resolveOpenProject(store, sessionId);
+  return parent.then(project => project ?? null, () => undefined);
 }
 
 const STORAGE_FACT_CACHE_MS = 5_000;
@@ -2794,10 +2800,11 @@ export function createSessionService(
               workspaceStore.getActive(handle.sessionId).catch(() => undefined),
               worldLedger.refresh(latestOfflineBoundary(offline)).catch(() => undefined),
             ]);
-        if (ledgerSnap !== undefined && activeWs !== undefined) {
+        if (ledgerSnap !== undefined && activeWs !== undefined && handle !== undefined) {
           goalProgress.observeWorld({
             at: now,
             workspace: activeWs,
+            parentProject: await readProgressProject(workspaceStore, handle.sessionId, activeWs),
             offlineIntervals: offline,
             ...ledgerSnap,
           });
@@ -4464,14 +4471,13 @@ export function createSessionService(
         const activeWorkspace = await session.workspaceStore.getActive(sid).catch(() => undefined);
         const now = clock();
         const previousId = session.goalProgress.snapshot(now, offlineIntervals)?.workspaceId ??
-          session.affectController?.readCognitionState(now, offlineIntervals, pausedIntervals).stage?.workspaceId;
+          session.affectController?.readCognitionState(now, offlineIntervals, pausedIntervals).stage?.workspaceId ??
+          session.goalProgress.runtimeFacts(now, offlineIntervals)?.stageWorkspaceId;
         const previousWorkspace = previousId && previousId !== activeWorkspace?.workspaceId
           ? await session.workspaceStore.get(sid, previousId).catch(() => null) : null;
         // An unavailable active workspace read can still confirm a closure through the outgoing workspace.
         if (activeWorkspace !== undefined || (previousWorkspace && previousWorkspace.lifecycle !== "open")) {
-          const parentId = (activeWorkspace ?? previousWorkspace)?.parentWorkspaceId;
-          const parentProject = activeWorkspace?.horizon === "project" ? activeWorkspace
-            : parentId ? await session.workspaceStore.get(sid, parentId).catch(() => null) : null;
+          const parentProject = await readProgressProject(session.workspaceStore, sid, activeWorkspace ?? previousWorkspace);
           const offlineBoundary = latestOfflineBoundary(offlineIntervals);
           if (runId === undefined) await session.worldLedger.sampleExternalSelf(offlineBoundary);
           const run = {
@@ -4502,7 +4508,10 @@ export function createSessionService(
             const hasActiveExecution = (runtimeStatus?.runningExecutionIds?.length ?? 0) > 0 ||
               (runtimeStatus?.openExecutionIds?.length ?? 0) > 0 || session.continuation.inFlight !== null;
             const review = await session.affectController.recordRun({
-              ...run, pausedIntervals, openAgendas, suspendedStages, isWaiting: scheduledWait && !hasActiveExecution,
+              ...run,
+              parentProject: activeWorkspace?.horizon === "project" || (activeWorkspace ?? previousWorkspace)?.parentWorkspaceId
+                ? parentProject : null,
+              pausedIntervals, openAgendas, suspendedStages, isWaiting: scheduledWait && !hasActiveExecution,
             });
             if (review) session.signals.push(review);
           }
