@@ -520,10 +520,17 @@ test("spatial queries center and filter remembered anchors", async (t) => {
     "near 31 10 -195tag",
     "near 31 9007199254740992 -195",
     "near (31, 10, -9007199254740992)",
+    "near 52, 35, -9007199254740992",
+    "x=-10..10 y=0..20 z=9007199254740992",
     "surface  around  outcrop",
   ];
   for (const [query, center, filter, coordinates, distanceTag, mode] of [
     ["resource_node near (75, 67, -240)", [75, 67, -240], "resource_node", [78, 67, -236], "5m SE"],
+    ["resource_node near 52,35,-235", [52, 35, -235], "resource_node", [52, 35, -232], "3m S"],
+    ["52, 35, -235", [52, 35, -235], undefined, [52, 39, -235], "4m +4y"],
+    ["resource_node cluster near y 30-50 around x 20..70 z -230..-190", [45, 40, -210], "resource_node cluster", [45, 40, -206], "4m S"],
+    ["x=-10..10 y=0..20 z=30~50", [0, 10, 40], undefined, [0, 15, 40], "5m +5y"],
+    ["x=10 y=-20 z=30 resource_node", [10, -20, 30], "resource_node", [13, -16, 30], "5m E +4y"],
     ["(80, 47, -195)", [80, 47, -195], undefined, [80, 53, -195], "6m +6y"],
     ["resource_node near -99 69 -48 passages", [-99, 69, -48], "resource_node passages", [-99, 69, -45], "3m S"],
     ["station_alpha 31 10 -195", [31, 10, -195], "station_alpha", [34, 14, -195], "5m E +4y"],
@@ -658,5 +665,55 @@ test("spatial query budgets prioritize matched anchors over local detail", async
         "- [place] west @(0,0,4) 2m S (Survey marker with a recorded reference point.)",
       ]);
     });
+  }
+});
+
+test("spatial anchor summaries rank multi-unit approximate patches, retain nearest label anchor, and honor explicit larger limits", async () => {
+  const providerId = "spatial:survey";
+  const frameRef = resourceRef(providerId, "spatial-frame", "frame-1", "f1");
+  const voxel = createFakeVoxelProvider({ providerId, frameRef });
+  const scope = makeScope({ providerId, spaceId: voxel.spaceId, representation: "voxel-3d", frameRef });
+  const anchors: SpatialAnchorFact[] = [
+    { id: "near-single", category: "resource", label: "ore_node", coordinates: [8, 0, 0], observedAt: 1, approximateRadius: 6, observedCount: 1 },
+    ...Array.from({ length: 5 }, (_, index) => ({
+      id: `scatter-${index}`, category: "resource" as const, label: "ore_node",
+      coordinates: [20 + index * 10, 0, 0], observedAt: 1, approximateRadius: 6, observedCount: 1,
+    })),
+    ...Array.from({ length: 11 }, (_, index) => ({
+      id: `pair-${index}`, category: "resource" as const, label: "ore_node",
+      coordinates: [90 + index * 10, 0, 0], observedAt: 1, approximateRadius: 6, observedCount: 2,
+    })),
+    { id: "rich-vein", category: "resource", label: "ore_node", coordinates: [240, 0, 0], observedAt: 1, approximateRadius: 6, observedCount: 5 },
+  ];
+  const facts = createSpatialFactsBridge({
+    binding: makeBinding({ providerId }),
+    port: {
+      ...voxel,
+      async searchAnchors({ limit }) {
+        return { anchors: anchors.slice(0, limit), totalMatched: anchors.length, truncated: false, diagnostics: emptyDiagnostics() };
+      },
+    },
+  });
+  const spatial = createSpatialResourceProvider({
+    provider: createSpatialCognitionProvider({ facts }),
+    facts, scope, resourceScope: { type: "world", worldId: scope.worldId },
+    target: { kind: "metric-window", bounds: { kind: "bounds-3d", frameRef, min: [0, 0, 0], max: [0, 0, 0] } },
+    limits: SPATIAL_DEFAULT_LIMITS,
+  });
+  const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([spatial]) });
+
+  for (const [label, limit, expectedCount, leadingCoords] of [
+    ["default entry page limit keeps 12-anchor cap with richest + nearest + multi-unit veins", 4, 12, ["(240,0,0)", "(8,0,0)", "(90,0,0)", "(100,0,0)"]],
+    ["explicit larger provider limit expands displayed anchors", 15, 15, ["(240,0,0)", "(8,0,0)", "(90,0,0)", "(100,0,0)"]],
+  ] as const) {
+    const res = await spatial.query({ query: "ore_node", limit }, service.createCallContext());
+    const entries = (res.entries[0]?.content.split("\n") ?? []).filter(line => line.startsWith("- [resource] ore_node "));
+    assert.equal(entries.length, expectedCount, label);
+    assert.deepEqual(
+      entries.slice(0, leadingCoords.length).map(line => line.match(/~near(\([^)]+\))/)?.[1]),
+      leadingCoords,
+      label,
+    );
+    assert.ok(!entries.slice(0, 12).some(line => line.includes("(20,0,0)")), label);
   }
 });

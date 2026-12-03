@@ -678,6 +678,7 @@ function parseSpatialSliceQuery(query: string): ParsedSliceQuery {
 function parseSpatialAnchorQuery(query: string) {
   const preposition = /(?:(?<![\w-])(?:near|around|at)\s+)?/;
   const parenthesized = /\(\s*(-?\d+\s*,\s*-?\d+\s*,\s*-?\d+)\s*\)/;
+  const commaSeparated = /(?<![\w.,=:~+-]|,\s*)(-?\d+\s*,\s*-?\d+\s*,\s*-?\d+)(?![\w.,=:~+-]|\s*,)/;
   // Bare triples must be detached from axis slices, ranges, and numeric identifiers.
   const spaceSeparated = [
     /(?<![\w.=:~+-])/.source,
@@ -686,19 +687,50 @@ function parseSpatialAnchorQuery(query: string) {
     /(-?\d+\s+-?\d+\s+-?\d+)/.source,
     /(?![\w.=:~+-]|\s*(?:\.\.|~|-\s)\s*-?\d)/.source,
   ].join("");
-  const coordinatePattern = new RegExp(`${preposition.source}(?:${parenthesized.source}|${spaceSeparated})`, "gi");
+  const coordinatePattern = new RegExp(
+    `${preposition.source}(?:${parenthesized.source}|${commaSeparated.source}|${spaceSeparated})`,
+    "gi",
+  );
   let center: readonly number[] | undefined;
   const lexicalQuery = query.replace(
     coordinatePattern,
-    (match: string, parenthesizedTriple: string | undefined, spacedTriple: string | undefined) => {
-      const coordinates = (parenthesizedTriple ?? spacedTriple!).split(/[\s,]+/).map(Number);
+    (
+      match: string,
+      parenthesizedTriple: string | undefined,
+      commaTriple: string | undefined,
+      spacedTriple: string | undefined,
+    ) => {
+      const coordinates = (parenthesizedTriple ?? commaTriple ?? spacedTriple!).split(/[\s,]+/).map(Number);
       if (!coordinates.every(Number.isSafeInteger)) return match;
       center ??= coordinates;
       return " ";
     },
   );
-  if (center === undefined) return undefined;
-  return { center, query: lexicalQuery.replace(/\s+/g, " ").trim() || undefined };
+  if (center !== undefined) {
+    return { center, query: lexicalQuery.replace(/\s+/g, " ").trim() || undefined };
+  }
+  const axisBounds: Partial<Record<"x" | "y" | "z", readonly [number, number]>> = {};
+  const axisPattern =
+    /(?:(?<![\w-])(?:near|around|at|between)\s+)?\b([xyz])\s*[:=]?\s*(-?\d+)(?:\s*(?:\.\.|[-~])\s*(-?\d+))?(?![\w.,~+-]|\s*(?:\.\.|[-~]))/gi;
+  const boxQuery = query.replace(axisPattern, (match, rawAxis: string, rawStart: string, rawEnd: string | undefined) => {
+    const start = Number(rawStart);
+    const end = rawEnd === undefined ? start : Number(rawEnd);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return match;
+    const axis = rawAxis.toLowerCase() === "x" ? "x" : rawAxis.toLowerCase() === "y" ? "y" : "z";
+    axisBounds[axis] = [Math.min(start, end), Math.max(start, end)];
+    return " ";
+  });
+  if (axisBounds.x === undefined || axisBounds.y === undefined || axisBounds.z === undefined) {
+    return undefined;
+  }
+  return {
+    center: [
+      (axisBounds.x[0] + axisBounds.x[1]) / 2,
+      (axisBounds.y[0] + axisBounds.y[1]) / 2,
+      (axisBounds.z[0] + axisBounds.z[1]) / 2,
+    ],
+    query: boxQuery.replace(/\s+/g, " ").trim() || undefined,
+  };
 }
 
 function buildSupplementarySliceTargets(
@@ -1454,14 +1486,22 @@ function summarizeSpatialAnchors(
   }
   let displayed = clusters;
   if (clusters.length > maxEntries) {
-    const bySize = [...clusters].sort((a, b) => b.length - a.length);
+    const clusterUnits = (cluster: (typeof clusters)[number]) =>
+      Math.max(cluster.length, cluster[0].observedCount ?? 1);
+    const bySize = [...clusters].sort((a, b) => clusterUnits(b) - clusterUnits(a));
     const largestByLabel = new Map<string, (typeof clusters)[number]>();
     for (const cluster of bySize) {
       const { label } = cluster[0];
       if (!largestByLabel.has(label)) largestByLabel.set(label, cluster);
     }
+    const nearestByLabel = new Map<string, (typeof clusters)[number]>();
+    for (const cluster of clusters) {
+      const { label } = cluster[0];
+      if (!nearestByLabel.has(label)) nearestByLabel.set(label, cluster);
+    }
     const representatives = clusters.filter((cluster) => largestByLabel.get(cluster[0].label) === cluster);
-    displayed = [...new Set([...representatives, ...bySize])].slice(0, maxEntries);
+    const nearest = clusters.filter((cluster) => nearestByLabel.get(cluster[0].label) === cluster);
+    displayed = [...new Set([...representatives, ...nearest, ...bySize])].slice(0, maxEntries);
   }
   const seenNoteTails = new Set<string>();
   for (const cluster of displayed) {
@@ -1848,7 +1888,11 @@ export function createSpatialResourceProvider(
               factsTruncated = true;
             }
             matchedQueryAnchors = anchorQuery !== undefined && anchorResult.anchors.length > 0;
-            anchorSummary = summarizeSpatialAnchors(anchorResult, anchorCenter);
+            const maxAnchorEntries =
+              request.limit !== undefined && Number.isFinite(request.limit) && request.limit > 12
+                ? Math.min(VOXEL_ANCHOR_SAMPLE_LIMIT, Math.trunc(request.limit))
+                : 12;
+            anchorSummary = summarizeSpatialAnchors(anchorResult, anchorCenter, undefined, maxAnchorEntries);
             if (anchorSummary === undefined && anchorQuery !== undefined) {
               // No anchor matched the query tokens; surface a clearly labeled
               // unfiltered sample of remembered anchors so general queries
