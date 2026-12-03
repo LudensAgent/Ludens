@@ -3492,6 +3492,8 @@ export async function createSessionRuntime(
         }
         const cultivationReports = readNearbyCultivationReports();
         if (cultivationReports.length > 0) {
+          const hasInProgressPlot = cultivationReports.some(({ blueprintId }) =>
+            activeBlueprints.some((bp) => bp.blueprintId === blueprintId && bp.status === "in_progress"));
           const carriedCounts = readFreshCarriedCounts();
           const lines = cultivationReports.slice(0, 3).map((report) =>
             `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatBlueprintCultivationDetails(report, false, carriedCounts)}`);
@@ -3501,7 +3503,7 @@ export async function createSessionRuntime(
             kind: "observation",
             source: "spatial_blueprint_cultivation",
             summary: cultivationReports.some(({ substrateTotal }) => substrateTotal > 0)
-              ? `Observed completed blueprint plot state: ${lines.join(" | ")}${more}. ` +
+              ? `Observed ${hasInProgressPlot ? "" : "completed "}blueprint plot state: ${lines.join(" | ")}${more}. ` +
                 "Factual facility state only; replanting bare substrate cells, harvesting mature crops, restoring minor missing cells, setDetour, or context__agenda is optional."
               : `Observed completed blueprint maintenance state: ${lines.join(" | ")}${more}. ` +
                 "Factual facility state only; restoring minor missing or blocked cells, setDetour, or context__agenda is optional.",
@@ -3895,13 +3897,11 @@ export async function createSessionRuntime(
         }
         const cultivationReports = readNearbyCultivationReports();
         const pos = lastActorPosition;
-        const closeMaintenancePlot = pos === undefined ? undefined : cultivationReports.find((report) => {
-          if (report.bareCount === 0 && report.minorMissingCount === 0 && !report.minorObstructedCount) return false;
-          const { min, max } = report.bounds;
-          const dx = Math.max(min.x - pos.x, 0, pos.x - max.x);
-          const dz = Math.max(min.z - pos.z, 0, pos.z - max.z);
-          return Math.hypot(dx, dz) <= 12;
-        });
+        const isClose = ({ bounds: { min, max } }: BlueprintCultivationReport) => pos !== undefined && Math.hypot(
+          Math.max(min.x - pos.x, 0, pos.x - max.x), Math.max(min.z - pos.z, 0, pos.z - max.z),
+        ) <= 12;
+        const closeMaintenancePlot = cultivationReports.find((report) => report.substrateTotal > 0 && report.bareCount > 0 && isClose(report)) ??
+          cultivationReports.find((report) => (report.bareCount > 0 || report.minorMissingCount > 0 || Boolean(report.minorObstructedCount)) && isClose(report));
         const plot = closeMaintenancePlot ?? cultivationReports[0];
         const carriedCounts = baseFacts?.assetCounts ?? baseFacts?.reportedAssetCounts ?? baseFacts?.partialAssetCounts ??
           readFreshCarriedCounts();

@@ -64,7 +64,8 @@ function environment(): L3SpatialEnvironmentIdentity {
 async function withCognition(
   run: (
     layer: CognitionLayer,
-    stores: Awaited<ReturnType<typeof createDeploymentStores>>
+    stores: Awaited<ReturnType<typeof createDeploymentStores>>,
+    openLayer: () => Promise<CognitionLayer>,
   ) => Promise<void>,
   options: Pick<CognitionOptions,
     "blueprintDesigner" | "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "readObservedExpenditureBaseline" |
@@ -97,7 +98,7 @@ async function withCognition(
       const blueprintStore = createDirectorySpatialBlueprintStore(join(dataDir, "profiles", "profile-1", "cognitive", "shared", "blueprints"));
       for (const record of initialBlueprints) await blueprintStore.save(record);
     }
-    const layer = await createCognitionLayer({
+    const openLayer = () => createCognitionLayer({
       dataDir,
       profileId: "profile-1",
       partition: "shared",
@@ -131,7 +132,7 @@ async function withCognition(
       clock: () => 1_000,
       ...cognitionOptions,
     });
-    await run(layer, stores);
+    await run(await openLayer(), stores, openLayer);
   } finally {
     await stores.close();
     await rm(dataDir, {
@@ -150,6 +151,15 @@ const TOOL_CONTEXT: ToolCallContext = {
   toolCallId: "call-1",
   signal: new AbortController().signal,
 };
+
+const plotDesigner = {
+  modelName: "architect",
+  model: { id: "unused-architect", async generate() { throw new Error("Unexpected design request"); } },
+  domainSpec: {
+    domainId: "test.geometry", representation: "voxel-3d", designPrompt: "Beds and trays support crops.",
+    cultivationRules: { substrateLabels: ["bed", "tray"], crops: [{ crop: "grain", property: "stage", matureValue: 3, plantWith: "kernel" }] },
+  },
+} satisfies NonNullable<CognitionOptions["blueprintDesigner"]>;
 
 async function analyzeEconomics(layer: CognitionLayer, operation: CognitiveAnalysisResult["operation"], inputs: Record<string, unknown> = {}) {
   const tool = layer.tools.find((entry) => entry.name === "cognitive__analyze")!;
@@ -2748,6 +2758,7 @@ describe("createCognitionLayer", () => {
     let harvested = true;
     let hasObservations = true;
     let missing = 1;
+    let regionReads = 0;
     await withCognition(async (layer) => {
       const patrol = () => layer.patrolCompletedBlueprints({ force: true });
       const readPlot = layer.readBlueprintCultivationReports;
@@ -2825,9 +2836,13 @@ describe("createCognitionLayer", () => {
       await patrol();
       assert.equal(readPlot().length, 1);
       missing = 12;
+      const beforeReopening = regionReads;
       assert.partialDeepStrictEqual(await patrol(), [{ blueprintId: "plot", breachedSolidCount: 12 }]);
+      assert.equal(regionReads - beforeReopening, 1, "a plot that reopens is read once on that tick");
       assert.deepEqual(readPlot(), [], "reopening clears the report");
       assert.partialDeepStrictEqual(layer.readActiveBlueprints(), [{ blueprintId: "plot", status: "in_progress" }]);
+      await patrol();
+      assert.partialDeepStrictEqual(readPlot(), [{ blueprintId: "plot", bareCount: 2, matureCount: 1, minorMissingCount: 0 }]);
       missing = 0;
       await callPlan("complete");
       await patrol();
@@ -2848,6 +2863,7 @@ describe("createCognitionLayer", () => {
         },
       },
       async observeSpatialRegion({ max }) {
+        regionReads++;
         assert.ok(max.y >= 1, "patrol reads the cell above the highest substrate");
         if (!hasObservations) return [];
         return cells.flatMap(({ x, y, z, expect }, i) => {
@@ -2864,6 +2880,230 @@ describe("createCognitionLayer", () => {
         });
       },
     });
+  });
+
+  it("retains established in-progress cultivation until observations or blueprint status change", async (t) => {
+    for (const [label, total, established, operation] of [
+      ["four of eight, then paused", 8, 4, "pause"],
+      ["four of nine falls below half, then abandoned", 9, 5, "abandon"],
+      ["three of six falls below four, then deleted", 6, 4, "delete"],
+      ["four of four, then completed by reconciliation", 4, 4, "reconcile"],
+    ] as const) await t.test(label, async () => {
+      const beds = Array.from({ length: total }, (_, x) => ({ x, y: 0, z: 0, expect: x % 2 === 0 ? "bed" : "tray" }));
+      const cells = [...beds, { x: 12, y: 0, z: 0, expect: "post" }, { x: 13, y: 0, z: 0, expect: "empty" }];
+      const plot = { blueprintId: "plot", title: "Plot", status: "in_progress", spaceId: "space-a", revision: 1,
+        updatedAt: 5, cells, ...buildBlueprintMetadata(cells) } as const;
+      const annex = [{ x: 50, y: 0, z: 0, expect: "panel" }];
+      let observedBeds: number = established;
+      let cropState: "mixed" | "growing" | "mature" = "mixed";
+      let intact = false;
+      await withCognition(async (layer) => {
+        const patrol = () => layer.patrolCompletedBlueprints({ force: true });
+        const read = layer.readBlueprintCultivationReports;
+        const plan = layer.tools.find(({ name }) => name === "blueprint__plan")!;
+        const call = async (operation: string, blueprintId: string) => {
+          const result = await plan.handler({ operation, blueprintId }, TOOL_CONTEXT);
+          assert.equal(result.status, "completed", result.content);
+        };
+        assert.deepEqual(await patrol(), []);
+        const first = read();
+        assert.equal(first.length, 1);
+        assert.partialDeepStrictEqual(first[0], { blueprintId: "plot", substrateTotal: total, observedSubstrateCount: established,
+          bareCount: 1, bareSampleCoords: [{ x: 0, y: 0, z: 0 }], matureCount: 1, plantableItems: ["kernel"],
+          minorMissingCount: 0, minorMissingCells: [] });
+        assert.ok(!Object.hasOwn(first[0]!, "minorObstructedCount") && !Object.hasOwn(first[0]!, "minorObstructedCells"));
+        await call("pause", "annex");
+        assert.deepEqual(read(), first, "an unrelated blueprint update preserves the observation");
+        await call("next_batch", "plot");
+        assert.partialDeepStrictEqual(layer.readActiveBlueprints().find(({ blueprintId }) => blueprintId === "plot"),
+          { status: "in_progress", revision: 1, progress: { revision: 1 } });
+        assert.deepEqual(read(), first, "a progress checkpoint at the same revision preserves the observation");
+
+        for (const [reason, count, state] of [
+          ["insufficient observed substrate", established - 1, "mixed"],
+          ["growing crops alone", established, "growing"],
+          ["no live observations", 0, "mixed"],
+        ] as const) {
+          observedBeds = count;
+          cropState = state;
+          await patrol();
+          assert.deepEqual(read(), [], reason);
+          observedBeds = established;
+          cropState = "mature";
+          await patrol();
+          assert.partialDeepStrictEqual(read(), [{ bareCount: 0, matureCount: established, plantableItems: [] }], reason);
+        }
+        intact = true;
+        await call(operation, "plot");
+        assert.deepEqual(read(), [], operation);
+        if (operation === "reconcile") assert.partialDeepStrictEqual(layer.readActiveBlueprints().find(({ blueprintId }) =>
+          blueprintId === "plot"), { status: "completed", revision: 1 });
+      }, {
+        useSpatialMemory: false, resolveSpaceId: () => "space-a", blueprintDesigner: plotDesigner,
+        initialBlueprints: [plot, { ...plot, blueprintId: "annex", title: "Annex", cells: annex, ...buildBlueprintMetadata(annex) }],
+        async observeSpatialRegion() {
+          if (observedBeds === 0) return [];
+          const observed = (x: number, y: number, actual: string) => ({ x, y, z: 0, status: "observed", actual, empty: actual === "empty" });
+          return [
+            ...beds.slice(0, observedBeds).flatMap(({ x, expect }) => [
+              observed(x, 0, expect),
+              { ...observed(x, 1, cropState === "mixed" && x === 0 ? "empty" : "grain"),
+                properties: { stage: cropState === "mature" || (cropState === "mixed" && x === 1) ? 3 : 1 } },
+            ]),
+            observed(12, 0, intact ? "post" : "empty"), observed(13, 0, intact ? "empty" : "panel"),
+          ];
+        },
+      });
+    });
+  });
+
+  it("discards an in-progress patrol read when the plot retires or the patrol is cancelled", async () => {
+    const plots = ["first", "second", "third"].map((blueprintId, index) => {
+      const cells = Array.from({ length: 4 }, (_, z) => ({ x: index * 10, y: 0, z, expect: "bed" }));
+      return { blueprintId, title: blueprintId, status: "in_progress" as const, revision: 1, updatedAt: 1,
+        cells, ...buildBlueprintMetadata(cells) };
+    });
+    const events = new EventEmitter();
+    const reads: string[] = [];
+    const controller = new AbortController();
+    await withCognition(async (layer) => {
+      const entered = once(events, "entered", { signal: AbortSignal.timeout(2_000) });
+      const patrol = layer.patrolCompletedBlueprints({ force: true });
+      await entered;
+      const plan = layer.tools.find(({ name }) => name === "blueprint__plan")!;
+      try {
+        for (const blueprintId of ["first", "second"]) {
+          const result = await plan.handler({ operation: "delete", blueprintId }, TOOL_CONTEXT);
+          assert.equal(result.status, "completed", result.content);
+        }
+      } finally {
+        events.emit("release");
+        await patrol;
+      }
+      assert.deepEqual(reads, ["first", "third"], "retiring a later candidate skips its read");
+      const before = layer.readBlueprintCultivationReports();
+      assert.deepEqual(before.map(({ blueprintId }) => blueprintId), ["third"], "a pending read cannot revive a retired plot");
+      await layer.patrolCompletedBlueprints({ force: true, signal: controller.signal });
+      assert.deepEqual(reads, ["first", "third", "third"]);
+      assert.deepEqual(layer.readBlueprintCultivationReports(), before, "cancellation preserves the last completed observation");
+    }, {
+      initialBlueprints: plots, useSpatialMemory: false, blueprintDesigner: plotDesigner,
+      async observeSpatialRegion({ min, max }, signal) {
+        const plot = plots.find(({ bounds }) => bounds.min.x >= min.x && bounds.min.x <= max.x)!;
+        reads.push(plot.blueprintId);
+        if (plot.blueprintId === "first") {
+          const release = once(events, "release", { signal: AbortSignal.timeout(2_000) });
+          events.emit("entered");
+          await release;
+        }
+        if (signal === controller.signal) {
+          controller.abort();
+          return [];
+        }
+        return plot.cells.flatMap(({ x, y, z }) => [
+          { x, y, z, status: "observed", actual: "bed", empty: false },
+          { x, y: 1, z, status: "observed", actual: "empty", empty: true },
+        ]);
+      },
+    });
+  });
+
+  it("rehydrates integrity alerts from fresh observations after reopening and restarting", async (t) => {
+    const cells = [{ x: 0, y: 0, z: 0, expect: "post" }, { x: 0, y: 1, z: 0, expect: "empty" },
+      { x: 1, y: 0, z: 0, expect: "empty" }, { x: 2, y: 0, z: 0, expect: "empty" }, { x: 3, y: 0, z: 0, expect: "panel" }];
+    const progress = { blueprintId: "frame", revision: 1, status: "completed", updatedAt: 10, totalCells: 5, matchedCells: 4,
+      missingCells: 0, misplacedCells: 0, unobservedCells: 1, completionBaseline: { completedAt: 10,
+        intactSolidKeys: ["0,0,0"], matchedSolidCount: 1, toleratedWrongMaterialCount: 0, toleratedOccupiedEmptyCount: 0 } } as const;
+    const frame = { blueprintId: "frame", title: "Frame", revision: 1, status: "completed", spaceId: "space-a",
+      updatedAt: 10, cells, ...buildBlueprintMetadata(cells), progress } as const;
+    const manual = { ...frame, blueprintId: "manual", status: "in_progress",
+      progress: { ...progress, blueprintId: "manual", status: "in_progress", updatedAt: 20 },
+    } as const;
+    const missingPost = { baselineSolidCount: 1, breachedSolidCount: 1, integrityRatio: 0, missingByMaterial: { post: 1 },
+      sampleCoords: [{ x: 0, y: 0, z: 0 }] };
+    for (const [label, tolerated, reason, damaged, expected] of [
+      ["missing support", false, "Observed structural damage:", ["empty", "empty", "empty", "empty"], missingPost],
+      ["a previously tolerated clearance stays excluded", true, "Observed structural damage:", ["empty", "empty", "panel", "empty"], missingPost],
+      ["blocked headroom", false, "Observed clearance obstruction:", ["post", "panel", "empty", "empty"], {
+        baselineSolidCount: 1, breachedSolidCount: 0, integrityRatio: 1, missingByMaterial: {},
+        obstructedEmptyCount: 1, obstructedByMaterial: { panel: 1 }, sampleCoords: [{ x: 0, y: 1, z: 0 }],
+      }],
+      ["blocked ground-level clearance", false, "Observed clearance obstruction:", ["post", "empty", "panel", "panel"], {
+        baselineSolidCount: 1, breachedSolidCount: 0, integrityRatio: 1, missingByMaterial: {},
+        obstructedEmptyCount: 2, obstructedByMaterial: { panel: 2 }, sampleCoords: [{ x: 1, y: 0, z: 0 }, { x: 2, y: 0, z: 0 }],
+      }],
+    ] as const) await t.test(label, async () => {
+      let now = 30;
+      let live: readonly string[] = damaged;
+      let reads = 0;
+      await withCognition(async (layer, stores, openLayer) => {
+        const alert = { blueprintId: "frame", title: "Frame", bounds: frame.bounds, detectedAt: 30, ...expected };
+        assert.deepEqual(await layer.patrolCompletedBlueprints({ force: true }), [alert]);
+        assert.equal(reads, 1, "the reopening tick reads the completed frame exactly once");
+        const directory = join(stores.dataDir, "profiles", "profile-1", "cognitive", "shared", "blueprints");
+        const disk = createDirectorySpatialBlueprintStore(directory);
+        const reopened = await disk.get("frame");
+        assert.ok(reopened?.status === "in_progress" && reopened.statusReason?.startsWith(reason));
+        if (reason === "Observed clearance obstruction:") {
+          // Earlier records may carry the reopening reason only on their progress checkpoint.
+          const { statusReason: _reason, ...legacy } = reopened;
+          await disk.save({ ...legacy, updatedAt: 50 });
+        }
+        const before = await disk.list();
+        now = 100;
+        const restarted = await openLayer();
+        const patrol = () => restarted.patrolCompletedBlueprints({ force: true });
+        assert.deepEqual(restarted.readBlueprintIntegrityAlerts(), []);
+        assert.deepEqual(await patrol(), [alert], "only the structurally reopened blueprint restores its alert");
+        assert.equal(reads, 2, "an ordinary in-progress blueprint with an old completion baseline needs no read");
+        live = [];
+        assert.deepEqual(await patrol(), [alert], "missing observations do not establish repair");
+        live = cells.map(({ x, expect }) => tolerated && x === 1 ? "panel" : expect);
+        assert.deepEqual(await patrol(), [], "directly observed repair clears the alert");
+        assert.deepEqual(restarted.readActiveBlueprints(), before);
+        assert.deepEqual(await createDirectorySpatialBlueprintStore(directory).list(), before, "read-only patrols preserve disk state");
+      }, {
+        initialBlueprints: [tolerated ? { ...frame, progress: { ...progress, matchedCells: 3, misplacedCells: 1,
+          observedCellStatuses: { "1,0,0": "misplaced" },
+          completionBaseline: { ...progress.completionBaseline, toleratedOccupiedEmptyCount: 1 } } } : frame, manual],
+        useSpatialMemory: false, clock: () => now, resolveSpaceId: () => "space-a",
+        async observeSpatialRegion() {
+          reads++;
+          return live.map((actual, index) => ({ ...cells[index]!, status: "observed", actual, empty: actual === "empty" }));
+        },
+      });
+    });
+  });
+
+  it("ranks nearby active cultivation before building maintenance and breaks ties by distance", async () => {
+    const sites = [["annex", 0, "maintenance"], ["east", 10, "mature"], ["nursery", 2, "growing"], ["west", -4, "bare"]] as const;
+    const initialBlueprints = sites.map(([blueprintId, x, state]) => {
+      const cells = Array.from({ length: 5 }, (_, z) => ({ x, y: 0, z, expect: state === "maintenance" || z === 4 ? "post" : "bed" }));
+      return { blueprintId, title: blueprintId, status: "completed" as const, revision: 1, updatedAt: 1,
+        cells, ...buildBlueprintMetadata(cells) };
+    });
+    const observations = sites.flatMap(([, x, state]) => Array.from({ length: 5 }, (_, z) => {
+      const bare = state === "bare";
+      const missing = z === 4 && (state === "maintenance" || state === "growing");
+      const actual = missing ? "empty" : z === 4 || state === "maintenance" ? "post" : "bed";
+      return [{ x, y: 0, z, status: "observed", actual, empty: missing },
+        { x, y: 1, z, status: "observed", actual: bare ? "empty" : "grain", empty: bare, properties: { stage: state === "mature" ? 3 : 1 } }];
+    }).flat());
+    await withCognition(async (layer) => {
+      await layer.patrolCompletedBlueprints({ force: true });
+      for (const [label, x, ids] of [
+        ["insertion order", undefined, ["annex", "east", "nursery", "west"]],
+        ["nearest bare plot first", 0, ["west", "east", "annex", "nursery"]],
+        ["nearest mature plot first", 9, ["east", "west", "nursery", "annex"]],
+        ["equidistant plots retain insertion order", 3, ["east", "west", "nursery", "annex"]],
+        ["horizontal boundary", 34, ["east"]],
+        ["beyond horizontal boundary", 34.1, []],
+        ["insertion order after projected reads", undefined, ["annex", "east", "nursery", "west"]],
+      ] as const) {
+        const reports = layer.readBlueprintCultivationReports(x === undefined ? undefined : { actorPosition: { x, y: 0, z: 0 } });
+        assert.deepEqual(reports.map(({ blueprintId }) => blueprintId), ids, label);
+      }
+    }, { initialBlueprints, blueprintDesigner: plotDesigner, useSpatialMemory: false, observeSpatialRegion: async () => observations });
   });
 
   it("backfills a legacy facility after booting in another dimension", async (t) => {

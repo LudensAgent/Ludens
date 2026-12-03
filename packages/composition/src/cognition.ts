@@ -1054,11 +1054,28 @@ export async function createCognitionLayer(
     readonly revision: number;
   }>();
   const readBlueprintIntegrityAlerts = () => [...integrityAlerts.values()].map(({ alert }) => alert);
+  const setIntegrityAlert = (
+    { blueprintId, title, bounds, revision }: SpatialBlueprintRecord,
+    { baselineSolidCount, breachedSolidCount, integrityRatio, breachedCells, missingByMaterial,
+      obstructedEmptyCells = [], obstructedEmptyCount, obstructedByMaterial }: ReturnType<typeof auditBlueprintIntegrity>,
+    detectedAt: number,
+  ) => {
+    integrityAlerts.set(blueprintId, {
+      revision, breachedCells, obstructedEmptyCells,
+      alert: {
+        blueprintId, title, bounds, baselineSolidCount, breachedSolidCount, integrityRatio, missingByMaterial,
+        ...(obstructedEmptyCount ? { obstructedEmptyCount, obstructedByMaterial } : {}),
+        sampleCoords: [...breachedCells, ...obstructedEmptyCells].slice(0, 6).map(({ x, y, z }) => ({ x, y, z })),
+        detectedAt,
+      },
+    });
+  };
   const apronReports = new Map<string, { readonly report: FacilityApronReport; readonly revision?: number }>();
   const cultivationReports = new Map<string, {
     readonly report: Omit<BlueprintCultivationReport, "bareSampleCoords" | "reachableBareCount">;
     readonly bareCoords: readonly SpatialCellCoord[];
     readonly revision: number;
+    readonly status: "completed" | "in_progress";
   }>();
   const updateApronReport = (
     site: Pick<FacilityApronReport, "blueprintId" | "title" | "bounds" | "spaceId">,
@@ -1111,21 +1128,24 @@ export async function createCognitionLayer(
   const readBlueprintCultivationReports: CognitionLayer["readBlueprintCultivationReports"] = (filter) => {
     const liveSpaceId = normalizeBlueprintSpaceId(filter?.spaceId);
     const pos = filter?.actorPosition;
-    return [...cultivationReports.values()].flatMap(({ report, bareCoords }) => {
-      if (liveSpaceId !== undefined && report.spaceId !== liveSpaceId) return [];
-      if (pos === undefined) return [{ ...report, bareSampleCoords: bareCoords.slice(0, 8), reachableBareCount: 0 }];
+    const entries = [...cultivationReports.values()].filter(({ report }) => liveSpaceId === undefined || report.spaceId === liveSpaceId);
+    if (pos === undefined) return entries.map(({ report, bareCoords }) =>
+      ({ ...report, bareSampleCoords: bareCoords.slice(0, 8), reachableBareCount: 0 }));
+    return entries.flatMap(({ report, bareCoords }) => {
       const { min, max } = report.bounds;
       const dx = Math.max(min.x - pos.x, 0, pos.x - max.x);
       const dy = Math.max(min.y - pos.y, 0, pos.y - max.y);
       const dz = Math.max(min.z - pos.z, 0, pos.z - max.z);
-      if (Math.hypot(dx, dz) > 24 || dy > 10) return [];
+      const proximity = Math.hypot(dx, dz);
+      if (proximity > 24 || dy > 10) return [];
       const distance = ({ x, y, z }: SpatialCellCoord) => Math.hypot(x - pos.x, y - pos.y, z - pos.z);
       const bareSampleCoords = [...bareCoords].sort((a, b) => distance(a) - distance(b)).slice(0, 8);
       const reachableBareCount = bareCoords.filter(({ x, y, z }) =>
         Math.hypot(x + 0.5 - pos.x, y + 1 - (pos.y + 1.62), z + 0.5 - pos.z) <= 4.5
       ).length;
-      return [{ ...report, bareSampleCoords, reachableBareCount }];
-    });
+      const priority = report.substrateTotal > 0 && (report.bareCount > 0 || report.matureCount > 0) ? 0 : 1;
+      return [{ priority, proximity, report: { ...report, bareSampleCoords, reachableBareCount } }];
+    }).sort((a, b) => a.priority - b.priority || a.proximity - b.proximity).map(({ report }) => report);
   };
   const readObservedRegion =
     spatialBlueprintReader === undefined && options.host.observeSpatialRegion === undefined
@@ -1222,6 +1242,13 @@ export async function createCognitionLayer(
     .catch(() => undefined);
   const domainSpec = options.blueprintDesigner?.domainSpec;
   const cultivationRules = compileBlueprintCultivationRules(domainSpec?.cultivationRules);
+  const isStructurallyReopened = (record: SpatialBlueprintRecord) => {
+    const reason = record.statusReason ?? record.progress?.statusReason;
+    return record.status === "in_progress" &&
+      (reason?.startsWith("Observed structural damage:") === true || reason?.startsWith("Observed clearance obstruction:") === true);
+  };
+  const hasCultivationSubstrate = (record: SpatialBlueprintRecord) => cultivationRules !== undefined &&
+    [...cultivationRules.substrateLabels].reduce((sum, label) => sum + (record.countsByExpect[label] ?? 0), 0) >= 4;
   const integrityInPlaceTransformations = compileBlueprintInPlaceTransformations(domainSpec?.inPlaceTransformations);
   const equivalentRules = compileBlueprintEquivalentMaterialRules(
     domainSpec?.equivalentMaterialGroups, integrityInPlaceTransformations,
@@ -1249,7 +1276,7 @@ export async function createCognitionLayer(
     }
     for (const [blueprintId, entry] of cultivationReports) {
       const record = records.find((candidate) => candidate.blueprintId === blueprintId);
-      if (record?.status !== "completed" || record.revision !== entry.revision) cultivationReports.delete(blueprintId);
+      if (record === undefined || record.status !== entry.status || record.revision !== entry.revision) cultivationReports.delete(blueprintId);
     }
     for (const [blueprintId, entry] of integrityAlerts) {
       const record = records.find((candidate) => candidate.blueprintId === blueprintId);
@@ -1325,8 +1352,11 @@ export async function createCognitionLayer(
           if (report.spaceId !== liveSpaceId) cultivationReports.delete(blueprintId);
         }
       }
-      const candidates = activeBlueprints.filter((record) => record.status === "completed" &&
-        (liveSpaceId === undefined || record.spaceId === undefined || record.spaceId === liveSpaceId));
+      const localBlueprints = activeBlueprints.filter((record) =>
+        liveSpaceId === undefined || record.spaceId === undefined || record.spaceId === liveSpaceId);
+      const candidates = localBlueprints.filter((record) => record.status === "completed");
+      const inProgressCandidates = localBlueprints.filter((record) =>
+        record.status === "in_progress" && (isStructurallyReopened(record) || hasCultivationSubstrate(record)));
       for (let record of candidates) {
         if (signal?.aborted) break;
         const { min, max } = record.bounds;
@@ -1371,7 +1401,7 @@ export async function createCognitionLayer(
               ...integrityOptions, cultivationRules, audit,
             });
             if (summary.bareCount > 0 || summary.matureCount > 0 || summary.minorMissingCount > 0 || (summary.minorObstructedCount ?? 0) > 0) {
-              cultivationReports.set(blueprintId, { revision, bareCoords, report: { ...site, ...summary, detectedAt: clock() } });
+              cultivationReports.set(blueprintId, { revision, status: "completed", bareCoords, report: { ...site, ...summary, detectedAt: clock() } });
             } else {
               cultivationReports.delete(blueprintId);
             }
@@ -1402,17 +1432,50 @@ export async function createCognitionLayer(
         onBlueprintChanged(records);
         if (!records.some((entry) => entry.blueprintId === record.blueprintId &&
           entry.status === "in_progress" && entry.progress?.updatedAt === progress.updatedAt)) continue;
-        const { baselineSolidCount, breachedSolidCount, integrityRatio, breachedCells, missingByMaterial,
-          obstructedEmptyCells = [], obstructedEmptyCount, obstructedByMaterial } = audit;
-        integrityAlerts.set(blueprintId, {
-          revision, breachedCells, obstructedEmptyCells,
-          alert: {
-            blueprintId, title, bounds, baselineSolidCount, breachedSolidCount, integrityRatio, missingByMaterial,
-            ...(obstructedEmptyCount ? { obstructedEmptyCount, obstructedByMaterial } : {}),
-            sampleCoords: [...breachedCells, ...obstructedEmptyCells].slice(0, 6).map(({ x, y, z }) => ({ x, y, z })),
-            detectedAt: progress.updatedAt,
-          },
-        });
+        setIntegrityAlert(record, audit, progress.updatedAt);
+      }
+      for (const record of inProgressCandidates) {
+        if (signal?.aborted) break;
+        const { blueprintId, title, bounds, revision } = record;
+        const isCurrent = () => activeBlueprints.some((current) =>
+          current.blueprintId === blueprintId && current.status === "in_progress" && current.revision === revision);
+        if (!isCurrent()) continue;
+        const observations = await readObservedRegion(bounds, signal, true, liveSpaceId).catch(() => []);
+        if (signal?.aborted) break;
+        if (!isCurrent()) continue;
+        if (observations.length === 0) {
+          cultivationReports.delete(blueprintId);
+          continue;
+        }
+        let audit: ReturnType<typeof auditBlueprintIntegrity> | undefined;
+        if (isStructurallyReopened(record)) {
+          let auditRecord = record;
+          if (record.progress?.completionBaseline?.toleratedOccupiedEmptyCount === 0) {
+            // A reopening checkpoint marks newly blocked cells as misplaced even when completion tolerated none.
+            const { observedCellStatuses: _statuses, ...progress } = record.progress;
+            auditRecord = { ...record, progress };
+          }
+          audit = auditBlueprintIntegrity(auditRecord, observations, integrityOptions);
+          if (audit.breachedSolidCount > 0 || (audit.obstructedEmptyCount ?? 0) > 0) {
+            const detectedAt = integrityAlerts.get(blueprintId)?.alert.detectedAt ?? record.progress?.updatedAt ?? record.updatedAt;
+            setIntegrityAlert(record, audit, detectedAt);
+          } else {
+            integrityAlerts.delete(blueprintId);
+          }
+        }
+        if (!hasCultivationSubstrate(record)) continue;
+        const { bareCoords, minorObstructedCount: _mo, minorObstructedCells: _moc, ...summary } =
+          summarizeBlueprintCultivation(record, observations, { ...integrityOptions, cultivationRules, ...(audit === undefined ? {} : { audit }) });
+        if (summary.substrateTotal >= 4 && summary.observedSubstrateCount >= 4 &&
+          summary.observedSubstrateCount * 2 >= summary.substrateTotal && (summary.bareCount > 0 || summary.matureCount > 0)) {
+          const spaceId = record.spaceId ?? liveSpaceId;
+          cultivationReports.set(blueprintId, { revision, status: "in_progress", bareCoords, report: {
+            blueprintId, title, bounds, ...(spaceId === undefined ? {} : { spaceId }), ...summary,
+            minorMissingCount: 0, minorMissingCells: [], detectedAt: clock(),
+          } });
+        } else {
+          cultivationReports.delete(blueprintId);
+        }
       }
       if (patrolOptions?.anchors !== undefined && !signal?.aborted) {
         const anchors = patrolOptions.anchors.flatMap(({ anchorId, label, coord, spaceId: rawSpaceId }) => {
