@@ -47,10 +47,13 @@ import {
   type CognitiveAssetStore,
   type CognitiveModule,
   type EconomicCognitionState,
+  type EconomicResourceCost,
+  type EconomicTimeCost,
   type EnvironmentCognitionState,
   type FacilityComponent,
   type ImprovementCandidate,
   type MaintenanceCandidate,
+  type ObservedExpenditureBaseline,
   type ResourceAssetSnapshot,
   type ResourceAmountSource,
 } from "@ludens/cognitive-resources/cognition";
@@ -120,6 +123,7 @@ import {
   type BlueprintDesignDomainSpec,
   type BlueprintDesignJobRecord,
   type BlueprintDesignJobStore,
+  type CognitiveEconomicCandidateInput,
   type FacilityApronMaterialCell,
   type FacilityApronPitPatch,
   type L3SpatialEnvironmentIdentity,
@@ -222,6 +226,8 @@ export interface CognitionOptions {
   readonly cognitiveStates?: ReadonlyMap<string, unknown>;
   /** Current Agent-declared requirements, read for economics when no stock targets override them. */
   readonly readActiveWorkspaceNeeds?: () => Promise<readonly WorkingContextNeed[] | undefined>;
+  /** Read current project ledger facts for each economics request, overriding any supplied state's baseline. */
+  readonly readObservedExpenditureBaseline?: () => ObservedExpenditureBaseline | undefined;
   /**
    * Start of the Session's most recent offline interval, resolved per read.
    * World facts verified before it are projected as stale.
@@ -880,13 +886,15 @@ export async function createCognitionLayer(
       }
       if (moduleIds.includes("economics")) {
         const base = selected.get("economics") as EconomicCognitionState | undefined;
+        const observedExpenditureBaseline = options.readObservedExpenditureBaseline?.();
         const needs = request.stockTargets === undefined && base?.project === undefined
           ? await options.readActiveWorkspaceNeeds?.()
           : undefined;
-        if (base !== undefined || request.stockTargets !== undefined || request.candidates !== undefined || needs?.length) {
+        if (base !== undefined || observedExpenditureBaseline !== undefined ||
+          request.stockTargets !== undefined || request.candidates !== undefined || needs?.length) {
           const resolved = economicStateForRequest(
-            base ?? { snapshots: [] }, request, needs, worldProvider?.identity.providerId, options.scope, clock(),
-            holdingRefs.length > 0,
+            { snapshots: [], ...base, ...(options.readObservedExpenditureBaseline && { observedExpenditureBaseline }) },
+            request, needs, worldProvider?.identity.providerId, options.scope, clock(), holdingRefs.length > 0,
           );
           const { state, requestedEvidence, referencesTruncated } = resolved;
           candidateDetailsTruncated = resolved.candidateDetailsTruncated;
@@ -1718,10 +1726,17 @@ function boundCandidateComparison(originalCandidates: NonNullable<EconomicCognit
   for (const [items, chars] of [[4, 72], [2, 36], [1, 18], [0, 12]] as const) {
     const shorten = (text: string) => Array.from(text.trim()).slice(0, chars).join("");
     const list = (entries: readonly string[]) => entries.slice(0, items).map(shorten);
+    const compactCost = (cost: EconomicResourceCost) =>
+      cost.note === undefined ? cost : { ...cost, note: shorten(cost.note) };
+    const compactTime = (time: EconomicTimeCost) =>
+      time.reason === undefined ? time : { ...time, reason: shorten(time.reason) };
     const candidates = originalCandidates.map((entry) => ({
       ...entry, label: shorten(entry.label),
       ...(entry.durability !== undefined && { durability: shorten(entry.durability) }),
-      resources: entry.resources.map((cost) => cost.note === undefined ? cost : { ...cost, note: shorten(cost.note) }),
+      resources: entry.resources.map(compactCost),
+      ...(entry.perAttemptResources !== undefined && { perAttemptResources: entry.perAttemptResources.map(compactCost) }),
+      ...(entry.time && { time: compactTime(entry.time) }),
+      ...(entry.perAttemptTime && { perAttemptTime: compactTime(entry.perAttemptTime) }),
       risks: list(entry.risks), benefits: list(entry.benefits),
       assumptions: list(entry.assumptions), unknowns: list(entry.unknowns),
     }));
@@ -1819,6 +1834,11 @@ function economicStateForRequest(
   const resource = (resourceId: string) => resolveSnapshotResource(base.snapshots, resourceId, worldProviderId);
   const quantity = (value: number, unit: string, source: ResourceAmountSource) =>
     ({ status: "known", value, unit, source, evidence: [] } as const);
+  const resolveCost = (cost: NonNullable<CognitiveEconomicCandidateInput["resources"]>[number]) => ({
+    resource: resource(cost.resourceId),
+    ...(cost.amount === undefined ? {} : { amount: quantity(cost.amount, cost.unit ?? "count", "estimated") }),
+    ...(cost.note === undefined ? {} : { note: cost.note }),
+  });
   const usedIds = new Set(stockTargets?.flatMap((target) => target.id !== undefined ? [target.id]
     : Buffer.byteLength(target.resourceId, "utf8") <= 32 ? [target.resourceId] : []));
   let seq = 1;
@@ -1861,13 +1881,12 @@ function economicStateForRequest(
       }),
     }),
     ...(candidates === undefined ? {} : {
-      candidates: candidates.map(({ resources = [], space, risks = [], benefits = [], assumptions = [], unknowns = [], ...candidate }) => ({
+      candidates: candidates.map(({
+        resources = [], perAttemptResources, space, risks = [], benefits = [], assumptions = [], unknowns = [], ...candidate
+      }) => ({
         ...candidate, risks, benefits, assumptions, unknowns, evidence: [],
-        resources: resources.map((cost) => ({
-          resource: resource(cost.resourceId),
-          ...(cost.amount === undefined ? {} : { amount: quantity(cost.amount, cost.unit ?? "count", "estimated") }),
-          ...(cost.note === undefined ? {} : { note: cost.note }),
-        })),
+        resources: resources.map(resolveCost),
+        ...(perAttemptResources !== undefined && { perAttemptResources: perAttemptResources.map(resolveCost) }),
         ...(space === undefined ? {} : { space: quantity(space.value, space.unit, "estimated") }),
       })),
     }),
@@ -1876,7 +1895,7 @@ function economicStateForRequest(
     ...(state.stockPolicy === undefined ? [] : currentStockPolicyRevision(state.stockPolicy).targets),
     ...(state.project?.resourceRequirements ?? []),
     ...(state.commitments ?? []),
-    ...(state.candidates?.flatMap((candidate) => candidate.resources) ?? []),
+    ...(state.candidates?.flatMap((candidate) => [...candidate.resources, ...(candidate.perAttemptResources ?? [])]) ?? []),
   ].map((entry) => resourceKey(entry.resource)));
   const requested = new Map(base.snapshots.filter((entry) => referenced.has(resourceKey(entry.resource)))
     .map((entry) => [entry, live ? compactHolding(entry, true) : entry] as const));
@@ -1901,7 +1920,9 @@ function economicStateForRequest(
   const candidateComparisonOmitted = entries !== undefined && !bounded;
   if (bounded) state.candidates = bounded.candidates;
   else delete state.candidates;
-  const requestBytes = () => serializedBytes([
+  const baselineBytes = state.observedExpenditureBaseline === undefined ? 0
+    : serializedBytes({ observedExpenditureBaseline: state.observedExpenditureBaseline });
+  const requestBytes = () => baselineBytes + serializedBytes([
     state.stockPolicy && analyzeStockGap(state.stockPolicy, priority),
     state.project && analyzeProjectEconomy({
       project: state.project, snapshots: priority, commitments: state.commitments, policy: state.stockPolicy,

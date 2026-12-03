@@ -8,6 +8,7 @@ import { describe, it } from "node:test";
 import {
   createCognitionLayer,
   createFileSpatialBlueprintStore,
+  type CognitionLayer,
   type CognitionOptions,
 } from "@ludens/composition/cognition";
 import { createDirectorySpatialBlueprintStore } from "@ludens/composition/blueprint-directory-store";
@@ -31,7 +32,7 @@ import {
 } from "@ludens/core/extensions";
 import type { ModelRequest } from "@ludens/core/protocol";
 import type { ToolCallContext } from "@ludens/core/tools/types.ts";
-import type { EconomicDomainResults } from "@ludens/cognitive-resources/cognition";
+import type { EconomicDomainResults, ObservedExpenditureBaseline } from "@ludens/cognitive-resources/cognition";
 import { SPATIAL_DEFAULT_LIMITS, type SpatialFactsPort } from "@ludens/cognitive-resources/spatial";
 import type { WorldObservationInput } from "@ludens/cognitive-resources/world";
 
@@ -58,10 +59,13 @@ function environment(): L3SpatialEnvironmentIdentity {
 
 async function withCognition(
   run: (
-    layer: Awaited<ReturnType<typeof createCognitionLayer>>,
+    layer: CognitionLayer,
     stores: Awaited<ReturnType<typeof createDeploymentStores>>
   ) => Promise<void>,
-  options: Pick<CognitionOptions, "blueprintDesigner" | "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "offlineSince" | "worldFreshnessPolicy" | "maxLiveWorldPages" | "readObjectSnapshot"> & {
+  options: Pick<CognitionOptions,
+    "blueprintDesigner" | "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "readObservedExpenditureBaseline" |
+    "offlineSince" | "worldFreshnessPolicy" | "maxLiveWorldPages" | "readObjectSnapshot"
+  > & {
     observeSpatialRegion?: CognitionOptions["host"]["observeSpatialRegion"];
     useSpatialMemory?: boolean;
     bootSpaceId?: string;
@@ -139,18 +143,46 @@ const TOOL_CONTEXT: ToolCallContext = {
   signal: new AbortController().signal,
 };
 
-async function economicEvaluation(layer: Awaited<ReturnType<typeof createCognitionLayer>>, inputs: Record<string, unknown> = {}): Promise<EconomicDomainResults> {
+async function analyzeEconomics(layer: CognitionLayer, operation: CognitiveAnalysisResult["operation"], inputs: Record<string, unknown> = {}) {
   const tool = layer.tools.find((entry) => entry.name === "cognitive__analyze")!;
   const response = await tool.handler({
-    operation: "evaluate", moduleIds: ["economics"], inputRefs: [],
-    subject: { kind: "project", projectId: "estimate" }, ...inputs,
+    operation, moduleIds: ["economics"], inputRefs: [],
+    ...(operation === "evaluate" && { subject: { kind: "project", projectId: "estimate" } }), ...inputs,
   }, TOOL_CONTEXT);
   assert.equal(response.status, "completed", response.content);
   const body = JSON.parse(response.content) as CognitiveAnalysisResult;
+  assert.equal(body.operation, operation);
+  return body;
+}
+
+async function economicEvaluation(layer: CognitionLayer, inputs: Record<string, unknown> = {}): Promise<EconomicDomainResults> {
+  const body = await analyzeEconomics(layer, "evaluate", inputs);
   assert.equal(body.operation, "evaluate");
   const domain = body.result.domainResults?.[0]?.result;
   assert.ok(domain?.kind === "economic", body.result.summary);
   return domain.value;
+}
+
+const holdingsWorld = { worldId: WORLD.worldId, generation: WORLD.generation, adapterId: "gridworld" };
+const holdingsScope = { type: "agent", agentId: "agent-1" } as const;
+const expenditure: ObservedExpenditureBaseline = {
+  projectWorkspaceId: "project-7", targetMilestoneId: "milestone-2", approachId: "approach-1",
+  expectedStages: 4, closedStagesWithoutMilestone: 2, totalOnlineMs: 900, reworkAndUpkeepOnlineMs: 300,
+  totalMovementOnlineMs: 150, totalKnownCommuteM: 12, detourCount: 1, setbackCount: 0,
+  topLosses: [{ resource: "seal", kind: "count", totalConsumed: 6, meanPerStage: 3, verifiedStageRunway: 2 }],
+};
+const detailedExpenditure = { ...expenditure, topLosses: Array.from({ length: 8 }, (_, i) => ({
+  ...expenditure.topLosses[0]!, resource: "耗材".repeat(60) + i,
+})) };
+
+async function observeInventory(layer: CognitionLayer, items: Record<string, number>) {
+  await layer.worldProvider!.ingest({ world: holdingsWorld, observations: [{
+    kind: "assertion", world: holdingsWorld, observationId: "inventory",
+    subject: { kind: "entity", worldId: WORLD.worldId, entityId: "pilot" },
+    property: { namespace: "game", name: "inventory" }, origin: "observed", observedAt: 1_000, recordedAt: 1_000,
+    source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: 1_000 }, evidenceRefs: [],
+    value: { type: "json", schemaId: "holdings", value: { items } },
+  }] }, { scope: holdingsScope });
 }
 
 describe("createCognitionLayer", () => {
@@ -819,6 +851,195 @@ describe("createCognitionLayer", () => {
       }
       assert.equal((await economicEvaluation(layer, { stockTargets: [{ resourceId: "parts", reserve: 0 }] })).opportunityCost, undefined);
     }, { cognitiveStates: new Map() });
+  });
+
+  it("compares recurring costs against live holdings without ranking options or changing state", async () => {
+    const needs = [{ resource: "stock:plate", quantity: 7 }];
+    const originalNeeds = structuredClone(needs);
+    await withCognition(async (layer) => {
+      await observeInventory(layer, {
+        ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`stock-${i}`, 100])),
+        "stock:plate": 7, "stock:filter": 1,
+      });
+      const world = layer.worldProvider!;
+      const before = await world.getCurrent({ world: holdingsWorld }, { scope: holdingsScope });
+      for (const [label, plateCost, perAttemptTime, timeBreakeven, plateBreakeven] of [
+        ["known", { amount: 1, unit: "kg" }, { status: "known", value: 2, unit: "min" }, 4, 3],
+        ["unknown", {}, { status: "unknown", reason: "untimed" }, "unknown", "unknown"],
+      ] as const) {
+        const candidates = [
+          { id: "z", label: "Prepare", resources: [{ resourceId: "stock:plate", amount: 10, unit: "kg" }],
+            time: { status: "known", value: 23, unit: "min" }, perAttemptTime,
+            perAttemptResources: [{ resourceId: "plate", ...plateCost, note: "per batch" }, { resourceId: "filter", amount: 0 }] },
+          { id: "a", label: "Direct", resources: [{ resourceId: "plate", amount: 1, unit: "kg" }],
+            time: { status: "known", value: 1, unit: "min" }, perAttemptTime: { status: "known", value: 8, unit: "min" },
+            perAttemptResources: [{ resourceId: "stock:plate", amount: 5, unit: "kg" }, { resourceId: "stock:filter", amount: 2 }] },
+        ];
+        for (const operation of ["context", "evaluate"] as const) {
+          const body = await analyzeEconomics(layer, operation, { candidates });
+          assert.ok(body.diagnostics.issues.some((issue) => issue.code === "holding_snapshots_truncated"), label);
+          if (body.operation === "context") {
+            const options = body.result.findings.filter((row) => row.kind === "economic.candidate.cost");
+            assert.equal(options.length, 2, label);
+            assert.ok(options[0]!.summary.includes(
+              `breakeven attempts vs a (time ${timeBreakeven}, stock:plate ${plateBreakeven}, stock:filter unknown)`), label);
+            assert.match(options[0]!.summary, /per attempt stock:filter 0 count/, label);
+            assert.doesNotMatch(options.map((row) => row.summary).join(" "), /\b(rank|recommend|prefer|select)\w*/i, label);
+            continue;
+          }
+          const domain = body.result.domainResults?.[0]?.result;
+          assert.equal(domain?.kind, "economic", label);
+          const comparison = domain.value.opportunityCost;
+          assert.ok(comparison, label);
+          assert.deepEqual(comparison.candidates.map((candidate) => candidate.candidateId), ["z", "a"], label);
+          assert.doesNotMatch(JSON.stringify(comparison), /"[^"]*(?:rank|recommend|prefer|select|winner)[^"]*"\s*:/i, label);
+          const [plate, filter] = comparison.candidates[0]!.perAttemptResources!;
+          assert.deepEqual([plate!.status, plate!.value, plate!.unit, plate!.note],
+            [label, label === "known" ? 1 : undefined, label === "known" ? "kg" : undefined, "per batch"], label);
+          assert.deepEqual(comparison.candidates[0]!.perAttemptTime, perAttemptTime, label);
+          const amortization = comparison.opportunityCosts[0]!.alternatives[0]!.amortization;
+          assert.equal(amortization?.timeBreakevenAttempts, timeBreakeven, label);
+          assert.equal(amortization.perAttemptTimeDifference, label === "known" ? -6 : undefined, label);
+          assert.deepEqual(amortization.resourceBreakevens.map((row) => [row.resource.resourceId, row.breakevenAttempts]),
+            [["stock:plate", plateBreakeven], ["stock:filter", "unknown"]], label);
+          const recurringHolding = domain.value.resourceEconomy.snapshots.find((row) => row.resource.resourceId === "stock:filter");
+          assert.ok(recurringHolding, label);
+          assert.deepEqual(filter!.resource, recurringHolding.resource, label);
+          assert.partialDeepStrictEqual(recurringHolding.accessible, { value: 1 }, label);
+        }
+      }
+      assert.deepEqual(await world.getCurrent({ world: holdingsWorld }, { scope: holdingsScope }), before);
+      assert.deepEqual(needs, originalNeeds);
+    }, { cognitiveStates: new Map(), selfSubject: { kind: "entity", id: "pilot" }, readActiveWorkspaceNeeds: async () => needs });
+  });
+
+  it("bounds recurring-cost comparisons and reports when their numeric detail cannot fit", async () => {
+    const longNote = "耗材".repeat(256);
+    const stockTargets = Array.from("abcdefghijklmnop", (suffix) => ({ resourceId: "庫".repeat(127) + suffix, reserve: 1 }));
+    const costs = [
+      { id: "setup", time: 22, perAttemptTime: 2, stock: 9, perAttemptStock: 1 },
+      { id: "direct", time: 0, perAttemptTime: 7, stock: 0, perAttemptStock: 4 },
+    ];
+    await withCognition(async (layer) => {
+      for (const [label, status, note, targetCount, expectedIssue] of [
+        ["comparison cap", "known", longNote, 0, "candidate_details_truncated"],
+        ["unknown time reasons", "unknown", longNote, 0, "candidate_details_truncated"],
+        ["remaining domain budget", "known", "耗材".repeat(50), 12, "candidate_details_truncated"],
+        ["insufficient room for costs", "known", "耗材".repeat(50), 16, "candidate_comparison_omitted"],
+      ] as const) {
+        const time = (value: number) => status === "known" ? { status, value, unit: "min" } : { status, reason: note };
+        const candidates = costs.map((row) => ({
+          id: row.id, label: row.id, time: time(row.time), perAttemptTime: time(row.perAttemptTime),
+          resources: [{ resourceId: "stock", amount: row.stock, note }],
+          perAttemptResources: [{ resourceId: "stock", amount: row.perAttemptStock, note }, { resourceId: "seal", note }],
+        }));
+        if (targetCount > 0) {
+          const standalone = await economicEvaluation(layer, { candidates });
+          assert.equal(standalone.opportunityCost?.candidates[0]?.perAttemptResources?.[0]?.note, note, label);
+        }
+        const body = await analyzeEconomics(layer, "evaluate", {
+          candidates, ...(targetCount > 0 && { moduleIds: ["economics", "environment"], stockTargets: stockTargets.slice(0, targetCount) }),
+        });
+        assert.equal(body.operation, "evaluate");
+        const domain = body.result.domainResults?.[0]?.result;
+        assert.equal(domain?.kind, "economic", label);
+        const domainBytes = Buffer.byteLength(JSON.stringify(domain.value));
+        const issues = body.diagnostics.issues.map((issue) => issue.code);
+        assert.ok(issues.includes(expectedIssue), `${label} (${domainBytes} bytes): ${issues.join(", ")}`);
+        assert.deepEqual(domain.value.observedExpenditureBaseline, detailedExpenditure, label);
+        assert.ok(domainBytes <= 14_848, label);
+        const comparison = domain.value.opportunityCost;
+        if (expectedIssue === "candidate_comparison_omitted") {
+          assert.equal(comparison, undefined, label);
+          continue;
+        }
+        assert.ok(comparison, `${label}: the comparison fits after shortening descriptive text`);
+        assert.ok(Buffer.byteLength(JSON.stringify(comparison)) <= 5 * 1024, label);
+        for (const [index, candidate] of comparison.candidates.entries()) {
+          const shortened = candidate.resources[0]!.note;
+          assert.ok(shortened && shortened.length < note.length && note.startsWith(shortened), candidate.candidateId);
+          assert.deepEqual(candidate.perAttemptResources?.map((cost) => [cost.resource.resourceId, cost.status, cost.value, cost.note]),
+            [["stock", "known", costs[index]!.perAttemptStock, shortened], ["seal", "unknown", undefined, shortened]], candidate.candidateId);
+          assert.deepEqual(candidate.perAttemptTime,
+            status === "known" ? candidates[index]!.perAttemptTime : { status, reason: shortened }, candidate.candidateId);
+        }
+        assert.partialDeepStrictEqual(comparison.opportunityCosts[0]!.alternatives[0]!.amortization, {
+          timeBreakevenAttempts: status === "known" ? 5 : "unknown", resourceBreakevens: [
+            { resource: { resourceId: "stock" }, perAttemptDifference: -3, unit: "count", breakevenAttempts: 3 },
+            { resource: { resourceId: "seal" }, breakevenAttempts: "unknown" },
+          ],
+        }, label);
+      }
+    }, { readObservedExpenditureBaseline: () => detailedExpenditure });
+  });
+
+  it("reads the current observed expenditure baseline with and without world holdings", async () => {
+    let baseline: ObservedExpenditureBaseline | undefined;
+    await withCognition(async (layer) => {
+      for (const hasHoldings of [false, true]) {
+        if (hasHoldings) await observeInventory(layer, { seal: 6 });
+        for (baseline of [expenditure, undefined]) {
+          const label = `holdings=${hasHoldings}, baseline=${baseline?.projectWorkspaceId}`;
+          for (const operation of ["context", "evaluate"] as const) {
+            const body = await analyzeEconomics(layer, operation);
+            assert.equal(body.diagnostics.issues.some((issue) => issue.code === "state_not_supplied"),
+              !hasHoldings && !baseline, label);
+            if (body.operation === "context") {
+              const finding = body.result.findings.find((row) => row.kind === "economic.expenditure.baseline");
+              if (baseline) {
+                assert.ok(finding, label);
+                assert.match(finding.summary, /Observed expenditure for project-7.*approach approach-1/, label);
+                assert.match(finding.summary, /seal 6 count consumed, 3 per stage, verified runway 2 stages/, label);
+              } else {
+                assert.equal(finding, undefined, label);
+              }
+            } else {
+              const domain = body.result.domainResults?.[0]?.result;
+              if (!hasHoldings && !baseline) {
+                assert.equal(domain, undefined, label);
+              } else {
+                assert.equal(domain?.kind, "economic", label);
+                assert.deepEqual(domain.value.observedExpenditureBaseline, baseline, label);
+                assert.deepEqual(domain.value.resourceEconomy.snapshots.map((row) => row.resource.resourceId),
+                  hasHoldings ? ["seal"] : [], label);
+              }
+            }
+          }
+        }
+      }
+    }, {
+      cognitiveStates: new Map(), selfSubject: { kind: "entity", id: "pilot" },
+      readActiveWorkspaceNeeds: async () => [], readObservedExpenditureBaseline: () => baseline,
+    });
+  });
+
+  it("uses the baseline reader when configured and preserves the supplied economic state", async () => {
+    const state = { snapshots: [], observedExpenditureBaseline: expenditure };
+    for (const [label, options, expected] of [
+      ["supplied", {}, expenditure],
+      ["updated", { readObservedExpenditureBaseline: () => detailedExpenditure }, detailedExpenditure],
+      ["cleared", { readObservedExpenditureBaseline: () => undefined }, undefined],
+    ] as const) {
+      await withCognition(async (layer) => {
+        assert.deepEqual((await economicEvaluation(layer)).observedExpenditureBaseline, expected, label);
+        assert.equal(state.observedExpenditureBaseline, expenditure, label);
+      }, { cognitiveStates: new Map([["economics", state]]), ...options });
+    }
+  });
+
+  it("reserves response bytes for the observed expenditure baseline before sampling optional holdings", async () => {
+    let baseline: ObservedExpenditureBaseline | undefined;
+    await withCognition(async (layer) => {
+      await observeInventory(layer, Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`stock-${i}`, i + 1])));
+      const inputs = { candidates: [{ id: "inspect", label: "Inspect", perAttemptResources: [{ resourceId: "stock-0", amount: 1 }] }] };
+      const without = await economicEvaluation(layer, inputs);
+      baseline = detailedExpenditure;
+      const withBaseline = await economicEvaluation(layer, inputs);
+      assert.deepEqual(withBaseline.observedExpenditureBaseline, baseline);
+      assert.ok(withBaseline.resourceEconomy.snapshots.length < without.resourceEconomy.snapshots.length);
+      assert.equal(withBaseline.resourceEconomy.snapshots[0]?.resource.resourceId, "stock-0");
+      assert.ok(Buffer.byteLength(JSON.stringify(withBaseline)) <= 16_384);
+    }, { cognitiveStates: new Map(), selfSubject: { kind: "entity", id: "pilot" }, readObservedExpenditureBaseline: () => baseline });
   });
 
   it("reads current workspace needs on demand and leaves declared targets and project state untouched", async () => {
