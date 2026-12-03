@@ -1353,7 +1353,8 @@ function formatAnchorLocationTag(
 function workingContextLines(
   workspace: WorkingContext,
   limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
-  runtimeFacts?: WorkspaceRuntimeFacts
+  runtimeFacts?: WorkspaceRuntimeFacts,
+  layout: "overview" | "split" = "overview",
 ) {
   const lines: {
     text: string;
@@ -1362,12 +1363,13 @@ function workingContextLines(
     budgetChars?: number;
     section: "body" | "focus" | "milestones" | "checklist" | "completed";
   }[] = [];
-  const marker = `...[workspace overview truncated; read ${workspace.workspaceId} for details]`;
+  const marker = `...[workspace overview truncated; read ${workspace.workspaceId} for details]`.slice(0, limits.maxOverviewChars);
   const truncatedBudget = Math.max(0, limits.maxOverviewChars - marker.length - 1);
   const focus = (text: string, budgetChars?: number) => lines.push({ text, section: "focus", budgetChars });
   let elidedFocusHeader:
     | { line: (typeof lines)[number]; text: string; activeRow?: (typeof lines)[number] }
     | undefined;
+  let currentMethodLine: (typeof lines)[number] | undefined;
   const body = (text: string) => lines.push({ text, section: "body" });
   const completed = (text: string) => lines.push({ text, section: "completed" });
   if (
@@ -1381,7 +1383,14 @@ function workingContextLines(
     // Reserve room for the stage and keep the outer truncation marker out of project tag slots.
     const headerBudget = Math.min(MAX_PROJECT_HEADER_CHARS, Math.floor(limits.maxOverviewChars * 2 / 3), truncatedBudget);
     if (headerBudget > 0) {
-      const header = renderProjectHeader(runtimeFacts.parentProject, runtimeFacts, isPreemptiveSideStage, headerBudget);
+      // Keep the live expenditure ledger outside the cached parent header's budget.
+      let headerFacts = runtimeFacts;
+      if (layout === "split" && runtimeFacts.approachLedgerFact) {
+        const ledger = projectApproachLedgerLine(runtimeFacts.parentProject.workspaceId, runtimeFacts.approachLedgerFact);
+        if (ledger) focus(ledger);
+        headerFacts = { ...runtimeFacts, approachLedgerFact: undefined };
+      }
+      const header = renderProjectHeader(runtimeFacts.parentProject, headerFacts, isPreemptiveSideStage, headerBudget);
       lines.push({ section: "body", ...header });
     }
   }
@@ -1436,15 +1445,15 @@ function workingContextLines(
     }
   }
   const { stageOnlineMs, stageRuns, stageMovementOnlineMs: moveMs = 0, stageMovementExecutions: execs = 0 } = stageFacts ?? {};
-  const matureProgressingStage =
+  const matureStage =
     workspace.lifecycle === "open" &&
     workspace.horizon !== "project" &&
     !checklistComplete &&
     !allBlocked &&
     workspace.detour === undefined &&
-    (stageRuns ?? 0) > 5 &&
-    (stageFacts?.runsSinceLastProgress ?? 0) < 6;
-  // Keep the original clipping budget so eliding focus cannot shift the cached body.
+    (stageRuns ?? 0) > 5;
+  const matureProgressingStage = matureStage && (stageFacts?.runsSinceLastProgress ?? 0) < 6;
+  // Preserve the orientation slots when clipping at tight overview limits.
   const orientation = (text: string) => focus(matureProgressingStage ? "" : text, text.length);
   const isRetrospective = runtimeFacts?.isMacroRetrospective === true;
   const hasLowDurabilityGear = workspace.horizon !== "project" && lowDurabilityGearFact(runtimeFacts) !== undefined;
@@ -1490,6 +1499,7 @@ function workingContextLines(
     focus(`Stage scope: ${parts.join(" | ")}`);
   }
   const moveTrigger = moveMs >= 30_000 || execs >= 3;
+  const gatheringCommute = effectiveGoalKind === "gathering" && execs >= 1 && moveMs >= 10_000;
   if (
     workspace.lifecycle === "open" &&
     ((stageRuns ?? 0) >= 2 || (stageOnlineMs ?? 0) >= 60_000 || moveTrigger)
@@ -1502,7 +1512,7 @@ function workingContextLines(
       ? undefined
       : `${stageRuns} ${stageRuns === 1 ? "run" : "runs"} with tool activity`;
     let activity = [duration, runs].filter(Boolean).join(" across ");
-    if (moveTrigger) {
+    if (moveTrigger && !gatheringCommute) {
       const moveDuration = moveMs >= 60_000 ? `~${Math.round(moveMs / 60_000)}min`
         : moveMs >= 30_000 ? `~${Math.round(moveMs / 1_000)}sec` : undefined;
       const moveExecs = execs > 0 ? `${execs} movement ${execs === 1 ? "execution" : "executions"}` : undefined;
@@ -1510,14 +1520,14 @@ function workingContextLines(
         : [moveDuration, moveExecs].filter(Boolean).join(" across ");
       activity = activity ? `${activity} (${movement})` : movement;
     }
-    focus(`Stage duration fact: ${activity} in this workspace.`);
+    if (activity) focus(`Stage duration fact: ${activity} in this workspace.`);
   }
   if (workspace.lifecycle === "open" && (effectiveGoalKind === "exploration" || effectiveGoalKind === "gathering")) {
     const route = stageFacts?.stageRouteFacts;
     const explorationEffortTrigger = (stageRuns ?? 0) >= 3 || (stageOnlineMs ?? 0) >= 120_000 || moveTrigger;
     if (effectiveGoalKind === "exploration" && route && (route.cumulativePathM >= 32 || explorationEffortTrigger)) {
       focus(formatExplorationRouteFact(route));
-    } else if (effectiveGoalKind === "gathering" && execs >= 1 && moveMs >= 10_000) {
+    } else if (gatheringCommute) {
       const moveSpan = moveMs >= 60_000 ? `~${Math.round(moveMs / 60_000)}min` : `~${Math.round(moveMs / 1_000)}sec`;
       const routeNote = route && route.cumulativePathM >= 16
         ? ` (~${Math.round(route.cumulativePathM)}m travelled, furthest site ~${Math.round(route.maxFrontierRadiusM)}m from start)`
@@ -1646,7 +1656,7 @@ function workingContextLines(
     if (firstActionable?.status === "active") {
       const text = truncateOverviewText(firstActionable.text, MAX_OVERVIEW_LINE_CHARS);
       const headerText = `Current focus item: ${progressStatusGlyph(firstActionable.status)} ${firstActionable.id}: ${text}`;
-      if (matureProgressingStage && selection.visible.some((item) => item.id === firstActionable.id)) {
+      if (matureStage && selection.visible.some((item) => item.id === firstActionable.id)) {
         const entry = { text: "", section: "focus" as const, budgetChars: headerText.length };
         lines.push(entry);
         elidedFocusHeader = { line: entry, text: headerText };
@@ -1703,7 +1713,8 @@ function workingContextLines(
       methodLag >= STALE_SUMMARY_REVISION_LAG
         ? ` (stale: rev ${methodRev}, ${methodLag} newer revision(s) — verify or update with ${CONTEXT_STATE_TOOL_NAMES.workspace})`
         : "";
-    focus(`Current method${staleMethodTag}: ${workspace.currentMethod}`);
+    currentMethodLine = { section: "focus", text: `Current method${staleMethodTag}: ${workspace.currentMethod}` };
+    lines.push(currentMethodLine);
   }
   if (workspace.anchors !== undefined && workspace.anchors.length > 0) {
     focus("Anchors (reusable checkpoints/routes):");
@@ -1712,7 +1723,7 @@ function workingContextLines(
       const tag = formatAnchorLocationTag(anchor.location, runtimeFacts?.currentPosition, currentSpace, runtimeFacts?.knownSpaces);
       const note = anchor.note === undefined ? "" : ` — ${anchor.note}`;
       const text = `- ${anchor.id} [${anchor.label}]: ${anchor.location}${tag.text}${note}`;
-      // Moving the observer must never change which later body lines fit the epoch anchor.
+      // Keep later details in the combined overview stable as the observer moves.
       lines.push({ section: "focus", text,
         budgetChars: text.length - tag.text.length + tag.budgetChars });
     }
@@ -1898,45 +1909,61 @@ function workingContextLines(
       (stageFacts?.runsSinceLastProgress ?? 0) >= PROGRESS_FACT_RUN_THRESHOLD ||
       runtimeFacts?.showFacilityPerimeterInActiveStage === true)
   ) focus(perimeterFact);
-  const compactContinuity = workspace.lifecycle === "open" && workspace.horizon === "stage" &&
-    !checklistComplete && !allBlocked && (stageFacts?.runsSinceLastProgress ?? 0) < PROGRESS_FACT_RUN_THRESHOLD;
-  continuityBody(limits, runtimeFacts, compactContinuity).forEach(body);
+  const workingStage = workspace.lifecycle === "open" && workspace.horizon === "stage" && !checklistComplete && !allBlocked;
+  const compactContinuity = workingStage && (stageFacts?.runsSinceLastProgress ?? 0) < PROGRESS_FACT_RUN_THRESHOLD;
+  const continuityCanExpand = workingStage && ((runtimeFacts?.suspendedStages?.length ?? 0) > 0 ||
+    (runtimeFacts?.openAgendaCount ?? runtimeFacts?.openAgendas?.length ?? 0) > 0);
+  for (const line of continuityBody(limits, runtimeFacts, compactContinuity)) {
+    if (continuityCanExpand) focus(line);
+    else body(line);
+  }
   body(
     `Findings: ${workspace.findings.length}; Uncertainties: ${workspace.uncertainties.length}; Conflicts: ${workspace.conflicts.length}; Pending queries: ${workspace.pendingQueries.length}.`
   );
   body(
     `Read details with ${CONTEXT_STATE_TOOL_NAMES.workspace} (operation: read, workspaceId: ${workspace.workspaceId}).`
   );
-  // Clip in the original presentation order so both views retain the same facts.
-  const length = lines.reduce((sum, line) => sum + (line.budgetChars ?? line.text.length) + 1, -1);
-  if (length <= limits.maxOverviewChars) return lines.filter(line => line.text.length > 0);
-  let remaining = truncatedBudget;
-  const kept: typeof lines = [];
-  let focusHeaderFallback: { index: number; remaining: number } | undefined;
-  for (const line of lines) {
-    if (elidedFocusHeader !== undefined && line === elidedFocusHeader.line && remaining > 0) {
-      focusHeaderFallback = { index: kept.length, remaining };
+  const exceedsLimit = (rows: typeof lines) =>
+    rows.reduce((sum, line) => sum + (line.budgetChars ?? line.text.length) + 1, -1) > limits.maxOverviewChars;
+  function render(rows: typeof lines, section: "body" | "focus" | "overview") {
+    if (!exceedsLimit(rows)) {
+      const text = rows.map(line => line.text).filter(Boolean).join("\n");
+      if (section !== "focus" || !exceedsLimit(lines)) return text;
+      // Only spare focus space is available for the combined overview's truncation notice.
+      const room = limits.maxOverviewChars - text.length - 1;
+      const hint = room >= marker.length ? marker : "...[workspace overview truncated]";
+      return hint.length <= room ? [text, hint].filter(Boolean).join("\n") : text;
     }
-    if (line.text.length <= remaining) {
-      if (line.text.length > 0) kept.push(line);
-    } else if (remaining > 0) {
-      kept.push({ text: line.text.slice(0, remaining), section: line.section });
+    // Keep the complete method when earlier live facts would consume its space.
+    const method = section === "focus" && currentMethodLine && currentMethodLine.text.length <= truncatedBudget
+      ? currentMethodLine : undefined;
+    let remaining = truncatedBudget - (method ? method.text.length + 1 : 0);
+    const kept: typeof lines = [];
+    let focusHeaderFallback: { index: number; remaining: number } | undefined;
+    for (const line of rows) {
+      if (line === method) remaining += line.text.length + 1;
+      if (line === elidedFocusHeader?.line && remaining > 0) {
+        focusHeaderFallback = { index: kept.length, remaining };
+      }
+      if (line.text.length <= remaining) {
+        if (line.text.length > 0) kept.push(line);
+      } else if (remaining > 0) {
+        kept.push({ text: line.text.slice(0, remaining), section: line.section });
+      }
+      remaining -= (line.budgetChars ?? line.text.length) + 1;
+      if (remaining <= 0) break;
     }
-    remaining -= (line.budgetChars ?? line.text.length) + 1;
-    if (remaining <= 0) break;
+    if (elidedFocusHeader?.activeRow && focusHeaderFallback && !kept.includes(elidedFocusHeader.activeRow)) {
+      kept.splice(focusHeaderFallback.index, 0, {
+        text: elidedFocusHeader.text.slice(0, focusHeaderFallback.remaining), section: "focus",
+      });
+    }
+    if (method && !kept.includes(method)) kept.push(method);
+    const text = kept.map(line => line.text).join("\n");
+    if (section === "body") return text && !text.endsWith("...") ? `${text}...` : text;
+    return [text, marker].filter(Boolean).join("\n");
   }
-  if (
-    elidedFocusHeader?.activeRow !== undefined &&
-    focusHeaderFallback !== undefined &&
-    !kept.includes(elidedFocusHeader.activeRow)
-  ) {
-    kept.splice(focusHeaderFallback.index, 0, {
-      text: elidedFocusHeader.text.slice(0, focusHeaderFallback.remaining),
-      section: "focus",
-    });
-  }
-  kept.push({ text: marker, section: "focus" });
-  return kept;
+  return { lines, render };
 }
 
 export function renderWorkingContextOverview(
@@ -1944,7 +1971,8 @@ export function renderWorkingContextOverview(
   limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
   runtimeFacts?: WorkspaceRuntimeFacts
 ): string {
-  return workingContextLines(workspace, limits, runtimeFacts).map((line) => line.text).join("\n");
+  const { lines, render } = workingContextLines(workspace, limits, runtimeFacts);
+  return render(lines, "overview");
 }
 
 /** Keeps the live workspace facts at the end of the current Model Call. */
@@ -1953,19 +1981,19 @@ export function renderWorkingContextSplit(
   limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
   runtimeFacts?: WorkspaceRuntimeFacts
 ): { body: string | undefined; activeFocus: string } {
-  const lines = workingContextLines(workspace, limits, runtimeFacts);
-  const body = lines.filter((line) => line.section !== "focus")
-    .map(({ section, text, bodyText }) => section === "completed" ? text.replace(/\s+/g, " ") : bodyText ?? text)
-    .join("\n");
-  const activeFocus = lines.flatMap(({ section, text, liveFocus }) => {
-    if (liveFocus) return [liveFocus];
-    if (section === "milestones") return ["Milestones:"];
-    if (section === "checklist") return ["Checklist:"];
-    return section === "focus" ? [text] : [];
-  }).join("\n");
+  const { lines, render } = workingContextLines(workspace, limits, runtimeFacts, "split");
+  const body = lines.filter(line => line.section !== "focus").map(line => ({
+    ...line, text: line.section === "completed" ? line.text.replace(/\s+/g, " ") : line.bodyText ?? line.text,
+  }));
+  const focus = lines.flatMap(line => {
+    if (line.liveFocus) return [{ section: "focus" as const, text: line.liveFocus }];
+    if (line.section === "milestones") return [{ section: "focus" as const, text: "Milestones:" }];
+    if (line.section === "checklist") return [{ section: "focus" as const, text: "Checklist:" }];
+    return line.section === "focus" ? [line] : [];
+  });
   return {
-    body: body || undefined,
-    activeFocus,
+    body: render(body, "body") || undefined,
+    activeFocus: render(focus, "focus"),
   };
 }
 
