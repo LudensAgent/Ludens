@@ -3039,6 +3039,96 @@ describe("createSessionRuntime", () => {
     });
   });
 
+  it("shows rehydrated integrity and prioritizes bare cultivation beside completed facilities without creating work", async (t) => {
+    for (const [label, includeNursery, maxInputTokens] of [
+      ["adjacent building maintenance", false, 32_000],
+      ["a closer mature plot also has minor damage", true, 64_000],
+    ] as const) await t.test(label, () => withRuntime(async (input) => {
+      const sites = [["annex", 1, 0, 5], ["nursery", 2, 4, 5], ["plot", 8, 4, 8]] as const;
+      const records = sites.filter(([id]) => includeNursery || id !== "nursery").map(([blueprintId, x, beds, total]) => {
+        const cells = Array.from({ length: total }, (_, z) => ({ x, y: 0, z, expect: z < beds ? "bed" : "post" }));
+        const lifecycle = blueprintId === "plot"
+          ? { status: "in_progress" as const, statusReason: "Observed structural damage: four missing posts" }
+          : { status: "completed" as const };
+        return { blueprintId, title: blueprintId, revision: 1, spaceId: "space-a", updatedAt: 50,
+          cells, ...buildBlueprintMetadata(cells), ...lifecycle };
+      });
+      const directory = join(input.stores.dataDir, "profiles", input.profileId, "cognitive", input.partition, "blueprints");
+      const blueprints = createDirectorySpatialBlueprintStore(directory);
+      for (const record of records) await blueprints.save(record);
+      const observations = records.flatMap(({ blueprintId, cells }) => cells.flatMap(({ x, y, z, expect }) => [
+        { x, y, z, status: "observed", actual: z >= 4 ? "empty" : expect, empty: z >= 4 },
+        ...(expect === "bed" ? [{ x, y: 1, z, status: "observed", actual: blueprintId === "plot" ? "empty" : "grain",
+          empty: blueprintId === "plot" }] : []),
+      ]));
+      const host: GameAdapterHost = Object.create(input.host);
+      host.readEnvironmentIdentity = async () => ({ ...(await input.host.readEnvironmentIdentity()), dimension: "space-a",
+        stateSnapshot: { selfSubject: { kind: "entity", id: "agent" }, fields: { position: "gridworld:position" } },
+      });
+      host.observeSpatialRegion = async ({ min, max }) => observations.filter(({ x, y, z }) =>
+        x >= min.x && x <= max.x && y >= min.y && y <= max.y && z >= min.z && z <= max.z);
+      let receive: ((batch: WorldObservationBatch) => void) | undefined;
+      host.subscribeObservations = (listener) => { receive = listener; return () => { receive = undefined; }; };
+      const clock = () => 10_000;
+      const workspace = createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence(), clock });
+      const agenda = createAgendaStore({ clock });
+      const start = t.mock.method(input.stores.l4, "start");
+      let context = "";
+      const handle = await createSessionRuntime({
+        ...input, host, leaseManager: createLeaseManager(host), clock,
+        module: { ...input.module, blueprintDesign: { domainId: "test.geometry", representation: "voxel-3d",
+          designPrompt: "Beds support crops.", cultivationRules: { substrateLabels: ["bed"], crops: [{ crop: "grain", plantWith: "kernel" }] } } },
+        profiles: { ...input.profiles, fast: { ...input.profiles.fast,
+          context: { ...input.profiles.fast.context, budget: { maxInputTokens, maxOutputTokens: 2_000 } } } },
+        contextState: { enabled: true, workspace: { store: workspace }, agenda: { store: agenda } },
+        model: { id: "observer", async generate(request) {
+          context = request.messages.filter(({ role }) => role === "user").map(({ content }) => content).join("\n");
+          return { finishReason: "stop", content: "Observed.", metadata: { providerId: "observer", model: request.model } };
+        } },
+      });
+      const events = new EventEmitter();
+      const stop = handle.observer.subscribe(({ kind }) => { if (kind === "observation_ingested") events.emit("position"); });
+      try {
+        const active = await workspace.create({ sessionId: handle.sessionId, horizon: "stage", goalKind: "combat", goal: "Watch the entry",
+          checklist: ["Observe the approach"] });
+        await agenda.add([{ text: "Survey the boundary." }]);
+        const beforeWorkspaces = await workspace.list(handle.sessionId);
+        const beforeAgenda = await agenda.list({ status: "all" });
+        const world = { worldId: WORLD.worldId, generation: WORLD.generation, adapterId: "gridworld", gameId: "gridworld" };
+        const seen = once(events, "position", { signal: AbortSignal.timeout(2_000) });
+        assert.ok(receive);
+        receive({ world, observations: [{
+          observationId: "plot-position", kind: "assertion", world, origin: "observed", observedAt: clock(), recordedAt: clock(),
+          source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: clock() }, evidenceRefs: [],
+          subject: { worldId: WORLD.worldId, kind: "entity", entityId: "agent" }, property: { namespace: "gridworld", name: "position" },
+          value: { type: "json", schemaId: "position-v1", value: { x: 0, y: 1, z: 0 } },
+        }] });
+        await seen;
+        const deadline = AbortSignal.timeout(2_000);
+        do {
+          const result = await handle.runtime.run({ trigger: { type: "user_input", content: "Check observations." } });
+          assert.equal(result.status, "completed", result.endReason);
+          if (context.includes("[signal:blueprint:integrity]") && context.includes("[signal:blueprint:cultivation]")) break;
+          await delay(10);
+        } while (!deadline.aborted);
+        assert.match(context, /\[signal:blueprint:integrity\][^\n]*\nObserved structural damage\. plot "plot" reopened\. 4\/8 solid cells breached/);
+        assert.match(context, /\[signal:blueprint:cultivation\][^\n]*\nObserved blueprint plot state: [^\n]*plot "plot": tilled 4\/4, bare 4/);
+        assert.match(context, /annex "annex": minor missing solid cells 1 at post@\(1,0,4\)/);
+        if (includeNursery) assert.match(context, /nursery "nursery": tilled 4\/4, bare 0, mature 4[^\n]*minor missing solid cells 1/);
+        assert.match(context, /\[state:summary\][^\n]*\n(?:[^\n]+\n)*?Cultivated plot fact: plot: bare 4/);
+        assert.doesNotMatch(context, /^Facility maintenance fact:/m);
+        assert.equal(start.mock.callCount(), 0, "observations never start a skill");
+        assert.deepEqual(await workspace.getActive(handle.sessionId), active, "the stage, checklist and detour are preserved");
+        assert.deepEqual(await workspace.list(handle.sessionId), beforeWorkspaces);
+        assert.deepEqual(await agenda.list({ status: "all" }), beforeAgenda);
+        assert.deepEqual(await createDirectorySpatialBlueprintStore(directory).list(), records);
+      } finally {
+        stop();
+        await handle.close();
+      }
+    }));
+  });
+
   it("reports facility maintenance and clearance degradation without dispatching work or changing the workspace", async (t) => {
     for (const hasSubstrate of [false, true]) await withRuntime(async (input) => {
       let now = 10_000;
