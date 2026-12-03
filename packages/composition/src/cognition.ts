@@ -257,6 +257,7 @@ export interface CognitionOptions {
   readonly maxLiveWorldPages?: number;
   /** Optional Session handle resolver shared with `resource__query` for `memory__record` `supersedes`. */
   readonly handles?: Pick<ToolHandleStore, "resolveDocumentRef">;
+  readonly resolveActiveStageId?: () => Promise<string | undefined> | string | undefined;
   readonly clock?: () => number;
 }
 
@@ -795,6 +796,9 @@ export async function createCognitionLayer(
     actorId: options.profileId,
     ...sessionBinding,
     ...(options.handles === undefined ? {} : { handles: options.handles }),
+    ...(options.resolveActiveStageId === undefined
+      ? {}
+      : { resolveActiveStageId: options.resolveActiveStageId }),
     clock,
   });
 

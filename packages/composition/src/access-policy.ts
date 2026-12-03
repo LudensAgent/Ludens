@@ -44,6 +44,7 @@ export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
   BLUEPRINT_TOOL_NAMES.design,
   COGNITIVE_TOOL_NAMES.analyze,
   MEMORY_TOOL_NAMES.record,
+  MEMORY_TOOL_NAMES.retire,
   LEARNING_TOOL_NAMES.propose,
   LEARNING_TOOL_NAMES.review,
   LEARNING_OPPORTUNITY_TOOL_NAMES.opportunities,

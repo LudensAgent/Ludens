@@ -43,6 +43,8 @@ import type {
   MemoryRecord,
   MemoryRecordKind,
   MemoryRecordSummary,
+  MemoryRetireInput,
+  MemoryRetireResult,
   MemoryWriteInput,
   MemoryWriteResult,
 } from "@ludens/cognitive-resources/memory/contracts";
@@ -797,6 +799,85 @@ export async function createSqliteMemoryBackend(
       }
       return Promise.resolve({ status: "found", record });
     },
+
+    retire(input: MemoryRetireInput, scope: ResourceScope): Promise<MemoryRetireResult> {
+      ensureOpen();
+      const targetScopeKey = scopeKey(scope);
+      const retiredAt = clock();
+      const insertRetirement = database.prepare(
+        `INSERT OR IGNORE INTO memory_retirements (resource_id, scope_key, retired_at, reason)
+         VALUES (?, ?, ?, ?)`,
+      );
+      if ("ref" in input) {
+        const lookup = selectById.get(input.ref.resourceId) as
+          | Record<string, unknown>
+          | undefined;
+        if (lookup === undefined) {
+          return Promise.resolve({ retiredCount: 0, retiredResourceIds: [] });
+        }
+        const record = rowToRecord(lookup, providerId);
+        if (!sameScope(record.scope, scope)) {
+          throw new DomainProviderError(
+            "permission_denied",
+            "record is outside the trusted call scope",
+          );
+        }
+        if (
+          (input.ref.revision !== undefined &&
+            input.ref.revision !== record.ref.revision) ||
+          (input.ref.contentHash !== undefined &&
+            input.ref.contentHash !== record.ref.contentHash)
+        ) {
+          throw new DomainProviderError(
+            "stale_reference",
+            "reference anchors do not match the stored record",
+          );
+        }
+        const changes = insertRetirement.run(
+          record.ref.resourceId,
+          targetScopeKey,
+          retiredAt,
+          input.reason ?? null,
+        ).changes;
+        return Promise.resolve({
+          retiredCount: Number(changes),
+          retiredResourceIds: Number(changes) > 0 ? [record.ref.resourceId] : [],
+        });
+      }
+      const clauses = [
+        "scope_key = ?",
+        "EXISTS (SELECT 1 FROM json_each(related_goal_ids_json) WHERE value = ?)",
+        `NOT EXISTS (
+          SELECT 1 FROM memory_retirements AS retired
+          WHERE retired.scope_key = memory_records.scope_key
+            AND retired.resource_id = memory_records.resource_id
+        )`,
+      ];
+      if (input.onlyExpiring === true) {
+        clauses.push(
+          "json_extract(freshness_json, '$.status') IN ('current', 'recent') AND json_extract(freshness_json, '$.validUntil') IS NOT NULL",
+        );
+      }
+      const rows = database
+        .prepare(`SELECT resource_id FROM memory_records WHERE ${clauses.join(" AND ")}`)
+        .all(targetScopeKey, input.relatedGoalId) as Array<{ resource_id: string }>;
+      const retiredIds: string[] = [];
+      for (const row of rows) {
+        const changes = insertRetirement.run(
+          row.resource_id,
+          targetScopeKey,
+          retiredAt,
+          input.reason ?? null,
+        ).changes;
+        if (Number(changes) > 0) {
+          retiredIds.push(row.resource_id);
+        }
+      }
+      return Promise.resolve({
+        retiredCount: retiredIds.length,
+        retiredResourceIds: retiredIds,
+      });
+    },
   };
 
   const retriever: MemoryRetriever = {
@@ -820,6 +901,13 @@ export async function createSqliteMemoryBackend(
             WHERE newer.scope_key = memory_records.scope_key
               AND newer.supersedes_json IS NOT NULL
               AND json_extract(newer.supersedes_json, '$.resourceId') = memory_records.resource_id
+          )`,
+        );
+        clauses.push(
+          `NOT EXISTS (
+            SELECT 1 FROM memory_retirements AS retired
+            WHERE retired.scope_key = memory_records.scope_key
+              AND retired.resource_id = memory_records.resource_id
           )`,
         );
       }
@@ -870,6 +958,18 @@ export async function createSqliteMemoryBackend(
           END) IN (${query.freshnessStatuses.map(() => "?").join(", ")})`,
         );
         parameters.push(now, ...query.freshnessStatuses);
+      } else if (
+        query.includeHistorical !== true &&
+        query.includeSuperseded !== true
+      ) {
+        clauses.push(
+          `NOT (
+            json_extract(freshness_json, '$.status') IN ('current', 'recent')
+            AND json_extract(freshness_json, '$.validUntil') IS NOT NULL
+            AND ? > json_extract(freshness_json, '$.validUntil')
+          )`,
+        );
+        parameters.push(now);
       }
       if (query.minConfidence !== undefined) {
         clauses.push(

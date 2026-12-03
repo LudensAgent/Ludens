@@ -1971,6 +1971,15 @@ export async function createSessionRuntime(
     ...(workspaceStore === undefined
       ? {}
       : {
+          resolveActiveStageId: async () => {
+            if (activeSessionIdForTail === undefined) {
+              return undefined;
+            }
+            const active = await workspaceStore.getActive(activeSessionIdForTail);
+            return active?.horizon === "stage" && active.lifecycle === "open"
+              ? active.workspaceId
+              : undefined;
+          },
           readActiveWorkspaceNeeds: async () => {
             if (activeSessionIdForTail === undefined) {
               return undefined;
@@ -2162,6 +2171,22 @@ export async function createSessionRuntime(
     }
     await agenda.releaseWorkspace(workspaceId);
   }
+  async function retireClosedStageMemories(workspaceId: string): Promise<void> {
+    if (cognition.memoryProvider.retire === undefined) return;
+    await cognition.memoryProvider
+      .retire(
+        {
+          relatedGoalId: workspaceId,
+          onlyExpiring: true,
+          reason: "stage closed",
+        },
+        {
+          scope: input.resourceScope,
+          actorId: input.profileId,
+        },
+      )
+      .catch(() => undefined);
+  }
   const observedWorkspaceStore: WorkingContextStore | undefined =
     workspaceStore === undefined
       ? undefined
@@ -2187,16 +2212,34 @@ export async function createSessionRuntime(
           async update(updateInput) {
             const syncAgenda = agenda !== undefined &&
               (updateInput.lifecycle !== undefined || updateInput.agendaItemId !== undefined);
-            const previous = syncAgenda ? await workspaceStore.get(updateInput.sessionId, updateInput.workspaceId) : null;
+            const needPrevious = syncAgenda || updateInput.lifecycle === "closed";
+            const previous = needPrevious ? await workspaceStore.get(updateInput.sessionId, updateInput.workspaceId) : null;
             const updated = await workspaceStore.update(updateInput);
             if (syncAgenda) await syncWorkspaceAgenda(updated, previous).catch(() => undefined);
+            if (
+              previous?.lifecycle !== "closed" &&
+              updated.horizon === "stage" &&
+              updated.lifecycle === "closed"
+            ) {
+              await retireClosedStageMemories(updated.workspaceId);
+            }
             syncActiveChecklistItem(updated, false);
             await observeOpenWorkspaces(workspaceStore, updateInput.sessionId).catch(() => undefined);
             return updated;
           },
           async setLifecycle(lifecycleInput) {
+            const previous = lifecycleInput.lifecycle === "closed"
+              ? await workspaceStore.get(lifecycleInput.sessionId, lifecycleInput.workspaceId)
+              : null;
             const updated = await workspaceStore.setLifecycle(lifecycleInput);
             await syncWorkspaceAgenda(updated).catch(() => undefined);
+            if (
+              previous?.lifecycle !== "closed" &&
+              updated.horizon === "stage" &&
+              updated.lifecycle === "closed"
+            ) {
+              await retireClosedStageMemories(updated.workspaceId);
+            }
             syncActiveChecklistItem(updated, false);
             await observeOpenWorkspaces(workspaceStore, lifecycleInput.sessionId).catch(() => undefined);
             return updated;

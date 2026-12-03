@@ -26,6 +26,8 @@ import type {
   MemoryQuery,
   MemoryQueryResult,
   MemoryRecord,
+  MemoryRetireInput,
+  MemoryRetireResult,
   MemoryWriteInput,
   MemoryWriteResult,
 } from "@ludens/cognitive-resources/memory/contracts";
@@ -55,6 +57,12 @@ export interface MemoryStore {
     scope: ResourceScope,
     signal?: AbortSignal,
   ): Promise<MemoryRecordLookup>;
+
+  retire?(
+    input: MemoryRetireInput,
+    scope: ResourceScope,
+    signal?: AbortSignal,
+  ): Promise<MemoryRetireResult>;
 }
 
 /** Derived retrieval over the canonical store; not a content authority. */

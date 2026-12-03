@@ -54,6 +54,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS memory_records_idempotency
 
 CREATE INDEX IF NOT EXISTS memory_records_scope_time
   ON memory_records(scope_key, recorded_at DESC, resource_id);
+
+CREATE TABLE IF NOT EXISTS memory_retirements (
+  resource_id TEXT PRIMARY KEY,
+  scope_key TEXT NOT NULL,
+  retired_at INTEGER NOT NULL,
+  reason TEXT
+);
 `;
 
 /**

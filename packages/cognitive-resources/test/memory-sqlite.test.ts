@@ -1427,4 +1427,122 @@ test("retrieve matches bounded multi-token queries across content and category w
       await closeProvider(provider);
     }
   });
+
+  test("filters expired volatile/stage memories from active retrieval and retires by ref or stage goal without touching durable records", async () => {
+    let now = 10_000;
+    const provider = await createSqliteMemoryProvider({
+      filePath: ":memory:",
+      clock: () => now,
+    });
+    try {
+      const durable = await provider.store(
+        {
+          ...BASE_INPUT,
+          category: "hazard",
+          content: "Durable hazard lesson on same stage.",
+          relatedGoalIds: ["ws_stage_1"],
+          freshness: { status: "recent", verifiedAt: now },
+        },
+        CONTEXT,
+      );
+      const stageNote = await provider.store(
+        {
+          ...BASE_INPUT,
+          category: "route",
+          content: "Stage temporary note bound to ws_stage_1.",
+          relatedGoalIds: ["ws_stage_1"],
+          freshness: { status: "recent", verifiedAt: now, validUntil: now + 60_000 },
+        },
+        CONTEXT,
+      );
+      const volatileNote = await provider.store(
+        {
+          ...BASE_INPUT,
+          category: "resource",
+          content: "Transient outcrop snapshot.",
+          freshness: { status: "recent", verifiedAt: now, validUntil: now + 5_000 },
+        },
+        CONTEXT,
+      );
+
+      now += 10_000;
+      const active = await provider.retrieve({ query: "", scope: SCOPE }, CONTEXT);
+      assert.deepEqual(
+        active.items.map((item) => item.ref.resourceId).sort(),
+        [durable.ref.resourceId, stageNote.ref.resourceId].sort(),
+      );
+
+      const withHistory = await provider.retrieve(
+        { query: "", scope: SCOPE, includeHistorical: true },
+        CONTEXT,
+      );
+      assert.equal(withHistory.items.length, 3);
+
+      const stageRetired = await provider.retire!(
+        { relatedGoalId: "ws_stage_1", onlyExpiring: true, reason: "stage closed" },
+        CONTEXT,
+      );
+      assert.deepEqual(stageRetired, {
+        retiredCount: 1,
+        retiredResourceIds: [stageNote.ref.resourceId],
+      });
+
+      const afterStageClose = await provider.retrieve({ query: "", scope: SCOPE }, CONTEXT);
+      assert.deepEqual(
+        afterStageClose.items.map((item) => item.ref.resourceId),
+        [durable.ref.resourceId],
+      );
+
+      const refRetired = await provider.retire!(
+        { ref: durable.ref, reason: "manually retired" },
+        CONTEXT,
+      );
+      assert.deepEqual(refRetired, {
+        retiredCount: 1,
+        retiredResourceIds: [durable.ref.resourceId],
+      });
+      const afterManualRetire = await provider.retrieve({ query: "", scope: SCOPE }, CONTEXT);
+      assert.equal(afterManualRetire.items.length, 0);
+      assert.ok(volatileNote.ref.resourceId.length > 0);
+
+      // Missing ref returns zero retired; foreign scope, stale anchors, aborted signal, and malformed inputs fail closed.
+      const missingRes = await provider.retire!(
+        { ref: { ...durable.ref, resourceId: "mem_missing" }, reason: "absent" },
+        CONTEXT,
+      );
+      assert.deepEqual(missingRes, { retiredCount: 0, retiredResourceIds: [] });
+
+      const aborted = new AbortController();
+      aborted.abort();
+      await assert.rejects(
+        () => provider.retire!({ ref: durable.ref, reason: "cancel" }, { ...CONTEXT, signal: aborted.signal }),
+        (err: unknown) => err instanceof DomainProviderError && err.code === "cancelled",
+      );
+
+      const errorCases: readonly { readonly name: string; readonly input: unknown; readonly ctx?: MemoryCallContext; readonly code: string }[] = [
+        { name: "foreign scope", input: { ref: durable.ref }, ctx: { ...CONTEXT, scope: OTHER_SCOPE }, code: "permission_denied" },
+        { name: "wrong providerId", input: { ref: { ...durable.ref, providerId: "memory:other" } }, code: "permission_denied" },
+        { name: "stale revision", input: { ref: { ...durable.ref, revision: "stale_rev" } }, code: "stale_reference" },
+        { name: "both ref and relatedGoalId", input: { ref: durable.ref, relatedGoalId: "ws_1" }, code: "invalid_input" },
+        { name: "neither ref nor relatedGoalId", input: { reason: "empty" }, code: "invalid_input" },
+        { name: "unanchored ref", input: { ref: { providerId: durable.ref.providerId, resourceType: "memory", resourceId: durable.ref.resourceId } }, code: "invalid_input" },
+        { name: "non-boolean onlyExpiring", input: { relatedGoalId: "ws_1", onlyExpiring: "yes" }, code: "invalid_input" },
+        { name: "empty reason", input: { relatedGoalId: "ws_1", reason: "  " }, code: "invalid_input" },
+      ];
+      for (const row of errorCases) {
+        await assert.rejects(
+          () => provider.retire!(row.input as never, row.ctx ?? CONTEXT),
+          (err: unknown) => err instanceof DomainProviderError && err.code === row.code,
+          row.name,
+        );
+      }
+
+      await assert.rejects(
+        () => provider.retrieve({ query: "", scope: SCOPE, includeHistorical: "yes" as never }, CONTEXT),
+        (err: unknown) => err instanceof DomainProviderError && err.code === "invalid_input",
+      );
+    } finally {
+      await closeProvider(provider);
+    }
+  });
 });

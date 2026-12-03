@@ -44,6 +44,8 @@ import type {
   MemoryQueryResult,
   MemoryReadResult,
   MemoryRecordKind,
+  MemoryRetireInput,
+  MemoryRetireResult,
   MemoryWriteInput,
   MemoryWriteResult,
 } from "@ludens/cognitive-resources/memory/contracts";
@@ -490,6 +492,13 @@ function parseQuery(
     }
     includeSuperseded = input.includeSuperseded;
   }
+  let includeHistorical: boolean | undefined;
+  if (input.includeHistorical !== undefined) {
+    if (typeof input.includeHistorical !== "boolean") {
+      throw invalidInput("includeHistorical", "must be a boolean");
+    }
+    includeHistorical = input.includeHistorical;
+  }
 
   return {
     query,
@@ -506,6 +515,66 @@ function parseQuery(
     ...(minConfidence === undefined ? {} : { minConfidence }),
     ...(provenanceKinds === undefined ? {} : { provenanceKinds }),
     ...(includeSuperseded === undefined ? {} : { includeSuperseded }),
+    ...(includeHistorical === undefined ? {} : { includeHistorical }),
+  };
+}
+
+function parseRetireInput(
+  rawInput: unknown,
+  providerId: string,
+): MemoryRetireInput {
+  const input = asRecord(rawInput, "input");
+  const hasRef = "ref" in input && input.ref !== undefined;
+  const hasGoal = "relatedGoalId" in input && input.relatedGoalId !== undefined;
+  if (hasRef === hasGoal) {
+    throw invalidInput("input", "must supply exactly one of ref or relatedGoalId");
+  }
+  let reason: string | undefined;
+  if (input.reason !== undefined) {
+    if (typeof input.reason !== "string" || input.reason.trim().length === 0) {
+      throw invalidInput("reason", "must be a non-empty string");
+    }
+    reason = input.reason.trim();
+  }
+  if (hasRef) {
+    const ref = parseWith(parseResourceRef, input.ref, "ref");
+    if (ref.providerId !== providerId) {
+      throw new DomainProviderError(
+        "permission_denied",
+        "reference belongs to another provider",
+      );
+    }
+    if (ref.resourceType !== RESOURCE_TYPE) {
+      throw invalidInput("ref.resourceType", "must be memory");
+    }
+    if (ref.revision === undefined && ref.contentHash === undefined) {
+      throw invalidInput(
+        "ref",
+        "must carry revision or contentHash for exact retire",
+      );
+    }
+    return {
+      ref: ref as MemoryExactRef,
+      ...(reason === undefined ? {} : { reason }),
+    };
+  }
+  if (
+    typeof input.relatedGoalId !== "string" ||
+    input.relatedGoalId.trim().length === 0
+  ) {
+    throw invalidInput("relatedGoalId", "must be a non-empty string");
+  }
+  let onlyExpiring: boolean | undefined;
+  if (input.onlyExpiring !== undefined) {
+    if (typeof input.onlyExpiring !== "boolean") {
+      throw invalidInput("onlyExpiring", "must be a boolean");
+    }
+    onlyExpiring = input.onlyExpiring;
+  }
+  return {
+    relatedGoalId: input.relatedGoalId.trim(),
+    ...(onlyExpiring === undefined ? {} : { onlyExpiring }),
+    ...(reason === undefined ? {} : { reason }),
   };
 }
 
@@ -635,6 +704,24 @@ export function createMemoryProvider(
       throwIfAborted(context.signal);
       return result;
     },
+
+    ...(backend.store.retire === undefined
+      ? {}
+      : {
+          async retire(rawInput, rawContext): Promise<MemoryRetireResult> {
+            const context = readContext(rawContext);
+            throwIfAborted(context.signal);
+            const input = parseRetireInput(rawInput, providerId);
+            throwIfAborted(context.signal);
+            const result = await backend.store.retire!(
+              input,
+              context.scope,
+              context.signal,
+            );
+            throwIfAborted(context.signal);
+            return result;
+          },
+        }),
 
     health: () => backend.health(),
     close: () =>
