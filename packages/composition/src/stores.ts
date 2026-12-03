@@ -565,24 +565,21 @@ export async function createDeploymentStores(
           throw new Error("memory partition scope is invalid");
         }
         const profileId = assertSafePathSegment(scope.profileId, "profileId");
+        const worldKey = scope.kind === "world" ? assertSafePathSegment(scope.worldKey, "worldKey") : undefined;
+        const key = worldKey === undefined ? `shared:${profileId}` : `world:${profileId}:${worldKey}`;
+        const existing = memoryProviders.get(key);
+        if (existing !== undefined) {
+          return existing.then((entry) => entry.provider);
+        }
         assertNoCaseCollision(profilesDir, profileId, "profileId");
         rememberSegment("profiles", profileId, "profileId");
         const profileDir = join(profilesDir, profileId, "memory");
         let filePath = join(profileDir, "shared.sqlite");
-        if (scope.kind === "world") {
-          const worldKey = assertSafePathSegment(scope.worldKey, "worldKey");
+        if (worldKey !== undefined) {
           const worldDir = join(profileDir, "world");
           assertNoCaseCollision(worldDir, worldKey, "worldKey", ".sqlite");
           rememberSegment(worldDir, worldKey, "worldKey");
           filePath = join(worldDir, `${worldKey}.sqlite`);
-        }
-        const key =
-          scope.kind === "world"
-            ? `world:${scope.profileId}:${scope.worldKey}`
-            : `shared:${scope.profileId}`;
-        const existing = memoryProviders.get(key);
-        if (existing !== undefined) {
-          return existing.then((entry) => entry.provider);
         }
         const opening = (async () => {
           if (config.memoryProvider !== undefined) {
@@ -630,12 +627,12 @@ export async function createDeploymentStores(
           throw new Error("deployment stores are closed");
         }
         const key = assertSafePathSegment(worldKey, "worldKey");
-        assertNoCaseCollision(worldsDir, key, "worldKey", ".sqlite");
-        rememberSegment(worldsDir, key, "worldKey");
         const existing = worldProviders.get(key);
         if (existing !== undefined && !existing.provider.hasFailed) {
           return existing.provider;
         }
+        assertNoCaseCollision(worldsDir, key, "worldKey", ".sqlite");
+        rememberSegment(worldsDir, key, "worldKey");
         if (existing !== undefined) {
           void existing.closeStep.close().then(
             () => worldCloseSteps.delete(existing.closeStep),

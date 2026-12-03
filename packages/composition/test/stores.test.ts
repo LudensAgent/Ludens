@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { rmdirSync } from "node:fs";
+import fs, { rmdirSync } from "node:fs";
 import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -134,6 +135,37 @@ function wakeupRecord(key: string, sessionId: string) {
 }
 
 describe("createDeploymentStores", () => {
+  it("skips directory scans for cached providers and still checks cold opens", async (t) => {
+    await withTempDir(async (dir) => {
+      const stores = await createDeploymentStores({ dataDir: dir });
+      const shared = { kind: "shared", profileId: "probe" } as const;
+      const partition = { kind: "world", profileId: "probe", worldKey: "world" } as const;
+      try {
+        const world = stores.openWorldProvider("world");
+        await world.health();
+        const sharedMemory = await stores.getMemoryProvider(shared);
+        const worldMemory = await stores.getMemoryProvider(partition);
+        const scan = t.mock.method(fs, "readdirSync");
+        syncBuiltinESMExports();
+        try {
+          assert.equal(stores.openWorldProvider("world"), world);
+          assert.equal(await stores.getMemoryProvider(shared), sharedMemory);
+          assert.equal(await stores.getMemoryProvider(partition), worldMemory);
+          assert.equal(scan.mock.callCount(), 0, "warm opens must not scan any directory");
+          assert.throws(() => stores.openWorldProvider("WORLD"), /collides/);
+          await assert.rejects(stores.getMemoryProvider({ ...shared, profileId: "PROBE" }), /collides/);
+          await assert.rejects(stores.getMemoryProvider({ ...partition, worldKey: "WORLD" }), /collides/);
+          assert.ok(scan.mock.callCount() >= 3, "new spellings require filesystem checks");
+        } finally {
+          scan.mock.restore();
+          syncBuiltinESMExports();
+        }
+      } finally {
+        await stores.close();
+      }
+    });
+  });
+
   it("creates default stores and closes them in order", async () => {
     await withTempDir(async (dir) => {
       const stores = await createDeploymentStores({
@@ -215,6 +247,10 @@ describe("createDeploymentStores", () => {
         const failed = stores.openWorldProvider("w");
         assert.equal((await failed.health()).status, "unavailable");
         rmdirSync(path);
+        const collision = join(dir, "deployment", "worlds", "W.sqlite");
+        await writeFile(collision, "");
+        assert.throws(() => stores.openWorldProvider("w"), /collides/);
+        await rm(collision);
         const reopened = stores.openWorldProvider("w");
         assert.notEqual(reopened, failed);
         assert.deepEqual(await reopened.health(), { status: "healthy" });
@@ -510,6 +546,10 @@ describe("createDeploymentStores", () => {
         () => stores.getMemoryProvider({ kind: "shared", profileId: "p" }),
         /factory failed/
       );
+      const collision = join(dir, "profiles", "P");
+      await mkdir(collision, { recursive: true });
+      await assert.rejects(stores.getMemoryProvider({ kind: "shared", profileId: "p" }), /collides/);
+      rmdirSync(collision);
       const provider = await stores.getMemoryProvider({
         kind: "shared",
         profileId: "p",

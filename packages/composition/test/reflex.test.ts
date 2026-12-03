@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import fs, { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -70,6 +71,46 @@ async function withDir(run: (dataDir: string) => Promise<void>): Promise<void> {
 }
 
 describe("reflex store", () => {
+  it("reuses unchanged orders and sees store writes, external replacements and deletions", async (t) => {
+    await withDir(async (dataDir) => {
+      const store = createReflexStore({ dataDir });
+      const session = "session-1";
+      const path = join(dataDir, "sessions", session, "reflex.json");
+      await store.create(session, order(), "agent_tool");
+      const [first] = await store.list(session);
+      assert.ok(first);
+      Reflect.set(first.inputs, "target", "mutated by reader");
+      const read = t.mock.method(fs, "readFile");
+      syncBuiltinESMExports();
+      try {
+        assert.deepEqual(await store.list(session), [order()]);
+        assert.equal(read.mock.callCount(), 0, "unchanged orders must not be read again");
+        await store.recordTrigger(session, first.id, 2_000);
+        assert.equal((await store.list(session))[0]?.triggerCount, 1);
+        await store.markExpired(session, first.id, 100_000);
+        assert.equal((await store.list(session))[0]?.expiryNotifiedAt, 100_000);
+        await store.update(session, order({ eventType: "changed" }));
+        assert.equal((await store.list(session))[0]?.eventType, "changed");
+
+        const replacement = order({ id: "order-2" });
+        await writeFile(path + ".replacement", JSON.stringify([replacement]));
+        await rename(path + ".replacement", path);
+        assert.deepEqual(await store.list(session), [replacement]);
+        await writeFile(path, "{");
+        await assert.rejects(store.list(session), { code: "corrupt" });
+        await rm(path);
+        assert.deepEqual(await store.list(session), []);
+        await store.create(session, replacement, "agent_tool");
+        assert.deepEqual(await store.list(session), [replacement]);
+        assert.equal(await store.remove(session, replacement.id), true);
+        assert.deepEqual(await store.list(session), []);
+      } finally {
+        read.mock.restore();
+        syncBuiltinESMExports();
+      }
+    });
+  });
+
   it("creates only from the Agent tool and lists, updates and removes", async () => {
     await withDir(async (dataDir) => {
       const store = createReflexStore({ dataDir });

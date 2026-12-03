@@ -1,5 +1,5 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { isMainThread, parentPort, workerData } from "node:worker_threads";
+import { isMainThread, parentPort } from "node:worker_threads";
 
 import { WORLD_QUERY_LIMITS, worldFactScopeId, worldRevisionToken, worldSubjectId, type WorldModelProvider, type WorldStateItem } from "@ludens/cognitive-resources/world";
 import { createInMemoryWorldStore } from "@ludens/cognitive-resources/world/in-memory";
@@ -22,6 +22,10 @@ export interface WorldLedgerWorkerRequest {
   readonly offlineSinceMs?: number;
   readonly now: number;
 }
+
+export type WorldLedgerWorkerReply =
+  | { readonly id: number; readonly projection: Awaited<ReturnType<typeof readSessionWorldLedgerFromSqlite>> }
+  | { readonly id: number; readonly error: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -454,6 +458,15 @@ export async function readSessionWorldLedgerFromSqlite(request: WorldLedgerWorke
   }
 }
 
-if (!isMainThread && workerData?.kind === "session-world-ledger") {
-  parentPort!.postMessage(await readSessionWorldLedgerFromSqlite(workerData as WorldLedgerWorkerRequest));
+if (!isMainThread && import.meta.main && parentPort) {
+  const port = parentPort;
+  port.on("message", async ({ id, request }: { id: number; request: WorldLedgerWorkerRequest }) => {
+    let reply: WorldLedgerWorkerReply;
+    try {
+      reply = { id, projection: await readSessionWorldLedgerFromSqlite(request) };
+    } catch (error) {
+      reply = { id, error: error instanceof Error ? error.message : String(error) };
+    }
+    port.postMessage(reply);
+  });
 }
