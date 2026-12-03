@@ -2717,3 +2717,138 @@ test("Progress fact surfaces method revisions and top repeated actions factually
     }
   }
 });
+
+test("ResourceMetricCatalog aggregates interchangeable supplies in Declared needs, Carried supplies, and burn-rate facts", () => {
+  const catalog = {
+    fuel: {
+      unit: "MJ",
+      companionMetric: "burn_bonus",
+      perUnit: { coal_block: 8, peat: 2, timber: 5 },
+      excludedItems: ["volatile_sludge"],
+    },
+    burn_bonus: {
+      unit: "bonus",
+      perUnit: { coal_block: 12.8, peat: 1.2, timber: 6 },
+      excludedItems: ["volatile_sludge"],
+    },
+  } as const;
+  const stage = workspaceOf({
+    horizon: "stage",
+    goalKind: "gathering",
+    goal: "Prepare expedition fuel",
+    needs: [
+      { resource: "fuel", quantity: 60, note: "expedition energy" },
+      { resource: "rope", quantity: 4 },
+    ],
+    checklist: [{ id: "chk_1", text: "Stockpile fuel", status: "active", updatedAt: 1_000 }],
+  });
+
+  const explorationStage = workspaceOf({
+    horizon: "stage",
+    goalKind: "exploration",
+    goal: "Scout frontier",
+    needs: [{ resource: "fuel", quantity: 60, note: "expedition energy" }],
+    checklist: [{ id: "chk_1", text: "Map frontier", status: "active", updatedAt: 1_000 }],
+  });
+
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly target: typeof stage;
+    readonly facts: Parameters<typeof renderWorkingContextOverview>[2];
+    readonly expected: readonly string[];
+    readonly forbidden?: readonly RegExp[];
+  }> = [
+    {
+      label: "carried + remembered metric totals exclude adverse items and keep companion reserve",
+      target: explorationStage,
+      facts: {
+        resourceMetrics: catalog,
+        assetCounts: new Map([
+          ["coal_block", 4],
+          ["timber", 3],
+          ["volatile_sludge", 5],
+        ]),
+        storageAssetCounts: new Map([["peat", 10], ["volatile_sludge", 20]]),
+      },
+      expected: [
+        "Declared needs (carried and remembered storage vs budget): fuel 47 MJ carried + 20 MJ remembered (unverified) / 60 MJ [covered with remembered] (expedition energy)",
+        "Carried supplies & gear fact (observed): stacks volatile_sludge x5, coal_block x4, timber x3; fuel 47 MJ (69.2 bonus) [coal_block x4 (+8/+12.8), timber x3 (+5/+6)] (excluded: volatile_sludge x5).",
+        "Observed carried shortfalls: fuel short 13 MJ.",
+      ],
+    },
+    {
+      label: "verified storage + low-yield carried items show exact shortfall",
+      target: explorationStage,
+      facts: {
+        resourceMetrics: catalog,
+        assetCounts: new Map([["peat", 5]]),
+        verifiedStorageAssetCounts: new Map([["timber", 2]]),
+      },
+      expected: [
+        "Declared needs (carried and verified storage vs budget): fuel 10 MJ carried + 10 MJ stored / 60 MJ [short 40 MJ] (expedition energy)",
+        "fuel 10 MJ (6 bonus) [peat x5 (+2/+1.2)]",
+      ],
+    },
+    {
+      label: "metric gathering burn-rate renders unit labels and combined stock",
+      target: stage,
+      facts: {
+        resourceMetrics: catalog,
+        assetCounts: new Map([["coal_block", 4], ["rope", 4]]),
+        sessionBurnRates: [{
+          resource: "fuel",
+          kind: "metric",
+          unit: "MJ",
+          consumed: 20,
+          onlineWindowMs: 600_000,
+          remainingCarried: 32,
+          storedRemembered: 10,
+        }],
+      },
+      expected: [
+        "Gathering burn-rate fact: fuel -20 MJ over ~10m online (~20 MJ/10m, stock: 32 MJ carried + 10 MJ remembered).",
+      ],
+    },
+    {
+      label: "metric exploration drain renders unit labels and runway",
+      target: explorationStage,
+      facts: {
+        stageWorkspaceId: explorationStage.workspaceId,
+        resourceMetrics: catalog,
+        assetCounts: new Map([["coal_block", 4]]),
+        explorationDrainRates: [{
+          resource: "fuel",
+          kind: "metric",
+          unit: "MJ",
+          consumed: 20,
+          onlineWindowMs: 600_000,
+          remainingCarried: 32,
+        }],
+      },
+      expected: [
+        "Exploration drain fact: fuel -20 MJ (~20 MJ/10m, 32 MJ left (~16m at current drain)).",
+      ],
+    },
+    {
+      label: "absent catalog falls back to plain item-count accounting",
+      target: stage,
+      facts: {
+        assetCounts: new Map([["coal_block", 4], ["rope", 4]]),
+      },
+      expected: [
+        "Declared needs (observed vs budget): fuel 0/60 [short 60] (expedition energy), rope 4/4 [met]",
+      ],
+      forbidden: [/MJ|bonus/],
+    },
+  ];
+
+  for (const c of cases) {
+    const overview = renderWorkingContextOverview(c.target, undefined, c.facts);
+    for (const expected of c.expected) {
+      assert.ok(overview.includes(expected), `${c.label} missing "${expected}" in:\n${overview}`);
+    }
+    for (const pattern of c.forbidden ?? []) {
+      assert.doesNotMatch(overview, pattern, c.label);
+    }
+  }
+});

@@ -2233,6 +2233,7 @@ export function createSessionService(
       const goalProgress = createGoalProgressTracker({
         sessionKey: record.sessionKey,
         ...initialExplorationLedger,
+        ...(facts.resourceMetrics && { resourceMetrics: facts.resourceMetrics }),
       });
       const visitedWriteQueue = createSerialQueue();
       const flushVisitedSectors = (flushOpts?: { readonly force?: boolean }): Promise<void> =>
@@ -2260,6 +2261,7 @@ export function createSessionService(
         const now = clock();
         const offline = offlineIntervalsRef.current;
         return { ...goalProgress.runtimeFacts(now, offline, pausedIntervalsRef.current), ...worldLedger.runtimeFacts(latestOfflineBoundary(offline)),
+          ...(facts.resourceMetrics && { resourceMetrics: facts.resourceMetrics }),
           ...(affectController && { affectSummary: affectController.readOverviewSummary(now, offline, pausedIntervalsRef.current) }),
           ...(macroRetrospectiveSessions.has(record.sessionKey) && { isMacroRetrospective: true }) };
       };

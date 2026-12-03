@@ -34,6 +34,7 @@ export {
 } from "@ludens/core/context-state/workspace-tools.ts";
 export {
   STALE_SUMMARY_REVISION_LAG,
+  computeResourceMetricTotal,
   extractWorkspaceAnchorLocations,
   mergeNoActiveWorkspaceFocus,
   mergeWorkingContextFocus,
@@ -45,10 +46,15 @@ export {
   resolveEffectiveGoalKind,
   resolveOpenProject,
   resolveParentProject,
+  resolveResourceMetric,
   resolveSuspendedStages,
   type ApproachExpenditureLedgerFact,
   type AssetDurabilityReading,
   type ExtractedWorkspaceAnchorLocation,
+  type ResourceMetricCatalog,
+  type ResourceMetricContributor,
+  type ResourceMetricDefinition,
+  type ResourceMetricTotalResult,
   type WorkspaceDurableDepletionEntry,
   type WorkspaceResourceRateEntry,
   type WorkspaceRouteLedgerFacts,

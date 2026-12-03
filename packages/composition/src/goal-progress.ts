@@ -10,8 +10,11 @@ import type { ContextSignal } from "@ludens/core/context";
 import {
   STALE_SUMMARY_REVISION_LAG,
   WORKING_CONTEXT_GOAL_KINDS,
+  computeResourceMetricTotal,
+  resolveResourceMetric,
   type ApproachExpenditureLedgerFact,
   type AssetDurabilityReading,
+  type ResourceMetricCatalog,
   type WorkingContext,
   type WorkingContextGoalKind,
   type WorkingContextNeed,
@@ -225,6 +228,8 @@ export interface GoalProgressTrackerOptions {
   readonly initialRecentClosedStages?: ExplorationLedgerFile["recentClosedStages"];
   readonly initialProjectRework?: PersistedProjectRework;
   readonly initialApproachLedger?: PersistedApproachLedgerState;
+  /** Optional game-agnostic scalar metric catalog for aggregating interchangeable consumable burn rates. */
+  readonly resourceMetrics?: ResourceMetricCatalog;
   readonly initialDurableDepletions?: ExplorationLedgerFile["durableDepletions"];
 }
 
@@ -269,7 +274,7 @@ export interface WorldLedger {
 
 interface ConsumptionTotal {
   resource: string;
-  kind: WorkspaceResourceRateEntry["kind"];
+  kind: "count" | "durability";
   consumed: number;
 }
 
@@ -447,16 +452,21 @@ function approachTopLosses(losses: ReadonlyMap<string, ConsumptionTotal>, closed
 }
 
 function consumptionRates(events: readonly ConsumptionTotal[], latest: WorldLedger | undefined, onlineWindowMs: number,
-  needs?: WorkingContext["needs"]): WorkspaceResourceRateEntry[] | undefined {
+  needs?: WorkingContext["needs"], resourceMetrics?: ResourceMetricCatalog): WorkspaceResourceRateEntry[] | undefined {
   if (!events.length) return undefined;
   const identify = resourceIdentity([...resourceKeys(latest ?? {}, true), ...events.map(event => event.resource)]);
   const stock = indexLedger(latest ?? {}, identify);
-  const targets = new Set(needs?.map(need => identify(need.resource)));
+  const targets = new Set(needs?.map(need => {
+    const metric = resolveResourceMetric(need.resource, resourceMetrics);
+    return metric ? metric.key : identify(need.resource);
+  }));
   const totals = new Map<string, WorkspaceResourceRateEntry>();
+  const consumedCounts = new Map<string, number>();
   for (const event of events) {
     const id = identify(event.resource);
     const resource = id ?? event.resource;
     const { kind } = event;
+    if (kind === "count") consumedCounts.set(resource, (consumedCounts.get(resource) ?? 0) + event.consumed);
     const key = `${kind}:${resource}`;
     const prev = totals.get(key);
     const wear = stock.carriedDurability?.get(resource);
@@ -469,6 +479,33 @@ function consumptionRates(events: readonly ConsumptionTotal[], latest: WorldLedg
       ...(includeStock && stock.verifiedStorageCounts && { storedVerified: stock.verifiedStorageCounts.get(resource) ?? 0 }),
       ...(includeStock && stock.rememberedStorageCounts && { storedRemembered: stock.rememberedStorageCounts.get(resource) ?? 0 }),
     });
+  }
+  if (resourceMetrics !== undefined && consumedCounts.size > 0) {
+    const companionKeys = new Set(
+      Object.values(resourceMetrics)
+        .map(def => def.companionMetric)
+        .filter((key): key is string => typeof key === "string" && key.length > 0),
+    );
+    const includeStorage = needs !== undefined && latest?.storageComplete !== false;
+    for (const [metricKey, def] of Object.entries(resourceMetrics)) {
+      if (companionKeys.has(metricKey) && !targets.has(metricKey)) continue;
+      const metricConsumed = computeResourceMetricTotal(consumedCounts, def).total;
+      if (metricConsumed <= 0) continue;
+      totals.set(`metric:${metricKey}`, {
+        resource: metricKey,
+        kind: "metric",
+        ...(def.unit ? { unit: def.unit } : {}),
+        consumed: metricConsumed,
+        onlineWindowMs,
+        ...(latest?.carriedCounts && { remainingCarried: computeResourceMetricTotal(latest.carriedCounts, def).total }),
+        ...(includeStorage && latest?.verifiedStorageCounts && {
+          storedVerified: computeResourceMetricTotal(latest.verifiedStorageCounts, def).total,
+        }),
+        ...(includeStorage && latest?.rememberedStorageCounts && {
+          storedRemembered: computeResourceMetricTotal(latest.rememberedStorageCounts, def).total,
+        }),
+      });
+    }
   }
   return [...totals.values()].sort((a, b) => Number(targets.has(b.resource)) - Number(targets.has(a.resource)) ||
     b.consumed - a.consumed || a.resource.localeCompare(b.resource));
@@ -2154,7 +2191,7 @@ export function createGoalProgressTracker(
       const sessionRates = sessionLedgerStartedAt === undefined ? undefined : consumptionRates(
         sessionBurnEntries.flatMap(entry => [...entry.totals.values()]), currentLedger,
         hadPrunedBurnEntry ? BURN_WINDOW_MS : Math.max(1, Math.min(BURN_WINDOW_MS, computeOnlineElapsedMs(sessionLedgerStartedAt, now, offlineIntervals))),
-        activeWorkspace?.needs ?? []);
+        activeWorkspace?.needs ?? [], options.resourceMetrics);
       const durableDepletionFacts = [...durableChanges].flatMap(([resource, changes]) => {
         let depletedCount = 0;
         let replacedCount = 0;
@@ -2251,7 +2288,8 @@ export function createGoalProgressTracker(
         : undefined;
       const effectiveStageWorkspaceId = hasMidRunStageVisit ? visitWorkspaceId! : snap!.workspaceId;
       const drain = effectiveHorizon === "project" ? undefined : consumptionRates([...stageDrainTotals.values()],
-        currentLedger, Math.max(1, computeOnlineElapsedMs(stageSpaceStartedAt, now, offlineIntervals)));
+        currentLedger, Math.max(1, computeOnlineElapsedMs(stageSpaceStartedAt, now, offlineIntervals)),
+        undefined, options.resourceMetrics);
       const inferredGoalKind = effectiveHorizon !== "project" && activeWorkspace?.goalKind === undefined
         ? inferGoalKind() : undefined;
       return {

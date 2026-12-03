@@ -10,6 +10,7 @@
  */
 
 import type { StateSnapshotDeclaration } from "@ludens/core/context";
+import type { ResourceMetricCatalog } from "@ludens/core/context-state";
 import type { SessionId } from "@ludens/core/protocol";
 import type {
   BlueprintDesignDomainSpec,
@@ -129,6 +130,12 @@ export interface AdapterEnvironmentFacts {
    * an unmapped slot is never fabricated.
    */
   readonly stateSnapshot?: StateSnapshotDeclaration;
+  /**
+   * Optional game-agnostic scalar metric catalog for interchangeable
+   * consumable or fuel resources (for example nutrition/saturation or fuel energy).
+   * Absent means Core and Composition account for assets strictly by item count.
+   */
+  readonly resourceMetrics?: ResourceMetricCatalog;
 }
 
 export interface AdapterEventSource {
