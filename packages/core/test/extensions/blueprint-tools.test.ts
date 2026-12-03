@@ -337,7 +337,7 @@ describe("subgrade material rules", () => {
   });
 });
 
-describe("summarizeFacilityApronTerrain", () => {
+describe("facility apron terrain and planning", () => {
   const record = parseSpatialBlueprintRecord({
     blueprintId: "facility", revision: 1, title: "Facility", status: "completed", updatedAt: 1,
     spaceId: "space-a",
@@ -447,6 +447,45 @@ describe("summarizeFacilityApronTerrain", () => {
       assert.equal(summary.observedApronColumns, pillars + 4, name);
       assert.equal(summary.pillarCount, pillars, name);
       assert.deepEqual(summary.pillarSampleCoords, pillars ? [{ x: 6, y: 2, z: 2, material: "support" }] : [], name);
+    }
+  });
+
+  it("excludes exposed fluid surfaces while retaining exposed solid surfaces above fluid", () => {
+    const terrain = [5, 6, 7].flatMap(x => [1, 2, 3].flatMap(z => {
+      if (x !== 6 || z !== 2) return [observed(x, 0, z, "support"), observed(x, 1, z, "empty")];
+      return [observed(x, -4, z, "support"), observed(x, -3, z, "fluid-a"),
+        observed(x, -2, z, "fluid-a"), observed(x, -1, z, "empty")];
+    }));
+    const nonSupportingLabels = new Set(["fluid-a"]);
+    for (const [label, fluidLabels, extra, pitY] of [
+      ["undeclared fluid retains previous classification", undefined, [], -4],
+      ["exposed fluid", new Set(["fluid-a"]), [], undefined],
+      ["fluid at the unobserved upper edge", new Set(["fluid-a"]), [observed(6, 2, 2, "fluid-a")], undefined],
+      ["exposed solid above fluid", new Set(["fluid-a"]),
+        [5, 6, 7].map(x => observed(x, -2, 2, "support")), -2],
+      ["fluid at the scan floor", new Set(["fluid-a"]),
+        [-5, -4, -3].map(y => observed(6, y, 2, "fluid-a")), undefined],
+    ] as const) {
+      const summary = summarizeFacilityApronTerrain(record, [], [...terrain, ...extra], { nonSupportingLabels, fluidLabels });
+      assert.equal(summary.pitCount, pitY === undefined ? 0 : 1, label);
+      assert.deepEqual(summary.pitSampleCoords, pitY === undefined ? [] : [{ x: 6, y: pitY, z: 2 }], label);
+      assert.equal(summary.pillarCount, 0, label);
+    }
+  });
+
+  it("keeps sill-adjacent damage when a large depression opens across the scan horizon", () => {
+    for (const [label, openColumns, expectedPits] of [
+      ["enclosing rim", 0, 30], ["narrow opening", 3, 30], ["four open columns", 4, 5], ["open valley", 5, 5],
+    ] as const) {
+      const terrain = Array.from({ length: 7 }, (_, i) => i + 5).flatMap(x =>
+        Array.from({ length: 7 }, (_, i) => i - 1).flatMap(z => {
+          const y = z >= 0 && z < 5 && (x < 11 || z < openColumns) ? -3 : 0;
+          return [observed(x, y, z, "support"), observed(x, y + 1, z, "empty")];
+        }),
+      );
+      const summary = summarizeFacilityApronTerrain(record, [], terrain, { apronWidth: 6 });
+      assert.equal(summary.pitCount, expectedPits, label);
+      if (openColumns >= 4) assert.deepEqual(summary.pitSampleCoords.map(({ x }) => x), [5, 5, 5, 5, 5], label);
     }
   });
 
@@ -593,6 +632,293 @@ describe("summarizeFacilityApronTerrain", () => {
     }
     for (const apronWidth of [0, 1.5, 13]) {
       assert.throws(() => summarizeFacilityApronTerrain(record, [record], [], { apronWidth }), /1\.\.12/);
+    }
+  });
+
+  it("plans apron_batch clears and supported subgrade fills without changing any blueprint", async () => {
+    const terrain = [5, 6, 7, 8].flatMap(x => [-1, 0, 1, 2, 3, 4, 5].flatMap(z => {
+      if (x === 5 && z === 0) return [
+        observed(x, -2, z, "support"), observed(x, -1, z, "empty"), observed(x, 0, z, "empty"),
+      ];
+      if (x === 6 && z === 2) return [0, 1, 2].map(y => observed(x, y, z, "panel"));
+      if (x === 7 && z === 4) return [
+        observed(x, -1, z, "support"), observed(x, 0, z, "empty"),
+        observed(x, 1, z, "panel"), observed(x, 2, z, "cover"),
+      ];
+      return [observed(x, 0, z, "support"), observed(x, 1, z, "empty")];
+    }));
+    terrain.push(observed(4, -1, 4, "empty"), observed(4, -2, 4, "empty"), observed(4, -3, 4, "support"),
+      observed(2, -1, 2, "empty"), observed(3, -1, 0, "liquid"), observed(3, -2, 0, "empty"));
+    for (const status of ["planned", "in_progress", "paused", "completed"] as const) {
+      const store = createInMemorySpatialBlueprintStore();
+      await store.save({ ...record, status });
+      const before = structuredClone(await store.list());
+      const [plan] = createBlueprintTools({
+        store: { ...store, save: () => assert.fail("definition write"), saveProgress: () => assert.fail("progress write"),
+          delete: () => assert.fail("definition deletion") },
+        onChanged: () => assert.fail("change notification"),
+        fluidLabels: ["liquid"], subgradeMaterialGroup: { members: ["grit", "subfill"], placeWith: "subfill" },
+        readObservedRegion: async (bounds) => {
+          assert.deepEqual(bounds, { min: { x: -4, y: -5, z: -4 }, max: { x: 8, y: 2, z: 8 } }, status);
+          return terrain;
+        },
+      });
+      const result = parseBody<{ complete: boolean; counts: Record<string, number>; batch: Array<Record<string, unknown>> }>(
+        await plan!.handler({ operation: "apron_batch", blueprintId: record.blueprintId }, CTX),
+      );
+      assert.equal(result.complete, false, status);
+      assert.deepEqual(result.counts, { total: 8, clearTargets: 4, fillTargets: 4,
+        pitColumns: 1, pillarColumns: 1, floatingRemnants: 1, undercutColumns: 1, reachableNow: 8 }, status);
+      assert.deepEqual(result.batch.filter(step => step.action === "clear").map(({ x, y, z }) => [x, y, z]),
+        [[6, 2, 2], [7, 2, 4], [6, 1, 2], [7, 1, 4]], status);
+      const fills = result.batch.filter(step => step.action === "place_or_set");
+      assert.deepEqual(fills.map(({ x, y, z }) => [x, y, z]).sort(), [[4, -1, 4], [4, -2, 4], [5, -1, 0], [5, 0, 0]], status);
+      for (const step of fills) assert.partialDeepStrictEqual(step,
+        { role: "subgrade", expect: "subfill", acceptedMaterials: ["subfill", "grit"] }, status);
+      assert.partialDeepStrictEqual(fills.find(step => step.x === 4 && step.y === -1),
+        { chainedFromBatch: true, support: { x: 4, y: -2, z: 4 }, face: "up" }, status);
+      assert.deepEqual(await store.list(), before, status);
+    }
+  });
+
+  it("adds optional apron evidence to successful live completion within the response budget", async () => {
+    const intact = record.cells.map(({ x, y, z, expect }) => observed(x, y, z, expect));
+    const beds = [5, 6].flatMap(x => [-1, 0, 1, 2].flatMap(z => {
+      const y = x === 5 && (z === 0 || z === 1) ? -2 : 0;
+      return [observed(x, y, z, "support"), observed(x, y + 1, z, "empty")];
+    }));
+    const onePit = [...beds, observed(5, -1, 0, "liquid"), observed(5, 0, 0, "empty")];
+    const level = [...onePit, observed(5, -1, 1, "liquid"), observed(5, 0, 1, "empty")];
+    const pillar = [...level, observed(5, 1, 2, "panel"), observed(5, 2, 2, "panel"),
+      observed(5, 0, 3, "support"), observed(5, 1, 3, "empty")];
+    const remnant = [...level, observed(7, 0, 2, "support"), observed(7, 1, 2, "empty"), observed(7, 2, 2, "panel")];
+    const collar = { min: { x: -4, y: -5, z: -4 }, max: { x: 8, y: 2, z: 8 } };
+    const region = { ...record.bounds, solidCells: intact };
+    for (const [label, terrain, args, budget, reads, expected] of [
+      ["two dry pits", beds, {}, undefined, [record.bounds, collar], [2, 0, 0]],
+      ["one dry pit", onePit, {}, undefined, [record.bounds, collar], undefined],
+      ["pillar", pillar, {}, undefined, [record.bounds, collar], [0, 1, 0]],
+      ["floating remnant", remnant, {}, undefined, [record.bounds, collar], [0, 0, 1]],
+      ["filled with fluid", level, {}, undefined, [record.bounds, collar], undefined],
+      ["collar read failed", undefined, {}, undefined, [record.bounds, collar], undefined],
+      ["explicit cells", beds, { observed: intact }, undefined, [], undefined],
+      ["explicit region", beds, { observedRegion: region }, undefined, [], undefined],
+      ["limited budget", beds, {}, 750, [record.bounds, collar], undefined],
+    ] as const) {
+      const store = createInMemorySpatialBlueprintStore();
+      await store.save({ ...record, status: "planned" });
+      const observedBounds: Array<typeof record.bounds> = [];
+      const [plan] = createBlueprintTools({ store, clock: () => 100, maxResponseBytes: budget, fluidLabels: ["liquid"],
+        readObservedRegion: async (bounds) => {
+          observedBounds.push(bounds);
+          if (bounds.min.x === record.bounds.min.x) return intact;
+          if (terrain === undefined) throw new Error("collar unavailable");
+          return terrain;
+        },
+      });
+      const response = parseBody<{ apronSummary?: {
+        pitCount: number; pillarCount: number; floatingRemnantCount: number; priorityPatch?: unknown; hint: string;
+      } }>(await plan!.handler({ operation: "complete", blueprintId: record.blueprintId, ...args }, CTX));
+      assert.deepEqual(observedBounds, reads, label);
+      const apron = response.apronSummary;
+      assert.deepEqual(apron && [apron.pitCount, apron.pillarCount, apron.floatingRemnantCount], expected, label);
+      if (apron) {
+        assert.match(apron.hint, /optional blueprint__plan\(operation:"apron_batch", blueprintId\)/, label);
+        assert.equal(apron.priorityPatch !== undefined, apron.pitCount > 0, label);
+      }
+      assert.equal((await store.get(record.blueprintId))?.status, "completed", label);
+    }
+  });
+
+  it("limits collar reads to eligible completions and preserves the definition on cancellation", async () => {
+    const small = parseSpatialBlueprintRecord({ ...record, cells: [record.cells[0]!] });
+    for (const [label, facility, intact, expectedReads, outcome] of [
+      ["small completed blueprint", small, true, 1, "completed"],
+      ["unverified facility", record, false, 1, "failed"],
+      ["cancelled collar read", record, true, 2, "cancelled"],
+    ] as const) {
+      const store = createInMemorySpatialBlueprintStore();
+      await store.save({ ...facility, status: "planned" });
+      const before = structuredClone(await store.get(facility.blueprintId));
+      const controller = new AbortController();
+      let reads = 0;
+      const [plan] = createBlueprintTools({
+        store, readObservedRegion: async () => {
+          if (++reads === 2) controller.abort();
+          return intact ? facility.cells.map(({ x, y, z, expect }) => observed(x, y, z, expect)) : [];
+        },
+      });
+      const result = await plan!.handler({ operation: "complete", blueprintId: facility.blueprintId }, { ...CTX, signal: controller.signal });
+      assert.equal(result.status, outcome, label);
+      assert.equal(reads, expectedReads, label);
+      if (outcome === "cancelled") assert.deepEqual(await store.get(facility.blueprintId), before, label);
+    }
+  });
+
+  it("keeps blocked apron fills out of the reachable batch and reports observed vantages", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    await store.save(record);
+    const [plan] = createBlueprintTools({ store, fluidLabels: ["liquid"] });
+    const terrain = [observed(4, -1, 2, "empty"), observed(4, -2, 2, "support"),
+      observed(6, -2, 2, "support"), observed(6, -1, 2, "empty"), observed(6, 0, 2, "empty")];
+    const stance = { x: 6, y: -1, z: 2 };
+    const eye = { x: 6.5, y: 0.62, z: 2.5 };
+    for (const [label, args, reachableNow, diagnostics] of [
+      ["visible support face", { actorEyePosition: eye }, 1, {}],
+      ["actor overlaps the cavity", { actorPosition: { x: 4.5, y: -1, z: 2.5 } }, 0,
+        { actorOverlapSkipped: 1, needsVantageSample: [{ x: 4, y: -1, z: 2, overlapsActor: true }], candidateVantages: [stance] }],
+      ["default reach exceeded", { actorPosition: { x: 10.5, y: -1, z: 2.5 } }, 0,
+        { needsVantageSample: [{ outOfReach: true, reachLimit: 4.2 }], candidateVantages: [stance] }],
+      ["support face hidden from below", { actorEyePosition: { x: 4.5, y: -2.5, z: 2.5 } }, 0,
+        { needsVantageCount: 1, candidateVantages: [stance] }],
+      ["fluid cannot support a placement", { observed: [terrain[0], observed(4, -2, 2, "liquid")], actorEyePosition: eye },
+        0, { needsSupportCount: 1 }],
+    ] as const) {
+      const result = parseBody<{ batch: unknown[] }>(await plan!.handler({
+        operation: "apron_batch", blueprintId: record.blueprintId, observed: terrain, ...args,
+      }, CTX));
+      assert.partialDeepStrictEqual(result, { complete: false, counts: { total: 1, reachableNow }, ...diagnostics }, label);
+      assert.equal(result.batch.length, reachableNow, label);
+      if (reachableNow) assert.partialDeepStrictEqual(result.batch[0], {
+        x: 4, y: -1, z: 2, action: "place_or_set", expect: "support", role: "subgrade", acceptedMaterials: ["support"],
+        support: { x: 4, y: -2, z: 2 }, face: "up",
+      }, label);
+    }
+    const distantRemnant = await plan!.handler({ operation: "apron_batch", blueprintId: record.blueprintId,
+      actorPosition: { x: 15.5, y: 0, z: 2.5 },
+      observed: [observed(6, 0, 2, "support"), observed(6, 1, 2, "empty"), observed(6, 2, 2, "panel")],
+    }, CTX);
+    assert.partialDeepStrictEqual(parseBody(distantRemnant), { batch: [], counts: { clearTargets: 1, reachableNow: 0 },
+      needsVantageSample: [{ x: 6, y: 2, z: 2, action: "clear", withinReach: false }] });
+  });
+
+  it("honors apron_batch input limits, cancellation, and explicit empty evidence", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    await store.save(record);
+    await store.save({ ...record, blueprintId: "retired", status: "abandoned" });
+    const [plan] = createBlueprintTools({ store, allowManualDefine: false, readObservedRegion: () => assert.fail("unexpected read") });
+    const args = { operation: "apron_batch", blueprintId: record.blueprintId };
+    assert.deepEqual(plan!.validateArguments?.(args, plan!), []);
+    for (const [label, input, code] of [
+      ["missing ID", { operation: "apron_batch" }, "invalid_arguments"],
+      ["unknown ID", { ...args, blueprintId: "absent" }, "not_found"],
+      ["abandoned blueprint", { ...args, blueprintId: "retired" }, "abandoned_blueprint"],
+      ["zero limit", { ...args, maxCells: 0 }, "invalid_arguments"],
+      ["fractional limit", { ...args, maxCells: 1.5 }, "invalid_arguments"],
+      ["oversized limit", { ...args, maxCells: 17 }, "invalid_arguments"],
+    ] as const) {
+      assert.partialDeepStrictEqual(await plan!.handler(input, CTX), { status: "failed", metadata: { errorCode: code } }, label);
+    }
+    const empty = parseBody(await plan!.handler({ ...args, observed: [] }, CTX));
+    assert.deepEqual(empty, { ...args, complete: true, counts: { total: 0, clearTargets: 0, fillTargets: 0,
+      pitColumns: 0, pillarColumns: 0, floatingRemnants: 0, undercutColumns: 0, reachableNow: 0 }, batch: [],
+      hint: "No rough perimeter pits, pillars, or sill undercuts observed within 4 cells of bounds." });
+    const before = structuredClone(await store.list());
+    for (const stage of ["before call", "during observation", "during list"] as const) {
+      const controller = new AbortController();
+      if (stage === "before call") controller.abort();
+      const [cancellable] = createBlueprintTools({
+        store: { ...store, list: async () => { if (stage === "during list") controller.abort(); return before; } },
+        readObservedRegion: async () => { if (stage === "during observation") controller.abort(); return []; },
+      });
+      assert.partialDeepStrictEqual(await cancellable!.handler(args, { ...CTX, signal: controller.signal }),
+        { status: "cancelled", metadata: { errorCode: "cancelled" } }, stage);
+      assert.deepEqual(await store.list(), before, stage);
+    }
+  });
+
+  it("grades each pit to its local rim capped at the facility base and respects other footprints", async () => {
+    const terrain = [6, -2].flatMap(x => {
+      const rim = x === 6 ? 2 : -1;
+      return [
+        observed(x, -4, 2, "support"), ...[-3, -2, -1, 0, 1, 2].map(y => observed(x, y, 2, "empty")),
+        ...([[x - 1, 2], [x + 1, 2], [x, 1], [x, 3]] as const).flatMap(([nx, nz]) =>
+          [observed(nx, rim, nz, "support"), observed(nx, rim + 1, nz, "empty")]),
+      ];
+    });
+    const neighbor = parseSpatialBlueprintRecord({
+      blueprintId: "neighbor", revision: 1, updatedAt: 1, title: "Neighbor", spaceId: record.spaceId, status: "paused",
+      cells: [{ x: 6, y: 7, z: 2, expect: "panel" }],
+    });
+    for (const [label, other, expectedHeights] of [
+      ["same-space footprint", neighbor, []],
+      ["abandoned footprint", { ...neighbor, status: "abandoned" }, [-3, -2, -1, 0]],
+      ["different space", { ...neighbor, spaceId: "space-b" }, [-3, -2, -1, 0]],
+    ] as const) {
+      const store = createInMemorySpatialBlueprintStore();
+      await store.save(record);
+      await store.save(other);
+      const [plan] = createBlueprintTools({ store, subgradeMaterialGroup: { members: ["subfill", "grit"] } });
+      const result = parseBody<{ batch: Array<{ x: number; y: number; expect: string }> }>(await plan!.handler({
+        operation: "apron_batch", blueprintId: record.blueprintId, observed: terrain, maxCells: 16,
+      }, CTX));
+      assert.deepEqual(result.batch.filter(({ x }) => x === 6).map(({ y }) => y).sort((a, b) => a - b), expectedHeights, label);
+      assert.deepEqual(result.batch.filter(({ x }) => x === -2).map(({ y }) => y).sort((a, b) => a - b), [-3, -2, -1], label);
+      assert.ok(result.batch.every(({ expect }) => expect === "subfill"), label);
+    }
+  });
+
+  it("bounds sill grading by maxCells, evidence depth and protected footprints", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    await store.save(record);
+    await store.save(parseSpatialBlueprintRecord({ blueprintId: "overlap", title: "Overlap", revision: 1, updatedAt: 1,
+      spaceId: record.spaceId, status: "in_progress", cells: [{ x: 4, y: 8, z: 0, expect: "panel" }] }));
+    const [plan] = createBlueprintTools({ store, fluidLabels: ["liquid"], readObservedRegion: () => assert.fail("explicit region") });
+    const observedRegion = {
+      min: { x: 0, y: -5, z: 0 }, max: { x: 4, y: -1, z: 0 },
+      solidCells: [observed(0, -5, 0, "support"), observed(1, -5, 0, "support"), observed(2, -3, 0, "liquid")],
+      occludedCells: [{ x: 3, y: -1, z: 0 }],
+    };
+    for (const [maxCells, size] of [[undefined, 8], [1, 1], [16, 10]] as const) {
+      const label = `maxCells=${maxCells}`;
+      const result = parseBody<{ batch: Array<{ x: number; y: number }> }>(await plan!.handler({
+        operation: "apron_batch", blueprintId: record.blueprintId, observedRegion, maxCells,
+      }, CTX));
+      assert.partialDeepStrictEqual(result, { counts: { total: 10, fillTargets: 10, undercutColumns: 3, reachableNow: size } }, label);
+      assert.equal(result.batch.length, size, label);
+      if (maxCells === 16) assert.deepEqual(result.batch.map(({ x, y }) => [x, y]).sort(),
+        [[0, -1], [0, -2], [0, -3], [0, -4], [1, -1], [1, -2], [1, -3], [1, -4], [2, -1], [2, -2]], label);
+    }
+  });
+
+  it("requires a placement face when apron fill replaces observed passable cover", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    await store.save(record);
+    const [plan] = createBlueprintTools({ store, nonSupportingLabels: ["cover"] });
+    const cavity = [observed(4, -1, 2, "cover"), observed(4, -2, 2, "empty")];
+    for (const [label, floor, reachable] of [
+      ["unknown floor", [], 0], ["observed floor", [observed(4, -3, 2, "support")], 2],
+    ] as const) {
+      const result = parseBody<{ batch: unknown[] }>(await plan!.handler({ operation: "apron_batch",
+        blueprintId: record.blueprintId, observed: [...cavity, ...floor] }, CTX));
+      assert.partialDeepStrictEqual(result, { counts: { total: 2, fillTargets: 2, reachableNow: reachable } }, label);
+      if (reachable === 2) assert.partialDeepStrictEqual(result.batch, [
+        { y: -2, action: "place_or_set", support: { x: 4, y: -3, z: 2 }, face: "up" },
+        { y: -1, action: "clear_then_place", actual: "cover", role: "subgrade", chainedFromBatch: true,
+          support: { x: 4, y: -2, z: 2 }, face: "up" },
+      ], label);
+    }
+  });
+
+  it("uses the generic fill label and the base-relative pillar rim when no alternatives are known", async () => {
+    const emptyPlan = parseSpatialBlueprintRecord({ ...record, cells: [{ x: 0, y: 0, z: 0, expect: "empty" }] });
+    const store = createInMemorySpatialBlueprintStore();
+    await store.save(emptyPlan);
+    const [plan] = createBlueprintTools({ store });
+    const rim = [[1, 0], [3, 0], [2, -1], [2, 1]] as const;
+    const pit = [observed(2, -2, 0, "support"), observed(2, -1, 0, "empty"), observed(2, 0, 0, "empty"),
+      ...rim.flatMap(([x, z]) => [observed(x, 0, z, "support"), observed(x, 1, z, "empty")])];
+    const pillar = [...[-1, 0, 1, 2].map(y => observed(2, y, 0, "support")),
+      ...rim.flatMap(([x, z]) => [-5, -4, -3].map(y => observed(x, y, z, "empty")))];
+    for (const [label, terrain, action, expect, heights] of [
+      ["no declared solids", pit, "place_or_set", "solid", [-1, 0]],
+      ["all neighboring columns open", pillar, "clear", "empty", [2, 1, 0]],
+    ] as const) {
+      const result = parseBody<{ batch: Array<{ y: number; action: string; expect: string }> }>(await plan!.handler({
+        operation: "apron_batch", blueprintId: emptyPlan.blueprintId, observed: terrain,
+      }, CTX));
+      assert.deepEqual(result.batch.map(({ y }) => y), heights, label);
+      assert.ok(result.batch.every(step => step.action === action && step.expect === expect), label);
     }
   });
 });
@@ -2315,19 +2641,18 @@ describe("blueprint__plan", () => {
     }
   });
 
-  it("rejects malformed tolerated empty labels with the invalid option path", () => {
-    for (const [label, toleratedEmptyLabels, path] of [
-      ["non-array", "fixture", /^toleratedEmptyLabels must be an array/],
-      ["non-string", ["fixture", 5], /^toleratedEmptyLabels\[1\]/],
-      ["empty string", [""], /^toleratedEmptyLabels\[0\]/],
-      ["blank string", [" "], /^toleratedEmptyLabels\[0\]/],
-      ["untrimmed string", [" fixture "], /^toleratedEmptyLabels\[0\]/],
-      ["reserved label", ["empty"], /^toleratedEmptyLabels\[0\]/],
-    ] as const) {
-      assert.throws(() => createBlueprintTools({
-        store: createInMemorySpatialBlueprintStore(),
-        toleratedEmptyLabels: toleratedEmptyLabels as readonly string[],
-      }), { name: "BlueprintInputError", message: path }, label);
+  it("rejects malformed clearance and fluid labels with the invalid option path", () => {
+    for (const option of ["toleratedEmptyLabels", "fluidLabels"] as const) {
+      for (const [label, value, index] of [
+        ["non-array", "fixture", undefined], ["non-string", ["fixture", 5], 1],
+        ["empty string", [""], 0], ["blank string", [" "], 0],
+        ["untrimmed string", [" fixture "], 0], ["reserved label", ["empty"], 0],
+      ] as const) {
+        const message = index === undefined ? `${option} must be an array` :
+          `${option}[${index}] must be a non-empty trimmed label other than "empty"`;
+        assert.throws(() => createBlueprintTools({ store: createInMemorySpatialBlueprintStore(), [option]: value }),
+          { name: "BlueprintInputError", message }, `${option}: ${label}`);
+      }
     }
   });
 
@@ -2780,7 +3105,7 @@ describe("blueprint__plan", () => {
     const { tool } = toolWithClock();
     const properties = tool.parameters.properties as Record<string, { enum?: string[] }>;
     assert.deepEqual(properties.operation?.enum, [
-      "define", "reconcile", "next_batch", "get_phase", "get", "list", "delete", "pause", "resume", "abandon", "complete",
+      "define", "reconcile", "next_batch", "apron_batch", "get_phase", "get", "list", "delete", "pause", "resume", "abandon", "complete",
     ]);
     assert.deepEqual(tool.parameters.required, ["operation"]);
     assert.deepEqual(Object.keys(properties).sort(), [
