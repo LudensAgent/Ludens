@@ -40,6 +40,470 @@ function workspace(overrides: Partial<WorkingContext> = {}): WorkingContext {
   };
 }
 
+describe("project approach expenditure", () => {
+  const project = workspace({ workspaceId: "project", horizon: "project", milestones: [
+    { id: "m1", status: "active", title: "First milestone", updatedAt: 0 },
+  ] });
+  const child = (workspaceId: string, goalKind?: WorkingContext["goalKind"]) =>
+    workspace({ workspaceId, goalKind, parentWorkspaceId: project.workspaceId });
+  const finishChild = (tracker: ReturnType<typeof createGoalProgressTracker>, parentProject: WorkingContext,
+    at: number, goalKind: WorkingContext["goalKind"] = "general") => {
+    const stage = { ...child(`stage-${at}`, goalKind), parentWorkspaceId: parentProject.workspaceId };
+    tracker.observeWorld({ workspace: stage, parentProject, at });
+    tracker.recordRun({ workspace: null, previousWorkspace: { ...stage, lifecycle: "closed" },
+      parentProject, at: at + 10, hasToolCalls: true });
+  };
+
+  it("accounts for each observed visit and distinct detour, then counts a child once on closure", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "cross-stage" });
+    const gaps = { offlineIntervals: [{ from: 10, to: 25 }], pausedIntervals: [{ from: 20, to: 30 }] };
+    const gather = { ...child("g"), detour: { reason: "resupply", startedAt: 0 } };
+    const produce = { ...child("p", "production"), detour: { reason: "inspect", startedAt: 75 } };
+    const explore = child("e", "exploration");
+    const run = (at: number, current: WorkingContext | null, previousWorkspace?: WorkingContext) =>
+      tracker.recordRun({ at, workspace: current, previousWorkspace, parentProject: project, hasToolCalls: true, ...gaps });
+    const terminal = (ws: WorkingContext): WorkingContext => ({ ...ws, lifecycle: "closed" });
+    tracker.recordSetback();
+    run(0, gather);
+    tracker.recordAction("resource.gather");
+    tracker.recordExecution({ actions: ["navigate"], status: "completed", startedAt: 0, endedAt: 35, ...gaps });
+    assert.equal(tracker.readApproachLedger(35, gaps.offlineIntervals, gaps.pausedIntervals)?.totalOnlineMs, 15);
+    run(35, gather);
+    tracker.recordSetback();
+    run(40, explore, { ...gather, lifecycle: "suspended" });
+    run(44, { ...explore, detour: { reason: "inspect", startedAt: 42 } });
+    run(48, { ...explore, detour: { reason: "inspect", startedAt: 42 } });
+    run(50, explore);
+    run(60, gather, { ...explore, lifecycle: "suspended" });
+    run(70, produce, terminal(gather));
+    run(80, produce);
+    run(90, explore, terminal(produce));
+    run(100, null, terminal(explore));
+    run(100, null, terminal(explore));
+    tracker.recordSetback();
+    const expected = {
+      projectWorkspaceId: "project", targetMilestoneId: "m1", closedStagesWithoutMilestone: 3,
+      stagesSinceLastRetrospective: 3, totalOnlineMs: 80, reworkAndUpkeepOnlineMs: 58,
+      totalMovementOnlineMs: 15, totalKnownCommuteM: 0, detourCount: 3, setbackCount: 2,
+      byGoalKind: { gathering: { stages: 1, onlineMs: 30 }, production: { stages: 1, onlineMs: 20 },
+        exploration: { stages: 1, onlineMs: 30 } }, topLosses: [],
+    };
+    assert.deepEqual(tracker.readApproachLedger(), expected);
+    assert.deepEqual(tracker.runtimeFacts(100, gaps.offlineIntervals, gaps.pausedIntervals)?.approachLedgerFact, expected);
+  });
+
+  it("ranks cumulative verified losses across children and uses fresh carried and stored holdings for runway", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "approach-costs" });
+    const stock = (fuel: number, amber: number, bravo: number, wear: number): WorldLedger => ({
+      carriedCounts: new Map(Object.entries({ fuel, amber, bravo, zeta: bravo, tool: 1 })),
+      carriedDurability: new Map([["tool", { remaining: wear, maximum: 30, stacks: 1 }]]),
+      verifiedStorageCounts: new Map([["fuel", 3], ["tool", 1]]),
+      verifiedStorageDurability: new Map([["tool", { remaining: 10, maximum: 30, stacks: 1 }]]),
+    });
+    const readings = [stock(25, 12, 10, 29), stock(21, 8, 6, 23), stock(17, 5, 3, 17), stock(13, 4, 2, 11)];
+    for (const [i, kind] of (["gathering", "production", "exploration"] as const).entries()) {
+      const stage = child(kind, kind);
+      tracker.observeWorld({ workspace: stage, parentProject: project, at: i * 10, worldLedger: readings[i] });
+      tracker.recordRun({ workspace: null, previousWorkspace: { ...stage, lifecycle: "closed" }, parentProject: project,
+        at: i * 10 + 10, hasToolCalls: true, worldLedger: readings[i + 1] });
+    }
+    assert.deepEqual(tracker.readApproachLedger()?.topLosses, [
+      { resource: "tool", kind: "durability", totalConsumed: 18, meanPerStage: 6, verifiedStageRunway: 3.5 },
+      { resource: "fuel", kind: "count", totalConsumed: 12, meanPerStage: 4, verifiedStageRunway: 4 },
+      { resource: "amber", kind: "count", totalConsumed: 8, meanPerStage: 2.67, verifiedStageRunway: 1.5 },
+      { resource: "bravo", kind: "count", totalConsumed: 8, meanPerStage: 2.67, verifiedStageRunway: 0.7 },
+    ]);
+    const resumed = createGoalProgressTracker({ sessionKey: "fresh-holdings", initialApproachLedger: tracker.exportExplorationLedger(30).approachLedger });
+    assert.deepEqual(resumed.readApproachLedger()?.topLosses.map(loss => [loss.totalConsumed, loss.verifiedStageRunway]),
+      [[18, undefined], [12, undefined], [8, undefined], [8, undefined]]);
+    for (const [label, gaps] of [
+      ["offline", { offlineIntervals: [{ from: 31 }] }],
+      ["paused", { pausedIntervals: [{ from: 31 }] }],
+    ] as const) {
+      assert.ok(tracker.readApproachLedger(32, "offlineIntervals" in gaps ? gaps.offlineIntervals : [],
+        "pausedIntervals" in gaps ? gaps.pausedIntervals : [])?.topLosses.every(loss => loss.verifiedStageRunway === undefined), label);
+    }
+  });
+
+  it("withholds unverified deltas and runway across partial reads and changes in coverage", () => {
+    const stage = child("measured", "general");
+    const stock = (count: number, remaining: number, key = "box"): WorldLedger => {
+      const counts = new Map([["tool", 2]]);
+      const durability = new Map([["tool", { remaining: 30, maximum: 100, stacks: 1 }]]);
+      return { carriedCounts: new Map([["tool", count]]),
+        carriedDurability: new Map([["tool", { remaining, maximum: 100, stacks: 1 }]]),
+        carriedDurabilityCoveredCounts: new Map([["tool", count]]), verifiedStorageCounts: counts,
+        verifiedStorageDurability: durability, verifiedContainers: new Map([[key, {
+          counts, durability, durabilityCoveredCounts: new Map([["tool", 2]]),
+        }]]) };
+    };
+    const known = stock(2, 40);
+    for (const [label, sample, gaps, countRunway, wearRunway] of [
+      ["incomplete storage", { ...stock(0, 0), storageComplete: false }, {}, undefined, undefined],
+      ["partial carried wear", { ...stock(2, 20), carriedDurabilityCoveredCounts: undefined }, {}, 4, undefined],
+      ["copy coverage without a wear reading", { ...known, carriedDurability: new Map() }, {}, 4, undefined],
+      ["partial container wear", { ...stock(2, 20), verifiedContainers: new Map([["box", {
+        counts: known.verifiedStorageCounts!, durability: known.verifiedStorageDurability!,
+      }]]) }, {}, 4, undefined],
+      ["missing stored wear total", { ...known, verifiedStorageDurability: undefined }, {}, 4, undefined],
+      ["missing stored count total", { ...known, verifiedStorageCounts: undefined }, {}, undefined, 3.5],
+      ["unknown carried inventory", { partialCarriedCounts: new Map([["tool", 1]]) }, {}, undefined, undefined],
+      ["unknown carried wear", { ...known, carriedDurability: undefined }, {}, 4, undefined],
+      ["different verified container", stock(1, 20, "other"), {}, 3, 2.5],
+      ["paused relocation", stock(1, 20), { pausedIntervals: [{ from: 11, to: 19 }] }, 3, 2.5],
+      ["offline relocation", stock(1, 20), { offlineIntervals: [{ from: 11, to: 19 }] }, 3, 2.5],
+    ] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: label });
+      for (const [at, reading] of [[0, stock(3, 60)], [10, known], [20, sample]] as const) {
+        tracker.observeWorld({ workspace: stage, parentProject: project, at, worldLedger: reading, ...gaps });
+      }
+      assert.deepEqual(tracker.readApproachLedger()?.topLosses.map(loss => [loss.kind, loss.totalConsumed, loss.verifiedStageRunway]),
+        [["durability", 20, wearRunway], ["count", 1, countRunway]], label);
+    }
+  });
+
+  it("triggers each expenditure threshold independently after three closed stages", () => {
+    for (const [label, expectedStages, reworkMs, movementMs, commuteM, setbacks, available, reason] of [
+      ["stage overrun", 2, 0, 0, 0, 0, undefined, "expected_stages_exceeded"],
+      ["within estimate", 3, 0, 0, 0, 0, undefined, undefined],
+      ["45 percent rework", undefined, 45, 0, 0, 0, undefined, "high_rework_ratio"],
+      ["44 percent rework", undefined, 44, 0, 0, 0, undefined, undefined],
+      ["half the time and one kilometer", undefined, 0, 50, 1_000, 0, undefined, "high_commute_ratio"],
+      ["too little movement time", undefined, 0, 49, 1_000, 0, undefined, undefined],
+      ["too little known commute", undefined, 0, 50, 999, 0, undefined, undefined],
+      ["two setbacks", undefined, 0, 0, 0, 2, undefined, "repeated_setbacks"],
+      ["one setback", undefined, 0, 0, 0, 1, undefined, undefined],
+      ["one stage of stock", undefined, 0, 0, 0, 0, 2, "low_verified_runway"],
+      ["one and a half stages of stock", undefined, 0, 0, 0, 0, 3, undefined],
+    ] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: label });
+      const parentProject = { ...project, approach: { id: "a", summary: "Plan", declaredAt: 0, expectedStages } };
+      const common = { parentProject, currentSpace: "known" };
+      const stock = (quantity: number) => available === undefined ? undefined : { carriedCounts: new Map([["supply", quantity]]) };
+      tracker.observeWorld({ workspace: null, at: 0, currentSpace: "known", currentPosition: [commuteM, 0, 0] });
+      const first = child("first", reworkMs ? "gathering" : "exploration");
+      const second = child("second", "general");
+      const third = child("third", "general");
+      tracker.observeWorld({ ...common, workspace: first, at: 0, currentPosition: [0, 0, 0], worldLedger: stock((available ?? 0) + 6) });
+      for (let i = 0; i < setbacks; i++) tracker.recordSetback();
+      if (movementMs) tracker.recordExecution({ actions: ["navigate"], status: "completed", startedAt: 0, endedAt: movementMs });
+      const firstEnd = reworkMs || 60;
+      tracker.observeWorld({ ...common, workspace: first, at: firstEnd, currentPosition: [commuteM, 0, 0], worldLedger: stock(available ?? 0) });
+      tracker.observeWorld({ ...common, workspace: second, previousWorkspace: { ...first, lifecycle: "closed" },
+        at: firstEnd, worldLedger: stock(available ?? 0) });
+      tracker.observeWorld({ ...common, workspace: third, previousWorkspace: { ...second, lifecycle: "closed" },
+        at: 80, worldLedger: stock(available ?? 0) });
+      assert.equal(tracker.peekMacroRetrospective(), undefined, label);
+      tracker.observeWorld({ ...common, workspace: { ...third, lifecycle: "closed" }, at: 100, worldLedger: stock(available ?? 0) });
+      const fact = tracker.readApproachLedger()!;
+      assert.deepEqual([fact.totalOnlineMs, fact.reworkAndUpkeepOnlineMs, fact.totalMovementOnlineMs, fact.totalKnownCommuteM],
+        [100, reworkMs, movementMs, commuteM], label);
+      assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, reason && [reason], label);
+    }
+  });
+
+  it("keeps cumulative movement and commute when a long stage outgrows its local route history", () => {
+    const spaces = Array.from({ length: 8 }, (_, n) => `room-${n}`);
+    const tracker = createGoalProgressTracker({ sessionKey: "long-commute", initialVisitedSectors: {
+      corridor: Array.from({ length: 4_098 }, (_, n) => `${n},0`),
+      ...Object.fromEntries(spaces.map(space => [space, ["0,0", "1,0"]])),
+    } });
+    const observe = (stage: WorkingContext, at: number, currentSpace: string, x: number) =>
+      tracker.observeWorld({ workspace: stage, parentProject: project, at, currentSpace, currentPosition: [x, 0, 0] });
+    const survey = child("survey", "exploration");
+    for (let n = 0; n <= 4_097; n++) observe(survey, n, "corridor", 16 * n);
+    for (const [i, space] of spaces.entries()) {
+      observe(survey, 4_100 + 2 * i, space, 0);
+      observe(survey, 4_101 + 2 * i, space, 16);
+    }
+    tracker.recordExecution({ actions: ["navigate"], status: "completed", startedAt: 0, endedAt: 10 });
+    tracker.observeWorld({ workspace: { ...survey, lifecycle: "closed" }, at: 4_120, parentProject: project });
+    for (const [kind, start, space, distance, expectedCommute, expectedMovement] of [
+      ["production", 4_130, "corridor", 32, 65_712, 18],
+      ["gathering", 4_150, "room-0", 16, 65_728, 26],
+    ] as const) {
+      const stage = child(kind, kind);
+      observe(stage, start, space, 0);
+      observe(stage, start + 8, space, distance);
+      tracker.recordExecution({ actions: ["navigate"], status: "completed", startedAt: start, endedAt: start + 8 });
+      tracker.observeWorld({ workspace: { ...stage, lifecycle: "closed" }, parentProject: project, at: start + 10 });
+      const fact = tracker.readApproachLedger();
+      assert.deepEqual([fact?.totalKnownCommuteM, fact?.totalMovementOnlineMs], [expectedCommute, expectedMovement], kind);
+    }
+  });
+
+  it("merges affect into one pending review and rolls a skipped review back to its prior stage count", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "cooldown" });
+    assert.equal(tracker.noteAffectMilestoneStalled(), false);
+    assert.equal(tracker.consumeMacroRetrospective(), undefined);
+    tracker.observeWorld({ workspace: project, at: 0 });
+    assert.equal(tracker.noteAffectMilestoneStalled(), true);
+    assert.deepEqual(tracker.consumeMacroRetrospective()?.triggerReasons, ["milestone_stalled"]);
+    assert.equal(tracker.noteAffectMilestoneStalled(), true);
+    assert.equal(tracker.peekMacroRetrospective(), undefined, "the consumed review already covers affect in this turn");
+    tracker.recordRun({ workspace: project, at: 1, hasToolCalls: false });
+    assert.equal(tracker.noteAffectMilestoneStalled(), true);
+    assert.equal(tracker.peekMacroRetrospective(), undefined, "affect for the just-finished review is also covered");
+    tracker.recordSetback();
+    tracker.recordSetback();
+    for (const at of [10, 20, 30]) finishChild(tracker, project, at, "gathering");
+    tracker.noteAffectMilestoneStalled();
+    tracker.noteAffectMilestoneStalled();
+    const before = tracker.peekMacroRetrospective()!;
+    const checkpoint = tracker.exportExplorationLedger(40).approachLedger;
+    assert.deepEqual(before.triggerReasons, ["high_rework_ratio", "repeated_setbacks", "milestone_stalled"]);
+    tracker.consumeVisitedDirty({ force: true });
+    const consumed = tracker.consumeMacroRetrospective()!;
+    assert.deepEqual(consumed.approachLedger, before.approachLedger);
+    assert.equal(tracker.consumeVisitedDirty({ force: true }), true, "consumption needs a durable checkpoint");
+    assert.equal(tracker.readApproachLedger()?.stagesSinceLastRetrospective, 0);
+    assert.equal(tracker.peekMacroRetrospective(), undefined);
+    assert.equal(tracker.exportExplorationLedger(40).approachLedger?.pendingMacroRetrospective, false);
+    consumed.restore();
+    assert.deepEqual(tracker.peekMacroRetrospective(), before);
+    assert.deepEqual(tracker.exportExplorationLedger(40).approachLedger, checkpoint);
+    assert.equal(tracker.consumeVisitedDirty({ force: true }), true, "rollback also needs a durable checkpoint");
+    tracker.consumeMacroRetrospective();
+    consumed.restore();
+    assert.equal(tracker.peekMacroRetrospective(), undefined, "an already restored receipt cannot resurrect another consumption");
+    for (const [at, since, pending] of [[40, 1, false], [50, 2, false], [60, 3, true]] as const) {
+      finishChild(tracker, project, at);
+      assert.equal(tracker.readApproachLedger()?.stagesSinceLastRetrospective, since);
+      assert.equal(!!tracker.peekMacroRetrospective(), pending);
+    }
+    const second = tracker.consumeMacroRetrospective()!;
+    second.restore();
+    assert.equal(tracker.readApproachLedger()?.stagesSinceLastRetrospective, 3, "restore the previous nonzero cooldown baseline");
+  });
+
+  it("reaffirms the same approach without losing expenditure and grants the additional expected-stage window", () => {
+    for (const [expectedStages, firstOverrun, nextOverrun] of [[1, 3, 6], [3, 4, 8]] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: "reaffirm" });
+      const approach = { id: "a", summary: "Plan", expectedStages, declaredAt: 0 };
+      let parentProject: WorkingContext = { ...project, approach };
+      for (let n = 1; n <= firstOverrun; n++) finishChild(tracker, parentProject, n * 10);
+      assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, ["expected_stages_exceeded"]);
+      const before = tracker.readApproachLedger();
+      parentProject = { ...project, approach: { ...approach, reaffirmedAt: firstOverrun * 10 + 10 } };
+      tracker.recordRun({ workspace: parentProject, at: firstOverrun * 10 + 10, hasToolCalls: false });
+      assert.deepEqual(tracker.readApproachLedger(), before);
+      assert.equal(tracker.peekMacroRetrospective(), undefined);
+      for (let n = firstOverrun + 1; n <= nextOverrun; n++) {
+        finishChild(tracker, parentProject, n * 10);
+        assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons,
+          n === nextOverrun ? ["expected_stages_exceeded"] : undefined, `estimate ${expectedStages}, stage ${n}`);
+      }
+      tracker.noteAffectMilestoneStalled();
+      tracker.observeWorld({ workspace: { ...project, approach: { ...approach, reaffirmedAt: 200 } }, at: 200 });
+      assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, ["milestone_stalled"]);
+    }
+  });
+
+  it("starts a fresh scope on project, approach or milestone changes, including equal done counts", () => {
+    const m1 = project.milestones![0];
+    const done = { ...m1, id: "done", status: "done" as const };
+    const app = { id: "a", summary: "Plan", targetMilestoneId: m1.id, expectedStages: 1, declaredAt: 0 };
+    const explicit = { ...project, approach: app, milestones: [m1, done] };
+    for (const [label, before, after, expected] of [
+      ["new done milestone", explicit, { ...explicit, milestones: [done, { ...m1, status: "done" }] }, "project:m1:a"],
+      ["new done id with equal count", explicit, { ...explicit, milestones: [m1, { ...done, id: "also-done" }] }, "project:m1:a"],
+      ["declared approach", project, explicit, "project:m1:a"],
+      ["replaced approach", explicit, { ...explicit, approach: { ...app, id: "b" } }, "project:m1:b"],
+      ["removed approach", explicit, project, "project:m1:__implicit__"],
+      ["different active target", project, { ...project, milestones: [{ ...m1, id: "next" }] }, "project:next:__implicit__"],
+      ["no active milestone", project, { ...project, milestones: [] }, "project:__project__:__implicit__"],
+      ["closed project", explicit, { ...explicit, lifecycle: "closed" }, undefined],
+      ["different project", explicit, { ...project, workspaceId: "other" }, "other:m1:__implicit__"],
+    ] as const satisfies ReadonlyArray<readonly [string, WorkingContext, WorkingContext, string | undefined]>) {
+      const tracker = createGoalProgressTracker({ sessionKey: label });
+      finishChild(tracker, before, 0, "gathering");
+      tracker.recordSetback();
+      tracker.noteAffectMilestoneStalled();
+      const consumed = tracker.consumeMacroRetrospective()!;
+      finishChild(tracker, before, 10);
+      finishChild(tracker, before, 20);
+      tracker.noteAffectMilestoneStalled();
+      const partial = child("unfinished", "exploration");
+      tracker.observeWorld({ workspace: partial, parentProject: before, at: 31, worldLedger: { carriedCounts: new Map([["x", 3]]) } });
+      tracker.observeWorld({ workspace: partial, parentProject: before, at: 32, worldLedger: { carriedCounts: new Map() } });
+      tracker.observeWorld({ workspace: after, previousWorkspace: { ...partial, lifecycle: "closed" }, at: 40 });
+      consumed.restore();
+      assert.equal(tracker.peekMacroRetrospective(), undefined, label);
+      assert.equal(tracker.exportExplorationLedger(40).approachLedger?.scopeKey, expected, label);
+      const fact = tracker.readApproachLedger();
+      if (!expected) {
+        assert.equal(fact, undefined, label);
+        assert.equal(tracker.noteAffectMilestoneStalled(), false, label);
+      } else {
+        assert.deepEqual([fact?.closedStagesWithoutMilestone, fact?.stagesSinceLastRetrospective, fact?.totalOnlineMs,
+          fact?.setbackCount, fact?.topLosses, fact?.byGoalKind], [0, 0, 0, 0, [], {}], label);
+      }
+    }
+  });
+
+  it("counts a terminal child observation once, even without a prior visit, and keeps foreign or stale closures out", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "terminal-evidence" });
+    const target = { ...project, milestones: [...project.milestones!, {
+      id: "declared", status: "pending" as const, title: "Declared target", updatedAt: 0,
+    }], approach: { id: "a", summary: "Plan", declaredAt: 0, targetMilestoneId: "declared" } };
+    tracker.observeWorld({ workspace: target, at: 0 });
+    const terminal = { ...child("closed", "construction"), lifecycle: "closed" as const, updatedAt: 5,
+      detour: { reason: "inspect", startedAt: 2 } };
+    for (const [label, at, closed, expected] of [
+      ["another parent's child", 4, { ...terminal, parentWorkspaceId: "other" }, 0],
+      ["terminal child", 5, terminal, 1],
+      ["replayed terminal child", 6, terminal, 1],
+    ] as const) {
+      tracker.recordRun({ workspace: null, parentProject: target, previousWorkspace: closed, at, hasToolCalls: false });
+      assert.equal(tracker.readApproachLedger()?.closedStagesWithoutMilestone, expected, label);
+    }
+    assert.deepEqual(tracker.readApproachLedger()?.byGoalKind, { construction: { stages: 1, onlineMs: 0 } });
+    assert.equal(tracker.readApproachLedger()?.detourCount, 1);
+    assert.equal(tracker.readApproachLedger()?.targetMilestoneId, "declared");
+    const next = { ...target, approach: { ...target.approach, id: "b", declaredAt: 10 } };
+    tracker.observeWorld({ workspace: next, previousWorkspace: terminal, at: 10 });
+    tracker.recordRun({ workspace: null, parentProject: next, previousWorkspace: terminal, at: 12, hasToolCalls: false });
+    assert.equal(tracker.readApproachLedger()?.closedStagesWithoutMilestone, 0, "late closure from the previous scope");
+    tracker.observeWorld({ workspace: null, previousWorkspace: { ...next, lifecycle: "closed" }, at: 15 });
+    assert.equal(tracker.readApproachLedger(), undefined);
+  });
+
+  it("keeps an observed child linked across a missing project sample and starts its new approach at the change", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "in-progress-reset" });
+    const stage = { ...child("ongoing", "general"), parentWorkspaceId: undefined };
+    const sample = (at: number, count: number, parentProject?: WorkingContext) =>
+      tracker.observeWorld({ workspace: stage, at, parentProject, worldLedger: { carriedCounts: new Map([["supply", count]]) } });
+    sample(0, 20, project);
+    sample(10, 18);
+    assert.equal(tracker.readApproachLedger(15)?.totalOnlineMs, 15);
+    const replacement = { ...project, approach: { id: "a", declaredAt: 20, summary: "Plan" } };
+    sample(20, 10, replacement);
+    assert.deepEqual(tracker.readApproachLedger()?.topLosses, [], "a delta spanning the scope boundary has no attribution");
+    tracker.recordExecution({ actions: ["travel_to"], status: "completed", startedAt: 15, endedAt: 25 });
+    sample(30, 9);
+    const current = tracker.readApproachLedger()!;
+    assert.deepEqual([current.totalOnlineMs, current.totalMovementOnlineMs, current.topLosses],
+      [10, 5, [{ resource: "supply", kind: "count", totalConsumed: 1, meanPerStage: 1, verifiedStageRunway: 9 }]]);
+    tracker.observeWorld({ workspace: { ...stage, parentWorkspaceId: "different" }, at: 40 });
+    assert.equal(tracker.noteAffectMilestoneStalled(), false, "a different, unread parent cannot inherit the active scope");
+  });
+
+  it("measures a newly reported detour from its start across terminal movement reports and overlapping gaps", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "detour-evidence" });
+    const stage = child("s", "exploration");
+    tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+    const movement = { actions: ["navigate"], status: "completed", startedAt: 0, endedAt: 10,
+      offlineIntervals: [{ from: 2, to: 4 }] } as const;
+    tracker.recordExecution(movement);
+    tracker.recordExecution({ ...movement, startedAt: 6 });
+    assert.equal(tracker.readApproachLedger()?.totalMovementOnlineMs, 8);
+    tracker.observeWorld({ workspace: { ...stage, detour: { startedAt: 4, reason: "inspect" } }, parentProject: project, at: 12,
+      pausedIntervals: [{ from: 6, to: 8 }] });
+    const fact = tracker.readApproachLedger()!;
+    assert.deepEqual([fact.totalOnlineMs, fact.totalMovementOnlineMs, fact.reworkAndUpkeepOnlineMs, fact.detourCount], [8, 6, 6, 1]);
+  });
+
+  it("evaluates new run evidence during a stage and remembers a reopened milestone until it completes again", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "run-evidence" });
+    const done = { id: "previous", status: "done" as const, title: "Earlier milestone", updatedAt: 0 };
+    const withDone = { ...project, milestones: [...project.milestones!, done] };
+    for (const at of [0, 10, 20]) finishChild(tracker, withDone, at);
+    tracker.observeWorld({ workspace: project, at: 31 });
+    assert.equal(tracker.readApproachLedger()?.closedStagesWithoutMilestone, 3);
+    tracker.recordSetback();
+    tracker.recordSetback();
+    assert.equal(tracker.peekMacroRetrospective(), undefined);
+    tracker.recordRun({ workspace: child("new"), parentProject: project, at: 40, hasToolCalls: false });
+    assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, ["repeated_setbacks"]);
+    tracker.observeWorld({ workspace: withDone, at: 45 });
+    assert.equal(tracker.peekMacroRetrospective(), undefined);
+    assert.equal(tracker.readApproachLedger()?.closedStagesWithoutMilestone, 0);
+  });
+
+  it("round-trips a live visit and pending review while holding offline changes unknown until fresh observations", () => {
+    const parentProject = { ...project, approach: { id: "a", summary: "Plan", expectedStages: 1, declaredAt: 0 } };
+    const tracker = createGoalProgressTracker({ sessionKey: "resume" });
+    for (const at of [0, 10, 20]) finishChild(tracker, parentProject, at);
+    tracker.consumeMacroRetrospective();
+    const reaffirmed = { ...parentProject, approach: { ...parentProject.approach, reaffirmedAt: 30 } };
+    const stage = { ...child("ongoing", "exploration"), detour: { reason: "inspect", startedAt: 30 } };
+    const observe = (at: number, count: number) => tracker.observeWorld({ workspace: stage, parentProject: reaffirmed, at,
+      worldLedger: { carriedCounts: new Map([["supply", count]]) } });
+    observe(30, 15);
+    observe(40, 10);
+    tracker.recordExecution({ actions: ["navigate"], startedAt: 32, endedAt: 36, status: "completed" });
+    tracker.recordSetback();
+    tracker.recordRun({ workspace: stage, parentProject: reaffirmed, at: 40, hasToolCalls: true });
+    tracker.recordRun({ workspace: stage, parentProject: reaffirmed, at: 40, hasToolCalls: false });
+    tracker.noteAffectMilestoneStalled();
+    const file = JSON.parse(JSON.stringify(tracker.exportExplorationLedger(40)));
+    const saved = tracker.readApproachLedger();
+    assert.ok(file.approachLedger);
+    for (const [label, options] of [
+      ["direct initial state", { initialApproachLedger: file.approachLedger }],
+      ["parsed ledger file", parseExplorationLedgerFile(file)],
+    ] as const) {
+      const restored = createGoalProgressTracker({ sessionKey: label, ...options });
+      assert.deepEqual(restored.readApproachLedger(90), saved, label);
+      assert.deepEqual(restored.peekMacroRetrospective()?.triggerReasons, ["milestone_stalled"], label);
+      assert.equal(restored.exportExplorationLedger(90).approachLedger?.reaffirmedAtStageCount, 3, label);
+      restored.observeWorld({ workspace: stage, parentProject: reaffirmed, at: 100, worldLedger: { carriedCounts: new Map([["supply", 2]]) } });
+      restored.recordRun({ workspace: null, previousWorkspace: { ...stage, lifecycle: "closed" }, parentProject: reaffirmed, at: 110,
+        hasToolCalls: true, worldLedger: { carriedCounts: new Map([["supply", 1]]) } });
+      const fact = restored.readApproachLedger()!;
+      assert.deepEqual([fact.closedStagesWithoutMilestone, fact.stagesSinceLastRetrospective, fact.detourCount,
+        fact.totalOnlineMs, fact.reworkAndUpkeepOnlineMs, fact.totalMovementOnlineMs, fact.topLosses], [
+        4, 1, 1, 50, 20, 4, [{ resource: "supply", kind: "count", totalConsumed: 6, meanPerStage: 1.5, verifiedStageRunway: 0.7 }],
+      ], label);
+      assert.deepEqual(restored.peekMacroRetrospective()?.triggerReasons, ["milestone_stalled"], label);
+    }
+    const legacy = { formatVersion: 1, updatedAt: 40, spaces: { site: ["1,2"] } };
+    for (const [label, raw] of [
+      ["legacy format", legacy], ["malformed ledger", { ...legacy, approachLedger: { scopeKey: 5 } }],
+    ] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: label, ...parseExplorationLedgerFile(raw) });
+      assert.deepEqual(tracker.exportVisitedSectors(), { site: ["1,2"] }, label);
+      assert.equal(tracker.readApproachLedger(), undefined, label);
+    }
+  });
+
+  it("rejects malformed approach checkpoints independently of previously persisted visited sectors", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "checkpoint-boundary" });
+    finishChild(tracker, project, 0, "gathering");
+    const saved = tracker.exportExplorationLedger(10).approachLedger!;
+    const stage = saved.stages[0];
+    for (const [label, invalid] of [
+      ["scope does not match identities", { ...saved, scopeKey: "other" }],
+      ["invalid project id", { ...saved, projectWorkspaceId: 1 }],
+      ["invalid milestone", { ...saved, targetMilestoneId: "" }],
+      ["invalid approach", { ...saved, approachId: 5 }],
+      ["zero expectation", { ...saved, expectedStages: 0 }],
+      ["invalid timestamp", { ...saved, lastReaffirmedAt: NaN }],
+      ["invalid reset timestamp", { ...saved, resetAt: -1 }],
+      ["fractional setbacks", { ...saved, setbackCount: 1.5 }],
+      ["missing baseline milestone ids", { ...saved, doneMilestoneIds: null }],
+      ["unknown review reason", { ...saved, pendingMacroRetrospective: true, pendingMacroRetrospectiveReasons: ["unknown"] }],
+      ["pending with no reasons", { ...saved, pendingMacroRetrospective: true }],
+      ["bad cooldown", { ...saved, lastRetrospectiveAtStageCount: 2 }],
+      ["bad reaffirmation baseline", { ...saved, reaffirmedAtStageCount: 1 }],
+      ["missing stages", { ...saved, stages: undefined }],
+      ["duplicate stage", { ...saved, stages: [stage, stage] }],
+      ["unknown kind", { ...saved, stages: [{ ...stage, goalKind: "other" }] }],
+      ["detour exceeds observed time", { ...saved, stages: [{ ...stage, detourOnlineMs: 11 }] }],
+      ["movement exceeds observed time", { ...saved, stages: [{ ...stage, movementOnlineMs: 11 }] }],
+      ["unmeasured distance", { ...saved, stages: [{ ...stage, knownCommuteM: Infinity }] }],
+      ["repeated detour id", { ...saved, stages: [{ ...stage, detourStarts: [0, 0] }] }],
+      ["unknown loss unit", { ...saved, losses: [{ resource: "x", consumed: 1, kind: "other" }] }],
+      ["negative loss", { ...saved, losses: [{ resource: "x", consumed: -2, kind: "count" }] }],
+    ] as const) {
+      assert.deepEqual(parseExplorationLedgerFile({ approachLedger: invalid, spaces: { area: ["1,2"] } }),
+        { initialVisitedSectors: { area: ["1,2"] } }, label);
+    }
+    assert.equal(createGoalProgressTracker({ sessionKey: "unchecked input", initialApproachLedger: { ...saved, setbackCount: -1 } })
+      .readApproachLedger(), undefined);
+  });
+});
+
 describe("computeOnlineElapsedMs", () => {
   const cases = [
     {
@@ -1626,7 +2090,9 @@ describe("createGoalProgressTracker", () => {
       tracker.recordRun({ at, hasToolCalls: true, workspace: current, previousWorkspace, parentProject });
     run(1, stage("a"));
     run(2, null, closed("a"));
-    assert.deepEqual(tracker.runtimeFacts(2), { stagesCompletedSinceMilestoneProgress: 1, pendingProjectMilestones: 2 });
+    const { approachLedgerFact: firstStage, ...firstFacts } = tracker.runtimeFacts(2)!;
+    assert.equal(firstStage?.closedStagesWithoutMilestone, 1);
+    assert.deepEqual(firstFacts, { stagesCompletedSinceMilestoneProgress: 1, pendingProjectMilestones: 2 });
     tracker.recordRun({ at: 3, workspace: null, hasToolCalls: false });
     run(4, stage("b"));
     run(5, stage("c"), closed("b"));
@@ -1648,7 +2114,9 @@ describe("createGoalProgressTracker", () => {
 
     const advanced = { ...project, milestones: project.milestones!.map((m, i) => i === 0 ? { ...m, status: "done" as const } : m) };
     run(9, null, closed("e"), advanced);
-    assert.equal(tracker.runtimeFacts(9), undefined, "milestone progress on closure resets the count");
+    const { approachLedgerFact: freshScope, ...afterMilestone } = tracker.runtimeFacts(9)!;
+    assert.equal(freshScope?.closedStagesWithoutMilestone, 0, "milestone progress on closure resets the count");
+    assert.deepEqual(afterMilestone, {});
     assert.equal(tracker.signal(9), undefined);
     run(10, stage("f"), undefined, advanced);
     run(11, stage("g"), closed("f"), advanced);
