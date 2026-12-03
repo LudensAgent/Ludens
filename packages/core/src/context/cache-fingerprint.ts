@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
-import type { MindMessage, ToolCall } from "@ludens/core/protocol/message.ts";
-import type { ModelRequest, ToolDefinition } from "@ludens/core/protocol/model.ts";
+import type { MindMessage } from "@ludens/core/protocol/message.ts";
+import type { ModelRequest } from "@ludens/core/protocol/model.ts";
 import { messagesForContextSizing } from "@ludens/core/context/message-sizing.ts";
 import type {
   ContextCacheComparison,
@@ -27,72 +27,34 @@ import type {
  * Byte counts describe this canonical serialization, not the provider's wire
  * encoding, and are therefore approximate.
  */
-function hash(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
+interface SegmentFingerprint {
+  fields: (string | boolean | null)[];
+  hash: string;
+  bytes: number;
 }
 
-function byteLength(value: string): number {
-  return Buffer.byteLength(value, "utf8");
+export interface FingerprintMemo {
+  model?: SegmentFingerprint;
+  messages?: SegmentFingerprint[];
+  tools?: SegmentFingerprint;
 }
 
-function callArguments(call: ToolCall): string {
-  return call.argumentsError !== undefined && call.rawArguments !== undefined
-    ? call.rawArguments
-    : JSON.stringify(call.arguments);
-}
-
-function serializeMessage(message: MindMessage): string {
-  return JSON.stringify([
-    message.role,
-    message.content ?? null,
-    message.reasoningContent ?? null,
-    message.toolCallId ?? null,
-    (message.toolCalls ?? []).map((call) => [
-      call.id,
-      call.name,
-      call.argumentsError ?? null,
-      callArguments(call),
-    ]),
-  ]);
-}
-
-function serializeTools(tools: ToolDefinition[]): string {
-  return JSON.stringify(
-    tools.map((tool) => [tool.name, tool.description, tool.parameters])
-  );
-}
-
-function fingerprintModel(request: ModelRequest): string {
-  return hash(
-    JSON.stringify([
-      request.model,
-      request.reasoning?.enabled ?? false,
-      request.reasoning?.effort ?? null,
-    ])
-  );
-}
-
-/** Hashes every provider-visible segment of an assembled request. */
-function fingerprintRequest(
-  request: ModelRequest,
-  layout: ContextRequestLayout
-): ContextCacheSegments {
-  const messageHash = (index: number): string =>
-    hash(serializeMessage(request.messages[index]!));
-  const history: string[] = [];
-  for (let index = layout.historyStart; index < layout.historyEnd; index += 1) {
-    history.push(messageHash(index));
+function fingerprint(
+  previous: SegmentFingerprint | undefined,
+  fields: SegmentFingerprint["fields"],
+  serialize: () => string
+): SegmentFingerprint {
+  if (
+    previous?.fields.length === fields.length &&
+    fields.every((value, index) => value === previous.fields[index])
+  ) {
+    return previous;
   }
+  const bytes = Buffer.from(serialize(), "utf8");
   return {
-    model: fingerprintModel(request),
-    system1: messageHash(layout.system1),
-    ...(layout.system2 === undefined
-      ? {}
-      : { system2: messageHash(layout.system2) }),
-    tools: hash(serializeTools(request.tools)),
-    toolNames: request.tools.map((tool) => tool.name),
-    history,
-    ...(layout.tail === undefined ? {} : { tail: messageHash(layout.tail) }),
+    fields,
+    hash: createHash("sha256").update(bytes).digest("hex"),
+    bytes: bytes.length,
   };
 }
 
@@ -135,9 +97,9 @@ function classifyToolsChange(
 function compareSegments(
   previous: ContextCacheSegments,
   current: ContextCacheSegments,
-  request: ModelRequest,
   layout: ContextRequestLayout,
-  estimator: TokenEstimator
+  messages: { tokens: number; bytes: number }[],
+  tools: { tokens: number; bytes: number }
 ): ContextCacheComparison {
   let commonPrefixTokens = 0;
   let commonPrefixBytes = 0;
@@ -146,9 +108,8 @@ function compareSegments(
     if (index === undefined) {
       return;
     }
-    const message = request.messages[index]!;
-    commonPrefixTokens += estimator.estimateMessage(message);
-    commonPrefixBytes += byteLength(serializeMessage(message));
+    commonPrefixTokens += messages[index]!.tokens;
+    commonPrefixBytes += messages[index]!.bytes;
     commonPrefixMessages += 1;
   };
   const diverged = (
@@ -187,11 +148,8 @@ function compareSegments(
       ),
     };
   }
-  commonPrefixTokens += request.tools.reduce(
-    (total, tool) => total + estimator.estimateTool(tool),
-    0
-  );
-  commonPrefixBytes += byteLength(serializeTools(request.tools));
+  commonPrefixTokens += tools.tokens;
+  commonPrefixBytes += tools.bytes;
 
   const shared = Math.min(previous.history.length, current.history.length);
   for (let index = 0; index < shared; index += 1) {
@@ -233,35 +191,75 @@ function compareSegments(
  */
 export function createCacheTrace(input: {
   request: ModelRequest;
+  sizedMessages?: MindMessage[];
   layout: ContextRequestLayout;
   estimator: TokenEstimator;
   previous?: ContextCacheSegments;
+  memo?: FingerprintMemo;
+  serializeJson?: (value: Record<string, unknown>) => string;
 }): ContextCacheTrace {
-  const request = {
-    ...input.request,
-    messages: messagesForContextSizing(input.request.messages),
-  };
-  const segments = fingerprintRequest(request, input.layout);
-  const totalTokens =
-    request.messages.reduce(
-      (total, message) => total + input.estimator.estimateMessage(message),
-      0
-    ) +
-    request.tools.reduce(
-      (total, tool) => total + input.estimator.estimateTool(tool),
-      0
+  const { request, layout, estimator, memo = {}, serializeJson = JSON.stringify } = input;
+  const modelFields = [
+    request.model, request.reasoning?.enabled ?? false, request.reasoning?.effort ?? null,
+  ];
+  const model = fingerprint(memo.model, modelFields, () => JSON.stringify(modelFields));
+  const sizing = input.sizedMessages ?? messagesForContextSizing(request.messages);
+  const messages = sizing.map((message, index) => {
+    const header = [
+      message.role, message.content ?? null, message.reasoningContent ?? null, message.toolCallId ?? null,
+    ];
+    const calls = (message.toolCalls ?? []).map((call) => [
+      call.id, call.name, call.argumentsError ?? null,
+      call.argumentsError !== undefined && call.rawArguments !== undefined
+        ? call.rawArguments : serializeJson(call.arguments),
+    ]);
+    // Header and call tuples have fixed arity. Their scalar values also match
+    // when storage returns fresh objects for an unchanged transcript prefix.
+    return fingerprint(
+      memo.messages?.[index],
+      calls.length === 0 ? header : header.concat(calls.flat()),
+      () => JSON.stringify([...header, calls])
     );
+  });
+  const rows = request.tools.map(({ name, description, parameters }) => {
+    // toJSON receives "2" inside the canonical tuple and "" when sizing a standalone schema.
+    const customJson = typeof parameters.toJSON === "function";
+    const json = customJson ? JSON.stringify([name, description, parameters]) : serializeJson(parameters);
+    return [name, description, json, customJson] as const;
+  });
+  const tools = fingerprint(memo.tools, rows.flat(), () =>
+    `[${rows.map(([name, description, json, customJson]) =>
+      customJson ? json : `[${JSON.stringify(name)},${JSON.stringify(description)},${json}]`
+    ).join(",")}]`
+  );
+  const segments: ContextCacheSegments = {
+    model: model.hash,
+    system1: messages[layout.system1]!.hash,
+    ...(layout.system2 === undefined ? {} : { system2: messages[layout.system2]!.hash }),
+    tools: tools.hash,
+    toolNames: request.tools.map((tool) => tool.name),
+    history: messages.slice(layout.historyStart, layout.historyEnd).map((item) => item.hash),
+    ...(layout.tail === undefined ? {} : { tail: messages[layout.tail]!.hash }),
+  };
+  const measured = sizing.map((message, index) => ({
+    tokens: estimator.estimateMessage(message), bytes: messages[index]!.bytes,
+  }));
+  const toolTokens = request.tools.reduce((total, tool) => total + estimator.estimateTool(tool), 0);
+  const totalTokens = measured.reduce((total, item) => total + item.tokens, 0) + toolTokens;
   const previous =
     input.previous === undefined
       ? undefined
       : compareSegments(
           input.previous,
           segments,
-          request,
-          input.layout,
-          input.estimator
+          layout,
+          measured,
+          { tokens: toolTokens, bytes: tools.bytes }
         );
   const cacheablePrefixTokens = previous?.commonPrefixTokens ?? 0;
+  memo.model = model;
+  memo.messages = messages;
+  memo.tools = tools;
   return {
     segments,
     ...(previous === undefined ? {} : { previous }),

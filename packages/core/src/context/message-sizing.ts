@@ -2,7 +2,8 @@ import type { MindMessage } from "@ludens/core/protocol/message.ts";
 
 /** Mirrors the provider's turn boundary for sizing without changing request messages. */
 export function messagesForContextSizing(
-  messages: readonly MindMessage[]
+  messages: readonly MindMessage[],
+  historicalViews?: WeakMap<MindMessage, MindMessage>
 ): MindMessage[] {
   let lastUserIndex = messages.length - 1;
   for (; lastUserIndex >= 0; lastUserIndex -= 1) {
@@ -14,11 +15,14 @@ export function messagesForContextSizing(
       break;
     }
   }
-  return messages.map((message, index) =>
-    index < lastUserIndex &&
-    message.role === "assistant" &&
-    message.reasoningContent !== undefined
-      ? { ...message, reasoningContent: undefined }
-      : message
-  );
+  return messages.map((message, index) => {
+    if (index >= lastUserIndex || message.role !== "assistant" || message.reasoningContent === undefined) {
+      return message;
+    }
+    const cached = historicalViews?.get(message);
+    if (cached !== undefined) return cached;
+    const view = { ...message, reasoningContent: undefined };
+    historicalViews?.set(message, view);
+    return view;
+  });
 }

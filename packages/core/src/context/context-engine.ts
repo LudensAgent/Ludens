@@ -10,6 +10,7 @@ import {
 } from "@ludens/core/protocol/guards.ts";
 import type { MindMessage } from "@ludens/core/protocol/message.ts";
 import type { ModelRequest } from "@ludens/core/protocol/model.ts";
+import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
 import { SessionError } from "@ludens/core/session/errors.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
 import { validateMindTrigger } from "@ludens/core/session/session-validation.ts";
@@ -20,8 +21,8 @@ import type {
   TranscriptEntry,
 } from "@ludens/core/session/types.ts";
 import { isCancelled } from "@ludens/core/context/abort.ts";
-import { assembleContext } from "@ludens/core/context/assembler.ts";
-import { createCacheTrace } from "@ludens/core/context/cache-fingerprint.ts";
+import { assembleContextForBuild } from "@ludens/core/context/assembler.ts";
+import { createCacheTrace, type FingerprintMemo } from "@ludens/core/context/cache-fingerprint.ts";
 import {
   createContextCompactor,
   type ContextCompactor,
@@ -59,6 +60,7 @@ import {
 } from "@ludens/core/context/tail.ts";
 import { createDeterministicSummaryGenerator } from "@ludens/core/context/summary.ts";
 import {
+  createRequestSizing,
   createTokenEstimator,
   estimateEntryTokens,
 } from "@ludens/core/context/token-estimator.ts";
@@ -391,7 +393,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
   }
   const retrievalSnapshots = new Map<string, RetrievalSnapshot>();
   const epochAnchors = new Map<string, EpochAnchorSnapshot>();
-  const cacheFingerprints = new Map<string, ContextCacheSegments>();
+  const cacheFingerprints = new Map<string, { segments: ContextCacheSegments; memo: FingerprintMemo }>();
   const historyStarts = new Map<string, string>();
 
   return {
@@ -420,8 +422,9 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       const sessionId = input.sessionId;
       const calibrationFactor =
         deps.tokenCalibration?.factor(sessionId) ?? 1;
-      const buildEstimator = scaleTokenEstimator(
-        baseEstimator,
+      const sizing = createRequestSizing(baseEstimator);
+      const initialEstimator = scaleTokenEstimator(
+        sizing.initial,
         calibrationFactor
       );
 
@@ -526,7 +529,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
             transcriptSequence: entry.sequence,
           })),
         ],
-        estimator: buildEstimator,
+        estimator: initialEstimator,
         currentTurnId: input.turnId,
         trigger: input.trigger,
       });
@@ -565,7 +568,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         );
       }
 
-      const systemTokens = buildEstimator.estimateMessage({
+      const systemTokens = initialEstimator.estimateMessage({
         id: "ctx_system",
         role: "system",
         content: systemPrompt,
@@ -574,13 +577,13 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       const runtimeTokens = estimateRuntimeMessageTokens(
         baseRuntimeInstructions,
         runtimeGuidance,
-        buildEstimator
+        initialEstimator
       );
       const fixedTokens =
         systemTokens +
         runtimeTokens +
         tools.reduce(
-          (total, tool) => total + buildEstimator.estimateTool(tool),
+          (total, tool) => total + initialEstimator.estimateTool(tool),
           0
         );
       if (fixedTokens > input.profile.budget.maxInputTokens) {
@@ -689,13 +692,16 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       const projection =
         input.projection === undefined
           ? undefined
-          : applyProjectionPlan(groups, input.projection, buildEstimator);
+          : applyProjectionPlan(groups, input.projection, initialEstimator);
       const effectiveGroups = projection?.groups ?? groups;
 
       const resolvedExecutions = await executionFacts(
         openRefs,
         deps.resolveExecutionStatus
       );
+      // Retrieval, extraction and execution lookups above yield to callers that can
+      // edit their tools. Only the remaining synchronous pass can memoize by identity.
+      const buildEstimator = scaleTokenEstimator(sizing.estimator, calibrationFactor);
       const previousHistoryStart = historyStarts.get(sessionId);
       const activeThinkingGuidance = resolveActiveThinkingGuidance(
         input.reasoning,
@@ -813,7 +819,10 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         cachedEpoch.originRunId === input.runId &&
         cachedEpoch.anchorAfterMessageId === selection.history.at(-1)?.id;
 
-      const assembled = assembleContext(
+      // The protocol validator is read-only. A host validator receives a mutable
+      // request, so its post-validation estimates need fresh message and tool views.
+      const shareAssemblySizing = deps.validateModelRequest === validateModelRequest;
+      const assembled = assembleContextForBuild(
         {
           sessionId,
           turnId: input.turnId,
@@ -850,42 +859,40 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           ...(input.thinkingGuidance === undefined
             ? {}
             : { thinkingGuidance: input.thinkingGuidance }),
-          estimator: buildEstimator,
+          estimator: shareAssemblySizing ? buildEstimator : initialEstimator,
           validateModelRequest: deps.validateModelRequest,
           generateMessageId,
           now,
         },
-        signal
+        signal,
+        shareAssemblySizing ? sizing.historicalViews : undefined
       );
 
-      // Calibration compares provider-reported tokens with the unscaled base
-      // estimate. Using the already-scaled total would feed the factor back
-      // into itself and converge to its square root instead of the truth.
-      const baseEstimatedInputTokens =
-        messagesForContextSizing(assembled.request.messages).reduce(
-          (total, message) => total + baseEstimator.estimateMessage(message),
-          0
-        ) +
-        assembled.request.tools.reduce(
-          (total, tool) => total + baseEstimator.estimateTool(tool),
-          0
-        );
+      const sizedMessages = messagesForContextSizing(assembled.request.messages, sizing.historicalViews);
+      const previousCache = cacheFingerprints.get(sessionId);
+      const memo = previousCache?.memo ?? {};
+      const cache = createCacheTrace({
+        request: assembled.request,
+        sizedMessages,
+        memo,
+        serializeJson: sizing.serializeJson,
+        layout: assembled.layout,
+        estimator: buildEstimator,
+        ...(previousCache === undefined ? {} : { previous: previousCache.segments }),
+      });
+      // Calibration compares provider usage with the sum before per-item scaling and rounding.
+      const baseEstimatedInputTokens = buildEstimator === sizing.estimator
+        ? cache.totalTokens
+        : sizedMessages.reduce((total, message) => total + sizing.estimator.estimateMessage(message), 0) +
+          assembled.request.tools.reduce((total, tool) => total + sizing.estimator.estimateTool(tool), 0);
       assembled.request.metadata = {
         ...assembled.request.metadata,
         estimatedInputTokens: baseEstimatedInputTokens,
       };
-
-      const previousCache = cacheFingerprints.get(sessionId);
-      const cache = createCacheTrace({
-        request: assembled.request,
-        layout: assembled.layout,
-        estimator: buildEstimator,
-        ...(previousCache === undefined ? {} : { previous: previousCache }),
-      });
       rememberBounded(
         cacheFingerprints,
         sessionId,
-        cache.segments,
+        { segments: cache.segments, memo },
         MAX_TRACKED_CACHE_SESSIONS
       );
 
@@ -929,13 +936,16 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       let protocolTokens = 0;
       let readBodyTokens = 0;
       let recentTokens = 0;
-      for (const message of messagesForContextSizing(selection.history)) {
-        const skeleton = buildEstimator.estimateMessage({
-          ...message,
-          content: "",
-          reasoningContent: undefined,
-        });
-        const body = buildEstimator.estimateMessage(message) - skeleton;
+      for (const message of messagesForContextSizing(selection.history, sizing.historicalViews)) {
+        const full = buildEstimator.estimateMessage(message);
+        const skeleton = sizing.heuristic && !message.content && !message.reasoningContent
+          ? full
+          : buildEstimator.estimateMessage({
+              ...message,
+              content: "",
+              reasoningContent: undefined,
+            });
+        const body = full - skeleton;
         protocolTokens += skeleton;
         if (message.role === "tool") {
           readBodyTokens += body;
