@@ -33,6 +33,7 @@ import type {
   MemoryWriteInput,
   MemoryWriteResult,
 } from "@ludens/cognitive-resources/memory";
+import { learningRecord, project } from "./cognition-asset-helpers.ts";
 
 const SCOPE: ResourceScope = { type: "agent", agentId: "agent-1" };
 const OTHER_SCOPE: ResourceScope = { type: "agent", agentId: "agent-2" };
@@ -1271,6 +1272,86 @@ test("a retryable storage conflict is retried before publishing", async () => {
   });
   assert.ok(proposed.recordRef.resourceId.length > 0);
   assert.equal(storage.conflicts, 1);
+});
+
+test("learning merges an external generation through async CAS and publishes only committed assets", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ludens-learning-conflict-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const options = { providerId: PROVIDER_ID, path: join(dir, "assets.json") };
+  const disk = createJsonFileCognitiveAssetStorage(options);
+  const writer = createJsonFileCognitiveAssetStorage(options);
+  const live = createInMemoryCognitiveAssetStore(options);
+  const external = createInMemoryCognitiveAssetStore(options);
+  const externalRef = external.put({ type: "project", value: project("external") });
+  let writes = 0;
+  const service = createCognitiveLearningService({
+    store: { ...live, snapshot: () => assert.fail("learning cloned the live store") },
+    storage: {
+      providerId: PROVIDER_ID,
+      load: () => assert.fail("learning used synchronous file I/O"),
+      save: () => assert.fail("learning used synchronous file I/O"),
+      loadAsync: disk.loadAsync,
+      async saveAsync(snapshot, options) {
+        if (++writes === 1) {
+          await writer.saveAsync(external.snapshot(), { expectedGeneration: 0 });
+          assert.deepEqual(live.query({ scope: SCOPE }).items, []);
+        }
+        return disk.saveAsync(snapshot, options);
+      },
+    },
+    scope: SCOPE, generateId: () => "learning-async",
+  });
+  const proposed = await service.propose({ input: proposal(), evidence: [descriptor()], counterEvidence: [] });
+  assert.equal(writes, 2);
+  assert.equal(live.get(externalRef, "exact")?.asset.value.id, "external");
+  const review = await service.review({
+    ref: proposed.recordRef, action: "defer", expectedProposalHash: proposed.proposalDigest,
+  });
+  assert.equal(review.reviewStatus, "deferred");
+  assert.equal(live.get(proposed.recordRef, "exact", SCOPE)?.ref.revision, "r1");
+  assert.equal((await writer.loadAsync())?.generation, 3);
+});
+
+test("cancellation during an async refresh leaves the learning store untouched", async () => {
+  for (const abortOnRead of [1, 2]) {
+    const controller = new AbortController();
+    const storage = createInMemoryCognitiveAssetStorage({ providerId: PROVIDER_ID });
+    let reads = 0;
+    const service = createCognitiveLearningService({
+      store: createInMemoryCognitiveAssetStore({ providerId: PROVIDER_ID }),
+      storage: {
+        ...storage,
+        async loadAsync() {
+          if (++reads === abortOnRead) controller.abort();
+          return storage.load();
+        },
+      },
+      scope: SCOPE,
+    });
+    await assert.rejects(service.propose({
+      input: proposal(), evidence: [descriptor()], counterEvidence: [],
+    }, { signal: controller.signal }), { code: "cancelled" }, `cancelled on read ${abortOnRead}`);
+    assert.equal(storage.load(), undefined);
+  }
+});
+
+test("publishing preserves a live exact ref even when the incoming record has a different owner", async () => {
+  for (const adapter of ["indexed", "snapshot-only"]) {
+    const storage = createInMemoryCognitiveAssetStorage({ providerId: PROVIDER_ID });
+    const persisted = createInMemoryCognitiveAssetStore({ providerId: PROVIDER_ID });
+    const live = createInMemoryCognitiveAssetStore({ providerId: PROVIDER_ID });
+    const record = learningRecord();
+    const ref = live.put({ type: "learning-record", value: { ...record, ownerScope: OTHER_SCOPE } });
+    persisted.put({ type: "learning-record", value: { ...record, ownerScope: SCOPE } });
+    saveCognitiveAssetStore(persisted, storage, 0);
+    const service = createCognitiveLearningService({
+      store: adapter === "indexed" ? live : { ...live, hasStoredRef: undefined },
+      storage, scope: SCOPE, generateId: () => "new-learning",
+    });
+    await service.propose({ input: proposal(), evidence: [descriptor()], counterEvidence: [] });
+    assert.equal(live.get(ref, "exact", SCOPE), undefined, adapter);
+    assert.equal(live.get(ref, "exact", OTHER_SCOPE)?.ref.revision, "r1", adapter);
+  }
 });
 
 test("a missing behavioral-trait target becomes a definite failure", async () => {

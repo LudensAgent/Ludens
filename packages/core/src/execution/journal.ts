@@ -49,6 +49,7 @@ export interface ExecutionJournal {
   /** Atomically checks identity and resources, then stores a prepared record. */
   reserve(record: ExecutionControlRecord): Promise<ReservationResult>;
 
+  /** Reads return detached records that callers can retain or modify. */
   get(
     executionId: string
   ): Promise<ExecutionControlRecord | null>;
@@ -167,6 +168,14 @@ function sameBinding(
     left.portId === right.portId &&
     left.scopeId === right.scopeId
   );
+}
+
+function originKey(origin: ExecutionOrigin): string {
+  return JSON.stringify([origin.sessionId, origin.turnId, origin.runId, origin.toolCallId]);
+}
+
+function scopedKey(binding: ExecutionBinding, ...parts: string[]): string {
+  return JSON.stringify([binding.portId, binding.scopeId, ...parts]);
 }
 
 function sameResources(
@@ -328,6 +337,10 @@ function createJournalWithPersistence(
   persistence: JournalPersistence
 ): ExecutionJournal {
   const records = new Map<string, ExecutionControlRecord>();
+  const idsByOrigin = new Map<string, string>();
+  const idsByKey = new Map<string, string>();
+  const resourceHolders = new Map<string, Set<string>>();
+  const pending = new Map<string, ExecutionControlRecord>();
   let loaded = false;
   let lock: Promise<void> = Promise.resolve();
 
@@ -340,6 +353,42 @@ function createJournalWithPersistence(
     return run;
   };
 
+  function indexRecord(
+    record: ExecutionControlRecord,
+    previous?: ExecutionControlRecord
+  ): void {
+    const id = record.executionId;
+    if (previous === undefined) {
+      const origin = originKey(record.origin);
+      const key = scopedKey(record.binding, record.origin.sessionId, record.idempotencyKey);
+      // A historical file set can contain duplicates. Lookup keeps its first match.
+      if (!idsByOrigin.has(origin)) idsByOrigin.set(origin, id);
+      if (!idsByKey.has(key)) idsByKey.set(key, id);
+    }
+    const holds = holdsResources(record);
+    if (holds !== (previous !== undefined && holdsResources(previous))) {
+      for (const resource of record.resourceKeys) {
+        const key = scopedKey(record.binding, resource);
+        const holders = resourceHolders.get(key);
+        if (holds) {
+          if (holders === undefined) {
+            resourceHolders.set(key, new Set([id]));
+          } else {
+            holders.add(id);
+          }
+        } else if (holders !== undefined) {
+          holders.delete(id);
+          if (holders.size === 0) resourceHolders.delete(key);
+        }
+      }
+    }
+    if (isPending(record)) {
+      pending.set(id, record);
+    } else {
+      pending.delete(id);
+    }
+  }
+
   const ensureLoaded = async (): Promise<void> => {
     if (loaded) {
       return;
@@ -349,6 +398,7 @@ function createJournalWithPersistence(
     for (const record of stored) {
       records.set(record.executionId, record);
     }
+    for (const record of records.values()) indexRecord(record);
     loaded = true;
   };
 
@@ -380,10 +430,9 @@ function createJournalWithPersistence(
             };
       }
 
-      const byOrigin = [...records.values()].find((candidate) =>
-        sameOrigin(candidate.origin, record.origin)
-      );
-      if (byOrigin !== undefined) {
+      const originId = idsByOrigin.get(originKey(record.origin));
+      if (originId !== undefined) {
+        const byOrigin = records.get(originId)!;
         return sameLogicalRequest(byOrigin, record)
           ? { kind: "existing", record: cloneRecord(byOrigin) }
           : {
@@ -393,38 +442,23 @@ function createJournalWithPersistence(
             };
       }
 
-      const byKey = [...records.values()].find(
-        (candidate) =>
-          sameBinding(candidate.binding, record.binding) &&
-          candidate.origin.sessionId ===
-            record.origin.sessionId &&
-          candidate.idempotencyKey === record.idempotencyKey
+      const keyId = idsByKey.get(
+        scopedKey(record.binding, record.origin.sessionId, record.idempotencyKey)
       );
-      if (byKey !== undefined) {
+      if (keyId !== undefined) {
         // sameLogicalRequest includes the origin, so a match here would have
         // been found by the origin check above.
         return {
           kind: "conflict",
           code: "key_mismatch",
-          executionIds: [byKey.executionId],
+          executionIds: [keyId],
         };
       }
 
       const busy = new Set<string>();
-      for (const candidate of records.values()) {
-        if (
-          !holdsResources(candidate) ||
-          !sameBinding(candidate.binding, record.binding)
-        ) {
-          continue;
-        }
-        if (
-          candidate.resourceKeys.some((key) =>
-            record.resourceKeys.includes(key)
-          )
-        ) {
-          busy.add(candidate.executionId);
-        }
+      for (const resource of record.resourceKeys) {
+        const holders = resourceHolders.get(scopedKey(record.binding, resource));
+        holders?.forEach((id) => busy.add(id));
       }
       if (busy.size > 0) {
         return {
@@ -435,7 +469,8 @@ function createJournalWithPersistence(
       }
 
       await persistence.save(record);
-      records.set(record.executionId, cloneRecord(record));
+      records.set(record.executionId, record);
+      indexRecord(record);
       return { kind: "created", record: cloneRecord(record) };
     });
 
@@ -455,13 +490,8 @@ function createJournalWithPersistence(
   ): Promise<ExecutionControlRecord | null> =>
     withLock(async () => {
       await ensureLoaded();
-      const record = [...records.values()].find(
-        (candidate) =>
-          sameBinding(candidate.binding, binding) &&
-          candidate.origin.sessionId === sessionId &&
-          candidate.idempotencyKey === key
-      );
-      return record === undefined ? null : cloneRecord(record);
+      const id = idsByKey.get(scopedKey(binding, sessionId, key));
+      return id === undefined ? null : cloneRecord(records.get(id)!);
     });
 
   const compareAndSet = (
@@ -506,7 +536,8 @@ function createJournalWithPersistence(
         );
       }
       await persistence.save(record);
-      records.set(record.executionId, cloneRecord(record));
+      records.set(record.executionId, record);
+      indexRecord(record, existing);
     });
 
   const listPending = (
@@ -530,18 +561,17 @@ function createJournalWithPersistence(
         input.cursor === undefined
           ? undefined
           : decodeCursor(input.cursor);
-      const matching = [...records.values()]
-        .filter(
-          (record) =>
-            isPending(record) &&
-            (input.sessionId === undefined ||
-              record.origin.sessionId === input.sessionId) &&
-            (input.binding === undefined ||
-              (record.binding.portId === input.binding.portId &&
-                record.binding.scopeId === input.binding.scopeId)) &&
-            (cursor === undefined || afterCursor(record, cursor))
-        )
-        .sort(compareRecords);
+      const matching: ExecutionControlRecord[] = [];
+      for (const record of pending.values()) {
+        if (
+          (input.sessionId === undefined || record.origin.sessionId === input.sessionId) &&
+          (input.binding === undefined || sameBinding(record.binding, input.binding)) &&
+          (cursor === undefined || afterCursor(record, cursor))
+        ) {
+          matching.push(record);
+        }
+      }
+      matching.sort(compareRecords);
       const page = matching.slice(0, input.limit);
       const last = page[page.length - 1];
       return {

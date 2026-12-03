@@ -103,24 +103,20 @@ export function createExecutionRegistry(
 ): ExecutionRegistry {
   const records = new Map<string, ExecutionControlRecord>();
 
-  const rememberRecord = (record: ExecutionControlRecord): void => {
-    records.set(record.executionId, cloneRecord(record));
-  };
-
   return {
     async get(executionId) {
       const record = await journal.get(executionId);
       if (record !== null) {
-        rememberRecord(record);
+        records.set(record.executionId, cloneRecord(record));
       }
       return record;
     },
 
     async findByOrigin(origin) {
-      const record = [...records.values()].find((candidate) =>
-        sameOrigin(candidate.origin, origin)
-      );
-      return record === undefined ? null : cloneRecord(record);
+      for (const record of records.values()) {
+        if (sameOrigin(record.origin, origin)) return cloneRecord(record);
+      }
+      return null;
     },
 
     async findByIdempotencyKey(binding, sessionId, key) {
@@ -130,21 +126,23 @@ export function createExecutionRegistry(
         key
       );
       if (record !== null) {
-        rememberRecord(record);
+        records.set(record.executionId, cloneRecord(record));
       }
       return record;
     },
 
     async findByResource(binding, resourceKey) {
-      return [...records.values()]
-        .filter(
-          (record) =>
-            holdsResources(record) &&
-            sameBinding(record.binding, binding) &&
-            record.resourceKeys.includes(resourceKey)
-        )
-        .sort(compareRecords)
-        .map(cloneRecord);
+      const matching: ExecutionControlRecord[] = [];
+      for (const record of records.values()) {
+        if (
+          holdsResources(record) &&
+          sameBinding(record.binding, binding) &&
+          record.resourceKeys.includes(resourceKey)
+        ) {
+          matching.push(record);
+        }
+      }
+      return matching.sort(compareRecords).map(cloneRecord);
     },
 
     async listBySession(sessionId, limit = MAX_REGISTRY_PAGE) {
@@ -157,13 +155,11 @@ export function createExecutionRegistry(
           `registry limit must be between 1 and ${MAX_REGISTRY_PAGE}`
         );
       }
-      return [...records.values()]
-        .filter(
-          (record) => record.origin.sessionId === sessionId
-        )
-        .sort(compareRecords)
-        .slice(0, limit)
-        .map(cloneRecord);
+      const matching: ExecutionControlRecord[] = [];
+      for (const record of records.values()) {
+        if (record.origin.sessionId === sessionId) matching.push(record);
+      }
+      return matching.sort(compareRecords).slice(0, limit).map(cloneRecord);
     },
 
     async remember(record) {
@@ -180,7 +176,7 @@ export function createExecutionRegistry(
           `execution ${record.executionId} is at version ${stored.version}`
         );
       }
-      rememberRecord(stored);
+      records.set(stored.executionId, stored);
     },
 
     async rebuild() {
@@ -192,7 +188,7 @@ export function createExecutionRegistry(
           limit: MAX_REGISTRY_PAGE,
         });
         for (const record of page.records) {
-          rememberRecord(record);
+          records.set(record.executionId, record);
         }
         cursor = page.nextCursor;
       } while (cursor !== undefined);

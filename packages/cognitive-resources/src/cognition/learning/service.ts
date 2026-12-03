@@ -22,6 +22,7 @@ import type { MemoryProvider } from "@ludens/cognitive-resources/memory/contract
 import {
   createInMemoryCognitiveAssetStore,
   type CognitiveAssetEntry,
+  type CognitiveAssetSnapshot,
   type CognitiveAssetStore,
 } from "@ludens/cognitive-resources/cognition/store";
 import type {
@@ -464,54 +465,61 @@ export function createCognitiveLearningService(
     return run;
   }
 
-  function publish(working: CognitiveAssetStore): void {
-    const live = new Set(
-      store.snapshot().snapshots.map((entry) =>
-        JSON.stringify([
-          entry.ref.providerId,
-          entry.ref.resourceType,
-          entry.ref.resourceId,
-          entry.ref.revision,
-        ]),
-      ),
-    );
-    for (const entry of working.snapshot().snapshots) {
-      const key = JSON.stringify([
-        entry.ref.providerId,
-        entry.ref.resourceType,
-        entry.ref.resourceId,
-        entry.ref.revision,
-      ]);
-      if (!live.has(key)) {
-        store.put(entry.asset);
-      }
+  let cached: {
+    working: CognitiveAssetStore;
+    generation: number;
+    snapshot: CognitiveAssetSnapshot | undefined;
+    published: number;
+  } | undefined;
+
+  function publish(snapshot: CognitiveAssetSnapshot, start: number): void {
+    if (start >= snapshot.snapshots.length) return;
+    // Older store implementations expose trusted membership only through snapshot().
+    const liveKeys = store.hasStoredRef === undefined
+      ? new Set(store.snapshot().snapshots.map(({ ref }) => evidenceAnchorKey(ref)))
+      : undefined;
+    for (let i = start; i < snapshot.snapshots.length; i++) {
+      const { ref, asset } = snapshot.snapshots[i]!;
+      const present = liveKeys === undefined ? store.hasStoredRef!(ref) : liveKeys.has(evidenceAnchorKey(ref));
+      if (!present) store.put(asset);
     }
   }
 
-  /** Loads the latest durable snapshot into a fresh working store. */
-  function workingStore(): {
-    working: CognitiveAssetStore;
-    generation: number;
-  } {
-    const stored = storage.load();
-    return {
-      working: createInMemoryCognitiveAssetStore({
-        providerId,
-        ...(stored === undefined ? {} : { snapshot: stored.snapshot }),
-      }),
-      generation: stored?.generation ?? 0,
-    };
+  async function workingStore() {
+    const stored = storage.loadAsync === undefined ? storage.load() : await storage.loadAsync();
+    const generation = stored?.generation ?? 0;
+    if (cached === undefined || cached.generation !== generation || cached.snapshot !== stored?.snapshot) {
+      cached = {
+        working: createInMemoryCognitiveAssetStore({
+          providerId,
+          ...(stored === undefined ? {} : { snapshot: stored.snapshot }),
+        }),
+        generation,
+        snapshot: stored?.snapshot,
+        published: 0,
+      };
+    }
+    return cached;
   }
 
   async function persist<T>(
     mutate: (working: CognitiveAssetStore) => T,
+    signal?: AbortSignal,
   ): Promise<T> {
     for (let attempt = 0; attempt <= maxCasRetries; attempt += 1) {
-      const { working, generation } = workingStore();
-      const result = mutate(working);
+      const base = await workingStore();
+      assertNotCancelled(signal);
+      // Until CAS succeeds, a failed mutation or write must discard this working copy.
+      cached = undefined;
+      const result = mutate(base.working);
       try {
-        storage.save(working.snapshot(), { expectedGeneration: generation });
-        publish(working);
+        const snapshot = base.working.snapshot({ immutable: true });
+        const options = { expectedGeneration: base.generation };
+        const generation = storage.saveAsync === undefined
+          ? storage.save(snapshot, options)
+          : await storage.saveAsync(snapshot, options);
+        publish(snapshot, base.published);
+        cached = { working: base.working, generation, snapshot, published: snapshot.snapshots.length };
         return result;
       } catch (error) {
         if (
@@ -548,17 +556,13 @@ export function createCognitiveLearningService(
     return entry.asset.value;
   }
 
-  function syncFromStorage(): void {
-    const stored = storage.load();
-    if (stored === undefined) {
-      return;
+  async function syncFromStorage(signal: AbortSignal | undefined): Promise<void> {
+    const base = await workingStore();
+    assertNotCancelled(signal);
+    if (base.snapshot !== undefined) {
+      publish(base.snapshot, base.published);
+      base.published = base.snapshot.snapshots.length;
     }
-    publish(
-      createInMemoryCognitiveAssetStore({
-        providerId,
-        snapshot: stored.snapshot,
-      }),
-    );
   }
 
   function requireRecord(ref: ResourceRef): LearningAssetEntry {
@@ -1134,7 +1138,7 @@ export function createCognitiveLearningService(
         }
         working.put({ type: "learning-record", value: accepted });
         return accepted;
-      });
+      }, signal);
       if (intent.kind === "memory-write") {
         return applyMemory(persisted, currentRevision(persisted), intent, signal, false);
       }
@@ -1183,7 +1187,7 @@ export function createCognitiveLearningService(
     ): Promise<LearningProposalResult> {
       return exclusive(async () => {
         assertNotCancelled(operation?.signal);
-        syncFromStorage();
+        await syncFromStorage(operation?.signal);
         const body = parseLearningProposalInput(input.input, "proposal");
         const evidence = input.evidence.map((entry, index) =>
           parseLearningEvidenceDescriptor(entry, `evidence[${index}]`),
@@ -1242,7 +1246,7 @@ export function createCognitiveLearningService(
         const persisted = await persist((working) => {
           working.put({ type: "learning-record", value: record });
           return record;
-        });
+        }, operation?.signal);
         const issues = approvalIssues(
           persisted.revisions[0]!.proposal,
           persisted.ownerScope,
@@ -1267,7 +1271,7 @@ export function createCognitiveLearningService(
     ): Promise<LearningReviewResult> {
       return exclusive(async () => {
         assertNotCancelled(operation?.signal);
-        syncFromStorage();
+        await syncFromStorage(operation?.signal);
         const request = parseLearningReviewRequest(input);
         const entry = requireRecord(request.ref);
         const record = entry.asset.value;
@@ -1330,7 +1334,7 @@ export function createCognitiveLearningService(
           }
           working.put({ type: "learning-record", value: next });
           return next;
-        });
+        }, operation?.signal);
         return {
           recordRef: recordRef(providerId, updated),
           record: updated,

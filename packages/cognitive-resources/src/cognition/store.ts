@@ -63,6 +63,7 @@ import {
   parsePlanAttempt,
 } from "@ludens/cognitive-resources/cognition/assessment/validation";
 import {
+  deepFreeze,
   invalid,
 } from "@ludens/cognitive-resources/cognition/validation-support";
 
@@ -157,6 +158,8 @@ export interface CognitiveAssetSnapshot {
 export interface CognitiveAssetEntry {
   readonly asset: CognitiveAsset;
   readonly ref: ResourceRef;
+  /** Time recorded by an exact snapshot read (with mode omitted). */
+  readonly storedAt?: number;
   /** Effective project association; derived from a stored target if needed. */
   readonly projectId?: string;
 }
@@ -164,13 +167,16 @@ export interface CognitiveAssetEntry {
 export interface CognitiveAssetStore {
   readonly providerId: string;
   put(asset: CognitiveAsset): ResourceRef;
+  /** Trusted snapshot membership for persistence, independent of read visibility. */
+  hasStoredRef?(ref: ResourceRef): boolean;
   get(
     ref: ResourceRef,
-    mode: "exact" | "latest",
+    mode?: "exact" | "latest",
     scope?: ResourceScope,
   ): CognitiveAssetEntry | undefined;
   query(query: CognitiveAssetQuery): CognitiveAssetPage;
-  snapshot(): CognitiveAssetSnapshot;
+  /** Omitting options gives callers their own editable snapshot. */
+  snapshot(options?: { readonly immutable: true }): CognitiveAssetSnapshot;
 }
 
 export interface CognitiveAssetStoreOptions {
@@ -186,6 +192,13 @@ const MAX_QUERY_TEXT_CHARS = 2_000;
 const MAX_REFERENCES = 8;
 const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 20;
+
+const storeSnapshots = new WeakSet<CognitiveAssetSnapshot>();
+
+/** Only immutable snapshots issued by this store have already passed asset validation. */
+export function isValidatedStoreSnapshot(snapshot: CognitiveAssetSnapshot): boolean {
+  return storeSnapshots.has(snapshot);
+}
 
 function bounded(text: string, maxChars: number): string {
   return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
@@ -583,14 +596,11 @@ function summarize(
 }
 
 
-function refKey(ref: ResourceRef): string {
-  return JSON.stringify([
-    ref.providerId,
-    ref.resourceType,
-    ref.resourceId,
-    ref.revision,
-    ref.contentHash,
-  ]);
+function refKey(
+  ref: Pick<ResourceRef, "resourceType" | "resourceId">,
+  revision?: string,
+): string {
+  return JSON.stringify([ref.resourceType, ref.resourceId, revision]);
 }
 
 function parseCursor(cursor: string | undefined): number {
@@ -710,26 +720,11 @@ function outboundReferences(asset: CognitiveAsset): OutboundReference[] {
   }
 }
 
-function sameTarget(ref: ResourceRef, target: ResourceRef): boolean {
-  return (
-    ref.providerId === target.providerId &&
-    ref.resourceType === target.resourceType &&
-    ref.resourceId === target.resourceId &&
-    (ref.revision === undefined || ref.revision === target.revision)
-  );
-}
-
 function assertProjectAssociation(
   asset: CognitiveAsset,
   projectIdOfStored: (ref: ResourceRef) => string | undefined,
 ): void {
-  const direct = directProjectId(asset);
-  const owner =
-    direct !== undefined
-      ? direct
-      : asset.type === "assessment" || asset.type === "plan-attempt"
-        ? asset.value.projectId
-        : undefined;
+  const owner = directProjectId(asset);
   if (owner === undefined) {
     return;
   }
@@ -772,98 +767,153 @@ export function createInMemoryCognitiveAssetStore(
     throw invalid("snapshot", "exceeds maxSnapshots");
   }
 
-  const seenRefs = new Set<string>();
-  const snapshots: {
-    ref: ResourceRef;
-    asset: CognitiveAsset;
-    storedAt: number;
-  }[] = (options.snapshot?.snapshots ?? []).map((entry) => {
-    const asset = parseAsset(entry.asset);
-    const ref = restoredRef(providerId, asset, entry.ref);
-    const key = refKey(ref);
-    if (seenRefs.has(key)) {
-      throw invalid("snapshot", "contains duplicate asset refs");
+  type StoredEntry = CognitiveAssetSnapshot["snapshots"][number];
+  const snapshots: StoredEntry[] = [];
+  const persistedEntries: StoredEntry[] = [];
+  const byRefKey = new Map<string, StoredEntry>();
+  const revisionsByAsset = new Map<string, number[]>();
+  // A null owner means incoming references name more than one project.
+  const incomingOwners = new Map<string, string | null>();
+  const indirectReferences = new Set<OutboundReference>();
+  const circular = Symbol("circular project association");
+  type Owner = string | null | typeof circular | Set<string>;
+  // All refs waiting on the same missing target share a set. Resolving that
+  // target publishes the owner to every dependent, including forward chains.
+  const projectsByRef = new Map<string, Owner>();
+  let hasCircularReferences = false;
+  let timestampsRoundTrip = true;
+  let queryOrder: number[] | undefined;
+  let immutableSnapshot: CognitiveAssetSnapshot | undefined;
+
+  function associate(key: string, owner: Owner): Owner {
+    let waiting = projectsByRef.get(key);
+    if (!(waiting instanceof Set)) {
+      projectsByRef.set(key, owner);
+      if (owner instanceof Set) owner.add(key);
+      return owner;
     }
-    seenRefs.add(key);
-    return {
-      ref,
-      asset,
-      storedAt: entry.storedAt,
-    };
-  });
-  const restoredProjectScopes = new Map<string, string>();
-  const restoredLearningScopes = new Map<string, string>();
-  for (const entry of snapshots) {
+    if (waiting === owner) {
+      owner = circular;
+      hasCircularReferences = true;
+    } else if (owner instanceof Set && owner.size < waiting.size) {
+      // Moving the smaller unresolved set bounds work across arbitrary insertion orders.
+      [owner, waiting] = [waiting, owner];
+    }
+    for (const ref of waiting) {
+      projectsByRef.set(ref, owner);
+      if (owner instanceof Set) owner.add(ref);
+    }
+    return owner;
+  }
+
+  function append(entry: StoredEntry): void {
+    const { asset, ref } = entry;
+    const index = snapshots.length;
+    snapshots.push(Object.freeze(entry));
+    timestampsRoundTrip &&= Number.isSafeInteger(entry.storedAt) &&
+      entry.storedAt >= 0 && !Object.is(entry.storedAt, -0);
+    const exactKey = refKey(ref, ref.revision);
+    byRefKey.set(exactKey, entry);
+    const key = refKey(ref);
+    const revisions = revisionsByAsset.get(key);
+    if (revisions === undefined) {
+      revisionsByAsset.set(key, [index]);
+    } else {
+      revisions.push(index);
+    }
+
+    for (const reference of outboundReferences(asset)) {
+      const { ref: target, projectId } = reference;
+      if (projectId === undefined || target.providerId !== providerId) continue;
+      // Incoming checks match exact or unversioned targets, independent of a hash.
+      const targetKey = refKey(target, target.revision);
+      const owner = incomingOwners.get(targetKey);
+      incomingOwners.set(targetKey, owner === undefined || owner === projectId ? projectId : null);
+      // Direct owners are checked when either endpoint is inserted. Only these
+      // targets can inherit an owner later through a third asset.
+      if (
+        target.contentHash === undefined &&
+        (target.resourceType === "assessment" || target.resourceType === "plan-attempt")
+      ) {
+        indirectReferences.add(reference);
+      }
+    }
+    let owner: Owner = directProjectId(asset) ?? null;
+    if (owner === null && (asset.type === "assessment" || asset.type === "plan-attempt")) {
+      const target = asset.type === "assessment" ? asset.value.target : asset.value.planRef;
+      if (target.providerId === providerId && target.contentHash === undefined) {
+        const targetKey = refKey(target, target.revision);
+        const known = projectsByRef.get(targetKey);
+        if (known === undefined) {
+          owner = new Set([targetKey]);
+          projectsByRef.set(targetKey, owner);
+        } else {
+          owner = known;
+        }
+      }
+    }
+    owner = associate(exactKey, owner);
+    // Unversioned structural references resolve to the first stored revision.
+    if (revisions === undefined) associate(key, owner);
+    queryOrder = undefined;
+    immutableSnapshot = undefined;
+  }
+
+  function assertScope(asset: CognitiveAsset, restoring: boolean): void {
+    if (asset.type !== "project" && asset.type !== "learning-record") return;
+    const key = refKey({ resourceType: asset.type, resourceId: asset.value.id });
+    const first = revisionsByAsset.get(key)?.[0];
+    if (first === undefined) return;
+    const prior = snapshots[first]!.asset;
     if (
-      entry.asset.type === "learning-record" &&
-      options.snapshot?.version === 1
+      prior.type === "learning-record" && asset.type === "learning-record" &&
+      learningScopeKey(prior.value.ownerScope) !== learningScopeKey(asset.value.ownerScope)
     ) {
       throw invalid(
-        "snapshot",
-        "version 1 does not support learning records",
+        restoring ? "snapshot.learningRecordScope" : "asset.learningRecord.ownerScope",
+        "must not change across learning record revisions",
       );
     }
-    assertProjectAssociation(entry.asset, projectIdOfStored);
-    if (entry.asset.type === "learning-record") {
-      const id = entry.asset.value.id;
-      const key = learningScopeKey(entry.asset.value.ownerScope);
-      const existing = restoredLearningScopes.get(id);
-      if (existing !== undefined && existing !== key) {
-        throw invalid(
-          "snapshot.learningRecordScope",
-          "must not change across learning record revisions",
-        );
-      }
-      restoredLearningScopes.set(id, key);
+    if (
+      prior.type === "project" && asset.type === "project" &&
+      learningScopeKey(prior.value.scope.resourceScope) !== learningScopeKey(asset.value.scope.resourceScope)
+    ) {
+      throw invalid(
+        restoring ? "snapshot.projectScope" : "asset.project.scope.resourceScope",
+        "must not change across project revisions",
+      );
     }
-    if (entry.asset.type === "project") {
-      const id = entry.asset.value.id;
-      const key = learningScopeKey(entry.asset.value.scope.resourceScope);
-      const existing = restoredProjectScopes.get(id);
-      if (existing !== undefined && existing !== key) {
-        throw invalid(
-          "snapshot.projectScope",
-          "must not change across project revisions",
-        );
-      }
-      restoredProjectScopes.set(id, key);
+  }
+
+  const trusted = options.snapshot !== undefined && isValidatedStoreSnapshot(options.snapshot);
+  for (const entry of options.snapshot?.snapshots ?? []) {
+    const asset = trusted ? entry.asset : parseAsset(entry.asset);
+    const ref = trusted ? entry.ref : restoredRef(providerId, asset, entry.ref);
+    if (byRefKey.has(refKey(ref, ref.revision))) {
+      throw invalid("snapshot", "contains duplicate asset refs");
     }
+    append({ ref, asset, storedAt: entry.storedAt });
+    if (trusted) persistedEntries.push(entry);
+  }
+  // Index every target first, including forward references in restored files.
+  for (const { asset } of snapshots) {
+    if (asset.type === "learning-record" && options.snapshot?.version === 1) {
+      throw invalid("snapshot", "version 1 does not support learning records");
+    }
+    assertProjectAssociation(asset, projectIdOfStored);
+    assertScope(asset, true);
   }
 
   function projectIdOfStored(ref: ResourceRef): string | undefined {
-    if (ref.providerId !== providerId) {
-      return undefined;
-    }
-    const found = snapshots.find(
-      (entry) =>
-        entry.ref.resourceType === ref.resourceType &&
-        entry.ref.resourceId === ref.resourceId &&
-        (ref.revision === undefined ||
-          entry.ref.revision === ref.revision) &&
-        (ref.contentHash === undefined ||
-          entry.ref.contentHash === ref.contentHash),
-    );
-    return found === undefined
-      ? undefined
-      : effectiveProjectId(found.asset);
+    if (ref.providerId !== providerId || ref.contentHash !== undefined) return undefined;
+    const owner = projectsByRef.get(refKey(ref, ref.revision));
+    if (owner === circular) throw new RangeError("cyclic cognitive asset project association");
+    return typeof owner === "string" ? owner : undefined;
   }
 
-  const projectScopeCache = new Map<string, ResourceScope | undefined>();
-
-  function projectScopeOf(projectId: string): ResourceScope | undefined {
-    if (projectScopeCache.has(projectId)) {
-      return projectScopeCache.get(projectId);
-    }
-    let scope: ResourceScope | undefined;
-    for (let index = snapshots.length - 1; index >= 0; index -= 1) {
-      const entry = snapshots[index]!;
-      if (entry.asset.type === "project" && entry.asset.value.id === projectId) {
-        scope = entry.asset.value.scope.resourceScope;
-        break;
-      }
-    }
-    projectScopeCache.set(projectId, scope);
-    return scope;
+  function conflictsWithIncoming(key: string, projectId: string): boolean {
+    const owner = incomingOwners.get(key);
+    return owner !== undefined && owner !== projectId;
   }
 
   function scopeMatches(
@@ -877,7 +927,7 @@ export function createInMemoryCognitiveAssetStore(
   }
 
   function visible(
-    asset: CognitiveAsset,
+    { asset, ref }: StoredEntry,
     scope: ResourceScope | undefined,
   ): boolean {
     if (asset.type === "learning-record") {
@@ -894,99 +944,40 @@ export function createInMemoryCognitiveAssetStore(
       return true;
     }
     if (scope.type === "project") {
-      return effectiveProjectId(asset) === scope.projectId;
+      return projectIdOfStored(ref) === scope.projectId;
     }
-    const projectId = effectiveProjectId(asset);
+    const projectId = projectIdOfStored(ref);
     if (projectId === undefined) {
       return false;
     }
-    const projectScope = projectScopeOf(projectId);
-    return projectScope !== undefined && scopeMatches(scope, projectScope);
-  }
-
-  function effectiveProjectId(asset: CognitiveAsset): string | undefined {
-    const direct = directProjectId(asset);
-    if (direct !== undefined) {
-      return direct;
-    }
-    if (asset.type === "assessment") {
-      return projectIdOfStored(asset.value.target);
-    }
-    if (asset.type === "plan-attempt") {
-      return projectIdOfStored(asset.value.planRef);
-    }
-    return undefined;
-  }
-
-  function assertIncomingReferences(
-    target: CognitiveAsset,
-    targetRef: ResourceRef,
-    targetProjectId: string,
-  ): void {
-    for (const entry of snapshots) {
-      for (const reference of outboundReferences(entry.asset)) {
-        if (
-          reference.projectId !== undefined &&
-          reference.projectId !== targetProjectId &&
-          sameTarget(reference.ref, targetRef)
-        ) {
-          throw invalid(
-            "asset.projectId",
-            "conflicts with a stored cross-project reference",
-          );
-        }
-      }
-    }
+    const projectKey = refKey({ resourceType: "project", resourceId: projectId });
+    const first = revisionsByAsset.get(projectKey)?.[0];
+    const project = first === undefined ? undefined : snapshots[first]!.asset;
+    return project?.type === "project" && scopeMatches(scope, project.value.scope.resourceScope);
   }
 
   return {
     providerId,
 
+    hasStoredRef(ref) {
+      return ref.providerId === providerId && ref.revision !== undefined &&
+        ref.contentHash === undefined && byRefKey.has(refKey(ref, ref.revision));
+    },
+
     put(asset: CognitiveAsset): ResourceRef {
       const parsed = parseAsset(asset);
-      if (parsed.type === "learning-record") {
-        const key = learningScopeKey(parsed.value.ownerScope);
-        for (const entry of snapshots) {
-          if (
-            entry.asset.type === "learning-record" &&
-            entry.asset.value.id === parsed.value.id &&
-            learningScopeKey(entry.asset.value.ownerScope) !== key
-          ) {
-            throw invalid(
-              "asset.learningRecord.ownerScope",
-              "must not change across learning record revisions",
-            );
-          }
-        }
-      }
-      if (parsed.type === "project") {
-        const key = learningScopeKey(parsed.value.scope.resourceScope);
-        for (const entry of snapshots) {
-          if (
-            entry.asset.type === "project" &&
-            entry.asset.value.id === parsed.value.id &&
-            learningScopeKey(entry.asset.value.scope.resourceScope) !== key
-          ) {
-            throw invalid(
-              "asset.project.scope.resourceScope",
-              "must not change across project revisions",
-            );
-          }
-        }
-      }
+      assertScope(parsed, false);
       assertProjectAssociation(parsed, projectIdOfStored);
       const ref = assetRef(providerId, parsed);
-      const targetProjectId =
-        parsed.type === "project"
-          ? parsed.value.id
-          : directProjectId(parsed);
-      if (targetProjectId !== undefined) {
-        assertIncomingReferences(parsed, ref, targetProjectId);
+      const exactKey = refKey(ref, ref.revision);
+      const projectId = directProjectId(parsed);
+      if (
+        projectId !== undefined &&
+        (conflictsWithIncoming(exactKey, projectId) || conflictsWithIncoming(refKey(ref), projectId))
+      ) {
+        throw invalid("asset.projectId", "conflicts with a stored cross-project reference");
       }
-      const key = refKey(ref);
-      const existing = snapshots.find(
-        (entry) => refKey(entry.ref) === key,
-      );
+      const existing = byRefKey.get(exactKey);
       if (existing !== undefined) {
         if (
           JSON.stringify(existing.asset) === JSON.stringify(parsed)
@@ -1001,46 +992,39 @@ export function createInMemoryCognitiveAssetStore(
       if (snapshots.length >= maxSnapshots) {
         throw invalid("store", "snapshot limit reached");
       }
-      snapshots.push({ ref, asset: parsed, storedAt: clock() });
-      projectScopeCache.clear();
+      append({ ref, asset: parsed, storedAt: clock() });
       return ref;
     },
 
     get(
       ref: ResourceRef,
-      mode: "exact" | "latest",
+      mode?: "exact" | "latest",
       scope?: ResourceScope,
     ): CognitiveAssetEntry | undefined {
       if (ref.providerId !== providerId) {
         return undefined;
       }
-      const candidates = snapshots.filter(
-        (entry) =>
-          entry.ref.resourceType === ref.resourceType &&
-          entry.ref.resourceId === ref.resourceId &&
-          visible(entry.asset, scope),
-      );
-      if (candidates.length === 0) {
-        return undefined;
+      let found: StoredEntry | undefined;
+      if (mode === "latest") {
+        const revisions = revisionsByAsset.get(refKey(ref));
+        if (revisions === undefined) return undefined;
+        for (let i = revisions.length - 1; i >= 0; i--) {
+          const entry = snapshots[revisions[i]!]!;
+          if (visible(entry, scope)) {
+            found = entry;
+            break;
+          }
+        }
+      } else if (ref.revision !== undefined && ref.contentHash === undefined) {
+        found = byRefKey.get(refKey(ref, ref.revision));
+        if (found !== undefined && !visible(found, scope)) return undefined;
       }
-      const found =
-        mode === "latest"
-          ? candidates[candidates.length - 1]
-          : ref.revision === undefined
-            ? undefined
-            : [...candidates].reverse().find(
-                (entry) =>
-                  entry.ref.revision === ref.revision &&
-                  (ref.contentHash === undefined ||
-                    entry.ref.contentHash === ref.contentHash),
-              );
-      if (found === undefined) {
-        return undefined;
-      }
-      const projectId = effectiveProjectId(found.asset);
+      if (found === undefined) return undefined;
+      const projectId = projectIdOfStored(found.ref);
       return {
-        asset: found.asset,
+        asset: mode === undefined ? structuredClone(found.asset) : found.asset,
         ref: found.ref,
+        ...(mode === undefined ? { storedAt: found.storedAt } : {}),
         ...(projectId === undefined ? {} : { projectId }),
       };
     },
@@ -1061,66 +1045,63 @@ export function createInMemoryCognitiveAssetStore(
           `must be at most ${MAX_QUERY_TEXT_CHARS} characters`,
         );
       }
-      const latestByAsset = new Map<
-        string,
-        {
-          entry: (typeof snapshots)[number];
-          index: number;
-          summary: CognitiveAssetSummary;
-        }
-      >();
-      for (let index = snapshots.length - 1; index >= 0; index -= 1) {
+      if (hasCircularReferences) throw new RangeError("cyclic cognitive asset project association");
+      queryOrder ??= Array.from(revisionsByAsset.values(), (revisions) => revisions[revisions.length - 1]!)
+        .sort((left, right) => snapshots[right]!.storedAt - snapshots[left]!.storedAt || right - left);
+      const items: CognitiveAssetSummary[] = [];
+      let matched = 0;
+      for (const index of queryOrder) {
         const entry = snapshots[index]!;
-        const summary = summarize(
-          entry.ref,
-          entry.asset,
-          effectiveProjectId(entry.asset),
-        );
-        const key = JSON.stringify([summary.type, summary.ref.resourceId]);
-        if (!latestByAsset.has(key)) {
-          latestByAsset.set(key, { entry, index, summary });
+        const { asset, ref } = entry;
+        if (query.types !== undefined && !query.types.includes(asset.type)) continue;
+        if (!visible(entry, query.scope)) continue;
+        const projectId = projectIdOfStored(ref);
+        if (query.projectId !== undefined && query.projectId !== projectId) continue;
+        if (
+          text.length > 0 &&
+          !assetTitle(asset).toLowerCase().includes(text) &&
+          !bounded(assetSummaryText(asset), MAX_SUMMARY_CHARS).toLowerCase().includes(text)
+        ) continue;
+        if (matched++ < offset) continue;
+        if (items.length === limit) {
+          return { items, nextCursor: String(offset + limit), truncated: true };
         }
+        items.push(summarize(ref, asset, projectId));
       }
-      const items = [...latestByAsset.values()]
-        .filter(({ entry }) => visible(entry.asset, query.scope))
-        .sort((left, right) => {
-          if (right.entry.storedAt !== left.entry.storedAt) {
-            return right.entry.storedAt - left.entry.storedAt;
-          }
-          return right.index - left.index;
-        })
-        .filter(({ summary }) => {
-          if (query.types !== undefined && !query.types.includes(summary.type)) {
-            return false;
-          }
-          if (
-            query.projectId !== undefined &&
-            summary.projectId !== query.projectId
-          ) {
-            return false;
-          }
-          if (text.length === 0) {
-            return true;
-          }
-          return (
-            summary.title.toLowerCase().includes(text) ||
-            summary.summary.toLowerCase().includes(text)
-          );
-        });
-      const page = items
-        .slice(offset, offset + limit)
-        .map((entry) => entry.summary);
-      const nextOffset = offset + limit;
-      return {
-        items: page,
-        ...(nextOffset < items.length
-          ? { nextCursor: String(nextOffset) }
-          : {}),
-        truncated: nextOffset < items.length,
-      };
+      return { items, truncated: false };
     },
 
-    snapshot(): CognitiveAssetSnapshot {
+    snapshot(options): CognitiveAssetSnapshot {
+      if (options?.immutable) {
+        if (immutableSnapshot === undefined) {
+          // Preserve snapshot()'s JSON representation. Only new assets need
+          // detaching; older generations can share their frozen entries.
+          for (let i = persistedEntries.length; i < snapshots.length; i++) {
+            const entry = snapshots[i]!;
+            persistedEntries.push(Object.freeze({
+              ...entry,
+              asset: deepFreeze(JSON.parse(JSON.stringify(entry.asset)) as CognitiveAsset),
+            }));
+          }
+          immutableSnapshot = Object.freeze({
+            version: 2, providerId, snapshots: Object.freeze(persistedEntries.slice()),
+          });
+          let valid = timestampsRoundTrip;
+          for (const reference of indirectReferences) {
+            const owner = projectsByRef.get(refKey(reference.ref, reference.ref.revision));
+            if (owner === undefined || owner === null || owner instanceof Set) continue;
+            if (owner !== reference.projectId) {
+              valid = false;
+              break;
+            }
+            indirectReferences.delete(reference);
+          }
+          // Leave invalid snapshots unmarked so storage reports the original
+          // validation error, after its generation and envelope checks.
+          if (valid && providerId.length > 0) storeSnapshots.add(immutableSnapshot);
+        }
+        return immutableSnapshot;
+      }
       return {
         version: 2,
         providerId,

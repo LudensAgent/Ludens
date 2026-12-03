@@ -84,6 +84,62 @@ function expectCode(
   });
 }
 
+test("reservations, retries and pending pages only inspect relevant executions", async (t) => {
+  const journal = createInMemoryExecutionJournal();
+  const history = Array.from({ length: 64 }, (_, i) => control({
+    executionId: `old-${i}`, origin: origin({ toolCallId: `old-${i}` }),
+    idempotencyKey: `old-${i}`, resourceKeys: ["actor"],
+  }));
+  for (const record of history) {
+    await journal.reserve(record);
+    await journal.compareAndSet({ ...record, version: 1, phase: "rejected" }, 0);
+  }
+  const values = Map.prototype.values;
+  let largestEnumeration = 0;
+  t.mock.method(Map.prototype, "values", function (this: Map<unknown, unknown>) {
+    largestEnumeration = Math.max(largestEnumeration, this.size);
+    return values.call(this);
+  });
+  const current = control({ resourceKeys: ["actor"] });
+  const other = control({
+    executionId: "rival", origin: origin({ toolCallId: "rival" }),
+    idempotencyKey: "rival", resourceKeys: ["actor"],
+  });
+  const [first, second] = await Promise.all([journal.reserve(current), journal.reserve(other)]);
+  assert.equal(first.kind, "created");
+  assert.deepEqual(second, { kind: "conflict", code: "resource_busy", executionIds: ["exec_1"] });
+  assert.equal((await journal.reserve({ ...current, executionId: "replay" })).kind, "existing");
+  assert.equal((await journal.findByKey(current.binding, "ses_1", "old-63"))?.phase, "rejected");
+  assert.deepEqual((await journal.listPending({ limit: 1 })).records.map((r) => r.executionId), ["exec_1"]);
+  assert.ok(largestEnumeration < history.length, "enumerated the entire journal history");
+});
+
+test("restored duplicate keys retain the first match and every active resource holder", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-journal-holders-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  for (const executionId of ["z", "a"]) {
+    const record = control({ executionId, resourceKeys: ["actor"] });
+    await writeFile(join(dataDir, `${executionId}.json`), JSON.stringify({ formatVersion: 1, record }));
+  }
+  const [firstFile] = await readdir(dataDir);
+  const firstId = firstFile!.slice(0, -5);
+  const journal = createFileExecutionJournal({ dataDir });
+  const first = await journal.findByKey(control().binding, "ses_1", "key_1");
+  assert.equal(first?.executionId, firstId);
+  const contender = control({
+    executionId: "new", origin: origin({ toolCallId: "new" }), idempotencyKey: "new", resourceKeys: ["actor"],
+  });
+  assert.deepEqual(await journal.reserve(contender), {
+    kind: "conflict", code: "resource_busy", executionIds: ["a", "z"],
+  });
+  await journal.compareAndSet({ ...first!, version: 1, phase: "rejected" }, 0);
+  assert.deepEqual(await journal.reserve(contender), {
+    kind: "conflict", code: "resource_busy", executionIds: [firstId === "a" ? "z" : "a"],
+  });
+  const replay = await journal.reserve(control({ executionId: "replay", resourceKeys: ["actor"] }));
+  assert.equal(replay.kind === "existing" && replay.record.executionId, firstId);
+});
+
 test("idempotency keys and request fingerprints are stable", () => {
   assert.equal(
     deriveIdempotencyKey(origin()),
@@ -1274,6 +1330,21 @@ test("registry remembers only committed current versions", async () => {
     (await registry.get("exec_1"))?.executionId,
     "exec_1"
   );
+});
+
+test("remember owns the journal's detached record and keeps caller reads isolated", async (t) => {
+  const journal = createInMemoryExecutionJournal();
+  const registry = createExecutionRegistry(journal);
+  const requested = control();
+  await journal.reserve(requested);
+  const clone = t.mock.method(globalThis, "structuredClone");
+  await registry.remember(requested);
+  assert.equal(clone.mock.callCount(), 1, "remember copied an already detached journal read");
+  requested.binding.portId = "caller";
+  const read = await registry.findByIdempotencyKey({ portId: "port", scopeId: "scope" }, "ses_1", "key_1");
+  assert.ok(read);
+  read.binding.portId = "reader";
+  assert.equal((await registry.findByOrigin(origin()))?.binding.portId, "port");
 });
 
 test("registry rebuild pages through more than one pending batch", async () => {

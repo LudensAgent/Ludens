@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,11 +16,121 @@ import {
   type CognitiveAssetSnapshot,
 } from "@ludens/cognitive-resources/cognition";
 import {
+  assessment,
   blueprint,
   construction,
+  plan,
   project,
 } from "./cognition-asset-helpers.ts";
 import { evidence } from "./cognition-test-helpers.ts";
+
+test("async storage reuses unchanged generations, retries transient renames and detects external changes", async (t) => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "ludens-async-assets-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "assets.json");
+  const options = { path, providerId: "cognitive" };
+  const storage = createJsonFileCognitiveAssetStorage(options);
+  const other = createJsonFileCognitiveAssetStorage(options);
+  const { store } = populatedStore();
+  const originalRename = fs.rename;
+  const transient = ["EPERM", "EBUSY"];
+  const rename = t.mock.method(fs, "rename", async (...paths: Parameters<typeof originalRename>) => {
+    const code = transient.shift();
+    if (code) throw Object.assign(new Error("busy"), { code });
+    await originalRename(...paths);
+  });
+  assert.equal(await storage.loadAsync(), undefined);
+  assert.equal(await storage.saveAsync(store.snapshot({ immutable: true }), { expectedGeneration: 0 }), 1);
+  assert.equal(rename.mock.callCount(), 3);
+  const parse = t.mock.method(JSON, "parse");
+  const first = await storage.loadAsync();
+  assert.ok(first);
+  assert.equal((await storage.loadAsync())?.snapshot, first.snapshot);
+  assert.equal(await storage.saveAsync(first.snapshot, { expectedGeneration: 1 }), 2);
+  assert.equal(storage.load()?.generation, 2);
+  assert.equal(parse.mock.callCount(), 0, "unchanged file content was parsed again");
+  assert.equal(other.load()?.generation, 2);
+  const writes = await Promise.allSettled([
+    other.saveAsync(first.snapshot, { expectedGeneration: 2 }),
+    storage.saveAsync(first.snapshot, { expectedGeneration: 2 }),
+  ]);
+  assert.deepEqual(writes[0], { status: "fulfilled", value: 3 });
+  assert.ok(writes[1].status === "rejected");
+  assert.match(writes[1].reason.message, /generation conflict: expected 2, current 3/);
+  assert.equal((await storage.loadAsync())?.generation, 3);
+  await fs.writeFile(path, "{corrupt");
+  await assert.rejects(storage.saveAsync(first.snapshot, { expectedGeneration: 3 }), /not valid JSON/);
+  await fs.rm(path);
+  assert.equal(await storage.loadAsync(), undefined);
+});
+
+test("cached file reads match a reopen for caller snapshots and invalid saved timestamps", async (t) => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "ludens-json-roundtrip-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const options = { providerId: "cognitive", path: join(dir, "assets.json") };
+  const storage = createJsonFileCognitiveAssetStorage(options);
+  const { store } = populatedStore();
+  const snapshot = store.snapshot();
+  Object.assign(snapshot.snapshots[0]!.asset, { label: undefined });
+  await storage.saveAsync(snapshot, { expectedGeneration: 0 });
+  assert.deepEqual(storage.load(), createJsonFileCognitiveAssetStorage(options).load());
+  const invalidClock = createJsonFileCognitiveAssetStorage({ ...options, clock: () => -1 });
+  assert.equal(invalidClock.save(snapshot, { expectedGeneration: 1 }), 2);
+  assert.throws(() => invalidClock.load(), /stored.savedAt/);
+  await assert.rejects(invalidClock.loadAsync(), /stored.savedAt/);
+});
+
+test("a competing write during rename retry preserves the winner and removes the temporary file", async (t) => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "ludens-cas-retry-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "assets.json");
+  const options = { providerId: "cognitive", path };
+  const storage = createJsonFileCognitiveAssetStorage(options);
+  const legacyWriter = createJsonFileCognitiveAssetStorage(options);
+  const directoryStorage = createJsonFileCognitiveAssetStorage({ ...options, path: dir });
+  await assert.rejects(directoryStorage.loadAsync(), /not valid JSON/);
+  const snapshot = populatedStore().store.snapshot({ immutable: true });
+  await storage.saveAsync(snapshot, { expectedGeneration: 0 });
+  const envelope = JSON.parse(await fs.readFile(path, "utf8"));
+  const rename = t.mock.method(fs, "rename", async () => {
+    assert.throws(() => legacyWriter.save(snapshot, { expectedGeneration: 1 }), /generation conflict/);
+    await fs.writeFile(path, JSON.stringify({ ...envelope, generation: 5 }));
+    throw Object.assign(new Error("busy"), { code: "EBUSY" });
+  });
+  await assert.rejects(storage.saveAsync(snapshot, { expectedGeneration: 1 }), /expected 1, current 5/);
+  assert.deepEqual(await fs.readdir(dir), ["assets.json"]);
+  assert.equal((await storage.loadAsync())?.generation, 5);
+  rename.mock.mockImplementation(async () => { throw Object.assign(new Error("IO"), { code: "EIO" }); });
+  await assert.rejects(storage.saveAsync(snapshot, { expectedGeneration: 5 }), /failed to persist/);
+  assert.deepEqual(await fs.readdir(dir), ["assets.json"]);
+  rename.mock.restore();
+  assert.equal(await storage.saveAsync(snapshot, { expectedGeneration: 5 }), 6);
+});
+
+test("storage checks late inherited project owners and timestamps before certifying a snapshot", () => {
+  for (const projectId of ["project-1", "project-2"]) {
+    const store = createInMemoryCognitiveAssetStore({ providerId: "cognitive" });
+    const storage = createInMemoryCognitiveAssetStorage({ providerId: "cognitive" });
+    store.put({ type: "assessment", value: {
+      ...assessment("project-1"), id: "outer", kind: "resource",
+      target: { providerId: "cognitive", resourceType: "assessment", resourceId: "inner" },
+    } });
+    store.put({ type: "assessment", value: { ...assessment(), id: "inner" } });
+    assert.equal(saveCognitiveAssetStore(store, storage, 0), 1, "the target is still unresolved");
+    store.put({ type: "plan", value: { ...plan(), projectId } });
+    if (projectId === "project-1") {
+      assert.equal(saveCognitiveAssetStore(store, storage, 1), 2);
+    } else {
+      assertStorageError(() => saveCognitiveAssetStore(store, storage, 0), "generation conflict");
+      assert.throws(() => saveCognitiveAssetStore(store, storage, 1), /same project/);
+      assert.equal(storage.load()?.generation, 1);
+    }
+  }
+  const store = createInMemoryCognitiveAssetStore({ providerId: "cognitive", clock: () => -1 });
+  store.put({ type: "project", value: project() });
+  const storage = createInMemoryCognitiveAssetStorage({ providerId: "cognitive" });
+  assert.throws(() => saveCognitiveAssetStore(store, storage, 0), /storedAt/);
+});
 
 function populatedStore() {
   const store = createInMemoryCognitiveAssetStore({
