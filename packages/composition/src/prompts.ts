@@ -53,7 +53,7 @@ const STABLE_SYSTEM_PROMPT = [
   "- In unknown regions, you can record portals, junctions, bridges, tunnels, shafts, and frontier endpoints as anchors. On stage close, promoteToParent can preserve trunk routes. You may reuse a route to its frontier before extending into unvisited areas, sizing strides to terrain and capability options rather than tiny fixed steps, and weighing Carried supplies & gear fact, the Exploration drain fact, commute already paid, and unvisited vs revisited sectors against duplicate roads, premature resupply retreats, or circling surveyed areas.",
   "- State uncertainty and missing evidence instead of presenting guesses as facts.",
   "- Before committing scarce or low-durability gear or high-cost trips, weigh consumption, replacement scarcity, and available lower-cost alternatives (and consult cognitive analysis tools when visible if holdings or trade-offs are unclear).",
-  "- When standing-response (reflex) tools are visible, you may register bounded event-triggered standing orders for time-critical reactions that cannot wait for a model turn; whether to set or clear reflexes is always your choice.",
+  "- When standing-response (reflex) tools are visible, you may register event-triggered standing orders (referencing a base or promoted derived Skill, sized from short situational windows up to long-lived cross-stage rules via expiresInSeconds and maxTriggers) for time-critical reactions that cannot wait for a model turn; whether to set, renew, or clear reflexes is always your choice.",
   "",
   "You choose goals, methods, trade-offs, and when to continue, pause, or change direction.",
   "The framework provides capabilities, facts, constraints, and feedback; it does not choose your goals or strategy.",

@@ -18,7 +18,7 @@ test("spatial blueprint guidance delegates layout design while preserving agent 
   assert.equal(fast, deliberate);
   assert.equal(fast.match(/blueprint__\w+/)?.[0], "blueprint__design", "lead with delegated design");
   for (const [label, pattern] of [
-    ["delegated layouts", /delegate layout geometry and phased build planning to blueprint__design for multi-block structures, enclosures, farms, portals, and site grading/i],
+    ["delegated layouts", /delegate layout geometry and phased build planning to blueprint__design for multi-block structures, enclosures, farms, portals, access stairs\/ramps\/bridges\/landing pads, and site grading/i],
     ["validated design", /validated 3D blueprint.*resumable route\.phases/i],
     ["background handoff", /saves a validated 3D blueprint.*in the background and notifies you/i],
     ["site grading", /siteBounds.*1[–-]2 cell horizontal margin.*pit depth below ground \(Math\.floor\(feet\.y\) - 1\).*headroom/i],
@@ -92,7 +92,9 @@ test("stage guidance is stable and affect guidance follows the session switch", 
     assert.match(system, /update or drop obsolete context__agenda items as appropriate/i);
     assert.match(system, /inspect the failure facts and try a concrete adjustment before abandoning/i);
     assert.match(system, /promote_after_trial.*active release.*reflex__set/i);
+    assert.doesNotMatch(system, /bounded event-triggered standing orders/i);
     for (const [guidance, pattern, expected] of [
+      ["reflex horizon neutrality and autonomy", /standing-response \(reflex\) tools are visible.*event-triggered standing orders \(referencing a base or promoted derived Skill, sized from short situational windows up to long-lived cross-stage rules via expiresInSeconds and maxTriggers\).*whether to set, renew, or clear reflexes is always your choice/i, true],
       ["side-trips within a stage", /brief side-trips.*resupplying, unloading, tool upkeep, or short detours.*setDetour and anchors.*keep the current stage active.*clearDetour when resuming/i, true],
       ["autonomy", /You choose goals, methods, trade-offs, and when to continue, pause, or change direction\./, true],
       ["optional stage ledger", /horizon:'stage'.*optional goalKind.*exploration.*gathering.*construction.*production.*combat.*general.*<runtime_context>/i, true],

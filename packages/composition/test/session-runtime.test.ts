@@ -968,17 +968,21 @@ describe("createSessionRuntime", () => {
   }
 
   for (const [label, active, observedAt, slots, expectReflexes, expectStorage] of [
-    ["active orders outrank older observations", true, 999, 3, true, false],
-    ["newer observations outrank active orders", true, 1_001, 3, false, true],
-    ["a dated observation outranks the empty summary", false, 1, 3, false, true],
-    ["the empty summary fills a spare slot", false, 1, 4, true, true],
+    ["active orders outrank older observations", true, 999, 2, true, false],
+    ["newer observations outrank active orders", true, 1_001, 2, false, true],
+    ["a dated observation outranks the empty summary", false, 1, 2, false, true],
+    ["the empty summary fills a spare slot", false, 1, 3, true, true],
   ] as const) {
     it(label, async () => {
       await withRuntime(async (input) => {
         const order = { id: "a", eventType: "alarm", skill: { skillId: "inspect" }, expiresAt: 10_000, maxTriggers: 8, triggerCount: 3 };
         const orders = active ? [
-          { ...order, preemptedCount: 3 }, { ...order, id: "b", eventType: "arrival" },
-          { ...order, id: "c", eventType: "change", preemptedCount: 0 }, { ...order, expiresAt: 1_000, preemptedCount: 7 },
+          { ...order, preemptedCount: 3 },
+          { ...order, id: "b", eventType: "arrival", expiresAt: 2_521_000, triggerCount: 0, maxTriggers: 20 },
+          { ...order, id: "c", eventType: "change", expiresAt: 5_401_000, preemptedCount: 0 },
+          { ...order, id: "d", eventType: "steady", expiresAt: 7_201_000 },
+          { ...order, id: "e", eventType: "extra", expiresAt: 86_401_000 },
+          { ...order, expiresAt: 1_000, preemptedCount: 7 },
         ] : [];
         let context = "";
         const { fast } = input.profiles;
@@ -1003,10 +1007,13 @@ describe("createSessionRuntime", () => {
           assert.equal(context.includes("[signal:storage-probe]"), expectStorage, context);
           assert.equal(context.includes("[signal:session:reflexes]"), expectReflexes, context);
           if (expectReflexes && active) {
-            assert.match(context, /\[signal:session:reflexes\][\s\S]*3 active\): alarm->inspect, preempted=3, arrival->inspect, change->inspect/);
-            assert.doesNotMatch(context, /preempted=[07]/);
+            assert.match(
+              context,
+              /\[signal:session:reflexes\][\s\S]*5 active\): alarm->inspect \(remaining=5\/8, ttl=9s, preempted=3\); arrival->inspect \(remaining=20\/20, ttl=42m\); change->inspect \(remaining=5\/8, ttl=1h30m\); steady->inspect \(remaining=5\/8, ttl=2h\) \(\+1 more\)/
+            );
+            assert.doesNotMatch(context, /preempted=[07]|extra->inspect/);
           } else if (expectReflexes) {
-            assert.match(context, /Standing reflexes: none active/);
+            assert.match(context, /Standing reflexes: none active \(use reflex__set to register short- or long-lived event-triggered reactions when needed\)\./);
           }
         } finally {
           await handle.close();

@@ -2044,7 +2044,7 @@ export function createSessionService(
                 "Register, list and clear your own event-triggered standing responses.",
               toolNames: Object.values(REFLEX_TOOL_NAMES),
               quickGuide:
-                "reflex__set records an eventType, optional conditions (including payload.<field> paths), one Skill (readable skillId, sk_... handle, or full SkillRef), and inputs (static values or { \"$event\": \"payload.<field>\" } dynamic bindings). Set interruptActive: true only when you want the standing order to cancel an active non-reflex execution before running. Orders expire, enforce cooldown/maxTriggers, and report factual results.",
+                "reflex__set records an eventType, optional conditions (including payload.<field> paths), one Skill (readable skillId, sk_... handle, or full SkillRef), and inputs (static values or { \"$event\": \"payload.<field>\" } dynamic bindings). Set interruptActive: true only when you want the standing order to cancel an active non-reflex execution before running. Configure expiresInSeconds (1–86400s, default 3600s), maxTriggers (1–100, default 5), and cooldownSeconds for short windows or long-lived standing rules; orders report factual results.",
               documents: [],
             },
             documents: [],
