@@ -2033,11 +2033,19 @@ function extractResourcePairs(value: unknown, propertyName: string) {
   const collections = Object.entries(record).filter(([key, child]) =>
     RESOURCE_COLLECTION_KEYS.has(key.toLowerCase()) && typeof child === "object");
   if (collections.length > 0) {
-    return collections.flatMap(([, child]) => {
-      if (Array.isArray(child)) return child.flatMap(extractStack);
-      if (child === null) return [];
-      return extractCountMap(child as Record<string, unknown>);
-    });
+    const parsed = collections.map(([, child]) => ({
+      isArray: Array.isArray(child),
+      pairs: Array.isArray(child)
+        ? child.flatMap(extractStack)
+        : child === null
+          ? []
+          : extractCountMap(child as Record<string, unknown>),
+    }));
+    const preferred =
+      parsed.find((entry) => entry.isArray && entry.pairs.length > 0) ??
+      parsed.find((entry) => entry.pairs.length > 0) ??
+      parsed[0]!;
+    return preferred.pairs;
   }
   if (HOLDING_PROPERTY.test(propertyName) &&
       (STACK_ID_FIELDS.some((key) => typeof record[key] === "string") || STACK_COUNT_FIELDS.some((key) => key in record))) {

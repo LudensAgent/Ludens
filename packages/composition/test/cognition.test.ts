@@ -1961,6 +1961,10 @@ describe("createCognitionLayer", () => {
                 value: {
                   block: "storage_crate",
                   items: { alloy: 6, crystal: 2 },
+                  slots: [
+                    { slot: 0, name: "alloy", count: 6 },
+                    { slot: 1, name: "crystal", count: 2 },
+                  ],
                 },
               },
             },
