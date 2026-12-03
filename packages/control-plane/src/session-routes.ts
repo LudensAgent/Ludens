@@ -445,9 +445,6 @@ export function createSessionRoutes(
             ? undefined
             : await stehStore.readSummary({
                 sessionKey,
-                ...(state.coreSessionId === undefined
-                  ? {}
-                  : { coreSessionId: state.coreSessionId }),
                 pausedIntervals: state.pausedIntervals,
                 offlineIntervals: state.offlineIntervals,
               });
