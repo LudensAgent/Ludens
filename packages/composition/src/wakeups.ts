@@ -192,7 +192,7 @@ export function createScheduleWakeupTool(
   return {
     name: SCHEDULE_WAKEUP_TOOL_NAME,
     description:
-      "Schedule your next thinking opportunity when no execution is running. Running executions notify you automatically on completion. Use afterSeconds=0 to continue as soon as possible. A new wakeup replaces the previous one. After scheduling, end your turn with plain text. The character stays idle until the wakeup or an external event. Background world timers also advance while you do other work.",
+      "Schedule your next thinking opportunity when no execution is running. Running executions notify you automatically on completion. Use afterSeconds=0 to continue as soon as possible. A new wakeup replaces the previous one. After scheduling, end your turn with plain text. With afterSeconds > 0, the character takes no actions and makes no progress until the wakeup or an external event; even 60–120s of real time can fit multiple in-game actions, and background world timers also advance while you act.",
     parameters: {
       type: "object",
       properties: {

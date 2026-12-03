@@ -2078,6 +2078,7 @@ export async function createSessionRuntime(
   const focusAlignmentTracker = createFocusAlignmentTracker();
   let cachedActiveWorkspaceId: string | undefined;
   let cachedActiveChecklistItemId: string | undefined;
+  let cachedActiveDetour = false;
   const syncActiveChecklistItem = (
     workspace: WorkingContext | null,
     forceReplace: boolean
@@ -2086,6 +2087,7 @@ export async function createSessionRuntime(
       if (forceReplace) {
         cachedActiveWorkspaceId = undefined;
         cachedActiveChecklistItemId = undefined;
+        cachedActiveDetour = false;
       }
       return;
     }
@@ -2095,12 +2097,14 @@ export async function createSessionRuntime(
     if (workspace.lifecycle !== "open") {
       cachedActiveWorkspaceId = undefined;
       cachedActiveChecklistItemId = undefined;
+      cachedActiveDetour = false;
       return;
     }
     cachedActiveWorkspaceId = workspace.workspaceId;
     cachedActiveChecklistItemId = workspace.checklist?.find(
       (item) => item.status === "active"
     )?.id;
+    cachedActiveDetour = workspace.detour !== undefined;
   };
   const agenda = input.contextState?.enabled === false ? undefined : input.contextState?.agenda?.store;
   const workspaceSnapshots = new Map<SessionId, { active?: WorkingContext; project?: WorkingContext }>();
@@ -2109,6 +2113,7 @@ export async function createSessionRuntime(
     const snapshot = { ...workspaceSnapshots.get(sid) };
     workspaceSnapshots.set(sid, snapshot);
     const active = await store.getActive(sid);
+    syncActiveChecklistItem(active, true);
     const project = await (active === null ? resolveOpenProject(store, sid) : resolveParentProject(store, sid, active))
       .catch(() => undefined);
     snapshot.active = active?.lifecycle === "open" ? active : undefined;
@@ -2142,9 +2147,15 @@ export async function createSessionRuntime(
   };
   const refreshObservationsBeforeRun = async (sid: SessionId) => {
     await verifyCarriedInventory();
-    if (workspaceStore !== undefined && spatialDwellTracker.evaluate(clock()) !== undefined) {
+    if (workspaceStore === undefined) return;
+    if (spatialDwellTracker.evaluate(clock()) !== undefined) {
       await observeOpenWorkspaces(workspaceStore, sid).catch(() => undefined);
+      return;
     }
+    await workspaceStore
+      .getActive(sid)
+      .then((active) => syncActiveChecklistItem(active, true))
+      .catch(() => undefined);
   };
   async function syncWorkspaceAgenda(updated: WorkingContext, previous: WorkingContext | null = null) {
     if (!agenda || updated.horizon === "project") return;
@@ -3581,7 +3592,7 @@ export async function createSessionRuntime(
             id: "session:idle-wait",
             kind: "observation",
             source: "runtime",
-            summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled wakeups (${durationText} scheduled) with no non-read-only skill execution in between. Continuing to wait or choosing other non-conflicting work is your choice; background world timers also advance while you act.`,
+            summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled wakeups (${durationText} scheduled) with no non-read-only skill execution in between. Continuing to wait or choosing bounded non-conflicting work (including via setDetour / focusRef:"detour") is your choice; background world timers also advance while you act.`,
             createdAt: clock(),
           });
         }
@@ -3589,7 +3600,8 @@ export async function createSessionRuntime(
           const focusAlignmentSignal = focusAlignmentTracker.signal(
             activeSessionIdForTail,
             cachedActiveChecklistItemId,
-            clock()
+            clock(),
+            cachedActiveDetour ? { detourActive: true } : undefined
           );
           if (focusAlignmentSignal !== undefined) {
             out.push(focusAlignmentSignal);

@@ -124,6 +124,9 @@ describe("wakeup store and tool", () => {
         generateId: () => "wakeup-1",
       });
       assert.equal(tool.name, SCHEDULE_WAKEUP_TOOL_NAME);
+      assert.match(tool.description, /takes no actions and makes no progress/);
+      assert.match(tool.description, /60–120s of real time can fit multiple in-game actions/);
+      assert.match(tool.description, /background world timers also advance while you act/i);
       const result = await tool.handler(
         { afterSeconds: 30, mode: "deliberate", note: "remember" },
         { signal: new AbortController().signal } as never

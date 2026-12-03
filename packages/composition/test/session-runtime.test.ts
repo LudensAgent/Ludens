@@ -5814,6 +5814,43 @@ describe("createSessionRuntime", () => {
           finalRequestText,
           /\[signal:session\.focus-alignment-facts\][\s\S]*0\/4 aligned[\s\S]*detour=4/
         );
+
+        // Declaring an active detour via workspace update suppresses false drift for focusRef:"detour".
+        const latestWs = await workspaceStore.getActive(handle.sessionId);
+        assert.ok(latestWs);
+        const withDetour = await workspaceStore.update({
+          sessionId: handle.sessionId,
+          workspaceId: latestWs.workspaceId,
+          expectedRevision: latestWs.revision,
+          operationId: "op_set_detour",
+          setDetour: { reason: "bounded daytime prep" },
+        });
+        const beforeDetourRuns = seenRequests.length;
+        await handle.runtime.run({
+          trigger: { type: "scheduled", reason: "while_detour_active" },
+        });
+        const detourTail =
+          seenRequests[beforeDetourRuns]?.messages.at(-1)?.content ?? "";
+        assert.doesNotMatch(detourTail, /\[signal:session\.focus-alignment-facts\]/);
+
+        // Clearing the detour restores drift reporting for unaligned detour requests.
+        await workspaceStore.update({
+          sessionId: handle.sessionId,
+          workspaceId: withDetour.workspaceId,
+          expectedRevision: withDetour.revision,
+          operationId: "op_clear_detour",
+          clearDetour: true,
+        });
+        const beforeClearRuns = seenRequests.length;
+        await handle.runtime.run({
+          trigger: { type: "scheduled", reason: "after_detour_cleared" },
+        });
+        const afterClearTail =
+          seenRequests[beforeClearRuns]?.messages.at(-1)?.content ?? "";
+        assert.match(
+          afterClearTail,
+          /\[signal:session\.focus-alignment-facts\][\s\S]*0\/4 aligned[\s\S]*detour=4/
+        );
       } finally {
         await handle.close();
       }
