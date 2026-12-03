@@ -268,6 +268,8 @@ export interface BlueprintIntegrityAlert {
   readonly breachedSolidCount: number;
   readonly integrityRatio: number;
   readonly missingByMaterial: Readonly<Record<string, number>>;
+  readonly obstructedEmptyCount?: number;
+  readonly obstructedByMaterial?: Readonly<Record<string, number>>;
   readonly sampleCoords: readonly SpatialCellCoord[];
   readonly detectedAt: number;
 }
@@ -285,6 +287,7 @@ export interface FacilityApronReport {
   readonly pillarSampleCoords: readonly FacilityApronMaterialCell[];
   readonly floatingSampleCoords: readonly FacilityApronMaterialCell[];
   readonly priorityPatch?: FacilityApronPitPatch;
+  readonly patches?: readonly FacilityApronPitPatch[];
   readonly detectedAt: number;
 }
 
@@ -1030,6 +1033,7 @@ export async function createCognitionLayer(
   const integrityAlerts = new Map<string, {
     readonly alert: BlueprintIntegrityAlert;
     readonly breachedCells: ReturnType<typeof auditBlueprintIntegrity>["breachedCells"];
+    readonly obstructedEmptyCells: NonNullable<ReturnType<typeof auditBlueprintIntegrity>["obstructedEmptyCells"]>;
     readonly revision: number;
   }>();
   const readBlueprintIntegrityAlerts = () => [...integrityAlerts.values()].map(({ alert }) => alert);
@@ -1047,7 +1051,7 @@ export async function createCognitionLayer(
     const { blueprintId, spaceId } = site;
     const {
       eligible, apronWidth, pitCount, pillarCount, floatingRemnantCount,
-      pitSampleCoords, pillarSampleCoords, floatingSampleCoords, priorityPatch,
+      pitSampleCoords, pillarSampleCoords, floatingSampleCoords, priorityPatch, patches,
     } = summary;
     const previous = apronReports.get(blueprintId);
     const hasReport = previous !== undefined && previous.report.spaceId === spaceId;
@@ -1058,7 +1062,7 @@ export async function createCognitionLayer(
         report: {
           ...site, apronWidth, pitCount, pillarCount, floatingRemnantCount,
           pitSampleCoords, pillarSampleCoords, floatingSampleCoords,
-          ...(priorityPatch === undefined ? {} : { priorityPatch }),
+          ...(priorityPatch === undefined ? {} : { priorityPatch, patches }),
           detectedAt: clock(),
         },
       });
@@ -1069,14 +1073,16 @@ export async function createCognitionLayer(
   const resolveSpaceId = options.spatial?.resolveSpaceId ?? options.resolveSpaceId;
   const readFacilityApronReports: CognitionLayer["readFacilityApronReports"] = (filter) => {
     const liveSpaceId = normalizeBlueprintSpaceId(filter?.spaceId);
-    return [...apronReports.values()].map(({ report }) => report).filter((report) => {
-      if (liveSpaceId !== undefined && report.spaceId !== liveSpaceId) return false;
-      const pos = filter?.actorPosition;
-      if (pos === undefined) return true;
-      const { min, max } = report.bounds;
-      const dx = Math.max(min.x - pos.x, 0, pos.x - max.x);
-      const dz = Math.max(min.z - pos.z, 0, pos.z - max.z);
-      return Math.hypot(dx, dz) <= 20 && Math.abs(pos.y - min.y) <= 8;
+    const pos = filter?.actorPosition;
+    return [...apronReports.values()].flatMap(({ report }) => {
+      if (liveSpaceId !== undefined && report.spaceId !== liveSpaceId) return [];
+      if (pos === undefined) return [report];
+      const distance = ({ min, max }: SpatialBlueprintBounds) => Math.hypot(
+        Math.max(min.x - pos.x, 0, pos.x - max.x), Math.max(min.z - pos.z, 0, pos.z - max.z));
+      if (distance(report.bounds) > 20 || Math.abs(pos.y - report.bounds.min.y) > 8) return [];
+      if (report.patches === undefined || report.patches.length <= 1) return [report];
+      const nearest = report.patches.reduce((best, patch) => distance(patch.bounds) < distance(best.bounds) ? patch : best);
+      return [distance(nearest.bounds) <= 10 ? { ...report, priorityPatch: nearest } : report];
     });
   };
   const readBlueprintCultivationReports: CognitionLayer["readBlueprintCultivationReports"] = (filter) => {
@@ -1228,29 +1234,34 @@ export async function createCognitionLayer(
         continue;
       }
       const { observedCellStatuses, observedInPlaceTransforms } = record.progress ?? {};
-      const remaining = entry.breachedCells.filter(({ x, y, z }) => {
+      const breachedCells = entry.breachedCells.filter(({ x, y, z }) => {
         const key = `${x},${y},${z}`;
         const status = observedCellStatuses?.[key];
         return status !== "matched" && (status !== "misplaced" || observedInPlaceTransforms?.[key] === true);
       });
-      if (remaining.length === 0) {
+      const obstructedEmptyCells = entry.obstructedEmptyCells.filter(({ x, y, z }) =>
+        observedCellStatuses?.[`${x},${y},${z}`] === "misplaced");
+      if (breachedCells.length === 0 && obstructedEmptyCells.length === 0) {
         integrityAlerts.delete(blueprintId);
-      } else if (remaining.length !== entry.breachedCells.length) {
+      } else if (breachedCells.length !== entry.breachedCells.length || obstructedEmptyCells.length !== entry.obstructedEmptyCells.length) {
         const counts = new Map<string, number>();
-        for (const { expect } of remaining) {
+        for (const { expect } of breachedCells) {
           const material = equivalentRules.equivalentPlaceWithByTarget.get(expect) ?? expect;
           counts.set(material, (counts.get(material) ?? 0) + 1);
         }
+        const blocked = new Map<string, number>();
+        for (const { actual } of obstructedEmptyCells) blocked.set(actual, (blocked.get(actual) ?? 0) + 1);
         const { baselineSolidCount } = entry.alert;
         integrityAlerts.set(blueprintId, {
           ...entry,
-          breachedCells: remaining,
+          breachedCells, obstructedEmptyCells,
           alert: {
             ...entry.alert,
-            breachedSolidCount: remaining.length,
-            integrityRatio: (baselineSolidCount - remaining.length) / baselineSolidCount,
+            breachedSolidCount: breachedCells.length,
+            integrityRatio: baselineSolidCount === 0 ? 1 : (baselineSolidCount - breachedCells.length) / baselineSolidCount,
             missingByMaterial: Object.fromEntries(counts),
-            sampleCoords: remaining.slice(0, 6).map(({ x, y, z }) => ({ x, y, z })),
+            ...(entry.alert.obstructedEmptyCount ? { obstructedEmptyCount: obstructedEmptyCells.length, obstructedByMaterial: Object.fromEntries(blocked) } : {}),
+            sampleCoords: [...breachedCells, ...obstructedEmptyCells].slice(0, 6).map(({ x, y, z }) => ({ x, y, z })),
           },
         });
       }
@@ -1335,7 +1346,7 @@ export async function createCognitionLayer(
             const { bareCoords, ...summary } = summarizeBlueprintCultivation(record, observations, {
               ...integrityOptions, cultivationRules,
             });
-            if (summary.bareCount > 0 || summary.matureCount > 0 || summary.minorMissingCount > 0) {
+            if (summary.bareCount > 0 || summary.matureCount > 0 || summary.minorMissingCount > 0 || (summary.minorObstructedCount ?? 0) > 0) {
               cultivationReports.set(blueprintId, { revision, bareCoords, report: { ...site, ...summary, detectedAt: clock() } });
             } else {
               cultivationReports.delete(blueprintId);
@@ -1367,12 +1378,14 @@ export async function createCognitionLayer(
         onBlueprintChanged(records);
         if (!records.some((entry) => entry.blueprintId === record.blueprintId &&
           entry.status === "in_progress" && entry.progress?.updatedAt === progress.updatedAt)) continue;
-        const { baselineSolidCount, breachedSolidCount, integrityRatio, breachedCells, missingByMaterial } = audit;
+        const { baselineSolidCount, breachedSolidCount, integrityRatio, breachedCells, missingByMaterial,
+          obstructedEmptyCells = [], obstructedEmptyCount, obstructedByMaterial } = audit;
         integrityAlerts.set(blueprintId, {
-          revision, breachedCells,
+          revision, breachedCells, obstructedEmptyCells,
           alert: {
             blueprintId, title, bounds, baselineSolidCount, breachedSolidCount, integrityRatio, missingByMaterial,
-            sampleCoords: breachedCells.slice(0, 6).map(({ x, y, z }) => ({ x, y, z })),
+            ...(obstructedEmptyCount ? { obstructedEmptyCount, obstructedByMaterial } : {}),
+            sampleCoords: [...breachedCells, ...obstructedEmptyCells].slice(0, 6).map(({ x, y, z }) => ({ x, y, z })),
             detectedAt: progress.updatedAt,
           },
         });
@@ -2413,8 +2426,8 @@ async function deriveLiveEnvironmentState(
       else componentsTruncated = true;
     }
   }
-  const cultivationMaintenance = cultivationReports.filter(({ bareCount, minorMissingCount }) =>
-    bareCount > 0 || minorMissingCount > 0);
+  const cultivationMaintenance = cultivationReports.filter(({ bareCount, minorMissingCount, minorObstructedCount }) =>
+    bareCount > 0 || minorMissingCount > 0 || (minorObstructedCount ?? 0) > 0);
   if (byObject.size === 0 && integrityAlerts.length === 0 && apronReports.length === 0 && cultivationMaintenance.length === 0) {
     return { state: undefined, retrievedRefs: [], truncated: result.truncated, componentsTruncated: false };
   }
@@ -2422,7 +2435,11 @@ async function deriveLiveEnvironmentState(
   const facilityId = "observed-facilities";
   const observations = integrityAlerts.slice(0, 6).map((alert) => {
     const materials = Object.entries(alert.missingByMaterial).slice(0, 6).map(([label, count]) => `${label} x${count}`).join(", ");
-    const damage = `${alert.breachedSolidCount}/${alert.baselineSolidCount} solid cells breached; missing ${materials}`;
+    const blocked = Object.entries(alert.obstructedByMaterial ?? {}).slice(0, 6).map(([label, count]) => `${label} x${count}`).join(", ");
+    const damage = [
+      ...(alert.breachedSolidCount ? [`${alert.breachedSolidCount}/${alert.baselineSolidCount} solid cells breached; missing ${materials}`] : []),
+      ...(alert.obstructedEmptyCount ? [`${alert.obstructedEmptyCount} required empty cell(s) blocked (${blocked})`] : []),
+    ].join("; ");
     const description = `${alert.title} (${alert.blueprintId}): ${damage}`;
     componentsTruncated ||= description.length > 140;
     return {
@@ -2476,8 +2493,11 @@ async function deriveLiveEnvironmentState(
   const cultivationCandidates = cultivationMaintenance.slice(0, 4).map((report): ImprovementCandidate => ({
     id: `cultivation:${report.blueprintId}`,
     kind: "maintenance",
-    description: `${report.blueprintId} ${JSON.stringify(report.title)} plot state: ` +
-      `${report.bareCount} bare substrate cells, ${report.minorMissingCount} minor missing solid cells.`,
+    description: `${report.blueprintId} ${JSON.stringify(report.title)} ${report.substrateTotal ? "plot state" : "maintenance state"}: ` + [
+      ...(report.substrateTotal ? [`${report.bareCount} bare substrate cells`] : []),
+      ...(report.substrateTotal || report.minorMissingCount ? [`${report.minorMissingCount} minor missing solid cells`] : []),
+      ...(report.minorObstructedCount ? [`${report.minorObstructedCount} minor blocked clearance cells`] : []),
+    ].join(", ") + ".",
     references: [],
     evidence: [],
     status: "suggested",

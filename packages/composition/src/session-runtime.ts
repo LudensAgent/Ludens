@@ -814,7 +814,15 @@ function formatBlueprintCultivationDetails(
   const {
     observedSubstrateCount, substrateTotal, bareCount, bareSampleCoords, reachableBareCount,
     matureCount, matureByCrop, growingCount, unverifiedStageCount, minorMissingCount, minorMissingCells,
+    minorObstructedCount, minorObstructedCells = [],
   } = report;
+  const defects = [
+    ...(minorMissingCount ? [`minor missing solid cells ${minorMissingCount} at ` +
+      (compact ? minorMissingCells.slice(0, 1) : minorMissingCells).map((cell) => `${cell.expect}@${formatMaterialCell(cell)}`).join(", ")] : []),
+    ...(minorObstructedCount ? [`minor blocked clearance cells ${minorObstructedCount} at ` +
+      (compact ? minorObstructedCells.slice(0, 1) : minorObstructedCells).map((cell) => `${cell.actual}@${formatMaterialCell(cell)}`).join(", ")] : []),
+  ].join(", ");
+  if (substrateTotal === 0) return defects;
   const bareSamples = (compact ? bareSampleCoords.slice(0, 2) : bareSampleCoords).map(formatMaterialCell).join(", ");
   const reach = `${reachableBareCount} within reach${bareCount > 32 ? " among sampled cells" : ""}`;
   const bare = bareSamples.length === 0 ? `bare ${bareCount}` : `bare ${bareCount} (${reach}; ${bareSamples})`;
@@ -824,12 +832,10 @@ function formatBlueprintCultivationDetails(
   const plantables = resolveCarriedPlantables(report, carriedCounts);
   const stock = plantables.length === 0 ? "" :
     `, carried plantables: ${plantables.map(({ item, count }) => `${item} x${count}`).join(", ")}`;
-  const defects = minorMissingCount === 0 ? "" : `, minor missing solid cells ${minorMissingCount} at ` +
-    (compact ? minorMissingCells.slice(0, 1) : minorMissingCells)
-      .map((cell) => `${cell.expect}@${formatMaterialCell(cell)}`).join(", ");
+  const defectClause = defects ? `, ${defects}` : "";
   return compact
-    ? `${bare}${defects}, tilled ${observedSubstrateCount}/${substrateTotal}, ${mature}, ${growing}, unverified ${unverifiedStageCount}${stock}`
-    : `tilled ${observedSubstrateCount}/${substrateTotal}, ${bare}, ${mature}, ${growing}, unverified ${unverifiedStageCount}${defects}${stock}`;
+    ? `${bare}${defectClause}, tilled ${observedSubstrateCount}/${substrateTotal}, ${mature}, ${growing}, unverified ${unverifiedStageCount}${stock}`
+    : `tilled ${observedSubstrateCount}/${substrateTotal}, ${bare}, ${mature}, ${growing}, unverified ${unverifiedStageCount}${defectClause}${stock}`;
 }
 
 function normalizeHandoffNote(content: string | undefined): string | undefined {
@@ -992,13 +998,15 @@ export function createSpatialDwellTracker(windowSize = 12): {
         const name = truncateHandoffText(`${anchor.id} ${anchor.label}`.replace(/\s+/g, " "), 60);
         nearby = `; nearby anchor [${name} @(${anchor.coord.join(",")}), Δy=${dy > 0 ? "+" : ""}${dy}]`;
       }
+      const elevationNote = maxY - minY >= 2 || (anchor !== undefined && Math.abs(Math.round(anchor.coord[1] - y)) >= 2)
+        ? " Single-column vertical stacking lifts one stance in place while leaving a solid column in the path; reusable multi-trip elevation transitions use stepped 1-cell treads with clear overhead headroom." : "";
       return {
         signal: {
           id: "session:spatial-dwell",
           kind: "observation",
           source: "spatial_dwell",
           createdAt: latest.at,
-          summary: `Local dwell: ${evidence}${nearby}; ${siteBounds}. Optional if local terrain/access is the bottleneck: blueprint__design for stairs/ramp/bridge/landing pad on bounded siteBounds, setDetour, context__agenda, or another route/method.`,
+          summary: `Local dwell: ${evidence}${nearby}; ${siteBounds}. Optional if local terrain/access is the bottleneck: blueprint__design for stairs/ramp/bridge/landing pad on bounded siteBounds, setDetour, context__agenda, or another route/method.${elevationNote}`,
         },
         localAccessFrictionFact: truncateHandoffText(`Local access friction fact: ${evidence}${nearby}; ${siteBounds}.`, 300),
       };
@@ -2975,14 +2983,15 @@ export async function createSessionRuntime(
       ],
       toolNames: ["blueprint__design", "blueprint__plan"],
       quickGuide:
-        "blueprint__design plans shelters, enclosures, irrigated plots, access stairs, ramps, bridges, portal/anchor landing pads, and grading. " +
-        "Runs in the background without blocking ongoing actions and notifies automatically on completion. Uses observed site terrain and game rules to validate a multi-material 3D blueprint (≤16,384 cells, optional properties) with resumable route.phases. " +
-        "Use a 1–2 cell margin and observed pit depth in siteBounds near foundations and doorways. " +
-        "Include existing portal/frame/support blocks in siteBounds and the layout so observed cells reconcile as matched when they agree and the full structure and subgrade support future damage patrol. " +
-        "status/list_jobs inspect interrupted jobs. " +
-        'blueprint__plan(operation:"next_batch") gives reachable steps (default 8, max 16), visible {support, face}, needsVantageSample, and materialProgress using actorEyePosition. ' +
-        'Remove temporary step-up supports or pillars in final cleanup. Re-observe and verify with blueprint__plan(operation:"reconcile") (counts.misplaced = 0, saved misplacedCells: 0). ' +
-        "get_phase inspects phases, pause/resume manage interruptions, abandon/delete retire plans. " +
+        "blueprint__design covers shelters, enclosures, irrigated plots, access stairs, ramps, bridges, portal/anchor landing pads, grading. " +
+        "Runs in the background without blocking ongoing actions and notifies automatically on completion. Uses observed site terrain and game rules to check multi-material 3D blueprints (≤16,384 cells, optional properties, resumable route.phases). " +
+        "Use a 1–2 cell margin and observed pit depth in siteBounds at foundations/doorways. " +
+        "Stepped stairs/ramps reserve 2-cell overhead clearance per 1-cell tread. Temporary 1x1 columns obstruct paths until cleared. " +
+        "Model existing portal/frame/support blocks in siteBounds so observed matches reconcile as matched. Include structure and subgrade for future damage patrol. " +
+        "status/list_jobs show interrupted jobs. " +
+        'blueprint__plan next_batch (default 8, max 16) gives reachable steps, visible {support, face}, needsVantageSample, materialProgress via actorEyePosition. ' +
+        'Remove temporary step-up supports or pillars in final cleanup. Re-observe and verify via blueprint__plan(operation:"reconcile") (counts.misplaced = 0, saved misplacedCells: 0). ' +
+        "Inspect with get_phase, pause/resume work, abandon/delete plans. " +
         'If reconcile or next_batch reports canComplete: true, operation:"complete" allows isolated sealed or minor unreachable cells.',
       documents: [],
     },
@@ -3382,18 +3391,27 @@ export async function createSessionRuntime(
           });
         }
         if (integrityAlerts.length > 0) {
+          const hasClearanceDamage = integrityAlerts.some((alert) => alert.obstructedEmptyCount);
+          const header = !hasClearanceDamage ? "Observed structural damage."
+            : integrityAlerts.some((alert) => alert.breachedSolidCount) ? "Observed structural damage and clearance obstruction." : "Observed clearance obstruction.";
           const lines = integrityAlerts.slice(0, 3).map((alert) => {
             const missing = Object.entries(alert.missingByMaterial).slice(0, 3)
               .map(([material, count]) => `${material} x${count}`).join(", ");
             const sample = alert.sampleCoords.slice(0, 3).map(({ x, y, z }) => `(${x},${y},${z})`).join(", ");
-            return `${alert.blueprintId} ${JSON.stringify(alert.title)} reopened. ` +
-              `${alert.breachedSolidCount}/${alert.baselineSolidCount} solid cells breached (${(alert.integrityRatio * 100).toFixed(1)}% intact). Missing ${missing} at e.g. ${sample}.`;
+            const reopened = `${alert.blueprintId} ${JSON.stringify(alert.title)} reopened. `;
+            const structural = `${alert.breachedSolidCount}/${alert.baselineSolidCount} solid cells breached (${(alert.integrityRatio * 100).toFixed(1)}% intact). Missing ${missing}`;
+            if (!alert.obstructedEmptyCount) return `${reopened}${structural} at e.g. ${sample}.`;
+            const blockedMaterials = Object.entries(alert.obstructedByMaterial ?? {}).slice(0, 3)
+              .map(([material, count]) => `${material} x${count}`).join(", ");
+            const clearance = `${alert.obstructedEmptyCount} required empty cell(s) blocked (${blockedMaterials})`;
+            return alert.breachedSolidCount ? `${reopened}${structural}. ${clearance}. Example affected cells: ${sample}.`
+              : `${reopened}${clearance} at e.g. ${sample}.`;
           });
           if (integrityAlerts.length > lines.length) lines.push(`${integrityAlerts.length - lines.length} more affected blueprints.`);
           out.push({
             id: "blueprint:integrity",
             kind: "observation",
-            summary: `Observed structural damage. ${lines.join("\n")} You can repair with next_batch or retire with abandon.`,
+            summary: `${header} ${lines.join("\n")} You can repair with next_batch or retire with abandon.`,
             source: "spatial_blueprint_integrity",
             createdAt: Math.max(...integrityAlerts.map(({ detectedAt }) => detectedAt)),
           });
@@ -3423,8 +3441,11 @@ export async function createSessionRuntime(
             id: "blueprint:cultivation",
             kind: "observation",
             source: "spatial_blueprint_cultivation",
-            summary: `Observed completed blueprint plot state: ${lines.join(" | ")}${more}. ` +
-              "Factual facility state only; replanting bare substrate cells, harvesting mature crops, restoring minor missing cells, setDetour, or context__agenda is optional.",
+            summary: cultivationReports.some(({ substrateTotal }) => substrateTotal > 0)
+              ? `Observed completed blueprint plot state: ${lines.join(" | ")}${more}. ` +
+                "Factual facility state only; replanting bare substrate cells, harvesting mature crops, restoring minor missing cells, setDetour, or context__agenda is optional."
+              : `Observed completed blueprint maintenance state: ${lines.join(" | ")}${more}. ` +
+                "Factual facility state only; restoring minor missing or blocked cells, setDetour, or context__agenda is optional.",
             createdAt: Math.max(...cultivationReports.map(({ detectedAt }) => detectedAt)),
           });
         }
@@ -3767,7 +3788,7 @@ export async function createSessionRuntime(
         const cultivationReports = readNearbyCultivationReports();
         const pos = lastActorPosition;
         const closeMaintenancePlot = pos === undefined ? undefined : cultivationReports.find((report) => {
-          if (report.bareCount === 0 && report.minorMissingCount === 0) return false;
+          if (report.bareCount === 0 && report.minorMissingCount === 0 && !report.minorObstructedCount) return false;
           const { min, max } = report.bounds;
           const dx = Math.max(min.x - pos.x, 0, pos.x - max.x);
           const dz = Math.max(min.z - pos.z, 0, pos.z - max.z);
@@ -3777,7 +3798,7 @@ export async function createSessionRuntime(
         const carriedCounts = baseFacts?.assetCounts ?? baseFacts?.reportedAssetCounts ?? baseFacts?.partialAssetCounts ??
           readFreshCarriedCounts();
         const cultivatedPlotFact = baseFacts?.cultivatedPlotFact ?? (plot === undefined ? undefined :
-          `Cultivated plot fact: ${plot.blueprintId}: ${formatBlueprintCultivationDetails(plot, true, carriedCounts)}.`);
+          `${plot.substrateTotal === 0 ? "Facility maintenance fact" : "Cultivated plot fact"}: ${plot.blueprintId}: ${formatBlueprintCultivationDetails(plot, true, carriedCounts)}.`);
         if (placed.size === 0 && facilityPerimeterFact === undefined && accessFact === undefined && cultivatedPlotFact === undefined) {
           return baseFacts;
         }
