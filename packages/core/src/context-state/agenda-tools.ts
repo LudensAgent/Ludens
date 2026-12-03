@@ -6,9 +6,27 @@ import { WorkingContextError } from "@ludens/core/context-state/workspace-errors
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
 import { completedToolResult, toolFailure } from "@ludens/core/context-state/tool-response.ts";
 
-export function createAgendaTools(options: { store: AgendaStore; limits?: Partial<AgendaLimits> }): RegisteredTool[] {
+function formatAgendaRelativeAge(now: number, timestamp: number): string | undefined {
+  if (!Number.isFinite(now) || !Number.isFinite(timestamp) || timestamp <= 0) {
+    return undefined;
+  }
+  const deltaMs = Math.max(0, now - timestamp);
+  if (deltaMs < 60_000) {
+    return `${Math.floor(deltaMs / 1_000)}sec ago`;
+  }
+  if (deltaMs < 3_600_000) {
+    return `${Math.floor(deltaMs / 60_000)}min ago`;
+  }
+  if (deltaMs < 172_800_000) {
+    return `${Math.floor(deltaMs / 3_600_000)}h ago`;
+  }
+  return `${Math.floor(deltaMs / 86_400_000)}d ago`;
+}
+
+export function createAgendaTools(options: { store: AgendaStore; limits?: Partial<AgendaLimits>; clock?: () => number }): RegisteredTool[] {
   const { store } = options;
   const limits = resolveAgendaLimits(options.limits);
+  const clock = options.clock ?? Date.now;
   const fields = {
     text: { type: "string", minLength: 1, maxLength: limits.maxTextChars },
     kind: { type: "string", enum: [...AGENDA_KINDS] },
@@ -53,7 +71,16 @@ export function createAgendaTools(options: { store: AgendaStore; limits?: Partia
           const { status = "open", limit } = args;
           if (status !== "open" && status !== "active" && status !== "all") throw new WorkingContextError("invalid_request", "invalid list status");
           if (limit !== undefined && !isPositiveInteger(limit)) throw new WorkingContextError("invalid_request", "invalid list limit");
-          const items = await store.list({ status, ...(limit === undefined ? {} : { limit }) });
+          const now = clock();
+          const items = (await store.list({ status, ...(limit === undefined ? {} : { limit }) })).map(item => {
+            const createdAge = formatAgendaRelativeAge(now, item.createdAt);
+            const updatedAge = formatAgendaRelativeAge(now, item.updatedAt);
+            return {
+              ...item,
+              ...(createdAge === undefined ? {} : { createdAge }),
+              ...(updatedAge === undefined ? {} : { updatedAge }),
+            };
+          });
           return completedToolResult(name, { items }, { operation });
         }
         if (typeof id !== "string" || !id.trim()) throw new WorkingContextError("invalid_request", "id is required");

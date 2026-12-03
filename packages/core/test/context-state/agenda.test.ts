@@ -160,3 +160,62 @@ test("agenda tool cancellation and filters leave explicit item state intact", as
   ] as const) assert.equal((await call(args)).status, status, JSON.stringify(args));
   assert.equal((await store.get("ag_1"))?.text, "replacement");
 });
+
+test("agenda list projects human-readable createdAge and updatedAge from the injected clock", async () => {
+  const base = 1_700_000_000_000;
+  let now = base;
+  const store = createAgendaStore({ clock: () => now });
+  const [tool] = createAgendaTools({ store, clock: () => now });
+  const call = (args: Record<string, unknown>) => tool.handler(args, { ...testContext(), toolCallId: "call_age" });
+
+  await store.add([{ text: "Explore eastern corridor", horizon: "soon", note: "prior note" }]);
+  // Check each relative age bucket using independent literals.
+  const cases = [
+    ["same instant", 0, "0sec ago"],
+    ["sub-minute", 45_000, "45sec ago"],
+    ["minutes (not bare m)", 12 * 60_000, "12min ago"],
+    ["hours", 8 * 3_600_000, "8h ago"],
+    ["below 48h stays hours", 47 * 3_600_000, "47h ago"],
+    ["48h switches to days", 48 * 3_600_000, "2d ago"],
+    ["multi-day", 5 * 86_400_000, "5d ago"],
+  ] as const;
+  for (const [label, elapsedMs, expected] of cases) {
+    now = base + elapsedMs;
+    const listed = await call({ operation: "list", status: "open" });
+    assert.equal(listed.status, "completed", label);
+    const [item] = JSON.parse(listed.content).items as Array<{ createdAge?: string; updatedAge?: string }>;
+    assert.equal(item.createdAge, expected, `${label}: createdAge`);
+    assert.equal(item.updatedAge, expected, `${label}: updatedAge`);
+    assert.doesNotMatch(item.createdAge ?? "", /^\d+m ago$/, `${label}: avoids bare m unit`);
+  }
+
+  // Divergent createdAge vs updatedAge after an edit.
+  now = base + 8 * 3_600_000;
+  await store.update({ id: "ag_1", note: "refreshed" });
+  now = base + 8 * 3_600_000 + 5 * 60_000;
+  const diverged = JSON.parse((await call({ operation: "list", status: "open" })).content).items[0] as {
+    createdAge?: string;
+    updatedAge?: string;
+  };
+  assert.equal(diverged.createdAge, "8h ago");
+  assert.equal(diverged.updatedAge, "5min ago");
+
+  // Clock skew (now < timestamp) clamps to 0sec ago; non-positive timestamps omit relative ages.
+  now = base - 5_000;
+  const skewed = JSON.parse((await call({ operation: "list", status: "open" })).content).items[0] as {
+    createdAge?: string;
+    updatedAge?: string;
+  };
+  assert.equal(skewed.createdAge, "0sec ago");
+  assert.equal(skewed.updatedAge, "0sec ago");
+
+  const zeroStore = createAgendaStore({ clock: () => 0 });
+  await zeroStore.add([{ text: "Zero epoch entry" }]);
+  const [zeroTool] = createAgendaTools({ store: zeroStore, clock: () => 60_000 });
+  const zeroItem = JSON.parse((await zeroTool.handler({ operation: "list" }, { ...testContext(), toolCallId: "call_zero" })).content).items[0] as {
+    createdAge?: string;
+    updatedAge?: string;
+  };
+  assert.equal(zeroItem.createdAge, undefined);
+  assert.equal(zeroItem.updatedAge, undefined);
+});
