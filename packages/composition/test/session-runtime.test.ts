@@ -5772,32 +5772,40 @@ describe("createSessionRuntime", () => {
         (entry) => entry.skillId === "grid.move_step"
       );
       assert.ok(moveSkill !== undefined);
-      const definition = gridworldBaseDefinitionFor(moveSkill.skillId);
-      await input.stores.registry.registerBase(
-        {
-          definition,
-          providerRegistrationRevision: "r1",
-          contract: definition.execution.contract,
-          implementation: {
-            bindingKey: moveSkill.bindingKey,
-            implementationId: moveSkill.implementationId,
-            implementationVersion: moveSkill.implementationVersion,
+      const moveDefinition = gridworldBaseDefinitionFor(moveSkill.skillId);
+      const statusDefinition = {
+        ...moveDefinition,
+        skillId: "grid.status",
+        description: "Read-only status check.",
+      };
+      for (const [index, definition] of [moveDefinition, statusDefinition].entries()) {
+        await input.stores.registry.registerBase(
+          {
+            definition,
+            providerRegistrationRevision: "r1",
+            contract: definition.execution.contract,
+            implementation: {
+              bindingKey: moveSkill.bindingKey,
+              implementationId: moveSkill.implementationId,
+              implementationVersion: moveSkill.implementationVersion,
+            },
+            mutationId: `m-focus-align-${index}`,
+            expectedRevision: 0,
           },
-          mutationId: "m-focus-align-move-step",
-          expectedRevision: 0,
-        },
-        {
-          actorId: "installer",
-          source: "test",
-          providerId: "gridworld-package",
-          permissions: ["registry.read", "registry.base.register"],
-          readableNamespaces: ["gridworld"],
-        }
-      );
+          {
+            actorId: "installer",
+            source: "test",
+            providerId: "gridworld-package",
+            permissions: ["registry.read", "registry.base.register"],
+            readableNamespaces: ["gridworld"],
+          }
+        );
+      }
       const workspaceStore = createWorkingContextStore({
         persistence: createInMemoryWorkingContextPersistence(),
       });
       let step = 0;
+      let emitReadOnlyProbe = false;
       const seenRequests: ModelRequest[] = [];
       const wrappedL4: typeof input.stores.l4 = {
         ...input.stores.l4,
@@ -5857,6 +5865,24 @@ describe("createSessionRuntime", () => {
                 metadata: { providerId: "fake", model: request.model },
               };
             }
+            if (emitReadOnlyProbe) {
+              emitReadOnlyProbe = false;
+              return {
+                finishReason: "tool_calls",
+                content: "",
+                toolCalls: [
+                  {
+                    id: `tc_probe_${step}`,
+                    name: "skill__execute",
+                    arguments: {
+                      skill: "grid.status",
+                      inputs: { target: "east" },
+                    },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
             return {
               finishReason: "stop",
               content: "done",
@@ -5906,7 +5932,7 @@ describe("createSessionRuntime", () => {
         assert.match(finalTail, /Active focus[\s\S]*Current focus item: \[>\] chk_1: Primary task/);
         assert.match(
           finalRequestText,
-          /\[signal:session\.focus-alignment-facts\][\s\S]*0\/4 aligned[\s\S]*detour=4/
+          /\[signal:session\.focus-alignment-facts\][\s\S]*0\/4 aligned[\s\S]*detour=4[\s\S]*No active workspace detour is declared/
         );
 
         // Declaring an active detour via workspace update suppresses false drift for focusRef:"detour".
@@ -5927,7 +5953,13 @@ describe("createSessionRuntime", () => {
           seenRequests[beforeDetourRuns]?.messages.at(-1)?.content ?? "";
         assert.doesNotMatch(detourTail, /\[signal:session\.focus-alignment-facts\]/);
 
-        // Clearing the detour restores drift reporting for unaligned detour requests.
+        // Read-only probe without focusRef must not pollute omitted/unaligned counts.
+        emitReadOnlyProbe = true;
+        await handle.runtime.run({
+          trigger: { type: "scheduled", reason: "probe_while_detour_active" },
+        });
+
+        // Clearing the detour restores drift reporting for unaligned detour requests, still with omitted=0.
         await workspaceStore.update({
           sessionId: handle.sessionId,
           workspaceId: withDetour.workspaceId,
@@ -5943,7 +5975,7 @@ describe("createSessionRuntime", () => {
           seenRequests[beforeClearRuns]?.messages.at(-1)?.content ?? "";
         assert.match(
           afterClearTail,
-          /\[signal:session\.focus-alignment-facts\][\s\S]*0\/4 aligned[\s\S]*detour=4/
+          /\[signal:session\.focus-alignment-facts\][\s\S]*0\/4 aligned[\s\S]*detour=4[\s\S]*omitted=0/
         );
       } finally {
         await handle.close();

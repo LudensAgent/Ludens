@@ -3587,17 +3587,19 @@ export async function createSessionRuntime(
         }
         if (
           hasScheduleWakeupTool &&
-          consecutiveIdleWakeups >= 2 &&
-          idleWaitScheduledSeconds >= 120
+          consecutiveIdleWakeups >= 1 &&
+          idleWaitScheduledSeconds >= 60
         ) {
           const minutes = Math.round(idleWaitScheduledSeconds / 60);
           const durationText =
             minutes >= 1 ? `~${minutes}m` : `${idleWaitScheduledSeconds}s`;
+          const wakeupNoun =
+            consecutiveIdleWakeups === 1 ? "wakeup" : "wakeups";
           out.push({
             id: "session:idle-wait",
             kind: "observation",
             source: "runtime",
-            summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled wakeups (${durationText} scheduled) with no non-read-only skill execution in between. Continuing to wait or choosing bounded non-conflicting work (including via setDetour / focusRef:"detour") is your choice; background world timers also advance while you act.`,
+            summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled ${wakeupNoun} (${durationText} scheduled) with no non-read-only skill execution in between. Continuing to wait or choosing bounded non-conflicting work (including via setDetour / focusRef:"detour") is your choice; background world timers also advance while you act.`,
             createdAt: clock(),
           });
         }
@@ -3807,6 +3809,17 @@ export async function createSessionRuntime(
             : {}),
           includeFocusRefArgument: true,
           onFocusRefObserved: (observation) => {
+            if (observation.toolName === "skill__execute") {
+              const slash = observation.skillLabel.indexOf("/");
+              const at = observation.skillLabel.lastIndexOf("@");
+              const skillId =
+                slash >= 0 && at > slash
+                  ? observation.skillLabel.slice(slash + 1, at)
+                  : observation.skillLabel;
+              if (isReadOnlyProbeSkillId(skillId)) {
+                return;
+              }
+            }
             focusAlignmentTracker.record(observation.sessionId, {
               ...(observation.focusRef === undefined
                 ? {}
