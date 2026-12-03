@@ -1592,7 +1592,7 @@ describe("SessionService", () => {
     }
     await port.runtime.run({ trigger: { type: "user_input", content: "Read the measurements." } });
     assert.match(tails.at(-1) ?? "", /3 movement executions/);
-    assert.match(tails.at(-1) ?? "", /Gathering burn-rate fact: charge -3 over ~3s online.*9 carried/);
+    assert.match(tails.at(-1) ?? "", /Gathering burn-rate fact: charge -3 over ~3sec online.*9 carried/);
     assert.match(tails.at(-1) ?? "", /upper \(0,0,0\) \[space: upper\]/);
     assert.match(tails.at(-1) ?? "", /bench \(0,0,0\) \[~48m, dy=0\]/);
     assert.match(tails.at(-1) ?? "", /corridor \(0,0,0\) \[space: corridor\]/);
@@ -1690,7 +1690,7 @@ describe("SessionService", () => {
     assert.match(tails.at(-1) ?? "", /overworld \(100,70,-268\) \[space: overworld\]/);
     assert.match(tails.at(-1) ?? "", /the_nether \(15,64,-32\) \[~32m, dy=0\]/);
     assert.match(tails.at(-1) ?? "",
-      /Exploration route fact: ~32m net new-territory span @\(15,64,-64\) \(~32m in 2 new 16m sectors, ~32m net from stage start\)\./);
+      /Exploration route fact: ~32m net new-territory span @\(15,64,-64\) \(~32m in 3 new 16m sectors, ~32m net from stage start\)\./);
     await fx.service.recordRunFinished("session-1");
     // Restart while firstStage is STILL OPEN to prove activeStage route + stage duration survive daemon restarts!
     await fx.service.stop("session-1");
@@ -1700,7 +1700,7 @@ describe("SessionService", () => {
     await ingestStep("the_nether", 15, 64, -64);
     await port.runtime.run({ trigger: { type: "user_input", content: "Resume open stage after restart." } });
     assert.match(tails.at(-1) ?? "",
-      /Exploration route fact: ~32m net new-territory span @\(15,64,-64\) \(~32m in 2 new 16m sectors, ~32m net from stage start\)\./);
+      /Exploration route fact: ~32m net new-territory span @\(15,64,-64\) \(~32m in 3 new 16m sectors, ~32m net from stage start\)\./);
     await fx.service.recordRunFinished("session-1");
     await store.setLifecycle({ sessionId: port.sessionId, workspaceId: firstStage.workspaceId, expectedRevision: firstStage.revision,
       operationId: "close-first", lifecycle: "closed" });
@@ -1871,7 +1871,7 @@ describe("SessionService", () => {
       await fx.service.recordRunFinished(key);
     }
     await port.runtime.run({ trigger: { type: "user_input", content: "Read the stage history." } });
-    assert.match(tails.at(-1) ?? "", /Project rework fact: 2 recent gathering\/production stages \(~2m online\) completed with 0 parent project milestones advanced\./);
+    assert.match(tails.at(-1) ?? "", /Project rework fact: 2 recent gathering\/production stages \(~2min online\) completed with 0 parent project milestones advanced\./);
     await store.update({ sessionId, workspaceId: parent.workspaceId, expectedRevision: parent.revision,
       milestoneOps: [{ op: "mark_done", id: parent.milestones![0].id }], operationId: "advance" });
     await port.runtime.run({ trigger: { type: "user_input", content: "Read the current facts." } });

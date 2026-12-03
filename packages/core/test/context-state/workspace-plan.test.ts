@@ -526,7 +526,7 @@ test("dual-horizon project + linked stage workspaces, milestoneOps, stale summar
   assert.match(overview, /\[>\] ms_2: Build irrigated crop plot/);
   assert.match(overview, /\[ \] ms_4: Map surrounding biome/);
   assert.doesNotMatch(overview, /ms_3/);
-  assert.match(overview, /Detour age fact: active detour has remained open for ~7m online/);
+  assert.match(overview, /Detour age fact: active detour has remained open for ~7min online/);
   assert.match(overview, /Progress fact: 100 run\(s\).*since last checklist\/milestone completion/);
   assert.match(overview, /Summary \(stale: rev 1, 3 newer revision\(s\), 3 newer finding\(s\) — verify against live observations\):/);
 
