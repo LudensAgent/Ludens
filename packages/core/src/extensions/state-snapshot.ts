@@ -104,16 +104,12 @@ function formatCoord(value: number): string {
   return Object.is(rounded, -0) ? "0" : String(rounded);
 }
 
-function formatScalarFloat(raw: string): string | undefined {
-  if (!/^-?\d+\.\d{3,}$/.test(raw)) {
-    return undefined;
-  }
-  const numeric = Number(raw);
-  if (!Number.isFinite(numeric)) {
-    return undefined;
-  }
-  const rounded = Math.round(numeric * 100) / 100;
-  return Object.is(rounded, -0) ? "0" : String(rounded);
+// Guard through a sign on the left so a token like `v-12.345` cannot match at `12`.
+const HIGH_PRECISION_DECIMAL = /(?<![\w.][+-]?)-?\d+\.\d{3,}(?![\w.])/g;
+
+function formatScalarFloat(raw: string): string {
+  const rounded = Math.round(Number(raw) * 100) / 100;
+  return Number.isFinite(rounded) ? String(rounded) : raw;
 }
 
 const QUALIFIER_FREE_STACK_RE =
@@ -129,12 +125,7 @@ const MAX_COMPACTED_SLOT_BREAKDOWN = 3;
  * three slots and counts any additional slots.
  */
 function compactInventorySummary(raw: string): string {
-  if (
-    raw.startsWith("{") ||
-    raw.startsWith("[") ||
-    raw.startsWith("json ") ||
-    !raw.includes(",")
-  ) {
+  if (!raw.includes(",")) {
     return raw;
   }
   const suffixMatch = TRAILING_EMPTY_SLOTS_RE.exec(raw);
@@ -277,13 +268,10 @@ function isFreshSlotFact(entry: ContextEntry, includeReported = false): boolean 
 }
 
 /**
- * Compacts schema-tagged JSON 3D coordinate objects (`json <schema> {"x":..,"y":..,"z":..}`)
- * for display by rounding coordinates to 1 decimal place when the payload
- * contains exclusively finite numeric `x`, `y`, `z` fields, coalesces duplicate
- * qualifier-free inventory stacks, and rounds high-precision scalar decimals
- * (>= 3 fractional digits) to 2 decimals. Extra fields or non-JSON formats stay
- * verbatim, and the underlying `ContextEntry` retains full precision for
- * `extractWorkspaceRuntimeFacts`.
+ * Displays tagged JSON positions containing only finite x/y/z coordinates at
+ * one decimal place and coalesces duplicate qualifier-free inventory stacks.
+ * In other plain text, delimited decimals with at least three fractional digits
+ * are rounded to two. `extractWorkspaceRuntimeFacts` uses the raw entries.
  */
 function formatSnapshotValue(raw: string, slot?: StateSnapshotField): string {
   if (slot === "position" && raw.startsWith("json ")) {
@@ -310,14 +298,13 @@ function formatSnapshotValue(raw: string, slot?: StateSnapshotField): string {
       }
     }
   }
-  if (slot === "inventory") {
-    return truncateValue(compactInventorySummary(raw));
+  if (raw.startsWith("{") || raw.startsWith("[") || raw.startsWith("json ")) {
+    return truncateValue(raw);
   }
-  const compactScalar = formatScalarFloat(raw);
-  if (compactScalar !== undefined) {
-    return compactScalar;
-  }
-  return truncateValue(raw);
+  const compact = slot === "inventory"
+    ? compactInventorySummary(raw)
+    : raw.replace(HIGH_PRECISION_DECIMAL, formatScalarFloat);
+  return truncateValue(compact);
 }
 
 function matchesSelf(
