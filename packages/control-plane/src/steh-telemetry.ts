@@ -65,6 +65,14 @@ type PersistedStehRecord = PersistedCallRecord | PersistedActionRecord;
 interface SessionTelemetryState {
   diskStamp: string | undefined;
   records: PersistedStehRecord[];
+  recordsNeedSort: boolean;
+  revision: number;
+  summaryCache?: {
+    readonly revision: number;
+    readonly coreSessionId: string | undefined;
+    readonly excludedKey: string;
+    readonly summary: SessionStehTelemetryView;
+  };
   readonly seenCallOps: Set<string>;
   readonly seenActionOps: Set<string>;
   readonly pendingBatches: Array<{ readonly op?: string; readonly count: number }>;
@@ -101,6 +109,10 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function finiteNonNegative(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function opDedupKey(op: string, sid: string | undefined): string {
+  return sid === undefined ? op : `${sid}\0${op}`;
 }
 
 function countActionTools(toolNames: unknown): number {
@@ -190,6 +202,8 @@ export function createSessionStehStore(
       state = {
         diskStamp: undefined,
         records: [],
+        recordsNeedSort: false,
+        revision: 0,
         seenCallOps: new Set(),
         seenActionOps: new Set(),
         pendingBatches: [],
@@ -239,16 +253,20 @@ export function createSessionStehStore(
     for (const entry of [...diskRecords, ...state.records]) {
       if (entry.kind === "call") {
         if (entry.op !== undefined) {
-          if (callOps.has(entry.op)) continue;
-          callOps.add(entry.op);
+          const key = opDedupKey(entry.op, entry.sid);
+          if (callOps.has(key)) continue;
+          callOps.add(key);
         }
       } else if (entry.op !== undefined) {
-        if (actionOps.has(entry.op)) continue;
-        actionOps.add(entry.op);
+        const key = opDedupKey(entry.op, entry.sid);
+        if (actionOps.has(key)) continue;
+        actionOps.add(key);
       }
       merged.push(entry);
     }
     state.records = merged;
+    state.recordsNeedSort = true;
+    state.revision++;
     state.seenCallOps.clear();
     for (const op of callOps) state.seenCallOps.add(op);
     state.seenActionOps.clear();
@@ -261,7 +279,10 @@ export function createSessionStehStore(
     state: SessionTelemetryState,
     record: PersistedStehRecord
   ): void => {
+    const last = state.records.at(-1);
+    if (last !== undefined && last.at > record.at) state.recordsNeedSort = true;
     state.records.push(record);
+    state.revision++;
     const line = `${JSON.stringify(record)}\n`;
     const dir = sessionDirFor(sessionKey);
     const filePath = filePathFor(sessionKey);
@@ -306,7 +327,9 @@ export function createSessionStehStore(
 
       if (event.kind === "tool:batch_after") {
         const opKey = event.operationId ?? event.eventId;
-        if (opKey !== undefined && state.seenActionOps.has(opKey)) {
+        const dedupKey =
+          opKey === undefined ? undefined : opDedupKey(opKey, coreSessionId);
+        if (dedupKey !== undefined && state.seenActionOps.has(dedupKey)) {
           return;
         }
         let matchedCount: number | undefined;
@@ -331,8 +354,8 @@ export function createSessionStehStore(
         if (count <= 0) {
           return;
         }
-        if (opKey !== undefined) {
-          state.seenActionOps.add(opKey);
+        if (dedupKey !== undefined) {
+          state.seenActionOps.add(dedupKey);
         }
         enqueueRecord(sessionKey, state, {
           v: 1,
@@ -364,11 +387,13 @@ export function createSessionStehStore(
           return;
         }
         const opKey = event.operationId ?? event.eventId;
-        if (opKey !== undefined && state.seenCallOps.has(opKey)) {
+        const dedupKey =
+          opKey === undefined ? undefined : opDedupKey(opKey, coreSessionId);
+        if (dedupKey !== undefined && state.seenCallOps.has(dedupKey)) {
           return;
         }
-        if (opKey !== undefined) {
-          state.seenCallOps.add(opKey);
+        if (dedupKey !== undefined) {
+          state.seenCallOps.add(dedupKey);
         }
         const out = usage?.["outputTokens"];
         const hit = usage?.["cacheReadTokens"];
@@ -404,140 +429,189 @@ export function createSessionStehStore(
         ...(pausedIntervals ?? []),
         ...(offlineIntervals ?? []),
       ];
-      const isExcluded = (at: number): boolean =>
-        excluded.some(
-          (iv) => at >= iv.from && (iv.to === undefined || at <= iv.to)
-        );
-      const matchesLifecycle = (sid: string | undefined): boolean =>
-        coreSessionId === undefined || sid === coreSessionId;
-
-      const calls = state.records
-        .filter(
-          (rec): rec is PersistedCallRecord =>
-            rec.kind === "call" &&
-            matchesLifecycle(rec.sid) &&
-            !isExcluded(rec.at)
-        )
-        .map((rec) => ({
-          at: rec.at,
-          eTok: computeEquivalentTokens(rec),
-          ...(rec.op === undefined ? {} : { op: rec.op }),
-        }))
-        .sort((a, b) => a.at - b.at);
-
-      if (calls.length === 0) {
-        return { sealedWindows: [], tailCalls: [], tailActions: [] };
+      const excludedKey = excluded
+        .map(({ from, to }) => `${from}:${to ?? ""}`)
+        .join(",");
+      const cached = state.summaryCache;
+      if (
+        cached !== undefined &&
+        cached.revision === state.revision &&
+        cached.coreSessionId === coreSessionId &&
+        cached.excludedKey === excludedKey
+      ) {
+        return cached.summary;
+      }
+      const cacheSummary = (summary: SessionStehTelemetryView) => {
+        for (const samples of [summary.sealedWindows, summary.tailCalls, summary.tailActions]) {
+          samples.forEach(Object.freeze);
+          Object.freeze(samples);
+        }
+        state.summaryCache = {
+          revision: state.revision,
+          coreSessionId,
+          excludedKey,
+          summary: Object.freeze(summary),
+        };
+        return summary;
+      };
+      const intervals: { from: number; to: number }[] = [];
+      for (const iv of excluded.sort((a, b) => a.from - b.from)) {
+        const last = intervals.at(-1);
+        const to = iv.to ?? Infinity;
+        if (last !== undefined && iv.from <= last.to) {
+          last.to = Math.max(last.to, to);
+        } else {
+          intervals.push({ from: iv.from, to });
+        }
       }
 
-      const actions = state.records
-        .filter(
-          (rec): rec is PersistedActionRecord =>
-            rec.kind === "action" &&
-            matchesLifecycle(rec.sid) &&
-            !isExcluded(rec.at)
-        )
-        .sort((a, b) => a.at - b.at);
-
-      const countActionsIn = (from: number, to: number): number =>
-        actions.reduce(
-          (sum, act) => (act.at >= from && act.at < to ? sum + act.n : sum),
-          0
-        );
-
-      const segments: Array<typeof calls> = [];
-      for (const call of calls) {
-        const current = segments.at(-1);
-        const prev = current?.at(-1);
+      // Chronological appends and changes to exclusions can reuse the stable timestamp order.
+      if (state.recordsNeedSort) {
+        state.records.sort((a, b) => a.at - b.at);
+        state.recordsNeedSort = false;
+      }
+      const segments: PersistedCallRecord[][] = [];
+      const actions: PersistedActionRecord[] = [];
+      let current: PersistedCallRecord[] = [];
+      let prev: PersistedCallRecord | undefined;
+      let intervalIdx = 0;
+      for (const record of state.records) {
+        if (coreSessionId !== undefined && record.sid !== coreSessionId) continue;
+        while (intervalIdx < intervals.length && intervals[intervalIdx]!.to < record.at) {
+          intervalIdx++;
+        }
+        if (intervalIdx < intervals.length && intervals[intervalIdx]!.from <= record.at) {
+          continue;
+        }
+        if (record.kind === "action") {
+          actions.push(record);
+          continue;
+        }
+        const call = record;
+        // Both calls survived exclusion. A gap separates them if the last interval
+        // we passed started after the previous call.
         const crossedExcluded =
           prev !== undefined &&
-          excluded.some((iv) => iv.from > prev.at && iv.from < call.at);
+          intervalIdx > 0 &&
+          intervals[intervalIdx - 1]!.from > prev.at;
+        const crossedRestart =
+          prev !== undefined &&
+          prev.sid !== undefined &&
+          call.sid !== undefined &&
+          prev.sid !== call.sid;
         if (
-          current === undefined ||
           prev === undefined ||
           call.at - prev.at > STEH_MAX_GAP_MS ||
-          crossedExcluded
+          crossedExcluded ||
+          crossedRestart
         ) {
-          segments.push([call]);
+          current = [call];
+          segments.push(current);
         } else {
           current.push(call);
         }
+        prev = call;
+      }
+
+      const latestSeg = segments.at(-1);
+      if (latestSeg === undefined) {
+        return cacheSummary({ sealedWindows: [], tailCalls: [], tailActions: [] });
       }
 
       const sealedWindows: StehSealedWindowView[] = [];
-      for (let segIdx = 0; segIdx < segments.length - 1; segIdx += 1) {
+      let actionIdx = 0;
+      let t = 0;
+      for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
         const segment = segments[segIdx]!;
-        const startAt = segment[0]!.at;
         const endAt = segment.at(-1)!.at;
-        for (
-          let t = startAt;
-          t + STEH_WINDOW_MS <= endAt + STEH_TAIL_SLACK_MS;
-          t += STEH_WINDOW_MS
-        ) {
-          const slice = segment.filter(
-            (c) => c.at >= t && c.at < t + STEH_WINDOW_MS
-          );
-          const spanMs = Math.min(
-            STEH_WINDOW_MS,
-            Math.max(STEH_WINDOW_MS - STEH_TAIL_SLACK_MS, endAt - t)
-          );
+        const nextSegStartAt = segments[segIdx + 1]?.[0].at ?? Infinity;
+        const sealThrough =
+          segment === latestSeg ? endAt : endAt + STEH_TAIL_SLACK_MS;
+        let callIdx = 0;
+        t = segment[0]!.at;
+        while (t + STEH_WINDOW_MS <= sealThrough) {
+          const windowEnd = t + STEH_WINDOW_MS;
+          const firstCallIdx = callIdx;
+          while (callIdx < segment.length && segment[callIdx]!.at < windowEnd) {
+            callIdx++;
+          }
+          const slice = segment.slice(firstCallIdx, callIdx);
+          if (slice.length === 0) {
+            const steps = Math.max(
+              1,
+              Math.floor((segment[callIdx]!.at - t) / STEH_WINDOW_MS)
+            );
+            t += steps * STEH_WINDOW_MS;
+            continue;
+          }
+          // Clamping at a restart keeps consecutive action ranges disjoint, even with tail slack.
+          const actionEnd = Math.min(windowEnd, nextSegStartAt);
+          while (actionIdx < actions.length && actions[actionIdx]!.at < t) {
+            actionIdx++;
+          }
+          let actionCount = 0;
+          while (actionIdx < actions.length && actions[actionIdx]!.at < actionEnd) {
+            actionCount += actions[actionIdx++]!.n;
+          }
+          const spanMs =
+            segment === latestSeg
+              ? STEH_WINDOW_MS
+              : Math.min(
+                  STEH_WINDOW_MS,
+                  Math.max(STEH_WINDOW_MS - STEH_TAIL_SLACK_MS, endAt - t)
+                );
           const hourScale = 3_600_000 / spanMs;
-          const eTokSum = slice.reduce((sum, item) => sum + item.eTok, 0);
+          const eTokSum = slice.reduce(
+            (sum, item) => sum + computeEquivalentTokens(item),
+            0
+          );
           sealedWindows.push({
-            endAt: Math.min(endAt, t + STEH_WINDOW_MS - 1),
-            actionsPerHour: countActionsIn(t, t + STEH_WINDOW_MS) * hourScale,
+            endAt: Math.min(endAt, windowEnd - 1),
+            actionsPerHour: actionCount * hourScale,
             eTokPerHour: eTokSum * hourScale,
             eTokPerCall: eTokSum / slice.length,
           });
+          t = windowEnd;
         }
       }
 
-      const latestSeg = segments.at(-1)!;
       const latestSegmentStartAt = latestSeg[0]!.at;
       const latestSegEndAt = latestSeg.at(-1)!.at;
-      let t = latestSegmentStartAt;
-      while (t + STEH_WINDOW_MS <= latestSegEndAt) {
-        const slice = latestSeg.filter(
-          (c) => c.at >= t && c.at < t + STEH_WINDOW_MS
-        );
-        const hourScale = 3_600_000 / STEH_WINDOW_MS;
-        const eTokSum = slice.reduce((sum, item) => sum + item.eTok, 0);
-        sealedWindows.push({
-          endAt: t + STEH_WINDOW_MS - 1,
-          actionsPerHour: countActionsIn(t, t + STEH_WINDOW_MS) * hourScale,
-          eTokPerHour: eTokSum * hourScale,
-          eTokPerCall: eTokSum / slice.length,
-        });
-        t += STEH_WINDOW_MS;
-      }
-
       const tailWindowStartAt = t;
       const tailCallsCutoff = Math.min(
         tailWindowStartAt,
         latestSegEndAt - STEH_WINDOW_MS
       );
+      let tailCallIdx = latestSeg.length;
+      while (tailCallIdx > 0 && latestSeg[tailCallIdx - 1]!.at >= tailCallsCutoff) {
+        tailCallIdx--;
+      }
       const tailCalls: StehTailCallView[] = latestSeg
-        .filter((c) => c.at >= tailCallsCutoff)
+        .slice(tailCallIdx)
         .map((c) => ({
           at: c.at,
-          eTok: c.eTok,
+          eTok: computeEquivalentTokens(c),
           ...(c.op === undefined ? {} : { operationId: c.op }),
         }));
+      while (actionIdx < actions.length && actions[actionIdx]!.at < tailWindowStartAt) {
+        actionIdx++;
+      }
       const tailActions: StehTailActionView[] = actions
-        .filter((a) => a.at >= tailWindowStartAt)
+        .slice(actionIdx)
         .map((a) => ({
           at: a.at,
           count: a.n,
           ...(a.op === undefined ? {} : { operationId: a.op }),
         }));
 
-      return {
-        firstAtMs: calls[0]!.at,
+      return cacheSummary({
+        firstAtMs: segments[0]![0]!.at,
         latestSegmentStartAt,
         tailWindowStartAt,
         sealedWindows,
         tailCalls,
         tailActions,
-      };
+      });
     },
 
     async flush(sessionKey) {
