@@ -2558,6 +2558,33 @@ describe("createCognitionLayer", () => {
     });
   });
 
+  it("projects the nearby apron patch by horizontal distance while preserving the stored default", async () => {
+    const cells = Array.from({ length: 24 }, (_, x) => ({ x, y: 0, z: 0, expect: "panel" }));
+    const terrain = [0, 19].flatMap((start) => [-1, 0, 1, 2].flatMap((dx) => [-2, -1, 0].flatMap((z) => {
+      const x = start + dx;
+      const y = z === -1 && (dx === 0 || dx === 1) ? -3 : 0;
+      return [{ x, y, z, actual: "panel", empty: false, status: "observed" },
+        { x, y: y + 1, z, actual: "empty", empty: true, status: "observed" }];
+    })));
+    await withCognition(async (layer) => {
+      await layer.patrolCompletedBlueprints({ force: true });
+      const read = layer.readFacilityApronReports;
+      const [report] = read();
+      assert.deepEqual(report?.patches?.map(({ bounds }) => bounds.min.x), [-1, 18]);
+      for (const [label, x, expectedMin] of [
+        ["near the first patch", 0, -1], ["inside the second patch", 19, 18],
+        ["ten cells from the second patch", 31, 18], ["beyond ten cells", 31.01, -1],
+        ["equal distances retain seed order", 10, -1],
+      ] as const) {
+        assert.equal(read({ actorPosition: { x, y: 7, z: -1 } })[0]?.priorityPatch?.bounds.min.x, expectedMin, label);
+      }
+      assert.equal(read()[0]?.priorityPatch?.bounds.min.x, -1);
+    }, {
+      useSpatialMemory: false, initialBlueprints: [{ blueprintId: "terrace", revision: 1, title: "Terrace", status: "completed",
+        cells, ...buildBlueprintMetadata(cells), updatedAt: 1 }], observeSpatialRegion: async () => terrain,
+    });
+  });
+
   it("tracks observed plot maintenance while a completed blueprint remains intact enough", async () => {
     const cells = Array.from({ length: 195 }, (_, i) => ({
       x: i % 15, y: 0, z: Math.floor(i / 15), expect: i < 4 || i === 10 ? "bed" : "post",
@@ -2702,7 +2729,7 @@ describe("createCognitionLayer", () => {
 
     for (const [label, breached] of [["intact facility", 0], ["damaged facility", 12]] as const) {
       await t.test(label, async () => {
-        let spaceId = "space-nether";
+        let spaceId = "space-lower";
         await withCognition(async (layer, stores) => {
           const readFacility = () => createDirectorySpatialBlueprintStore(
             join(stores.dataDir, "profiles", "profile-1", "cognitive", "shared", "blueprints")
@@ -2728,13 +2755,13 @@ describe("createCognitionLayer", () => {
             assert.deepEqual(layer.readFacilityApronReports(), []);
           }
         }, {
-          bootSpaceId: "space-nether",
+          bootSpaceId: "space-lower",
           initialBlueprints: [facility],
           useSpatialMemory: false,
           resolveSpaceId: () => spaceId,
           async observeSpatialRegion() {
             return [
-              ...cells.map(({ x, y, z }, i) => observed(x, y, z, spaceId === "space-nether" || i < breached ? "empty" : "panel")),
+              ...cells.map(({ x, y, z }, i) => observed(x, y, z, spaceId === "space-lower" || i < breached ? "empty" : "panel")),
               ...terrain,
             ];
           },
@@ -2900,6 +2927,46 @@ describe("createCognitionLayer", () => {
         },
       });
     }
+  });
+
+  it("tracks clearance and structural evidence independently as repairs are observed", async () => {
+    const panels = [0, 1, 2].map((x) => ({ x, y: 0, z: 0, expect: "panel" }));
+    const clearance = panels.map((cell) => ({ ...cell, y: 1, expect: "empty" }));
+    const cells = [...panels, ...clearance];
+    const blueprintId = "passage";
+    const intact = cells.map((c) => ({ ...c, actual: c.expect, status: "observed", empty: c.expect === "empty" }));
+    const observed = intact.map((c) => {
+      const actual = c.y === 1 && c.x < 2 ? (c.x === 0 ? "rubble" : "trim") : c.x === 2 ? "empty" : c.actual;
+      return { ...c, actual, empty: actual === "empty" };
+    });
+    await withCognition(async (layer) => {
+      const [alert] = await layer.patrolCompletedBlueprints({ force: true });
+      assert.partialDeepStrictEqual(alert, {
+        breachedSolidCount: 1, obstructedEmptyCount: 2, missingByMaterial: { panel: 1 },
+        obstructedByMaterial: { rubble: 1, trim: 1 },
+        sampleCoords: [{ x: 2, y: 0, z: 0 }, { x: 0, y: 1, z: 0 }, { x: 1, y: 1, z: 0 }],
+      });
+      const plan = layer.tools.find(({ name }) => name === "blueprint__plan")!;
+      const reconcile = async (readings: typeof intact) => {
+        const result = await plan.handler({ operation: "reconcile", blueprintId, observed: readings }, TOOL_CONTEXT);
+        assert.equal(result.status, "completed", result.content);
+        return layer.readBlueprintIntegrityAlerts();
+      };
+      const partial = await reconcile(observed.map((c) => c.x === 0 || c.y === 0 ? { ...c, actual: c.expect, empty: c.expect === "empty" } : c));
+      assert.partialDeepStrictEqual(partial, [{
+        breachedSolidCount: 0, integrityRatio: 1, missingByMaterial: {}, obstructedEmptyCount: 1,
+        obstructedByMaterial: { trim: 1 }, sampleCoords: [{ x: 1, y: 1, z: 0 }],
+      }]);
+      const environment = layer.tools.find(({ name }) => name === "cognitive__analyze")!;
+      const facts = await environment.handler({ operation: "context", moduleIds: ["environment"] }, TOOL_CONTEXT);
+      assert.match(facts.content, /1 required empty cell\(s\) blocked.*trim x1/);
+      assert.deepEqual(await reconcile(intact), []);
+      assert.partialDeepStrictEqual(layer.readActiveBlueprints(), [{ blueprintId, status: "completed" }]);
+    }, {
+      initialBlueprints: [{ blueprintId, title: "Passage", revision: 1, status: "completed", updatedAt: 1,
+        cells, ...buildBlueprintMetadata(cells) }],
+      useSpatialMemory: false, cognitiveStates: new Map(), observeSpatialRegion: async () => observed,
+    });
   });
 
   it("forwards the blueprint design domain's non-supporting labels to the planning tool", async () => {
@@ -3536,7 +3603,7 @@ describe("createCognitionLayer", () => {
           resolveSpaceId: async () => dimension,
           resolveTarget: (spaceId) => ({
             kind: "metric-window",
-            bounds: { kind: "bounds-3d", frameRef, min: [spaceId === "the_nether" ? -2 : 0, 0, 0], max: [2, 2, 2] },
+            bounds: { kind: "bounds-3d", frameRef, min: [spaceId === "lower_realm" ? -2 : 0, 0, 0], max: [2, 2, 2] },
           }),
           scope: initial.scope,
           binding: initial.binding,
@@ -3600,13 +3667,13 @@ describe("createCognitionLayer", () => {
       assert.equal(seenEpochs.at(-1), "epoch-2");
       const previousRef = await checkQuery("overworld", "epoch-2", 0);
 
-      dimension = "the_nether";
+      dimension = "lower_realm";
       const previous = await read.handler({ ref: previousRef, mode: "exact" }, TOOL_CONTEXT);
       assert.equal(previous.metadata?.errorCode, "resource_not_found", previous.content);
-      await checkQuery("the_nether", "epoch-2", -2);
+      await checkQuery("lower_realm", "epoch-2", -2);
       const thirdReconcile = await planTool.handler({ operation: "reconcile", blueprintId: "bp-epoch" }, TOOL_CONTEXT);
       assert.equal(thirdReconcile.status, "completed", thirdReconcile.content);
-      assert.equal(seenSpaces.at(-1), "the_nether");
+      assert.equal(seenSpaces.at(-1), "lower_realm");
       await layer.disposeBlueprintDesigner();
     } finally {
       await baseHost.shutdown();

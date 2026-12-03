@@ -19,6 +19,7 @@ import {
   matchesBlueprintSpaceEvidence,
   parseSpatialBlueprintRecord,
   reconcileBlueprintData,
+  reconcileBlueprintInitialProgress,
   summarizeAnchorApronTerrain,
   summarizeBlueprintCultivation,
   summarizeFacilityApronTerrain,
@@ -174,6 +175,18 @@ describe("blueprint cultivation", () => {
     const bounded = summarizeBlueprintCultivation(strip, fullStrip, options);
     assert.equal(bounded.bareCount, 195);
     assert.equal(bounded.bareCoords.length, 32);
+  });
+
+  it("reports a bounded sample of minor clearance defects until patrol reopens the facility", () => {
+    const cells = Array.from({ length: 60 }, (_, x) => ({ x, y: 0, z: 0, expect: "empty" }));
+    const record = parseSpatialBlueprintRecord({ blueprintId: "court", title: "Court", revision: 1, status: "completed", updatedAt: 1, cells });
+    for (const [blocked, expected] of [[0, undefined], [6, 6], [8, undefined]] as const) {
+      const observed = cells.slice(0, blocked).map((cell) => ({ ...cell, status: "observed", empty: false, actual: "rubble" }));
+      const summary = summarizeBlueprintCultivation(record, observed);
+      assert.equal(summary.minorObstructedCount, expected, String(blocked));
+      assert.deepEqual(summary.minorObstructedCells, expected === undefined ? undefined :
+        [0, 1, 2, 3].map((x) => ({ x, y: 0, z: 0, actual: "rubble" })), String(blocked));
+    }
   });
 
   it("accepts scalar state properties on explicit observations", () => {
@@ -521,6 +534,30 @@ describe("summarizeFacilityApronTerrain", () => {
       bounds: { min: { x: 5, y: -3, z: -1 }, max: { x: 13, y: 2, z: 8 } },
       pitColumns: 64, rimY: 1, fillCellsEstimate: 256,
     });
+    assert.ok(summary.patches && summary.patches.length > 1);
+    for (const [i, { bounds }] of summary.patches.entries()) {
+      for (const other of summary.patches.slice(i + 1)) {
+        assert.ok(bounds.max.x < other.bounds.min.x || other.bounds.max.x < bounds.min.x ||
+          bounds.max.z < other.bounds.min.z || other.bounds.max.z < bounds.min.z, "rectangles do not overlap");
+      }
+    }
+  });
+
+  it("retains four disjoint observed pit patches in stable facility-distance order", () => {
+    const pad = parseSpatialBlueprintRecord({ ...record, cells: Array.from({ length: 41 }, (_, x) =>
+      ({ x, y: 0, z: 0, expect: "panel" })) });
+    const pits = [0, 10, 20, 30, 40];
+    const terrain = pits.flatMap((center) => [-1, 0, 1].flatMap((dx) => [-2, -1, 0].flatMap((z) => {
+      const y = dx === 0 && z === -1 ? -2 : 0;
+      return [observed(center + dx, y, z, "panel"), observed(center + dx, y + 1, z, "empty")];
+    })));
+    const summary = summarizeFacilityApronTerrain(pad, [], terrain);
+    assert.equal(summary.pitCount, 5);
+    assert.deepEqual(summary.patches?.map(({ bounds, pitColumns, fillCellsEstimate }) =>
+      [bounds.min.x, bounds.max.x, bounds.max.z, pitColumns, fillCellsEstimate]), [
+      [-1, 1, -1, 1, 2], [9, 11, -1, 1, 2], [19, 21, -1, 1, 2], [29, 31, -1, 1, 2],
+    ]);
+    assert.equal(summary.priorityPatch, summary.patches?.[0]);
   });
 
   it("grows local patches without cutting across a facility corner", () => {
@@ -1337,6 +1374,47 @@ describe("blueprint__plan", () => {
     });
   });
 
+  it("applies headroom limits to initial completion and legacy repair baselines", () => {
+    for (const [label, solids, columns, raised, blocked, canComplete] of [
+      ["compact ramp with both tread heights choked", 37, 7, true, [[0, 1], [0, 2], [1, 2], [1, 3]], false],
+      ["compact flat landing with overhead blockage", 12, 12, false, [[0, 2]], false],
+      ["flat landing below the first allowance", 13, 13, false, [[0, 1]], false],
+      ["large flat landing with one obstruction", 25, 25, false, [[0, 2]], true],
+      ["large landing exceeds its allowance", 25, 25, false, [[0, 1], [2, 2]], false],
+      ["large landing with a blocked upper tread", 25, 25, true, [[1, 3]], false],
+      ["large landing with a blocked lower tread", 25, 25, true, [[0, 1]], false],
+      ["one-cell level change without clearance above its neighbor", 26, 25, false, [[24, 1]], true],
+      ["flat headroom allowance is capped at two", 75, 75, false, [[0, 1], [2, 2], [4, 2]], false],
+    ] as const) {
+      const treads = Array.from({ length: solids }, (_, x) => ({
+        x, y: (raised && x === 1) || x === columns ? 1 : 0, z: 0, expect: "panel",
+      }));
+      const cells = [...treads, ...treads.slice(0, columns).flatMap((cell) =>
+        [1, 2].map((dy) => ({ ...cell, y: cell.y + dy, expect: "empty" })))];
+      const record = parseSpatialBlueprintRecord({ blueprintId: "walk", title: "Walk", revision: 1, updatedAt: 1, cells });
+      const intact = cells.map((cell) => ({ ...cell, status: "observed", actual: cell.expect, empty: cell.expect === "empty" }));
+      const progress = reconcileBlueprintInitialProgress(record, {}, intact, {});
+      const repaired = { ...record, status: "in_progress" as const, progress: {
+        ...progress, status: "in_progress" as const,
+        completionBaseline: { ...progress.completionBaseline!, toleratedOccupiedEmptyCount: 4 },
+      } };
+      const observed = intact.map((cell) => blocked.some(([x, y]) => x === cell.x && y === cell.y)
+        ? { ...cell, actual: "rubble", empty: false } : cell);
+      for (const candidate of [record, repaired]) {
+        assert.equal(reconcileBlueprintData(candidate, {}, observed).canComplete, canComplete, label);
+      }
+    }
+
+    const cells = [
+      { x: 0, y: 0, z: 0, expect: "mesh" }, { x: 0, y: 1, z: 0, expect: "empty" },
+      { x: 1, y: 0, z: 0, expect: "panel" }, { x: 1, y: 2, z: 0, expect: "empty" },
+    ];
+    const record = parseSpatialBlueprintRecord({ blueprintId: "screen", title: "Screen", revision: 1, updatedAt: 1, cells });
+    const observed = cells.map((cell) => ({ ...cell, actual: cell.expect === "empty" ? "rubble" : cell.expect }));
+    assert.equal(reconcileBlueprintData(record, { observed }, undefined, new Set(["mesh"])).canComplete, true,
+      "non-supporting targets and gaps below upper cells do not establish headroom");
+  });
+
   it("reports sealed missing pockets and excludes them from the open-hole limit", async (t) => {
     const pocket = { x: 0, y: 2, z: 0, expect: "panel" };
     const panels = Array.from({ length: 39 }, (_, index) => ({ ...pocket, x: index + 10 }));
@@ -1518,6 +1596,73 @@ describe("blueprint__plan", () => {
     }
   });
 
+  it("audits fresh, exposed clearance obstructions against the tread and footprint thresholds", () => {
+    for (const [label, mode, width, blocked, solidBreach, degraded] of [
+      ["one obstruction in a small clearing", "empty", 6, 1, false, false],
+      ["two obstructions in a small clearing", "empty", 6, 2, false, true],
+      ["two obstructions in a larger clearing", "empty", 7, 2, false, false],
+      ["three obstructions in a larger clearing", "empty", 7, 3, false, true],
+      ["large clearing uses a proportional threshold", "empty", 30, 4, false, false],
+      ["large clearing caps its threshold", "empty", 60, 8, false, true],
+      ["one obstruction above eight flat supports", "flat", 8, 1, false, true],
+      ["one obstruction above nine flat supports", "flat", 9, 1, false, false],
+      ["two obstructions above nine flat supports", "flat", 9, 2, false, true],
+      ["one stepped tread obstruction", "step", 9, 1, false, true],
+      ["simultaneous structural and clearance degradation", "step", 3, 1, true, true],
+    ] as const) {
+      const targets = Array.from({ length: width }, (_, x) => ({ x, y: mode === "step" && x === 1 ? 2 : 1, z: 0, expect: "empty" }));
+      const supports = mode === "empty" ? [] : targets.map((c) => ({ ...c, y: c.y - 1, expect: "panel" }));
+      const cells = [...supports, ...targets];
+      const record = parseSpatialBlueprintRecord({ blueprintId: "landing", title: "Landing", status: "completed", revision: 1, updatedAt: 1, cells });
+      const observations = cells.map((c) => {
+        const actual = c.expect === "empty" && c.x < blocked ? "rubble" : solidBreach && c.x === 2 ? "empty" : c.expect;
+        return { ...c, status: "observed", actual, empty: actual === "empty" };
+      });
+      const audit = auditBlueprintIntegrity(record, observations);
+      assert.equal(audit.degraded, degraded, label);
+      assert.equal(audit.integrityRatio, solidBreach ? 2 / 3 : 1, label);
+      assert.equal(audit.obstructedEmptyCount, blocked, label);
+      assert.deepEqual(audit.obstructedByMaterial, { rubble: blocked }, label);
+      assert.deepEqual(audit.obstructedEmptyCells, targets.slice(0, blocked).map((c) => ({ ...c, actual: "rubble" })), label);
+      const reason = solidBreach
+        ? "Observed structural damage: 1/3 intact solid cells breached (missing panel x1); 1 required empty cell(s) blocked (rubble x1)"
+        : `Observed clearance obstruction: ${blocked} required empty cell(s) blocked (rubble x${blocked})`;
+      assert.equal(audit.progress?.statusReason, degraded ? reason : undefined, label);
+    }
+  });
+
+  it("distinguishes legacy headroom, tolerated fixtures, sealed pockets and unknown material", () => {
+    const targets = [0, 1, 2, 3, 4, 5, 6, 9].map((x) => ({ x, y: 1, z: 0, expect: "empty" }));
+    const cells = [{ x: 0, y: 0, z: 0, expect: "panel" }, { x: 1, y: 0, z: 0, expect: "mesh" }, ...targets];
+    const record = parseSpatialBlueprintRecord({ blueprintId: "gallery", title: "Gallery", status: "completed", revision: 1, updatedAt: 1, cells });
+    const intact = cells.map((cell) => ({ ...cell, status: "observed", actual: cell.expect, empty: cell.expect === "empty" }));
+    const options = { nonSupportingLabels: new Set(["mesh"]), toleratedEmptyLabels: new Set(["fixture"]) };
+    const progress = reconcileBlueprintInitialProgress(record, {}, intact, options);
+    const legacy = { ...record, progress: { ...progress, observedCellStatuses: {
+      ...progress.observedCellStatuses, "0,1,0": "misplaced" as const, "1,1,0": "misplaced" as const,
+    } } };
+    const readings = ["rubble", "rubble", "fixture", "mesh", "empty", null, "rubble", "rubble"];
+    const observations = targets.map((cell, i) => ({
+      ...cell, actual: readings[i]!, status: i === 6 ? "occluded" : "observed", empty: false,
+    }));
+    const shell = [[8, 1, 0], [10, 1, 0], [9, 0, 0], [9, 2, 0], [9, 1, -1], [9, 1, 1]].map(([x, y, z]) =>
+      ({ x, y, z, actual: null, empty: false, status: "observed" }));
+    const audit = auditBlueprintIntegrity(legacy, [...observations, ...shell], options);
+    assert.deepEqual(audit.obstructedByMaterial, { rubble: 1, unknown: 1 });
+    assert.deepEqual(audit.obstructedEmptyCells?.map(({ x }) => x), [0, 5]);
+    assert.equal(audit.degraded, true);
+  });
+
+  it("keeps both damage counts in bounded reasons with long material labels", () => {
+    const supports = [0, 1, 2, 3].map((x) => ({ x, y: 0, z: 0, expect: `panel-${"x".repeat(70)}-${x}` }));
+    const cells = [...supports, { x: 0, y: 1, z: 0, expect: "empty" }];
+    const record = parseSpatialBlueprintRecord({ blueprintId: "walk", title: "Walk", revision: 1, status: "completed", updatedAt: 1, cells });
+    const observations = cells.map((c) => ({ ...c, actual: c.y ? "rubble" : "empty", empty: c.y === 0, status: "observed" }));
+    const reason = auditBlueprintIntegrity(record, observations).progress?.statusReason;
+    assert.ok(reason && reason.length <= 300);
+    assert.match(reason, /^Observed structural damage: 4\/4.*1 required empty cell\(s\) blocked \(rubble x1\)$/);
+  });
+
   it("requires enough observed repairs before completing a reopened blueprint", async (t) => {
     for (const [label, size, breaches, remaining] of [
       ["small blueprint with one breach", 2, 1, 0],
@@ -1568,6 +1713,71 @@ describe("blueprint__plan", () => {
         assert.partialDeepStrictEqual(rechecked, { status: "completed" });
       });
     }
+  });
+
+  it("plans clearance repairs in the breached phase and retains distant vantage evidence", async () => {
+    for (const mode of ["headroom", "horizontal", "combined"] as const) {
+      const { tool, store } = toolWithClock();
+      const blueprintId = "walk";
+      const panels = Array.from({ length: 8 }, (_, x) => ({ x, y: 0, z: 0, expect: "panel" }));
+      const clearance = (mode === "headroom" ? [6] : [16, 17]).map((x) => ({ x, y: 1, z: 0, expect: "empty" }));
+      const cells = [...panels, ...clearance];
+      const call = (operation: string, args: Record<string, unknown>) => tool.handler({ operation, blueprintId, ...args }, CTX);
+      parseBody(await call("define", { title: "Walk", cells, route: { phases: [
+        { phaseId: "trim", title: "Trim", cells: panels.slice(0, 2) },
+        { phaseId: "passage", title: "Passage", cells: cells.slice(2) },
+      ] } }));
+      const intact = cells.map((cell) => ({ ...cell, actual: cell.x === 0 ? "trim" : cell.expect }));
+      parseBody(await call("complete", { observed: intact }));
+      const blocked = intact.map((cell) => ({ ...cell, actual: cell.expect === "empty" ? "rubble"
+        : mode === "combined" && cell.x >= 2 && cell.x <= 5 ? "empty" : cell.actual }));
+      const repair = parseBody<{ batch: { action: string; x: number }[] }>(await call("next_batch", { observed: blocked }));
+      assert.partialDeepStrictEqual(repair, { status: "in_progress", phase: { phaseId: "passage" } }, mode);
+      assert.deepEqual(repair.batch.filter(({ action }) => action === "clear").map(({ x }) => x), clearance.map(({ x }) => x), mode);
+      assert.ok(!repair.batch.some(({ x }) => x === 0), mode);
+      const sampleX = clearance[0]!.x;
+      const distant = parseBody(await call("next_batch", { actorPosition: { x: -10, y: 1, z: 0 },
+        observed: [...blocked, ...[0, 1, 2].map((y) => ({ x: sampleX, y, z: 2, actual: y === 0 ? "panel" : "empty" }))],
+      }));
+      assert.partialDeepStrictEqual(distant, { candidateVantages: [{ x: sampleX, y: 1, z: 2 }] }, mode);
+      const unseen = parseBody<{ batch: unknown[]; hint: string }>(await call("next_batch", { observed: [] }));
+      assert.deepEqual(unseen.batch, [], mode);
+      assert.match(unseen.hint, /[Rr]e-observe/, mode);
+      const repaired = intact.map((cell) => ({ ...cell, actual: cell.expect }));
+      parseBody(await call("reconcile", { observed: repaired }));
+      const restored = await store.get(blueprintId);
+      assert.equal(restored?.status, "completed", mode);
+      assert.equal(restored?.statusReason, undefined, mode);
+      assert.equal(restored?.progress?.statusReason, undefined, mode);
+    }
+  });
+
+  it("uses the reopened record's reason for horizontal clearance repair", async () => {
+    const { tool, store } = toolWithClock();
+    const blueprintId = "passage";
+    const clearance = { x: 0, y: 0, z: 0, expect: "empty" };
+    const panel = { x: 3, y: 0, z: 0, expect: "panel" };
+    const call = (operation: string, args: Record<string, unknown>) => tool.handler({ operation, blueprintId, ...args }, CTX);
+    parseBody(await call("define", { title: "Passage", cells: [clearance, panel], route: { phases: [
+      { phaseId: "passage", title: "Passage", cells: [clearance] }, { phaseId: "frame", title: "Frame", cells: [panel] },
+    ] } }));
+    const occupied = { ...clearance, actual: "trim" };
+    parseBody(await call("complete", { observed: [occupied, { ...panel, actual: "panel" }] }));
+    const observed = [occupied, { ...panel, actual: "empty" }, { ...panel, y: -1, actual: "base" }];
+    parseBody(await call("reconcile", { observed }));
+    const record = await store.get(blueprintId);
+    assert.ok(record?.progress && record.statusReason?.startsWith("Observed structural damage:"));
+    await store.save({ ...record, progress: { ...record.progress, statusReason: "Observed clearance obstruction: prior inspection" } });
+    const reads: number[] = [];
+    const [planner] = createBlueprintTools({ store, readObservedRegion: async ({ min, max }) => {
+      reads.push(min.x);
+      return observed.filter(({ x }) => x >= min.x && x <= max.x)
+        .map((cell) => ({ ...cell, status: "observed", empty: cell.actual === "empty" }));
+    } });
+    assert.partialDeepStrictEqual(parseBody(await planner!.handler({ operation: "next_batch", blueprintId }, CTX)), {
+      phase: { phaseId: "frame" }, batch: [{ x: 3, action: "place_or_set" }],
+    });
+    assert.deepEqual(reads, [3], "inspect the breached frame on the first read");
   });
 
   it("requires whole-build integrity even after baseline breaches fall within repair tolerance", async () => {
@@ -3153,16 +3363,16 @@ describe("blueprint__plan", () => {
   it("publishes and saves only observed solid matches for a partially built cornerless frame", async () => {
     const blueprintId = "partial-frame";
     const observed = [
-      { x: 1, y: 0, z: 0, status: "observed", actual: "obsidian", empty: false },
-      { x: 2, y: 0, z: 0, status: "observed", actual: "obsidian", empty: false },
-      { x: 0, y: 1, z: 0, status: "observed", actual: "obsidian", empty: false },
-      { x: 3, y: 1, z: 0, status: "observed", actual: "obsidian", empty: false },
+      { x: 1, y: 0, z: 0, status: "observed", actual: "frame_stock", empty: false },
+      { x: 2, y: 0, z: 0, status: "observed", actual: "frame_stock", empty: false },
+      { x: 0, y: 1, z: 0, status: "observed", actual: "frame_stock", empty: false },
+      { x: 3, y: 1, z: 0, status: "observed", actual: "frame_stock", empty: false },
       { x: 1, y: 1, z: 0, status: "observed", actual: null, empty: true },
       { x: 0, y: 2, z: 0, status: "observed", actual: null, empty: true },
       { x: 3, y: 2, z: 0, status: "observed", actual: "wood", empty: false },
-      { x: 1, y: 4, z: 0, status: "occluded", actual: "obsidian", empty: false },
+      { x: 1, y: 4, z: 0, status: "occluded", actual: "frame_stock", empty: false },
     ];
-    const expected = { obsidian: { total: 10, matched: 4, remaining: 6 } };
+    const expected = { frame_stock: { total: 10, matched: 4, remaining: 6 } };
     for (const operation of ["reconcile", "resume", "next_batch"]) {
       const store = createInMemorySpatialBlueprintStore();
       let published: readonly SpatialBlueprintRecord[] = [];
@@ -3174,7 +3384,7 @@ describe("blueprint__plan", () => {
         operation: "define", blueprintId, title: "Partial frame", observed: [],
         shape: {
           kind: "hollow_frame", origin: { x: 0, y: 0, z: 0 }, plane: "xy",
-          interiorWidth: 2, interiorHeight: 3, material: "obsidian", omitCorners: true,
+          interiorWidth: 2, interiorHeight: 3, material: "frame_stock", omitCorners: true,
         },
       }, CTX));
       type Result = Pick<SpatialBlueprintProgress, "materialProgress">;
@@ -3182,8 +3392,8 @@ describe("blueprint__plan", () => {
       assert.deepEqual((body.reconciliation ?? body).materialProgress, expected, `${operation} result`);
       assert.deepEqual((await store.getProgress?.(blueprintId))?.materialProgress, expected, `${operation} checkpoint`);
       assert.deepEqual(published[0]?.progress?.materialProgress, expected, `${operation} runtime snapshot`);
-      assert.match(formatActiveBlueprintsTail(published) ?? "", /^  materials: obsidian 4\/10 placed \(6 remaining\)$/m, operation);
-      assert.deepEqual(aggregatePlacedBlueprintMaterials(published), new Map([["obsidian", 4]]), operation);
+      assert.match(formatActiveBlueprintsTail(published) ?? "", /^  materials: frame_stock 4\/10 placed \(6 remaining\)$/m, operation);
+      assert.deepEqual(aggregatePlacedBlueprintMaterials(published), new Map([["frame_stock", 4]]), operation);
     }
   });
 
@@ -3762,8 +3972,8 @@ describe("blueprint__plan", () => {
       readObservedRegion: async (bounds) => {
         queriedBounds = bounds;
         return [
-          { x: 0, y: 10, z: 0, status: "observed", actual: "farmland", empty: false },
-          { x: 1, y: 10, z: 0, status: "observed", actual: "dirt", empty: false },
+          { x: 0, y: 10, z: 0, status: "observed", actual: "seedbed", empty: false },
+          { x: 1, y: 10, z: 0, status: "observed", actual: "loam", empty: false },
           { x: 0, y: 11, z: 0, status: "observed", actual: "empty", empty: true },
           // (1, 11, 0) omitted => unobserved
         ];
@@ -3778,9 +3988,9 @@ describe("blueprint__plan", () => {
         title: "Irrigated 2-cell test plot",
         observed: [],
         cells: [
-          { x: 0, y: 10, z: 0, expect: "farmland" },
-          { x: 1, y: 10, z: 0, expect: "farmland" },
-          { x: 0, y: 11, z: 0, expect: "wheat" },
+          { x: 0, y: 10, z: 0, expect: "seedbed" },
+          { x: 1, y: 10, z: 0, expect: "seedbed" },
+          { x: 0, y: 11, z: 0, expect: "grain" },
           { x: 1, y: 11, z: 0, expect: "empty" },
         ],
       },
@@ -3814,8 +4024,8 @@ describe("blueprint__plan", () => {
       misplaced: 1,
       unobserved: 1,
     });
-    assert.equal(rec.missing[0]?.expect, "wheat");
-    assert.equal(rec.misplaced[0]?.actual, "dirt");
+    assert.equal(rec.missing[0]?.expect, "grain");
+    assert.equal(rec.misplaced[0]?.actual, "loam");
     assert.equal(rec.unobserved[0]?.x, 1);
   });
 
@@ -3829,10 +4039,10 @@ describe("blueprint__plan", () => {
       { x: -103, y: 72, z: -54, status: "observed" as const, actual: "empty", empty: true },
       { x: -101, y: 72, z: -54, status: "observed" as const, actual: "empty", empty: true },
       // Solid floor supports at y=71
-      { x: -103, y: 71, z: -54, status: "observed" as const, actual: "cobblestone", empty: false },
-      { x: -101, y: 71, z: -54, status: "observed" as const, actual: "cobblestone", empty: false },
-      // Cobblestone lintel at y=73, z=-53 between outside eye (-101.5,73.6,-51.4) and floor supports
-      { x: -102, y: 73, z: -53, status: "observed" as const, actual: "cobblestone", empty: false },
+      { x: -103, y: 71, z: -54, status: "observed" as const, actual: "masonry", empty: false },
+      { x: -101, y: 71, z: -54, status: "observed" as const, actual: "masonry", empty: false },
+      // Masonry lintel at y=73, z=-53 between outside eye (-101.5,73.6,-51.4) and floor supports
+      { x: -102, y: 73, z: -53, status: "observed" as const, actual: "masonry", empty: false },
     ];
     const [tool] = createBlueprintTools({
       store,
@@ -3858,14 +4068,14 @@ describe("blueprint__plan", () => {
         title: "South wall behind lintel",
         observed: [],
         cells: [
-          { x: -103, y: 72, z: -54, expect: "cobblestone" },
-          { x: -101, y: 72, z: -54, expect: "cobblestone" },
+          { x: -103, y: 72, z: -54, expect: "masonry" },
+          { x: -101, y: 72, z: -54, expect: "masonry" },
         ],
       },
       CTX
     );
 
-    // From outside the hut behind the y=73 cobblestone lintel: both supports are occluded.
+    // From outside the hut behind the y=73 masonry lintel: both supports are occluded.
     const blocked = parseBody<{
       batch: Array<{ x: number; y: number; z: number; support?: unknown; face?: string }>;
       needsVantageCount?: number;
@@ -3985,26 +4195,26 @@ describe("blueprint__plan", () => {
           // Misplaced cell off to the side (must clear before placements without occluding x=82)
           { x: 84, y: 67, z: -236, expect: "empty" },
           // Lower layer (y=66) off to the side with clear sightline — must precede y=67
-          { x: 83, y: 66, z: -237, expect: "cobblestone" },
-          { x: 83, y: 66, z: -238, expect: "cobblestone" },
+          { x: 83, y: 66, z: -237, expect: "masonry" },
+          { x: 83, y: 66, z: -238, expect: "masonry" },
           // Upper wall row (y=67) along -z from actor at (82.6, 67, -234.5)
-          { x: 82, y: 67, z: -237, expect: "cobblestone" },
-          { x: 82, y: 67, z: -238, expect: "cobblestone" },
-          { x: 82, y: 67, z: -239, expect: "cobblestone" },
-          { x: 82, y: 67, z: -240, expect: "cobblestone" },
+          { x: 82, y: 67, z: -237, expect: "masonry" },
+          { x: 82, y: 67, z: -238, expect: "masonry" },
+          { x: 82, y: 67, z: -239, expect: "masonry" },
+          { x: 82, y: 67, z: -240, expect: "masonry" },
         ],
       },
       CTX
     );
     const observed = [
-      { x: 84, y: 67, z: -236, actual: "dirt" },
+      { x: 84, y: 67, z: -236, actual: "loam" },
       // Solid supports underneath all targets
       { x: 83, y: 65, z: -237, actual: "stone" },
       { x: 83, y: 65, z: -238, actual: "stone" },
-      { x: 82, y: 66, z: -237, actual: "cobblestone" },
-      { x: 82, y: 66, z: -238, actual: "cobblestone" },
-      { x: 82, y: 66, z: -239, actual: "cobblestone" },
-      { x: 82, y: 66, z: -240, actual: "cobblestone" },
+      { x: 82, y: 66, z: -237, actual: "masonry" },
+      { x: 82, y: 66, z: -238, actual: "masonry" },
+      { x: 82, y: 66, z: -239, actual: "masonry" },
+      { x: 82, y: 66, z: -240, actual: "masonry" },
       // Empty target cells
       { x: 83, y: 66, z: -237, actual: "empty" },
       { x: 83, y: 66, z: -238, actual: "empty" },

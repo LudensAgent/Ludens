@@ -199,6 +199,10 @@ export interface SpatialBlueprintStore {
   getProgress?(blueprintId: string): Promise<SpatialBlueprintProgress | null>;
 }
 
+function isIntegrityStatusReason(reason?: string): boolean {
+  return reason?.startsWith("Observed structural damage:") === true || reason?.startsWith("Observed clearance obstruction:") === true;
+}
+
 export function withBlueprintProgress(
   record: SpatialBlueprintRecord,
   progress: SpatialBlueprintProgress
@@ -210,7 +214,7 @@ export function withBlueprintProgress(
     progress,
     ...(promote ? {
       status: "completed",
-      ...(record.statusReason?.startsWith("Observed structural damage:") ? { statusReason: undefined } : {}),
+      ...(isIntegrityStatusReason(record.statusReason) ? { statusReason: undefined } : {}),
       updatedAt: progress.updatedAt,
     } : {}),
     ...(reopen ? { status: "in_progress", statusReason: progress.statusReason, updatedAt: progress.updatedAt } : {}),
@@ -274,6 +278,9 @@ export interface BlueprintIntegrityAuditResult {
   readonly integrityRatio: number;
   readonly breachedCells: readonly SpatialBlueprintCell[];
   readonly missingByMaterial: Readonly<Record<string, number>>;
+  readonly obstructedEmptyCount?: number;
+  readonly obstructedEmptyCells?: readonly (SpatialBlueprintCell & { readonly actual: string })[];
+  readonly obstructedByMaterial?: Readonly<Record<string, number>>;
   readonly progress?: SpatialBlueprintProgress;
 }
 
@@ -1748,6 +1755,34 @@ function isCellSealed({ x, y, z }: SpatialCellCoord, solidKeys: ReadonlySet<stri
   );
 }
 
+function classifyVerticalHeadroomEmptyKeys(cells: readonly SpatialBlueprintCell[], nonSupportingLabels?: ReadonlySet<string>): {
+  verticalHeadroomKeys: ReadonlySet<string>; stepHeadroomKeys: ReadonlySet<string>;
+} {
+  const solidKeys = new Set<string>();
+  const emptyKeys = new Set<string>();
+  for (const { x, y, z, expect } of cells) {
+    const key = cellKey(x, y, z);
+    if (expect === "empty") emptyKeys.add(key);
+    else if (!nonSupportingLabels?.has(expect)) solidKeys.add(key);
+  }
+  const verticalHeadroomKeys = new Set<string>();
+  const stepHeadroomKeys = new Set<string>();
+  for (const { x, y, z, expect } of cells) {
+    if (expect !== "empty") continue;
+    const below = cellKey(x, y - 1, z);
+    const directlySupported = solidKeys.has(below);
+    if (!directlySupported && !(emptyKeys.has(below) && solidKeys.has(cellKey(x, y - 2, z)))) continue;
+    const supportY = directlySupported ? y - 1 : y - 2;
+    const key = cellKey(x, y, z);
+    verticalHeadroomKeys.add(key);
+    if (ORTHOGONAL_DIRECTIONS.some(({ dx, dy, dz }) => dy === 0 && [-1, 1].some((rise) =>
+      solidKeys.has(cellKey(x + dx, supportY + rise, z + dz)) &&
+      emptyKeys.has(cellKey(x + dx, supportY + rise + 1, z + dz))
+    ))) stepHeadroomKeys.add(key);
+  }
+  return { verticalHeadroomKeys, stepHeadroomKeys };
+}
+
 interface ObservedSupportFact {
   readonly support: SpatialCellCoord;
   readonly face: OrthogonalFace;
@@ -2038,8 +2073,10 @@ function evaluateCompletionReadiness(
   observedInPlaceTransforms: Readonly<Record<string, true>>,
   observedMap: ReadonlyMap<string, SpatialBlueprintObservedCell>,
   observedSolidKeys: ReadonlySet<string>,
+  nonSupportingLabels?: ReadonlySet<string>,
 ) {
   const { solidCount, emptyCount } = record;
+  const { verticalHeadroomKeys, stepHeadroomKeys } = classifyVerticalHeadroomEmptyKeys(record.cells, nonSupportingLabels);
   const baseline = record.progress?.completionBaseline;
   const baselineKeys = baseline?.intactSolidKeys ?? [];
   const matchedKeys: string[] = [];
@@ -2047,13 +2084,18 @@ function evaluateCompletionReadiness(
   const counts = {
     intactSolids: 0, matchedSolids: 0, wrongMaterialSolids: 0, missingSolids: 0,
     unobservedSolids: 0, exposedOccupiedEmpty: 0, unobservedEmpty: 0,
+    exposedOccupiedHeadroom: 0, exposedOccupiedStepHeadroom: 0,
   };
   for (const cell of record.cells) {
     const key = cellKey(cell.x, cell.y, cell.z);
     const status = observedCellStatuses[key];
     if (cell.expect === "empty") {
       if (status === undefined) counts.unobservedEmpty += 1;
-      else if (status === "misplaced" && !isCellSealed(cell, observedSolidKeys)) counts.exposedOccupiedEmpty += 1;
+      else if (status === "misplaced" && !isCellSealed(cell, observedSolidKeys)) {
+        counts.exposedOccupiedEmpty += 1;
+        if (verticalHeadroomKeys.has(key)) counts.exposedOccupiedHeadroom += 1;
+        if (stepHeadroomKeys.has(key)) counts.exposedOccupiedStepHeadroom += 1;
+      }
     } else if (status === "matched") {
       matchedKeys.push(key);
     } else if (status === "misplaced") {
@@ -2076,11 +2118,15 @@ function evaluateCompletionReadiness(
     maxMissingSolids: Math.max(3, Math.ceil(solidCount * 0.06)),
     maxUnobservedSolids: Math.max(3, Math.ceil(solidCount * 0.20)),
     maxExposedOccupiedEmpty: Math.max(solidCount === 0 ? 2 : 4, Math.ceil(emptyCount * 0.04)),
+    maxOccupiedHeadroom: verticalHeadroomKeys.size <= 24 ? 0 : Math.min(2, Math.floor(verticalHeadroomKeys.size * 0.02)),
+    maxOccupiedStepHeadroom: 0,
     ...(solidCount === 0 ? { maxUnobservedEmpty: Math.max(2, Math.ceil(emptyCount * 0.20)) } : {}),
   };
   const meetsSolidMinimums = counts.intactSolids >= limits.minIntactSolids && counts.matchedSolids >= limits.minMatchedSolids;
+  const meetsHeadroomLimits = counts.exposedOccupiedHeadroom <= limits.maxOccupiedHeadroom &&
+    counts.exposedOccupiedStepHeadroom <= limits.maxOccupiedStepHeadroom;
   if (baselineKeys.length === 0) {
-    const canComplete = meetsSolidMinimums && counts.wrongMaterialSolids <= limits.maxWrongMaterialSolids &&
+    const canComplete = meetsSolidMinimums && meetsHeadroomLimits && counts.wrongMaterialSolids <= limits.maxWrongMaterialSolids &&
       counts.missingSolids <= limits.maxMissingSolids && counts.unobservedSolids <= limits.maxUnobservedSolids &&
       counts.exposedOccupiedEmpty <= limits.maxExposedOccupiedEmpty &&
       (limits.maxUnobservedEmpty === undefined || counts.unobservedEmpty <= limits.maxUnobservedEmpty);
@@ -2095,7 +2141,7 @@ function evaluateCompletionReadiness(
   const maxBreachedBaselineSolids = baselineKeys.length <= 3
     ? 0 : Math.floor(minBreachesForDegradation(baselineKeys.length) / 2);
   const repairEmptyLimit = Math.max(limits.maxExposedOccupiedEmpty, baseline?.toleratedOccupiedEmptyCount ?? 0);
-  const canComplete = meetsSolidMinimums && repairEvidence && breachedBaselineSolids <= maxBreachedBaselineSolids &&
+  const canComplete = meetsSolidMinimums && meetsHeadroomLimits && repairEvidence && breachedBaselineSolids <= maxBreachedBaselineSolids &&
     counts.exposedOccupiedEmpty <= repairEmptyLimit;
   return {
     canComplete, counts, limits, matchedKeys, intactSubstitutedKeys,
@@ -2680,7 +2726,7 @@ function reconcileBlueprint(
   }
 
   const completion = evaluateCompletionReadiness(
-    wholeBlueprint, observedCellStatuses, observedInPlaceTransforms, observedMap, observedSolidKeys
+    wholeBlueprint, observedCellStatuses, observedInPlaceTransforms, observedMap, observedSolidKeys, nonSupportingLabels
   );
   const data = {
     operation: "reconcile",
@@ -2835,7 +2881,7 @@ function reconciliationProgress(
   const status = record.status === "abandoned" || record.status === "completed" ? record.status
     : overall.matched === record.cells.length ? "completed" : record.status ?? "in_progress";
   const statusReason = status === "completed" && record.status !== "completed" &&
-    record.statusReason?.startsWith("Observed structural damage:") ? undefined : record.statusReason;
+    isIntegrityStatusReason(record.statusReason) ? undefined : record.statusReason;
   const completionBaseline = record.progress?.completionBaseline ?? (
     status === "completed" && overall.matched === record.cells.length
       ? {
@@ -2868,7 +2914,7 @@ function reconciliationProgress(
   };
 }
 
-/** Checks confirmed occupancy against a completed blueprint's historical baseline. */
+/** Checks baseline solids and exposed clearance targets against fresh occupancy evidence. */
 export function auditBlueprintIntegrity(
   record: SpatialBlueprintRecord,
   observations: readonly SpatialBlueprintObservedCell[],
@@ -2882,9 +2928,6 @@ export function auditBlueprintIntegrity(
   });
   const baseline = savedKeys.size > 0 || confirmed.length > 0 ? confirmed : solids;
   const baselineSolidCount = baseline.length;
-  if (baselineSolidCount === 0) {
-    return { degraded: false, baselineSolidCount: 0, breachedSolidCount: 0, integrityRatio: 1, breachedCells: [], missingByMaterial: {} };
-  }
   const observed = new Map(observations.filter((obs) => obs.status === "observed")
     .map((obs) => [cellKey(obs.x, obs.y, obs.z), obs]));
   const breachedCells = baseline.filter((target) => {
@@ -2895,24 +2938,58 @@ export function auditBlueprintIntegrity(
       canTransformInPlace(options.inPlaceTransformations, obs.actual, target.expect));
   });
   const breachedSolidCount = breachedCells.length;
-  const integrityRatio = (baselineSolidCount - breachedSolidCount) / baselineSolidCount;
-  const degraded = baselineSolidCount > 0 && breachedSolidCount >= minBreachesForDegradation(baselineSolidCount);
+  const integrityRatio = baselineSolidCount === 0 ? 1 : (baselineSolidCount - breachedSolidCount) / baselineSolidCount;
+  const solidDegraded = breachedSolidCount >= minBreachesForDegradation(baselineSolidCount);
   const missingCounts = new Map<string, number>();
   for (const { expect } of breachedCells) {
     const canonicalExpect = options.equivalentPlaceWithByTarget?.get(expect) ?? expect;
     missingCounts.set(canonicalExpect, (missingCounts.get(canonicalExpect) ?? 0) + 1);
   }
   const missingByMaterial = Object.fromEntries(missingCounts);
-  const result = { degraded, baselineSolidCount, breachedSolidCount, integrityRatio, breachedCells, missingByMaterial };
+  const observedSolidKeys = new Set([...observed].filter(([, obs]) => !obs.empty && obs.actual !== "empty" &&
+    !(obs.actual !== null && options.nonSupportingLabels?.has(obs.actual))).map(([key]) => key));
+  const { verticalHeadroomKeys, stepHeadroomKeys } = classifyVerticalHeadroomEmptyKeys(record.cells, options.nonSupportingLabels);
+  const prior = record.progress?.observedCellStatuses;
+  const obstructionCounts = new Map<string, number>();
+  let obstructedVerticalHeadroomCount = 0;
+  let obstructedStepHeadroomCount = 0;
+  const obstructedEmptyCells = record.cells.flatMap((target) => {
+    if (target.expect !== "empty") return [];
+    const key = cellKey(target.x, target.y, target.z);
+    const obs = observed.get(key);
+    if (!obs || !observedSolidKeys.has(key) || (obs.actual !== null && options.toleratedEmptyLabels?.has(obs.actual)) ||
+      isCellSealed(target, observedSolidKeys)) return [];
+    const headroom = verticalHeadroomKeys.has(key);
+    if (!headroom && record.progress?.completionBaseline !== undefined && prior?.[key] === "misplaced") return [];
+    if (headroom) obstructedVerticalHeadroomCount++;
+    if (stepHeadroomKeys.has(key)) obstructedStepHeadroomCount++;
+    const actual = obs.actual ?? "unknown";
+    obstructionCounts.set(actual, (obstructionCounts.get(actual) ?? 0) + 1);
+    return [{ ...target, actual }];
+  });
+  const obstructedEmptyCount = obstructedEmptyCells.length;
+  const clearanceDegraded = obstructedStepHeadroomCount > 0 ||
+    obstructedVerticalHeadroomCount >= (verticalHeadroomKeys.size <= 8 ? 1 : 2) ||
+    obstructedEmptyCount >= (record.emptyCount <= 6 ? 2 : Math.min(8, Math.max(3, Math.ceil(record.emptyCount * 0.15))));
+  const degraded = solidDegraded || clearanceDegraded;
+  const result = { degraded, baselineSolidCount, breachedSolidCount, integrityRatio, breachedCells, missingByMaterial,
+    ...(obstructedEmptyCount > 0 ? { obstructedEmptyCount, obstructedEmptyCells, obstructedByMaterial: Object.fromEntries(obstructionCounts) } : {}),
+  };
   if (!degraded) return result;
 
   const reconciliation = reconcileBlueprint(record, {}, [...observed.values()], record, options, true);
   const materials = [...missingCounts].map(([label, count]) => `${label} x${count}`).join(", ");
-  const statusReason = (
-    `Observed structural damage: ${breachedSolidCount}/${baselineSolidCount} intact solid cells breached ` +
-    `(${(integrityRatio * 100).toFixed(1)}% intact; missing ${materials})`
-  ).slice(0, 300);
-  const prior = record.progress?.observedCellStatuses;
+  const structural = `Observed structural damage: ${breachedSolidCount}/${baselineSolidCount} intact solid cells breached`;
+  const obstructionMaterials = [...obstructionCounts].map(([label, count]) => `${label} x${count}`).join(", ");
+  const clearance = `${obstructedEmptyCount} required empty cell(s) blocked (${obstructionMaterials})`;
+  let reason = solidDegraded ? `${structural} (${(integrityRatio * 100).toFixed(1)}% intact; missing ${materials})`
+    : `Observed clearance obstruction: ${clearance}`;
+  if (solidDegraded && clearanceDegraded) {
+    reason = `${structural} (missing ${materials}); ${clearance}`;
+    // Keep both counts visible when long material lists exceed the status reason budget.
+    if (reason.length > 300) reason = `${structural} (missing ${materials.slice(0, 150)}); ${clearance}`;
+  }
+  const statusReason = reason.slice(0, 300);
   const completionBaseline = record.progress?.completionBaseline ?? {
     completedAt: record.updatedAt,
     intactSolidKeys: baseline.map(({ x, y, z }) => cellKey(x, y, z)).sort(),
@@ -2945,6 +3022,8 @@ export interface BlueprintCultivationSummary {
   readonly unverifiedStageCount: number;
   readonly minorMissingCount: number;
   readonly minorMissingCells: readonly (SpatialCellCoord & { readonly expect: string })[];
+  readonly minorObstructedCount?: number;
+  readonly minorObstructedCells?: readonly (SpatialCellCoord & { readonly actual: string })[];
 }
 
 /** Summarizes directly observed substrate, crop stages, and breaches below the reopening threshold. */
@@ -3003,6 +3082,10 @@ export function summarizeBlueprintCultivation(
     substrateTotal, observedSubstrateCount, bareCount, bareCoords, matureCount,
     plantableItems: bareCount > 0 && cultivationRules !== undefined ? cultivationRules.plantableItems : Object.freeze([]),
     matureByCrop: Object.fromEntries(matureByCrop), growingCount, unverifiedStageCount, minorMissingCount, minorMissingCells,
+    ...(!audit.degraded && audit.obstructedEmptyCells?.length ? {
+      minorObstructedCount: audit.obstructedEmptyCells.length,
+      minorObstructedCells: audit.obstructedEmptyCells.slice(0, 4).map(({ x, y, z, actual }) => ({ x, y, z, actual })),
+    } : {}),
   };
 }
 
@@ -3047,6 +3130,7 @@ export interface FacilityApronRoughnessSummary {
   readonly pillarSampleCoords: readonly FacilityApronMaterialCell[];
   readonly floatingSampleCoords: readonly FacilityApronMaterialCell[];
   readonly priorityPatch?: FacilityApronPitPatch;
+  readonly patches?: readonly FacilityApronPitPatch[];
 }
 
 /** Summarizes observed surface geometry around a completed facility. */
@@ -3250,12 +3334,15 @@ function summarizeApronTerrain(
   pillars.sort(nearestTallest);
   floatingRemnants.sort(nearestTallest);
 
-  let priorityPatch: FacilityApronPitPatch | undefined;
-  const seed = pits[0];
-  if (seed !== undefined) {
+  const patches: FacilityApronPitPatch[] = [];
+  const overlapsPatch = (x0: number, x1: number, z0: number, z1: number) => patches.some(({ bounds }) =>
+    x1 >= bounds.min.x && x0 <= bounds.max.x && z1 >= bounds.min.z && z0 <= bounds.max.z);
+  const pitByCol = new Map(pits.map((pit) => [columnKey(pit.x, pit.z), pit]));
+  for (const [seedKey, seed] of pitByCol) {
+    if (patches.length === 4) break;
+    pitByCol.delete(seedKey);
+    if (overlapsPatch(seed.x, seed.x, seed.z, seed.z)) continue;
     const patchPits = [seed];
-    const pitByCol = new Map(pits.map((pit) => [columnKey(pit.x, pit.z), pit]));
-    pitByCol.delete(columnKey(seed.x, seed.z));
     let minPitX = seed.x;
     let maxPitX = seed.x;
     let minPitZ = seed.z;
@@ -3267,7 +3354,8 @@ function summarizeApronTerrain(
       const nextMaxZ = Math.max(maxPitZ, pit.z);
       // A component can wrap around a corner. Its rectangular patch stays on one side of the facility.
       if (nextMaxX - nextMinX + 1 > 8 || nextMaxZ - nextMinZ + 1 > 8 ||
-        (nextMaxX >= min.x && nextMinX <= max.x && nextMaxZ >= min.z && nextMinZ <= max.z)
+        (nextMaxX >= min.x && nextMinX <= max.x && nextMaxZ >= min.z && nextMinZ <= max.z) ||
+        overlapsPatch(nextMinX, nextMaxX, nextMinZ, nextMaxZ)
       ) return;
       patchPits.push(pit);
       pitByCol.delete(key);
@@ -3293,23 +3381,20 @@ function summarizeApronTerrain(
       .map(({ y }) => y)).sort((a, b) => a - b);
     const rimY = rimYs[Math.floor((rimYs.length - 1) / 2)] ?? min.y;
     const minPitY = Math.max(bandMinY, Math.min(...patchPits.map(({ y }) => y)));
-    priorityPatch = {
+    const padMinX = minPitX > max.x ? minPitX : Math.max(minPitX - 1, min.x - apronWidth);
+    const padMaxX = maxPitX < min.x ? maxPitX : Math.min(maxPitX + 1, max.x + apronWidth);
+    const padMinZ = minPitZ > max.z ? minPitZ : Math.max(minPitZ - 1, min.z - apronWidth);
+    const padMaxZ = maxPitZ < min.z ? maxPitZ : Math.min(maxPitZ + 1, max.z + apronWidth);
+    const pad = !overlapsPatch(padMinX, padMaxX, padMinZ, padMaxZ);
+    patches.push({
       bounds: {
-        min: {
-          x: minPitX > max.x ? minPitX : Math.max(minPitX - 1, min.x - apronWidth),
-          y: minPitY,
-          z: minPitZ > max.z ? minPitZ : Math.max(minPitZ - 1, min.z - apronWidth),
-        },
-        max: {
-          x: maxPitX < min.x ? maxPitX : Math.min(maxPitX + 1, max.x + apronWidth),
-          y: Math.max(rimY + 1, minPitY + 1),
-          z: maxPitZ < min.z ? maxPitZ : Math.min(maxPitZ + 1, max.z + apronWidth),
-        },
+        min: { x: pad ? padMinX : minPitX, y: minPitY, z: pad ? padMinZ : minPitZ },
+        max: { x: pad ? padMaxX : maxPitX, y: Math.max(rimY + 1, minPitY + 1), z: pad ? padMaxZ : maxPitZ },
       },
       pitColumns: patchPits.length,
       rimY,
       fillCellsEstimate: patchPits.reduce((sum, { y }) => sum + Math.max(1, rimY - Math.max(y, bandMinY)), 0),
-    };
+    });
   }
   return {
     eligible: true,
@@ -3321,7 +3406,7 @@ function summarizeApronTerrain(
     pitSampleCoords: pits.slice(0, 6).map(({ x, y, z }) => ({ x, y: Math.max(y, bandMinY), z })),
     pillarSampleCoords: pillars.slice(0, 6).map(({ x, y, z }) => materialCell(x, y, z)),
     floatingSampleCoords: floatingRemnants.slice(0, 6),
-    ...(priorityPatch === undefined ? {} : { priorityPatch }),
+    ...(patches.length === 0 ? {} : { priorityPatch: patches[0], patches }),
   };
 }
 
@@ -3374,7 +3459,7 @@ export function createBlueprintTools(
     const { observedMap, observedSolidKeys } = reconciliation.geometry;
     const { canComplete } = evaluateCompletionReadiness(
       { ...record, progress: damage }, damage.observedCellStatuses ?? {}, damage.observedInPlaceTransforms ?? {},
-      observedMap, observedSolidKeys
+      observedMap, observedSolidKeys, nonSupportingLabels
     );
     return { progress: damage, canComplete };
   };
@@ -3681,13 +3766,22 @@ export function createBlueprintTools(
           // Scope observation reads to the active phase bounds when possible so
           // huge 16x16x16 blueprints reconcile fast without scanning the whole structure.
           const phases = record.route?.phases ?? [];
+          const cellByKey = new Map(record.cells.map((cell) => [cellKey(cell.x, cell.y, cell.z), cell]));
+          const { verticalHeadroomKeys } = classifyVerticalHeadroomEmptyKeys(record.cells, nonSupportingLabels);
+          const isClearanceBreach = (progress: SpatialBlueprintProgress, key: string) => {
+            if (progress.status !== "in_progress" || progress.completionBaseline === undefined ||
+              cellByKey.get(key)?.expect !== "empty" || progress.observedCellStatuses?.[key] !== "misplaced") return false;
+            const reason = record.status === "completed" ? progress.statusReason : record.statusReason;
+            return verticalHeadroomKeys.has(key) || reason?.startsWith("Observed clearance obstruction:") === true ||
+              reason?.includes("required empty cell(s) blocked") === true;
+          };
           const phaseWithBreach = (progress: SpatialBlueprintProgress | undefined) => {
             if (progress?.status !== "in_progress" || progress.completionBaseline === undefined) return undefined;
             const intactKeys = new Set(progress.completionBaseline.intactSolidKeys);
             return phases.find((phase) => phase.cells.some(({ x, y, z }) => {
               const key = cellKey(x, y, z);
-              return (sliceY === undefined || y === sliceY) && intactKeys.has(key) &&
-                isBaselineBreach(progress, key);
+              return (sliceY === undefined || y === sliceY) &&
+                ((intactKeys.has(key) && isBaselineBreach(progress, key)) || isClearanceBreach(progress, key));
             }));
           };
           let activePhase =
@@ -3705,9 +3799,6 @@ export function createBlueprintTools(
             };
           }
 
-          const cellByKey = new Map(
-            record.cells.map((c) => [cellKey(c.x, c.y, c.z), c])
-          );
           const cellsForPhase = (phase: SpatialConstructionPhase | undefined) => {
             const cells = phase === undefined ? record.cells
               : phase.cells
@@ -3769,9 +3860,11 @@ export function createBlueprintTools(
             const isBaselineCell = ({ x, y, z }: SpatialCellCoord) => baselineKeys.has(cellKey(x, y, z));
             const missingBreaches = missing.filter(isBaselineCell);
             const transformBreaches = misplaced.filter((item) => item.inPlaceTransform === true && isBaselineCell(item));
+            const isEmptyObstruction = ({ x, y, z }: SpatialCellCoord) => isClearanceBreach(progress, cellKey(x, y, z));
+            const emptyObstructionBreaches = misplaced.filter(isEmptyObstruction);
             const repairScope = progress.status === "in_progress" && cells.some(({ x, y, z }) => {
               const key = cellKey(x, y, z);
-              return baselineKeys.has(key) && isBaselineBreach(progress, key);
+              return (baselineKeys.has(key) && isBaselineBreach(progress, key)) || isClearanceBreach(progress, key);
             });
             const overlapsHorizontally = ({ x, z }: SpatialCellCoord) =>
               actorPosition !== undefined &&
@@ -3821,7 +3914,7 @@ export function createBlueprintTools(
               };
             };
 
-            const cleanup = (repairScope ? transformBreaches : [...misplaced]).sort((left, right) =>
+            const cleanup = (repairScope ? [...emptyObstructionBreaches, ...transformBreaches] : [...misplaced]).sort((left, right) =>
               Number(isStandingSupport(left)) - Number(isStandingSupport(right)) ||
               right.y - left.y || (left.distance ?? 0) - (right.distance ?? 0) ||
               left.x - right.x || left.z - right.z
@@ -3941,7 +4034,7 @@ export function createBlueprintTools(
               if (batch.length === beforeWave) break;
             }
             const needsVantageItems = [...deferredCleanup, ...geometry.needsVantage, ...deferredPlacements]
-              .filter((item) => (!repairScope || isBaselineCell(item)) &&
+              .filter((item) => (!repairScope || isBaselineCell(item) || isEmptyObstruction(item)) &&
                 !plannedPlacementKeys.has(cellKey(item.x, item.y, item.z)));
             const needsSupportCount =
               reconciled.constructionAnalysis.counts.waitingOnBlueprint +
@@ -3951,7 +4044,7 @@ export function createBlueprintTools(
             const reachableNowCount = batch.length;
             const candidateVantages = reachableNowCount === 0 && !reconciled.complete
               ? findCandidateVantages(repairScope
-                ? { ...geometry, missing: missingBreaches, misplaced: transformBreaches,
+                ? { ...geometry, missing: missingBreaches, misplaced: [...emptyObstructionBreaches, ...transformBreaches],
                     unobserved: geometry.unobserved.filter(isBaselineCell) }
                 : geometry, cellByKey)
               : [];
@@ -3980,7 +4073,7 @@ export function createBlueprintTools(
             return {
               reconciliation, progress, canComplete, batch, candidateVantages, needsVantageItems, needsSupportCount,
               actorOverlapSkipped, reachableNowCount, sealedClearCount, sealedMissingCount: sealedMissing.length, repairScope,
-              observedBreachCount: missingBreaches.length + transformBreaches.length,
+              observedBreachCount: missingBreaches.length + transformBreaches.length + emptyObstructionBreaches.length,
               occludedClearCount: deferredCleanup.length - sealedClearCount,
             };
           };
@@ -4001,7 +4094,7 @@ export function createBlueprintTools(
           const repairPhase = requestedPhaseId === undefined ? phaseWithBreach(served.progress) : undefined;
           if (repairPhase !== undefined && repairPhase !== activePhase) {
             activePhase = repairPhase;
-            served = await evaluatePhase(cellsForPhase(repairPhase), { ...record, progress: served.progress });
+            served = await evaluatePhase(cellsForPhase(repairPhase), withBlueprintProgress(record, served.progress));
           }
           let progress = served.progress;
           let deferredUnobservedPhases: string[] = [];

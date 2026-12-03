@@ -129,6 +129,8 @@ it("reports bounded dwell with local friction evidence from the trailing executi
       assert.match(result?.signal.summary ?? "", /5 samples.*horizontal span ≤0m.*y=68\.\.68.*1 hard failure.*4 read-only probes.*entry Portal rim @\(100,70,-268\), Δy=\+2.*siteBounds=\(94,66,-269\)\.\.\(101,73,-267\)/);
       assert.match(result?.signal.summary ?? "", /Optional if local terrain\/access is the bottleneck:.*blueprint__design.*setDetour.*context__agenda/);
       assert.match(result?.localAccessFrictionFact ?? "", /Local access friction fact:.*Δy=\+2.*siteBounds=/);
+      assert.match(result!.signal.summary, /Single-column vertical stacking lifts one stance in place.*stepped 1-cell treads with clear overhead headroom\.$/);
+      assert.doesNotMatch(tracker.evaluate(now)?.signal.summary ?? "", /Single-column vertical stacking/, "level ground without an anchor");
       assert.ok(result!.localAccessFrictionFact.length <= 300);
       const farther: ExtractedWorkspaceAnchorLocation = { ...anchor, id: "farther", coord: [104, 60, -268] };
       assert.match(tracker.evaluate(now, [farther, anchor])?.signal.summary ?? "", /entry Portal rim/);
@@ -137,6 +139,7 @@ it("reports bounded dwell with local friction evidence from the trailing executi
       assert.equal(tracker.evaluate(now + 600_001), undefined);
     }
     if (label === "moving within the cluster") {
+      assert.match(tracker.evaluate(now)!.signal.summary, /Single-column vertical stacking/, "two observed elevations without an anchor");
       assert.match(result?.signal.summary ?? "", /horizontal span ≤8m.*siteBounds=\(91,64,-269\)\.\.\(101,73,-267\)/);
     }
     if (label === "fractional coordinates at the cluster boundary") {
@@ -2935,6 +2938,119 @@ describe("createSessionRuntime", () => {
     });
   });
 
+  it("reports facility maintenance and clearance degradation without dispatching work or changing the workspace", async (t) => {
+    for (const hasSubstrate of [false, true]) await withRuntime(async (input) => {
+      let now = 10_000;
+      let blocked = 1;
+      let missing = 0;
+      const cells = Array.from({ length: 10 }, (_, x) => ({
+        x, y: 0, z: 0, expect: hasSubstrate && x === 7 ? "seedbed" : x < 8 ? "panel" : "empty",
+      }));
+      const blueprintId = "passage";
+      const directory = join(input.stores.dataDir, "profiles", input.profileId, "cognitive", input.partition, "blueprints");
+      const blueprints = createDirectorySpatialBlueprintStore(directory);
+      await blueprints.save({ blueprintId, title: "Passage", revision: 1, status: "completed", spaceId: "room-a",
+        updatedAt: 1, cells, ...buildBlueprintMetadata(cells) });
+      let receive: ((batch: WorldObservationBatch) => void) | undefined;
+      const host: GameAdapterHost = Object.create(input.host);
+      host.readEnvironmentIdentity = async () => ({ ...(await input.host.readEnvironmentIdentity()), dimension: "room-a",
+        stateSnapshot: { selfSubject: { kind: "entity", id: "agent" }, fields: { position: "gridworld:position" } },
+      });
+      host.subscribeObservations = (listener) => { receive = listener; return () => { receive = undefined; }; };
+      host.observeSpatialRegion = async () => cells.map((c) => {
+        const actual = c.x < missing ? "empty" : c.x >= 8 && c.x < 8 + blocked ? "rubble" : c.expect;
+        return { ...c, status: "observed", actual, empty: actual === "empty" };
+      });
+      const workspaces = createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence(), clock: () => now });
+      const agenda = createAgendaStore({ clock: () => now });
+      const start = t.mock.method(input.stores.l4, "start");
+      let context = "";
+      const handle = await createSessionRuntime({ ...input, host, leaseManager: createLeaseManager(host), clock: () => now,
+        module: { ...input.module, blueprintDesign: { domainId: "test.geometry", representation: "voxel-3d",
+          designPrompt: "A seedbed supports crops.", cultivationRules: { substrateLabels: ["seedbed"], crops: [] } } },
+        profiles: { ...input.profiles, fast: { ...input.profiles.fast,
+          context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } } } },
+        lease: { ttlMs: 600_000 }, contextState: { enabled: true, workspace: { store: workspaces }, agenda: { store: agenda } },
+        model: { id: "observer", async generate(request) {
+          context = request.messages.filter(({ role }) => role === "user").map(({ content }) => content).join("\n");
+          return { finishReason: "stop", content: "Observed.", metadata: { providerId: "observer", model: request.model } };
+        } },
+      });
+      const ingested = new EventEmitter();
+      const dispatched: string[] = [];
+      const stop = handle.observer.subscribe((event) => {
+        if (event.kind === "observation_ingested") ingested.emit("position");
+        if (event.kind.startsWith("execution:") || event.kind.startsWith("tool:")) dispatched.push(event.kind);
+      });
+      try {
+        await workspaces.create({ sessionId: handle.sessionId, horizon: "stage", goalKind: "combat", goal: "Watch the entry",
+          checklist: ["Observe the approach"] });
+        const before = await workspaces.list(handle.sessionId);
+        const beforeAgenda = await agenda.list({ status: "all" });
+        const address = { worldId: WORLD.worldId, generation: WORLD.generation };
+        const world = { ...address, adapterId: "gridworld", gameId: "gridworld" };
+        const seen = once(ingested, "position", { signal: AbortSignal.timeout(2_000) });
+        receive!({ world, observations: [{
+          observationId: "entry-position", kind: "assertion", world, origin: "observed", observedAt: now, recordedAt: now,
+          source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: now }, evidenceRefs: [],
+          subject: { ...address, kind: "entity", entityId: "agent" }, property: { namespace: "gridworld", name: "position" },
+          value: { type: "json", schemaId: "position-v1", value: { x: 8, y: 1, z: 0 } },
+        }] });
+        await seen;
+        const readUntil = async (fact: string) => {
+          const deadline = AbortSignal.timeout(2_000);
+          do {
+            const result = await handle.runtime.run({ trigger: { type: "user_input", content: "Inspect the passage." } });
+            assert.equal(result.status, "completed", result.endReason);
+            if (context.includes(fact)) return;
+            await delay(10);
+          } while (!deadline.aborted);
+          assert.fail(`Missing fact: ${fact}\n${context}`);
+        };
+        for (const [count, detail] of [
+          [0, "minor blocked clearance cells 1 at rubble@(8,0,0)"],
+          [1, "minor missing solid cells 1 at panel@(0,0,0), minor blocked clearance cells 1 at rubble@(8,0,0)"],
+        ] as const) {
+          missing = count;
+          now += 15_001;
+          if (hasSubstrate) {
+            await readUntil(`unverified 0, ${detail}.`);
+            assert.match(context, /Observed completed blueprint plot state: passage "Passage": tilled 1\/1/);
+            assert.ok(context.includes(`Cultivated plot fact: passage: bare 0, ${detail}, tilled 1/1`), context);
+          } else {
+            await readUntil(`Observed completed blueprint maintenance state: passage "Passage": ${detail}. ` +
+              "Factual facility state only; restoring minor missing or blocked cells, setDetour, or context__agenda is optional.");
+            assert.ok(context.includes(`Facility maintenance fact: passage: ${detail}.`), context);
+            assert.doesNotMatch(context, /tilled 0\/0|bare 0|mature 0|growing 0|unverified 0|Cultivated plot fact:/);
+          }
+          assert.equal((await createDirectorySpatialBlueprintStore(directory).get(blueprintId))?.status, "completed");
+        }
+        missing = hasSubstrate ? 4 : 0;
+        blocked = 2;
+        now += 15_001;
+        if (hasSubstrate) {
+          await readUntil("Observed structural damage and clearance obstruction.");
+          assert.match(context, /4\/8 solid cells breached \(50\.0% intact\)\. Missing panel x4\. 2 required empty cell\(s\) blocked \(rubble x2\)\. Example affected cells: \(0,0,0\)/);
+        } else {
+          await readUntil("Observed clearance obstruction.");
+          assert.match(context, /2 required empty cell\(s\) blocked \(rubble x2\) at e\.g\. \(8,0,0\), \(9,0,0\)\./);
+        }
+        assert.match(context, /You can repair with next_batch or retire with abandon\./);
+        assert.doesNotMatch(context, /Observed structural damage\.|Observed completed blueprint maintenance state:/);
+        assert.partialDeepStrictEqual(await createDirectorySpatialBlueprintStore(directory).get(blueprintId), {
+          status: "in_progress", progress: { misplacedCells: 2 }, cells,
+        });
+        assert.deepEqual(await workspaces.list(handle.sessionId), before, "patrol preserves the goal, checklist, and detour");
+        assert.deepEqual(await agenda.list({ status: "all" }), beforeAgenda);
+        assert.deepEqual(dispatched, [], "observations never dispatch gameplay actions");
+        assert.equal(start.mock.callCount(), 0, "patrol and maintenance facts never start a skill");
+      } finally {
+        stop();
+        await handle.close();
+      }
+    });
+  });
+
   it("applies default (30/60s) and explicit wakeupRateLimit overrides", async () => {
     for (const [label, wakeupRateLimit, expectedRuns] of [
       ["default allows >4 wakeups per minute", undefined, 5],
@@ -3035,7 +3151,7 @@ describe("createSessionRuntime", () => {
           const facts = await input.host.readEnvironmentIdentity();
           return {
             ...facts, sourceEpoch: "event-epoch", spatialSourceEpoch: facts.sourceEpoch,
-            dimension: step === 3 ? "unknown" : step >= 2 ? "the_nether" : "overworld",
+            dimension: step === 3 ? "unknown" : step >= 2 ? "lower_realm" : "overworld",
           };
         };
         Object.defineProperty(host, "spatialFacts", {
@@ -3120,12 +3236,12 @@ describe("createSessionRuntime", () => {
             await handle.runtime.run({ trigger: { type: "user_input", content: "scan the current window" } });
           }
           assert.deepEqual(targets, [
-            ["overworld", "epoch-gridworld-1"], ["the_nether", "epoch-gridworld-1+reconnect"],
-            ["the_nether", "epoch-gridworld-1+reconnect"], ["the_nether", "epoch-gridworld-1+reconnect"],
+            ["overworld", "epoch-gridworld-1"], ["lower_realm", "epoch-gridworld-1+reconnect"],
+            ["lower_realm", "epoch-gridworld-1+reconnect"], ["lower_realm", "epoch-gridworld-1+reconnect"],
           ]);
           assert.deepEqual([...windows], [
-            "1 overworld epoch-gridworld-1", "2 the_nether epoch-gridworld-1+reconnect",
-            "3 the_nether epoch-gridworld-1+reconnect", "4 the_nether epoch-gridworld-1+reconnect",
+            "1 overworld epoch-gridworld-1", "2 lower_realm epoch-gridworld-1+reconnect",
+            "3 lower_realm epoch-gridworld-1+reconnect", "4 lower_realm epoch-gridworld-1+reconnect",
           ]);
         } finally {
           await handle.close();
@@ -3305,6 +3421,7 @@ describe("createSessionRuntime", () => {
         assert.match(blueprint, /existing portal\/frame\/support blocks in siteBounds.*reconcile as matched.*structure and subgrade.*future damage patrol/);
         assert.match(blueprint, /background without blocking ongoing actions.*notif\w*.*automatically.*completion/i);
         assert.match(blueprint, /observed site terrain.*game rules/i);
+        assert.match(blueprint, /stepped.*stairs.*ramps.*2-cell overhead clearance.*1-cell tread.*1x1.*columns obstruct paths until cleared/i);
         assert.match(blueprint, /1[–-]2 cell margin.*pit depth.*siteBounds.*foundations.*doorways/i);
         assert.match(blueprint, /multi-material 3D blueprint.*16,384 cells.*properties.*route\.phases/);
         assert.match(blueprint, /status.*list_jobs.*interrupted jobs/);
@@ -4131,7 +4248,7 @@ describe("createSessionRuntime", () => {
           { skillId: "move.step", status: "failed", reason: "blocked", at: 2_000 },
           { skillId: "block.mine", targetKey: "(1,50,1)", status: "completed", at: 3_000 },
           { skillId: "move.step", status: "failed", reason: "blocked", at: 4_000 },
-          { skillId: "block.pillar", status: "completed", at: 5_000 },
+          { skillId: "column.stack", status: "completed", at: 5_000 },
           { skillId: "move.step", status: "failed", reason: "blocked", at: 6_000 },
         ],
         expectSignal: true,
@@ -4141,10 +4258,10 @@ describe("createSessionRuntime", () => {
         label: "repeated identical target oscillation emits factual repetition signal",
         samples: [
           { skillId: "block.mine", targetKey: "(-1163,51,399)", status: "completed", at: 1_000 },
-          { skillId: "block.pillar", status: "completed", at: 2_000 },
+          { skillId: "column.stack", status: "completed", at: 2_000 },
           { skillId: "block.mine", targetKey: "(-1163,51,399)", status: "completed", at: 3_000 },
           { skillId: "move.step", status: "completed", at: 4_000 },
-          { skillId: "block.pillar", status: "completed", at: 5_000 },
+          { skillId: "column.stack", status: "completed", at: 5_000 },
           { skillId: "block.mine", targetKey: "(-1163,51,399)", status: "completed", at: 6_000 },
         ],
         expectSignal: true,
@@ -4823,8 +4940,8 @@ describe("createSessionRuntime", () => {
   it("normalizes unique epoch-suffixed observation IDs and surfaces factual session.last-run-handoff across Runs", async () => {
     assert.deepEqual(
       normalizeRunObservationIds([
-        { id: "minecraft:entities:1795611017719", summary: "sheep x2" },
-        { id: "minecraft:sounds:1795611015321", summary: "ambient" },
+        { id: "sensor:entities:1795611017719", summary: "sheep x2" },
+        { id: "sensor:sounds:1795611015321", summary: "ambient" },
         { id: "dup:sensor:1795611017001", summary: "a" },
         { id: "dup:sensor:1795611017002", summary: "b" },
         { id: "mixed:slot", summary: "bare" },
@@ -4832,8 +4949,8 @@ describe("createSessionRuntime", () => {
         { id: "adapter:sounds:100", summary: "short suffix kept" },
       ]),
       [
-        { id: "minecraft:entities", summary: "sheep x2" },
-        { id: "minecraft:sounds", summary: "ambient" },
+        { id: "sensor:entities", summary: "sheep x2" },
+        { id: "sensor:sounds", summary: "ambient" },
         { id: "dup:sensor:1795611017001", summary: "a" },
         { id: "dup:sensor:1795611017002", summary: "b" },
         { id: "mixed:slot", summary: "bare" },
