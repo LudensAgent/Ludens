@@ -5,12 +5,15 @@ import type {
   ContextCheckpoint,
   ExecutionRef,
   ExternalExecutionId,
+  MessageId,
   MindMessage,
   MindRun,
   MindSession,
   MindTurn,
   RunId,
   SessionId,
+  ToolCall,
+  ToolCallId,
   TranscriptAppendResult,
   TranscriptDerivedState,
   TranscriptEntry,
@@ -34,6 +37,8 @@ export interface SessionStore {
   insertRun(run: MindRun): Promise<void>;
   getRun(runId: RunId): Promise<MindRun | null>;
   listRuns(sessionId: SessionId): Promise<MindRun[]>;
+  /** Changes with committed turn or run records. Undefined means the store must be polled. */
+  runHistoryRevision?(sessionId: SessionId): Promise<string | undefined>;
   findActiveRun(sessionId: SessionId): Promise<MindRun | null>;
   updateRun(run: MindRun): Promise<void>;
 
@@ -59,6 +64,9 @@ export interface TranscriptStore {
 
   lastSequence(sessionId: SessionId): Promise<TranscriptSequence>;
 
+  /** Read-only indexes for this storage operation. Retrieved records and outputs are detached. */
+  lookup?(sessionId: SessionId): Promise<TranscriptLookup>;
+
   search(
     sessionId: SessionId,
     query: string,
@@ -66,6 +74,19 @@ export interface TranscriptStore {
   ): Promise<TranscriptSearchResult[]>;
 
   loadDerivedState(sessionId: SessionId): Promise<TranscriptDerivedState>;
+}
+
+export interface TranscriptLookup {
+  has(messageId: MessageId): boolean;
+  get(messageId: MessageId): TranscriptEntry | undefined;
+  toolCallOwner(toolCallId: ToolCallId): { runId?: RunId; turnId?: TurnId } | undefined;
+  /** Last assistant text and all assistant tool call names/IDs in transcript order. */
+  assistantOutput(runId: RunId): TranscriptAssistantOutput | undefined;
+}
+
+export interface TranscriptAssistantOutput {
+  content?: string;
+  toolCalls: Pick<ToolCall, "id" | "name">[];
 }
 
 export interface ActiveContextStore {

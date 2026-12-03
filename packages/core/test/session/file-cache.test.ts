@@ -92,6 +92,80 @@ test("session JSONL writes keep reads and subsequent writes warm across callback
   assert.deepEqual(fullReads, []);
 });
 
+test("latest reads only newer invalid checkpoints and candidates tied at the winning version", async (t) => {
+  const { storage, io, fullReads } = await createFixture(t);
+  await storage.transaction(sessionId, async ({ checkpoints }) => {
+    for (const [version, id, createdAt] of [
+      [1, "old", 100], [2, "a", 5], [2, "b", 5], [2, "z", 4],
+    ] as const) {
+      await checkpoints.insert({
+        id, sessionId, reason: "manual", createdAt,
+        snapshot: {
+          sessionId, version, checkpointId: id, transcriptAnchor: 0,
+          items: [], documentRefs: [], createdAt, updatedAt: createdAt,
+        },
+        removedMessageIds: [], preservedReferences: [], tokensBefore: 0, tokensAfter: 0,
+      });
+    }
+  });
+  const corrupt = io.checkpointFile(sessionId, 3, "broken");
+  await writeFile(corrupt, "{");
+  assert.equal((await storage.read(({ checkpoints }) => checkpoints.latest(sessionId)))?.id, "b");
+  assert.deepEqual(fullReads, [corrupt, ...["z", "b", "a"].map((id) => io.checkpointFile(sessionId, 2, id))]);
+});
+
+test("checkpoint discovery skips disappeared files and propagates read failures", async (t) => {
+  let errorCode = "ENOENT";
+  const { storage, io } = await createFixture(t, {
+    async readFile(path, encoding) {
+      if (path.endsWith("-stale.json")) throw Object.assign(new Error("cannot read checkpoint"), { code: errorCode });
+      return nodeFileOps.readFile(path, encoding);
+    },
+  });
+  await mkdir(io.checkpointsDir(sessionId));
+  await writeFile(io.checkpointFile(sessionId, 1, "stale"), "{}");
+  const latest = () => storage.read(({ checkpoints }) => checkpoints.latest(sessionId));
+  const list = () => storage.read(({ checkpoints }) => checkpoints.list(sessionId));
+  assert.equal(await latest(), null);
+  assert.deepEqual(await list(), []);
+  errorCode = "EACCES";
+  await expectSessionError(latest(), "storage_unavailable");
+  await expectSessionError(list(), "storage_unavailable");
+});
+
+test("warm record updates preserve sort ties without indexing unrelated records again", async (t) => {
+  const { storage } = await createFixture(t);
+  await storage.transaction(sessionId, async ({ sessions }) => {
+    // Canonically equivalent IDs compare equal in the public list ordering.
+    const first = "untouched_é";
+    const second = "untouched_e\u0301";
+    for (const id of [first, second]) {
+      await sessions.insertTurn({ ...turn, id });
+      await sessions.insertRun({ ...run, id });
+      await sessions.upsertExecution({ ...execution, externalExecutionId: id });
+    }
+    const set = Map.prototype.set;
+    let historicalWrites = 0;
+    const writes = t.mock.method(Map.prototype, "set", function (
+      this: Map<unknown, unknown>, key: unknown, value: unknown
+    ) {
+      if (key === first) historicalWrites++;
+      return set.call(this, key, value);
+    });
+    await sessions.updateTurn({ ...turn, id: second, status: "running" });
+    await sessions.updateRun({ ...run, id: second, status: "running" });
+    await sessions.upsertExecution({ ...execution, externalExecutionId: second, status: "completed" });
+    writes.mock.restore();
+    assert.equal(historicalWrites, 0, "rewrote the index for an unrelated record");
+    assert.deepEqual((await sessions.listTurns(sessionId)).map(({ id, status }) => [id, status]),
+      [[first, "queued"], [second, "running"]]);
+    assert.deepEqual((await sessions.listRuns(sessionId)).map(({ id, status }) => [id, status]),
+      [[first, "queued"], [second, "running"]]);
+    assert.deepEqual((await sessions.listExecutions(sessionId)).map(({ externalExecutionId, status }) => [externalExecutionId, status]),
+      [[first, "running"], [second, "completed"]]);
+  });
+});
+
 test("cached JSONL collections reload external replacements, corruption, and deletion", async (t) => {
   const { storage, io, fullReads } = await createFixture(t);
   const cases = [
@@ -144,6 +218,37 @@ test("cached JSONL collections reload external replacements, corruption, and del
   }
 });
 
+test("run history revisions track both JSONL files including external writes and deletion", async (t) => {
+  let ctimeMs = 1;
+  const { storage, io, fullReads } = await createFixture(t, {
+    async stat(path) {
+      const stat = await nodeFileOps.stat(path);
+      return { ...stat, mtimeMs: 1, ctimeMs };
+    },
+  });
+  const revision = () => storage.read(async ({ sessions }) => {
+    assert.ok(sessions.runHistoryRevision);
+    return sessions.runHistoryRevision(sessionId);
+  });
+  const empty = await revision();
+  assert.equal(typeof empty, "string");
+  await storage.transaction(sessionId, ({ sessions }) => sessions.insertTurn(turn));
+  const withTurn = await revision();
+  assert.notEqual(withTurn, empty);
+  const path = io.runsJsonl(sessionId);
+  await writeFile(path, JSON.stringify({ formatVersion: 1, record: run }) + "\n");
+  const withRun = await revision();
+  assert.notEqual(withRun, withTurn);
+  assert.equal(await revision(), withRun);
+  ctimeMs++;
+  await writeFile(path, JSON.stringify({ formatVersion: 1, record: { ...run, id: "run_2" } }) + "\n");
+  assert.notEqual(await revision(), withRun);
+  await rm(path);
+  await rm(io.turnsJsonl(sessionId));
+  assert.equal(await revision(), empty);
+  assert.deepEqual(fullReads, []);
+});
+
 test("stat ctime changes invalidate same-size replacements with unchanged mtime", async (t) => {
   let ctimeMs = 1;
   const { storage, io } = await createFixture(t, {
@@ -177,6 +282,58 @@ test("custom file operations without a stat fingerprint read from disk", async (
   assert.equal(await storage.read(read), 1);
   assert.equal(await storage.read(read), 1);
   assert.deepEqual(fullReads, [path, path]);
+  await storage.transaction(sessionId, ({ sessions }) => sessions.insertRun(run));
+  assert.equal(await storage.read(async ({ sessions }) => sessions.runHistoryRevision!(sessionId)), undefined);
+});
+
+test("transcript lookups preserve interleaved assistant output and isolate warm and cold results", async (t) => {
+  const { storage } = await createFixture(t);
+  const metadata = { runId: "r", turnId: "t" };
+  await storage.transaction(sessionId, async ({ transcript }) => {
+    await transcript.append(sessionId, [
+      assistantToolCall("first", "a", sessionId, { metadata, content: "early" }),
+      assistantToolCall("other", "a", sessionId, { metadata: { runId: "other", turnId: "other" } }),
+    ], 1);
+    assert.ok(transcript.lookup);
+    const initial = await transcript.lookup(sessionId);
+    assert.deepEqual(initial.assistantOutput("r"), { content: "early", toolCalls: [{ id: "a", name: "query_state" }] });
+    assert.equal(initial.toolCallOwner("c"), undefined);
+    await transcript.append(sessionId, [
+      userMessage("question", sessionId, { metadata, content: "unrelated" }),
+      userMessage("reply", sessionId, { role: "assistant", metadata, content: "intermediate reply" }),
+      assistantToolCall("second", "b", sessionId, { metadata, content: "" }),
+      assistantToolCall("last", "c", sessionId, { metadata }),
+    ], 2);
+  });
+  for (const mode of ["warm", "cold"]) {
+    if (mode === "cold") {
+      await storage.close();
+      await storage.init();
+    }
+    const index = await storage.read(async ({ transcript }) => {
+      assert.ok(transcript.lookup);
+      return transcript.lookup(sessionId);
+    });
+    assert.equal(index.get("absent"), undefined, mode);
+    assert.equal(index.assistantOutput("absent"), undefined, mode);
+    assert.deepEqual(index.assistantOutput("other"), { toolCalls: [{ id: "a", name: "query_state" }] }, mode);
+    assert.equal(index.toolCallOwner("absent"), undefined, mode);
+    const owner = index.toolCallOwner("a");
+    assert.deepEqual(owner, { runId: "r", turnId: "t" }, mode);
+    assert.deepEqual(index.toolCallOwner("c"), { runId: "r", turnId: "t" }, mode);
+    owner.runId = "changed";
+    const output = index.assistantOutput("r");
+    assert.deepEqual(output, {
+      content: "", toolCalls: [
+        { id: "a", name: "query_state" }, { id: "b", name: "query_state" }, { id: "c", name: "query_state" },
+      ],
+    }, mode);
+    output.toolCalls[0].name = "changed";
+    index.get("first")!.message.toolCalls![0].arguments.changed = true;
+    assert.deepEqual(index.get("first")?.message.toolCalls?.[0].arguments, {}, mode);
+    assert.equal(index.assistantOutput("r")?.toolCalls[0].name, "query_state", mode);
+    assert.equal(index.toolCallOwner("a")?.runId, "r", mode);
+  }
 });
 
 test("repair reloads a warm transcript before choosing the next sequence", async (t) => {

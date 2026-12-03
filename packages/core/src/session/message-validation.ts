@@ -49,9 +49,9 @@ function pairing(message: string): SessionError {
 function validateToolCalls(
   raw: unknown,
   label: string,
-  known: Set<ToolCallId>,
+  known: ReadonlySet<ToolCallId>,
   pending: Set<ToolCallId>,
-  added: ToolCallId[]
+  added: Set<ToolCallId>
 ): ToolCall[] {
   if (!Array.isArray(raw)) {
     throw invalid(`${label}.toolCalls must be an array`);
@@ -64,12 +64,11 @@ function validateToolCalls(
       `${label}.toolCalls[${index}]`,
       "invalid_message"
     );
-    if (known.has(call.id)) {
+    if (known.has(call.id) || added.has(call.id)) {
       throw pairing(`duplicate tool call id: ${call.id}`);
     }
-    known.add(call.id);
+    added.add(call.id);
     pending.add(call.id);
-    added.push(call.id);
     calls.push(call);
   }
   return calls;
@@ -189,12 +188,10 @@ export function validateMessageBatch(
     throw invalid("messages must be a non-empty array");
   }
 
-  const seen = new Set<MessageId>(state.seenMessageIds);
   const pending = new Set<ToolCallId>(state.pendingToolCalls);
-  const known = new Set<ToolCallId>(state.knownToolCallIds);
   const messages: MindMessage[] = [];
-  const messageIds: MessageId[] = [];
-  const addedToolCallIds: ToolCallId[] = [];
+  const addedMessageIds = new Set<MessageId>();
+  const addedToolCallIds = new Set<ToolCallId>();
   const resolvedToolCallIds: ToolCallId[] = [];
 
   for (const [index, candidate] of input.entries()) {
@@ -207,7 +204,7 @@ export function validateMessageBatch(
     if (!isNonEmptyString(id)) {
       throw invalid(`${label}.id must be a non-empty string`);
     }
-    if (seen.has(id)) {
+    if (state.seenMessageIds.has(id) || addedMessageIds.has(id)) {
       throw new SessionError(
         "duplicate_message",
         `${label} duplicates message id ${id}`
@@ -258,7 +255,7 @@ export function validateMessageBatch(
       toolCalls = validateToolCalls(
         candidate.toolCalls,
         messageLabel,
-        known,
+        state.knownToolCallIds,
         pending,
         addedToolCallIds
       );
@@ -320,8 +317,7 @@ export function validateMessageBatch(
       id
     );
 
-    seen.add(id);
-    messageIds.push(id);
+    addedMessageIds.add(id);
 
     const message: MindMessage = {
       id,
@@ -338,8 +334,8 @@ export function validateMessageBatch(
 
   return {
     messages,
-    messageIds,
-    addedToolCallIds,
+    messageIds: [...addedMessageIds],
+    addedToolCallIds: [...addedToolCallIds],
     resolvedToolCallIds,
   };
 }

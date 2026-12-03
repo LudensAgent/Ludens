@@ -11,11 +11,13 @@ import type { SessionIo } from "@ludens/core/session/session-io.ts";
 import { parseStoredMessage } from "@ludens/core/session/stored-message.ts";
 import type { TranscriptStore } from "@ludens/core/session/storage.ts";
 import { clone } from "@ludens/core/session/store-utils.ts";
+import { createTranscriptRecords } from "@ludens/core/session/transcript-index.ts";
 import {
+  entriesInRange,
   normalizeSearchLimit,
   normalizeTranscriptRange,
   pendingAfter,
-  snippetFor,
+  searchTranscriptEntries,
 } from "@ludens/core/session/transcript-utils.ts";
 import type {
   MessageId,
@@ -84,7 +86,9 @@ export function createCachedFileTranscriptStore(
     path: io.transcriptJsonl,
     corruptCode: "transcript_corrupt",
     label: "transcript",
+    create: createTranscriptRecords,
     parse: (value, _sessionId, index) => parseTranscriptEntry(value, index),
+    add: (records, entry) => records.entries.push(entry),
   });
   return {
     async append(sessionId, messages, appendedAt): Promise<TranscriptAppendResult> {
@@ -94,7 +98,7 @@ export function createCachedFileTranscriptStore(
           "messages must be a non-empty array"
         );
       }
-      return transcript.append(sessionId, (entries) => {
+      return transcript.append(sessionId, ({ entries }) => {
         const firstSequence = entries.length + 1;
         const lastSequence = firstSequence + messages.length - 1;
         return {
@@ -114,14 +118,8 @@ export function createCachedFileTranscriptStore(
       range?: TranscriptRange
     ): Promise<TranscriptEntry[]> {
       const normalized = normalizeTranscriptRange(range);
-      const { entries } = await transcript.read(sessionId);
-      // Sequences are contiguous and start at one.
-      const start = Math.max(0, (normalized.fromSequence ?? 1) - 1);
-      const end = Math.min(
-        normalized.toSequence ?? entries.length,
-        normalized.limit === undefined ? entries.length : start + normalized.limit
-      );
-      return entries.slice(start, end).map(({ message, ...entry }) => ({
+      const { collection: { entries } } = await transcript.read(sessionId);
+      return entriesInRange(entries, normalized).map(({ message, ...entry }) => ({
         ...entry,
         message: {
           ...message,
@@ -132,10 +130,12 @@ export function createCachedFileTranscriptStore(
     },
 
     async lastSequence(sessionId: SessionId): Promise<TranscriptSequence> {
-      const { entries } = await transcript.read(sessionId);
-      return entries.length === 0
-        ? 0
-        : entries[entries.length - 1].sequence;
+      return (await transcript.read(sessionId)).lineCount;
+    },
+
+    async lookup(sessionId) {
+      const { collection } = await transcript.read(sessionId);
+      return { ...collection.lookup };
     },
 
     async search(
@@ -148,33 +148,14 @@ export function createCachedFileTranscriptStore(
       if (normalizedQuery.length === 0) {
         return [];
       }
-      const { entries } = await transcript.read(sessionId);
-      return entries
-        .flatMap((entry) => {
-          const content = entry.message.content;
-          if (
-            typeof content !== "string" ||
-            !content.toLowerCase().includes(normalizedQuery.toLowerCase())
-          ) {
-            return [];
-          }
-          return [
-            {
-              sequence: entry.sequence,
-              messageId: entry.message.id,
-              role: entry.message.role,
-              snippet: snippetFor(content, normalizedQuery),
-              createdAt: entry.message.createdAt,
-            },
-          ];
-        })
-        .slice(0, normalizedLimit);
+      const { collection: { entries } } = await transcript.read(sessionId);
+      return searchTranscriptEntries(entries, normalizedQuery, normalizedLimit);
     },
 
     async loadDerivedState(
       sessionId: SessionId
     ): Promise<TranscriptDerivedState> {
-      const { entries, trailingPartial } = await transcript.read(sessionId);
+      const { collection: { entries }, trailingPartial } = await transcript.read(sessionId);
       if (entries.length === 0) {
         return {
           lastSequence: 0,

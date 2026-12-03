@@ -12,6 +12,7 @@ import type { SessionStateRecord, SessionStateStore } from "@ludens/composition/
 import type { DeploymentStores } from "@ludens/composition/stores";
 import type { EventHub } from "@ludens/control-plane/event-hub";
 import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
+import type { TranscriptAssistantOutput, TranscriptStore } from "@ludens/core/session";
 
 const TERMINAL_RUNS: ReadonlySet<string> = new Set([
   "completed",
@@ -59,13 +60,46 @@ interface RunFact {
   readonly failure?: { readonly code?: string; readonly message?: string };
 }
 
-interface TranscriptFact {
-  readonly message: {
-    readonly role: string;
-    readonly content?: string;
-    readonly metadata?: { readonly runId?: string };
-    readonly toolCalls?: readonly { readonly id: string; readonly name: string }[];
-  };
+async function readFinishedOutputs(
+  transcript: TranscriptStore,
+  sessionId: string,
+  runs: readonly RunFact[]
+) {
+  const outputs = new Map<string, TranscriptAssistantOutput>();
+  if (transcript.lookup) {
+    const lookup = await transcript.lookup(sessionId);
+    for (const run of runs) {
+      const output = lookup.assistantOutput(run.id);
+      if (output) outputs.set(run.id, output);
+    }
+    return outputs;
+  }
+
+  // Stores without a run index can have earlier, interleaved tool calls anywhere in the log.
+  for (const run of runs) outputs.set(run.id, { toolCalls: [] });
+  const pageSize = 128;
+  for (let end = await transcript.lastSequence(sessionId); end > 0; end -= pageSize) {
+    const page = await transcript.read(sessionId, {
+      fromSequence: Math.max(1, end - pageSize + 1),
+      toSequence: end,
+    });
+    for (let index = page.length - 1; index >= 0; index--) {
+      const { message } = page[index];
+      if (message.role !== "assistant" || message.metadata?.runId === undefined) continue;
+      const output = outputs.get(message.metadata.runId);
+      if (!output) continue;
+      if (output.content === undefined && typeof message.content === "string") {
+        output.content = message.content;
+      }
+      const calls = message.toolCalls ?? [];
+      for (let callIndex = calls.length - 1; callIndex >= 0; callIndex--) {
+        const { id, name } = calls[callIndex];
+        output.toolCalls.push({ id, name });
+      }
+    }
+  }
+  for (const output of outputs.values()) output.toolCalls.reverse();
+  return outputs;
 }
 
 function summarizeTrigger(trigger: unknown): unknown {
@@ -95,7 +129,7 @@ function summarizeTrigger(trigger: unknown): unknown {
 export function createRunEventProjector(
   options: RunEventProjectorOptions
 ): RunEventProjector {
-  const runStates = new Map<string, string>();
+  const histories = new Map<string, { revision?: string; statuses: Map<string, string> }>();
   const observedPhases = new Map<string, string>();
   const appStartedAt = options.clock();
   let polling = false;
@@ -104,7 +138,7 @@ export function createRunEventProjector(
   const publishFinished = (
     sessionKey: string,
     run: RunFact,
-    transcript: readonly TranscriptFact[]
+    output: TranscriptAssistantOutput | undefined
   ): void => {
     options.hub.publish(
       "run.finished",
@@ -130,30 +164,13 @@ export function createRunEventProjector(
       },
       { sessionKey }
     );
-    const entries = transcript.filter(
-      (entry) =>
-        entry.message.role === "assistant" &&
-        entry.message.metadata?.runId === run.id
-    );
-    const final = [...entries]
-      .reverse()
-      .find((entry) => typeof entry.message.content === "string");
-    const toolCalls = entries.flatMap(
-      (entry) =>
-        entry.message.toolCalls?.map((call) => ({
-          id: call.id,
-          name: call.name,
-        })) ?? []
-    );
-    if (final?.message.content !== undefined || toolCalls.length > 0) {
+    if (output && (output.content !== undefined || output.toolCalls.length > 0)) {
       options.hub.publish(
         "model.output",
         {
           runId: run.id,
-          ...(final?.message.content === undefined
-            ? {}
-            : { content: final.message.content }),
-          toolCalls,
+          ...(output.content === undefined ? {} : { content: output.content }),
+          toolCalls: output.toolCalls.map(({ id, name }) => ({ id, name })),
         },
         { sessionKey }
       );
@@ -179,7 +196,7 @@ export function createRunEventProjector(
 
   const poll = async (): Promise<void> => {
     const records = await options.states.list().catch(() => []);
-    const seenRuns = new Set<string>();
+    const seenSessions = new Set<string>();
     for (const record of records) {
       const previousPhase = observedPhases.get(record.sessionKey);
       if (previousPhase !== record.phase) {
@@ -197,24 +214,35 @@ export function createRunEventProjector(
       ) {
         continue;
       }
+      const sessionId = record.coreSessionId;
+      const previousHistory = histories.get(sessionId);
       const snapshot = await options.stores.sessionStorage
-        .read(async (session) => ({
-          runs: await session.sessions.listRuns(record.coreSessionId!),
-          turns: await session.sessions.listTurns(record.coreSessionId!),
-        }))
+        .read(async ({ sessions }) => {
+          // Sample before listing: a concurrent append will be visible on the next poll.
+          const revision = await sessions.runHistoryRevision?.(sessionId).catch(() => undefined);
+          if (revision !== undefined && revision === previousHistory?.revision) return undefined;
+          return {
+            revision,
+            runs: await sessions.listRuns(sessionId),
+            turns: await sessions.listTurns(sessionId),
+          };
+        })
         .catch(() => null);
       if (snapshot === null) {
         continue;
       }
+      seenSessions.add(sessionId);
+      if (snapshot === undefined) continue;
+      const statuses = new Map<string, string>();
+      histories.set(sessionId, { revision: snapshot.revision, statuses });
       const triggers = new Map(
         snapshot.turns.map((turn) => [turn.id, turn.trigger])
       );
       const finished: RunFact[] = [];
       for (const run of snapshot.runs) {
-        seenRuns.add(run.id);
-        const previous = runStates.get(run.id);
+        const previous = previousHistory?.statuses.get(run.id);
+        statuses.set(run.id, run.status);
         if (previous === undefined) {
-          runStates.set(run.id, run.status);
           if (run.createdAt < appStartedAt) {
             continue;
           }
@@ -245,30 +273,27 @@ export function createRunEventProjector(
             }
           }
           if (TERMINAL_RUNS.has(run.status)) {
-            finished.push(run as RunFact);
+            finished.push(run);
           }
           continue;
         }
-        if (previous !== run.status) {
-          runStates.set(run.id, run.status);
-          if (TERMINAL_RUNS.has(run.status)) {
-            finished.push(run as RunFact);
-          }
+        if (previous !== run.status && TERMINAL_RUNS.has(run.status)) {
+          finished.push(run);
         }
       }
       if (finished.length === 0) {
         continue;
       }
-      const transcript = await options.stores.sessionStorage
-        .read((session) => session.transcript.read(record.coreSessionId!))
-        .catch(() => []);
+      const outputs = await options.stores.sessionStorage
+        .read(({ transcript }) => readFinishedOutputs(transcript, sessionId, finished))
+        .catch(() => undefined);
       for (const run of finished) {
-        publishFinished(record.sessionKey, run, transcript);
+        publishFinished(record.sessionKey, run, outputs?.get(run.id));
       }
     }
-    for (const runId of runStates.keys()) {
-      if (!seenRuns.has(runId)) {
-        runStates.delete(runId);
+    for (const sessionId of histories.keys()) {
+      if (!seenSessions.has(sessionId)) {
+        histories.delete(sessionId);
       }
     }
   };
