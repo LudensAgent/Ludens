@@ -141,18 +141,38 @@ export interface WorkspaceRouteLedgerFacts {
 
 export interface WorkspaceResourceRateEntry {
   readonly resource: string;
-  readonly kind: "count" | "durability";
-  /** Consumed stack units or lost durability points within the observed online window. */
+  readonly kind: "count" | "durability" | "metric";
+  /** Optional display unit for metric-pool rates (for example "foodPts" or "MJ"). */
+  readonly unit?: string;
+  /** Consumed stack units, lost durability points, or consumed metric units within the observed online window. */
   readonly consumed: number;
   /** Online duration in milliseconds over which the loss was observed. */
   readonly onlineWindowMs: number;
-  /** Carried units or remaining durability at the latest reading, when known. */
+  /** Carried units, remaining durability, or carried metric total at the latest reading, when known. */
   readonly remainingCarried?: number;
   readonly maxDurability?: number;
   /** Verified stored units and last-observed stored units have separate provenance. */
   readonly storedVerified?: number;
   readonly storedRemembered?: number;
 }
+
+/**
+ * Game-agnostic per-unit scalar metric contributions for interchangeable
+ * consumable or fuel resources (for example nutrition/saturation, fuel energy,
+ * or potion recovery). Optional; adapters without such resources omit it.
+ */
+export interface ResourceMetricDefinition {
+  /** Short display unit label (for example "foodPts", "sat", "MJ"). Defaults to the metric key. */
+  readonly unit?: string;
+  /** Optional secondary metric displayed alongside this primary metric. */
+  readonly companionMetric?: string;
+  /** Per-item unit contribution for reliable (non-adverse) items, keyed by normalized asset id. */
+  readonly perUnit: Readonly<Record<string, number>>;
+  /** Optional adverse/risky items excluded from reliable pool totals (reported separately when carried). */
+  readonly excludedItems?: readonly string[];
+}
+
+export type ResourceMetricCatalog = Readonly<Record<string, ResourceMetricDefinition>>;
 
 export interface WorkspaceDurableDepletionEntry {
   readonly resource: string;
@@ -222,6 +242,8 @@ export interface WorkspaceRuntimeFacts {
   readonly storageAssetCounts?: ReadonlyMap<string, number>;
   /** Current-session observed or adapter-reported container quantities. */
   readonly verifiedStorageAssetCounts?: ReadonlyMap<string, number>;
+  /** Optional game-agnostic scalar metric definitions for interchangeable consumable/fuel pools. */
+  readonly resourceMetrics?: ResourceMetricCatalog;
   readonly currentPosition?: readonly [number, number, number];
   /** Fresh observed or adapter-reported space from the declared dimension slot. */
   readonly currentSpace?: string;
@@ -667,17 +689,17 @@ function resourceRateFact(
   if (view === "recent") observed.sort((a, b) => b.consumed / b.onlineWindowMs - a.consumed / a.onlineWindowMs);
   const entries = observed.slice(0, view === "recent" ? 3 : 4).map(entry => {
     const { resource, kind, consumed, onlineWindowMs, remainingCarried, maxDurability, storedVerified, storedRemembered } = entry;
-    const unit = kind === "durability" ? " dur" : "";
+    const unit = kind === "durability" ? " dur" : kind === "metric" && entry.unit ? ` ${entry.unit}` : "";
     const per10m = Math.round((consumed / (onlineWindowMs / 600_000)) * 10) / 10;
     const rate = `~${per10m}${unit}/10m`;
     if (view === "recent") return `${resource} ${rate} online`;
     const loss = `${resource} -${consumed}${unit}`;
     if (view === "exploration") {
       let runway = "";
-      if (remainingCarried === 0) runway = ", 0 left";
+      if (remainingCarried === 0) runway = `, 0${kind === "metric" ? unit : ""} left`;
       else if (remainingCarried !== undefined) {
         const runwaySeconds = (remainingCarried / consumed) * (onlineWindowMs / 1_000);
-        const capacity = kind === "durability" && maxDurability ? `/${maxDurability} dur` : "";
+        const capacity = kind === "durability" && maxDurability ? `/${maxDurability} dur` : kind === "metric" ? unit : "";
         runway = `, ${remainingCarried}${capacity} left (${approximateDuration(runwaySeconds)} at current drain)`;
       }
       return `${loss} (${rate}${runway})`;
@@ -686,10 +708,11 @@ function resourceRateFact(
     if (kind === "durability" && remainingCarried !== undefined) {
       const capacity = maxDurability === undefined ? "" : `/${maxDurability}`;
       stock = `, stock: ${remainingCarried}${capacity} dur carried`;
-    } else if (kind === "count" && (remainingCarried !== undefined || storedVerified !== undefined || storedRemembered !== undefined)) {
-      const verified = (storedVerified ?? 0) > 0 ? ` + ${storedVerified} stored` : "";
-      const remembered = (storedRemembered ?? 0) > 0 ? ` + ${storedRemembered} remembered` : "";
-      stock = `, stock: ${remainingCarried ?? "unknown"} carried${verified}${remembered}`;
+    } else if ((kind === "count" || kind === "metric") && (remainingCarried !== undefined || storedVerified !== undefined || storedRemembered !== undefined)) {
+      const metricUnit = kind === "metric" ? unit : "";
+      const verified = (storedVerified ?? 0) > 0 ? ` + ${storedVerified}${metricUnit} stored` : "";
+      const remembered = (storedRemembered ?? 0) > 0 ? ` + ${storedRemembered}${metricUnit} remembered` : "";
+      stock = `, stock: ${remainingCarried === undefined ? "unknown" : `${remainingCarried}${metricUnit}`} carried${verified}${remembered}`;
     }
     return `${loss} over ${approximateDuration(onlineWindowMs / 1_000)} online (${rate}${stock})`;
   });
@@ -1038,6 +1061,98 @@ export function parseAssetCounts(
   return counts.size > 0 ? counts : undefined;
 }
 
+function roundMetricValue(value: number): number {
+  const rounded = Math.round(value * 10) / 10;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+function localAssetKey(id: string): string {
+  const separator = id.lastIndexOf(":");
+  return separator >= 0 ? id.slice(separator + 1) : id;
+}
+
+export interface ResourceMetricContributor {
+  readonly label: string;
+  readonly count: number;
+  readonly perUnit: number;
+  readonly total: number;
+}
+
+export interface ResourceMetricTotalResult {
+  readonly total: number;
+  readonly contributors: readonly ResourceMetricContributor[];
+  readonly excludedCarried: ReadonlyArray<{ readonly label: string; readonly count: number }>;
+}
+
+/**
+ * Resolves a declared need resource against an optional adapter metric catalog.
+ * Exact or normalized metric-key match returns the metric definition; ordinary
+ * item names return `undefined`.
+ */
+export function resolveResourceMetric(
+  resource: string,
+  catalog?: ResourceMetricCatalog,
+): { readonly key: string; readonly definition: ResourceMetricDefinition } | undefined {
+  if (catalog === undefined) return undefined;
+  const trimmed = resource.trim();
+  if (!trimmed) return undefined;
+  if (Object.hasOwn(catalog, trimmed)) return { key: trimmed, definition: catalog[trimmed]! };
+  const normalized = normalizeAssetKey(trimmed);
+  for (const [key, definition] of Object.entries(catalog)) {
+    if (normalizeAssetKey(key) === normalized) return { key, definition };
+  }
+  return undefined;
+}
+
+/**
+ * Aggregates reliable metric units across an inventory or storage count map
+ * using a game-agnostic `ResourceMetricDefinition`. Adverse/excluded items are
+ * never added to the reliable total and are returned separately.
+ */
+export function computeResourceMetricTotal(
+  counts: ReadonlyMap<string, number>,
+  definition: ResourceMetricDefinition,
+): ResourceMetricTotalResult {
+  const excluded = new Set(
+    (definition.excludedItems ?? []).map(item => normalizeAssetKey(localAssetKey(item))),
+  );
+  const perUnitByKey = new Map<string, number>();
+  for (const [key, value] of Object.entries(definition.perUnit)) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) continue;
+    perUnitByKey.set(normalizeAssetKey(key), value);
+  }
+  let rawTotal = 0;
+  const contributorsByLabel = new Map<string, { count: number; perUnit: number; total: number }>();
+  const excludedByLabel = new Map<string, number>();
+  for (const [rawKey, rawQty] of counts) {
+    if (!Number.isFinite(rawQty) || rawQty <= 0) continue;
+    const normalizedFull = normalizeAssetKey(rawKey);
+    const normalizedLocal = normalizeAssetKey(localAssetKey(rawKey));
+    const displayLabel = localAssetKey(rawKey.trim()) || rawKey.trim();
+    if (excluded.has(normalizedFull) || excluded.has(normalizedLocal)) {
+      excludedByLabel.set(displayLabel, (excludedByLabel.get(displayLabel) ?? 0) + Math.round(rawQty));
+      continue;
+    }
+    const perUnit = perUnitByKey.get(normalizedFull) ?? perUnitByKey.get(normalizedLocal);
+    if (perUnit === undefined) continue;
+    const added = rawQty * perUnit;
+    rawTotal += added;
+    const prev = contributorsByLabel.get(displayLabel);
+    contributorsByLabel.set(displayLabel, {
+      count: (prev?.count ?? 0) + Math.round(rawQty),
+      perUnit,
+      total: (prev?.total ?? 0) + added,
+    });
+  }
+  const contributors = [...contributorsByLabel.entries()]
+    .map(([label, entry]) => ({ label, count: entry.count, perUnit: entry.perUnit, total: roundMetricValue(entry.total) }))
+    .sort((a, b) => b.total - a.total || a.label.localeCompare(b.label));
+  const excludedCarried = [...excludedByLabel.entries()]
+    .map(([label, count]) => ({ label, count }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  return { total: roundMetricValue(rawTotal), contributors, excludedCarried };
+}
+
 function lookupAssetCount(
   counts: ReadonlyMap<string, number>,
   resource: string
@@ -1054,6 +1169,16 @@ function lookupAssetCount(
     return aliases.includes(normalizeAssetKey(candidate));
   });
   return matches.length > 1 ? undefined : matches[0]?.[1] ?? 0;
+}
+
+function lookupNeedHolding(
+  counts: ReadonlyMap<string, number>,
+  resource: string,
+  catalog?: ResourceMetricCatalog,
+): number | undefined {
+  const metric = resolveResourceMetric(resource, catalog);
+  if (metric !== undefined) return computeResourceMetricTotal(counts, metric.definition).total;
+  return lookupAssetCount(counts, resource);
 }
 
 function confirmedPlacedCount(facts: WorkspaceRuntimeFacts | undefined, resource: string): number {
@@ -1082,26 +1207,31 @@ function formatNeedHoldings(
   facts: WorkspaceRuntimeFacts | undefined,
   stagePlacement?: number
 ) {
+  const catalog = facts?.resourceMetrics;
+  const metric = resolveResourceMetric(resource, catalog);
+  const unit = metric?.definition.unit ? ` ${metric.definition.unit}` : "";
   const carried = facts?.assetCounts ?? facts?.reportedAssetCounts;
   const partial = carried === undefined ? facts?.partialAssetCounts : undefined;
   const verified = facts?.verifiedStorageAssetCounts;
   const remembered = facts?.storageAssetCounts;
   const suffix = note === undefined ? "" : ` (${stagePlacement === undefined ? truncateOverviewText(note, 48) : note})`;
-  if (!carried && !partial && !verified && !remembered && !stagePlacement) return `${resource} x${quantity}${suffix}`;
+  if (!carried && !partial && !verified && !remembered && !stagePlacement) {
+    return metric ? `${resource} ${quantity}${unit}${suffix}` : `${resource} x${quantity}${suffix}`;
+  }
 
-  const partialHave = partial && lookupAssetCount(partial, resource);
+  const partialHave = partial && lookupNeedHolding(partial, resource, catalog);
   const hasPartialHave = partialHave !== undefined && partialHave > 0;
-  const have = carried ? lookupAssetCount(carried, resource) : hasPartialHave ? partialHave : undefined;
-  const stored = verified ? lookupAssetCount(verified, resource) : 0;
-  const recalled = remembered ? lookupAssetCount(remembered, resource) : 0;
-  const holdings = [hasPartialHave ? `>=${partialHave} carried (partial)` : `${have ?? "unknown"} carried`];
+  const have = carried ? lookupNeedHolding(carried, resource, catalog) : hasPartialHave ? partialHave : undefined;
+  const stored = verified ? lookupNeedHolding(verified, resource, catalog) : 0;
+  const recalled = remembered ? lookupNeedHolding(remembered, resource, catalog) : 0;
+  const holdings = [hasPartialHave ? `>=${partialHave}${unit} carried (partial)` : `${have === undefined ? "unknown" : `${have}${unit}`} carried`];
   const placed = stagePlacement ?? 0;
-  if (placed > 0) holdings.push(`${placed} placed`);
-  if (stored !== 0 || (!carried && !hasPartialHave && verified)) holdings.push(`${stored ?? "unknown"} stored`);
-  if (recalled !== 0 || (!carried && !hasPartialHave && remembered && !placed)) holdings.push(`${recalled ?? "unknown"} remembered (unverified)`);
+  if (placed > 0) holdings.push(`${placed}${unit} placed`);
+  if (stored !== 0 || (!carried && !hasPartialHave && verified)) holdings.push(`${stored === undefined ? "unknown" : `${stored}${unit}`} stored`);
+  if (recalled !== 0 || (!carried && !hasPartialHave && remembered && !placed)) holdings.push(`${recalled === undefined ? "unknown" : `${recalled}${unit}`} remembered (unverified)`);
   const available = (have ?? 0) + placed;
   const verifiedTotal = available + (stored ?? 0);
-  const remaining = quantity - verifiedTotal - (recalled ?? 0);
+  const remaining = roundMetricValue(quantity - verifiedTotal - (recalled ?? 0));
   let status: string;
   if (have !== undefined && have >= quantity) {
     status = stagePlacement !== undefined && (placed > 0 || (stored ?? 0) > 0 || (recalled ?? 0) > 0) ? "met carried" : "met";
@@ -1109,22 +1239,25 @@ function formatNeedHoldings(
   else if (verifiedTotal >= quantity) status = "covered with storage";
   else if (remaining <= 0) status = "covered with remembered";
   else if (hasPartialHave || have === undefined || stored === undefined || recalled === undefined) status = "unknown";
-  else status = `short ${remaining}`;
-  return `${resource} ${holdings.join(" + ")} / ${quantity} [${status}]${suffix}`;
+  else status = `short ${remaining}${unit}`;
+  return `${resource} ${holdings.join(" + ")} / ${quantity}${unit} [${status}]${suffix}`;
 }
 
 /** Compares declared targets with carried and confirmed placed quantities, retaining their provenance. */
 export function workspaceCarriedNeeds(workspace: WorkingContext, facts?: WorkspaceRuntimeFacts) {
   const counts = facts?.assetCounts ?? facts?.reportedAssetCounts;
   if (counts === undefined || !workspace.needs?.length) return undefined;
+  const catalog = facts?.resourceMetrics;
   const reported = facts?.assetCounts === undefined;
   const shortfalls = workspace.needs.flatMap(({ resource, quantity }) => {
-    const have = lookupAssetCount(counts, resource);
+    const metric = resolveResourceMetric(resource, catalog);
+    const unit = metric?.definition.unit ? ` ${metric.definition.unit}` : "";
+    const have = lookupNeedHolding(counts, resource, catalog);
     if (have === undefined) return [];
-    const placed = confirmedPlacedCount(facts, resource);
-    const short = quantity - have - placed;
+    const placed = metric ? 0 : confirmedPlacedCount(facts, resource);
+    const short = roundMetricValue(quantity - have - placed);
     return short > 0
-      ? [`${resource} short ${short}${placed > 0 ? ` (after ${placed} placed)` : ""}`]
+      ? [`${resource} short ${short}${unit}${placed > 0 ? ` (after ${placed} placed)` : ""}`]
       : [];
   });
   const shortfallNote = shortfalls.length > 0
@@ -1592,25 +1725,29 @@ function workingContextLines(
         return formatNeedHoldings(need, runtimeFacts, need.placed);
       }
       const { resource, quantity, note } = need;
+      const catalog = runtimeFacts?.resourceMetrics;
+      const metric = resolveResourceMetric(resource, catalog);
+      const unit = metric?.definition.unit ? ` ${metric.definition.unit}` : "";
       const suffix = note === undefined ? "" : ` (${note})`;
-      const stored = storageAssetCounts === undefined ? 0 : lookupAssetCount(storageAssetCounts, resource);
-      const have = carried === undefined ? undefined : lookupAssetCount(carried, resource);
+      const stored = storageAssetCounts === undefined ? 0 : lookupNeedHolding(storageAssetCounts, resource, catalog);
+      const have = carried === undefined ? undefined : lookupNeedHolding(carried, resource, catalog);
       if (carried === undefined) {
         return storageAssetCounts === undefined
-          ? `${resource} x${quantity}${suffix}`
-          : `${resource} ${stored ?? "unknown"} remembered (unverified) / ${quantity}${suffix}`;
+          ? (metric ? `${resource} ${quantity}${unit}${suffix}` : `${resource} x${quantity}${suffix}`)
+          : `${resource} ${stored === undefined ? "unknown" : `${stored}${unit}`} remembered (unverified) / ${quantity}${unit}${suffix}`;
       }
-      if (have === undefined) return `${resource} [carried quantity unknown for this resource ID] / ${quantity}${suffix}`;
-      if (stored === undefined) return `${resource} ${have} carried / ${quantity} [storage quantity unknown]${suffix}`;
+      if (have === undefined) return `${resource} [carried quantity unknown for this resource ID] / ${quantity}${unit}${suffix}`;
+      if (stored === undefined) return `${resource} ${have}${unit} carried / ${quantity}${unit} [storage quantity unknown]${suffix}`;
       if (stored === 0) {
-        const status = have >= quantity ? "met" : `short ${quantity - have}`;
-        return `${resource} ${have}/${quantity} [${status}]${suffix}`;
+        const short = roundMetricValue(quantity - have);
+        const status = have >= quantity ? "met" : `short ${short}${unit}`;
+        return `${resource} ${have}/${quantity}${unit} [${status}]${suffix}`;
       }
-      const remaining = quantity - have - stored;
+      const remaining = roundMetricValue(quantity - have - stored);
       const status = have >= quantity
         ? "met carried"
-        : remaining <= 0 ? "covered with remembered" : `short ${remaining}`;
-      return `${resource} ${have} carried + ${stored} remembered (unverified) / ${quantity} [${status}]${suffix}`;
+        : remaining <= 0 ? "covered with remembered" : `short ${remaining}${unit}`;
+      return `${resource} ${have}${unit} carried + ${stored}${unit} remembered (unverified) / ${quantity}${unit} [${status}]${suffix}`;
     });
     focus(`Declared needs (${basis}): ${formattedNeeds.join(", ")}`);
   } else if (workspace.lifecycle === "open" && workspace.horizon === "stage" && !checklistComplete) {
@@ -1933,6 +2070,49 @@ function lowDurabilityGearFact(runtimeFacts?: WorkspaceRuntimeFacts): string | u
   return undefined;
 }
 
+function carriedMetricReserves(
+  counts: ReadonlyMap<string, number> | undefined,
+  catalog: ResourceMetricCatalog | undefined,
+): string[] {
+  if (counts === undefined || counts.size === 0 || catalog === undefined) return [];
+  const companionKeys = new Set(
+    Object.values(catalog)
+      .map(def => def.companionMetric)
+      .filter((key): key is string => typeof key === "string" && key.length > 0),
+  );
+  const parts: string[] = [];
+  for (const [metricKey, def] of Object.entries(catalog)) {
+    if (companionKeys.has(metricKey)) continue;
+    const primary = computeResourceMetricTotal(counts, def);
+    const companionDef = def.companionMetric ? catalog[def.companionMetric] : undefined;
+    const companion = companionDef ? computeResourceMetricTotal(counts, companionDef) : undefined;
+    const companionByLabel = new Map(companion?.contributors.map(c => [c.label, c]) ?? []);
+    const ranked = [...primary.contributors].sort((a, b) => {
+      const aScore = a.total + (companionByLabel.get(a.label)?.total ?? 0);
+      const bScore = b.total + (companionByLabel.get(b.label)?.total ?? 0);
+      return bScore - aScore || a.label.localeCompare(b.label);
+    });
+    const unit = def.unit ? ` ${def.unit}` : "";
+    const compUnit = companionDef?.unit ? ` ${companionDef.unit}` : "";
+    const compText = companion ? ` (${companion.total}${compUnit})` : "";
+    const topItems = ranked.slice(0, 3).map(item => {
+      const compItem = companionByLabel.get(item.label);
+      const perUnitText = compItem !== undefined
+        ? `+${item.perUnit}/+${compItem.perUnit}`
+        : `+${item.perUnit}`;
+      return `${item.label} x${item.count} (${perUnitText})`;
+    });
+    const breakdown = topItems.length > 0
+      ? ` [${topItems.join(", ")}${ranked.length > 3 ? `, +${ranked.length - 3} more` : ""}]`
+      : "";
+    const excludedText = primary.excludedCarried.length > 0
+      ? ` (excluded: ${primary.excludedCarried.slice(0, 2).map(e => `${e.label} x${e.count}`).join(", ")}${primary.excludedCarried.length > 2 ? `, +${primary.excludedCarried.length - 2} more` : ""})`
+      : "";
+    parts.push(`${metricKey} ${primary.total}${unit}${compText}${breakdown}${excludedText}`);
+  }
+  return parts;
+}
+
 function carriedReadinessFact(runtimeFacts?: WorkspaceRuntimeFacts, includeIntactGear = true): string | undefined {
   const { counts, basisTag, isPartial, localOf, displayOf, gearIds, gearUniqueLocals, lowGear, intactGear } = carriedGear(runtimeFacts);
   const stackAgg = new Map<string, number>();
@@ -1951,6 +2131,7 @@ function carriedReadinessFact(runtimeFacts?: WorkspaceRuntimeFacts, includeIntac
     ? undefined
     : `stacks ${chosenStacks.slice(0, 4).map(([k, n]) => `${k} x${n}`).join(", ")}${chosenStacks.length > 4 ? ` (+${chosenStacks.length - 4} more)` : ""}`;
 
+  const metricParts = carriedMetricReserves(counts, runtimeFacts?.resourceMetrics);
   intactGear.sort((a, b) => b.maximum - a.maximum || b.remaining - a.remaining || a.label.localeCompare(b.label));
   const lowPart = lowGear.length === 0
     ? undefined
@@ -1959,7 +2140,7 @@ function carriedReadinessFact(runtimeFacts?: WorkspaceRuntimeFacts, includeIntac
     ? undefined
     : `intact gear ${formatGearList(intactGear, 4)}`;
 
-  const parts = [stackPart, lowPart, intactPart].filter(Boolean);
+  const parts = [stackPart, ...metricParts, lowPart, intactPart].filter(Boolean);
   if (parts.length === 0) {
     return !isPartial && counts !== undefined && intactGear.length === 0
       ? `Carried supplies & gear fact${basisTag}: 0 carried items.`

@@ -2269,4 +2269,78 @@ describe("createGoalProgressTracker", () => {
       assert.deepEqual(extractObservedExecutionActions(c.desc, c.status), c.expected, c.label);
     }
   });
+
+  it("aggregates interchangeable consumable burn rates and runway through optional resourceMetrics", () => {
+    const resourceMetrics = {
+      energy: {
+        unit: "MJ",
+        companionMetric: "surge",
+        perUnit: { ration_hi: 8, ration_lo: 2 },
+        excludedItems: ["tainted_ration"],
+      },
+      surge: {
+        unit: "sMJ",
+        perUnit: { ration_hi: 12.8, ration_lo: 1.2 },
+        excludedItems: ["tainted_ration"],
+      },
+    } as const;
+    const stage = workspace({
+      workspaceId: "ws_metric_burn",
+      goalKind: "exploration",
+      needs: [{ resource: "energy", quantity: 60 }],
+    });
+    const tracker = createGoalProgressTracker({ sessionKey: "metric-burn", resourceMetrics });
+    tracker.recordRun({
+      workspace: stage,
+      at: 0,
+      hasToolCalls: true,
+      currentSpace: "frontier",
+      currentPosition: [0, 0, 0],
+      worldLedger: {
+        carriedOrigin: "observed",
+        carriedCounts: new Map([["ration_hi", 6], ["ration_lo", 5], ["tainted_ration", 4]]),
+        rememberedStorageCounts: new Map([["ration_lo", 10], ["tainted_ration", 10]]),
+        storageComplete: true,
+      },
+    });
+    tracker.recordRun({
+      workspace: stage,
+      at: 600_000,
+      hasToolCalls: true,
+      currentSpace: "frontier",
+      currentPosition: [32, 0, 0],
+      worldLedger: {
+        carriedOrigin: "observed",
+        carriedCounts: new Map([["ration_hi", 4], ["ration_lo", 2], ["tainted_ration", 1]]),
+        rememberedStorageCounts: new Map([["ration_lo", 10], ["tainted_ration", 10]]),
+        storageComplete: true,
+      },
+    });
+    const facts = tracker.runtimeFacts(600_000);
+    // Consumed: 2 * 8 + 3 * 2 = 22 MJ (tainted_ration excluded); remaining carried: 4 * 8 + 2 * 2 = 36 MJ; remembered: 10 * 2 = 20 MJ.
+    const sessionEnergy = facts?.sessionBurnRates?.find((r) => r.kind === "metric" && r.resource === "energy");
+    assert.deepEqual(sessionEnergy, {
+      resource: "energy",
+      kind: "metric",
+      unit: "MJ",
+      consumed: 22,
+      onlineWindowMs: 600_000,
+      remainingCarried: 36,
+      storedRemembered: 20,
+    });
+    assert.equal(
+      facts?.sessionBurnRates?.some((r) => r.kind === "metric" && r.resource === "surge"),
+      false,
+      "companion-only metric is omitted unless explicitly declared in needs",
+    );
+    const drainEnergy = facts?.explorationDrainRates?.find((r) => r.kind === "metric" && r.resource === "energy");
+    assert.deepEqual(drainEnergy, {
+      resource: "energy",
+      kind: "metric",
+      unit: "MJ",
+      consumed: 22,
+      onlineWindowMs: 600_000,
+      remainingCarried: 36,
+    });
+  });
 });
