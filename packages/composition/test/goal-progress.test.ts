@@ -2343,4 +2343,58 @@ describe("createGoalProgressTracker", () => {
       remainingCarried: 36,
     });
   });
+
+  it("separates horizontal frontier expansion from elevation-only shifts, cliff falls, and disjoint known-route chords", () => {
+    // Seed both legacy 2-tuple ("-8,-5", "-4,-2") and 3-tuple ("3,7,-2", "-9,6,-13", "1,7,-2") sectors.
+    const tracker = createGoalProgressTracker({
+      sessionKey: "nether-frontier",
+      initialVisitedSectors: {
+        the_nether: ["1,7,-2", "3,7,-2", "-4,-2", "-8,-5", "-9,6,-13"],
+      },
+    });
+    const stage1 = workspace({ workspaceId: "nether-1", goalKind: "exploration" });
+    tracker.observeWorld({ workspace: stage1, at: 1_000, currentSpace: "the_nether", currentPosition: [16, 61, -26] });
+    // Fall 38m vertically into lava inside already-visited horizontal column (3,-2).
+    tracker.observeWorld({ workspace: stage1, at: 2_000, currentSpace: "the_nether", currentPosition: [49, 61, -27] });
+    tracker.observeWorld({ workspace: stage1, at: 3_000, currentSpace: "the_nether", currentPosition: [49, 23, -27] });
+    // Respawn in overworld and return to the_nether portal.
+    tracker.observeWorld({ workspace: stage1, at: 4_000, currentSpace: "overworld", currentPosition: [96, 67, -238] });
+    tracker.observeWorld({ workspace: stage1, at: 5_000, currentSpace: "the_nether", currentPosition: [16, 61, -26] });
+    // Walk across legacy 2-tuple columns (-4,-2), (-8,-5) at y=58 and step 3m higher on (-9,-13) at y=59.
+    tracker.observeWorld({ workspace: stage1, at: 6_000, currentSpace: "the_nether", currentPosition: [-56, 58, -24] });
+    tracker.observeWorld({ workspace: stage1, at: 7_000, currentSpace: "the_nether", currentPosition: [-120, 58, -72] });
+    tracker.observeWorld({ workspace: stage1, at: 8_000, currentSpace: "the_nether", currentPosition: [-140, 59, -195] });
+
+    const facts1 = tracker.runtimeFacts(8_000);
+    assert.equal(facts1?.stageRouteFacts?.unvisitedHorizontalSectors, 0, "0 new horizontal 16m columns entered");
+    assert.equal(facts1?.stageRouteFacts?.priorHorizontalSectors, 5, "all 5 horizontal columns were already visited");
+    assert.ok((facts1?.stageRouteFacts?.unvisitedSectors ?? 0) > 0, "3D elevation bands still recorded");
+    assert.ok(
+      (facts1?.stageRouteFacts?.unvisitedSpanM ?? Infinity) < 150,
+      `disjoint touches across portal/known commute must not form a 246m chord (got ${facts1?.stageRouteFacts?.unvisitedSpanM})`,
+    );
+
+    // Stage 2 repeats >=32m horizontal travel within already-visited horizontal columns despite another ridge Y-band shift.
+    const stage2 = workspace({ workspaceId: "nether-2", goalKind: "exploration" });
+    tracker.observeWorld({ workspace: stage2, at: 10_000, currentSpace: "the_nether", currentPosition: [16, 61, -26] });
+    tracker.observeWorld({ workspace: stage2, at: 11_000, currentSpace: "the_nether", currentPosition: [-56, 65, -24] });
+    const facts2 = tracker.runtimeFacts(11_000);
+    assert.equal(facts2?.spaceFrontierStagnation?.space, "the_nether");
+    assert.equal(facts2?.spaceFrontierStagnation?.zeroNewSectorStages, 2, "ridge Y-band shifts do not wipe horizontal frontier stagnation");
+    assert.equal(facts2?.spaceFrontierStagnation?.totalVisitedSectors, 5, "reports distinct horizontal sectors");
+
+    // Round-trip persistence preserves horizontal sector sets and active-stage horizontal counts.
+    const raw = JSON.parse(JSON.stringify(tracker.exportExplorationLedger(11_500)));
+    const restored = createGoalProgressTracker({ sessionKey: "nether-frontier", ...parseExplorationLedgerFile(raw) });
+    assert.equal(restored.runtimeFacts(11_500)?.stageRouteFacts?.unvisitedHorizontalSectors, 0);
+    assert.equal(restored.runtimeFacts(11_500)?.spaceFrontierStagnation?.zeroNewSectorStages, 2);
+
+    // Entering a genuinely new horizontal sector (-15, -20) resets stagnation and replaces vertical-fall span with horizontal frontier span.
+    restored.observeWorld({ workspace: stage2, at: 12_000, currentSpace: "the_nether", currentPosition: [-225, 60, -305] });
+    restored.observeWorld({ workspace: stage2, at: 13_000, currentSpace: "the_nether", currentPosition: [-236, 60, -313] });
+    const factsExpanded = restored.runtimeFacts(13_000);
+    assert.equal(factsExpanded?.spaceFrontierStagnation, undefined, "new horizontal column clears frontier stagnation");
+    assert.equal(factsExpanded?.stageRouteFacts?.unvisitedHorizontalSectors, 1);
+    assert.deepEqual(factsExpanded?.stageRouteFacts?.furthestUnvisitedPosition, [-236, 60, -313]);
+  });
 });

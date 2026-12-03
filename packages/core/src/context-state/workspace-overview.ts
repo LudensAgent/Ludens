@@ -129,6 +129,10 @@ export interface WorkspaceRouteLedgerFacts {
   readonly unvisitedSectors?: number;
   /** Coarse sectors entered in this stage visit that were already visited prior to this stage visit in the same space. */
   readonly priorVisitedSectors?: number;
+  /** Horizontal 16m columns entered in this stage visit that had never been visited at any elevation in the same space. */
+  readonly unvisitedHorizontalSectors?: number;
+  /** Horizontal 16m columns entered in this stage visit that were already visited at some elevation in the same space. */
+  readonly priorHorizontalSectors?: number;
   /** Path distance (meters) travelled across previously visited sectors during this stage visit. */
   readonly knownCommuteM?: number;
   /** Path distance (meters) travelled inside unvisited sectors during this stage visit. */
@@ -491,7 +495,7 @@ function projectApproachLine(approach: WorkingContextApproach) {
 function projectApproachLedgerLine(projectWorkspaceId: string, fact?: ApproachExpenditureLedgerFact) {
   if (fact?.projectWorkspaceId !== projectWorkspaceId || fact.closedStagesWithoutMilestone < 1) return undefined;
   const { closedStagesWithoutMilestone: stages, topLosses } = fact;
-  const duration = (ms: number) => ms === 0 ? "0m" : approximateDuration(ms / 1000);
+  const duration = (ms: number) => ms === 0 ? "0min" : approximateDuration(ms / 1000);
   const details = [
     `${stages} closed ${stages === 1 ? "stage" : "stages"} without milestone progress`,
     `${duration(fact.totalOnlineMs)} online`,
@@ -652,7 +656,7 @@ function renderProjectHeader(
 }
 
 function approximateDuration(seconds: number) {
-  return seconds < 60 ? "~" + Math.max(1, Math.round(seconds)) + "s" : "~" + Math.round(seconds / 60) + "m";
+  return seconds < 60 ? "~" + Math.max(1, Math.round(seconds)) + "sec" : "~" + Math.round(seconds / 60) + "min";
 }
 
 function projectReworkLine(facts?: WorkspaceRuntimeFacts, stageParentId?: string) {
@@ -665,7 +669,7 @@ function projectReworkLine(facts?: WorkspaceRuntimeFacts, stageParentId?: string
     const completed = (parent.milestones ?? []).filter(item => item.status === "done").length;
     if (parent.workspaceId !== baseline.workspaceId || completed !== baseline.completedMilestones) return undefined;
   }
-  return `Project rework fact: ${fact.resupplyStagesSinceParentMilestone} recent gathering/production stages (~${Math.round(fact.resupplyOnlineMs / 60_000)}m online) completed with 0 parent project milestones advanced.`;
+  return `Project rework fact: ${fact.resupplyStagesSinceParentMilestone} recent gathering/production stages (~${Math.round(fact.resupplyOnlineMs / 60_000)}min online) completed with 0 parent project milestones advanced.`;
 }
 
 function durableDepletionLine(facts?: readonly WorkspaceDurableDepletionEntry[]) {
@@ -674,7 +678,7 @@ function durableDepletionLine(facts?: readonly WorkspaceDurableDepletionEntry[])
       const details = [replacedCount > 0 && `replaced ${replacedCount}x`,
         unitMaxDurability !== undefined && `unit capacity ${unitMaxDurability} dur`].filter(Boolean).join(", ");
       const label = truncateOverviewText(resource, MAX_OVERVIEW_EVIDENCE_CHARS);
-      const duration = onlineWindowMs === 0 ? "~0s" : approximateDuration(onlineWindowMs / 1_000);
+      const duration = onlineWindowMs === 0 ? "~0sec" : approximateDuration(onlineWindowMs / 1_000);
       return `${label} depleted ${depletedCount}x${details ? ` (${details})` : ""} over ${duration} online`;
     });
   return entries?.length ? `Durable depletion fact: ${entries.join("; ")}.` : undefined;
@@ -691,7 +695,7 @@ function resourceRateFact(
     const { resource, kind, consumed, onlineWindowMs, remainingCarried, maxDurability, storedVerified, storedRemembered } = entry;
     const unit = kind === "durability" ? " dur" : kind === "metric" && entry.unit ? ` ${entry.unit}` : "";
     const per10m = Math.round((consumed / (onlineWindowMs / 600_000)) * 10) / 10;
-    const rate = `~${per10m}${unit}/10m`;
+    const rate = `~${per10m}${unit}/10min`;
     if (view === "recent") return `${resource} ${rate} online`;
     const loss = `${resource} -${consumed}${unit}`;
     if (view === "exploration") {
@@ -1491,16 +1495,16 @@ function workingContextLines(
     ((stageRuns ?? 0) >= 2 || (stageOnlineMs ?? 0) >= 60_000 || moveTrigger)
   ) {
     const duration = stageOnlineMs !== undefined && stageOnlineMs >= 60_000
-      ? `~${Math.round(stageOnlineMs / 60_000)}m online`
+      ? `~${Math.round(stageOnlineMs / 60_000)}min online`
       : moveTrigger && (stageRuns ?? 0) < 2 && stageOnlineMs !== undefined && stageOnlineMs > 0
-        ? `~${Math.round(stageOnlineMs / 1_000)}s online` : undefined;
+        ? `~${Math.round(stageOnlineMs / 1_000)}sec online` : undefined;
     const runs = stageRuns === undefined || stageRuns === 0
       ? undefined
       : `${stageRuns} ${stageRuns === 1 ? "run" : "runs"} with tool activity`;
     let activity = [duration, runs].filter(Boolean).join(" across ");
     if (moveTrigger) {
-      const moveDuration = moveMs >= 60_000 ? `~${Math.round(moveMs / 60_000)}m`
-        : moveMs >= 30_000 ? `~${Math.round(moveMs / 1_000)}s` : undefined;
+      const moveDuration = moveMs >= 60_000 ? `~${Math.round(moveMs / 60_000)}min`
+        : moveMs >= 30_000 ? `~${Math.round(moveMs / 1_000)}sec` : undefined;
       const moveExecs = execs > 0 ? `${execs} movement ${execs === 1 ? "execution" : "executions"}` : undefined;
       const movement = moveExecs === undefined ? `${moveDuration} movement`
         : [moveDuration, moveExecs].filter(Boolean).join(" across ");
@@ -1514,7 +1518,7 @@ function workingContextLines(
     if (effectiveGoalKind === "exploration" && route && (route.cumulativePathM >= 32 || explorationEffortTrigger)) {
       focus(formatExplorationRouteFact(route));
     } else if (effectiveGoalKind === "gathering" && execs >= 1 && moveMs >= 10_000) {
-      const moveSpan = moveMs >= 60_000 ? `~${Math.round(moveMs / 60_000)}m` : `~${Math.round(moveMs / 1_000)}s`;
+      const moveSpan = moveMs >= 60_000 ? `~${Math.round(moveMs / 60_000)}min` : `~${Math.round(moveMs / 1_000)}sec`;
       const routeNote = route && route.cumulativePathM >= 16
         ? ` (~${Math.round(route.cumulativePathM)}m travelled, furthest site ~${Math.round(route.maxFrontierRadiusM)}m from start)`
         : "";
@@ -1546,7 +1550,7 @@ function workingContextLines(
     if (workspace.horizon !== "project" && mix && mix.resupplyStages >= 2 && mix.resupplyOnlineMs >= 120_000) {
       const resupplyMinutes = Math.max(1, Math.round(mix.resupplyOnlineMs / 60_000));
       const explorationMinutes = Math.round(mix.explorationOnlineMs / 60_000);
-      orientation(`Recent stage time fact: ~${resupplyMinutes}m online across ${mix.resupplyStages} gathering/production stages vs ~${explorationMinutes}m across ${mix.explorationStages} exploration ${mix.explorationStages === 1 ? "stage" : "stages"} in the last ${mix.windowStages} closed stages.`);
+      orientation(`Recent stage time fact: ~${resupplyMinutes}min online across ${mix.resupplyStages} gathering/production stages vs ~${explorationMinutes}min across ${mix.explorationStages} exploration ${mix.explorationStages === 1 ? "stage" : "stages"} in the last ${mix.windowStages} closed stages.`);
     }
   }
   if (workspace.lifecycle === "open" && workspace.horizon === "project") {
@@ -1578,7 +1582,7 @@ function workingContextLines(
     ) {
       const minutes = Math.max(1, Math.round(stageFacts.detourOnlineMs / 60_000));
       focus(
-        `Detour age fact: active detour has remained open for ~${minutes}m online.`
+        `Detour age fact: active detour has remained open for ~${minutes}min online.`
       );
     }
   }
@@ -1777,7 +1781,7 @@ function workingContextLines(
         : undefined;
     const elapsedSuffix =
       elapsedMs !== undefined && elapsedMs >= 60_000
-        ? ` (~${Math.round(elapsedMs / 60_000)}m online)`
+        ? ` (~${Math.round(elapsedMs / 60_000)}min online)`
         : "";
     const checklistItems = (workspace.checklist ?? []).filter(
       (item) => item.status !== "dropped"
@@ -1988,12 +1992,24 @@ function formatExplorationRouteFact(route: WorkspaceRouteLedgerFacts): string {
     const furthestPart = furthest ? `, furthest ${furthest}` : "";
     return `Exploration route fact: 0m in unvisited area (~${knownCommute || path}m travelled${priorNote}, ~${net}m net from stage start${furthestPart})${revisits}.`;
   }
+  const horizUnvisited = route.unvisitedHorizontalSectors ?? route.unvisitedSectors;
+  const horizPrior = route.priorHorizontalSectors ?? priorCount;
+  if (horizUnvisited === 0) {
+    const priorHorizCount = Math.max(1, horizPrior);
+    const bandLabel = `${route.unvisitedSectors} new 8m elevation ${route.unvisitedSectors === 1 ? "band" : "bands"}`;
+    const furthestPart = furthest ? `, furthest ${furthest}` : "";
+    return `Exploration route fact: 0 new horizontal 16m sectors (~${path}m travelled within ${priorHorizCount} already-visited horizontal ${priorHorizCount === 1 ? "sector" : "sectors"}; ~${unvisitedPath}m across ${bandLabel}, ~${net}m net from stage start${furthestPart})${revisits}.`;
+  }
   const span = Math.round(route.unvisitedSpanM ?? route.maxFrontierRadiusM);
   const frontierCoords = route.furthestUnvisitedPosition ?? route.furthestPosition;
   const pos = frontierCoords ? ` @(${frontierCoords.map(Math.round).join(",")})` : "";
-  const newSectorLabel = `${route.unvisitedSectors} new 16m ${route.unvisitedSectors === 1 ? "sector" : "sectors"}`;
-  const knownLabel = priorCount > 0
-    ? `known/revisited area (${priorCount} prior ${priorCount === 1 ? "sector" : "sectors"})`
+  const hasElevationSplits = route.unvisitedHorizontalSectors !== undefined && horizUnvisited !== route.unvisitedSectors;
+  const newSectorLabel = hasElevationSplits
+    ? `${horizUnvisited} new horizontal 16m ${horizUnvisited === 1 ? "sector" : "sectors"}`
+    : `${route.unvisitedSectors} new 16m ${route.unvisitedSectors === 1 ? "sector" : "sectors"}`;
+  const effectivePrior = hasElevationSplits ? horizPrior : priorCount;
+  const knownLabel = effectivePrior > 0
+    ? `known/revisited area (${effectivePrior} prior ${effectivePrior === 1 ? "sector" : "sectors"})`
     : "re-treaded ground";
   const detail = knownCommute >= 8
     ? `~${unvisitedPath}m in ${newSectorLabel}, ~${knownCommute}m in ${knownLabel}; ~${net}m net from stage start`

@@ -436,10 +436,10 @@ test("the matching project's expenditure ledger stays bounded and uses only obse
       { resource: "probe", kind: "durability", totalConsumed: 9, meanPerStage: 3 },
     ],
   };
-  const full = "- Approach ledger (app_2): 3 closed stages without milestone progress, ~12m online, ~3m rework/upkeep, " +
+  const full = "- Approach ledger (app_2): 3 closed stages without milestone progress, ~12min online, ~3min rework/upkeep, " +
     "45m known commute, 2 setbacks, losses: seal -6 units (verified runway 0 stages), probe -9 durability";
-  const minimal = "- Approach ledger: 1 closed stage without milestone progress, ~30s online, 0m rework/upkeep";
-  const fractional = "- Approach ledger (app_2): 3 closed stages without milestone progress, ~12m online, ~3m rework/upkeep, <1m known commute, 1 setback";
+  const minimal = "- Approach ledger: 1 closed stage without milestone progress, ~30sec online, 0min rework/upkeep";
+  const fractional = "- Approach ledger (app_2): 3 closed stages without milestone progress, ~12min online, ~3min rework/upkeep, <1m known commute, 1 setback";
   for (const [label, approachLedgerFact, expected] of [
     ["matching", ledger, full], ["absent", undefined, undefined],
     ["other project", { ...ledger, projectWorkspaceId: "other" }, undefined],
@@ -1534,21 +1534,21 @@ test("shows stage duration when online time, tool-active runs or movement reache
     ["under both thresholds", { stageOnlineMs: 59_999, stageRuns: 1 }, undefined],
     ["two runs, sub-minute visit", { stageOnlineMs: 59_999, stageRuns: 2 }, "2 runs with tool activity"],
     ["only runs supplied", { stageRuns: 3 }, "3 runs with tool activity"],
-    ["only time supplied", { stageOnlineMs: 60_000 }, "~1m online"],
-    ["timed visit with zero runs omits 0-run phrase", { stageOnlineMs: 60_000, stageRuns: 0 }, "~1m online"],
-    ["a timed visit with one run", { stageOnlineMs: 121_000, stageRuns: 1 }, "~2m online across 1 run with tool activity"],
+    ["only time supplied", { stageOnlineMs: 60_000 }, "~1min online"],
+    ["timed visit with zero runs omits 0-run phrase", { stageOnlineMs: 60_000, stageRuns: 0 }, "~1min online"],
+    ["a timed visit with one run", { stageOnlineMs: 121_000, stageRuns: 1 }, "~2min online across 1 run with tool activity"],
     ["movement below both thresholds", { stageRuns: 2, stageMovementOnlineMs: 29_999, stageMovementExecutions: 2 }, "2 runs with tool activity"],
-    ["movement time alone", { stageRuns: 2, stageMovementOnlineMs: 30_000 }, "2 runs with tool activity (~30s movement)"],
+    ["movement time alone", { stageRuns: 2, stageMovementOnlineMs: 30_000 }, "2 runs with tool activity (~30sec movement)"],
     ["one measured movement", { stageOnlineMs: 120_000, stageMovementOnlineMs: 45_499, stageMovementExecutions: 1 },
-      "~2m online (~45s across 1 movement execution)"],
+      "~2min online (~45sec across 1 movement execution)"],
     ["movement minutes and executions", { stageOnlineMs: 180_000, stageRuns: 4, stageMovementOnlineMs: 90_000, stageMovementExecutions: 3 },
-      "~3m online across 4 runs with tool activity (~2m across 3 movement executions)"],
+      "~3min online across 4 runs with tool activity (~2min across 3 movement executions)"],
     ["execution threshold alone", { stageRuns: 2, stageMovementExecutions: 3 }, "2 runs with tool activity (3 movement executions)"],
-    ["movement alone", { stageMovementOnlineMs: 90_000, stageMovementExecutions: 3 }, "~2m across 3 movement executions"],
-    ["movement duration without runs or executions", { stageMovementOnlineMs: 90_000 }, "~2m movement"],
+    ["movement alone", { stageMovementOnlineMs: 90_000, stageMovementExecutions: 3 }, "~2min across 3 movement executions"],
+    ["movement duration without runs or executions", { stageMovementOnlineMs: 90_000 }, "~2min movement"],
     ["movement count alone", { stageMovementExecutions: 3 }, "3 movement executions"],
     ["short visit with sustained movement", { stageRuns: 1, stageOnlineMs: 45_000, stageMovementOnlineMs: 30_000, stageMovementExecutions: 1 },
-      "~45s online across 1 run with tool activity (~30s across 1 movement execution)"],
+      "~45sec online across 1 run with tool activity (~30sec across 1 movement execution)"],
     ["movement from a different visit", { stageWorkspaceId: "ws_previous", stageRuns: 2, stageMovementOnlineMs: 60_000 }, undefined],
     ["activity belongs to the previous workspace", { stageWorkspaceId: "ws_previous", stageOnlineMs: 121_000, stageRuns: 3 }, undefined],
   ] as const;
@@ -1602,10 +1602,10 @@ test("only the open stage's relevant route, drain and resupply facts enter its f
   const finished: WorkingContext["checklist"] = [{ id: "c", text: "Record route", status: "done", updatedAt: 1 }];
   const exploration = [
     "Exploration route fact: ~82m cumulative travel vs ~25m net from stage start, max reach ~41m @(30,6,-21); 3 coarse 16m sectors revisited.",
-    "Exploration drain fact: fiber -6 (~4/10m, 9 left (~23m at current drain)); probe -15 dur (~10 dur/10m, 45/100 dur left (~45m at current drain)).",
+    "Exploration drain fact: fiber -6 (~4/10min, 9 left (~23min at current drain)); probe -15 dur (~10 dur/10min, 45/100 dur left (~45min at current drain)).",
   ];
-  const commute = "Gathering commute fact: ~1m across 2 movement executions in this stage (~82m travelled, furthest site ~41m from start).";
-  const burn = "Gathering burn-rate fact: fiber -4 over ~20m online (~2/10m, stock: 3 carried + 5 stored + 2 remembered); probe -12 dur over ~20m online (~6 dur/10m, stock: 45/100 dur carried).";
+  const commute = "Gathering commute fact: ~1min across 2 movement executions in this stage (~82m travelled, furthest site ~41m from start).";
+  const burn = "Gathering burn-rate fact: fiber -4 over ~20min online (~2/10min, stock: 3 carried + 5 stored + 2 remembered); probe -12 dur over ~20min online (~6 dur/10min, stock: 45/100 dur carried).";
   const resupply = "Recurring resupply fact: fiber declared in needs across 2 recent stages (targets: 6, 10).";
   const ledger = /^(?:Exploration route|Exploration drain|Gathering commute|Gathering burn-rate|Recurring resupply|Recent consumption) fact:/;
   for (const [label, stage, tracker, expected] of [
@@ -1651,7 +1651,7 @@ test("cross-stage route, frontier, and time evidence appear only in eligible wor
   };
   const route = "Prior-space stage route (cavern): ~32m cumulative travel vs ~8m net from stage start, max reach ~10m.";
   const frontier = "Space frontier fact (surface): 0 new 16m sectors across the last 2 stages (~80m travelled within 7 already-visited sectors).";
-  const time = "Recent stage time fact: ~2m online across 2 gathering/production stages vs ~0m across 1 exploration stage in the last 4 closed stages.";
+  const time = "Recent stage time fact: ~2min online across 2 gathering/production stages vs ~0min across 1 exploration stage in the last 4 closed stages.";
   const crossStage = /^(?:Prior-space stage route|Space frontier fact|Recent stage time fact)/;
   for (const [label, workspace, overrides, expected] of [
     ["exploration", { goalKind: "exploration" }, {}, [route, frontier, time]],
@@ -1670,7 +1670,7 @@ test("cross-stage route, frontier, and time evidence appear only in eligible wor
     ["too little online time", { goalKind: "production" }, { recentStageMixFact: { ...mix, resupplyOnlineMs: 119_999 } }, [frontier]],
     ["plural exploration stages and rounded minutes", { goalKind: "exploration" }, {
       recentStageMixFact: { ...mix, resupplyOnlineMs: 159_000, explorationStages: 2, explorationOnlineMs: 91_000, windowStages: 6 },
-    }, [route, frontier, "Recent stage time fact: ~3m online across 2 gathering/production stages vs ~2m across 2 exploration stages in the last 6 closed stages."]],
+    }, [route, frontier, "Recent stage time fact: ~3min online across 2 gathering/production stages vs ~2min across 2 exploration stages in the last 6 closed stages."]],
   ] as const) {
     const stage = workspaceOf({ horizon: "stage", ...workspace });
     const { activeFocus, body } = renderWorkingContextSplit(stage, undefined, { ...history, ...overrides });
@@ -1687,10 +1687,10 @@ test("renders rework and durable depletion as observation-only facts in the appl
     { resource: "cell", depletedCount: 2, replacedCount: 0, onlineWindowMs: 40_000 },
     { resource: "spool", depletedCount: 1, replacedCount: 1, onlineWindowMs: 40_000 },
   ];
-  const durable = "Durable depletion fact: gauge depleted 4x (replaced 2x, unit capacity 80 dur) over ~3m online; " +
-    "probe depleted 3x (unit capacity 50 dur) over ~30s online; seal depleted 2x (replaced 1x) over ~1m online; cell depleted 2x over ~40s online.";
-  const two = "Project rework fact: 2 recent gathering/production stages (~3m online) completed with 0 parent project milestones advanced.";
-  const three = "Project rework fact: 3 recent gathering/production stages (~3m online) completed with 0 parent project milestones advanced.";
+  const durable = "Durable depletion fact: gauge depleted 4x (replaced 2x, unit capacity 80 dur) over ~3min online; " +
+    "probe depleted 3x (unit capacity 50 dur) over ~30sec online; seal depleted 2x (replaced 1x) over ~1min online; cell depleted 2x over ~40sec online.";
+  const two = "Project rework fact: 2 recent gathering/production stages (~3min online) completed with 0 parent project milestones advanced.";
+  const three = "Project rework fact: 3 recent gathering/production stages (~3min online) completed with 0 parent project milestones advanced.";
   const selectFacts = (text: string) => text.split("\n").filter(line => /^(?:Project rework|Durable depletion) fact:/.test(line));
   for (const [label, kind, stageRuns, count, complete, expected] of [
     ["early gathering", "gathering", 1, 2, false, [two, durable]],
@@ -1748,7 +1748,7 @@ test("renders rework and durable depletion as observation-only facts in the appl
   const bounded = mergeNoActiveWorkspaceFocus({}, undefined, { durableDepletionFacts: [
     { resource: longId, depletedCount: 2, replacedCount: 0, onlineWindowMs: 0 },
   ] });
-  assert.match(bounded.stateSummary!, /^Durable depletion fact: x+\.\.\. depleted 2x over ~0s online\.$/);
+  assert.match(bounded.stateSummary!, /^Durable depletion fact: x+\.\.\. depleted 2x over ~0sec online\.$/);
   assert.ok(!bounded.stateSummary!.includes(longId));
 
   // Surface rework & depletion facts during macro_retrospective (any goalKind/project) and low-durability gear states.
@@ -1822,7 +1822,7 @@ test("mature progressing exploration stages compact orientation while retaining 
       status === "active" && showOrientation, `${label}: focus header`);
     assert.equal(activeFocus.includes("- [>] survey: Survey the ridge"), status === "active", `${label}: active checklist row`);
     for (const fragment of [
-      "Stage duration fact: ~2m online", "Exploration route fact: ~40m cumulative travel",
+      "Stage duration fact: ~2min online", "Exploration route fact: ~40m cumulative travel",
       "Space frontier fact (ridge): 0 new 16m sectors", "Carried supplies & gear fact (observed): stacks fiber x3; low gear gauge 5/50",
     ]) {
       assert.ok(activeFocus.includes(fragment), `${label}: ${fragment}`);
@@ -1920,14 +1920,16 @@ test("stage routes and rates respect measurement thresholds, missing stock, and 
     { resource: "extra", kind: "count", consumed: 4, onlineWindowMs: 600_000 },
   ] as const;
   for (const [goalKind, expected] of [
-    ["exploration", "Exploration drain fact: fiber -1 (~6.7/10m, 0 left); meter -1 dur (~10 dur/10m); probe -3 dur (~15 dur/10m, 6 left (~4m at current drain)); resin -2 (~2/10m)."],
-    ["gathering", "Gathering burn-rate fact: fiber -1 over ~2m online (~6.7/10m, stock: 0 carried); meter -1 dur over ~1m online (~10 dur/10m); probe -3 dur over ~2m online (~15 dur/10m, stock: 6 dur carried); resin -2 over ~10m online (~2/10m, stock: unknown carried + 3 remembered)."],
+    ["exploration", "Exploration drain fact: fiber -1 (~6.7/10min, 0 left); meter -1 dur (~10 dur/10min); probe -3 dur (~15 dur/10min, 6 left (~4min at current drain)); resin -2 (~2/10min)."],
+    ["gathering", "Gathering burn-rate fact: fiber -1 over ~2min online (~6.7/10min, stock: 0 carried); meter -1 dur over ~1min online (~10 dur/10min); probe -3 dur over ~2min online (~15 dur/10min, stock: 6 dur carried); resin -2 over ~10min online (~2/10min, stock: unknown carried + 3 remembered)."],
   ] as const) {
     const view = renderWorkingContextSplit(workspaceOf({ goalKind }), undefined, { explorationDrainRates: rates, sessionBurnRates: rates });
-    assert.equal(view.activeFocus.split("\n").find(line => /(?:drain|burn-rate) fact:/.test(line)), expected, goalKind);
+    const line = view.activeFocus.split("\n").find(entry => /(?:drain|burn-rate) fact:/.test(entry)) ?? "";
+    assert.equal(line, expected, goalKind);
+    assert.doesNotMatch(line, /~\d+m\b|\/10m\b/, `${goalKind} duration units must not collide with meter distances`);
   }
   const route = { cumulativePathM: 32, netDisplacementM: 20, maxFrontierRadiusM: 16, revisitedSectors: 0 };
-  const commute = "Gathering commute fact: ~10s across 1 movement execution in this stage";
+  const commute = "Gathering commute fact: ~10sec across 1 movement execution in this stage";
   for (const [label, stageMovementExecutions, stageMovementOnlineMs, stageRouteFacts, expected] of [
     ["movement without route", 1, 10_000, undefined, commute + "."],
     ["route without executions", 0, 10_000, route, undefined],
@@ -1961,6 +1963,12 @@ test("stage routes and rates respect measurement thresholds, missing stock, and 
       "Exploration route fact: ~32m net new-territory span @(32,0,0) (~32m in 3 new 16m sectors, ~32m in re-treaded ground; ~0m net from stage start); revisiting surveyed ground (2 sectors re-entered)."],
     ["zero unvisited territory on repeated route", {}, { cumulativePathM: 286, maxFrontierRadiusM: 168, netDisplacementM: 51, furthestPosition: [36, 51, -199] as const, revisitedSectors: 2, unvisitedSectors: 0, priorVisitedSectors: 12, knownCommuteM: 286, unvisitedPathM: 0, unvisitedSpanM: 0 },
       "Exploration route fact: 0m in unvisited area (~286m travelled across 12 previously visited 16m sectors, ~51m net from stage start, furthest @(36,51,-199)); revisiting surveyed ground (2 sectors re-entered)."],
+    ["elevation-only shifts within already-visited horizontal columns", {}, { cumulativePathM: 581, maxFrontierRadiusM: 293, netDisplacementM: 212, furthestPosition: [-150, 62, -267] as const, revisitedSectors: 3, unvisitedSectors: 5, priorVisitedSectors: 13, unvisitedHorizontalSectors: 0, priorHorizontalSectors: 14, knownCommuteM: 436, unvisitedPathM: 145, unvisitedSpanM: 38, furthestUnvisitedPosition: [49, 23, -27] as const },
+      "Exploration route fact: 0 new horizontal 16m sectors (~581m travelled within 14 already-visited horizontal sectors; ~145m across 5 new 8m elevation bands, ~212m net from stage start, furthest @(-150,62,-267)); revisiting surveyed ground (3 sectors re-entered)."],
+    ["single elevation band shift in one already-visited horizontal column", {}, { cumulativePathM: 40, maxFrontierRadiusM: 12, netDisplacementM: 12, revisitedSectors: 0, unvisitedSectors: 1, priorVisitedSectors: 0, unvisitedHorizontalSectors: 0, priorHorizontalSectors: 1, knownCommuteM: 28, unvisitedPathM: 12, unvisitedSpanM: 12 },
+      "Exploration route fact: 0 new horizontal 16m sectors (~40m travelled within 1 already-visited horizontal sector; ~12m across 1 new 8m elevation band, ~12m net from stage start)."],
+    ["mixed elevation bands with one genuine new horizontal sector", {}, { cumulativePathM: 210, maxFrontierRadiusM: 180, netDisplacementM: 160, furthestPosition: [-230, 60, -310] as const, revisitedSectors: 1, unvisitedSectors: 4, priorVisitedSectors: 8, unvisitedHorizontalSectors: 1, priorHorizontalSectors: 9, knownCommuteM: 160, unvisitedPathM: 50, unvisitedSpanM: 14, furthestUnvisitedPosition: [-230, 60, -310] as const },
+      "Exploration route fact: ~14m net new-territory span @(-230,60,-310) (~50m in 1 new horizontal 16m sector, ~160m in known/revisited area (9 prior sectors); ~160m net from stage start)."],
   ] as const) {
     const view = renderWorkingContextSplit(workspaceOf({ goalKind: "exploration" }), undefined, {
       ...extraFacts,
@@ -2043,9 +2051,9 @@ test("open gathering and production stages report only low-durability gear", () 
 test("positive sub-minute consumption is visible in each applicable ledger", () => {
   const rates = [{ resource: "fiber", kind: "count", consumed: 1, onlineWindowMs: 30_000, remainingCarried: 1 }] as const;
   for (const [goalKind, expected] of [
-    ["exploration", "Exploration drain fact: fiber -1 (~20/10m, 1 left (~30s at current drain))."],
-    ["gathering", "Gathering burn-rate fact: fiber -1 over ~30s online (~20/10m, stock: 1 carried)."],
-    ["general", "Recent consumption fact: fiber ~20/10m online."],
+    ["exploration", "Exploration drain fact: fiber -1 (~20/10min, 1 left (~30sec at current drain))."],
+    ["gathering", "Gathering burn-rate fact: fiber -1 over ~30sec online (~20/10min, stock: 1 carried)."],
+    ["general", "Recent consumption fact: fiber ~20/10min online."],
   ] as const) {
     const stage = workspaceOf({ goalKind, checklist: [{ id: "c", text: "Record result", status: "done", updatedAt: 1 }] });
     const { activeFocus } = renderWorkingContextSplit(stage, undefined, { explorationDrainRates: rates, sessionBurnRates: rates });
@@ -2064,7 +2072,7 @@ test("only eligible open stages with completed checklists show recent online con
     { resource: "marker", kind: "count", consumed: 5, onlineWindowMs: 600_000 },
   ] as const;
   const facts = { sessionBurnRates };
-  const expected = "Recent consumption fact: oil ~20/10m online; gauge ~12 dur/10m online; marker ~5/10m online.";
+  const expected = "Recent consumption fact: oil ~20/10min online; gauge ~12 dur/10min online; marker ~5/10min online.";
   const finished = [{ id: "c", text: "Record result", status: "done", updatedAt: 1 }] as const;
   for (const [kind, checklist, recent] of [
     ["construction", finished, expected], ["combat", finished, expected],
@@ -2482,9 +2490,9 @@ test("stage overview shows full continuity when choosing a stage and a compact a
   for (const [label, statuses, runs, compact, progress] of [
     ["working below threshold", ["active", "blocked"], 99, true, undefined],
     ["stalled at threshold", ["active"], 100, false,
-      "Progress fact: 100 run(s) (~2m online) since last checklist/milestone completion."],
+      "Progress fact: 100 run(s) (~2min online) since last checklist/milestone completion."],
     ["stalled above threshold with a blocker", ["pending", "blocked"], 101, false,
-      "Progress fact: 101 run(s) (~2m online) since last checklist/milestone completion, 1 blocked."],
+      "Progress fact: 101 run(s) (~2min online) since last checklist/milestone completion, 1 blocked."],
     ["all blocked below threshold", ["blocked"], 0, false, undefined],
     ["all remaining items blocked below threshold", ["done", "blocked", "dropped"], 0, false, undefined],
     ["complete below threshold", ["done"], 1, false, undefined],
@@ -2686,7 +2694,7 @@ test("Progress fact surfaces method revisions and top repeated actions factually
         ],
       },
       expectedSubstring:
-        "Progress fact: 100 run(s) (~5m online) since last checklist/milestone completion; top actions since last progress: move.explore_toward x9, world.inspect_box x4.",
+        "Progress fact: 100 run(s) (~5min online) since last checklist/milestone completion; top actions since last progress: move.explore_toward x9, world.inspect_box x4.",
       forbidden: /method revision/,
     },
     {
@@ -2704,7 +2712,7 @@ test("Progress fact surfaces method revisions and top repeated actions factually
         ],
       },
       expectedSubstring:
-        "Progress fact: 115 run(s) (~30m online) since last checklist/milestone completion, 5 method revision(s); top actions since last progress: move.explore_toward x23, world.inspect_box x18, entity.observe x7.",
+        "Progress fact: 115 run(s) (~30min online) since last checklist/milestone completion, 5 method revision(s); top actions since last progress: move.explore_toward x23, world.inspect_box x18, entity.observe x7.",
       forbidden: /chat\.send|\b(?:must|should|switch to|mine|dig)\b/i,
     },
   ];
@@ -2806,7 +2814,7 @@ test("ResourceMetricCatalog aggregates interchangeable supplies in Declared need
         }],
       },
       expected: [
-        "Gathering burn-rate fact: fuel -20 MJ over ~10m online (~20 MJ/10m, stock: 32 MJ carried + 10 MJ remembered).",
+        "Gathering burn-rate fact: fuel -20 MJ over ~10min online (~20 MJ/10min, stock: 32 MJ carried + 10 MJ remembered).",
       ],
     },
     {
@@ -2826,7 +2834,7 @@ test("ResourceMetricCatalog aggregates interchangeable supplies in Declared need
         }],
       },
       expected: [
-        "Exploration drain fact: fuel -20 MJ (~20 MJ/10m, 32 MJ left (~16m at current drain)).",
+        "Exploration drain fact: fuel -20 MJ (~20 MJ/10min, 32 MJ left (~16min at current drain)).",
       ],
     },
     {
