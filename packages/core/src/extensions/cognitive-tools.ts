@@ -112,18 +112,20 @@ function objectSchema(properties: Record<string, unknown>, required: string[]) {
   return { type: "object", properties, required };
 }
 
+const resourceCostsSchema = {
+  type: "array", maxItems: MAX_DETAILS,
+  items: { ...objectSchema(costFields, ["resourceId"]), additionalProperties: false },
+};
+const timeCostSchema = {
+  oneOf: [
+    { ...objectSchema(knownTimeFields, ["status", "value", "unit"]), additionalProperties: false },
+    { ...objectSchema(unknownTimeFields, ["status"]), additionalProperties: false },
+  ],
+};
 const candidateFields = {
   id: STR, label: STR,
-  resources: {
-    type: "array", maxItems: MAX_DETAILS,
-    items: { ...objectSchema(costFields, ["resourceId"]), additionalProperties: false },
-  },
-  time: {
-    oneOf: [
-      { ...objectSchema(knownTimeFields, ["status", "value", "unit"]), additionalProperties: false },
-      { ...objectSchema(unknownTimeFields, ["status"]), additionalProperties: false },
-    ],
-  },
+  resources: resourceCostsSchema, time: timeCostSchema,
+  perAttemptResources: resourceCostsSchema, perAttemptTime: timeCostSchema,
   durability: STR,
   space: { ...objectSchema(quantityFields, ["value", "unit"]), additionalProperties: false },
   risks: STR_LIST, benefits: STR_LIST, displaces: STR_LIST, assumptions: STR_LIST, unknowns: STR_LIST,
@@ -203,19 +205,22 @@ function readTime(value: unknown, path: string): NonNullable<CognitiveEconomicCa
   return { status: "known", ...readQuantity(value, path) };
 }
 
+function readResourceCosts(value: unknown, path: string) {
+  const resources = entries(value, path, MAX_DETAILS, (entry, field) => {
+    const cost = readFields(entry, costFields, field);
+    return {
+      resourceId: readText(cost.resourceId, `${field}.resourceId`, MAX_ID),
+      ...(cost.amount === undefined ? {} : { amount: amount(cost.amount, `${field}.amount`) }),
+      ...optionalText(cost, "unit", field, MAX_ID),
+      ...optionalText(cost, "note", field),
+    };
+  });
+  unique(resources.map(cost => cost.resourceId), path);
+  return resources;
+}
+
 function readCandidate(value: unknown, path: string): CognitiveEconomicCandidateInput {
   const candidate = readFields(value, candidateFields, path);
-  const resources = candidate.resources === undefined ? undefined
-    : entries(candidate.resources, `${path}.resources`, MAX_DETAILS, (entry, field) => {
-      const cost = readFields(entry, costFields, field);
-      return {
-        resourceId: readText(cost.resourceId, `${field}.resourceId`, MAX_ID),
-        ...(cost.amount === undefined ? {} : { amount: amount(cost.amount, `${field}.amount`) }),
-        ...optionalText(cost, "unit", field, MAX_ID),
-        ...optionalText(cost, "note", field),
-      };
-    });
-  if (resources) unique(resources.map((cost) => cost.resourceId), `${path}.resources`);
   const spacePath = `${path}.space`;
   const space = candidate.space === undefined ? undefined
     : readQuantity(readFields(candidate.space, quantityFields, spacePath), spacePath);
@@ -230,8 +235,12 @@ function readCandidate(value: unknown, path: string): CognitiveEconomicCandidate
   return {
     id: readText(candidate.id, `${path}.id`, MAX_ID),
     label: readText(candidate.label, `${path}.label`, MAX_TEXT),
-    ...(resources === undefined ? {} : { resources }),
+    ...(candidate.resources === undefined ? {} : { resources: readResourceCosts(candidate.resources, `${path}.resources`) }),
     ...(candidate.time === undefined ? {} : { time: readTime(candidate.time, `${path}.time`) }),
+    ...(candidate.perAttemptResources === undefined ? {} : {
+      perAttemptResources: readResourceCosts(candidate.perAttemptResources, `${path}.perAttemptResources`),
+    }),
+    ...(candidate.perAttemptTime === undefined ? {} : { perAttemptTime: readTime(candidate.perAttemptTime, `${path}.perAttemptTime`) }),
     ...(space === undefined ? {} : { space }),
     ...optionalText(candidate, "durability", path),
     ...lists,
@@ -414,7 +423,7 @@ export function createCognitiveTools(
     {
       name: COGNITIVE_TOOL_NAMES.analyze,
       description:
-        'Analyze live holdings/facilities with operation "context", moduleIds ["economics"]|["environment"], inputRefs [] (or exact refs with revision|contentHash; "evaluate" requires project subject). Optional stockTargets (max 16): [{resourceId,reserve,protected?,id?,unit?,note?}]. Optional candidates (max 8): [{id,label,resources?:[{resourceId,amount?,unit?,note?}],time?:{status:"known",value,unit}|{status:"unknown",reason?},durability?,space?:{value,unit},risks?,benefits?,displaces?,assumptions?,unknowns?}].',
+        'Analyze live holdings/facilities with operation "context", moduleIds ["economics"]|["environment"], inputRefs [] (or exact refs with revision|contentHash; "evaluate" requires project subject). Optional stockTargets (max 16): [{resourceId,reserve,protected?,id?,unit?,note?}]. Optional candidates (max 8): [{id,label,resources?:[{resourceId,amount?,unit?,note?}],time?:{status:"known",value,unit}|{status:"unknown",reason?},perAttemptResources?,perAttemptTime?,durability?,space?:{value,unit},risks?,benefits?,displaces?,assumptions?,unknowns?}]. Per-attempt costs use the same formats as upfront costs.',
       parameters: ANALYZE_PARAMETERS,
       category: "cognition",
       executionMode: "immediate",

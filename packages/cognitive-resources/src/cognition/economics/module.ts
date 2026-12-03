@@ -27,6 +27,7 @@ import type {
   BehavioralTrait,
   EconomicCandidate,
   EconomicExperience,
+  ObservedExpenditureBaseline,
   PersonalProjectCandidate,
   ProjectCommitment,
   ResourceAssetSnapshot,
@@ -67,6 +68,7 @@ export interface EconomicCognitionState {
   readonly commitments?: readonly ProjectCommitment[];
   /** Optional P4 candidates; compared, never ranked or selected. */
   readonly candidates?: readonly EconomicCandidate[];
+  readonly observedExpenditureBaseline?: ObservedExpenditureBaseline;
   /** Optional P5 experiences; converted to Memory candidates, not written. */
   readonly experiences?: readonly EconomicExperience[];
   /** Optional P6 candidates; reported for an explicit L7 decision. */
@@ -202,14 +204,16 @@ function candidateFindings(state: EconomicCognitionState): {
         ...(candidate.time?.status === "unknown" ? ["time"] : []),
         ...(candidate.space?.status === "unknown" ? ["space"] : []),
       ]);
-      if (unknowns.size === 0) {
+      const gaps = unknowns.size + (candidate.perAttemptResources?.filter(cost => cost.status === "unknown").length ?? 0)
+        + Number(candidate.perAttemptTime?.status === "unknown");
+      if (gaps === 0) {
         continue;
       }
       unknownCount += 1;
       findings.push({
         id: `economic-candidate-${candidate.candidateId}`,
         kind: "economic.candidate.unknown",
-        summary: `${unknowns.size} unknown(s) remain for ${candidate.label}`,
+        summary: `${gaps} unknown(s) remain for ${candidate.label}`,
         references: [],
         confidence: { kind: "unknown" },
       });
@@ -283,14 +287,25 @@ function comparisonFindings(comparison: ReturnType<typeof compareEconomicCandida
   const findings: CognitiveFinding[] = [];
   const described = new Set<string>();
   for (const [index, candidate] of comparison.candidates.entries()) {
-    const details = candidate.resources.map((cost) => {
-      const quantity = cost.status === "known" ? `${cost.value} ${cost.unit}` : "unknown";
-      return `${cost.resource.resourceId} ${quantity}` + (cost.note === undefined ? "" : ` (${cost.note})`);
-    });
-    if (candidate.time) {
-      details.push(candidate.time.status === "known"
-        ? `time ${candidate.time.value} ${candidate.time.unit}`
-        : `time unknown${candidate.time.reason ? ` (${candidate.time.reason})` : ""}`);
+    const alternatives = comparison.opportunityCosts[index]!.alternatives;
+    const details: string[] = [];
+    for (const [prefix, resources, time] of [
+      ["", candidate.resources, candidate.time],
+      ["per attempt ", candidate.perAttemptResources ?? [], candidate.perAttemptTime],
+    ] as const) {
+      for (const cost of resources) {
+        const quantity = cost.value ?? "unknown";
+        const unit = cost.unit === undefined ? "" : ` ${cost.unit}`;
+        details.push(`${prefix}${cost.resource.resourceId} ${quantity}${unit}` + (cost.note === undefined ? "" : ` (${cost.note})`));
+      }
+      if (time) details.push(`${prefix}time ` + (time.status === "known"
+        ? `${time.value} ${time.unit}` : `unknown${time.reason ? ` (${time.reason})` : ""}`));
+    }
+    for (const { alternativeId, amortization } of alternatives) {
+      if (amortization === undefined) continue;
+      const breakevens = amortization.resourceBreakevens.map(row => `${row.resource.resourceId} ${row.breakevenAttempts}`);
+      if (amortization.timeBreakevenAttempts !== undefined) breakevens.unshift(`time ${amortization.timeBreakevenAttempts}`);
+      if (breakevens.length) details.push(`breakeven attempts vs ${alternativeId} (${breakevens.join(", ")})`);
     }
     if (candidate.durability) details.push(`durability ${candidate.durability}`);
     if (candidate.space) details.push(candidate.space.status === "known"
@@ -303,11 +318,21 @@ function comparisonFindings(comparison: ReturnType<typeof compareEconomicCandida
       summary: [`Declared option ${candidate.candidateId} (${candidate.label})`, ...details].join(", "),
       references: [],
     });
-    for (const [otherIndex, other] of comparison.opportunityCosts[index]!.alternatives.entries()) {
+    for (const [otherIndex, other] of alternatives.entries()) {
       if (described.has(other.alternativeId)) continue;
       const deltas = other.resourceDifferences.map((cost) => `${cost.resource.resourceId} ` +
         (cost.status === "known" ? `${cost.difference} ${cost.unit}` : "unknown"));
       deltas.push(other.timeDifference === undefined ? "time difference unknown" : `time ${other.timeDifference} ${candidate.time!.unit}`);
+      if (other.amortization) {
+        for (const row of other.amortization.resourceBreakevens) {
+          deltas.push(`per attempt ${row.resource.resourceId} ` +
+            (row.perAttemptDifference === undefined ? "unknown" : `${row.perAttemptDifference} ${row.unit}`));
+        }
+        if (other.amortization.timeBreakevenAttempts !== undefined) {
+          const difference = other.amortization.perAttemptTimeDifference;
+          deltas.push(difference === undefined ? "per attempt time unknown" : `per attempt time ${difference} ${candidate.perAttemptTime!.unit}`);
+        }
+      }
       if (other.riskDifferences.length) deltas.push(`differing risks ${other.riskDifferences.join(", ")}`);
       findings.push({
         id: `economic-comparison-${index}-${otherIndex}`, kind: "economic.opportunity-cost",
@@ -428,6 +453,24 @@ export function createEconomicCognitionModule(
       ...(assessment.comparison ? comparisonFindings(assessment.comparison) : []),
       ...assessment.findings, ...holdings,
     ];
+    const baseline = state.observedExpenditureBaseline;
+    if (baseline !== undefined) {
+      findings.unshift({
+        id: "economic-expenditure-baseline", kind: "economic.expenditure.baseline",
+        summary: [
+          `Observed expenditure for ${baseline.projectWorkspaceId}`,
+          ...(baseline.targetMilestoneId === undefined ? [] : [`milestone ${baseline.targetMilestoneId}`]),
+          ...(baseline.approachId === undefined ? [] : [`approach ${baseline.approachId}`]),
+          `${baseline.closedStagesWithoutMilestone} closed stages without milestone progress`,
+          ...(baseline.expectedStages === undefined ? [] : [`${baseline.expectedStages} stages expected`]),
+          `${baseline.totalOnlineMs} ms online (${baseline.reworkAndUpkeepOnlineMs} ms rework/upkeep, ${baseline.totalMovementOnlineMs} ms movement)`,
+          `${baseline.totalKnownCommuteM} m known commute, ${baseline.detourCount} detours, ${baseline.setbackCount} setbacks`,
+          ...baseline.topLosses.map(loss => `${loss.resource} ${loss.totalConsumed} ${loss.kind} consumed, ${loss.meanPerStage} per stage` +
+            (loss.verifiedStageRunway === undefined ? "" : `, verified runway ${loss.verifiedStageRunway} stages`)),
+        ].join(", "),
+        references: [],
+      });
+    }
     const visible = findings.slice(0, request.budget?.maxCandidates ?? 256);
     const truncated = visible.length < findings.length || visible.some((row) => row.summary.length > 2_000);
     const issues: ResourceIssue[] = [];
@@ -524,6 +567,9 @@ export function createEconomicCognitionModule(
           ...(assessment.comparison === undefined
             ? {}
             : { opportunityCost: assessment.comparison }),
+          ...(state.observedExpenditureBaseline === undefined
+            ? {}
+            : { observedExpenditureBaseline: state.observedExpenditureBaseline }),
           memoryCandidates: assessment.memoryCandidates,
           personalProjectCandidates: state.personalCandidates ?? [],
           traitAssessments: assessment.traitAssessments,

@@ -68,6 +68,8 @@ export interface CognitiveEconomicCandidateInput {
   readonly time?:
     | { readonly status: "known"; readonly value: number; readonly unit: string }
     | { readonly status: "unknown"; readonly reason?: string };
+  readonly perAttemptResources?: CognitiveEconomicCandidateInput["resources"];
+  readonly perAttemptTime?: CognitiveEconomicCandidateInput["time"];
   readonly durability?: string;
   readonly space?: { readonly value: number; readonly unit: string };
   readonly risks?: readonly string[];

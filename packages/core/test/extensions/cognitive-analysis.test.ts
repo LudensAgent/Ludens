@@ -11,6 +11,7 @@ import {
 import type { ResourceRef } from "@ludens/cognitive-resources/contracts";
 import {
   createCognitiveAnalysisPort,
+  type CognitiveEconomicCandidateInput,
   type CognitiveInputResolution,
   type ResolveCognitiveInputsRequest,
 } from "@ludens/core/extensions/cognitive-analysis.ts";
@@ -489,10 +490,23 @@ test("tool accepts evaluate subjects, partial budgets and anchored refs", async 
 
 test("the economic analysis schema describes stock targets and candidate details", () => {
   const tools = createCognitiveTools({ port: { scope: SCOPE, analyze: () => assert.fail("schema inspection invoked analysis") } });
-  const fields = tools.find(tool => tool.name === COGNITIVE_TOOL_NAMES.analyze)!.parameters.properties as Record<string, unknown>;
+  const analyze = tools.find(tool => tool.name === COGNITIVE_TOOL_NAMES.analyze)!;
+  const fields = analyze.parameters.properties as Record<string, unknown>;
+  assert.match(analyze.description, /perAttemptResources\?/);
+  assert.match(analyze.description, /perAttemptTime\?/);
   const string = { type: "string" };
   const number = { type: "number" };
   const strings = { type: "array", maxItems: 16, items: string };
+  const resources = { type: "array", maxItems: 16, items: {
+    type: "object", required: ["resourceId"], additionalProperties: false,
+    properties: { resourceId: string, amount: number, unit: string, note: string },
+  } };
+  const time = { oneOf: [
+    { type: "object", required: ["status", "value", "unit"], additionalProperties: false,
+      properties: { status: { type: "string", enum: ["known"] }, value: number, unit: string } },
+    { type: "object", required: ["status"], additionalProperties: false,
+      properties: { status: { type: "string", enum: ["unknown"] }, reason: string } },
+  ] };
   for (const [name, expected] of [
     ["stockTargets", {
       type: "array", maxItems: 16, items: {
@@ -505,16 +519,7 @@ test("the economic analysis schema describes stock targets and candidate details
         type: "object", required: ["id", "label"], additionalProperties: false,
         properties: {
           id: string, label: string, durability: string,
-          resources: { type: "array", maxItems: 16, items: {
-            type: "object", required: ["resourceId"], additionalProperties: false,
-            properties: { resourceId: string, amount: number, unit: string, note: string },
-          } },
-          time: { oneOf: [
-            { type: "object", required: ["status", "value", "unit"], additionalProperties: false,
-              properties: { status: { type: "string", enum: ["known"] }, value: number, unit: string } },
-            { type: "object", required: ["status"], additionalProperties: false,
-              properties: { status: { type: "string", enum: ["unknown"] }, reason: string } },
-          ] },
+          resources, time, perAttemptResources: resources, perAttemptTime: time,
           space: { type: "object", required: ["value", "unit"], additionalProperties: false,
             properties: { value: number, unit: string } },
           risks: strings, benefits: strings, displaces: strings, assumptions: strings, unknowns: strings,
@@ -538,15 +543,18 @@ test("the live economics tool forwards only the stock targets and alternatives i
   }) });
   const stockTargets = [{ resourceId: "fiber", reserve: 5, protected: 1, unit: "count", note: "trial" }];
   const candidates = [
-    { id: "a", label: "First", time: { status: "unknown", reason: "unmeasured" } },
+    { id: "a", label: "First", time: { status: "unknown", reason: "unmeasured" },
+      perAttemptResources: [], perAttemptTime: { status: "unknown", reason: "not timed" } },
     { id: "c", label: "Unmeasured", time: { status: "unknown" } },
     {
       id: "b", label: "Second", resources: [{ resourceId: "fiber", amount: 0, unit: "count", note: "estimate" }],
+      perAttemptResources: [{ resourceId: "fiber", amount: 0, unit: "count", note: "reused" }, { resourceId: "supply" }],
+      perAttemptTime: { status: "known", value: 0.25, unit: "hours" },
       time: { status: "known", value: 2.5, unit: "hours" }, durability: "wear",
       space: { value: 1, unit: "slot" }, risks: ["delay"], benefits: ["reuse"],
       displaces: ["a"], assumptions: ["access"], unknowns: ["loss"],
     },
-  ];
+  ] satisfies CognitiveEconomicCandidateInput[];
   const base = { operation: "context", moduleIds: ["economics"], inputRefs: [] };
   const guide = createCognitiveLearningToolPackages()[0]!.manifest.quickGuide;
   for (const name of ["stockTargets", "candidates", "economics", "environment", "inputRefs"]) {
@@ -676,6 +684,30 @@ test("invalid economic inputs are rejected at their field before resolving any h
       operation: "context", moduleIds: ["economics"], topic: "alternatives", ...inputs,
     });
     assert.equal(result.metadata?.errorCode, "invalid_arguments", `${label}: ${result.content}`);
+  }
+});
+
+test("invalid recurring candidate costs identify the offending field before analysis", async () => {
+  const tools = createCognitiveTools({ port: { scope: SCOPE, analyze: () => assert.fail("invalid costs reached analysis") } });
+  const resource = { resourceId: "supply" };
+  const knownTime = { status: "known", value: 2, unit: "minutes" };
+  for (const [label, costs, diagnostic] of [
+    ["duplicate resource", { perAttemptResources: [resource, { ...resource, unit: "kg" }] }, "perAttemptResources must use unique ids"],
+    ["too many resources", { perAttemptResources: Array(17).fill(resource) }, "perAttemptResources must be an array with at most 16 entries"],
+    ["negative resource cost", { perAttemptResources: [{ ...resource, amount: -1 }] }, "perAttemptResources[0].amount must be a finite"],
+    ["nonfinite resource cost", { perAttemptResources: [{ ...resource, amount: NaN }] }, "perAttemptResources[0].amount must be a finite"],
+    ["extra resource field", { perAttemptResources: [{ ...resource, price: 2 }] }, "perAttemptResources[0].price is not supported"],
+    ["nonfinite time", { perAttemptTime: { ...knownTime, value: Infinity } }, "perAttemptTime.value must be a finite"],
+    ["missing time unit", { perAttemptTime: { status: "known", value: 0 } }, "perAttemptTime.unit must contain nonblank text"],
+    ["unknown time with quantity", { perAttemptTime: { status: "unknown", value: 0 } }, "perAttemptTime.value is not supported"],
+    ["extra time field", { perAttemptTime: { ...knownTime, score: 1 } }, "perAttemptTime.score is not supported"],
+  ] as const) {
+    const result = await invokeTool(tools, COGNITIVE_TOOL_NAMES.analyze, {
+      operation: "context", moduleIds: ["economics"], candidates: [{ id: "option", label: "Option", ...costs }],
+    });
+    assert.equal(result.status, "failed", label);
+    assert.equal(result.metadata?.errorCode, "invalid_arguments", label);
+    assert.ok(result.content.includes(`candidates[0].${diagnostic}`), `${label}: ${result.content}`);
   }
 });
 
