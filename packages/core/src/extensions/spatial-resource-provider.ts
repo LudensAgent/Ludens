@@ -198,6 +198,8 @@ interface FrontierGroup {
   maxY: number;
   near: VoxelCell;
   nearHorizontalGap: boolean;
+  unvisitedCount: number;
+  nearUnvisited?: VoxelCell;
 }
 
 function recordFrontier(
@@ -205,9 +207,11 @@ function recordFrontier(
   bearing: string,
   cell: VoxelCell,
   horizontalGap: boolean,
+  unvisited = false,
 ) {
   const group = groups.get(bearing) ?? {
     count: 0, minY: cell.y, maxY: cell.y, near: cell, nearHorizontalGap: horizontalGap,
+    unvisitedCount: 0,
   };
   group.count += 1;
   group.minY = Math.min(group.minY, cell.y);
@@ -216,6 +220,12 @@ function recordFrontier(
       (cell.distSq === group.near.distSq && horizontalGap && !group.nearHorizontalGap)) {
     group.near = cell;
     group.nearHorizontalGap = horizontalGap;
+  }
+  if (unvisited) {
+    group.unvisitedCount += 1;
+    if (group.nearUnvisited === undefined || compareVoxelCells(cell, group.nearUnvisited) < 0) {
+      group.nearUnvisited = cell;
+    }
   }
   groups.set(bearing, group);
 }
@@ -390,6 +400,7 @@ function summarizeLocalRoom(
 function summarizeOpenFrontiers(
   emptyByY: ReadonlyMap<number, readonly OpenCell[]>,
   observed: ReadonlyMap<string, SpatialElementFact["state"]>,
+  occupiedMaterials: ReadonlyMap<string, string>,
   bounds: SpatialBounds3,
   visitedCells: ResolvedSpatialResourceContext["visitedCells"],
 ) {
@@ -403,6 +414,16 @@ function summarizeOpenFrontiers(
   const visited = visitedCells && new Set(visitedCells
     .filter(point => point.length === 3 && point.every(Number.isFinite))
     .map(point => point.map(Math.floor).join(",")));
+  const isNearVisited = ({ x, y, z }: VoxelCell) => {
+    if (visited === undefined) return false;
+    for (let dx = -2; dx <= 2; dx += 1) {
+      const reachZ = 2 - Math.abs(dx);
+      for (let dz = -reachZ; dz <= reachZ; dz += 1) {
+        if (visited.has(`${x + dx},${y},${z + dz}`)) return true;
+      }
+    }
+    return false;
+  };
   const groups = new Map<string, FrontierGroup>();
   const lowerGroups = new Map<string, FrontierGroup>();
   const walkableGroups = new Map<string, FrontierGroup>();
@@ -431,15 +452,16 @@ function summarizeOpenFrontiers(
       const step = CARDINAL_FACES.find(([nx, , nz]) =>
         STEP_ELEVATIONS.some(ny => isUnknown(x + nx, y + ny, z + nz)));
       if (step) {
-        recordFrontier(walkableGroups, bearing ?? step[3], cell, true);
+        const unvisited = visited !== undefined && !isNearVisited(cell);
+        recordFrontier(walkableGroups, bearing ?? step[3], cell, true, unvisited);
       }
     }
   }
   const rankGroups = (byBearing: ReadonlyMap<string, FrontierGroup>) =>
     [...byBearing].sort(([a, left], [b, right]) =>
       right.count - left.count || left.near.distSq - right.near.distSq || a.localeCompare(b));
-  const describeGroup = ([bearing, { count, minY, maxY, near }]: [string, FrontierGroup], visitTag = "") => {
-    return `${bearing}(${count} ${count === 1 ? "cell" : "cells"}, y=${elevationRange(minY, maxY)}, near ${formatVoxelCell(near)}${visitTag})`;
+  const describeGroup = ([bearing, { count, minY, maxY, near }]: [string, FrontierGroup], tag = "", sample = near) => {
+    return `${bearing}(${count} ${count === 1 ? "cell" : "cells"}, y=${elevationRange(minY, maxY)}, near ${formatVoxelCell(sample)}${tag})`;
   };
   const primary = rankGroups(groups).slice(0, 6);
   const displayed = new Map(primary);
@@ -457,28 +479,36 @@ function summarizeOpenFrontiers(
     lines.push(`lower open frontiers (y<=${lowerMaxY}): ${lower.map(group => describeGroup(group)).join("; ")}`);
   }
   if (walkableGroups.size > 0) {
-    const summaries = rankGroups(walkableGroups).slice(0, 6).map((group) => {
-      if (visited === undefined) return describeGroup(group);
-      const { x, y, z } = group[1].near;
-      let nearTrail = false;
-      for (let dx = -2; dx <= 2 && !nearTrail; dx += 1) {
-        const reachZ = 2 - Math.abs(dx);
-        for (let dz = -reachZ; dz <= reachZ && !nearTrail; dz += 1) {
-          nearTrail = visited.has(`${x + dx},${y},${z + dz}`);
-        }
+    const rankedWalkable = [...walkableGroups].sort(([a, left], [b, right]) =>
+      Number(right.unvisitedCount > 0) - Number(left.unvisitedCount > 0) ||
+      right.count - left.count ||
+      (left.nearUnvisited ?? left.near).distSq - (right.nearUnvisited ?? right.near).distSq ||
+      a.localeCompare(b));
+    const summaries = rankedWalkable.slice(0, 6).map((group) => {
+      const { count, near, unvisitedCount, nearUnvisited } = group[1];
+      const sample = nearUnvisited ?? near;
+      const floorMaterial = occupiedMaterials.get(`${sample.x},${sample.y - 1},${sample.z}`);
+      const tags: string[] = [];
+      if (visited !== undefined) {
+        if (unvisitedCount === 0) tags.push("visited");
+        else if (unvisitedCount < count) tags.push(`${unvisitedCount}/${count} unvisited`);
+        else tags.push("unvisited");
       }
-      return describeGroup(group, nearTrail ? "[visited]" : "[unvisited]");
+      if (floorMaterial !== undefined) tags.push(`on ${floorMaterial}`);
+      const tag = tags.length > 0 ? `[${tags.join(", ")}]` : "";
+      return describeGroup(group, tag, sample);
     });
     lines.push(`walkable frontiers (standable adjacent to unknown): ${summaries.join("; ")}`);
   }
   const localRoom = summarizeLocalRoom(standable, isUnknown, centerX, centerY, centerZ, visited);
-  const passages = summarizeWalkablePassages(standable, isUnknown, bounds, centerX, centerY, centerZ, visited);
+  const passages = summarizeWalkablePassages(standable, isUnknown, occupiedMaterials, bounds, centerX, centerY, centerZ, visited);
   return { lines, walkablePassages: passages && [localRoom, passages].filter(Boolean).join("\n") };
 }
 
 function summarizeWalkablePassages(
   standable: ReadonlyMap<string, VoxelCell>,
   isUnknown: (x: number, y: number, z: number) => boolean,
+  occupiedMaterials: ReadonlyMap<string, string>,
   bounds: SpatialBounds3,
   centerX: number,
   centerY: number,
@@ -597,7 +627,9 @@ function summarizeWalkablePassages(
     const branchDetails = branches.map(cell => {
       const dy = cell.y - Math.round(centerY);
       const dyTag = Math.abs(dy) < 2 ? "" : `,${dy > 0 ? "+" : ""}${dy}y`;
-      return `${formatVoxelCell(cell)}[${compassBearing(cell.x - centerX, cell.z - centerZ)}${dyTag}]`;
+      const floorMaterial = occupiedMaterials.get(`${cell.x},${cell.y - 1},${cell.z}`);
+      const matTag = floorMaterial === undefined ? "" : `, on ${floorMaterial}`;
+      return `${formatVoxelCell(cell)}[${compassBearing(cell.x - centerX, cell.z - centerZ)}${dyTag}${matTag}]`;
     });
     const verticalLinks = steps === undefined ? [] : collectVerticalLinks(cells, 6);
     return [
@@ -724,6 +756,7 @@ function summarizeObservedOpenSpace(
   const centerY = (min[1] + max[1]) / 2;
   const emptyByY = new Map<number, OpenCell[]>();
   const observed = new Map<string, SpatialElementFact["state"]>();
+  const occupiedMaterials = new Map<string, string>();
   const sliceEmptyByY = new Map<number, OpenCell[]>();
   const sliceObservedInBoundsByY = new Map<number, number>();
   const sliceSeen = new Set<string>();
@@ -760,6 +793,9 @@ function summarizeObservedOpenSpace(
     if (element.coordinates.length < 3) continue;
     const [x, y, z] = element.coordinates as readonly [number, number, number];
     if (element.state !== "unknown") observed.set(`${x},${y},${z}`, element.state);
+    if (element.state === "occupied" && element.material !== undefined && element.material.trim().length > 0) {
+      occupiedMaterials.set(`${x},${y},${z}`, element.material.trim());
+    }
     if (element.state === "empty") {
       totalEmpty += 1;
       const cell = { x, z, distSq: (x - refX) ** 2 + (z - refZ) ** 2 };
@@ -819,7 +855,7 @@ function summarizeObservedOpenSpace(
     const closest = layersByDistance.slice(0, MAX_OPEN_LAYERS);
     // Preserve primary frontier ties by sorting the same layers as the nearest-only summary.
     for (const [, cells] of closest) cells.sort(compareOpenCells);
-    const frontiers = summarizeOpenFrontiers(emptyByY, observed, target.bounds, visitedCells);
+    const frontiers = summarizeOpenFrontiers(emptyByY, observed, occupiedMaterials, target.bounds, visitedCells);
     walkablePassages = frontiers.walkablePassages;
     let nearLayers = closest;
     let elevationSpan = "";
