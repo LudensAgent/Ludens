@@ -2297,7 +2297,7 @@ describe("createSessionRuntime", () => {
     });
   });
 
-  it("reports rough terrain at a Workspace route anchor until a completed facility covers it", async () => {
+  it("refreshes route anchor and facility apron facts immediately after complete and apron_batch", async (t) => {
     await withRuntime(async (input) => {
       let now = 10_000;
       let dimension = "upper";
@@ -2320,11 +2320,12 @@ describe("createSessionRuntime", () => {
       const cells = [[99, 69], [99, 70], [99, 71], [100, 69]] as const;
       const frame = cells.map(([x, y]) => ({ x, y, z: -268, expect: "frame" }));
       const intact = frame.map(({ x, y, z, expect }) => observed(x, y, z, expect));
-      const terrain = Array.from({ length: 9 }, (_, i) => 96 + i).flatMap((x) =>
+      let rough = true;
+      const terrain = () => Array.from({ length: 9 }, (_, i) => 96 + i).flatMap((x) =>
         Array.from({ length: 8 }, (_, i) => -272 + i).flatMap((z) => {
           if (z === -268 && (x === 99 || x === 100)) return [];
-          const floor = x >= 102 && x <= 103 && z >= -268 && z <= -267 ? 65 : 69;
-          if ((x === 97 && z === -269) || (x === 103 && z === -266)) {
+          const floor = rough && x >= 102 && x <= 103 && z >= -268 && z <= -267 ? 65 : 69;
+          if (rough && ((x === 97 && z === -269) || (x === 103 && z === -266))) {
             return [observed(x, 69, z, "soil"), observed(x, 70, z, "soil"),
               observed(x, 71, z, "pillar"), observed(x, 72, z, "empty")];
           }
@@ -2332,7 +2333,7 @@ describe("createSessionRuntime", () => {
         }),
       );
       host.observeSpatialRegion = async ({ min, max }) => dimension === "upper"
-        ? [...intact, ...terrain].filter(({ x, y, z }) =>
+        ? [...intact, ...terrain()].filter(({ x, y, z }) =>
             x >= min.x && x <= max.x && y >= min.y && y <= max.y && z >= min.z && z <= max.z)
         : [];
       const blueprints = createDirectorySpatialBlueprintStore(
@@ -2346,7 +2347,9 @@ describe("createSessionRuntime", () => {
         persistence: createInMemoryWorkingContextPersistence(), clock: () => now,
       });
       let context = "";
-      let completeFacility = false;
+      const agenda = createAgendaStore({ clock: () => now });
+      const start = t.mock.method(input.stores.l4, "start");
+      let planOperation: "complete" | "apron_batch" | undefined;
       const handle = await createSessionRuntime({
         ...input,
         host,
@@ -2360,17 +2363,18 @@ describe("createSessionRuntime", () => {
             context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
           },
         },
-        contextState: { enabled: true, workspace: { store: workspaceStore } },
+        contextState: { enabled: true, workspace: { store: workspaceStore }, agenda: { store: agenda } },
         model: {
           id: "route-apron-observations",
           async generate(request) {
             const metadata = { providerId: "fake", model: request.model };
             context = request.messages.filter(({ role }) => role === "user").map(({ content }) => content ?? "").join("\n");
-            if (completeFacility) {
-              completeFacility = false;
+            if (planOperation !== undefined) {
+              const operation = planOperation;
+              planOperation = undefined;
               return { finishReason: "tool_calls", metadata, toolCalls: [{
-                id: "complete-frame", name: "blueprint__plan",
-                arguments: { operation: "complete", blueprintId: "frame", observed: intact },
+                id: `${operation}-frame`, name: "blueprint__plan",
+                arguments: { operation, blueprintId: "frame", ...(operation === "complete" ? { observed: intact } : {}) },
               }] };
             }
             return { finishReason: "stop", content: "Observed.", metadata };
@@ -2451,14 +2455,36 @@ describe("createSessionRuntime", () => {
         assert.doesNotMatch(await read(), apronSignal, "the prior space's patrol cleared the old anchor report");
         now += 15_000;
         await readUntil((line) => line.includes(anchorId));
-        completeFacility = true;
-        await read();
-        const transcript = await input.stores.sessionStorage.read((stores) => stores.transcript.read(handle.sessionId));
-        const result = transcript.find(({ message }) => message.toolCallId === "complete-frame")?.message;
-        assert.equal(result?.metadata?.toolResultStatus, "completed", result?.content);
-        now += 15_000;
-        const facilitySignal = await readUntil((line) => line.includes('frame "Portal frame"'));
+        const stage = await workspaceStore.create({
+          sessionId: handle.sessionId, horizon: "stage", parentWorkspaceId: workspace.workspaceId,
+          goal: "Survey the approach", checklist: ["Record the route"],
+        });
+        const workspaces = await workspaceStore.list(handle.sessionId);
+        const focusFact = /^Facility perimeter terrain fact:/m;
+        assert.doesNotMatch(await read(), focusFact, "ordinary progress before completion");
+        planOperation = "complete";
+        assert.match(await read(), /^Facility perimeter terrain fact: frame:/m, "the completed facility is immediately in focus");
+        const facilitySignal = (await read()).match(apronSignal)?.[0] ?? "";
+        assert.match(facilitySignal, /frame "Portal frame"/, "the next admission sees the facility at the same clock time");
         assert.ok(!facilitySignal.includes(anchorId), facilitySignal);
+        now += 180_000;
+        assert.match(await read(), focusFact, "completion still in focus at 180 seconds");
+        now += 1;
+        assert.doesNotMatch(await read(), focusFact, "completion window expired");
+        assert.match(context, apronSignal, "rough terrain is still observed");
+        rough = false;
+        planOperation = "apron_batch";
+        await read();
+        assert.doesNotMatch(await read(), apronSignal, "graded terrain clears the report without waiting for another patrol interval");
+        const transcript = await input.stores.sessionStorage.read(stores => stores.transcript.read(handle.sessionId));
+        for (const id of ["complete-frame", "apron_batch-frame"]) {
+          const result = transcript.find(({ message }) => message.toolCallId === id)?.message;
+          assert.equal(result?.metadata?.toolResultStatus, "completed", result?.content ?? id);
+        }
+        assert.deepEqual(await workspaceStore.getActive(handle.sessionId), stage);
+        assert.deepEqual(await workspaceStore.list(handle.sessionId), workspaces);
+        assert.deepEqual(await agenda.list({ status: "all" }), []);
+        assert.equal(start.mock.callCount(), 0, "perimeter observations never start a skill");
       } finally {
         unsubscribe();
         await handle.close();
@@ -2466,13 +2492,23 @@ describe("createSessionRuntime", () => {
     });
   });
 
-  it("shows nearby apron terrain and surfaces it in focus at stage gaps and after failures without creating work", async () => {
+  it("shows nearby apron terrain at stage gaps and after failures or explosions without creating work", async (t) => {
     await withRuntime(async (input) => {
       let now = 10_000;
       let dimension = "room-a";
       let ready = true;
+      let pitDepth = 3;
+      let pendingTerrainRead: Promise<unknown> | undefined;
       let receive: ((batch: WorldObservationBatch) => void) | undefined;
-      const host: GameAdapterHost = Object.create(input.host);
+      let sendSignal: ((raw: unknown) => void | Promise<void>) | undefined;
+      const eventSource: NonNullable<GameAdapterHost["eventSource"]> = {
+        source: { id: "apron-events", async subscribe(listener) { sendSignal = listener; return () => { sendSignal = undefined; }; } },
+        createNormalizer: sessionId => ({ normalize: raw => ({
+          id: `apron-event-${now}`, type: String(raw), sessionId, gameId: "gridworld", source: "apron-events",
+          category: "world", summary: String(raw), timestamp: now, urgency: "low", handlingHint: "passive", payload: {},
+        }) }),
+      };
+      const host: GameAdapterHost = Object.assign(Object.create(input.host), { eventSource });
       host.readHealth = () => ({ state: ready ? "ready" : "disconnected", since: now });
       host.readEnvironmentIdentity = async () => ({
         ...(await input.host.readEnvironmentIdentity()),
@@ -2489,18 +2525,21 @@ describe("createSessionRuntime", () => {
       const cells = Array.from({ length: 25 }, (_, i) => ({ x: i % 5, y: 0, z: Math.floor(i / 5), expect: "panel" }));
       const observed = (x: number, y: number, z: number, ySurface: number) =>
         ({ x, y, z, status: "observed", actual: y <= ySurface ? "panel" : "empty", empty: y > ySurface });
-      host.observeSpatialRegion = async () => [
-        ...cells.map(({ x, y, z }) => observed(x, y, z, 0)),
-        ...Array.from({ length: 4 }, (_, i) => i + 5).flatMap(x =>
-          Array.from({ length: 5 }, (_, z) => z).flatMap(z => {
-            const floor = x < 7 && z >= 1 && z <= 2 ? -3 : 0;
-            return [observed(x, floor, z, floor), observed(x, floor + 1, z, floor)];
-          }),
-        ),
-        { x: 8, y: 1, z: 1, status: "observed", actual: "panel", empty: false },
-        { x: 8, y: 2, z: 1, status: "observed", actual: "cap", empty: false },
-        { x: 8, y: 2, z: 3, status: "observed", actual: "frame", empty: false },
-      ];
+      host.observeSpatialRegion = async () => {
+        if (pendingTerrainRead) await pendingTerrainRead;
+        return [
+          ...cells.map(({ x, y, z }) => observed(x, y, z, 0)),
+          ...Array.from({ length: 4 }, (_, i) => i + 5).flatMap(x =>
+            Array.from({ length: 5 }, (_, z) => z).flatMap(z => {
+              const floor = x < 7 && z >= 1 && z <= 2 ? -pitDepth : 0;
+              return [observed(x, floor, z, floor), observed(x, floor + 1, z, floor)];
+            }),
+          ),
+          { x: 8, y: 1, z: 1, status: "observed", actual: "panel", empty: false },
+          { x: 8, y: 2, z: 1, status: "observed", actual: "cap", empty: false },
+          { x: 8, y: 2, z: 3, status: "observed", actual: "frame", empty: false },
+        ];
+      };
       const blueprints = createDirectorySpatialBlueprintStore(
         join(input.stores.dataDir, "profiles", input.profileId, "cognitive", input.partition, "blueprints")
       );
@@ -2513,6 +2552,8 @@ describe("createSessionRuntime", () => {
       });
       const agendaStore = createAgendaStore({ clock: () => now });
       const executionEvents = new Set<(event: SkillExecutionLifecycleEvent) => void>();
+      const start = t.mock.method(input.stores.l4, "start");
+      const adapterSignals: string[] = [];
       const l4: typeof input.stores.l4 = {
         ...input.stores.l4,
         subscribe(listener) {
@@ -2525,6 +2566,7 @@ describe("createSessionRuntime", () => {
         },
       };
       let context = "";
+      let blueprintGuide = "";
       const handle = await createSessionRuntime({
         ...input,
         stores: { ...input.stores, l4 },
@@ -2540,16 +2582,20 @@ describe("createSessionRuntime", () => {
           },
         },
         contextState: { enabled: true, workspace: { store: workspaceStore }, agenda: { store: agendaStore } },
+        onSignal: signal => adapterSignals.push(signal.type),
         model: {
           id: "apron-observations",
           async generate(request) {
             context = request.messages.filter(({ role }) => role === "user").map(({ content }) => content ?? "").join("\n");
+            blueprintGuide = request.messages.flatMap(({ content }) => content?.split("\n") ?? [])
+              .find(line => line.startsWith("[spatial-blueprint@")) ?? "";
             return { finishReason: "stop", content: "Observed.", metadata: { providerId: "fake", model: request.model } };
           },
         },
       });
       const feed = new EventEmitter();
       const unsubscribe = handle.observer.subscribe((event) => {
+        if (event.kind === "wakeup_run_finished") feed.emit("wakeupFinished");
         if (["observation_ingested", "observation_ingest_failed", "observation_rejected"].includes(event.kind)) {
           feed.emit("ingested", event);
         }
@@ -2588,6 +2634,9 @@ describe("createSessionRuntime", () => {
         assert.match(context, /facility "Hall".*4 pit cols \(nearest patch siteBounds=\(5,-3,0\)\.\.\(7,1,3\), rim y=0, 4 cols \/ ~12 backfill cells\)/);
         assert.match(context, /1 1x1 pillar col at e.g. cap@\(8,2,1\), 1 floating remnant at e.g. frame@\(8,2,3\)/);
         assert.match(context, /Optional if you choose to address it: blueprint__design/);
+        const apronSummary = context.match(/\[signal:blueprint:apron_terrain\][^\n]*\n([^\n]+)/)?.[1] ?? "";
+        assert.match(apronSummary, /blueprint__plan\(operation:"apron_batch"\) for reachable fill\/clear steps/);
+        assert.match(blueprintGuide, /minor unreachable cells; optional apron_batch plans read-only perimeter fill\/clear steps\./);
         assert.doesNotMatch(context, /not a mandatory task/);
         const focusFact = /\[state:summary\][^\n]*\n(?:[^\n]+\n)*?Facility perimeter terrain fact:/;
         assert.match(context, focusFact, "between stages");
@@ -2595,6 +2644,7 @@ describe("createSessionRuntime", () => {
         assert.ok(perimeterLine && perimeterLine.length <= 300);
         assert.match(perimeterLine, /facility.*siteBounds=\(5,-3,0\)\.\.\(7,1,3\).*rim y=0.*~12 backfill cells/);
         assert.match(perimeterLine, /cap@\(8,2,1\).*frame@\(8,2,3\).*remain optional\.$/);
+        assert.match(perimeterLine, /blueprint__plan apron_batch, blueprint__design, or context__agenda remain optional\./);
         assert.deepEqual(await workspaceStore.list(handle.sessionId), []);
         assert.deepEqual(await agendaStore.list(), []);
 
@@ -2604,6 +2654,7 @@ describe("createSessionRuntime", () => {
         });
         const workspace = await workspaceStore.getActive(handle.sessionId);
         assert.ok(workspace);
+        const workspaces = await workspaceStore.list(handle.sessionId);
         assert.doesNotMatch(await read(), focusFact, "ordinary stage progress");
         for (const listener of executionEvents) listener({
           eventId: "apron-failure", executionId: "survey-failure", revision: 1, occurredAt: now,
@@ -2616,6 +2667,48 @@ describe("createSessionRuntime", () => {
         now += 90_001;
         assert.doesNotMatch(await read(), focusFact, "execution failure expired");
         assert.match(context, signal, "the actor position is still fresh");
+
+        const currentPerimeter = () => context.split("\n").find(line => line.startsWith("Facility perimeter terrain fact:")) ?? "";
+        for (const [path, depth] of [["direct run", 2], ["wakeup", 4], ["in-run signal", 4]] as const) {
+          await ingest("position", "(5, 0, 2)");
+          assert.doesNotMatch(await read(), focusFact, path);
+          pitDepth = depth;
+          const event = "world.Explosion";
+          const pit = `siteBounds=(5,-${depth},0)`;
+          if (path === "wakeup") {
+            pendingTerrainRead = once(feed, "releaseTerrain");
+            try {
+              const finished = once(feed, "wakeupFinished", { signal: AbortSignal.timeout(5_000) });
+              const published = await handle.runtime.publishEvent({ signal: {
+                id: "apron-wakeup", sessionId: handle.sessionId, gameId: "gridworld", source: "apron-events", category: "world",
+                type: event, timestamp: now, summary: event, urgency: "high", handlingHint: "fast_wakeup", payload: {},
+              } });
+              assert.equal(published.wakeup?.started, true, path);
+              await finished;
+              assert.match(currentPerimeter(), /siteBounds=\(5,-2,0\)/, "the wakeup can use prior evidence while the patrol reads");
+            } finally {
+              pendingTerrainRead = undefined;
+              feed.emit("releaseTerrain");
+            }
+            const deadline = AbortSignal.timeout(2_000);
+            do { await read(); } while (!currentPerimeter().includes(pit) && !deadline.aborted);
+          } else {
+            const result = await handle.runtime.run(path === "direct run"
+              ? { trigger: { type: "game_event", event, payload: {} } }
+              : { trigger: { type: "user_input", content: "Observe the approach." }, onAccepted: async () => {
+                assert.ok(sendSignal);
+                await sendSignal(event);
+                assert.deepEqual(adapterSignals, [event], "the normalized signal still reaches the observer");
+              } });
+            assert.equal(result.status, "completed", path);
+          }
+          assert.ok(currentPerimeter().includes(pit), `${path} must see the current pit depth: ${currentPerimeter()}`);
+          now += 180_000;
+          assert.match(await read(), focusFact, `${path} at 180 seconds`);
+          now += 1;
+          assert.doesNotMatch(await read(), focusFact, `${path} after 180 seconds`);
+          assert.match(context, signal, "the perimeter remains observable after the focus window expires");
+        }
 
         for (const [label, position] of [
           ["horizontal range", "(25, 0, 0)"],
@@ -2639,8 +2732,9 @@ describe("createSessionRuntime", () => {
           assert.doesNotMatch(await read(), signal, `dimension transition to ${nextSpace}`);
         }
         assert.deepEqual(await workspaceStore.getActive(handle.sessionId), workspace);
-        assert.equal((await workspaceStore.list(handle.sessionId)).length, 1);
-        assert.deepEqual(await agendaStore.list(), []);
+        assert.deepEqual(await workspaceStore.list(handle.sessionId), workspaces);
+        assert.deepEqual(await agendaStore.list({ status: "all" }), []);
+        assert.equal(start.mock.callCount(), 0, "perimeter observations never start a skill");
       } finally {
         unsubscribe();
         await handle.close();

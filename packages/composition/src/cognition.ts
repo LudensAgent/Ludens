@@ -1078,16 +1078,22 @@ export async function createCognitionLayer(
   const readFacilityApronReports: CognitionLayer["readFacilityApronReports"] = (filter) => {
     const liveSpaceId = normalizeBlueprintSpaceId(filter?.spaceId);
     const pos = filter?.actorPosition;
-    return [...apronReports.values()].flatMap(({ report }) => {
-      if (liveSpaceId !== undefined && report.spaceId !== liveSpaceId) return [];
-      if (pos === undefined) return [report];
-      const distance = ({ min, max }: SpatialBlueprintBounds) => Math.hypot(
-        Math.max(min.x - pos.x, 0, pos.x - max.x), Math.max(min.z - pos.z, 0, pos.z - max.z));
-      if (distance(report.bounds) > 20 || Math.abs(pos.y - report.bounds.min.y) > 8) return [];
-      if (report.patches === undefined || report.patches.length <= 1) return [report];
-      const nearest = report.patches.reduce((best, patch) => distance(patch.bounds) < distance(best.bounds) ? patch : best);
-      return [distance(nearest.bounds) <= 10 ? { ...report, priorityPatch: nearest } : report];
-    });
+    const reports = [...apronReports.values()].flatMap(({ report }) =>
+      liveSpaceId === undefined || report.spaceId === liveSpaceId ? [report] : []);
+    if (pos === undefined) return reports;
+    const distance = ({ min, max }: SpatialBlueprintBounds) => Math.hypot(
+      Math.max(min.x - pos.x, 0, pos.x - max.x), Math.max(min.z - pos.z, 0, pos.z - max.z));
+    return reports.flatMap((report) => {
+      const boundsDistance = distance(report.bounds);
+      if (boundsDistance > 20 || Math.abs(pos.y - report.bounds.min.y) > 8) return [];
+      let resolved = report;
+      if (report.patches !== undefined && report.patches.length > 1) {
+        const nearest = report.patches.reduce((best, patch) => distance(patch.bounds) < distance(best.bounds) ? patch : best);
+        if (distance(nearest.bounds) <= 10) resolved = { ...report, priorityPatch: nearest };
+      }
+      const patchDistance = resolved.priorityPatch === undefined ? Infinity : distance(resolved.priorityPatch.bounds);
+      return [{ report: resolved, proximity: Math.min(boundsDistance, patchDistance), boundsDistance }];
+    }).sort((a, b) => a.proximity - b.proximity || a.boundsDistance - b.boundsDistance).map(({ report }) => report);
   };
   const readBlueprintCultivationReports: CognitionLayer["readBlueprintCultivationReports"] = (filter) => {
     const liveSpaceId = normalizeBlueprintSpaceId(filter?.spaceId);
@@ -1213,6 +1219,7 @@ export async function createCognitionLayer(
   const integrityOptions = {
     clock,
     nonSupportingLabels: new Set(domainSpec?.nonSupportingLabels),
+    fluidLabels: new Set(domainSpec?.fluidLabels),
     inPlaceTransformations: integrityInPlaceTransformations,
     equivalentMaterials: equivalentRules.equivalentMaterials,
     equivalentPlaceWithByTarget: equivalentRules.equivalentPlaceWithByTarget,
@@ -1443,6 +1450,7 @@ export async function createCognitionLayer(
       ...(domainSpec?.nonSupportingLabels === undefined
         ? {}
         : { nonSupportingLabels: domainSpec.nonSupportingLabels }),
+      ...(domainSpec?.fluidLabels === undefined ? {} : { fluidLabels: domainSpec.fluidLabels }),
       ...(domainSpec?.inPlaceTransformations === undefined
         ? {}
         : { inPlaceTransformations: domainSpec.inPlaceTransformations }),

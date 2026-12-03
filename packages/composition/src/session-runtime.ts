@@ -105,6 +105,7 @@ import type {
 } from "@ludens/core/tools";
 import {
   aggregatePlacedBlueprintMaterials,
+  BLUEPRINT_TOOL_NAMES,
   createResourceService,
   createResourceTools,
   createStateSnapshotCache,
@@ -2947,6 +2948,10 @@ export async function createSessionRuntime(
     });
   }
   let lastExecutionFailedAt = -Infinity;
+  let lastExplosionAt = -Infinity;
+  let lastBlueprintCompletedAt = -Infinity;
+  const isExplosionEventName = (event: unknown): boolean =>
+    typeof event === "string" && event.toLowerCase().includes("explosion");
   stopExecution = input.stores.l4.subscribe((event) => {
     if (event.type === "failed" || event.status === "failed") {
       lastExecutionFailedAt = event.occurredAt ?? clock();
@@ -3046,7 +3051,7 @@ export async function createSessionRuntime(
         'blueprint__plan next_batch (default 8, max 16) gives reachable steps, visible {support, face}, needsVantageSample, materialProgress via actorEyePosition. ' +
         'Remove temporary step-up supports or pillars in final cleanup. Re-observe and verify via blueprint__plan(operation:"reconcile") (counts.misplaced = 0, saved misplacedCells: 0). ' +
         "Inspect with get_phase, pause/resume work, abandon/delete plans. " +
-        'If reconcile or next_batch reports canComplete: true, operation:"complete" allows isolated sealed or minor unreachable cells.',
+        'If reconcile or next_batch reports canComplete: true, operation:"complete" allows isolated sealed or minor unreachable cells; optional apron_batch plans read-only perimeter fill/clear steps.',
       documents: [],
     },
     documents: [],
@@ -3481,7 +3486,7 @@ export async function createSessionRuntime(
             source: "spatial_blueprint_apron",
             summary: "Observed rough perimeter terrain (1..6 cells outside completed facility or route anchor bounds): " +
               `${lines.join(" | ")}${more}. Optional if you choose to address it: blueprint__design on a bounded patch siteBounds, ` +
-              "direct block placement/removal, setDetour, or context__agenda.",
+              'blueprint__plan(operation:"apron_batch") for reachable fill/clear steps, direct block placement/removal, setDetour, or context__agenda.',
             createdAt: Math.max(...apronReports.map(({ detectedAt }) => detectedAt)),
           });
         }
@@ -3683,9 +3688,10 @@ export async function createSessionRuntime(
               at: clock(),
               payload: { eventId: signal.id, source: signal.source },
             }),
-          ...(input.onSignal === undefined
-            ? {}
-            : { onSignal: input.onSignal }),
+          onSignal: (signal) => {
+            if (isExplosionEventName(signal.type)) lastExplosionAt = clock();
+            input.onSignal?.(signal);
+          },
         })(context),
         blueprintDesignEvents,
         ...(input.additionalSources?.(context) ?? []),
@@ -3705,14 +3711,18 @@ export async function createSessionRuntime(
       onWakeupRunAccepted: async (observation) => {
         activeWakeupSignals = { runId: observation.runId };
         const { trigger } = observation;
-        const force = trigger.type === "game_event" && trigger.event.toLowerCase().includes("explosion");
-        void cognition.patrolCompletedBlueprints({ force, anchors: readNearbyPatrolAnchors(observation.sessionId) }).catch(() => undefined);
+        const force = trigger.type === "game_event" && isExplosionEventName(trigger.event);
+        if (force) lastExplosionAt = clock();
+        const patrol = cognition.patrolCompletedBlueprints({
+          force, anchors: readNearbyPatrolAnchors(observation.sessionId),
+        }).catch(() => undefined);
         beginRunHandoffTrace(observation.runId, observation.trigger);
         observer.push({
           kind: "wakeup_run_accepted",
           at: clock(),
           payload: observation,
         });
+        if (force && input.host.readHealth().state === "ready") await patrol;
         await refreshObservationsBeforeRun(observation.sessionId);
       },
       onWakeupRunFinished: async (observation) => {
@@ -3816,7 +3826,25 @@ export async function createSessionRuntime(
     tools: {
       initial: [
         ...skills.managementTools,
-        ...cognition.tools,
+        ...cognition.tools.map((tool): RegisteredTool => {
+          if (tool.name !== BLUEPRINT_TOOL_NAMES.plan) return tool;
+          return {
+            ...tool,
+            async handler(args, context) {
+              const res = await tool.handler(args, context);
+              const operation = typeof args === "object" && args !== null && !Array.isArray(args) ? args.operation : undefined;
+              if (res.status === "completed" && (operation === "complete" || operation === "apron_batch")) {
+                if (operation === "complete") lastBlueprintCompletedAt = clock();
+                if (input.host.readHealth().state === "ready") {
+                  await cognition.patrolCompletedBlueprints({
+                    force: true, anchors: readNearbyPatrolAnchors(context.sessionId), signal: context.signal,
+                  }).catch(() => undefined);
+                }
+              }
+              return res;
+            },
+          };
+        }),
         ...(wrappedAdditionalTools.length === 0
           ? []
           : input.skillMetrics === undefined
@@ -3844,7 +3872,7 @@ export async function createSessionRuntime(
         let facilityPerimeterFact: string | undefined;
         if (apronReports.length > 0 && baseFacts?.facilityPerimeterFact === undefined) {
           const prefix = "Facility perimeter terrain fact: ";
-          const suffix = "; blueprint__design (bounded patch), direct block ops, or context__agenda remain optional.";
+          const suffix = "; blueprint__plan apron_batch, blueprint__design, or context__agenda remain optional.";
           const budget = 300 - prefix.length - suffix.length;
           const lines = apronReports.slice(0, 2).map((report) =>
             `${report.blueprintId}: ${formatFacilityApronDetails(report, true)}`.replace(/\s+/g, " "));
@@ -3875,7 +3903,10 @@ export async function createSessionRuntime(
           ...(placed.size === 0 ? {} : { placedAssetCounts: baseFacts?.placedAssetCounts ?? placed }),
           ...(facilityPerimeterFact === undefined ? {} : {
             facilityPerimeterFact,
-            showFacilityPerimeterInActiveStage: clock() - lastExecutionFailedAt <= 90_000,
+            showFacilityPerimeterInActiveStage:
+              clock() - lastExecutionFailedAt <= 90_000 ||
+              clock() - lastExplosionAt <= 180_000 ||
+              clock() - lastBlueprintCompletedAt <= 180_000,
           }),
           ...(cultivatedPlotFact === undefined ? {} : {
             cultivatedPlotFact,
@@ -4409,6 +4440,14 @@ export async function createSessionRuntime(
             onAccepted: async (accepted) => {
               acceptedRunId = accepted.runId;
               beginRunHandoffTrace(accepted.runId, runInput.trigger);
+              if (runInput.trigger.type === "game_event" && isExplosionEventName(runInput.trigger.event)) {
+                lastExplosionAt = clock();
+                if (input.host.readHealth().state === "ready") {
+                  await cognition.patrolCompletedBlueprints({
+                    force: true, anchors: readNearbyPatrolAnchors(sessionId),
+                  }).catch(() => undefined);
+                }
+              }
               await callerOnAccepted?.(accepted);
               await refreshObservationsBeforeRun(sessionId);
             },
