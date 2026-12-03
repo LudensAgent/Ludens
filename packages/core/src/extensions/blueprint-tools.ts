@@ -1751,7 +1751,7 @@ const ORTHOGONAL_DIRECTIONS: readonly OrthogonalDirection[] = [
   { face: "down", dx: 0, dy: -1, dz: 0 },
 ];
 
-function isCellSealed({ x, y, z }: SpatialCellCoord, solidKeys: ReadonlySet<string>): boolean {
+function isCellSealed({ x, y, z }: SpatialCellCoord, solidKeys: Pick<ReadonlySet<string>, "has">): boolean {
   return ORTHOGONAL_DIRECTIONS.every(({ dx, dy, dz }) =>
     solidKeys.has(cellKey(x + dx, y + dy, z + dz))
   );
@@ -1806,12 +1806,14 @@ function supportFaceSamplePoint(
   return { x: support.x + 0.5, y: support.y + 0.5, z: support.z - offset };
 }
 
+type SolidAt = (x: number, y: number, z: number) => boolean;
+
 function findFirstOccludingCell(
   eye: SpatialCellCoord,
   end: SpatialCellCoord,
-  supportKey: string,
-  targetKey: string,
-  observedSolidKeys: ReadonlySet<string>
+  support: SpatialCellCoord,
+  target: SpatialCellCoord,
+  solidAt: SolidAt
 ): SpatialCellCoord | undefined {
   let cx = Math.floor(eye.x);
   let cy = Math.floor(eye.y);
@@ -1836,8 +1838,9 @@ function findFirstOccludingCell(
     stepZ > 0 ? (cz + 1 - eye.z) / dz : stepZ < 0 ? (eye.z - cz) / -dz : Number.POSITIVE_INFINITY;
 
   for (let steps = 0; steps < 64; steps += 1) {
-    const key = cellKey(cx, cy, cz);
-    if (key !== supportKey && key !== targetKey && observedSolidKeys.has(key)) {
+    if (solidAt(cx, cy, cz) &&
+      (cx !== support.x || cy !== support.y || cz !== support.z) &&
+      (cx !== target.x || cy !== target.y || cz !== target.z)) {
       return { x: cx, y: cy, z: cz };
     }
     if (cx === endX && cy === endY && cz === endZ) {
@@ -1896,8 +1899,8 @@ function evaluateSupportFaceVisibility(
   eye: SpatialCellCoord,
   support: SpatialCellCoord,
   face: OrthogonalFace,
-  targetKey?: string,
-  observedSolidKeys?: ReadonlySet<string>
+  target: SpatialCellCoord,
+  solidAt: SolidAt
 ): {
   readonly visible: boolean;
   readonly occludedBy?: SpatialCellCoord;
@@ -1937,38 +1940,29 @@ function evaluateSupportFaceVisibility(
       ...(requiredEyeCondition === undefined ? {} : { requiredEyeCondition }),
     };
   }
-  if (observedSolidKeys !== undefined && targetKey !== undefined) {
-    const occluder = findFirstOccludingCell(
-      eye,
-      supportFaceSamplePoint(support, face),
-      cellKey(support.x, support.y, support.z),
-      targetKey,
-      observedSolidKeys
-    );
-    if (occluder !== undefined) {
-      return {
-        visible: false,
-        occludedBy: occluder,
-        requiredEyeCondition: `clear line of sight to support (${support.x},${support.y},${support.z}) face ${face} (blocked by observed solid at (${occluder.x},${occluder.y},${occluder.z}))`,
-      };
-    }
+  const occluder = findFirstOccludingCell(eye, supportFaceSamplePoint(support, face), support, target, solidAt);
+  if (occluder !== undefined) {
+    return {
+      visible: false,
+      occludedBy: occluder,
+      requiredEyeCondition: `clear line of sight to support (${support.x},${support.y},${support.z}) face ${face} (blocked by observed solid at (${occluder.x},${occluder.y},${occluder.z}))`,
+    };
   }
   return { visible: true };
 }
 
 function findPlacementSupport(
   target: SpatialCellCoord,
-  solidKeys: ReadonlySet<string>,
+  solidAt: SolidAt,
   eye?: SpatialCellCoord,
   reachLimit?: number
 ): Pick<ObservedSupportFact, "support" | "face"> | undefined {
-  const targetKey = cellKey(target.x, target.y, target.z);
   for (const { dx, dy, dz, face } of ORTHOGONAL_DIRECTIONS) {
     const support = { x: target.x - dx, y: target.y - dy, z: target.z - dz };
-    if (!solidKeys.has(cellKey(support.x, support.y, support.z))) continue;
+    if (!solidAt(support.x, support.y, support.z)) continue;
     if (eye !== undefined && (
       (reachLimit !== undefined && pointDistance(eye, supportFaceSamplePoint(support, face)) > reachLimit) ||
-      !evaluateSupportFaceVisibility(eye, support, face, targetKey, solidKeys).visible
+      !evaluateSupportFaceVisibility(eye, support, face, target, solidAt).visible
     )) continue;
     return { support, face };
   }
@@ -1978,14 +1972,14 @@ function findPlacementSupport(
 function canSeeClearFace(
   cell: SpatialCellCoord,
   eye: SpatialCellCoord,
-  solidKeys: ReadonlySet<string>,
+  solidAt: SolidAt,
   reachLimit?: number
 ): boolean {
   return ORTHOGONAL_DIRECTIONS.some(({ dx, dy, dz, face }) => {
-    const adjacentKey = cellKey(cell.x + dx, cell.y + dy, cell.z + dz);
-    return !solidKeys.has(adjacentKey) &&
+    const adjacent = { x: cell.x + dx, y: cell.y + dy, z: cell.z + dz };
+    return !solidAt(adjacent.x, adjacent.y, adjacent.z) &&
       (reachLimit === undefined || pointDistance(eye, supportFaceSamplePoint(cell, face)) <= reachLimit) &&
-      evaluateSupportFaceVisibility(eye, cell, face, adjacentKey, solidKeys).visible;
+      evaluateSupportFaceVisibility(eye, cell, face, adjacent, solidAt).visible;
   });
 }
 
@@ -2228,6 +2222,18 @@ function readBlueprintObservations(
   return observedMap;
 }
 
+function isObservedSupport(cell: SpatialBlueprintObservedCell, nonSupportingLabels?: ReadonlySet<string>) {
+  return cell.status === "observed" && !cell.empty && cell.actual !== null && !nonSupportingLabels?.has(cell.actual);
+}
+
+function indexObservedSolids(observed: ReadonlyMap<string, SpatialBlueprintObservedCell>, nonSupportingLabels?: ReadonlySet<string>) {
+  const keys = new Set<string>();
+  for (const [key, cell] of observed) {
+    if (isObservedSupport(cell, nonSupportingLabels)) keys.add(key);
+  }
+  return keys;
+}
+
 function reconcileBlueprint(
   record: SpatialBlueprintRecord,
   args: Record<string, unknown>,
@@ -2235,6 +2241,7 @@ function reconcileBlueprint(
   wholeBlueprint: SpatialBlueprintRecord,
   rules: BlueprintObservationRules,
   preservePriorObservations = false,
+  observedSolidKeys = indexObservedSolids(observedMap, rules.nonSupportingLabels),
 ) {
   const { nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels,
     equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget } = rules;
@@ -2250,15 +2257,7 @@ function reconcileBlueprint(
   const reachLimit = readOptionalReachLimit(args.reachLimit);
   const maxItems = readOptionalMaxItems(args.maxItems);
 
-  const observedSolidKeys = new Set<string>();
-  for (const [key, obs] of observedMap.entries()) {
-    if (
-      obs.status === "observed" && !obs.empty && obs.actual !== null &&
-      !nonSupportingLabels?.has(obs.actual)
-    ) {
-      observedSolidKeys.add(key);
-    }
-  }
+  const solidAt: SolidAt = (x, y, z) => observedSolidKeys.has(cellKey(x, y, z));
   const solidTargetMap = new Map<string, SpatialBlueprintCell>();
   const requiredEmptyKeys = new Set<string>();
   for (const cell of record.cells) {
@@ -2441,8 +2440,8 @@ function reconcileBlueprint(
             actorEyePosition,
             support,
             dir.face,
-            key,
-            observedSolidKeys
+            target,
+            solidAt
           );
           observedSupports.push({
             support,
@@ -2803,13 +2802,12 @@ function findCandidateVantages(
   cellByKey: ReadonlyMap<string, SpatialBlueprintCell>
 ) {
   const { actorPosition, observedMap, observedSolidKeys, missing, misplaced, unobserved } = geometry;
-  const candidateVantages = [];
   const remaining = [
     ...missing.flatMap((cell) => cell.sealed ? [] : [{ ...cell, kind: "missing" as const }]),
     ...misplaced.map((cell) => ({ ...cell, kind: "misplaced" as const })),
     ...unobserved.map((cell) => ({ ...cell, kind: "unobserved" as const })),
   ];
-  const remainingByKey = new Map(remaining.map((cell) => [cellKey(cell.x, cell.y, cell.z), cell]));
+  if (remaining.length === 0 || observedSolidKeys.size === 0) return [];
   const vantageReach = geometry.reachLimit ?? 4.2;
   // Include the neighborhood for stance eligibility and any cell
   // whose face can be reached from the candidate eye.
@@ -2817,39 +2815,111 @@ function findCandidateVantages(
   const horizontal = Math.max(4, Math.floor(searchReach + 0.5));
   const minY = Math.min(-3, Math.ceil(1.62 - searchReach - 1));
   const maxY = Math.max(3, Math.floor(1.62 + searchReach));
+  const { min, max } = buildBlueprintMetadata(remaining).bounds;
+  const lowX = min.x - horizontal, highX = max.x + horizontal;
+  const lowY = min.y - maxY - 1, highY = max.y - minY + 1; // include headroom and footing
+  const lowZ = min.z - horizontal, highZ = max.z + horizontal;
+  const exactOffsets = [lowX, highX, lowY, highY, lowZ, highZ].every(Number.isSafeInteger);
   const searchVolume = (2 * horizontal + 1) ** 2 * (maxY - minY + 1);
-  const isClear = (key: string) => {
-    const observation = observedMap.get(key);
-    return observation?.status === "observed" && observation.empty &&
-      (cellByKey.get(key)?.expect ?? "empty") === "empty";
+  // Small target sets historically count every reachable face once a stance is eligible.
+  // A face sample lies 0.001 outside its cell and can fall just across the integer window.
+  const fringe = remaining.length <= searchVolume ? 1 : 0;
+  const width = 2 * (horizontal + fringe) + 1, height = maxY - minY + 1 + 2 * fringe;
+  const buckets = new Map<string, typeof remaining>();
+  const intersectingBuckets = (low: number, high: number, size: number) => {
+    const first = Math.floor(low / size), last = Math.floor(high / size);
+    return first === last ? [first] : [first, last];
   };
-  for (const [key, { x, y, z }] of observedMap) {
-    if (!isClear(key) || !isClear(cellKey(x, y + 1, z)) ||
-      !observedSolidKeys.has(cellKey(x, y - 1, z))) continue;
-    let nearby = remaining;
-    if (searchVolume < remaining.length) {
+  for (const target of exactOffsets ? remaining : []) {
+    const xs = intersectingBuckets(target.x - horizontal - fringe, target.x + horizontal + fringe, width);
+    const ys = intersectingBuckets(target.y - maxY - fringe, target.y - minY + fringe, height);
+    const zs = intersectingBuckets(target.z - horizontal - fringe, target.z + horizontal + fringe, width);
+    for (const bx of xs) {
+      for (const by of ys) {
+        for (const bz of zs) {
+          const key = cellKey(bx, by, bz);
+          const bucket = buckets.get(key);
+          if (bucket === undefined) buckets.set(key, [target]);
+          else bucket.push(target);
+        }
+      }
+    }
+  }
+
+  // Numeric columns serve both stance checks and every voxel crossed by a visibility ray.
+  // True is supporting solid, false is confirmed clearance, and absent is neither.
+  const columns = new Map<number, Map<number, Map<number, boolean>>>();
+  const clearCells: SpatialCellCoord[] = [];
+  const indexCell = (key: string, cell: SpatialBlueprintObservedCell) => {
+    const solid = observedSolidKeys.has(key);
+    if (!solid && (cell.status !== "observed" || !cell.empty || (cellByKey.get(key)?.expect ?? "empty") !== "empty")) return;
+    let byZ = columns.get(cell.x);
+    if (byZ === undefined) {
+      byZ = new Map();
+      columns.set(cell.x, byZ);
+    }
+    let column = byZ.get(cell.z);
+    if (column === undefined) {
+      column = new Map();
+      byZ.set(cell.z, column);
+    }
+    column.set(cell.y, solid);
+    if (!solid) clearCells.push(cell);
+  };
+  const nx = highX - lowX + 1, ny = highY - lowY + 1, nz = highZ - lowZ + 1;
+  if (exactOffsets && nx * ny * nz < observedMap.size) {
+    for (let dx = 0; dx < nx; dx++) {
+      for (let dz = 0; dz < nz; dz++) {
+        for (let dy = 0; dy < ny; dy++) {
+          const key = cellKey(lowX + dx, lowY + dy, lowZ + dz);
+          const cell = observedMap.get(key);
+          if (cell !== undefined) indexCell(key, cell);
+        }
+      }
+    }
+  } else {
+    for (const [key, cell] of observedMap) {
+      if (!exactOffsets || (cell.x >= lowX && cell.x <= highX && cell.y >= lowY && cell.y <= highY &&
+        cell.z >= lowZ && cell.z <= highZ)) indexCell(key, cell);
+    }
+  }
+
+  const solidAt: SolidAt = (x, y, z) => columns.get(x)?.get(z)?.get(y) === true;
+  // Beyond safe integers several distinct offsets can address the same cell. Keep the
+  // original neighborhood multiplicity for records already stored at those coordinates.
+  const roundedTargets = !exactOffsets && !fringe
+    ? new Map(remaining.map((target) => [cellKey(target.x, target.y, target.z), target])) : undefined;
+  const candidateVantages = [];
+  for (const { x, y, z } of clearCells) {
+    const column = columns.get(x)!.get(z)!;
+    if (column.get(y + 1) !== false || column.get(y - 1) !== true) continue;
+    let nearby = exactOffsets
+      ? buckets.get(cellKey(Math.floor(x / width), Math.floor(y / height), Math.floor(z / width)))
+      : remaining;
+    if (roundedTargets !== undefined) {
       nearby = [];
-      for (let dx = -horizontal; dx <= horizontal; dx += 1) {
-        for (let dy = minY; dy <= maxY; dy += 1) {
-          for (let dz = -horizontal; dz <= horizontal; dz += 1) {
-            const target = remainingByKey.get(cellKey(x + dx, y + dy, z + dz));
+      for (let dx = -horizontal; dx <= horizontal; dx++) {
+        for (let dy = minY; dy <= maxY; dy++) {
+          for (let dz = -horizontal; dz <= horizontal; dz++) {
+            const target = roundedTargets.get(cellKey(x + dx, y + dy, z + dz));
             if (target !== undefined) nearby.push(target);
           }
         }
       }
     }
-    if (!nearby.some((target) =>
-      Math.abs(target.x - x) <= horizontal && Math.abs(target.z - z) <= horizontal &&
-      target.y - y >= minY && target.y - y <= maxY
-    )) continue;
+    if (nearby === undefined) continue;
     const eye = { x: x + 0.5, y: y + 1.62, z: z + 0.5 };
-    const reachableTargets = nearby.filter((target) => {
-      return target.kind === "missing"
-        ? findPlacementSupport(target, observedSolidKeys, eye, vantageReach) !== undefined
-        : canSeeClearFace(target, eye, observedSolidKeys, vantageReach);
-    }).length;
-    if (reachableTargets === 0) continue;
-    candidateVantages.push({
+    let eligible = false;
+    let reachableTargets = 0;
+    for (const target of nearby) {
+      const dx = Math.abs(target.x - x), dy = target.y - y, dz = Math.abs(target.z - z);
+      if (dx <= horizontal && dz <= horizontal && dy >= minY && dy <= maxY) eligible = true;
+      else if (exactOffsets && (!fringe || dx > horizontal + 1 || dz > horizontal + 1 || dy < minY - 1 || dy > maxY + 1)) continue;
+      if (target.kind === "missing"
+        ? findPlacementSupport(target, solidAt, eye, vantageReach) !== undefined
+        : canSeeClearFace(target, eye, solidAt, vantageReach)) reachableTargets++;
+    }
+    if (eligible && reachableTargets > 0) candidateVantages.push({
       x, y, z, reachableTargets,
       ...(actorPosition === undefined ? {} : {
         distanceFromActor: pointDistance(actorPosition, { x: x + 0.5, y, z: z + 0.5 }),
@@ -3042,7 +3112,11 @@ export interface BlueprintCultivationSummary {
 export function summarizeBlueprintCultivation(
   record: SpatialBlueprintRecord,
   observations: readonly SpatialBlueprintObservedCell[],
-  options: BlueprintObservationRules & { readonly cultivationRules?: CompiledBlueprintCultivationRules } = {},
+  options: BlueprintObservationRules & {
+    readonly cultivationRules?: CompiledBlueprintCultivationRules;
+    /** Integrity result for this record, observation window and rules. */
+    readonly audit?: BlueprintIntegrityAuditResult;
+  } = {},
 ): BlueprintCultivationSummary {
   let substrateTotal = 0;
   let observedSubstrateCount = 0;
@@ -3086,7 +3160,7 @@ export function summarizeBlueprintCultivation(
     }
   }
 
-  const audit = auditBlueprintIntegrity(record, observations, options);
+  const audit = options.audit ?? auditBlueprintIntegrity(record, observations, options);
   const minorMissingCount = audit.degraded ? 0 : audit.breachedSolidCount;
   const minorMissingCells = minorMissingCount === 0 ? [] : audit.breachedCells.slice(0, 4)
     .map(({ x, y, z, expect }) => ({ x, y, z, expect: equivalentPlaceWithByTarget?.get(expect) ?? expect }));
@@ -3894,8 +3968,12 @@ export function createBlueprintTools(
             const deferredCleanup = [];
             let sealedClearCount = 0;
             const deferredPlacements = [];
-            const simulatedSolidKeys = new Set(observedSolidKeys);
             const placedKeys = new Set<string>();
+            const clearedKeys = new Set<string>();
+            const simulatedSolidKeys = {
+              has: (key: string) => placedKeys.has(key) || (observedSolidKeys.has(key) && !clearedKeys.has(key)),
+            };
+            const solidAt: SolidAt = (x, y, z) => simulatedSolidKeys.has(cellKey(x, y, z));
             const plannedPlacementKeys = new Set<string>();
             const placementEdit = (key: string) => {
               const obs = operation === "apron_batch" ? geometry.observedMap.get(key) : undefined;
@@ -3904,12 +3982,11 @@ export function createBlueprintTools(
                 : { action: "place_or_set", actual: "empty" };
             };
             const canClearForPlacement = (cell: SpatialCellCoord, action: string) =>
-              action !== "clear_then_place" || actorEyePosition === undefined || canSeeClearFace(cell, actorEyePosition, simulatedSolidKeys);
+              action !== "clear_then_place" || actorEyePosition === undefined || canSeeClearFace(cell, actorEyePosition, solidAt);
             const recordPlacement = (key: string, expect: string) => {
               plannedPlacementKeys.add(key);
               if (!nonSupportingLabels.has(expect)) {
                 placedKeys.add(key);
-                simulatedSolidKeys.add(key);
               }
             };
             const placementTarget = (key: string, expect: string) => {
@@ -3959,7 +4036,7 @@ export function createBlueprintTools(
               if (isCellSealed(item, simulatedSolidKeys)) {
                 sealedClearCount += 1;
                 deferredCleanup.push({ ...entry, reason: "sealed", occludedBy: { x, y: y + 1, z } });
-              } else if (actorEyePosition !== undefined && !canSeeClearFace(item, actorEyePosition, simulatedSolidKeys)) {
+              } else if (actorEyePosition !== undefined && !canSeeClearFace(item, actorEyePosition, solidAt)) {
                 deferredCleanup.push({ ...entry, reason: "occluded" });
               } else if (overlapsActor(item)) {
                 deferredOverlap.push({ ...entry, overlapsActor: true });
@@ -3973,7 +4050,7 @@ export function createBlueprintTools(
               } else if (batch.length < maxCells) {
                 batch.push(entry);
                 pendingClears.delete(key);
-                if (!item.inPlaceTransform || nonSupportingLabels.has(expect)) simulatedSolidKeys.delete(key);
+                if (!item.inPlaceTransform || nonSupportingLabels.has(expect)) clearedKeys.add(key);
                 if (expect !== "empty") recordPlacement(key, target.expect);
               }
             }
@@ -4003,9 +4080,9 @@ export function createBlueprintTools(
               const key = cellKey(x, y, z);
               const originalVisible = simulatedSolidKeys.has(cellKey(support.x, support.y, support.z)) &&
                 (actorEyePosition === undefined ||
-                  evaluateSupportFaceVisibility(actorEyePosition, support, face, key, simulatedSolidKeys).visible);
+                  evaluateSupportFaceVisibility(actorEyePosition, support, face, item, solidAt).visible);
               const placement = originalVisible ? { support, face }
-                : findPlacementSupport(item, simulatedSolidKeys, actorEyePosition);
+                : findPlacementSupport(item, solidAt, actorEyePosition);
               if (placement === undefined || !canClearForPlacement(item, item.action)) {
                 deferredPlacements.push({ x, y, z, expect, distance, reason: "occluded" });
                 continue;
@@ -4032,7 +4109,7 @@ export function createBlueprintTools(
                 if (plannedPlacementKeys.has(key) || !ORTHOGONAL_DIRECTIONS.some(({ dx, dy, dz }) =>
                   waveSupports.has(cellKey(x - dx, y - dy, z - dz))
                 )) continue;
-                const placement = findPlacementSupport(item, simulatedSolidKeys, actorEyePosition);
+                const placement = findPlacementSupport(item, solidAt, actorEyePosition);
                 if (placement === undefined) continue;
                 const edit = placementEdit(key);
                 if (!canClearForPlacement(item, edit.action)) continue;
@@ -4196,22 +4273,37 @@ export function createBlueprintTools(
               { operation: "next_batch", blueprintId, batchSize: 0 }
             );
           }
-          // Keep evidence from earlier reads available when a later phase overlaps a previous window.
-          const observations: SpatialBlueprintObservedCell[] = [];
+          type PhaseEvidence = { observedMap: Map<string, SpatialBlueprintObservedCell>; solidKeys: Set<string> };
+          const mergeWindow = (auto?: readonly SpatialBlueprintObservedCell[], prior?: PhaseEvidence): PhaseEvidence => {
+            const observedMap = readBlueprintObservations(args, auto);
+            if (prior === undefined) return { observedMap, solidKeys: indexObservedSolids(observedMap, nonSupportingLabels) };
+            for (const [key, cell] of observedMap) {
+              if (cell.status !== "observed" && prior.observedMap.get(key)?.status === "observed") continue;
+              prior.observedMap.set(key, cell);
+              if (isObservedSupport(cell, nonSupportingLabels)) prior.solidKeys.add(key);
+              else prior.solidKeys.delete(key);
+            }
+            return prior;
+          };
+          let cumulative: PhaseEvidence | undefined;
+          let explicit: PhaseEvidence | undefined;
           const evaluatePhase = async (
             cells: readonly SpatialBlueprintCell[],
             wholeBlueprint: SpatialBlueprintRecord
           ) => {
             const scopedRecord = { ...wholeBlueprint, ...buildBlueprintMetadata(cells), cells };
             const autoObserved = await readPlanningObservations(scopedRecord.bounds, args, context.signal);
-            if (autoObserved !== undefined) observations.push(...autoObserved);
+            const evidence = autoObserved === undefined
+              ? (explicit ??= mergeWindow())
+              : (cumulative = mergeWindow(autoObserved, cumulative));
             const reconciliation = reconcileBlueprint(
               scopedRecord,
               batchArgs,
-              readBlueprintObservations(args, autoObserved === undefined ? undefined : observations),
+              evidence.observedMap,
               wholeBlueprint,
               observationRules,
               wholeBlueprint.status === "in_progress" && wholeBlueprint.progress?.completionBaseline !== undefined,
+              evidence.solidKeys,
             );
             const { progress, canComplete } = reconcileProgress(wholeBlueprint, reconciliation);
             const { geometry, data } = reconciliation;
@@ -4277,6 +4369,10 @@ export function createBlueprintTools(
                   candidate.dependsOn?.some((dependency) => !completed.has(dependency) && !deferred.has(dependency))) continue;
               }
 
+              // The originally served window remains the binding evidence if every later phase is blocked.
+              if (cumulative !== undefined && cumulative.observedMap === served.reconciliation.geometry.observedMap) {
+                cumulative = { observedMap: new Map(cumulative.observedMap), solidKeys: new Set(cumulative.solidKeys) };
+              }
               const evaluated = await evaluatePhase(cellsForPhase(candidate), { ...record, progress });
               progress = evaluated.progress;
               canComplete = evaluated.canComplete;

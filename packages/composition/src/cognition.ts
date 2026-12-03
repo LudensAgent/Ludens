@@ -38,12 +38,12 @@ import {
   createCognitiveLearningService,
   createEconomicCognitionModule,
   createEnvironmentCognitionModule,
+  createInMemoryCognitiveAssetStore,
   createJsonFileCognitiveAssetStorage,
   createProject,
   createStockPolicy,
   currentStockPolicyRevision,
   DEFAULT_COGNITIVE_BUDGET,
-  openCognitiveAssetStore,
   type CognitiveAssetStore,
   type CognitiveModule,
   type EconomicCognitionState,
@@ -620,8 +620,23 @@ export async function createCognitionLayer(
     providerId: "cognitive:json",
     clock,
   });
-  const opened = openCognitiveAssetStore(storage, { clock });
-  const cognitiveStore = opened.store;
+  const savedAssets = storage.load();
+  const assetStore = createInMemoryCognitiveAssetStore({
+    providerId: storage.providerId, snapshot: savedAssets?.snapshot, clock,
+  });
+  // Evidence timestamps identify the first recording of a resource across its revisions.
+  const firstRecording = new Map<string, ResourceRef>();
+  const recordingKey = (ref: ResourceRef) => JSON.stringify([ref.resourceType, ref.resourceId]);
+  const rememberRecording = (ref: ResourceRef) => {
+    const key = recordingKey(ref);
+    if (!firstRecording.has(key)) firstRecording.set(key, ref);
+    return ref;
+  };
+  for (const { ref } of savedAssets?.snapshot.snapshots ?? []) rememberRecording(ref);
+  const cognitiveStore: CognitiveAssetStore = {
+    ...assetStore,
+    put: (asset) => rememberRecording(assetStore.put(asset)),
+  };
   const cognitiveProvider = createCognitiveAssetProvider({
     store: cognitiveStore,
   });
@@ -672,12 +687,8 @@ export async function createCognitionLayer(
     sourceKind: "cognitive-asset",
     providerIds: [cognitiveProvider.identity.providerId],
     async read(ref, context) {
-      const stored = cognitiveStore
-        .snapshot()
-        .snapshots.find((entry) => sameResource(entry.ref, ref));
-      if (stored === undefined) {
-        return null;
-      }
+      const firstRef = firstRecording.get(recordingKey(ref));
+      if (firstRef === undefined) return null;
       const result = await cognitiveProvider.read(
         { ref, mode: "exact" },
         {
@@ -690,6 +701,8 @@ export async function createCognitionLayer(
       if (result.asset === null) {
         return null;
       }
+      const stored = cognitiveStore.get(firstRef, undefined, ref.resourceType === "learning-record" ? context.scope : undefined);
+      if (stored?.storedAt === undefined) return null;
       return {
         ref: result.ref,
         recordedAt: stored.storedAt,
@@ -1355,7 +1368,7 @@ export async function createCognitionLayer(
           const site = { blueprintId, title, bounds, ...(spaceId === undefined ? {} : { spaceId }) };
           if (observations.length > 0) {
             const { bareCoords, ...summary } = summarizeBlueprintCultivation(record, observations, {
-              ...integrityOptions, cultivationRules,
+              ...integrityOptions, cultivationRules, audit,
             });
             if (summary.bareCount > 0 || summary.matureCount > 0 || summary.minorMissingCount > 0 || (summary.minorObstructedCount ?? 0) > 0) {
               cultivationReports.set(blueprintId, { revision, bareCoords, report: { ...site, ...summary, detectedAt: clock() } });
