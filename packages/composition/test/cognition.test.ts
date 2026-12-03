@@ -29,6 +29,7 @@ import {
   type CognitiveAnalysisResult,
   type L3SpatialEnvironmentIdentity,
   type SpatialBlueprintRecord,
+  type SpatialCellCoord,
 } from "@ludens/core/extensions";
 import type { ModelRequest } from "@ludens/core/protocol";
 import type { ToolCallContext } from "@ludens/core/tools/types.ts";
@@ -2558,6 +2559,58 @@ describe("createCognitionLayer", () => {
     });
   });
 
+  it("excludes domain fluids from apron reports and read-only apron batches while retaining dry pits", async () => {
+    const cells = Array.from({ length: 25 }, (_, i) => ({ x: i % 5, y: 0, z: Math.floor(i / 5), expect: "stone" }));
+    const observed = (x: number, y: number, z: number, actual: string) =>
+      ({ x, y, z, status: "observed", actual, empty: actual === "empty" });
+    const coord = ({ x, y, z }: SpatialCellCoord) => [x, y, z];
+    const intact = cells.map(({ x, y, z, expect }) => observed(x, y, z, expect));
+    let terrain = intact;
+    await withCognition(async (layer, stores) => {
+      const plan = layer.tools.find(({ name }) => name === "blueprint__plan")!;
+      const readStored = () => createDirectorySpatialBlueprintStore(
+        join(stores.dataDir, "profiles", "profile-1", "cognitive", "shared", "blueprints"),
+      ).list();
+      const before = await readStored();
+      for (const [label, west, east, dryXs] of [
+        ["two fluid basins", "fluid_a", "fluid_b", []],
+        ["dry east pit", "fluid_a", "empty", [5, 6]],
+        ["dry west pit", "empty", "fluid_b", [-2, -1]],
+      ] as const) {
+        terrain = [
+          ...intact,
+          ...[-3, -2, -1, 5, 6, 7].flatMap(x => [0, 1, 2, 3].flatMap(z =>
+            x !== -3 && x !== 7 && (z === 1 || z === 2)
+              ? [observed(x, -3, z, "soil"), observed(x, -2, z, x < 0 ? west : east),
+                observed(x, -1, z, "empty"), observed(x, 0, z, "empty")]
+              : [observed(x, 0, z, "soil"), observed(x, 1, z, "empty")],
+          )),
+        ];
+        await layer.patrolCompletedBlueprints({ force: true });
+        const reports = layer.readFacilityApronReports();
+        assert.deepEqual(reports.map(({ pitCount }) => pitCount), dryXs.length ? [4] : [], label);
+        const columns = dryXs.flatMap(x => [1, 2].map(z => ({ x, z })));
+        assert.deepEqual(reports.flatMap(report => report.pitSampleCoords.map(coord)).sort(),
+          columns.map(({ x, z }) => [x, -3, z]).sort(), label);
+        const result = await plan.handler({ operation: "apron_batch", blueprintId: "hall", maxCells: 16 }, TOOL_CONTEXT);
+        assert.equal(result.status, "completed", result.content);
+        const { batch } = JSON.parse(result.content) as { batch: SpatialCellCoord[] };
+        assert.deepEqual(batch.map(coord).sort(),
+          columns.flatMap(({ x, z }) => [[x, -2, z], [x, -1, z], [x, 0, z]]).sort(), label);
+        assert.deepEqual(await readStored(), before, label);
+      }
+    }, {
+      useSpatialMemory: false, observeSpatialRegion: async () => terrain,
+      initialBlueprints: [{ blueprintId: "hall", title: "Hall", revision: 1, status: "completed", updatedAt: 1,
+        cells, ...buildBlueprintMetadata(cells) }],
+      blueprintDesigner: {
+        modelName: "architect", model: { id: "architect", async generate() { assert.fail("Unexpected design request"); } },
+        domainSpec: { domainId: "test.geometry", representation: "voxel-3d", designPrompt: "Test geometry.",
+          fluidLabels: ["fluid_a", "fluid_b"] },
+      },
+    });
+  });
+
   it("projects the nearby apron patch by horizontal distance while preserving the stored default", async () => {
     const cells = Array.from({ length: 24 }, (_, x) => ({ x, y: 0, z: 0, expect: "panel" }));
     const terrain = [0, 19].flatMap((start) => [-1, 0, 1, 2].flatMap((dx) => [-2, -1, 0].flatMap((z) => {
@@ -2583,6 +2636,38 @@ describe("createCognitionLayer", () => {
       useSpatialMemory: false, initialBlueprints: [{ blueprintId: "terrace", revision: 1, title: "Terrace", status: "completed",
         cells, ...buildBlueprintMetadata(cells), updatedAt: 1 }], observeSpatialRegion: async () => terrain,
     });
+  });
+
+  it("ranks nearby apron reports by the closer of the facility and its selected patch", async () => {
+    const facilities = [["gallery-west", 0], ["hall-east", 18]] as const;
+    const initialBlueprints = facilities.map(([blueprintId, offset]) => {
+      const cells = Array.from({ length: 25 }, (_, i) => ({ x: offset + i % 5, y: 0, z: Math.floor(i / 5), expect: "stone" }));
+      return { blueprintId, title: blueprintId, revision: 1, status: "completed" as const, updatedAt: 1,
+        cells, ...buildBlueprintMetadata(cells) };
+    });
+    const observed = (x: number, y: number, z: number, actual: string) =>
+      ({ x, y, z, status: "observed", actual, empty: actual === "empty" });
+    const terrain = [
+      ...initialBlueprints.flatMap(({ cells }) => cells.map(({ x, y, z, expect }) => observed(x, y, z, expect))),
+      ...[-3, -2, -1, 7, 8, 9, 10].flatMap(x => [0, 1, 2, 3].flatMap(z => {
+        const floor = [-2, -1, 8, 9].includes(x) && (z === 1 || z === 2) ? -3 : 0;
+        return [observed(x, floor, z, "soil"), observed(x, floor + 1, z, "empty")];
+      })),
+      ...[1, 3].flatMap(z => [observed(23, 0, z, "soil"), observed(23, 1, z, "empty"), observed(23, 2, z, "frame")]),
+    ];
+    await withCognition(async (layer) => {
+      await layer.patrolCompletedBlueprints({ force: true });
+      for (const [label, actorPosition, ids] of [
+        ["insertion order", undefined, ["gallery-west", "hall-east"]],
+        ["closer selected patch beats closer facility", { x: 13, y: 0, z: 2 }, ["gallery-west", "hall-east"]],
+        ["equal proximity favors closer facility", { x: 14, y: 0, z: 2 }, ["hall-east", "gallery-west"]],
+        ["equal facility and patch scores preserve order", { x: 11, y: 0, z: 15 }, ["gallery-west", "hall-east"]],
+        ["unfiltered order after a projected read", undefined, ["gallery-west", "hall-east"]],
+      ] as const) {
+        const reports = layer.readFacilityApronReports(actorPosition && { actorPosition });
+        assert.deepEqual(reports.map(({ blueprintId }) => blueprintId), ids, label);
+      }
+    }, { useSpatialMemory: false, initialBlueprints, observeSpatialRegion: async () => terrain });
   });
 
   it("tracks observed plot maintenance while a completed blueprint remains intact enough", async () => {
