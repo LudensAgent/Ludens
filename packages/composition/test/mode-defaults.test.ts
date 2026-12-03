@@ -102,6 +102,13 @@ describe("mode defaults", () => {
       source: "runtime",
     },
     {
+      label: "cross-stage retrospective",
+      trigger: { type: "scheduled", reason: "macro_retrospective" },
+      mode: "deliberate",
+      reason: "runtime escalation: cross-stage expenditure retrospective",
+      source: "runtime",
+    },
+    {
       label: "pre-plan suppresses failure escalation",
       trigger: { type: "scheduled", reason: "pre_plan" },
       mode: "fast",

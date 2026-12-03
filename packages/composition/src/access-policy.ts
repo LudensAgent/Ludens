@@ -64,8 +64,15 @@ export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
   TOOL_PACKAGE_TOOL_NAMES.unload,
 ]);
 
+export const RETROSPECTIVE_GATED_ACTION_TOOLS: ReadonlySet<string> = new Set([
+  SKILL_EXECUTE_TOOL_NAME,
+  SKILL_SEQUENCE_TOOL_NAME,
+  SKILL_QUEUE_NEXT_TOOL_NAME,
+]);
+
 export interface ToolAccessPolicyOptions {
   readonly allowedTools?: readonly string[];
+  readonly isMacroRetrospectiveActive?: (request: ToolAccessRequest) => boolean;
 }
 
 export function createToolAccessPolicy(
@@ -76,13 +83,21 @@ export function createToolAccessPolicy(
   );
   return {
     async check(request: ToolAccessRequest) {
-      return allowed.has(request.tool.name)
-        ? { allowed: true as const }
-        : {
-            allowed: false as const,
-            code: "permission_denied" as const,
-            reason: `tool ${request.tool.name} is not in the composition allowlist`,
-          };
+      if (!allowed.has(request.tool.name)) {
+        return {
+          allowed: false as const,
+          code: "permission_denied" as const,
+          reason: `tool ${request.tool.name} is not in the composition allowlist`,
+        };
+      }
+      if (options.isMacroRetrospectiveActive?.(request) === true && RETROSPECTIVE_GATED_ACTION_TOOLS.has(request.tool.name)) {
+        return {
+          allowed: false as const,
+          code: "unavailable" as const,
+          reason: "macro_retrospective turn: external action dispatch (skill__execute, skill__sequence, skill__queue_next) is paused for this single review turn. Inspect world/knowledge/economic facts and record your workspace decision (update milestones/approach, switch agenda, or reaffirmApproach to keep the current plan); full action tools resume immediately on the next turn.",
+        };
+      }
+      return { allowed: true as const };
     },
   };
 }

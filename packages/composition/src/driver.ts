@@ -30,6 +30,7 @@ const ACTIVE_WORKSPACE_FOLLOWUP_MS = 3_000;
 const MAX_CONSECUTIVE_BUDGET_FOLLOWUPS = 2;
 /** Cap idle heartbeat backoff while the Agent still holds an open workspace. */
 const ACTIVE_WORKSPACE_MAX_IDLE_SECONDS = 30;
+const RUN_WINDOW_MS = 3_600_000;
 
 export interface DriverTimer {
   /** Runs `callback` after `delayMs`; returns a cancellation function. */
@@ -54,6 +55,9 @@ export type DriverServicePort = Pick<
       SessionService,
       | "workspace"
       | "consumeGoalStagnationEscalation"
+      | "withMacroRetrospectiveGate"
+      | "peekMacroRetrospective"
+      | "consumeMacroRetrospective"
       | "subscribePeerChatTriggers"
       | "consumePeerChatWakeup"
     >
@@ -310,7 +314,7 @@ export function createSessionDriver(
 
   const pruneRuns = (state: DriverSession, now: number): void => {
     state.runTimestamps = state.runTimestamps.filter(
-      (timestamp) => now - timestamp < 3_600_000
+      (timestamp) => now - timestamp < RUN_WINDOW_MS
     );
   };
 
@@ -337,6 +341,15 @@ export function createSessionDriver(
     const currentStatus = await port.runtime.getSessionStatus(port.sessionId);
     if (currentStatus.activeRun !== undefined) {
       return "skipped_active_run";
+    }
+    const retrospective = input.trigger.type === "scheduled" && input.trigger.reason === "macro_retrospective";
+    if (
+      retrospective &&
+      ((currentStatus.runningExecutionIds ?? currentStatus.openExecutionIds).length > 0 ||
+        options.service.continuationState?.(sessionKey)?.inFlight != null ||
+        state.pendingReflexWakeup || state.pendingContinuationWakeup || state.pendingPeerChatWakeup)
+    ) {
+      return "skipped_non_quiescent";
     }
     const now = clock();
     pruneRuns(state, now);
@@ -368,10 +381,14 @@ export function createSessionDriver(
       let productiveTimeout = false;
       let signalsDelivered = false;
       try {
-        result = await port.runtime.run({
+        const run = () => port.runtime.run({
           ...input,
           signals,
         });
+        // The runtime can accept another Run while the Driver persists this one's result.
+        result = retrospective && options.service.withMacroRetrospectiveGate
+          ? await options.service.withMacroRetrospectiveGate(sessionKey, run)
+          : await run();
         signalsDelivered = true;
         state.pendingSignals.length = 0;
         state.lastError = null;
@@ -490,7 +507,7 @@ export function createSessionDriver(
     if (port === null) {
       return;
     }
-    const status = await port.runtime.getSessionStatus(port.sessionId);
+    let status = await port.runtime.getSessionStatus(port.sessionId);
     if (status.activeRun !== undefined) {
       return;
     }
@@ -510,6 +527,8 @@ export function createSessionDriver(
             state.pendingContinuationWakeup = false;
             return;
           }
+          status = await port.runtime.getSessionStatus(port.sessionId);
+          if (status.activeRun !== undefined) return;
         } catch (error) {
           if (isActiveRunRaceError(error)) {
             return;
@@ -735,12 +754,62 @@ export function createSessionDriver(
       state.prePlannedExecutionId = null;
     }
 
+    const heartbeatSeconds =
+      spec?.driver.idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
+    if (!activeSleepWakeup && options.service.consumeMacroRetrospective &&
+        typeof port.runtime.getPendingEventCount === "function") {
+      // A drain can retain events or deliver a higher-priority wakeup.
+      if (await port.runtime.getPendingEventCount(port.sessionId) > 0 ||
+          state.pendingReflexWakeup || state.pendingContinuationWakeup || state.pendingPeerChatWakeup) {
+        return;
+      }
+      const review = options.service.consumeMacroRetrospective(sessionKey);
+      if (review !== undefined) {
+        if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
+          review.restore();
+          state.limited = true;
+          return;
+        }
+        const ledger = review.approachLedger;
+        const retroSignal = signal({
+          sessionKey, kind: "macro_retrospective", source: "macro_retrospective", createdAt: now,
+          summary: JSON.stringify({
+            fact: "macro_retrospective",
+            actionDispatchPausedForThisTurn: true,
+            triggerReasons: review.triggerReasons,
+            approachLedger: {
+              projectWorkspaceId: ledger.projectWorkspaceId,
+              ...(ledger.targetMilestoneId !== undefined && { targetMilestoneId: ledger.targetMilestoneId }),
+              ...(ledger.approachId !== undefined && { approachId: ledger.approachId }),
+              closedStagesWithoutMilestone: ledger.closedStagesWithoutMilestone,
+              totalOnlineMinutes: Math.round(ledger.totalOnlineMs / 60_000),
+              reworkAndUpkeepMinutes: Math.round(ledger.reworkAndUpkeepOnlineMs / 60_000),
+              knownCommuteMeters: Math.round(ledger.totalKnownCommuteM),
+              topLosses: ledger.topLosses,
+            },
+            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure vs milestone progress. You may query knowledge/world/cognitive__analyze to compare upfront capability/infrastructure investments against recurring per-stage losses, update parent project milestones/approach via context__workspace, switch agendas, or call reaffirmApproach:true if you judge the current approach remains sound.",
+          }),
+        });
+        state.limited = false;
+        const retroStatus = await runOnce(sessionKey, {
+          trigger: { type: "scheduled", reason: "macro_retrospective" },
+          signals: [retroSignal],
+        });
+        if (retroStatus === "skipped_active_run" || retroStatus === "skipped_non_quiescent") {
+          review.restore();
+          return;
+        }
+        state.consecutiveIdleHeartbeats = 0;
+        // scheduleNext applies the fast follow-up to the workspace left open by the Agent.
+        state.heartbeatIntervalMs = heartbeatSeconds === 0 ? Number.POSITIVE_INFINITY : heartbeatSeconds * 1_000;
+        state.nextHeartbeatAt = clock() + state.heartbeatIntervalMs;
+        return;
+      }
+    }
     const idleSeconds = Math.max(
       0,
       Math.floor((now - (state.lastRunEndedAt ?? state.startedAt)) / 1_000)
     );
-    const heartbeatSeconds =
-      spec?.driver.idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
     const workspaceLifecycle =
       (await options.service.workspace?.(sessionKey))?.lifecycle ?? null;
     const unfinishedWorkspace =
@@ -901,13 +970,16 @@ export function createSessionDriver(
     const wakeup = await options.wakeups.read(sessionKey);
     const activeSleepWakeup = hasActiveSleepWakeup(state, wakeup);
     const wakeupAt = wakeup?.at ?? Number.POSITIVE_INFINITY;
-    const heartbeatAt = Math.min(
+    let next = Math.min(
+      wakeupAt,
       state.nextHeartbeatAt ?? Number.POSITIVE_INFINITY,
       fastFollowupAt
     );
     let prePlanAt = Number.POSITIVE_INFINITY;
     const continuation = options.service.continuationState?.(sessionKey) ?? null;
-    if (!activeSleepWakeup && continuation !== null && continuation.queued === null) {
+    const canPrePlan = continuation !== null && continuation.queued === null;
+    const pendingReview = !activeSleepWakeup && options.service.peekMacroRetrospective?.(sessionKey) !== undefined;
+    if (!activeSleepWakeup && (canPrePlan || pendingReview)) {
       const port = await options.service.driverPort(sessionKey);
       const openStatus =
         port === null
@@ -919,8 +991,9 @@ export function createSessionDriver(
           : (openStatus.runningExecutionIds ?? openStatus.openExecutionIds);
       const newestOpen =
         openIds.length > 0 ? openIds[openIds.length - 1] : undefined;
-      const activeExecId = continuation.inFlight?.executionId ?? newestOpen;
+      const activeExecId = continuation?.inFlight?.executionId ?? newestOpen;
       if (
+        canPrePlan &&
         activeExecId !== undefined &&
         state.prePlannedExecutionId !== activeExecId
       ) {
@@ -933,9 +1006,18 @@ export function createSessionDriver(
           state.executionFirstSeen.set(activeExecId, seenAt);
         }
         prePlanAt = prePlanQuietSince(seenAt, state) + PRE_PLAN_DELAY_MS;
+      } else if (pendingReview && openStatus !== null && openStatus.activeRun === undefined && activeExecId === undefined) {
+        const maxRuns = spec?.limits.maxRunsPerHour ?? DEFAULT_SESSION_LIMITS.maxRunsPerHour;
+        const maxFailures = spec?.limits.maxConsecutiveFailedRuns ?? DEFAULT_SESSION_LIMITS.maxConsecutiveFailedRuns;
+        if (canRun(state, maxRuns, maxFailures, now)) {
+          next = Math.min(next, now + ACTIVE_WORKSPACE_FOLLOWUP_MS);
+        } else {
+          // An overdue heartbeat must not repeatedly claim and restore the same review.
+          next = state.failureLimited ? now + 30_000 : (state.runTimestamps[0] ?? now) + RUN_WINDOW_MS;
+        }
       }
     }
-    const next = Math.min(wakeupAt, heartbeatAt, prePlanAt);
+    next = Math.min(next, prePlanAt);
     const delay =
       next === Number.POSITIVE_INFINITY
         ? 30_000
