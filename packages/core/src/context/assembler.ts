@@ -314,8 +314,11 @@ const TAIL_CLOSING = "</runtime_context>";
 const CROSS_RUN_DELTA_AMORTIZATION_CALLS = 4;
 // The cache discount cancels on both sides: rotate for a persistent delta when
 // persistentDeltaTokens * K > postAnchorHistoryTokens + newAnchorTokens.
-const PERSISTENT_DELTA_AMORTIZATION_CALLS = 16;
+// Live epochs averaged 6.5 calls. Cap savings at eight calls because other
+// state changes can end the epoch before a small delta repays a rotation.
+const PERSISTENT_DELTA_AMORTIZATION_CALLS = 8;
 const SUB_MINUTE_RELATIVE_AGE_RE = /\b\d+(?:\.\d+)?s ago\b/;
+const REFLEX_TTL_RE = /\bttl=\d+(?:s|m|h(?:\d+m)?)\b/;
 
 function isUntrustedEntry(entry: ContextEntry): boolean {
   // External sources stay untrusted even if a caller marks another origin.
@@ -333,6 +336,12 @@ function isVolatileAnchorExcluded({ id, origin, source, content }: ContextEntry)
     id === "signal:session.in-flight-execution" ||
     id === "signal:session.repetition-facts" ||
     id === "signal:session.focus-alignment-facts" ||
+    id === "signal:session:spatial-dwell" ||
+    id === "signal:session:idle-wait" ||
+    (id === "signal:session:reflexes" && REFLEX_TTL_RE.test(content)) ||
+    id === "signal:blueprint:apron_terrain" ||
+    id === "signal:blueprint:cultivation" ||
+    id.startsWith("signal:learning:") ||
     id.startsWith("signal:continuation:") ||
     id.startsWith("signal:pending_event:") ||
     id.startsWith("signal:reflex:") ||
@@ -579,6 +588,10 @@ export function assembleContextForBuild(
         (snap.externalMessage ?? false) !== (anchored.externalMessage ?? false))
     ) {
       reuseAnchor = false;
+      // Keep the replacement at a fixed position as the volatile fact keeps changing mid-Run.
+      if (volatile && runAnchor?.maxDeltaRatio === undefined) {
+        captureSnapshot = runAnchor?.captureSnapshotOnFallback ?? true;
+      }
     }
     if (volatile) {
       volatileSnapshots.push(snap);
@@ -670,14 +683,22 @@ export function assembleContextForBuild(
       previousDelta !== undefined && persistentAmortizationCalls >= 2
         ? anchorableDelta.filter(({ id, rendered }) => previousDelta.get(id) === rendered)
         : [];
-    const persistentDeltaTokens = persistentDelta.length === 0
-      ? 0
-      : input.estimator.estimateMessage({
-          id: "ctx_persistent_delta_probe",
-          role: "user",
-          content: renderTailFromSnapshots(persistentDelta, DELTA_TAIL_OPENING),
-          createdAt: input.now,
-        });
+    let persistentDeltaTokens = 0;
+    if (persistentDelta.length > 0) {
+      const estimateTail = (content: string) => input.estimator.estimateMessage({
+        id: "ctx_persistent_delta_probe",
+        role: "user",
+        content,
+        createdAt: input.now,
+      });
+      if (hasVolatileTail) {
+        const withDelta = renderLiveTail([...persistentDelta, ...volatileSnapshots], DELTA_TAIL_OPENING);
+        const liveOnly = renderLiveTail(volatileSnapshots, DELTA_TAIL_OPENING);
+        persistentDeltaTokens = Math.max(0, estimateTail(withDelta) - estimateTail(liveOnly));
+      } else {
+        persistentDeltaTokens = estimateTail(renderTailFromSnapshots(persistentDelta, DELTA_TAIL_OPENING));
+      }
+    }
     const persistentCost = persistentDeltaTokens * persistentAmortizationCalls;
     const postAnchorHistoryTokens = () => historyMessageTokens
       .slice(runAnchor.splitHistoryAt)

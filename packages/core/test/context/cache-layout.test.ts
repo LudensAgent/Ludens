@@ -1556,12 +1556,14 @@ test("the Epoch Anchor pins unconfirmed executions and reports changes in the ta
 });
 
 test("Epoch rotation follows consecutive byte-identical signal deltas within and across Runs", async (t) => {
-  for (const [label, sameRun, versions, maxHistoryMessages, rotates] of [
+  // Four history messages precede call three, leaving four calls before a 12-message trim.
+  for (const [label, sameRun, versions, maxHistoryMessages, rotates, historyDigits = 1_000] of [
     ["cross-Run stable drift moves into the anchor", false, [1, 2, 2, 2], 80, true],
-    ["cross-Run stable drift stays in the tail with eight calls before trim", false, [1, 2, 2, 2], 20, false],
+    ["cross-Run stable drift stays in the tail with four calls before trim", false, [1, 2, 2, 2], 12, false],
+    ["cross-Run stable drift keeps expensive history at the eight-call cap", false, [1, 2, 2, 2], 80, false, 1_900],
     ["cross-Run per-call churn stays in the tail", false, [1, 2, 3, 4], 80, false],
     ["same-Run stable drift moves into a new reusable anchor", true, [1, 2, 2, 2], 80, true],
-    ["same-Run stable drift stays in the tail when history costs more", true, [1, 2, 2, 2], 20, false],
+    ["same-Run stable drift stays in the tail when history costs more", true, [1, 2, 2, 2], 80, false, 1_900],
     ["same-Run nonconsecutive repeats keep the prefix", true, [1, 2, 3, 2], 80, false],
   ] as const) {
     await t.test(label, async (t) => {
@@ -1602,12 +1604,40 @@ test("Epoch rotation follows consecutive byte-identical signal deltas within and
           await harness.manager.appendMessages(harness.session.id, [
             assistantToolCall(`assistant_${call}`, `tool_${call}`, undefined, owner),
             toolResultMessage(`result_${call}`, `tool_${call}`, undefined, {
-              ...owner, content: "3".repeat(1_900),
+              ...owner, content: "3".repeat(historyDigits),
             }),
           ]);
         }
       }
     });
+  }
+});
+
+test("activating a reflex mid-Run replaces its idle anchor once as the countdown changes", async (t) => {
+  const harness = await createHarness(undefined, []);
+  t.after(harness.cleanup);
+  const catalog = { id: "catalog", kind: "observation", summary: "Reference catalog", createdAt: 1 } as const;
+  const owner = { metadata: { runId: "run_1" } };
+  const calls = [
+    ["Standing reflexes: none active.", 2, true],
+    ["Standing reflexes: ttl=30s", 4, false],
+    ["Standing reflexes: ttl=25s", 4, false],
+  ] as const;
+  for (const [step, [summary, anchorIndex, pinned]] of calls.entries()) {
+    if (step > 0) {
+      await harness.manager.appendMessages(harness.session.id, [
+        assistantToolCall(`ask_${step}`, `tool_${step}`, undefined, owner),
+        toolResultMessage(`result_${step}`, `tool_${step}`, undefined, owner),
+      ]);
+    }
+    const { request } = await harness.build({
+      runId: owner.metadata.runId,
+      signals: [catalog, { id: "session:reflexes", kind: "observation", summary, createdAt: step }],
+    });
+    const anchor = request.messages[anchorIndex]?.content ?? "";
+    assert.ok(anchor.includes(catalog.summary), `${summary} should keep the catalog at message ${anchorIndex}`);
+    assert.equal(anchor.includes("[signal:session:reflexes]"), pinned, summary);
+    assert.equal(request.messages.at(-1)?.content?.includes(summary), !pinned, summary);
   }
 });
 
