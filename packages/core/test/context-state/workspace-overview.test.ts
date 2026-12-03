@@ -359,6 +359,26 @@ test("truncates the overview with an explicit recoverable marker", () => {
   assert.match(text, /overview truncated; read ws_1 for details/);
 });
 
+test("an overflowing body leaves the full character budget available to focus", () => {
+  const method = "Compare both readings at the station. ".repeat(6).trim();
+  const stage = workspaceOf({
+    currentMethod: method,
+    constraints: [{ id: "limit", text: "Retain the reference evidence. ".repeat(20), evidenceRefs: [] }],
+  });
+  const expected = `Workspace ws_1 (revision 3, open)\nCurrent method: ${method}`;
+  for (const [label, maxOverviewChars] of [
+    ["exact focus fit", expected.length],
+    ["room for a short truncation notice", expected.length + 40],
+    ["single character", 1],
+  ] as const) {
+    const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars };
+    const { body, activeFocus } = renderWorkingContextSplit(stage, limits);
+    assert.ok((body?.length ?? 0) <= maxOverviewChars && activeFocus.length <= maxOverviewChars, label);
+    assert.ok(renderWorkingContextOverview(stage, limits).length <= maxOverviewChars, label);
+    if (maxOverviewChars >= expected.length) assert.ok(activeFocus.startsWith(expected), label);
+  }
+});
+
 test("keeps the project header and stage plan at the start of a truncated overview", () => {
   const stage = workspaceOf({
     horizon: "stage",
@@ -468,6 +488,7 @@ test("the matching project's expenditure ledger stays bounded and uses only obse
   const current = renderWorkingContextSplit(stage, limits, { parentProject, approachLedgerFact: short });
   assert.match(current.activeFocus, /verified runway 1 stage\)/);
   assert.equal(current.body, renderWorkingContextSplit(stage, limits, { parentProject, approachLedgerFact: long }).body);
+  assert.equal(current.body, renderWorkingContextSplit(stage, limits, { parentProject }).body, "adding the ledger preserves the tight parent header");
   const tiny = mergeNoActiveWorkspaceFocus({}, { ...limits, maxOverviewChars: 67 }, { parentProject, approachLedgerFact: short });
   assert.doesNotMatch(tiny.stateSummary ?? "", /Approach ledger/);
   assert.equal(tiny.stateBody, "Long-horizon project project (rev 3, open): Build a small base\n...");
@@ -1567,6 +1588,35 @@ test("shows stage duration when online time, tool-active runs or movement reache
   assert.doesNotMatch(switched, /Stage duration fact:|Commitment fact:|Progress fact:|Detour age fact:/);
 });
 
+test("gathering reports movement once and retains the stage duration and commute distance", () => {
+  const movement = { stageMovementOnlineMs: 480_000, stageMovementExecutions: 37 };
+  const visit = { stageRuns: 9, stageOnlineMs: 720_000 };
+  const duration = "~12min online across 9 runs with tool activity";
+  const commute = "~8min across 37 movement executions";
+  for (const [label, goalKind, facts, expectedDuration, expectedCommute] of [
+    ["measured visit", "gathering", { ...visit, ...movement }, duration, commute],
+    ["movement only", "gathering", movement, undefined, commute],
+    ["short visit", "gathering", { stageOnlineMs: 45_000, stageMovementOnlineMs: 30_000, stageMovementExecutions: 1 },
+      "~45sec online", "~30sec across 1 movement execution"],
+    ["one run and movement", "gathering", { stageRuns: 1, ...movement }, "1 run with tool activity", commute],
+    ["commute threshold", "gathering", { stageMovementOnlineMs: 10_000, stageMovementExecutions: 1 }, undefined, "~10sec across 1 movement execution"],
+    ["below commute time", "gathering", { ...visit, stageMovementOnlineMs: 9_999, stageMovementExecutions: 3 },
+      `${duration} (3 movement executions)`, undefined],
+    ["no measured executions", "gathering", { ...visit, stageMovementOnlineMs: 480_000 }, `${duration} (~8min movement)`, undefined],
+    ["exploration", "exploration", { ...visit, ...movement }, `${duration} (${commute})`, undefined],
+  ] as const) {
+    const stage = workspaceOf({ horizon: "stage", goalKind });
+    const runtime = { ...facts, stageRouteFacts: { cumulativePathM: 80, netDisplacementM: 12, maxFrontierRadiusM: 19, revisitedSectors: 2 } };
+    const expected = [
+      expectedDuration && `Stage duration fact: ${expectedDuration} in this workspace.`,
+      expectedCommute && `Gathering commute fact: ${expectedCommute} in this stage (~80m travelled, furthest site ~19m from start).`,
+    ].filter(Boolean);
+    for (const view of [renderWorkingContextSplit(stage, undefined, runtime).activeFocus, renderWorkingContextOverview(stage, undefined, runtime)]) {
+      assert.deepEqual(view.split("\n").filter(line => /^(?:Stage duration|Gathering commute) fact:/.test(line)), expected, label);
+    }
+  }
+});
+
 test("stage ledger selection uses the declared goal kind, then inference, then declared needs", () => {
   const needs = [{ resource: "fiber", quantity: 4 }];
   for (const [label, workspace, facts, expected] of [
@@ -1798,16 +1848,16 @@ test("mature progressing exploration stages compact orientation while retaining 
   };
   const orientation = ["Prior-space stage route (valley):", "Recent stage time fact:", "intact gear probe 40/50"];
   const needsHint = "For supply targets, needs can record each resource and quantity.";
-  for (const [label, stageRuns, runsSinceLastProgress, status, detour, showOrientation, showNeedsHint] of [
-    ["unknown stage age", undefined, 2, "active", undefined, true, true],
-    ["five runs", 5, 2, "active", undefined, true, true],
-    ["six runs", 6, 2, "active", undefined, false, false],
-    ["fifty runs", 50, 2, "active", undefined, false, false],
-    ["five runs without progress", 20, 5, "active", undefined, false, false],
-    ["stalled at six runs without progress", 20, 6, "active", undefined, true, true],
-    ["active detour", 20, 2, "active", { reason: "Inspect another route", startedAt: 1 }, true, true],
-    ["all blocked", 20, 2, "blocked", undefined, true, true],
-    ["checklist complete", 20, 2, "done", undefined, true, false],
+  for (const [label, stageRuns, runsSinceLastProgress, status, detour, showOrientation, showNeedsHint, showHeader] of [
+    ["unknown stage age", undefined, 2, "active", undefined, true, true, true],
+    ["five runs", 5, 2, "active", undefined, true, true, true],
+    ["six runs", 6, 2, "active", undefined, false, false, false],
+    ["fifty runs", 50, 2, "active", undefined, false, false, false],
+    ["five runs without progress", 20, 5, "active", undefined, false, false, false],
+    ["stalled at six runs without progress", 20, 6, "active", undefined, true, true, false],
+    ["active detour", 20, 2, "active", { reason: "Inspect another route", startedAt: 1 }, true, true, true],
+    ["all blocked", 20, 2, "blocked", undefined, true, true, false],
+    ["checklist complete", 20, 2, "done", undefined, true, false, false],
   ] as const) {
     const stage = workspaceOf({
       horizon: "stage", goalKind: "exploration", detour,
@@ -1818,8 +1868,7 @@ test("mature progressing exploration stages compact orientation while retaining 
       assert.equal(activeFocus.includes(fragment), showOrientation, `${label}: ${fragment}`);
     }
     assert.equal(activeFocus.includes(needsHint), showNeedsHint, `${label}: empty needs hint`);
-    assert.equal(activeFocus.includes("Current focus item: [>] survey: Survey the ridge"),
-      status === "active" && showOrientation, `${label}: focus header`);
+    assert.equal(activeFocus.includes("Current focus item: [>] survey: Survey the ridge"), showHeader, `${label}: focus header`);
     assert.equal(activeFocus.includes("- [>] survey: Survey the ridge"), status === "active", `${label}: active checklist row`);
     for (const fragment of [
       "Stage duration fact: ~2min online", "Exploration route fact: ~40m cumulative travel",
@@ -1854,14 +1903,14 @@ test("resupply stages compact cross-stage facts and duplicate focus while progre
       horizon: "stage", goalKind, taskRef: "stock",
       checklist: [{ id: "stock", text: "Count supplies", status: "active", updatedAt: 1 }],
     });
-    for (const [label, stageRuns, runsSinceLastProgress, status, detour, showOrientation] of [
-      ["unknown stage age", undefined, 5, "active", undefined, true],
-      ["five runs", 5, 5, "active", undefined, true],
-      ["six runs", 6, 5, "active", undefined, false],
-      ["six runs without progress", 6, 6, "active", undefined, true],
-      ["active detour", 6, 5, "active", { reason: "Check another site", startedAt: 1 }, true],
-      ["all blocked", 6, 5, "blocked", undefined, true],
-      ["checklist complete", 6, 5, "done", undefined, true],
+    for (const [label, stageRuns, runsSinceLastProgress, status, detour, showOrientation, showHeader] of [
+      ["unknown stage age", undefined, 5, "active", undefined, true, true],
+      ["five runs", 5, 5, "active", undefined, true, true],
+      ["six runs", 6, 5, "active", undefined, false, false],
+      ["six runs without progress", 6, 6, "active", undefined, true, false],
+      ["active detour", 6, 5, "active", { reason: "Check another site", startedAt: 1 }, true, true],
+      ["all blocked", 6, 5, "blocked", undefined, true, false],
+      ["checklist complete", 6, 5, "done", undefined, true, false],
     ] as const) {
       const { activeFocus } = renderWorkingContextSplit({
         ...stage, detour,
@@ -1871,7 +1920,7 @@ test("resupply stages compact cross-stage facts and duplicate focus while progre
       const caseLabel = `${goalKind}, ${label}`;
       assert.equal(lines.includes(frontier), showOrientation, `${caseLabel}: frontier`);
       assert.equal(lines.includes(recurring), showOrientation, `${caseLabel}: resupply`);
-      assert.equal(lines.includes(focusHeader), status === "active" && showOrientation, `${caseLabel}: focus header`);
+      assert.equal(lines.includes(focusHeader), showHeader, `${caseLabel}: focus header`);
       assert.equal(lines.includes("- [>] stock: Count supplies"), status === "active", `${caseLabel}: active checklist row`);
     }
 
@@ -1886,10 +1935,14 @@ test("resupply stages compact cross-stage facts and duplicate focus while progre
 
     const checklistClippedLimits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 375 };
     const earlyClipped = renderWorkingContextSplit(stage, checklistClippedLimits, { ...facts, stageRuns: 5, runsSinceLastProgress: 5 });
-    const matureClipped = renderWorkingContextSplit(stage, checklistClippedLimits, { ...facts, stageRuns: 6, runsSinceLastProgress: 5 });
-    assert.ok(!matureClipped.activeFocus.includes("- [>] stock: Count supplies"), `${goalKind}: checklist row clipped at 375`);
-    assert.ok(matureClipped.activeFocus.includes(focusHeader), `${goalKind}: restores focus header when checklist row is clipped`);
-    assert.equal(matureClipped.body, earlyClipped.body, `${goalKind}: preserves cached body at 375`);
+    for (const runsSinceLastProgress of [5, 6, 100]) {
+      const label = `${goalKind}, ${runsSinceLastProgress} runs since progress at 375 characters`;
+      const clipped = renderWorkingContextSplit(stage, checklistClippedLimits, { ...facts, stageRuns: 6, runsSinceLastProgress });
+      assert.ok(!clipped.activeFocus.includes("- [>] stock: Count supplies"), label);
+      assert.ok(clipped.activeFocus.split("\n").includes(focusHeader), label);
+      assert.ok(clipped.activeFocus.length <= checklistClippedLimits.maxOverviewChars, label);
+      assert.equal(clipped.body, earlyClipped.body, label);
+    }
   }
 });
 
@@ -2560,6 +2613,109 @@ test("split workspace retains completed evidence and keeps current work in focus
   for (const fact of ["Goal: Verify the crossing\nCurrent method: historical note", "revision 3", "Measure the span", "[>] cross: Inspect route", "[!] depth: Record depth (reading unavailable)"]) {
     assert.ok(activeFocus.includes(fact), fact);
     assert.ok(!body.includes(fact), fact);
+  }
+});
+
+test("the cached workspace body and current method survive changing live facts at the overview limit", () => {
+  const currentMethod = "Repeat the measurement at the recorded coordinates and compare both readings.";
+  const stage = workspaceOf({
+    horizon: "stage", parentWorkspaceId: "project", currentMethod,
+    detour: { reason: "Compare an earlier reading", startedAt: 1 },
+    needs: [{ resource: "probe", quantity: 12 }],
+    milestones: Array.from({ length: 6 }, (_, i) => ({
+      id: `m${i}`, title: `Survey ${i}: ${"Compare both reference readings. ".repeat(4)}`,
+      status: "done", evidence: "Recorded at the survey site.", updatedAt: 1,
+    })),
+    checklist: [
+      { id: "measure", text: "Measure the next site", status: "active", updatedAt: 1 },
+      ...Array.from({ length: 7 }, (_, i) => ({
+        id: `step${i}`, text: "Check the reference coordinates. ".repeat(4),
+        status: "done" as const, evidence: `Reading ${i} verified.`, updatedAt: 1,
+      })),
+    ],
+  });
+  const continuity: WorkspaceRuntimeFacts = {
+    parentProject: workspaceOf({
+      workspaceId: "project", horizon: "project", needs: [{ resource: "probe", quantity: 12 }],
+      anchors: [{ id: "a1", label: "Station", location: "upper @ (2,3,4)", createdAt: 1 }],
+      constraints: [{ id: "limit", text: "Keep both reference readings.", evidenceRefs: [] }],
+    }),
+    knownSpaces: ["upper", "lower"],
+    suspendedStages: [workspaceOf({ workspaceId: "paused", lifecycle: "suspended", goal: "Survey the boundary" })],
+    openAgendas: [{ id: "ag_1", kind: "idea", horizon: "soon", status: "open", text: "Return to the boundary", attempts: 0 }],
+  };
+  const observations: WorkspaceRuntimeFacts = {
+    affectSummary: "Rechecking observations. ".repeat(6),
+    localAccessFrictionFact: `Local access friction fact: ${"Repeated approaches. ".repeat(14)}`,
+    cultivatedPlotFact: `Cultivation fact: ${"Observed plots. ".repeat(18)}`,
+    showFacilityPerimeterInActiveStage: true, facilityPerimeterFact: "Facility maintenance fact: 3 open readings.",
+    assetCounts: new Map([["probe", 1]]), storageAssetCounts: new Map([["probe", 2]]),
+    carriedDurability: new Map([["probe", { remaining: 5, maximum: 100, stacks: 1 }]]),
+    projectReworkFact: { resupplyStagesSinceParentMilestone: 3, resupplyOnlineMs: 240_000 },
+    durableDepletionFacts: [{ resource: "probe", depletedCount: 2, replacedCount: 1, onlineWindowMs: 600_000 }],
+    stageRuns: 42, stageOnlineMs: 900_000, stageMovementExecutions: 37, stageMovementOnlineMs: 480_000,
+    stageRouteFacts: { cumulativePathM: 65, netDisplacementM: 15, maxFrontierRadiusM: 25, revisitedSectors: 3 },
+    sessionBurnRates: [{ resource: "probe", kind: "durability", consumed: 20, onlineWindowMs: 600_000 }],
+    spaceFrontierStagnation: { space: "upper", zeroNewSectorStages: 3, cumulativeKnownPathM: 90, totalVisitedSectors: 12 },
+    recentStageMixFact: { resupplyStages: 3, resupplyOnlineMs: 240_000, explorationStages: 1, explorationOnlineMs: 60_000, windowStages: 4 },
+    recurringResupplyFacts: [{ resource: "probe", stageCount: 3, quantities: [4, 8, 12] }],
+    currentPosition: [10, 3, 4], currentSpace: "upper", recentUnfinishedSwitches: 3, runsSinceLastProgress: 100,
+    detourOnlineMs: 360_000, methodRevisionsSinceProgress: 3, recentActionCounts: [{ action: "measure", count: 12 }],
+    approachLedgerFact: {
+      projectWorkspaceId: "project", closedStagesWithoutMilestone: 3, stagesSinceLastRetrospective: 2,
+      totalOnlineMs: 720_000, reworkAndUpkeepOnlineMs: 180_000, totalMovementOnlineMs: 120_000,
+      totalKnownCommuteM: 45, detourCount: 1, setbackCount: 2, byGoalKind: {}, topLosses: [],
+    },
+  };
+  const reference = renderWorkingContextSplit(stage, undefined, continuity).body;
+  assert.ok(reference);
+  assert.ok(reference.includes("Keep both reference readings."));
+  assert.ok(reference.endsWith("Read details with context__workspace (operation: read, workspaceId: ws_1)."));
+  for (const [label, facts, expectedFact] of [
+    ["quiet", {}, "Next-stage agenda: 1/12 open"],
+    ["stalled", { runsSinceLastProgress: 100 }, "- ag_1 [idea, soon]: Return to the boundary"],
+    ["busy", observations, "Gathering commute fact: ~8min across 37 movement executions"],
+    ["exploration drain and carried reserves", { ...observations, inferredGoalKind: "exploration",
+      explorationDrainRates: observations.sessionBurnRates,
+      assetCounts: new Map([["cell", 3], ["spent", 2], ["faulty", 1]]),
+      resourceMetrics: { charge: { perUnit: { cell: 5 }, excludedItems: ["spent", "faulty"] } },
+    }, "charge 15 [cell x3 (+5)] (excluded: spent x2, faulty x1)"],
+    ["partial inventory in another space", { ...observations, assetCounts: undefined,
+      partialAssetCounts: new Map([["probe", 3]]), verifiedStorageAssetCounts: new Map([["probe", 1]]),
+      carriedDurability: undefined, partialCarriedDurability: observations.carriedDurability, currentSpace: "lower",
+    }, "a1 [space: upper]"],
+  ] as const) {
+    const runtime = { ...continuity, ...facts };
+    const { body, activeFocus } = renderWorkingContextSplit(stage, undefined, runtime);
+    assert.equal(body, reference, label);
+    assert.ok(activeFocus.split("\n").includes(`Current method: ${currentMethod}`), label);
+    assert.ok(activeFocus.includes(expectedFact), `${label}: missing "${expectedFact}" in\n${activeFocus}`);
+    const limit = DEFAULT_WORKING_CONTEXT_LIMITS.maxOverviewChars;
+    assert.ok(body.length <= limit && activeFocus.length <= limit, label);
+    assert.ok(renderWorkingContextOverview(stage, undefined, runtime).length <= limit, label);
+    if (label === "busy") assert.ok(body.length + activeFocus.length > limit, label);
+  }
+  for (const [label, fields] of [
+    ["active rows before the method exceed the focus budget", {
+      milestones: stage.milestones?.map(item => ({ ...item, status: "active" as const })),
+      checklist: stage.checklist?.map(item => ({ ...item, status: "pending" as const })),
+    }],
+    ["anchor notes after the method exceed the focus budget", {
+      anchors: Array.from({ length: 6 }, (_, i) => ({
+        id: `s${i}`, label: "Station", location: `upper @ (${i},3,4)`, createdAt: 1,
+        note: "Repeat the recorded observations at this location. ".repeat(4),
+      })),
+    }],
+  ] as const) {
+    const workspace = { ...stage, ...fields };
+    const facts = { ...continuity, ...observations };
+    const limit = DEFAULT_WORKING_CONTEXT_LIMITS.maxOverviewChars;
+    const full = renderWorkingContextSplit(workspace, { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 8_000 }, facts);
+    assert.ok(full.activeFocus.length > limit, label);
+    const { activeFocus } = renderWorkingContextSplit(workspace, undefined, facts);
+    assert.ok(activeFocus.length <= limit, label);
+    assert.match(activeFocus, /workspace overview truncated/, label);
+    assert.deepEqual(activeFocus.split("\n").filter(line => line.startsWith("Current method:")), [`Current method: ${currentMethod}`], label);
   }
 });
 
