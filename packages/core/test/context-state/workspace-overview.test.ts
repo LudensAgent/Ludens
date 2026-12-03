@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { extractWorkspaceAnchorLocations, parseAssetDurability, resolveEffectiveGoalKind } from "@ludens/core/context-state";
+import {
+  extractWorkspaceAnchorLocations, parseAssetDurability, resolveEffectiveGoalKind,
+  type ApproachExpenditureLedgerFact, type WorkingContextApproach,
+} from "@ludens/core/context-state";
 import {
   mergeNoActiveWorkspaceFocus,
   mergeWorkingContextFocus,
@@ -386,6 +389,88 @@ test("keeps the project header and stage plan at the start of a truncated overvi
   ]);
   assert.ok(overview.length <= limits.maxOverviewChars);
   assert.match(overview, /\n\.\.\.\[workspace overview truncated; read ws_1 for details\]$/);
+});
+
+test("project approaches appear once in the active project or parent header on a single bounded line", () => {
+  const stage = workspaceOf({ horizon: "stage", parentWorkspaceId: "project" });
+  const base = { id: "app_2", summary: "Map\nthe ridge", declaredAt: 1 };
+  for (const [label, approach, expected] of [
+    ["no declaration", undefined, undefined],
+    ["summary", base, "- Approach (app_2): Map the ridge"],
+    ["target", { ...base, targetMilestoneId: "ms_2" }, "- Approach (app_2 -> ms_2): Map the ridge"],
+    ["estimate", { ...base, expectedStages: 2 }, "- Approach (app_2, est <=2 stages): Map the ridge"],
+    ["single stage", { ...base, expectedStages: 1 }, "- Approach (app_2, est <=1 stage): Map the ridge"],
+    ["all fields", { ...base, targetMilestoneId: "ms_2", expectedStages: 2, revisitWhen: "Route\tcloses" },
+      "- Approach (app_2 -> ms_2, est <=2 stages): Map the ridge [revisit: Route closes]"],
+  ] as const) {
+    const project = workspaceOf({ workspaceId: "project", horizon: "project", approach });
+    for (const active of [stage, project]) {
+      const overview = renderWorkingContextOverview(active, undefined, { parentProject: project });
+      const lines = overview.split("\n").filter(line => line.startsWith("- Approach ("));
+      assert.deepEqual(lines, expected ? [expected] : [], `${label}, active ${active.horizon}`);
+    }
+  }
+  const approach: WorkingContextApproach = { ...base, summary: "s".repeat(240), revisitWhen: "r".repeat(240) };
+  const project = workspaceOf({ workspaceId: "project", horizon: "project", approach });
+  const line = renderWorkingContextOverview(stage, undefined, { parentProject: project }).split("\n").find(row => row.startsWith("- Approach ("));
+  assert.ok(line && line.length <= 160, line);
+  assert.match(line, /s+.*\[revisit: r+.*\]$/);
+  // These budgets end at the approach row while later project details still need clipping.
+  for (const maxOverviewChars of [224, 225, 226]) {
+    const gap = mergeNoActiveWorkspaceFocus({}, { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars }, { parentProject: project });
+    const bounded = gap.stateBody?.split("\n").find(row => row.startsWith("- Approach ("));
+    assert.ok(bounded && bounded.length <= 160, `${maxOverviewChars}: ${bounded}`);
+  }
+});
+
+test("the matching project's expenditure ledger stays bounded and uses only observed facts", () => {
+  const parentProject = workspaceOf({ workspaceId: "project", horizon: "project" });
+  const stage = workspaceOf({ horizon: "stage", parentWorkspaceId: "project" });
+  const ledger: ApproachExpenditureLedgerFact = {
+    projectWorkspaceId: "project", approachId: "app_2", targetMilestoneId: "ms_1", expectedStages: 2,
+    closedStagesWithoutMilestone: 3, stagesSinceLastRetrospective: 2, totalOnlineMs: 720_000,
+    reworkAndUpkeepOnlineMs: 180_000, totalMovementOnlineMs: 120_000, totalKnownCommuteM: 45,
+    detourCount: 1, setbackCount: 2, byGoalKind: { exploration: { stages: 1, onlineMs: 180_000 } },
+    topLosses: [
+      { resource: "seal", kind: "count", totalConsumed: 6, meanPerStage: 2, verifiedStageRunway: 0 },
+      { resource: "probe", kind: "durability", totalConsumed: 9, meanPerStage: 3 },
+    ],
+  };
+  const full = "- Approach ledger (app_2): 3 closed stages without milestone progress, ~12m online, ~3m rework/upkeep, " +
+    "45m known commute, 2 setbacks, losses: seal -6 units (verified runway 0 stages), probe -9 durability";
+  const minimal = "- Approach ledger: 1 closed stage without milestone progress, ~30s online, 0m rework/upkeep";
+  const fractional = "- Approach ledger (app_2): 3 closed stages without milestone progress, ~12m online, ~3m rework/upkeep, <1m known commute, 1 setback";
+  for (const [label, approachLedgerFact, expected] of [
+    ["matching", ledger, full], ["absent", undefined, undefined],
+    ["other project", { ...ledger, projectWorkspaceId: "other" }, undefined],
+    ["zero closed stages", { ...ledger, closedStagesWithoutMilestone: 0 }, undefined],
+    ["sub-meter commute", { ...ledger, totalKnownCommuteM: 0.4, setbackCount: 1, topLosses: [] }, fractional],
+    ["one closed stage", { ...ledger, approachId: undefined, closedStagesWithoutMilestone: 1, totalOnlineMs: 30_000,
+      reworkAndUpkeepOnlineMs: 0, totalKnownCommuteM: 0, setbackCount: 0, topLosses: [] }, minimal],
+  ] as const) {
+    const facts = { parentProject, approachLedgerFact };
+    for (const workspace of [parentProject, stage]) {
+      const overview = renderWorkingContextOverview(workspace, undefined, facts);
+      const split = renderWorkingContextSplit(workspace, undefined, facts);
+      const gap = mergeNoActiveWorkspaceFocus({}, undefined, facts);
+      for (const view of [overview, split.activeFocus, gap.stateSummary ?? ""]) {
+        assert.deepEqual(view.split("\n").filter(row => row.startsWith("- Approach ledger")), expected ? [expected] : [], `${label}, ${workspace.horizon}`);
+      }
+      assert.doesNotMatch(split.body ?? "", /Approach ledger/, label);
+    }
+  }
+  const long = { ...ledger, topLosses: [{ ...ledger.topLosses[0], resource: "multiline\n".repeat(90) }] };
+  const overview = renderWorkingContextOverview(stage, undefined, { parentProject, approachLedgerFact: long });
+  const line = overview.split("\n").find(row => row.startsWith("- Approach ledger"));
+  assert.ok(line && line.length <= 240 && line.includes("verified runway 0 stages"), line);
+  const short = { ...ledger, topLosses: [{ ...ledger.topLosses[0], verifiedStageRunway: 1 }] };
+  const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 520 };
+  const current = renderWorkingContextSplit(stage, limits, { parentProject, approachLedgerFact: short });
+  assert.match(current.activeFocus, /verified runway 1 stage\)/);
+  assert.equal(current.body, renderWorkingContextSplit(stage, limits, { parentProject, approachLedgerFact: long }).body);
+  const tiny = mergeNoActiveWorkspaceFocus({}, { ...limits, maxOverviewChars: 67 }, { parentProject, approachLedgerFact: short });
+  assert.doesNotMatch(tiny.stateSummary ?? "", /Approach ledger/);
+  assert.equal(tiny.stateBody, "Long-horizon project project (rev 3, open): Build a small base\n...");
 });
 
 test("project headers prefer the four most recent anchors in the observed space and count omissions", () => {

@@ -44,6 +44,8 @@ import {
   type WorkingContext,
   type WorkingContextAnchor,
   type WorkingContextAnchorInput,
+  type WorkingContextApproach,
+  type WorkingContextApproachInput,
   type WorkingContextChecklistItem,
   type WorkingContextChecklistStatus,
   type WorkingContextConstraint,
@@ -157,6 +159,8 @@ export interface StoredWorkingContextRecord {
   formatVersion: 1;
   workspace: WorkingContext;
   operations: Array<{ id: string; revision: number }>;
+  /** Highest approach ID issued on this project, retained after clearing the declaration. */
+  lastApproachSeq?: number;
 
   /** Pending distillation candidates, keyed by Tool Call operation id. */
   candidates?: StoredDistillationCandidate[];
@@ -560,6 +564,53 @@ function parseMilestones(
 const PROJECT_WRITE_GUIDANCE =
   'Project workspaces store a long-horizon goal and milestones. Put checklist, needs, currentMethod, exitCriterion, and detours in a bounded horizon:"stage" workspace linked via parentWorkspaceId.';
 
+export const PROJECT_APPROACH_ONLY = "approach is only supported on horizon:'project' workspaces";
+
+export function parseApproachInput(value: unknown, persistedId?: string): WorkingContextApproachInput {
+  const invalid = (message: string) => persistedId === undefined ? invalidRequest(message) : corrupt(persistedId);
+  if (!isRecord(value)) throw invalid("approach must be an object");
+  if (persistedId === undefined) {
+    const unexpected = Object.keys(value).find(key => !["summary", "targetMilestoneId", "expectedStages", "revisitWhen"].includes(key));
+    if (unexpected !== undefined) throw invalidRequest(`unexpected approach field "${unexpected}"`);
+  }
+  const text = (key: "summary" | "revisitWhen") => {
+    const field = value[key];
+    const trimmed = typeof field === "string" ? field.trim() : "";
+    if (!trimmed || trimmed.length > MAX_PLAN_TEXT_CHARS) {
+      throw invalid(`approach.${key} must be non-blank text of at most ${MAX_PLAN_TEXT_CHARS} characters`);
+    }
+    return trimmed;
+  };
+  const { targetMilestoneId, expectedStages } = value;
+  if (targetMilestoneId !== undefined && !isNonEmptyString(targetMilestoneId)) {
+    throw invalid("approach.targetMilestoneId must be a milestone ID");
+  }
+  if (expectedStages !== undefined && !isPositiveInteger(expectedStages)) {
+    throw invalid("approach.expectedStages must be a positive integer");
+  }
+  return {
+    summary: text("summary"),
+    ...(targetMilestoneId === undefined ? {} : { targetMilestoneId }),
+    ...(expectedStages === undefined ? {} : { expectedStages }),
+    ...(value.revisitWhen === undefined ? {} : { revisitWhen: text("revisitWhen") }),
+  };
+}
+
+function declareApproach(
+  input: WorkingContextApproachInput,
+  sequence: number,
+  now: number,
+  milestones?: readonly WorkingContextMilestone[],
+): WorkingContextApproach {
+  const fields = parseApproachInput(input);
+  if (fields.targetMilestoneId !== undefined && !milestones?.some(item =>
+    item.id === fields.targetMilestoneId && item.status !== "dropped"
+  )) {
+    throw invalidRequest("approach.targetMilestoneId must identify a non-dropped milestone on this project");
+  }
+  return { ...fields, id: `app_${sequence}`, declaredAt: now };
+}
+
 function parseWorkingContextGoalKind(value: unknown, persistedId?: string): WorkingContextGoalKind {
   const kind = WORKING_CONTEXT_GOAL_KINDS.find(candidate => candidate === value);
   if (kind === undefined) {
@@ -659,6 +710,28 @@ function parseWorkspace(
   ) {
     throw corrupt(expectedWorkspaceId);
   }
+  const milestones = value.milestones === undefined ? undefined : parseMilestones(value.milestones, expectedWorkspaceId);
+  let approach: WorkingContextApproach | undefined;
+  if (value.approach !== undefined) {
+    const stored = value.approach;
+    if (
+      value.horizon !== "project" || !isRecord(stored) ||
+      typeof stored.id !== "string" || !/^app_[1-9]\d*$/.test(stored.id) ||
+      !isNonNegativeInteger(stored.declaredAt) ||
+      (stored.reaffirmedAt !== undefined && !isNonNegativeInteger(stored.reaffirmedAt))
+    ) {
+      throw corrupt(expectedWorkspaceId);
+    }
+    const fields = parseApproachInput(stored, expectedWorkspaceId);
+    // A later drop preserves the milestone and the Agent's original target.
+    if (fields.targetMilestoneId !== undefined && !milestones?.some(item => item.id === fields.targetMilestoneId)) {
+      throw corrupt(expectedWorkspaceId);
+    }
+    approach = {
+      ...fields, id: stored.id, declaredAt: stored.declaredAt,
+      ...(stored.reaffirmedAt === undefined ? {} : { reaffirmedAt: stored.reaffirmedAt }),
+    };
+  }
   return {
     workspaceId: value.workspaceId,
     sessionId: value.sessionId,
@@ -693,9 +766,8 @@ function parseWorkspace(
     ...(value.resumeWorkspaceId === undefined
       ? {}
       : { resumeWorkspaceId: value.resumeWorkspaceId }),
-    ...(value.milestones === undefined
-      ? {}
-      : { milestones: parseMilestones(value.milestones, expectedWorkspaceId) }),
+    ...(milestones === undefined ? {} : { milestones }),
+    ...(approach === undefined ? {} : { approach }),
     ...(value.checklist === undefined
       ? {}
       : { checklist: parseChecklist(value.checklist, expectedWorkspaceId) }),
@@ -1037,6 +1109,12 @@ function parseStoredRecord(
     sessionId,
     workspaceId
   );
+  const activeSeq = workspace.approach === undefined ? 0 : Number(workspace.approach.id.slice("app_".length));
+  const lastApproachSeq = value.lastApproachSeq === undefined ? activeSeq : value.lastApproachSeq;
+  if (!isNonNegativeInteger(lastApproachSeq) || !Number.isSafeInteger(lastApproachSeq) ||
+    lastApproachSeq < activeSeq || (lastApproachSeq > 0 && workspace.horizon !== "project")) {
+    throw corrupt(workspaceId);
+  }
   if (!Array.isArray(value.operations)) {
     throw corrupt(workspaceId);
   }
@@ -1053,6 +1131,7 @@ function parseStoredRecord(
   return {
     formatVersion: 1,
     workspace,
+    ...(lastApproachSeq === 0 ? {} : { lastApproachSeq }),
     operations,
     candidates: parseCandidates(
       value.candidates,
@@ -2172,6 +2251,7 @@ export function createWorkingContextStore(
     ) {
       throw invalidRequest("horizon must be project or stage");
     }
+    if (input.approach !== undefined && input.horizon !== "project") throw invalidRequest(PROJECT_APPROACH_ONLY);
     if (input.horizon === "project" && (input.checklist !== undefined || input.needs !== undefined ||
       input.currentMethod !== undefined || input.exitCriterion !== undefined)) {
       throw invalidRequest(PROJECT_WRITE_GUIDANCE);
@@ -2392,6 +2472,7 @@ export function createWorkingContextStore(
       ...(initialMilestones === undefined
         ? {}
         : { milestones: initialMilestones }),
+      ...(input.approach === undefined ? {} : { approach: declareApproach(input.approach, 1, now, initialMilestones) }),
       ...(initialChecklist === undefined
         ? {}
         : { checklist: initialChecklist }),
@@ -2432,6 +2513,7 @@ export function createWorkingContextStore(
     await persistence.save(input.sessionId, {
       formatVersion: 1,
       workspace,
+      ...(workspace.approach === undefined ? {} : { lastApproachSeq: 1 }),
       operations: [],
       candidates: [],
     });
@@ -2498,7 +2580,7 @@ export function createWorkingContextStore(
       expectedRevision: number;
       operationId: string;
     },
-    mutate: (workspace: WorkingContext, now: number) => void | Promise<void>,
+    mutate: (draft: StoredWorkingContextRecord, now: number) => void | Promise<void>,
     options: { enforceBounds?: boolean } = {}
   ): Promise<WorkingContext> => {
     const record = await loadRecord(input.sessionId, input.workspaceId);
@@ -2534,7 +2616,8 @@ export function createWorkingContextStore(
 
     const now = clock();
     const workspace = cloneWorkspace(record.workspace);
-    await mutate(workspace, now);
+    const draft = { ...record, workspace };
+    await mutate(draft, now);
     workspace.revision += 1;
     workspace.updatedAt = now;
     // Content updates must respect current budgets. Lifecycle changes may
@@ -2558,8 +2641,7 @@ export function createWorkingContextStore(
       await clearActiveIf(input.sessionId, input.workspaceId);
     }
     await persistence.save(input.sessionId, {
-      formatVersion: 1,
-      workspace,
+      ...draft,
       operations,
       candidates: workspace.lifecycle === "closed" ? [] : (record.candidates ?? []),
     });
@@ -2618,7 +2700,17 @@ export function createWorkingContextStore(
         await assertSuspendedStageCapacity(input.sessionId, input.workspaceId);
       }
     }
-    return mutateWorkspace(input, async (workspace, now) => {
+    return mutateWorkspace(input, async (draft, now) => {
+      const { workspace } = draft;
+      if (workspace.horizon !== "project" && (input.setApproach !== undefined || input.reaffirmApproach !== undefined)) {
+        throw invalidRequest(PROJECT_APPROACH_ONLY);
+      }
+      if (input.reaffirmApproach !== undefined && typeof input.reaffirmApproach !== "boolean") {
+        throw invalidRequest("reaffirmApproach must be a boolean");
+      }
+      if (input.reaffirmApproach === true && input.setApproach !== undefined) {
+        throw invalidRequest("setApproach and reaffirmApproach cannot be combined");
+      }
       if (workspace.horizon === "project" && (input.setNeeds !== undefined || input.setDetour !== undefined ||
         input.currentMethod !== undefined || input.exitCriterion !== undefined)) {
         throw invalidRequest(PROJECT_WRITE_GUIDANCE);
@@ -2784,6 +2876,17 @@ export function createWorkingContextStore(
           }
         }
         workspace.milestones = items;
+      }
+      if (input.setApproach === null) {
+        delete workspace.approach;
+      } else if (input.setApproach !== undefined) {
+        const sequence = (draft.lastApproachSeq ?? 0) + 1;
+        if (!Number.isSafeInteger(sequence)) throw invalidRequest("approach ID sequence exhausted");
+        workspace.approach = declareApproach(input.setApproach, sequence, now, workspace.milestones);
+        draft.lastApproachSeq = sequence;
+      } else if (input.reaffirmApproach) {
+        if (!workspace.approach) throw invalidRequest("reaffirmApproach requires an existing approach");
+        workspace.approach = { ...workspace.approach, reaffirmedAt: now };
       }
       if (input.goal !== undefined) {
         if (!isNonEmptyString(input.goal)) {
@@ -3176,7 +3279,7 @@ export function createWorkingContextStore(
     }
     return mutateWorkspace(
       input,
-      (workspace) => {
+      ({ workspace }) => {
         workspace.lifecycle = input.lifecycle;
         if (input.switchKind !== undefined) {
           workspace.switchKind = input.switchKind;
@@ -3618,6 +3721,7 @@ export function createWorkingContextStore(
       staged.push({
         formatVersion: 1,
         workspace: carriedWorkspace,
+        ...(record.lastApproachSeq === undefined ? {} : { lastApproachSeq: record.lastApproachSeq }),
         operations: [],
         candidates: [],
       });

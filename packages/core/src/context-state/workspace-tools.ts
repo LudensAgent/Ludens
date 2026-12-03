@@ -25,7 +25,7 @@ import {
   type WorkingContextStore,
   type WorkingContextSwitchKind,
 } from "@ludens/core/context-state/workspace-types.ts";
-import { validateWorkingContextClose } from "@ludens/core/context-state/workspace-store.ts";
+import { parseApproachInput, PROJECT_APPROACH_ONLY, validateWorkingContextClose } from "@ludens/core/context-state/workspace-store.ts";
 import { WorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
 import type { ToolPackageInput } from "@ludens/core/tool-packages/types.ts";
@@ -496,6 +496,18 @@ function workspaceParameters(): Record<string, unknown> {
     },
     required: ["text"],
   };
+  const planText = { type: "string", minLength: 1, maxLength: MAX_PLAN_TEXT_CHARS };
+  const approach = {
+    type: "object",
+    properties: {
+      summary: planText,
+      targetMilestoneId: { type: "string", description: "A non-dropped milestone on this project." },
+      expectedStages: { type: "integer", minimum: 1 },
+      revisitWhen: planText,
+    },
+    required: ["summary"],
+    additionalProperties: false,
+  };
   return {
     type: "object",
     properties: {
@@ -536,6 +548,9 @@ function workspaceParameters(): Record<string, unknown> {
         description: "Optional mutually exclusive stage activity kind (exploration, gathering, construction, production, combat, general) selecting one runtime ledger: use exploration for discovering unknown regions, landmarks, structures, or routes; use gathering (with needs) when prospecting for or harvesting raw materials, even at new sites.",
       },
       exitCriterion: { type: "string" },
+      approach: { ...approach, description: "Declare a project approach on create." },
+      setApproach: { oneOf: [approach, { type: "null" }], description: "Replace the project approach on update, or clear it with null." },
+      reaffirmApproach: { type: "boolean", description: "Record when the current project approach was last reaffirmed." },
       switchKind: {
         type: "string",
         enum: ["survival_urgent", "prerequisite", "blocked", "reprioritize"],
@@ -813,6 +828,12 @@ export function createWorkspaceTools(
       handler: async (args, context) => {
         try {
           const operation = requiredString(args, "operation");
+          if (args.approach !== undefined && operation !== "create") {
+            throw invalid("Use approach on create and setApproach on update.");
+          }
+          if ((args.setApproach !== undefined || args.reaffirmApproach !== undefined) && operation !== "update") {
+            throw invalid("setApproach and reaffirmApproach require update");
+          }
           if (args.constraints !== undefined && operation !== "create") {
             throw invalid("Use constraints on create and addConstraints on update or parent promotion.");
           }
@@ -823,6 +844,7 @@ export function createWorkspaceTools(
             case "create": {
               const taskRef = optionalString(args, "taskRef");
               const horizon = optionalHorizon(args, "horizon");
+              if (args.approach !== undefined && horizon !== "project") throw invalid(PROJECT_APPROACH_ONLY);
               const parentWorkspaceId = optionalString(
                 args,
                 "parentWorkspaceId"
@@ -867,6 +889,7 @@ export function createWorkspaceTools(
                 ...(switchKind === undefined ? {} : { switchKind }),
                 ...(switchReason === undefined ? {} : { switchReason }),
                 ...(milestones === undefined ? {} : { milestones }),
+                ...(args.approach === undefined ? {} : { approach: parseApproachInput(args.approach) }),
                 ...(checklist === undefined ? {} : { checklist }),
                 ...(activateFirst === undefined ? {} : { activateFirst }),
                 ...(parentMilestoneId === undefined ? {} : { parentMilestoneId }),
@@ -972,6 +995,11 @@ export function createWorkspaceTools(
               const currentMethod = optionalString(args, "currentMethod");
               const revisionReason = optionalString(args, "revisionReason");
               const milestoneOps = optionalMilestoneOps(args, "milestoneOps");
+              const setApproach = args.setApproach == null ? args.setApproach : parseApproachInput(args.setApproach);
+              const reaffirmApproach = args.reaffirmApproach;
+              if (reaffirmApproach !== undefined && typeof reaffirmApproach !== "boolean") {
+                throw invalid("reaffirmApproach must be a boolean");
+              }
               const checklistOps = optionalChecklistOps(args, "checklistOps");
               const setDetour = optionalDetour(args, "setDetour");
               const clearDetour =
@@ -1039,6 +1067,7 @@ export function createWorkspaceTools(
                 parentMilestoneId !== undefined || agendaItemId !== undefined ||
                 currentMethod !== undefined ||
                 milestoneOps !== undefined ||
+                setApproach !== undefined || reaffirmApproach === true ||
                 checklistOps !== undefined ||
                 setDetour !== undefined ||
                 clearDetour === true ||
@@ -1080,6 +1109,8 @@ export function createWorkspaceTools(
                 ...(currentMethod === undefined ? {} : { currentMethod }),
                 ...(revisionReason === undefined ? {} : { revisionReason }),
                 ...(milestoneOps === undefined ? {} : { milestoneOps }),
+                ...(setApproach === undefined ? {} : { setApproach }),
+                ...(reaffirmApproach === undefined ? {} : { reaffirmApproach }),
                 ...(checklistOps === undefined ? {} : { checklistOps }),
                 ...(setDetour === undefined ? {} : { setDetour }),
                 ...(clearDetour === undefined ? {} : { clearDetour }),

@@ -46,6 +46,7 @@ export {
   resolveOpenProject,
   resolveParentProject,
   resolveSuspendedStages,
+  type ApproachExpenditureLedgerFact,
   type AssetDurabilityReading,
   type ExtractedWorkspaceAnchorLocation,
   type WorkspaceDurableDepletionEntry,

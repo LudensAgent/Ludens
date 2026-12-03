@@ -7,6 +7,7 @@ import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   type WorkingContext,
   type WorkingContextAnchor,
+  type WorkingContextApproach,
   type WorkingContextChecklistStatus,
   type WorkingContextConstraint,
   type WorkingContextGoalKind,
@@ -26,6 +27,8 @@ const MAX_OVERVIEW_CHECKLIST_ITEMS = 10;
 const MAX_OVERVIEW_BLOCKED_ITEMS = 2;
 const MAX_COMPACT_PROJECT_HEADER_CHARS = 900;
 const MAX_PROJECT_HEADER_CHARS = 1_600;
+const MAX_PROJECT_APPROACH_CHARS = 160;
+const MAX_APPROACH_LEDGER_CHARS = 240;
 const MAX_PROJECT_HEADER_ANCHORS = 4;
 // Space for a distance and signed height delta, even when the observer's position is absent.
 const ANCHOR_DISTANCE_BUDGET = 64;
@@ -159,6 +162,33 @@ export interface WorkspaceDurableDepletionEntry {
   readonly onlineWindowMs: number;
 }
 
+/** Observed expenditure across closed project stages since milestone progress. */
+export interface ApproachExpenditureLedgerFact {
+  readonly projectWorkspaceId: string;
+  readonly targetMilestoneId?: string;
+  readonly approachId?: string;
+  readonly expectedStages?: number;
+  readonly closedStagesWithoutMilestone: number;
+  readonly stagesSinceLastRetrospective: number;
+  readonly totalOnlineMs: number;
+  readonly reworkAndUpkeepOnlineMs: number;
+  readonly totalMovementOnlineMs: number;
+  readonly totalKnownCommuteM: number;
+  readonly detourCount: number;
+  readonly setbackCount: number;
+  readonly byGoalKind: Readonly<Partial<Record<WorkingContextGoalKind, {
+    readonly stages: number;
+    readonly onlineMs: number;
+  }>>>;
+  readonly topLosses: ReadonlyArray<{
+    readonly resource: string;
+    readonly kind: "count" | "durability";
+    readonly totalConsumed: number;
+    readonly meanPerStage: number;
+    readonly verifiedStageRunway?: number;
+  }>;
+}
+
 /**
  * Optional read-only runtime facts observed for the current model call.
  * Used for factual arithmetic, parent-project recall, elapsed online duration,
@@ -199,6 +229,7 @@ export interface WorkspaceRuntimeFacts {
   readonly knownSpaces?: readonly string[];
   /** Linked or active open long-horizon project workspace, rendered as a compact header. */
   readonly parentProject?: WorkingContext;
+  readonly approachLedgerFact?: ApproachExpenditureLedgerFact;
   /** Compact list of currently suspended non-project stage workspaces for this session. */
   readonly suspendedStages?: readonly WorkingContextSummary[];
   /** Configured maximum number of simultaneously suspended stage workspaces. */
@@ -417,6 +448,44 @@ function prepareProjectAnchorLine(
   };
 }
 
+function clipProjectText(text: string, budget: number) {
+  return text.length <= budget ? text : `${text.slice(0, budget - 1)}…`;
+}
+
+function projectApproachLine(approach: WorkingContextApproach) {
+  const target = approach.targetMilestoneId === undefined ? "" : ` -> ${approach.targetMilestoneId}`;
+  const estimate = approach.expectedStages === undefined ? "" : `, est <=${approach.expectedStages} ${approach.expectedStages === 1 ? "stage" : "stages"}`;
+  const prefix = `- Approach (${approach.id}${target}${estimate}): `.replace(/\s+/g, " ");
+  const summary = approach.summary.replace(/\s+/g, " ");
+  const revisit = approach.revisitWhen?.replace(/\s+/g, " ");
+  const room = MAX_PROJECT_APPROACH_CHARS - prefix.length - " [revisit: ]".length;
+  const revisitBudget = Math.max(room - summary.length, Math.floor(room / 2));
+  const suffix = revisit !== undefined && revisitBudget > 0 ? ` [revisit: ${clipProjectText(revisit, revisitBudget)}]` : "";
+  return clipProjectText(prefix + summary, MAX_PROJECT_APPROACH_CHARS - suffix.length) + suffix;
+}
+
+function projectApproachLedgerLine(projectWorkspaceId: string, fact?: ApproachExpenditureLedgerFact) {
+  if (fact?.projectWorkspaceId !== projectWorkspaceId || fact.closedStagesWithoutMilestone < 1) return undefined;
+  const { closedStagesWithoutMilestone: stages, topLosses } = fact;
+  const duration = (ms: number) => ms === 0 ? "0m" : approximateDuration(ms / 1000);
+  const details = [
+    `${stages} closed ${stages === 1 ? "stage" : "stages"} without milestone progress`,
+    `${duration(fact.totalOnlineMs)} online`,
+    `${duration(fact.reworkAndUpkeepOnlineMs)} rework/upkeep`,
+  ];
+  if (fact.totalKnownCommuteM > 0) details.push(`${fact.totalKnownCommuteM < 1 ? "<1" : Math.round(fact.totalKnownCommuteM)}m known commute`);
+  if (fact.setbackCount > 0) details.push(`${fact.setbackCount} ${fact.setbackCount === 1 ? "setback" : "setbacks"}`);
+  if (topLosses.length) {
+    const losses = topLosses.slice(0, 2).map(({ resource, kind, totalConsumed, verifiedStageRunway }) => {
+      const runway = verifiedStageRunway === undefined ? "" : ` (verified runway ${verifiedStageRunway} ${verifiedStageRunway === 1 ? "stage" : "stages"})`;
+      return `${clipProjectText(resource.replace(/\s+/g, " "), 24)} -${totalConsumed} ${kind === "count" ? "units" : "durability"}${runway}`;
+    });
+    details.push(`losses: ${losses.join(", ")}`);
+  }
+  const id = fact.approachId === undefined ? "" : ` (${clipProjectText(fact.approachId.replace(/\s+/g, " "), 24)})`;
+  return clipProjectText(`- Approach ledger${id}: ${details.join(", ")}`, MAX_APPROACH_LEDGER_CHARS);
+}
+
 function renderProjectHeader(
   project: WorkingContext,
   runtimeFacts?: WorkspaceRuntimeFacts,
@@ -441,6 +510,7 @@ function renderProjectHeader(
   const lines = [
     `${label} (rev ${project.revision}, ${project.lifecycle}): ${heading}${progressSuffix}`,
   ];
+  if (project.approach) lines.push(projectApproachLine(project.approach));
   if (milestones.length > 0) {
     const compact = milestones
       .slice(0, 6)
@@ -478,6 +548,18 @@ function renderProjectHeader(
   const parts: (string | ReturnType<typeof prepareProjectAnchorLine>
     | { bodyText: string; text: string; budgetChars: number; liveFocus?: string })[] = [intro];
   let introBudget = intro.length;
+  const ledger = projectApproachLedgerLine(project.workspaceId, runtimeFacts?.approachLedgerFact);
+  if (ledger) {
+    const budgetChars = MAX_APPROACH_LEDGER_CHARS + 1;
+    parts.push({
+      budgetChars,
+      render(available) {
+        const line = available > 1 ? clipProjectText(ledger, available - 1) : "";
+        return { text: line ? `\n${line}` : "", bodyText: "", liveFocus: line || undefined };
+      },
+    });
+    introBudget += budgetChars;
+  }
   if (project.needs?.length) {
     const visible = project.needs.slice(0, 6);
     const overflow = project.needs.length > visible.length ? ` (+${project.needs.length - visible.length} more)` : "";
@@ -504,7 +586,9 @@ function renderProjectHeader(
   }
   // Clip static fields against fixed tag widths. The split view keeps live distances in the focus.
   const length = parts.reduce((sum, part) => sum + (typeof part === "string" ? part.length : part.budgetChars), 0);
-  const suffix = length > budget ? "...".slice(0, budget) : "";
+  // Keep the header truncation marker outside the bounded approach and ledger rows.
+  const marker = (project.approach || ledger) && budget > 3 ? "\n..." : "...";
+  const suffix = length > budget ? marker.slice(0, budget) : "";
   let remaining = budget - suffix.length;
   let text = "";
   let bodyText = "";
@@ -517,10 +601,10 @@ function renderProjectHeader(
       bodyText += visible;
       remaining -= visible.length;
     } else if ("render" in part) {
-      const anchors = part.render(Math.min(remaining, part.budgetChars));
-      text += anchors.text;
-      bodyText += anchors.bodyText;
-      if (anchors.liveFocus) liveFocus.push(anchors.liveFocus);
+      const rendered = part.render(Math.min(remaining, part.budgetChars));
+      text += rendered.text;
+      bodyText += rendered.bodyText;
+      if (rendered.liveFocus) liveFocus.push(rendered.liveFocus);
       remaining -= part.budgetChars;
     } else {
       const available = Math.min(remaining, part.budgetChars);
@@ -1172,6 +1256,11 @@ function workingContextLines(
   focus(
     `Workspace ${workspace.workspaceId} (revision ${workspace.revision}, ${workspace.lifecycle}${horizonTag}${kindTag}${parentTag}${workspace.parentMilestoneId ? `, milestone ${workspace.parentMilestoneId}` : ""})`
   );
+  if (workspace.horizon === "project") {
+    if (workspace.approach) body(projectApproachLine(workspace.approach));
+    const ledger = projectApproachLedgerLine(workspace.workspaceId, runtimeFacts?.approachLedgerFact);
+    if (ledger) focus(ledger, MAX_APPROACH_LEDGER_CHARS);
+  }
   if (workspace.lifecycle === "suspended") {
     focus('Status fact: this workspace is suspended; resume with context__workspace (operation: select, reopen: true) or update lifecycle:"open".');
   }
