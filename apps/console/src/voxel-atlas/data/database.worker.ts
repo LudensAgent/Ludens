@@ -446,6 +446,8 @@ async function readSummary(
   fileName: string,
   fileBytes: number
 ): Promise<DatabaseSummary> {
+  const tables = trueTableNames(db);
+  const hasPlaces = tables.has("fact_places");
   const sectionColumns = sectionColumnsOf(db);
   const hasSeqAndRevision =
     sectionColumns.has("seq") && sectionColumns.has("revision");
@@ -551,6 +553,10 @@ async function readSummary(
       centerSy = readDbInteger(centerRow.sy, "spatial_sections.sy");
     }
 
+    const markers = hasPlaces
+      ? readScopePlaceMarkers(db, worldId, dimension)
+      : [];
+
     scopes.push({
       worldId,
       dimension,
@@ -570,6 +576,7 @@ async function readSummary(
         z: centerCz * SECTION_SIZE + SECTION_SIZE / 2,
       },
       chunks,
+      ...(markers.length === 0 ? {} : { markers }),
     });
   }
 
@@ -1078,7 +1085,8 @@ function markerFromContainer(row: Record<string, unknown>): FactMarker {
   };
 }
 
-function markerFromPlace(row: Record<string, unknown>, bounds: Bounds): FactMarker | null {
+/** Decodes one `fact_places` row into a marker without spatial filtering. */
+function markerFromPlaceRow(row: Record<string, unknown>): FactMarker {
   const worldId = readDbString(row.world_id, "fact_places.world_id");
   const dimension = readDbString(row.dim, "fact_places.dim");
   const payload = parseFactPayload(row.payload, `fact_places (${worldId}/${dimension})`);
@@ -1104,16 +1112,6 @@ function markerFromPlace(row: Record<string, unknown>, bounds: Bounds): FactMark
   } else {
     throw new ReaderError("read_failed", `fact_places ${id} 的 location.kind 不是 exact 或 area。`);
   }
-  if (
-    pos.x < bounds.minX ||
-    pos.x > bounds.maxX ||
-    pos.y < bounds.minY ||
-    pos.y > bounds.maxY ||
-    pos.z < bounds.minZ ||
-    pos.z > bounds.maxZ
-  ) {
-    return null;
-  }
 
   const placeKind =
     typeof payload.kind === "string" && payload.kind.length > 0 ? payload.kind : "place";
@@ -1132,6 +1130,39 @@ function markerFromPlace(row: Record<string, unknown>, bounds: Bounds): FactMark
     gone: readDbFlag(row.gone, `fact_places ${id}.gone`),
     data: payload,
   };
+}
+
+function markerFromPlace(row: Record<string, unknown>, bounds: Bounds): FactMarker | null {
+  const marker = markerFromPlaceRow(row);
+  if (
+    marker.pos.x < bounds.minX ||
+    marker.pos.x > bounds.maxX ||
+    marker.pos.y < bounds.minY ||
+    marker.pos.y > bounds.maxY ||
+    marker.pos.z < bounds.minZ ||
+    marker.pos.z > bounds.maxZ
+  ) {
+    return null;
+  }
+  return marker;
+}
+
+/**
+ * Reads active (`gone = 0`) place landmarks for one scope. Summary markers are
+ * coarse overview points, so every recorded place is reported as `place`
+ * regardless of its payload kind.
+ */
+function readScopePlaceMarkers(
+  db: OpfsDatabase,
+  worldId: string,
+  dimension: string
+): FactMarker[] {
+  const rows = db.selectObjects(
+    "SELECT world_id, dim, observed_at, gone, payload FROM fact_places " +
+      "WHERE world_id = ? AND dim = ? AND gone = 0",
+    [worldId, dimension]
+  ) as unknown as Record<string, unknown>[];
+  return rows.map((row) => ({ ...markerFromPlaceRow(row), type: "place" }));
 }
 
 function readPoint(value: unknown, label: string): Vec3 {

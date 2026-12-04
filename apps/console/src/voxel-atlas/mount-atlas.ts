@@ -58,6 +58,7 @@ const FACT_NAMES: Readonly<Record<FactMarker["type"], string>> = {
   container: "容器",
   portal: "传送门",
   place: "记录点",
+  anchor: "工作区锚点",
 };
 
 const num = (value: number) => value.toLocaleString("zh-CN");
@@ -141,6 +142,7 @@ export function mountVoxelAtlas(
               <label><input type="checkbox" data-role="layer-containers" checked /><i class="va-fact-icon" data-icon="container" aria-hidden="true"></i>容器</label>
               <label><input type="checkbox" data-role="layer-portals" checked /><i class="va-fact-icon" data-icon="portal" aria-hidden="true"></i>传送门</label>
               <label><input type="checkbox" data-role="layer-places" checked /><i class="va-fact-icon" data-icon="place" aria-hidden="true"></i>记录点</label>
+              <label><input type="checkbox" data-role="layer-anchors" checked /><i class="va-fact-icon" data-icon="anchor" aria-hidden="true"></i>工作区锚点</label>
               <label><input type="checkbox" data-role="layer-air" /><i class="va-fact-icon" data-icon="air" aria-hidden="true"></i>已观测空气</label>
               <label><input type="checkbox" data-role="layer-gone" /><i class="va-fact-icon" data-icon="gone" aria-hidden="true"></i>已消失 / 撤销</label>
             </div>
@@ -226,6 +228,7 @@ export function mountVoxelAtlas(
     showContainers: el<HTMLInputElement>("layer-containers"),
     showPortals: el<HTMLInputElement>("layer-portals"),
     showPlaces: el<HTMLInputElement>("layer-places"),
+    showAnchors: el<HTMLInputElement>("layer-anchors"),
     showAir: el<HTMLInputElement>("layer-air"),
     showGone: el<HTMLInputElement>("layer-gone"),
   };
@@ -722,6 +725,7 @@ export function mountVoxelAtlas(
       container: layerInputs.showContainers,
       portal: layerInputs.showPortals,
       place: layerInputs.showPlaces,
+      anchor: layerInputs.showAnchors,
     }[fact.type].checked;
   }
 
@@ -851,6 +855,28 @@ export function mountVoxelAtlas(
       );
       row("世界 / 维度", `${fact.worldId} / ${fact.dimension}`);
       row("ID", fact.id);
+      if (fact.type === "anchor") {
+        row(
+          "锚点位置",
+          typeof fact.data.location === "string"
+            ? fact.data.location
+            : "未记录"
+        );
+        row(
+          "声明空间",
+          typeof fact.data.space === "string" ? fact.data.space : "未声明"
+        );
+        row(
+          "工作区",
+          typeof fact.data.workspaceId === "string"
+            ? fact.data.workspaceId
+            : "未记录"
+        );
+        row(
+          "备注",
+          typeof fact.data.note === "string" ? fact.data.note : "无"
+        );
+      }
       if (fact.type === "container") {
         row(
           "容器身份",
@@ -871,9 +897,11 @@ export function mountVoxelAtlas(
           ? "此处为容器位置与身份锚点，物品库存由宿主账本保存。"
           : fact.type === "portal"
             ? "仅表示保存的传送门端点，不推断连接、目的地或返程有效性。"
-            : fact.locationKind === "area"
-              ? "区域中心用于定位，不能视为精确交互位置。"
-              : "事实点保留原始观测时间，不证明当前仍存在或可到达。";
+            : fact.type === "anchor"
+              ? "此标记来自 Agent 记录的工作区锚点，坐标可以是尚未探索或仅估算的位置，不代表当前可达或已验证。"
+              : fact.locationKind === "area"
+                ? "区域中心用于定位，不能视为精确交互位置。"
+                : "事实点保留原始观测时间，不证明当前仍存在或可到达。";
       inspectorContentEl.append(note);
       const raw = document.createElement("details");
       const title = document.createElement("summary");
@@ -1012,6 +1040,7 @@ export function mountVoxelAtlas(
         showContainers: layerInputs.showContainers.checked,
         showPortals: layerInputs.showPortals.checked,
         showPlaces: layerInputs.showPlaces.checked,
+        showAnchors: layerInputs.showAnchors.checked,
         showGone: layerInputs.showGone.checked,
       });
       renderFacts();

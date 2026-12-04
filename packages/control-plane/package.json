@@ -35,7 +35,8 @@
     "./steh-telemetry": "./src/steh-telemetry.ts",
     "./stream-routes": "./src/stream-routes.ts",
     "./stream-tickets": "./src/stream-tickets.ts",
-    "./voxel-map-reader": "./src/voxel-map-reader.ts"
+    "./voxel-map-reader": "./src/voxel-map-reader.ts",
+    "./voxel-workspace-anchors": "./src/voxel-workspace-anchors.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
