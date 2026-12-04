@@ -3037,7 +3037,7 @@ describe("createCognitionLayer", () => {
       let live: readonly string[] = damaged;
       let reads = 0;
       await withCognition(async (layer, stores, openLayer) => {
-        const alert = { blueprintId: "frame", title: "Frame", bounds: frame.bounds, detectedAt: 30, ...expected };
+        const alert = { blueprintId: "frame", title: "Frame", spaceId: "space-a", bounds: frame.bounds, detectedAt: 30, ...expected };
         assert.deepEqual(await layer.patrolCompletedBlueprints({ force: true }), [alert]);
         assert.equal(reads, 1, "the reopening tick reads the completed frame exactly once");
         const directory = join(stores.dataDir, "profiles", "profile-1", "cognitive", "shared", "blueprints");
@@ -3104,6 +3104,79 @@ describe("createCognitionLayer", () => {
         assert.deepEqual(reports.map(({ blueprintId }) => blueprintId), ids, label);
       }
     }, { initialBlueprints, blueprintDesigner: plotDesigner, useSpatialMemory: false, observeSpatialRegion: async () => observations });
+  });
+
+  it("filters and ranks integrity alerts and active blueprints by space and actor proximity", async () => {
+    const sites = [
+      ["near-a", "space-a", 0, 0],
+      ["far-a", "space-a", 12, 0],
+      ["other-b", "space-b", 0, 0],
+      ["unscoped", undefined, 4, 0],
+    ] as const;
+    const initialBlueprints = sites.map(([blueprintId, spaceId, x, y]) => {
+      const cells = [{ x, y, z: 0, expect: "panel" }];
+      return {
+        blueprintId, title: blueprintId, status: "completed" as const, revision: 1, updatedAt: 1,
+        ...(spaceId === undefined ? {} : { spaceId }),
+        cells, ...buildBlueprintMetadata(cells),
+      };
+    });
+    let currentSpace: string | undefined = "space-a";
+    await withCognition(async (layer) => {
+      await layer.patrolCompletedBlueprints({ force: true });
+      currentSpace = "space-b";
+      await layer.patrolCompletedBlueprints({ force: true });
+      assert.deepEqual(
+        layer.readBlueprintIntegrityAlerts().map(({ blueprintId }) => blueprintId),
+        ["far-a", "near-a", "other-b"],
+        "unfiltered alerts span all spaces",
+      );
+      for (const [label, filter, expected] of [
+        ["space-a only preserves insertion order", { spaceId: "space-a" }, ["far-a", "near-a"]],
+        ["space-b only", { spaceId: "space-b" }, ["other-b"]],
+        ["unknown space returns empty", { spaceId: "space-c" }, []],
+        ["nearest in space-a first", { spaceId: "space-a", actorPosition: { x: 2, y: 0, z: 0 } }, ["near-a", "far-a"]],
+        ["equidistant preserves insertion order", { spaceId: "space-a", actorPosition: { x: 6, y: 0, z: 0 } }, ["far-a", "near-a"]],
+        ["at horizontal and vertical limits", { spaceId: "space-a", actorPosition: { x: 44, y: 16, z: 0 } }, ["far-a"]],
+        ["beyond horizontal limit", { spaceId: "space-a", actorPosition: { x: 44.1, y: 0, z: 0 } }, []],
+        ["beyond vertical limit", { spaceId: "space-a", actorPosition: { x: 12, y: 16.1, z: 0 } }, []],
+        ["below vertical limit", { spaceId: "space-a", actorPosition: { x: 0, y: -16.1, z: 0 } }, []],
+      ] as const) {
+        assert.deepEqual(
+          layer.readBlueprintIntegrityAlerts(filter).map(({ blueprintId }) => blueprintId),
+          expected,
+          `integrity: ${label}`,
+        );
+      }
+      assert.deepEqual(
+        layer.readActiveBlueprints().map(({ blueprintId }) => blueprintId),
+        ["far-a", "near-a", "other-b", "unscoped"],
+        "unfiltered active blueprints include all spaces",
+      );
+      for (const [label, filter, expected] of [
+        ["space-a includes unscoped blueprints", { spaceId: "space-a" }, ["far-a", "near-a", "unscoped"]],
+        ["space-b excludes space-a", { spaceId: "space-b" }, ["other-b", "unscoped"]],
+        ["nearest active blueprints in space-a", { spaceId: "space-a", actorPosition: { x: 10, y: 0, z: 0 } }, ["far-a", "unscoped", "near-a"]],
+        ["at horizontal and vertical limits", { spaceId: "space-a", actorPosition: { x: 44, y: -16, z: 0 } }, ["far-a"]],
+        ["beyond horizontal limit", { spaceId: "space-a", actorPosition: { x: 44.1, y: 0, z: 0 } }, []],
+        ["beyond vertical limit", { spaceId: "space-a", actorPosition: { x: 4, y: 16.1, z: 0 } }, []],
+      ] as const) {
+        assert.deepEqual(
+          layer.readActiveBlueprints(filter).map(({ blueprintId }) => blueprintId),
+          expected,
+          `active: ${label}`,
+        );
+      }
+    }, {
+      useSpatialMemory: false,
+      initialBlueprints,
+      resolveSpaceId: () => currentSpace,
+      observeSpatialRegion: async ({ min, max }) => sites.flatMap(([, spaceId, x, y]) => {
+        if (spaceId === undefined || spaceId !== currentSpace) return [];
+        if (x < min.x || x > max.x || y < min.y || y > max.y) return [];
+        return [{ x, y, z: 0, status: "observed" as const, actual: "empty", empty: true }];
+      }),
+    });
   });
 
   it("backfills a legacy facility after booting in another dimension", async (t) => {

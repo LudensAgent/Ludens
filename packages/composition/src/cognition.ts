@@ -264,6 +264,7 @@ export interface CognitionOptions {
 export interface BlueprintIntegrityAlert {
   readonly blueprintId: string;
   readonly title: string;
+  readonly spaceId?: string;
   readonly bounds: SpatialBlueprintBounds;
   readonly baselineSolidCount: number;
   readonly breachedSolidCount: number;
@@ -315,8 +316,14 @@ export interface CognitionLayer {
   readonly worldProvider?: WorldModelProvider;
   readonly evidence: ReturnType<typeof createLearningEvidenceBridge>;
   /** Synchronous snapshot of active spatial blueprints for ephemeral tail projection. */
-  readonly readActiveBlueprints: () => readonly SpatialBlueprintRecord[];
-  readonly readBlueprintIntegrityAlerts: () => readonly BlueprintIntegrityAlert[];
+  readonly readActiveBlueprints: (filter?: {
+    readonly spaceId?: string;
+    readonly actorPosition?: SpatialCellCoord;
+  }) => readonly SpatialBlueprintRecord[];
+  readonly readBlueprintIntegrityAlerts: (filter?: {
+    readonly spaceId?: string;
+    readonly actorPosition?: SpatialCellCoord;
+  }) => readonly BlueprintIntegrityAlert[];
   readonly readFacilityApronReports: (filter?: {
     readonly spaceId?: string;
     readonly actorPosition?: SpatialCellCoord;
@@ -1053,17 +1060,62 @@ export async function createCognitionLayer(
     readonly obstructedEmptyCells: NonNullable<ReturnType<typeof auditBlueprintIntegrity>["obstructedEmptyCells"]>;
     readonly revision: number;
   }>();
-  const readBlueprintIntegrityAlerts = () => [...integrityAlerts.values()].map(({ alert }) => alert);
+  const BLUEPRINT_PROXIMITY_HORIZONTAL_LIMIT = 32;
+  const BLUEPRINT_PROXIMITY_VERTICAL_LIMIT = 16;
+  const boundsDistanceToActor = (
+    { min, max }: SpatialBlueprintBounds,
+    pos: SpatialCellCoord,
+  ) => ({
+    horizontal: Math.hypot(
+      Math.max(min.x - pos.x, 0, pos.x - max.x),
+      Math.max(min.z - pos.z, 0, pos.z - max.z),
+    ),
+    vertical: Math.max(min.y - pos.y, 0, pos.y - max.y),
+  });
+  const readActiveBlueprints: CognitionLayer["readActiveBlueprints"] = (filter) => {
+    if (filter === undefined) return activeBlueprints;
+    const liveSpaceId = normalizeBlueprintSpaceId(filter.spaceId);
+    const pos = filter.actorPosition;
+    const inSpace = liveSpaceId === undefined
+      ? activeBlueprints
+      : activeBlueprints.filter((record) => record.spaceId === undefined || record.spaceId === liveSpaceId);
+    if (pos === undefined) return inSpace;
+    return inSpace.flatMap((record) => {
+      const { horizontal, vertical } = boundsDistanceToActor(record.bounds, pos);
+      return horizontal <= BLUEPRINT_PROXIMITY_HORIZONTAL_LIMIT && vertical <= BLUEPRINT_PROXIMITY_VERTICAL_LIMIT
+        ? [{ record, horizontal }]
+        : [];
+    }).sort((a, b) => a.horizontal - b.horizontal).map(({ record }) => record);
+  };
+  const readBlueprintIntegrityAlerts: CognitionLayer["readBlueprintIntegrityAlerts"] = (filter) => {
+    const alerts = [...integrityAlerts.values()].map(({ alert }) => alert);
+    if (filter === undefined) return alerts;
+    const liveSpaceId = normalizeBlueprintSpaceId(filter.spaceId);
+    const pos = filter.actorPosition;
+    const inSpace = liveSpaceId === undefined
+      ? alerts
+      : alerts.filter((alert) => alert.spaceId === liveSpaceId);
+    if (pos === undefined) return inSpace;
+    return inSpace.flatMap((alert) => {
+      const { horizontal, vertical } = boundsDistanceToActor(alert.bounds, pos);
+      return horizontal <= BLUEPRINT_PROXIMITY_HORIZONTAL_LIMIT && vertical <= BLUEPRINT_PROXIMITY_VERTICAL_LIMIT
+        ? [{ alert, horizontal }]
+        : [];
+    }).sort((a, b) => a.horizontal - b.horizontal).map(({ alert }) => alert);
+  };
   const setIntegrityAlert = (
-    { blueprintId, title, bounds, revision }: SpatialBlueprintRecord,
+    { blueprintId, title, bounds, revision, spaceId: recordSpaceId }: SpatialBlueprintRecord,
     { baselineSolidCount, breachedSolidCount, integrityRatio, breachedCells, missingByMaterial,
       obstructedEmptyCells = [], obstructedEmptyCount, obstructedByMaterial }: ReturnType<typeof auditBlueprintIntegrity>,
     detectedAt: number,
+    liveSpaceId?: string,
   ) => {
+    const spaceId = recordSpaceId ?? liveSpaceId;
     integrityAlerts.set(blueprintId, {
       revision, breachedCells, obstructedEmptyCells,
       alert: {
-        blueprintId, title, bounds, baselineSolidCount, breachedSolidCount, integrityRatio, missingByMaterial,
+        blueprintId, title, ...(spaceId === undefined ? {} : { spaceId }), bounds,
+        baselineSolidCount, breachedSolidCount, integrityRatio, missingByMaterial,
         ...(obstructedEmptyCount ? { obstructedEmptyCount, obstructedByMaterial } : {}),
         sampleCoords: [...breachedCells, ...obstructedEmptyCells].slice(0, 6).map(({ x, y, z }) => ({ x, y, z })),
         detectedAt,
@@ -1432,7 +1484,7 @@ export async function createCognitionLayer(
         onBlueprintChanged(records);
         if (!records.some((entry) => entry.blueprintId === record.blueprintId &&
           entry.status === "in_progress" && entry.progress?.updatedAt === progress.updatedAt)) continue;
-        setIntegrityAlert(record, audit, progress.updatedAt);
+        setIntegrityAlert(record, audit, progress.updatedAt, liveSpaceId);
       }
       for (const record of inProgressCandidates) {
         if (signal?.aborted) break;
@@ -1458,7 +1510,7 @@ export async function createCognitionLayer(
           audit = auditBlueprintIntegrity(auditRecord, observations, integrityOptions);
           if (audit.breachedSolidCount > 0 || (audit.obstructedEmptyCount ?? 0) > 0) {
             const detectedAt = integrityAlerts.get(blueprintId)?.alert.detectedAt ?? record.progress?.updatedAt ?? record.updatedAt;
-            setIntegrityAlert(record, audit, detectedAt);
+            setIntegrityAlert(record, audit, detectedAt, liveSpaceId);
           } else {
             integrityAlerts.delete(blueprintId);
           }
@@ -1551,7 +1603,7 @@ export async function createCognitionLayer(
     knowledgeProvider: knowledge,
     ...(worldProvider === undefined ? {} : { worldProvider }),
     evidence,
-    readActiveBlueprints: () => activeBlueprints,
+    readActiveBlueprints,
     readBlueprintIntegrityAlerts,
     readFacilityApronReports,
     readBlueprintCultivationReports,

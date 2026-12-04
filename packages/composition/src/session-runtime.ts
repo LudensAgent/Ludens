@@ -28,7 +28,12 @@ import type { SessionGrantConfig } from "@ludens/composition/grants";
 import { createSessionGrantAuthority } from "@ludens/composition/grants";
 import { createToolAccessPolicy } from "@ludens/composition/access-policy";
 import { ACTION_THOUGHT_TOOL_NAMES } from "@ludens/composition/action-thought";
-import type { BlueprintCultivationReport, CognitionSpatialOptions, FacilityApronReport } from "@ludens/composition/cognition";
+import type {
+  BlueprintCultivationReport,
+  BlueprintIntegrityAlert,
+  CognitionSpatialOptions,
+  FacilityApronReport,
+} from "@ludens/composition/cognition";
 import { createCognitionLayer, DEFAULT_WORLD_FRESHNESS_POLICY } from "@ludens/composition/cognition";
 import {
   deriveEnvironmentBindingId,
@@ -2997,6 +3002,29 @@ export async function createSessionRuntime(
     const filter = readNearbyBlueprintFilter();
     return filter === undefined ? [] : cognition.readBlueprintCultivationReports(filter);
   };
+  const hasPositionField = snapshotDeclaration?.fields?.position !== undefined;
+  const readNearbyIntegrityAlerts = (): readonly BlueprintIntegrityAlert[] => {
+    if (!hasPositionField) {
+      return input.host.readHealth().state !== "ready"
+        ? []
+        : cognition.readBlueprintIntegrityAlerts(
+            lastDimension === undefined ? undefined : { spaceId: lastDimension }
+          );
+    }
+    const filter = readNearbyBlueprintFilter();
+    return filter === undefined ? [] : cognition.readBlueprintIntegrityAlerts(filter);
+  };
+  const readNearbyActiveBlueprints = (): readonly SpatialBlueprintRecord[] => {
+    if (!hasPositionField) {
+      return input.host.readHealth().state !== "ready"
+        ? []
+        : cognition.readActiveBlueprints(
+            lastDimension === undefined ? undefined : { spaceId: lastDimension }
+          );
+    }
+    const filter = readNearbyBlueprintFilter();
+    return filter === undefined ? [] : cognition.readActiveBlueprints(filter);
+  };
 
   const resourceBinding: ResourceBinding = {
     adapterId: input.module.descriptor.adapterId,
@@ -3432,8 +3460,9 @@ export async function createSessionRuntime(
             createdAt: progression.observedAt,
           });
         }
-        const activeBlueprints = cognition.readActiveBlueprints();
-        const integrityAlerts = cognition.readBlueprintIntegrityAlerts();
+        const allActiveBlueprints = cognition.readActiveBlueprints();
+        const activeBlueprints = readNearbyActiveBlueprints();
+        const integrityAlerts = readNearbyIntegrityAlerts();
         const blueprintTail = formatActiveBlueprintsTail(activeBlueprints,
           integrityAlerts.length === 0 ? undefined : new Set(integrityAlerts.map(({ blueprintId }) => blueprintId)));
         if (blueprintTail !== undefined) {
@@ -3493,7 +3522,7 @@ export async function createSessionRuntime(
         const cultivationReports = readNearbyCultivationReports();
         if (cultivationReports.length > 0) {
           const hasInProgressPlot = cultivationReports.some(({ blueprintId }) =>
-            activeBlueprints.some((bp) => bp.blueprintId === blueprintId && bp.status === "in_progress"));
+            allActiveBlueprints.some((bp) => bp.blueprintId === blueprintId && bp.status === "in_progress"));
           const carriedCounts = readFreshCarriedCounts();
           const lines = cultivationReports.slice(0, 3).map((report) =>
             `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatBlueprintCultivationDetails(report, false, carriedCounts)}`);

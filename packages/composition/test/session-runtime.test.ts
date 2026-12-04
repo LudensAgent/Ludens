@@ -3129,6 +3129,148 @@ describe("createSessionRuntime", () => {
     }));
   });
 
+  it("gates blueprint integrity and active tail signals by space, proximity, freshness, and readiness without creating work", async (t) => {
+    await withRuntime(async (input) => {
+      let now = 10_000;
+      let ready = true;
+      let dimension = "room-a";
+      let receive: ((batch: WorldObservationBatch) => void) | undefined;
+      const sites = [
+        { id: "west-frame", title: "West frame", x: 0, spaceId: "room-a" },
+        { id: "east-frame", title: "East frame", x: 18, spaceId: "room-a" },
+      ] as const;
+      const directory = join(input.stores.dataDir, "profiles", input.profileId, "cognitive", input.partition, "blueprints");
+      const blueprints = createDirectorySpatialBlueprintStore(directory);
+      for (const { id, title, x, spaceId } of sites) {
+        const cells = [{ x, y: 0, z: 0, expect: "panel" }];
+        await blueprints.save({
+          blueprintId: id, title, revision: 1, status: "in_progress", spaceId,
+          statusReason: "Observed structural damage: 1/1 intact solid cells breached (0.0% intact; missing panel x1)",
+          updatedAt: now, cells, ...buildBlueprintMetadata(cells),
+          progress: {
+            blueprintId: id, revision: 1, status: "in_progress", updatedAt: now,
+            statusReason: "Observed structural damage: 1/1 intact solid cells breached (0.0% intact; missing panel x1)",
+            totalCells: 1, matchedCells: 0, missingCells: 1, misplacedCells: 0, unobservedCells: 0,
+            observedCellStatuses: { [`${x},0,0`]: "missing" },
+            completionBaseline: { completedAt: 1, intactSolidKeys: [`${x},0,0`], matchedSolidCount: 1, toleratedWrongMaterialCount: 0, toleratedOccupiedEmptyCount: 0 },
+          },
+        });
+      }
+      const workspaceStore = createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence(), clock: () => now });
+      const agendaStore = createAgendaStore({ clock: () => now });
+      const start = t.mock.method(input.stores.l4, "start");
+      const host: GameAdapterHost = Object.create(input.host);
+      host.readHealth = () => ({ state: ready ? "ready" : "disconnected", since: now });
+      host.readEnvironmentIdentity = async () => ({
+        ...(await input.host.readEnvironmentIdentity()),
+        dimension,
+        stateSnapshot: {
+          selfSubject: { kind: "entity", id: "agent" },
+          fields: { position: "gridworld:position", dimension: "gridworld:dimension" },
+        },
+      });
+      host.subscribeObservations = (listener) => { receive = listener; return () => { receive = undefined; }; };
+      host.observeSpatialRegion = async ({ min, max }) => dimension !== "room-a" ? [] : sites.flatMap(({ x }) =>
+        x >= min.x && x <= max.x && 0 >= min.y && 0 <= max.y ? [{ x, y: 0, z: 0, status: "observed" as const, actual: "empty", empty: true }] : []
+      );
+      let context = "";
+      const handle = await createSessionRuntime({
+        ...input, host, leaseManager: createLeaseManager(host), clock: () => now, lease: { ttlMs: 600_000 },
+        profiles: {
+          ...input.profiles,
+          fast: { ...input.profiles.fast, context: { ...input.profiles.fast.context, budget: { maxInputTokens: 64_000, maxOutputTokens: 2_000 } } },
+        },
+        contextState: { enabled: true, workspace: { store: workspaceStore }, agenda: { store: agendaStore } },
+        model: {
+          id: "proximity-integrity-observer",
+          async generate(request) {
+            context = request.messages.filter(({ role }) => role === "user").map(({ content }) => content ?? "").join("\n");
+            return { finishReason: "stop", content: "Observed.", metadata: { providerId: "observer", model: request.model } };
+          },
+        },
+      });
+      const events = new EventEmitter();
+      const stop = handle.observer.subscribe(({ kind }) => { if (kind === "observation_ingested") events.emit("ingested"); });
+      try {
+        const active = await workspaceStore.create({
+          sessionId: handle.sessionId, horizon: "stage", goal: "Explore the frontier", checklist: ["Survey distant ridge"],
+        });
+        await agendaStore.add([{ text: "Review frontier findings." }]);
+        const beforeWorkspaces = await workspaceStore.list(handle.sessionId);
+        const beforeAgenda = await agendaStore.list({ status: "all" });
+        const ingest = async (property: string, value: string | { readonly x: number; readonly y: number; readonly z: number }) => {
+          now += 100;
+          const world = { worldId: WORLD.worldId, generation: WORLD.generation, adapterId: "gridworld", gameId: "gridworld" };
+          const seen = once(events, "ingested", { signal: AbortSignal.timeout(2_000) });
+          assert.ok(receive);
+          receive({
+            world,
+            observations: [{
+              observationId: `prox-${now}`, kind: "assertion", world, origin: "observed", observedAt: now, recordedAt: now,
+              source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: now }, evidenceRefs: [],
+              subject: { worldId: WORLD.worldId, generation: WORLD.generation, kind: "entity", entityId: "agent" },
+              property: { namespace: "gridworld", name: property },
+              value: typeof value === "string" ? { type: "string", value } : { type: "json", schemaId: "position-v1", value },
+            }],
+          });
+          await seen;
+        };
+        const read = async () => {
+          const res = await handle.runtime.run({ trigger: { type: "user_input", content: "Check nearby blueprints." } });
+          assert.equal(res.status, "completed", res.endReason);
+          return context;
+        };
+
+        await ingest("position", { x: 16, y: 0, z: 0 });
+        const deadline = AbortSignal.timeout(2_000);
+        while (!context.includes("[signal:blueprint:integrity]") && !deadline.aborted) {
+          await read();
+          if (!context.includes("[signal:blueprint:integrity]")) await delay(10);
+        }
+        assert.match(context, /\[signal:blueprint:integrity\][\s\S]*east-frame "East frame" reopened[\s\S]*west-frame "West frame" reopened/, "nearest damaged blueprint ranks first");
+        assert.match(context, /\[signal:blueprint:active\][\s\S]*east-frame \[in_progress\]/);
+
+        for (const [label, step] of [
+          ["beyond horizontal range", async () => ingest("position", { x: 51, y: 0, z: 0 })],
+          ["beyond vertical range", async () => ingest("position", { x: 18, y: -17, z: 0 })],
+          ["other dimension", async () => {
+            dimension = "room-b";
+            await ingest("dimension", "room-b");
+            await ingest("position", { x: 18, y: 0, z: 0 });
+          }],
+          ["stale position", async () => {
+            dimension = "room-a";
+            await ingest("dimension", "room-a");
+            await ingest("position", { x: 18, y: 0, z: 0 });
+            now += 300_001;
+          }],
+          ["disconnected host", async () => {
+            await ingest("position", { x: 18, y: 0, z: 0 });
+            ready = false;
+          }],
+        ] as const) {
+          await step();
+          const prompt = await read();
+          assert.doesNotMatch(prompt, /\[signal:blueprint:integrity\]/, `integrity suppressed: ${label}`);
+          assert.doesNotMatch(prompt, /\[signal:blueprint:active\]/, `active suppressed: ${label}`);
+        }
+
+        ready = true;
+        await ingest("position", { x: 0, y: 0, z: 0 });
+        const returned = await read();
+        assert.match(returned, /\[signal:blueprint:integrity\][\s\S]*west-frame "West frame" reopened[\s\S]*east-frame "East frame" reopened/, "returning near west-frame restores and re-ranks signals");
+        assert.match(returned, /\[signal:blueprint:active\][\s\S]*west-frame \[in_progress\]/);
+        assert.equal(start.mock.callCount(), 0, "proximity signals never start skills");
+        assert.deepEqual(await workspaceStore.getActive(handle.sessionId), active);
+        assert.deepEqual(await workspaceStore.list(handle.sessionId), beforeWorkspaces);
+        assert.deepEqual(await agendaStore.list({ status: "all" }), beforeAgenda);
+      } finally {
+        stop();
+        await handle.close();
+      }
+    });
+  });
+
   it("reports facility maintenance and clearance degradation without dispatching work or changing the workspace", async (t) => {
     for (const hasSubstrate of [false, true]) await withRuntime(async (input) => {
       let now = 10_000;
