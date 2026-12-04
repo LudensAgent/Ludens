@@ -49,6 +49,7 @@ import {
   resolveSessionVoxelDbPath,
   VoxelMapReaderError,
 } from "@ludens/control-plane/voxel-map-reader";
+import { workspaceAnchorMarkers } from "@ludens/control-plane/voxel-workspace-anchors";
 import {
   createSessionStehStore,
   type SessionStehStore,
@@ -231,6 +232,16 @@ export function createSessionRoutes(
     }
     return record;
   };
+
+  /**
+   * Reads every workspace record for a Session. Voxel views must keep serving
+   * map data when workspace storage is unavailable, so failures fall open to
+   * no anchors instead of breaking the summary or region response.
+   */
+  const readSessionWorkspaces = async (sessionKey: string) =>
+    service.workspaces === undefined
+      ? []
+      : await service.workspaces(sessionKey).catch(() => []);
 
   const requireLive = async (sessionKey: string) => {
     const port = await service.driverPort(sessionKey);
@@ -1583,7 +1594,23 @@ export function createSessionRoutes(
             dbPath,
             `${state.sessionKey} · spatial.sqlite`
           );
-          return { status: 200, body: summary };
+          const workspaces = await readSessionWorkspaces(state.sessionKey);
+          const knownSpaces = summary.scopes.map((scope) => scope.dimension);
+          return {
+            status: 200,
+            body: {
+              ...summary,
+              scopes: summary.scopes.map((scope) => {
+                const anchorMarkers = workspaceAnchorMarkers(workspaces, {
+                  worldId: scope.worldId,
+                  dimension: scope.dimension,
+                  knownSpaces,
+                });
+                const markers = [...(scope.markers ?? []), ...anchorMarkers];
+                return markers.length === 0 ? scope : { ...scope, markers };
+              }),
+            },
+          };
         } catch (error) {
           if (error instanceof VoxelMapReaderError) {
             throw error.toHttpError();
@@ -1641,7 +1668,27 @@ export function createSessionRoutes(
             bounds,
             ...(rawPreset === null ? {} : { limitPreset: rawPreset }),
           });
-          return { status: 200, body: region };
+          const workspaces = await readSessionWorkspaces(state.sessionKey);
+          const anchorMarkers = workspaceAnchorMarkers(workspaces, {
+            worldId,
+            dimension,
+            knownSpaces: [dimension],
+          }).filter(
+            (marker) =>
+              marker.pos.x >= bounds.minX &&
+              marker.pos.x <= bounds.maxX &&
+              marker.pos.y >= bounds.minY &&
+              marker.pos.y <= bounds.maxY &&
+              marker.pos.z >= bounds.minZ &&
+              marker.pos.z <= bounds.maxZ
+          );
+          return {
+            status: 200,
+            body:
+              anchorMarkers.length === 0
+                ? region
+                : { ...region, markers: [...region.markers, ...anchorMarkers] },
+          };
         } catch (error) {
           if (error instanceof VoxelMapReaderError) {
             throw error.toHttpError();

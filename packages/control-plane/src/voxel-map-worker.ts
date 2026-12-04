@@ -898,7 +898,7 @@ function selectSuggestedCenter(
   };
 }
 
-/** Reads directory metadata and chunk tiles from a Session's spatial database. */
+/** Reads directory metadata, chunk tiles, and active place landmarks from a Session's spatial database. */
 function readSessionVoxelSummary(
   dbPath: string,
   fileName: string
@@ -906,6 +906,7 @@ function readSessionVoxelSummary(
   const { db, fileBytes } = openReadOnlyDatabase(dbPath);
   try {
     const schemaVersion = inspectSchema(db);
+    const tables = readTableNames(db);
     const sectionColumns = sectionColumnsOf(db);
     const footprints = readVisitedFootprintBuckets(dbPath);
     const scopeRows = db
@@ -965,6 +966,10 @@ function readSessionVoxelSummary(
         dimension
       );
 
+      const markers = tables.has("fact_places")
+        ? readScopePlaceMarkers(db, worldId, dimension)
+        : [];
+
       return {
         worldId,
         dimension,
@@ -980,6 +985,7 @@ function readSessionVoxelSummary(
         },
         suggestedCenter,
         chunks,
+        ...(markers.length === 0 ? {} : { markers }),
       };
     });
 
@@ -1026,6 +1032,62 @@ function readPoint(value: unknown, label: string): VoxelVec3View {
     x: requirePayloadNumber(value["x"], `${label}.x`),
     y: requirePayloadNumber(value["y"], `${label}.y`),
     z: requirePayloadNumber(value["z"], `${label}.z`),
+  };
+}
+
+/** Decodes one `fact_places` row into a fact marker without spatial filtering. */
+function markerFromPlaceRow(row: Record<string, unknown>): VoxelFactMarkerView {
+  const worldId = readDbString(row["world_id"], "fact_places.world_id");
+  const dimension = readDbString(row["dim"], "fact_places.dim");
+  const payload = parseFactPayload(row["payload"], `fact_places (${worldId}/${dimension})`);
+  const id = requirePayloadString(payload["id"], "fact_places.payload.id");
+  const label = requirePayloadString(payload["label"], `fact_places ${id}.label`);
+  const location = payload["location"];
+  if (!isRecord(location)) {
+    throw new VoxelMapReaderError(500, "read_failed", `fact_places ${id} missing location`);
+  }
+  let pos: VoxelVec3View;
+  let locationKind: "exact" | "area";
+  let radius: number | undefined;
+  if (location["kind"] === "exact") {
+    pos = readPoint(location["pos"], `fact_places ${id}.location.pos`);
+    locationKind = "exact";
+  } else if (location["kind"] === "area") {
+    pos = readPoint(location["center"], `fact_places ${id}.location.center`);
+    radius = requirePayloadNumber(location["radius"], `fact_places ${id}.location.radius`);
+    if (radius < 0) {
+      throw new VoxelMapReaderError(
+        500,
+        "read_failed",
+        `fact_places ${id}.location.radius cannot be negative`
+      );
+    }
+    locationKind = "area";
+  } else {
+    throw new VoxelMapReaderError(
+      500,
+      "read_failed",
+      `fact_places ${id}.location.kind must be exact or area`
+    );
+  }
+  const placeKind =
+    typeof payload["kind"] === "string" && payload["kind"].length > 0
+      ? payload["kind"]
+      : "place";
+  return {
+    id,
+    type: placeKind === "portal" ? "portal" : "place",
+    kind: placeKind,
+    label,
+    worldId,
+    dimension,
+    pos,
+    locationKind,
+    ...(radius === undefined ? {} : { radius }),
+    observedAt: readDbFiniteNumber(row["observed_at"], `fact_places ${id}.observed_at`),
+    source: readFactSource(payload),
+    gone: readDbFlag(row["gone"], `fact_places ${id}.gone`),
+    data: payload,
   };
 }
 
@@ -1208,71 +1270,40 @@ function readFacts(
       )
       .all(query.worldId, query.dimension) as Record<string, unknown>[];
     for (const row of rows) {
-      const worldId = readDbString(row["world_id"], "fact_places.world_id");
-      const dimension = readDbString(row["dim"], "fact_places.dim");
-      const payload = parseFactPayload(row["payload"], `fact_places (${worldId}/${dimension})`);
-      const id = requirePayloadString(payload["id"], "fact_places.payload.id");
-      const label = requirePayloadString(payload["label"], `fact_places ${id}.label`);
-      const location = payload["location"];
-      if (!isRecord(location)) {
-        throw new VoxelMapReaderError(500, "read_failed", `fact_places ${id} missing location`);
-      }
-      let pos: VoxelVec3View;
-      let locationKind: "exact" | "area";
-      let radius: number | undefined;
-      if (location["kind"] === "exact") {
-        pos = readPoint(location["pos"], `fact_places ${id}.location.pos`);
-        locationKind = "exact";
-      } else if (location["kind"] === "area") {
-        pos = readPoint(location["center"], `fact_places ${id}.location.center`);
-        radius = requirePayloadNumber(location["radius"], `fact_places ${id}.location.radius`);
-        if (radius < 0) {
-          throw new VoxelMapReaderError(
-            500,
-            "read_failed",
-            `fact_places ${id}.location.radius cannot be negative`
-          );
-        }
-        locationKind = "area";
-      } else {
-        throw new VoxelMapReaderError(
-          500,
-          "read_failed",
-          `fact_places ${id}.location.kind must be exact or area`
-        );
-      }
+      const marker = markerFromPlaceRow(row);
       if (
-        pos.x < b.minX ||
-        pos.x > b.maxX ||
-        pos.y < b.minY ||
-        pos.y > b.maxY ||
-        pos.z < b.minZ ||
-        pos.z > b.maxZ
+        marker.pos.x < b.minX ||
+        marker.pos.x > b.maxX ||
+        marker.pos.y < b.minY ||
+        marker.pos.y > b.maxY ||
+        marker.pos.z < b.minZ ||
+        marker.pos.z > b.maxZ
       ) {
         continue;
       }
-      const placeKind =
-        typeof payload["kind"] === "string" && payload["kind"].length > 0
-          ? payload["kind"]
-          : "place";
-      markers.push({
-        id,
-        type: placeKind === "portal" ? "portal" : "place",
-        kind: placeKind,
-        label,
-        worldId,
-        dimension,
-        pos,
-        locationKind,
-        ...(radius === undefined ? {} : { radius }),
-        observedAt: readDbFiniteNumber(row["observed_at"], `fact_places ${id}.observed_at`),
-        source: readFactSource(payload),
-        gone: readDbFlag(row["gone"], `fact_places ${id}.gone`),
-        data: payload,
-      });
+      markers.push(marker);
     }
   }
   return markers;
+}
+
+/**
+ * Reads active (`gone = 0`) place landmarks for one scope. Summary markers are
+ * coarse overview points, so every recorded place is reported as `type: "place"`
+ * while its payload kind stays available in `kind` and `data`.
+ */
+function readScopePlaceMarkers(
+  db: DatabaseSync,
+  worldId: string,
+  dimension: string
+): VoxelFactMarkerView[] {
+  const rows = db
+    .prepare(
+      "SELECT world_id, dim, observed_at, gone, payload FROM fact_places " +
+        "WHERE world_id = ? AND dim = ? AND gone = 0"
+    )
+    .all(worldId, dimension) as Record<string, unknown>[];
+  return rows.map((row) => ({ ...markerFromPlaceRow(row), type: "place" }));
 }
 
 /** Reads and decodes observed voxels and semantic facts for a bounded region. */

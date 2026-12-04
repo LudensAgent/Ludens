@@ -2680,6 +2680,15 @@ function parseVoxelScopeSummary(
       `${path}.suggestedCenter`
     ),
     chunks: parseArray(entry["chunks"], `${path}.chunks`, parseVoxelChunkTile),
+    ...(entry["markers"] === undefined
+      ? {}
+      : {
+          markers: parseArray(
+            entry["markers"],
+            `${path}.markers`,
+            parseVoxelFactMarker
+          ),
+        }),
   };
 }
 
@@ -2800,6 +2809,7 @@ function parseVoxelFactMarker(
       "container",
       "portal",
       "place",
+      "anchor",
     ] as const),
     kind: text(entry["kind"], `${path}.kind`),
     label: text(entry["label"], `${path}.label`),

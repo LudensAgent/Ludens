@@ -25,6 +25,7 @@ type SceneOptions = {
   showContainers: boolean;
   showPortals: boolean;
   showPlaces: boolean;
+  showAnchors: boolean;
   showGone: boolean;
 };
 
@@ -183,6 +184,7 @@ export function createVoxelScene(
     showContainers: true,
     showPortals: true,
     showPlaces: true,
+    showAnchors: true,
     showGone: false,
   };
   const origin = new THREE.Vector3();
@@ -598,16 +600,20 @@ export function createVoxelScene(
   const inHeightRange = (y: number): boolean =>
     heightRange === null || (y >= heightRange.minY && y <= heightRange.maxY);
 
-  const visibleFact = (fact: FactMarker) =>
-    inHeightRange(fact.pos.y) &&
-    (options.showGone || !fact.gone) &&
-    (fact.type === "resource"
-      ? options.showResources
-      : fact.type === "container"
-        ? options.showContainers
-        : fact.type === "portal"
-          ? options.showPortals
-          : options.showPlaces);
+  const visibleFact = (fact: FactMarker) => {
+    const enabled: Readonly<Record<FactMarker["type"], boolean>> = {
+      resource: options.showResources,
+      container: options.showContainers,
+      portal: options.showPortals,
+      place: options.showPlaces,
+      anchor: options.showAnchors,
+    };
+    return (
+      inHeightRange(fact.pos.y) &&
+      (options.showGone || !fact.gone) &&
+      enabled[fact.type]
+    );
+  };
 
   const clearSelection = () => {
     selected = null;
@@ -752,11 +758,12 @@ export function createVoxelScene(
       pickSources.set(airPoints, { type: "air", cells: air });
     }
 
-    const markerColors = {
+    const markerColors: Readonly<Record<FactMarker["type"], number>> = {
       resource: 0xf97316,
       container: 0xf59e0b,
       portal: 0x8b5cf6,
       place: 0x0ea5e9,
+      anchor: 0xec4899,
     };
     data.markers.forEach((fact) => {
       const group = new THREE.Group();

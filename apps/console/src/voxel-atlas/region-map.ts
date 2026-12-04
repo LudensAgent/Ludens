@@ -1,7 +1,7 @@
 import { isDarkTheme, observeTheme } from "./theme";
 import type { Bounds, ScopeSummary } from "./types";
 
-type MapSelection = Pick<Bounds, "minX" | "maxX" | "minZ" | "maxZ">;
+export type MapSelection = Pick<Bounds, "minX" | "maxX" | "minZ" | "maxZ">;
 
 /** Directory-only XZ map styled to match Ludens light and dark themes. */
 export function createRegionMap(

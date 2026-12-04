@@ -8,6 +8,10 @@ import { deflateRawSync, inflateRawSync } from "node:zlib";
 
 import type { AgentProfileDraft } from "@ludens/composition/profiles";
 import {
+  createFileWorkingContextPersistence,
+  createWorkingContextStore,
+} from "@ludens/core/context-state";
+import {
   readSessionVoxelRegion,
   readSessionVoxelSummary,
   resolveSessionVoxelDbPath,
@@ -24,6 +28,17 @@ import {
 } from "./app-harness.ts";
 
 const PACKAGE_ID = "ludens.gridworld";
+
+const MODEL_FETCH: typeof fetch = async () =>
+  new Response(
+    JSON.stringify({
+      id: "resp-1",
+      model: "fast",
+      choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
+    }),
+    { status: 200, headers: { "content-type": "application/json" } }
+  );
 
 function setBit(bytes: Uint8Array, index: number): void {
   bytes[index >>> 3] = (bytes[index >>> 3] ?? 0) | (1 << (index & 7));
@@ -1007,11 +1022,20 @@ describe("session voxel-map HTTP routes", { timeout: 30_000 }, () => {
       assert.equal(summaryRes.status, 200);
       const summary = (await summaryRes.json()) as {
         schemaVersion: number;
-        scopes: { worldId: string; dimension: string; observedCells: number }[];
+        scopes: {
+          worldId: string;
+          dimension: string;
+          observedCells: number;
+          markers?: { id: string; type: string; gone: boolean }[];
+        }[];
       };
       assert.equal(summary.schemaVersion, 2);
       assert.equal(summary.scopes[0]?.worldId, "world-1");
       assert.equal(summary.scopes[0]?.observedCells, 3);
+      assert.deepEqual(
+        summary.scopes[0]?.markers?.map(({ id, type, gone }) => ({ id, type, gone })),
+        [{ id: "plc-1", type: "place", gone: false }]
+      );
 
       const regionRes = await fetch(
         `${harness.url}/api/v1/sessions/s1/voxel-map/region?worldId=world-1&dimension=overworld&minX=0&maxX=15&minY=64&maxY=79&minZ=0&maxZ=15&limitPreset=standard`,
@@ -1057,5 +1081,143 @@ describe("session voxel-map HTTP routes", { timeout: 30_000 }, () => {
     } finally {
       await stopApp(harness);
     }
+  });
+});
+
+describe("session voxel-map workspace anchors", { timeout: 30_000 }, () => {
+  it("attaches dimension-filtered workspace anchors to summary and bounded regions, and stays available without workspaces", async (t) => {
+    const harness = await startApp({ providerFetch: MODEL_FETCH });
+    t.after(() => stopApp(harness));
+    await prepareSession(harness);
+    await harness.app.profiles.setSecret("alpha", { apiKey: "sk-test" });
+
+    const entry = harness.app.catalog.get(PACKAGE_ID)!;
+    const dbPath = resolveSessionVoxelDbPath(
+      harness.dataDir,
+      entry.adapterId,
+      "s1"
+    );
+    await mkdir(join(harness.dataDir, "adapters", entry.adapterId, "s1"), {
+      recursive: true,
+    });
+    createSampleSpatialDb(dbPath, false).close();
+
+    const { coreSessionId } = await harness.app.sessions.start("s1");
+    assert.ok(coreSessionId);
+
+    // Without workspace records the summary still reports active SQLite places
+    // and omits the gone ones, with no anchor markers attached.
+    const noWorkspace = await fetch(
+      `${harness.url}/api/v1/sessions/s1/voxel-map/summary`,
+      { headers: AUTH }
+    );
+    assert.equal(noWorkspace.status, 200);
+    const noAnchorScopes = (await noWorkspace.json()) as {
+      scopes: {
+        markers?: { id: string; type: string; label: string; gone: boolean }[];
+      }[];
+    };
+    assert.deepEqual(
+      (noAnchorScopes.scopes[0]?.markers ?? []).map(({ id, type, gone }) => ({
+        id,
+        type,
+        gone,
+      })),
+      [{ id: "plc-1", type: "place", gone: false }]
+    );
+
+    const store = createWorkingContextStore({
+      persistence: createFileWorkingContextPersistence({
+        dataDir: join(harness.dataDir, "sessions", "s1", "workspace"),
+      }),
+      clock: () => 1_700_000_500_000,
+    });
+    const project = await store.create({
+      sessionId: coreSessionId,
+      horizon: "project",
+      goal: "Survey",
+      anchors: [
+        { label: "Camp", location: "2, 64, 3", note: "base camp" },
+        { label: "Village", location: "4, 65, 5", space: "overworld" },
+        { label: "Far camp", location: "500, 64, 500", space: "overworld" },
+        { label: "Nether hub", location: "7, 70, 8", space: "the_nether" },
+      ],
+    });
+
+    const summaryRes = await fetch(
+      `${harness.url}/api/v1/sessions/s1/voxel-map/summary`,
+      { headers: AUTH }
+    );
+    assert.equal(summaryRes.status, 200);
+    const summary = (await summaryRes.json()) as {
+      scopes: {
+        dimension: string;
+        markers?: {
+          id: string;
+          type: string;
+          label: string;
+          source: string;
+          gone: boolean;
+          data: Record<string, unknown>;
+        }[];
+      }[];
+    };
+    const scope = summary.scopes.find(
+      (item) => item.dimension === "overworld"
+    )!;
+    // Active SQLite places and workspace anchors share the same marker list.
+    assert.deepEqual(
+      scope.markers?.map((marker) => marker.label).sort(),
+      ["Camp", "Far camp", "Nether Gate", "Village"]
+    );
+    const place = scope.markers!.find((marker) => marker.id === "plc-1")!;
+    assert.equal(place.type, "place");
+    assert.equal(place.gone, false);
+    assert.equal(place.label, "Nether Gate");
+    assert.equal(
+      scope.markers!.some((marker) => marker.id === "plc-far"),
+      false
+    );
+    const anchorTypes = scope.markers!
+      .filter((marker) => marker.id.startsWith("workspace:"))
+      .map((marker) => marker.type);
+    assert.deepEqual(anchorTypes.sort(), ["anchor", "anchor", "anchor"]);
+    const camp = scope.markers!.find((marker) => marker.label === "Camp")!;
+    assert.equal(camp.type, "anchor");
+    assert.equal(camp.source, "workspace");
+    assert.equal(
+      camp.id,
+      `workspace:${project.workspaceId}:${String(camp.data["anchorId"])}`
+    );
+    assert.equal(camp.data["workspaceId"], project.workspaceId);
+    assert.equal(camp.data["horizon"], "project");
+    assert.equal(camp.data["note"], "base camp");
+
+    const regionRes = await fetch(
+      `${harness.url}/api/v1/sessions/s1/voxel-map/region?worldId=world-1&dimension=overworld&minX=0&maxX=10&minY=64&maxY=79&minZ=0&maxZ=10&limitPreset=standard`,
+      { headers: AUTH }
+    );
+    assert.equal(regionRes.status, 200);
+    const region = (await regionRes.json()) as {
+      markers: {
+        type: string;
+        label: string;
+        pos: { x: number; y: number; z: number };
+      }[];
+    };
+    const anchorMarkers = region.markers.filter(
+      (marker) => marker.type === "anchor"
+    );
+    assert.deepEqual(
+      anchorMarkers.map(({ label, pos }) => [label, pos]),
+      [
+        ["Camp", { x: 2, y: 64, z: 3 }],
+        ["Village", { x: 4, y: 65, z: 5 }],
+      ]
+    );
+    assert.equal(
+      region.markers.filter((marker) => marker.type !== "anchor").length,
+      3
+    );
   });
 });

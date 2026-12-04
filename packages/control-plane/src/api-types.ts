@@ -1277,7 +1277,7 @@ export interface VoxelCellView {
 
 export interface VoxelFactMarkerView {
   readonly id: string;
-  readonly type: "resource" | "container" | "portal" | "place";
+  readonly type: "resource" | "container" | "portal" | "place" | "anchor";
   readonly kind: string;
   readonly label: string;
   readonly worldId: string;
@@ -1306,6 +1306,8 @@ export interface VoxelScopeSummaryView {
   readonly bounds: VoxelBoundsView;
   readonly suggestedCenter: VoxelVec3View;
   readonly chunks: readonly VoxelChunkTileView[];
+  /** Agent-authored workspace anchors in this dimension, when any are known. */
+  readonly markers?: readonly VoxelFactMarkerView[];
 }
 
 export interface VoxelDatabaseSummaryView {

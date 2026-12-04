@@ -6,6 +6,7 @@ export type IconKind =
   | "container"
   | "portal"
   | "place"
+  | "anchor"
   | "air"
   | "gone"
   | "redstone";
@@ -26,6 +27,7 @@ const ICON_KINDS: readonly IconKind[] = [
   "container",
   "portal",
   "place",
+  "anchor",
   "air",
   "gone",
   "redstone",
@@ -175,6 +177,32 @@ const GLASS: Sprite = {
   },
 };
 
+const ANCHOR: Sprite = {
+  rows: [
+    "................",
+    "................",
+    ".......oo.......",
+    "......oPPo......",
+    ".....oPppPo.....",
+    "....oPppppPo....",
+    "...oPppppppPo...",
+    "..oPppppppppPo..",
+    "...oPppppppPo...",
+    "....oPppppPo....",
+    ".....oPppPo.....",
+    "......oPPo......",
+    ".......oo.......",
+    "................",
+    "................",
+    "................",
+  ],
+  palette: {
+    o: "#4a1029",
+    P: "#fbcfe8",
+    p: "#ec4899",
+  },
+};
+
 const REDSTONE: Sprite = {
   rows: [
     "................",
@@ -197,10 +225,14 @@ const REDSTONE: Sprite = {
   palette: { r: "#d9392b", R: "#8f1c14" },
 };
 
-const SPRITES: Record<"container" | "portal" | "place" | "air" | "redstone", Sprite> = {
+const SPRITES: Record<
+  "container" | "portal" | "place" | "anchor" | "air" | "redstone",
+  Sprite
+> = {
   container: CHEST,
   portal: PORTAL,
   place: MAP,
+  anchor: ANCHOR,
   air: GLASS,
   redstone: REDSTONE,
 };
