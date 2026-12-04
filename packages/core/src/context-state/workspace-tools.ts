@@ -260,8 +260,14 @@ function optionalAnchors(
     const rec = candidate as Record<string, unknown>;
     const label = requiredString(rec, "label");
     const location = requiredString(rec, "location");
+    const space = optionalString(rec, "space");
     const note = optionalString(rec, "note");
-    return { label, location, ...(note === undefined ? {} : { note }) };
+    return {
+      label,
+      location,
+      ...(space === undefined ? {} : { space }),
+      ...(note === undefined ? {} : { note }),
+    };
   });
 }
 
@@ -446,9 +452,16 @@ async function reconcileCloseParent(
   if (promote && anchors === undefined) {
     promotedAnchors = stage.anchors
       ?.filter(anchor => !parent.anchors?.some(existing =>
-        existing.label.trim() === anchor.label.trim() && existing.location.trim() === anchor.location.trim()
+        existing.label.trim() === anchor.label.trim() &&
+        existing.location.trim() === anchor.location.trim() &&
+        (existing.space?.trim() ?? "") === (anchor.space?.trim() ?? "")
       ))
-      .map(({ label, location, note }) => ({ label, location, ...(note === undefined ? {} : { note }) }));
+      .map(({ label, location, space, note }) => ({
+        label,
+        location,
+        ...(space === undefined ? {} : { space }),
+        ...(note === undefined ? {} : { note }),
+      }));
   }
   if (!milestoneOps && !promotedAnchors?.length && !addFindings?.length && !addConstraints?.length) return parent;
 
@@ -475,6 +488,11 @@ function workspaceParameters(): Record<string, unknown> {
       properties: {
         label: { type: "string" },
         location: { type: "string" },
+        space: {
+          type: "string",
+          description:
+            "Coordinate space, dimension, realm, or map zone for location when the world has multiple spaces.",
+        },
         note: { type: "string" },
       },
       required: ["label", "location"],
