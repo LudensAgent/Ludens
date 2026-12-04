@@ -481,6 +481,8 @@ function parseAnchors(
       !isNonEmptyString(candidate.id) ||
       !isNonEmptyString(candidate.label) ||
       !isNonEmptyString(candidate.location) ||
+      (candidate.space !== undefined &&
+        (!isNonEmptyString(candidate.space) || candidate.space.trim().length === 0)) ||
       (candidate.note !== undefined && !isNonEmptyString(candidate.note)) ||
       !isNonNegativeInteger(candidate.createdAt)
     ) {
@@ -490,6 +492,7 @@ function parseAnchors(
       id: candidate.id,
       label: candidate.label,
       location: candidate.location,
+      ...(candidate.space === undefined ? {} : { space: candidate.space }),
       ...(candidate.note === undefined ? {} : { note: candidate.note }),
       createdAt: candidate.createdAt,
     };
@@ -1696,14 +1699,19 @@ function normalizeAnchorInput(
     !isRecord(input) ||
     !isNonEmptyString(input.label) ||
     !isNonEmptyString(input.location) ||
+    (input.space !== undefined &&
+      (typeof input.space !== "string" || input.space.trim().length === 0)) ||
     (input.note !== undefined && !isNonEmptyString(input.note))
   ) {
-    throw invalidRequest("anchor input requires non-empty label and location");
+    throw invalidRequest(
+      "anchor input requires non-empty label and location; space, when given, must be non-blank"
+    );
   }
   return {
     id,
     label: input.label,
     location: input.location,
+    ...(input.space === undefined ? {} : { space: input.space }),
     ...(input.note === undefined ? {} : { note: input.note }),
     createdAt: now,
   };

@@ -471,8 +471,8 @@ function prepareProjectAnchorLine(
   const overhead = prefix.length + "; ".length * (count - 1) + overflow.length;
   const perAnchor = Math.floor((maxChars - overhead) / count);
   const currentSpace = normalizeSpace(facts?.currentSpace);
-  const candidates = anchors.map(({ id, label, location, note }) => {
-    const tag = formatAnchorLocationTag(location, facts?.currentPosition, currentSpace, facts?.knownSpaces);
+  const candidates = anchors.map(({ id, label, location, space, note }) => {
+    const tag = formatAnchorLocationTag(location, facts?.currentPosition, currentSpace, facts?.knownSpaces, space);
     const shortNote = note ? truncateOverviewText(note, 48) : "";
     const delimiters = " [] @ ".length + (shortNote ? " ()".length : 0);
     const available = perAnchor - id.length - delimiters - tag.budgetChars;
@@ -1366,12 +1366,13 @@ export function extractWorkspaceAnchorLocations(
 ): readonly ExtractedWorkspaceAnchorLocation[] {
   const currentSpace = normalizeSpace(options?.currentSpace?.trim() || undefined);
   const seen = new Set<string>();
-  return workspaces.flatMap((workspace) => (workspace?.anchors ?? []).flatMap(({ id, label, location }) => {
+  return workspaces.flatMap((workspace) => (workspace?.anchors ?? []).flatMap(({ id, label, location, space: anchorSpace }) => {
     if (seen.has(id)) return [];
     seen.add(id);
     const coord = parsePosition3D(location);
     if (coord === undefined) return [];
-    const space = parseAnchorSpace(location, options?.knownSpaces);
+    // A first-class space is authoritative; only fall back to parsing `location`.
+    const space = anchorSpace?.trim() || parseAnchorSpace(location, options?.knownSpaces);
     const identity = normalizeSpace(space);
     if (currentSpace && identity && !sameSpace(identity, currentSpace)) return [];
     return [{ id, label, location, coord, ...(space === undefined ? {} : { space }) }];
@@ -1383,8 +1384,12 @@ function formatAnchorLocationTag(
   currentPosition: WorkspaceRuntimeFacts["currentPosition"],
   currentSpace: SpaceIdentity | undefined,
   knownSpaces: WorkspaceRuntimeFacts["knownSpaces"],
+  anchorSpaceInput?: string,
 ) {
-  const candidate = anchorSpaceCandidate(location);
+  const explicitSpaceName = anchorSpaceInput?.trim();
+  const candidate = explicitSpaceName
+    ? { name: explicitSpaceName, explicit: true }
+    : anchorSpaceCandidate(location);
   const staticName = candidate?.name;
   const staticSpace = normalizeSpace(staticName);
   const name = resolveAnchorSpace(candidate, knownSpaces);
@@ -1786,7 +1791,7 @@ function workingContextLines(
     focus("Anchors (reusable checkpoints/routes):");
     const currentSpace = normalizeSpace(runtimeFacts?.currentSpace);
     for (const anchor of workspace.anchors.slice(-6)) {
-      const tag = formatAnchorLocationTag(anchor.location, runtimeFacts?.currentPosition, currentSpace, runtimeFacts?.knownSpaces);
+      const tag = formatAnchorLocationTag(anchor.location, runtimeFacts?.currentPosition, currentSpace, runtimeFacts?.knownSpaces, anchor.space);
       const note = anchor.note === undefined ? "" : ` — ${anchor.note}`;
       const text = `- ${anchor.id} [${anchor.label}]: ${anchor.location}${tag.text}${note}`;
       // Keep later details in the combined overview stable as the observer moves.

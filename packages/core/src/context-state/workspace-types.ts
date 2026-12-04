@@ -139,6 +139,11 @@ export interface WorkingContextAnchor {
   id: string;
   label: string;
   location: string;
+  /**
+   * Coordinate space, dimension, realm, or map zone for `location` when the
+   * world has more than one. Optional so games with a single space omit it.
+   */
+  space?: string;
   note?: string;
   createdAt: number;
 }
@@ -146,6 +151,8 @@ export interface WorkingContextAnchor {
 export interface WorkingContextAnchorInput {
   label: string;
   location: string;
+  /** Coordinate space, dimension, realm, or map zone for `location`. */
+  space?: string;
   note?: string;
 }
 
