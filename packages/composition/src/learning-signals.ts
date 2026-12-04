@@ -259,14 +259,17 @@ function selectDiversePassiveBatch(
   const sequences = selected.filter(({ kind }) => kind === "repeated_success_sequence");
   if (sequences.length >= 3) {
     const [chronicFailure] = sorted
-      .filter(({ kind, occurrences }) =>
-        kind === "skill_underperforming" || (kind === "recurring_failure" && occurrences >= 3)
+      .filter(({ kind, occurrences, deliveryCount, occurrencesSinceDelivery }) =>
+        (kind === "skill_underperforming" || (kind === "recurring_failure" && occurrences >= 3)) &&
+        // A lifetime-inflated count must not hold the slot after delivery: only
+        // failures with fresh activity (or never delivered) stay chronic.
+        (occurrencesSinceDelivery > 0 || deliveryCount === 0)
       )
       .sort((left, right) =>
         Number(left.deliveryCount > 0) - Number(right.deliveryCount > 0) ||
         Number(left.kind === "recurring_failure") - Number(right.kind === "recurring_failure") ||
-        right.occurrences - left.occurrences ||
-        left.firstSeenAt.localeCompare(right.firstSeenAt) ||
+        right.occurrencesSinceDelivery - left.occurrencesSinceDelivery ||
+        Date.parse(right.lastSeenAt) - Date.parse(left.lastSeenAt) ||
         left.opportunityId.localeCompare(right.opportunityId)
       );
     if (chronicFailure !== undefined) {

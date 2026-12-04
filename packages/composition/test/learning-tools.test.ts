@@ -920,6 +920,81 @@ describe("learning tools and delivery", () => {
     }
   });
 
+  it("shows a detector's windowed occurrence count instead of the lifetime total", async () => {
+    const hub = createHub();
+    const base = await hub.flag("session-1", {
+      note: "boundary rejection",
+      evidenceRefs: [{ type: "event", eventId: "event-1" }],
+    });
+    const cases = [
+      {
+        label: "positive windowed count",
+        facts: { occurrences: 3, errorCode: "insufficient_evidence" },
+        matches: /notable, recent=3/,
+        absent: ["173", "occurrences="],
+      },
+      {
+        label: "no windowed count",
+        facts: { errorCode: "insufficient_evidence" },
+        matches: /notable, occurrences=173/,
+        absent: ["recent="],
+      },
+      {
+        label: "zero is not a windowed count",
+        facts: { occurrences: 0 },
+        matches: /notable, occurrences=173/,
+        absent: ["recent="],
+      },
+      {
+        label: "non-numeric fact",
+        facts: { occurrences: "unknown" },
+        matches: /notable, occurrences=173/,
+        absent: ["recent="],
+      },
+    ] as const;
+    for (const { label, facts, matches, absent } of cases) {
+      const [signal] = learningContextSignals([{
+        delivery: "passive",
+        opportunity: {
+          ...base, kind: "recurring_failure", severity: "notable", occurrences: 173, facts,
+        },
+      }], () => START);
+      assert.match(signal!.summary, matches, label);
+      for (const text of absent) {
+        assert.equal(signal!.summary.includes(text), false, `${label}: ${signal!.summary}`);
+      }
+      assertFactOnly(signal!.summary);
+    }
+  });
+
+  it("keeps the lifetime occurrence total in detailed opportunity reads", async () => {
+    const hub = createHub();
+    hub.registerDetector({
+      id: "windowed-recurring",
+      subscribes: ["session"],
+      onFact(fact): readonly LearningSignal[] {
+        return [{
+          kind: "recurring_failure",
+          key: "recurring:boundary:insufficient_evidence",
+          severity: "notable",
+          facts: { occurrences: 3, errorCode: "insufficient_evidence" },
+          evidenceRefs: [{ type: "event", eventId: "event-1" }],
+          observedAt: new Date(fact.at).toISOString(),
+          source: "generic_detector",
+        }];
+      },
+    });
+    for (let index = 0; index < 173; index += 1) {
+      await hub.observe("session-1", { source: "session", at: START, data: null });
+    }
+    const { opportunities } = toolsFor(hub);
+    const listed = parseContent(await call(opportunities, { op: "list" }));
+    const opportunityId = (listed.opportunities as Record<string, unknown>[])[0]!.opportunityId;
+    const read = parseContent(await call(opportunities, { op: "read", opportunityId }));
+    assert.equal(read.occurrences, 173);
+    assert.deepEqual(read.facts, { occurrences: 3, errorCode: "insufficient_evidence" });
+  });
+
   it("limits one passive drain without consuming the remainder", async () => {
     const hub = createHub();
     for (let index = 0; index < 4; index += 1) {

@@ -393,6 +393,18 @@ function skillCoverageDetails(summary?: string, inputHint?: string): string {
 }
 
 /**
+ * Returns the detector's bounded-window count when the detector reports one.
+ * Detectors that do not expose a windowed count leave `facts` without an
+ * `occurrences` entry, so a caller must fall back to the lifetime count.
+ */
+function windowedOccurrences(facts: LearningOpportunity["facts"]): number | null {
+  const value = facts.occurrences;
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : null;
+}
+
+/**
  * Passive opportunities become fact-only ContextSignals for the next Run
  * tail. Candidate trials require the main Agent's tools and retain their
  * exact references even when the general opportunity tail is full.
@@ -407,9 +419,17 @@ export function learningContextSignals(
     const evidence = opportunity.evidenceRefs.map(({ type, ...ref }) =>
       `${type}:${Object.values(ref)[0]}`
     );
-    const facts = Object.entries(opportunity.facts).slice(0, 5).map(([name, value]) =>
-      `${name}=${String(value).replace(/\s+/g, " ").slice(0, 100)}`
-    );
+    // A detector's windowed `occurrences` fact is the current activity count;
+    // the opportunity's own `occurrences` accumulates for the Session's
+    // lifetime. Show the windowed count once and drop the duplicate fact so
+    // the Agent never reads a stale lifetime total as current recurrence.
+    const recent = windowedOccurrences(opportunity.facts);
+    const facts = Object.entries(opportunity.facts)
+      .filter(([name]) => recent === null || name !== "occurrences")
+      .slice(0, 5)
+      .map(([name, value]) =>
+        `${name}=${String(value).replace(/\s+/g, " ").slice(0, 100)}`
+      );
     const untried = opportunity.kind === "untried_candidate";
     const skills = opportunity.relatedSkills.map(ref =>
       untried ? skillKeyOf(ref) : `${ref.namespace}/${ref.skillId}@${ref.version}`);
@@ -421,7 +441,9 @@ export function learningContextSignals(
       source: "learning_opportunity",
       summary: [
         `[${opportunity.kind}] (${opportunity.opportunityId})`,
-        `${opportunity.severity}, occurrences=${opportunity.occurrences}`,
+        recent === null
+          ? `${opportunity.severity}, occurrences=${opportunity.occurrences}`
+          : `${opportunity.severity}, recent=${recent}`,
         ...facts,
         ...skills,
         matchingDerivedSkill,

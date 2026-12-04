@@ -2747,7 +2747,7 @@ describe("learning signal hub", () => {
     await expectCode(() => hub.drainPassive("size", START, 0), "invalid_input");
   });
 
-  it("ranks only the reserved failure by occurrences, first observation, and opportunity ID", async () => {
+  it("ranks only the reserved failure by recent activity, last observation, and opportunity ID", async () => {
     const alarmIds = ["a", "z", "m", "b"];
     let nextWorkflow = 0;
     const hub = passiveBatchHub({
@@ -2762,12 +2762,67 @@ describe("learning signal hub", () => {
     }
     const at = START + 2;
     await hub.observe("rank", fact(at, successSequences(6, at)));
+    // `newer`, `older-high-id`, and `older-low-id` all share
+    // occurrencesSinceDelivery=2. `newer` and `older-high-id` were last seen
+    // at START+1, so the ID tie-break (`sequence-0` < `z`) reserves `newer`
+    // first. The next batch skips it (delivered) and takes `older-high-id`
+    // over the older `older-low-id`.
     for (const expected of [
-      ["workflow-0", "workflow-1", "workflow-2", "older-low-id"],
-      ["workflow-3", "workflow-4", "workflow-5", "newer"],
+      ["workflow-0", "workflow-1", "workflow-2", "newer"],
+      ["workflow-3", "workflow-4", "workflow-5", "older-high-id"],
     ]) {
       const batch = await hub.drainPassive("rank", at, 4);
       assert.deepEqual(batch.map(({ opportunity }) => opportunity.key), expected);
+    }
+  });
+
+  it("reserves the chronic slot for fresh activity instead of a lifetime-inflated failure", async () => {
+    const workflow = (index: number, at: number) =>
+      signal({ key: `workflow-${index}`, kind: "repeated_success_sequence", at });
+    for (const { label, staleRecurrencesSinceDelivery } of [
+      { label: "no activity since delivery", staleRecurrencesSinceDelivery: 0 },
+      { label: "less activity than the fresh failure", staleRecurrencesSinceDelivery: 1 },
+    ]) {
+      const hub = passiveBatchHub();
+      const stale = signal({ key: "recurring:stale:error", kind: "recurring_failure", at: START });
+      // One key observed 173 times inflates the lifetime count while the
+      // detector's own window stays small.
+      await hub.observe("fresh-slot", fact(START, [
+        ...Array.from({ length: 173 }, () => stale),
+        ...Array.from({ length: 12 }, (_, index) => workflow(index, START)),
+      ]));
+      const inflated = (await hub.list("fresh-slot"))
+        .find((opportunity) => opportunity.key === stale.key)!;
+      assert.equal(inflated.occurrences, 173, label);
+
+      // The first batch reserves the still-fresh stale failure.
+      const first = await hub.drainPassive("fresh-slot", START, 4);
+      assert.equal(first.at(-1)!.opportunity.key, stale.key, label);
+
+      // A separate failure recurs three times, is delivered once, then is
+      // observed four more times while the stale one stays quiet.
+      const fresh = signal({ key: "recurring:fresh:error", kind: "recurring_failure", at: START + 11 * MINUTE });
+      await hub.observe("fresh-slot", fact(START + 11 * MINUTE, [
+        fresh, fresh, fresh,
+        ...Array.from({ length: 6 }, (_, offset) => workflow(12 + offset, START + 11 * MINUTE)),
+      ]));
+      const second = await hub.drainPassive("fresh-slot", START + 11 * MINUTE, 4);
+      assert.equal(second.at(-1)!.opportunity.key, fresh.key, label);
+
+      await hub.observe("fresh-slot", fact(START + 40 * MINUTE, [
+        ...Array.from({ length: 4 }, () =>
+          signal({ key: fresh.key, kind: "recurring_failure", at: START + 40 * MINUTE })),
+        ...Array.from({ length: staleRecurrencesSinceDelivery }, () =>
+          signal({ key: stale.key, kind: "recurring_failure", at: START + 40 * MINUTE })),
+        ...Array.from({ length: 12 }, (_, offset) => workflow(18 + offset, START + 40 * MINUTE)),
+      ]));
+      const third = await hub.drainPassive("fresh-slot", START + 40 * MINUTE, 4);
+      assert.equal(third.at(-1)!.opportunity.key, fresh.key, label);
+      assert.equal(
+        third.some(({ opportunity }) => opportunity.key === stale.key),
+        false,
+        label
+      );
     }
   });
 
