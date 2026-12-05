@@ -976,7 +976,7 @@ describe("Session Driver", () => {
     for (const id of ["execution-1", "execution-2"]) {
       executionIds[0] = id;
       await driver.tick("session-1");
-      now.value += 20_000;
+      now.value += 45_000;
       await driver.tick("session-1");
     }
 
@@ -984,8 +984,8 @@ describe("Session Driver", () => {
     assert.deepEqual(ticks.map(({ id, createdAt }) => [id, createdAt]), [
       ["session:session-1:idle_heartbeat", 2_000],
       ["session:session-1:idle_heartbeat", 4_000],
-      ["session:session-1:pre_plan", 24_000],
-      ["session:session-1:pre_plan", 44_000],
+      ["session:session-1:pre_plan", 49_000],
+      ["session:session-1:pre_plan", 94_000],
     ]);
   });
 
@@ -3581,27 +3581,27 @@ describe("Session Driver", () => {
       readonly expectPrePlan: boolean;
     }[] = [
       {
-        label: "fires after 20s of quiet runtime following lastRunEndedAt",
+        label: "fires after 45s of quiet runtime following lastRunEndedAt",
         execStartedAt: 10_000,
         lastRunEndedAt: 12_000,
         activeWakeupAt: null,
-        advanceToMs: 32_000,
+        advanceToMs: 57_000,
         expectPrePlan: true,
       },
       {
-        label: "waits when execution started 22s ago but previous Run only ended 5s ago",
+        label: "waits when execution started 50s ago but previous Run only ended 5s ago",
         execStartedAt: 10_000,
-        lastRunEndedAt: 27_000,
+        lastRunEndedAt: 52_000,
         activeWakeupAt: null,
-        advanceToMs: 32_000,
+        advanceToMs: 57_000,
         expectPrePlan: false,
       },
       {
         label: "suppresses pre_plan when Agent already scheduled an active future wakeup",
         execStartedAt: 10_000,
         lastRunEndedAt: 11_000,
-        activeWakeupAt: 60_000,
-        advanceToMs: 35_000,
+        activeWakeupAt: 100_000,
+        advanceToMs: 60_000,
         expectPrePlan: false,
       },
     ];
@@ -3688,6 +3688,143 @@ describe("Session Driver", () => {
         );
       } finally {
         await driver.stop("s-preplan");
+      }
+    }
+  });
+
+  it("honors driver.prePlanDelayMs for pre_plan firing and timer scheduling", async () => {
+    const baseline = 10_000;
+    const cases: readonly {
+      readonly label: string;
+      readonly prePlanDelayMs?: number;
+      readonly advanceMs: number;
+      readonly expectPrePlan: boolean;
+    }[] = [
+      {
+        label: "default 45000ms does not fire at 25000ms",
+        advanceMs: 25_000,
+        expectPrePlan: false,
+      },
+      {
+        label: "default 45000ms fires at 45000ms",
+        advanceMs: 45_000,
+        expectPrePlan: true,
+      },
+      {
+        label: "custom 15000ms does not fire at 14000ms",
+        prePlanDelayMs: 15_000,
+        advanceMs: 14_000,
+        expectPrePlan: false,
+      },
+      {
+        label: "custom 15000ms fires at 15000ms",
+        prePlanDelayMs: 15_000,
+        advanceMs: 15_000,
+        expectPrePlan: true,
+      },
+      {
+        label: "prePlanDelayMs 0 suppresses pre_plan after 120000ms",
+        prePlanDelayMs: 0,
+        advanceMs: 120_000,
+        expectPrePlan: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      let now = baseline;
+      const triggers: unknown[] = [];
+      const delays: number[] = [];
+      const driver = createSessionDriver({
+        service: {
+          get: async () => ({
+            sessionKey: "s-preplan-delay",
+            phase: "running",
+            briefDelivered: true,
+            lastRunEndedAt: baseline,
+            offlineIntervals: [],
+          }),
+          spec: async () => ({
+            limits: { maxRunsPerHour: 100 },
+            driver: {
+              idleHeartbeatSeconds: 60,
+              maxIdleHeartbeatSeconds: 120,
+              ...(tc.prePlanDelayMs === undefined
+                ? {}
+                : { prePlanDelayMs: tc.prePlanDelayMs }),
+            },
+          }),
+          continuationState: () => ({
+            inFlight: {
+              executionId: "exec_long_1",
+              skillId: "move.goto",
+              startedAt: baseline,
+            },
+            queued: null,
+          }),
+          openingRunInput: async () => null,
+          markOpeningDelivered: async () => undefined,
+          recordRunFinished: async () => undefined,
+          subscribeReflexTriggers: () => () => undefined,
+          adapterHealth: () => ({ state: "ready", observedAt: now }),
+          flushLearning: async () => undefined,
+          driverPort: async () => ({
+            sessionId: "ses_preplan_delay",
+            observer: { subscribe: () => () => undefined, history: () => [] },
+            runtime: {
+              getSessionStatus: async () => ({
+                openExecutionIds: ["exec_long_1"],
+                runningExecutionIds: ["exec_long_1"],
+              }),
+              run: async (input: { readonly trigger: unknown }) => {
+                triggers.push(input.trigger);
+                return {
+                  runId: `run_${triggers.length}`,
+                  status: "completed",
+                  endReason: "final_response",
+                };
+              },
+            },
+            drainSignals: () => [],
+          }),
+        } as never,
+        wakeups: {
+          read: async () => null,
+          clear: async () => undefined,
+          schedule: async () => undefined,
+          subscribe: () => () => undefined,
+        } as never,
+        clock: () => now,
+        timer: {
+          schedule(delayMs: number) {
+            delays.push(delayMs);
+            return () => undefined;
+          },
+        },
+      });
+      try {
+        await driver.start("s-preplan-delay");
+        delays.length = 0;
+        now = baseline + tc.advanceMs;
+        await driver.tick("s-preplan-delay");
+        assert.equal(
+          triggers.some(
+            (t) =>
+              typeof t === "object" &&
+              t !== null &&
+              (t as { reason?: string }).reason === "pre_plan"
+          ),
+          tc.expectPrePlan,
+          tc.label
+        );
+        if (tc.prePlanDelayMs === 0) {
+          assert.equal(
+            delays.includes(200),
+            false,
+            `${tc.label}: a disabled pre_plan must not schedule an imminent timer`
+          );
+        }
+      } finally {
+        await driver.stop("s-preplan-delay");
       }
     }
   });

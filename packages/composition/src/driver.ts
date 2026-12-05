@@ -14,6 +14,7 @@ import type { SessionService } from "@ludens/composition/session-service";
 import {
   DEFAULT_IDLE_HEARTBEAT_SECONDS,
   DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS,
+  DEFAULT_PRE_PLAN_DELAY_MS,
   DEFAULT_SESSION_LIMITS,
 } from "@ludens/composition/profiles";
 import type { ContinuationStateSnapshot } from "@ludens/composition/continuation";
@@ -22,8 +23,6 @@ import type {
   WakeupStore,
 } from "@ludens/composition/wakeups";
 
-/** Minimum elapsed quiet runtime before launching one non-blocking pre-plan Run. */
-const PRE_PLAN_DELAY_MS = 20_000;
 /** Short active-workspace follow-up interval when an analysis-only turn ends. */
 const ACTIVE_WORKSPACE_FOLLOWUP_MS = 3_000;
 /** Cap consecutive fast follow-ups after budget-exhausted runs to avoid runaway loops. */
@@ -711,17 +710,21 @@ export function createSessionDriver(
         state.executionFirstSeen.set(activeExecId, seenAt);
       }
       const quietSince = prePlanQuietSince(seenAt, state);
+      const prePlanDelayMs =
+        spec?.driver.prePlanDelayMs ?? DEFAULT_PRE_PLAN_DELAY_MS;
       // Think-while-acting: once a long execution has been running quietly for
-      // PRE_PLAN_DELAY_MS after the latest Run ended, no Agent sleep wakeup is
+      // prePlanDelayMs after the latest Run ended, no Agent sleep wakeup is
       // active, and no next skill is staged yet, offer one fast, non-blocking
       // planning turn so the Agent can stage its follow-up via
       // `skill__queue_next` (or update `context__workspace`) in parallel.
+      // prePlanDelayMs === 0 disables the pre_plan Run.
       if (
+        prePlanDelayMs > 0 &&
         !activeSleepWakeup &&
         continuation !== null &&
         continuation.queued === null &&
         state.prePlannedExecutionId !== activeExecId &&
-        now - quietSince >= PRE_PLAN_DELAY_MS &&
+        now - quietSince >= prePlanDelayMs &&
         canRun(state, maxRuns, maxConsecutiveFailures, now)
       ) {
         state.prePlannedExecutionId = activeExecId;
@@ -976,6 +979,8 @@ export function createSessionDriver(
       fastFollowupAt
     );
     let prePlanAt = Number.POSITIVE_INFINITY;
+    const prePlanDelayMs =
+      spec?.driver.prePlanDelayMs ?? DEFAULT_PRE_PLAN_DELAY_MS;
     const continuation = options.service.continuationState?.(sessionKey) ?? null;
     const canPrePlan = continuation !== null && continuation.queued === null;
     const pendingReview = !activeSleepWakeup && options.service.peekMacroRetrospective?.(sessionKey) !== undefined;
@@ -993,6 +998,7 @@ export function createSessionDriver(
         openIds.length > 0 ? openIds[openIds.length - 1] : undefined;
       const activeExecId = continuation?.inFlight?.executionId ?? newestOpen;
       if (
+        prePlanDelayMs > 0 &&
         canPrePlan &&
         activeExecId !== undefined &&
         state.prePlannedExecutionId !== activeExecId
@@ -1005,7 +1011,7 @@ export function createSessionDriver(
               : now;
           state.executionFirstSeen.set(activeExecId, seenAt);
         }
-        prePlanAt = prePlanQuietSince(seenAt, state) + PRE_PLAN_DELAY_MS;
+        prePlanAt = prePlanQuietSince(seenAt, state) + prePlanDelayMs;
       } else if (pendingReview && openStatus !== null && openStatus.activeRun === undefined && activeExecId === undefined) {
         const maxRuns = spec?.limits.maxRunsPerHour ?? DEFAULT_SESSION_LIMITS.maxRunsPerHour;
         const maxFailures = spec?.limits.maxConsecutiveFailedRuns ?? DEFAULT_SESSION_LIMITS.maxConsecutiveFailedRuns;

@@ -1540,6 +1540,25 @@ export async function createSessionRuntime(
   }
 
   const observerState = createObserver();
+  // The active main Run and how many of its model calls have completed. The
+  // prior-Run handoff is useful on Step 1 only; Steps 2+ already saw it in the
+  // Run's cached history, so re-sending it in the volatile tail is pure cost.
+  let activeRunId: string | undefined;
+  let activeRunModelCalls = 0;
+  observerState.hooks.register({
+    id: "composition-active-run-model-calls",
+    events: ["model:after"],
+    timeoutMs: 1_000,
+    handle: async (event) => {
+      if (
+        event.scope === "main" &&
+        event.runId !== undefined &&
+        event.runId === activeRunId
+      ) {
+        activeRunModelCalls += 1;
+      }
+    },
+  });
   let stopObservations: (() => void) | undefined;
   let stopExecution: (() => void) | undefined;
   let disposeSkillAuthor: (() => Promise<void>) | undefined;
@@ -2449,6 +2468,8 @@ export async function createSessionRuntime(
       readonly externalExecutionId?: unknown;
     }
   ): void => {
+    activeRunId = runId;
+    activeRunModelCalls = 0;
     activeRunTrace = {
       runId,
       trigger: describeTriggerForHandoff(trigger),
@@ -2496,6 +2517,10 @@ export async function createSessionRuntime(
     }
     if (matched !== undefined) {
       activeRunTrace = undefined;
+    }
+    if (activeRunId === runId) {
+      activeRunId = undefined;
+      activeRunModelCalls = 0;
     }
   };
   const registerActiveExecMeta = (
@@ -3405,7 +3430,11 @@ export async function createSessionRuntime(
             createdAt: clock(),
           });
         }
-        if (lastRunHandoff !== undefined) {
+        // Emit the prior-Run handoff on Step 1 only: after the first model call
+        // of the active Run, those facts already live in its cached history and
+        // re-sending them in the volatile tail would cost uncached input tokens
+        // on every later step for no new information.
+        if (lastRunHandoff !== undefined && activeRunModelCalls === 0) {
           const previous = recentSubstantiveRuns
             .filter((run) => run !== lastRunHandoff)
             .slice(0, MAX_RECENT_SUBSTANTIVE_RUNS - 1);

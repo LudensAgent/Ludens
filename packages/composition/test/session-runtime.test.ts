@@ -5426,6 +5426,86 @@ describe("createSessionRuntime", () => {
     });
   });
 
+  it("emits session.last-run-handoff on Step 1 only and restores it on the next Run's Step 1", async () => {
+    await withRuntime(async (input) => {
+      const seenRequests: ModelRequest[] = [];
+      let call = 0;
+      const model: ModelProvider = {
+        id: "handoff-step-model",
+        async generate(request) {
+          seenRequests.push(request);
+          call += 1;
+          if (call === 2) {
+            // Run 2 Step 1: a read-only tool result adds a second step.
+            return {
+              finishReason: "tool_calls",
+              toolCalls: [
+                {
+                  id: "tc-run2-step1",
+                  name: "capability__list",
+                  arguments: {},
+                },
+              ],
+              metadata: { providerId: "fake", model: request.model },
+            };
+          }
+          return {
+            finishReason: "stop",
+            content: `done ${call}`,
+            metadata: { providerId: "fake", model: request.model },
+          };
+        },
+      };
+
+      const handle = await createSessionRuntime({
+        ...input,
+        model,
+      });
+      try {
+        // Run 1 establishes the prior-Run handoff with a single step.
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "first run" },
+        });
+        // Run 2 is multi-step, so it can show Step 1 vs Step 2 behavior.
+        await handle.runtime.run({
+          trigger: { type: "scheduled", reason: "wakeup" },
+        });
+        // Run 3 has a single step and must see the handoff again on Step 1.
+        await handle.runtime.run({
+          trigger: { type: "scheduled", reason: "wakeup" },
+        });
+
+        const text = (index: number): string =>
+          seenRequests[index]?.messages
+            .map((message) => message.content ?? "")
+            .join("\n") ?? "";
+        assert.equal(seenRequests.length, 4);
+        assert.doesNotMatch(
+          text(0),
+          /session\.last-run-handoff/,
+          "Run 1 Step 1 must not fabricate a prior-Run handoff"
+        );
+        assert.match(
+          text(1),
+          /\[signal:session\.last-run-handoff\]/,
+          "Run 2 Step 1 must surface the prior-Run handoff"
+        );
+        assert.doesNotMatch(
+          text(2),
+          /session\.last-run-handoff/,
+          "Run 2 Step 2 must omit the handoff already seen on Step 1"
+        );
+        assert.match(
+          text(3),
+          /\[signal:session\.last-run-handoff\]/,
+          "Run 3 Step 1 must surface the latest prior-Run handoff again"
+        );
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
   it("carries late skill outcomes and visible notes across an empty scheduled run", async (t) => {
     for (const [status, summary, expectedAction, queueThought, expectedNote] of [
       ["failed", "blocked: cannot step into wall", "grid.move_step@east->failed:blocked", undefined, "Go east, then check the relay."],
@@ -5561,7 +5641,7 @@ describe("createSessionRuntime", () => {
     }
   });
 
-  it("compacts repeated action facts and sequence IDs in a stable handoff across model calls", async () => {
+  it("compacts repeated action facts and sequence IDs in the Step 1 handoff", async () => {
     await withRuntime(async (input) => {
       const skill = await registerMoveStep(input.stores);
       const contexts: string[] = [];
@@ -5626,7 +5706,11 @@ describe("createSessionRuntime", () => {
         await handle.runtime.run({ trigger: { type: "scheduled", reason: "recheck" } });
         const handoff = readRenderedHandoff(contexts[4]);
         assert.ok(handoff);
-        assert.equal(readRenderedHandoff(contexts[5]), handoff);
+        assert.doesNotMatch(
+          contexts[5] ?? "",
+          /session\.last-run-handoff/,
+          "Step 2 of the same Run must not re-send the handoff seen on Step 1"
+        );
         assert.match(handoff, /trigger=user_input; outcome=completed; skillActions=seq-[a-f0-9]{8}->failed:blocked, grid\.move_step@east->failed:blocked x2; note="East route blocked\."/, `${handoff.length} chars: ${handoff}`);
 
         failureCode = "route_geometry_invalid_at_selected_point";
