@@ -468,7 +468,7 @@ export function SessionLlmPanel({
             </strong>
           </div>
           <div className={styles.kpiItem}>
-            <span className="muted">启动至今平均 STEH</span>
+            <span className="muted">创建至今平均 STEH</span>
             <strong className="mono">
               {steh.averageMegaETokPerHour === undefined
                 ? "—"
