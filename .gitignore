@@ -7,3 +7,5 @@ ops/
 node_modules/
 skills-lock.json
 *.tsbuildinfo
+reports/
+dist/
