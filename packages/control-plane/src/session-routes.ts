@@ -13,7 +13,7 @@ import { join } from "node:path";
 
 import type { RegistryContext } from "@ludens/capabilities/registry";
 import type { AdapterCatalog } from "@ludens/composition/packages";
-import type { SessionSpec } from "@ludens/composition/profiles";
+import type { ProfileStore, SessionSpec } from "@ludens/composition/profiles";
 import type { SessionUpdate } from "@ludens/composition/session-service";
 import type { SessionDriver } from "@ludens/composition/driver";
 import { createReflexStore } from "@ludens/composition/reflex";
@@ -65,7 +65,14 @@ export interface SessionRoutesOptions {
     sessionKey: string,
     action: () => Promise<T>
   ) => Promise<T>;
-  readonly stores: DeploymentStores;
+  /**
+   * Deployment stores plus an optional Profile lookup. The lookup lets the
+   * read-only Session view resolve model-aware STEH pricing weights without
+   * widening the deployment contract.
+   */
+  readonly stores: DeploymentStores & {
+    readonly profiles?: Pick<ProfileStore, "get">;
+  };
   readonly catalog: AdapterCatalog;
   readonly dataDir: string;
   readonly clock?: () => number;
@@ -451,11 +458,17 @@ export function createSessionRoutes(
         const externalSignalsStatus =
           (await service.externalSignalsStatus?.(sessionKey)) ?? null;
         const affectStatus = spec?.affect?.enabled ? await service.affectStatus(sessionKey) : null;
+        const profile =
+          spec === null
+            ? null
+            : (await stores.profiles?.get(spec.profileId)) ?? null;
+        const stehModel = profile?.models.fast;
         const steh =
           stehStore === undefined
             ? undefined
             : await stehStore.readSummary({
                 sessionKey,
+                ...(stehModel === undefined ? {} : { model: stehModel }),
                 pausedIntervals: state.pausedIntervals,
                 offlineIntervals: state.offlineIntervals,
               });
