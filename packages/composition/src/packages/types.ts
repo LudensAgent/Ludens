@@ -379,6 +379,7 @@ export interface PackageLifecycle {
   enable(packageId: string, actor: OperatorRef): Promise<LifecycleResult>;
   disable(packageId: string, actor: OperatorRef): Promise<LifecycleResult>;
   uninstall(packageId: string, actor: OperatorRef): Promise<LifecycleResult>;
+  upgrade(packageId: string, actor: OperatorRef): Promise<LifecycleResult>;
   retry(packageId: string, actor: OperatorRef): Promise<LifecycleResult>;
   /**
    * Final TOCTOU check before a Session runtime is created. Not part of the

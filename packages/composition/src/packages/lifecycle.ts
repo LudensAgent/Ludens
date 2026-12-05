@@ -508,7 +508,8 @@ export function createPackageLifecycle(
 
   const installWindow = async (
     packageId: string,
-    actor: OperatorRef
+    actor: OperatorRef,
+    allowUpgrade = false
   ): Promise<LifecycleResult> => {
     const existing = recordOf(packageId);
     const outcome = await planFor(packageId, existing);
@@ -516,13 +517,21 @@ export function createPackageLifecycle(
       return failure(outcome.code, outcome.step, existing ?? null);
     }
     const plan = outcome.plan;
+    const isUpgrade =
+      allowUpgrade &&
+      existing !== undefined &&
+      (existing.state === "available" || existing.state === "install_failed");
     if (
       existing !== undefined &&
+      !isUpgrade &&
       (existing.moduleDigest !== plan.moduleDigest ||
         existing.manifestDigest !== plan.manifestDigest)
     ) {
       return failure("registration_conflict", "precheck", existing);
     }
+    const mutationVersion = isUpgrade
+      ? `${plan.packageVersion}#${plan.manifestDigest.slice(7, 19)}`
+      : plan.packageVersion;
     const conflict = await crossPackageConflict(plan);
     if (conflict !== undefined) {
       return failure("registration_conflict", "precheck", existing ?? null);
@@ -550,9 +559,12 @@ export function createPackageLifecycle(
     };
 
     const registrations = new Map<string, PackageBaseRegistrationRecord>();
-    for (const registration of existing?.baseRegistrations ?? []) {
-      registrations.set(skillKey(registration.skillRef), registration);
+    if (!isUpgrade) {
+      for (const registration of existing?.baseRegistrations ?? []) {
+        registrations.set(skillKey(registration.skillRef), registration);
+      }
     }
+    const priorForSteps = isUpgrade ? undefined : existing;
 
     let working: PackageRecord = {
       packageId,
@@ -563,7 +575,7 @@ export function createPackageLifecycle(
       moduleDigest: plan.moduleDigest,
       manifestDigest: plan.manifestDigest,
       state: "installing",
-      steps: existing?.steps ?? [],
+      steps: priorForSteps?.steps ?? [],
       knowledgeDomains: plan.knowledgeDomains.map((domain) => domain.domainId),
       contractRefs: planContractRefs(plan),
       baseRegistrations: [...registrations.values()],
@@ -578,7 +590,7 @@ export function createPackageLifecycle(
       ],
     };
     await save(working);
-    if (!stepCompleted(existing ?? working, "precheck")) {
+    if (!stepCompleted(priorForSteps ?? working, "precheck")) {
       working = {
         ...working,
         steps: [
@@ -642,7 +654,7 @@ export function createPackageLifecycle(
         const mustReactivate =
           (step === "register" && liveDisabledRegistration) ||
           (step === "publish" && publishBase && liveDisabledRelease);
-        if (!mustReactivate && stepCompleted(existing ?? working, step)) {
+        if (!mustReactivate && stepCompleted(priorForSteps ?? working, step)) {
           await recordStep(step, "skipped", "already completed");
           continue;
         }
@@ -694,7 +706,7 @@ export function createPackageLifecycle(
                     reason: "package_reinstalled",
                     mutationId: mutationId(
                       packageId,
-                      plan.packageVersion,
+                      mutationVersion,
                       "enable",
                       skill.asset.skillId,
                       stepAttempt(working, "register")
@@ -727,7 +739,31 @@ export function createPackageLifecycle(
               );
               continue;
             }
-            await assertNewSkillIdentity(ref);
+            let expectedRevision = 0;
+            if (isUpgrade) {
+              const existingSummaries = await registry.listAuthorized(
+                { namespaces: [ref.namespace], includeCandidates: false },
+                readerContext(ref.namespace)
+              );
+              const existingIdentity = existingSummaries.find(
+                (summary) =>
+                  summary.namespace === ref.namespace &&
+                  summary.skillId === ref.skillId
+              );
+              if (existingIdentity !== undefined) {
+                const priorView = await readExact({
+                  namespace: existingIdentity.namespace,
+                  skillId: existingIdentity.skillId,
+                  version: existingIdentity.version,
+                  contentHash: existingIdentity.contentHash,
+                });
+                if (priorView !== null) {
+                  expectedRevision = priorView.aggregateRevision;
+                }
+              }
+            } else {
+              await assertNewSkillIdentity(ref);
+            }
             await registry.registerBase(
               {
                 definition: skill.definition,
@@ -744,12 +780,12 @@ export function createPackageLifecycle(
                 },
                 mutationId: mutationId(
                   packageId,
-                  plan.packageVersion,
+                  mutationVersion,
                   "register",
                   skill.asset.skillId,
                   stepAttempt(working, "register")
                 ),
-                expectedRevision: 0,
+                expectedRevision,
               },
               context
             );
@@ -826,7 +862,7 @@ export function createPackageLifecycle(
                 diagnostics: [],
                 mutationId: mutationId(
                   packageId,
-                  plan.packageVersion,
+                  mutationVersion,
                   "validate",
                   skill.asset.skillId,
                   stepAttempt(working, "validate")
@@ -868,7 +904,7 @@ export function createPackageLifecycle(
                   reason: "package_reinstalled",
                   mutationId: mutationId(
                     packageId,
-                    plan.packageVersion,
+                    mutationVersion,
                     "enable",
                     skill.asset.skillId,
                     stepAttempt(working, "publish")
@@ -917,7 +953,7 @@ export function createPackageLifecycle(
               target: { type: "base", ref },
               mutationId: mutationId(
                 packageId,
-                plan.packageVersion,
+                mutationVersion,
                 "publish",
                 skill.asset.skillId,
                 stepAttempt(working, "publish")
@@ -1005,7 +1041,21 @@ export function createPackageLifecycle(
       }
       return runGated(
         "precheck",
-        () => installWindow(packageId, actor),
+        () => installWindow(packageId, actor, false),
+        () => recordOf(packageId) ?? null
+      );
+    });
+
+  const upgrade = (packageId: string, actor: OperatorRef): Promise<LifecycleResult> =>
+    serialize(async () => {
+      const record = recordOf(packageId);
+      const state = record?.state ?? "available";
+      if (state !== "available" && state !== "install_failed") {
+        return failure("invalid_state", "precheck", record ?? null);
+      }
+      return runGated(
+        "precheck",
+        () => installWindow(packageId, actor, true),
         () => recordOf(packageId) ?? null
       );
     });
@@ -1377,6 +1427,7 @@ export function createPackageLifecycle(
     enable,
     disable,
     uninstall,
+    upgrade,
     retry,
 
     async resolveActivation(input): Promise<ActivationOutcome> {
