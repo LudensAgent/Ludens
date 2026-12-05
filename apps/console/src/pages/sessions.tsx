@@ -581,6 +581,42 @@ export function SessionPage({
         ? detail.data.state
         : { ...detail.data.state, phase: live.phase };
   const persistedSteh = detail.data?.steh;
+  const lastSyncedPhaseRef = useRef<string | undefined>(undefined);
+  const lastStehResyncAtRef = useRef(0);
+  useEffect(() => {
+    lastSyncedPhaseRef.current = undefined;
+    lastStehResyncAtRef.current = 0;
+  }, [sessionKey]);
+  useEffect(() => {
+    if (live.phase === undefined) {
+      lastSyncedPhaseRef.current = undefined;
+      return;
+    }
+    if (
+      lastSyncedPhaseRef.current !== undefined &&
+      lastSyncedPhaseRef.current !== live.phase
+    ) {
+      detail.reload();
+    }
+    lastSyncedPhaseRef.current = live.phase;
+  }, [live.phase, detail.reload]);
+  useEffect(() => {
+    if (snapshot.events.length < 800 || live.modelCalls.length === 0) return;
+    const oldestLiveAt = live.modelCalls[0]!.at;
+    const stale =
+      persistedSteh?.tailWindowStartAt === undefined ||
+      oldestLiveAt > persistedSteh.tailWindowStartAt + 120_000;
+    if (!stale) return;
+    const now = Date.now();
+    if (now - lastStehResyncAtRef.current < 60_000) return;
+    lastStehResyncAtRef.current = now;
+    detail.reload();
+  }, [
+    snapshot.events.length,
+    live.modelCalls,
+    persistedSteh?.tailWindowStartAt,
+    detail.reload,
+  ]);
   const steh = useMemo(
     () =>
       stehSummary({
@@ -993,7 +1029,7 @@ export function SessionPage({
               </div>
               <small className="kpi-cell-sub">
                 {steh.available
-                  ? `启动至今 ${steh.activeWindows} 活跃窗 (${steh.confidence === "standard" ? "正式" : "收敛中"})`
+                  ? `创建至今 ${steh.activeWindows} 活跃窗 (${steh.confidence === "standard" ? "正式" : "收敛中"})`
                   : `本次观察输入 ${tokens.observedInput.toLocaleString("zh-CN")}`}
                 {tokens.cacheKnown && tokens.hitRate !== undefined
                   ? ` · 命中 ${(tokens.hitRate * 100).toFixed(1)}%`

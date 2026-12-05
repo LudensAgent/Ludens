@@ -198,6 +198,42 @@ export function OverviewPage() {
     [execsRes.data?.items]
   );
   const persistedSteh = detail.data?.steh;
+  const lastSyncedPhaseRef = useRef<string | undefined>(undefined);
+  const lastStehResyncAtRef = useRef(0);
+  useEffect(() => {
+    lastSyncedPhaseRef.current = undefined;
+    lastStehResyncAtRef.current = 0;
+  }, [activeKey]);
+  useEffect(() => {
+    if (live.phase === undefined) {
+      lastSyncedPhaseRef.current = undefined;
+      return;
+    }
+    if (
+      lastSyncedPhaseRef.current !== undefined &&
+      lastSyncedPhaseRef.current !== live.phase
+    ) {
+      detail.reload();
+    }
+    lastSyncedPhaseRef.current = live.phase;
+  }, [live.phase, detail.reload]);
+  useEffect(() => {
+    if (snapshot.events.length < 800 || live.modelCalls.length === 0) return;
+    const oldestLiveAt = live.modelCalls[0]!.at;
+    const stale =
+      persistedSteh?.tailWindowStartAt === undefined ||
+      oldestLiveAt > persistedSteh.tailWindowStartAt + 120_000;
+    if (!stale) return;
+    const now = Date.now();
+    if (now - lastStehResyncAtRef.current < 60_000) return;
+    lastStehResyncAtRef.current = now;
+    detail.reload();
+  }, [
+    snapshot.events.length,
+    live.modelCalls,
+    persistedSteh?.tailWindowStartAt,
+    detail.reload,
+  ]);
   const steh = useMemo(
     () =>
       stehSummary({
@@ -396,7 +432,7 @@ export function OverviewPage() {
                 </span>
               ) : null}
             </div>
-            <span className="muted">STEH 瞬时 / 启动至今平均 (M ETok/h)</span>
+            <span className="muted">STEH 瞬时 / 创建至今平均 (M ETok/h)</span>
           </div>
           <div className={styles.metricBlock}>
             <div className={styles.metricInline}>
@@ -708,7 +744,7 @@ export function OverviewPage() {
           </div>
           <span className="kpi-cell-sub">
             {steh.averageMegaETokPerHour !== undefined
-              ? `启动至今平均 STEH ${steh.averageMegaETokPerHour.toFixed(2)} M/h`
+              ? `创建至今平均 STEH ${steh.averageMegaETokPerHour.toFixed(2)} M/h`
               : tokens.hitRate === undefined
                 ? "缓存命中率未知"
                 : "本次观察缓存统计"}

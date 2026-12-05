@@ -1673,10 +1673,10 @@ describe("overview", () => {
     await render(<SessionPage sessionKey="alpha" />, services);
     expect(container.textContent).toContain("平均 / 瞬时 STEH");
     expect(container.textContent).toContain("0.71 M/h");
-    expect(container.textContent).toContain("启动至今 12 活跃窗 (正式)");
+    expect(container.textContent).toContain("创建至今 12 活跃窗 (正式)");
 
     await render(<SessionPage sessionKey="alpha" tab="llm" />, services);
-    expect(container.textContent).toContain("启动至今平均 STEH");
+    expect(container.textContent).toContain("创建至今平均 STEH");
     expect(container.textContent).toContain("0.71 M/h");
 
     await render(<OverviewPage />, services);
