@@ -1186,3 +1186,25 @@ test("rejects direct mapper request shapes", () => {
     );
   }
 });
+
+test("supports max_completion_tokens field selection", () => {
+  const legacy = toOpenAiChatRequest(
+    baseRequest({ maxOutputTokens: 256 }),
+    undefined,
+    "openai",
+    undefined,
+    "max_tokens"
+  );
+  assert.equal(legacy.max_tokens, 256);
+  assert.equal("max_completion_tokens" in legacy, false);
+
+  const modern = toOpenAiChatRequest(
+    baseRequest({ maxOutputTokens: 256 }),
+    undefined,
+    "openai",
+    undefined,
+    "max_completion_tokens"
+  );
+  assert.equal(modern.max_completion_tokens, 256);
+  assert.equal("max_tokens" in modern, false);
+});

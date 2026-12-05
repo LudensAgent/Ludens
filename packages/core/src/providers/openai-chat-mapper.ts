@@ -16,6 +16,7 @@ import type {
   ToolDefinition,
 } from "@ludens/core/protocol/model.ts";
 import type {
+  MaxTokensField,
   OpenAiCacheFields,
   OpenAiChatMessage,
   OpenAiChatRequest,
@@ -258,7 +259,8 @@ export function toOpenAiChatRequest(
   request: ModelRequest,
   defaultReasoning?: ReasoningRequest | null,
   dialect: ReasoningDialect = "openai",
-  cache?: OpenAiCacheFields
+  cache?: OpenAiCacheFields,
+  maxTokensField: MaxTokensField = "max_tokens"
 ): OpenAiChatRequest {
   if (!isRecord(request)) {
     throw invalidRequest("request must be an object");
@@ -301,7 +303,9 @@ export function toOpenAiChatRequest(
       }
       return toOpenAiMessage(message, dialect, index > lastUserIndex);
     }),
-    max_tokens: request.maxOutputTokens,
+    ...(maxTokensField === "max_completion_tokens"
+      ? { max_completion_tokens: request.maxOutputTokens }
+      : { max_tokens: request.maxOutputTokens }),
     ...(cache?.promptCacheKey === undefined
       ? {}
       : { prompt_cache_key: cache.promptCacheKey }),
