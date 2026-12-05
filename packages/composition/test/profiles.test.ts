@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 
 import {
   DEFAULT_IDLE_HEARTBEAT_SECONDS,
+  DEFAULT_PRE_PLAN_DELAY_MS,
   DEFAULT_SHORT_ACTION_WAIT_MS,
   MAX_CONSTRAINTS,
   MAX_THINKING_GUIDANCE_CHARS,
@@ -713,6 +714,31 @@ describe("Session Spec store", () => {
     assert.equal(DEFAULT_SHORT_ACTION_WAIT_MS, 6_000);
   });
 
+  it("defaults the pre_plan delay to 45s and validates driver.prePlanDelayMs bounds", () => {
+    assert.equal(DEFAULT_PRE_PLAN_DELAY_MS, 45_000);
+    for (const value of [0, 1_000, 45_000, 600_000]) {
+      assert.equal(
+        validateSessionSpec(
+          sessionSpec({ driver: { prePlanDelayMs: value } })
+        ).driver.prePlanDelayMs,
+        value,
+        `driver.prePlanDelayMs=${value} must be accepted`
+      );
+    }
+    for (const value of [-1, 1.5, 600_001, "45000"]) {
+      assert.throws(
+        () =>
+          validateSessionSpec(
+            sessionSpec({ driver: { prePlanDelayMs: value } as never })
+          ),
+        (error: unknown) =>
+          error instanceof CompositionStoreError &&
+          error.message.includes("driver.prePlanDelayMs"),
+        `driver.prePlanDelayMs=${String(value)} must be rejected`
+      );
+    }
+  });
+
   it("validates brief, limits, grants and driver config", () => {
     const valid: SessionSpec[] = [
       sessionSpec({
@@ -735,6 +761,7 @@ describe("Session Spec store", () => {
           idleHeartbeatSeconds: 0,
           maxIdleHeartbeatSeconds: 60,
           shortActionWaitMs: 1_500,
+          prePlanDelayMs: 300_000,
           modeDefaults: { first_run: "deliberate" },
           reflexEnabled: true,
           reflexCooldownSeconds: 0,
