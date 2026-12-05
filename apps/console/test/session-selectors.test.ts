@@ -1183,7 +1183,8 @@ describe("stehSummary real-time estimation", () => {
 
   it("computes instantaneous and duty-cycle STEH across backfill, SSE calls, crossed/open intervals, and standby gating", () => {
     // Backfilled trace at t=0..110_000 (110s >= 105s window; 4 actions -> 130.9 actions/h Cruise)
-    // ETok per call: 0.1*20000 + 1.0*4000 + 1.5*200 = 6,300 ETok; 4 * 6,300 * (3600/110) = 824,727 -> 0.82 M/h
+    // The trace model resolves DeepSeek Flash weights: 0.02*20000 + 1.0*4000 + 4.0*200 = 5,200 ETok;
+    // 4 * 5,200 * (3600/110) = 680,727 -> 0.68 M/h
     const traceSummaries = [0, 35_000, 70_000, 110_000].map((atMs, idx) => ({
       callId: `mcall_${idx}`,
       at: new Date(atMs).toISOString(),
@@ -1204,9 +1205,9 @@ describe("stehSummary real-time estimation", () => {
     }));
 
     // Segment 2 split by crossed pausedInterval [125_000, 140_000] (even though 150_000 - 110_000 = 40s <= 120s!)
-    // Live calls at 500_000..610_000 (110s >= 105s window; 20 actions -> 654.5 actions/h Normal) + trailing 640_000 (<105s tail discarded!)
-    // Missing cacheMissTokens/outputTokens fallback exercised on first call:
-    // Call ETok: 0.1*25000 + 1.0*(28000-25000) + 1.5*200 = 5,800 ETok
+    // Live calls at 500_000..610_000 (110s >= 105s window; 20 actions -> 654.5 actions/h Burst under STEH-RT-v2) + trailing 640_000 (<105s tail discarded!)
+    // Missing cacheMissTokens fallback exercised on the first call; the resolved
+    // DeepSeek Flash weights give: 0.02*25000 + 1.0*(28000-25000) + 4.0*200 = 4,300 ETok
     const liveCalls: LiveModelCall[] = [
       500_000,
       535_000,
@@ -1265,13 +1266,13 @@ describe("stehSummary real-time estimation", () => {
     expect(result.standbyWindows).toBe(0);
     // Trailing call at 640_000 (20s into 2nd window < 105s) is discarded from standardized windows!
     expect(result.rows).toHaveLength(2);
-    expect(result.rows[0]?.value).toBe(0.82);
-    // Window 2 spans [500_000, 620_000) with endAt=640_000 -> full 120s span: 4 * 5,800 * 30 = 696,000 -> 0.70 M/h
-    expect(result.rows[1]?.value).toBe(0.7);
+    expect(result.rows[0]?.value).toBe(0.68);
+    // Window 2 spans [500_000, 620_000) with endAt=640_000 -> full 120s span: 4 * 4,300 * 30 = 516,000 -> 0.52 M/h
+    expect(result.rows[1]?.value).toBe(0.52);
     expect(result.rows[1]?.secondary).toBeDefined();
-    expect(result.averageMegaETokPerHour).toBeGreaterThan(0.7);
-    expect(result.averageMegaETokPerHour).toBeLessThan(0.83);
-    expect(result.eTokPerCallIqm).toBe(6050);
+    // Two active windows fall back to their global IQM: (680,727 + 516,000) / 2 = 598,364 -> 0.60 M/h
+    expect(result.averageMegaETokPerHour).toBe(0.6);
+    expect(result.eTokPerCallIqm).toBe(4750);
 
     // Pure standby window (< 90 actions/h, including 0-action SSE stream) is excluded from G_active and average STEH
     const pureStandby = stehSummary({
@@ -1313,7 +1314,7 @@ describe("stehSummary real-time estimation", () => {
   }) => {
     const windows = [
       { count: cruise, actions: 4, inputTokens: 20_000 },
-      { count: normal, actions: 20, inputTokens: 40_000 },
+      { count: normal, actions: 12, inputTokens: 40_000 },
       { count: burst, actions: 30, inputTokens: 200_000 },
       { count: standby, actions: 1, inputTokens: 10_000 },
     ].flatMap((regime) => Array.from({ length: regime.count }, () => regime));
@@ -1336,8 +1337,8 @@ describe("stehSummary real-time estimation", () => {
   it("reaches standard confidence across >=10 active windows covering cruise, normal, and burst with IQM outlier trimming", () => {
     // 12 contiguous 2-minute windows (0 .. 1,430,000 ms):
     // - Windows 0..3: Cruise (4 actions/2m = 120/h), with extreme outliers in w0 (low) and w3 (high) trimmed by IQM!
-    // - Windows 4..7: Normal (20 actions/2m = 600/h)
-    // - Windows 8..11: Burst (30 actions/2m = 900/h > 780/h)
+    // - Windows 4..7: Normal (12 actions/2m = 360/h, within the 270..450/h band)
+    // - Windows 8..11: Burst (30 actions/2m = 900/h > 450/h)
     // - Window 12 (after >120s gap at 1,600,000..1,715,000): Standby (1 action/2m = 31.3/h < 90/h), excluded from G_active
     const calls: LiveModelCall[] = [];
     const batches: LiveToolBatch[] = [];
@@ -1350,10 +1351,10 @@ describe("stehSummary real-time estimation", () => {
       { actions: 4, input: 4_000 },
       { actions: 4, input: 50_000 },
       // Normal (4 windows -> 6,000 * 4 * 30 = 0.72 M/h)
-      { actions: 20, input: 2_000 },
-      { actions: 20, input: 6_000 },
-      { actions: 20, input: 6_000 },
-      { actions: 20, input: 40_000 },
+      { actions: 12, input: 2_000 },
+      { actions: 12, input: 6_000 },
+      { actions: 12, input: 6_000 },
+      { actions: 12, input: 40_000 },
       // Burst (4 windows -> 8,000 * 4 * 30 = 0.96 M/h)
       { actions: 30, input: 3_000 },
       { actions: 30, input: 8_000 },
@@ -1549,10 +1550,11 @@ describe("stehSummary real-time estimation", () => {
   it("combines persisted Session-start sealed windows with open tail + live SSE calls and downsamples >120 chart rows cleanly", () => {
     // 150 historical 2-minute windows (5h continuous Session):
     // 50 Cruise @ 480_000 ETok/h, 50 Normal @ 720_000 ETok/h, 50 Burst @ 960_000 ETok/h
+    // (actions/h classified under STEH-RT-v2: 180 cruise, 360 normal, 900 burst)
     // Duty-cycle STEH = 0.25 * 0.48 + 0.55 * 0.72 + 0.20 * 0.96 = 0.708 -> 0.71 M ETok/h
     const sealedWindows = Array.from({ length: 150 }, (_, idx) => {
       const tier = idx % 3;
-      const actionsPerHour = tier === 0 ? 180 : tier === 1 ? 600 : 900;
+      const actionsPerHour = tier === 0 ? 180 : tier === 1 ? 360 : 900;
       const eTokPerHour = tier === 0 ? 480_000 : tier === 1 ? 720_000 : 960_000;
       return {
         endAt: (idx + 1) * 120_000 - 1,
@@ -1661,5 +1663,289 @@ describe("stehSummary real-time estimation", () => {
     expect(pausedTail.activeWindows).toBe(150);
     expect(pausedTail.averageMegaETokPerHour).toBe(0.71);
     expect(pausedTail.instantaneousMegaETokPerHour).toBeUndefined();
+  });
+
+  it.each([
+    { label: "cruise 120/h, normal 360/h, burst 600/h", cruise: 4, normal: 12, burst: 20 },
+    { label: "cruise at the 270/h cap", cruise: 9, normal: 12, burst: 20 },
+    { label: "normal from 300/h", cruise: 4, normal: 10, burst: 20 },
+    { label: "normal at the 450/h cap", cruise: 4, normal: 15, burst: 20 },
+    { label: "burst from 480/h", cruise: 4, normal: 12, burst: 16 },
+  ])(
+    "classifies STEH-RT-v2 regimes with $label",
+    ({ cruise, normal, burst }) => {
+      const regimes = [
+        { count: 4, actions: cruise, inputTokens: 4_000 },
+        { count: 4, actions: normal, inputTokens: 7_000 },
+        { count: 4, actions: burst, inputTokens: 10_000 },
+      ];
+      const calls: LiveModelCall[] = [];
+      const batches: LiveToolBatch[] = [];
+      let id = 1;
+      let windowIndex = 0;
+      regimes.forEach((regime) => {
+        for (let index = 0; index < regime.count; index += 1) {
+          const base = windowIndex * 120_000;
+          for (const offset of [0, 35_000, 75_000, 115_000]) {
+            calls.push({
+              id: id++,
+              at: base + offset,
+              inputTokens: regime.inputTokens,
+              paired: true,
+            });
+          }
+          batches.push({
+            id: windowIndex + 1,
+            at: base + 10_000,
+            phase: "after",
+            toolNames: Array.from(
+              { length: regime.actions },
+              () => "skill__execute"
+            ),
+            paired: true,
+          });
+          windowIndex += 1;
+        }
+      });
+      calls.push({ id: id, at: windowIndex * 120_000, inputTokens: 1, paired: true });
+
+      const summary = stehSummary({ modelCalls: calls, toolBatches: batches });
+      expect(summary.activeWindows).toBe(12);
+      // 0.25 * 0.48 + 0.55 * 0.84 + 0.20 * 1.20 = 0.822 -> 0.82 M ETok/h
+      expect(summary.averageMegaETokPerHour).toBe(0.82);
+      expect(summary.confidence).toBe("standard");
+    }
+  );
+
+  it("derives STEA, call/run cadence, and passes through weights, breakdown, and epoch balance", () => {
+    const sealedWindows = Array.from({ length: 6 }, (_, index) => ({
+      endAt: (index + 1) * 120_000 - 1,
+      actionsPerHour: 200,
+      eTokPerHour: 600_000,
+      eTokPerCall: 6_000,
+      callsPerHour: [100, 110, 120, 130, 140, 150][index]!,
+      runsPerHour: [10, 11, 12, 13, 14, 15][index]!,
+      eTokPerAction: [2_000, 3_000, 4_000, 5_000, 6_000, 7_000][index]!,
+    }));
+    const weights = { hit: 0.02, miss: 1, out: 4, model: "deepseek-flash" };
+    const breakdown = {
+      hitBase: 1,
+      hitGrowth: 2,
+      missBreak: 3,
+      missDelta: 4,
+      missTail: 5,
+      out: 6,
+    };
+    const epochBalance = {
+      epochs: 3,
+      observedLength: 12,
+      optimalLength: 10,
+      balanceIndex: 1.1,
+      excessETokPerCall: 42,
+      breakEvenVsShort5: 16,
+      balanceZone: "balanced" as const,
+    };
+    const summary = stehSummary({
+      persistedSteh: {
+        firstAtMs: 0,
+        latestSegmentStartAt: 0,
+        tailWindowStartAt: 6 * 120_000,
+        sealedWindows,
+        tailCalls: [],
+        tailActions: [],
+        weights,
+        breakdown,
+        epochBalance,
+      },
+      modelCalls: [],
+    });
+
+    // IQM of eTokPerAction trims the extremes: (3,000 + 4,000 + 5,000 + 6,000) / 4 = 4,500 -> 4.5 k/act
+    expect(summary.steaKiloETokPerAction).toBe(4.5);
+    // IQM of calls/h: (110 + 120 + 130 + 140) / 4 = 125
+    expect(summary.callsPerHourIqm).toBe(125);
+    // IQM of runs/h: (11 + 12 + 13 + 14) / 4 = 12.5 -> 13
+    expect(summary.runsPerHourIqm).toBe(13);
+    expect(summary.avgRunLength).toBe(9.6);
+    expect(summary.weights).toEqual(weights);
+    expect(summary.breakdown).toEqual(breakdown);
+    expect(summary.epochBalance).toEqual(epochBalance);
+  });
+
+  it.each([
+    {
+      model: "deepseek-flash",
+      weights: { hit: 0.02, miss: 1, out: 4 },
+      value: 0.65,
+    },
+    {
+      model: "deepseek-v4.1-flash",
+      weights: { hit: 0.02, miss: 1, out: 4 },
+      value: 0.65,
+    },
+    {
+      model: "custom-model",
+      weights: { hit: 0.1, miss: 1, out: 1.5 },
+      value: 0.79,
+    },
+  ])(
+    "resolves $model pricing weights for live ETok",
+    ({ model, weights, value }) => {
+      const calls: LiveModelCall[] = [0, 35_000, 75_000, 115_000].map(
+        (at, index) => ({
+          id: index + 1,
+          at,
+          model,
+          inputTokens: 24_000,
+          outputTokens: 200,
+          cacheReadTokens: 20_000,
+          cacheMissTokens: 4_000,
+          paired: true,
+        })
+      );
+      const summary = stehSummary({ modelCalls: calls });
+      expect(summary.weights).toEqual(weights);
+      expect(summary.rows[0]?.value).toBeCloseTo(value, 2);
+    }
+  );
+
+  it("resolves flash weights from trace summaries when live calls carry no model", () => {
+    const traceSummaries = [0, 35_000, 75_000, 115_000].map((atMs, index) => ({
+      callId: `mcall_${index}`,
+      at: new Date(atMs).toISOString(),
+      atMs,
+      model: "deepseek-flash",
+      messageCount: 1,
+      toolCount: 0,
+      maxOutputTokens: 100,
+      durationMs: 10,
+      status: "success" as const,
+      usage: {
+        inputTokens: 24_000,
+        outputTokens: 200,
+        totalTokens: 24_200,
+        cacheReadTokens: 20_000,
+        cacheMissTokens: 4_000,
+      },
+    }));
+
+    const summary = stehSummary({ modelCalls: [], traceSummaries });
+    expect(summary.weights).toEqual({ hit: 0.02, miss: 1, out: 4 });
+    expect(summary.rows[0]?.value).toBeCloseTo(0.65, 2);
+  });
+
+  it("prefers persisted pricing weights over the model-derived fallback", () => {
+    const calls: LiveModelCall[] = [1_000, 36_000, 76_000, 116_000].map(
+      (at, index) => ({
+        id: index + 1,
+        at,
+        model: "deepseek-flash",
+        inputTokens: 24_000,
+        outputTokens: 200,
+        cacheReadTokens: 20_000,
+        cacheMissTokens: 4_000,
+        paired: true,
+      })
+    );
+    const summary = stehSummary({
+      modelCalls: calls,
+      persistedSteh: {
+        firstAtMs: 0,
+        latestSegmentStartAt: 0,
+        tailWindowStartAt: 0,
+        sealedWindows: [],
+        tailCalls: [],
+        tailActions: [],
+        weights: { hit: 0, miss: 1, out: 0 },
+      },
+    });
+
+    expect(summary.weights).toEqual({ hit: 0, miss: 1, out: 0 });
+    // Misses only: 4 * 4,000 * (3,600,000 / 115,000) = 500,869 -> 0.50 M ETok/h
+    expect(summary.rows[0]?.value).toBeCloseTo(0.5, 2);
+  });
+
+  it("computes callsPerHour, runsPerHour, avgRunLength, and STEA from pure-live and persisted-tail window builders", () => {
+    // 1. Pure-live path: 1 full 2-minute window [0, 120_000) with 6 calls across 2 runs and 3 actions
+    // (a 7th boundary call at 120_000 anchors segment endAt = 120_000 so spanMs = 120_000 exact).
+    // Default weights (0.1/1/1.5): each call = 0.1*20,000 + 1*4,000 + 1.5*0 = 6,000 ETok -> 36,000 total.
+    // callsPerHour = 6 * 30 = 180, runsPerHour = 2 * 30 = 60, avgRunLength = 3.0, STEA = (36,000 / 3) / 1000 = 12.00 k/act.
+    const liveCalls = [
+      { at: 0, runId: "run_a" },
+      { at: 20_000, runId: "run_a" },
+      { at: 40_000, runId: "run_a" },
+      { at: 60_000, runId: "run_b" },
+      { at: 80_000, runId: "run_b" },
+      { at: 100_000, runId: "run_b" },
+      { at: 120_000, runId: "run_c" },
+    ].map((item, idx) => ({
+      id: idx + 1,
+      at: item.at,
+      runId: item.runId,
+      inputTokens: 24_000,
+      outputTokens: 0,
+      cacheReadTokens: 20_000,
+      cacheMissTokens: 4_000,
+      paired: true,
+    }));
+    const liveBatches = [10_000, 50_000, 90_000].map((at, idx) => ({
+      id: idx + 1,
+      at,
+      phase: "after" as const,
+      toolNames: ["skill__execute"],
+      paired: true,
+      serverTimestamp: true,
+    }));
+    const pureLive = stehSummary({
+      modelCalls: liveCalls,
+      toolBatches: liveBatches,
+    });
+    expect(pureLive.callsPerHourIqm).toBe(180);
+    expect(pureLive.runsPerHourIqm).toBe(60);
+    expect(pureLive.avgRunLength).toBe(3);
+    expect(pureLive.steaKiloETokPerAction).toBe(12);
+
+    // 2. Persisted-tail continuation path: sealedWindow ends before tailWindowStartAt=120_000.
+    // Tail window [120_000, 240_000) starts with a call continuing run_prev (no pre-window carry-over),
+    // followed by 3 calls of run_next (1 new run start -> 30 runs/h), 4 calls total (120 calls/h), 4 actions (6.00 k/act);
+    // boundary call at 240_000 anchors endAt = 240_000 so spanMs = 120_000 exact.
+    const tailCont = stehSummary({
+      modelCalls: [],
+      persistedSteh: {
+        firstAtMs: 0,
+        latestSegmentStartAt: 0,
+        tailWindowStartAt: 120_000,
+        sealedWindows: [
+          {
+            endAt: 119_999,
+            actionsPerHour: 180,
+            eTokPerHour: 1_080_000,
+            eTokPerCall: 6_000,
+            callsPerHour: 180,
+            runsPerHour: 60,
+            eTokPerAction: 6_000,
+          },
+        ],
+        tailCalls: [
+          { at: 130_000, eTok: 6_000, runId: "run_prev", operationId: "op_1" },
+          { at: 160_000, eTok: 6_000, runId: "run_next", operationId: "op_2" },
+          { at: 190_000, eTok: 6_000, runId: "run_next", operationId: "op_3" },
+          { at: 220_000, eTok: 6_000, runId: "run_next", operationId: "op_4" },
+          { at: 240_000, eTok: 6_000, runId: "run_next", operationId: "op_5" },
+        ],
+        tailActions: [
+          { at: 135_000, count: 1, operationId: "act_1" },
+          { at: 165_000, count: 1, operationId: "act_2" },
+          { at: 195_000, count: 1, operationId: "act_3" },
+          { at: 225_000, count: 1, operationId: "act_4" },
+        ],
+      },
+    });
+    // Two windows: sealed (180 calls/h, 60 runs/h, 6k/act) + tail (120 calls/h, 30 runs/h, 6k/act)
+    // IQM of 2 values = mean: callsPerHour=150, runsPerHour=45, avgRunLength=150/45=3.3, STEA=6.00
+    expect(tailCont.callsPerHourIqm).toBe(150);
+    expect(tailCont.runsPerHourIqm).toBe(45);
+    expect(tailCont.avgRunLength).toBe(3.3);
+    expect(tailCont.steaKiloETokPerAction).toBe(6);
   });
 });

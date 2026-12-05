@@ -58,6 +58,9 @@ import type {
   SkillRefView,
   SkillSummaryView,
   StandingOrderView,
+  StehETokBreakdownView,
+  StehEpochBalanceView,
+  StehPricingWeightsView,
   StreamTicketResponse,
   TimeIntervalView,
   TranscriptEntryView,
@@ -1375,6 +1378,78 @@ function parseDriverStatus(value: unknown, path: string): DriverStatusView {
   };
 }
 
+function parseStehPricingWeights(
+  value: unknown,
+  path: string
+): StehPricingWeightsView {
+  const entry = object(value, path);
+  const hit = number(entry["hit"], `${path}.hit`);
+  const miss = number(entry["miss"], `${path}.miss`);
+  const out = number(entry["out"], `${path}.out`);
+  if (hit < 0) fail(`${path}.hit`, "a non-negative finite number");
+  if (miss <= 0) fail(`${path}.miss`, "a positive finite number");
+  if (out < 0) fail(`${path}.out`, "a non-negative finite number");
+  return {
+    hit,
+    miss,
+    out,
+    ...(entry["model"] === undefined
+      ? {}
+      : { model: text(entry["model"], `${path}.model`) }),
+  };
+}
+
+function parseStehBreakdown(
+  value: unknown,
+  path: string
+): StehETokBreakdownView {
+  const entry = object(value, path);
+  return {
+    hitBase: number(entry["hitBase"], `${path}.hitBase`),
+    hitGrowth: number(entry["hitGrowth"], `${path}.hitGrowth`),
+    missBreak: number(entry["missBreak"], `${path}.missBreak`),
+    missDelta: number(entry["missDelta"], `${path}.missDelta`),
+    missTail: number(entry["missTail"], `${path}.missTail`),
+    out: number(entry["out"], `${path}.out`),
+  };
+}
+
+const STEH_BALANCE_ZONES = [
+  "under_cached",
+  "balanced",
+  "over_retained",
+] as const;
+
+function parseStehEpochBalance(
+  value: unknown,
+  path: string
+): StehEpochBalanceView {
+  const entry = object(value, path);
+  return {
+    epochs: number(entry["epochs"], `${path}.epochs`),
+    observedLength: number(entry["observedLength"], `${path}.observedLength`),
+    optimalLength: number(entry["optimalLength"], `${path}.optimalLength`),
+    balanceIndex: number(entry["balanceIndex"], `${path}.balanceIndex`),
+    excessETokPerCall: number(
+      entry["excessETokPerCall"],
+      `${path}.excessETokPerCall`
+    ),
+    ...(entry["breakEvenVsShort5"] === undefined
+      ? {}
+      : {
+          breakEvenVsShort5: number(
+            entry["breakEvenVsShort5"],
+            `${path}.breakEvenVsShort5`
+          ),
+        }),
+    balanceZone: oneOf(
+      entry["balanceZone"],
+      `${path}.balanceZone`,
+      STEH_BALANCE_ZONES
+    ),
+  };
+}
+
 export function parseSessionDetail(value: unknown): SessionDetailView {
   const entry = object(value, "session");
   const counters = object(entry["counters"], "session.counters");
@@ -1556,6 +1631,38 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
                     w["eTokPerCall"],
                     `session.steh.sealedWindows[${index}].eTokPerCall`
                   ),
+                  ...(w["callsPerHour"] === undefined
+                    ? {}
+                    : {
+                        callsPerHour: number(
+                          w["callsPerHour"],
+                          `session.steh.sealedWindows[${index}].callsPerHour`
+                        ),
+                      }),
+                  ...(w["runsPerHour"] === undefined
+                    ? {}
+                    : {
+                        runsPerHour: number(
+                          w["runsPerHour"],
+                          `session.steh.sealedWindows[${index}].runsPerHour`
+                        ),
+                      }),
+                  ...(w["eTokPerAction"] === undefined
+                    ? {}
+                    : {
+                        eTokPerAction: number(
+                          w["eTokPerAction"],
+                          `session.steh.sealedWindows[${index}].eTokPerAction`
+                        ),
+                      }),
+                  ...(w["breakdown"] === undefined
+                    ? {}
+                    : {
+                        breakdown: parseStehBreakdown(
+                          w["breakdown"],
+                          `session.steh.sealedWindows[${index}].breakdown`
+                        ),
+                      }),
                 };
               }),
               tailCalls: array(steh["tailCalls"], "session.steh.tailCalls").map(
@@ -1570,6 +1677,46 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
                           operationId: text(
                             c["operationId"],
                             `session.steh.tailCalls[${index}].operationId`
+                          ),
+                        }),
+                    ...(c["runId"] === undefined
+                      ? {}
+                      : {
+                          runId: text(
+                            c["runId"],
+                            `session.steh.tailCalls[${index}].runId`
+                          ),
+                        }),
+                    ...(c["inputTokens"] === undefined
+                      ? {}
+                      : {
+                          inputTokens: number(
+                            c["inputTokens"],
+                            `session.steh.tailCalls[${index}].inputTokens`
+                          ),
+                        }),
+                    ...(c["cacheReadTokens"] === undefined
+                      ? {}
+                      : {
+                          cacheReadTokens: number(
+                            c["cacheReadTokens"],
+                            `session.steh.tailCalls[${index}].cacheReadTokens`
+                          ),
+                        }),
+                    ...(c["cacheMissTokens"] === undefined
+                      ? {}
+                      : {
+                          cacheMissTokens: number(
+                            c["cacheMissTokens"],
+                            `session.steh.tailCalls[${index}].cacheMissTokens`
+                          ),
+                        }),
+                    ...(c["outputTokens"] === undefined
+                      ? {}
+                      : {
+                          outputTokens: number(
+                            c["outputTokens"],
+                            `session.steh.tailCalls[${index}].outputTokens`
                           ),
                         }),
                   };
@@ -1593,6 +1740,30 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
                       }),
                 };
               }),
+              ...(steh["weights"] === undefined
+                ? {}
+                : {
+                    weights: parseStehPricingWeights(
+                      steh["weights"],
+                      "session.steh.weights"
+                    ),
+                  }),
+              ...(steh["breakdown"] === undefined
+                ? {}
+                : {
+                    breakdown: parseStehBreakdown(
+                      steh["breakdown"],
+                      "session.steh.breakdown"
+                    ),
+                  }),
+              ...(steh["epochBalance"] === undefined
+                ? {}
+                : {
+                    epochBalance: parseStehEpochBalance(
+                      steh["epochBalance"],
+                      "session.steh.epochBalance"
+                    ),
+                  }),
             };
           })(),
         }),
