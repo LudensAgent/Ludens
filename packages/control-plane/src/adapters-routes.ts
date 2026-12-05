@@ -29,6 +29,7 @@ type LifecycleAction =
   | "enable"
   | "disable"
   | "uninstall"
+  | "upgrade"
   | "retry";
 
 function operator(context: { readonly actor: string }): OperatorRef {
@@ -119,6 +120,7 @@ export function createAdapterRoutes(
     actionRoute("enable"),
     actionRoute("disable"),
     actionRoute("uninstall"),
+    actionRoute("upgrade"),
     actionRoute("retry"),
   ];
 }
