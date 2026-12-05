@@ -368,4 +368,156 @@ describe("response validation", () => {
       })
     ).toThrow(ResponseValidationError);
   });
+
+  const stehV2Base = {
+    firstAtMs: 0,
+    latestSegmentStartAt: 0,
+    tailWindowStartAt: 240_000,
+    sealedWindows: [
+      {
+        endAt: 120_999,
+        actionsPerHour: 180,
+        eTokPerHour: 5_400_000,
+        eTokPerCall: 6_800,
+        callsPerHour: 120,
+        runsPerHour: 30,
+        eTokPerAction: 12_500,
+        breakdown: {
+          hitBase: 1_000,
+          hitGrowth: 200,
+          missBreak: 300,
+          missDelta: 400,
+          missTail: 50,
+          out: 60,
+        },
+      },
+    ],
+    tailCalls: [
+      {
+        at: 245_000,
+        eTok: 6_400,
+        operationId: "mcall_9",
+        runId: "run-9",
+        inputTokens: 6_000,
+        cacheReadTokens: 4_800,
+        cacheMissTokens: 1_200,
+        outputTokens: 200,
+      },
+    ],
+    tailActions: [],
+    weights: { hit: 0.02, miss: 1, out: 4, model: "deepseek-flash" },
+    breakdown: {
+      hitBase: 1_000,
+      hitGrowth: 200,
+      missBreak: 300,
+      missDelta: 400,
+      missTail: 50,
+      out: 60,
+    },
+    epochBalance: {
+      epochs: 3,
+      observedLength: 12.5,
+      optimalLength: 9,
+      balanceIndex: 1.1,
+      excessETokPerCall: 42.5,
+      breakEvenVsShort5: 16.2,
+      balanceZone: "balanced",
+    },
+  };
+
+  it.each([
+    {
+      name: "accepts all v2.0 optional steh fields",
+      steh: stehV2Base,
+      accepted: true,
+    },
+    {
+      name: "accepts a legacy steh payload without v2.0 fields",
+      steh: {
+        sealedWindows: [
+          {
+            endAt: 120_999,
+            actionsPerHour: 180,
+            eTokPerHour: 5_400_000,
+            eTokPerCall: 6_800,
+          },
+        ],
+        tailCalls: [{ at: 245_000, eTok: 6_400 }],
+        tailActions: [],
+      },
+      accepted: true,
+    },
+    {
+      name: "rejects a non-numeric weight",
+      steh: { ...stehV2Base, weights: { hit: "0.02", miss: 1, out: 4 } },
+      accepted: false,
+    },
+    {
+      name: "rejects negative hit weight",
+      steh: { ...stehV2Base, weights: { hit: -0.01, miss: 1, out: 4 } },
+      accepted: false,
+    },
+    {
+      name: "rejects zero or negative miss weight",
+      steh: { ...stehV2Base, weights: { hit: 0.02, miss: 0, out: 4 } },
+      accepted: false,
+    },
+    {
+      name: "rejects negative out weight",
+      steh: { ...stehV2Base, weights: { hit: 0.02, miss: 1, out: -1 } },
+      accepted: false,
+    },
+    {
+      name: "rejects a non-finite breakdown term",
+      steh: {
+        ...stehV2Base,
+        breakdown: { ...stehV2Base.breakdown, missTail: Number.NaN },
+      },
+      accepted: false,
+    },
+    {
+      name: "rejects an unknown balance zone",
+      steh: {
+        ...stehV2Base,
+        epochBalance: { ...stehV2Base.epochBalance, balanceZone: "drifting" },
+      },
+      accepted: false,
+    },
+    {
+      name: "rejects a non-numeric callsPerHour",
+      steh: {
+        ...stehV2Base,
+        sealedWindows: [
+          { ...stehV2Base.sealedWindows[0], callsPerHour: "fast" },
+        ],
+      },
+      accepted: false,
+    },
+    {
+      name: "rejects a non-string tail-call runId",
+      steh: {
+        ...stehV2Base,
+        tailCalls: [{ ...stehV2Base.tailCalls[0], runId: 9 }],
+      },
+      accepted: false,
+    },
+    {
+      name: "rejects a non-numeric tail-call token count",
+      steh: {
+        ...stehV2Base,
+        tailCalls: [{ ...stehV2Base.tailCalls[0], inputTokens: "many" }],
+      },
+      accepted: false,
+    },
+  ])("$name", ({ steh, accepted }) => {
+    if (accepted) {
+      expect(
+        parseSessionDetail({ ...sessionDetailSample, steh }).steh
+      ).toEqual(steh);
+    } else {
+      expect(() =>
+        parseSessionDetail({ ...sessionDetailSample, steh })
+      ).toThrow(ResponseValidationError);
+    }
+  });
 });

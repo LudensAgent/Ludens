@@ -10,6 +10,7 @@ import { useConsole } from "@ludens/console/console-context";
 import { formatJsonSafe, formatTime, shortTime } from "@ludens/console/format";
 import { IconArrowUpRight, IconRefresh, IconSparkles } from "@ludens/console/icons";
 import {
+  STEH_BALANCE_ZONE_LABELS,
   formatDuration,
   statusTone,
   stehSummary,
@@ -473,6 +474,22 @@ export function SessionLlmPanel({
               {steh.averageMegaETokPerHour === undefined
                 ? "—"
                 : `${steh.averageMegaETokPerHour.toFixed(2)} M/h`}
+            </strong>
+          </div>
+          <div className={styles.kpiItem}>
+            <span className="muted">STEA (单动作)</span>
+            <strong className="mono">
+              {steh.steaKiloETokPerAction === undefined
+                ? "—"
+                : `${steh.steaKiloETokPerAction.toFixed(2)} k/act`}
+            </strong>
+          </div>
+          <div className={styles.kpiItem}>
+            <span className="muted">缓存平衡 CBI</span>
+            <strong className="mono">
+              {steh.epochBalance === undefined
+                ? "—"
+                : `${steh.epochBalance.balanceIndex.toFixed(2)} (${STEH_BALANCE_ZONE_LABELS[steh.epochBalance.balanceZone]})`}
             </strong>
           </div>
           <div className={styles.kpiSpark}>

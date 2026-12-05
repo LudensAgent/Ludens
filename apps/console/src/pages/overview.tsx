@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import type {
   PackageLifecycleEventView,
   SessionStateView,
+  StehEpochBalanceZone,
 } from "@ludens/control-plane/api-types";
 import { describeApiError } from "@ludens/console/api/errors";
 import { useResource } from "@ludens/console/api/use-resource";
@@ -21,6 +22,7 @@ import {
 } from "@ludens/console/icons";
 import {
   MODE_LABELS,
+  STEH_BALANCE_ZONE_LABELS,
   liveActivity,
   mergeRuns,
   runDurations,
@@ -67,6 +69,10 @@ const SOURCE_TONES: Readonly<Record<string, "info" | "positive" | "warning" | "n
   skill: "info",
   driver: "neutral",
 };
+
+function stehBalanceTone(zone: StehEpochBalanceZone): "positive" | "warning" {
+  return zone === "balanced" ? "positive" : "warning";
+}
 
 function sessionUrl(key: string): string {
   return `#/sessions/${encodeURIComponent(key)}`;
@@ -446,6 +452,45 @@ export function OverviewPage() {
             <span className="muted">输入 token · 缓存命中率</span>
           </div>
         </div>
+        {usageMode === "steh" &&
+          (steh.steaKiloETokPerAction !== undefined ||
+            steh.callsPerHourIqm !== undefined ||
+            steh.avgRunLength !== undefined ||
+            steh.epochBalance !== undefined) && (
+            <div
+              className={styles.metricInline}
+              style={{ flexWrap: "wrap", gap: 10, marginBottom: 4 }}
+            >
+              {steh.steaKiloETokPerAction !== undefined && (
+                <span className="mono muted" style={{ fontSize: 12 }}>
+                  STEA {steh.steaKiloETokPerAction.toFixed(2)} k/act
+                </span>
+              )}
+              {steh.callsPerHourIqm !== undefined && (
+                <span className="mono muted" style={{ fontSize: 12 }}>
+                  Calls/h {steh.callsPerHourIqm}
+                </span>
+              )}
+              {steh.avgRunLength !== undefined && (
+                <span className="mono muted" style={{ fontSize: 12 }}>
+                  AvgRL {steh.avgRunLength.toFixed(1)}
+                </span>
+              )}
+              {steh.epochBalance !== undefined && (
+                <Badge tone={stehBalanceTone(steh.epochBalance.balanceZone)}>
+                  CBI {steh.epochBalance.balanceIndex.toFixed(2)} ·{" "}
+                  {STEH_BALANCE_ZONE_LABELS[steh.epochBalance.balanceZone]} ·
+                  K/K*{" "}
+                  {steh.epochBalance.optimalLength > 0
+                    ? (
+                        steh.epochBalance.observedLength /
+                        steh.epochBalance.optimalLength
+                      ).toFixed(2)
+                    : "—"}
+                </Badge>
+              )}
+            </div>
+          )}
         {tokens.hitRate !== undefined && (
           <div className={styles.hitBar} aria-hidden="true">
             <span style={{ width: `${Math.min(100, Math.max(0, tokens.hitRate * 100))}%` }} />

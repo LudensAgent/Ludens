@@ -1651,7 +1651,7 @@ describe("overview", () => {
         const tier = idx % 3;
         return {
           endAt: (idx + 1) * 120_000 - 1,
-          actionsPerHour: tier === 0 ? 180 : tier === 1 ? 600 : 900,
+          actionsPerHour: tier === 0 ? 180 : tier === 1 ? 360 : 900,
           eTokPerHour: tier === 0 ? 480_000 : tier === 1 ? 720_000 : 960_000,
           eTokPerCall: 6_000,
         };
@@ -1681,5 +1681,112 @@ describe("overview", () => {
 
     await render(<OverviewPage />, services);
     expect(container.textContent).toContain("平均 0.71 M/h");
+  });
+
+  it("renders STEA and CBI diagnostics from v2.0 telemetry in the LLM panel and Overview", async () => {
+    const persistedSteh = {
+      firstAtMs: 0,
+      latestSegmentStartAt: 0,
+      tailWindowStartAt: 1_080_000,
+      sealedWindows: Array.from({ length: 9 }, (_, idx) => {
+        const tier = idx % 3;
+        return {
+          endAt: (idx + 1) * 120_000 - 1,
+          actionsPerHour: tier === 0 ? 180 : tier === 1 ? 360 : 900,
+          eTokPerHour: tier === 0 ? 480_000 : tier === 1 ? 720_000 : 960_000,
+          eTokPerCall: 6_000,
+          callsPerHour: [100, 110, 120, 130, 140, 150, 160, 170, 180][idx]!,
+          runsPerHour: [10, 10, 10, 15, 15, 15, 20, 20, 20][idx]!,
+          eTokPerAction: tier === 0 ? 4_000 : tier === 1 ? 6_000 : 8_000,
+        };
+      }),
+      tailCalls: [],
+      tailActions: [],
+      weights: { hit: 0.02, miss: 1, out: 4, model: "deepseek-flash" },
+      breakdown: {
+        hitBase: 1,
+        hitGrowth: 2,
+        missBreak: 3,
+        missDelta: 4,
+        missTail: 5,
+        out: 6,
+      },
+      epochBalance: {
+        epochs: 4,
+        observedLength: 12,
+        optimalLength: 10,
+        balanceIndex: 1.25,
+        excessETokPerCall: 3.5,
+        breakEvenVsShort5: 20,
+        balanceZone: "balanced",
+      },
+    };
+    const detailWithSteh = { ...sessionDetailSample, steh: persistedSteh };
+    const { services } = createServices({
+      respond: (path) => {
+        if (path.endsWith("/sessions")) return { items: [sessionStateSample] };
+        if (path.endsWith("/sessions/alpha")) return detailWithSteh;
+        if (path.endsWith("/sessions/alpha/runs")) return { items: [] };
+        if (path.endsWith("/adapters")) return { items: [catalogEntry] };
+        return { items: [] };
+      },
+    });
+
+    await render(<SessionPage sessionKey="alpha" tab="llm" />, services);
+    expect(container.textContent).toContain("STEA (单动作)");
+    expect(container.textContent).toContain("5.90 k/act");
+    expect(container.textContent).toContain("缓存平衡 CBI");
+    expect(container.textContent).toContain("1.25 (平衡)");
+
+    await render(<OverviewPage />, services);
+    expect(container.textContent).toContain("STEA 5.90 k/act");
+    expect(container.textContent).toContain("Calls/h 140");
+    expect(container.textContent).toContain("AvgRL 9.3");
+    expect(container.textContent).toContain("CBI 1.25");
+    expect(container.textContent).toContain("平衡");
+    expect(container.textContent).toContain("K/K* 1.20");
+  });
+
+  it("degrades STEA and CBI diagnostics to dashes when v2.0 telemetry is absent", async () => {
+    const persistedSteh = {
+      firstAtMs: 0,
+      latestSegmentStartAt: 0,
+      tailWindowStartAt: 240_000,
+      sealedWindows: [
+        {
+          endAt: 120_999,
+          actionsPerHour: 180,
+          eTokPerHour: 480_000,
+          eTokPerCall: 6_000,
+        },
+      ],
+      tailCalls: [],
+      tailActions: [],
+    };
+    const detailWithSteh = { ...sessionDetailSample, steh: persistedSteh };
+    const { services } = createServices({
+      respond: (path) => {
+        if (path.endsWith("/sessions")) return { items: [sessionStateSample] };
+        if (path.endsWith("/sessions/alpha")) return detailWithSteh;
+        if (path.endsWith("/sessions/alpha/runs")) return { items: [] };
+        if (path.endsWith("/adapters")) return { items: [catalogEntry] };
+        return { items: [] };
+      },
+    });
+
+    const kpiValue = (label: string): string | undefined => {
+      const labelElement = Array.from(container.querySelectorAll("span")).find(
+        (element) => element.textContent === label
+      );
+      return labelElement?.parentElement?.querySelector("strong")?.textContent ??
+        undefined;
+    };
+
+    await render(<SessionPage sessionKey="alpha" tab="llm" />, services);
+    expect(kpiValue("STEA (单动作)")).toBe("—");
+    expect(kpiValue("缓存平衡 CBI")).toBe("—");
+
+    await render(<OverviewPage />, services);
+    expect(container.textContent).not.toContain("CBI");
   });
 });
