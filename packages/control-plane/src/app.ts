@@ -75,6 +75,7 @@ import { createProfileRoutes } from "@ludens/control-plane/profile-routes";
 import { createProviderRoutes } from "@ludens/control-plane/provider-routes";
 import {
   createProviderStore,
+  isOfficialOpenAiBaseUrl,
   ProviderStoreError,
   type ProviderStore,
 } from "@ludens/control-plane/providers";
@@ -294,9 +295,14 @@ export async function createControlPlaneApp(
           "deepseek providers require an apiKey"
         );
       }
+      const effectiveBaseUrl =
+        profile.models.provider.baseUrl ?? configured.baseUrl;
+      const officialOpenAi =
+        configured.kind !== "deepseek" &&
+        isOfficialOpenAiBaseUrl(effectiveBaseUrl);
       const provider = createOpenAiCompatibleProvider({
         id: providerId,
-        baseUrl: profile.models.provider.baseUrl ?? configured.baseUrl,
+        baseUrl: effectiveBaseUrl,
         ...(key === undefined ? {} : { apiKey: key }),
         ...(configured.extraHeaders === undefined
           ? {}
@@ -304,6 +310,13 @@ export async function createControlPlaneApp(
         reasoningDialect:
           configured.kind === "deepseek" ? "deepseek" : "openai",
         defaultReasoning: { enabled: false },
+        ...(officialOpenAi
+          ? {
+              apiMode: "responses" as const,
+              promptCache: { key: true },
+              serviceTier: "default" as const,
+            }
+          : {}),
         ...(options.providerFetch === undefined
           ? {}
           : { fetch: options.providerFetch }),
@@ -314,6 +327,9 @@ export async function createControlPlaneApp(
       // operators can still override this via the Provider configuration.
       return {
         id: provider.id,
+        ...(provider.capabilities === undefined
+          ? {}
+          : { capabilities: provider.capabilities }),
         async generate(request, signal) {
           const reasoning =
             request.reasoning?.enabled === true &&

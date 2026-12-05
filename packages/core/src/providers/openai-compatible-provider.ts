@@ -18,11 +18,27 @@ import {
   fromOpenAiChatResponse,
   toOpenAiChatRequest,
 } from "@ludens/core/providers/openai-chat-mapper.ts";
+import {
+  fromOpenAiResponsesResponse,
+  toOpenAiResponsesRequest,
+  type OpenAiServiceTier,
+} from "@ludens/core/providers/openai-responses-mapper.ts";
 import type {
+  MaxTokensField,
   OpenAiCacheFields,
   ReasoningDialect,
 } from "@ludens/core/providers/openai-chat-types.ts";
 import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
+
+export type OpenAiApiMode = "chat_completions" | "responses";
+export type { OpenAiServiceTier };
+
+const VALID_SERVICE_TIERS: ReadonlySet<string> = new Set([
+  "auto",
+  "default",
+  "flex",
+  "priority",
+]);
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const MAX_ERROR_MESSAGE_LENGTH = 512;
@@ -72,6 +88,27 @@ export interface OpenAiCompatibleProviderOptions {
    * OpenAI-compatible endpoint accepts these fields.
    */
   promptCache?: OpenAiPromptCacheOptions;
+
+  /**
+   * Wire field name for the output token cap.
+   * Defaults to "max_tokens"; OpenAI's official GPT-5+/o-series models require
+   * "max_completion_tokens".
+   */
+  maxTokensField?: MaxTokensField;
+
+  /**
+   * OpenAI wire endpoint to target. Defaults to "chat_completions".
+   * "responses" targets `/responses`, required by official OpenAI GPT-5.5+
+   * models when combining function tools with reasoning_effort.
+   */
+  apiMode?: OpenAiApiMode;
+
+  /**
+   * Optional OpenAI Responses API `service_tier` (e.g. "flex" for 50% off).
+   * When set to "flex", HTTP 429/503 capacity errors or HTTP 400 unsupported
+   * `service_tier` errors automatically retry once on the default tier.
+   */
+  serviceTier?: OpenAiServiceTier;
 }
 
 interface StatusMapping {
@@ -137,6 +174,49 @@ function validateOptions(
       "reasoningDialect must be openai or deepseek",
       options.id
     );
+  }
+  if (
+    options.maxTokensField !== undefined &&
+    options.maxTokensField !== "max_tokens" &&
+    options.maxTokensField !== "max_completion_tokens"
+  ) {
+    throw configurationError(
+      "maxTokensField must be max_tokens or max_completion_tokens",
+      options.id
+    );
+  }
+  if (
+    options.apiMode !== undefined &&
+    options.apiMode !== "chat_completions" &&
+    options.apiMode !== "responses"
+  ) {
+    throw configurationError(
+      "apiMode must be chat_completions or responses",
+      options.id
+    );
+  }
+  if (
+    options.apiMode === "responses" &&
+    options.reasoningDialect === "deepseek"
+  ) {
+    throw configurationError(
+      "apiMode responses is not supported with the deepseek dialect",
+      options.id
+    );
+  }
+  if (options.serviceTier !== undefined) {
+    if (!VALID_SERVICE_TIERS.has(options.serviceTier)) {
+      throw configurationError(
+        "serviceTier must be auto, default, flex, or priority",
+        options.id
+      );
+    }
+    if ((options.apiMode ?? "chat_completions") !== "responses") {
+      throw configurationError(
+        "serviceTier is only supported when apiMode is responses",
+        options.id
+      );
+    }
   }
   if (options.promptCache !== undefined) {
     if (
@@ -453,7 +533,12 @@ export function createOpenAiCompatibleProvider(
   const id = options.id;
   const apiKey = options.apiKey;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const endpoint = `${options.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const apiMode: OpenAiApiMode = options.apiMode ?? "chat_completions";
+  const configuredServiceTier = options.serviceTier;
+  const unsupportedFlexModels = new Set<string>();
+  const endpoint = `${options.baseUrl.replace(/\/+$/, "")}/${
+    apiMode === "responses" ? "responses" : "chat/completions"
+  }`;
   const headers = buildHeaders(apiKey, options.extraHeaders ?? {});
 
   return {
@@ -466,12 +551,31 @@ export function createOpenAiCompatibleProvider(
     async generate(request: ModelRequest, signal?: AbortSignal) {
       validateModelRequest(request);
 
-      const body = toOpenAiChatRequest(
-        request,
-        options.defaultReasoning,
-        options.reasoningDialect ?? "openai",
-        promptCacheFields(request, options)
-      );
+      const cache = promptCacheFields(request, options);
+      const tryFlex =
+        apiMode === "responses" &&
+        configuredServiceTier === "flex" &&
+        !unsupportedFlexModels.has(request.model);
+      const effectiveServiceTier = tryFlex
+        ? "flex"
+        : configuredServiceTier === "flex"
+          ? undefined
+          : configuredServiceTier;
+      const body =
+        apiMode === "responses"
+          ? toOpenAiResponsesRequest(
+              request,
+              options.defaultReasoning,
+              cache,
+              effectiveServiceTier
+            )
+          : toOpenAiChatRequest(
+              request,
+              options.defaultReasoning,
+              options.reasoningDialect ?? "openai",
+              cache,
+              options.maxTokensField ?? "max_tokens"
+            );
 
       if (signal?.aborted) {
         throw abortedError(
@@ -489,16 +593,47 @@ export function createOpenAiCompatibleProvider(
       const startedAt = Date.now();
 
       try {
-        const response = await fetchImpl(endpoint, {
+        let response = await fetchImpl(endpoint, {
           method: "POST",
           headers,
           body: JSON.stringify(body),
           signal: combinedSignal,
         });
+        let flexFallbackFrom: number | undefined;
 
         if (!response.ok) {
           const bodyText = await response.text();
-          throw mapHttpError(response, bodyText, id);
+          const flexUnsupportedModel =
+            tryFlex &&
+            response.status === 400 &&
+            /service_tier/i.test(bodyText);
+          const flexCapacityRetry =
+            tryFlex && (response.status === 429 || response.status === 503);
+
+          if (flexUnsupportedModel || flexCapacityRetry) {
+            if (flexUnsupportedModel) {
+              unsupportedFlexModels.add(request.model);
+            }
+            flexFallbackFrom = response.status;
+            const fallbackBody = toOpenAiResponsesRequest(
+              request,
+              options.defaultReasoning,
+              cache,
+              undefined
+            );
+            response = await fetchImpl(endpoint, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(fallbackBody),
+              signal: combinedSignal,
+            });
+            if (!response.ok) {
+              const fallbackText = await response.text();
+              throw mapHttpError(response, fallbackText, id);
+            }
+          } else {
+            throw mapHttpError(response, bodyText, id);
+          }
         }
 
         let parsed: unknown;
@@ -524,12 +659,29 @@ export function createOpenAiCompatibleProvider(
           });
         }
 
-        return fromOpenAiChatResponse(parsed, request, {
+        const responseContext = {
           providerId: id,
           latencyMs: Date.now() - startedAt,
           responseRequestId:
             response.headers.get("x-request-id") ?? undefined,
-        });
+        };
+        const mapped =
+          apiMode === "responses"
+            ? fromOpenAiResponsesResponse(parsed, request, responseContext)
+            : fromOpenAiChatResponse(parsed, request, responseContext);
+        if (flexFallbackFrom !== undefined) {
+          return {
+            ...mapped,
+            metadata: {
+              ...mapped.metadata,
+              extensions: {
+                ...mapped.metadata.extensions,
+                flexFallbackFrom,
+              },
+            },
+          };
+        }
+        return mapped;
       } catch (error) {
         throw mapRequestError(
           error,

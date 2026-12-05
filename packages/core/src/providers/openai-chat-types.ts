@@ -1,4 +1,5 @@
 export type ReasoningDialect = "openai" | "deepseek";
+export type MaxTokensField = "max_tokens" | "max_completion_tokens";
 
 export type OpenAiChatMessage =
   | { role: "system"; content: string }
@@ -38,7 +39,8 @@ export interface OpenAiCacheFields {
 export interface OpenAiChatRequest {
   model: string;
   messages: OpenAiChatMessage[];
-  max_tokens: number;
+  max_tokens?: number;
+  max_completion_tokens?: number;
   tools?: OpenAiTool[];
   tool_choice?: "auto";
 

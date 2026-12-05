@@ -730,3 +730,25 @@ test("keeps requests serializable and does not expose the API key", async () => 
   const response = await headerId.generate(baseRequest());
   assert.equal(response.metadata.requestId, "header-req");
 });
+
+test("supports maxTokensField option and rejects invalid values", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  const { fetchImpl } = createFetch(async (_url, init) => {
+    bodies.push(bodyOf(init));
+    return textResponse();
+  });
+  const provider = createProvider(fetchImpl, {
+    maxTokensField: "max_completion_tokens",
+  });
+  await provider.generate(baseRequest({ maxOutputTokens: 64 }));
+  assert.equal(bodies[0]!.max_completion_tokens, 64);
+  assert.equal("max_tokens" in bodies[0]!, false);
+
+  assert.throws(
+    () =>
+      createProvider(fetchImpl, {
+        maxTokensField: "invalid" as never,
+      }),
+    assertProviderErrorCode("configuration")
+  );
+});

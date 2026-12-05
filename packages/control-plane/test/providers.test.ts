@@ -409,4 +409,46 @@ describe("provider store", () => {
       assert.match(secretText, /sk-test/);
     });
   });
+
+  it("uses Responses API for official api.openai.com checks", async () => {
+    await withStore(async (store) => {
+      await store.create(
+        draft({
+          providerId: "openai-official",
+          baseUrl: "https://api.openai.com/v1",
+        }),
+        { apiKey: "sk-official" }
+      );
+      const urls: string[] = [];
+      const bodies: Array<Record<string, unknown>> = [];
+      const result = await store.check("openai-official", {
+        model: "gpt-5.5",
+        fetch: async (url, init) => {
+          urls.push(String(url));
+          bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return new Response(
+            JSON.stringify({
+              id: "resp_check",
+              model: "gpt-5.5",
+              status: "completed",
+              output: [
+                {
+                  type: "message",
+                  role: "assistant",
+                  content: [{ type: "output_text", text: "pong" }],
+                },
+              ],
+              usage: { input_tokens: 7, output_tokens: 4, total_tokens: 11 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        },
+      });
+      assert.equal(result.ok, true);
+      assert.equal(urls[0], "https://api.openai.com/v1/responses");
+      assert.equal(bodies.length, 1);
+      assert.equal(bodies[0]!.max_output_tokens, 16);
+      assert.equal("max_tokens" in bodies[0]!, false);
+    });
+  });
 });

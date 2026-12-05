@@ -69,6 +69,14 @@ export function maskApiKey(apiKey: string): string {
   return apiKey.length <= 4 ? "••••" : `••••${apiKey.slice(-4)}`;
 }
 
+export function isOfficialOpenAiBaseUrl(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === "api.openai.com";
+  } catch {
+    return false;
+  }
+}
+
 export class ProviderStoreError extends Error {
   readonly code:
     | "invalid_input"
@@ -546,6 +554,8 @@ export function createProviderStore(
         invalid("deepseek providers require an apiKey");
       }
       const dialect = config.kind === "deepseek" ? "deepseek" : "openai";
+      const officialOpenAi =
+        dialect === "openai" && isOfficialOpenAiBaseUrl(config.baseUrl);
       const provider: ModelProvider = createOpenAiCompatibleProvider({
         id: generateId("provider"),
         baseUrl: config.baseUrl,
@@ -556,6 +566,9 @@ export function createProviderStore(
         ...(input.fetch === undefined ? {} : { fetch: input.fetch }),
         reasoningDialect: dialect,
         defaultReasoning: { enabled: false },
+        ...(officialOpenAi
+          ? { apiMode: "responses" as const }
+          : {}),
       });
       const started = clock();
       try {
@@ -571,7 +584,7 @@ export function createProviderStore(
             },
           ],
           tools: [],
-          maxOutputTokens: 1,
+          maxOutputTokens: officialOpenAi ? 16 : 1,
           reasoning: { enabled: false },
           metadata: { purpose: "provider_check" },
         });
