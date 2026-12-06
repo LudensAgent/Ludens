@@ -459,7 +459,7 @@ test("the matching project's expenditure ledger stays bounded and uses only obse
     ],
   };
   const full = "- Approach ledger (app_2): 3 closed stages without milestone progress, ~12min online, ~3min rework/upkeep, " +
-    "45m known commute, 2 setbacks, losses: seal -6 units (verified runway 0 stages), probe -9 durability";
+    "45m known commute, 2 setbacks, losses: seal -6 units (rw 0stg), probe -9 dur";
   const minimal = "- Approach ledger: 1 closed stage without milestone progress, ~30sec online, 0min rework/upkeep";
   const fractional = "- Approach ledger (app_2): 3 closed stages without milestone progress, ~12min online, ~3min rework/upkeep, <1m known commute, 1 setback";
   for (const [label, approachLedgerFact, expected] of [
@@ -484,11 +484,11 @@ test("the matching project's expenditure ledger stays bounded and uses only obse
   const long = { ...ledger, topLosses: [{ ...ledger.topLosses[0], resource: "multiline\n".repeat(90) }] };
   const overview = renderWorkingContextOverview(stage, undefined, { parentProject, approachLedgerFact: long });
   const line = overview.split("\n").find(row => row.startsWith("- Approach ledger"));
-  assert.ok(line && line.length <= 240 && line.includes("verified runway 0 stages"), line);
+  assert.ok(line && line.length <= 420 && line.includes("rw 0stg"), line);
   const short = { ...ledger, topLosses: [{ ...ledger.topLosses[0], verifiedStageRunway: 1 }] };
   const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 520 };
   const current = renderWorkingContextSplit(stage, limits, { parentProject, approachLedgerFact: short });
-  assert.match(current.activeFocus, /verified runway 1 stage\)/);
+  assert.match(current.activeFocus, /rw 1stg\)/);
   assert.equal(current.body, renderWorkingContextSplit(stage, limits, { parentProject, approachLedgerFact: long }).body);
   assert.equal(current.body, renderWorkingContextSplit(stage, limits, { parentProject }).body, "adding the ledger preserves the tight parent header");
   const tiny = mergeNoActiveWorkspaceFocus({}, { ...limits, maxOverviewChars: 67 }, { parentProject, approachLedgerFact: short });
@@ -3222,4 +3222,93 @@ test("ResourceMetricCatalog aggregates interchangeable supplies in Declared need
       assert.doesNotMatch(overview, pattern, c.label);
     }
   }
+});
+
+test("separates loss channels and expands the approach ledger only for macro retrospectives", () => {
+  const parentProject = workspaceOf({ workspaceId: "project", horizon: "project" });
+  const stage = workspaceOf({ horizon: "stage", parentWorkspaceId: "project" });
+  const fact: ApproachExpenditureLedgerFact = {
+    projectWorkspaceId: "project", closedStagesWithoutMilestone: 3, stagesSinceLastRetrospective: 3,
+    totalOnlineMs: 600_000, reworkAndUpkeepOnlineMs: 60_000, totalMovementOnlineMs: 0, totalKnownCommuteM: 0,
+    detourCount: 0, setbackCount: 0, byGoalKind: {},
+    topLosses: [
+      { resource: "bulk", kind: "count", totalConsumed: 99, meanPerStage: 33 },
+      { resource: "gauge", kind: "durability", totalConsumed: 40, meanPerStage: 13.33, verifiedStageRunway: 2 },
+      { resource: "energy", kind: "metric", unit: "MJ", totalConsumed: 30, meanPerStage: 10, verifiedStageRunway: 1.5 },
+      { resource: "ammo", kind: "count", totalConsumed: 12, meanPerStage: 4 },
+      { resource: "spare", kind: "durability", totalConsumed: 8, meanPerStage: 2.67 },
+    ],
+  };
+  const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 4_000 };
+  const lineFor = (runtimeFacts: WorkspaceRuntimeFacts) => {
+    const view = renderWorkingContextSplit(stage, limits, runtimeFacts);
+    return view.activeFocus.split("\n").find(row => row.startsWith("- Approach ledger"));
+  };
+  const normal = lineFor({ parentProject, approachLedgerFact: fact })!;
+  assert.ok(normal.length <= 420, normal);
+  assert.ok(normal.includes("bulk -99 units"), normal);
+  assert.ok(normal.includes("gauge -40 dur (rw 2stg)"), normal);
+  assert.ok(normal.includes("energy -30 MJ (rw 1.5stg)"), normal);
+  assert.ok(!normal.includes("ammo"), "the normal ledger shows only three top losses");
+  assert.doesNotMatch(normal, /\b(?:should|must|recommend|craft|upgrade|instead)\b/i);
+
+  const expanded = lineFor({ parentProject, approachLedgerFact: fact, isMacroRetrospective: true })!;
+  assert.ok(expanded.includes("ammo -12 units"), expanded);
+  assert.ok(!expanded.includes("spare"), "the expanded ledger shows four top losses");
+  assert.doesNotMatch(expanded, /\b(?:should|must|recommend|craft|upgrade|instead)\b/i);
+});
+
+test("renders four individual durable depletions plus one prefix-family rollup", () => {
+  const facts: WorkspaceRuntimeFacts = { durableDepletionFacts: [
+    { resource: "gauge", depletedCount: 5, replacedCount: 0, onlineWindowMs: 60_000 },
+    { resource: "probe", depletedCount: 4, replacedCount: 0, onlineWindowMs: 120_000 },
+    { resource: "seal", depletedCount: 3, replacedCount: 0, onlineWindowMs: 180_000 },
+    { resource: "cell", depletedCount: 2, replacedCount: 0, onlineWindowMs: 240_000 },
+    { resource: "spool", depletedCount: 2, replacedCount: 0, onlineWindowMs: 300_000 },
+    { resource: "kit_*", depletedCount: 9, replacedCount: 3, itemCount: 4, onlineWindowMs: 360_000 },
+  ] };
+  const gap = mergeNoActiveWorkspaceFocus({}, undefined, facts);
+  const line = gap.stateSummary!.split("\n").find(entry => entry.startsWith("Durable depletion fact:"))!;
+  assert.ok(line.includes("gauge depleted 5x"), line);
+  assert.ok(line.includes("cell depleted 2x"), line);
+  assert.ok(!line.includes("spool"), "the fifth individual entry is bounded out");
+  assert.ok(line.includes("kit_* combined depleted 9x across 4 items (3x replaced) over ~6min online"), line);
+  assert.doesNotMatch(line, /\b(?:should|must|recommend|craft|upgrade|instead)\b/i);
+});
+
+test("enriches strategic boundaries with storage distribution and more project findings", () => {
+  const storageSummaryFact = "Storage distribution fact: 1 verified container(s), 0 unverified remembered container(s); " +
+    "1 of 2 declared/tracked resources have 0 verified stored stock";
+  const findings = Array.from({ length: 6 }, (_, index) => ({
+    id: `wf_${index}`, statement: `Finding ${index + 1}`, kind: "extracted" as const, evidenceRefs: [], createdAt: 1,
+  }));
+  const project = workspaceOf({ workspaceId: "project", horizon: "project", findings });
+  const stage = workspaceOf({ horizon: "stage", parentWorkspaceId: "project" });
+
+  const projectOverview = renderWorkingContextOverview(project, undefined, { storageSummaryFact });
+  assert.ok(projectOverview.split("\n").includes(storageSummaryFact), projectOverview);
+
+  const activeOverview = renderWorkingContextOverview(stage, undefined, { parentProject: project, storageSummaryFact });
+  assert.ok(!activeOverview.includes("Storage distribution fact:"), "an ordinary active stage is not strategic");
+
+  const retrospective = renderWorkingContextOverview(stage, undefined,
+    { parentProject: project, storageSummaryFact, isMacroRetrospective: true });
+  assert.ok(retrospective.includes(storageSummaryFact));
+
+  const gap = mergeNoActiveWorkspaceFocus({}, undefined,
+    { parentProject: project, storageSummaryFact, approachLedgerFact: undefined });
+  assert.ok(gap.stateSummary!.includes(storageSummaryFact));
+
+  const activeHeader = renderWorkingContextSplit(stage, undefined, { parentProject: project }).body ?? "";
+  assert.ok(activeHeader.includes("Finding 5") && activeHeader.includes("Finding 6"), activeHeader);
+  assert.ok(!activeHeader.includes("Finding 4"), "active-stage headers keep the two newest findings");
+
+  const strategicBody = mergeNoActiveWorkspaceFocus({}, undefined, { parentProject: project }).stateBody ?? "";
+  assert.ok(strategicBody.includes("Finding 2") && strategicBody.includes("Finding 6"), strategicBody);
+  assert.ok(!strategicBody.includes("Finding 1"), "strategic boundaries show the five newest findings");
+
+  const retrospectiveBody = renderWorkingContextSplit(stage, undefined,
+    { parentProject: project, isMacroRetrospective: true }).body ?? "";
+  assert.ok(retrospectiveBody.includes("Finding 2") && retrospectiveBody.includes("Finding 6"), retrospectiveBody);
+  assert.ok(!retrospectiveBody.includes("Finding 1"));
 });

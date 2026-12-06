@@ -1006,7 +1006,9 @@ it("restores a bounded online durable history without comparing holdings across 
   sample(10_004_000, [["probe", 10], ["seal", 1]]);
   assert.deepEqual(entries(10_004_000), [["gauge", 3, 0, 4_000], ["cell", 2, 1, 4_000],
     ["probe", 2, 0, 4_000], ["seal", 1, 1, 4_000]], "a first sample after restart establishes fresh stock");
-  assert.equal(entries(53_200_000)?.length, 4, "depletions remain retained at twelve online hours");
+  // The single-event seal pair is a stale zombie after two hours, so only the
+  // repeated depletions survive until the twelve-hour retention boundary.
+  assert.equal(entries(53_200_000)?.length, 3, "repeated depletions remain retained at twelve online hours");
   assert.equal(entries(53_200_001), undefined, "depletions age out after twelve online hours");
   assert.equal(tracker.consumeVisitedDirty({ force: true }), true, "expired evidence is flushed");
   assert.deepEqual(tracker.exportExplorationLedger(53_200_001), { formatVersion: 1, updatedAt: 53_200_001, spaces: {} });
@@ -1015,9 +1017,11 @@ it("restores a bounded online durable history without comparing holdings across 
     sample(54_000_001 + i * 2, []);
   }
   const bounded = entries(54_000_034)!;
-  assert.equal(bounded.length, 16);
+  assert.equal(bounded.length, 17, "16 bounded individual records plus one prefix-family rollup");
   assert.equal(bounded.some(([id]) => id === "asset_0"), false);
   assert.deepEqual(bounded.slice(0, 2).map(([id]) => id), ["asset_1", "asset_10"], "resource breaks equal-count ties");
+  assert.deepEqual(bounded.at(-1), ["asset_*", 32, 0, 32],
+    "game-agnostic prefix rollup summarizes the multi-slot asset family");
   tracker.consumeVisitedDirty({ force: true });
   tracker.reset();
   assert.equal(entries(54_000_034), undefined);
@@ -1029,6 +1033,23 @@ it("restores a bounded online durable history without comparing holdings across 
     sample(104_000_000 + turn, turn % 2 === 0 ? [["gauge", 1]] : []);
   }
   assert.deepEqual(entries(104_000_130), [["gauge", 64, 64, 128]], "each resource retains at most 128 comparable changes");
+});
+
+it("rolls namespaced durable families by local prefix instead of the namespace", () => {
+  const tracker = createGoalProgressTracker({ sessionKey: "durable-namespace" });
+  const ledger = (stock: readonly (readonly [string, number])[]): WorldLedger => ({
+    carriedCounts: new Map(stock),
+    carriedDurability: new Map(stock.map(([id, copies]) => [id, { remaining: 12 * copies, maximum: 30 * copies, stacks: copies }])),
+  });
+  const sample = (at: number, stock: readonly (readonly [string, number])[]) =>
+    tracker.observeWorld({ at, workspace: null, worldLedger: ledger(stock) });
+  sample(0, [["my_mod:tier_helm", 4], ["my_mod:tier_boots", 4]]);
+  sample(1_000, [["my_mod:tier_helm", 2], ["my_mod:tier_boots", 2]]);
+  sample(2_000, [["my_mod:tier_helm", 1], ["my_mod:tier_boots", 1]]);
+  const entries = tracker.runtimeFacts(2_000)?.durableDepletionFacts?.map(entry =>
+    [entry.resource, entry.depletedCount, entry.replacedCount, entry.onlineWindowMs]);
+  assert.deepEqual(entries?.at(-1), ["my_mod:tier_*", 6, 0, 2_000],
+    "the family rollup keys by local prefix so a namespace underscore stays intact");
 });
 
 it("requires comparable complete counts and measured wear for durable changes", () => {
@@ -2396,5 +2417,241 @@ describe("createGoalProgressTracker", () => {
     assert.equal(factsExpanded?.spaceFrontierStagnation, undefined, "new horizontal column clears frontier stagnation");
     assert.equal(factsExpanded?.stageRouteFacts?.unvisitedHorizontalSectors, 1);
     assert.deepEqual(factsExpanded?.stageRouteFacts?.furthestUnvisitedPosition, [-236, 60, -313]);
+  });
+});
+
+describe("batch B ledger denoising and strategic facts", () => {
+  const stageOf = (workspaceId: string, overrides: Partial<WorkingContext> = {}) =>
+    workspace({ workspaceId, horizon: "stage", lifecycle: "open", ...overrides });
+
+  it("subtracts deliberate disposals from count losses without hiding durability wear", () => {
+    const cases: ReadonlyArray<readonly [
+      string, number, number,
+      { readonly disposedCounts?: ReadonlyMap<string, number>; readonly suppressCountLosses?: boolean },
+      ReadonlyArray<readonly ["count" | "durability", number]>,
+    ]> = [
+      ["no disposal", 10, 6, {}, [["durability", 10], ["count", 4]]],
+      ["partial normalized disposal", 10, 6, { disposedCounts: new Map([["Ore", 3]]) }, [["durability", 10], ["count", 1]]],
+      ["full disposal clamps at zero", 10, 6, { disposedCounts: new Map([["ore", 10]]) }, [["durability", 10]]],
+      ["suppressed count losses keep wear", 10, 6, { suppressCountLosses: true }, [["durability", 10]]],
+    ];
+    for (const [label, before, after, disposal, expected] of cases) {
+      const tracker = createGoalProgressTracker({ sessionKey: `disposal-${label}` });
+      const stage = stageOf("ws_disposal");
+      const sample = (at: number, ore: number, remaining: number) => tracker.observeWorld({
+        workspace: stage, at, ...disposal, worldLedger: {
+          carriedCounts: new Map([["ore", ore], ["tool", 1]]),
+          carriedDurability: new Map([["tool", { remaining, maximum: 40, stacks: 1 }]]),
+        },
+      });
+      sample(0, before, 40);
+      sample(10_000, after, 30);
+      const rates = tracker.runtimeFacts(10_000)?.sessionBurnRates ?? [];
+      assert.deepEqual(rates.filter(rate => rate.resource === "ore" || rate.resource === "tool")
+        .map(rate => [rate.kind, rate.consumed]), expected, label);
+    }
+  });
+
+  it("separates durability, metric, and count channels in approach top losses", () => {
+    const resourceMetrics = { energy: { unit: "MJ", perUnit: { fuel_a: 4, fuel_b: 2 } } } as const;
+    const project = workspace({ workspaceId: "project", horizon: "project", milestones: [
+      { id: "m1", status: "active", title: "Target", updatedAt: 0 },
+    ] });
+    const tracker = createGoalProgressTracker({ sessionKey: "channels", resourceMetrics });
+    const readings: WorldLedger[] = [
+      [20, 20, 50, 40], [18, 16, 40, 30], [16, 12, 30, 20], [14, 8, 20, 10],
+    ].map(([fuelA, fuelB, blocks, wear]) => ({
+      carriedCounts: new Map([["fuel_a", fuelA], ["fuel_b", fuelB], ["blocks", blocks], ["tool", 1]]),
+      carriedDurability: new Map([["tool", { remaining: wear, maximum: 40, stacks: 1 }]]),
+    }));
+    for (const [i, goalKind] of (["gathering", "production", "exploration"] as const).entries()) {
+      const stage = workspace({ workspaceId: `stage-${i}`, horizon: "stage", goalKind, parentWorkspaceId: project.workspaceId });
+      tracker.observeWorld({ workspace: stage, parentProject: project, at: i * 10, worldLedger: readings[i] });
+      tracker.recordRun({ workspace: null, previousWorkspace: { ...stage, lifecycle: "closed" }, parentProject: project,
+        at: i * 10 + 10, hasToolCalls: true, worldLedger: readings[i + 1] });
+    }
+    assert.deepEqual(tracker.readApproachLedger()?.topLosses, [
+      { resource: "tool", kind: "durability", totalConsumed: 30, meanPerStage: 10, verifiedStageRunway: 1 },
+      { resource: "energy", kind: "metric", unit: "MJ", totalConsumed: 48, meanPerStage: 16, verifiedStageRunway: 4.5 },
+      { resource: "blocks", kind: "count", totalConsumed: 30, meanPerStage: 10, verifiedStageRunway: 2 },
+    ]);
+  });
+
+  it("withholds metric runway when a contributing item is only partially read", () => {
+    const resourceMetrics = { energy: { unit: "MJ", perUnit: { fuel_a: 4, fuel_b: 2 } } } as const;
+    const project = workspace({ workspaceId: "project", horizon: "project", milestones: [
+      { id: "m1", status: "active", title: "Target", updatedAt: 0 },
+    ] });
+    const tracker = createGoalProgressTracker({ sessionKey: "metric-partial", resourceMetrics });
+    const reading = (fuelA: number, fuelB: number, complete: boolean): WorldLedger => {
+      const carried = new Map([["fuel_a", fuelA], ["fuel_b", fuelB]]);
+      const container = { counts: new Map([["fuel_a", fuelA], ["fuel_b", fuelB]]) };
+      const storage = complete
+        ? new Map([["fuel_a", fuelA], ["fuel_b", fuelB]])
+        : new Map([["fuel_b", fuelB]]);
+      return { carriedCounts: carried, verifiedContainers: new Map([["bin", container]]), verifiedStorageCounts: storage };
+    };
+    const readings = [reading(10, 10, true), reading(8, 8, true), reading(6, 6, false)];
+    for (const [i, goalKind] of (["gathering", "production"] as const).entries()) {
+      const stage = workspace({ workspaceId: `stage-${i}`, horizon: "stage", goalKind, parentWorkspaceId: project.workspaceId });
+      tracker.observeWorld({ workspace: stage, parentProject: project, at: i * 10, worldLedger: readings[i] });
+      tracker.recordRun({ workspace: null, previousWorkspace: { ...stage, lifecycle: "closed" }, parentProject: project,
+        at: i * 10 + 10, hasToolCalls: true, worldLedger: readings[i + 1] });
+    }
+    const energy = tracker.readApproachLedger()?.topLosses.find(loss => loss.resource === "energy");
+    assert.equal(energy?.kind, "metric");
+    assert.equal(energy?.verifiedStageRunway, undefined,
+      "a metric whose contributor is incompletely read cannot claim a reliable runway");
+  });
+
+  it("treats explicit prerequisite milestone stages as off-path investment rather than rework", () => {
+    const project = workspace({ workspaceId: "project", horizon: "project", milestones: [
+      { id: "target", status: "active", title: "Target", updatedAt: 0 },
+      { id: "prereq", status: "pending", title: "Prerequisite", updatedAt: 0 },
+    ], approach: { id: "a", summary: "Plan", declaredAt: 0, targetMilestoneId: "target" } });
+    for (const [label, parentMilestoneId, expectedRework] of [
+      ["target stage", "target", 60_000],
+      ["explicit prerequisite", "prereq", 0],
+      ["unscoped stage", undefined, 60_000],
+    ] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: `capex-${label}` });
+      const stage = workspace({ workspaceId: "g", horizon: "stage", goalKind: "gathering",
+        parentWorkspaceId: project.workspaceId,
+        ...(parentMilestoneId !== undefined && { parentMilestoneId }) });
+      tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+      tracker.recordRun({ workspace: null, previousWorkspace: { ...stage, lifecycle: "closed" },
+        parentProject: project, at: 60_000, hasToolCalls: true });
+      const fact = tracker.readApproachLedger()!;
+      assert.equal(fact.reworkAndUpkeepOnlineMs, expectedRework, label);
+      assert.equal(fact.closedStagesWithoutMilestone, 1, label);
+    }
+  });
+
+  it("updates an existing stage's parent milestone without resetting its visit", () => {
+    const project = workspace({ workspaceId: "project", horizon: "project", milestones: [
+      { id: "target", status: "active", title: "Target", updatedAt: 0 },
+      { id: "prereq", status: "pending", title: "Prerequisite", updatedAt: 0 },
+    ], approach: { id: "a", summary: "Plan", declaredAt: 0, targetMilestoneId: "target" } });
+    const tracker = createGoalProgressTracker({ sessionKey: "capex-update" });
+    const stage = workspace({ workspaceId: "g", horizon: "stage", goalKind: "gathering",
+      parentWorkspaceId: project.workspaceId, parentMilestoneId: "target" });
+    tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+    tracker.observeWorld({ workspace: { ...stage, parentMilestoneId: "prereq" }, parentProject: project, at: 10_000 });
+    tracker.recordRun({ workspace: null, previousWorkspace: { ...stage, parentMilestoneId: "prereq", lifecycle: "closed" },
+      parentProject: project, at: 60_000, hasToolCalls: true });
+    const fact = tracker.readApproachLedger()!;
+    assert.equal(fact.totalOnlineMs, 60_000, "the visit is not restarted by the updated linkage");
+    assert.equal(fact.reworkAndUpkeepOnlineMs, 0, "the stage is now an explicit prerequisite");
+  });
+
+  it("keeps completed prerequisite stages out of the negative project rework fact", () => {
+    const project = workspace({ workspaceId: "project", horizon: "project", milestones: [
+      { id: "target", status: "active", title: "Target", updatedAt: 0 },
+      { id: "prereq", status: "pending", title: "Prerequisite", updatedAt: 0 },
+    ], approach: { id: "a", summary: "Plan", declaredAt: 0, targetMilestoneId: "target" } });
+    const finish = (tracker: ReturnType<typeof createGoalProgressTracker>, id: string,
+      parentMilestoneId: string | undefined, start: number) => {
+      const stage = workspace({ workspaceId: id, horizon: "stage", goalKind: "gathering",
+        parentWorkspaceId: project.workspaceId,
+        checklist: [{ id: "c", text: "Done", status: "done", updatedAt: start }],
+        ...(parentMilestoneId !== undefined && { parentMilestoneId }) });
+      tracker.observeWorld({ workspace: stage, parentProject: project, at: start });
+      tracker.recordRun({ workspace: null, previousWorkspace: { ...stage, lifecycle: "closed" },
+        parentProject: project, at: start + 70_000, hasToolCalls: true });
+    };
+    for (const [label, prereq, expected] of [
+      ["prerequisite stages", "prereq", undefined],
+      ["target stages", undefined, { resupplyStagesSinceParentMilestone: 2, resupplyOnlineMs: 140_000,
+        parent: { workspaceId: "project", completedMilestones: 0 } }],
+    ] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: `rework-${label}` });
+      finish(tracker, "p1", prereq, 0);
+      finish(tracker, "p2", prereq, 80_000);
+      assert.deepEqual(tracker.runtimeFacts(150_000)?.projectReworkFact, expected, label);
+    }
+  });
+
+  it("accumulates known commute per closed goal kind", () => {
+    const project = workspace({ workspaceId: "project", horizon: "project", milestones: [
+      { id: "m1", status: "active", title: "Target", updatedAt: 0 },
+    ] });
+    const tracker = createGoalProgressTracker({ sessionKey: "commute-kind", initialVisitedSectors: { cave: ["0,0"] } });
+    const stage = workspace({ workspaceId: "explore", horizon: "stage", goalKind: "exploration",
+      parentWorkspaceId: project.workspaceId });
+    tracker.observeWorld({ workspace: stage, parentProject: project, at: 0,
+      currentSpace: "cave", currentPosition: [2, 0, 2] });
+    tracker.observeWorld({ workspace: stage, parentProject: project, at: 10_000,
+      currentSpace: "cave", currentPosition: [14, 0, 14] });
+    tracker.recordRun({ workspace: null, previousWorkspace: { ...stage, lifecycle: "closed" },
+      parentProject: project, at: 20_000, hasToolCalls: true });
+    const entry = tracker.readApproachLedger()!.byGoalKind.exploration;
+    assert.equal(entry?.stages, 1);
+    assert.equal(Math.round(entry?.knownCommuteM ?? 0), 17);
+  });
+
+  it("accumulates interchangeable metric needs under one recurrence key", () => {
+    const resourceMetrics = { energy: {
+      unit: "MJ", perUnit: { ration_a: 4, ration_b: 4 }, excludedItems: ["stale_ration"],
+    } } as const;
+    const tracker = createGoalProgressTracker({ sessionKey: "recurring-metric", resourceMetrics });
+    const declare = (workspaceId: string, resource: string, quantity: number, at: number) =>
+      tracker.recordRun({ workspace: workspace({ workspaceId, needs: [{ resource, quantity }] }), at, hasToolCalls: false });
+    declare("a", "ration_a", 6, 1_000);
+    declare("b", "ration_b", 4, 2_000);
+    declare("c", "energy", 8, 3_000);
+    declare("d", "stale_ration", 2, 4_000);
+    declare("e", "stale_ration", 3, 5_000);
+    declare("f", "stale_ration", 5, 6_000);
+    assert.deepEqual(tracker.runtimeFacts(6_000)?.recurringResupplyFacts, [
+      { resource: "stale_ration", stageCount: 3, quantities: [5, 3, 2] },
+      { resource: "energy", stageCount: 3, quantities: [8, 4, 6] },
+    ]);
+  });
+
+  it("summarizes verified and remembered container distribution only at strategic boundaries", () => {
+    const project = workspace({ workspaceId: "project", horizon: "project",
+      needs: [{ resource: "ore", quantity: 5 }, { resource: "fuel", quantity: 5 }],
+      milestones: [{ id: "m", status: "active", title: "Target", updatedAt: 0 }] });
+    const stage = workspace({ workspaceId: "stage", horizon: "stage",
+      needs: [{ resource: "ore", quantity: 5 }, { resource: "fuel", quantity: 5 }] });
+    const ledger: WorldLedger = {
+      carriedCounts: new Map([["ore", 0]]),
+      verifiedContainers: new Map([
+        ["a", { counts: new Map([["ore", 4]]) }],
+        ["b", { counts: new Map() }],
+      ]),
+      rememberedContainerKeys: new Set(["c"]),
+      verifiedStorageCounts: new Map([["ore", 4]]),
+      storageComplete: true,
+    };
+    const expected = "Storage distribution fact: 2 verified container(s), 1 unverified remembered container(s); " +
+      "1 of 2 declared/tracked resources have 0 verified stored stock, 1 with verified stock";
+    const projectTracker = createGoalProgressTracker({ sessionKey: "storage-project" });
+    projectTracker.observeWorld({ workspace: project, parentProject: project, at: 0, worldLedger: ledger });
+    assert.equal(projectTracker.runtimeFacts(0)?.storageSummaryFact, expected);
+
+    const stageTracker = createGoalProgressTracker({ sessionKey: "storage-stage" });
+    stageTracker.observeWorld({ workspace: stage, at: 0, worldLedger: ledger });
+    assert.equal(stageTracker.runtimeFacts(0)?.storageSummaryFact, undefined,
+      "an active stage boundary stays quiet without a pending retrospective");
+
+    const retrospective = createGoalProgressTracker({ sessionKey: "storage-retrospective" });
+    retrospective.observeWorld({ workspace: project, parentProject: project, at: 0 });
+    assert.equal(retrospective.noteAffectMilestoneStalled(), true);
+    retrospective.observeWorld({ workspace: stage, at: 1, worldLedger: ledger });
+    assert.equal(retrospective.runtimeFacts(1)?.storageSummaryFact, expected,
+      "a pending macro retrospective surfaces the distribution on an active stage");
+
+    const metricProject = workspace({ workspaceId: "metric_project", horizon: "project",
+      needs: [{ resource: "energy", quantity: 5 }],
+      milestones: [{ id: "m", status: "active", title: "Target", updatedAt: 0 }] });
+    const metricTracker = createGoalProgressTracker({ sessionKey: "storage-metric",
+      resourceMetrics: { energy: { unit: "MJ", perUnit: { ration: 4 } } } });
+    metricTracker.observeWorld({ workspace: metricProject, parentProject: metricProject, at: 0, worldLedger: {
+      ...ledger, verifiedStorageCounts: new Map([["ration", 3]]),
+    } });
+    assert.equal(metricTracker.runtimeFacts(0)?.storageSummaryFact,
+      "Storage distribution fact: 2 verified container(s), 1 unverified remembered container(s); " +
+      "all 1 declared/tracked resources have verified stored stock");
   });
 });
