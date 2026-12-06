@@ -809,7 +809,7 @@ export function createSessionDriver(
                 ? { byGoalKind: byGoalKindSummary }
                 : {}),
             },
-            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure vs milestone progress. You may query knowledge/world/cognitive__analyze to compare upfront capability/infrastructure investments against recurring per-stage losses, update parent project milestones/approach via context__workspace, switch agendas, or call reaffirmApproach:true if you judge the current approach remains sound. Explicit prerequisite milestones (linked via parentMilestoneId) count as milestone progress rather than rework.",
+            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure vs milestone progress. You may query knowledge/world/cognitive__analyze to compare upfront capability/infrastructure investments against recurring per-stage losses, update parent project milestones/approach via context__workspace, switch agendas, or call reaffirmApproach:true if you judge the current approach remains sound. Explicit prerequisite milestones (linked via parentMilestoneId) count as milestone progress rather than rework. Closing or switching a stage does not automatically update parent findings or drop superseded context__agenda items; record observed environmental constraints in findings and drop or revise outdated agenda entries if they no longer fit.",
           }),
         });
         state.limited = false;

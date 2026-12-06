@@ -606,7 +606,11 @@ describe("Session Driver", () => {
     });
     assert.match(
       summary.note,
-      /Explicit prerequisite milestones \(linked via parentMilestoneId\) count as milestone progress rather than rework\.$/
+      /Explicit prerequisite milestones \(linked via parentMilestoneId\) count as milestone progress rather than rework\./
+    );
+    assert.match(
+      summary.note,
+      /Closing or switching a stage does not automatically update parent findings or drop superseded context__agenda items; record observed environmental constraints in findings and drop or revise outdated agenda entries if they no longer fit\.$/
     );
   });
 
