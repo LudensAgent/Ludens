@@ -68,7 +68,7 @@ import type {
 const MAX_DESIGN_SITE_VOLUME = 32_768;
 const MAX_DESIGN_SUBAGENT_ATTEMPTS = 2;
 const MAX_TRUNCATION_RECOVERY_ATTEMPTS = 1;
-export const DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS = 16_384;
+export const DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS = 16_384 * 4;
 /** Total worker deadline in milliseconds across generation, truncation recovery, and validation repair. */
 export const DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS = 360_000;
 /** Model request timeout cap in milliseconds for each design attempt. */

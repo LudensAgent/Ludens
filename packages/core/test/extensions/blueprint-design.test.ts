@@ -7,6 +7,7 @@ import {
   DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS,
   DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS,
   DEFAULT_GENERIC_BLUEPRINT_CODEC,
+  DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS,
   MAX_LARGE_BLUEPRINT_CELLS,
   auditBlueprintIntegrity,
   augmentDesignWithObservedSubgrade,
@@ -120,6 +121,7 @@ test("exposes all operations and inputs within the prefix budget", () => {
   assert.equal(tool.timeoutMs, 30_000);
   assert.equal(DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS, 360_000);
   assert.equal(DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS, 210_000);
+  assert.equal(DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS, 65_536);
   assert.match(tool.description, /16384 cells/);
   assert.match(tool.description, /route\.phases/);
   const chars = JSON.stringify(tool).length;
@@ -711,7 +713,7 @@ test("blueprint__design preserves reasoning and the output budget on initial and
       } else {
         assert.deepEqual(request.reasoning, reasoning, attempt);
       }
-      assert.equal(request.maxOutputTokens, 16_384, attempt);
+      assert.equal(request.maxOutputTokens, DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS, attempt);
       assert.match(request.messages[0]!.content!, /keep internal reasoning brief/i, attempt);
     });
   }
