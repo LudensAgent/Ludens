@@ -3,9 +3,16 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import type { HeightRange } from "./height-slider";
 import { factVisual } from "./icons";
 import { blockColor, blockName, isAir, isWater } from "./material";
+import {
+  buildPathHeatEdges,
+  filterVisiblePathHeatCells,
+  pathHeatColorRgb,
+  pathHeatNormalized,
+} from "./path-heatmap";
 import { isDarkTheme, observeTheme } from "./theme";
 import type {
   FactMarker,
+  PathHeatCell,
   RegionData,
   Vec3,
   ViewerCell,
@@ -20,6 +27,7 @@ export type NavigationOverlay = {
 };
 
 type SceneOptions = {
+  showVoxels: boolean;
   showAir: boolean;
   showResources: boolean;
   showContainers: boolean;
@@ -27,12 +35,14 @@ type SceneOptions = {
   showPlaces: boolean;
   showAnchors: boolean;
   showGone: boolean;
+  showPathHeatmap: boolean;
 };
 
 type PickSource =
   | { type: "cell"; cells: ViewerCell[] }
   | { type: "air"; cells: ViewerCell[] }
-  | { type: "fact"; facts: FactMarker[] };
+  | { type: "fact"; facts: FactMarker[] }
+  | { type: "heat"; cells: PathHeatCell[] };
 
 type ScenePalette = {
   readonly clear: number;
@@ -76,6 +86,22 @@ const DARK_PALETTE: ScenePalette = {
 const isTransparent = (state: string) =>
   isWater(state) || /leaves|glass|ice/.test(blockName(state));
 const cellKey = (x: number, y: number, z: number) => `${x},${y},${z}`;
+
+/**
+ * Reports whether an observed cell should remain visible/selectable under the
+ * active voxel/air layer toggles and Y height slice.
+ */
+export function isCellVisible(
+  state: string,
+  y: number,
+  visibility: Readonly<Pick<SceneOptions, "showVoxels" | "showAir">>,
+  heightRange: HeightRange | null
+): boolean {
+  if (heightRange !== null && (y < heightRange.minY || y > heightRange.maxY)) {
+    return false;
+  }
+  return isAir(state) ? visibility.showAir : visibility.showVoxels;
+}
 
 /**
  * Filters observed cells to the active Y height range and returns exposed solid
@@ -179,6 +205,7 @@ export function createVoxelScene(
   scene.add(outline);
 
   const options: SceneOptions = {
+    showVoxels: true,
     showAir: false,
     showResources: true,
     showContainers: true,
@@ -186,6 +213,7 @@ export function createVoxelScene(
     showPlaces: true,
     showAnchors: true,
     showGone: false,
+    showPathHeatmap: false,
   };
   const origin = new THREE.Vector3();
   const extent = new THREE.Box3(
@@ -193,12 +221,14 @@ export function createVoxelScene(
     new THREE.Vector3(12, 8, 12)
   );
   const pickSources = new Map<THREE.Object3D, PickSource>();
+  const voxelMeshes: THREE.InstancedMesh[] = [];
   const factObjects: { object: THREE.Object3D; fact: FactMarker }[] = [];
   const iconTextures = new Map<string, THREE.Texture>();
   let currentData: RegionData | null = null;
   let heightRange: HeightRange | null = null;
   let pendingHeightFrame = 0;
   let airPoints: THREE.Points | undefined;
+  let heatmapGroup: THREE.Group | undefined;
   let playbackBody:
     | THREE.Mesh<THREE.BoxGeometry, THREE.MeshBasicMaterial>
     | undefined;
@@ -622,7 +652,11 @@ export function createVoxelScene(
   };
 
   const applyOptions = () => {
+    voxelMeshes.forEach((mesh) => {
+      mesh.visible = options.showVoxels;
+    });
     if (airPoints) airPoints.visible = options.showAir;
+    if (heatmapGroup) heatmapGroup.visible = options.showPathHeatmap;
     factObjects.forEach(({ object, fact }) => {
       object.visible = visibleFact(fact);
     });
@@ -631,8 +665,13 @@ export function createVoxelScene(
     }
     if (
       selected?.type === "cell" &&
-      ((isAir(selected.cell.state) && !options.showAir) ||
-        !inHeightRange(selected.cell.y))
+      !isCellVisible(selected.cell.state, selected.cell.y, options, heightRange)
+    ) {
+      clearSelection();
+    }
+    if (
+      selected?.type === "heat" &&
+      (!options.showPathHeatmap || !inHeightRange(selected.cell.y))
     ) {
       clearSelection();
     }
@@ -656,8 +695,10 @@ export function createVoxelScene(
     iconTextures.forEach((texture) => texture.dispose());
     iconTextures.clear();
     pickSources.clear();
+    voxelMeshes.length = 0;
     factObjects.length = 0;
     airPoints = undefined;
+    heatmapGroup = undefined;
   };
 
   const fit = () => {
@@ -732,6 +773,7 @@ export function createVoxelScene(
       mesh.computeBoundingSphere();
       if (recomputeExtent && mesh.boundingBox) extent.union(mesh.boundingBox);
       content.add(mesh);
+      voxelMeshes.push(mesh);
       pickSources.set(mesh, { type: "cell", cells });
     }
 
@@ -813,6 +855,104 @@ export function createVoxelScene(
       }
     });
 
+    const visibleHeat = filterVisiblePathHeatCells(
+      data.pathHeatmap ?? [],
+      heightRange
+    );
+    if (visibleHeat.length > 0) {
+      const group = new THREE.Group();
+      const maxHits = visibleHeat.reduce(
+        (maximum, cell) => Math.max(maximum, cell.hits),
+        1
+      );
+      const heatMesh = new THREE.InstancedMesh(
+        new THREE.BoxGeometry(0.86, 0.09, 0.86),
+        new THREE.MeshBasicMaterial({
+          color: 0xffffff,
+          transparent: true,
+          opacity: 0.78,
+          depthWrite: false,
+        }),
+        visibleHeat.length
+      );
+      visibleHeat.forEach((cell, index) => {
+        transform.makeTranslation(
+          cell.x + 0.5 - origin.x,
+          cell.y + 0.055 - origin.y,
+          cell.z + 0.5 - origin.z
+        );
+        heatMesh.setMatrixAt(index, transform);
+        const [r, g, b] = pathHeatColorRgb(
+          pathHeatNormalized(cell.hits, maxHits)
+        );
+        heatMesh.setColorAt(index, color.setRGB(r, g, b, THREE.SRGBColorSpace));
+      });
+      heatMesh.instanceMatrix.needsUpdate = true;
+      if (heatMesh.instanceColor) heatMesh.instanceColor.needsUpdate = true;
+      heatMesh.renderOrder = 3;
+      heatMesh.computeBoundingBox();
+      heatMesh.computeBoundingSphere();
+      group.add(heatMesh);
+      pickSources.set(heatMesh, { type: "heat", cells: visibleHeat });
+
+      const edges = buildPathHeatEdges(visibleHeat);
+      if (edges.length > 0) {
+        const positions = new Float32Array(edges.length * 6);
+        const colors = new Float32Array(edges.length * 6);
+        const endpointColor = new THREE.Color();
+        edges.forEach((edge, index) => {
+          const offset = index * 6;
+          positions.set(
+            [
+              edge.from.x + 0.5 - origin.x,
+              edge.from.y + 0.14 - origin.y,
+              edge.from.z + 0.5 - origin.z,
+              edge.to.x + 0.5 - origin.x,
+              edge.to.y + 0.14 - origin.y,
+              edge.to.z + 0.5 - origin.z,
+            ],
+            offset
+          );
+          const [fr, fg, fb] = pathHeatColorRgb(
+            pathHeatNormalized(edge.from.hits, maxHits)
+          );
+          endpointColor.setRGB(fr, fg, fb, THREE.SRGBColorSpace);
+          colors[offset] = endpointColor.r;
+          colors[offset + 1] = endpointColor.g;
+          colors[offset + 2] = endpointColor.b;
+          const [tr, tg, tb] = pathHeatColorRgb(
+            pathHeatNormalized(edge.to.hits, maxHits)
+          );
+          endpointColor.setRGB(tr, tg, tb, THREE.SRGBColorSpace);
+          colors[offset + 3] = endpointColor.r;
+          colors[offset + 4] = endpointColor.g;
+          colors[offset + 5] = endpointColor.b;
+        });
+        const lineGeometry = new THREE.BufferGeometry();
+        lineGeometry.setAttribute(
+          "position",
+          new THREE.BufferAttribute(positions, 3)
+        );
+        lineGeometry.setAttribute(
+          "color",
+          new THREE.BufferAttribute(colors, 3)
+        );
+        const links = new THREE.LineSegments(
+          lineGeometry,
+          new THREE.LineBasicMaterial({
+            vertexColors: true,
+            transparent: true,
+            opacity: 0.92,
+            depthWrite: false,
+          })
+        );
+        links.renderOrder = 4;
+        group.add(links);
+      }
+      heatmapGroup = group;
+      content.add(group);
+    }
+
     if (recomputeExtent) {
       if (extent.isEmpty()) {
         extent.set(
@@ -892,9 +1032,11 @@ export function createVoxelScene(
       return true;
     });
     const hits = raycaster.intersectObjects(targets, false);
-    // Markers are drawn above terrain, so their hit areas get the same priority.
+    // Markers and heat tiles are drawn above terrain, so their hit areas get priority.
     const hit =
-      hits.find((item) => pickSources.get(item.object)?.type === "fact") ?? hits[0];
+      hits.find((item) => pickSources.get(item.object)?.type === "fact") ??
+      hits.find((item) => pickSources.get(item.object)?.type === "heat") ??
+      hits[0];
     const source = hit ? pickSources.get(hit.object) : undefined;
     if (!hit || !source) {
       clearSelection();
@@ -911,6 +1053,17 @@ export function createVoxelScene(
         fact.pos.z + 0.5 - origin.z
       );
       outline.scale.setScalar(1.2);
+    } else if (source.type === "heat") {
+      const heatCell =
+        hit.instanceId === undefined ? undefined : source.cells[hit.instanceId];
+      if (!heatCell) return;
+      selected = { type: "heat", cell: heatCell };
+      outline.position.set(
+        heatCell.x + 0.5 - origin.x,
+        heatCell.y + 0.1 - origin.y,
+        heatCell.z + 0.5 - origin.z
+      );
+      outline.scale.set(0.95, 0.25, 0.95);
     } else {
       const index = source.type === "air" ? hit.index : hit.instanceId;
       const cell = index === undefined ? undefined : source.cells[index];

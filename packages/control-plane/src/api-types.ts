@@ -1396,12 +1396,33 @@ export interface VoxelRegionStatsView {
   readonly latestObservedAt: number | null;
 }
 
+/**
+ * One corridor-lattice bucket recorded by the game adapter's traversal history.
+ * `x/y/z` are the landing coordinates; `bx/by/bz` identify the corridor bucket.
+ * `outMask` is a 26-bit neighbor-direction bitmask and `hits` counts observed
+ * passages, so the view stays a historical record rather than a live promise.
+ */
+export interface VoxelPathHeatCellView {
+  readonly bx: number;
+  readonly by: number;
+  readonly bz: number;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly outMask: number;
+  readonly hits: number;
+  readonly lastVisitedAt: number;
+  readonly flags: number;
+}
+
 export interface VoxelRegionDataView {
   readonly query: VoxelRegionQueryView;
   readonly bounds: VoxelBoundsView;
   readonly cells: readonly VoxelCellView[];
   readonly markers: readonly VoxelFactMarkerView[];
   readonly stats: VoxelRegionStatsView;
+  /** Corridor traversal heat within the query bounds; empty for legacy databases. */
+  readonly pathHeatmap?: readonly VoxelPathHeatCellView[];
 }
 
 export interface BlueprintCellCoordView {

@@ -10,6 +10,7 @@ import type {
   ChunkTile,
   DatabaseSummary,
   FactMarker,
+  PathHeatCell,
   RegionData,
   RegionQuery,
   ScopeSummary,
@@ -23,6 +24,8 @@ import { decodeSectionPayload, maxObservedAtInPayload } from "./section-payload"
 const SECTION_SIZE = 16;
 const SECTION_CELL_COUNT = SECTION_SIZE * SECTION_SIZE * SECTION_SIZE;
 const MAX_FACT_CANDIDATES = 50_000;
+const MAX_PATH_HEATMAP_CELLS = 16_384;
+const CORRIDOR_OUT_MASK_LIMIT = 1 << 26;
 const OPFS_DIRECTORY = "voxel-atlas";
 const SQLITE_HEADER = "SQLite format 3\u0000";
 
@@ -651,6 +654,63 @@ function capacityHint(preset: RegionLimitPreset, fitsExpanded: boolean): string 
     : "请缩小 XZ 选区或 Y 高度范围后重试。";
 }
 
+/**
+ * Reads corridor traversal heat for the query bounds. Legacy databases that
+ * predate the corridor lattice have no table and simply return an empty list.
+ */
+function readPathHeatmap(db: OpfsDatabase, query: RegionQuery): PathHeatCell[] {
+  if (!trueTableNames(db).has("corridor_lattice_cells")) return [];
+
+  const bounds = query.bounds;
+  const cells: PathHeatCell[] = [];
+  forEachRow(
+    db,
+    "SELECT bx, by, bz, ax, ay, az, out_mask, hits, last_visited_at, flags " +
+      "FROM corridor_lattice_cells " +
+      "WHERE world_id = ? AND dim = ? " +
+      "AND ax BETWEEN ? AND ? AND ay BETWEEN ? AND ? AND az BETWEEN ? AND ? " +
+      "ORDER BY hits DESC, bx, by, bz LIMIT ?",
+    [
+      query.worldId,
+      query.dimension,
+      bounds.minX,
+      bounds.maxX,
+      bounds.minY,
+      bounds.maxY,
+      bounds.minZ,
+      bounds.maxZ,
+      MAX_PATH_HEATMAP_CELLS,
+    ],
+    (row) => {
+      const hits = readDbCount(row.hits, "corridor_lattice_cells.hits");
+      if (hits < 1) return;
+      const outMask = readDbCount(row.out_mask, "corridor_lattice_cells.out_mask");
+      if (outMask >= CORRIDOR_OUT_MASK_LIMIT) {
+        throw new ReaderError(
+          "read_failed",
+          `数据库字段 corridor_lattice_cells.out_mask 超出 26 位方向掩码上限 ${CORRIDOR_OUT_MASK_LIMIT}。`
+        );
+      }
+      cells.push({
+        bx: readDbInteger(row.bx, "corridor_lattice_cells.bx"),
+        by: readDbInteger(row.by, "corridor_lattice_cells.by"),
+        bz: readDbInteger(row.bz, "corridor_lattice_cells.bz"),
+        x: readDbInteger(row.ax, "corridor_lattice_cells.ax"),
+        y: readDbInteger(row.ay, "corridor_lattice_cells.ay"),
+        z: readDbInteger(row.az, "corridor_lattice_cells.az"),
+        outMask,
+        hits,
+        lastVisitedAt: readDbFiniteNumber(
+          row.last_visited_at,
+          "corridor_lattice_cells.last_visited_at"
+        ),
+        flags: readDbCount(row.flags, "corridor_lattice_cells.flags"),
+      });
+    }
+  );
+  return cells;
+}
+
 async function readRegion(db: OpfsDatabase, query: Required<RegionQuery>): Promise<RegionData> {
   const bounds = query.bounds;
   const limits = REGION_LIMITS[query.limitPreset];
@@ -728,6 +788,7 @@ async function readRegion(db: OpfsDatabase, query: Required<RegionQuery>): Promi
     bounds,
     cells: accumulator.cells,
     markers: readFacts(db, query),
+    pathHeatmap: readPathHeatmap(db, query),
     stats: {
       sections: accumulator.sections,
       observedCells,

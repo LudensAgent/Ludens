@@ -14,6 +14,12 @@ import { createHeightSlider, type HeightRange } from "./height-slider";
 import { factIconImage, hydrateIcons } from "./icons";
 import { createNavigationPanel } from "./navigation-panel";
 import {
+  buildPathHeatEdges,
+  CORRIDOR_FLAG_DOORWAY,
+  countOutgoingCorridorDirections,
+  filterVisiblePathHeatCells,
+} from "./path-heatmap";
+import {
   DEFAULT_REGION_LIMIT_PRESET,
   REGION_LIMITS,
   type RegionLimitPreset,
@@ -145,6 +151,11 @@ export function mountVoxelAtlas(
               <label><input type="checkbox" data-role="layer-anchors" checked /><i class="va-fact-icon" data-icon="anchor" aria-hidden="true"></i>工作区锚点</label>
               <label><input type="checkbox" data-role="layer-air" /><i class="va-fact-icon" data-icon="air" aria-hidden="true"></i>已观测空气</label>
               <label><input type="checkbox" data-role="layer-gone" /><i class="va-fact-icon" data-icon="gone" aria-hidden="true"></i>已消失 / 撤销</label>
+              <label><input type="checkbox" data-role="layer-heatmap" /><i class="va-fact-icon" data-icon="heatmap" aria-hidden="true"></i>路径热力图</label>
+            </div>
+            <div class="va-heatmap-legend" data-role="heatmap-legend" hidden>
+              <div class="va-heatmap-gradient" aria-hidden="true"><span>冷</span><span>热</span></div>
+              <p class="va-heatmap-legend-count va-mono" data-role="heatmap-legend-count">当前选区暂无路径热度数据</p>
             </div>
             <div class="va-section-heading"><h2>本区记录</h2><span data-role="facts-count" class="va-mono">0</span></div>
             <div data-role="facts-list" class="va-facts-list"><p class="va-muted">加载区域后显示资源、容器和地点。</p></div>
@@ -168,6 +179,7 @@ export function mountVoxelAtlas(
           </section>
         </div>
         <div class="va-view-actions">
+          <button type="button" data-role="toggle-voxels" class="va-button va-dark" aria-pressed="false" disabled title="隐藏体素方块，便于查看热点区域和路网">隐藏体素</button>
           <button type="button" data-role="fit-view" class="va-button va-dark" disabled>居中</button>
           <button type="button" data-role="top-view" class="va-button va-dark" disabled>俯视</button>
         </div>
@@ -220,6 +232,7 @@ export function mountVoxelAtlas(
   const emptyView = el("empty-view");
   const busyOverlay = el("region-busy");
   const dropOverlay = el("drop-overlay");
+  const toggleVoxelsButton = el<HTMLButtonElement>("toggle-voxels");
   const fitButton = el<HTMLButtonElement>("fit-view");
   const topButton = el<HTMLButtonElement>("top-view");
 
@@ -231,7 +244,10 @@ export function mountVoxelAtlas(
     showAnchors: el<HTMLInputElement>("layer-anchors"),
     showAir: el<HTMLInputElement>("layer-air"),
     showGone: el<HTMLInputElement>("layer-gone"),
+    showPathHeatmap: el<HTMLInputElement>("layer-heatmap"),
   };
+  const heatmapLegend = el("heatmap-legend");
+  const heatmapLegendCount = el("heatmap-legend-count");
 
   const panelNames = ["directory", "facts", "navigation", "observation"] as const;
   type PanelName = (typeof panelNames)[number];
@@ -252,6 +268,7 @@ export function mountVoxelAtlas(
   let boxSelected = false;
   let loaded: RegionData | null = null;
   let renderHeightRange: HeightRange | null = null;
+  let showVoxels = true;
   let fileBusy = false;
   let regionBusy = false;
   let generation = 0;
@@ -350,6 +367,7 @@ export function mountVoxelAtlas(
     scene?.setHeightRange(range);
     updateLoadedBoundsLabel();
     renderFacts();
+    renderHeatmapLegend();
   });
 
   for (const item of panels) {
@@ -396,6 +414,7 @@ export function mountVoxelAtlas(
     for (const input of [xInput, zInput, radiusInput, minYInput, maxYInput]) {
       input.disabled = fileBusy || !scope;
     }
+    toggleVoxelsButton.disabled = !loaded;
     fitButton.disabled = !loaded;
     topButton.disabled = !loaded;
     busyOverlay.hidden = !regionBusy;
@@ -439,6 +458,7 @@ export function mountVoxelAtlas(
       '<span><b>—</b> 体素格</span><span><b>—</b> 非空气</span><span><b>—</b> 记录点</span><span class="va-stat-note">未知位置不会补成空气或方块</span>';
     showSelection(null);
     renderFacts();
+    renderHeatmapLegend();
     updateAvailability();
   }
 
@@ -692,6 +712,7 @@ export function mountVoxelAtlas(
       note.textContent = `${num(result.stats.sections)} 个 Section · ${num(result.stats.staleCells)} 格已标过期`;
       regionStatsEl.append(note);
       renderFacts();
+      renderHeatmapLegend();
       showSelection(null);
       setPanel("directory", false);
       statusEl.textContent =
@@ -768,6 +789,20 @@ export function mountVoxelAtlas(
     }
   }
 
+  function renderHeatmapLegend() {
+    const enabled = layerInputs.showPathHeatmap.checked;
+    heatmapLegend.hidden = !enabled;
+    if (!enabled) return;
+    const visible = filterVisiblePathHeatCells(
+      loaded?.pathHeatmap ?? [],
+      renderHeightRange
+    );
+    heatmapLegendCount.textContent =
+      visible.length === 0
+        ? "当前选区暂无路径热度数据"
+        : `${num(visible.length)} 个热点格 · ${num(buildPathHeatEdges(visible).length)} 条走廊连线`;
+  }
+
   function showSelection(selection: ViewerSelection) {
     inspectorContentEl.replaceChildren();
     if (!selection) {
@@ -815,6 +850,27 @@ export function mountVoxelAtlas(
       const note = document.createElement("p");
       note.className = "va-detail-note";
       note.textContent = "显示最后保存的观测，不等于当前世界状态或已验证可通行。";
+      inspectorContentEl.append(note);
+    } else if (selection.type === "heat") {
+      const cell = selection.cell;
+      inspectorTitleEl.textContent = `路径热点 (${cell.x}, ${cell.y}, ${cell.z})`;
+      row("落脚坐标 X / Y / Z", `${cell.x} / ${cell.y} / ${cell.z}`);
+      row("走廊桶 bx / by / bz", `${cell.bx} / ${cell.by} / ${cell.bz}`);
+      row("累计通行次数", cell.hits);
+      row("最近经过", timestamp(cell.lastVisitedAt));
+      row(
+        "走廊出边数",
+        `${countOutgoingCorridorDirections(cell.outMask)} 方向 (0x${cell.outMask.toString(16)})`
+      );
+      row(
+        "通道标记",
+        (cell.flags & CORRIDOR_FLAG_DOORWAY) !== 0 ? "门/栅栏通道" : "普通通道"
+      );
+      inspectorContentEl.append(data);
+      const note = document.createElement("p");
+      note.className = "va-detail-note";
+      note.textContent =
+        "来自走廊晶格的实测通行记录，仅反映历史热度，不代表当前时刻一定畅通。";
       inspectorContentEl.append(note);
     } else {
       const fact = selection.fact;
@@ -1032,20 +1088,41 @@ export function mountVoxelAtlas(
   clearButton.addEventListener("click", () => {
     void clearAll();
   });
-  for (const input of Object.values(layerInputs)) {
-    input.addEventListener("change", () => {
-      scene?.setOptions({
-        showAir: layerInputs.showAir.checked,
-        showResources: layerInputs.showResources.checked,
-        showContainers: layerInputs.showContainers.checked,
-        showPortals: layerInputs.showPortals.checked,
-        showPlaces: layerInputs.showPlaces.checked,
-        showAnchors: layerInputs.showAnchors.checked,
-        showGone: layerInputs.showGone.checked,
-      });
-      renderFacts();
+  function syncVoxelsButton() {
+    const hidden = !showVoxels;
+    toggleVoxelsButton.setAttribute("aria-pressed", String(hidden));
+    toggleVoxelsButton.textContent = hidden ? "显示体素" : "隐藏体素";
+    toggleVoxelsButton.title = hidden
+      ? "显示体素方块"
+      : "隐藏体素方块，便于查看热点区域和路网";
+  }
+
+  function syncSceneOptions() {
+    scene?.setOptions({
+      showVoxels,
+      showAir: layerInputs.showAir.checked,
+      showResources: layerInputs.showResources.checked,
+      showContainers: layerInputs.showContainers.checked,
+      showPortals: layerInputs.showPortals.checked,
+      showPlaces: layerInputs.showPlaces.checked,
+      showAnchors: layerInputs.showAnchors.checked,
+      showGone: layerInputs.showGone.checked,
+      showPathHeatmap: layerInputs.showPathHeatmap.checked,
     });
   }
+
+  for (const input of Object.values(layerInputs)) {
+    input.addEventListener("change", () => {
+      syncSceneOptions();
+      renderFacts();
+      renderHeatmapLegend();
+    });
+  }
+  toggleVoxelsButton.addEventListener("click", () => {
+    showVoxels = !showVoxels;
+    syncVoxelsButton();
+    syncSceneOptions();
+  });
   fitButton.addEventListener("click", () => scene?.fit());
   topButton.addEventListener("click", () => scene?.top());
 
@@ -1077,6 +1154,7 @@ export function mountVoxelAtlas(
   root.addEventListener("dragover", onDragOver);
   root.addEventListener("drop", onDrop);
 
+  renderHeatmapLegend();
   updateAvailability();
 
   return {

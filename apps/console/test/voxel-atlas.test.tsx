@@ -18,7 +18,7 @@ import {
 } from "../src/voxel-atlas/palette-bits";
 import { collisionProvider } from "../src/voxel-atlas/pathfinding/collision";
 import { simulateRoute } from "../src/voxel-atlas/pathfinding/simulate";
-import { selectVisibleSliceCells } from "../src/voxel-atlas/scene";
+import { isCellVisible, selectVisibleSliceCells } from "../src/voxel-atlas/scene";
 import { isDarkTheme, observeTheme } from "../src/voxel-atlas/theme";
 import type { RegionData, ViewerCell } from "../src/voxel-atlas/types";
 import {
@@ -162,6 +162,122 @@ describe("Voxel Atlas integration in Ludens Console", () => {
     expect(container.textContent).toContain("体素地图");
     expect(container.textContent).toContain("alpha · spatial.sqlite");
     expect(container.textContent).toContain("iron_ore");
+  });
+
+  it("defaults the path heatmap layer off, toggles its legend, and reports loaded counts", async () => {
+    window.location.hash = "#/voxel-atlas?session=alpha";
+    const backend = createBackend((url) => {
+      if (url.endsWith("/health")) return json(healthSample);
+      if (url.includes("/api/v1/sessions") && !url.includes("/sessions/")) {
+        return json({ items: [sessionStateSample] });
+      }
+      if (url.endsWith("/voxel-map/summary")) return json(voxelSummarySample);
+      if (url.includes("/voxel-map/region")) return json(voxelRegionSample);
+      return json(sampleBodyFor(url, "GET"));
+    });
+
+    await act(async () => {
+      root.render(<ConsoleApp backend={backend} />);
+    });
+    await flush();
+
+    const checkbox = container.querySelector<HTMLInputElement>(
+      '[data-role="layer-heatmap"]'
+    )!;
+    const legend = container.querySelector<HTMLElement>(
+      '[data-role="heatmap-legend"]'
+    )!;
+    const count = container.querySelector<HTMLElement>(
+      '[data-role="heatmap-legend-count"]'
+    )!;
+    expect(checkbox.checked).toBe(false);
+    expect(legend.hidden).toBe(true);
+
+    await act(async () => {
+      checkbox.checked = true;
+      checkbox.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    expect(legend.hidden).toBe(false);
+    expect(count.textContent).toContain("2 个热点格");
+    expect(count.textContent).toContain("1 条走廊连线");
+
+    await act(async () => {
+      checkbox.checked = false;
+      checkbox.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(legend.hidden).toBe(true);
+  });
+
+  it("toggles voxel display visibility via the viewport button without affecting the path heatmap layer", async () => {
+    window.location.hash = "#/voxel-atlas";
+    const backend = createBackend((url) => {
+      if (url.endsWith("/health")) return json(healthSample);
+      if (url.includes("/api/v1/sessions") && !url.includes("/sessions/")) {
+        return json({ items: [sessionStateSample] });
+      }
+      if (url.endsWith("/voxel-map/summary")) return json(voxelSummarySample);
+      if (url.includes("/voxel-map/region")) return json(voxelRegionSample);
+      return json(sampleBodyFor(url, "GET"));
+    });
+
+    await act(async () => {
+      root.render(<ConsoleApp backend={backend} />);
+    });
+    await flush();
+
+    const toggleVoxels = container.querySelector<HTMLButtonElement>(
+      '[data-role="toggle-voxels"]'
+    )!;
+    expect(toggleVoxels).not.toBeNull();
+    expect(toggleVoxels.disabled).toBe(true);
+    expect(toggleVoxels.getAttribute("aria-pressed")).toBe("false");
+    expect(toggleVoxels.textContent).toBe("隐藏体素");
+
+    // Load session alpha -> toggle button becomes enabled.
+    const select = container.querySelector<HTMLSelectElement>(
+      '[data-role="session-select"]'
+    )!;
+    await act(async () => {
+      select.value = "alpha";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    expect(toggleVoxels.disabled).toBe(false);
+
+    // Enable path heatmap, then hide voxels to inspect hotspots & corridor links cleanly.
+    const heatmapCheckbox = container.querySelector<HTMLInputElement>(
+      '[data-role="layer-heatmap"]'
+    )!;
+    const heatmapLegend = container.querySelector<HTMLElement>(
+      '[data-role="heatmap-legend"]'
+    )!;
+    await act(async () => {
+      heatmapCheckbox.checked = true;
+      heatmapCheckbox.dispatchEvent(new Event("change", { bubbles: true }));
+      toggleVoxels.click();
+    });
+    expect(toggleVoxels.getAttribute("aria-pressed")).toBe("true");
+    expect(toggleVoxels.textContent).toBe("显示体素");
+    expect(heatmapCheckbox.checked).toBe(true);
+    expect(heatmapLegend.hidden).toBe(false);
+
+    // Clicking again restores voxel visibility.
+    await act(async () => {
+      toggleVoxels.click();
+    });
+    expect(toggleVoxels.getAttribute("aria-pressed")).toBe("false");
+    expect(toggleVoxels.textContent).toBe("隐藏体素");
+
+    // Clearing disables the button again.
+    const clearButton = container.querySelector<HTMLButtonElement>(
+      '[data-role="clear-file"]'
+    )!;
+    await act(async () => {
+      clearButton.click();
+    });
+    await flush();
+    expect(toggleVoxels.disabled).toBe(true);
   });
 
   it("loads the full scope Y range initially and on 2D chunk box-selection so underground tunnels are not clipped", async () => {
@@ -790,6 +906,51 @@ describe("Voxel Atlas theme sync and vertical height slider", () => {
       sliced.surfaceCells.some((c) => c.x === 0 && c.y === 64 && c.z === 0)
     ).toBe(true);
     expect(sliced.surfaceCells).toHaveLength(18);
+  });
+
+  it.each([
+    {
+      label: "solid cell visible when showVoxels=true inside range",
+      state: "minecraft:stone",
+      y: 64,
+      visibility: { showVoxels: true, showAir: false },
+      heightRange: { minY: 60, maxY: 70 },
+      expected: true,
+    },
+    {
+      label: "solid cell hidden when showVoxels=false",
+      state: "minecraft:stone",
+      y: 64,
+      visibility: { showVoxels: false, showAir: true },
+      heightRange: null,
+      expected: false,
+    },
+    {
+      label: "air cell stays visible when showAir=true and showVoxels=false",
+      state: "minecraft:air",
+      y: 64,
+      visibility: { showVoxels: false, showAir: true },
+      heightRange: null,
+      expected: true,
+    },
+    {
+      label: "air cell hidden when showAir=false even if showVoxels=true",
+      state: "minecraft:cave_air",
+      y: 64,
+      visibility: { showVoxels: true, showAir: false },
+      heightRange: null,
+      expected: false,
+    },
+    {
+      label: "solid cell outside Y height range is hidden even when showVoxels=true",
+      state: "minecraft:stone",
+      y: 75,
+      visibility: { showVoxels: true, showAir: false },
+      heightRange: { minY: 60, maxY: 70 },
+      expected: false,
+    },
+  ])("isCellVisible: $label", ({ state, y, visibility, heightRange, expected }) => {
+    expect(isCellVisible(state, y, visibility, heightRange)).toBe(expected);
   });
 });
 

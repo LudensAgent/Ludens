@@ -9,7 +9,8 @@ export type IconKind =
   | "anchor"
   | "air"
   | "gone"
-  | "redstone";
+  | "redstone"
+  | "heatmap";
 
 export type FactVisual = { key: string; canvas: HTMLCanvasElement };
 
@@ -31,6 +32,7 @@ const ICON_KINDS: readonly IconKind[] = [
   "air",
   "gone",
   "redstone",
+  "heatmap",
 ];
 
 const isIconKind = (value: string): value is IconKind =>
@@ -225,8 +227,37 @@ const REDSTONE: Sprite = {
   palette: { r: "#d9392b", R: "#8f1c14" },
 };
 
+const HEATMAP: Sprite = {
+  rows: [
+    "................",
+    "..........rr....",
+    ".........roor...",
+    "........oo......",
+    ".......oyy......",
+    "......yy........",
+    ".....yg.........",
+    "....gg..........",
+    "...gg...........",
+    "...cg...........",
+    "..cc............",
+    "..c.............",
+    ".bc.............",
+    ".b..............",
+    "................",
+    "................",
+  ],
+  palette: {
+    b: "#0ea5e9",
+    c: "#38bdf8",
+    g: "#22c55e",
+    y: "#f59e0b",
+    o: "#f97316",
+    r: "#ef4444",
+  },
+};
+
 const SPRITES: Record<
-  "container" | "portal" | "place" | "anchor" | "air" | "redstone",
+  "container" | "portal" | "place" | "anchor" | "air" | "redstone" | "heatmap",
   Sprite
 > = {
   container: CHEST,
@@ -235,6 +266,7 @@ const SPRITES: Record<
   anchor: ANCHOR,
   air: GLASS,
   redstone: REDSTONE,
+  heatmap: HEATMAP,
 };
 
 /** Accent colors for an ore block, matched loosely against the recorded label. */

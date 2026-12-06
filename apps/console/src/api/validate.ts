@@ -70,6 +70,7 @@ import type {
   VoxelChunkTileView,
   VoxelDatabaseSummaryView,
   VoxelFactMarkerView,
+  VoxelPathHeatCellView,
   VoxelRegionDataView,
   VoxelRegionQueryView,
   VoxelScopeSummaryView,
@@ -3001,6 +3002,25 @@ function parseVoxelFactMarker(
   };
 }
 
+function parseVoxelPathHeatCell(
+  value: unknown,
+  path: string
+): VoxelPathHeatCellView {
+  const entry = object(value, path);
+  return {
+    bx: number(entry["bx"], `${path}.bx`),
+    by: number(entry["by"], `${path}.by`),
+    bz: number(entry["bz"], `${path}.bz`),
+    x: number(entry["x"], `${path}.x`),
+    y: number(entry["y"], `${path}.y`),
+    z: number(entry["z"], `${path}.z`),
+    outMask: number(entry["outMask"], `${path}.outMask`),
+    hits: number(entry["hits"], `${path}.hits`),
+    lastVisitedAt: number(entry["lastVisitedAt"], `${path}.lastVisitedAt`),
+    flags: number(entry["flags"], `${path}.flags`),
+  };
+}
+
 function parseVoxelRegionQuery(
   value: unknown,
   path: string
@@ -3033,6 +3053,15 @@ export function parseVoxelRegionData(value: unknown): VoxelRegionDataView {
       "voxelRegion.markers",
       parseVoxelFactMarker
     ),
+    ...(entry["pathHeatmap"] === undefined
+      ? {}
+      : {
+          pathHeatmap: parseArray(
+            entry["pathHeatmap"],
+            "voxelRegion.pathHeatmap",
+            parseVoxelPathHeatCell
+          ),
+        }),
     stats: {
       sections: number(stats["sections"], "voxelRegion.stats.sections"),
       observedCells: number(
