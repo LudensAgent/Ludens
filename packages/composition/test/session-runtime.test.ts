@@ -6379,7 +6379,7 @@ describe("createSessionRuntime", () => {
           },
           optional: ["timeoutMs", "sprint", "empty"],
         },
-        expected: "item:str, slot:obj, flags:arr, timeoutMs?:num, sprint?:bool, empty?:null",
+        expected: "item:str, slot:obj, flags:arr[str], timeoutMs?:num, sprint?:bool, empty?:null",
       },
       {
         label: "shows integer and finite numeric constraints, including zero bounds",
@@ -6408,20 +6408,20 @@ describe("createSessionRuntime", () => {
         expected: 'mode:str{"b"|"a"|"c"|"d"|"e"|"f"}, level:int[1..3]{1|3}, active:bool{false}',
       },
       {
-        label: "omits empty and oversize enums and keeps the 42-character boundary",
+        label: "renders up to ten enum values and keeps the 76-character tag boundary",
         schema: {
           type: "object",
           fields: {
             level: { type: "number", minimum: 1, maximum: 7, enum: [1, 2, 3, 4, 5, 6, 7] },
-            long: { type: "string", enum: ["012345678901234567890123456789012345678"] },
-            fits: { type: "string", enum: ["01234567890123456789012345678901234567"] },
+            long: { type: "string", enum: ["0".repeat(73)] },
+            fits: { type: "string", enum: ["0".repeat(72)] },
             empty: { type: "string", enum: [] },
           },
         },
-        expected: 'level:num[1..7], long:str, fits:str{"01234567890123456789012345678901234567"}, empty:str',
+        expected: `level:num[1..7]{1|2|3|4|5|6|7}, long:str, fits:str{"${"0".repeat(72)}"}, empty:str`,
       },
       {
-        label: "shows finite array limits and omits nonfinite limits",
+        label: "shows finite array limits and renders array item tags",
         schema: {
           type: "object",
           fields: {
@@ -6430,10 +6430,10 @@ describe("createSessionRuntime", () => {
             unlimited: { type: "array", items: { type: "boolean" }, maxItems: Infinity },
           },
         },
-        expected: "values:arr<=4, empty:arr<=0, unlimited:arr",
+        expected: "values:arr<=4[num], empty:arr<=0[str], unlimited:arr[bool]",
       },
       {
-        label: "summarizes four object fields in required-first order at one level",
+        label: "recursively renders nested objects two levels deep in required-first order",
         schema: {
           type: "object",
           fields: {
@@ -6449,10 +6449,133 @@ describe("createSessionRuntime", () => {
             },
           },
         },
-        expected: "options:{child:obj,tags:arr<=3,rest:arr,n?:int}",
+        expected: "options:{child:{value:str},tags:arr<=3[str],rest:arr[num],n?:int}",
       },
       {
-        label: "falls back for wide objects and caps the rendered suffix at 48 characters",
+        label: "renders depth-2 nested objects with nested enum and primitive fields",
+        schema: {
+          type: "object",
+          fields: {
+            target: {
+              type: "object",
+              fields: {
+                kind: { type: "string", enum: ["feet", "cell"] },
+                position: {
+                  type: "object",
+                  fields: {
+                    x: { type: "number" },
+                    y: { type: "number" },
+                    z: { type: "number" },
+                  },
+                },
+                expectedBlock: { type: "string" },
+              },
+              optional: ["expectedBlock"],
+            },
+            tool: { type: "string" },
+          },
+          optional: ["tool"],
+        },
+        expected:
+          'target:{kind:str{"feet"|"cell"},position:{x:num,y:num,z:num},expectedBlock?:str}, tool?:str',
+      },
+      {
+        label: "renders arrays of enums and arrays of objects with compact item tags",
+        schema: {
+          type: "object",
+          fields: {
+            allowedModes: {
+              type: "array",
+              items: { type: "string", enum: ["a", "b", "c", "d"] },
+              maxItems: 4,
+            },
+            materials: {
+              type: "array",
+              maxItems: 16,
+              items: {
+                type: "object",
+                fields: {
+                  name: { type: "string" },
+                  count: { type: "number", integer: true },
+                },
+              },
+            },
+          },
+          optional: ["allowedModes", "materials"],
+        },
+        expected:
+          'allowedModes?:arr<=4[str{"a"|"b"|"c"|"d"}], materials?:arr<=16[{name:str,count:int}]',
+      },
+      {
+        label: "renders eight and ten enum values inline and falls back beyond ten",
+        schema: {
+          type: "object",
+          fields: {
+            bearing: {
+              type: "string",
+              enum: ["N", "NE", "E", "SE", "S", "SW", "W", "NW"],
+            },
+            tier: {
+              type: "number",
+              integer: true,
+              enum: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            },
+            mode: {
+              type: "string",
+              enum: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"],
+            },
+          },
+        },
+        expected:
+          'bearing:str{"N"|"NE"|"E"|"SE"|"S"|"SW"|"W"|"NW"}, tier:int{1|2|3|4|5|6|7|8|9|10}, mode:str',
+      },
+      {
+        label: "caps nesting at two levels and degrades deeper objects and arrays cleanly",
+        schema: {
+          type: "object",
+          fields: {
+            a: {
+              type: "object",
+              fields: {
+                b: {
+                  type: "object",
+                  fields: {
+                    c: { type: "object", fields: { d: { type: "string" } } },
+                    list: { type: "array", items: { type: "number" } },
+                  },
+                },
+              },
+            },
+          },
+        },
+        expected: "a:{b:{c:obj,list:arr}}",
+      },
+      {
+        label: "omits array item tags when the item summary exceeds the per-array cap",
+        schema: {
+          type: "object",
+          fields: {
+            entries: {
+              type: "array",
+              maxItems: 8,
+              items: {
+                type: "object",
+                fields: {
+                  alphaBravo: { type: "string" },
+                  bravoBravo: { type: "string" },
+                  gammaBravo: { type: "string" },
+                  deltaBravo: { type: "string" },
+                  epochBravo: { type: "string" },
+                  zetaBravo: { type: "string" },
+                },
+              },
+            },
+          },
+        },
+        expected: "entries:arr<=8",
+      },
+      {
+        label: "keeps the first six object fields and marks omitted fields with an ellipsis",
         schema: {
           type: "object",
           fields: {
@@ -6464,19 +6587,45 @@ describe("createSessionRuntime", () => {
                 c: { type: "null" },
                 d: { type: "null" },
                 e: { type: "null" },
+                f: { type: "null" },
+                g: { type: "null" },
+                h: { type: "null" },
               },
-            },
-            long: {
-              type: "object",
-              fields: { abcdefghijklmnopqrstuvwxyzabcdefghijklmnop: { type: "string" } },
-            },
-            fits: {
-              type: "object",
-              fields: { abcdefghijklmnopqrstuvwxyzabcdefghijklmno: { type: "string" } },
+              optional: ["h"],
             },
           },
         },
-        expected: "wide:obj, long:obj, fits:{abcdefghijklmnopqrstuvwxyzabcdefghijklmno:str}",
+        expected: "wide:{a:null,b:null,c:null,d:null,e:null,f:null,...}",
+      },
+      {
+        label: "truncates an object once the next field would exceed 112 characters",
+        schema: {
+          type: "object",
+          fields: {
+            bounded: {
+              type: "object",
+              fields: {
+                first: { type: "string", enum: ["0123456789".repeat(5)] },
+                second: { type: "string", enum: ["0123456789".repeat(5)] },
+                third: { type: "string" },
+              },
+            },
+          },
+        },
+        expected: `bounded:{first:str{"${"0123456789".repeat(5)}"},...}`,
+      },
+      {
+        label: "falls back to :obj when no object field fits the summary budget",
+        schema: {
+          type: "object",
+          fields: {
+            big: {
+              type: "object",
+              fields: { ["x".repeat(110)]: { type: "string" } },
+            },
+          },
+        },
+        expected: "big:obj",
       },
       {
         label: "omits type suffix when a field schema has an unrecognized type",
@@ -6524,7 +6673,8 @@ describe("createSessionRuntime", () => {
           },
           optional: ["item", "emptyHand", "slot"],
         },
-        expected: "target:obj, item:str|emptyHand=true, slot?:int[0..45]",
+        expected:
+          "target:{kind:str,a:str,b:str,c:str,d:str}, item:str|emptyHand=true, slot?:int[0..45]",
       },
       {
         label: "does not pair optional field when description only states mutual exclusion or default",
