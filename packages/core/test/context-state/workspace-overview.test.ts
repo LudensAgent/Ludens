@@ -365,7 +365,8 @@ test("an overflowing body leaves the full character budget available to focus", 
     currentMethod: method,
     constraints: [{ id: "limit", text: "Retain the reference evidence. ".repeat(20), evidenceRefs: [] }],
   });
-  const expected = `Workspace ws_1 (revision 3, open)\nCurrent method: ${method}`;
+  const header = "Workspace ws_1 (revision 3, open)";
+  const expected = `Current method: ${method}`;
   for (const [label, maxOverviewChars] of [
     ["exact focus fit", expected.length],
     ["room for a short truncation notice", expected.length + 40],
@@ -376,6 +377,7 @@ test("an overflowing body leaves the full character budget available to focus", 
     assert.ok((body?.length ?? 0) <= maxOverviewChars && activeFocus.length <= maxOverviewChars, label);
     assert.ok(renderWorkingContextOverview(stage, limits).length <= maxOverviewChars, label);
     if (maxOverviewChars >= expected.length) assert.ok(activeFocus.startsWith(expected), label);
+    if (maxOverviewChars >= header.length) assert.ok(body?.startsWith(header), label);
   }
 });
 
@@ -747,16 +749,18 @@ test("merges only the selected workspace into the focus", () => {
     workspaceOf({ taskRef: "task_1" })
   );
   assert.equal(merged.goal?.id, "goal_1");
-  assert.ok(merged.stateSummary?.startsWith("Caller summary\n\nWorkspace ws_1"));
+  assert.ok(merged.stateSummary?.startsWith("Caller summary"));
+  assert.match(merged.stateBody ?? "", /Workspace ws_1 \(revision 3, open\)/);
   assert.deepEqual(merged.activeTaskIds, ["task_1", "task_2"]);
   assert.equal(merged.stateSummary?.includes("ws_2"), false);
+  assert.equal(merged.stateBody?.includes("ws_2"), false);
 
   const noBase = mergeWorkingContextFocus(
     {},
     workspaceOf()
   );
   assert.equal("activeTaskIds" in noBase, false);
-  assert.match(noBase.stateSummary ?? "", /Workspace ws_1/);
+  assert.match(noBase.stateBody ?? "", /Workspace ws_1/);
 });
 
 test("parsePosition3D extracts finite 3D coordinates and rejects non-coordinates", () => {
@@ -1758,31 +1762,34 @@ test("only the open stage's relevant route, drain and resupply facts enter its f
   const commute = "Gathering commute fact: ~1min across 2 movement executions in this stage (~82m travelled, furthest site ~41m from start).";
   const burn = "Gathering burn-rate fact: fiber -4 over ~20min online (~2/10min, stock: 3 carried + 5 stored + 2 remembered); probe -12 dur over ~20min online (~6 dur/10min, stock: 45/100 dur carried).";
   const resupply = "Recurring resupply fact: fiber declared in needs across 2 recent stages (targets: 6, 10).";
-  const ledger = /^(?:Exploration route|Exploration drain|Gathering commute|Gathering burn-rate|Recurring resupply|Recent consumption) fact:/;
-  for (const [label, stage, tracker, expected] of [
-    ["exploration overrides needs", { goalKind: "exploration", needs }, { inferredGoalKind: "gathering" }, exploration],
-    ["inferred exploration", {}, { inferredGoalKind: "exploration" }, exploration],
-    ["gathering", { goalKind: "gathering" }, {}, [commute, burn, resupply]],
-    ["legacy needs", { needs }, {}, [commute, burn, resupply]],
-    ["construction", { goalKind: "construction" }, {}, []],
-    ["combat", { goalKind: "combat" }, {}, []],
-    ["production", { goalKind: "production" }, {}, [resupply]],
-    ["general overrides inference", { goalKind: "general" }, { inferredGoalKind: "exploration" }, []],
-    ["unclassified stage", {}, {}, []],
-    ["unclassified after gathering", {}, { stageWorkspaceId: "ws_previous", inferredGoalKind: "gathering" }, []],
-    ["completed exploration checklist", { goalKind: "exploration", checklist: finished }, {}, exploration],
-    ["explicit preparation needs", { goalKind: "construction", needs }, {}, []],
-    ["closed", { goalKind: "exploration", lifecycle: "closed" }, {}, []],
-    ["suspended", { goalKind: "gathering", lifecycle: "suspended", needs }, {}, []],
-    ["project reserves", { horizon: "project", needs }, {}, []],
-    ["exploration after a stage switch", { goalKind: "exploration" }, { stageWorkspaceId: "ws_previous" }, []],
-    ["session burn spans stages", { goalKind: "gathering" }, { stageWorkspaceId: "ws_previous" }, [burn, resupply]],
+  const ledger = /^(?:Exploration route|Exploration drain|Gathering commute|Gathering burn-rate|Recent consumption) fact:/;
+  const macroLedger = /^Recurring resupply fact:/;
+  for (const [label, stage, tracker, expected, expectedMacro] of [
+    ["exploration overrides needs", { goalKind: "exploration", needs }, { inferredGoalKind: "gathering" }, exploration, []],
+    ["inferred exploration", {}, { inferredGoalKind: "exploration" }, exploration, []],
+    ["gathering", { goalKind: "gathering" }, {}, [commute, burn], [resupply]],
+    ["legacy needs", { needs }, {}, [commute, burn], [resupply]],
+    ["construction", { goalKind: "construction" }, {}, [], []],
+    ["combat", { goalKind: "combat" }, {}, [], []],
+    ["production", { goalKind: "production" }, {}, [], [resupply]],
+    ["general overrides inference", { goalKind: "general" }, { inferredGoalKind: "exploration" }, [], []],
+    ["unclassified stage", {}, {}, [], []],
+    ["unclassified after gathering", {}, { stageWorkspaceId: "ws_previous", inferredGoalKind: "gathering" }, [], []],
+    ["completed exploration checklist", { goalKind: "exploration", checklist: finished }, {}, exploration, []],
+    ["explicit preparation needs", { goalKind: "construction", needs }, {}, [], []],
+    ["closed", { goalKind: "exploration", lifecycle: "closed" }, {}, [], []],
+    ["suspended", { goalKind: "gathering", lifecycle: "suspended", needs }, {}, [], []],
+    ["project reserves", { horizon: "project", needs }, {}, [], []],
+    ["exploration after a stage switch", { goalKind: "exploration" }, { stageWorkspaceId: "ws_previous" }, [], []],
+    ["session burn spans stages", { goalKind: "gathering" }, { stageWorkspaceId: "ws_previous" }, [burn], [resupply]],
   ] as const) {
     const workspace = workspaceOf({ horizon: "stage", ...stage });
     const { activeFocus, body } = renderWorkingContextSplit(workspace, undefined, { ...facts, ...tracker });
     assert.deepEqual(activeFocus.split("\n").filter(line => ledger.test(line)), expected, label);
     assert.ok(!body?.split("\n").some(line => ledger.test(line)), label);
-    const header = activeFocus.split("\n")[0];
+    assert.deepEqual(body?.split("\n").filter(line => macroLedger.test(line)) ?? [], expectedMacro, label);
+    assert.ok(!activeFocus.split("\n").some(line => macroLedger.test(line)), label);
+    const header = body?.split("\n")[0] ?? "";
     if (workspace.goalKind) assert.ok(header.endsWith(`, ${workspace.horizon}, ${workspace.goalKind})`), label);
     else assert.ok(header.endsWith(`, ${workspace.horizon})`), label);
   }
@@ -1803,30 +1810,31 @@ test("cross-stage route, frontier, and time evidence appear only in eligible wor
   const route = "Prior-space stage route (cavern): ~32m cumulative travel vs ~8m net from stage start, max reach ~10m.";
   const frontier = "Space frontier fact (surface): 0 new 16m sectors across the last 2 stages (~80m travelled within 7 already-visited sectors).";
   const time = "Recent stage time fact: ~2min online across 2 gathering/production stages vs ~0min across 1 exploration stage in the last 4 closed stages.";
-  const crossStage = /^(?:Prior-space stage route|Space frontier fact|Recent stage time fact)/;
-  for (const [label, workspace, overrides, expected] of [
-    ["exploration", { goalKind: "exploration" }, {}, [route, frontier, time]],
-    ["gathering", { goalKind: "gathering" }, {}, [frontier, time]],
-    ["production", { goalKind: "production" }, {}, [frontier, time]],
-    ["general", { goalKind: "general" }, {}, []],
-    ["closed", { goalKind: "exploration", lifecycle: "closed" }, {}, []],
-    ["project", { horizon: "project", goalKind: "exploration" }, {}, []],
-    ["different stage keeps session time only", { goalKind: "exploration" }, { stageWorkspaceId: "ws_previous" }, [time]],
+  const crossStage = /^(?:Prior-space stage route|Space frontier fact)/;
+  for (const [label, workspace, overrides, expected, expectedMacro] of [
+    ["exploration", { goalKind: "exploration" }, {}, [route, frontier], [time]],
+    ["gathering", { goalKind: "gathering" }, {}, [frontier], [time]],
+    ["production", { goalKind: "production" }, {}, [frontier], [time]],
+    ["general", { goalKind: "general" }, {}, [], []],
+    ["closed", { goalKind: "exploration", lifecycle: "closed" }, {}, [], []],
+    ["project", { horizon: "project", goalKind: "exploration" }, {}, [], []],
+    ["different stage keeps session time only", { goalKind: "exploration" }, { stageWorkspaceId: "ws_previous" }, [], [time]],
     ["route and frontier below thresholds", { goalKind: "exploration" }, {
       priorStageSpaceRoutes: [{ ...prior, cumulativePathM: 31.9 }],
       spaceFrontierStagnation: { ...stagnation, zeroNewSectorStages: 1 },
-    }, [time]],
-    ["first qualifying route", { goalKind: "exploration" }, { priorStageSpaceRoutes: [{ ...prior, space: "ridge", cumulativePathM: 10 }, prior] }, [route, frontier, time]],
-    ["too few resupply stages", { goalKind: "production" }, { recentStageMixFact: { ...mix, resupplyStages: 1 } }, [frontier]],
-    ["too little online time", { goalKind: "production" }, { recentStageMixFact: { ...mix, resupplyOnlineMs: 119_999 } }, [frontier]],
+    }, [], [time]],
+    ["first qualifying route", { goalKind: "exploration" }, { priorStageSpaceRoutes: [{ ...prior, space: "ridge", cumulativePathM: 10 }, prior] }, [route, frontier], [time]],
+    ["too few resupply stages", { goalKind: "production" }, { recentStageMixFact: { ...mix, resupplyStages: 1 } }, [frontier], []],
+    ["too little online time", { goalKind: "production" }, { recentStageMixFact: { ...mix, resupplyOnlineMs: 119_999 } }, [frontier], []],
     ["plural exploration stages and rounded minutes", { goalKind: "exploration" }, {
       recentStageMixFact: { ...mix, resupplyOnlineMs: 159_000, explorationStages: 2, explorationOnlineMs: 91_000, windowStages: 6 },
-    }, [route, frontier, "Recent stage time fact: ~3min online across 2 gathering/production stages vs ~2min across 2 exploration stages in the last 6 closed stages."]],
+    }, [route, frontier], ["Recent stage time fact: ~3min online across 2 gathering/production stages vs ~2min across 2 exploration stages in the last 6 closed stages."]],
   ] as const) {
     const stage = workspaceOf({ horizon: "stage", ...workspace });
     const { activeFocus, body } = renderWorkingContextSplit(stage, undefined, { ...history, ...overrides });
     assert.deepEqual(activeFocus.split("\n").filter(line => crossStage.test(line)), expected, label);
-    assert.equal(body, renderWorkingContextSplit(stage).body, label);
+    assert.ok(!activeFocus.includes("Recent stage time fact:"), label);
+    assert.deepEqual(body?.split("\n").filter(line => line.startsWith("Recent stage time fact:")) ?? [], expectedMacro, label);
   }
 });
 
@@ -1843,12 +1851,14 @@ test("renders rework and durable depletion as observation-only facts in the appl
   const two = "Project rework fact: 2 recent gathering/production stages (~3min online) completed with 0 parent project milestones advanced.";
   const three = "Project rework fact: 3 recent gathering/production stages (~3min online) completed with 0 parent project milestones advanced.";
   const selectFacts = (text: string) => text.split("\n").filter(line => /^(?:Project rework|Durable depletion) fact:/.test(line));
+  // Split layout anchors eligible macro facts in the cached body even when a mature progressing
+  // stage would have compacted the same hint out of the volatile focus.
   for (const [label, kind, stageRuns, count, complete, expected] of [
     ["early gathering", "gathering", 1, 2, false, [two, durable]],
-    ["mature production", "production", 6, 2, false, [durable]],
+    ["mature production", "production", 6, 2, false, [two, durable]],
     ["mature gathering", "gathering", 6, 3, false, [three, durable]],
     ["early exploration", "exploration", 5, 2, false, [two]],
-    ["mature exploration", "exploration", 6, 2, false, []],
+    ["mature exploration", "exploration", 6, 2, false, [two]],
     ["mature exploration with three completions", "exploration", 6, 3, false, [three]],
     ["active other kind", "construction", 1, 3, false, []],
     ["completed other kind", "construction", 20, 2, true, [two, durable]],
@@ -1859,9 +1869,9 @@ test("renders rework and durable depletion as observation-only facts in the appl
       checklist: [{ id: "c", text: "Measure", status: complete ? "done" : "active", updatedAt: 1 }] });
     const facts = { stageRuns, durableDepletionFacts, projectReworkFact: { resupplyStagesSinceParentMilestone: count, resupplyOnlineMs: 159_000 } };
     const { activeFocus, body } = renderWorkingContextSplit(stage, undefined, facts);
-    assert.deepEqual(selectFacts(activeFocus).sort(), [...expected].sort(), label);
-    assert.equal(body, renderWorkingContextSplit(stage).body, label);
-    assert.doesNotMatch(selectFacts(activeFocus).join(" "), /\b(?:should|must|use|craft|upgrade|tier|recipe|instead|recommend)\b/i, label);
+    assert.deepEqual(selectFacts(body ?? "").sort(), [...expected].sort(), label);
+    assert.deepEqual(selectFacts(activeFocus), [], label);
+    assert.doesNotMatch(selectFacts(body ?? "").join(" "), /\b(?:should|must|use|craft|upgrade|tier|recipe|instead|recommend)\b/i, label);
     for (const overrides of [{ horizon: "project" }, { lifecycle: "suspended" }, { lifecycle: "closed" }] as const) {
       assert.deepEqual(selectFacts(renderWorkingContextOverview({ ...stage, ...overrides }, undefined, facts)), [], label);
     }
@@ -1892,7 +1902,7 @@ test("renders rework and durable depletion as observation-only facts in the appl
     const parentProject = workspaceOf({ workspaceId: headerId, horizon: "project",
       milestones: [{ id: "m", title: "Verify", status, updatedAt: 1 }] });
     const stage = workspaceOf({ horizon: "stage", goalKind: "gathering", parentWorkspaceId: parentId });
-    assert.deepEqual(selectFacts(renderWorkingContextSplit(stage, undefined, { parentProject, projectReworkFact: scoped }).activeFocus),
+    assert.deepEqual(selectFacts(renderWorkingContextSplit(stage, undefined, { parentProject, projectReworkFact: scoped }).body ?? ""),
       visible ? [two] : [], label);
   }
   const longId = "x".repeat(100);
@@ -1927,8 +1937,9 @@ test("renders rework and durable depletion as observation-only facts in the appl
       durableDepletionFacts,
       ...extraFacts,
     });
-    assert.deepEqual(selectFacts(view.activeFocus).sort(), [...expected].sort(), label);
-    assert.doesNotMatch(selectFacts(view.activeFocus).join(" "), /\b(?:should|must|use|craft|upgrade|tier|recipe|instead|recommend)\b/i, label);
+    assert.deepEqual(selectFacts(view.body ?? "").sort(), [...expected].sort(), label);
+    assert.deepEqual(selectFacts(view.activeFocus), [], label);
+    assert.doesNotMatch(selectFacts(view.body ?? "").join(" "), /\b(?:should|must|use|craft|upgrade|tier|recipe|instead|recommend)\b/i, label);
   }
 });
 
@@ -1947,7 +1958,7 @@ test("mature progressing exploration stages compact orientation while retaining 
       ["gauge", { remaining: 5, maximum: 50, stacks: 1 }],
     ]),
   };
-  const orientation = ["Prior-space stage route (valley):", "Recent stage time fact:", "intact gear probe 40/50"];
+  const orientation = ["Prior-space stage route (valley):", "intact gear probe 40/50"];
   const needsHint = "For supply targets, needs can record each resource and quantity.";
   for (const [label, stageRuns, runsSinceLastProgress, status, detour, showOrientation, showNeedsHint, showHeader] of [
     ["unknown stage age", undefined, 2, "active", undefined, true, true, true],
@@ -1977,7 +1988,8 @@ test("mature progressing exploration stages compact orientation while retaining 
     ]) {
       assert.ok(activeFocus.includes(fragment), `${label}: ${fragment}`);
     }
-    assert.equal(body, renderWorkingContextSplit(stage).body, `${label}: cached body`);
+    assert.ok(body?.includes("Recent stage time fact:"), `${label}: stage time anchored in body`);
+    assert.ok(!activeFocus.includes("Recent stage time fact:"), `${label}: stage time left the focus`);
   }
 
   const stage = workspaceOf({
@@ -1998,11 +2010,12 @@ test("resupply stages compact cross-stage facts and duplicate focus while progre
   };
   const frontier = "Space frontier fact (ridge): 0 new 16m sectors across the last 2 stages (~80m travelled within 7 already-visited sectors).";
   const recurring = "Recurring resupply fact: fiber declared in needs across 2 recent stages (targets: 6, 10).";
-  const focusHeader = "Current focus item: [>] stock: Count supplies";
+  const stockText = "Count supplies in the marked crates beside the northern cache before the next resupply run.";
+  const focusHeader = `Current focus item: [>] stock: ${stockText}`;
   for (const goalKind of ["gathering", "production"] as const) {
     const stage = workspaceOf({
       horizon: "stage", goalKind, taskRef: "stock",
-      checklist: [{ id: "stock", text: "Count supplies", status: "active", updatedAt: 1 }],
+      checklist: [{ id: "stock", text: stockText, status: "active", updatedAt: 1 }],
     });
     for (const [label, stageRuns, runsSinceLastProgress, status, detour, showOrientation, showHeader] of [
       ["unknown stage age", undefined, 5, "active", undefined, true, true],
@@ -2013,16 +2026,17 @@ test("resupply stages compact cross-stage facts and duplicate focus while progre
       ["all blocked", 6, 5, "blocked", undefined, true, false],
       ["checklist complete", 6, 5, "done", undefined, true, false],
     ] as const) {
-      const { activeFocus } = renderWorkingContextSplit({
+      const { activeFocus, body } = renderWorkingContextSplit({
         ...stage, detour,
-        checklist: [{ id: "stock", text: "Count supplies", status, updatedAt: 1 }],
+        checklist: [{ id: "stock", text: stockText, status, updatedAt: 1 }],
       }, undefined, { ...facts, stageRuns, runsSinceLastProgress });
       const lines = activeFocus.split("\n");
       const caseLabel = `${goalKind}, ${label}`;
       assert.equal(lines.includes(frontier), showOrientation, `${caseLabel}: frontier`);
-      assert.equal(lines.includes(recurring), showOrientation, `${caseLabel}: resupply`);
+      assert.ok(body?.includes(recurring), `${caseLabel}: resupply anchored in body`);
+      assert.ok(!activeFocus.includes(recurring), `${caseLabel}: resupply left the focus`);
       assert.equal(lines.includes(focusHeader), showHeader, `${caseLabel}: focus header`);
-      assert.equal(lines.includes("- [>] stock: Count supplies"), status === "active", `${caseLabel}: active checklist row`);
+      assert.equal(lines.includes(`- [>] stock: ${stockText}`), status === "active", `${caseLabel}: active checklist row`);
     }
 
     const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 670 };
@@ -2031,7 +2045,7 @@ test("resupply stages compact cross-stage facts and duplicate focus while progre
     assert.match(early.activeFocus, /workspace overview truncated/, goalKind);
     assert.ok(early.body?.includes("Constraints:"), goalKind);
     assert.equal(mature.body, early.body, goalKind);
-    assert.ok(mature.activeFocus.includes("- [>] stock: Count supplies"), `${goalKind}: keeps active row at 670`);
+    assert.ok(mature.activeFocus.includes(`- [>] stock: ${stockText}`), `${goalKind}: keeps active row at 670`);
     assert.ok(!mature.activeFocus.includes(focusHeader), `${goalKind}: omits duplicate focus header at 670`);
 
     const checklistClippedLimits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 375 };
@@ -2039,7 +2053,7 @@ test("resupply stages compact cross-stage facts and duplicate focus while progre
     for (const runsSinceLastProgress of [5, 6, 100]) {
       const label = `${goalKind}, ${runsSinceLastProgress} runs since progress at 375 characters`;
       const clipped = renderWorkingContextSplit(stage, checklistClippedLimits, { ...facts, stageRuns: 6, runsSinceLastProgress });
-      assert.ok(!clipped.activeFocus.includes("- [>] stock: Count supplies"), label);
+      assert.ok(!clipped.activeFocus.includes(`- [>] stock: ${stockText}`), label);
       assert.ok(clipped.activeFocus.split("\n").includes(focusHeader), label);
       assert.ok(clipped.activeFocus.length <= checklistClippedLimits.maxOverviewChars, label);
       assert.equal(clipped.body, earlyClipped.body, label);
@@ -2266,11 +2280,11 @@ test("recurring resupply reports up to four historical needs after the current t
     ["one resource", history.slice(0, 1), "Recurring resupply fact: fiber declared in needs across 3 recent stages (targets: 2, 1, 2)."],
     ["bounded history", history, "Recurring resupply fact: fiber declared in needs across 3 recent stages (targets: 2, 1, 2); oil declared in needs across 2 recent stages (targets: 3, 4); part declared in needs across 2 recent stages (targets: 7, 8); spool declared in needs across 2 recent stages (targets: 5, 6)."],
   ] as const) {
-    const lines = renderWorkingContextSplit(stage, undefined, { recurringResupplyFacts: facts }).activeFocus.split("\n");
-    assert.equal(lines.find(line => line.startsWith("Recurring resupply fact:")), expected, label);
-    const needs = lines.indexOf("Declared needs (budget only, not owned): wire x10");
-    assert.ok(needs >= 0, label);
-    if (expected) assert.equal(lines[needs + 1], expected, label);
+    const split = renderWorkingContextSplit(stage, undefined, { recurringResupplyFacts: facts });
+    const lines = split.activeFocus.split("\n");
+    assert.ok(lines.includes("Declared needs (budget only, not owned): wire x10"), label);
+    assert.ok(!lines.some(line => line.startsWith("Recurring resupply fact:")), label);
+    assert.equal((split.body ?? "").split("\n").find(line => line.startsWith("Recurring resupply fact:")), expected, label);
   }
 });
 
@@ -2707,11 +2721,12 @@ test("split workspace retains completed evidence and keeps current work in focus
   assert.ok(body);
   for (const fact of ["Summary: Build a small base",
     "Stay within 10 blocks", "world:site", "Check the north side", "Water source unknown",
-    "Milestones (1/2 done):", "Checklist (1/2 done):", "Map the banks", "Survey complete", "Record width", "12 metres", "operation: read"]) {
+    "Milestones (1/2 done):", "Checklist (1/2 done):", "Map the banks", "Survey complete", "Record width", "12 metres", "operation: read",
+    "Workspace ws_1 (revision 3, open)", "Goal: Verify the crossing\nCurrent method: historical note"]) {
     assert.ok(body.includes(fact), fact);
     assert.ok(!activeFocus.includes(fact), fact);
   }
-  for (const fact of ["Goal: Verify the crossing\nCurrent method: historical note", "revision 3", "Measure the span", "[>] cross: Inspect route", "[!] depth: Record depth (reading unavailable)"]) {
+  for (const fact of ["Current method: Measure the span", "[>] cross: Inspect route", "[!] depth: Record depth (reading unavailable)"]) {
     assert.ok(activeFocus.includes(fact), fact);
     assert.ok(!body.includes(fact), fact);
   }
@@ -2772,29 +2787,50 @@ test("the cached workspace body and current method survive changing live facts a
   assert.ok(reference);
   assert.ok(reference.includes("Keep both reference readings."));
   assert.ok(reference.endsWith("Read details with context__workspace (operation: read, workspaceId: ws_1)."));
-  for (const [label, facts, expectedFact] of [
-    ["quiet", {}, "Next-stage agenda: 1/12 open"],
-    ["stalled", { runsSinceLastProgress: 100 }, "- ag_1 [idea, soon]: Return to the boundary"],
-    ["busy", observations, "Gathering commute fact: ~8min across 37 movement executions"],
-    ["exploration drain and carried reserves", { ...observations, inferredGoalKind: "exploration",
-      explorationDrainRates: observations.sessionBurnRates,
+  // Slow macro facts anchor in the cached body, so only per-step observations stay volatile.
+  const macroFacts: WorkspaceRuntimeFacts = {
+    projectReworkFact: observations.projectReworkFact,
+    durableDepletionFacts: observations.durableDepletionFacts,
+    recentStageMixFact: observations.recentStageMixFact,
+    recurringResupplyFacts: observations.recurringResupplyFacts,
+  };
+  const liveObservations: WorkspaceRuntimeFacts = {
+    ...observations,
+    projectReworkFact: undefined,
+    durableDepletionFacts: undefined,
+    recentStageMixFact: undefined,
+    recurringResupplyFacts: undefined,
+  };
+  for (const [label, facts, expectedFact, inFocus] of [
+    ["quiet", {}, "Next-stage agenda (open 1/12):", false],
+    ["stalled", { runsSinceLastProgress: 100 }, "- ag_1 [idea, soon]: Return to the boundary", false],
+    ["busy", liveObservations, "Gathering commute fact: ~8min across 37 movement executions", true],
+    ["exploration drain and carried reserves", { ...liveObservations, inferredGoalKind: "exploration",
+      explorationDrainRates: liveObservations.sessionBurnRates,
       assetCounts: new Map([["cell", 3], ["spent", 2], ["faulty", 1]]),
       resourceMetrics: { charge: { perUnit: { cell: 5 }, excludedItems: ["spent", "faulty"] } },
-    }, "charge 15 [cell x3 (+5)] (excluded: spent x2, faulty x1)"],
-    ["partial inventory in another space", { ...observations, assetCounts: undefined,
+    }, "charge 15 [cell x3 (+5)] (excluded: spent x2, faulty x1)", true],
+    ["partial inventory in another space", { ...liveObservations, assetCounts: undefined,
       partialAssetCounts: new Map([["probe", 3]]), verifiedStorageAssetCounts: new Map([["probe", 1]]),
       carriedDurability: undefined, partialCarriedDurability: observations.carriedDurability, currentSpace: "lower",
-    }, "a1 [space: upper]"],
+    }, "a1 [space: upper]", true],
   ] as const) {
     const runtime = { ...continuity, ...facts };
     const { body, activeFocus } = renderWorkingContextSplit(stage, undefined, runtime);
     assert.equal(body, reference, label);
     assert.ok(activeFocus.split("\n").includes(`Current method: ${currentMethod}`), label);
-    assert.ok(activeFocus.includes(expectedFact), `${label}: missing "${expectedFact}" in\n${activeFocus}`);
+    assert.equal(activeFocus.includes(expectedFact), inFocus, `${label}: expected ${inFocus ? "focus" : "body"} "${expectedFact}"`);
+    if (!inFocus) assert.ok(body?.includes(expectedFact), `${label}: missing "${expectedFact}" in body`);
     const limit = DEFAULT_WORKING_CONTEXT_LIMITS.maxOverviewChars;
     assert.ok(body.length <= limit && activeFocus.length <= limit, label);
     assert.ok(renderWorkingContextOverview(stage, undefined, runtime).length <= limit, label);
     if (label === "busy") assert.ok(body.length + activeFocus.length > limit, label);
+  }
+  const macro = renderWorkingContextSplit(stage, undefined, { ...continuity, ...macroFacts });
+  assert.notEqual(macro.body, reference);
+  for (const fact of ["Project rework fact:", "Durable depletion fact:", "Recent stage time fact:", "Recurring resupply fact:"]) {
+    assert.ok(macro.body?.includes(fact), `${fact} anchored in body`);
+    assert.ok(!macro.activeFocus.includes(fact), `${fact} left the focus`);
   }
   for (const [label, fields] of [
     ["active rows before the method exceed the focus budget", {
@@ -2804,7 +2840,7 @@ test("the cached workspace body and current method survive changing live facts a
     ["anchor notes after the method exceed the focus budget", {
       anchors: Array.from({ length: 6 }, (_, i) => ({
         id: `s${i}`, label: "Station", location: `upper @ (${i},3,4)`, createdAt: 1,
-        note: "Repeat the recorded observations at this location. ".repeat(4),
+        note: "Repeat the recorded observations at this location. ".repeat(16),
       })),
     }],
   ] as const) {
@@ -2820,7 +2856,69 @@ test("the cached workspace body and current method survive changing live facts a
   }
 });
 
-test("changing live distance preserves the workspace body across moves and goal changes", () => {
+test("split layout anchors slow macro facts in a byte-stable body while live observations churn the focus", () => {
+  const stage = workspaceOf({
+    horizon: "stage",
+    goalKind: "gathering",
+    goal: "Gather fiber safely",
+    needs: [{ resource: "fiber", quantity: 10 }],
+    checklist: [{ id: "gather", text: "Gather fiber", status: "active", updatedAt: 1 }],
+  });
+  const macroFacts: WorkspaceRuntimeFacts = {
+    projectReworkFact: { resupplyStagesSinceParentMilestone: 2, resupplyOnlineMs: 159_000 },
+    durableDepletionFacts: [{ resource: "probe", depletedCount: 2, replacedCount: 1, onlineWindowMs: 600_000 }],
+    recentStageMixFact: { resupplyStages: 2, resupplyOnlineMs: 120_000, explorationStages: 1, explorationOnlineMs: 60_000, windowStages: 4 },
+    recurringResupplyFacts: [{ resource: "fiber", stageCount: 2, quantities: [6, 10] }],
+    openAgendas: [{ id: "ag_1", kind: "idea", horizon: "soon", status: "open", text: "Return to the ridge", attempts: 0 }],
+  };
+  const slowFacts = [
+    "Workspace ws_1 (revision 3, open, stage, gathering)",
+    "Goal: Gather fiber safely",
+    "Project rework fact:",
+    "Durable depletion fact:",
+    "Recent stage time fact:",
+    "Recurring resupply fact:",
+    "Next-stage agenda",
+  ];
+  const base = renderWorkingContextSplit(stage, undefined, macroFacts);
+  assert.ok(base.body);
+  const combined = [base.body, base.activeFocus].join("\n");
+  const overview = renderWorkingContextOverview(stage, undefined, macroFacts);
+  for (const fact of slowFacts) {
+    assert.ok(base.body!.includes(fact), `${fact} anchored in body`);
+    assert.ok(!base.activeFocus.includes(fact), `${fact} left the focus`);
+    assert.ok(overview.includes(fact), `${fact} kept in the overview`);
+    assert.ok(combined.includes(fact), `${fact} kept in body + focus`);
+  }
+  // Per-step observations must not move the cached body by a single byte.
+  for (const [label, live] of [
+    ["affect", { affectSummary: "Focused and curious" }],
+    ["stage age", { stageOnlineMs: 900_000, stageRuns: 40 }],
+    ["session burn", { sessionBurnRates: [{ resource: "fiber", kind: "count", consumed: 4, onlineWindowMs: 1_200_000, remainingCarried: 3 }] }],
+    ["moved", { currentPosition: [123, 45, 678] }],
+  ] as const) {
+    const next = renderWorkingContextSplit(stage, undefined, { ...macroFacts, ...live });
+    assert.equal(next.body, base.body, label);
+  }
+  const churned = renderWorkingContextSplit(stage, undefined, {
+    ...macroFacts, affectSummary: "Focused and curious", stageOnlineMs: 900_000, stageRuns: 40,
+    sessionBurnRates: [{ resource: "fiber", kind: "count", consumed: 4, onlineWindowMs: 1_200_000, remainingCarried: 3 }],
+  });
+  assert.match(churned.activeFocus, /Affect: Focused and curious/);
+  assert.match(churned.activeFocus, /Stage duration fact: ~15min online/);
+  assert.match(churned.activeFocus, /Gathering burn-rate fact: fiber -4/);
+  assert.ok(churned.activeFocus.length < (churned.body?.length ?? 0));
+  // Non-split overview keeps orientation compaction for mature progressing stages.
+  const matureOverview = renderWorkingContextOverview(stage, undefined, {
+    ...macroFacts,
+    stageRuns: 8,
+    runsSinceLastProgress: 2,
+  });
+  assert.doesNotMatch(matureOverview, /Recent stage time fact:/);
+  assert.doesNotMatch(matureOverview, /Recurring resupply fact:/);
+});
+
+test("changing live distance preserves the workspace body across moves while goal updates refresh it", () => {
   const ws = workspaceOf({
     summaryRevision: 3,
     goal: "Survey the crossing",
@@ -2849,9 +2947,9 @@ test("changing live distance preserves the workspace body across moves and goal 
   assert.match(next.stateSummary!, /~12m/);
   assert.doesNotMatch(next.stateSummary!, /Checklist:/);
   const revised = mergeWorkingContextFocus({}, { ...ws, goal: "Inspect the channel", revision: 4 }, undefined, { parentProject });
-  assert.match(revised.stateSummary!, /revision 4/);
-  assert.equal(revised.stateBody, first.stateBody);
-  assert.match(revised.stateSummary!, /Goal: Inspect the channel/);
+  assert.match(revised.stateBody!, /revision 4/);
+  assert.notEqual(revised.stateBody, first.stateBody);
+  assert.match(revised.stateBody!, /Goal: Inspect the channel/);
   assert.doesNotMatch(revised.stateBody!, /Goal: Survey the crossing/);
 });
 
