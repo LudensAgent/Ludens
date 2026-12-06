@@ -59,6 +59,7 @@ import {
 import {
   validateDataValue,
   type ContractDefinition,
+  type SkillScalarSchema,
 } from "@ludens/capabilities/validation/contracts";
 import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
 import type { GameVersion, SkillRef } from "@ludens/capabilities/contracts";
@@ -1156,22 +1157,43 @@ function resolveBlueprintDesignerReasoning(
   return { enabled: true, effort: "low" };
 }
 
-const MAX_COMPACT_ENUM_VALUES = 6;
-const MAX_COMPACT_ENUM_TAG_CHARS = 42;
-const MAX_COMPACT_OBJECT_FIELDS = 4;
-const MAX_COMPACT_OBJECT_SUMMARY_CHARS = 48;
+const MAX_COMPACT_ENUM_VALUES = 10;
+const MAX_COMPACT_ENUM_TAG_CHARS = 76;
+const MAX_COMPACT_OBJECT_FIELDS = 6;
+const MAX_COMPACT_OBJECT_SUMMARY_CHARS = 112;
+const MAX_COMPACT_ARRAY_ITEM_CHARS = 72;
+const MAX_COMPACT_DEPTH = 2;
 const OPTIONAL_BOOL_ALTERNATIVE_RE = /,\s*or\s+([A-Za-z_][A-Za-z0-9_]*)=true\s*$/;
 
-function compactSchemaTypeTag(
-  schema: ContractDefinition["input"],
+function compactEnumTag(
+  schema: SkillScalarSchema,
 ): string {
-  let tag: string;
+  const values = schema.enum;
+  if (
+    !Array.isArray(values) ||
+    values.length === 0 ||
+    values.length > MAX_COMPACT_ENUM_VALUES
+  ) {
+    return "";
+  }
+  const enumTag = `{${values.map((value) => JSON.stringify(value)).join("|")}}`;
+  return enumTag.length <= MAX_COMPACT_ENUM_TAG_CHARS ? enumTag : "";
+}
+
+/**
+ * Render one schema as a compact tag body without the leading `:`. Objects
+ * and arrays are expanded until `MAX_COMPACT_DEPTH` so nested call shapes stay
+ * readable in the base-skill catalog; deeper shapes fall back to `obj`/`arr`.
+ */
+function compactSchemaBodyTag(
+  schema: ContractDefinition["input"],
+  depth: number,
+): string | undefined {
   switch (schema.type) {
     case "string":
-      tag = ":str";
-      break;
+      return `str${compactEnumTag(schema)}`;
     case "number": {
-      tag = schema.integer === true ? ":int" : ":num";
+      let tag = schema.integer === true ? "int" : "num";
       const { minimum, maximum } = schema;
       const hasMinimum = Number.isFinite(minimum);
       const hasMaximum = Number.isFinite(maximum);
@@ -1182,32 +1204,43 @@ function compactSchemaTypeTag(
       } else if (hasMaximum) {
         tag += `<=${maximum}`;
       }
-      break;
+      return tag + compactEnumTag(schema);
     }
     case "boolean":
-      tag = ":bool";
-      break;
-    case "object":
-      return ":obj";
-    case "array":
-      return typeof schema.maxItems === "number" && Number.isFinite(schema.maxItems)
-        ? `:arr<=${schema.maxItems}`
-        : ":arr";
+      return `bool${compactEnumTag(schema)}`;
     case "null":
-      return ":null";
+      return "null";
+    case "object": {
+      if (depth >= MAX_COMPACT_DEPTH) return "obj";
+      return compactObjectTag(schema, depth + 1) ?? "obj";
+    }
+    case "array": {
+      const tag =
+        typeof schema.maxItems === "number" && Number.isFinite(schema.maxItems)
+          ? `arr<=${schema.maxItems}`
+          : "arr";
+      if (depth >= MAX_COMPACT_DEPTH) return tag;
+      const itemTag = compactSchemaBodyTag(schema.items, depth + 1);
+      if (
+        itemTag === undefined ||
+        itemTag === "obj" ||
+        itemTag.length > MAX_COMPACT_ARRAY_ITEM_CHARS
+      ) {
+        return tag;
+      }
+      return `${tag}[${itemTag}]`;
+    }
     default:
-      return "";
+      return undefined;
   }
-  const values = schema.enum;
-  if (
-    Array.isArray(values) &&
-    values.length > 0 &&
-    values.length <= MAX_COMPACT_ENUM_VALUES
-  ) {
-    const enumTag = `{${values.map((value) => JSON.stringify(value)).join("|")}}`;
-    if (enumTag.length <= MAX_COMPACT_ENUM_TAG_CHARS) return tag + enumTag;
-  }
-  return tag;
+}
+
+function compactSchemaTypeTag(
+  schema: ContractDefinition["input"],
+  depth = 0,
+): string {
+  const body = compactSchemaBodyTag(schema, depth);
+  return body === undefined ? "" : `:${body}`;
 }
 
 function compactObjectFieldEntries(
@@ -1221,6 +1254,30 @@ function compactObjectFieldEntries(
       .filter(([name]) => optional.has(name))
       .map(([name, field]) => [`${name}?`, field] as const),
   ];
+}
+
+/**
+ * Render an object's fields in required-first order, keeping as many as fit
+ * within the field and character caps instead of collapsing to `:obj`. The
+ * `,...` marker reports that fields were omitted.
+ */
+function compactObjectTag(
+  schema: Extract<ContractDefinition["input"], { type: "object" }>,
+  fieldDepth: number,
+): string | undefined {
+  const entries = compactObjectFieldEntries(schema);
+  if (entries.length === 0) return undefined;
+  const parts: string[] = [];
+  for (const [name, field] of entries) {
+    if (parts.length >= MAX_COMPACT_OBJECT_FIELDS) break;
+    const rendered = `${name}${compactSchemaTypeTag(field, fieldDepth)}`;
+    const candidate = `{${[...parts, rendered].join(",")}}`;
+    if (candidate.length > MAX_COMPACT_OBJECT_SUMMARY_CHARS) break;
+    parts.push(rendered);
+  }
+  if (parts.length === 0) return undefined;
+  const joined = parts.join(",");
+  return parts.length < entries.length ? `{${joined},...}` : `{${joined}}`;
 }
 
 export function formatCompactInputParams(
@@ -1250,20 +1307,7 @@ export function formatCompactInputParams(
     name: string,
     field: ContractDefinition["input"],
     suffix = "",
-  ): string => {
-    if (field.type === "object") {
-      const fieldCount = Object.keys(field.fields).length;
-      if (fieldCount > 0 && fieldCount <= MAX_COMPACT_OBJECT_FIELDS) {
-        const nested = compactObjectFieldEntries(field)
-          .map(([key, value]) => `${key}${compactSchemaTypeTag(value)}`);
-        const summary = `:{${nested.join(",")}}`;
-        if (summary.length <= MAX_COMPACT_OBJECT_SUMMARY_CHARS) {
-          return name + summary + suffix;
-        }
-      }
-    }
-    return name + compactSchemaTypeTag(field) + suffix;
-  };
+  ): string => `${name}${compactSchemaTypeTag(field)}${suffix}`;
   const ordered = [
     ...fields
       .filter(([name]) => !optional.has(name))
