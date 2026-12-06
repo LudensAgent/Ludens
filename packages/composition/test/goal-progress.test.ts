@@ -485,6 +485,7 @@ describe("project approach expenditure", () => {
       ["unknown review reason", { ...saved, pendingMacroRetrospective: true, pendingMacroRetrospectiveReasons: ["unknown"] }],
       ["pending with no reasons", { ...saved, pendingMacroRetrospective: true }],
       ["bad cooldown", { ...saved, lastRetrospectiveAtStageCount: 2 }],
+      ["negative retrospective online baseline", { ...saved, lastRetrospectiveAtOnlineMs: -1 }],
       ["bad reaffirmation baseline", { ...saved, reaffirmedAtStageCount: 1 }],
       ["missing stages", { ...saved, stages: undefined }],
       ["duplicate stage", { ...saved, stages: [stage, stage] }],
@@ -2705,5 +2706,206 @@ describe("stage-boundary planning escalation", () => {
     assert.equal(tracker.consumeEscalation(), true, "stagnation escalation survives");
     assert.equal(tracker.consumeEscalation(), false);
     assert.equal(tracker.consumePlanningEscalation(), false);
+  });
+});
+
+describe("duration-channel retrospective and time-backed stagnation", () => {
+  const MINUTE = 60_000;
+  const project = workspace({
+    workspaceId: "project",
+    horizon: "project",
+    milestones: [{ id: "m1", status: "active", title: "First milestone", updatedAt: 0 }],
+  });
+  const stageOf = (workspaceId: string, goalKind?: WorkingContext["goalKind"]) =>
+    workspace({ workspaceId, goalKind, parentWorkspaceId: project.workspaceId });
+
+  it("reports a duration-channel retrospective on one long open stage without three closed stages", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "duration-single-stage" });
+    const stage = stageOf("long-gather", "gathering");
+    tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+    tracker.recordRun({ workspace: stage, parentProject: project, at: 30 * MINUTE, hasToolCalls: true });
+    const fact = tracker.readApproachLedger()!;
+    assert.deepEqual([fact.closedStagesWithoutMilestone, fact.totalOnlineMs], [0, 1_800_000]);
+    assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, ["high_rework_ratio"]);
+  });
+
+  it("reports stage_stalled on a long open general stage once twenty tool runs have passed", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "duration-stage-stalled" });
+    const stage = stageOf("long-general");
+    tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+    for (let run = 1; run < 20; run++) {
+      tracker.recordRun({ workspace: stage, parentProject: project, at: run * 100_000, hasToolCalls: true });
+    }
+    assert.equal(tracker.peekMacroRetrospective(), undefined,
+      "nineteen runs still pass the duration gate but stay below the run floor");
+    tracker.recordRun({ workspace: stage, parentProject: project, at: 20 * 100_000, hasToolCalls: true });
+    assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, ["stage_stalled"]);
+  });
+
+  it("excludes offline and paused intervals from the duration channel", () => {
+    for (const [label, key] of [
+      ["offline", "offlineIntervals"], ["paused", "pausedIntervals"],
+    ] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: `duration-${label}` });
+      const stage = stageOf(`wall-clock-${label}`, "gathering");
+      tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+      const gaps = [{ from: 0, to: 3_000_000 }];
+      tracker.recordRun({ workspace: stage, parentProject: project, at: 60 * MINUTE, hasToolCalls: true,
+        [key]: gaps });
+      assert.equal(tracker.readApproachLedger(60 * MINUTE, gaps)?.totalOnlineMs, 600_000, label);
+      assert.equal(tracker.peekMacroRetrospective(), undefined, label);
+    }
+  });
+
+  it("holds the duration channel on its online cooldown and re-fires after it elapses", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "duration-cooldown" });
+    const stage = stageOf("long-gather", "gathering");
+    tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+    tracker.recordRun({ workspace: stage, parentProject: project, at: 30 * MINUTE, hasToolCalls: true });
+    assert.deepEqual(tracker.consumeMacroRetrospective()?.triggerReasons, ["high_rework_ratio"]);
+    assert.equal(tracker.peekMacroRetrospective(), undefined, "consumed");
+    tracker.recordRun({ workspace: stage, parentProject: project, at: 31 * MINUTE, hasToolCalls: true });
+    assert.equal(tracker.peekMacroRetrospective(), undefined, "one online minute is below the 25-minute cooldown");
+    tracker.recordRun({ workspace: stage, parentProject: project, at: 55 * MINUTE, hasToolCalls: true });
+    assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, ["high_rework_ratio"],
+      "25 further online minutes elapse the cooldown");
+  });
+
+  it("restores the duration baseline so a skipped retrospective stays pending", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "duration-restore" });
+    const stage = stageOf("long-gather", "gathering");
+    tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+    tracker.recordRun({ workspace: stage, parentProject: project, at: 30 * MINUTE, hasToolCalls: true });
+    const before = tracker.peekMacroRetrospective()!.triggerReasons;
+    const consumed = tracker.consumeMacroRetrospective()!;
+    assert.equal(tracker.peekMacroRetrospective(), undefined);
+    assert.equal(tracker.exportExplorationLedger(30 * MINUTE).approachLedger?.lastRetrospectiveAtOnlineMs, 1_800_000);
+    consumed.restore();
+    assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, before);
+    assert.equal(tracker.exportExplorationLedger(30 * MINUTE).approachLedger?.lastRetrospectiveAtOnlineMs, undefined,
+      "restore reverts the duration baseline");
+  });
+
+  it("round-trips the duration baseline and loads legacy state without it", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "duration-persist" });
+    const stage = stageOf("long-gather", "gathering");
+    tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+    tracker.recordRun({ workspace: stage, parentProject: project, at: 30 * MINUTE, hasToolCalls: true });
+    tracker.consumeMacroRetrospective();
+    const file = JSON.parse(JSON.stringify(tracker.exportExplorationLedger(30 * MINUTE)));
+    assert.equal(file.approachLedger.lastRetrospectiveAtOnlineMs, 1_800_000);
+    const restored = createGoalProgressTracker({ sessionKey: "duration-persist-restored", ...parseExplorationLedgerFile(file) });
+    assert.equal(restored.exportExplorationLedger(30 * MINUTE).approachLedger?.lastRetrospectiveAtOnlineMs, 1_800_000);
+    const legacy = { ...file.approachLedger };
+    delete legacy.lastRetrospectiveAtOnlineMs;
+    const legacyOptions = parseExplorationLedgerFile({ formatVersion: 1, updatedAt: 30 * MINUTE, spaces: {}, approachLedger: legacy });
+    assert.ok(legacyOptions?.initialApproachLedger);
+    const legacyTracker = createGoalProgressTracker({ sessionKey: "duration-legacy", ...legacyOptions });
+    assert.equal(legacyTracker.readApproachLedger()?.totalOnlineMs, 1_800_000);
+    assert.equal(legacyTracker.exportExplorationLedger(30 * MINUTE).approachLedger?.lastRetrospectiveAtOnlineMs, undefined);
+  });
+
+  it("clears a pending stall and restarts the duration cooldown when the approach is reaffirmed", () => {
+    const approvedProject = { ...project, approach: { id: "a", summary: "Plan", declaredAt: 0, targetMilestoneId: "m1" } };
+    const tracker = createGoalProgressTracker({ sessionKey: "duration-reaffirm" });
+    const stage = stageOf("long-general");
+    tracker.observeWorld({ workspace: stage, parentProject: approvedProject, at: 0 });
+    for (let run = 1; run <= 20; run++) {
+      tracker.recordRun({ workspace: stage, parentProject: approvedProject, at: run * 90_000, hasToolCalls: true });
+    }
+    assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, ["stage_stalled"]);
+    const reaffirmedProject = { ...approvedProject,
+      approach: { ...approvedProject.approach, reaffirmedAt: 30 * MINUTE } };
+    tracker.observeWorld({ workspace: reaffirmedProject, at: 30 * MINUTE });
+    assert.equal(tracker.peekMacroRetrospective(), undefined, "reaffirming clears the pending stall");
+    assert.equal(tracker.exportExplorationLedger(30 * MINUTE).approachLedger?.lastRetrospectiveAtOnlineMs, 1_800_000);
+    tracker.recordRun({ workspace: stage, parentProject: reaffirmedProject, at: 30 * MINUTE + 1, hasToolCalls: true });
+    assert.equal(tracker.peekMacroRetrospective(), undefined, "the cooldown restarts from the reaffirmed baseline");
+    tracker.recordRun({ workspace: stage, parentProject: reaffirmedProject, at: 55 * MINUTE + 1, hasToolCalls: true });
+    assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, ["stage_stalled"]);
+  });
+
+  it("reports time-backed stagnation and escalation after twenty tool runs and fifteen online minutes", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "time-stagnation" });
+    const ws = workspace();
+    for (let run = 1; run < 20; run++) {
+      tracker.recordRun({ workspace: ws, hasToolCalls: true, at: run * MINUTE });
+    }
+    assert.equal(tracker.signal(19 * MINUTE), undefined, "nineteen runs stay below the run floor");
+    assert.equal(tracker.consumeEscalation(), false);
+    tracker.recordRun({ workspace: ws, hasToolCalls: true, at: 20 * MINUTE });
+    const signal = tracker.signal(20 * MINUTE);
+    assert.ok(signal);
+    const facts = JSON.parse(signal.summary);
+    assert.equal(facts.fact, "goal_progress_stagnation");
+    assert.equal(facts.runsSinceLastProgress, 20);
+    assert.equal(facts.onlineMinutesSinceProgress, 20);
+    assert.equal(tracker.consumeEscalation(), true);
+  });
+
+  it("does not treat long elapsed time alone as stagnation below twenty tool runs", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "time-run-floor" });
+    const ws = workspace();
+    for (let run = 1; run <= 19; run++) {
+      tracker.recordRun({ workspace: ws, hasToolCalls: true, at: run * 2 * MINUTE });
+    }
+    assert.equal(tracker.signal(19 * 2 * MINUTE), undefined);
+    assert.equal(tracker.consumeEscalation(), false);
+  });
+
+  it("excludes offline and paused intervals from time-backed stagnation", () => {
+    for (const [label, key] of [
+      ["offline", "offlineIntervals"], ["paused", "pausedIntervals"],
+    ] as const) {
+      const tracker = createGoalProgressTracker({ sessionKey: `time-gap-${label}` });
+      const ws = workspace();
+      const gaps = [{ from: 0, to: 1_190_000 }];
+      for (let run = 1; run <= 20; run++) {
+        tracker.recordRun({ workspace: ws, hasToolCalls: true, at: run * MINUTE, [key]: gaps });
+      }
+      assert.equal(tracker.signal(20 * MINUTE), undefined, `${label} without explicit signal gaps`);
+      assert.equal(tracker.signal(20 * MINUTE, gaps), undefined, `${label} with explicit signal gaps`);
+      assert.equal(tracker.consumeEscalation(), false, label);
+    }
+  });
+
+  it("holds time-backed signals and escalations on their run cooldowns", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "time-cooldown" });
+    const ws = workspace();
+    for (let run = 1; run <= 20; run++) {
+      tracker.recordRun({ workspace: ws, hasToolCalls: true, at: run * MINUTE });
+    }
+    assert.ok(tracker.signal(20 * MINUTE));
+    assert.equal(tracker.consumeEscalation(), true);
+    tracker.recordRun({ workspace: ws, hasToolCalls: true, at: 21 * MINUTE });
+    assert.equal(tracker.signal(21 * MINUTE), undefined, "signal cooldown holds");
+    assert.equal(tracker.consumeEscalation(), false, "escalation cooldown holds");
+    for (let run = 22; run <= 50; run++) {
+      tracker.recordRun({ workspace: ws, hasToolCalls: true, at: run * MINUTE });
+    }
+    assert.ok(tracker.signal(50 * MINUTE), "the signal re-fires after thirty run steps");
+    assert.equal(tracker.consumeEscalation(), true, "the escalation re-arms after thirty run steps");
+  });
+
+  it("reports both channels without mutating the observed workspace", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "duration-facts-only" });
+    const checked = Object.freeze(workspace({
+      workspaceId: "frozen",
+      goalKind: "general",
+      parentWorkspaceId: project.workspaceId,
+      checklist: [
+        { id: "chk_1", text: "Step 1", status: "pending", updatedAt: 1_000 },
+        { id: "chk_2", text: "Step 2", status: "done", updatedAt: 1_000 },
+      ],
+      milestones: [{ id: "ms", title: "M", status: "pending", updatedAt: 1_000 }],
+    }));
+    const before = JSON.stringify(checked);
+    tracker.observeWorld({ workspace: checked, parentProject: project, at: 0 });
+    for (let run = 1; run <= 20; run++) {
+      tracker.recordRun({ workspace: checked, parentProject: project, at: run * 90_000, hasToolCalls: true });
+    }
+    assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, ["stage_stalled"]);
+    assert.ok(tracker.signal(20 * 90_000));
+    assert.equal(JSON.stringify(checked), before, "facts never rewrite the observed workspace");
   });
 });

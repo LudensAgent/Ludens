@@ -108,7 +108,7 @@ interface ApproachStage {
 
 const MACRO_RETROSPECTIVE_REASONS = [
   "expected_stages_exceeded", "high_rework_ratio", "high_commute_ratio",
-  "repeated_setbacks", "low_verified_runway", "milestone_stalled",
+  "repeated_setbacks", "low_verified_runway", "milestone_stalled", "stage_stalled",
 ] as const;
 type MacroRetrospectiveReason = (typeof MACRO_RETROSPECTIVE_REASONS)[number];
 
@@ -126,6 +126,8 @@ interface ApproachExpenditureLedger {
   lastReaffirmedAt?: number;
   reaffirmedAtStageCount?: number;
   lastRetrospectiveAtStageCount: number;
+  /** Total observed approach online ms at the last consumed or reaffirmed retrospective. */
+  lastRetrospectiveAtOnlineMs?: number;
   pendingMacroRetrospectiveReasons: readonly MacroRetrospectiveReason[];
 }
 
@@ -238,6 +240,16 @@ export interface GoalProgressTrackerOptions {
   readonly signalCooldownRuns?: number;
   /** Minimum run spacing between deliberate-mode escalations. */
   readonly escalationCooldownRuns?: number;
+  /** Online time without checklist progress that counts as time-backed stagnation, when runs also reach `stagnationTimeMinRuns`. */
+  readonly stagnationOnlineMsThreshold?: number;
+  /** Minimum tool-active runs since the last progress before time-backed stagnation can apply. */
+  readonly stagnationTimeMinRuns?: number;
+  /** Total online approach time before a duration-channel macro retrospective is eligible. */
+  readonly macroRetrospectiveMinOnlineMs?: number;
+  /** Online time since the last retrospective before a duration-channel retrospective repeats. */
+  readonly macroRetrospectiveCooldownOnlineMs?: number;
+  /** Online time without checklist progress in an active non-project stage before reporting `stage_stalled`. */
+  readonly macroRetrospectiveStageStalledMs?: number;
   /** Sliding window in runs used to detect repeated unfinished stage switching. */
   readonly switchWindowRuns?: number;
   /** Unfinished stage switches within `switchWindowRuns` before emitting thrashing facts & escalating. */
@@ -747,14 +759,17 @@ function isApproachLedgerState(value: unknown): value is PersistedApproachLedger
   if (!isPlainRecord(value)) return false;
   const id = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
   const integer = (v: unknown): v is number => isNonnegative(v) && Number.isSafeInteger(v);
+  const optionalNonNeg = (v: unknown) => v === undefined || isNonnegative(v);
   const { projectWorkspaceId, targetMilestoneId, approachId, expectedStages, lastReaffirmedAt, reaffirmedAtStageCount,
-    lastRetrospectiveAtStageCount, pendingMacroRetrospectiveReasons: reasons, stages, losses, doneMilestoneIds } = value;
+    lastRetrospectiveAtStageCount, lastRetrospectiveAtOnlineMs, pendingMacroRetrospectiveReasons: reasons, stages, losses,
+    doneMilestoneIds } = value;
   if (!id(projectWorkspaceId) || (value.resetAt !== undefined && !isNonnegative(value.resetAt)) ||
     (targetMilestoneId !== undefined && !id(targetMilestoneId)) || (approachId !== undefined && !id(approachId)) ||
     value.scopeKey !== approachScopeKey(projectWorkspaceId, targetMilestoneId, approachId) ||
     (expectedStages !== undefined && (!integer(expectedStages) || expectedStages < 1)) ||
     (lastReaffirmedAt !== undefined && !isNonnegative(lastReaffirmedAt)) || !integer(value.setbackCount) ||
-    !integer(lastRetrospectiveAtStageCount) || !Array.isArray(doneMilestoneIds) || !doneMilestoneIds.every(id) ||
+    !integer(lastRetrospectiveAtStageCount) || !optionalNonNeg(lastRetrospectiveAtOnlineMs) ||
+    !Array.isArray(doneMilestoneIds) || !doneMilestoneIds.every(id) ||
     !Array.isArray(reasons) || !reasons.every(reason => MACRO_RETROSPECTIVE_REASONS.some(known => known === reason)) ||
     value.pendingMacroRetrospective !== (reasons.length > 0) || !Array.isArray(stages) || !Array.isArray(losses)) return false;
   const stageIds = new Set<string>();
@@ -1325,6 +1340,11 @@ const DEFAULT_SIGNAL_COOLDOWN_RUNS = 30;
 const DEFAULT_ESCALATION_COOLDOWN_RUNS = 30;
 const DEFAULT_SWITCH_WINDOW_RUNS = 60;
 const DEFAULT_THRASHING_SWITCHES = 3;
+const DEFAULT_STAGNATION_ONLINE_MS = 15 * 60_000;
+const DEFAULT_STAGNATION_TIME_MIN_RUNS = 20;
+const DEFAULT_MACRO_RETRO_MIN_ONLINE_MS = 30 * 60_000;
+const DEFAULT_MACRO_RETRO_COOLDOWN_ONLINE_MS = 25 * 60_000;
+const DEFAULT_MACRO_RETRO_STAGE_STALLED_MS = 20 * 60_000;
 const MOVEMENT_ACTION_RE = /(?:^|[._/-])(?:travel_to|walk_waypoints|move(?:[._-]?step|[._-]?to)?|approach|explore_toward|descend|ascend|swim|pillar|navigate)$/i;
 
 /**
@@ -1418,6 +1438,16 @@ export function createGoalProgressTracker(
     options.switchWindowRuns ?? DEFAULT_SWITCH_WINDOW_RUNS;
   const thrashingThreshold =
     options.thrashingSwitchesThreshold ?? DEFAULT_THRASHING_SWITCHES;
+  const stagnationOnlineMs =
+    options.stagnationOnlineMsThreshold ?? DEFAULT_STAGNATION_ONLINE_MS;
+  const stagnationTimeMinRuns =
+    options.stagnationTimeMinRuns ?? DEFAULT_STAGNATION_TIME_MIN_RUNS;
+  const macroRetroMinOnlineMs =
+    options.macroRetrospectiveMinOnlineMs ?? DEFAULT_MACRO_RETRO_MIN_ONLINE_MS;
+  const macroRetroCooldownOnlineMs =
+    options.macroRetrospectiveCooldownOnlineMs ?? DEFAULT_MACRO_RETRO_COOLDOWN_ONLINE_MS;
+  const macroRetroStageStalledMs =
+    options.macroRetrospectiveStageStalledMs ?? DEFAULT_MACRO_RETRO_STAGE_STALLED_MS;
 
   let trackedWorkspaceId: string | null = null;
   let trackedHorizon: WorkingContext["horizon"];
@@ -1749,11 +1779,18 @@ export function createGoalProgressTracker(
     escalatedProjectWorkspaceId = null;
   };
 
-  const meetsStagnationCondition = (): boolean => {
+  const isTimeStagnated = (now: number, gaps?: readonly OfflineTimeInterval[]): boolean =>
+    runsSinceLastProgress >= stagnationTimeMinRuns &&
+    lastProgressAt !== undefined &&
+    computeOnlineElapsedMs(lastProgressAt, now, gaps) >= stagnationOnlineMs;
+
+  const meetsStagnationCondition = (now: number, offlineIntervals?: readonly OfflineTimeInterval[]): boolean => {
     if (trackedChecklistComplete) return false;
     const allBlocked = pendingCount === 0 && blockedCount > 0;
+    const gaps = unobservedIntervals(offlineIntervals ?? observedOffline, observedPauses);
     return (
       runsSinceLastProgress >= stagnationThreshold ||
+      isTimeStagnated(now, gaps) ||
       runsInDetour >= detourThreshold ||
       (allBlocked && runsSinceLastProgress >= allBlockedThreshold)
     );
@@ -1822,9 +1859,14 @@ export function createGoalProgressTracker(
     stageStateDirty = true;
   };
   const evaluateMacroRetrospective = (at: number) => {
-    if (!approach || approach.stages.size < approach.lastRetrospectiveAtStageCount + 3) return;
+    if (!approach) return;
     const fact = readApproachLedger(at)!;
-    if (fact.stagesSinceLastRetrospective < 3) return;
+    const stageCountGate = approach.stages.size >= approach.lastRetrospectiveAtStageCount + 3 &&
+      fact.stagesSinceLastRetrospective >= 3;
+    // A single long open stage also warrants a retrospective, independent of closed-stage count.
+    const durationGate = fact.totalOnlineMs >= macroRetroMinOnlineMs &&
+      fact.totalOnlineMs - (approach.lastRetrospectiveAtOnlineMs ?? 0) >= macroRetroCooldownOnlineMs;
+    if (!stageCountGate && !durationGate) return;
     const { expectedStages, closedStagesWithoutMilestone } = fact;
     if (expectedStages !== undefined) {
       const limit = approach.reaffirmedAtStageCount === undefined ? expectedStages : approach.reaffirmedAtStageCount + Math.max(2, expectedStages);
@@ -1836,6 +1878,12 @@ export function createGoalProgressTracker(
     if (fact.setbackCount >= 2) addReviewReason(approach, "repeated_setbacks");
     if (fact.topLosses.some(loss => loss.verifiedStageRunway !== undefined && loss.verifiedStageRunway < 1.5)) {
       addReviewReason(approach, "low_verified_runway");
+    }
+    const gaps = unobservedIntervals(observedOffline, observedPauses);
+    if (trackedWorkspaceId !== null && trackedHorizon !== "project" && !trackedChecklistComplete &&
+      lastProgressAt !== undefined && runsSinceLastProgress >= stagnationTimeMinRuns &&
+      computeOnlineElapsedMs(lastProgressAt, at, gaps) >= macroRetroStageStalledMs) {
+      addReviewReason(approach, "stage_stalled");
     }
   };
   const peekMacroRetrospective: GoalProgressTracker["peekMacroRetrospective"] = (now, offline, paused) => {
@@ -1913,7 +1961,11 @@ export function createGoalProgressTracker(
     if (reaffirmedAt !== undefined && (ledger.lastReaffirmedAt === undefined || reaffirmedAt > ledger.lastReaffirmedAt)) {
       ledger.lastReaffirmedAt = reaffirmedAt;
       ledger.reaffirmedAtStageCount = [...ledger.stages.values()].filter(stage => stage.closed).length;
-      ledger.pendingMacroRetrospectiveReasons = ledger.pendingMacroRetrospectiveReasons.filter(reason => reason !== "expected_stages_exceeded");
+      // Reaffirming also restarts the duration channel so `stage_stalled` cannot re-fire immediately.
+      ledger.lastRetrospectiveAtOnlineMs = Math.max(ledger.lastRetrospectiveAtOnlineMs ?? 0,
+        readApproachLedger(at, gaps)?.totalOnlineMs ?? 0);
+      ledger.pendingMacroRetrospectiveReasons = ledger.pendingMacroRetrospectiveReasons
+        .filter(reason => reason !== "expected_stages_exceeded" && reason !== "stage_stalled");
       stageStateDirty = true;
     }
     if (childHere) {
@@ -2249,9 +2301,10 @@ export function createGoalProgressTracker(
           (final ? final.lifecycle === "closed" : trackedChecklistComplete);
       }
       ingestWorldSample(observation, completedStage);
-      evaluateMacroRetrospective(observation.at);
       if (ws === null || ws.lifecycle !== "open") {
         clearStagnation();
+        // Evaluated after clearing so a just-ended stage is not reported as still stalled.
+        evaluateMacroRetrospective(observation.at);
         escalatedProjectWorkspaceId = null;
         if (hasSeenOpenWorkspace && !escalatedEmptyWorkspace) {
           pendingPlanningEscalation = true;
@@ -2346,12 +2399,18 @@ export function createGoalProgressTracker(
           ? 0
           : Math.max(0, ws.revision - (ws.summaryRevision ?? 1));
 
+      // Evaluated after progress counters update so `stage_stalled` sees this run's values.
+      evaluateMacroRetrospective(observation.at);
+
       const allBlocked = pendingCount === 0 && blockedCount > 0;
+      const gaps = unobservedIntervals(observation.offlineIntervals ?? observedOffline,
+        observation.pausedIntervals ?? observedPauses);
+      const timeStagnation = isTimeStagnated(observation.at, gaps);
       const thrashingDue =
         unfinishedSwitchRuns.length >= thrashingThreshold &&
         totalRuns - lastThrashingEscalationAtRun >= escalationCooldown;
       const stagnationDue =
-        (runsSinceLastProgress >= stagnationThreshold &&
+        ((runsSinceLastProgress >= stagnationThreshold || timeStagnation) &&
           runsSinceLastProgress - lastEscalationAtRuns >= escalationCooldown) ||
         (allBlocked &&
           runsSinceLastProgress >= allBlockedThreshold &&
@@ -2453,10 +2512,12 @@ export function createGoalProgressTracker(
       const review = peekMacroRetrospective(now, offline, paused);
       if (!review || !approach) return undefined;
       const ledger = approach;
-      const { pendingMacroRetrospectiveReasons, lastRetrospectiveAtStageCount } = ledger;
+      const { pendingMacroRetrospectiveReasons, lastRetrospectiveAtStageCount,
+        lastRetrospectiveAtOnlineMs: previousLastRetrospectiveAtOnlineMs } = ledger;
       const previousAffectCoverage = affectCoveredThroughRun;
       ledger.pendingMacroRetrospectiveReasons = [];
       ledger.lastRetrospectiveAtStageCount = review.approachLedger.closedStagesWithoutMilestone;
+      ledger.lastRetrospectiveAtOnlineMs = review.approachLedger.totalOnlineMs;
       // Affect is reported after recordRun for the turn about to start.
       affectCoveredThroughRun = observedRuns + 1;
       stageStateDirty = true;
@@ -2466,6 +2527,7 @@ export function createGoalProgressTracker(
         restored = true;
         ledger.pendingMacroRetrospectiveReasons = pendingMacroRetrospectiveReasons;
         ledger.lastRetrospectiveAtStageCount = lastRetrospectiveAtStageCount;
+        ledger.lastRetrospectiveAtOnlineMs = previousLastRetrospectiveAtOnlineMs;
         affectCoveredThroughRun = previousAffectCoverage;
         stageStateDirty = true;
       } };
@@ -2729,7 +2791,7 @@ export function createGoalProgressTracker(
           createdAt: now,
         };
       }
-      if (trackedWorkspaceId === null || !meetsStagnationCondition()) {
+      if (trackedWorkspaceId === null || !meetsStagnationCondition(now, offlineIntervals)) {
         return undefined;
       }
       const currentProgressCount = Math.max(runsSinceLastProgress, runsInDetour);
@@ -2738,7 +2800,10 @@ export function createGoalProgressTracker(
       }
       lastSignalAtRuns = currentProgressCount;
       signalSeq += 1;
-      const snap = this.snapshot(now, offlineIntervals);
+      const snap = this.snapshot(
+        now,
+        unobservedIntervals(offlineIntervals ?? observedOffline, observedPauses)
+      );
       const facts: Record<string, unknown> = {
         fact: "goal_progress_stagnation",
         workspaceId: trackedWorkspaceId,
