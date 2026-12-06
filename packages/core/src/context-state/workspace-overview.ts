@@ -205,6 +205,16 @@ export interface ApproachExpenditureLedgerFact {
   readonly totalKnownCommuteM: number;
   readonly detourCount: number;
   readonly setbackCount: number;
+  /** Times the Agent reaffirmed the current approach within this scope without advancing a parent milestone. */
+  readonly reaffirmsWithoutMilestone?: number;
+  /** Last observed stages in this approach scope, oldest first, bounded to the most recent five. */
+  readonly recentStages?: ReadonlyArray<{
+    readonly workspaceId: string;
+    readonly goalKind: WorkingContextGoalKind;
+    readonly goal?: string;
+    readonly onlineMs: number;
+    readonly closed: boolean;
+  }>;
   readonly byGoalKind: Readonly<Partial<Record<WorkingContextGoalKind, {
     readonly stages: number;
     readonly onlineMs: number;
@@ -583,6 +593,9 @@ function projectApproachLedgerLine(
   ];
   if (fact.totalKnownCommuteM > 0) details.push(`${fact.totalKnownCommuteM < 1 ? "<1" : Math.round(fact.totalKnownCommuteM)}m known commute`);
   if (fact.setbackCount > 0) details.push(`${fact.setbackCount} ${fact.setbackCount === 1 ? "setback" : "setbacks"}`);
+  if ((fact.reaffirmsWithoutMilestone ?? 0) > 0) {
+    details.push(`${fact.reaffirmsWithoutMilestone} ${fact.reaffirmsWithoutMilestone === 1 ? "reaffirm" : "reaffirms"}`);
+  }
   if (topLosses.length) {
     const unitOf = (kind: "count" | "durability" | "metric", unit?: string) =>
       kind === "durability" ? "dur" : kind === "metric" ? unit ?? "metric" : "units";

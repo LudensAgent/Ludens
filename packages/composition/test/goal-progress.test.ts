@@ -86,7 +86,13 @@ describe("project approach expenditure", () => {
       stagesSinceLastRetrospective: 3, totalOnlineMs: 80, reworkAndUpkeepOnlineMs: 58,
       totalMovementOnlineMs: 15, totalKnownCommuteM: 0, detourCount: 3, setbackCount: 2,
       byGoalKind: { gathering: { stages: 1, onlineMs: 30 }, production: { stages: 1, onlineMs: 20 },
-        exploration: { stages: 1, onlineMs: 30 } }, topLosses: [],
+        exploration: { stages: 1, onlineMs: 30 } },
+      recentStages: [
+        { workspaceId: "g", goalKind: "gathering", goal: "Complete stage 1", onlineMs: 30, closed: true },
+        { workspaceId: "e", goalKind: "exploration", goal: "Complete stage 1", onlineMs: 30, closed: true },
+        { workspaceId: "p", goalKind: "production", goal: "Complete stage 1", onlineMs: 20, closed: true },
+      ],
+      topLosses: [],
     };
     assert.deepEqual(tracker.readApproachLedger(), expected);
     assert.deepEqual(tracker.runtimeFacts(100, gaps.offlineIntervals, gaps.pausedIntervals)?.approachLedgerFact, expected);
@@ -286,7 +292,8 @@ describe("project approach expenditure", () => {
       const before = tracker.readApproachLedger();
       parentProject = { ...project, approach: { ...approach, reaffirmedAt: firstOverrun * 10 + 10 } };
       tracker.recordRun({ workspace: parentProject, at: firstOverrun * 10 + 10, hasToolCalls: false });
-      assert.deepEqual(tracker.readApproachLedger(), before);
+      // Reaffirming adds cross-stage evidence without changing the observed expenditure.
+      assert.deepEqual(tracker.readApproachLedger(), { ...before, reaffirmsWithoutMilestone: 1 });
       assert.equal(tracker.peekMacroRetrospective(), undefined);
       for (let n = firstOverrun + 1; n <= nextOverrun; n++) {
         finishChild(tracker, parentProject, n * 10);
@@ -502,6 +509,103 @@ describe("project approach expenditure", () => {
     }
     assert.equal(createGoalProgressTracker({ sessionKey: "unchecked input", initialApproachLedger: { ...saved, setbackCount: -1 } })
       .readApproachLedger(), undefined);
+  });
+
+  it("counts distinct approach reaffirmations, resets them with the scope, and persists the count", () => {
+    const approach: NonNullable<WorkingContext["approach"]> = { id: "a", summary: "Plan", declaredAt: 0 };
+    const reaffirmed = (reaffirmedAt?: number, overrides: Partial<WorkingContext> = {}): WorkingContext => ({
+      ...project, ...overrides, approach: { ...approach, ...(reaffirmedAt !== undefined && { reaffirmedAt }) },
+    });
+    const tracker = createGoalProgressTracker({ sessionKey: "reaffirm-count" });
+    finishChild(tracker, reaffirmed(), 0);
+    assert.equal(tracker.readApproachLedger()?.reaffirmsWithoutMilestone, undefined, "starts omitted");
+    tracker.recordRun({ workspace: reaffirmed(10), at: 10, hasToolCalls: false });
+    assert.equal(tracker.readApproachLedger()?.reaffirmsWithoutMilestone, 1);
+    tracker.recordRun({ workspace: reaffirmed(20), at: 20, hasToolCalls: false });
+    assert.equal(tracker.readApproachLedger()?.reaffirmsWithoutMilestone, 2);
+    tracker.recordRun({ workspace: reaffirmed(20), at: 21, hasToolCalls: false });
+    assert.equal(tracker.readApproachLedger()?.reaffirmsWithoutMilestone, 2, "a replayed timestamp is not a new reaffirmation");
+    tracker.recordRun({ workspace: reaffirmed(15), at: 22, hasToolCalls: false });
+    assert.equal(tracker.readApproachLedger()?.reaffirmsWithoutMilestone, 2, "an older timestamp is not a new reaffirmation");
+    const file = JSON.parse(JSON.stringify(tracker.exportExplorationLedger(22)));
+    const restored = createGoalProgressTracker({ sessionKey: "reaffirm-count-restored", ...parseExplorationLedgerFile(file) });
+    assert.equal(restored.readApproachLedger()?.reaffirmsWithoutMilestone, 2);
+    assert.equal(restored.exportExplorationLedger(22).approachLedger?.reaffirmsWithoutMilestone, 2);
+    for (const [label, changed] of [
+      ["milestone completion", reaffirmed(20, { milestones: [{ ...project.milestones![0], status: "done" as const }] })],
+      ["approach change", { ...project, approach: { ...approach, id: "b", reaffirmedAt: 20 } }],
+    ] satisfies ReadonlyArray<readonly [string, WorkingContext]>) {
+      const scoped = createGoalProgressTracker({ sessionKey: label });
+      finishChild(scoped, reaffirmed(), 0);
+      scoped.recordRun({ workspace: reaffirmed(10), at: 10, hasToolCalls: false });
+      scoped.recordRun({ workspace: reaffirmed(20), at: 20, hasToolCalls: false });
+      assert.equal(scoped.readApproachLedger()?.reaffirmsWithoutMilestone, 2, label);
+      scoped.observeWorld({ workspace: changed, at: 30 });
+      assert.equal(scoped.readApproachLedger()?.reaffirmsWithoutMilestone, undefined, label);
+    }
+  });
+
+  it("loads legacy approach checkpoints and rejects invalid cross-stage evidence", () => {
+    const approach = { id: "a", summary: "Plan", declaredAt: 0 };
+    const tracker = createGoalProgressTracker({ sessionKey: "approach-evidence-parse" });
+    finishChild(tracker, { ...project, approach }, 0);
+    tracker.recordRun({ workspace: { ...project, approach: { ...approach, reaffirmedAt: 10 } }, at: 10, hasToolCalls: false });
+    const saved = JSON.parse(JSON.stringify(tracker.exportExplorationLedger(10).approachLedger));
+    assert.equal(saved.reaffirmsWithoutMilestone, 1);
+    assert.equal(saved.stages[0].goal, "Complete stage 1");
+    const legacy = JSON.parse(JSON.stringify(saved));
+    delete legacy.reaffirmsWithoutMilestone;
+    delete legacy.stages[0].goal;
+    const legacyOptions = parseExplorationLedgerFile({ formatVersion: 1, updatedAt: 10, spaces: {}, approachLedger: legacy });
+    assert.ok(legacyOptions?.initialApproachLedger);
+    const inferred = createGoalProgressTracker({ sessionKey: "approach-evidence-legacy", ...legacyOptions });
+    assert.equal(inferred.readApproachLedger()?.reaffirmsWithoutMilestone, 1, "one prior reaffirmation is provable");
+    assert.deepEqual(inferred.readApproachLedger()?.recentStages, [
+      { workspaceId: "stage-0", goalKind: "general", onlineMs: 10, closed: true },
+    ]);
+    const noBaseline = JSON.parse(JSON.stringify(legacy));
+    delete noBaseline.lastReaffirmedAt;
+    delete noBaseline.reaffirmedAtStageCount;
+    const noBaselineOptions = parseExplorationLedgerFile({ formatVersion: 1, updatedAt: 10, spaces: {}, approachLedger: noBaseline });
+    assert.ok(noBaselineOptions?.initialApproachLedger);
+    assert.equal(createGoalProgressTracker({ sessionKey: "approach-evidence-no-baseline", ...noBaselineOptions })
+      .readApproachLedger()?.reaffirmsWithoutMilestone, undefined);
+    const stage = saved.stages[0];
+    for (const [label, invalid] of [
+      ["negative reaffirmations", { ...saved, reaffirmsWithoutMilestone: -1 }],
+      ["fractional reaffirmations", { ...saved, reaffirmsWithoutMilestone: 1.5 }],
+      ["empty stage goal", { ...saved, stages: [{ ...stage, goal: "  " }] }],
+      ["overlong stage goal", { ...saved, stages: [{ ...stage, goal: "g".repeat(121) }] }],
+    ] as const) {
+      assert.deepEqual(parseExplorationLedgerFile({ approachLedger: invalid, spaces: { area: ["1,2"] } }),
+        { initialVisitedSectors: { area: ["1,2"] } }, label);
+    }
+  });
+
+  it("reports bounded recent stage evidence with live timing, labels, and persistence", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "recent-stage-evidence" });
+    const kinds = ["exploration", "gathering", "production", "construction", "general"] as const;
+    const goals = ["Sweep the ridge", "Gather supplies", "Craft tools", "Raise the workshop", "Tidy the camp", "Scout the pass"];
+    for (let i = 0; i <= 5; i++) {
+      const stage = { ...child(`recent-${i}`, kinds[i % kinds.length]), goal: goals[i] };
+      tracker.observeWorld({ workspace: stage, parentProject: project, at: i * 20 });
+      tracker.observeWorld({ workspace: null, previousWorkspace: { ...stage, lifecycle: "closed" }, parentProject: project, at: i * 20 + 10 });
+    }
+    const longGoal = "a".repeat(100);
+    const open = { ...child("recent-open", "gathering"), goal: longGoal };
+    tracker.observeWorld({ workspace: open, parentProject: project, at: 200 });
+    tracker.observeWorld({ workspace: open, parentProject: project, at: 230 });
+    const fact = tracker.readApproachLedger()!;
+    assert.deepEqual(fact.recentStages, [
+      { workspaceId: "recent-2", goalKind: "production", goal: "Craft tools", onlineMs: 10, closed: true },
+      { workspaceId: "recent-3", goalKind: "construction", goal: "Raise the workshop", onlineMs: 10, closed: true },
+      { workspaceId: "recent-4", goalKind: "general", goal: "Tidy the camp", onlineMs: 10, closed: true },
+      { workspaceId: "recent-5", goalKind: "exploration", goal: "Scout the pass", onlineMs: 10, closed: true },
+      { workspaceId: "recent-open", goalKind: "gathering", goal: `${"a".repeat(89)}…`, onlineMs: 30, closed: false },
+    ]);
+    const restored = createGoalProgressTracker({ sessionKey: "recent-stage-evidence-restored",
+      ...parseExplorationLedgerFile(JSON.parse(JSON.stringify(tracker.exportExplorationLedger(230)))) });
+    assert.deepEqual(restored.readApproachLedger()?.recentStages, fact.recentStages);
   });
 });
 
