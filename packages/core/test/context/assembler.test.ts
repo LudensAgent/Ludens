@@ -1462,24 +1462,48 @@ test("persistent delta pricing counts identical renderings up to eight calls or 
     runAnchor: { ...anchor, maxDeltaRatio: 0.65, previousDeltaRenderedById: evidence },
   });
   assert.equal(churn.layout.runAnchor, 3, "a persistent tombstone does not extend pricing for a changing reading");
-  for (const [label, calls, historyTokens, maxDeltaRatio, pinned] of [
+  const fullOverlayPins = [
+    { splitHistoryAt: 2, content: "pin 1" },
+    { splitHistoryAt: 3, content: "pin 2" },
+    { splitHistoryAt: 4, content: "pin 3" },
+    { splitHistoryAt: 5, content: "pin 4" },
+  ];
+  for (const [label, calls, historyTokens, maxDeltaRatio, pinned, exhaustedPins = false] of [
     ["no runway", 0, 1, 0.65, true],
     ["one call never triggers under-ratio rotation", 1, 1, 0.65, true],
     ["new anchor alone covers two deltas", 2, 1, 0.65, true],
     ["seven calls break even before trim", 7, 7 * deltaTokens - newAnchorTokens, 0.65, true],
-    ["seven calls exceed cost by one before trim", 7, 7 * deltaTokens - newAnchorTokens - 1, 0.65, false],
+    ["seven calls prefer overlay pin over rotation when slot available", 7, 7 * deltaTokens - newAnchorTokens - 1, 0.65, true],
+    ["seven calls exceed cost by one before trim when overlay pins exhausted", 7, 7 * deltaTokens - newAnchorTokens - 1, 0.65, false, true],
     ["eight calls break even", 8, breakEvenAtCap, 0.65, true],
-    ["eight calls exceed cost by one", 8, breakEvenAtCap - 1, 0.65, false],
+    ["eight calls prefer overlay pin over rotation when slot available", 8, breakEvenAtCap - 1, 0.65, true],
+    ["eight calls exceed cost by one when overlay pins exhausted", 8, breakEvenAtCap - 1, 0.65, false, true],
     ["eight-call cap", 30, breakEvenAtCap, 0.65, true],
     ["over-ratio persistent cost breaks even", 30, breakEvenAtCap, 0.01, true],
-    ["over-ratio persistent cost exceeds by one", 30, breakEvenAtCap - 1, 0.01, false],
+    ["over-ratio persistent cost prefers overlay pin when slot available", 30, breakEvenAtCap - 1, 0.01, true],
+    ["over-ratio persistent cost exceeds by one when overlay pins exhausted", 30, breakEvenAtCap - 1, 0.01, false, true],
     ["same Run leaves persistent entries pinned", 30, 1, undefined, true],
   ] as const) {
+    const history = exhaustedPins
+      ? [
+          user(),
+          assistant("p1", "1"),
+          user("p2", "1"),
+          assistant("p3", "1"),
+          user("p4", "1"),
+          assistant("after", "3".repeat(Math.max(1, historyTokens - 4))),
+        ]
+      : [user(), assistant("after", "3".repeat(historyTokens))];
     const result = assembleContext({
       ...request,
-      history: [user(), assistant("after", "3".repeat(historyTokens))],
-      profile: { ...profile(20_000), maxHistoryMessages: 2 + 2 * calls },
-      runAnchor: { ...anchor, maxDeltaRatio, previousDeltaRenderedById: evidence },
+      history,
+      profile: { ...profile(20_000), maxHistoryMessages: history.length + 2 * calls },
+      runAnchor: {
+        ...anchor,
+        maxDeltaRatio,
+        previousDeltaRenderedById: evidence,
+        ...(exhaustedPins ? { overlayPins: fullOverlayPins } : {}),
+      },
     });
     assert.equal(result.layout.runAnchor, pinned ? 3 : undefined, label);
     if (!pinned) {

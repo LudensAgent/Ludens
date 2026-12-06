@@ -1569,11 +1569,11 @@ test("the Epoch Anchor pins unconfirmed executions and reports changes in the ta
 test("Epoch rotation follows consecutive byte-identical signal deltas within and across Runs", async (t) => {
   // Four history messages precede call three, leaving four calls before a 12-message trim.
   for (const [label, sameRun, versions, maxHistoryMessages, rotates, historyDigits = 1_000] of [
-    ["cross-Run stable drift moves into the anchor", false, [1, 2, 2, 2], 80, true],
+    ["cross-Run stable drift pins as an append-only overlay without rotating the anchor", false, [1, 2, 2, 2], 80, false],
     ["cross-Run stable drift stays in the tail with four calls before trim", false, [1, 2, 2, 2], 12, false],
     ["cross-Run stable drift keeps expensive history at the eight-call cap", false, [1, 2, 2, 2], 80, false, 1_900],
     ["cross-Run per-call churn stays in the tail", false, [1, 2, 3, 4], 80, false],
-    ["same-Run stable drift moves into a new reusable anchor", true, [1, 2, 2, 2], 80, true],
+    ["same-Run stable drift pins as an append-only overlay without rotating the anchor", true, [1, 2, 2, 2], 80, false],
     ["same-Run stable drift stays in the tail when history costs more", true, [1, 2, 2, 2], 80, false, 1_900],
     ["same-Run nonconsecutive repeats keep the prefix", true, [1, 2, 3, 2], 80, false],
   ] as const) {

@@ -1550,8 +1550,10 @@ function workingContextLines(
       if (line) macro(line, render);
     }
     if (checklistComplete || isResupplyStage || isRetrospective || hasLowDurabilityGear) {
+      // Keep durable depletion in volatile focus: its per-item rolling `~Nmin online`
+      // counters tick every minute and would otherwise churn the cached workspace body.
       const depletion = durableDepletionLine(runtimeFacts?.durableDepletionFacts);
-      if (depletion) macro(depletion);
+      if (depletion) focus(depletion);
     }
   }
   const carriedNeeds = workspaceCarriedNeeds(workspace, runtimeFacts);

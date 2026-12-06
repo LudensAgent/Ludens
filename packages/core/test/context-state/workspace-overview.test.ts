@@ -1869,9 +1869,11 @@ test("renders rework and durable depletion as observation-only facts in the appl
       checklist: [{ id: "c", text: "Measure", status: complete ? "done" : "active", updatedAt: 1 }] });
     const facts = { stageRuns, durableDepletionFacts, projectReworkFact: { resupplyStagesSinceParentMilestone: count, resupplyOnlineMs: 159_000 } };
     const { activeFocus, body } = renderWorkingContextSplit(stage, undefined, facts);
-    assert.deepEqual(selectFacts(body ?? "").sort(), [...expected].sort(), label);
-    assert.deepEqual(selectFacts(activeFocus), [], label);
-    assert.doesNotMatch(selectFacts(body ?? "").join(" "), /\b(?:should|must|use|craft|upgrade|tier|recipe|instead|recommend)\b/i, label);
+    const expectedBody = expected.filter(line => line.startsWith("Project rework fact:"));
+    const expectedFocus = expected.filter(line => line.startsWith("Durable depletion fact:"));
+    assert.deepEqual(selectFacts(body ?? ""), expectedBody, label);
+    assert.deepEqual(selectFacts(activeFocus), expectedFocus, label);
+    assert.doesNotMatch(selectFacts([body ?? "", activeFocus].join("\n")).join(" "), /\b(?:should|must|use|craft|upgrade|tier|recipe|instead|recommend)\b/i, label);
     for (const overrides of [{ horizon: "project" }, { lifecycle: "suspended" }, { lifecycle: "closed" }] as const) {
       assert.deepEqual(selectFacts(renderWorkingContextOverview({ ...stage, ...overrides }, undefined, facts)), [], label);
     }
@@ -1937,9 +1939,11 @@ test("renders rework and durable depletion as observation-only facts in the appl
       durableDepletionFacts,
       ...extraFacts,
     });
-    assert.deepEqual(selectFacts(view.body ?? "").sort(), [...expected].sort(), label);
-    assert.deepEqual(selectFacts(view.activeFocus), [], label);
-    assert.doesNotMatch(selectFacts(view.body ?? "").join(" "), /\b(?:should|must|use|craft|upgrade|tier|recipe|instead|recommend)\b/i, label);
+    const expectedBody = expected.filter(line => line.startsWith("Project rework fact:"));
+    const expectedFocus = expected.filter(line => line.startsWith("Durable depletion fact:"));
+    assert.deepEqual(selectFacts(view.body ?? ""), expectedBody, label);
+    assert.deepEqual(selectFacts(view.activeFocus), expectedFocus, label);
+    assert.doesNotMatch(selectFacts([view.body ?? "", view.activeFocus].join("\n")).join(" "), /\b(?:should|must|use|craft|upgrade|tier|recipe|instead|recommend)\b/i, label);
   }
 });
 
@@ -2828,10 +2832,12 @@ test("the cached workspace body and current method survive changing live facts a
   }
   const macro = renderWorkingContextSplit(stage, undefined, { ...continuity, ...macroFacts });
   assert.notEqual(macro.body, reference);
-  for (const fact of ["Project rework fact:", "Durable depletion fact:", "Recent stage time fact:", "Recurring resupply fact:"]) {
+  for (const fact of ["Project rework fact:", "Recent stage time fact:", "Recurring resupply fact:"]) {
     assert.ok(macro.body?.includes(fact), `${fact} anchored in body`);
     assert.ok(!macro.activeFocus.includes(fact), `${fact} left the focus`);
   }
+  assert.ok(macro.activeFocus.includes("Durable depletion fact:"), "Durable depletion fact stays in volatile focus");
+  assert.ok(!macro.body?.includes("Durable depletion fact:"), "Durable depletion fact does not churn cached body");
   for (const [label, fields] of [
     ["active rows before the method exceed the focus budget", {
       milestones: stage.milestones?.map(item => ({ ...item, status: "active" as const })),
@@ -2875,7 +2881,6 @@ test("split layout anchors slow macro facts in a byte-stable body while live obs
     "Workspace ws_1 (revision 3, open, stage, gathering)",
     "Goal: Gather fiber safely",
     "Project rework fact:",
-    "Durable depletion fact:",
     "Recent stage time fact:",
     "Recurring resupply fact:",
     "Next-stage agenda",
@@ -2890,11 +2895,14 @@ test("split layout anchors slow macro facts in a byte-stable body while live obs
     assert.ok(overview.includes(fact), `${fact} kept in the overview`);
     assert.ok(combined.includes(fact), `${fact} kept in body + focus`);
   }
+  assert.ok(base.activeFocus.includes("Durable depletion fact:"), "ticking durable depletion stays in focus");
+  assert.ok(!base.body!.includes("Durable depletion fact:"), "ticking durable depletion stays out of body");
   // Per-step observations must not move the cached body by a single byte.
   for (const [label, live] of [
     ["affect", { affectSummary: "Focused and curious" }],
     ["stage age", { stageOnlineMs: 900_000, stageRuns: 40 }],
     ["session burn", { sessionBurnRates: [{ resource: "fiber", kind: "count", consumed: 4, onlineWindowMs: 1_200_000, remainingCarried: 3 }] }],
+    ["durable clock tick", { durableDepletionFacts: [{ resource: "probe", depletedCount: 2, replacedCount: 1, onlineWindowMs: 660_000 }] }],
     ["moved", { currentPosition: [123, 45, 678] }],
   ] as const) {
     const next = renderWorkingContextSplit(stage, undefined, { ...macroFacts, ...live });

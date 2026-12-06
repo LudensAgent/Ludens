@@ -747,6 +747,18 @@ export function assembleContextForBuild(
     const postAnchorHistoryTokens = () => historyMessageTokens
       .slice(runAnchor.splitHistoryAt)
       .reduce((total, tokens) => total + tokens, 0);
+    const existingOverlayPins = runAnchor.overlayPins ?? [];
+    const lastPinSplitHistoryAt =
+      existingOverlayPins.at(-1)?.splitHistoryAt ?? runAnchor.splitHistoryAt;
+    const overlayPinSlotAvailable =
+      (isCrossRunAnchor || input.splitVolatileTail === true) &&
+      existingOverlayPins.length < MAX_EPOCH_OVERLAY_PINS &&
+      input.history.length > lastPinSplitHistoryAt &&
+      remainingCallsBeforeTrim >= MIN_OVERLAY_PIN_REMAINING_CALLS;
+    const canAppendOverlayPin =
+      overlayPinSlotAvailable &&
+      persistentDelta.length > 0 &&
+      persistentDeltaTokens >= MIN_OVERLAY_PIN_TOKENS;
 
     if (!withinDeltaRatio || !tombstonesWorthPinning) {
       // Rotation loses cache hits on the history after the anchor. Cross-Run growth
@@ -799,7 +811,10 @@ export function assembleContextForBuild(
         anchorableSnapshots.length > 0 &&
         postAnchorHistoryTokens() >= retentionThresholdTokens;
     }
-    if (reuseAnchor && persistentCost > 0) {
+    // Prefer an append-only overlay pin over full-Epoch rotation when a slot is
+    // available: pinning absorbs the persistent delta at zero history/anchor
+    // cache invalidation. Fall back to full rotation once overlay pins fill up.
+    if (reuseAnchor && persistentCost > 0 && !canAppendOverlayPin) {
       const newAnchorTokens = input.estimator.estimateMessage({
         id: "ctx_anchor_probe",
         role: "user",
@@ -812,20 +827,10 @@ export function assembleContextForBuild(
       if (!reuseAnchor && !isCrossRunAnchor) captureSnapshot = true;
     }
     if (reuseAnchor) {
-      const existingOverlayPins = runAnchor.overlayPins ?? [];
       const persistentIds = new Set(persistentDelta.map(({ id }) => id));
-      const lastPinSplitHistoryAt =
-        existingOverlayPins.at(-1)?.splitHistoryAt ?? runAnchor.splitHistoryAt;
       // Pin only byte-identical deltas that already survived one call, so the
       // frozen message is stable and its cache bytes stay reusable. Each pin is
       // positioned strictly after the previous one and after the primary anchor.
-      const canAppendOverlayPin =
-        (isCrossRunAnchor || input.splitVolatileTail === true) &&
-        persistentDelta.length > 0 &&
-        existingOverlayPins.length < MAX_EPOCH_OVERLAY_PINS &&
-        input.history.length > lastPinSplitHistoryAt &&
-        remainingCallsBeforeTrim >= MIN_OVERLAY_PIN_REMAINING_CALLS &&
-        persistentDeltaTokens >= MIN_OVERLAY_PIN_TOKENS;
       let pendingPin: ContextAssemblyResult["appendedOverlayPin"];
       if (canAppendOverlayPin) {
         const clearedIds = persistentDelta
