@@ -3751,7 +3751,7 @@ export function createBlueprintTools(
       ? `Fast, single-call local 3D placement. define (<=${MAX_BLUEPRINT_CELLS} cells, no subagent) uses title, cells or single-material shape, route,note. ` +
         "Use blueprintId except list (blueprint__design). next_batch plans builds, apron_batch plans read-only perimeter grading. Both use actorPosition/actorEyePosition,reachLimit,maxCells. " +
         "reconcile checks observed/observedRegion, get_phase reads phase/slice, get/list/delete, pause/resume/abandon(reason). complete verifies builds."
-      : "blueprint__design creates blueprints. Use blueprintId except list. next_batch plans build steps, apron_batch plans observed perimeter grading (read-only), reconcile verifies progress, get_phase/get/list inspect, pause/resume/abandon/delete manage, complete verifies builds.",
+      : "Step-by-step execution helper for spatial plans from blueprint__design. Pass blueprintId (except list): next_batch gives ready-to-place steps with reachable support/vantage, apron_batch plans perimeter grading (read-only), reconcile checks progress, get_phase/get/list inspect, pause/resume/abandon/delete manage, complete verifies completion.",
     parameters: planParameters(true, allowManualDefine),
     validateArguments: (args) => validateToolArguments(dispatchParameters, args),
     category: "cognition",

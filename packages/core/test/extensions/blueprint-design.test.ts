@@ -5,10 +5,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   BLUEPRINT_TOOL_NAMES,
   DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS,
+  DEFAULT_DESIGN_REPAIR_THINKING_GUIDANCE,
   DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS,
+  DEFAULT_DESIGN_THINKING_GUIDANCE,
   DEFAULT_GENERIC_BLUEPRINT_CODEC,
   DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS,
+  MAX_DESIGN_SUBAGENT_ATTEMPTS,
   MAX_LARGE_BLUEPRINT_CELLS,
+  MAX_REPAIR_DRAFT_CHARS,
   auditBlueprintIntegrity,
   augmentDesignWithObservedSubgrade,
   createBlueprintDesignSubagent,
@@ -107,8 +111,9 @@ function fakeModel(responses: readonly (string | Omit<ModelResponse, "metadata">
 }
 
 test("exposes all operations and inputs within the prefix budget", () => {
+  const store = createInMemorySpatialBlueprintStore();
   const tool = createBlueprintDesignTool({
-    store: createInMemorySpatialBlueprintStore(), model: fakeModel([]).provider, modelName: "test",
+    store, model: fakeModel([]).provider, modelName: "test",
   });
   const properties = tool.parameters.properties as Record<string, { enum?: string[] }>;
   assert.deepEqual(properties.operation?.enum, ["design", "status", "list_jobs", "cancel"]);
@@ -116,16 +121,26 @@ test("exposes all operations and inputs within the prefix budget", () => {
     "operation", "jobId", "blueprintId", "intent", "siteBounds", "availableMaterials",
     "constraints", "actorPosition",
   ].sort());
-  assert.match(tool.description, /asynchronous background/i);
-  assert.match(tool.description, /without blocking gameplay/i);
+  assert.match(tool.description, /quick background spatial layout helper/i);
+  assert.match(tool.description, /while you keep playing/i);
   assert.equal(tool.timeoutMs, 30_000);
   assert.equal(DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS, 360_000);
   assert.equal(DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS, 210_000);
   assert.equal(DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS, 65_536);
+  assert.equal(MAX_DESIGN_SUBAGENT_ATTEMPTS, 4);
+  assert.equal(MAX_REPAIR_DRAFT_CHARS, 32_000);
   assert.match(tool.description, /16384 cells/);
-  assert.match(tool.description, /route\.phases/);
+  assert.match(tool.description, /blueprint__plan/);
+  assert.match(tool.description, /auto-notifies on completion or failure/i);
   const chars = JSON.stringify(tool).length;
   assert.ok(chars <= 1800, `tool definition is ${chars} characters`);
+
+  const [planWithoutDefine] = createBlueprintTools({ store, allowManualDefine: false });
+  assert.match(
+    planWithoutDefine!.description,
+    /^Step-by-step execution helper for spatial plans from blueprint__design\./
+  );
+  assert.match(planWithoutDefine!.description, /next_batch.*reachable support\/vantage/);
 });
 
 test("design saves the resolved space and retains it when the resolver is unknown", async () => {
@@ -824,13 +839,19 @@ test("blueprint__design saves initial matches for equivalent materials", async (
 });
 
 test("the architect validates roles on regions, objects and six-element tuples", async (t) => {
-  for (const [name, field, entry, valid] of [
-    ["region", "regions", { min: [0, 0, 0], max: [0, 0, 0], expect: "panel", phaseId: "assembly", role: "subgrade" }, true],
-    ["object", "cells", { x: 0, y: 0, z: 0, expect: "panel", phaseId: "assembly", role: "subgrade" }, true],
-    ["tuple", "cells", [0, 0, 0, "panel", "assembly", "subgrade"], true],
-    ["invalid region", "regions", { min: [0, 0, 0], max: [0, 0, 0], expect: "panel", phaseId: "assembly", role: null }, false],
-    ["invalid object", "cells", { x: 0, y: 0, z: 0, expect: "empty", phaseId: "assembly", role: "subgrade" }, false],
-    ["invalid tuple", "cells", [0, 0, 0, "panel", "assembly", "frame"], false],
+  for (const [name, field, entry, expectedRole, errorPattern] of [
+    ["region subgrade", "regions", { min: [0, 0, 0], max: [0, 0, 0], expect: "panel", phaseId: "assembly", role: "subgrade" }, "subgrade", null],
+    ["object subgrade", "cells", { x: 0, y: 0, z: 0, expect: "panel", phaseId: "assembly", role: "subgrade" }, "subgrade", null],
+    ["tuple subgrade", "cells", [0, 0, 0, "panel", "assembly", "subgrade"], "subgrade", null],
+    ["case-insensitive trimmed subgrade", "regions", { min: [0, 0, 0], max: [0, 0, 0], expect: "panel", phaseId: "assembly", role: " SubGrade " }, "subgrade", null],
+    ["region null role", "regions", { min: [0, 0, 0], max: [0, 0, 0], expect: "panel", phaseId: "assembly", role: null }, undefined, null],
+    ["decorative region role", "regions", { min: [0, 0, 0], max: [0, 0, 0], expect: "panel", phaseId: "assembly", role: "wall" }, undefined, null],
+    ["decorative object role", "cells", { x: 0, y: 0, z: 0, expect: "panel", phaseId: "assembly", role: "retained" }, undefined, null],
+    ["decorative tuple role", "cells", [0, 0, 0, "panel", "assembly", "frame"], undefined, null],
+    ["subgrade on empty object", "cells", { x: 0, y: 0, z: 0, expect: "empty", phaseId: "assembly", role: "subgrade" }, undefined, /role.*empty/],
+    ["non-string region role", "regions", { min: [0, 0, 0], max: [0, 0, 0], expect: "panel", phaseId: "assembly", role: 42 }, undefined, /role.*must be a string/],
+    ["non-string object role", "cells", { x: 0, y: 0, z: 0, expect: "panel", phaseId: "assembly", role: true }, undefined, /role.*must be a string/],
+    ["non-string tuple role", "cells", [0, 0, 0, "panel", "assembly", { kind: "subgrade" }], undefined, /role.*must be a string/],
   ] as const) {
     await t.test(name, async () => {
       const { provider } = fakeModel([JSON.stringify({
@@ -841,9 +862,13 @@ test("the architect validates roles on regions, objects and six-element tuples",
       });
       await startDesign(tool, panelRequest);
       const { job, blueprint } = await completed;
-      assert.equal(job.status, valid ? "completed" : "failed", job.errorMessage);
-      if (valid) assert.equal(blueprint?.cells[0]?.role, "subgrade");
-      else assert.match(job.errorMessage ?? "", /role.*subgrade|role.*empty/);
+      if (errorPattern === null) {
+        assert.equal(job.status, "completed", job.errorMessage);
+        assert.equal(blueprint?.cells[0]?.role, expectedRole);
+      } else {
+        assert.equal(job.status, "failed", job.errorMessage);
+        assert.match(job.errorMessage ?? "", errorPattern);
+      }
     });
   }
 });
@@ -1251,10 +1276,9 @@ test("failed repairs report the last validation error and leave the blueprint st
     ["too many points", { cells: Array(16_385).fill(cell) }, /cells length 16385/],
     ["invalid point", { cells: [true] }, /cells\[0\] must be/],
     ["fractional point", { cells: [[0, 0, 0.5, "panel"]] }, /must contain integers/],
-    ["duplicate point", { cells: [cell, cell] }, /duplicates coordinate/],
     ["malformed regions", { regions: {} }, /regions must be an array/],
+    ["too many regions", { regions: Array(161).fill(region) }, /at most 160 box regions/],
     ["missing region bounds", { regions: [null] }, /regions\[0\] must be an object/],
-    ["reversed region", { regions: [{ ...region, min: [1, 0, 0] }] }, /min must be <= max/],
     ["oversize box", { regions: [{ ...region, max: [128, 0, 127] }] }, /volume .* exceeds max/],
     ["oversize layout", { regions: [{ ...region, max: [127, 0, 127] },
       { ...region, min: [128, 0, 0], max: [128, 0, 0] }] }, /16385 unique cells/],
@@ -1273,7 +1297,7 @@ test("failed repairs report the last validation error and leave the blueprint st
     const { tool, completed } = makeDesigner({ store, model: provider, modelName: "test" });
     await startDesign(tool, { ...panelRequest, siteBounds });
     const { job, blueprint } = await completed;
-    assert.equal(requests.length, 2, label);
+    assert.equal(requests.length, MAX_DESIGN_SUBAGENT_ATTEMPTS, label);
     assert.equal(job.status, "failed", label);
     assert.equal(job.errorCode, "design_validation_failed", label);
     assert.match(job.errors?.[0] ?? "", expected, label);
@@ -1863,7 +1887,7 @@ test("blueprint__design recovers JSON emitted in reasoningContent and preserves 
       expectedErrorMatch: null as RegExp | null,
     },
     {
-      label: "repeated length truncation stops cleanly at 3 bounded attempts",
+      label: "repeated length truncation stops cleanly at 5 bounded attempts",
       responses: [
         { content: "", reasoningContent: "thinking...", finishReason: "length" as const },
         { content: '{"title":"still truncated', finishReason: "length" as const },
@@ -1871,7 +1895,7 @@ test("blueprint__design recovers JSON emitted in reasoningContent and preserves 
       ],
       domainCheck: false,
       expectedStatus: "failed" as const,
-      expectedAttempts: 3,
+      expectedAttempts: 5,
       expectedRepairMatch: null as RegExp | null,
       expectedErrorMatch: /output_truncated/,
     },
@@ -1920,4 +1944,601 @@ test("blueprint__design recovers JSON emitted in reasoningContent and preserves 
       }
     });
   }
+});
+
+test("blueprint__design appends user-tail thinkingGuidance and repairThinkingGuidance with override and opt-out support", async (t) => {
+  const cases = [
+    {
+      label: "default guidance appended at user tail",
+      thinkingGuidance: undefined,
+      repairThinkingGuidance: undefined,
+      expectedInitialTail: DEFAULT_DESIGN_THINKING_GUIDANCE,
+      expectedRepairTail: DEFAULT_DESIGN_REPAIR_THINKING_GUIDANCE,
+    },
+    {
+      label: "custom guidance overrides defaults",
+      thinkingGuidance: "Custom initial budget: 60 words max.",
+      repairThinkingGuidance: "Custom repair budget: patch only broken lines.",
+      expectedInitialTail: "Custom initial budget: 60 words max.",
+      expectedRepairTail: "Custom repair budget: patch only broken lines.",
+    },
+    {
+      label: "empty string opts out of guidance",
+      thinkingGuidance: "",
+      repairThinkingGuidance: "   ",
+      expectedInitialTail: null,
+      expectedRepairTail: null,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      const { provider, requests } = fakeModel(["{}", panelDesign]);
+      const { tool, completed } = makeDesigner({
+        store,
+        model: provider,
+        modelName: "test",
+        ...(row.thinkingGuidance === undefined ? {} : { thinkingGuidance: row.thinkingGuidance }),
+        ...(row.repairThinkingGuidance === undefined ? {} : { repairThinkingGuidance: row.repairThinkingGuidance }),
+      });
+      await startDesign(tool, panelRequest);
+      const { job } = await completed;
+      assert.equal(job.status, "completed", job.errorMessage);
+      assert.equal(requests.length, 2);
+
+      const systemContent = requests[0]!.messages[0]!.content ?? "";
+      const briefContent = requests[0]!.messages[1]!.content ?? "";
+      const repairUserContent = requests[1]!.messages[3]!.content ?? "";
+
+      assert.equal(systemContent.includes(DEFAULT_DESIGN_THINKING_GUIDANCE), false);
+      assert.equal(systemContent.includes(DEFAULT_DESIGN_REPAIR_THINKING_GUIDANCE), false);
+
+      if (row.expectedInitialTail === null) {
+        assert.equal(briefContent.includes(DEFAULT_DESIGN_THINKING_GUIDANCE), false);
+        assert.equal(briefContent.includes("Thinking budget"), false);
+      } else {
+        assert.ok(briefContent.endsWith(`\n\n${row.expectedInitialTail}`));
+      }
+
+      if (row.expectedRepairTail === null) {
+        assert.equal(repairUserContent.includes(DEFAULT_DESIGN_REPAIR_THINKING_GUIDANCE), false);
+        assert.equal(repairUserContent.includes("Thinking budget"), false);
+      } else {
+        assert.ok(repairUserContent.endsWith(`\n\n${row.expectedRepairTail}`));
+      }
+    });
+  }
+});
+
+test("blueprint__design performs up to 4-attempt surgical repair in a cache-friendly 4-message window with 32KB draft preservation", async (t) => {
+  const makePaddedDraft = (tag: string, expect: string, padLen: number) =>
+    JSON.stringify({
+      title: `Draft ${tag}`,
+      note: `${tag}_${"x".repeat(padLen)}`,
+      cells: [[0, 0, 0, expect, "assembly"]],
+      route: { phases: [{ phaseId: "assembly", title: "Assemble" }] },
+    });
+
+  await t.test("preserves >6KB drafts across 4 attempts without growing past 4 messages", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const draft1 = makePaddedDraft("d1", "bad_1", 9_000);
+    const draft2 = makePaddedDraft("d2", "bad_2", 10_000);
+    const draft3 = makePaddedDraft("d3", "bad_3", 11_000);
+    assert.ok(draft1.length > 9_000 && draft1.length < MAX_REPAIR_DRAFT_CHARS);
+
+    const { provider, requests } = fakeModel([draft1, draft2, draft3, panelDesign]);
+    const { tool, completed } = makeDesigner({
+      store,
+      model: provider,
+      modelName: "test",
+      domainSpec: {
+        domainId: "test.repair",
+        representation: "voxel-3d",
+        designPrompt: "Use panel only.",
+        validateDesign: ({ cells }) =>
+          cells
+            .filter((cell) => cell.expect !== "panel")
+            .map((cell) => ({
+              severity: "error" as const,
+              code: `err_${cell.expect}`,
+              message: `replace ${cell.expect} with panel`,
+            })),
+      },
+    });
+
+    await startDesign(tool, panelRequest);
+    const { job, blueprint } = await completed;
+    assert.equal(job.status, "completed", job.errorMessage);
+    assert.equal(job.attemptsUsed, 4);
+    assert.equal(blueprint?.title, "Panel");
+    assert.equal(requests.length, 4);
+
+    // Attempt 1 is [sys, brief]; attempts 2..4 keep a fixed 4-message window.
+    assert.equal(requests[0]!.messages.length, 2);
+    for (const attemptIdx of [1, 2, 3]) {
+      const msgs = requests[attemptIdx]!.messages;
+      assert.equal(msgs.length, 4, `attempt ${attemptIdx + 1} must stay at 4 messages`);
+      assert.equal(msgs[0]!.id, requests[0]!.messages[0]!.id);
+      assert.equal(msgs[0]!.content, requests[0]!.messages[0]!.content);
+      assert.equal(msgs[1]!.id, requests[0]!.messages[1]!.id);
+      assert.equal(msgs[1]!.content, requests[0]!.messages[1]!.content);
+      assert.equal(msgs[2]!.role, "assistant");
+      assert.equal(msgs[3]!.role, "user");
+    }
+
+    // Each repair turn carries the full latest draft (>6KB) and replaces earlier drafts/errors.
+    assert.equal(requests[1]!.messages[2]!.content, draft1);
+    assert.match(requests[1]!.messages[3]!.content ?? "", /err_bad_1/);
+
+    assert.equal(requests[2]!.messages[2]!.content, draft2);
+    assert.match(requests[2]!.messages[3]!.content ?? "", /err_bad_2/);
+    assert.equal((requests[2]!.messages[3]!.content ?? "").includes("err_bad_1"), false);
+
+    assert.equal(requests[3]!.messages[2]!.content, draft3);
+    assert.match(requests[3]!.messages[3]!.content ?? "", /err_bad_3/);
+    assert.equal((requests[3]!.messages[3]!.content ?? "").includes("err_bad_2"), false);
+  });
+
+  await t.test("bounds oversized drafts at MAX_REPAIR_DRAFT_CHARS (32,000)", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const hugeDraft = makePaddedDraft("huge", "bad_huge", 35_000);
+    assert.ok(hugeDraft.length > MAX_REPAIR_DRAFT_CHARS);
+
+    const { provider, requests } = fakeModel([hugeDraft, panelDesign]);
+    const { tool, completed } = makeDesigner({
+      store,
+      model: provider,
+      modelName: "test",
+      domainSpec: {
+        domainId: "test.repair",
+        representation: "voxel-3d",
+        designPrompt: "Use panel only.",
+        validateDesign: ({ cells }) =>
+          cells.some((c) => c.expect !== "panel")
+            ? [{ severity: "error", code: "err_huge", message: "fix huge" }]
+            : [],
+      },
+    });
+    await startDesign(tool, panelRequest);
+    const { job } = await completed;
+    assert.equal(job.status, "completed", job.errorMessage);
+    assert.equal(requests[1]!.messages[2]!.content?.length, MAX_REPAIR_DRAFT_CHARS);
+    assert.equal(requests[1]!.messages[2]!.content, hugeDraft.slice(0, MAX_REPAIR_DRAFT_CHARS));
+  });
+});
+
+test("blueprint__design reuses recent failed drafts across jobs with bounds, TTL, eviction, and cleanup guards", async (t) => {
+  const makeFailedDraft = (label: string) =>
+    JSON.stringify({
+      title: `Failed ${label}`,
+      note: `prior draft for ${label} with enough length to exceed 100 characters cleanly`,
+      cells: [[0, 0, 0, "bad_mat", "assembly"]],
+      route: { phases: [{ phaseId: "assembly", title: "Place panel" }] },
+    });
+  const rejectBadMat: BlueprintDesignDomainSpec = {
+    domainId: "test.reuse",
+    representation: "voxel-3d",
+    designPrompt: "Use panel.",
+    validateDesign: ({ cells }) =>
+      cells.some((c) => c.expect === "bad_mat")
+        ? [{ severity: "error", code: "bad_material", message: "replace bad_mat with panel" }]
+        : [],
+  };
+
+  function createSequencedDesigner(options: {
+    store?: ReturnType<typeof createInMemorySpatialBlueprintStore>;
+    responses: () => ModelResponse;
+    clock: () => number;
+    domainSpec?: BlueprintDesignDomainSpec;
+    maxDurationMs?: number;
+  }) {
+    const requests: ModelRequest[] = [];
+    let nextCompleted = deferred<{ job: BlueprintDesignJobRecord; blueprint?: SpatialBlueprintRecord }>();
+    const store = options.store ?? createInMemorySpatialBlueprintStore();
+    const handle = createBlueprintDesignSubagent({
+      store,
+      modelName: "test",
+      clock: options.clock,
+      ...(options.domainSpec === undefined ? {} : { domainSpec: options.domainSpec }),
+      ...(options.maxDurationMs === undefined ? {} : { maxDurationMs: options.maxDurationMs }),
+      model: {
+        id: "sequenced",
+        async generate(request) {
+          requests.push(request);
+          validateModelRequest(request);
+          return options.responses();
+        },
+      },
+      onJobCompleted(job, blueprint) {
+        nextCompleted.resolve({ job, blueprint });
+      },
+    });
+    return {
+      ...handle,
+      store,
+      requests,
+      async runJob(args: Record<string, unknown>) {
+        nextCompleted = deferred();
+        const jobId = await startDesign(handle.tool, args);
+        const done = await nextCompleted.promise;
+        return { jobId, ...done };
+      },
+    };
+  }
+
+  await t.test("reuses failed draft on matching blueprintId + siteBounds and clears after completion", async () => {
+    let now = 10_000;
+    const failedDraft = makeFailedDraft("reuse");
+    assert.ok(failedDraft.length >= 100);
+    const queue = [
+      // Job 1 fails all 4 attempts with failedDraft.
+      failedDraft, failedDraft, failedDraft, failedDraft,
+      // Job 2 succeeds on attempt 1 (seeded from Job 1's draft).
+      panelDesign,
+      // Job 3 starts fresh after completion cleared the cache.
+      panelDesign,
+    ];
+    let idx = 0;
+    const d = createSequencedDesigner({
+      clock: () => now,
+      domainSpec: rejectBadMat,
+      responses: () => ({
+        content: queue[idx++] ?? panelDesign,
+        finishReason: "stop",
+        metadata: { providerId: "sequenced", model: "test" },
+      }),
+    });
+
+    const job1 = await d.runJob(panelRequest);
+    assert.equal(job1.job.status, "failed");
+    assert.equal(d.requests.length, 4);
+
+    now += 60_000;
+    const job2 = await d.runJob(panelRequest);
+    assert.equal(job2.job.status, "completed", job2.job.errorMessage);
+    assert.equal(job2.job.attemptsUsed, 1);
+    const seededRequest = d.requests[4]!;
+    assert.equal(seededRequest.messages.length, 4);
+    assert.equal(seededRequest.messages[2]!.content, failedDraft);
+    assert.match(seededRequest.messages[3]!.content ?? "", /bad_material/);
+    assert.ok((seededRequest.messages[3]!.content ?? "").endsWith(DEFAULT_DESIGN_REPAIR_THINKING_GUIDANCE));
+
+    // Completion cleared the cached draft, so Job 3 starts fresh with 2 messages.
+    const job3 = await d.runJob(panelRequest);
+    assert.equal(job3.job.status, "completed");
+    assert.equal(d.requests[5]!.messages.length, 2);
+    await d.dispose();
+  });
+
+  await t.test("does not reuse on mismatched siteBounds, short drafts, or expired TTL", async () => {
+    let now = 50_000;
+    const failedDraft = makeFailedDraft("guards");
+    const queue = [
+      // Job 1: short draft (<100 chars) -> not cached.
+      "{}", "{}", "{}", "{}",
+      // Job 2: starts fresh (2 msgs), fails with full reusable draft -> cached.
+      failedDraft, failedDraft, failedDraft, failedDraft,
+      // Job 3: different siteBounds -> ignores cached draft (2 msgs), fails with short draft so cache for bp stays.
+      "{}", "{}", "{}", "{}",
+      // Job 4: original siteBounds after 15m+1ms -> expired, starts fresh (2 msgs) and succeeds.
+      panelDesign,
+    ];
+    let idx = 0;
+    const d = createSequencedDesigner({
+      clock: () => now,
+      domainSpec: rejectBadMat,
+      responses: () => ({
+        content: queue[idx++] ?? panelDesign,
+        finishReason: "stop",
+        metadata: { providerId: "sequenced", model: "test" },
+      }),
+    });
+
+    await d.runJob(panelRequest);
+    await d.runJob(panelRequest);
+    assert.equal(d.requests[4]!.messages.length, 2, "short draft must not be cached");
+
+    const altBounds = { min: { x: 0, y: 0, z: 0 }, max: { x: 2, y: 0, z: 2 } };
+    await d.runJob({ ...panelRequest, siteBounds: altBounds });
+    assert.equal(d.requests[8]!.messages.length, 2, "mismatched siteBounds must not reuse");
+
+    now += 15 * 60_000 + 1;
+    const afterTtl = await d.runJob(panelRequest);
+    assert.equal(afterTtl.job.status, "completed");
+    assert.equal(d.requests[12]!.messages.length, 2, "expired cached draft must not reuse");
+    await d.dispose();
+  });
+
+  await t.test("evicts oldest cached failed draft beyond 8 entries", async () => {
+    let now = 100_000;
+    let mode: "fail" | "succeed" = "fail";
+    let currentLabel = "";
+    const d = createSequencedDesigner({
+      clock: () => now,
+      domainSpec: rejectBadMat,
+      responses: () => ({
+        content: mode === "fail" ? makeFailedDraft(currentLabel) : panelDesign,
+        finishReason: "stop",
+        metadata: { providerId: "sequenced", model: "test" },
+      }),
+    });
+
+    for (let i = 0; i < 9; i += 1) {
+      currentLabel = `bp_${i}`;
+      now += 1_000;
+      const res = await d.runJob({ ...panelRequest, blueprintId: currentLabel });
+      assert.equal(res.job.status, "failed");
+    }
+
+    mode = "succeed";
+    const beforeBp0 = d.requests.length;
+    await d.runJob({ ...panelRequest, blueprintId: "bp_0" });
+    assert.equal(d.requests[beforeBp0]!.messages.length, 2, "bp_0 should have been evicted");
+
+    const beforeBp1 = d.requests.length;
+    await d.runJob({ ...panelRequest, blueprintId: "bp_1" });
+    assert.equal(d.requests[beforeBp1]!.messages.length, 4, "bp_1 should still be cached");
+
+    const beforeBp8 = d.requests.length;
+    await d.runJob({ ...panelRequest, blueprintId: "bp_8" });
+    assert.equal(d.requests[beforeBp8]!.messages.length, 4, "bp_8 should still be cached");
+    await d.dispose();
+  });
+
+  await t.test("clears cached draft on cancel and on external store delete, and caches draft on repair timeout", async () => {
+    let now = 200_000;
+    const failedDraft = makeFailedDraft("cleanup");
+    const store = createInMemorySpatialBlueprintStore();
+    let call = 0;
+    const d = createSequencedDesigner({
+      store,
+      clock: () => now,
+      domainSpec: rejectBadMat,
+      responses: () => {
+        call += 1;
+        // Calls 1..4: Job 1 fails with failedDraft.
+        if (call <= 4) {
+          return { content: failedDraft, finishReason: "stop", metadata: { providerId: "sequenced", model: "test" } };
+        }
+        // Call 5: Job 2 after cancel succeeds (must start fresh).
+        if (call === 5) {
+          return { content: panelDesign, finishReason: "stop", metadata: { providerId: "sequenced", model: "test" } };
+        }
+        // Calls 6..9: Job 3 revising saved rev 1 fails with failedDraft (cached with baseRevision=1).
+        if (call <= 9) {
+          return { content: failedDraft, finishReason: "stop", metadata: { providerId: "sequenced", model: "test" } };
+        }
+        // Call 10: Job 4 after store.delete succeeds (must start fresh).
+        if (call === 10) {
+          return { content: panelDesign, finishReason: "stop", metadata: { providerId: "sequenced", model: "test" } };
+        }
+        // Call 11: Job 5 attempt 1 produces failedDraft, then advances clock past deadline -> times out before attempt 2.
+        if (call === 11) {
+          now += 400_000;
+          return { content: failedDraft, finishReason: "stop", metadata: { providerId: "sequenced", model: "test" } };
+        }
+        // Call 12: Job 6 reuses the draft captured before timeout and succeeds.
+        return { content: panelDesign, finishReason: "stop", metadata: { providerId: "sequenced", model: "test" } };
+      },
+    });
+
+    // 1. Fail, then cancel by blueprintId -> clears cached draft.
+    const j1 = await d.runJob(panelRequest);
+    assert.equal(j1.job.status, "failed");
+    const cancelled = await d.tool.handler({ operation: "cancel", blueprintId: "panel" }, makeContext());
+    assert.equal(cancelled.status, "completed");
+
+    const j2 = await d.runJob(panelRequest);
+    assert.equal(j2.job.status, "completed");
+    assert.equal(d.requests[4]!.messages.length, 2, "cancel must clear cached draft");
+
+    // 2. Fail a revision of existing blueprint, delete from store -> clears cached draft on next run.
+    const j3 = await d.runJob(panelRequest);
+    assert.equal(j3.job.status, "failed");
+    assert.equal(await store.delete("panel"), true);
+    const j4 = await d.runJob(panelRequest);
+    assert.equal(j4.job.status, "completed");
+    assert.equal(d.requests[9]!.messages.length, 2, "external delete must invalidate cached draft");
+
+    // 3. Timeout after attempt 1 produced a reusable draft -> caches draft for Job 6.
+    const j5 = await d.runJob(panelRequest);
+    assert.equal(j5.job.status, "failed");
+    assert.equal(j5.job.errorCode, "design_timeout");
+    const j6 = await d.runJob(panelRequest);
+    assert.equal(j6.job.status, "completed");
+    assert.equal(d.requests[11]!.messages.length, 4, "timeout after draft must cache draft for reuse");
+    await d.dispose();
+  });
+});
+
+test("blueprint__design safely relaxes subagent JSON syntax, region bounds, duplicate cells, and null optionals while keeping strict checks", async (t) => {
+  const siteBounds = { min: { x: 0, y: 0, z: 0 }, max: { x: 99, y: 5, z: 5 } };
+
+  await t.test("accepts >64 regions (80 regions) up to MAX_DESIGN_REGIONS (160)", async () => {
+    const regions = Array.from({ length: 80 }, (_, x) => ({
+      min: [x, 0, 0],
+      max: [x, 0, 0],
+      expect: "panel",
+      phaseId: "assembly",
+    }));
+    const { provider } = fakeModel([JSON.stringify({
+      title: "80-region wall",
+      regions,
+      route: { phases: [{ phaseId: "assembly", title: "Assemble" }] },
+    })]);
+    const store = createInMemorySpatialBlueprintStore();
+    const { tool, completed } = makeDesigner({ store, model: provider, modelName: "test" });
+    await startDesign(tool, { ...panelRequest, siteBounds });
+    const { job, blueprint } = await completed;
+    assert.equal(job.status, "completed", job.errorMessage);
+    assert.equal(blueprint?.cells.length, 80);
+  });
+
+  await t.test("strips trailing commas outside JSON strings while preserving string literals with escapes", async () => {
+    const rawWithTrailingCommas = `{
+      "title": "Quoted ,} and ,] with \\"escaped,}\\" and slash \\\\",
+      "regions": [
+        { "min": [0, 0, 0,], "max": [0, 0, 0], "expect": "panel", "phaseId": "assembly", },
+      ],
+      "route": {
+        "phases": [
+          { "phaseId": "assembly", "title": "Assemble", },
+        ],
+      },
+    }`;
+    const { provider } = fakeModel([rawWithTrailingCommas]);
+    const store = createInMemorySpatialBlueprintStore();
+    const { tool, completed } = makeDesigner({ store, model: provider, modelName: "test" });
+    await startDesign(tool, { ...panelRequest, siteBounds });
+    const { job, blueprint } = await completed;
+    assert.equal(job.status, "completed", job.errorMessage);
+    assert.equal(blueprint?.title, 'Quoted ,} and ,] with "escaped,}" and slash \\');
+  });
+
+  await t.test("auto-swaps reversed region min/max axes and still rejects out-of-bounds coordinates", async () => {
+    const reversedValid = JSON.stringify({
+      title: "Reversed box",
+      regions: [{ min: [2, 3, 1], max: [0, 1, 2], expect: "panel", phaseId: "assembly" }],
+      route: { phases: [{ phaseId: "assembly", title: "Assemble" }] },
+    });
+    const store = createInMemorySpatialBlueprintStore();
+    const { tool, completed } = makeDesigner({
+      store, model: fakeModel([reversedValid]).provider, modelName: "test",
+    });
+    await startDesign(tool, { ...panelRequest, siteBounds });
+    const { job, blueprint } = await completed;
+    assert.equal(job.status, "completed", job.errorMessage);
+    // 3 * 3 * 2 = 18 cells across [0..2, 1..3, 1..2].
+    assert.equal(blueprint?.cells.length, 18);
+    assert.deepEqual(blueprint?.bounds, { min: { x: 0, y: 1, z: 1 }, max: { x: 2, y: 3, z: 2 } });
+
+    const reversedOutOfBounds = JSON.stringify({
+      title: "OOB reversed",
+      regions: [{ min: [2, 0, 0], max: [-1, 0, 0], expect: "panel", phaseId: "assembly" }],
+      route: { phases: [{ phaseId: "assembly", title: "Assemble" }] },
+    });
+    const oob = makeDesigner({
+      store: createInMemorySpatialBlueprintStore(),
+      model: fakeModel([reversedOutOfBounds]).provider,
+      modelName: "test",
+    });
+    await startDesign(oob.tool, { ...panelRequest, siteBounds });
+    const oobDone = await oob.completed;
+    assert.equal(oobDone.job.status, "failed");
+    assert.match(oobDone.job.errors?.[0] ?? "", /outside siteBounds/);
+  });
+
+  await t.test("resolves duplicate cells[] with last-write-wins semantics", async () => {
+    const dupDesign = JSON.stringify({
+      title: "Duplicate cells override",
+      cells: [
+        { x: 0, y: 0, z: 0, expect: "old_mat", properties: { facing: "south" }, phaseId: "p1_old" },
+        { x: 0, y: 0, z: 0, expect: "new_mat", properties: { facing: "north" }, phaseId: "p2_new" },
+        [1, 0, 0, "first_tuple", "p2_new"],
+        [1, 0, 0, "second_tuple", "p2_new"],
+      ],
+      route: {
+        phases: [
+          { phaseId: "p1_old", title: "Overwritten phase" },
+          { phaseId: "p2_new", title: "Final phase", dependsOn: ["p1_old"] },
+        ],
+      },
+    });
+    const store = createInMemorySpatialBlueprintStore();
+    const { tool, completed } = makeDesigner({
+      store, model: fakeModel([dupDesign]).provider, modelName: "test",
+    });
+    await startDesign(tool, { ...panelRequest, siteBounds });
+    const { job, blueprint } = await completed;
+    assert.equal(job.status, "completed", job.errorMessage);
+    assert.deepEqual(
+      [...(blueprint?.cells ?? [])].sort((a, b) => a.x - b.x),
+      [
+        { x: 0, y: 0, z: 0, expect: "new_mat", properties: { facing: "north" } },
+        { x: 1, y: 0, z: 0, expect: "second_tuple" },
+      ]
+    );
+    assert.deepEqual(blueprint?.route?.phases.map((p) => p.phaseId), ["p2_new"]);
+  });
+
+  await t.test("tolerates null for optional subagent JSON fields", async () => {
+    const cases = [
+      {
+        label: "null note, cells, phaseId, properties, suggestedVantage, dependsOn, goal, prerequisites, warnings",
+        payload: {
+          title: "Nullable regions",
+          note: null,
+          regions: [
+            { min: [0, 0, 0], max: [0, 0, 0], expect: "panel", phaseId: null, properties: null, role: null },
+          ],
+          cells: null,
+          route: {
+            phases: [{
+              phaseId: "assembly",
+              title: "Assemble",
+              goal: null,
+              note: null,
+              dependsOn: null,
+              suggestedVantage: null,
+              cells: [{ x: 0, y: 0, z: 0 }],
+            }],
+            prerequisites: null,
+            warnings: null,
+          },
+        },
+      },
+      {
+        label: "null regions with null phaseId/properties on object and tuple cells",
+        payload: {
+          title: "Nullable cells",
+          note: null,
+          regions: null,
+          cells: [
+            { x: 0, y: 0, z: 0, expect: "panel", phaseId: null, properties: null, role: null },
+            [1, 0, 0, "panel", null, null],
+          ],
+          route: {
+            phases: [{
+              phaseId: "assembly",
+              title: "Assemble",
+              dependsOn: null,
+              suggestedVantage: null,
+              cells: [{ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }],
+            }],
+          },
+        },
+      },
+    ] as const;
+
+    for (const row of cases) {
+      const store = createInMemorySpatialBlueprintStore();
+      const { tool, completed } = makeDesigner({
+        store, model: fakeModel([JSON.stringify(row.payload)]).provider, modelName: "test",
+      });
+      await startDesign(tool, { ...panelRequest, siteBounds });
+      const { job, blueprint } = await completed;
+      assert.equal(job.status, "completed", `${row.label}: ${job.errorMessage}`);
+      assert.equal(blueprint?.note, undefined, row.label);
+      assert.equal(blueprint?.route?.phases[0]?.suggestedVantage, undefined, row.label);
+      assert.equal(blueprint?.route?.phases[0]?.dependsOn, undefined, row.label);
+    }
+  });
+
+  await t.test("still rejects genuinely broken JSON syntax with or without trailing commas", async () => {
+    for (const [label, broken] of [
+      ["syntax error without trailing comma", '{"title": invalid}'],
+      ["syntax error remaining after trailing comma strip", '{"title": invalid, }'],
+    ] as const) {
+      const { tool, completed } = makeDesigner({
+        store: createInMemorySpatialBlueprintStore(),
+        model: fakeModel([broken]).provider,
+        modelName: "test",
+      });
+      await startDesign(tool, panelRequest);
+      const { job } = await completed;
+      assert.equal(job.status, "failed", label);
+      assert.match(job.errors?.[0] ?? "", /schema_error/, label);
+    }
+  });
 });
