@@ -1,6 +1,8 @@
+import resourceAtlasManifest from "./mc-resource-icons.json";
+import resourceAtlasUrl from "./mc-resource-icons.webp";
 import type { FactMarker } from "./types";
 
-/** Pixel-art stand-ins for recorded facts, drawn in the Minecraft icon style. */
+/** Pixel-art stand-ins for recorded facts, with Minecraft block icons for resource points. */
 export type IconKind =
   | "resource"
   | "container"
@@ -13,6 +15,16 @@ export type IconKind =
   | "heatmap";
 
 export type FactVisual = { key: string; canvas: HTMLCanvasElement };
+
+type ResourceAtlasManifest = {
+  readonly cellSize: number;
+  readonly columns: number;
+  readonly icons: Readonly<Record<string, number>>;
+};
+
+const RESOURCE_ATLAS = resourceAtlasManifest as ResourceAtlasManifest;
+const ATLAS_CELL = RESOURCE_ATLAS.cellSize;
+const ATLAS_COLUMNS = RESOURCE_ATLAS.columns;
 
 const ICON_SIZE = 16;
 const ICON_SCALE = 4;
@@ -391,6 +403,106 @@ function paintBarrier(): HTMLCanvasElement {
 
 const canvasCache = new Map<string, HTMLCanvasElement>();
 const urlCache = new Map<string, string>();
+const pendingAtlasCanvases = new Map<
+  string,
+  { readonly canvas: HTMLCanvasElement; readonly index: number }
+>();
+const pendingAtlasImages = new Set<{
+  readonly img: HTMLImageElement;
+  readonly visual: FactVisual;
+}>();
+const iconUpdateListeners = new Set<() => void>();
+
+type AtlasState = "idle" | "loading" | "loaded" | "failed";
+let atlasState: AtlasState = "idle";
+let atlasImage: HTMLImageElement | null = null;
+
+/** Normalizes a resource label or kind to a bare Minecraft block identifier. */
+export function normalizeResourceBlockId(raw: string): string {
+  const withoutNamespace = raw.trim().replace(/^minecraft:/i, "");
+  const withoutState = withoutNamespace.split("[", 1)[0] ?? withoutNamespace;
+  return withoutState
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+/** Resolves a resource fact marker to its sprite-sheet entry, or null when unmapped. */
+export function resolveResourceBlockIcon(
+  fact: Pick<FactMarker, "label" | "kind">
+): { readonly blockId: string; readonly index: number } | null {
+  for (const candidate of [fact.label, fact.kind]) {
+    const blockId = normalizeResourceBlockId(candidate);
+    if (!blockId) continue;
+    const index = RESOURCE_ATLAS.icons[blockId];
+    if (typeof index === "number") {
+      return { blockId, index };
+    }
+  }
+  return null;
+}
+
+function paintAtlasCell(
+  canvas: HTMLCanvasElement,
+  source: HTMLImageElement,
+  index: number
+): void {
+  const context = canvas.getContext("2d");
+  if (!context) return;
+  const col = index % ATLAS_COLUMNS;
+  const row = Math.floor(index / ATLAS_COLUMNS);
+  context.imageSmoothingEnabled = false;
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(
+    source,
+    col * ATLAS_CELL,
+    row * ATLAS_CELL,
+    ATLAS_CELL,
+    ATLAS_CELL,
+    0,
+    0,
+    canvas.width,
+    canvas.height
+  );
+}
+
+function ensureResourceAtlasLoaded(): void {
+  if (atlasState !== "idle" || typeof Image !== "function") return;
+  atlasState = "loading";
+  const img = new Image();
+  img.decoding = "async";
+  img.onload = () => {
+    atlasImage = img;
+    atlasState = "loaded";
+    pendingAtlasCanvases.forEach(({ canvas, index }, key) => {
+      paintAtlasCell(canvas, img, index);
+      urlCache.delete(key);
+    });
+    pendingAtlasCanvases.clear();
+    pendingAtlasImages.forEach(({ img: element, visual }) => {
+      element.src = dataUrl(visual);
+    });
+    pendingAtlasImages.clear();
+    iconUpdateListeners.forEach((listener) => listener());
+  };
+  img.onerror = () => {
+    atlasState = "failed";
+    pendingAtlasCanvases.clear();
+    pendingAtlasImages.clear();
+  };
+  img.src = resourceAtlasUrl;
+}
+
+/**
+ * Subscribes to asynchronous resource icon sheet completion so WebGL textures
+ * can refresh and trigger a re-render once authentic block icons finish loading.
+ */
+export function onFactIconsUpdated(listener: () => void): () => void {
+  iconUpdateListeners.add(listener);
+  return () => {
+    iconUpdateListeners.delete(listener);
+  };
+}
 
 function cachedCanvas(
   key: string,
@@ -403,8 +515,43 @@ function cachedCanvas(
   return canvas;
 }
 
+function createAtlasResourceCanvas(
+  key: string,
+  index: number,
+  fallbackAccent: Rgb
+): HTMLCanvasElement {
+  return cachedCanvas(key, () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = ATLAS_CELL;
+    canvas.height = ATLAS_CELL;
+    if (atlasState === "loaded" && atlasImage) {
+      paintAtlasCell(canvas, atlasImage, index);
+      return canvas;
+    }
+    const fallback = paintOre(fallbackAccent);
+    const context = canvas.getContext("2d");
+    if (context) {
+      context.imageSmoothingEnabled = false;
+      context.drawImage(fallback, 0, 0, canvas.width, canvas.height);
+    }
+    if (atlasState !== "failed") {
+      pendingAtlasCanvases.set(key, { canvas, index });
+      ensureResourceAtlasLoaded();
+    }
+    return canvas;
+  });
+}
+
 function canvasForKind(kind: IconKind): HTMLCanvasElement {
   if (kind === "resource") {
+    const legendIndex = RESOURCE_ATLAS.icons["diamond_ore"];
+    if (typeof legendIndex === "number") {
+      return createAtlasResourceCanvas(
+        "resource:mc:diamond_ore",
+        legendIndex,
+        DEFAULT_ORE_ACCENT
+      );
+    }
     return cachedCanvas("resource:default", () => paintOre(DEFAULT_ORE_ACCENT));
   }
   if (kind === "gone") return cachedCanvas("gone", paintBarrier);
@@ -412,7 +559,7 @@ function canvasForKind(kind: IconKind): HTMLCanvasElement {
   return cachedCanvas(kind, () => paintSprite(sprite));
 }
 
-function materialFor(fact: FactMarker): { key: string; accent: Rgb } {
+function materialFor(fact: Pick<FactMarker, "label" | "kind">): { key: string; accent: Rgb } {
   const text = `${fact.label} ${fact.kind}`.toLowerCase();
   for (const [pattern, accent] of ORE_ACCENTS) {
     if (pattern.test(text)) return { key: pattern.source, accent };
@@ -422,7 +569,15 @@ function materialFor(fact: FactMarker): { key: string; accent: Rgb } {
 
 export function factVisual(fact: FactMarker): FactVisual {
   if (fact.type === "resource") {
+    const matched = resolveResourceBlockIcon(fact);
     const material = materialFor(fact);
+    if (matched !== null) {
+      const key = `resource:mc:${matched.blockId}`;
+      return {
+        key,
+        canvas: createAtlasResourceCanvas(key, matched.index, material.accent),
+      };
+    }
     return {
       key: `resource:${material.key}`,
       canvas: cachedCanvas(`resource:${material.key}`, () => paintOre(material.accent)),
@@ -450,10 +605,13 @@ function image(visual: FactVisual): HTMLImageElement {
   img.alt = "";
   img.draggable = false;
   img.setAttribute("aria-hidden", "true");
+  if (pendingAtlasCanvases.has(visual.key)) {
+    pendingAtlasImages.add({ img, visual });
+  }
   return img;
 }
 
-/** Icon for one particular fact, including the material accent on resource ores. */
+/** Icon for one particular fact, using the in-game block icon for mapped resources. */
 export function factIconImage(fact: FactMarker): HTMLImageElement {
   const img = image(factVisual(fact));
   img.className = "va-fact-icon";
@@ -462,7 +620,12 @@ export function factIconImage(fact: FactMarker): HTMLImageElement {
 
 /** Type-level icon used by the layer legend and the route panel. */
 export function iconImage(kind: IconKind): HTMLImageElement {
-  return image({ key: kind, canvas: canvasForKind(kind) });
+  const canvas = canvasForKind(kind);
+  const key =
+    kind === "resource" && typeof RESOURCE_ATLAS.icons["diamond_ore"] === "number"
+      ? "resource:mc:diamond_ore"
+      : kind;
+  return image({ key, canvas });
 }
 
 /** Fills every `data-icon` slot inside the given root with its pixel icon. */

@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import type { HeightRange } from "./height-slider";
-import { factVisual } from "./icons";
+import { factVisual, onFactIconsUpdated } from "./icons";
 import { blockColor, blockName, isAir, isWater } from "./material";
 import {
   buildPathHeatEdges,
@@ -253,6 +253,12 @@ export function createVoxelScene(
   const requestRender = () => {
     if (!disposed && !frame) frame = requestAnimationFrame(render);
   };
+  const unsubscribeIcons = onFactIconsUpdated(() => {
+    iconTextures.forEach((texture) => {
+      texture.needsUpdate = true;
+    });
+    requestRender();
+  });
 
   const disposeGroup = (group: THREE.Group) => {
     const geometries = new Set<THREE.BufferGeometry>();
@@ -1114,6 +1120,7 @@ export function createVoxelScene(
     dispose() {
       if (disposed) return;
       disposed = true;
+      unsubscribeIcons();
       unobserveTheme();
       if (frame) cancelAnimationFrame(frame);
       if (pendingHeightFrame) cancelAnimationFrame(pendingHeightFrame);
