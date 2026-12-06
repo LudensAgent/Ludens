@@ -772,7 +772,10 @@ function projectReworkLine(facts?: WorkspaceRuntimeFacts, stageParentId?: string
   return `Project rework fact: ${fact.resupplyStagesSinceParentMilestone} recent gathering/production stages (~${Math.round(fact.resupplyOnlineMs / 60_000)}min online) completed with 0 parent project milestones advanced.`;
 }
 
-function durableDepletionLine(facts?: readonly WorkspaceDurableDepletionEntry[]) {
+function durableDepletionLine(
+  facts?: readonly WorkspaceDurableDepletionEntry[],
+  carriedCounts?: ReadonlyMap<string, number>,
+) {
   if (!facts?.length) return undefined;
   const durationOf = (onlineWindowMs: number) =>
     onlineWindowMs === 0 ? "~0sec" : approximateDuration(onlineWindowMs / 1_000);
@@ -781,8 +784,12 @@ function durableDepletionLine(facts?: readonly WorkspaceDurableDepletionEntry[])
     .filter(({ depletedCount, replacedCount, itemCount }) =>
       itemCount === undefined && (depletedCount >= 2 || (depletedCount >= 1 && replacedCount >= 1)))
     .slice(0, 4).map(({ resource, depletedCount, replacedCount, unitMaxDurability, onlineWindowMs }) => {
-      const details = [replacedCount > 0 && `replaced ${replacedCount}x`,
-        unitMaxDurability !== undefined && `unit capacity ${unitMaxDurability} dur`].filter(Boolean).join(", ");
+      const carried = carriedCounts === undefined ? undefined : lookupAssetCount(carriedCounts, resource);
+      const details = [
+        replacedCount > 0 && `replaced ${replacedCount}x`,
+        unitMaxDurability !== undefined && `unit capacity ${unitMaxDurability} dur`,
+        carried !== undefined && Number.isFinite(carried) && carried >= 0 && `now ${carried} carried`,
+      ].filter(Boolean).join(", ");
       const duration = durationOf(onlineWindowMs);
       return `${labelOf(resource)} depleted ${depletedCount}x${details ? ` (${details})` : ""} over ${duration} online`;
     });
@@ -1604,7 +1611,10 @@ function workingContextLines(
     if (checklistComplete || isResupplyStage || isRetrospective || hasLowDurabilityGear) {
       // Keep durable depletion in volatile focus: its per-item rolling `~Nmin online`
       // counters tick every minute and would otherwise churn the cached workspace body.
-      const depletion = durableDepletionLine(runtimeFacts?.durableDepletionFacts);
+      const depletion = durableDepletionLine(
+        runtimeFacts?.durableDepletionFacts,
+        runtimeFacts?.assetCounts ?? runtimeFacts?.reportedAssetCounts,
+      );
       if (depletion) focus(depletion);
     }
   }
@@ -2346,7 +2356,10 @@ export function mergeNoActiveWorkspaceFocus(
   const switchFact = goalSwitchingFact(runtimeFacts);
   const perimeterFact = facilityPerimeterFact(runtimeFacts);
   const rework = projectReworkLine(runtimeFacts);
-  const depletion = durableDepletionLine(runtimeFacts?.durableDepletionFacts);
+  const depletion = durableDepletionLine(
+    runtimeFacts?.durableDepletionFacts,
+    runtimeFacts?.assetCounts ?? runtimeFacts?.reportedAssetCounts,
+  );
   const storage = runtimeFacts?.storageSummaryFact?.trim();
   const hasContinuity = parent || runtimeFacts?.suspendedStages?.length || runtimeFacts?.openAgendas?.length || switchFact || perimeterFact;
   if (!hasContinuity && !rework && !depletion && !storage) return base;

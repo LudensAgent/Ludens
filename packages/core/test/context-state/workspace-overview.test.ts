@@ -3301,6 +3301,80 @@ test("renders four individual durable depletions plus one prefix-family rollup",
   assert.doesNotMatch(line, /\b(?:should|must|recommend|craft|upgrade|instead)\b/i);
 });
 
+test("durable depletion facts append current carried counts only when complete inventory is known", () => {
+  const depletionFacts = [
+    { resource: "gauge", depletedCount: 6, replacedCount: 14, onlineWindowMs: 180_000 },
+    { resource: "probe", depletedCount: 2, replacedCount: 0, onlineWindowMs: 60_000 },
+    { resource: "seal", depletedCount: 3, replacedCount: 1, unitMaxDurability: 100, onlineWindowMs: 120_000 },
+    { resource: "kit_*", depletedCount: 9, replacedCount: 3, itemCount: 4, onlineWindowMs: 360_000 },
+  ];
+  const stage = workspaceOf({ horizon: "stage", goalKind: "gathering" });
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly extraFacts: Partial<WorkspaceRuntimeFacts>;
+    readonly expected: string;
+  }> = [
+    {
+      label: "observed complete counts show carried stock including explicit zero and omit synthetic family rollups",
+      extraFacts: { assetCounts: new Map([["gauge", 8], ["lab:seal", 3]]) },
+      expected:
+        "Durable depletion fact: gauge depleted 6x (replaced 14x, now 8 carried) over ~3min online; " +
+        "probe depleted 2x (now 0 carried) over ~1min online; " +
+        "seal depleted 3x (replaced 1x, unit capacity 100 dur, now 3 carried) over ~2min online; " +
+        "kit_* combined depleted 9x across 4 items (3x replaced) over ~6min online.",
+    },
+    {
+      label: "reported complete counts show carried stock including zero on empty inventory",
+      extraFacts: { reportedAssetCounts: new Map() },
+      expected:
+        "Durable depletion fact: gauge depleted 6x (replaced 14x, now 0 carried) over ~3min online; " +
+        "probe depleted 2x (now 0 carried) over ~1min online; " +
+        "seal depleted 3x (replaced 1x, unit capacity 100 dur, now 0 carried) over ~2min online; " +
+        "kit_* combined depleted 9x across 4 items (3x replaced) over ~6min online.",
+    },
+    {
+      label: "ambiguous namespace alias omits carried count for that item without guessing",
+      extraFacts: { assetCounts: new Map([["a:gauge", 2], ["b:gauge", 5], ["probe", 1]]) },
+      expected:
+        "Durable depletion fact: gauge depleted 6x (replaced 14x) over ~3min online; " +
+        "probe depleted 2x (now 1 carried) over ~1min online; " +
+        "seal depleted 3x (replaced 1x, unit capacity 100 dur, now 0 carried) over ~2min online; " +
+        "kit_* combined depleted 9x across 4 items (3x replaced) over ~6min online.",
+    },
+    {
+      label: "partial inventory counts alone omit carried counts",
+      extraFacts: { partialAssetCounts: new Map([["gauge", 8]]) },
+      expected:
+        "Durable depletion fact: gauge depleted 6x (replaced 14x) over ~3min online; " +
+        "probe depleted 2x over ~1min online; " +
+        "seal depleted 3x (replaced 1x, unit capacity 100 dur) over ~2min online; " +
+        "kit_* combined depleted 9x across 4 items (3x replaced) over ~6min online.",
+    },
+    {
+      label: "unobserved inventory omits carried counts",
+      extraFacts: {},
+      expected:
+        "Durable depletion fact: gauge depleted 6x (replaced 14x) over ~3min online; " +
+        "probe depleted 2x over ~1min online; " +
+        "seal depleted 3x (replaced 1x, unit capacity 100 dur) over ~2min online; " +
+        "kit_* combined depleted 9x across 4 items (3x replaced) over ~6min online.",
+    },
+  ];
+
+  for (const tc of cases) {
+    const facts: WorkspaceRuntimeFacts = { durableDepletionFacts: depletionFacts, ...tc.extraFacts };
+    const splitLine = renderWorkingContextSplit(stage, undefined, facts).activeFocus
+      .split("\n")
+      .find((entry) => entry.startsWith("Durable depletion fact:"));
+    const noActiveLine = mergeNoActiveWorkspaceFocus({}, undefined, facts).stateSummary
+      ?.split("\n")
+      .find((entry) => entry.startsWith("Durable depletion fact:"));
+    assert.equal(splitLine, tc.expected, `${tc.label}: active stage`);
+    assert.equal(noActiveLine, tc.expected, `${tc.label}: no active workspace`);
+    assert.doesNotMatch(splitLine ?? "", /\b(?:should|must|recommend|craft|upgrade|instead)\b/i, tc.label);
+  }
+});
+
 test("enriches strategic boundaries with storage distribution and more project findings", () => {
   const storageSummaryFact = "Storage distribution fact: 1 verified container(s), 0 unverified remembered container(s); " +
     "1 of 2 declared/tracked resources have 0 verified stored stock";

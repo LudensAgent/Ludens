@@ -736,8 +736,9 @@ describe("Session Driver", () => {
     );
     assert.match(
       summary.note,
-      /Closing or switching a stage does not automatically update parent findings or drop superseded context__agenda items; record observed environmental constraints in findings and drop or revise outdated agenda entries if they no longer fit\.$/
+      /Closing or switching a stage does not automatically update parent findings or constraints or drop superseded context__agenda items; record observed environmental constraints in findings, remove outdated constraints \(removeConstraintIds\), and drop or revise outdated agenda entries if they no longer fit\.$/
     );
+    assert.doesNotMatch(summary.note, /blueprint/i);
   });
 
   for (const failed of [false, true]) {
@@ -824,11 +825,17 @@ describe("Session Driver", () => {
       assert.match(tail, /<runtime_context>/);
       const summary = tail.match(/from macro_retrospective \(event[^\n]*\n([^\n]+)/)?.[1];
       assert.ok(summary);
-      assert.partialDeepStrictEqual(JSON.parse(summary), {
+      const parsedSummary = JSON.parse(summary) as { readonly note?: string };
+      assert.partialDeepStrictEqual(parsedSummary, {
         fact: "macro_retrospective", actionDispatchPausedForThisTurn: true, triggerReasons: ["expected_stages_exceeded"],
         approachLedger: { projectWorkspaceId: parent.workspaceId, approachId: "app_1", targetMilestoneId: "ms_1",
           closedStagesWithoutMilestone: 3, totalOnlineMinutes: 0, reworkAndUpkeepMinutes: 0, knownCommuteMeters: 0, topLosses: [] },
       });
+      assert.match(
+        parsedSummary.note ?? "",
+        /Closing or switching a stage does not automatically update parent findings or constraints or drop superseded context__agenda items; record observed environmental constraints in findings, remove outdated constraints \(removeConstraintIds\), and drop or revise outdated agenda entries if they no longer fit\./,
+      );
+      assert.doesNotMatch(parsedSummary.note ?? "", /blueprint/i);
       const system = (request: ModelRequest) => request.messages.filter(m => m.role === "system").map(m => m.content);
       assert.ok(system(normal)[0]);
       assert.equal(JSON.stringify(system(review)), JSON.stringify(system(normal)), "system prompt bytes");
