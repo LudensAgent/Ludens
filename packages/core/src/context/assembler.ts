@@ -158,6 +158,27 @@ function validateInput(
         throw invalidRequest("assembly request.runAnchor.entriesById is invalid");
       }
     }
+    if (request.runAnchor.overlayPins !== undefined) {
+      if (
+        !Array.isArray(request.runAnchor.overlayPins) ||
+        request.runAnchor.overlayPins.length > MAX_EPOCH_OVERLAY_PINS
+      ) {
+        throw invalidRequest("assembly request.runAnchor.overlayPins is invalid");
+      }
+      let previousSplitAt = request.runAnchor.splitHistoryAt;
+      for (const pin of request.runAnchor.overlayPins) {
+        if (
+          !isRecord(pin) ||
+          !isNonNegativeInteger(pin.splitHistoryAt) ||
+          !isNonEmptyString(pin.content) ||
+          pin.splitHistoryAt <= previousSplitAt ||
+          pin.splitHistoryAt > request.history.length
+        ) {
+          throw invalidRequest("assembly request.runAnchor.overlayPins is invalid");
+        }
+        previousSplitAt = pin.splitHistoryAt;
+      }
+    }
     if (
       request.runAnchor.maxDeltaRatio !== undefined &&
       (typeof request.runAnchor.maxDeltaRatio !== "number" ||
@@ -317,6 +338,12 @@ const CROSS_RUN_DELTA_AMORTIZATION_CALLS = 4;
 // Live epochs averaged 6.5 calls. Cap savings at eight calls because other
 // state changes can end the epoch before a small delta repays a rotation.
 const PERSISTENT_DELTA_AMORTIZATION_CALLS = 8;
+// A frozen overlay pin keeps a byte-identical mid-Epoch delta out of the tail
+// without invalidating post-anchor history cache hits. Bound the per-Epoch
+// accumulation and only pin entries large enough to repay the extra message.
+const MAX_EPOCH_OVERLAY_PINS = 4;
+const MIN_OVERLAY_PIN_TOKENS = 200;
+const MIN_OVERLAY_PIN_REMAINING_CALLS = 3;
 const SUB_MINUTE_RELATIVE_AGE_RE = /\b\d+(?:\.\d+)?s ago\b/;
 const REFLEX_TTL_RE = /\bttl=\d+(?:s|m|h(?:\d+m)?)\b/;
 
@@ -331,7 +358,6 @@ function isVolatileAnchorExcluded({ id, origin, source, content }: ContextEntry)
     origin === "focus" ||
     origin === "trigger" ||
     id === "signal:session.state-snapshot" ||
-    id === "signal:session.state-inventory" ||
     id === "signal:session.last-run-handoff" ||
     id === "signal:session.in-flight-execution" ||
     id === "signal:session.repetition-facts" ||
@@ -600,15 +626,34 @@ export function assembleContextForBuild(
     return snap;
   });
 
-  const splitWithinBudget = (anchorContent: string, tailContent: string, splitAt: number) => {
+  const splitWithinBudget = (
+    anchorContent: string,
+    tailContent: string,
+    splitAt: number,
+    overlayPins: ReadonlyArray<{
+      readonly splitHistoryAt: number;
+      readonly content: string;
+    }> = []
+  ) => {
     const anchor = syntheticMessage(anchorContent, "user");
+    const pins = overlayPins.map((pin) => ({
+      splitHistoryAt: pin.splitHistoryAt,
+      message: syntheticMessage(pin.content, "user"),
+    }));
     const tail = tailContent.length === 0 ? undefined : syntheticMessage(tailContent, "user");
     const anchorTokens = input.estimator.estimateMessage(anchor);
+    const pinTokens = pins.reduce(
+      (total, pin) => total + input.estimator.estimateMessage(pin.message),
+      0
+    );
     const tailTokens = tail === undefined ? 0 : input.estimator.estimateMessage(tail);
-    if (nonDynamicTokens + anchorTokens + tailTokens <= maxInputTokens) {
-      return { anchor, tail, splitAt };
+    if (nonDynamicTokens + anchorTokens + pinTokens + tailTokens <= maxInputTokens) {
+      return { anchor, pins, tail, splitAt };
     }
     seenIds.delete(anchor.id);
+    for (const pin of pins) {
+      seenIds.delete(pin.message.id);
+    }
     if (tail !== undefined) {
       seenIds.delete(tail.id);
     }
@@ -629,6 +674,7 @@ export function assembleContextForBuild(
 
   let split: ReturnType<typeof splitWithinBudget>;
   let reusedAnchorDeltaById: ContextAssemblyResult["reusedAnchorDeltaById"];
+  let appendedOverlayPin: ContextAssemblyResult["appendedOverlayPin"];
   if (reuseAnchor && runAnchor !== undefined) {
     const clearedSnapshots = [...runAnchor.entriesById].flatMap(
       ([entryId, anchored]) => {
@@ -766,12 +812,68 @@ export function assembleContextForBuild(
       if (!reuseAnchor && !isCrossRunAnchor) captureSnapshot = true;
     }
     if (reuseAnchor) {
-      const tailContent = !hasVolatileTail
-        ? deltaContent
-        : renderLiveTail([...anchorableDelta, ...volatileSnapshots], DELTA_TAIL_OPENING);
-      split = splitWithinBudget(runAnchor.content, tailContent, runAnchor.splitHistoryAt);
+      const existingOverlayPins = runAnchor.overlayPins ?? [];
+      const persistentIds = new Set(persistentDelta.map(({ id }) => id));
+      const lastPinSplitHistoryAt =
+        existingOverlayPins.at(-1)?.splitHistoryAt ?? runAnchor.splitHistoryAt;
+      // Pin only byte-identical deltas that already survived one call, so the
+      // frozen message is stable and its cache bytes stay reusable. Each pin is
+      // positioned strictly after the previous one and after the primary anchor.
+      const canAppendOverlayPin =
+        (isCrossRunAnchor || input.splitVolatileTail === true) &&
+        persistentDelta.length > 0 &&
+        existingOverlayPins.length < MAX_EPOCH_OVERLAY_PINS &&
+        input.history.length > lastPinSplitHistoryAt &&
+        remainingCallsBeforeTrim >= MIN_OVERLAY_PIN_REMAINING_CALLS &&
+        persistentDeltaTokens >= MIN_OVERLAY_PIN_TOKENS;
+      let pendingPin: ContextAssemblyResult["appendedOverlayPin"];
+      if (canAppendOverlayPin) {
+        const clearedIds = persistentDelta
+          .filter(({ id }) => !anchorableById.has(id))
+          .map(({ id }) => id);
+        pendingPin = {
+          splitHistoryAt: input.history.length,
+          content: renderTailFromSnapshots(persistentDelta, DELTA_TAIL_OPENING),
+          pinnedEntriesById: new Map(
+            [...anchorableById].filter(([id]) => persistentIds.has(id))
+          ),
+          ...(clearedIds.length === 0 ? {} : { clearedIds }),
+        };
+      }
+      let tailDelta = pendingPin === undefined
+        ? anchorableDelta
+        : anchorableDelta.filter(({ id }) => !persistentIds.has(id));
+      const renderReusedTail = (delta: typeof anchorableDelta) =>
+        hasVolatileTail
+          ? renderLiveTail([...delta, ...volatileSnapshots], DELTA_TAIL_OPENING)
+          : renderTailFromSnapshots(delta, DELTA_TAIL_OPENING);
+      const candidatePins = pendingPin === undefined
+        ? existingOverlayPins
+        : [
+            ...existingOverlayPins,
+            { splitHistoryAt: pendingPin.splitHistoryAt, content: pendingPin.content },
+          ];
+      split = splitWithinBudget(
+        runAnchor.content,
+        renderReusedTail(tailDelta),
+        runAnchor.splitHistoryAt,
+        candidatePins
+      );
+      if (split === undefined && pendingPin !== undefined) {
+        // The frozen pin does not fit this call's budget. Keep the primary
+        // anchor and send the persistent delta in the tail instead.
+        pendingPin = undefined;
+        tailDelta = anchorableDelta;
+        split = splitWithinBudget(
+          runAnchor.content,
+          renderReusedTail(tailDelta),
+          runAnchor.splitHistoryAt,
+          existingOverlayPins
+        );
+      }
       if (split !== undefined) {
-        reusedAnchorDeltaById = new Map(anchorableDelta.map(({ id, rendered }) => [id, rendered]));
+        reusedAnchorDeltaById = new Map(tailDelta.map(({ id, rendered }) => [id, rendered]));
+        appendedOverlayPin = pendingPin;
       }
     }
   }
@@ -817,10 +919,33 @@ export function assembleContextForBuild(
   }
   layout.historyStart = messages.length;
   if (split !== undefined) {
-    messages.push(...input.history.slice(0, split.splitAt));
-    layout.runAnchor = messages.length;
-    messages.push(split.anchor);
-    messages.push(...input.history.slice(split.splitAt));
+    // The primary anchor and frozen overlay pins are interleaved with history
+    // at fixed history indices. Every message keeps its provider position
+    // across calls, so appended history and pins reuse the cached prefix.
+    const pins = [...split.pins].sort(
+      (left, right) => left.splitHistoryAt - right.splitHistoryAt
+    );
+    let pinIndex = 0;
+    for (
+      let historyIndex = 0;
+      historyIndex <= input.history.length;
+      historyIndex += 1
+    ) {
+      if (historyIndex === split.splitAt) {
+        layout.runAnchor = messages.length;
+        messages.push(split.anchor);
+      }
+      while (
+        pinIndex < pins.length &&
+        pins[pinIndex]!.splitHistoryAt === historyIndex
+      ) {
+        messages.push(pins[pinIndex]!.message);
+        pinIndex += 1;
+      }
+      if (historyIndex < input.history.length) {
+        messages.push(input.history[historyIndex]!);
+      }
+    }
   } else {
     messages.push(...input.history);
   }
@@ -860,7 +985,13 @@ export function assembleContextForBuild(
   }
 
   const dynamicTokens =
-    (split === undefined ? 0 : input.estimator.estimateMessage(split.anchor)) +
+    (split === undefined
+      ? 0
+      : input.estimator.estimateMessage(split.anchor) +
+        split.pins.reduce(
+          (total, pin) => total + input.estimator.estimateMessage(pin.message),
+          0
+        )) +
     (tailMessage === undefined
       ? 0
       : input.estimator.estimateMessage(tailMessage));
@@ -886,5 +1017,6 @@ export function assembleContextForBuild(
     layout,
     ...(tailSnapshot === undefined ? {} : { tailSnapshot }),
     ...(reusedAnchorDeltaById === undefined ? {} : { reusedAnchorDeltaById }),
+    ...(appendedOverlayPin === undefined ? {} : { appendedOverlayPin }),
   };
 }
