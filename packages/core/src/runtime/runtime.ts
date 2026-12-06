@@ -187,6 +187,7 @@ import { createReasoningModeManager } from "@ludens/core/reasoning/mode-manager.
 import type { ReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
 import {
   toAgentRunBudget,
+  validateReasoningProfile,
   validateReasoningProfiles,
 } from "@ludens/core/reasoning/profiles.ts";
 import { createReasoningModeRequestTool } from "@ludens/core/reasoning/request-tool.ts";
@@ -1685,6 +1686,12 @@ function validateOptions(input: unknown): MindRuntimeInstOptions {
     }
     if (reasoning.modeDefaults !== undefined) {
       assertFunction(reasoning.modeDefaults, "reasoning.modeDefaults");
+    }
+    if (reasoning.resolveRunProfile !== undefined) {
+      assertFunction(
+        reasoning.resolveRunProfile,
+        "reasoning.resolveRunProfile"
+      );
     }
     if (reasoning.onModeChange !== undefined) {
       assertFunction(reasoning.onModeChange, "reasoning.onModeChange");
@@ -6045,7 +6052,16 @@ export function createMindRuntimeInst(
           }
         }
 
-        const profile = modes.getProfileFor(mode);
+        const baseProfile = modes.getProfileFor(mode);
+        const runProfileOverride = options.reasoning?.resolveRunProfile?.({
+          trigger: input.trigger,
+          mode,
+          profile: baseProfile,
+        });
+        const profile =
+          runProfileOverride === undefined
+            ? baseProfile
+            : validateReasoningProfile(runProfileOverride, mode);
         const budget = toAgentRunBudget(profile);
         const retrievalPlan = mergeRetrievalPlans(
           profile.retrievalPlan,

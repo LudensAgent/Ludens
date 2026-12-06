@@ -200,6 +200,7 @@ import {
   isMindRuntimeError,
   type MindRuntimeRunInput,
 } from "@ludens/core/runtime";
+import type { MindTrigger } from "@ludens/core/session";
 import {
   createDefaultModePolicy,
   type DefaultModePolicyOptions,
@@ -223,6 +224,7 @@ import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
+  type ReasoningProfile,
   type ReasoningProfileTemplate,
 } from "@ludens/core/reasoning";
 import type { ExecutionBindingRef } from "@ludens/execution";
@@ -692,6 +694,94 @@ interface LiveSession {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const DISPOSAL_ACTION_RE = /(?:^|[._/-])(?:toss|drop|discard|trash|jettison)(?:$|[._/-])/i;
+
+const DISPOSAL_ITEM_KEYS = ["item", "itemName", "resource", "name"] as const;
+const DISPOSAL_COUNT_KEYS = ["count", "quantity", "amount"] as const;
+
+export interface DisposalObservation {
+  /** Quantities intentionally disposed of, subtracted from count losses. */
+  readonly disposedCounts?: ReadonlyMap<string, number>;
+  /** When true, count losses are treated as deliberate disposal entirely. */
+  readonly suppressCountLosses?: boolean;
+}
+
+function positiveFiniteCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : undefined;
+}
+
+function disposalItemName(record: Record<string, unknown>): string | undefined {
+  for (const key of DISPOSAL_ITEM_KEYS) {
+    const value = record[key];
+    if (typeof value === "string" && value.length > 0) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function disposalItemCount(record: Record<string, unknown>): number | undefined {
+  for (const key of DISPOSAL_COUNT_KEYS) {
+    const count = positiveFiniteCount(record[key]);
+    if (count !== undefined) {
+      return count;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Interprets a completed execution made only of disposal actions (toss, drop,
+ * discard, trash, jettison) as deliberate item removal. Never masks losses
+ * from mixed, failed, or cancelled executions. Game-agnostic: matches action
+ * names and generic item/count input fields only.
+ */
+export function extractDisposalObservation(
+  description: {
+    readonly root: { readonly namespace: string };
+    readonly inputs: unknown;
+  },
+  actions: readonly string[],
+  status: "completed" | "failed" | "cancelled"
+): DisposalObservation {
+  if (status !== "completed" || actions.length === 0) {
+    return {};
+  }
+  if (!actions.every((action) => DISPOSAL_ACTION_RE.test(action))) {
+    return {};
+  }
+  if (description.root.namespace === "ludens.sequence" || !isRecord(description.inputs)) {
+    return { suppressCountLosses: true };
+  }
+  const inputs = description.inputs;
+  if (Array.isArray(inputs.items)) {
+    if (inputs.items.length === 0) {
+      return { suppressCountLosses: true };
+    }
+    const disposedCounts = new Map<string, number>();
+    for (const item of inputs.items) {
+      if (!isRecord(item)) {
+        return { suppressCountLosses: true };
+      }
+      const name = disposalItemName(item);
+      const count = disposalItemCount(item);
+      if (name === undefined || count === undefined) {
+        return { suppressCountLosses: true };
+      }
+      disposedCounts.set(name, (disposedCounts.get(name) ?? 0) + count);
+    }
+    return { disposedCounts };
+  }
+  const name = disposalItemName(inputs);
+  const count = name === undefined ? undefined : disposalItemCount(inputs);
+  if (name !== undefined && count !== undefined) {
+    return { disposedCounts: new Map([[name, count]]) };
+  }
+  return { suppressCountLosses: true };
 }
 
 async function loadExplorationLedger(sessionDir: string) {
@@ -1222,9 +1312,10 @@ function mergeTemplate(
   return { ...base, ...overrides };
 }
 
-export function buildSessionReasoningProfiles(
-  models: AgentProfileModels
-): ReturnType<typeof buildReasoningProfiles> {
+function resolveSessionTemplates(models: AgentProfileModels): {
+  readonly fast: ReasoningProfileTemplate;
+  readonly deliberate: ReasoningProfileTemplate;
+} {
   const sameModel = models.fast === models.deliberate;
   let fastOverrides = models.fastTemplate;
   let deliberateOverrides = models.deliberateTemplate;
@@ -1277,15 +1368,44 @@ export function buildSessionReasoningProfiles(
       };
     }
   }
+  return { fast: fastTemplate, deliberate: deliberateTemplate };
+}
+
+export function buildSessionReasoningProfiles(
+  models: AgentProfileModels
+): ReturnType<typeof buildReasoningProfiles> {
+  const templates = resolveSessionTemplates(models);
   return buildReasoningProfiles({
     provider: models.provider.providerId,
     models: {
       fast: models.fast,
       deliberate: models.deliberate,
     },
-    fast: fastTemplate,
-    deliberate: deliberateTemplate,
+    fast: templates.fast,
+    deliberate: templates.deliberate,
   });
+}
+
+/**
+ * Builds the optional profile used only for `macro_retrospective` Runs.
+ * Returns `undefined` when no retrospective template is configured so those
+ * Runs fall back to the session's deliberate profile unchanged.
+ */
+export function buildSessionRetrospectiveProfile(
+  models: AgentProfileModels
+): ReasoningProfile | undefined {
+  if (models.retrospectiveTemplate === undefined) {
+    return undefined;
+  }
+  const templates = resolveSessionTemplates(models);
+  return buildReasoningProfiles({
+    provider: models.provider.providerId,
+    models: {
+      fast: models.fast,
+      deliberate: models.deliberate,
+    },
+    deliberate: mergeTemplate(templates.deliberate, models.retrospectiveTemplate),
+  }).deliberate;
 }
 
 function intervalEnd(
@@ -2365,6 +2485,7 @@ export function createSessionService(
       const toolActivity = { seenInRun: false };
       let reflexEngine: ReflexEngine | undefined;
       const profiles = buildModels(profile);
+      const retrospectiveProfile = buildSessionRetrospectiveProfile(profile.models);
       const preSubscribeAt = clock();
       handle = await createSessionRuntime({
         module: moduleEntry.module,
@@ -2615,8 +2736,34 @@ export function createSessionService(
           policy: createLearningAwareModePolicy(
             learning.pendingDeliberatePrefixes
           ),
-          modeDefaults: (trigger) =>
-            defaultModeForTrigger(trigger, modeDefaults),
+          modeDefaults: (trigger) => {
+            const base = defaultModeForTrigger(trigger, modeDefaults);
+            if (
+              base?.mode === "fast" &&
+              (trigger.type === "execution_completed" ||
+                (trigger.type === "scheduled" &&
+                  trigger.reason === "continuation_result" &&
+                  trigger.mode === undefined)) &&
+              goalProgress.consumePlanningEscalation()
+            ) {
+              return {
+                mode: "deliberate",
+                reason: "runtime escalation: stage boundary planning",
+                source: "runtime",
+              };
+            }
+            return base;
+          },
+          ...(retrospectiveProfile === undefined
+            ? {}
+            : {
+                resolveRunProfile: ({ trigger, mode }) =>
+                  mode === "deliberate" &&
+                  trigger.type === "scheduled" &&
+                  trigger.reason === "macro_retrospective"
+                    ? retrospectiveProfile
+                    : undefined,
+              }),
           onModeChange: (record) => {
             modeDecisions.set(record.sessionId, record);
           },
@@ -2924,6 +3071,12 @@ export function createSessionService(
               workspaceStore.getActive(handle.sessionId).catch(() => undefined),
               worldLedger.refresh(latestOfflineBoundary(offline)).catch(() => undefined),
             ]);
+        const actions = extractObservedExecutionActions(material.description, status);
+        const disposal = extractDisposalObservation(
+          material.description,
+          actions,
+          status
+        );
         if (ledgerSnap !== undefined && activeWs !== undefined && handle !== undefined) {
           goalProgress.observeWorld({
             at: now,
@@ -2932,9 +3085,14 @@ export function createSessionService(
             offlineIntervals: offline,
             pausedIntervals: paused,
             ...ledgerSnap,
+            ...(disposal.disposedCounts === undefined
+              ? {}
+              : { disposedCounts: disposal.disposedCounts }),
+            ...(disposal.suppressCountLosses === true
+              ? { suppressCountLosses: true }
+              : {}),
           });
         }
-        const actions = extractObservedExecutionActions(material.description, status);
         for (const action of actions) goalProgress.recordAction(action);
         goalProgress.recordExecution({ actions, status, startedAt: material.report.startedAt,
           endedAt: material.report.endedAt ?? now, offlineIntervals: offline, pausedIntervals: paused });

@@ -299,6 +299,7 @@ export interface AgentProfileView {
     readonly deliberate: string;
     readonly fastTemplate?: ReasoningTemplateView;
     readonly deliberateTemplate?: ReasoningTemplateView;
+    readonly retrospectiveTemplate?: ReasoningTemplateView;
   };
   readonly memoryScope: MemoryScopeView;
   readonly createdAt: string;
@@ -317,6 +318,7 @@ export interface AgentProfileDraftView {
     readonly deliberate: string;
     readonly fastTemplate?: ReasoningTemplateView;
     readonly deliberateTemplate?: ReasoningTemplateView;
+    readonly retrospectiveTemplate?: ReasoningTemplateView;
   };
   readonly memoryScope: MemoryScopeView;
 }
