@@ -160,6 +160,14 @@ export interface MindEventContext {
   maxWakeupsInWindow?: number;
   lastWakeupAt?: number;
 
+  /**
+   * True when a higher-priority scheduled strategic turn (such as a pending
+   * macro retrospective) is ready to run while the Session is idle. Causes
+   * non-urgent (low/normal) event wakeups to defer in the queue without
+   * dropping them; high and critical events still wake immediately.
+   */
+  deferNonUrgentWakeup?: boolean;
+
   budgetPressure?: boolean;
 }
 

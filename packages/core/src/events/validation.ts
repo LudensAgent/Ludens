@@ -519,6 +519,14 @@ export function validateMindEventContext(
       "event context.budgetPressure must be a boolean"
     );
   }
+  if (
+    input.deferNonUrgentWakeup !== undefined &&
+    typeof input.deferNonUrgentWakeup !== "boolean"
+  ) {
+    throw invalidEventInput(
+      "event context.deferNonUrgentWakeup must be a boolean"
+    );
+  }
 
   return {
     sessionId: readString(
@@ -599,6 +607,9 @@ export function validateMindEventContext(
     ...(input.budgetPressure === undefined
       ? {}
       : { budgetPressure: input.budgetPressure }),
+    ...(input.deferNonUrgentWakeup === undefined
+      ? {}
+      : { deferNonUrgentWakeup: input.deferNonUrgentWakeup }),
   };
 }
 
