@@ -13,12 +13,21 @@ function invalid(message: string) {
   return new WorkingContextError("invalid_request", message);
 }
 
-export function resolveAgendaLimits(options: Partial<AgendaLimits> = {}) {
-  const limits = { ...DEFAULT_AGENDA_LIMITS, ...options };
-  for (const [name, value] of Object.entries(limits)) {
-    if (!(name in DEFAULT_AGENDA_LIMITS) || !isPositiveInteger(value)) {
-      throw invalid(name + " must be a positive integer agenda limit");
-    }
+const POSITIVE_AGENDA_LIMITS = ["maxOpenItems", "maxHistoryItems", "maxTextChars", "maxNoteChars", "maxBatchAdd"] as const;
+
+export function resolveAgendaLimits(options: Partial<AgendaLimits> = {}): AgendaLimits {
+  for (const name of Object.keys(options)) {
+    if (!(name in DEFAULT_AGENDA_LIMITS)) throw invalid(name + " must be a positive integer agenda limit");
+  }
+  const limits: AgendaLimits = { ...DEFAULT_AGENDA_LIMITS, ...options };
+  for (const name of POSITIVE_AGENDA_LIMITS) {
+    if (!isPositiveInteger(limits[name])) throw invalid(name + " must be a positive integer agenda limit");
+  }
+  if (options.minLaterReserve === undefined) {
+    limits.minLaterReserve = Math.min(DEFAULT_AGENDA_LIMITS.minLaterReserve, Math.floor(limits.maxOpenItems / 3));
+  }
+  if (!isNonNegativeInteger(limits.minLaterReserve) || limits.minLaterReserve > limits.maxOpenItems) {
+    throw invalid("minLaterReserve must be a non-negative integer within maxOpenItems");
   }
   return limits;
 }
@@ -132,11 +141,20 @@ export function createAgendaStore(options: {
       const live = record.items.filter(isLive);
       const excess = live.length - limits.maxOpenItems;
       if (excess > 0) {
-        const candidates = live.filter(item => item.status === "open").sort((a, b) =>
-          Number(a.horizon === "soon") - Number(b.horizon === "soon") || a.createdAt - b.createdAt);
-        for (const item of candidates.slice(0, excess)) {
-          item.status = "dropped";
-          item.updatedAt = now;
+        const oldestFirst = (a: AgendaItem, b: AgendaItem) => a.createdAt - b.createdAt;
+        const openLater = live.filter(item => item.status === "open" && item.horizon === "later").sort(oldestFirst);
+        const openSoon = live.filter(item => item.status === "open" && item.horizon === "soon").sort(oldestFirst);
+        let liveLaterCount = live.filter(item => item.horizon === "later").length;
+        for (let remaining = excess; remaining > 0; remaining--) {
+          const target = liveLaterCount > limits.minLaterReserve && openLater.length > 0
+            ? openLater.shift()
+            : openSoon.length > 0
+              ? openSoon.shift()
+              : openLater.shift();
+          if (!target) break;
+          if (target.horizon === "later") liveLaterCount--;
+          target.status = "dropped";
+          target.updatedAt = now;
         }
       }
       const overflow = record.items.length - limits.maxOpenItems - limits.maxHistoryItems;

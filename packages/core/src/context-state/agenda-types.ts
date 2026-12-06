@@ -30,10 +30,13 @@ export interface AgendaLimits {
   maxTextChars: number;
   maxNoteChars: number;
   maxBatchAdd: number;
+  /** Minimum open long-horizon ("later") items eviction must preserve when open items overflow. */
+  minLaterReserve: number;
 }
 
 export const DEFAULT_AGENDA_LIMITS: Readonly<AgendaLimits> = {
   maxOpenItems: 12, maxHistoryItems: 40, maxTextChars: 120, maxNoteChars: 100, maxBatchAdd: 8,
+  minLaterReserve: 4,
 };
 
 export interface AgendaRecord {
