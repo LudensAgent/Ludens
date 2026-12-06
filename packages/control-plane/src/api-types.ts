@@ -382,6 +382,8 @@ export interface SessionGrantsView {
 export interface DriverConfigView {
   readonly idleHeartbeatSeconds?: number;
   readonly maxIdleHeartbeatSeconds?: number;
+  readonly activeWorkspaceFollowupSeconds?: number;
+  readonly activeWorkspaceMaxIdleSeconds?: number;
   readonly modeDefaults?: Readonly<Record<string, "fast" | "deliberate">>;
   readonly reflexEnabled?: boolean;
   readonly reflexCooldownSeconds?: number;

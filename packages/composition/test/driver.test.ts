@@ -290,6 +290,116 @@ async function started(
   await fx.service.start("session-1");
 }
 
+/**
+ * Minimal Driver harness whose workspace lifecycle is controlled by the test.
+ * Every Run completes immediately without tool batches, so idle heartbeats
+ * follow the plain backoff path.
+ */
+function workspaceHarness(options: {
+  readonly driver: SessionSpec["driver"];
+  readonly lifecycle?: "open" | "suspended" | null;
+}) {
+  const key = "s-workspace";
+  let now = 1_000;
+  let runIndex = 0;
+  const timerDelays: number[] = [];
+  const runReasons: string[] = [];
+  const service = {
+    async get() {
+      return {
+        sessionKey: key,
+        phase: "running",
+        briefDelivered: true,
+        updatedAt: now,
+      };
+    },
+    async spec() {
+      return {
+        driver: options.driver,
+        limits: { maxRunsPerHour: 100, maxConsecutiveFailedRuns: 5 },
+      };
+    },
+    async workspace() {
+      return options.lifecycle === undefined || options.lifecycle === null
+        ? null
+        : { lifecycle: options.lifecycle };
+    },
+    async driverPort() {
+      return {
+        sessionId: "ses-workspace",
+        drainSignals: () => [],
+        observer: { subscribe: () => () => undefined },
+        runtime: {
+          async getSessionStatus() {
+            return { activeRun: undefined, openExecutionIds: [] };
+          },
+          async getPendingEventCount() {
+            return 0;
+          },
+          async processPendingEvents() {
+            return {};
+          },
+          async run(input: { trigger: { reason?: string } }) {
+            runIndex += 1;
+            runReasons.push(input.trigger.reason ?? "unknown");
+            return { status: "completed" };
+          },
+        },
+      };
+    },
+    async openingRunInput() {
+      return null;
+    },
+    async markOpeningDelivered() {},
+    async recordRunFinished() {},
+    subscribeReflexTriggers() {
+      return () => undefined;
+    },
+    adapterHealth() {
+      return { state: "ready", since: 1_000 };
+    },
+  };
+  const driver = createSessionDriver({
+    service: service as never,
+    wakeups: {
+      async read() {
+        return null;
+      },
+      async clear() {},
+      subscribe() {
+        return () => undefined;
+      },
+    } as never,
+    clock: () => now,
+    timer: {
+      schedule(delayMs) {
+        timerDelays.push(delayMs);
+        return () => undefined;
+      },
+    },
+  });
+  return {
+    driver,
+    timerDelays,
+    runReasons,
+    get runCount() {
+      return runIndex;
+    },
+    advance(ms: number) {
+      now += ms;
+    },
+    tick() {
+      return driver.tick(key);
+    },
+    start() {
+      return driver.start(key, { triggerInitialRun: true });
+    },
+    stop() {
+      return driver.stop(key);
+    },
+  };
+}
+
 function requestText(fx: Fixture, index: number): string {
   return JSON.stringify(fx.requests[index]);
 }
@@ -643,6 +753,32 @@ describe("Session Driver", () => {
       }
     });
   }
+
+  it("schedules a pending retrospective when both idle heartbeats and the fast follow-up are disabled", async (t) => {
+    const { driver, service, now, delays, runs } = signalDriverFixture();
+    const key = "session-1";
+    const pending = queueRetrospective(service);
+    const spec = await service.spec(key);
+    assert.ok(spec);
+    service.spec = async () => ({
+      ...spec,
+      driver: { idleHeartbeatSeconds: 0, activeWorkspaceFollowupSeconds: 0 },
+    });
+    service.recordRunFinished = async () => { if (runs.length === 1) pending.pending = true; };
+    pending.pending = false;
+    t.after(() => driver.stop(key));
+    await driver.start(key, { triggerInitialRun: true });
+    assert.equal(pending.pending, true);
+    const delay = delays.at(-1)!;
+    assert.ok(
+      delay > 0 && delay <= 3_000,
+      "a pending review keeps its 3 s follow-up instead of the 30 s idle fallback"
+    );
+    now.value += delay;
+    await driver.tick(key);
+    assert.deepEqual(runs[1]?.trigger, { type: "scheduled", reason: "macro_retrospective" });
+    assert.equal(pending.pending, false);
+  });
 
   for (const decision of ["plain text", "reaffirm approach"] as const) {
     it(`runs one deliberate macro retrospective with a stable provider prefix and honors ${decision}`, async (t) => {
@@ -2367,6 +2503,127 @@ describe("Session Driver", () => {
       assert.equal(fx.requests.length, 5);
     } finally {
       await fx.cleanup();
+    }
+  });
+
+  it("keeps the legacy 3s active-workspace follow-up and 30s backoff cap when pacing fields are omitted", async () => {
+    const h = workspaceHarness({
+      driver: { idleHeartbeatSeconds: 30, maxIdleHeartbeatSeconds: 300 },
+      lifecycle: "open",
+    });
+    try {
+      await h.start();
+      assert.equal(h.runCount, 1, "opening Run");
+      assert.equal(h.timerDelays.at(-1), 3_000, "legacy 3s follow-up after the opening Run");
+
+      h.advance(3_000);
+      await h.tick();
+      assert.equal(h.runCount, 2);
+      assert.equal(h.timerDelays.at(-1), 3_000, "second 3s follow-up while the workspace stays open");
+
+      h.advance(3_000);
+      await h.tick();
+      assert.equal(h.runCount, 3);
+      assert.equal(h.timerDelays.at(-1), 30_000, "backoff is capped at the legacy 30s");
+
+      h.advance(30_000);
+      await h.tick();
+      assert.equal(h.runCount, 4);
+      assert.equal(h.timerDelays.at(-1), 30_000, "the legacy cap holds instead of doubling to 60s");
+    } finally {
+      await h.stop();
+    }
+  });
+
+  it("disables the fast active-workspace follow-up when activeWorkspaceFollowupSeconds is 0", async () => {
+    const h = workspaceHarness({
+      driver: {
+        idleHeartbeatSeconds: 25,
+        maxIdleHeartbeatSeconds: 300,
+        activeWorkspaceFollowupSeconds: 0,
+      },
+      lifecycle: "open",
+    });
+    try {
+      await h.start();
+      assert.equal(h.runCount, 1, "opening Run");
+      assert.equal(h.timerDelays.at(-1), 25_000, "no 3s override; idleHeartbeatSeconds wins");
+
+      h.advance(3_000);
+      await h.tick();
+      assert.equal(h.runCount, 1, "a 3s wakeup must not fire with the override disabled");
+
+      h.advance(22_000);
+      await h.tick();
+      assert.equal(h.runCount, 2, "the regular 25s heartbeat still fires");
+    } finally {
+      await h.stop();
+    }
+  });
+
+  it("uses activeWorkspaceFollowupSeconds for open-workspace follow-ups", async () => {
+    const h = workspaceHarness({
+      driver: {
+        idleHeartbeatSeconds: 30,
+        maxIdleHeartbeatSeconds: 300,
+        activeWorkspaceFollowupSeconds: 15,
+      },
+      lifecycle: "open",
+    });
+    try {
+      await h.start();
+      assert.equal(h.runCount, 1, "opening Run");
+      assert.equal(h.timerDelays.at(-1), 15_000, "follow-up uses the configured 15s");
+
+      h.advance(15_000);
+      await h.tick();
+      assert.equal(h.runCount, 2);
+      assert.equal(h.timerDelays.at(-1), 15_000, "the next open-workspace follow-up stays at 15s");
+    } finally {
+      await h.stop();
+    }
+  });
+
+  it("raises the open-workspace idle backoff ceiling to activeWorkspaceMaxIdleSeconds", async () => {
+    const h = workspaceHarness({
+      driver: {
+        idleHeartbeatSeconds: 30,
+        maxIdleHeartbeatSeconds: 300,
+        activeWorkspaceFollowupSeconds: 0,
+        activeWorkspaceMaxIdleSeconds: 180,
+      },
+      lifecycle: "open",
+    });
+    try {
+      await h.start();
+      assert.equal(h.runCount, 1, "opening Run");
+      assert.equal(h.timerDelays.at(-1), 30_000, "first idle wait uses idleHeartbeatSeconds");
+
+      h.advance(30_000);
+      await h.tick();
+      assert.equal(h.runCount, 2);
+      assert.equal(h.timerDelays.at(-1), 60_000, "first idle backoff doubles");
+
+      h.advance(60_000);
+      await h.tick();
+      assert.equal(h.runCount, 3);
+      assert.equal(h.timerDelays.at(-1), 120_000, "second idle backoff doubles");
+
+      h.advance(120_000);
+      await h.tick();
+      assert.equal(h.runCount, 4);
+      assert.equal(h.timerDelays.at(-1), 180_000, "backoff reaches the configured 180s ceiling");
+
+      h.advance(180_000);
+      await h.tick();
+      assert.equal(h.runCount, 5);
+      assert.equal(
+        h.timerDelays.at(-1),
+        180_000,
+        "the configured ceiling holds instead of the legacy 30s cap"
+      );
+    } finally {
+      await h.stop();
     }
   });
 

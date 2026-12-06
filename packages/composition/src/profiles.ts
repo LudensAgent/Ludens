@@ -151,6 +151,19 @@ export interface DriverConfig {
   /** Backoff ceiling in seconds. Defaults to 1800. */
   readonly maxIdleHeartbeatSeconds?: number;
   /**
+   * Fast follow-up interval in seconds while the Agent holds an open
+   * workspace (or after a budget-exhausted Run). 0 disables the fast
+   * follow-up override entirely; omitted preserves the legacy 3 s default.
+   * Validated between 0 and 3600.
+   */
+  readonly activeWorkspaceFollowupSeconds?: number;
+  /**
+   * Idle heartbeat backoff ceiling in seconds while the Agent still holds an
+   * unfinished workspace. Omitted preserves the legacy 30 s cap. Validated
+   * between 1 and 86400.
+   */
+  readonly activeWorkspaceMaxIdleSeconds?: number;
+  /**
    * Bounded wait for a short Skill execution's terminal state. A terminal
    * result inside the window is returned directly by `skill__execute`;
    * 0 disables the wait. Defaults to 1500 ms; the profile caps it at 20 s, below the tool timeout.
@@ -795,6 +808,24 @@ function validateDriverConfig(value: unknown): DriverConfig {
   };
   const idleHeartbeatSeconds = seconds("idleHeartbeatSeconds", true);
   const maxIdleHeartbeatSeconds = seconds("maxIdleHeartbeatSeconds", false);
+  const activeWorkspaceFollowupSeconds =
+    value.activeWorkspaceFollowupSeconds === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.activeWorkspaceFollowupSeconds,
+          "driver.activeWorkspaceFollowupSeconds",
+          0,
+          3_600
+        );
+  const activeWorkspaceMaxIdleSeconds =
+    value.activeWorkspaceMaxIdleSeconds === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.activeWorkspaceMaxIdleSeconds,
+          "driver.activeWorkspaceMaxIdleSeconds",
+          1,
+          86_400
+        );
   const shortActionWaitMs = (() => {
     const raw = value.shortActionWaitMs;
     if (raw === undefined) {
@@ -838,6 +869,16 @@ function validateDriverConfig(value: unknown): DriverConfig {
       "driver.idleHeartbeatSeconds must not exceed maxIdleHeartbeatSeconds"
     );
   }
+  if (
+    activeWorkspaceFollowupSeconds !== undefined &&
+    activeWorkspaceFollowupSeconds > 0 &&
+    maxIdleHeartbeatSeconds !== undefined &&
+    activeWorkspaceFollowupSeconds > maxIdleHeartbeatSeconds
+  ) {
+    invalid(
+      "driver.activeWorkspaceFollowupSeconds must not exceed maxIdleHeartbeatSeconds"
+    );
+  }
   let modeDefaults:
     | Readonly<Partial<Record<ModeDefaultTrigger, ReasoningMode>>>
     | undefined;
@@ -872,6 +913,12 @@ function validateDriverConfig(value: unknown): DriverConfig {
     ...(maxIdleHeartbeatSeconds === undefined
       ? {}
       : { maxIdleHeartbeatSeconds }),
+    ...(activeWorkspaceFollowupSeconds === undefined
+      ? {}
+      : { activeWorkspaceFollowupSeconds }),
+    ...(activeWorkspaceMaxIdleSeconds === undefined
+      ? {}
+      : { activeWorkspaceMaxIdleSeconds }),
     ...(shortActionWaitMs === undefined ? {} : { shortActionWaitMs }),
     ...(prePlanDelayMs === undefined ? {} : { prePlanDelayMs }),
     ...(modeDefaults === undefined ? {} : { modeDefaults }),

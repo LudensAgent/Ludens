@@ -911,6 +911,22 @@ function parseDriverConfig(
             `${path}.maxIdleHeartbeatSeconds`
           ),
         }),
+    ...(entry["activeWorkspaceFollowupSeconds"] === undefined
+      ? {}
+      : {
+          activeWorkspaceFollowupSeconds: number(
+            entry["activeWorkspaceFollowupSeconds"],
+            `${path}.activeWorkspaceFollowupSeconds`
+          ),
+        }),
+    ...(entry["activeWorkspaceMaxIdleSeconds"] === undefined
+      ? {}
+      : {
+          activeWorkspaceMaxIdleSeconds: number(
+            entry["activeWorkspaceMaxIdleSeconds"],
+            `${path}.activeWorkspaceMaxIdleSeconds`
+          ),
+        }),
     ...(entry["reflexEnabled"] === undefined
       ? {}
       : {

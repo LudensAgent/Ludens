@@ -16,6 +16,7 @@ import {
   DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS,
   DEFAULT_PRE_PLAN_DELAY_MS,
   DEFAULT_SESSION_LIMITS,
+  type DriverConfig,
 } from "@ludens/composition/profiles";
 import type { ContinuationStateSnapshot } from "@ludens/composition/continuation";
 import type {
@@ -23,13 +24,24 @@ import type {
   WakeupStore,
 } from "@ludens/composition/wakeups";
 
-/** Short active-workspace follow-up interval when an analysis-only turn ends. */
+/** Legacy short active-workspace follow-up interval when an analysis-only turn ends. */
 const ACTIVE_WORKSPACE_FOLLOWUP_MS = 3_000;
 /** Cap consecutive fast follow-ups after budget-exhausted runs to avoid runaway loops. */
 const MAX_CONSECUTIVE_BUDGET_FOLLOWUPS = 2;
-/** Cap idle heartbeat backoff while the Agent still holds an open workspace. */
+/** Legacy idle heartbeat backoff cap while the Agent still holds an open workspace. */
 const ACTIVE_WORKSPACE_MAX_IDLE_SECONDS = 30;
 const RUN_WINDOW_MS = 3_600_000;
+
+/**
+ * Resolves the fast active-workspace follow-up interval. An omitted setting
+ * keeps the legacy 3 s default; an explicit 0 disables the override.
+ */
+function resolveActiveWorkspaceFollowupMs(
+  spec: { readonly driver: DriverConfig } | null
+): number {
+  const seconds = spec?.driver.activeWorkspaceFollowupSeconds;
+  return seconds === undefined ? ACTIVE_WORKSPACE_FOLLOWUP_MS : seconds * 1_000;
+}
 
 export interface DriverTimer {
   /** Runs `callback` after `delayMs`; returns a cancellation function. */
@@ -836,17 +848,21 @@ export function createSessionDriver(
       (await options.service.workspace?.(sessionKey))?.lifecycle ?? null;
     const unfinishedWorkspace =
       workspaceLifecycle === "open" || workspaceLifecycle === "suspended";
+    const activeWorkspaceFollowupMs = resolveActiveWorkspaceFollowupMs(spec);
+    const fastFollowupEnabled = activeWorkspaceFollowupMs > 0;
     const budgetFollowupActive =
+      fastFollowupEnabled &&
       state.lastRunBudgetExhausted &&
       state.consecutiveBudgetFollowups < MAX_CONSECUTIVE_BUDGET_FOLLOWUPS &&
-      heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS;
+      heartbeatSeconds * 1_000 > activeWorkspaceFollowupMs;
     const fastFollowupActive =
       (workspaceLifecycle === "open" &&
+        fastFollowupEnabled &&
         state.consecutiveIdleHeartbeats < 2 &&
-        heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS) ||
+        heartbeatSeconds * 1_000 > activeWorkspaceFollowupMs) ||
       budgetFollowupActive;
     const effectiveMinWaitMs = fastFollowupActive
-      ? ACTIVE_WORKSPACE_FOLLOWUP_MS
+      ? activeWorkspaceFollowupMs
       : heartbeatSeconds * 1_000;
     const effectiveHeartbeatAt =
       state.nextHeartbeatAt === null
@@ -855,7 +871,7 @@ export function createSessionDriver(
           ? Math.min(
               state.nextHeartbeatAt,
               (state.lastRunEndedAt ?? state.startedAt) +
-                ACTIVE_WORKSPACE_FOLLOWUP_MS
+                activeWorkspaceFollowupMs
             )
           : state.nextHeartbeatAt;
     if (
@@ -930,15 +946,19 @@ export function createSessionDriver(
       const maxIdleSeconds =
         spec?.driver.maxIdleHeartbeatSeconds ??
         DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS;
+      const activeWorkspaceMaxIdleSeconds =
+        spec?.driver.activeWorkspaceMaxIdleSeconds ??
+        ACTIVE_WORKSPACE_MAX_IDLE_SECONDS;
       const effectiveMaxIdleSeconds = unfinishedWorkspace
-        ? Math.min(maxIdleSeconds, ACTIVE_WORKSPACE_MAX_IDLE_SECONDS)
+        ? Math.min(maxIdleSeconds, activeWorkspaceMaxIdleSeconds)
         : maxIdleSeconds;
       if (
+        fastFollowupEnabled &&
         workspaceLifecycle === "open" &&
         state.consecutiveIdleHeartbeats === 1 &&
-        heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS
+        heartbeatSeconds * 1_000 > activeWorkspaceFollowupMs
       ) {
-        state.heartbeatIntervalMs = ACTIVE_WORKSPACE_FOLLOWUP_MS;
+        state.heartbeatIntervalMs = activeWorkspaceFollowupMs;
       } else {
         state.heartbeatIntervalMs = Math.min(
           Math.max(state.heartbeatIntervalMs, heartbeatSeconds * 1_000) * 2,
@@ -978,16 +998,20 @@ export function createSessionDriver(
     }
     const activeWorkspace =
       (await options.service.workspace?.(sessionKey))?.lifecycle === "open";
+    const activeWorkspaceFollowupMs = resolveActiveWorkspaceFollowupMs(spec);
+    const fastFollowupEnabled = activeWorkspaceFollowupMs > 0;
     const budgetFollowupActive =
+      fastFollowupEnabled &&
       state.lastRunBudgetExhausted &&
       state.consecutiveBudgetFollowups < MAX_CONSECUTIVE_BUDGET_FOLLOWUPS;
     const fastFollowupAt =
       heartbeatSeconds > 0 &&
+      fastFollowupEnabled &&
       ((activeWorkspace && state.consecutiveIdleHeartbeats < 2) ||
         budgetFollowupActive) &&
-      heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS
+      heartbeatSeconds * 1_000 > activeWorkspaceFollowupMs
         ? (state.lastRunEndedAt ?? state.startedAt) +
-          ACTIVE_WORKSPACE_FOLLOWUP_MS
+          activeWorkspaceFollowupMs
         : Number.POSITIVE_INFINITY;
     const wakeup = await options.wakeups.read(sessionKey);
     const activeSleepWakeup = hasActiveSleepWakeup(state, wakeup);
@@ -1035,7 +1059,13 @@ export function createSessionDriver(
         const maxRuns = spec?.limits.maxRunsPerHour ?? DEFAULT_SESSION_LIMITS.maxRunsPerHour;
         const maxFailures = spec?.limits.maxConsecutiveFailedRuns ?? DEFAULT_SESSION_LIMITS.maxConsecutiveFailedRuns;
         if (canRun(state, maxRuns, maxFailures, now)) {
-          next = Math.min(next, now + ACTIVE_WORKSPACE_FOLLOWUP_MS);
+          // A pending review must schedule independently of the idle
+          // heartbeat, so fall back to the legacy follow-up interval when
+          // the fast override is disabled (0).
+          const reviewDelayMs = fastFollowupEnabled
+            ? activeWorkspaceFollowupMs
+            : ACTIVE_WORKSPACE_FOLLOWUP_MS;
+          next = Math.min(next, now + reviewDelayMs);
         } else {
           // An overdue heartbeat must not repeatedly claim and restore the same review.
           next = state.failureLimited ? now + 30_000 : (state.runTimestamps[0] ?? now) + RUN_WINDOW_MS;

@@ -742,6 +742,52 @@ describe("Session Spec store", () => {
     }
   });
 
+  it("validates active-workspace heartbeat pacing fields", () => {
+    const valid: NonNullable<SessionSpec["driver"]>[] = [
+      { activeWorkspaceFollowupSeconds: 0 },
+      { activeWorkspaceFollowupSeconds: 15, idleHeartbeatSeconds: 30 },
+      { activeWorkspaceMaxIdleSeconds: 180 },
+      {
+        activeWorkspaceFollowupSeconds: 15,
+        activeWorkspaceMaxIdleSeconds: 180,
+        maxIdleHeartbeatSeconds: 300,
+      },
+      { activeWorkspaceFollowupSeconds: 3_600 },
+      { activeWorkspaceMaxIdleSeconds: 86_400 },
+    ];
+    for (const driver of valid) {
+      assert.deepEqual(
+        validateSessionSpec(sessionSpec({ driver })).driver,
+        driver,
+        `driver ${JSON.stringify(driver)} must round-trip`
+      );
+    }
+
+    const omitted = validateSessionSpec(sessionSpec({ driver: {} })).driver;
+    assert.equal("activeWorkspaceFollowupSeconds" in omitted, false);
+    assert.equal("activeWorkspaceMaxIdleSeconds" in omitted, false);
+
+    const invalid: unknown[] = [
+      { activeWorkspaceFollowupSeconds: -1 },
+      { activeWorkspaceFollowupSeconds: 1.5 },
+      { activeWorkspaceFollowupSeconds: 3_601 },
+      { activeWorkspaceFollowupSeconds: "15" },
+      { activeWorkspaceMaxIdleSeconds: 0 },
+      { activeWorkspaceMaxIdleSeconds: 1.5 },
+      { activeWorkspaceMaxIdleSeconds: 86_401 },
+      { activeWorkspaceFollowupSeconds: 20, maxIdleHeartbeatSeconds: 10 },
+    ];
+    for (const driver of invalid) {
+      assert.throws(
+        () => validateSessionSpec(sessionSpec({ driver: driver as never })),
+        (error: unknown) =>
+          error instanceof CompositionStoreError &&
+          error.message.includes("driver."),
+        `driver ${JSON.stringify(driver)} must be rejected`
+      );
+    }
+  });
+
   it("validates brief, limits, grants and driver config", () => {
     const valid: SessionSpec[] = [
       sessionSpec({

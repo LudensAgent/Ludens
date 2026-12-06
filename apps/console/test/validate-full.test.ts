@@ -304,6 +304,8 @@ describe("validator full paths", () => {
       driver: {
         idleHeartbeatSeconds: 1,
         maxIdleHeartbeatSeconds: 2,
+        activeWorkspaceFollowupSeconds: 15,
+        activeWorkspaceMaxIdleSeconds: 180,
         reflexEnabled: true,
         reflexCooldownSeconds: 3,
       },
@@ -312,6 +314,14 @@ describe("validator full paths", () => {
       revision: 2,
     };
     expect(parseSessionSpec(spec).brief?.note).toBe("n");
+    expect(parseSessionSpec(spec).driver).toEqual({
+      idleHeartbeatSeconds: 1,
+      maxIdleHeartbeatSeconds: 2,
+      activeWorkspaceFollowupSeconds: 15,
+      activeWorkspaceMaxIdleSeconds: 180,
+      reflexEnabled: true,
+      reflexCooldownSeconds: 3,
+    });
 
     const detail = {
       state: {
