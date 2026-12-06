@@ -340,6 +340,98 @@ describe("subgrade material rules", () => {
       assert.deepEqual(audit.missingByMaterial, actual === "empty" ? { fill: 1 } : {}, actual);
     }
   });
+
+  it("excludes buried unobserved subgrade from materialProgress and completion blockers without fabricating matches", async (t) => {
+    const group = { members: ["fill", "grit", "stone"], placeWith: "fill" };
+    const buriedCases = [
+      {
+        label: "buried under observed solid floor",
+        cells: [
+          { x: 0, y: 0, z: 0, expect: "stone", role: "subgrade" as const },
+          { x: 1, y: 0, z: 0, expect: "stone", role: "subgrade" as const },
+          { x: 0, y: 1, z: 0, expect: "plank" },
+          { x: 1, y: 1, z: 0, expect: "plank" },
+        ],
+        observed: [
+          { x: 0, y: 1, z: 0, actual: "plank" },
+          { x: 1, y: 1, z: 0, actual: "plank" },
+        ],
+        expectedMaterials: { plank: { total: 2, matched: 2, remaining: 0 } },
+        expectedCanComplete: true,
+        expectedSubgradeStatus: undefined,
+      },
+      {
+        label: "buried under observed solid terrain before floor replacement",
+        cells: [
+          { x: 0, y: 0, z: 0, expect: "stone", role: "subgrade" as const },
+          { x: 0, y: 1, z: 0, expect: "plank" },
+        ],
+        observed: [{ x: 0, y: 1, z: 0, actual: "fill" }],
+        expectedMaterials: { plank: { total: 1, matched: 0, remaining: 1 } },
+        expectedCanComplete: false,
+        expectedSubgradeStatus: undefined,
+      },
+      {
+        label: "planned excavation above subgrade stays tracked",
+        cells: [
+          { x: 0, y: 0, z: 0, expect: "stone", role: "subgrade" as const },
+          { x: 0, y: 1, z: 0, expect: "empty" },
+        ],
+        observed: [{ x: 0, y: 1, z: 0, actual: "fill" }],
+        expectedMaterials: { stone: { total: 1, matched: 0, remaining: 1 } },
+        expectedCanComplete: false,
+        expectedSubgradeStatus: undefined,
+      },
+      {
+        label: "observed cavity in subgrade stays tracked as missing",
+        cells: [
+          { x: 0, y: 0, z: 0, expect: "stone", role: "subgrade" as const },
+          { x: 0, y: 1, z: 0, expect: "plank" },
+        ],
+        observed: [
+          { x: 0, y: 0, z: 0, actual: "empty" },
+          { x: 0, y: 1, z: 0, actual: "plank" },
+        ],
+        expectedMaterials: {
+          stone: { total: 1, matched: 0, remaining: 1 },
+          plank: { total: 1, matched: 1, remaining: 0 },
+        },
+        expectedCanComplete: false,
+        expectedSubgradeStatus: "missing",
+      },
+      {
+        label: "structural unobserved cell beneath solid stays tracked",
+        cells: [
+          { x: 0, y: 0, z: 0, expect: "stone" },
+          { x: 0, y: 1, z: 0, expect: "plank" },
+        ],
+        observed: [{ x: 0, y: 1, z: 0, actual: "plank" }],
+        expectedMaterials: {
+          stone: { total: 1, matched: 0, remaining: 1 },
+          plank: { total: 1, matched: 1, remaining: 0 },
+        },
+        expectedCanComplete: false,
+        expectedSubgradeStatus: undefined,
+      },
+    ] as const;
+
+    for (const tc of buriedCases) {
+      await t.test(tc.label, async () => {
+        const store = createInMemorySpatialBlueprintStore();
+        const [plan] = createBlueprintTools({ store, subgradeMaterialGroup: group });
+        parseBody(await plan!.handler({
+          operation: "define", blueprintId: "subgrade-buried", title: tc.label, cells: tc.cells,
+        }, CTX));
+        const report = parseBody<ReturnType<typeof reconcileBlueprintData>>(await plan!.handler({
+          operation: "reconcile", blueprintId: "subgrade-buried", observed: tc.observed,
+        }, CTX));
+        assert.deepEqual(report.materialProgress, tc.expectedMaterials);
+        assert.equal(report.canComplete, tc.expectedCanComplete);
+        const progress = await store.getProgress?.("subgrade-buried");
+        assert.equal(progress?.observedCellStatuses?.["0,0,0"], tc.expectedSubgradeStatus);
+      });
+    }
+  });
 });
 
 describe("facility apron terrain and planning", () => {
@@ -1526,6 +1618,80 @@ describe("blueprint__plan", () => {
         } else {
           assert.deepEqual(result.batch, []);
         }
+      });
+    }
+  });
+
+  it("keeps repositionable near-complete phases active and updates currentPhaseId when deferring blocked phases", async (t) => {
+    const floor = Array.from({ length: 10 }, (_, x) => ({ x, y: 0, z: 0, expect: "panel" }));
+    const wall = { x: 9, y: 1, z: 0, expect: "panel" };
+    const cases = [
+      {
+        label: "repositionable out-of-reach floor corner stays on floor phase",
+        sealed: false,
+        expectedPhase: "floor",
+        expectedDeferred: undefined,
+        expectedCurrentPhaseId: "floor",
+        expectedTailPhase: "@floor",
+      },
+      {
+        label: "sealed floor corner defers to wall and persists wall as currentPhaseId",
+        sealed: true,
+        expectedPhase: "wall",
+        expectedDeferred: ["floor"],
+        expectedCurrentPhaseId: "wall",
+        expectedTailPhase: "@wall",
+      },
+    ] as const;
+
+    for (const tc of cases) {
+      await t.test(tc.label, async () => {
+        const { tool, store } = toolWithClock();
+        const blueprintId = "floor-corner";
+        parseBody(await tool.handler({
+          operation: "define", blueprintId, title: "Floor and wall", cells: [...floor, wall],
+          route: { phases: [
+            { phaseId: "floor", title: "Floor", cells: floor },
+            { phaseId: "wall", title: "Wall", cells: [wall], dependsOn: ["floor"] },
+          ] },
+        }, CTX));
+        const observed = [
+          // Floor x=1..9 matched, x=0 still dirt (misplaced)
+          { x: 0, y: 0, z: 0, actual: "dirt" },
+          ...floor.slice(1).map((cell) => ({ ...cell, actual: "panel" })),
+          // Wall at x=9 is open and reachable from actor eye at x=9.5
+          { ...wall, actual: "empty" },
+          // Walkable stance at (1, 1, 0) overlooking floor x=0, or sealed enclosure around (0, 0, 0)
+          ...(tc.sealed
+            ? [
+                { x: 0, y: 1, z: 0, actual: "pillar" },
+                { x: 0, y: -1, z: 0, actual: "solid" },
+                { x: -1, y: 0, z: 0, actual: "solid" },
+                { x: 0, y: 0, z: -1, actual: "solid" },
+                { x: 0, y: 0, z: 1, actual: "solid" },
+              ]
+            : [
+                { x: 1, y: 1, z: 0, actual: "empty" },
+                { x: 1, y: 2, z: 0, actual: "empty" },
+              ]),
+        ];
+        const result = parseBody<{
+          phase: { phaseId: string };
+          deferredBlockedPhases?: string[];
+          candidateVantages?: unknown[];
+        }>(await tool.handler({
+          operation: "next_batch", blueprintId, observed,
+          actorPosition: { x: 9.5, y: 1, z: 0.5 },
+          actorEyePosition: { x: 9.5, y: 2.62, z: 0.5 },
+        }, CTX));
+        assert.equal(result.phase.phaseId, tc.expectedPhase);
+        assert.deepEqual(result.deferredBlockedPhases, tc.expectedDeferred);
+        if (!tc.sealed) {
+          assert.ok((result.candidateVantages?.length ?? 0) > 0);
+        }
+        const saved = await store.get(blueprintId);
+        assert.equal(saved?.progress?.currentPhaseId, tc.expectedCurrentPhaseId);
+        assert.ok(formatActiveBlueprintsTail([saved!])?.includes(tc.expectedTailPhase));
       });
     }
   });

@@ -2070,6 +2070,7 @@ function evaluateCompletionReadiness(
   observedMap: ReadonlyMap<string, SpatialBlueprintObservedCell>,
   observedSolidKeys: ReadonlySet<string>,
   nonSupportingLabels?: ReadonlySet<string>,
+  buriedSubgradeKeys?: ReadonlySet<string>,
 ) {
   const { solidCount, emptyCount } = record;
   const { verticalHeadroomKeys, stepHeadroomKeys } = classifyVerticalHeadroomEmptyKeys(record.cells, nonSupportingLabels);
@@ -2077,6 +2078,7 @@ function evaluateCompletionReadiness(
   const baselineKeys = baseline?.intactSolidKeys ?? [];
   const matchedKeys: string[] = [];
   const intactSubstitutedKeys: string[] = [];
+  let buriedUnobservedSubgrade = 0;
   const counts = {
     intactSolids: 0, matchedSolids: 0, wrongMaterialSolids: 0, missingSolids: 0,
     unobservedSolids: 0, exposedOccupiedEmpty: 0, unobservedEmpty: 0,
@@ -2099,20 +2101,23 @@ function evaluateCompletionReadiness(
       if (!observedInPlaceTransforms[key]) intactSubstitutedKeys.push(key);
     } else if (status === "missing") {
       if (!isCellSealed(cell, observedSolidKeys)) counts.missingSolids += 1;
+    } else if (buriedSubgradeKeys?.has(key)) {
+      buriedUnobservedSubgrade += 1;
     } else {
       counts.unobservedSolids += 1;
     }
   }
+  const verifiableSolidCount = Math.max(0, solidCount - buriedUnobservedSubgrade);
   counts.matchedSolids = matchedKeys.length;
   counts.intactSolids = matchedKeys.length + counts.wrongMaterialSolids;
   const limits = {
-    minIntactSolids: solidCount >= 8
-      ? Math.min(solidCount - 2, Math.ceil(solidCount * 0.88)) : Math.ceil(solidCount * 0.90),
-    minMatchedSolids: solidCount >= 8
-      ? Math.min(solidCount - 2, Math.ceil(solidCount * 0.85)) : Math.ceil(solidCount * 0.85),
-    maxWrongMaterialSolids: Math.max(3, Math.ceil(solidCount * 0.10)),
-    maxMissingSolids: Math.max(3, Math.ceil(solidCount * 0.06)),
-    maxUnobservedSolids: Math.max(3, Math.ceil(solidCount * 0.20)),
+    minIntactSolids: verifiableSolidCount >= 8
+      ? Math.min(verifiableSolidCount - 2, Math.ceil(verifiableSolidCount * 0.88)) : Math.ceil(verifiableSolidCount * 0.90),
+    minMatchedSolids: verifiableSolidCount >= 8
+      ? Math.min(verifiableSolidCount - 2, Math.ceil(verifiableSolidCount * 0.85)) : Math.ceil(verifiableSolidCount * 0.85),
+    maxWrongMaterialSolids: Math.max(3, Math.ceil(verifiableSolidCount * 0.10)),
+    maxMissingSolids: Math.max(3, Math.ceil(verifiableSolidCount * 0.06)),
+    maxUnobservedSolids: Math.max(3, Math.ceil(verifiableSolidCount * 0.20)),
     maxExposedOccupiedEmpty: Math.max(solidCount === 0 ? 2 : 4, Math.ceil(emptyCount * 0.04)),
     maxOccupiedHeadroom: verticalHeadroomKeys.size <= 24 ? 0 : Math.min(2, Math.floor(verticalHeadroomKeys.size * 0.02)),
     maxOccupiedStepHeadroom: 0,
@@ -2380,12 +2385,6 @@ function reconcileBlueprint(
     if (inPlaceTransform) observedInPlaceTransforms[key] = true;
     overall[status] += 1;
     if (status !== "unobserved") observedCellStatuses[key] = status;
-    if (target.expect !== "empty") {
-      const prior = materials.get(canonicalExpect);
-      const total = (prior?.total ?? 0) + 1;
-      const matched = (prior?.matched ?? 0) + Number(status === "matched");
-      materials.set(canonicalExpect, { total, matched, remaining: total - matched });
-    }
     if (outsideScope) continue;
     scopedCounts[status] += 1;
     if (status === "unobserved") {
@@ -2736,8 +2735,38 @@ function reconcileBlueprint(
     };
   }
 
+  const wholeCellByKey = new Map(wholeBlueprint.cells.map((cell) => [cellKey(cell.x, cell.y, cell.z), cell]));
+  const buriedSubgradeKeys = new Set<string>();
+  for (const target of wholeBlueprint.cells) {
+    if (target.role !== "subgrade" || target.expect === "empty") continue;
+    const key = cellKey(target.x, target.y, target.z);
+    if (observedCellStatuses[key] !== undefined) continue;
+    const aboveKey = cellKey(target.x, target.y + 1, target.z);
+    const aboveTarget = wholeCellByKey.get(aboveKey);
+    const abovePlannedEmpty = aboveTarget?.expect === "empty";
+    const coveredByObservedSolid = !abovePlannedEmpty && observedSolidKeys.has(aboveKey);
+    const coveredByBlueprintSolid = aboveTarget !== undefined &&
+      aboveTarget.expect !== "empty" &&
+      !nonSupportingLabels?.has(aboveTarget.expect) &&
+      observedCellStatuses[aboveKey] === "matched";
+    if (coveredByObservedSolid || coveredByBlueprintSolid) {
+      buriedSubgradeKeys.add(key);
+    }
+  }
+  for (const target of wholeBlueprint.cells) {
+    if (target.expect === "empty") continue;
+    const key = cellKey(target.x, target.y, target.z);
+    if (buriedSubgradeKeys.has(key)) continue;
+    const canonicalExpect = equivalentPlaceWithByTarget?.get(target.expect) ?? target.expect;
+    const prior = materials.get(canonicalExpect);
+    const total = (prior?.total ?? 0) + 1;
+    const matched = (prior?.matched ?? 0) + Number(observedCellStatuses[key] === "matched");
+    materials.set(canonicalExpect, { total, matched, remaining: total - matched });
+  }
+
   const completion = evaluateCompletionReadiness(
-    wholeBlueprint, observedCellStatuses, observedInPlaceTransforms, observedMap, observedSolidKeys, nonSupportingLabels
+    wholeBlueprint, observedCellStatuses, observedInPlaceTransforms, observedMap, observedSolidKeys,
+    nonSupportingLabels, buriedSubgradeKeys,
   );
   const data = {
     operation: "reconcile",
@@ -4337,7 +4366,8 @@ export function createBlueprintTools(
             const sealedOrUnobserved = evaluation.candidateVantages.length === 0 &&
               missing === evaluation.sealedMissingCount && misplaced === evaluation.sealedClearCount &&
               (sealedCount > 0 || (matched > 0 && unobserved > 0));
-            const nearComplete = total >= 6 && matched >= Math.ceil(total * 0.90) &&
+            const nearComplete = evaluation.candidateVantages.length === 0 &&
+              total >= 6 && matched >= Math.ceil(total * 0.90) &&
               remaining > 0 && remaining <= Math.max(2, Math.ceil(total * 0.06));
             return sealedOrUnobserved || nearComplete;
           };
@@ -4387,6 +4417,10 @@ export function createBlueprintTools(
                 break;
               }
             }
+          }
+          if (requestedPhaseId === undefined && sliceY === undefined && activePhase !== undefined &&
+              (deferredBlockedPhases.length > 0 || deferredUnobservedPhases.length > 0)) {
+            progress = { ...progress, currentPhaseId: activePhase.phaseId };
           }
           if (!await persistProgress(record, progress, {
             observedMap: served.reconciliation.geometry.observedMap, signal: context.signal,
