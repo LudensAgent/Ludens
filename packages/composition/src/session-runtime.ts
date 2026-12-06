@@ -412,6 +412,12 @@ export interface CreateSessionRuntimeInput {
     readonly executionId: string;
     readonly skillLabel: string;
   } | null;
+  /**
+   * Optional composition hook that keeps non-urgent event wakeups queued while
+   * a scheduled strategic turn (such as a pending macro retrospective) is ready
+   * to run. High and critical events never defer.
+   */
+  readonly shouldDeferNonUrgentWakeup?: () => boolean | Promise<boolean>;
   /** Optional read-only inspection of any currently running P6 execution. */
   readonly getActiveExecution?: () =>
     | Promise<{ readonly executionId: string; readonly label?: string } | null>
@@ -3879,6 +3885,9 @@ export async function createSessionRuntime(
         }
         return ids;
       },
+      ...(input.shouldDeferNonUrgentWakeup === undefined
+        ? {}
+        : { shouldDeferNonUrgentWakeup: input.shouldDeferNonUrgentWakeup }),
       onWakeupRunAccepted: async (observation) => {
         activeWakeupSignals = { runId: observation.runId };
         const { trigger } = observation;

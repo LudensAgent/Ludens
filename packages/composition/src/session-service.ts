@@ -419,6 +419,16 @@ export interface SessionService {
   withMacroRetrospectiveGate<T>(sessionKey: string, fn: () => Promise<T>): Promise<T>;
   peekMacroRetrospective?(sessionKey: string): ReturnType<GoalProgressTracker["peekMacroRetrospective"]>;
   consumeMacroRetrospective?(sessionKey: string): ReturnType<GoalProgressTracker["consumeMacroRetrospective"]>;
+  /**
+   * Registers a per-Session predicate consulted by the event policy. While it
+   * returns true, non-urgent (low/normal) event wakeups stay queued so a
+   * pending scheduled strategic turn keeps the next thinking opportunity.
+   * Returns an unsubscribe function.
+   */
+  registerMacroRetrospectiveDeferral?(
+    sessionKey: string,
+    predicate: () => boolean | Promise<boolean>
+  ): () => void;
   /** Current adapter connection facts for the Driver's heartbeat signal. */
   adapterHealth(sessionKey: string): AdapterHealth | null;
   /**
@@ -1709,6 +1719,10 @@ export function createSessionService(
   const live = new Map<string, LiveSession>();
   const ledgerReader = createWorldLedgerReader();
   const macroRetrospectiveSessions = new Set<string>();
+  const macroRetrospectiveDeferrals = new Map<
+    string,
+    () => boolean | Promise<boolean>
+  >();
   const modeDecisions = new Map<string, ModeChangeRecord>();
   const continuationQueue = createContinuationQueue();
   const pauseTimeoutMs = options.pauseTimeoutMs ?? 30_000;
@@ -2556,6 +2570,8 @@ export function createSessionService(
                 executionId: continuation.inFlight.executionId,
                 skillLabel: `${continuation.inFlight.skill.namespace}/${continuation.inFlight.skill.skillId}@${continuation.inFlight.skill.version}`,
               },
+        shouldDeferNonUrgentWakeup: () =>
+          macroRetrospectiveDeferrals.get(record.sessionKey)?.() ?? false,
         getActiveExecution,
         cancelActiveContinuation: async (executionId, reason) => {
           if (continuation.inFlight?.executionId !== executionId) {
@@ -3631,6 +3647,7 @@ export function createSessionService(
       await session.flushVisitedSectors({ force: true });
     } finally {
       macroRetrospectiveSessions.delete(session.spec.sessionKey);
+      macroRetrospectiveDeferrals.delete(session.spec.sessionKey);
       try {
         await flushLearningOnClose(session.learning);
       } finally {
@@ -4508,6 +4525,15 @@ export function createSessionService(
           review.restore();
           void session.flushVisitedSectors({ force: true });
         },
+      };
+    },
+
+    registerMacroRetrospectiveDeferral(sessionKey, predicate) {
+      macroRetrospectiveDeferrals.set(sessionKey, predicate);
+      return () => {
+        if (macroRetrospectiveDeferrals.get(sessionKey) === predicate) {
+          macroRetrospectiveDeferrals.delete(sessionKey);
+        }
       };
     },
 

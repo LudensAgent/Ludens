@@ -376,6 +376,16 @@ export interface MindRuntimeEventOptions {
   getRunningExecutionIds?: (
     sessionId: SessionId
   ) => readonly string[] | Promise<readonly string[]>;
+
+  /**
+   * Optional composition hook returning true when a scheduled strategic turn
+   * (such as a pending macro retrospective) is ready to run while idle.
+   * While true, non-urgent (low/normal) event wakeups defer in the P5 queue
+   * instead of preempting the scheduled turn; high/critical events still wake.
+   */
+  shouldDeferNonUrgentWakeup?: (
+    sessionId: SessionId
+  ) => boolean | Promise<boolean>;
   /**
    * Borrowed explicit ingresses in addition to the active adapter's source.
    * The caller owns their Session routing and isolation contract; the runtime
@@ -884,6 +894,12 @@ export interface MindRuntimeInst {
 
   /** Non-destructive count of events retained in the P5 queue. */
   getPendingEventCount(sessionId: SessionId): Promise<number>;
+
+  /**
+   * Non-destructive check for queued high or critical urgency events in P5.
+   * Returns false when the queue is empty or holds only low/normal events.
+   */
+  hasUrgentPendingEvents?(sessionId: SessionId): Promise<boolean>;
 
   /**
    * Applies an operator's manual mode choice to the Session. The current Run

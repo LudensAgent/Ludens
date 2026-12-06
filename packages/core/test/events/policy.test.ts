@@ -812,6 +812,90 @@ test("default policy decisions follow urgency, evidence, and runtime facts", asy
         deferred: false,
       },
     },
+    {
+      name: "a pending scheduled turn defers a normal execution completion without dropping it",
+      events: [
+        event({
+          id: "evt_exec_done",
+          source: "execution",
+          category: "execution",
+          type: "execution_completed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+          payload: { executionId: "exec_1" },
+        }),
+      ],
+      context: { deferNonUrgentWakeup: true },
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: true,
+        reason: "deferred for pending scheduled turn",
+      },
+    },
+    {
+      name: "a pending scheduled turn defers a low urgency wakeup",
+      events: [event({ urgency: "low", handlingHint: "fast_wakeup" })],
+      context: { deferNonUrgentWakeup: true },
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: true,
+        reason: "deferred for pending scheduled turn",
+      },
+    },
+    {
+      name: "a pending scheduled turn never defers a high urgency event",
+      events: [event({ urgency: "high" })],
+      context: { deferNonUrgentWakeup: true },
+      expected: {
+        wakeup: true,
+        handling: "fast_wakeup",
+        deferred: false,
+      },
+    },
+    {
+      name: "a pending scheduled turn never defers a critical urgency event",
+      events: [event({ urgency: "critical", evidence: directEvidence })],
+      context: { deferNonUrgentWakeup: true },
+      expected: {
+        wakeup: true,
+        handling: "deliberate_wakeup",
+        deferred: false,
+      },
+    },
+    {
+      name: "a pending scheduled turn does not defer a batch containing a high urgency event",
+      events: [
+        event({
+          id: "evt_normal",
+          source: "execution",
+          category: "execution",
+          type: "execution_completed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+          payload: { executionId: "exec_1" },
+        }),
+        event({ id: "evt_high", urgency: "high" }),
+      ],
+      context: { deferNonUrgentWakeup: true },
+      expected: {
+        wakeup: true,
+        handling: "fast_wakeup",
+        deferred: false,
+      },
+    },
+    {
+      name: "a pending scheduled turn leaves passive events passive",
+      events: [event({ urgency: "normal", handlingHint: "passive" })],
+      context: { deferNonUrgentWakeup: true },
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: false,
+        reason: "passive event",
+      },
+    },
   ];
 
   for (const { name, events, context: contextOverrides, options, expected } of cases) {
@@ -964,6 +1048,10 @@ test("policy options and inputs are validated", async (t) => {
     {
       name: "non-boolean budget pressure",
       context: { ...context(), budgetPressure: "yes" },
+    },
+    {
+      name: "non-boolean deferred wakeup flag",
+      context: { ...context(), deferNonUrgentWakeup: "yes" },
     },
     {
       name: "unknown current mode",
