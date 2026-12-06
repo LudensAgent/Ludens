@@ -19,7 +19,10 @@ import {
   type SessionSpec,
   type SessionSpecStore,
 } from "@ludens/composition/profiles";
-import { buildSessionReasoningProfiles } from "@ludens/composition/session-service";
+import {
+  buildSessionReasoningProfiles,
+  buildSessionRetrospectiveProfile,
+} from "@ludens/composition/session-service";
 import type { MemoryPartitionScope } from "@ludens/composition/stores";
 
 const CLOCK = Date.UTC(2026, 10, 20, 0, 0, 0);
@@ -1082,6 +1085,135 @@ describe("Session Spec store", () => {
           `fastTemplate.thinkingGuidance ${label}`
         );
       }
+    });
+  });
+});
+
+describe("Retrospective template", () => {
+  const retrospectiveGuidance =
+    "Compare cumulative stage expenditure against milestone progress before choosing the next stage.";
+
+  function sameModelModels(
+    overrides: Partial<ReturnType<typeof profileDraft>["models"]> = {}
+  ): ReturnType<typeof profileDraft>["models"] {
+    return {
+      provider: { providerId: "deepseek-flash" },
+      fast: "deepseek-flash",
+      deliberate: "deepseek-flash",
+      deliberateTemplate: {
+        reasoning: { enabled: true, effort: "low" },
+      },
+      ...overrides,
+    };
+  }
+
+  it("validates, persists, and round-trips retrospectiveTemplate", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createProfileStore({ dataDir, clock: () => CLOCK });
+      const retrospectiveTemplate = {
+        reasoning: { enabled: true, effort: "high" as const },
+        thinkingGuidance: retrospectiveGuidance,
+      };
+      const created = await store.create(
+        profileDraft({
+          profileId: "retro",
+          models: sameModelModels({ retrospectiveTemplate }),
+        })
+      );
+      assert.deepEqual(created.models.retrospectiveTemplate, retrospectiveTemplate);
+      const reloaded = await store.get("retro");
+      assert.deepEqual(
+        reloaded?.models.retrospectiveTemplate,
+        retrospectiveTemplate
+      );
+
+      const omitted = await store.create(
+        profileDraft({
+          profileId: "no-retro",
+          models: sameModelModels(),
+        })
+      );
+      assert.equal(omitted.models.retrospectiveTemplate, undefined);
+      assert.equal(
+        (await store.get("no-retro"))?.models.retrospectiveTemplate,
+        undefined
+      );
+    });
+  });
+
+  it("rejects invalid retrospectiveTemplate values", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createProfileStore({ dataDir, clock: () => CLOCK });
+      const cases: ReadonlyArray<readonly [string, unknown]> = [
+        ["non-object", "text"],
+        [
+          "excessive thinkingGuidance",
+          { thinkingGuidance: "x".repeat(MAX_THINKING_GUIDANCE_CHARS + 1) },
+        ],
+        ["non-string thinkingGuidance", { thinkingGuidance: 42 }],
+      ];
+      for (const [index, [label, value]] of cases.entries()) {
+        await expectInvalid(
+          () =>
+            store.create(
+              profileDraft({
+                profileId: `bad-retro-${index}`,
+                models: sameModelModels({
+                  retrospectiveTemplate: value as never,
+                }),
+              })
+            ),
+          label
+        );
+      }
+    });
+  });
+
+  it("returns undefined when retrospectiveTemplate is omitted", () => {
+    assert.equal(
+      buildSessionRetrospectiveProfile(sameModelModels()),
+      undefined
+    );
+  });
+
+  it("applies retrospective overrides only to the retrospective profile", () => {
+    const models = sameModelModels({
+      fastTemplate: {
+        reasoning: { enabled: true, effort: "low" },
+        thinkingGuidance: "Fast guidance.",
+      },
+      retrospectiveTemplate: {
+        reasoning: { enabled: true, effort: "high" },
+        thinkingGuidance: retrospectiveGuidance,
+      },
+    });
+    const normal = buildSessionReasoningProfiles(models);
+    assert.deepEqual(normal.fast.reasoning, { enabled: true, effort: "low" });
+    assert.deepEqual(normal.deliberate.reasoning, {
+      enabled: true,
+      effort: "low",
+    });
+    assert.equal(normal.fast.thinkingGuidance, "Fast guidance.");
+    assert.equal(normal.deliberate.thinkingGuidance, undefined);
+
+    const retrospective = buildSessionRetrospectiveProfile(models);
+    assert.equal(retrospective?.mode, "deliberate");
+    assert.equal(retrospective?.model, "deepseek-flash");
+    assert.deepEqual(retrospective?.reasoning, {
+      enabled: true,
+      effort: "high",
+    });
+    assert.equal(retrospective?.thinkingGuidance, retrospectiveGuidance);
+
+    // Building the retrospective profile must not mutate the shared templates.
+    const normalAgain = buildSessionReasoningProfiles(models);
+    assert.deepEqual(normalAgain.fast.reasoning, {
+      enabled: true,
+      effort: "low",
+    });
+    assert.deepEqual(normalAgain.deliberate.reasoning, {
+      enabled: true,
+      effort: "low",
     });
   });
 });

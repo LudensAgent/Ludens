@@ -72,6 +72,11 @@ export interface AgentProfileModels {
   readonly fastTemplate?: Partial<ReasoningProfileTemplate>;
   /** Optional overrides of DEFAULT_DELIBERATE_REASONING_TEMPLATE. */
   readonly deliberateTemplate?: Partial<ReasoningProfileTemplate>;
+  /**
+   * Optional overrides applied only to `macro_retrospective` Runs, layered on
+   * top of the resolved deliberate template. Other Runs are unaffected.
+   */
+  readonly retrospectiveTemplate?: Partial<ReasoningProfileTemplate>;
 }
 
 export interface AgentProfile {
@@ -604,6 +609,10 @@ export function validateAgentProfileDraft(
     input.models.deliberateTemplate,
     "models.deliberateTemplate"
   );
+  const retrospectiveTemplate = validateTemplate(
+    input.models.retrospectiveTemplate,
+    "models.retrospectiveTemplate"
+  );
   const memoryScope = input.memoryScope;
   if (memoryScope !== "per_world" && memoryScope !== "shared_across_worlds") {
     invalid("memoryScope must be per_world or shared_across_worlds");
@@ -619,6 +628,7 @@ export function validateAgentProfileDraft(
       deliberate,
       ...(fastTemplate === undefined ? {} : { fastTemplate }),
       ...(deliberateTemplate === undefined ? {} : { deliberateTemplate }),
+      ...(retrospectiveTemplate === undefined ? {} : { retrospectiveTemplate }),
     },
     memoryScope,
   };

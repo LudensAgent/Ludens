@@ -2655,3 +2655,55 @@ describe("batch B ledger denoising and strategic facts", () => {
       "all 1 declared/tracked resources have verified stored stock");
   });
 });
+
+describe("stage-boundary planning escalation", () => {
+  it("returns true once after an empty workspace closes and false thereafter", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "planning-empty" });
+    const open = workspace();
+    tracker.recordRun({ workspace: open, hasToolCalls: true, at: 1_000 });
+    assert.equal(tracker.consumePlanningEscalation(), false, "open stage is not a boundary");
+    tracker.recordRun({ workspace: null, hasToolCalls: true, at: 2_000 });
+    assert.equal(tracker.consumePlanningEscalation(), true);
+    assert.equal(tracker.consumePlanningEscalation(), false);
+    tracker.recordRun({ workspace: null, hasToolCalls: true, at: 3_000 });
+    assert.equal(tracker.consumePlanningEscalation(), false, "never re-arms before another open workspace");
+  });
+
+  it("re-arms on each project-workspace transition", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "planning-project" });
+    const milestone = { id: "m1", status: "active" as const, title: "M1", updatedAt: 0 };
+    const projectA = workspace({
+      workspaceId: "project-a",
+      horizon: "project",
+      milestones: [milestone],
+    });
+    const projectB = { ...projectA, workspaceId: "project-b" };
+    tracker.recordRun({ workspace: projectA, hasToolCalls: true, at: 1_000 });
+    assert.equal(tracker.consumePlanningEscalation(), true);
+    tracker.recordRun({ workspace: projectA, hasToolCalls: true, at: 2_000 });
+    assert.equal(tracker.consumePlanningEscalation(), false);
+    tracker.recordRun({ workspace: projectB, hasToolCalls: true, at: 3_000 });
+    assert.equal(tracker.consumePlanningEscalation(), true);
+    assert.equal(tracker.consumePlanningEscalation(), false);
+  });
+
+  it("does not clear an independent stagnation escalation", () => {
+    const tracker = createGoalProgressTracker({
+      sessionKey: "planning-independent",
+      stagnationRunsThreshold: 1,
+      escalationCooldownRuns: 1,
+    });
+    const project = workspace({
+      workspaceId: "project-independent",
+      horizon: "project",
+      milestones: [{ id: "m1", status: "active", title: "M1", updatedAt: 0 }],
+    });
+    // A fresh project workspace arms the planning escalation and, with a
+    // one-run stagnation threshold, the stagnation escalation as well.
+    tracker.recordRun({ workspace: project, hasToolCalls: true, at: 1_000 });
+    assert.equal(tracker.consumePlanningEscalation(), true);
+    assert.equal(tracker.consumeEscalation(), true, "stagnation escalation survives");
+    assert.equal(tracker.consumeEscalation(), false);
+    assert.equal(tracker.consumePlanningEscalation(), false);
+  });
+});

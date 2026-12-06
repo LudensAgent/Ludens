@@ -54,6 +54,7 @@ import type { ModePolicy } from "@ludens/core/reasoning/policy.ts";
 import type { ModeRequestRateLimit } from "@ludens/core/reasoning/mode-manager.ts";
 import type {
   ModeChangeRecord,
+  ReasoningProfile,
   ReasoningProfiles,
   ReasoningRequestStore,
 } from "@ludens/core/reasoning/types.ts";
@@ -301,6 +302,17 @@ export interface MindRuntimeReasoningOptions {
      */
     readonly suppressFailureEscalation?: boolean;
   } | undefined;
+
+  /**
+   * Optional per-Run override of the resolved ReasoningProfile (for example,
+   * applying a session's `retrospectiveTemplate` on `macro_retrospective`
+   * runs without adding a third ReasoningMode or mutating shared state).
+   */
+  resolveRunProfile?: (input: {
+    readonly trigger: MindTrigger;
+    readonly mode: ReasoningMode;
+    readonly profile: ReasoningProfile;
+  }) => ReasoningProfile | undefined;
 
   /** Observes committed mode changes (audit and test seam). */
   onModeChange?: (record: ModeChangeRecord) => void;

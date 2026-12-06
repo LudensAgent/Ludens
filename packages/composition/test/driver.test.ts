@@ -421,13 +421,19 @@ function signalDriverFixture(firstRunError?: Error, overrides: Partial<DriverSer
   return { driver, now, executionIds, arrivals, runs, service, delays, wakeups };
 }
 
-function queueRetrospective(service: DriverServicePort) {
+function queueRetrospective(
+  service: DriverServicePort,
+  byGoalKind: Record<
+    string,
+    { stages: number; onlineMs: number; knownCommuteM?: number }
+  > = {}
+) {
   const state = { pending: true, restored: 0 };
   const review = {
     triggerReasons: ["high_rework_ratio"],
     approachLedger: { projectWorkspaceId: "survey", closedStagesWithoutMilestone: 3, stagesSinceLastRetrospective: 3,
       totalOnlineMs: 2_276_000, reworkAndUpkeepOnlineMs: 1_330_000, totalMovementOnlineMs: 0,
-      totalKnownCommuteM: 1450.4, detourCount: 0, setbackCount: 0, byGoalKind: {},
+      totalKnownCommuteM: 1450.4, detourCount: 0, setbackCount: 0, byGoalKind: byGoalKind as never,
       topLosses: [{ kind: "count" as const, resource: "sample", totalConsumed: 9, meanPerStage: 3 }] },
   };
   service.peekMacroRetrospective = () => state.pending ? review : undefined;
@@ -567,6 +573,42 @@ describe("Session Driver", () => {
       });
     });
   }
+
+  it("adds per-goal-kind expenditure and the prerequisite-milestone note to the macro retrospective signal", async (t) => {
+    const { driver, service, runs } = signalDriverFixture(undefined, {
+      continuationState: () => ({ inFlight: null, queued: null }),
+    });
+    const key = "session-1";
+    queueRetrospective(service, {
+      production: { stages: 2, onlineMs: 600_000, knownCommuteM: 300 },
+      gathering: { stages: 3, onlineMs: 900_000 },
+      exploration: { stages: 0, onlineMs: 0 },
+    });
+    t.after(() => driver.stop(key));
+    await driver.start(key);
+    await driver.tick(key);
+    assert.equal(runs.length, 1);
+    const summary = JSON.parse(runs[0].signals![0].summary) as {
+      readonly approachLedger: { readonly byGoalKind: unknown };
+      readonly note: string;
+    };
+    assert.deepEqual(summary.approachLedger.byGoalKind, {
+      production: {
+        stages: 2,
+        avgOnlineMinutes: 5,
+        avgKnownCommuteMeters: 150,
+      },
+      gathering: {
+        stages: 3,
+        avgOnlineMinutes: 5,
+        avgKnownCommuteMeters: 0,
+      },
+    });
+    assert.match(
+      summary.note,
+      /Explicit prerequisite milestones \(linked via parentMilestoneId\) count as milestone progress rather than rework\.$/
+    );
+  });
 
   for (const failed of [false, true]) {
     it(`schedules a pending retrospective independently of idle heartbeats (failure limit reached=${failed})`, async (t) => {

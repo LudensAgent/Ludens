@@ -774,6 +774,22 @@ export function createSessionDriver(
           return;
         }
         const ledger = review.approachLedger;
+        const byGoalKindSummary: Record<string, {
+          stages: number;
+          avgOnlineMinutes: number;
+          avgKnownCommuteMeters: number;
+        }> = {};
+        for (const [goalKind, entry] of Object.entries(ledger.byGoalKind ?? {})) {
+          if (entry === undefined || entry.stages <= 0) continue;
+          byGoalKindSummary[goalKind] = {
+            stages: entry.stages,
+            avgOnlineMinutes:
+              Math.round((entry.onlineMs / entry.stages / 60_000) * 10) / 10,
+            avgKnownCommuteMeters: Math.round(
+              (entry.knownCommuteM ?? 0) / entry.stages
+            ),
+          };
+        }
         const retroSignal = signal({
           sessionKey, kind: "macro_retrospective", source: "macro_retrospective", createdAt: now,
           summary: JSON.stringify({
@@ -789,8 +805,11 @@ export function createSessionDriver(
               reworkAndUpkeepMinutes: Math.round(ledger.reworkAndUpkeepOnlineMs / 60_000),
               knownCommuteMeters: Math.round(ledger.totalKnownCommuteM),
               topLosses: ledger.topLosses,
+              ...(Object.keys(byGoalKindSummary).length > 0
+                ? { byGoalKind: byGoalKindSummary }
+                : {}),
             },
-            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure vs milestone progress. You may query knowledge/world/cognitive__analyze to compare upfront capability/infrastructure investments against recurring per-stage losses, update parent project milestones/approach via context__workspace, switch agendas, or call reaffirmApproach:true if you judge the current approach remains sound.",
+            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure vs milestone progress. You may query knowledge/world/cognitive__analyze to compare upfront capability/infrastructure investments against recurring per-stage losses, update parent project milestones/approach via context__workspace, switch agendas, or call reaffirmApproach:true if you judge the current approach remains sound. Explicit prerequisite milestones (linked via parentMilestoneId) count as milestone progress rather than rework.",
           }),
         });
         state.limited = false;

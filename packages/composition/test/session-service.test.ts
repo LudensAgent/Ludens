@@ -32,6 +32,7 @@ import {
   buildSessionReasoningProfiles,
   createLearningAwareModePolicy,
   createSessionService,
+  extractDisposalObservation,
   createSessionWorldLedger,
   readSessionWorldLedgerSnapshot,
   DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD,
@@ -7632,4 +7633,349 @@ describe("SessionService", () => {
     }
   });
 
+});
+
+describe("Disposal observation", () => {
+  const cases: ReadonlyArray<{
+    readonly name: string;
+    readonly namespace?: string;
+    readonly inputs: unknown;
+    readonly actions: readonly string[];
+    readonly status?: "completed" | "failed" | "cancelled";
+    readonly expected: ReturnType<typeof extractDisposalObservation>;
+  }> = [
+    {
+      name: "single item and count",
+      inputs: { item: "stone", count: 3 },
+      actions: ["gridworld.move.drop"],
+      expected: { disposedCounts: new Map([["stone", 3]]) },
+    },
+    {
+      name: "items array with counts",
+      inputs: { items: [{ item: "stone", count: 2 }, { resource: "fiber", amount: 1 }] },
+      actions: ["toss"],
+      expected: { disposedCounts: new Map([["stone", 2], ["fiber", 1]]) },
+    },
+    {
+      name: "drop-all without count",
+      inputs: { item: "stone" },
+      actions: ["drop_all"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "empty items array",
+      inputs: { items: [] },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "items entry without a valid count",
+      inputs: { items: [{ item: "stone" }, { item: "fiber", count: 1 }] },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "items entry without an item key",
+      inputs: { items: [{ count: 1 }] },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "items entry that is not a record",
+      inputs: { items: ["stone"] },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "count without an item key",
+      inputs: { count: 2 },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "zero count",
+      inputs: { item: "stone", count: 0 },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "pure-disposal sequence",
+      namespace: "ludens.sequence",
+      inputs: { items: [{ item: "stone", count: 1 }] },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "mixed sequence",
+      inputs: { item: "stone", count: 1 },
+      actions: ["drop", "gridworld.move.step"],
+      expected: {},
+    },
+    {
+      name: "non-disposal action",
+      inputs: { item: "stone", count: 1 },
+      actions: ["gridworld.move.step"],
+      expected: {},
+    },
+    {
+      name: "failed disposal",
+      inputs: { item: "stone", count: 1 },
+      actions: ["drop"],
+      status: "failed",
+      expected: {},
+    },
+    {
+      name: "cancelled disposal",
+      inputs: { item: "stone", count: 1 },
+      actions: ["drop"],
+      status: "cancelled",
+      expected: {},
+    },
+  ];
+
+  for (const testCase of cases) {
+    it(testCase.name, () => {
+      const observation = extractDisposalObservation(
+        {
+          root: { namespace: testCase.namespace ?? "gridworld.move" },
+          inputs: testCase.inputs,
+        },
+        testCase.actions,
+        testCase.status ?? "completed"
+      );
+      assert.deepEqual(observation, testCase.expected, testCase.name);
+    });
+  }
+});
+
+describe("Retrospective run profile", () => {
+  function requestText(request: ModelRequest): string {
+    return request.messages.map((message) => message.content ?? "").join("\n");
+  }
+
+  async function startRecordingSession(
+    t: { after: (fn: () => Promise<void>) => void },
+    models: Parameters<ProfileStore["create"]>[0]["models"],
+    requests: ModelRequest[]
+  ): Promise<Fixture> {
+    const fx = await fixture({
+      modelFor: () => ({
+        id: "probe",
+        async generate(request: ModelRequest) {
+          requests.push(request);
+          return stopResponse();
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    await fx.profiles.create({
+      profileId: "alpha",
+      displayName: "Alpha",
+      persona: "I am careful.",
+      models,
+      memoryScope: "per_world",
+    });
+    await fx.service.createSession(spec());
+    await fx.service.start("session-1");
+    return fx;
+  }
+
+  it("applies retrospectiveTemplate only to macro_retrospective runs", async (t) => {
+    const requests: ModelRequest[] = [];
+    const fx = await startRecordingSession(
+      t,
+      {
+        provider: { providerId: "fake" },
+        fast: "same-model",
+        deliberate: "same-model",
+        deliberateTemplate: {
+          reasoning: { enabled: true, effort: "low" },
+          thinkingGuidance: "DELIBERATE_GUIDANCE",
+        },
+        retrospectiveTemplate: {
+          reasoning: { enabled: true, effort: "high" },
+          thinkingGuidance: "RETRO_ONLY_GUIDANCE",
+        },
+      },
+      requests
+    );
+    assert.equal(requests.length, 0, "starting does not run a turn");
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+
+    await port.runtime.run({
+      trigger: { type: "scheduled", reason: "macro_retrospective" },
+    });
+    await port.runtime.run({
+      trigger: { type: "user_input", content: "Continue." },
+    });
+
+    assert.equal(requests.length, 2);
+    const [macro, normal] = requests;
+    assert.deepEqual(macro.reasoning, { enabled: true, effort: "high" });
+    assert.match(requestText(macro), /RETRO_ONLY_GUIDANCE/);
+    assert.doesNotMatch(requestText(macro), /DELIBERATE_GUIDANCE/);
+    assert.deepEqual(normal.reasoning, { enabled: true, effort: "low" });
+    assert.match(requestText(normal), /DELIBERATE_GUIDANCE/);
+    assert.doesNotMatch(requestText(normal), /RETRO_ONLY_GUIDANCE/);
+  });
+
+  it("falls back to the deliberate profile when retrospectiveTemplate is omitted", async (t) => {
+    const requests: ModelRequest[] = [];
+    const models = {
+      provider: { providerId: "fake" },
+      fast: "same-model",
+      deliberate: "same-model",
+      deliberateTemplate: {
+        reasoning: { enabled: true, effort: "low" as const },
+        thinkingGuidance: "DELIBERATE_GUIDANCE",
+      },
+    };
+    const fx = await startRecordingSession(t, models, requests);
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+
+    await port.runtime.run({
+      trigger: { type: "scheduled", reason: "macro_retrospective" },
+    });
+    await port.runtime.run({
+      trigger: { type: "user_input", content: "Continue." },
+    });
+
+    assert.equal(requests.length, 2);
+    const deliberate = buildSessionReasoningProfiles(models).deliberate;
+    const deliberateSystemPrompt = requests[0].messages
+      .filter((message) => message.role === "system")
+      .map((message) => message.content)
+      .join("\n");
+    for (const [index, request] of requests.entries()) {
+      const systemPrompt = request.messages
+        .filter((message) => message.role === "system")
+        .map((message) => message.content)
+        .join("\n");
+      assert.equal(systemPrompt, deliberateSystemPrompt, `request ${index} system prompt`);
+      assert.deepEqual(request.reasoning, deliberate.reasoning, `request ${index} reasoning`);
+      assert.match(requestText(request), /DELIBERATE_GUIDANCE/);
+    }
+    assert.deepEqual(deliberate.reasoning, { enabled: true, effort: "low" });
+  });
+});
+
+describe("Stage-boundary planning escalation", () => {
+  function requestText(request: ModelRequest): string {
+    return request.messages.map((message) => message.content ?? "").join("\n");
+  }
+
+  it("escalates execution_completed and continuation_result once while other triggers stay fast", async (t) => {
+    const requests: ModelRequest[] = [];
+    const fx = await fixture({
+      modelFor: () => ({
+        id: "probe",
+        async generate(request: ModelRequest) {
+          requests.push(request);
+          return stopResponse();
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    await fx.profiles.create({
+      profileId: "alpha",
+      displayName: "Alpha",
+      persona: "I am careful.",
+      models: {
+        provider: { providerId: "fake" },
+        fast: "same-model",
+        deliberate: "same-model",
+        fastTemplate: {
+          reasoning: { enabled: true, effort: "low" },
+          thinkingGuidance: "FAST_GUIDANCE",
+        },
+        deliberateTemplate: {
+          reasoning: { enabled: true, effort: "high" },
+          thinkingGuidance: "DELIBERATE_GUIDANCE",
+        },
+      },
+      memoryScope: "per_world",
+    });
+    await fx.service.createSession(spec());
+    const { coreSessionId: sessionId } = await fx.service.start("session-1");
+    assert.ok(sessionId);
+    const store = createWorkingContextStore({
+      clock: () => fx.now.value,
+      persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", "session-1", "workspace"),
+      }),
+    });
+    const armPlanningEscalation = async (name: string): Promise<void> => {
+      fx.now.value += 1_000;
+      const stage = await store.create({
+        sessionId,
+        horizon: "stage",
+        goal: `Plan ${name}`,
+      });
+      fx.now.value += 1_000;
+      await fx.service.recordRunFinished("session-1");
+      fx.now.value += 1_000;
+      await store.setLifecycle({
+        sessionId,
+        workspaceId: stage.workspaceId,
+        expectedRevision: stage.revision,
+        lifecycle: "closed",
+        operationId: `close-${name}`,
+      });
+      fx.now.value += 1_000;
+      await fx.service.recordRunFinished("session-1");
+    };
+    await armPlanningEscalation("first");
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+
+    const run = async (
+      trigger: Parameters<typeof port.runtime.run>[0]["trigger"],
+      expectedEffort: "low" | "high",
+      label: string
+    ): Promise<void> => {
+      requests.length = 0;
+      fx.now.value += 1_000;
+      await port.runtime.run({ trigger });
+      assert.equal(requests.length, 1, label);
+      assert.deepEqual(requests[0].reasoning, {
+        enabled: true,
+        effort: expectedEffort,
+      }, label);
+      if (expectedEffort === "high") {
+        assert.match(requestText(requests[0]), /DELIBERATE_GUIDANCE/, label);
+        assert.doesNotMatch(requestText(requests[0]), /FAST_GUIDANCE/, label);
+      } else {
+        assert.match(requestText(requests[0]), /FAST_GUIDANCE/, label);
+        assert.doesNotMatch(requestText(requests[0]), /DELIBERATE_GUIDANCE/, label);
+      }
+    };
+
+    await run({ type: "scheduled", reason: "pre_plan" }, "low", "pre_plan");
+    await run({ type: "scheduled", reason: "reflex_result" }, "low", "reflex_result");
+    await run({ type: "scheduled", reason: "peer_chat" }, "low", "peer_chat");
+    await run(
+      { type: "execution_completed", externalExecutionId: "exec-1", result: {} },
+      "high",
+      "execution_completed escalates once"
+    );
+    await run(
+      { type: "execution_completed", externalExecutionId: "exec-2", result: {} },
+      "low",
+      "second execution_completed stays fast"
+    );
+
+    await armPlanningEscalation("second");
+    await run(
+      { type: "scheduled", reason: "continuation_result" },
+      "high",
+      "continuation_result escalates once"
+    );
+    await run(
+      { type: "scheduled", reason: "continuation_result" },
+      "low",
+      "second continuation_result stays fast"
+    );
+  });
 });

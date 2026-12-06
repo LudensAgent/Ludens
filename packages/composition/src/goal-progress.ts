@@ -1301,6 +1301,11 @@ export interface GoalProgressTracker {
     offlineIntervals?: readonly OfflineTimeInterval[]
   ): ContextSignal | undefined;
   consumeEscalation(): boolean;
+  /**
+   * Claims the pending stage-boundary planning escalation. Independent of
+   * stagnation escalation: it never clears `consumeEscalation`'s pending flag.
+   */
+  consumePlanningEscalation(): boolean;
   /** Returns recent observed and interpolated integer cells, most recent last, in the requested or active space. */
   readVisitedPositions(space?: string): ReadonlyArray<Position>;
   exportVisitedSectors(): Record<string, string[]>;
@@ -2781,6 +2786,14 @@ export function createGoalProgressTracker(
         lastEscalationAtRuns = runsSinceLastProgress;
         return true;
       }
+      if (pendingPlanningEscalation) {
+        pendingPlanningEscalation = false;
+        return true;
+      }
+      return false;
+    },
+
+    consumePlanningEscalation() {
       if (pendingPlanningEscalation) {
         pendingPlanningEscalation = false;
         return true;
