@@ -1156,7 +1156,7 @@ export function createExecutionRepetitionTracker(
         placementGeometryFailures >= 3 &&
         options?.blueprintToolsAvailable === true &&
         options?.hasActiveBlueprint === false
-          ? ' Repeated placement geometry failures observed with no active spatial blueprint; if building a multi-cell structure, optional blueprint__design (which reconciles already-placed cells in siteBounds) + blueprint__plan(operation:"next_batch") computes reachable steps, visible {support, face}, and vantages.'
+          ? ' Repeated placement geometry failures observed with no active spatial blueprint; for any multi-cell layout (structure, plot, enclosure, stair, or grading), lightweight blueprint__design (runs in background, reconciles existing cells in siteBounds) + blueprint__plan(operation:"next_batch") computes reachable steps, visible {support, face}, and vantages.'
           : "";
       return {
         id: "session.repetition-facts",

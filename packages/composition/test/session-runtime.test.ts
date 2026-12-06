@@ -4731,7 +4731,7 @@ describe("createSessionRuntime", () => {
       assert.equal(sig?.id, "session.repetition-facts", tc.label);
       if (tc.expectBlueprintNote) {
         assert.match(sig!.summary, /Repeated placement geometry failures observed with no active spatial blueprint/, tc.label);
-        assert.match(sig!.summary, /optional blueprint__design \(which reconciles already-placed cells in siteBounds\) \+ blueprint__plan\(operation:"next_batch"\) computes reachable steps, visible \{support, face\}, and vantages/, tc.label);
+        assert.match(sig!.summary, /for any multi-cell layout \(structure, plot, enclosure, stair, or grading\), lightweight blueprint__design \(runs in background, reconciles existing cells in siteBounds\) \+ blueprint__plan\(operation:"next_batch"\) computes reachable steps, visible \{support, face\}, and vantages/, tc.label);
       } else {
         assert.doesNotMatch(sig!.summary, /blueprint__design/, tc.label);
       }
