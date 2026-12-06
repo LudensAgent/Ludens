@@ -1022,17 +1022,51 @@ export function createSpatialDwellTracker(windowSize = 12): {
 }
 
 /**
- * Game-agnostic sliding-window tracker that surfaces purely factual repetition
- * and failure-burst counts into `<runtime_context>` when recent executions
- * oscillate or repeatedly fail. Never chooses goals, targets, or strategies.
+ * Returns true when any persisted blueprint is still active (planned, in_progress,
+ * paused, or legacy records without an explicit status, which default to planned)
+ * or when a background blueprint design job is currently running.
+ */
+export function hasActiveSpatialBlueprintWork(
+  blueprints: ReadonlyArray<{ readonly status?: string }>,
+  designJobs: ReadonlyArray<{ readonly status: string }>
+): boolean {
+  return (
+    blueprints.some((bp) => {
+      const status = bp.status ?? "planned";
+      return (
+        status === "planned" ||
+        status === "in_progress" ||
+        status === "paused"
+      );
+    }) || designJobs.some((job) => job.status === "running")
+  );
+}
+
+/**
+ * Game-agnostic sliding-window tracker that surfaces factual repetition and
+ * failure-burst counts into `<runtime_context>` when recent executions
+ * oscillate or repeatedly fail. When adapter-declared placement geometry
+ * failure reasons are injected and triggered with no active blueprint, it may
+ * append an optional, non-binding blueprint capability note. Never chooses
+ * goals, targets, or strategies.
  */
 export function createExecutionRepetitionTracker(
-  windowSize = REPETITION_WINDOW_SIZE
+  windowSize = REPETITION_WINDOW_SIZE,
+  config?: {
+    readonly placementGeometryFailureReasons?: ReadonlySet<string>;
+  }
 ): {
   record(sample: ExecutionRepetitionSample): void;
-  signal(now: number): ContextSignal | undefined;
+  signal(
+    now: number,
+    options?: {
+      readonly blueprintToolsAvailable?: boolean;
+      readonly hasActiveBlueprint?: boolean;
+    }
+  ): ContextSignal | undefined;
 } {
   const samples: ExecutionRepetitionSample[] = [];
+  const placementReasons = config?.placementGeometryFailureReasons;
   return {
     record(sample) {
       samples.push(sample);
@@ -1040,11 +1074,18 @@ export function createExecutionRepetitionTracker(
         samples.shift();
       }
     },
-    signal(now) {
-      if (samples.length < REPETITION_MIN_SAMPLES) {
+    signal(now, options) {
+      const recentFailures = samples.slice(-10).filter(isHardFailureSample);
+      const placementGeometryFailures =
+        placementReasons === undefined || placementReasons.size === 0
+          ? 0
+          : recentFailures.filter(
+              (entry) =>
+                entry.reason !== undefined && placementReasons.has(entry.reason)
+            ).length;
+      if (samples.length < REPETITION_MIN_SAMPLES && placementGeometryFailures < 3) {
         return undefined;
       }
-      const recentFailures = samples.slice(-10).filter(isHardFailureSample);
       const failurePairs = new Map<string, number>();
       for (const entry of recentFailures) {
         const key = `${entry.skillId}:${entry.reason ?? entry.status}`;
@@ -1077,7 +1118,8 @@ export function createExecutionRepetitionTracker(
         maxSameFailure < 3 &&
         recentFailures.length < 5 &&
         maxSameTarget < 3 &&
-        !lowDiversityLoop
+        !lowDiversityLoop &&
+        placementGeometryFailures < 3
       ) {
         return undefined;
       }
@@ -1104,11 +1146,17 @@ export function createExecutionRepetitionTracker(
         parts.push(`repeated targets: ${topTargets.join(", ")}`);
       }
       parts.push(`actions: ${topSkills.join(", ")}`);
+      const blueprintNote =
+        placementGeometryFailures >= 3 &&
+        options?.blueprintToolsAvailable === true &&
+        options?.hasActiveBlueprint === false
+          ? ' Repeated placement geometry failures observed with no active spatial blueprint; if building a multi-cell structure, optional blueprint__design (which reconciles already-placed cells in siteBounds) + blueprint__plan(operation:"next_batch") computes reachable steps, visible {support, face}, and vantages.'
+          : "";
       return {
         id: "session.repetition-facts",
         kind: "observation",
         source: "runtime",
-        summary: `${parts.join("; ")}. Factual execution telemetry only; verify preconditions or failure reasons if retrying identical inputs.`,
+        summary: `${parts.join("; ")}. Factual execution telemetry only; verify preconditions or failure reasons if retrying identical inputs.${blueprintNote}`,
         createdAt: samples[samples.length - 1]?.at ?? now,
       };
     },
@@ -2135,6 +2183,9 @@ export async function createSessionRuntime(
     clock,
   });
   disposeBlueprintDesigner = cognition.disposeBlueprintDesigner;
+  const hasBlueprintDesignTool = cognition.tools.some(
+    (tool) => tool.name === BLUEPRINT_TOOL_NAMES.design
+  );
 
   const rawExecutionPort = createSkillExecutionPort({
     runtime: input.stores.l4,
@@ -2143,7 +2194,14 @@ export async function createSessionRuntime(
     grantAuthority,
     clock,
   });
-  const repetitionTracker = createExecutionRepetitionTracker();
+  const declaredPlacementReasons =
+    input.module.blueprintDesign?.placementGeometryFailureReasons;
+  const repetitionTracker = createExecutionRepetitionTracker(
+    REPETITION_WINDOW_SIZE,
+    declaredPlacementReasons === undefined
+      ? undefined
+      : { placementGeometryFailureReasons: new Set(declaredPlacementReasons) }
+  );
   const focusAlignmentTracker = createFocusAlignmentTracker();
   let cachedActiveWorkspaceId: string | undefined;
   let cachedActiveChecklistItemId: string | undefined;
@@ -3140,6 +3198,7 @@ export async function createSessionRuntime(
       toolNames: ["blueprint__design", "blueprint__plan"],
       quickGuide:
         "blueprint__design covers shelters, enclosures, irrigated plots, access stairs, ramps, bridges, portal/anchor landing pads, grading. " +
+        "Also fits compact temporary shelters, multi-layer walls/roofs, and half-built sites (observed already-placed cells reconcile as matched) when manual placement faces body-overlap, support-face visibility, or roof-vantage limits. " +
         "Runs in the background without blocking ongoing actions and notifies automatically on completion. Uses observed site terrain and game rules to check multi-material 3D blueprints (≤16,384 cells, optional properties, resumable route.phases). " +
         "Use a 1–2 cell margin and observed pit depth in siteBounds at foundations/doorways. " +
         "Stepped stairs/ramps reserve 2-cell overhead clearance per 1-cell tread. Temporary 1x1 columns obstruct paths until cleared. " +
@@ -3647,7 +3706,13 @@ export async function createSessionRuntime(
             });
           }
         }
-        const repetitionSignal = repetitionTracker.signal(clock());
+        const repetitionSignal = repetitionTracker.signal(clock(), {
+          blueprintToolsAvailable: hasBlueprintDesignTool,
+          hasActiveBlueprint: hasActiveSpatialBlueprintWork(
+            allActiveBlueprints,
+            designJobs
+          ),
+        });
         if (repetitionSignal !== undefined) {
           out.push(repetitionSignal);
         }

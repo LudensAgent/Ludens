@@ -19,6 +19,8 @@ test("spatial blueprint guidance delegates layout design while preserving agent 
   assert.equal(fast.match(/blueprint__\w+/)?.[0], "blueprint__design", "lead with delegated design");
   for (const [label, pattern] of [
     ["delegated layouts", /delegate layout geometry and phased build planning to blueprint__design for multi-block structures, enclosures, farms, portals, access stairs\/ramps\/bridges\/landing pads, and site grading/i],
+    ["temporary and half-built structures", /compact temporary shelters, walls, roofs, or half-built structures.*reconciles already-placed cells in siteBounds/i],
+    ["manual placement limits", /manual batch placement executes raw coordinates without solving clearance, body-overlap, visible support faces, or roof vantages/i],
     ["validated design", /validated 3D blueprint.*resumable route\.phases/i],
     ["background handoff", /saves a validated 3D blueprint.*in the background and notifies you/i],
     ["site grading", /siteBounds.*1[–-]2 cell horizontal margin.*pit depth below ground \(Math\.floor\(feet\.y\) - 1\).*headroom/i],

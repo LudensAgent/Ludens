@@ -27,6 +27,7 @@ import {
   createSpatialDwellTracker,
   formatBaseSkillCatalog,
   formatCompactInputParams,
+  hasActiveSpatialBlueprintWork,
   normalizeRunObservationIds,
   type CreateSessionRuntimeInput,
   type SessionObserverEvent,
@@ -3751,6 +3752,7 @@ describe("createSessionRuntime", () => {
         }
         assert.match(blueprint, /^\[spatial-blueprint@[^\]]+\] blueprint__design\b/);
         assert.match(blueprint, /access stairs, ramps, bridges, portal\/anchor landing pads/);
+        assert.match(blueprint, /Also fits compact temporary shelters, multi-layer walls\/roofs, and half-built sites.*already-placed cells reconcile as matched.*body-overlap.*support-face visibility.*roof-vantage limits/);
         assert.match(blueprint, /existing portal\/frame\/support blocks in siteBounds.*reconcile as matched.*structure and subgrade.*future damage patrol/);
         assert.match(blueprint, /background without blocking ongoing actions.*notif\w*.*automatically.*completion/i);
         assert.match(blueprint, /observed site terrain.*game rules/i);
@@ -4618,6 +4620,148 @@ describe("createSessionRuntime", () => {
           assert.match(sig!.summary, tc.expectPattern, tc.label);
         }
       }
+    }
+  });
+
+  it("createExecutionRepetitionTracker surfaces an optional blueprint note only for injected placement-geometry failure bursts", () => {
+    const placementReasons = new Set([
+      "support_face_not_visible",
+      "body_in_target",
+      "support_not_solid",
+      "target_occupied",
+    ]);
+    const placementSamples = [
+      { skillId: "placement.apply", targetKey: "(1,64,1)", status: "failed", reason: "body_in_target", at: 1 },
+      { skillId: "placement.apply", targetKey: "(2,64,1)", status: "failed", reason: "support_face_not_visible", at: 2 },
+      { skillId: "placement.apply", targetKey: "(3,64,1)", status: "failed", reason: "support_not_solid", at: 3 },
+    ];
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly placementGeometryFailureReasons?: ReadonlySet<string>;
+      readonly samples: ReadonlyArray<{
+        readonly skillId: string;
+        readonly targetKey?: string;
+        readonly status: string;
+        readonly reason?: string;
+        readonly at: number;
+      }>;
+      readonly options?: {
+        readonly blueprintToolsAvailable?: boolean;
+        readonly hasActiveBlueprint?: boolean;
+      };
+      readonly expectSignal: boolean;
+      readonly expectBlueprintNote: boolean;
+    }> = [
+      {
+        label: "three injected placement geometry failures below the sample floor emit a signal with the optional blueprint note when design is available and no blueprint is active",
+        placementGeometryFailureReasons: placementReasons,
+        samples: placementSamples,
+        options: { blueprintToolsAvailable: true, hasActiveBlueprint: false },
+        expectSignal: true,
+        expectBlueprintNote: true,
+      },
+      {
+        label: "an active blueprint suppresses the optional blueprint note",
+        placementGeometryFailureReasons: placementReasons,
+        samples: placementSamples,
+        options: { blueprintToolsAvailable: true, hasActiveBlueprint: true },
+        expectSignal: true,
+        expectBlueprintNote: false,
+      },
+      {
+        label: "unknown active-blueprint state (undefined) suppresses the optional blueprint note",
+        placementGeometryFailureReasons: placementReasons,
+        samples: placementSamples,
+        options: { blueprintToolsAvailable: true },
+        expectSignal: true,
+        expectBlueprintNote: false,
+      },
+      {
+        label: "a missing design tool suppresses the optional blueprint note",
+        placementGeometryFailureReasons: placementReasons,
+        samples: placementSamples,
+        options: { blueprintToolsAvailable: false, hasActiveBlueprint: false },
+        expectSignal: true,
+        expectBlueprintNote: false,
+      },
+      {
+        label: "omitted signal options emit the factual signal without the blueprint note",
+        placementGeometryFailureReasons: placementReasons,
+        samples: placementSamples,
+        expectSignal: true,
+        expectBlueprintNote: false,
+      },
+      {
+        label: "omitted adapter placement-geometry reasons keep the tracker silent below the sample floor",
+        samples: placementSamples,
+        options: { blueprintToolsAvailable: true, hasActiveBlueprint: false },
+        expectSignal: false,
+        expectBlueprintNote: false,
+      },
+      {
+        label: "non-injected reasons such as target_occluded below the sample floor stay silent",
+        placementGeometryFailureReasons: placementReasons,
+        samples: [
+          { skillId: "gather.one", targetKey: "(1,64,1)", status: "failed", reason: "target_occluded", at: 1 },
+          { skillId: "gather.two", targetKey: "(2,64,1)", status: "failed", reason: "target_occluded", at: 2 },
+          { skillId: "survey.region", targetKey: "(3,64,1)", status: "failed", reason: "target_occluded", at: 3 },
+        ],
+        options: { blueprintToolsAvailable: true, hasActiveBlueprint: false },
+        expectSignal: false,
+        expectBlueprintNote: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      const tracker = createExecutionRepetitionTracker(
+        12,
+        tc.placementGeometryFailureReasons === undefined
+          ? undefined
+          : { placementGeometryFailureReasons: tc.placementGeometryFailureReasons }
+      );
+      for (const sample of tc.samples) {
+        tracker.record(sample);
+      }
+      const sig = tracker.signal(10_000, tc.options);
+      if (!tc.expectSignal) {
+        assert.equal(sig, undefined, tc.label);
+        continue;
+      }
+      assert.notEqual(sig, undefined, tc.label);
+      assert.equal(sig?.id, "session.repetition-facts", tc.label);
+      if (tc.expectBlueprintNote) {
+        assert.match(sig!.summary, /Repeated placement geometry failures observed with no active spatial blueprint/, tc.label);
+        assert.match(sig!.summary, /optional blueprint__design \(which reconciles already-placed cells in siteBounds\) \+ blueprint__plan\(operation:"next_batch"\) computes reachable steps, visible \{support, face\}, and vantages/, tc.label);
+      } else {
+        assert.doesNotMatch(sig!.summary, /blueprint__design/, tc.label);
+      }
+    }
+  });
+
+  it("hasActiveSpatialBlueprintWork treats legacy undefined, planned, in_progress, paused blueprints and running design jobs as active", () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly blueprints: ReadonlyArray<{ readonly status?: string }>;
+      readonly designJobs: ReadonlyArray<{ readonly status: string }>;
+      readonly expected: boolean;
+    }> = [
+      { label: "empty blueprints and jobs", blueprints: [], designJobs: [], expected: false },
+      { label: "completed blueprint only", blueprints: [{ status: "completed" }], designJobs: [], expected: false },
+      { label: "abandoned blueprint only", blueprints: [{ status: "abandoned" }], designJobs: [], expected: false },
+      { label: "terminal design jobs only", blueprints: [], designJobs: [{ status: "completed" }, { status: "failed" }, { status: "disconnected" }], expected: false },
+      { label: "planned blueprint", blueprints: [{ status: "planned" }], designJobs: [], expected: true },
+      { label: "in_progress blueprint", blueprints: [{ status: "in_progress" }], designJobs: [], expected: true },
+      { label: "paused blueprint", blueprints: [{ status: "paused" }], designJobs: [], expected: true },
+      { label: "legacy blueprint with undefined status defaults to planned", blueprints: [{}], designJobs: [], expected: true },
+      { label: "running design job with no active blueprints", blueprints: [{ status: "completed" }], designJobs: [{ status: "running" }], expected: true },
+    ];
+
+    for (const tc of cases) {
+      assert.equal(
+        hasActiveSpatialBlueprintWork(tc.blueprints, tc.designJobs),
+        tc.expected,
+        tc.label
+      );
     }
   });
 
