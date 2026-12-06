@@ -584,6 +584,23 @@ export interface ContextRunTailEntrySnapshot {
   readonly rendered: string;
 }
 
+/**
+ * A frozen append-only message anchored at a fixed history position.
+ *
+ * Overlay pins let a mid-Epoch entry that stays byte-identical across
+ * consecutive calls stop occupying the volatile tail without rotating the
+ * primary Epoch anchor (which would invalidate every post-anchor history
+ * message in the provider cache). The message sits immediately before
+ * `history[splitHistoryAt]` and is never rewritten.
+ */
+export interface ContextOverlayPin {
+  /** History index (`primary.splitHistoryAt < splitHistoryAt <= history.length`) the pin precedes. */
+  readonly splitHistoryAt: number;
+
+  /** Exact frozen `<runtime_context>` message content. */
+  readonly content: string;
+}
+
 export interface ContextRunTailAnchor {
   /**
    * Index in `history` (`0 <= splitHistoryAt < history.length`) where messages
@@ -599,6 +616,13 @@ export interface ContextRunTailAnchor {
 
   /** Rendered entries and their sections keyed by `entry.id` when the Epoch opened. */
   readonly entriesById: ReadonlyMap<string, ContextRunTailEntrySnapshot>;
+
+  /**
+   * Frozen append-only pins, strictly ascending by `splitHistoryAt`, each
+   * positioned after the primary anchor. They supersede matching `[id]`
+   * entries in the primary anchor without changing its bytes.
+   */
+  readonly overlayPins?: ReadonlyArray<ContextOverlayPin>;
 
   /** Anchorable delta entries emitted on the preceding call that reused this anchor. */
   readonly previousDeltaRenderedById?: ReadonlyMap<string, string>;
@@ -677,6 +701,21 @@ export interface ContextAssemblyResult {
 
   /** Anchorable delta entries emitted when the supplied anchor was reused. */
   readonly reusedAnchorDeltaById?: ReadonlyMap<string, string>;
+
+  /**
+   * A frozen overlay message this call appended at `splitHistoryAt`
+   * (`history.length`). It supersedes the listed entries in the primary
+   * anchor; callers must record it in the Epoch state so later calls keep
+   * omitting those entries from the volatile tail.
+   */
+  readonly appendedOverlayPin?: {
+    readonly splitHistoryAt: number;
+    readonly content: string;
+    /** Current snapshots for pinned entries that remain active. */
+    readonly pinnedEntriesById: ReadonlyMap<string, ContextRunTailEntrySnapshot>;
+    /** Tombstoned entry ids that no longer belong to the Epoch. */
+    readonly clearedIds?: ReadonlyArray<string>;
+  };
 
   /**
    * Exact message eligible for pinning in a new Epoch. With a split tail,
