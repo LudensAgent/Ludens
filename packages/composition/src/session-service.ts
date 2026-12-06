@@ -569,9 +569,41 @@ function emitLearningWakeups(
  */
 export const DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD = 6;
 
+export interface LearningAwareModePolicyOptions extends DefaultModePolicyOptions {
+  /**
+   * Consumes a pending runtime escalation (stagnation, affect, or stage-boundary
+   * planning) on non-urgent execution completion runs when the base policy
+   * would otherwise keep or select `fast` mode.
+   */
+  readonly consumeEscalation?: () => boolean;
+}
+
+/**
+ * Non-urgent completion triggers are routine wakeups that follow a finished
+ * execution. Urgent game events, failures, operator input, and explicit
+ * scheduled reasons keep their own fact-driven mode suggestion.
+ */
+function isNonUrgentCompletionTrigger(
+  trigger: MindTrigger | undefined
+): boolean {
+  if (trigger === undefined) return false;
+  switch (trigger.type) {
+    case "execution_completed":
+      return true;
+    case "game_event":
+      return trigger.event === "execution_completed";
+    case "scheduled":
+      return (
+        trigger.reason === "continuation_result" && trigger.mode === undefined
+      );
+    default:
+      return false;
+  }
+}
+
 export function createLearningAwareModePolicy(
   pendingDeliberatePrefixes: Set<string>,
-  policyOptions?: DefaultModePolicyOptions
+  policyOptions?: LearningAwareModePolicyOptions
 ): ModePolicy {
   const base = createDefaultModePolicy({
     ...policyOptions,
@@ -583,6 +615,21 @@ export function createLearningAwareModePolicy(
   return {
     evaluate(input) {
       const decision = base.evaluate(input);
+      if (
+        decision.mode === "fast" &&
+        input.suggestedMode !== undefined &&
+        policyOptions?.consumeEscalation !== undefined &&
+        isNonUrgentCompletionTrigger(input.trigger) &&
+        policyOptions.consumeEscalation()
+      ) {
+        return {
+          mode: "deliberate",
+          previousMode: input.currentMode,
+          changed: input.currentMode !== "deliberate",
+          reason: "runtime escalation: progress or stagnation review",
+          source: "runtime",
+        };
+      }
       if (
         input.suggestedMode !== "deliberate" ||
         input.suggestionSource !== "event" ||
@@ -2734,26 +2781,16 @@ export function createSessionService(
         },
         reasoning: {
           policy: createLearningAwareModePolicy(
-            learning.pendingDeliberatePrefixes
-          ),
-          modeDefaults: (trigger) => {
-            const base = defaultModeForTrigger(trigger, modeDefaults);
-            if (
-              base?.mode === "fast" &&
-              (trigger.type === "execution_completed" ||
-                (trigger.type === "scheduled" &&
-                  trigger.reason === "continuation_result" &&
-                  trigger.mode === undefined)) &&
-              goalProgress.consumePlanningEscalation()
-            ) {
-              return {
-                mode: "deliberate",
-                reason: "runtime escalation: stage boundary planning",
-                source: "runtime",
-              };
+            learning.pendingDeliberatePrefixes,
+            {
+              consumeEscalation: () => {
+                const affectEscalation =
+                  affectController?.consumeEscalation() ?? false;
+                return goalProgress.consumeEscalation() || affectEscalation;
+              },
             }
-            return base;
-          },
+          ),
+          modeDefaults: (trigger) => defaultModeForTrigger(trigger, modeDefaults),
           ...(retrospectiveProfile === undefined
             ? {}
             : {
