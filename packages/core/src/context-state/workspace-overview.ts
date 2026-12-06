@@ -27,8 +27,11 @@ const MAX_OVERVIEW_CHECKLIST_ITEMS = 10;
 const MAX_OVERVIEW_BLOCKED_ITEMS = 2;
 const MAX_COMPACT_PROJECT_HEADER_CHARS = 900;
 const MAX_PROJECT_HEADER_CHARS = 1_600;
+// Strategic boundaries (retrospective or no active stage) may show more history.
+const MAX_STRATEGIC_PROJECT_HEADER_CHARS = 1_800;
 const MAX_PROJECT_APPROACH_CHARS = 160;
-const MAX_APPROACH_LEDGER_CHARS = 240;
+const MAX_APPROACH_LEDGER_CHARS = 420;
+const MAX_EXPANDED_APPROACH_LEDGER_CHARS = 720;
 const MAX_PROJECT_HEADER_ANCHORS = 4;
 // Space for a distance and signed height delta, even when the observer's position is absent.
 const ANCHOR_DISTANCE_BUDGET = 64;
@@ -184,6 +187,8 @@ export interface WorkspaceDurableDepletionEntry {
   readonly replacedCount: number;
   readonly unitMaxDurability?: number;
   readonly onlineWindowMs: number;
+  /** Present on a game-agnostic prefix rollup summarizing this many distinct items. */
+  readonly itemCount?: number;
 }
 
 /** Observed expenditure across closed project stages since milestone progress. */
@@ -203,10 +208,13 @@ export interface ApproachExpenditureLedgerFact {
   readonly byGoalKind: Readonly<Partial<Record<WorkingContextGoalKind, {
     readonly stages: number;
     readonly onlineMs: number;
+    readonly knownCommuteM?: number;
   }>>>;
   readonly topLosses: ReadonlyArray<{
     readonly resource: string;
-    readonly kind: "count" | "durability";
+    readonly kind: "count" | "durability" | "metric";
+    /** Optional display unit for metric-pool losses (for example "foodPts" or "MJ"). */
+    readonly unit?: string;
     readonly totalConsumed: number;
     readonly meanPerStage: number;
     readonly verifiedStageRunway?: number;
@@ -307,6 +315,8 @@ export interface WorkspaceRuntimeFacts {
   readonly durableDepletionFacts?: readonly WorkspaceDurableDepletionEntry[];
   /** True during a single-turn scheduled macro retrospective run. */
   readonly isMacroRetrospective?: boolean;
+  /** Concise factual container distribution for strategic-boundary overviews. */
+  readonly storageSummaryFact?: string;
   /** Online milliseconds since this visit to the workspace was first observed. */
   readonly stageOnlineMs?: number;
   /** Runs with tool activity observed during this visit. */
@@ -558,7 +568,11 @@ function projectApproachLine(approach: WorkingContextApproach) {
   return clipProjectText(prefix + summary, MAX_PROJECT_APPROACH_CHARS - suffix.length) + suffix;
 }
 
-function projectApproachLedgerLine(projectWorkspaceId: string, fact?: ApproachExpenditureLedgerFact) {
+function projectApproachLedgerLine(
+  projectWorkspaceId: string,
+  fact?: ApproachExpenditureLedgerFact,
+  expanded = false
+) {
   if (fact?.projectWorkspaceId !== projectWorkspaceId || fact.closedStagesWithoutMilestone < 1) return undefined;
   const { closedStagesWithoutMilestone: stages, topLosses } = fact;
   const duration = (ms: number) => ms === 0 ? "0min" : approximateDuration(ms / 1000);
@@ -570,21 +584,25 @@ function projectApproachLedgerLine(projectWorkspaceId: string, fact?: ApproachEx
   if (fact.totalKnownCommuteM > 0) details.push(`${fact.totalKnownCommuteM < 1 ? "<1" : Math.round(fact.totalKnownCommuteM)}m known commute`);
   if (fact.setbackCount > 0) details.push(`${fact.setbackCount} ${fact.setbackCount === 1 ? "setback" : "setbacks"}`);
   if (topLosses.length) {
-    const losses = topLosses.slice(0, 2).map(({ resource, kind, totalConsumed, verifiedStageRunway }) => {
-      const runway = verifiedStageRunway === undefined ? "" : ` (verified runway ${verifiedStageRunway} ${verifiedStageRunway === 1 ? "stage" : "stages"})`;
-      return `${clipProjectText(resource.replace(/\s+/g, " "), 24)} -${totalConsumed} ${kind === "count" ? "units" : "durability"}${runway}`;
+    const unitOf = (kind: "count" | "durability" | "metric", unit?: string) =>
+      kind === "durability" ? "dur" : kind === "metric" ? unit ?? "metric" : "units";
+    const losses = topLosses.slice(0, expanded ? 4 : 3).map(({ resource, kind, unit, totalConsumed, verifiedStageRunway }) => {
+      const runway = verifiedStageRunway === undefined ? "" : ` (rw ${verifiedStageRunway}stg)`;
+      return `${clipProjectText(resource.replace(/\s+/g, " "), 24)} -${totalConsumed} ${unitOf(kind, unit)}${runway}`;
     });
     details.push(`losses: ${losses.join(", ")}`);
   }
   const id = fact.approachId === undefined ? "" : ` (${clipProjectText(fact.approachId.replace(/\s+/g, " "), 24)})`;
-  return clipProjectText(`- Approach ledger${id}: ${details.join(", ")}`, MAX_APPROACH_LEDGER_CHARS);
+  return clipProjectText(`- Approach ledger${id}: ${details.join(", ")}`,
+    expanded ? MAX_EXPANDED_APPROACH_LEDGER_CHARS : MAX_APPROACH_LEDGER_CHARS);
 }
 
 function renderProjectHeader(
   project: WorkingContext,
   runtimeFacts?: WorkspaceRuntimeFacts,
   backgroundOnly = false,
-  maxChars = MAX_PROJECT_HEADER_CHARS
+  maxChars = MAX_PROJECT_HEADER_CHARS,
+  strategicBoundary = false
 ) {
   const heading = truncateOverviewText(
     project.goal ?? project.summary ?? project.taskRef ?? "(untitled)",
@@ -642,9 +660,10 @@ function renderProjectHeader(
   const parts: (string | ReturnType<typeof prepareProjectAnchorLine>
     | { bodyText: string; text: string; budgetChars: number; liveFocus?: string })[] = [intro];
   let introBudget = intro.length;
-  const ledger = projectApproachLedgerLine(project.workspaceId, runtimeFacts?.approachLedgerFact);
+  const expandedLedger = runtimeFacts?.isMacroRetrospective === true;
+  const ledger = projectApproachLedgerLine(project.workspaceId, runtimeFacts?.approachLedgerFact, expandedLedger);
   if (ledger) {
-    const budgetChars = MAX_APPROACH_LEDGER_CHARS + 1;
+    const budgetChars = (expandedLedger ? MAX_EXPANDED_APPROACH_LEDGER_CHARS : MAX_APPROACH_LEDGER_CHARS) + 1;
     parts.push({
       budgetChars,
       render(available) {
@@ -675,7 +694,9 @@ function renderProjectHeader(
   }
   if (constraintLine) parts.push(`\n${constraintLine}`);
   if (project.findings.length) {
-    const findings = project.findings.slice(-2).map(({ kind, statement }) => `(${kind}) ${truncateOverviewText(statement, 120)}`);
+    // Strategic boundaries surface more history; active-stage headers stay compact.
+    const findingCount = runtimeFacts?.isMacroRetrospective === true || strategicBoundary ? 5 : 2;
+    const findings = project.findings.slice(-findingCount).map(({ kind, statement }) => `(${kind}) ${truncateOverviewText(statement, 120)}`);
     parts.push(`\n- Project findings: ${findings.join("; ")}`);
   }
   // Clip static fields against fixed tag widths. The split view keeps live distances in the focus.
@@ -739,15 +760,25 @@ function projectReworkLine(facts?: WorkspaceRuntimeFacts, stageParentId?: string
 }
 
 function durableDepletionLine(facts?: readonly WorkspaceDurableDepletionEntry[]) {
-  const entries = facts?.filter(({ depletedCount, replacedCount }) => depletedCount >= 2 || (depletedCount >= 1 && replacedCount >= 1))
+  if (!facts?.length) return undefined;
+  const durationOf = (onlineWindowMs: number) =>
+    onlineWindowMs === 0 ? "~0sec" : approximateDuration(onlineWindowMs / 1_000);
+  const labelOf = (resource: string) => truncateOverviewText(resource, MAX_OVERVIEW_EVIDENCE_CHARS);
+  const individual = facts
+    .filter(({ depletedCount, replacedCount, itemCount }) =>
+      itemCount === undefined && (depletedCount >= 2 || (depletedCount >= 1 && replacedCount >= 1)))
     .slice(0, 4).map(({ resource, depletedCount, replacedCount, unitMaxDurability, onlineWindowMs }) => {
       const details = [replacedCount > 0 && `replaced ${replacedCount}x`,
         unitMaxDurability !== undefined && `unit capacity ${unitMaxDurability} dur`].filter(Boolean).join(", ");
-      const label = truncateOverviewText(resource, MAX_OVERVIEW_EVIDENCE_CHARS);
-      const duration = onlineWindowMs === 0 ? "~0sec" : approximateDuration(onlineWindowMs / 1_000);
-      return `${label} depleted ${depletedCount}x${details ? ` (${details})` : ""} over ${duration} online`;
+      const duration = durationOf(onlineWindowMs);
+      return `${labelOf(resource)} depleted ${depletedCount}x${details ? ` (${details})` : ""} over ${duration} online`;
     });
-  return entries?.length ? `Durable depletion fact: ${entries.join("; ")}.` : undefined;
+  const family = facts.filter(({ itemCount }) => itemCount !== undefined).slice(0, 1)
+    .map(({ resource, depletedCount, replacedCount, itemCount, onlineWindowMs }) =>
+      `${labelOf(resource)} combined depleted ${depletedCount}x across ${itemCount} items ` +
+      `(${replacedCount}x replaced) over ${durationOf(onlineWindowMs)} online`);
+  const entries = [...individual, ...family];
+  return entries.length ? `Durable depletion fact: ${entries.join("; ")}.` : undefined;
 }
 
 function resourceRateFact(
@@ -1463,16 +1494,19 @@ function workingContextLines(
       (workspace.switchKind !== undefined ||
         workspace.resumeWorkspaceId !== undefined);
     // Reserve room for the stage and keep the outer truncation marker out of project tag slots.
-    const headerBudget = Math.min(MAX_PROJECT_HEADER_CHARS, Math.floor(limits.maxOverviewChars * 2 / 3), truncatedBudget);
+    const expandedLedger = runtimeFacts.isMacroRetrospective === true;
+    const headerMax = expandedLedger ? MAX_STRATEGIC_PROJECT_HEADER_CHARS : MAX_PROJECT_HEADER_CHARS;
+    const headerBudget = Math.min(headerMax, Math.floor(limits.maxOverviewChars * 2 / 3), truncatedBudget);
     if (headerBudget > 0) {
       // Keep the live expenditure ledger outside the cached parent header's budget.
       let headerFacts = runtimeFacts;
       if (layout === "split" && runtimeFacts.approachLedgerFact) {
-        const ledger = projectApproachLedgerLine(runtimeFacts.parentProject.workspaceId, runtimeFacts.approachLedgerFact);
+        const ledger = projectApproachLedgerLine(runtimeFacts.parentProject.workspaceId, runtimeFacts.approachLedgerFact, expandedLedger);
         if (ledger) focus(ledger);
         headerFacts = { ...runtimeFacts, approachLedgerFact: undefined };
       }
-      const header = renderProjectHeader(runtimeFacts.parentProject, headerFacts, isPreemptiveSideStage, headerBudget);
+      const header = renderProjectHeader(runtimeFacts.parentProject, headerFacts, isPreemptiveSideStage, headerBudget,
+        expandedLedger);
       lines.push({ section: "body", ...header });
     }
   }
@@ -1488,8 +1522,9 @@ function workingContextLines(
   );
   if (workspace.horizon === "project") {
     if (workspace.approach) body(projectApproachLine(workspace.approach));
-    const ledger = projectApproachLedgerLine(workspace.workspaceId, runtimeFacts?.approachLedgerFact);
-    if (ledger) focus(ledger, MAX_APPROACH_LEDGER_CHARS);
+    const expandedLedger = runtimeFacts?.isMacroRetrospective === true;
+    const ledger = projectApproachLedgerLine(workspace.workspaceId, runtimeFacts?.approachLedgerFact, expandedLedger);
+    if (ledger) focus(ledger, expandedLedger ? MAX_EXPANDED_APPROACH_LEDGER_CHARS : MAX_APPROACH_LEDGER_CHARS);
   }
   if (workspace.lifecycle === "suspended") {
     focus('Status fact: this workspace is suspended; resume with context__workspace (operation: select, reopen: true) or update lifecycle:"open".');
@@ -1538,6 +1573,10 @@ function workingContextLines(
   // Preserve the orientation slots when clipping at tight overview limits.
   const orientation = (text: string) => focus(matureProgressingStage ? "" : text, text.length);
   const isRetrospective = runtimeFacts?.isMacroRetrospective === true;
+  const storageSummaryFact = runtimeFacts?.storageSummaryFact?.trim();
+  if (storageSummaryFact && (workspace.horizon === "project" || isRetrospective)) {
+    focus(truncateOverviewText(storageSummaryFact.replace(/\s+/g, " "), 320));
+  }
   const hasLowDurabilityGear = workspace.horizon !== "project" && lowDurabilityGearFact(runtimeFacts) !== undefined;
   if (workspace.lifecycle === "open" &&
     (checklistComplete || isResupplyStage || effectiveGoalKind === "exploration" || isRetrospective || hasLowDurabilityGear)
@@ -2295,9 +2334,11 @@ export function mergeNoActiveWorkspaceFocus(
   const perimeterFact = facilityPerimeterFact(runtimeFacts);
   const rework = projectReworkLine(runtimeFacts);
   const depletion = durableDepletionLine(runtimeFacts?.durableDepletionFacts);
+  const storage = runtimeFacts?.storageSummaryFact?.trim();
   const hasContinuity = parent || runtimeFacts?.suspendedStages?.length || runtimeFacts?.openAgendas?.length || switchFact || perimeterFact;
-  if (!hasContinuity && !rework && !depletion) return base;
-  const header = parent && renderProjectHeader(parent, runtimeFacts, false, Math.min(MAX_PROJECT_HEADER_CHARS, limits.maxOverviewChars));
+  if (!hasContinuity && !rework && !depletion && !storage) return base;
+  const header = parent &&
+    renderProjectHeader(parent, runtimeFacts, false, Math.min(MAX_STRATEGIC_PROJECT_HEADER_CHARS, limits.maxOverviewChars), true);
   const remaining = Math.max(0, limits.maxOverviewChars - (header ? header.budgetChars + 1 : 0));
   const continuityLines = hasContinuity ? continuityBody(limits, runtimeFacts) : undefined;
   const continuity = continuityLines &&
@@ -2309,7 +2350,8 @@ export function mergeNoActiveWorkspaceFocus(
   return {
     ...base,
     ...(body ? { stateBody: [base.stateBody, body].filter(Boolean).join("\n\n") } : {}),
-    stateSummary: [base.stateSummary, [hasContinuity && guidance, header?.liveFocus, rework, depletion, readiness, perimeterFact, access, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
+    stateSummary: [base.stateSummary, [hasContinuity && guidance, header?.liveFocus, rework, depletion, storage,
+      readiness, perimeterFact, access, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
   };
 }
 

@@ -212,7 +212,9 @@ export interface EconomicCandidateComparison {
 
 export interface ObservedExpenditureLossRate {
   readonly resource: string;
-  readonly kind: "count" | "durability";
+  readonly kind: "count" | "durability" | "metric";
+  /** Optional display unit for metric-pool losses. */
+  readonly unit?: string;
   readonly totalConsumed: number;
   readonly meanPerStage: number;
   readonly verifiedStageRunway?: number;
