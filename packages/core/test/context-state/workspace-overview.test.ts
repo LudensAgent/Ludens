@@ -496,6 +496,31 @@ test("the matching project's expenditure ledger stays bounded and uses only obse
   assert.equal(tiny.stateBody, "Long-horizon project project (rev 3, open): Build a small base\n...");
 });
 
+test("the approach ledger reports observed reaffirmations without milestone progress", () => {
+  const parentProject = workspaceOf({ workspaceId: "project", horizon: "project" });
+  const stage = workspaceOf({ horizon: "stage", parentWorkspaceId: "project" });
+  const base: ApproachExpenditureLedgerFact = {
+    projectWorkspaceId: "project", closedStagesWithoutMilestone: 2, stagesSinceLastRetrospective: 2,
+    totalOnlineMs: 120_000, reworkAndUpkeepOnlineMs: 60_000, totalMovementOnlineMs: 0,
+    totalKnownCommuteM: 0, detourCount: 0, setbackCount: 0, byGoalKind: {}, topLosses: [],
+  };
+  const withoutReaffirm = "- Approach ledger: 2 closed stages without milestone progress, ~2min online, ~1min rework/upkeep";
+  for (const [label, fact, expected] of [
+    ["one reaffirmation", { ...base, reaffirmsWithoutMilestone: 1 }, `${withoutReaffirm}, 1 reaffirm`],
+    ["repeated reaffirmations", { ...base, reaffirmsWithoutMilestone: 2 }, `${withoutReaffirm}, 2 reaffirms`],
+    ["reaffirmations follow setbacks", { ...base, setbackCount: 3, reaffirmsWithoutMilestone: 2 },
+      `${withoutReaffirm}, 3 setbacks, 2 reaffirms`],
+    ["zero reaffirmations", { ...base, reaffirmsWithoutMilestone: 0 }, withoutReaffirm],
+    ["absent reaffirmations", base, withoutReaffirm],
+  ] as const) {
+    for (const workspace of [parentProject, stage]) {
+      const line = renderWorkingContextOverview(workspace, undefined, { parentProject, approachLedgerFact: fact })
+        .split("\n").find(row => row.startsWith("- Approach ledger"));
+      assert.equal(line, expected, `${label}, ${workspace.horizon}`);
+    }
+  }
+});
+
 test("project headers prefer the four most recent anchors in the observed space and count omissions", () => {
   const locations = [
     "alpha @ 1,2,3", "beta (1,2,3)", "ns:the_ALPHA @ (1,2,3)", "the-alpha -1,2,3",
