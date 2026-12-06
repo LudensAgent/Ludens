@@ -482,6 +482,12 @@ export interface BlueprintDesignDomainSpec {
   /** Occupied fixture/furnishing labels that satisfy `"empty"` blueprint clearance cells without being flagged as misplaced or scheduled for removal. */
   readonly toleratedEmptyLabels?: readonly string[];
   /**
+   * Optional adapter-emitted failure reason codes that indicate raw cell-placement
+   * geometry blockers (such as body overlap or blocked support faces) rather than
+   * generic gathering or navigation failures.
+   */
+  readonly placementGeometryFailureReasons?: readonly string[];
+  /**
    * Optional domain-specific static feasibility validator executed on every
    * Subagent design before persistence. Errors trigger one bounded repair pass
    * and block invalid persistence; warnings are surfaced honestly to the Mind.
