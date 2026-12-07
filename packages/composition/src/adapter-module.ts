@@ -41,6 +41,7 @@ import type {
   ExecutionBindingRef,
   SkillAdapterPort,
 } from "@ludens/execution";
+import type { DriverConfig } from "@ludens/composition/profiles";
 
 /** JSON-Schema subset rendered by the console for operator connection input. */
 export type ConnectionSchema = Readonly<Record<string, unknown>>;
@@ -326,6 +327,13 @@ export interface GameAdapterModule {
    * keeping Ludens Core and Composition 100% game-agnostic.
    */
   readonly blueprintDesign?: BlueprintDesignDomainSpec;
+  /**
+   * Optional per-game default driver pacing (heartbeat intervals, active
+   * workspace follow-up/ceiling, and max scheduled wakeup delay). Applied as
+   * defaults when creating a Session; explicit operator `spec.driver` fields
+   * always override these defaults.
+   */
+  readonly defaultDriver?: DriverConfig;
 }
 
 /**

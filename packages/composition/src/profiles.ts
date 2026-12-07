@@ -164,6 +164,11 @@ export interface DriverConfig {
    */
   readonly activeWorkspaceMaxIdleSeconds?: number;
   /**
+   * Maximum single-wakeup delay in seconds accepted by `session__schedule_wakeup`.
+   * Omitted preserves the legacy 120 s cap. Validated between 1 and 3600.
+   */
+  readonly maxScheduleWakeupSeconds?: number;
+  /**
    * Bounded wait for a short Skill execution's terminal state. A terminal
    * result inside the window is returned directly by `skill__execute`;
    * 0 disables the wait. Defaults to 1500 ms; the profile caps it at 20 s, below the tool timeout.
@@ -826,6 +831,15 @@ function validateDriverConfig(value: unknown): DriverConfig {
           1,
           86_400
         );
+  const maxScheduleWakeupSeconds =
+    value.maxScheduleWakeupSeconds === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.maxScheduleWakeupSeconds,
+          "driver.maxScheduleWakeupSeconds",
+          1,
+          3_600
+        );
   const shortActionWaitMs = (() => {
     const raw = value.shortActionWaitMs;
     if (raw === undefined) {
@@ -919,6 +933,9 @@ function validateDriverConfig(value: unknown): DriverConfig {
     ...(activeWorkspaceMaxIdleSeconds === undefined
       ? {}
       : { activeWorkspaceMaxIdleSeconds }),
+    ...(maxScheduleWakeupSeconds === undefined
+      ? {}
+      : { maxScheduleWakeupSeconds }),
     ...(shortActionWaitMs === undefined ? {} : { shortActionWaitMs }),
     ...(prePlanDelayMs === undefined ? {} : { prePlanDelayMs }),
     ...(modeDefaults === undefined ? {} : { modeDefaults }),

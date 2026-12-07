@@ -754,6 +754,8 @@ describe("Session Spec store", () => {
       },
       { activeWorkspaceFollowupSeconds: 3_600 },
       { activeWorkspaceMaxIdleSeconds: 86_400 },
+      { maxScheduleWakeupSeconds: 300 },
+      { maxScheduleWakeupSeconds: 3_600 },
     ];
     for (const driver of valid) {
       assert.deepEqual(
@@ -766,6 +768,7 @@ describe("Session Spec store", () => {
     const omitted = validateSessionSpec(sessionSpec({ driver: {} })).driver;
     assert.equal("activeWorkspaceFollowupSeconds" in omitted, false);
     assert.equal("activeWorkspaceMaxIdleSeconds" in omitted, false);
+    assert.equal("maxScheduleWakeupSeconds" in omitted, false);
 
     const invalid: unknown[] = [
       { activeWorkspaceFollowupSeconds: -1 },
@@ -776,6 +779,11 @@ describe("Session Spec store", () => {
       { activeWorkspaceMaxIdleSeconds: 1.5 },
       { activeWorkspaceMaxIdleSeconds: 86_401 },
       { activeWorkspaceFollowupSeconds: 20, maxIdleHeartbeatSeconds: 10 },
+      { maxScheduleWakeupSeconds: 0 },
+      { maxScheduleWakeupSeconds: -5 },
+      { maxScheduleWakeupSeconds: 1.5 },
+      { maxScheduleWakeupSeconds: 3_601 },
+      { maxScheduleWakeupSeconds: "300" },
     ];
     for (const driver of invalid) {
       assert.throws(

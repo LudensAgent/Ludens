@@ -384,6 +384,7 @@ export interface DriverConfigView {
   readonly maxIdleHeartbeatSeconds?: number;
   readonly activeWorkspaceFollowupSeconds?: number;
   readonly activeWorkspaceMaxIdleSeconds?: number;
+  readonly maxScheduleWakeupSeconds?: number;
   readonly modeDefaults?: Readonly<Record<string, "fast" | "deliberate">>;
   readonly reflexEnabled?: boolean;
   readonly reflexCooldownSeconds?: number;

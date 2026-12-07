@@ -927,6 +927,14 @@ function parseDriverConfig(
             `${path}.activeWorkspaceMaxIdleSeconds`
           ),
         }),
+    ...(entry["maxScheduleWakeupSeconds"] === undefined
+      ? {}
+      : {
+          maxScheduleWakeupSeconds: number(
+            entry["maxScheduleWakeupSeconds"],
+            `${path}.maxScheduleWakeupSeconds`
+          ),
+        }),
     ...(entry["reflexEnabled"] === undefined
       ? {}
       : {

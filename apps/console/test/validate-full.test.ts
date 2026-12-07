@@ -306,6 +306,7 @@ describe("validator full paths", () => {
         maxIdleHeartbeatSeconds: 2,
         activeWorkspaceFollowupSeconds: 15,
         activeWorkspaceMaxIdleSeconds: 180,
+        maxScheduleWakeupSeconds: 300,
         reflexEnabled: true,
         reflexCooldownSeconds: 3,
       },
@@ -319,6 +320,7 @@ describe("validator full paths", () => {
       maxIdleHeartbeatSeconds: 2,
       activeWorkspaceFollowupSeconds: 15,
       activeWorkspaceMaxIdleSeconds: 180,
+      maxScheduleWakeupSeconds: 300,
       reflexEnabled: true,
       reflexCooldownSeconds: 3,
     });

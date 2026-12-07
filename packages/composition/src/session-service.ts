@@ -2654,6 +2654,9 @@ export function createSessionService(
             sessionKey: record.sessionKey,
             clock,
             hasActiveExecution,
+            ...(spec.driver.maxScheduleWakeupSeconds === undefined
+              ? {}
+              : { maxAfterSeconds: spec.driver.maxScheduleWakeupSeconds }),
             ...(options.generateId === undefined
               ? {}
               : { generateId: options.generateId }),
@@ -3649,7 +3652,19 @@ export function createSessionService(
       }
       const partition = resolveMemoryPartition(profile, rawSpec.worldKey);
       validateExternalSignalsForSpec(rawSpec.externalSignals);
-      const persisted = await specStore.create(rawSpec, {
+      const effectiveSpec: SessionSpec =
+        entry.module.defaultDriver === undefined
+          ? rawSpec
+          : {
+              ...rawSpec,
+              driver: {
+                ...entry.module.defaultDriver,
+                ...Object.fromEntries(
+                  Object.entries(rawSpec.driver).filter(([, value]) => value !== undefined)
+                ),
+              },
+            };
+      const persisted = await specStore.create(effectiveSpec, {
         profileId: profile.profileId,
         memoryScope: profile.memoryScope,
         revision: profile.revision,
