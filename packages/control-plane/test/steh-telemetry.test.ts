@@ -15,8 +15,13 @@ import type {
   SessionObserver,
   SessionObserverEvent,
 } from "@ludens/composition/session-runtime";
-import type { AgentProfile, SessionSpec } from "@ludens/composition/profiles";
 import type {
+  AgentProfile,
+  AgentProfileDraft,
+  SessionSpec,
+} from "@ludens/composition/profiles";
+import type {
+  SessionDetailView,
   StehETokBreakdownView,
   StehEpochBalanceZone,
   StehPricingWeightsView,
@@ -30,6 +35,13 @@ import {
   resolveStehPricingWeights,
   type SessionStehReadInput,
 } from "@ludens/control-plane/steh-telemetry";
+import {
+  AUTH,
+  postJson,
+  profileDraft,
+  startApp,
+  stopApp,
+} from "./app-harness.ts";
 
 function approx(actual: number, expected: number, label: string): void {
   assert.ok(
@@ -1376,5 +1388,107 @@ describe("session STEH telemetry v2 pricing and decomposition", () => {
     const withoutProfile = await runRoute(null);
     assert.equal(withoutProfile.length, 1);
     assert.equal("model" in withoutProfile[0]!, false);
+  });
+
+  it("falls back to the latest recorded call model when readSummary omits model", async (test) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-steh-v2-recorded-model-"));
+    test.after(() => rm(dir, { recursive: true, force: true }));
+    const sessionKey = "fallback";
+    const sessionDir = join(dir, "sessions", sessionKey);
+    await mkdir(sessionDir, { recursive: true });
+    await writeFile(
+      join(sessionDir, "steh-telemetry.jsonl"),
+      [
+        JSON.stringify({ v: 1, kind: "call", at: 1_000, in: 1_000, hit: 800, miss: 200, out: 50, sid: "s1", model: "gpt-5" }),
+        JSON.stringify({ v: 1, kind: "call", at: 2_000, in: 1_000, hit: 800, miss: 200, out: 50, sid: "s2", model: "DeepSeek-V4.1-Flash-1017" }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const store = createSessionStehStore({ dataDir: dir });
+
+    const cases = [
+      {
+        label: "latest recorded call resolves flash weights",
+        input: { sessionKey },
+        expected: { hit: 0.02, miss: 1.0, out: 4.0, model: "DeepSeek-V4.1-Flash-1017" },
+      },
+      {
+        label: "coreSessionId filters recorded model lookup",
+        input: { sessionKey, coreSessionId: "s1" },
+        expected: { hit: 0.1, miss: 1.0, out: 1.5, model: "gpt-5" },
+      },
+      {
+        label: "explicit model overrides recorded model",
+        input: { sessionKey, model: "gpt-5" },
+        expected: { hit: 0.1, miss: 1.0, out: 1.5, model: "gpt-5" },
+      },
+    ] as const;
+
+    for (const testCase of cases) {
+      const summary = await store.readSummary(testCase.input);
+      assert.deepEqual(summary.weights, testCase.expected, testCase.label);
+    }
+  });
+
+  it("wires profile lookup through createControlPlaneApp so GET /sessions/:sessionKey resolves model weights", async (test) => {
+    const harness = await startApp();
+    test.after(() => stopApp(harness));
+
+    assert.equal(
+      (await harness.app.lifecycle.install("ludens.gridworld", { actorId: "test", source: "test" })).ok,
+      true
+    );
+    assert.equal(
+      (await harness.app.lifecycle.enable("ludens.gridworld", { actorId: "test", source: "test" })).ok,
+      true
+    );
+    await harness.app.providers.create(
+      { providerId: "openai", kind: "openai-compatible", baseUrl: "https://example.test/v1" },
+      { apiKey: "sk-test" }
+    );
+    await harness.app.profiles.create(
+      profileDraft({
+        profileId: "flash-profile",
+        models: {
+          provider: { providerId: "openai" },
+          fast: "deepseek-flash",
+          deliberate: "deepseek-flash",
+        },
+      }) as AgentProfileDraft
+    );
+    const created = await postJson(harness.url, "/api/v1/sessions", {
+      session: {
+        sessionKey: "s-flash",
+        profileId: "flash-profile",
+        profileRevision: 1,
+        packageId: "ludens.gridworld",
+        connection: { seed: 1 },
+        worldKey: "world-flash",
+        limits: {},
+        grants: { allowedNamespaces: ["gridworld"] },
+        driver: { idleHeartbeatSeconds: 0 },
+      },
+    });
+    assert.equal(created.status, 201);
+
+    // Omit `model` from the JSONL call so resolution must come from app.ts -> stores.profiles.
+    const sessionDir = join(harness.dataDir, "sessions", "s-flash");
+    await mkdir(sessionDir, { recursive: true });
+    await writeFile(
+      join(sessionDir, "steh-telemetry.jsonl"),
+      JSON.stringify({ v: 1, kind: "call", at: 1_000, in: 1_000, hit: 800, miss: 200, out: 50 }) + "\n",
+      "utf8"
+    );
+
+    const response = await fetch(`${harness.url}/api/v1/sessions/s-flash`, { headers: AUTH });
+    assert.equal(response.status, 200);
+    const detail = (await response.json()) as SessionDetailView;
+    assert.deepEqual(detail.steh?.weights, {
+      hit: 0.02,
+      miss: 1.0,
+      out: 4.0,
+      model: "deepseek-flash",
+    });
+    approx(detail.steh?.tailCalls[0]?.eTok ?? -1, 0.02 * 800 + 200 + 4.0 * 50, "flash weighted eTok");
   });
 });
