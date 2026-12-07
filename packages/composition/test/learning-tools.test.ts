@@ -866,6 +866,26 @@ it("enforces Curator discipline for base and derived skill coverage", async () =
         assert.match(toolResult, scenario.expected.message, scenario.label);
       }
       assert.match(systemPrompt, /Curator discipline/i, scenario.label);
+      assert.match(
+        systemPrompt,
+        /Never author a thin wrapper around a single base Skill/i,
+        scenario.label
+      );
+      assert.match(
+        systemPrompt,
+        /single_skill_batch repetition of one base Skill is equally forbidden/i,
+        scenario.label
+      );
+      assert.match(
+        systemPrompt,
+        /repeated_success_sequence that combines multiple distinct capabilities \(distinctSkills >= 2/i,
+        scenario.label
+      );
+      assert.match(
+        systemPrompt,
+        /NOT a thin wrapper merely because it has only two steps/i,
+        scenario.label
+      );
       assert.doesNotMatch(systemPrompt, /recurring failure with a clear workaround/i, scenario.label);
     } finally {
       await triage.dispose();

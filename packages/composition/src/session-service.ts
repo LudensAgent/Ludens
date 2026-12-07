@@ -115,6 +115,7 @@ import {
 } from "@ludens/composition/learning-signals";
 import {
   createGenericLearningDetectorRegistrations,
+  type ExecutionFactData,
   type ReflexPreemptionFactData,
   type SetbackDeclaration,
 } from "@ludens/composition/learning-detectors";
@@ -839,6 +840,116 @@ export function extractDisposalObservation(
     return { disposedCounts: new Map([[name, count]]) };
   }
   return { suppressCountLosses: true };
+}
+
+const SEQUENCE_SKILL_NAMESPACE = "ludens.sequence";
+const SEQUENCE_TOP_LEVEL_STEP_PATH = /^root\/steps\[\d+\]$/;
+
+type ExecutionTerminalStatus = ExecutionFactData["status"];
+
+function isTerminalExecutionStatus(
+  value: string
+): value is ExecutionTerminalStatus {
+  return value === "completed" || value === "failed" || value === "cancelled";
+}
+
+interface ExecutionLearningCall {
+  readonly path: string;
+  readonly callId: string;
+  readonly ref: SkillRef;
+  readonly status: string;
+  readonly inputs?: Readonly<Record<string, unknown>>;
+  readonly observedAt?: number;
+  readonly error?: { readonly code?: string };
+}
+
+/**
+ * The material fields learning extraction reads. Narrower than
+ * `ExecutionMaterial` so the fact builder is a pure, directly testable seam.
+ */
+export interface ExecutionLearningMaterial {
+  readonly description: {
+    readonly root: SkillRef;
+    readonly inputs: unknown;
+  };
+  readonly origin: { readonly runId?: string } | null;
+  readonly report: {
+    readonly calls: readonly ExecutionLearningCall[];
+  };
+}
+
+export interface ExecutionLearningFactInput {
+  readonly executionId: string;
+  readonly material: ExecutionLearningMaterial;
+  readonly status: ExecutionTerminalStatus;
+  readonly statusErrorCode?: string;
+  readonly performedBy: ExecutionFactData["performedBy"];
+  readonly worldChanged: boolean;
+  /** Observation time shared by every fact so detectors see monotonic time. */
+  readonly at: number;
+}
+
+/**
+ * Builds the execution learning facts for one terminal execution.
+ *
+ * `ludens.sequence` executes Agent-authored multi-step plans whose skillId is
+ * content-addressed (including concrete inputs), so reporting only the root
+ * hides the repeated base-skill workflow inside it and pollutes detectors with
+ * one-off `seq-*` identities. When top-level step calls were reported, emit one
+ * fact per terminal step in execution order; otherwise fall back to the root
+ * fact so failed-before-first-step executions stay visible.
+ */
+export function extractExecutionLearningFacts(
+  input: ExecutionLearningFactInput
+): readonly LearningFact[] {
+  const {
+    executionId,
+    material,
+    status,
+    statusErrorCode,
+    performedBy,
+    worldChanged,
+    at,
+  } = input;
+  const rootFact: ExecutionFactData = {
+    executionId,
+    skillRef: material.description.root,
+    runId: material.origin?.runId ?? "unknown",
+    inputSignature: canonicalizeJson(material.description.inputs),
+    status,
+    performedBy,
+    worldChanged,
+    ...(statusErrorCode === undefined ? {} : { errorCode: statusErrorCode }),
+  };
+  if (material.description.root.namespace !== SEQUENCE_SKILL_NAMESPACE) {
+    return [{ source: "execution", at, data: rootFact }];
+  }
+  const stepCalls = material.report.calls.filter(
+    (call): call is ExecutionLearningCall & {
+      readonly status: ExecutionTerminalStatus;
+    } =>
+      SEQUENCE_TOP_LEVEL_STEP_PATH.test(call.path) &&
+      isTerminalExecutionStatus(call.status)
+  );
+  if (stepCalls.length === 0) {
+    return [{ source: "execution", at, data: rootFact }];
+  }
+  return stepCalls.map((call, index) => {
+    const fact: ExecutionFactData = {
+      executionId:
+        call.callId.length > 0
+          ? `${executionId}#${call.callId}`
+          : `${executionId}#step-${index}`,
+      skillRef: call.ref,
+      runId: rootFact.runId,
+      inputSignature: canonicalizeJson(call.inputs ?? {}),
+      status: call.status,
+      performedBy,
+      worldChanged: call.status === "completed" && worldChanged,
+      ...(call.error?.code === undefined ? {} : { errorCode: call.error.code }),
+    };
+    return { source: "execution", at, data: fact };
+  });
 }
 
 async function loadExplorationLedger(sessionDir: string) {
@@ -3150,25 +3261,22 @@ export function createSessionService(
         goalProgress.recordExecution({ actions, status, startedAt: material.report.startedAt,
           endedAt: material.report.endedAt ?? now, offlineIntervals: offline, pausedIntervals: paused });
         void flushVisitedSectors();
-        await learning.observe({
-          source: "execution",
+        const facts = extractExecutionLearningFacts({
+          executionId,
+          material,
+          status,
+          ...(statusRecord?.error?.code === undefined
+            ? {}
+            : { statusErrorCode: statusRecord.error.code }),
+          performedBy: isStandingOrderOrigin(material.origin?.toolCallId)
+            ? "agent_standing_order"
+            : "agent_tool",
+          worldChanged: start !== undefined && learning.observationCount > start,
           at: clock(),
-          data: {
-            executionId,
-            skillRef: material.description.root,
-            runId: material.origin?.runId ?? "unknown",
-            inputSignature: canonicalizeJson(material.description.inputs),
-            status,
-            performedBy: isStandingOrderOrigin(material.origin?.toolCallId)
-              ? "agent_standing_order"
-              : "agent_tool",
-            worldChanged:
-              start !== undefined && learning.observationCount > start,
-            ...(statusRecord?.error?.code === undefined
-              ? {}
-              : { errorCode: statusRecord.error.code }),
-          },
         });
+        for (const fact of facts) {
+          await learning.observe(fact);
+        }
       };
       const tryDispatchQueuedOnComplete = async (
         priorExecutionId: string,
