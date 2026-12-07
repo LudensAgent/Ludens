@@ -1105,7 +1105,7 @@ describe("createSkillAuthorSubagent", () => {
       ["per-call sleep limit", /maxSleepMsPerCall 1\.\.10000 \(default 5000\)/],
       ["total and verification sleep limits", /maxTotalSleepMs 1\.\.60000 \(default 30000\).*`verify`.*10000 ms total/],
       ["immutable base skills", /`kind: "base"`.*adapter-backed.*immutable/],
-      ["derived wrappers", /`revise` a matching open derived wrapper.*`derive` a wrapper with a new `skillId`/],
+      ["derived wrappers", /`revise` a matching open derived wrapper or `derive` a workflow composing multiple capabilities with a new `skillId`/],
       ["inspection budget", /<= 450 tokens.*inspection.*validation.*finish/i],
       ["authoring budget", /<= 900 tokens.*derive.*revise/i],
       ["redundant reasoning", /skip.*contract summaries.*context.*line-by-line dry-runs/i],
@@ -2048,12 +2048,16 @@ it("shows at most 64 candidate heads and warns about an immutable desired ID in 
     assert.equal(started.status, "completed", started.content);
     await waitForTerminal(worker, CONTEXT.sessionId, "catalog-brief");
     assert.match(system, /skill__manage\(derive\/revise\) rejects.*kind: "base"/);
+    assert.match(system, /Do NOT author thin single-base-skill wrappers/);
+    assert.match(system, /cannot_complete.*single-base reliability belongs in Agent experience\/strategy or the Adapter/);
+    assert.doesNotMatch(system, /Use a distinct wrapper skillId/);
     assert.match(system, /optional inputs.*conditional spread.*Object\.assign/);
     assert.equal(brief.split("\n").filter(line => line.startsWith("- minecraft/wrapper_")).length, 64);
     assert.match(brief, /wrapper_64@/);
     assert.doesNotMatch(brief, /wrapper_65@/);
     assert.match(brief, /Desired skillId:/);
-    assert.equal(/collides with an immutable base Skill.*distinct wrapper skillId/.test(brief), warns, `${mode}: ${desiredSkillId} (${skillKind})`);
+    assert.equal(/collides with an immutable base Skill.*do NOT author a thin single-base-skill wrapper.*cannot_complete/.test(brief), warns, `${mode}: ${desiredSkillId} (${skillKind})`);
+    assert.doesNotMatch(brief, /distinct wrapper skillId/);
   }
 });
 

@@ -122,6 +122,12 @@ export type RegistryFact =
       readonly status: ReleaseStatus;
       readonly publishedAt: string;
       readonly mutationId: string;
+      /**
+       * Skill definition kind for this release. Omitted in older snapshots.
+       * Base Skills are adapter-backed and never Agent-authored, so their
+       * failures are environment facts rather than Skill-maintenance targets.
+       */
+      readonly skillKind?: "base" | "derived";
     }
   | {
       readonly kind: "catalog";
@@ -662,6 +668,7 @@ export function createSkillLifecycleReader(
               status: release.status,
               publishedAt: release.publishedAt,
               mutationId: release.mutationId,
+              skillKind: view.definition.kind,
             });
           }
           for (const recordId of release.validationRecordIds) {
@@ -1023,6 +1030,12 @@ export function createSkillUnderperformingDetector(): LearningDetector {
       if (fact.source === "registry") {
         const data = fact.data as RegistryFact;
         if (data.kind === "release") {
+          if (data.skillKind === "base") {
+            // Base Skills are immutable adapter capabilities. Their failures
+            // are environment/strategy facts, not Skill-maintenance targets.
+            state.released.delete(data.releaseId);
+            return [];
+          }
           if (data.status === "active") {
             state.released.set(data.releaseId, {
               ref: data.ref,

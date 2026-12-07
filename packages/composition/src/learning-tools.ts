@@ -554,7 +554,10 @@ export function createLearningTriageSubagent(
       const runBackground = background.length > 0 && canTrigger();
       const matchBackground = runBackground && background.some(item => supportsLearningDependencyMatching(item.kind));
       const enrichReminders = reminders.length > 0 && options.onMainAgentSignal !== undefined;
-      const coverage = matchBackground || enrichReminders ? readCoverage() : undefined;
+      const coverageLoaded = options.skillAuthorTool.listDerivedSkillCoverage !== undefined;
+      // Triage needs the derived-skill catalog even when dependency matching is
+      // not applicable, so it can enforce Curator discipline guardrails.
+      const coverage = runBackground || enrichReminders ? readCoverage() : undefined;
       if (enrichReminders && coverage) {
         void coverage.then(skills => {
           const candidates = new Map(skills
@@ -579,29 +582,63 @@ export function createLearningTriageSubagent(
         let toolCalls = 0;
         try {
           const matchingSkills = new Map<string, string>();
-          if (matchBackground && coverage) {
+          const derivedSkillIds = new Set<string>();
+          if (coverage) {
             const skills = await coverage;
             active.signal.throwIfAborted();
-            for (const opportunity of background) {
-              const matches = skills.filter((skill) =>
-                matchesLearningDependencies(opportunity, skill.dependencies, skill.lineageSources)
-              );
-              const match = matches.find((skill) =>
-                coveredLearningSkillRefs(skill.dependencies, skill.lineageSources).size === opportunity.relatedSkills.length
-              ) ?? matches.find((skill) => skill.status === "active") ?? matches[0];
-              if (!match) continue;
-              const { ref } = match;
-              const candidate = match.status === "validated";
-              const name = candidate ? skillKeyOf(ref) : `${ref.namespace}/${ref.skillId}@${ref.version}`;
-              const description = [
-                `${match.status} derived skill ${name} covers the observed skill references.`,
-                skillCoverageDetails(match.summary, match.inputHint),
-                candidate && "Trial option: skill__execute with exact candidateRef, then skill__manage(promote_after_trial) with executionId.",
-              ].filter(Boolean).join(" ");
-              matchingSkills.set(opportunity.opportunityId, description);
-              notifyMainAgent(opportunity, description);
+            for (const skill of skills) {
+              derivedSkillIds.add(skill.ref.skillId);
+              derivedSkillIds.add(`${skill.ref.namespace}/${skill.ref.skillId}`);
+            }
+            if (matchBackground) {
+              for (const opportunity of background) {
+                const matches = skills.filter((skill) =>
+                  matchesLearningDependencies(opportunity, skill.dependencies, skill.lineageSources)
+                );
+                const match = matches.find((skill) =>
+                  coveredLearningSkillRefs(skill.dependencies, skill.lineageSources).size === opportunity.relatedSkills.length
+                ) ?? matches.find((skill) => skill.status === "active") ?? matches[0];
+                if (!match) continue;
+                const { ref } = match;
+                const candidate = match.status === "validated";
+                const name = candidate ? skillKeyOf(ref) : `${ref.namespace}/${ref.skillId}@${ref.version}`;
+                const description = [
+                  `${match.status} derived skill ${name} covers the observed skill references.`,
+                  skillCoverageDetails(match.summary, match.inputHint),
+                  candidate && "Trial option: skill__execute with exact candidateRef, then skill__manage(promote_after_trial) with executionId.",
+                ].filter(Boolean).join(" ");
+                matchingSkills.set(opportunity.opportunityId, description);
+                notifyMainAgent(opportunity, description);
+              }
             }
           }
+          const normalizeSkillIdentifier = (value: string): string => {
+            const withoutVersion = (value.split("@")[0] ?? value).split("#")[0] ?? value;
+            return withoutVersion.replace(":", "/");
+          };
+          const referencesDerivedSkill = (value: string): boolean =>
+            derivedSkillIds.has(normalizeSkillIdentifier(value));
+          const baseOnlyBlockedReason = (opportunity: LearningOpportunity): string | undefined => {
+            const relatedIsDerived = opportunity.relatedSkills.some(ref =>
+              referencesDerivedSkill(`${ref.namespace}/${ref.skillId}`)
+            );
+            const singleSkillFailure =
+              opportunity.kind === "recurring_failure" ||
+              opportunity.kind === "skill_underperforming" ||
+              opportunity.kind === "skill_thrash" ||
+              opportunity.kind === "effect_reverted";
+            if (singleSkillFailure && opportunity.relatedSkills.length > 0 && !relatedIsDerived) {
+              return "Triage cannot start skill__author to wrap a single base-skill failure or thrash signal. Dismiss or snooze it so the main Agent handles environment/strategy adaptation.";
+            }
+            if (
+              opportunity.kind === "repeated_success_sequence" &&
+              opportunity.facts.pattern === "single_skill_batch" &&
+              !relatedIsDerived
+            ) {
+              return "Single base-skill batch repetition is not a multi-step capability gap; dismiss or snooze it instead of creating a thin wrapper.";
+            }
+            return undefined;
+          };
           const runId = `run_triage_${randomUUID()}`;
           const registry = createToolRegistry();
           const learning = options.learningOpportunitiesTool;
@@ -657,16 +694,52 @@ export function createLearningTriageSubagent(
               if (!searchedCapabilities) {
                 return failed("Check existing skills via capability__list before starting an authoring job.");
               }
+              const resolvedOpportunityId =
+                args.opportunityId ?? (opportunityIds.length === 1 ? opportunityIds[0] : undefined);
+              if (coverageLoaded) {
+                if (args.mode === "revise") {
+                  const requestedTargets = [
+                    ...(Array.isArray(args.targetSkills)
+                      ? args.targetSkills.filter((entry): entry is string => typeof entry === "string")
+                      : []),
+                    ...(typeof args.desiredSkillId === "string" ? [args.desiredSkillId] : []),
+                  ];
+                  if (!requestedTargets.some(referencesDerivedSkill)) {
+                    return failed("Triage can only revise existing derived skills, not immutable base skills. Dismiss/snooze base-skill failures or derive a multi-step reusable workflow.");
+                  }
+                }
+                if (
+                  args.opportunityId !== undefined &&
+                  (typeof args.opportunityId !== "string" || !opportunityIds.includes(args.opportunityId))
+                ) {
+                  return failed("Identify one of the supplied opportunityIds for this authoring request.");
+                }
+                if (
+                  resolvedOpportunityId === undefined &&
+                  background.some((item) => baseOnlyBlockedReason(item) !== undefined)
+                ) {
+                  return failed("Identify the supplied opportunityId for this authoring request when non-authorable base-skill opportunities are present.");
+                }
+                const motivating =
+                  typeof resolvedOpportunityId === "string"
+                    ? background.find((item) => item.opportunityId === resolvedOpportunityId)
+                    : undefined;
+                if (motivating) {
+                  const blockedReason = baseOnlyBlockedReason(motivating);
+                  if (blockedReason) {
+                    return failed(blockedReason);
+                  }
+                }
+              }
               if (options.hasActiveAuthorJob()) {
                 return failed("A skill authoring job is already active.");
               }
-              const { opportunityId, coverageGap, ...request } = args;
+              const { opportunityId: _opportunityId, coverageGap, ...request } = args;
               if (matchingSkills.size > 0) {
-                const id = opportunityId ?? (opportunityIds.length === 1 ? opportunityIds[0] : undefined);
-                if (typeof id !== "string" || !opportunityIds.includes(id)) {
+                if (typeof resolvedOpportunityId !== "string" || !opportunityIds.includes(resolvedOpportunityId)) {
                   return failed("Identify the supplied opportunityId for this authoring request.");
                 }
-                const existing = matchingSkills.get(id);
+                const existing = matchingSkills.get(resolvedOpportunityId);
                 if (existing && (typeof coverageGap !== "string" || !coverageGap.trim())) {
                   return failed(`${existing} State the specific uncovered requirement in coverageGap to start a distinct authoring job.`);
                 }
@@ -716,7 +789,7 @@ export function createLearningTriageSubagent(
               "You triage learning asynchronously in the background. Your only tools are learning__opportunities, capability__list, and skill__author. You cannot execute game actions or alter the main Agent's goals or workspace.",
               "Review the supplied opportunities as facts. Dismiss transient or obsolete noise with learning__opportunities({ op: 'dismiss', opportunityId, reason }). Snooze items that need more evidence with learning__opportunities({ op: 'snooze', opportunityId, until: ISO timestamp }).",
               "A repeated_preemption opportunity reports how many standing-order triggers interrupted active work and how many executions they cancelled. The main Agent decides whether to change its standing orders.",
-              "For a reusable multi-step procedure or a recurring failure with a clear workaround, check capability__list for existing base or derived skills first. If coverage is missing, you may start one background job via skill__author({ mode: 'derive' | 'revise' | 'merge', intent, targetSkills?, desiredSkillId? }). After starting it, snooze the opportunity for about 10 minutes. Validated candidates notify the main Agent automatically.",
+              "Curator discipline: dismiss or snooze single base-skill failures. Base Skills are adapter-backed and immutable; recurring_failure, skill_thrash, and effect_reverted on base skills are environment/adapter facts for main-Agent memory, NOT targets for *_reliable or *_robust wrappers. Start skill__author ONLY for: (1) maintaining existing derived skills (revise a failing derived skill, merge overlapping derived skills); or (2) deriving a genuine reusable multi-step workflow from a repeated_success_sequence that combines multiple capabilities and is not already covered. Never author a thin wrapper around a single base Skill. Check capability__list for existing base or derived skills first. At most one background job per run via skill__author({ mode: 'derive' | 'revise' | 'merge', intent, targetSkills?, desiredSkillId? }); after starting it, snooze the opportunity for about 10 minutes. Validated candidates notify the main Agent automatically.",
               "A matchingDerivedSkill shares the observed dependencies. If it covers this pattern, snooze that opportunity until coveredPatternSnoozeUntil. If a requirement remains unmet, give the opportunityId and specific coverageGap when starting an author job.",
               `Finish within ${maxModelCalls} model turns.`,
             ].join("\n"),

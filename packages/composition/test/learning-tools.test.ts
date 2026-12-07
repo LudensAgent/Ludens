@@ -11,6 +11,7 @@ import { createGenericLearningDetectorRegistrations } from "@ludens/composition/
 import {
   createInMemoryLearningOpportunityStore,
   createLearningSignalHub,
+  type LearningOpportunity,
   type LearningSignal,
 } from "@ludens/composition/learning-signals";
 import type { RegisteredTool } from "@ludens/core/tools";
@@ -651,6 +652,227 @@ it("surfaces matching validated and active skills without scheduling or executin
   assert.ok(author.readJobs("ses_1").some(job => job.intent === "Measure with a new requirement"));
 });
 
+it("enforces Curator discipline for base and derived skill coverage", async () => {
+  const base = { namespace: "fixture", skillId: "measure", version: "1", contentHash: "sha256:" + "a".repeat(64) };
+  const derived = { namespace: "fixture", skillId: "batch", version: "1", contentHash: "sha256:" + "b".repeat(64) };
+  const opportunity = (overrides: Partial<LearningOpportunity> = {}): LearningOpportunity => ({
+    opportunityId: "opp-1",
+    kind: "recurring_failure",
+    key: "recurring:fixture/measure@1:missing-output",
+    severity: "notable",
+    occurrences: 3,
+    firstSeenAt: new Date(START).toISOString(),
+    lastSeenAt: new Date(START).toISOString(),
+    facts: {},
+    evidenceRefs: [{ type: "event", eventId: "observed" }],
+    relatedSkills: [base],
+    status: "delivered",
+    deliveryCount: 1,
+    occurrencesSinceDelivery: 1,
+    pendingSinceOnlineMs: 0,
+    ...overrides,
+  });
+  type CuratorScenario = {
+    label: string;
+    opportunities: LearningOpportunity[];
+    opportunityId?: string | null;
+    arguments: Record<string, unknown>;
+    expected: { started: true } | { started: false; message: RegExp };
+  };
+  const scenarios: CuratorScenario[] = [
+    {
+      label: "revise base skill",
+      opportunities: [opportunity()],
+      arguments: { mode: "revise", intent: "Fix measure", targetSkills: [`fixture/measure@1#${base.contentHash}`] },
+      expected: { started: false, message: /can only revise existing derived skills/i },
+    },
+    {
+      label: "revise derived skill",
+      opportunities: [opportunity({ kind: "agent_flagged", relatedSkills: [] })],
+      arguments: { mode: "revise", intent: "Fix workflow", targetSkills: [`fixture:batch@1#${derived.contentHash}`] },
+      expected: { started: true },
+    },
+    {
+      label: "revise derived skill with hash suffix only",
+      opportunities: [opportunity({ kind: "agent_flagged", relatedSkills: [] })],
+      arguments: { mode: "revise", intent: "Fix workflow", targetSkills: [`fixture/batch#${derived.contentHash}`] },
+      expected: { started: true },
+    },
+    {
+      label: "merge derived skills",
+      opportunities: [opportunity({ kind: "agent_flagged", relatedSkills: [] })],
+      arguments: { mode: "merge", intent: "Merge workflows", targetSkills: ["fixture/batch"] },
+      expected: { started: true },
+    },
+    {
+      label: "derive multi-step workflow",
+      opportunities: [opportunity({
+        kind: "repeated_success_sequence",
+        facts: { pattern: "multi_step_workflow", sequenceLength: 3 },
+      })],
+      arguments: { mode: "derive", intent: "Compose a reusable workflow" },
+      expected: { started: true },
+    },
+    {
+      label: "single base-skill recurring failure",
+      opportunities: [opportunity({ kind: "recurring_failure" })],
+      arguments: { mode: "derive", intent: "Make measure reliable" },
+      expected: { started: false, message: /cannot start skill__author to wrap a single base-skill failure/i },
+    },
+    {
+      label: "single base-skill thrash",
+      opportunities: [opportunity({ kind: "skill_thrash" })],
+      arguments: { mode: "derive", intent: "Make measure robust" },
+      expected: { started: false, message: /cannot start skill__author to wrap a single base-skill failure/i },
+    },
+    {
+      label: "base skill underperforming",
+      opportunities: [opportunity({ kind: "skill_underperforming" })],
+      arguments: { mode: "derive", intent: "Make measure reliable" },
+      expected: { started: false, message: /cannot start skill__author to wrap a single base-skill failure/i },
+    },
+    {
+      label: "base skill effect reverted",
+      opportunities: [opportunity({ kind: "effect_reverted" })],
+      arguments: { mode: "derive", intent: "Make measure reliable" },
+      expected: { started: false, message: /cannot start skill__author to wrap a single base-skill failure/i },
+    },
+    {
+      label: "single base-skill batch repetition",
+      opportunities: [opportunity({
+        kind: "repeated_success_sequence",
+        facts: { pattern: "single_skill_batch", repetitions: 5 },
+      })],
+      arguments: { mode: "derive", intent: "Wrap one repeated skill" },
+      expected: { started: false, message: /Single base-skill batch repetition/i },
+    },
+    {
+      label: "fabricated opportunityId cannot bypass base-skill guardrail",
+      opportunities: [opportunity({ kind: "recurring_failure" })],
+      opportunityId: "fabricated-opp-id",
+      arguments: { mode: "derive", intent: "Make measure reliable" },
+      expected: { started: false, message: /Identify one of the supplied opportunityIds/i },
+    },
+    {
+      label: "omitted opportunityId in multi-opportunity batch with base-skill failure is rejected",
+      opportunities: [
+        opportunity({ opportunityId: "opp-base", kind: "recurring_failure" }),
+        opportunity({
+          opportunityId: "opp-workflow",
+          kind: "repeated_success_sequence",
+          facts: { pattern: "multi_step_workflow", sequenceLength: 3 },
+        }),
+      ],
+      opportunityId: null,
+      arguments: { mode: "derive", intent: "Compose a workflow" },
+      expected: { started: false, message: /Identify the supplied opportunityId/i },
+    },
+    {
+      label: "explicit workflow opportunityId in multi-opportunity batch with base-skill failure succeeds",
+      opportunities: [
+        opportunity({ opportunityId: "opp-base", kind: "recurring_failure" }),
+        opportunity({
+          opportunityId: "opp-workflow",
+          kind: "repeated_success_sequence",
+          facts: { pattern: "multi_step_workflow", sequenceLength: 3 },
+        }),
+      ],
+      opportunityId: "opp-workflow",
+      arguments: { mode: "derive", intent: "Compose a reusable workflow" },
+      expected: { started: true },
+    },
+    {
+      label: "recurring failure already covered by a derived skill",
+      opportunities: [opportunity({ kind: "recurring_failure", relatedSkills: [derived] })],
+      arguments: { mode: "derive", intent: "Extend the derived workflow" },
+      expected: { started: true },
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const { opportunities } = toolsFor(createHub());
+    let starts = 0;
+    let toolResult = "";
+    let systemPrompt = "";
+    let finish!: () => void;
+    const finished = new Promise<void>(resolve => { finish = resolve; });
+    const triage = createLearningTriageSubagent({
+      sessionId: TOOL_CONTEXT.sessionId,
+      modelName: "fake",
+      hasActiveAuthorJob: () => false,
+      learningOpportunitiesTool: opportunities,
+      capabilityListTool: {
+        ...opportunities,
+        name: "capability__list",
+        parameters: { type: "object" },
+        async handler() {
+          return { status: "completed", content: '{"items":[]}' };
+        },
+      },
+      skillAuthorTool: {
+        ...opportunities,
+        name: "skill__author",
+        parameters: { type: "object" },
+        listDerivedSkillCoverage: async () => [{ ref: derived, status: "active", dependencies: [] }],
+        async handler() {
+          starts += 1;
+          return { status: "completed", content: "Job started" };
+        },
+      },
+      model: {
+        id: "fake",
+        async generate(request) {
+          const metadata = { providerId: "fake", model: request.model };
+          systemPrompt ||= request.messages.find(message => message.role === "system")?.content ?? "";
+          const started = request.messages.find(message => message.toolCallId === "start");
+          if (started) {
+            toolResult = started.content ?? "";
+            return { finishReason: "stop", metadata };
+          }
+          const listed = request.messages.find(message => message.toolCallId === "list");
+          if (listed) {
+            const opportunityId =
+              scenario.opportunityId === null
+                ? undefined
+                : (scenario.opportunityId ?? scenario.opportunities[0]!.opportunityId);
+            return {
+              finishReason: "tool_calls",
+              metadata,
+              toolCalls: [{
+                id: "start",
+                name: "skill__author",
+                arguments: opportunityId === undefined
+                  ? { ...scenario.arguments }
+                  : { ...scenario.arguments, opportunityId },
+              }],
+            };
+          }
+          return {
+            finishReason: "tool_calls",
+            metadata,
+            toolCalls: [{ id: "list", name: "capability__list", arguments: {} }],
+          };
+        },
+      },
+      onRunFinished: () => finish(),
+    });
+    try {
+      assert.equal(triage.trigger(scenario.opportunities), true, scenario.label);
+      await finished;
+      assert.equal(starts, scenario.expected.started ? 1 : 0, scenario.label);
+      if (scenario.expected.started) {
+        assert.equal(toolResult, "Job started", scenario.label);
+      } else {
+        assert.match(toolResult, scenario.expected.message, scenario.label);
+      }
+      assert.match(systemPrompt, /Curator discipline/i, scenario.label);
+      assert.doesNotMatch(systemPrompt, /recurring failure with a clear workaround/i, scenario.label);
+    } finally {
+      await triage.dispose();
+    }
+  }
+});
+
 function call(
   tool: RegisteredTool,
   args: Record<string, unknown>
@@ -1266,7 +1488,8 @@ it("blocks redundant background starts in mixed batches and forwards an explicit
   const { opportunities } = toolsFor(hub);
   const flagged = await hub.flag("session-1", { note: "failure", evidenceRefs: [{ type: "event", eventId: "failure" }] });
   const base = { namespace: "fixture", skillId: "inspect", version: "1", contentHash: "hash-1" };
-  const observed = { ...flagged, kind: "recurring_failure" as const, relatedSkills: [base] };
+  const summary = { ...base, skillId: "summary" };
+  const observed = { ...flagged, kind: "recurring_failure" as const, relatedSkills: [base, summary] };
   let complete!: () => void;
   const finished = new Promise<void>(resolve => { complete = resolve; });
   const author = createSkillAuthorSubagent({
@@ -1286,7 +1509,7 @@ it("blocks redundant background starts in mixed batches and forwards an explicit
       async handler() { return { status: "completed", content: "{}" }; } },
     skillAuthorTool: {
       ...author.tool,
-      async listDerivedSkillCoverage() { return [{ ref: { ...base, skillId: "summary" }, status: "validated", dependencies: [base] }]; },
+      async listDerivedSkillCoverage() { return [{ ref: summary, status: "validated", dependencies: [base, summary] }]; },
     },
     model: { id: "test", async generate(request) {
       const metadata = { providerId: "test", model: "test" };
