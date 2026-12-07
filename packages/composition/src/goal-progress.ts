@@ -131,6 +131,14 @@ interface ApproachExpenditureLedger {
   lastRetrospectiveAtStageCount: number;
   /** Total observed approach online ms at the last consumed or reaffirmed retrospective. */
   lastRetrospectiveAtOnlineMs?: number;
+  /** Project-wide online ms accumulated in prior approach scopes since last parent milestone completion. */
+  priorApproachesOnlineMs?: number;
+  /** Approach scope switches within the same project without completing a milestone. */
+  projectApproachSwitches?: number;
+  /** Cumulative setbacks across all approach scopes since last parent milestone completion. */
+  projectSetbackCount?: number;
+  /** Distinct non-project stage workspace IDs interrupted by a setback since last milestone completion. */
+  projectInterruptedStageIds?: readonly string[];
   pendingMacroRetrospectiveReasons: readonly MacroRetrospectiveReason[];
 }
 
@@ -776,8 +784,10 @@ function isApproachLedgerState(value: unknown): value is PersistedApproachLedger
   const id = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
   const integer = (v: unknown): v is number => isNonnegative(v) && Number.isSafeInteger(v);
   const optionalNonNeg = (v: unknown) => v === undefined || isNonnegative(v);
+  const optionalInt = (v: unknown) => v === undefined || integer(v);
   const { projectWorkspaceId, targetMilestoneId, approachId, expectedStages, lastReaffirmedAt, reaffirmedAtStageCount,
     reaffirmsWithoutMilestone, lastRetrospectiveAtStageCount, lastRetrospectiveAtOnlineMs,
+    priorApproachesOnlineMs, projectApproachSwitches, projectSetbackCount, projectInterruptedStageIds,
     pendingMacroRetrospectiveReasons: reasons, stages, losses, doneMilestoneIds } = value;
   if (!id(projectWorkspaceId) || (value.resetAt !== undefined && !isNonnegative(value.resetAt)) ||
     (targetMilestoneId !== undefined && !id(targetMilestoneId)) || (approachId !== undefined && !id(approachId)) ||
@@ -786,6 +796,8 @@ function isApproachLedgerState(value: unknown): value is PersistedApproachLedger
     (lastReaffirmedAt !== undefined && !isNonnegative(lastReaffirmedAt)) ||
     (reaffirmsWithoutMilestone !== undefined && !integer(reaffirmsWithoutMilestone)) || !integer(value.setbackCount) ||
     !integer(lastRetrospectiveAtStageCount) || !optionalNonNeg(lastRetrospectiveAtOnlineMs) ||
+    !optionalNonNeg(priorApproachesOnlineMs) || !optionalInt(projectApproachSwitches) || !optionalInt(projectSetbackCount) ||
+    (projectInterruptedStageIds !== undefined && (!Array.isArray(projectInterruptedStageIds) || !projectInterruptedStageIds.every(id))) ||
     !Array.isArray(doneMilestoneIds) || !doneMilestoneIds.every(id) ||
     !Array.isArray(reasons) || !reasons.every(reason => MACRO_RETROSPECTIVE_REASONS.some(known => known === reason)) ||
     value.pendingMacroRetrospective !== (reasons.length > 0) || !Array.isArray(stages) || !Array.isArray(losses)) return false;
@@ -1562,6 +1574,9 @@ export function createGoalProgressTracker(
     // Legacy checkpoints predate the reaffirmation counter; one prior reaffirmation is provable.
     reaffirmsWithoutMilestone: initial.reaffirmsWithoutMilestone ??
       (initial.reaffirmedAtStageCount !== undefined ? 1 : 0),
+    ...(initial.projectInterruptedStageIds !== undefined && {
+      projectInterruptedStageIds: [...initial.projectInterruptedStageIds],
+    }),
     doneMilestoneIds: [...initial.doneMilestoneIds], pendingMacroRetrospectiveReasons: [...initial.pendingMacroRetrospectiveReasons],
     stages: new Map(initial.stages.map(stage => [stage.workspaceId, { ...stage, detourStarts: [...stage.detourStarts] }])),
     losses: new Map(initial.losses.map(loss => [`${loss.kind}:${loss.resource}`, { ...loss }])),
@@ -1867,12 +1882,28 @@ export function createGoalProgressTracker(
     const { projectWorkspaceId, targetMilestoneId, approachId, expectedStages, setbackCount } = approach;
     const reaffirmsWithoutMilestone = approach.reaffirmsWithoutMilestone ?? 0;
     const recentStages = stageEvidence.slice(-5);
+    const projectOnlineMs = (approach.priorApproachesOnlineMs ?? 0) + totalOnlineMs;
+    const projectApproachSwitches = approach.projectApproachSwitches ?? 0;
+    const projectSetbacks = approach.projectSetbackCount ?? setbackCount;
+    const projectInterruptedStages = approach.projectInterruptedStageIds?.length ?? 0;
+    const includeProjectContinuity =
+      projectApproachSwitches > 0 ||
+      projectSetbacks > setbackCount ||
+      (approach.priorApproachesOnlineMs ?? 0) > 0;
     return {
       projectWorkspaceId, ...(targetMilestoneId !== undefined && { targetMilestoneId }),
       ...(approachId !== undefined && { approachId }), ...(expectedStages !== undefined && { expectedStages }),
       closedStagesWithoutMilestone, stagesSinceLastRetrospective: Math.max(0, closedStagesWithoutMilestone - approach.lastRetrospectiveAtStageCount),
       totalOnlineMs,
       reworkAndUpkeepOnlineMs, totalMovementOnlineMs, totalKnownCommuteM, detourCount, setbackCount,
+      ...(includeProjectContinuity && {
+        projectSinceLastMilestone: {
+          onlineMs: projectOnlineMs,
+          approachSwitches: projectApproachSwitches,
+          setbacks: projectSetbacks,
+          stagesInterruptedBySetback: projectInterruptedStages,
+        },
+      }),
       ...(reaffirmsWithoutMilestone > 0 && { reaffirmsWithoutMilestone }),
       ...(recentStages.length > 0 && { recentStages }),
       byGoalKind: Object.fromEntries(Object.entries(byGoalKind).map(([goalKind, entry]) => [goalKind, {
@@ -1897,7 +1928,14 @@ export function createGoalProgressTracker(
     // A single long open stage also warrants a retrospective, independent of closed-stage count.
     const durationGate = fact.totalOnlineMs >= macroRetroMinOnlineMs &&
       fact.totalOnlineMs - (approach.lastRetrospectiveAtOnlineMs ?? 0) >= macroRetroCooldownOnlineMs;
-    if (!stageCountGate && !durationGate) return;
+    const projectSince = fact.projectSinceLastMilestone;
+    // Renaming approaches repeatedly without completing a milestone must not silence duration-channel reviews.
+    const projectSwitchGate =
+      projectSince !== undefined &&
+      projectSince.approachSwitches >= 2 &&
+      projectSince.onlineMs >= macroRetroMinOnlineMs &&
+      approach.lastRetrospectiveAtOnlineMs === undefined;
+    if (!stageCountGate && !durationGate && !projectSwitchGate) return;
     const { expectedStages, closedStagesWithoutMilestone } = fact;
     if (expectedStages !== undefined) {
       const limit = approach.reaffirmedAtStageCount === undefined ? expectedStages : approach.reaffirmedAtStageCount + Math.max(2, expectedStages);
@@ -1906,7 +1944,10 @@ export function createGoalProgressTracker(
     const duration = Math.max(1, fact.totalOnlineMs);
     if (fact.reworkAndUpkeepOnlineMs / duration >= 0.45) addReviewReason(approach, "high_rework_ratio");
     if (fact.totalMovementOnlineMs / duration >= 0.5 && fact.totalKnownCommuteM >= 1_000) addReviewReason(approach, "high_commute_ratio");
-    if (fact.setbackCount >= 2) addReviewReason(approach, "repeated_setbacks");
+    if (fact.setbackCount >= 2 || (projectSince !== undefined && projectSince.setbacks >= 3)) {
+      addReviewReason(approach, "repeated_setbacks");
+    }
+    if (projectSwitchGate) addReviewReason(approach, "milestone_stalled");
     if (fact.topLosses.some(loss => loss.verifiedStageRunway !== undefined && loss.verifiedStageRunway < 1.5)) {
       addReviewReason(approach, "low_verified_runway");
     }
@@ -1932,12 +1973,37 @@ export function createGoalProgressTracker(
       const approachId = project.approach?.id;
       const scopeKey = approachScopeKey(project.workspaceId, targetMilestoneId, approachId);
       const doneMilestoneIds = project.milestones?.filter(m => m.status === "done").map(m => m.id) ?? [];
-      if (previousScope?.scopeKey !== scopeKey || doneMilestoneIds.length > previousScope.doneMilestoneIds.length ||
-        doneMilestoneIds.some(id => !previousScope.doneMilestoneIds.includes(id))) {
+      const milestoneAdvanced =
+        previousScope !== undefined &&
+        (doneMilestoneIds.length > previousScope.doneMilestoneIds.length ||
+          doneMilestoneIds.some(id => !previousScope.doneMilestoneIds.includes(id)));
+      if (previousScope?.scopeKey !== scopeKey || milestoneAdvanced) {
+        const carryProjectContinuity =
+          previousScope !== undefined &&
+          previousScope.projectWorkspaceId === project.workspaceId &&
+          !milestoneAdvanced;
+        let priorApproachesOnlineMs = 0;
+        if (carryProjectContinuity) {
+          let outgoingOnlineMs = 0;
+          for (const stage of previousScope.stages.values()) {
+            const live = approachVisit?.stage === stage ? approachVisit : undefined;
+            outgoingOnlineMs += live ? visitDurations(live, at, gaps).onlineMs : stage.onlineMs;
+          }
+          priorApproachesOnlineMs = (previousScope.priorApproachesOnlineMs ?? 0) + outgoingOnlineMs;
+        }
         approach = { scopeKey, resetAt: previousScope ? at : undefined, projectWorkspaceId: project.workspaceId, targetMilestoneId, approachId,
           expectedStages: project.approach?.expectedStages, doneMilestoneIds, stages: new Map(), losses: new Map(), setbackCount: 0,
           reaffirmsWithoutMilestone: 0, lastReaffirmedAt: project.approach?.reaffirmedAt,
-          lastRetrospectiveAtStageCount: 0, pendingMacroRetrospectiveReasons: [] };
+          lastRetrospectiveAtStageCount: 0,
+          ...(carryProjectContinuity && {
+            priorApproachesOnlineMs,
+            projectApproachSwitches: (previousScope.projectApproachSwitches ?? 0) + 1,
+            projectSetbackCount: previousScope.projectSetbackCount ?? previousScope.setbackCount,
+            ...(previousScope.projectInterruptedStageIds !== undefined && previousScope.projectInterruptedStageIds.length > 0 && {
+              projectInterruptedStageIds: [...previousScope.projectInterruptedStageIds],
+            }),
+          }),
+          pendingMacroRetrospectiveReasons: [] };
         affectCoveredThroughRun = -1;
         approachVisit = undefined;
         stageStateDirty = true;
@@ -2570,6 +2636,16 @@ export function createGoalProgressTracker(
     recordSetback() {
       if (approach) {
         approach.setbackCount++;
+        approach.projectSetbackCount = (approach.projectSetbackCount ?? approach.setbackCount - 1) + 1;
+        const stageId = activeWorkspace && activeWorkspace.horizon !== "project"
+          ? activeWorkspace.workspaceId
+          : undefined;
+        if (stageId !== undefined) {
+          const existing = approach.projectInterruptedStageIds ?? [];
+          if (!existing.includes(stageId)) {
+            approach.projectInterruptedStageIds = [...existing, stageId].slice(-MAX_RECENT_CLOSED_STAGES);
+          }
+        }
         stageStateDirty = true;
       }
     },
@@ -2921,6 +2997,9 @@ export function createGoalProgressTracker(
         formatVersion: 1, updatedAt, spaces: this.exportVisitedSectors(),
         ...(approach && { approachLedger: {
           ...approach, doneMilestoneIds: [...approach.doneMilestoneIds],
+          ...(approach.projectInterruptedStageIds !== undefined && {
+            projectInterruptedStageIds: [...approach.projectInterruptedStageIds],
+          }),
           pendingMacroRetrospective: approach.pendingMacroRetrospectiveReasons.length > 0,
           pendingMacroRetrospectiveReasons: [...approach.pendingMacroRetrospectiveReasons],
           losses: Array.from(approach.losses.values(), loss => ({ ...loss })),

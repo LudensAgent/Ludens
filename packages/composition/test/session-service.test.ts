@@ -30,8 +30,11 @@ import {
 } from "@ludens/composition/profiles";
 import {
   buildSessionReasoningProfiles,
+  buildSessionRetrospectiveProfile,
   createLearningAwareModePolicy,
+  createSessionHazardTracker,
   createSessionService,
+  DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS,
   extractDisposalObservation,
   createSessionWorldLedger,
   readSessionWorldLedgerSnapshot,
@@ -8129,6 +8132,129 @@ describe("Retrospective run profile", () => {
       assert.match(requestText(request), /DELIBERATE_GUIDANCE/);
     }
     assert.deepEqual(deliberate.reasoning, { enabled: true, effort: "low" });
+  });
+
+  it("caps retrospective maxModelCalls by default unless explicitly overridden", () => {
+    const models = {
+      provider: { providerId: "fake" },
+      fast: "same-model",
+      deliberate: "same-model",
+      deliberateTemplate: { maxModelCalls: 12 },
+      retrospectiveTemplate: { reasoning: { enabled: true, effort: "max" as const } },
+    };
+    const defaultCapped = buildSessionRetrospectiveProfile(models);
+    assert.equal(defaultCapped?.maxModelCalls, DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS);
+
+    const explicit = buildSessionRetrospectiveProfile({
+      ...models,
+      retrospectiveTemplate: {
+        reasoning: { enabled: true, effort: "max" as const },
+        maxModelCalls: 6,
+      },
+    });
+    assert.equal(explicit?.maxModelCalls, 6);
+  });
+
+  it("tracks acute hazard and recovery windows and keeps emergency game events in fast mode", () => {
+    const tracker = createSessionHazardTracker({
+      hazardQuietMs: 20_000,
+      recoverySettleMs: 5_000,
+      recoveryFallbackMs: 120_000,
+    });
+    const baseSignal = {
+      id: "sig-1",
+      sessionId: "ses-1",
+      gameId: "test-game",
+      source: "adapter",
+      category: "player" as const,
+      summary: "event",
+      timestamp: 1_000,
+      payload: {},
+    };
+    assert.equal(tracker.isSafeForReview(1_000), true);
+
+    // Minor setback triggers quiet window.
+    tracker.observeSignal({ ...baseSignal, type: "player.hurt", urgency: "high" }, 1_000);
+    assert.equal(tracker.isSafeForReview(10_000), false);
+    assert.equal(tracker.isSafeForReview(21_000), true);
+
+    // Severe setback blocks until recovery + settle window (or fallback ceiling).
+    tracker.observeSignal({ ...baseSignal, type: "player.death", urgency: "high" }, 30_000);
+    assert.equal(tracker.isSafeForReview(60_000), false, "still awaiting recovery past quiet window");
+    tracker.observeSignal({ ...baseSignal, type: "player.respawned", urgency: "normal" }, 65_000);
+    assert.equal(tracker.isSafeForReview(69_999), false, "within recovery settle window");
+    assert.equal(tracker.isSafeForReview(70_000), true, "safe after recovery settle window");
+
+    // Non-game learning critical signal must not trigger hazard deferral.
+    tracker.observeSignal(
+      { ...baseSignal, category: "learning", type: "ludens.learning.opportunity", urgency: "critical" },
+      80_000
+    );
+    assert.equal(tracker.isSafeForReview(80_001), true);
+
+    // Mode policy keeps acute game_event in fast mode while preserving explicit agent/runtime escalations.
+    let emergency = true;
+    const policy = createLearningAwareModePolicy(new Set(["learning:opp_1:"]), {
+      isEmergencyActive: () => emergency,
+    });
+    for (const [label, input, expectedMode] of [
+      [
+        "emergency game_event with failure streak stays fast",
+        {
+          currentMode: "fast" as const,
+          recentFailures: 10,
+          trigger: { type: "game_event" as const, event: "player.hurt", payload: {} },
+        },
+        "fast",
+      ],
+      [
+        "emergency game_event with learning deliberate ticket stays fast",
+        {
+          currentMode: "fast" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "event" as const,
+          trigger: {
+            type: "game_event" as const,
+            event: "player.death",
+            payload: { eventIds: ["learning:opp_1:1"] },
+          },
+        },
+        "fast",
+      ],
+      [
+        "explicit agent request still escalates during emergency",
+        {
+          currentMode: "fast" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "agent" as const,
+          trigger: { type: "game_event" as const, event: "player.hurt", payload: {} },
+        },
+        "deliberate",
+      ],
+      [
+        "scheduled macro_retrospective still escalates",
+        {
+          currentMode: "fast" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "runtime" as const,
+          trigger: { type: "scheduled" as const, reason: "macro_retrospective" },
+        },
+        "deliberate",
+      ],
+    ] as const) {
+      assert.equal(policy.evaluate(input).mode, expectedMode, label);
+    }
+
+    // Once emergency clears, failure streak escalates normally.
+    emergency = false;
+    assert.equal(
+      policy.evaluate({
+        currentMode: "fast",
+        recentFailures: 10,
+        trigger: { type: "game_event", event: "execution_failed", payload: {} },
+      }).mode,
+      "deliberate"
+    );
   });
 });
 

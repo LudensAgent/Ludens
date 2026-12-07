@@ -451,6 +451,12 @@ function queueRetrospective(
       readonly onlineMs: number;
       readonly closed: boolean;
     }>;
+    readonly projectSinceLastMilestone?: {
+      readonly onlineMs: number;
+      readonly approachSwitches: number;
+      readonly setbacks: number;
+      readonly stagesInterruptedBySetback: number;
+    };
   } = {}
 ) {
   const state = { pending: true, restored: 0 };
@@ -724,7 +730,7 @@ describe("Session Driver", () => {
     });
     assert.match(
       summary.note,
-      /Review cumulative stage expenditure, recentStages, and reaffirmsWithoutMilestone vs milestone progress\./
+      /Review cumulative stage expenditure, recentStages, and reaffirmsWithoutMilestone vs milestone progress/
     );
     assert.match(
       summary.note,
@@ -735,15 +741,73 @@ describe("Session Driver", () => {
       /you may also use skill__author to distill it into a reusable multi-step derived Skill and optionally bind learned skills via reflex__set; creating or binding a Skill is optional\./
     );
     assert.doesNotMatch(summary.note, /you must use skill__author/);
-    assert.match(
+    assert.doesNotMatch(
       summary.note,
       /Explicit prerequisite milestones \(linked via parentMilestoneId\) count as milestone progress rather than rework\./
     );
     assert.match(
       summary.note,
-      /Closing or switching a stage does not automatically update parent findings or constraints or drop superseded context__agenda items; record observed environmental constraints in findings, remove outdated constraints \(removeConstraintIds\), and drop or revise outdated agenda entries if they no longer fit\.$/
+      /Closing or switching a stage does not automatically update parent findings or constraints or drop superseded context__agenda items; record observed environmental constraints in findings, remove outdated constraints \(removeConstraintIds\), and drop or revise outdated agenda entries if they no longer fit\./
+    );
+    assert.match(
+      summary.note,
+      /stop calling tools and reply with a brief text summary to end this review turn so action tools resume immediately on the next turn\.$/
     );
     assert.doesNotMatch(summary.note, /blueprint/i);
+  });
+
+  it("defers macro retrospective during acute hazard and surfaces project continuity, dropped alternatives, and learning opportunities once safe", async (t) => {
+    let safe = false;
+    const { driver, service, runs } = signalDriverFixture(undefined, {
+      continuationState: () => ({ inFlight: null, queued: null }),
+      isRetrospectiveSafeToRun: () => safe,
+      retrospectiveContext: async () => ({
+        droppedAgendaAlternatives: [
+          { id: "ag_4", text: "Craft wool from spider string", note: "Fallback if no sheep" },
+        ],
+        openLearningOpportunities: [
+          { key: "setback:player.death", kind: "setback", severity: "severe", occurrences: 43 },
+        ],
+        activeReflexCount: 0,
+      }),
+    });
+    const key = "session-1";
+    queueRetrospective(service, undefined, {
+      projectSinceLastMilestone: {
+        onlineMs: 3_600_000,
+        approachSwitches: 3,
+        setbacks: 12,
+        stagesInterruptedBySetback: 4,
+      },
+    });
+    t.after(() => driver.stop(key));
+    await driver.start(key);
+    await driver.tick(key);
+    assert.equal(runs.length, 0, "must not launch action-paused retrospective while unsafe");
+    assert.ok(service.peekMacroRetrospective?.(key), "pending retrospective stays intact while deferred");
+
+    safe = true;
+    await driver.tick(key);
+    assert.equal(runs.length, 1);
+    const parsed = JSON.parse(runs[0].signals![0].summary) as {
+      readonly approachLedger: { readonly projectSinceLastMilestone?: unknown };
+      readonly droppedAgendaAlternatives?: unknown;
+      readonly openLearningOpportunities?: unknown;
+      readonly activeReflexCount?: number;
+    };
+    assert.deepEqual(parsed.approachLedger.projectSinceLastMilestone, {
+      onlineMinutes: 60,
+      approachSwitches: 3,
+      setbacks: 12,
+      stagesInterruptedBySetback: 4,
+    });
+    assert.deepEqual(parsed.droppedAgendaAlternatives, [
+      { id: "ag_4", text: "Craft wool from spider string", note: "Fallback if no sheep" },
+    ]);
+    assert.deepEqual(parsed.openLearningOpportunities, [
+      { key: "setback:player.death", kind: "setback", severity: "severe", occurrences: 43 },
+    ]);
+    assert.equal(parsed.activeReflexCount, 0);
   });
 
   for (const failed of [false, true]) {

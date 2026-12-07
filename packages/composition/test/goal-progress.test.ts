@@ -168,6 +168,70 @@ describe("project approach expenditure", () => {
     }
   });
 
+  it("carries project-wide online time, approach switches, and setbacks across approach renames until a milestone completes", () => {
+    const tracker = createGoalProgressTracker({
+      sessionKey: "project-continuity",
+      macroRetrospectiveMinOnlineMs: 1_000,
+      macroRetrospectiveCooldownOnlineMs: 1_000,
+    });
+    const projectWith = (approachId: string, done = false): WorkingContext => ({
+      ...project,
+      approach: { id: approachId, summary: `Approach ${approachId}`, targetMilestoneId: "m1", declaredAt: 0 },
+      milestones: [
+        { id: "m1", title: "Milestone 1", status: done ? "done" : "active", updatedAt: 0 },
+        { id: "m2", title: "Milestone 2", status: "pending", updatedAt: 0 },
+      ],
+    });
+    const stage1 = child("s1", "exploration");
+    const stage2 = child("s2", "construction");
+    const stage3 = child("s3", "gathering");
+
+    // Approach 1: 600ms + 2 setbacks on s1
+    tracker.recordRun({ at: 0, workspace: stage1, parentProject: projectWith("app_1"), hasToolCalls: true });
+    tracker.recordSetback();
+    tracker.recordSetback();
+    tracker.recordRun({ at: 600, workspace: stage1, parentProject: projectWith("app_1"), hasToolCalls: true });
+    assert.equal(tracker.readApproachLedger(600)?.projectSinceLastMilestone, undefined, "single approach stays compact");
+
+    // Approach 2 (rename without milestone completion): 500ms + 1 setback on s2 -> 3 project setbacks
+    tracker.recordRun({ at: 600, workspace: stage2, parentProject: projectWith("app_2"), hasToolCalls: true });
+    tracker.recordSetback();
+    tracker.recordRun({ at: 1_100, workspace: stage2, parentProject: projectWith("app_2"), hasToolCalls: true });
+
+    // Approach 3 (2nd rename without milestone completion): cumulative onlineMs = 1,100 >= 1,000 -> fires retrospective!
+    tracker.recordRun({ at: 1_100, workspace: stage3, parentProject: projectWith("app_3"), hasToolCalls: true });
+    tracker.recordRun({ at: 1_200, workspace: stage3, parentProject: projectWith("app_3"), hasToolCalls: true });
+
+    const ledger = tracker.readApproachLedger(1_200);
+    assert.deepEqual(ledger?.projectSinceLastMilestone, {
+      onlineMs: 1_200,
+      approachSwitches: 2,
+      setbacks: 3,
+      stagesInterruptedBySetback: 2,
+    });
+    const review = tracker.peekMacroRetrospective(1_200);
+    assert.ok(review, "approach renames must not evade retrospective triggers");
+    assert.ok(review.triggerReasons.includes("milestone_stalled"));
+    assert.ok(review.triggerReasons.includes("repeated_setbacks"));
+
+    // Persists and reloads cleanly through exploration ledger file.
+    const parsed = parseExplorationLedgerFile(tracker.exportExplorationLedger(1_200));
+    const resumed = createGoalProgressTracker({
+      sessionKey: "project-continuity-resumed",
+      initialApproachLedger: parsed?.initialApproachLedger,
+    });
+    assert.deepEqual(resumed.readApproachLedger()?.projectSinceLastMilestone, {
+      onlineMs: 1_200,
+      approachSwitches: 2,
+      setbacks: 3,
+      stagesInterruptedBySetback: 2,
+    });
+
+    // Completing a milestone resets project-wide continuity counters.
+    tracker.recordRun({ at: 1_300, workspace: stage3, parentProject: projectWith("app_3", true), hasToolCalls: true });
+    assert.equal(tracker.readApproachLedger(1_300)?.projectSinceLastMilestone, undefined);
+  });
+
   it("triggers each expenditure threshold independently after three closed stages", () => {
     for (const [label, expectedStages, reworkMs, movementMs, commuteM, setbacks, available, reason] of [
       ["stage overrun", 2, 0, 0, 0, 0, undefined, "expected_stages_exceeded"],

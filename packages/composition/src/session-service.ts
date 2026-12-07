@@ -430,6 +430,34 @@ export interface SessionService {
     sessionKey: string,
     predicate: () => boolean | Promise<boolean>
   ): () => void;
+  /**
+   * Read-only quiescent-safety check for scheduling action-paused
+   * `macro_retrospective` turns. Returns false while awaiting recovery from a
+   * severe setback or within the acute hazard settle window.
+   */
+  isRetrospectiveSafeToRun?(sessionKey: string, now?: number): boolean;
+  /**
+   * Read-only bounded context for a `macro_retrospective` turn: previously
+   * dropped agenda alternatives, unaddressed recurring learning opportunities,
+   * and the count of currently active standing orders (reflexes).
+   */
+  retrospectiveContext?(
+    sessionKey: string,
+    now?: number
+  ): Promise<{
+    readonly droppedAgendaAlternatives?: ReadonlyArray<{
+      readonly id: string;
+      readonly text: string;
+      readonly note?: string;
+    }>;
+    readonly openLearningOpportunities?: ReadonlyArray<{
+      readonly key: string;
+      readonly kind: string;
+      readonly severity: string;
+      readonly occurrences: number;
+    }>;
+    readonly activeReflexCount?: number;
+  }>;
   /** Current adapter connection facts for the Driver's heartbeat signal. */
   adapterHealth(sessionKey: string): AdapterHealth | null;
   /**
@@ -579,6 +607,78 @@ function emitLearningWakeups(
  * toggle reasoning mode and invalidate the model KV cache.
  */
 export const DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD = 6;
+/** Default upper bound on model calls inside one action-paused `macro_retrospective` turn. */
+export const DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS = 4;
+/** Acute hazard quiet window before an action-paused retrospective or severe learning wakeup fires. */
+export const RETROSPECTIVE_HAZARD_QUIET_MS = 20_000;
+/** Brief settle window after a recovery/respawn signal before allowing action-paused review. */
+export const RETROSPECTIVE_RECOVERY_SETTLE_MS = 5_000;
+/** Safety fallback ceiling so games without explicit recovery signals never block review forever. */
+export const RETROSPECTIVE_RECOVERY_FALLBACK_MS = 120_000;
+
+const RECOVERY_SIGNAL_RE = /(?:^|\.)(?:respawn|respawned|revive|revived|recovered)$/i;
+
+export interface SessionHazardTracker {
+  observeSignal(signal: GameSignal, now: number): void;
+  isSafeForReview(now: number): boolean;
+}
+
+/**
+ * Tracks game-agnostic acute hazard and unresolved severe-setback windows from
+ * normalized signals so action-paused strategic reviews and slow-mode
+ * auto-escalations do not fire while the Agent is dead or under acute attack.
+ */
+export function createSessionHazardTracker(options?: {
+  readonly hazardQuietMs?: number;
+  readonly recoverySettleMs?: number;
+  readonly recoveryFallbackMs?: number;
+}): SessionHazardTracker {
+  const hazardQuietMs = options?.hazardQuietMs ?? RETROSPECTIVE_HAZARD_QUIET_MS;
+  const recoverySettleMs =
+    options?.recoverySettleMs ?? RETROSPECTIVE_RECOVERY_SETTLE_MS;
+  const recoveryFallbackMs =
+    options?.recoveryFallbackMs ?? RETROSPECTIVE_RECOVERY_FALLBACK_MS;
+  let awaitingRecovery = false;
+  let awaitingRecoverySince: number | undefined;
+  let hazardQuietUntil = 0;
+
+  return {
+    observeSignal(signal, now) {
+      const driverKind = classifySignalForAffect(signal)?.driverKind;
+      if (driverKind === "severe_setback") {
+        awaitingRecovery = true;
+        awaitingRecoverySince = now;
+        hazardQuietUntil = Math.max(hazardQuietUntil, now + hazardQuietMs);
+        return;
+      }
+      if (RECOVERY_SIGNAL_RE.test(signal.type)) {
+        awaitingRecovery = false;
+        awaitingRecoverySince = undefined;
+        hazardQuietUntil = Math.max(hazardQuietUntil, now + recoverySettleMs);
+        return;
+      }
+      if (
+        driverKind === "minor_setback" ||
+        (signal.urgency === "critical" &&
+          signal.category !== "learning" &&
+          signal.category !== "execution" &&
+          signal.category !== "system")
+      ) {
+        hazardQuietUntil = Math.max(hazardQuietUntil, now + hazardQuietMs);
+      }
+    },
+    isSafeForReview(now) {
+      if (
+        awaitingRecovery &&
+        awaitingRecoverySince !== undefined &&
+        now - awaitingRecoverySince < recoveryFallbackMs
+      ) {
+        return false;
+      }
+      return now >= hazardQuietUntil;
+    },
+  };
+}
 
 export interface LearningAwareModePolicyOptions extends DefaultModePolicyOptions {
   /**
@@ -587,6 +687,12 @@ export interface LearningAwareModePolicyOptions extends DefaultModePolicyOptions
    * would otherwise keep or select `fast` mode.
    */
   readonly consumeEscalation?: () => boolean;
+  /**
+   * Returns true while the session is in an acute hazard or unresolved
+   * severe-setback window. Real-time `game_event` triggers stay in `fast` mode
+   * rather than auto-escalating to slower `deliberate` reasoning.
+   */
+  readonly isEmergencyActive?: () => boolean;
 }
 
 /**
@@ -626,6 +732,20 @@ export function createLearningAwareModePolicy(
   return {
     evaluate(input) {
       const decision = base.evaluate(input);
+      if (
+        policyOptions?.isEmergencyActive?.() === true &&
+        input.trigger?.type === "game_event" &&
+        input.currentMode === "fast" &&
+        (decision.source === "policy" || decision.source === "event_suggestion")
+      ) {
+        return {
+          mode: "fast",
+          previousMode: input.currentMode,
+          changed: false,
+          reason: "acute emergency game event kept in fast mode",
+          source: "runtime",
+        };
+      }
       if (
         decision.mode === "fast" &&
         input.suggestedMode !== undefined &&
@@ -739,6 +859,7 @@ interface LiveSession {
   readonly affectController?: AffectSessionController;
   readonly pausedIntervals: { current: readonly OfflineTimeInterval[] };
   readonly goalProgress: GoalProgressTracker;
+  readonly hazardTracker: SessionHazardTracker;
   readonly flushVisitedSectors: (options?: { readonly force?: boolean }) => Promise<void>;
   readonly worldLedger: ReturnType<typeof createSessionWorldLedger>;
   readonly workspaceStore: WorkingContextStore;
@@ -1566,13 +1687,23 @@ export function buildSessionRetrospectiveProfile(
     return undefined;
   }
   const templates = resolveSessionTemplates(models);
+  const retrospectiveOverrides: Partial<ReasoningProfileTemplate> =
+    models.retrospectiveTemplate.maxModelCalls === undefined
+      ? {
+          ...models.retrospectiveTemplate,
+          maxModelCalls: Math.min(
+            templates.deliberate.maxModelCalls,
+            DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS
+          ),
+        }
+      : models.retrospectiveTemplate;
   return buildReasoningProfiles({
     provider: models.provider.providerId,
     models: {
       fast: models.fast,
       deliberate: models.deliberate,
     },
-    deliberate: mergeTemplate(templates.deliberate, models.retrospectiveTemplate),
+    deliberate: mergeTemplate(templates.deliberate, retrospectiveOverrides),
   }).deliberate;
 }
 
@@ -2655,9 +2786,18 @@ export function createSessionService(
           ...(macroRetrospectiveSessions.has(record.sessionKey) && { isMacroRetrospective: true }) };
       };
       const toolActivity = { seenInRun: false };
+      const hazardTracker = createSessionHazardTracker();
       let reflexEngine: ReflexEngine | undefined;
       const profiles = buildModels(profile);
-      const retrospectiveProfile = buildSessionRetrospectiveProfile(profile.models);
+      const retrospectiveProfile =
+        buildSessionRetrospectiveProfile(profile.models) ??
+        Object.freeze({
+          ...profiles.deliberate,
+          maxModelCalls: Math.min(
+            profiles.deliberate.maxModelCalls,
+            DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS
+          ),
+        });
       const preSubscribeAt = clock();
       handle = await createSessionRuntime({
         module: moduleEntry.module,
@@ -2866,13 +3006,15 @@ export function createSessionService(
           isMacroRetrospectiveActive: () => macroRetrospectiveSessions.has(record.sessionKey),
         }),
         onSignal: (signal) => {
+          const signalNow = clock();
+          hazardTracker.observeSignal(signal, signalNow);
           peerChat.recordSignal(signal);
           if (classifySignalForAffect(signal)?.driverKind === "severe_setback") goalProgress.recordSetback();
           affectController?.recordSignal(signal, offlineIntervalsRef.current, pausedIntervalsRef.current);
           void (async () => {
             const observed = await learning.observe({
               source: "event",
-              at: clock(),
+              at: signalNow,
               data: {
                 eventId: signal.id,
                 type: signal.type,
@@ -2883,7 +3025,10 @@ export function createSessionService(
                   : {}),
               },
             });
-            if (observed.some((entry) => entry.severity === "severe")) {
+            if (
+              observed.some((entry) => entry.severity === "severe") &&
+              hazardTracker.isSafeForReview(clock())
+            ) {
               const wakeups = await learning.hub.drainWakeups(
                 record.sessionKey,
                 clock()
@@ -2915,19 +3060,16 @@ export function createSessionService(
                   affectController?.consumeEscalation() ?? false;
                 return goalProgress.consumeEscalation() || affectEscalation;
               },
+              isEmergencyActive: () => !hazardTracker.isSafeForReview(clock()),
             }
           ),
           modeDefaults: (trigger) => defaultModeForTrigger(trigger, modeDefaults),
-          ...(retrospectiveProfile === undefined
-            ? {}
-            : {
-                resolveRunProfile: ({ trigger, mode }) =>
-                  mode === "deliberate" &&
-                  trigger.type === "scheduled" &&
-                  trigger.reason === "macro_retrospective"
-                    ? retrospectiveProfile
-                    : undefined,
-              }),
+          resolveRunProfile: ({ trigger, mode }) =>
+            mode === "deliberate" &&
+            trigger.type === "scheduled" &&
+            trigger.reason === "macro_retrospective"
+              ? retrospectiveProfile
+              : undefined,
           onModeChange: (record) => {
             modeDecisions.set(record.sessionId, record);
           },
@@ -3605,6 +3747,7 @@ export function createSessionService(
         continuation,
         learning,
         goalProgress,
+        hazardTracker,
         flushVisitedSectors,
         worldLedger,
         agendaStore,
@@ -4645,6 +4788,53 @@ export function createSessionService(
       };
     },
 
+    isRetrospectiveSafeToRun(sessionKey, now) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return true;
+      }
+      return session.hazardTracker.isSafeForReview(now ?? clock());
+    },
+
+    async retrospectiveContext(sessionKey, now) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return {};
+      }
+      const at = now ?? clock();
+      const [dropped, opportunities, orders] = await Promise.all([
+        session.agendaStore.list({ status: "dropped", limit: 5 }).catch(() => []),
+        session.learning?.hub.list(sessionKey, { limit: 20 }).catch(() => []) ?? Promise.resolve([]),
+        session.reflexStore?.list(sessionKey).catch(() => []) ?? Promise.resolve(undefined),
+      ]);
+      const droppedAgendaAlternatives = dropped.map((item) => ({
+        id: item.id,
+        text: item.text,
+        ...(item.note !== undefined && { note: item.note }),
+      }));
+      const openLearningOpportunities = opportunities
+        .filter((opp) => opp.status === "open" || opp.status === "delivered")
+        .sort((left, right) => right.occurrences - left.occurrences)
+        .slice(0, 5)
+        .map((opp) => ({
+          key: opp.key,
+          kind: opp.kind,
+          severity: opp.severity,
+          occurrences: opp.occurrences,
+        }));
+      const activeReflexCount =
+        orders === undefined
+          ? undefined
+          : orders.filter(
+              (order) => order.expiresAt > at && order.triggerCount < order.maxTriggers
+            ).length;
+      return {
+        ...(droppedAgendaAlternatives.length > 0 && { droppedAgendaAlternatives }),
+        ...(openLearningOpportunities.length > 0 && { openLearningOpportunities }),
+        ...(activeReflexCount !== undefined && { activeReflexCount }),
+      };
+    },
+
     consumeGoalStagnationEscalation(sessionKey) {
       const session = live.get(sessionKey);
       const affectEscalation = session?.affectController?.consumeEscalation() ?? false;
@@ -5086,8 +5276,10 @@ export function createSessionService(
               learning.triage.trigger(passive.map((entry) => entry.opportunity));
             }
           }
-          const wakeups = await learning.hub.drainWakeups(sessionKey, clock());
-          emitLearningWakeups(learning, wakeups);
+          if (session.hazardTracker.isSafeForReview(clock())) {
+            const wakeups = await learning.hub.drainWakeups(sessionKey, clock());
+            emitLearningWakeups(learning, wakeups);
+          }
         } catch (error) {
           options.onLearningError?.(sessionKey, error);
         }

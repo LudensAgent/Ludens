@@ -207,6 +207,17 @@ export interface ApproachExpenditureLedgerFact {
   readonly totalKnownCommuteM: number;
   readonly detourCount: number;
   readonly setbackCount: number;
+  /**
+   * Project-wide cumulative facts since the last parent milestone completion.
+   * Unlike per-approach counters, these never reset when `approachId` or
+   * `targetMilestoneId` changes without completing a milestone.
+   */
+  readonly projectSinceLastMilestone?: {
+    readonly onlineMs: number;
+    readonly approachSwitches: number;
+    readonly setbacks: number;
+    readonly stagesInterruptedBySetback: number;
+  };
   /** Times the Agent reaffirmed the current approach within this scope without advancing a parent milestone. */
   readonly reaffirmsWithoutMilestone?: number;
   /** Last observed stages in this approach scope, oldest first, bounded to the most recent five. */
