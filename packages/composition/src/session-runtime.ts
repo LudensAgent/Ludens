@@ -1386,6 +1386,20 @@ export function formatCompactInputParams(
   return `${ordered.slice(0, maxFields).join(", ")}, ...`;
 }
 
+/**
+ * Collapse whitespace and keep the first sentence, falling back to a bounded
+ * prefix with an ellipsis. Both base and derived skill indexes share this so a
+ * description is never repeated in two slightly different truncations.
+ */
+function conciseSkillSentence(cleaned: string, maxChars = 96): string {
+  const sentenceEnd = cleaned.search(/[.!?。！？](?:\s|$)/);
+  if (sentenceEnd > 0 && sentenceEnd <= maxChars) {
+    return cleaned.slice(0, sentenceEnd + 1);
+  }
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, maxChars - 3).trimEnd()}...`;
+}
+
 export function formatBaseSkillCatalog(
   entries: ReadonlyArray<{
     readonly skillId: string;
@@ -1402,15 +1416,8 @@ export function formatBaseSkillCatalog(
     const id = entry.skillId.trim();
     if (id.length === 0 || byId.has(id)) continue;
     const cleaned = entry.description.replace(/\s+/g, " ").trim();
-    const sentenceEnd = cleaned.search(/[.!?。！？](?:\s|$)/);
-    const firstSentence =
-      sentenceEnd > 0 && sentenceEnd <= 96
-        ? cleaned.slice(0, sentenceEnd + 1)
-        : cleaned.length <= 96
-          ? cleaned
-          : `${cleaned.slice(0, 93).trimEnd()}...`;
     byId.set(id, {
-      description: firstSentence,
+      description: conciseSkillSentence(cleaned),
       ...(entry.params === undefined ? {} : { params: entry.params }),
     });
   }
@@ -1426,6 +1433,111 @@ export function formatBaseSkillCatalog(
     "Base skills (call by skillId; capability__list/resource__read for nested schemas):",
     ...lines,
   ].join("\n");
+}
+
+export interface DerivedSkillIndexEntry {
+  readonly skillId: string;
+  readonly description: string;
+  readonly params?: string;
+  readonly status: "active" | "candidate";
+  /** Exact `namespace/skillId@version#contentHash` for unpromoted candidates. */
+  readonly refString?: string;
+}
+
+const DERIVED_SKILL_SENTENCE_CHARS = 95;
+
+/**
+ * Render the Agent-visible index of learned (derived) Skills for the dynamic
+ * `<runtime_context>` tail. It is deliberately separate from
+ * `formatBaseSkillCatalog` so the cached system prompt stays byte-stable while
+ * learned Skills appear and change. Returns `undefined` when no derived Skill
+ * exists, so a session with none pays zero context tokens.
+ */
+export function formatDerivedSkillIndex(
+  entries: readonly DerivedSkillIndexEntry[],
+  options?: { readonly maxActive?: number; readonly maxCandidates?: number },
+): string | undefined {
+  const maxActive = Math.max(0, options?.maxActive ?? 12);
+  const maxCandidates = Math.max(0, options?.maxCandidates ?? 3);
+  const activeById = new Map<
+    string,
+    { readonly description: string; readonly params?: string }
+  >();
+  const candidateById = new Map<
+    string,
+    {
+      readonly description: string;
+      readonly params?: string;
+      readonly refString: string;
+    }
+  >();
+  for (const entry of entries) {
+    const id = entry.skillId.trim();
+    if (id.length === 0) continue;
+    const description = conciseSkillSentence(
+      entry.description.replace(/\s+/g, " ").trim(),
+      DERIVED_SKILL_SENTENCE_CHARS,
+    );
+    const params = entry.params === undefined ? {} : { params: entry.params };
+    if (entry.status === "active") {
+      if (!activeById.has(id)) {
+        activeById.set(id, { description, ...params });
+      }
+    } else if (entry.refString !== undefined && !candidateById.has(id)) {
+      candidateById.set(id, { description, refString: entry.refString, ...params });
+    }
+  }
+  // A promoted skill must never also appear as a pending candidate.
+  for (const id of activeById.keys()) candidateById.delete(id);
+
+  const compareIds = (a: string, b: string): number =>
+    a < b ? -1 : a > b ? 1 : 0;
+  const active = [...activeById.entries()]
+    .sort((a, b) => compareIds(a[0], b[0]))
+    .slice(0, maxActive);
+  const candidates = [...candidateById.entries()]
+    .sort((a, b) => compareIds(a[0], b[0]))
+    .slice(0, maxCandidates);
+
+  const lines: string[] = [];
+  if (active.length > 0) {
+    lines.push(
+      "Learned skills (active derived; call via skill__execute by skillId or bind via reflex__set):",
+    );
+    for (const [id, info] of active) {
+      const head = info.params === undefined ? id : `${id}(${info.params})`;
+      lines.push(
+        info.description.length > 0
+          ? `- ${head}: ${info.description}`
+          : `- ${head}`,
+      );
+    }
+    if (activeById.size > active.length) {
+      lines.push(
+        `(+${activeById.size - active.length} more active derived skills; use capability__list to inspect all)`,
+      );
+    }
+  }
+  if (candidates.length > 0) {
+    lines.push(
+      "Pending derived candidates (trial via skill__execute with exact ref, then skill__manage promote_after_trial):",
+    );
+    for (const [id, info] of candidates) {
+      const head = info.params === undefined ? id : `${id}(${info.params})`;
+      const reference = `${head} [ref=${info.refString}]`;
+      lines.push(
+        info.description.length > 0
+          ? `- ${reference}: ${info.description}`
+          : `- ${reference}`,
+      );
+    }
+    if (candidateById.size > candidates.length) {
+      lines.push(
+        `(+${candidateById.size - candidates.length} more candidates)`,
+      );
+    }
+  }
+  return lines.length === 0 ? undefined : lines.join("\n");
 }
 
 function stableSkillCatalogPrompts(
@@ -1771,6 +1883,11 @@ export async function createSessionRuntime(
   const historicalActiveRefsByIdentity = new Map<string, SkillRef>();
   const openCandidateHeadByKey = new Map<string, SkillRef>();
   const shadowedCandidateHeadByKey = new Map<string, SkillRef>();
+  // Learned-skill tail cache. Populated at startup and refreshed after a Skill
+  // mutation, so the per-turn context reader never performs discovery I/O.
+  let cachedDerivedSkillIndex: string | undefined;
+  let cachedDerivedSkillIndexUpdatedAt = 0;
+  let onSkillIndexMutated: (() => void) | undefined;
   let resolveInstalledSkillImpl = buildInstalledSkillResolver([]);
   const rebuildInstalledSkillResolver = (): void => {
     resolveInstalledSkillImpl = buildInstalledSkillResolver(
@@ -1832,6 +1949,7 @@ export async function createSessionRuntime(
       shadowedCandidateHeadByKey.set(key, ref);
     }
     rebuildInstalledSkillResolver();
+    onSkillIndexMutated?.();
   };
   const resolveInstalledSkill = (handle: string): SkillRef | undefined =>
     resolveInstalledSkillImpl(handle);
@@ -1867,9 +1985,15 @@ export async function createSessionRuntime(
       ...(input.onSkillAuthorUpdated === undefined
         ? {}
         : { onJobUpdated: input.onSkillAuthorUpdated }),
-      ...(input.onSkillAuthorCompleted === undefined
-        ? {}
-        : { onJobCompleted: input.onSkillAuthorCompleted }),
+      // Author completion can publish a candidate without going through the
+      // management tool, so refresh the learned-skill tail here as well.
+      onJobCompleted: (record) => {
+        try {
+          input.onSkillAuthorCompleted?.(record);
+        } finally {
+          onSkillIndexMutated?.();
+        }
+      },
     },
     clock,
   });
@@ -1889,74 +2013,79 @@ export async function createSessionRuntime(
     readonly description: string;
     readonly params?: string;
   }[] = [];
-  {
-    type DiscoveryItem = Awaited<ReturnType<typeof skills.discovery.list>>["items"][number];
-    const rankActive = (item: DiscoveryItem) => {
-      const registration = item.owner.registration;
-      const bound = executionBindings.length > 0 && (item.kind === "base"
-        ? registration?.status === "registered" && executionBindings.some(binding =>
-            binding.bindingKey === registration.implementation.bindingKey &&
-            binding.implementationId === registration.implementation.implementationId &&
-            binding.implementationVersion === registration.implementation.implementationVersion &&
-            (binding.registrationId === undefined || binding.registrationId === registration.registrationId) &&
-            (binding.providerRegistrationRevision === undefined || binding.providerRegistrationRevision === registration.providerRegistrationRevision))
-        : item.requiredImplementations !== undefined && item.requiredImplementations.every(required =>
-            executionBindings.some(binding =>
-              binding.bindingKey === required.bindingKey &&
-              binding.implementationId === required.implementationId &&
-              binding.implementationVersion === required.implementationVersion)));
-      const release = item.release?.status === "active" ? item.release : undefined;
-      return {
-        item,
-        bound: Number(bound),
-        compatible: Number(item.compatibility.status === "compatible"),
-        isDefault: Number(release?.isDefault === true),
-        revision: release?.releaseRevision ?? -1,
-        version: /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(item.ref.version),
-        identity: skillRefIdentityKey(item.ref),
-      };
+  type DiscoveryItem = Awaited<ReturnType<typeof skills.discovery.list>>["items"][number];
+  const rankActive = (item: DiscoveryItem) => {
+    const registration = item.owner.registration;
+    const bound = executionBindings.length > 0 && (item.kind === "base"
+      ? registration?.status === "registered" && executionBindings.some(binding =>
+          binding.bindingKey === registration.implementation.bindingKey &&
+          binding.implementationId === registration.implementation.implementationId &&
+          binding.implementationVersion === registration.implementation.implementationVersion &&
+          (binding.registrationId === undefined || binding.registrationId === registration.registrationId) &&
+          (binding.providerRegistrationRevision === undefined || binding.providerRegistrationRevision === registration.providerRegistrationRevision))
+      : item.requiredImplementations !== undefined && item.requiredImplementations.every(required =>
+          executionBindings.some(binding =>
+            binding.bindingKey === required.bindingKey &&
+            binding.implementationId === required.implementationId &&
+            binding.implementationVersion === required.implementationVersion)));
+    const release = item.release?.status === "active" ? item.release : undefined;
+    return {
+      item,
+      bound: Number(bound),
+      compatible: Number(item.compatibility.status === "compatible"),
+      isDefault: Number(release?.isDefault === true),
+      revision: release?.releaseRevision ?? -1,
+      version: /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(item.ref.version),
+      identity: skillRefIdentityKey(item.ref),
     };
-    const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
-    const compareActive = (a: ReturnType<typeof rankActive>, b: ReturnType<typeof rankActive>) => {
-      const rank = a.bound - b.bound || a.compatible - b.compatible ||
-        a.isDefault - b.isDefault || a.revision - b.revision;
-      if (rank !== 0) return rank;
-      if (a.version === null || b.version === null) {
-        return compareText(a.item.ref.version, b.item.ref.version) || compareText(a.identity, b.identity);
-      }
-      for (const index of [1, 2, 3]) {
-        const difference = BigInt(a.version[index]!) - BigInt(b.version[index]!);
+  };
+  const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+  const compareActive = (a: ReturnType<typeof rankActive>, b: ReturnType<typeof rankActive>) => {
+    const rank = a.bound - b.bound || a.compatible - b.compatible ||
+      a.isDefault - b.isDefault || a.revision - b.revision;
+    if (rank !== 0) return rank;
+    if (a.version === null || b.version === null) {
+      return compareText(a.item.ref.version, b.item.ref.version) || compareText(a.identity, b.identity);
+    }
+    for (const index of [1, 2, 3]) {
+      const difference = BigInt(a.version[index]!) - BigInt(b.version[index]!);
+      if (difference !== 0n) return difference > 0n ? 1 : -1;
+    }
+    const aPrerelease = a.version[4];
+    const bPrerelease = b.version[4];
+    if (aPrerelease === undefined || bPrerelease === undefined) {
+      return Number(aPrerelease === undefined) - Number(bPrerelease === undefined) ||
+        compareText(a.identity, b.identity);
+    }
+    const aParts = aPrerelease.split(".");
+    const bParts = bPrerelease.split(".");
+    for (let index = 0; index < Math.min(aParts.length, bParts.length); index += 1) {
+      const left = aParts[index]!;
+      const right = bParts[index]!;
+      const leftNumeric = /^\d+$/.test(left);
+      const rightNumeric = /^\d+$/.test(right);
+      if (leftNumeric && rightNumeric) {
+        const difference = BigInt(left) - BigInt(right);
         if (difference !== 0n) return difference > 0n ? 1 : -1;
+      } else {
+        const difference = Number(rightNumeric) - Number(leftNumeric) || compareText(left, right);
+        if (difference !== 0) return difference;
       }
-      const aPrerelease = a.version[4];
-      const bPrerelease = b.version[4];
-      if (aPrerelease === undefined || bPrerelease === undefined) {
-        return Number(aPrerelease === undefined) - Number(bPrerelease === undefined) ||
-          compareText(a.identity, b.identity);
-      }
-      const aParts = aPrerelease.split(".");
-      const bParts = bPrerelease.split(".");
-      for (let index = 0; index < Math.min(aParts.length, bParts.length); index += 1) {
-        const left = aParts[index]!;
-        const right = bParts[index]!;
-        const leftNumeric = /^\d+$/.test(left);
-        const rightNumeric = /^\d+$/.test(right);
-        if (leftNumeric && rightNumeric) {
-          const difference = BigInt(left) - BigInt(right);
-          if (difference !== 0n) return difference > 0n ? 1 : -1;
-        } else {
-          const difference = Number(rightNumeric) - Number(leftNumeric) || compareText(left, right);
-          if (difference !== 0) return difference;
-        }
-      }
-      return aParts.length - bParts.length || compareText(a.identity, b.identity);
-    };
+    }
+    return aParts.length - bParts.length || compareText(a.identity, b.identity);
+  };
+  /**
+   * One bounded discovery pass. Startup and post-mutation refreshes share it so
+   * ranking, candidate-head selection and page bounds never diverge.
+   */
+  const scanSkillDiscovery = async () => {
     const primaryActive = new Map<string, ReturnType<typeof rankActive>>();
     const primaryBase = new Map<string, ReturnType<typeof rankActive>>();
     const openCandidates: {
       readonly ref: SkillRef;
       readonly revision: number;
     }[] = [];
+    const itemByIdentity = new Map<string, DiscoveryItem>();
     let cursor: string | undefined;
     for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
       const page = await skills.discovery.list({
@@ -1966,6 +2095,7 @@ export async function createSessionRuntime(
         ...(cursor === undefined ? {} : { cursor }),
       });
       for (const item of page.items) {
+        itemByIdentity.set(skillRefIdentityKey(item.ref), item);
         const isActiveBase =
           item.kind === "base" &&
           item.owner.registration?.status === "registered";
@@ -1998,10 +2128,74 @@ export async function createSessionRuntime(
       if (page.nextCursor === undefined) break;
       cursor = page.nextCursor;
     }
-    for (const [key, { item }] of primaryActive) {
+    return { primaryActive, primaryBase, openCandidates, itemByIdentity };
+  };
+  type SkillDiscoveryScan = Awaited<ReturnType<typeof scanSkillDiscovery>>;
+
+  const derivedSkillIndexEntry = (
+    item: DiscoveryItem,
+    status: DerivedSkillIndexEntry["status"],
+  ): DerivedSkillIndexEntry => {
+    const schema = item.inlineInputSchema ??
+      (item.inputContract === undefined
+        ? undefined
+        : contractsByRef.get(
+            `${item.inputContract.id}@${item.inputContract.version}`,
+          )?.input);
+    const params = formatCompactInputParams(schema);
+    return {
+      skillId: item.ref.skillId,
+      description: item.description,
+      ...(params === undefined ? {} : { params }),
+      status,
+      ...(status === "candidate"
+        ? {
+            refString: `${item.ref.namespace}/${item.ref.skillId}@${item.ref.version}#${item.ref.contentHash}`,
+          }
+        : {}),
+    };
+  };
+  /**
+   * Rebuild only the learned-skill tail from one scan. Active derived releases
+   * are listed first; open candidate heads are listed separately unless an
+   * active release already owns the same readable name.
+   */
+  const updateDerivedSkillIndex = (scan: SkillDiscoveryScan): void => {
+    const entries: DerivedSkillIndexEntry[] = [];
+    for (const { item } of scan.primaryActive.values()) {
+      if (item.kind === "derived") {
+        entries.push(derivedSkillIndexEntry(item, "active"));
+      }
+    }
+    const activeKeys = new Set(scan.primaryActive.keys());
+    const candidateHeads = new Map<
+      string,
+      { readonly ref: SkillRef; readonly revision: number }
+    >();
+    for (const entry of scan.openCandidates) {
+      const key = `${entry.ref.namespace}/${entry.ref.skillId}`;
+      if (activeKeys.has(key)) continue;
+      const previous = candidateHeads.get(key);
+      if (previous === undefined || entry.revision >= previous.revision) {
+        candidateHeads.set(key, entry);
+      }
+    }
+    for (const entry of candidateHeads.values()) {
+      const item = scan.itemByIdentity.get(skillRefIdentityKey(entry.ref));
+      if (item !== undefined) {
+        entries.push(derivedSkillIndexEntry(item, "candidate"));
+      }
+    }
+    cachedDerivedSkillIndex = formatDerivedSkillIndex(entries);
+    cachedDerivedSkillIndexUpdatedAt = clock();
+  };
+
+  {
+    const scan = await scanSkillDiscovery();
+    for (const [key, { item }] of scan.primaryActive) {
       primaryActiveRefByKey.set(key, item.ref);
     }
-    for (const { item } of primaryBase.values()) {
+    for (const { item } of scan.primaryBase.values()) {
       const contract = item.inputContract === undefined
         ? undefined
         : contractsByRef.get(`${item.inputContract.id}@${item.inputContract.version}`);
@@ -2013,7 +2207,7 @@ export async function createSessionRuntime(
       });
     }
     const highestOpenCandidateRevision = new Map<string, number>();
-    for (const entry of openCandidates) {
+    for (const entry of scan.openCandidates) {
       const key = `${entry.ref.namespace}/${entry.ref.skillId}`;
       const previousRevision = highestOpenCandidateRevision.get(key) ?? -1;
       if (entry.revision >= previousRevision) {
@@ -2026,7 +2220,21 @@ export async function createSessionRuntime(
       }
     }
     rebuildInstalledSkillResolver();
+    updateDerivedSkillIndex(scan);
   }
+  // Mutations are rare, so re-scanning after one is cheap; a generation token
+  // keeps an older in-flight scan from overwriting a newer one. The per-turn
+  // context reader itself never performs discovery I/O.
+  let derivedSkillIndexRefreshGeneration = 0;
+  const refreshDerivedSkillIndex = async (): Promise<void> => {
+    const generation = ++derivedSkillIndexRefreshGeneration;
+    const scan = await scanSkillDiscovery();
+    if (generation !== derivedSkillIndexRefreshGeneration) return;
+    updateDerivedSkillIndex(scan);
+  };
+  onSkillIndexMutated = () => {
+    void refreshDerivedSkillIndex().catch(() => undefined);
+  };
   let activeSessionIdForTail: SessionId | undefined;
   let blueprintDesignSequence = 0;
   const blueprintDesignEvents = {
@@ -3711,6 +3919,22 @@ export async function createSessionRuntime(
               createdAt: latestAuthorAt || clock(),
             });
           }
+        }
+        // Learned (derived) Skills change during a session, so they live in the
+        // volatile tail instead of the cached system prompt. The cache is
+        // refreshed on mutation, never per turn, and is absent when the
+        // session has no derived Skills (zero token overhead).
+        if (
+          cachedDerivedSkillIndex !== undefined &&
+          cachedDerivedSkillIndex.length > 0
+        ) {
+          out.push({
+            id: "skill:learned_index",
+            kind: "observation" as const,
+            source: "skill_catalog",
+            summary: cachedDerivedSkillIndex,
+            createdAt: cachedDerivedSkillIndexUpdatedAt,
+          });
         }
         const repetitionSignal = repetitionTracker.signal(clock(), {
           blueprintToolsAvailable: hasBlueprintDesignTool,
