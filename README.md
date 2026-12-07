@@ -53,6 +53,8 @@ and adapter runtimes are linked statically through an operator-controlled catalo
 
 Requires **Node.js 24+** (verified on `v24.14.1`) and **npm 10+**. Backend workspaces run `.ts` source directly via Node 24 native type stripping without a build step.
 
+> Using an AI coding agent to install and verify Ludens? Point it to [`INSTALL.md`](INSTALL.md).
+
 ```sh
 git clone https://github.com/LudensAgent/Ludens.git
 cd Ludens
@@ -215,6 +217,7 @@ Automated suites and scripted examples verify contracts, state transitions, perm
 
 | Document | Scope |
 |---|---|
+| [INSTALL.md](INSTALL.md) | Agent-executable installation and verification runbook (`OBJECTIVE`, `DONE WHEN`, guardrails). |
 | [AGENTS.md](AGENTS.md) | Mandatory development rules, Agent autonomy boundaries and review workflow. |
 | [CODING_STANDARDS.md](CODING_STANDARDS.md) | Code review standards, `@ludens/core/<module>` import rules and testing seams. |
 | [docs/runtime/mind-runtime.md](docs/runtime/mind-runtime.md) | MindRuntime public API, A0–A4 configurations and lifecycle contracts. |

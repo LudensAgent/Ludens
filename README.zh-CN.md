@@ -50,6 +50,8 @@ Ludens 将游戏无关的心智运行时、技能系统、记忆与知识资源�
 
 需要 **Node.js 24+**（已验证版本 `v24.14.1`）与 **npm 10+**。后端工作区利用 Node 24 原生 TypeScript 类型擦除直接运行 `.ts` 源码，无需额外编译。
 
+> 使用 AI Agent 自动安装与体检？直接让你的 Agent 读取并执行 [`INSTALL.md`](INSTALL.md)。
+
 ```sh
 git clone https://github.com/LudensAgent/Ludens.git
 cd Ludens
@@ -211,6 +213,7 @@ npm run bench:cache --workspace @ludens/core
 
 | 文档 | 内容范围 |
 |---|---|
+| [INSTALL.md](INSTALL.md) | 面向 AI Agent 的可执行安装与验收手册（含 `OBJECTIVE`、`DONE WHEN` 与安全护栏）。 |
 | [AGENTS.md](AGENTS.md) | 强制开发规范、Agent 自主权边界与评审流程。 |
 | [CODING_STANDARDS.md](CODING_STANDARDS.md) | 代码审查标准、`@ludens/core/<module>` 导入约束与测试接缝规则。 |
 | [docs/runtime/mind-runtime.md](docs/runtime/mind-runtime.md) | MindRuntime 公开 API、A0–A4 组合配置与生命周期契约。 |
