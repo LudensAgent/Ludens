@@ -14,7 +14,11 @@ import {
   type SkillValidationFailureStatus,
   type SkillValidator,
 } from "@ludens/capabilities/validation/validator";
-import { createSkillDiscovery } from "@ludens/capabilities/discovery";
+import {
+  createSkillDiscovery,
+  type SkillDiscoveryItem,
+  type SkillDiscoveryListInput,
+} from "@ludens/capabilities/discovery";
 import {
   createSkillLockedClosureValidator,
   createSkillResolver,
@@ -43,6 +47,8 @@ import {
   createSkillEvidenceRecorder,
   createSkillManagementTools,
   SKILL_MANAGE_TOOL_NAME,
+  type SkillAuthorCatalogSummaryEntry,
+  type SkillAuthorContractDetail,
 } from "@ludens/core/skill-management";
 import type { ReasoningRequest } from "@ludens/core/protocol";
 import type { ModelProvider } from "@ludens/core/providers";
@@ -280,6 +286,15 @@ export function createDeploymentLockedClosureValidator(options: {
   });
 }
 
+/**
+ * Trusted execution binding plus the adapter-declared read-only effect fact.
+ * `readOnly` is supplied by the Session from the live implementation catalog;
+ * it is never inferred from a Skill id or model text.
+ */
+export type SkillLayerExecutionBinding = TrustedExecutionBinding & {
+  readonly readOnly?: boolean;
+};
+
 export interface SkillLayerOptions {
   readonly registry: SkillRegistry;
   /** Explicit namespaces the Agent may discover. Never omitted. */
@@ -289,9 +304,11 @@ export interface SkillLayerOptions {
   readonly gameVersion?: GameVersion;
   /**
    * Live base implementations bound by this Session's adapter. Supplied from
-   * the acquired execution binding; never derived from model text.
+   * the acquired execution binding; never derived from model text. The
+   * Session-level `readOnly` fact (from the adapter implementation catalog) is
+   * carried with the binding so authoring can report it accurately.
    */
-  readonly executionBindings?: readonly TrustedExecutionBinding[];
+  readonly executionBindings?: readonly SkillLayerExecutionBinding[];
   /** Optional hook notified when skill__manage creates, revises, or publishes a Skill. */
   readonly onSkillRefMutated?: (
     ref: SkillRef,
@@ -309,6 +326,12 @@ export interface SkillLayerOptions {
     readonly onJobUpdated?: (record: SkillAuthorJobRecord) => void;
     readonly onJobCompleted?: (record: SkillAuthorJobRecord) => void;
     readonly limits?: SkillAuthorSubagentLimits;
+    /** Optional conversational-authoring thinking guidance; defaults in core. */
+    readonly thinkingGuidance?: string;
+    /** Optional conversational repair-turn thinking guidance; defaults in core. */
+    readonly repairThinkingGuidance?: string;
+    /** Optional conversational attempt cap (core clamps to 1..8). */
+    readonly maxConversationalAttempts?: number;
   };
   /**
    * Optional session static execution budget enforced during candidate
@@ -761,6 +784,235 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
       requiredInputKeys: Object.keys(schema.fields).filter((key) => !isOptionalField(schema, key)),
     };
   };
+  const readOnlyBindingKeys = new Set(
+    (options.executionBindings ?? []).flatMap((binding) =>
+      binding.readOnly === true ? [binding.bindingKey] : [],
+    ),
+  );
+  const isActiveDiscoveryItem = (item: SkillDiscoveryItem): boolean =>
+    (item.kind === "base" &&
+      item.owner.registration?.status === "registered") ||
+    (item.release !== null && item.release.status === "active");
+  const isReadOnlyDiscoveryItem = (item: SkillDiscoveryItem): boolean => {
+    const bindingKeys =
+      item.kind === "base"
+        ? item.owner.registration === null
+          ? []
+          : [item.owner.registration.implementation.bindingKey]
+        : (item.requiredImplementations ?? []).map(
+            (binding) => binding.bindingKey,
+          );
+    return (
+      bindingKeys.length > 0 &&
+      bindingKeys.every((key) => readOnlyBindingKeys.has(key))
+    );
+  };
+  const compareDiscoveryRefs = (a: SkillRef, b: SkillRef): number =>
+    a.namespace.localeCompare(b.namespace) ||
+    a.skillId.localeCompare(b.skillId) ||
+    a.version.localeCompare(b.version) ||
+    a.contentHash.localeCompare(b.contentHash);
+  const listAllDiscoveryItems = async (
+    query: SkillDiscoveryListInput,
+  ): Promise<readonly SkillDiscoveryItem[]> => {
+    const items: SkillDiscoveryItem[] = [];
+    let cursor: string | undefined;
+    for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
+      const page = await discovery.list({
+        ...query,
+        limit: 100,
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      items.push(...page.items);
+      if (page.nextCursor === undefined) break;
+      cursor = page.nextCursor;
+    }
+    return items;
+  };
+  /**
+   * Compact active-Skill catalog for conversational authoring. Base Skills are
+   * active when registered; derived Skills when they have an active release.
+   * One entry per skillId, preferring an active release, sorted by skillId.
+   */
+  const listCatalogSummary = async (): Promise<
+    readonly SkillAuthorCatalogSummaryEntry[]
+  > => {
+    const items = await listAllDiscoveryItems({
+      namespaces: [...options.namespaces],
+      includeCandidates: false,
+      compatibility: "compatible_or_unknown",
+    });
+    const bySkillId = new Map<string, SkillDiscoveryItem>();
+    for (const item of items) {
+      if (!isActiveDiscoveryItem(item)) continue;
+      const existing = bySkillId.get(item.ref.skillId);
+      if (existing === undefined) {
+        bySkillId.set(item.ref.skillId, item);
+        continue;
+      }
+      const existingReleased = existing.release?.status === "active";
+      const candidateReleased = item.release?.status === "active";
+      if (
+        (candidateReleased && !existingReleased) ||
+        (candidateReleased === existingReleased &&
+          compareDiscoveryRefs(item.ref, existing.ref) < 0)
+      ) {
+        bySkillId.set(item.ref.skillId, item);
+      }
+    }
+    return [...bySkillId.values()]
+      .sort(
+        (a, b) =>
+          a.ref.skillId.localeCompare(b.ref.skillId) ||
+          compareDiscoveryRefs(a.ref, b.ref),
+      )
+      .map((item) => ({
+        skillId: item.ref.skillId,
+        description: item.description,
+        readOnly: isReadOnlyDiscoveryItem(item),
+      }));
+  };
+  const discoveryItemMatches = (
+    ref: SkillRef,
+    identifier: string,
+  ): boolean => {
+    const qualified = `${ref.namespace}/${ref.skillId}`;
+    const versioned = `${qualified}@${ref.version}`;
+    return (
+      identifier === ref.skillId ||
+      identifier === qualified ||
+      identifier === versioned ||
+      identifier === `${ref.skillId}@${ref.version}` ||
+      identifier === `${versioned}#${ref.contentHash}`
+    );
+  };
+  const detailFromDocument = async (
+    document: NonNullable<
+      Awaited<ReturnType<typeof discovery.read>>
+    >,
+    readOnly: boolean,
+  ): Promise<SkillAuthorContractDetail> => {
+    const artifact =
+      document.execution.type === "derived" &&
+      !document.execution.artifact.contentTruncated
+        ? (() => {
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(document.execution.artifact.content);
+            } catch {
+              return undefined;
+            }
+            if (
+              typeof parsed !== "object" ||
+              parsed === null ||
+              Array.isArray(parsed) ||
+              (parsed as Record<string, unknown>).format !== "ludens.skill-js"
+            ) {
+              return undefined;
+            }
+            const record = parsed as Record<string, unknown>;
+            return {
+              ...(typeof record.code === "string" && record.code.trim().length > 0
+                ? { code: record.code }
+                : {}),
+              ...(typeof record.verify === "string" &&
+              record.verify.trim().length > 0
+                ? { verify: record.verify }
+                : {}),
+              ...(typeof record.outputSchema === "object" &&
+              record.outputSchema !== null &&
+              !Array.isArray(record.outputSchema)
+                ? { outputSchema: record.outputSchema }
+                : {}),
+            };
+          })()
+        : undefined;
+    const inputSchema =
+      document.inlineInputSchema ??
+      (await contractResolver.resolve(document.inputContract))?.input;
+    const outputSchema =
+      artifact?.outputSchema ??
+      (await contractResolver.resolve(document.outputContract))?.output;
+    return {
+      ref: document.ref,
+      description: document.description,
+      readOnly,
+      inputContractRef: `${document.inputContract.id}@${document.inputContract.version}`,
+      outputContractRef: `${document.outputContract.id}@${document.outputContract.version}`,
+      ...(inputSchema === undefined ? {} : { inputSchema }),
+      ...(outputSchema === undefined ? {} : { outputSchema }),
+      ...(artifact?.code === undefined ? {} : { existingCode: artifact.code }),
+      ...(artifact?.verify === undefined
+        ? {}
+        : { existingVerify: artifact.verify }),
+    };
+  };
+  /**
+   * Authoritative read-only contract facts for one named or exact Skill. A
+   * readable name resolves to the active release, falling back to the latest
+   * open candidate head when no active release exists (so revising an open
+   * candidate sees its existing code, verify, and schemas).
+   */
+  const readSkillContracts = async (
+    skillIdOrRef: string | SkillRef,
+  ): Promise<SkillAuthorContractDetail | undefined> => {
+    try {
+      if (typeof skillIdOrRef !== "string") {
+        const document = await discovery.read(skillIdOrRef).catch(() => null);
+        if (document === null) return undefined;
+        const view = await options.registry
+          .getExact(skillIdOrRef, readerContext)
+          .catch(() => null);
+        const readOnly =
+          view !== null &&
+          view.definition.kind === "base" &&
+          view.baseRegistration !== null &&
+          readOnlyBindingKeys.has(
+            view.baseRegistration.implementation.bindingKey,
+          );
+        return await detailFromDocument(document, readOnly);
+      }
+      const identifier = skillIdOrRef.trim();
+      if (identifier.length === 0) return undefined;
+      const items = await listAllDiscoveryItems({
+        namespaces: [...options.namespaces],
+        includeCandidates: true,
+        compatibility: "compatible_or_unknown",
+      });
+      const matches = items.filter((item) =>
+        discoveryItemMatches(item.ref, identifier),
+      );
+      if (matches.length === 0) return undefined;
+      const activeMatches = matches.filter(isActiveDiscoveryItem);
+      const item =
+        activeMatches.length > 0
+          ? [...activeMatches].sort((a, b) =>
+              compareDiscoveryRefs(a.ref, b.ref),
+            )[0]
+          : (() => {
+              const openCandidates = matches.filter(
+                (entry) =>
+                  entry.release === null && entry.candidate?.status === "open",
+              );
+              const pool = openCandidates.length > 0 ? openCandidates : matches;
+              return [...pool].sort(
+                (a, b) =>
+                  (b.candidate?.candidateRevision ?? -1) -
+                    (a.candidate?.candidateRevision ?? -1) ||
+                  compareDiscoveryRefs(a.ref, b.ref),
+              )[0];
+            })();
+      if (item === undefined) return undefined;
+      const document = await discovery.read(item.ref).catch(() => null);
+      if (document === null) return undefined;
+      return await detailFromDocument(
+        document,
+        isReadOnlyDiscoveryItem(item),
+      );
+    } catch {
+      return undefined;
+    }
+  };
   const skillAuthor =
     options.authoringSubagent === undefined || manageTool === undefined
       ? undefined
@@ -777,6 +1029,23 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
           allowedNamespaces: options.namespaces,
           listOpenCandidates,
           readCandidateSignature,
+          readSkillContracts,
+          listCatalogSummary,
+          ...(options.authoringSubagent.thinkingGuidance === undefined
+            ? {}
+            : { thinkingGuidance: options.authoringSubagent.thinkingGuidance }),
+          ...(options.authoringSubagent.repairThinkingGuidance === undefined
+            ? {}
+            : {
+                repairThinkingGuidance:
+                  options.authoringSubagent.repairThinkingGuidance,
+              }),
+          ...(options.authoringSubagent.maxConversationalAttempts === undefined
+            ? {}
+            : {
+                maxConversationalAttempts:
+                  options.authoringSubagent.maxConversationalAttempts,
+              }),
           ...(options.authoringSubagent.store === undefined
             ? {}
             : { store: options.authoringSubagent.store }),

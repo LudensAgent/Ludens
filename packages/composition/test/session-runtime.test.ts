@@ -914,10 +914,10 @@ describe("createSessionRuntime", () => {
   });
 
   for (const [label, reasoning, expectedEffort] of [
-    ["deliberate reasoning is disabled", { enabled: false }, "low"],
-    ["deliberate reasoning uses medium effort", { enabled: true, effort: "medium" }, "medium"],
-    ["deliberate reasoning has no explicit effort", { enabled: true }, "low"],
-    ["deliberate reasoning is unspecified", undefined, "low"],
+    ["deliberate reasoning is disabled", { enabled: false }, "high"],
+    ["deliberate reasoning uses medium effort", { enabled: true, effort: "medium" }, "high"],
+    ["deliberate reasoning has no explicit effort", { enabled: true }, "high"],
+    ["deliberate reasoning is unspecified", undefined, "high"],
   ] as const) {
     it(`skill__author requests ${expectedEffort} reasoning when ${label}`, async () => {
       await withRuntime(async (input) => {
