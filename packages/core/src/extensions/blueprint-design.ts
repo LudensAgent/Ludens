@@ -66,6 +66,9 @@ import type {
 } from "@ludens/core/tools/types.ts";
 
 const MAX_DESIGN_SITE_VOLUME = 32_768;
+const HOLLOW_SPAN_BELOW_COLUMN_THRESHOLD = 4;
+const MAX_EXISTING_BRIEF_MATERIALS = 12;
+const MAX_EXISTING_BRIEF_PHASES = 8;
 export const MAX_DESIGN_SUBAGENT_ATTEMPTS = 4;
 const MAX_TRUNCATION_RECOVERY_ATTEMPTS = 1;
 export const MAX_REPAIR_DRAFT_CHARS = 32_000;
@@ -1811,7 +1814,7 @@ export function createBlueprintDesignSubagent(
         runWorker(
           initial,
           controller,
-          existing?.revision,
+          existing,
           availableMaterials,
           constraints,
           actorPosition
@@ -1828,14 +1831,70 @@ export function createBlueprintDesignSubagent(
     return launch;
   }
 
+  function formatExistingBlueprintRevisionBrief(
+    existing: SpatialBlueprintRecord
+  ): readonly string[] {
+    const { min, max } = existing.bounds;
+    const status = existing.status ?? "planned";
+    const lines: string[] = [
+      `Existing blueprint being revised (revision ${existing.revision}, status=${status}): "${existing.title}"`,
+      `Existing bounds: min=(${min.x},${min.y},${min.z}) max=(${max.x},${max.y},${max.z}) | cells=${existing.cells.length} (solid=${existing.solidCount}, empty=${existing.emptyCount})`,
+    ];
+    const materialEntries = Object.entries(existing.countsByExpect)
+      .filter(([label]) => label !== "empty")
+      .sort(([aLabel, aCount], [bLabel, bCount]) =>
+        bCount - aCount || aLabel.localeCompare(bLabel)
+      );
+    if (materialEntries.length > 0) {
+      const topMaterials = materialEntries
+        .slice(0, MAX_EXISTING_BRIEF_MATERIALS)
+        .map(([label, count]) => `${label} x${count}`)
+        .join(", ");
+      const overflow =
+        materialEntries.length > MAX_EXISTING_BRIEF_MATERIALS
+          ? ` (+${materialEntries.length - MAX_EXISTING_BRIEF_MATERIALS} more)`
+          : "";
+      lines.push(`Existing material totals: ${topMaterials}${overflow}`);
+    }
+    if (existing.progress !== undefined) {
+      const {
+        matchedCells,
+        totalCells,
+        missingCells,
+        misplacedCells,
+        unobservedCells,
+        phases,
+      } = existing.progress;
+      lines.push(
+        `Existing progress: matched=${matchedCells}/${totalCells} (missing=${missingCells}, misplaced=${misplacedCells}, unobserved=${unobservedCells})`
+      );
+      if (phases !== undefined && phases.length > 0) {
+        const phaseSummary = phases
+          .slice(0, MAX_EXISTING_BRIEF_PHASES)
+          .map((phase) => `${phase.phaseId}: ${phase.matched}/${phase.total}`)
+          .join(", ");
+        const phaseOverflow =
+          phases.length > MAX_EXISTING_BRIEF_PHASES
+            ? ` (+${phases.length - MAX_EXISTING_BRIEF_PHASES} more)`
+            : "";
+        lines.push(`Existing phases: ${phaseSummary}${phaseOverflow}`);
+      }
+    }
+    lines.push(
+      "Revision scope: preserve the existing footprint, elevation, material scale, and already-matched structure unless Design intent explicitly requests changing them; apply only the requested revision."
+    );
+    return lines;
+  }
+
   async function runWorker(
     currentJob: BlueprintDesignJobRecord,
     controller: AbortController,
-    baseRevision: number | undefined,
+    existing: SpatialBlueprintRecord | null,
     availableMaterials?: readonly string[],
     constraints?: readonly string[],
     actorPosition?: SpatialCellCoord
   ): Promise<void> {
+    const baseRevision = existing?.revision;
     const workerStartedAt = clock();
     const { jobId, blueprintId, intent, siteBounds } = currentJob;
     const siteBoundsKey = formatSiteBoundsKey(siteBounds);
@@ -1860,16 +1919,37 @@ export function createBlueprintDesignSubagent(
           : [];
       const { min, max } = siteBounds;
       let footingY = min.y;
-      for (const { x, y, z, status } of observedCells) {
-        if (status === "observed" && x >= min.x && x <= max.x && z >= min.z && z <= max.z &&
-            y >= min.y - 4 && y < footingY) {
-          footingY = y;
+      const openBelow1 = new Set<string>();
+      const openBelow2 = new Set<string>();
+      for (const { x, y, z, status, empty, actual } of observedCells) {
+        if (
+          status !== "observed" ||
+          x < min.x || x > max.x ||
+          z < min.z || z > max.z ||
+          y >= min.y || y < min.y - 4
+        ) {
+          continue;
+        }
+        const isOpen =
+          empty || actual === null || actual === "empty" || nonSupportingLabels.has(actual);
+        if (!isOpen) {
+          if (y < footingY) footingY = y;
+        } else if (y === min.y - 1) {
+          openBelow1.add(`${x},${z}`);
+        } else if (y === min.y - 2) {
+          openBelow2.add(`${x},${z}`);
         }
       }
+      let hollowBelowColumns = 0;
+      for (const col of openBelow1) {
+        if (openBelow2.has(col)) hollowBelowColumns += 1;
+      }
+      const hasHollowSpanBelow = hollowBelowColumns >= HOLLOW_SPAN_BELOW_COLUMN_THRESHOLD;
       const expandedVolume = (max.x - min.x + 1) * (max.y - footingY + 1) * (max.z - min.z + 1);
-      const effectiveSiteBounds = footingY < min.y && expandedVolume <= MAX_DESIGN_SITE_VOLUME
-        ? { min: { ...min, y: footingY }, max }
-        : siteBounds;
+      const effectiveSiteBounds =
+        !hasHollowSpanBelow && footingY < min.y && expandedVolume <= MAX_DESIGN_SITE_VOLUME
+          ? { min: { ...min, y: footingY }, max }
+          : siteBounds;
       const siteSummary = summarizeObservedSiteForDesign(
         siteBounds,
         observedCells,
@@ -1880,6 +1960,11 @@ export function createBlueprintDesignSubagent(
         `Blueprint ID: ${blueprintId}`,
         `Design intent: ${intent}`,
         `Site bounds: min=(${min.x},${effectiveSiteBounds.min.y},${min.z}) max=(${max.x},${max.y},${max.z})`,
+        ...(hasHollowSpanBelow
+          ? [
+              `Observed open space (${hollowBelowColumns} columns >= 2 cells deep) exists directly below siteBounds.min.y (${min.y}); keep all planned cells at y >= ${min.y} and do not backfill the open space below.`,
+            ]
+          : []),
         ...(actorPosition === undefined
           ? []
           : [
@@ -1894,6 +1979,7 @@ export function createBlueprintDesignSubagent(
               "Agent constraints:",
               ...constraints.map((item) => `- ${item}`),
             ]),
+        ...(existing === null ? [] : ["", ...formatExistingBlueprintRevisionBrief(existing)]),
         "",
         "Observed site terrain (facts only; unobserved cells are unknown):",
         siteSummary,

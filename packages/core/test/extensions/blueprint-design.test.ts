@@ -2542,3 +2542,301 @@ test("blueprint__design safely relaxes subagent JSON syntax, region bounds, dupl
     }
   });
 });
+
+test("effectiveSiteBounds guards downward expansion against hollow space below siteBounds.min.y", async (t) => {
+  const siteBounds = { min: { x: 0, y: 68, z: 0 }, max: { x: 3, y: 70, z: 3 } };
+  const obs = (
+    x: number,
+    y: number,
+    z: number,
+    actual: string | null,
+    empty = actual === "empty" || actual === null,
+    status = "observed"
+  ): SpatialBlueprintObservedCell => ({ x, y, z, status, actual, empty });
+
+  const cases = [
+    {
+      label: "hollow room (>=4 columns >=2 cells deep) blocks downward expansion and adds open-space note",
+      observed: [
+        // 4 columns open at both min.y - 1 (67) and min.y - 2 (66) via empty, null, "empty", and non-supporting
+        obs(0, 67, 0, "empty", true), obs(0, 66, 0, "empty", true),
+        obs(1, 67, 0, null, false), obs(1, 66, 0, "empty", false),
+        obs(0, 67, 1, "leaves", false), obs(0, 66, 1, "leaves", false),
+        obs(1, 67, 1, "empty", true), obs(1, 66, 1, null, true),
+        // solid floor at y=65 (within min.y - 4) that would have pulled effectiveSiteBounds down
+        obs(0, 65, 0, "stone", false),
+        // stale and out-of-footprint observations are ignored
+        obs(2, 67, 2, "empty", true, "stale"), obs(2, 66, 2, "empty", true, "stale"),
+        obs(-1, 67, 0, "empty", true), obs(-1, 66, 0, "empty", true),
+      ],
+      expectedMinY: 68,
+      expectedNote:
+        "Observed open space (4 columns >= 2 cells deep) exists directly below siteBounds.min.y (68); keep all planned cells at y >= 68 and do not backfill the open space below.",
+    },
+    {
+      label: "fewer than 4 hollow columns still expands downward to observed solid footing",
+      observed: [
+        // 3 columns 2-deep open
+        obs(0, 67, 0, "empty", true), obs(0, 66, 0, "empty", true),
+        obs(1, 67, 0, "empty", true), obs(1, 66, 0, "empty", true),
+        obs(0, 67, 1, "leaves", false), obs(0, 66, 1, "empty", true),
+        // 4th column only 1 cell deep (solid at y=66), so does not count as hollow
+        obs(1, 67, 1, "empty", true), obs(1, 66, 1, "stone", false),
+        // solid footing at y=65
+        obs(2, 65, 2, "stone", false),
+      ],
+      expectedMinY: 65,
+      expectedNote: null,
+    },
+    {
+      label: "observed air and non-supporting cells only (no solid below min.y) do not lower footingY",
+      observed: [
+        obs(0, 67, 0, "empty", true), obs(0, 66, 0, "empty", true), obs(0, 65, 0, "empty", true),
+        obs(1, 67, 0, "leaves", false), obs(1, 65, 0, "leaves", false),
+      ],
+      expectedMinY: 68,
+      expectedNote: null,
+    },
+    {
+      label: "shallow 1-cell air gap above solid ground still expands cleanly",
+      observed: [
+        ...[0, 1, 2, 3].flatMap((x) => [
+          obs(x, 67, 0, "empty", true),
+          obs(x, 66, 0, "stone", false),
+        ]),
+        obs(0, 67, 1, "empty", true),
+        obs(0, 66, 1, "stone", false),
+      ],
+      expectedMinY: 66,
+      expectedNote: null,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const expectedBounds = { min: { x: 0, y: row.expectedMinY, z: 0 }, max: siteBounds.max };
+      const design = JSON.stringify({
+        title: "Roof span",
+        cells: [[0, 68, 0, "slab", "roof"]],
+        route: { phases: [{ phaseId: "roof", title: "Place roof" }] },
+      });
+      const { provider, requests } = fakeModel([design]);
+      const { tool, completed } = makeDesigner({
+        store: createInMemorySpatialBlueprintStore(),
+        model: provider,
+        modelName: "test",
+        readObservedRegion: async () => row.observed,
+        domainSpec: {
+          domainId: "test.geometry",
+          representation: "voxel-3d",
+          designPrompt: "Place roof cleanly.",
+          nonSupportingLabels: ["leaves"],
+          validateDesign: ({ siteBounds: validatedBounds }) => {
+            assert.deepEqual(validatedBounds, expectedBounds);
+            return [];
+          },
+        },
+      });
+      await startDesign(tool, {
+        blueprintId: "roof_span",
+        intent: "Build an elevated roof span",
+        siteBounds,
+      });
+      const { job, blueprint } = await completed;
+      assert.equal(job.status, "completed", job.errorMessage);
+      assert.equal(blueprint?.cells.length, 1);
+      const brief = requests[0]!.messages[1]!.content ?? "";
+      assert.ok(
+        brief.includes(`Site bounds: min=(0,${row.expectedMinY},0) max=(3,70,3)`),
+        `expected effective min.y=${row.expectedMinY} in brief`
+      );
+      if (row.expectedNote !== null) {
+        assert.ok(brief.includes(row.expectedNote), `expected open-space note in brief:\n${brief}`);
+      } else {
+        assert.ok(!brief.includes("Observed open space"), `unexpected open-space note in brief:\n${brief}`);
+      }
+    });
+  }
+});
+
+test("revising an existing blueprintId injects a compact revision summary while brand-new designs omit it", async (t) => {
+  const siteBounds = { min: { x: 0, y: 0, z: 0 }, max: { x: 15, y: 2, z: 1 } };
+  const makeDesign = JSON.stringify({
+    title: "Revised panel",
+    cells: [[0, 0, 0, "panel", "assembly"]],
+    route: { phases: [{ phaseId: "assembly", title: "Place panel" }] },
+  });
+
+  // 14 distinct solid materials (with tie between mat_b and mat_c) plus empty cells
+  const richCells = [
+    ...Array.from({ length: 14 }, (_, idx) => {
+      const label = `mat_${String.fromCharCode(97 + idx)}`;
+      const count = idx === 0 ? 5 : idx <= 2 ? 3 : 1;
+      return Array.from({ length: count }, (__, offset) => ({
+        x: idx,
+        y: 0,
+        z: offset,
+        expect: label,
+      }));
+    }).flat(),
+    { x: 0, y: 1, z: 0, expect: "empty" },
+    { x: 1, y: 1, z: 0, expect: "empty" },
+  ];
+  const richCountsByExpect: Record<string, number> = { empty: 2 };
+  for (const c of richCells) {
+    if (c.expect !== "empty") {
+      richCountsByExpect[c.expect] = (richCountsByExpect[c.expect] ?? 0) + 1;
+    }
+  }
+  const richRecord: SpatialBlueprintRecord = {
+    blueprintId: "workshop",
+    revision: 2,
+    status: "in_progress",
+    title: "Cedar Workshop",
+    bounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 13, y: 1, z: 4 } },
+    cells: richCells,
+    solidCount: richCells.length - 2,
+    emptyCount: 2,
+    countsByExpect: richCountsByExpect,
+    progress: {
+      blueprintId: "workshop",
+      revision: 2,
+      status: "in_progress",
+      totalCells: richCells.length,
+      matchedCells: 15,
+      missingCells: 5,
+      misplacedCells: 2,
+      unobservedCells: 2,
+      phases: Array.from({ length: 10 }, (_, idx) => ({
+        phaseId: `p${idx + 1}`,
+        title: `Phase ${idx + 1}`,
+        status: idx < 5 ? ("completed" as const) : ("pending" as const),
+        total: 4,
+        matched: idx < 5 ? 4 : 1,
+        missing: idx < 5 ? 0 : 3,
+        misplaced: 0,
+        unobserved: 0,
+      })),
+      updatedAt: 1000,
+    },
+    updatedAt: 1000,
+  };
+
+  const emptyOnlyRecord: SpatialBlueprintRecord = {
+    blueprintId: "clearing_pad",
+    revision: 1,
+    title: "Clearing Pad",
+    bounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 1, y: 0, z: 0 } },
+    cells: [
+      { x: 0, y: 0, z: 0, expect: "empty" },
+      { x: 1, y: 0, z: 0, expect: "empty" },
+    ],
+    solidCount: 0,
+    emptyCount: 2,
+    countsByExpect: { empty: 2 },
+    updatedAt: 1000,
+  };
+
+  const noPhasesRecord: SpatialBlueprintRecord = {
+    blueprintId: "small_pad",
+    revision: 1,
+    status: "planned",
+    title: "Small Pad",
+    bounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 1, y: 0, z: 0 } },
+    cells: [
+      { x: 0, y: 0, z: 0, expect: "timber" },
+      { x: 1, y: 0, z: 0, expect: "stone" },
+    ],
+    solidCount: 2,
+    emptyCount: 0,
+    countsByExpect: { timber: 1, stone: 1 },
+    progress: {
+      blueprintId: "small_pad",
+      revision: 1,
+      status: "planned",
+      totalCells: 2,
+      matchedCells: 1,
+      missingCells: 1,
+      misplacedCells: 0,
+      unobservedCells: 0,
+      phases: [],
+      updatedAt: 1000,
+    },
+    updatedAt: 1000,
+  };
+
+  const cases = [
+    {
+      label: "brand-new blueprintId omits existing summary",
+      blueprintId: "brand_new",
+      seed: null as SpatialBlueprintRecord | null,
+      mustInclude: [] as readonly string[],
+      mustExclude: ["Existing blueprint being revised", "Revision scope:"],
+    },
+    {
+      label: "existing blueprint with >12 materials, progress, and >8 phases injects compact summary",
+      blueprintId: "workshop",
+      seed: richRecord,
+      mustInclude: [
+        'Existing blueprint being revised (revision 2, status=in_progress): "Cedar Workshop"',
+        `Existing bounds: min=(0,0,0) max=(13,1,4) | cells=${richCells.length} (solid=${richCells.length - 2}, empty=2)`,
+        "Existing material totals: mat_a x5, mat_b x3, mat_c x3, mat_d x1, mat_e x1, mat_f x1, mat_g x1, mat_h x1, mat_i x1, mat_j x1, mat_k x1, mat_l x1 (+2 more)",
+        `Existing progress: matched=15/${richCells.length} (missing=5, misplaced=2, unobserved=2)`,
+        "Existing phases: p1: 4/4, p2: 4/4, p3: 4/4, p4: 4/4, p5: 4/4, p6: 1/4, p7: 1/4, p8: 1/4 (+2 more)",
+        "Revision scope: preserve the existing footprint, elevation, material scale, and already-matched structure unless Design intent explicitly requests changing them; apply only the requested revision.",
+      ],
+      mustExclude: ["empty x2", "mat_m", "p9:"],
+    },
+    {
+      label: "existing empty-only blueprint without status or progress defaults status=planned and omits empty lines",
+      blueprintId: "clearing_pad",
+      seed: emptyOnlyRecord,
+      mustInclude: [
+        'Existing blueprint being revised (revision 1, status=planned): "Clearing Pad"',
+        "Existing bounds: min=(0,0,0) max=(1,0,0) | cells=2 (solid=0, empty=2)",
+        "Revision scope: preserve the existing footprint, elevation, material scale, and already-matched structure unless Design intent explicitly requests changing them; apply only the requested revision.",
+      ],
+      mustExclude: ["Existing material totals:", "Existing progress:", "Existing phases:"],
+    },
+    {
+      label: "existing blueprint with <=12 materials and empty phases omits overflow and phases line",
+      blueprintId: "small_pad",
+      seed: noPhasesRecord,
+      mustInclude: [
+        'Existing blueprint being revised (revision 1, status=planned): "Small Pad"',
+        "Existing material totals: stone x1, timber x1",
+        "Existing progress: matched=1/2 (missing=1, misplaced=0, unobserved=0)",
+      ],
+      mustExclude: ["(+", "Existing phases:"],
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      if (row.seed !== null) {
+        await store.save(row.seed);
+      }
+      const { provider, requests } = fakeModel([makeDesign]);
+      const { tool, completed } = makeDesigner({
+        store,
+        model: provider,
+        modelName: "test",
+      });
+      await startDesign(tool, {
+        blueprintId: row.blueprintId,
+        intent: "Swap the entrance door",
+        siteBounds,
+      });
+      const { job } = await completed;
+      assert.equal(job.status, "completed", job.errorMessage);
+      const brief = requests[0]!.messages[1]!.content ?? "";
+      for (const expected of row.mustInclude) {
+        assert.ok(brief.includes(expected), `expected "${expected}" in brief:\n${brief}`);
+      }
+      for (const forbidden of row.mustExclude) {
+        assert.ok(!brief.includes(forbidden), `did not expect "${forbidden}" in brief:\n${brief}`);
+      }
+    });
+  }
+});

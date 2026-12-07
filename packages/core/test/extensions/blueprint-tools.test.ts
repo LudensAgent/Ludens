@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 
 import {
   BLUEPRINT_TOOL_NAMES,
+  DEFAULT_BLUEPRINT_TOOL_MAX_RESPONSE_BYTES,
   MAX_SPATIAL_BLUEPRINTS,
   aggregatePlacedBlueprintMaterials,
   auditBlueprintIntegrity,
@@ -4940,5 +4941,358 @@ describe("blueprint__plan", () => {
       ["82,67,-240", "82,67,-239", "82,67,-238", "82,67,-237"],
       "deterministic coordinate order when actor position is omitted"
     );
+  });
+
+  it("bounds layerGuide on large multi-layer blueprints and keeps reconcile under the 32KB budget", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const cells: Array<{ x: number; y: number; z: number; expect: string }> = [];
+    // 10x10 footprint across 7 layers (700 cells total):
+    // y=64: 100 stone floor (40 matched, 60 missing)
+    // y=65..67: 300 cells — 36x3=108 timber perimeter wall + 64x3=192 interior empty
+    // y=68: 100 plank roof (all missing)
+    // y=69: 100 shingle upper tier (all missing)
+    // y=71: 100 shingle floating canopy (disconnected across empty y=70 -> temporarySupportCandidates at y=70)
+    for (let x = 0; x < 10; x += 1) {
+      for (let z = 0; z < 10; z += 1) {
+        cells.push({ x, y: 64, z, expect: "stone" });
+        const perimeter = x === 0 || x === 9 || z === 0 || z === 9;
+        for (const y of [65, 66, 67]) {
+          cells.push({ x, y, z, expect: perimeter ? "timber" : "empty" });
+        }
+        cells.push({ x, y: 68, z, expect: "plank" });
+        cells.push({ x, y: 69, z, expect: "shingle" });
+        cells.push({ x, y: 71, z, expect: "shingle" });
+      }
+    }
+    const foundationCells = cells.filter((c) => c.y === 64);
+    const wallCells = cells.filter((c) => c.y >= 65 && c.y <= 67);
+    const roofCells = cells.filter((c) => c.y >= 68);
+    const record: SpatialBlueprintRecord = {
+      blueprintId: "hall_700",
+      revision: 1,
+      status: "in_progress",
+      title: "Large 700-cell Hall",
+      ...buildBlueprintMetadata(cells),
+      cells,
+      route: {
+        phases: [
+          { phaseId: "p1_floor", title: "Floor", cells: foundationCells },
+          { phaseId: "p2_walls", title: "Walls", dependsOn: ["p1_floor"], cells: wallCells },
+          { phaseId: "p3_roof", title: "Roof", dependsOn: ["p2_walls"], cells: roofCells },
+        ],
+      },
+      updatedAt: 100,
+    };
+    await store.save(record);
+
+    // Observe ground at y=63 (solid), partial floor matched at y=64 (x < 4), rest empty
+    const observedCells: SpatialBlueprintObservedCell[] = [];
+    for (let x = 0; x < 10; x += 1) {
+      for (let z = 0; z < 10; z += 1) {
+        observedCells.push({ x, y: 63, z, status: "observed", actual: "dirt", empty: false });
+        observedCells.push({
+          x, y: 64, z, status: "observed",
+          actual: x < 4 ? "stone" : "empty",
+          empty: x >= 4,
+        });
+        for (let y = 65; y <= 71; y += 1) {
+          observedCells.push({ x, y, z, status: "observed", actual: "empty", empty: true });
+        }
+      }
+    }
+
+    const [tool] = createBlueprintTools({
+      store,
+      clock: () => 200,
+      readObservedRegion: async () => observedCells,
+    });
+    const result = await tool!.handler({
+      operation: "reconcile",
+      blueprintId: "hall_700",
+      actorPosition: { x: 0.5, y: 65, z: 0.5 },
+      actorEyePosition: { x: 0.5, y: 66.62, z: 0.5 },
+    }, CTX);
+
+    assert.equal(result.status, "completed", result.content);
+    const responseBytes = Buffer.byteLength(result.content, "utf8");
+    assert.ok(
+      responseBytes <= DEFAULT_BLUEPRINT_TOOL_MAX_RESPONSE_BYTES,
+      `expected reconcile response <= 32768 bytes, got ${responseBytes}`
+    );
+
+    const body = parseBody<{
+      counts: { total: number; matched: number; missing: number; misplaced: number; unobserved: number };
+      materialProgress: Record<string, { total: number; matched: number; remaining: number }>;
+      phaseProgress: Array<{ phaseId: string; total: number; matched: number; missing: number }>;
+      truncated: boolean;
+      constructionAnalysis: {
+        layerGuide: Array<{
+          y: number;
+          targets?: unknown[];
+          totalTargets?: number;
+          requiredEmptyCells?: unknown[];
+          totalRequiredEmptyCells?: number;
+          temporarySupportCells?: unknown[];
+          totalTemporarySupportCells?: number;
+        }>;
+      };
+    }>(result);
+
+    assert.deepEqual(body.counts, {
+      total: 700,
+      matched: 40 + 192,
+      missing: 60 + 108 + 100 + 200,
+      misplaced: 0,
+      unobserved: 0,
+    });
+    assert.deepEqual(body.materialProgress, {
+      stone: { total: 100, matched: 40, remaining: 60 },
+      timber: { total: 108, matched: 0, remaining: 108 },
+      plank: { total: 100, matched: 0, remaining: 100 },
+      shingle: { total: 200, matched: 0, remaining: 200 },
+    });
+    assert.equal(body.phaseProgress.length, 3);
+    assert.equal(body.truncated, true);
+    const layer65 = body.constructionAnalysis.layerGuide.find((l) => l.y === 65);
+    assert.ok(layer65?.targets && layer65.targets.length === 24);
+    assert.equal(layer65.totalTargets, 36);
+    assert.ok(layer65.requiredEmptyCells && layer65.requiredEmptyCells.length === 24);
+    assert.equal(layer65.totalRequiredEmptyCells, 64);
+
+    // Small maxItems caps temporarySupportCells and records totalTemporarySupportCells.
+    const smallCap = parseBody<typeof body>(await tool!.handler({
+      operation: "reconcile",
+      blueprintId: "hall_700",
+      maxItems: 2,
+      actorEyePosition: { x: 0.5, y: 66.62, z: 0.5 },
+    }, CTX));
+    const layerWithTemp = smallCap.constructionAnalysis.layerGuide.find(
+      (l) => l.totalTemporarySupportCells !== undefined
+    );
+    assert.ok(layerWithTemp, "expected a layer with truncated temporarySupportCells");
+    assert.equal(layerWithTemp.temporarySupportCells?.length, 2);
+    assert.ok((layerWithTemp.totalTemporarySupportCells ?? 0) > 2);
+
+    // layerGuideTruncated alone flips truncated=true when all cells are matched required-empty.
+    const emptyCells = Array.from({ length: 10 }, (_, x) => ({ x, y: 0, z: 0, expect: "empty" }));
+    const emptyObserved = emptyCells.map((c) => ({ ...c, status: "observed", actual: "empty", empty: true }));
+    await store.save({
+      blueprintId: "empty_layer",
+      revision: 1,
+      status: "in_progress",
+      title: "Empty Layer",
+      ...buildBlueprintMetadata(emptyCells),
+      cells: emptyCells,
+      updatedAt: 100,
+    });
+    const [emptyTool] = createBlueprintTools({
+      store,
+      readObservedRegion: async () => emptyObserved,
+    });
+    const emptyReconcile = parseBody<typeof body>(await emptyTool!.handler({
+      operation: "reconcile",
+      blueprintId: "empty_layer",
+      maxItems: 4,
+    }, CTX));
+    assert.equal(emptyReconcile.counts.missing, 0);
+    assert.equal(emptyReconcile.counts.misplaced, 0);
+    assert.equal(emptyReconcile.counts.unobserved, 0);
+    assert.equal(emptyReconcile.truncated, true);
+    assert.equal(emptyReconcile.constructionAnalysis.layerGuide[0]?.requiredEmptyCells?.length, 4);
+    assert.equal(emptyReconcile.constructionAnalysis.layerGuide[0]?.totalRequiredEmptyCells, 10);
+  });
+
+  it("progressively compacts reconcile responses to fit maxResponseBytes while preserving summaries", async (t) => {
+    const store = createInMemorySpatialBlueprintStore();
+    const cells: Array<{ x: number; y: number; z: number; expect: string }> = [];
+    // Multi-layer blueprint with missing, misplaced, unobserved, requiredEmpty, and disconnected targets
+    for (let x = 0; x < 8; x += 1) {
+      for (let z = 0; z < 4; z += 1) {
+        cells.push({ x, y: 10, z, expect: "stone" });
+        cells.push({ x, y: 11, z, expect: z === 0 ? "timber" : "empty" });
+        cells.push({ x, y: 12, z, expect: "plank" });
+        cells.push({ x, y: 14, z, expect: "shingle" }); // disconnected -> temporarySupportCandidates
+      }
+    }
+    const record: SpatialBlueprintRecord = {
+      blueprintId: "budget_bp",
+      revision: 1,
+      status: "in_progress",
+      title: "Budget Structure",
+      ...buildBlueprintMetadata(cells),
+      cells,
+      route: {
+        phases: [
+          { phaseId: "p1", title: "Base", cells: cells.filter((c) => c.y <= 11) },
+          { phaseId: "p2", title: "Upper", dependsOn: ["p1"], cells: cells.filter((c) => c.y > 11) },
+        ],
+      },
+      updatedAt: 100,
+    };
+    await store.save(record);
+
+    const observedCells: SpatialBlueprintObservedCell[] = [];
+    for (let x = 0; x < 8; x += 1) {
+      for (let z = 0; z < 4; z += 1) {
+        observedCells.push({ x, y: 9, z, status: "observed", actual: "dirt", empty: false });
+        // Leave x=7 at y=10 unobserved, x=6 misplaced, x=0..5 missing
+        if (x < 7) {
+          observedCells.push({
+            x, y: 10, z, status: "observed",
+            actual: x === 6 ? "dirt" : "empty",
+            empty: x !== 6,
+          });
+        }
+        observedCells.push({ x, y: 11, z, status: "observed", actual: "empty", empty: true });
+        observedCells.push({ x, y: 12, z, status: "observed", actual: "empty", empty: true });
+        observedCells.push({ x, y: 13, z, status: "observed", actual: "empty", empty: true });
+        observedCells.push({ x, y: 14, z, status: "observed", actual: "empty", empty: true });
+      }
+    }
+
+    const reconcileWithBudget = async (maxResponseBytes: number) => {
+      const [tool] = createBlueprintTools({
+        store,
+        maxResponseBytes,
+        clock: () => 200,
+        readObservedRegion: async () => observedCells,
+      });
+      return tool!.handler({
+        operation: "reconcile",
+        blueprintId: "budget_bp",
+        maxItems: 64,
+        actorPosition: { x: 0.5, y: 10, z: 0.5 },
+        actorEyePosition: { x: 0.5, y: 11.62, z: 0.5 },
+      }, CTX);
+    };
+
+    const fullResult = await reconcileWithBudget(DEFAULT_BLUEPRINT_TOOL_MAX_RESPONSE_BYTES);
+    assert.equal(fullResult.status, "completed", fullResult.content);
+    const fullBytes = Buffer.byteLength(fullResult.content, "utf8");
+    const fullBody = JSON.parse(fullResult.content) as {
+      counts: Record<string, number>;
+      materialProgress: Record<string, unknown>;
+      phaseProgress: unknown[];
+      complete: boolean;
+      canComplete: boolean;
+      status: string;
+      bounds: unknown;
+      truncated: boolean;
+      missing: unknown[];
+      resumePhase: { remainingCells: unknown[] };
+      constructionAnalysis: {
+        readyNow: unknown[];
+        needsVantage: unknown[];
+        waitingOnBlueprint: unknown[];
+        needsTemporarySupport: unknown[];
+        temporarySupportCandidates?: unknown[];
+        layerGuide: Array<Record<string, unknown>>;
+      };
+    };
+    assert.ok(Array.isArray(fullBody.constructionAnalysis.layerGuide[0]?.targets));
+    assert.ok(fullBody.missing.length > 24);
+
+    // Step 1 budget: just below fullBytes so compacting layerGuide alone fits.
+    const step1Budget = fullBytes - 200;
+    // Step 2 intermediate budget: small enough to shrink samples after compacting layerGuide.
+    const step2MidBudget = 4_200;
+    // Step 2 zero-sample budget: fits only when all coordinate samples shrink to 0.
+    const step2ZeroBudget = 1_800;
+    // Step 3 budget: impossibly tiny, must still fail cleanly with response_budget_exceeded.
+    const impossibleBudget = 200;
+
+    const cases = [
+      { label: "step 1 compacts layerGuide to count-only summaries", budget: step1Budget, mode: "step1" },
+      { label: "step 2 shrinks verbose coordinate arrays to mid limit", budget: step2MidBudget, mode: "step2_mid" },
+      { label: "step 2 shrinks verbose coordinate arrays to 0", budget: step2ZeroBudget, mode: "step2_zero" },
+      { label: "step 3 fails cleanly when even 0-sample summary exceeds budget", budget: impossibleBudget, mode: "fail" },
+    ] as const;
+
+    for (const row of cases) {
+      await t.test(row.label, async () => {
+        const res = await reconcileWithBudget(row.budget);
+        if (row.mode === "fail") {
+          assert.equal(res.status, "failed");
+          assert.equal(res.metadata?.errorCode, "response_budget_exceeded");
+          return;
+        }
+        assert.equal(res.status, "completed", res.content);
+        assert.ok(Buffer.byteLength(res.content, "utf8") <= row.budget);
+        const body = JSON.parse(res.content) as typeof fullBody;
+        // Summary fields are always preserved identically
+        assert.deepEqual(body.counts, fullBody.counts);
+        assert.deepEqual(body.materialProgress, fullBody.materialProgress);
+        assert.deepEqual(body.phaseProgress, fullBody.phaseProgress);
+        assert.equal(body.complete, fullBody.complete);
+        assert.equal(body.canComplete, fullBody.canComplete);
+        assert.equal(body.status, fullBody.status);
+        assert.deepEqual(body.bounds, fullBody.bounds);
+        assert.equal(body.truncated, true);
+
+        // layerGuide entries are count-only summaries with no coordinate arrays
+        const layer11 = body.constructionAnalysis.layerGuide.find((l) => l.y === 11);
+        assert.ok(layer11);
+        assert.equal("targets" in layer11, false);
+        assert.equal("requiredEmptyCells" in layer11, false);
+        assert.equal(layer11.targetCount, 8);
+        assert.equal(layer11.requiredEmptyCount, 24);
+        assert.equal(layer11.upFaceVisibleFromCurrentEye, true);
+        const layerWithTemp = body.constructionAnalysis.layerGuide.find(
+          (l) => typeof l.temporarySupportCount === "number"
+        );
+        assert.ok(layerWithTemp && (layerWithTemp.temporarySupportCount as number) > 0);
+        assert.equal("temporarySupportCells" in layerWithTemp, false);
+
+        if (row.mode === "step1") {
+          assert.equal(body.missing.length, fullBody.missing.length);
+        } else if (row.mode === "step2_mid") {
+          assert.ok(body.missing.length <= 12 && body.missing.length > 0);
+          assert.ok(body.resumePhase.remainingCells.length <= 12);
+        } else {
+          assert.equal(body.missing.length, 0);
+          assert.equal(body.constructionAnalysis.readyNow.length, 0);
+          assert.equal(body.constructionAnalysis.needsTemporarySupport.length, 0);
+          assert.equal(body.constructionAnalysis.temporarySupportCandidates?.length, 0);
+          assert.equal(body.resumePhase.remainingCells.length, 0);
+        }
+      });
+    }
+
+    // Blueprint with no layerGuide (all unobserved solids, no empty cells) compacts directly via Step 2.
+    await t.test("blueprint without layerGuide compacts unobserved samples via step 2", async () => {
+      const unseenCells = Array.from({ length: 40 }, (_, x) => ({ x, y: 0, z: 0, expect: "stone" }));
+      await store.save({
+        blueprintId: "unseen_only",
+        revision: 1,
+        status: "planned",
+        title: "Unseen Wall",
+        ...buildBlueprintMetadata(unseenCells),
+        cells: unseenCells,
+        updatedAt: 100,
+      });
+      const [unseenTool] = createBlueprintTools({
+        store,
+        maxResponseBytes: 900,
+        readObservedRegion: async () => [],
+      });
+      const res = await unseenTool!.handler({
+        operation: "reconcile",
+        blueprintId: "unseen_only",
+        maxItems: 40,
+      }, CTX);
+      assert.equal(res.status, "completed", res.content);
+      assert.ok(Buffer.byteLength(res.content, "utf8") <= 900);
+      const body = JSON.parse(res.content) as {
+        counts: { total: number; unobserved: number };
+        unobserved: unknown[];
+        truncated: boolean;
+        constructionAnalysis: { layerGuide?: unknown };
+      };
+      assert.equal(body.constructionAnalysis.layerGuide, undefined);
+      assert.equal(body.counts.total, 40);
+      assert.equal(body.counts.unobserved, 40);
+      assert.ok(body.unobserved.length <= 12);
+      assert.equal(body.truncated, true);
+    });
   });
 });
