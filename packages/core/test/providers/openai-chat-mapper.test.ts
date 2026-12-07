@@ -918,6 +918,118 @@ test("parses tool calls and preserves argument errors", () => {
   );
 });
 
+test("recovers only redundant trailing closing braces in tool arguments", () => {
+  const nested = '{"target":{"x":1,"y":2},"items":[{"name":"a}b"}],"nested":{"a":{"b":[1,2]}},"maxTotalSleepMs":30000}';
+  const cases: Array<{
+    readonly name: string;
+    readonly wireArguments: string;
+    readonly expected?: Record<string, unknown>;
+    readonly hasError: boolean;
+  }> = [
+    {
+      name: "strict object is unchanged",
+      wireArguments: '{"a":1}',
+      expected: { a: 1 },
+      hasError: false,
+    },
+    {
+      name: "one extra trailing brace",
+      wireArguments: `${nested}}`,
+      expected: JSON.parse(nested) as Record<string, unknown>,
+      hasError: false,
+    },
+    {
+      name: "three extra trailing braces",
+      wireArguments: `${nested}}}`,
+      expected: JSON.parse(nested) as Record<string, unknown>,
+      hasError: false,
+    },
+    {
+      name: "extra trailing brace plus whitespace",
+      wireArguments: `  ${nested}} \n\t`,
+      expected: JSON.parse(nested) as Record<string, unknown>,
+      hasError: false,
+    },
+    {
+      name: "braces inside strings do not unbalance the scan",
+      wireArguments: '{"text":"a}b}c","n":1}}',
+      expected: { text: "a}b}c", n: 1 },
+      hasError: false,
+    },
+    {
+      name: "escaped quotes inside a string are handled",
+      wireArguments: '{"s":"a\\"b","n":1}}',
+      expected: { s: 'a"b', n: 1 },
+      hasError: false,
+    },
+    {
+      name: "strictly invalid input without a leading object is rejected",
+      wireArguments: "[1,",
+      hasError: true,
+    },
+    {
+      name: "balanced object with invalid inner syntax and extra brace is rejected",
+      wireArguments: '{"a":,}}',
+      hasError: true,
+    },
+    {
+      name: "concatenated objects are rejected",
+      wireArguments: '{"a":1}{"b":2}',
+      hasError: true,
+    },
+    {
+      name: "trailing prose is rejected",
+      wireArguments: '{"a":1} extra',
+      hasError: true,
+    },
+    {
+      name: "truncated object is rejected",
+      wireArguments: '{"a":1',
+      hasError: true,
+    },
+    {
+      name: "non-object root is rejected",
+      wireArguments: "[1,2]",
+      hasError: true,
+    },
+    {
+      name: "syntax error inside a balanced object is rejected",
+      wireArguments: '{"a":,}',
+      hasError: true,
+    },
+  ];
+
+  for (const testCase of cases) {
+    const response = fromOpenAiChatResponse(
+      responseWithMessage({
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: "call_1",
+            type: "function",
+            function: { name: "query_state", arguments: testCase.wireArguments },
+          },
+        ],
+      }),
+      baseRequest(),
+      context
+    );
+    const call = toolCallsOf(response)[0];
+    assert.equal(call.rawArguments, testCase.wireArguments, testCase.name);
+    assert.equal(
+      call.argumentsError === undefined,
+      !testCase.hasError,
+      testCase.name
+    );
+    if (!testCase.hasError) {
+      assert.deepEqual(call.arguments, testCase.expected, testCase.name);
+    } else {
+      assert.deepEqual(call.arguments, {}, testCase.name);
+    }
+  }
+});
+
 test("rejects malformed response bodies", () => {
   const bodies: Array<[string, unknown]> = [
     ["null body", null],

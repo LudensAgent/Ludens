@@ -14,7 +14,10 @@ import { toOpenAiChatRequest } from "@ludens/core/providers/openai-chat-mapper.t
 import {
   createMemorySkillAuthorJobStore,
   createSkillAuthorSubagent,
+  DEFAULT_AUTHOR_REPAIR_THINKING_GUIDANCE,
+  DEFAULT_AUTHOR_THINKING_GUIDANCE,
   formatSkillAuthorJobsTail,
+  type SkillAuthorContractDetail,
   type SkillAuthorJobRecord,
 } from "@ludens/core/skill-management";
 import type { RegisteredTool, ToolCallContext } from "@ludens/core/tools";
@@ -2260,4 +2263,1012 @@ it("cancels an author job while optional capability discovery is stalled", { tim
   const job = await waitForTerminal(worker, CONTEXT.sessionId, "stalled");
   assert.equal(job.status, "cancelled");
   assert.equal(job.modelCalls, 0);
+});
+
+/* ------------------------- Conversational authoring ------------------------ */
+
+function conversationalDraft(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    skillId: "craft.loop",
+    description: "Loop craft actions until the output matches.",
+    changeSummary: "Compose sense and craft into one verified loop.",
+    inputSchema: {
+      type: "object",
+      fields: { item: { type: "string" }, count: { type: "number" } },
+      optional: ["count"],
+    },
+    outputSchema: {
+      type: "object",
+      fields: { crafted: { type: "number" } },
+    },
+    dependencies: { sense: "sense", craft: "craft.item" },
+    code: [
+      "const res = api.call('sense', { item: inputs.item });",
+      "if (res.ok === false) {",
+      "  return { crafted: 0 };",
+      "}",
+      "return { crafted: inputs.count ?? 1 };",
+    ].join("\n"),
+    verify: [
+      "const res = api.call('sense', { item: inputs.item });",
+      "return { ok: res.ok === true };",
+    ].join("\n"),
+    limits: {
+      maxCalls: 6,
+      maxDurationMs: 180000,
+      maxSleepMsPerCall: 5000,
+      maxTotalSleepMs: 30000,
+    },
+    ...overrides,
+  };
+}
+
+function contractDetail(
+  skillId: string,
+  overrides: Partial<SkillAuthorContractDetail> = {},
+): SkillAuthorContractDetail {
+  return {
+    ref: {
+      namespace: "lab",
+      skillId,
+      version: "1.0.0",
+      contentHash: "sha256:" + "f".repeat(64),
+    },
+    description: `Authoritative ${skillId} contract.`,
+    readOnly: true,
+    inputSchema: {
+      type: "object",
+      fields: { item: { type: "string" } },
+    },
+    outputSchema: {
+      type: "object",
+      fields: { ok: { type: "boolean" } },
+    },
+    ...overrides,
+  };
+}
+
+const LAB_V1: SkillRef = {
+  namespace: "lab",
+  skillId: "craft.loop",
+  version: "1.0.0",
+  contentHash: "sha256:" + "1".repeat(64),
+};
+
+const LAB_V2: SkillRef = {
+  ...LAB_V1,
+  version: "1.0.1",
+  contentHash: "sha256:" + "2".repeat(64),
+};
+
+it("conversationally authors a flat JSON draft in one pass with both contracts and thinking guidance", async (t) => {
+  const requests: ModelRequest[] = [];
+  const ops: string[] = [];
+  const subagent = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    generateId: () => "conv_pass",
+    readSkillContracts: async (id) => {
+      if (id === "sense" || id === "lab.sense") {
+        return contractDetail("sense");
+      }
+      if (id === "craft.item") {
+        return contractDetail("craft.item", {
+          outputSchema: {
+            type: "object",
+            fields: { crafted: { type: "number" } },
+          },
+        });
+      }
+      return undefined;
+    },
+    listCatalogSummary: async () => [
+      {
+        skillId: "lab.observe",
+        description: "Observe nearby state.",
+        readOnly: true,
+      },
+    ],
+    model: makeModel(async (request) => {
+      requests.push(request);
+      return {
+        content: JSON.stringify(conversationalDraft()),
+        finishReason: "stop",
+      };
+    }),
+    managementTool: makeManageTool((op) => {
+      ops.push(op);
+      if (op === "derive") {
+        return {
+          status: "completed",
+          content: JSON.stringify({ outcome: { ref: LAB_V1 } }),
+        };
+      }
+      return {
+        status: "completed",
+        content: JSON.stringify({ validation: { status: "passed" } }),
+      };
+    }),
+  });
+  t.after(() => subagent.dispose());
+
+  await subagent.tool.handler(
+    {
+      mode: "derive",
+      intent: "Compose sense and craft into a verified loop.",
+      targetSkills: ["sense", "craft.item"],
+      desiredSkillId: "craft.loop",
+    },
+    CONTEXT,
+  );
+  const job = await waitForTerminal(subagent, CONTEXT.sessionId, "conv_pass");
+
+  assert.equal(job.status, "completed", job.errorMessage);
+  assert.deepEqual(ops, ["derive", "validate"]);
+  assert.deepEqual(job.candidateRef, LAB_V1);
+  assert.equal(job.validationStatus, "passed");
+  assert.equal(job.inputHint, "craft.loop(item: string, count?: number)");
+  assert.ok(
+    job.trialSuggestion?.includes(
+      `skill__execute({ skill: "lab/craft.loop@1.0.0#sha256:${"1".repeat(64)}", inputs:`,
+    ),
+  );
+
+  assert.equal(requests.length, 1);
+  const [request] = requests;
+  assert.deepEqual(request?.tools, []);
+  assert.deepEqual(
+    request?.messages.map((message) => message.role),
+    ["system", "user"],
+  );
+  const brief = String(
+    request?.messages.find((message) => message.role === "user")?.content ?? "",
+  );
+  assert.match(brief, /inputSchema/);
+  assert.match(brief, /outputSchema/);
+  assert.match(brief, /readOnly: true/);
+  assert.match(brief, /lab\.observe/);
+  assert.ok(brief.includes(DEFAULT_AUTHOR_THINKING_GUIDANCE));
+});
+
+it("conversationally repairs a failed validation with diagnostics, line-numbered code, and bumped revise version", async (t) => {
+  const requests: ModelRequest[] = [];
+  const ops: string[] = [];
+  const revisions: Array<Record<string, unknown>> = [];
+  let validateCount = 0;
+
+  const subagent = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    generateId: () => "conv_repair",
+    readSkillContracts: async (id) =>
+      id === "sense" ? contractDetail("sense") : undefined,
+    model: makeModel(async (request) => {
+      requests.push(request);
+      if (request.messages.length === 2) {
+        return {
+          content: JSON.stringify(conversationalDraft()),
+          finishReason: "stop",
+        };
+      }
+      return {
+        content: JSON.stringify(
+          conversationalDraft({ changeSummary: "Fixed the call." }),
+        ),
+        finishReason: "stop",
+      };
+    }),
+    managementTool: makeManageTool((op, payload) => {
+      ops.push(op);
+      if (op === "derive") {
+        return {
+          status: "completed",
+          content: JSON.stringify({ outcome: { ref: LAB_V1 } }),
+        };
+      }
+      if (op === "revise") {
+        revisions.push(payload);
+        return {
+          status: "completed",
+          content: JSON.stringify({ outcome: { ref: LAB_V2 } }),
+        };
+      }
+      validateCount += 1;
+      return {
+        status: "completed",
+        content: JSON.stringify({
+          validation:
+            validateCount === 1
+              ? { status: "failed", diagnostics: ["line 2: invalid call input"] }
+              : { status: "passed" },
+        }),
+      };
+    }),
+  });
+  t.after(() => subagent.dispose());
+
+  await subagent.tool.handler(
+    { mode: "derive", intent: "Compose a loop.", targetSkills: ["sense"] },
+    CONTEXT,
+  );
+  const job = await waitForTerminal(subagent, CONTEXT.sessionId, "conv_repair");
+
+  assert.equal(job.status, "completed", job.errorMessage);
+  assert.deepEqual(job.candidateRef, LAB_V2);
+  assert.deepEqual(ops, ["derive", "validate", "revise", "validate"]);
+  const revisionDefinition = revisions[0]?.definition as Record<string, unknown>;
+  assert.equal(revisionDefinition.version, "1.0.1");
+
+  assert.equal(requests.length, 2);
+  const repair = requests[1]!;
+  assert.deepEqual(repair.tools, []);
+  assert.deepEqual(
+    repair.messages.map((message) => message.role),
+    ["system", "user", "assistant", "user"],
+  );
+  const assistant = String(repair.messages[2]?.content ?? "");
+  const repairPrompt = String(repair.messages[3]?.content ?? "");
+  assert.match(assistant, /craft\.loop/);
+  assert.match(repairPrompt, /line 2: invalid call input/);
+  assert.match(repairPrompt, /Current code \(line-numbered\):\n1: /);
+  assert.ok(repairPrompt.includes(DEFAULT_AUTHOR_REPAIR_THINKING_GUIDANCE));
+});
+
+it("conversationally strips the authorized namespace prefix from skillId and dependencies", async (t) => {
+  let derivePayload: Record<string, unknown> | undefined;
+  const subagent = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    generateId: () => "conv_prefix",
+    readSkillContracts: async () => contractDetail("sense"),
+    model: makeModel(async () => ({
+      content: JSON.stringify(
+        conversationalDraft({
+          skillId: "lab.craft.loop",
+          dependencies: {
+            sense: "lab.sense",
+            craft: "lab.craft.item@1.0.0#sha256:" + "a".repeat(64),
+            plain: "plain.skill",
+          },
+        }),
+      ),
+      finishReason: "stop",
+    })),
+    managementTool: makeManageTool((op, payload) => {
+      if (op === "derive") {
+        derivePayload = payload;
+        return {
+          status: "completed",
+          content: JSON.stringify({ outcome: { ref: LAB_V1 } }),
+        };
+      }
+      return {
+        status: "completed",
+        content: JSON.stringify({ validation: { status: "passed" } }),
+      };
+    }),
+  });
+  t.after(() => subagent.dispose());
+
+  await subagent.tool.handler(
+    {
+      mode: "derive",
+      intent: "Compose a loop.",
+      targetSkills: ["sense"],
+      desiredSkillId: "craft.loop",
+    },
+    CONTEXT,
+  );
+  const job = await waitForTerminal(subagent, CONTEXT.sessionId, "conv_prefix");
+  assert.equal(job.status, "completed", job.errorMessage);
+
+  const definition = derivePayload?.definition as Record<string, unknown>;
+  assert.equal(definition.namespace, "lab");
+  assert.equal(definition.skillId, "craft.loop");
+  const execution = definition.execution as Record<string, unknown>;
+  const artifact = execution.artifact as Record<string, unknown>;
+  const content = artifact.content as Record<string, unknown>;
+  assert.deepEqual(content.dependencies, {
+    sense: "sense",
+    craft: "craft.item",
+    plain: "plain.skill",
+  });
+});
+
+it("conversationally recovers safe JSON wrappers but repairs concatenated objects", async (t) => {
+  const json = JSON.stringify(conversationalDraft());
+  const recoveries: ReadonlyArray<{
+    readonly label: string;
+    readonly content: string;
+  }> = [
+    { label: "markdown fences", content: "```json\n" + json + "\n```" },
+    { label: "trailing comma", content: json.replace(/\}$/, ",}") },
+    { label: "extra trailing braces", content: json + "}}}}}" },
+    {
+      label: "braces inside a string value",
+      content:
+        JSON.stringify(
+          conversationalDraft({ changeSummary: "Uses } and }} inside text." }),
+        ) + "}}",
+    },
+  ];
+
+  for (const [index, recovery] of recoveries.entries()) {
+    let calls = 0;
+    const subagent = createSkillAuthorSubagent({
+      modelName: "test",
+      principalKey: "agent",
+      capabilityProvider: makeCapabilityProvider(),
+      allowedNamespaces: ["lab"],
+      generateId: () => `conv_recover_${index}`,
+      readSkillContracts: async () => contractDetail("sense"),
+      model: makeModel(async () => {
+        calls += 1;
+        return { content: recovery.content, finishReason: "stop" };
+      }),
+      managementTool: makeManageTool((op) =>
+        op === "derive"
+          ? {
+              status: "completed",
+              content: JSON.stringify({ outcome: { ref: LAB_V1 } }),
+            }
+          : {
+              status: "completed",
+              content: JSON.stringify({ validation: { status: "passed" } }),
+            },
+      ),
+    });
+    t.after(() => subagent.dispose());
+    await subagent.tool.handler(
+      {
+        mode: "derive",
+        intent: "Recover safe JSON.",
+        targetSkills: ["sense"],
+      },
+      CONTEXT,
+    );
+    const job = await waitForTerminal(
+      subagent,
+      CONTEXT.sessionId,
+      `conv_recover_${index}`,
+    );
+    assert.equal(
+      job.status,
+      "completed",
+      `${recovery.label}: ${job.errorMessage}`,
+    );
+    assert.equal(calls, 1, recovery.label);
+  }
+
+  // Concatenated objects are rejected and fed back into a repair attempt.
+  let calls = 0;
+  const subagent = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    generateId: () => "conv_concat",
+    readSkillContracts: async () => contractDetail("sense"),
+    model: makeModel(async () => {
+      calls += 1;
+      return {
+        content:
+          calls === 1
+            ? JSON.stringify(conversationalDraft()) + '{"extra":1}'
+            : JSON.stringify(conversationalDraft()),
+        finishReason: "stop",
+      };
+    }),
+    managementTool: makeManageTool((op) =>
+      op === "derive"
+        ? {
+            status: "completed",
+            content: JSON.stringify({ outcome: { ref: LAB_V1 } }),
+          }
+        : {
+            status: "completed",
+            content: JSON.stringify({ validation: { status: "passed" } }),
+          },
+    ),
+  });
+  t.after(() => subagent.dispose());
+  await subagent.tool.handler(
+    {
+      mode: "derive",
+      intent: "Reject concatenated JSON.",
+      targetSkills: ["sense"],
+    },
+    CONTEXT,
+  );
+  const job = await waitForTerminal(subagent, CONTEXT.sessionId, "conv_concat");
+  assert.equal(job.status, "completed", job.errorMessage);
+  assert.equal(calls, 2);
+});
+
+it("conversationally finishes a cannot_complete refusal without calling skill__manage", async (t) => {
+  const ops: string[] = [];
+  const subagent = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    generateId: () => "conv_refuse",
+    readSkillContracts: async () => contractDetail("sense"),
+    model: makeModel(async () => ({
+      content: JSON.stringify({
+        status: "cannot_complete",
+        summary: "Only wraps one immutable base Skill.",
+        limitations: "Single-base reliability belongs to Agent strategy.",
+      }),
+      finishReason: "stop",
+    })),
+    managementTool: makeManageTool((op) => {
+      ops.push(op);
+      return { status: "completed", content: "{}" };
+    }),
+  });
+  t.after(() => subagent.dispose());
+
+  await subagent.tool.handler(
+    {
+      mode: "derive",
+      intent: "Wrap a single base skill.",
+      targetSkills: ["sense"],
+    },
+    CONTEXT,
+  );
+  const job = await waitForTerminal(subagent, CONTEXT.sessionId, "conv_refuse");
+  assert.equal(job.status, "failed");
+  assert.equal(job.stage, "finished");
+  assert.equal(job.errorCode, "cannot_complete");
+  assert.equal(job.summary, "Only wraps one immutable base Skill.");
+  assert.equal(
+    job.errorMessage,
+    "Single-base reliability belongs to Agent strategy.",
+  );
+  assert.deepEqual(ops, []);
+  assert.equal(job.toolCalls, 0);
+});
+
+it("conversationally recovers truncation, exhausts attempts, and cancels cleanly", async (t) => {
+  // 1. finishReason=length allows one extra attempt.
+  let truncatedCalls = 0;
+  const truncating = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    generateId: () => "conv_truncate",
+    readSkillContracts: async () => contractDetail("sense"),
+    model: makeModel(async () => {
+      truncatedCalls += 1;
+      return truncatedCalls === 1
+        ? { content: '{"skillId":"craft.loop"', finishReason: "length" }
+        : {
+            content: JSON.stringify(conversationalDraft()),
+            finishReason: "stop",
+          };
+    }),
+    managementTool: makeManageTool((op) =>
+      op === "derive"
+        ? {
+            status: "completed",
+            content: JSON.stringify({ outcome: { ref: LAB_V1 } }),
+          }
+        : {
+            status: "completed",
+            content: JSON.stringify({ validation: { status: "passed" } }),
+          },
+    ),
+  });
+  t.after(() => truncating.dispose());
+  await truncating.tool.handler(
+    {
+      mode: "derive",
+      intent: "Recover truncation.",
+      targetSkills: ["sense"],
+    },
+    CONTEXT,
+  );
+  const truncatedJob = await waitForTerminal(
+    truncating,
+    CONTEXT.sessionId,
+    "conv_truncate",
+  );
+  assert.equal(truncatedJob.status, "completed", truncatedJob.errorMessage);
+  assert.equal(truncatedCalls, 2);
+
+  // 2. Exhausted conversational attempts fail with validation_failed.
+  let exhaustedCalls = 0;
+  const exhausted = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    maxConversationalAttempts: 2,
+    generateId: () => "conv_exhaust",
+    readSkillContracts: async () => contractDetail("sense"),
+    model: makeModel(async () => {
+      exhaustedCalls += 1;
+      return { content: "not a json object", finishReason: "stop" };
+    }),
+    managementTool: makeManageTool(() => ({
+      status: "completed",
+      content: "{}",
+    })),
+  });
+  t.after(() => exhausted.dispose());
+  await exhausted.tool.handler(
+    { mode: "derive", intent: "Exhaust attempts.", targetSkills: ["sense"] },
+    CONTEXT,
+  );
+  const exhaustedJob = await waitForTerminal(
+    exhausted,
+    CONTEXT.sessionId,
+    "conv_exhaust",
+  );
+  assert.equal(exhaustedJob.status, "failed");
+  assert.equal(exhaustedJob.errorCode, "validation_failed");
+  assert.equal(exhaustedCalls, 2);
+
+  // 3. Cancellation while a conversational model call is pending.
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const cancel = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    generateId: () => "conv_cancel",
+    readSkillContracts: async () => contractDetail("sense"),
+    model: makeModel(
+      (_request, signal) =>
+        new Promise((_resolve, reject) => {
+          release();
+          signal?.addEventListener("abort", () =>
+            reject(new Error("aborted")),
+          );
+        }),
+    ),
+    managementTool: makeManageTool(() => ({
+      status: "completed",
+      content: "{}",
+    })),
+  });
+  t.after(() => cancel.dispose());
+  await cancel.tool.handler(
+    {
+      mode: "derive",
+      intent: "Cancel conversational mode.",
+      targetSkills: ["sense"],
+    },
+    CONTEXT,
+  );
+  await started;
+  await cancel.tool.handler(
+    { operation: "cancel", jobId: "conv_cancel" },
+    CONTEXT,
+  );
+  const cancelledJob = await waitForTerminal(
+    cancel,
+    CONTEXT.sessionId,
+    "conv_cancel",
+  );
+  assert.equal(cancelledJob.status, "cancelled");
+});
+
+it("keeps retire_review on the tool loop and falls back when no conversational facts exist", async (t) => {
+  // 1. retire_review never enters conversational mode.
+  let contractsRead = 0;
+  const retireRequests: ModelRequest[] = [];
+  const retire = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    generateId: () => "conv_retire",
+    readSkillContracts: async () => {
+      contractsRead += 1;
+      return contractDetail("sense");
+    },
+    model: makeModel(async (request) => {
+      retireRequests.push(request);
+      return {
+        content: "",
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "finish",
+            name: "author__finish",
+            arguments: { status: "completed", summary: "Safe to retire." },
+          },
+        ],
+      };
+    }),
+    managementTool: makeManageTool(),
+  });
+  t.after(() => retire.dispose());
+  await retire.tool.handler(
+    { mode: "retire_review", intent: "Review retirement." },
+    CONTEXT,
+  );
+  const retireJob = await waitForTerminal(
+    retire,
+    CONTEXT.sessionId,
+    "conv_retire",
+  );
+  assert.equal(retireJob.status, "completed", retireJob.errorMessage);
+  assert.equal(contractsRead, 0);
+  assert.ok((retireRequests[0]?.tools?.length ?? 0) > 0);
+
+  // 2. Zero contracts and an empty catalog fall back to the tool loop.
+  const fallbackRequests: ModelRequest[] = [];
+  const fallback = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    generateId: () => "conv_fallback",
+    readSkillContracts: async () => undefined,
+    listCatalogSummary: async () => [],
+    model: makeModel(async (request, _signal, callIndex) => {
+      fallbackRequests.push(request);
+      if (callIndex === 1) {
+        return {
+          content: "",
+          finishReason: "tool_calls",
+          toolCalls: [
+            { id: "derive", name: "skill__manage", arguments: { op: "derive", payload: {} } },
+            { id: "validate", name: "skill__manage", arguments: { op: "validate", payload: { ref: BASE_REF } } },
+          ],
+        };
+      }
+      return {
+        content: "",
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "finish",
+            name: "author__finish",
+            arguments: { status: "completed", summary: "Fallback completed." },
+          },
+        ],
+      };
+    }),
+    managementTool: makeManageTool(),
+  });
+  t.after(() => fallback.dispose());
+  await fallback.tool.handler(
+    { mode: "derive", intent: "Fallback to tool loop." },
+    CONTEXT,
+  );
+  const fallbackJob = await waitForTerminal(
+    fallback,
+    CONTEXT.sessionId,
+    "conv_fallback",
+  );
+  assert.equal(fallbackJob.status, "completed", fallbackJob.errorMessage);
+  assert.ok((fallbackRequests[0]?.tools?.length ?? 0) > 0);
+});
+
+it("conversationally retries a rejected manage operation and accepts passed_with_warnings", async (t) => {
+  const ops: string[] = [];
+  let deriveAttempts = 0;
+  const subagent = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    generateId: () => "conv_retry_manage",
+    readSkillContracts: async () => contractDetail("sense"),
+    model: makeModel(async () => ({
+      content: JSON.stringify(conversationalDraft()),
+      finishReason: "stop",
+    })),
+    managementTool: makeManageTool((op) => {
+      ops.push(op);
+      if (op === "derive") {
+        deriveAttempts += 1;
+        return deriveAttempts === 1
+          ? { status: "failed", content: JSON.stringify({ error: "skillId collides with a base Skill" }) }
+          : {
+              status: "completed",
+              content: JSON.stringify({ outcome: { ref: LAB_V1 } }),
+            };
+      }
+      return {
+        status: "completed",
+        content: JSON.stringify({
+          validation: {
+            status: "passed_with_warnings",
+            diagnostics: ["warning: optional field is unused"],
+          },
+        }),
+      };
+    }),
+  });
+  t.after(() => subagent.dispose());
+
+  await subagent.tool.handler(
+    { mode: "derive", intent: "Compose a loop.", targetSkills: ["sense"] },
+    CONTEXT,
+  );
+  const job = await waitForTerminal(
+    subagent,
+    CONTEXT.sessionId,
+    "conv_retry_manage",
+  );
+  assert.equal(job.status, "completed", job.errorMessage);
+  assert.equal(job.validationStatus, "passed_with_warnings");
+  assert.deepEqual(ops, ["derive", "derive", "validate"]);
+  assert.equal(job.modelCalls, 2);
+});
+
+it("conversationally attaches merge lineage and revises an existing open candidate", async (t) => {
+  // Merge lineage is derived from the pre-fetched target contracts.
+  let mergePayload: Record<string, unknown> | undefined;
+  const senseDetail = contractDetail("sense");
+  const craftDetail = contractDetail("craft.item");
+  const mergeWorker = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    generateId: () => "conv_merge",
+    readSkillContracts: async (id) =>
+      id === "sense"
+        ? senseDetail
+        : id === "craft.item"
+          ? craftDetail
+          : undefined,
+    model: makeModel(async () => ({
+      content: JSON.stringify(conversationalDraft()),
+      finishReason: "stop",
+    })),
+    managementTool: makeManageTool((op, payload) => {
+      if (op === "derive") {
+        mergePayload = payload;
+        return {
+          status: "completed",
+          content: JSON.stringify({ outcome: { ref: LAB_V1 } }),
+        };
+      }
+      return {
+        status: "completed",
+        content: JSON.stringify({ validation: { status: "passed" } }),
+      };
+    }),
+  });
+  t.after(() => mergeWorker.dispose());
+  await mergeWorker.tool.handler(
+    {
+      mode: "merge",
+      intent: "Merge sense and craft.",
+      targetSkills: ["sense", "craft.item"],
+    },
+    CONTEXT,
+  );
+  const mergeJob = await waitForTerminal(
+    mergeWorker,
+    CONTEXT.sessionId,
+    "conv_merge",
+  );
+  assert.equal(mergeJob.status, "completed", mergeJob.errorMessage);
+  const mergeDefinition = mergePayload?.definition as Record<string, unknown>;
+  assert.deepEqual(mergeDefinition.lineage, {
+    relation: "combined-from",
+    sources: [senseDetail.ref, craftDetail.ref],
+  });
+
+  // An existing open candidate with the same skillId forces a revise bump.
+  const revisionPayloads: Array<Record<string, unknown>> = [];
+  const revisingWorker = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    generateId: () => "conv_revise_existing",
+    readSkillContracts: async () => contractDetail("sense"),
+    listOpenCandidates: async () => [
+      {
+        ref: { ...LAB_V1, version: "1.0.4" },
+        candidateRevision: 2,
+        description: "Existing loop candidate.",
+      },
+    ],
+    model: makeModel(async () => ({
+      content: JSON.stringify(conversationalDraft()),
+      finishReason: "stop",
+    })),
+    managementTool: makeManageTool((op, payload) => {
+      if (op === "revise") {
+        revisionPayloads.push(payload);
+        return {
+          status: "completed",
+          content: JSON.stringify({ outcome: { ref: { ...LAB_V2, version: "1.0.5" } } }),
+        };
+      }
+      return {
+        status: "completed",
+        content: JSON.stringify({ validation: { status: "passed" } }),
+      };
+    }),
+  });
+  t.after(() => revisingWorker.dispose());
+  await revisingWorker.tool.handler(
+    {
+      mode: "derive",
+      intent: "Improve the existing loop.",
+      targetSkills: ["sense"],
+    },
+    CONTEXT,
+  );
+  const reviseJob = await waitForTerminal(
+    revisingWorker,
+    CONTEXT.sessionId,
+    "conv_revise_existing",
+  );
+  assert.equal(reviseJob.status, "completed", reviseJob.errorMessage);
+  assert.equal(
+    (revisionPayloads[0]?.definition as Record<string, unknown>).version,
+    "1.0.5",
+  );
+});
+
+it("conversationally enforces the model-call budget", async (t) => {
+  const subagent = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    maxConversationalAttempts: 4,
+    limits: { maxModelCalls: 1 },
+    generateId: () => "conv_budget",
+    readSkillContracts: async () => contractDetail("sense"),
+    model: makeModel(async () => ({
+      content: "not a json object",
+      finishReason: "stop",
+    })),
+    managementTool: makeManageTool(() => ({
+      status: "completed",
+      content: "{}",
+    })),
+  });
+  t.after(() => subagent.dispose());
+  await subagent.tool.handler(
+    { mode: "derive", intent: "Budget.", targetSkills: ["sense"] },
+    CONTEXT,
+  );
+  const job = await waitForTerminal(subagent, CONTEXT.sessionId, "conv_budget");
+  assert.equal(job.status, "failed");
+  assert.equal(job.errorCode, "budget_exceeded");
+  assert.equal(job.modelCalls, 1);
+});
+
+it("conversationally bumps published skill version on revise, rejects non-completed validate tool status, and enforces maxToolCalls", async (t) => {
+  // 1. Revising a pre-fetched published Skill (not in open candidates) bumps from its published version (2.1.3 -> 2.1.4).
+  let revisedVersion: unknown;
+  const publishedWorker = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    generateId: () => "conv_revise_published",
+    readSkillContracts: async (id) =>
+      id === "craft.loop"
+        ? contractDetail("craft.loop", {
+            ref: { ...LAB_V1, skillId: "craft.loop", version: "2.1.3" },
+          })
+        : contractDetail("sense"),
+    model: makeModel(async () => ({
+      content: JSON.stringify(conversationalDraft()),
+      finishReason: "stop",
+    })),
+    managementTool: makeManageTool((op, payload) => {
+      if (op === "revise") {
+        revisedVersion = (payload.definition as Record<string, unknown>).version;
+        return {
+          status: "completed",
+          content: JSON.stringify({ outcome: { ref: { ...LAB_V2, version: "2.1.4" } } }),
+        };
+      }
+      return {
+        status: "completed",
+        content: JSON.stringify({ validation: { status: "passed" } }),
+      };
+    }),
+  });
+  t.after(() => publishedWorker.dispose());
+  await publishedWorker.tool.handler(
+    {
+      mode: "revise",
+      intent: "Revise published craft.loop.",
+      desiredSkillId: "craft.loop",
+      targetSkills: ["craft.loop", "sense"],
+    },
+    CONTEXT,
+  );
+  const pubJob = await waitForTerminal(
+    publishedWorker,
+    CONTEXT.sessionId,
+    "conv_revise_published",
+  );
+  assert.equal(pubJob.status, "completed", pubJob.errorMessage);
+  assert.equal(revisedVersion, "2.1.4");
+
+  // 2. Non-completed validate tool status with {"status":"passed"} payload must NOT mark validation passed.
+  const badValWorker = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    maxConversationalAttempts: 1,
+    generateId: () => "conv_bad_val_status",
+    readSkillContracts: async () => contractDetail("sense"),
+    model: makeModel(async () => ({
+      content: JSON.stringify(conversationalDraft()),
+      finishReason: "stop",
+    })),
+    managementTool: makeManageTool((op) =>
+      op === "derive"
+        ? { status: "completed", content: JSON.stringify({ outcome: { ref: LAB_V1 } }) }
+        : { status: "failed", content: JSON.stringify({ status: "passed" }) },
+    ),
+  });
+  t.after(() => badValWorker.dispose());
+  await badValWorker.tool.handler(
+    { mode: "derive", intent: "Validate tool error guard.", targetSkills: ["sense"] },
+    CONTEXT,
+  );
+  const badValJob = await waitForTerminal(
+    badValWorker,
+    CONTEXT.sessionId,
+    "conv_bad_val_status",
+  );
+  assert.equal(badValJob.status, "failed");
+  assert.equal(badValJob.errorCode, "validation_failed");
+  assert.equal(badValJob.validationStatus, undefined);
+
+  // 3. Enforces maxToolCalls inside conversational mode.
+  const toolBudgetWorker = createSkillAuthorSubagent({
+    modelName: "test",
+    principalKey: "agent",
+    capabilityProvider: makeCapabilityProvider(),
+    allowedNamespaces: ["lab"],
+    limits: { maxToolCalls: 1 },
+    generateId: () => "conv_tool_budget",
+    readSkillContracts: async () => contractDetail("sense"),
+    model: makeModel(async () => ({
+      content: JSON.stringify(conversationalDraft()),
+      finishReason: "stop",
+    })),
+    managementTool: makeManageTool((op) =>
+      op === "derive"
+        ? { status: "completed", content: JSON.stringify({ outcome: { ref: LAB_V1 } }) }
+        : { status: "completed", content: JSON.stringify({ validation: { status: "passed" } }) },
+    ),
+  });
+  t.after(() => toolBudgetWorker.dispose());
+  await toolBudgetWorker.tool.handler(
+    { mode: "derive", intent: "Tool budget guard.", targetSkills: ["sense"] },
+    CONTEXT,
+  );
+  const toolBudgetJob = await waitForTerminal(
+    toolBudgetWorker,
+    CONTEXT.sessionId,
+    "conv_tool_budget",
+  );
+  assert.equal(toolBudgetJob.status, "failed");
+  assert.equal(toolBudgetJob.errorCode, "budget_exceeded");
+  assert.equal(toolBudgetJob.toolCalls, 1);
 });
