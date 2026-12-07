@@ -201,6 +201,104 @@ test("maps OpenAI Responses outputs, tool calls, incomplete reasons, and usage",
   );
 });
 
+test("recovers only redundant trailing closing braces in function-call arguments", () => {
+  const nested = '{"target":{"x":1,"y":2},"items":[{"name":"a}b"}],"nested":{"a":{"b":[1,2]}},"maxTotalSleepMs":30000}';
+  const cases: Array<{
+    readonly name: string;
+    readonly wireArguments: string;
+    readonly expected?: Record<string, unknown>;
+    readonly hasError: boolean;
+  }> = [
+    {
+      name: "strict object is unchanged",
+      wireArguments: '{"a":1}',
+      expected: { a: 1 },
+      hasError: false,
+    },
+    {
+      name: "one extra trailing brace",
+      wireArguments: `${nested}}`,
+      expected: JSON.parse(nested) as Record<string, unknown>,
+      hasError: false,
+    },
+    {
+      name: "three extra trailing braces",
+      wireArguments: `${nested}}}`,
+      expected: JSON.parse(nested) as Record<string, unknown>,
+      hasError: false,
+    },
+    {
+      name: "extra trailing brace plus whitespace",
+      wireArguments: `  ${nested}} \n\t`,
+      expected: JSON.parse(nested) as Record<string, unknown>,
+      hasError: false,
+    },
+    {
+      name: "braces inside strings do not unbalance the scan",
+      wireArguments: '{"text":"a}b}c","n":1}}',
+      expected: { text: "a}b}c", n: 1 },
+      hasError: false,
+    },
+    {
+      name: "concatenated objects are rejected",
+      wireArguments: '{"a":1}{"b":2}',
+      hasError: true,
+    },
+    {
+      name: "trailing prose is rejected",
+      wireArguments: '{"a":1} extra',
+      hasError: true,
+    },
+    {
+      name: "truncated object is rejected",
+      wireArguments: '{"a":1',
+      hasError: true,
+    },
+    {
+      name: "non-object root is rejected",
+      wireArguments: "[1,2]",
+      hasError: true,
+    },
+    {
+      name: "syntax error inside a balanced object is rejected",
+      wireArguments: '{"a":,}',
+      hasError: true,
+    },
+  ];
+
+  for (const testCase of cases) {
+    const response = fromOpenAiResponsesResponse(
+      {
+        id: "resp_args",
+        status: "completed",
+        output: [
+          {
+            type: "function_call",
+            call_id: "call_1",
+            name: "query_state",
+            arguments: testCase.wireArguments,
+          },
+        ],
+      },
+      baseRequest(),
+      context
+    );
+    const call = response.toolCalls?.[0];
+    assert.ok(call, testCase.name);
+    assert.equal(call.rawArguments, testCase.wireArguments, testCase.name);
+    assert.equal(
+      call.argumentsError === undefined,
+      !testCase.hasError,
+      testCase.name
+    );
+    if (!testCase.hasError) {
+      assert.deepEqual(call.arguments, testCase.expected, testCase.name);
+    } else {
+      assert.deepEqual(call.arguments, {}, testCase.name);
+    }
+  }
+});
+
 test("provider targets /responses when apiMode is responses and rejects invalid combinations", async () => {
   const bodies: Array<Record<string, unknown>> = [];
   const { fetchImpl, calls } = createFetch(async (_url, init) => {
