@@ -609,7 +609,7 @@ function buildSystemPrompt(
     "If `derive` or `revise` fails with a JSON, syntax, schema, or limit error, fix the reported error and retry immediately while model and tool budget remains.",
     "5. When `derive` or `revise` returns a candidate `ref`, ALWAYS call `skill__manage({ op: 'validate', payload: { ref } })` with that exact ref before calling `author__finish`. If validation reports errors, use the diagnostics to revise and validate again within budget. Once validation passes, call `author__finish` immediately.",
     "6. Prefer <= 4 required top-level inputs and use literals for fixed tuning values. Preserve caller-relevant optional controls from target Base Skills (tool or item selectors, safety floors, mode flags) as concise Schema-1 fields listed in `optional`. Pass them through when supplied. Shorten descriptions to fit the argument budget.",
-    "7. skill__manage(derive/revise) rejects a skillId matching a `kind: \"base\"` Skill in its namespace. These Skills are adapter-backed and immutable. Use a distinct wrapper skillId. Either `revise` a matching open derived wrapper or `derive` a wrapper with a new `skillId`.",
+    "7. skill__manage(derive/revise) rejects a skillId matching a `kind: \"base\"` Skill in its namespace. Base Skills are adapter-backed and immutable. Do NOT author thin single-base-skill wrappers (such as `*_reliable`, `*_robust`, `*_verified`, or `*_safe` that merely add pre-flight checks or retries around a single base action). If the requested intent only patches or wraps one base Skill without composing multiple capabilities or a genuine multi-step procedure, finish immediately with `author__finish({ status: \"cannot_complete\", ... })` explaining that single-base reliability belongs in Agent experience/strategy or the Adapter. Otherwise, `revise` a matching open derived wrapper or `derive` a workflow composing multiple capabilities with a new `skillId`.",
     "Before calling `derive`, check any existing open derived candidates listed in the prompt: reuse, `revise`, or `merge` an existing candidate for the same task instead of inventing duplicate skillIds under a different category prefix (e.g. `category_b.<task>` when `category_a.<task>` already exists). Never create probe or temporary dummy skills (`*_probe*`, `*_tmp`).",
     "8. Never fabricate validation results or refs. When finished (or blocked), call `author__finish` once with a concise factual handoff.",
   ];
@@ -898,7 +898,7 @@ export function createSkillAuthorSubagent(
         ? []
         : [`Desired skillId: ${desiredSkillId}`]),
       ...(baseCollision ? [
-        `Desired skillId "${desiredSkillId}" collides with an immutable base Skill. Use a distinct wrapper skillId.`,
+        `Desired skillId "${desiredSkillId}" collides with an immutable base Skill. Base Skills are adapter-backed and immutable; do NOT author a thin single-base-skill wrapper. If the intent only wraps one base Skill without composing multiple capabilities or a genuine multi-step procedure, call author__finish({ status: "cannot_complete", ... }) explaining that single-base reliability belongs in Agent experience/strategy or the Adapter. Otherwise compose multiple capabilities with a new skillId.`,
       ] : []),
       ...(job.targetSkills.length === 0
         ? []

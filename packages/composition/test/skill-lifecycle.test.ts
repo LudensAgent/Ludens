@@ -462,6 +462,45 @@ describe("skill lifecycle", () => {
     );
   });
 
+  it("attaches the skill definition kind to release facts", async () => {
+    const baseDefinition: SkillDefinition = {
+      ...definitionFor(REF_A),
+      kind: "base",
+      execution: { type: "base", contract: { id: "base", version: "1" } },
+      lineage: null,
+    };
+    const cases = [
+      { label: "base", definition: baseDefinition, expected: "base" },
+      { label: "derived", definition: definitionFor(REF_A), expected: "derived" },
+      { label: "legacy view without kind", definition: {} as never, expected: undefined },
+    ] as const;
+    for (const scenario of cases) {
+      const reader = createSkillLifecycleReader({
+        registry: {
+          ...createPort().registry,
+          listAuthorized: async () => [{
+            kind: "derived" as const,
+            namespace: REF_A.namespace,
+            skillId: REF_A.skillId,
+            version: REF_A.version,
+            contentHash: REF_A.contentHash,
+            candidateRevision: 1,
+          }],
+          getExact: async () => exactView({ definition: scenario.definition }),
+        },
+        context: CONTEXT,
+        namespaces: ["n"],
+        clock: () => START,
+      });
+      const { facts } = await reader.poll();
+      const release = facts
+        .map((fact) => fact.data as RegistryFact)
+        .find((fact) => fact.kind === "release");
+      assert.ok(release?.kind === "release", scenario.label);
+      assert.equal(release.skillKind, scenario.expected, scenario.label);
+    }
+  });
+
   it("only touches read methods on the registry port", async () => {
     const port = createPort();
     const readNames = new Set([
@@ -778,6 +817,51 @@ describe("skill lifecycle", () => {
         ),
         []
       );
+    }
+  });
+
+  it("only reports underperformance for derived or legacy releases, never base skills", () => {
+    const cases = [
+      { label: "base", skillKind: "base" as const, priorKind: undefined, expected: 0 },
+      { label: "base after derived", skillKind: "base" as const, priorKind: "derived" as const, expected: 0 },
+      { label: "derived", skillKind: "derived" as const, priorKind: undefined, expected: 1 },
+      { label: "legacy omitted kind", skillKind: undefined, priorKind: undefined, expected: 1 },
+    ];
+    for (const scenario of cases) {
+      const detector = createSkillUnderperformingDetector();
+      const activeRelease = (skillKind: "base" | "derived" | undefined): RegistryFact => ({
+        kind: "release",
+        ref: REF_A,
+        releaseId: "rel-1",
+        status: "active",
+        publishedAt: new Date(START).toISOString(),
+        mutationId: `release-${skillKind ?? "legacy"}-m`,
+        ...(skillKind === undefined ? {} : { skillKind }),
+      });
+      if (scenario.priorKind !== undefined) {
+        assert.deepEqual(
+          detector.onFact(registryFact(0, activeRelease(scenario.priorKind)), context(0)),
+          [],
+          scenario.label
+        );
+      }
+      detector.onFact(registryFact(0, activeRelease(scenario.skillKind)), context(0));
+      let signals: readonly LearningSignal[] = [];
+      for (let index = 0; index < 4; index += 1) {
+        signals = detector.onFact(
+          registryFact(index, {
+            kind: "trial",
+            ref: REF_A,
+            trialId: `${scenario.label}-t${index}`,
+            releaseId: "rel-1",
+            outcome: "failed",
+            recordedAt: new Date(START).toISOString(),
+            mutationId: `${scenario.label}-m${index}`,
+          }),
+          context(index)
+        );
+      }
+      assert.equal(signals.length, scenario.expected, scenario.label);
     }
   });
 
