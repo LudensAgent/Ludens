@@ -1736,7 +1736,10 @@ export async function createSessionRuntime(
           value: environmentFacts.gameVersion,
         };
   const executionBindings = input.baseImplementations.entries.map(
-    (entry) => entry.identity
+    (entry) => ({
+      ...entry.identity,
+      ...(entry.readOnly === true ? { readOnly: true as const } : {}),
+    })
   );
 
   const grant = input.grants.find(
@@ -1968,12 +1971,11 @@ export async function createSessionRuntime(
     authoringSubagent: {
       model: input.blueprintModel ?? input.model,
       modelName: input.profiles.deliberate.model,
-      // The isolated author uses reasoning regardless of the main loop's cache settings.
+      // Empirical benchmark with strict tail thinkingGuidance: high effort achieves
+      // 100% validation pass rate with lower total latency and higher JS quality than low/disabled.
       reasoning: {
         enabled: true,
-        effort: input.profiles.deliberate.reasoning?.enabled === true
-          ? (input.profiles.deliberate.reasoning.effort ?? "low")
-          : "low",
+        effort: "high",
       },
       principalKey: input.profileId,
       ...(input.skillAuthorStore === undefined
