@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { textResponse, toolResponse } from "../agent/helpers.ts";
 import {
+  createControlledAdapter,
   createLiveComposition,
   createLiveSkillCatalog,
 } from "../fixtures/live-skill-composition.ts";
@@ -186,6 +187,152 @@ test("a false step precondition stops the remaining steps", async () => {
     ]);
     assert.equal(composition.adapter.invocations.length, 1);
     assert.equal(provider.requests.length, 2);
+  } finally {
+    await composition.shutdown();
+  }
+});
+
+test("skill__sequence defaults to optimistic onError continue so independent steps still run", async () => {
+  const catalog = await createLiveSkillCatalog();
+  const provider = createQueuedProvider();
+  provider.push(
+    toolResponse([
+      toolCall("call_seq_opt", "skill__sequence", {
+        steps: [
+          { id: "bad", skill: catalog.baseRef, inputs: { target: "fail_me" } },
+          {
+            id: "dep",
+            skill: catalog.baseRef,
+            inputs: { target: { $from: { step: "bad", path: "result" } } },
+          },
+          { id: "good", skill: catalog.baseRef, inputs: { target: "oak" } },
+        ],
+      }),
+    ]),
+    textResponse("done"),
+  );
+  const adapter = createControlledAdapter({
+    invoke: async (request) => {
+      const target = String(request.inputs.target ?? "");
+      if (target === "fail_me") {
+        return {
+          operationId: request.operationId,
+          status: "failed",
+          summary: "rejected fail_me",
+          observedAt: 1_000,
+          evidence: [{ ref: "ev:fail", kind: "observation", observedAt: 1_000 }],
+          consumedEffects: [],
+          effectsKnown: true,
+          error: {
+            code: "game_rejected_order",
+            message: "rejected fail_me",
+            retryable: false,
+          },
+        };
+      }
+      return {
+        operationId: request.operationId,
+        status: "completed",
+        summary: `observed ${target}`,
+        observedAt: 1_000,
+        evidence: [{ ref: "ev:ok", kind: "observation", observedAt: 1_000 }],
+        consumedEffects: [],
+        effectsKnown: true,
+        output: { result: target },
+      };
+    },
+  });
+  const composition = await createLiveComposition({
+    catalog,
+    provider,
+    adapter,
+    shortActionWaitMs: 1_500,
+  });
+  try {
+    const session = await composition.runtime.createSession({
+      worldSessionId: "world-live-sequence-optimistic",
+    });
+    await runWhenIdle(composition, {
+      trigger: { type: "user_input", content: "run optimistic batch" },
+    });
+    const result = await toolResult(composition, session.id, "call_seq_opt");
+    assert.equal(result.metadata?.toolResultStatus, "failed");
+    assert.match(result.content ?? "", /succeeded \(1\/2\): \[good:/);
+    assert.match(result.content ?? "", /failed \(1\/2\): \[bad:/);
+    assert.deepEqual(
+      adapter.invocations.map((call) => call.inputs.target),
+      ["fail_me", "oak"],
+    );
+  } finally {
+    await composition.shutdown();
+  }
+});
+
+test("skill__sequence respects explicit onError stop and halts on the first failure", async () => {
+  const catalog = await createLiveSkillCatalog();
+  const provider = createQueuedProvider();
+  provider.push(
+    toolResponse([
+      toolCall("call_seq_strict", "skill__sequence", {
+        onError: "stop",
+        steps: [
+          { id: "bad", skill: catalog.baseRef, inputs: { target: "fail_me" } },
+          { id: "good", skill: catalog.baseRef, inputs: { target: "oak" } },
+        ],
+      }),
+    ]),
+    textResponse("done"),
+  );
+  const adapter = createControlledAdapter({
+    invoke: async (request) => {
+      const target = String(request.inputs.target ?? "");
+      if (target === "fail_me") {
+        return {
+          operationId: request.operationId,
+          status: "failed",
+          summary: "rejected fail_me",
+          observedAt: 1_000,
+          evidence: [{ ref: "ev:fail", kind: "observation", observedAt: 1_000 }],
+          consumedEffects: [],
+          effectsKnown: true,
+          error: {
+            code: "game_rejected_order",
+            message: "rejected fail_me",
+            retryable: false,
+          },
+        };
+      }
+      return {
+        operationId: request.operationId,
+        status: "completed",
+        summary: `observed ${target}`,
+        observedAt: 1_000,
+        evidence: [{ ref: "ev:ok", kind: "observation", observedAt: 1_000 }],
+        consumedEffects: [],
+        effectsKnown: true,
+        output: { result: target },
+      };
+    },
+  });
+  const composition = await createLiveComposition({
+    catalog,
+    provider,
+    adapter,
+    shortActionWaitMs: 1_500,
+  });
+  try {
+    const session = await composition.runtime.createSession({
+      worldSessionId: "world-live-sequence-strict",
+    });
+    await runWhenIdle(composition, {
+      trigger: { type: "user_input", content: "run strict batch" },
+    });
+    const result = await toolResult(composition, session.id, "call_seq_strict");
+    assert.equal(result.metadata?.toolResultStatus, "failed");
+    assert.deepEqual(
+      adapter.invocations.map((call) => call.inputs.target),
+      ["fail_me"],
+    );
   } finally {
     await composition.shutdown();
   }

@@ -2529,3 +2529,95 @@ test("a pending nested derived call resolves remaining paths across closures", a
   );
   await runtime.shutdown();
 });
+
+test("sequence with onError continue executes independent steps after failure and skips dependent $from steps", async () => {
+  const ir = document({
+    type: "sequence",
+    onError: "continue",
+    steps: [
+      call("step_fail", { target: literal("bad") }),
+      call("step_dep", { target: callRef("step_fail", "result") }),
+      call("step_ok", { target: literal("good") }),
+    ],
+  });
+  const { runtime, store, executionId, adapter } = await executeDerived(ir, {
+    adapterOptions: {
+      async invoke(request) {
+        if (request.inputs.target === "bad") {
+          return {
+            operationId: request.operationId,
+            status: "failed",
+            summary: "target bad rejected",
+            observedAt: 1_000,
+            evidence: [{ ref: "ev:bad", kind: "observation", observedAt: 1_000 }],
+            consumedEffects: [],
+            effectsKnown: true,
+            error: {
+              code: "game_rejected_order",
+              message: "bad target rejected",
+              retryable: false,
+            },
+          };
+        }
+        return {
+          ...completedResult(request.operationId),
+          summary: `completed ${String(request.inputs.target)}`,
+          output: { result: String(request.inputs.target) },
+        };
+      },
+    },
+  });
+  const status = await waitForStatus(runtime, executionId, "failed");
+  assert.equal(status?.status, "failed");
+  assert.match(status?.summary ?? "", /succeeded \(1\/2\): \[step_ok:/);
+  assert.match(status?.summary ?? "", /failed \(1\/2\): \[step_fail:/);
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(adapter.invocations.length, 2);
+  assert.deepEqual(
+    material?.report.calls.map((c) => c.inputs?.target),
+    ["bad", "good"],
+  );
+  assert.match(material?.report.error?.message ?? "", /step_fail/);
+  assert.match(material?.report.error?.message ?? "", /step_dep/);
+  await runtime.shutdown();
+});
+
+test("sequence with onError continue still halts immediately on cancelled", async () => {
+  const ir = document({
+    type: "sequence",
+    onError: "continue",
+    steps: [
+      call("step_cancel", { target: literal("cancel") }),
+      call("step_after", { target: literal("after") }),
+    ],
+  });
+  const { runtime, store, executionId, adapter } = await executeDerived(ir, {
+    adapterOptions: {
+      async invoke(request) {
+        return {
+          operationId: request.operationId,
+          status: "cancelled",
+          summary: "cancelled by host",
+          observedAt: 1_000,
+          evidence: [{ ref: "ev:cancel", kind: "observation", observedAt: 1_000 }],
+          consumedEffects: [],
+          effectsKnown: true,
+          error: {
+            code: "cancelled",
+            message: "cancelled by host",
+            retryable: false,
+          },
+        };
+      },
+    },
+  });
+  const status = await waitForStatus(runtime, executionId, "cancelled");
+  assert.equal(status?.status, "cancelled");
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(adapter.invocations.length, 1);
+  assert.deepEqual(
+    material?.report.calls.map((c) => c.inputs?.target),
+    ["cancel"],
+  );
+  await runtime.shutdown();
+});

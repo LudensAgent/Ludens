@@ -551,6 +551,18 @@ function verifiedOutcomeOutput(material: ExecutionMaterial): unknown {
     : material.program.calls[lastCall.path]?.output;
 }
 
+function isOptimisticSequenceMaterial(material: ExecutionMaterial): boolean {
+  const rootNode = material.description.nodes.find((node) =>
+    sameSkillRef(node.ref, material.description.root),
+  );
+  return (
+    rootNode?.kind === "derived" &&
+    rootNode.derived.kind !== "js" &&
+    rootNode.derived.ir.root.type === "sequence" &&
+    rootNode.derived.ir.root.onError === "continue"
+  );
+}
+
 function formatMultiStepSummaries(
   calls: readonly ExecutionCallReport[],
 ): string {
@@ -578,6 +590,7 @@ function verifiedOutcomeDetail(
   const outputText = compactVerifiedOutput(verifiedOutcomeOutput(material));
   const parts: string[] = [];
   let hasMultiStepDetail = stepCalls.length > 1;
+  const optimistic = isOptimisticSequenceMaterial(material);
 
   if (report.status === "completed") {
     if (stepCalls.length > 1) {
@@ -589,6 +602,25 @@ function verifiedOutcomeDetail(
       !alreadyMentioned.includes(lastCallSummary)
     ) {
       parts.push(lastCallSummary);
+    }
+  } else if (optimistic && report.status !== "cancelled") {
+    const completedSteps = stepCalls.filter(
+      (call) => call.status === "completed",
+    );
+    const failedSteps = stepCalls.filter(
+      (call) => call.status !== "completed",
+    );
+    if (completedSteps.length > 0) {
+      hasMultiStepDetail = true;
+      parts.push(
+        `succeeded (${completedSteps.length}/${stepCalls.length}): ${formatMultiStepSummaries(completedSteps)}`,
+      );
+    }
+    if (failedSteps.length > 0) {
+      hasMultiStepDetail = true;
+      parts.push(
+        `failed (${failedSteps.length}/${stepCalls.length}): ${formatMultiStepSummaries(failedSteps)}`,
+      );
     }
   } else {
     const completedSteps = stepCalls.filter(

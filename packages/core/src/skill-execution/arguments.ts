@@ -172,6 +172,7 @@ export interface SkillSequenceStepArguments {
 
 export interface SkillSequenceArguments {
   readonly steps: readonly SkillSequenceStepArguments[];
+  readonly onError?: "continue" | "stop";
   readonly limits?: SkillSequenceLimits;
   readonly focusRef?: string;
   readonly replaceActive?: boolean;
@@ -431,12 +432,23 @@ export function readSkillSequenceArguments(
   resolveSkillHandle?: SkillHandleResolver,
 ): SkillSequenceArguments {
   for (const key of Object.keys(value)) {
-    if (!["steps", "limits", "thought", "focusRef", "replaceActive"].includes(key)) {
+    if (!["steps", "onError", "limits", "thought", "focusRef", "replaceActive"].includes(key)) {
       throw new ExecutionError(
         "invalid_input",
         `argument ${key} is not accepted by the skill bridge`,
       );
     }
+  }
+  const rawOnError = value.onError;
+  if (
+    rawOnError !== undefined &&
+    rawOnError !== "continue" &&
+    rawOnError !== "stop"
+  ) {
+    throw new ExecutionError(
+      "invalid_input",
+      'onError must be "continue" or "stop"',
+    );
   }
   if (
     !Array.isArray(value.steps) ||
@@ -491,6 +503,7 @@ export function readSkillSequenceArguments(
   const focusRef = normalizeFocusRef(value.focusRef);
   return {
     steps,
+    ...(rawOnError === undefined ? {} : { onError: rawOnError }),
     ...(limits === undefined ? {} : { limits }),
     ...(focusRef === undefined ? {} : { focusRef }),
     ...(readReplaceActive(value.replaceActive) ? { replaceActive: true } : {}),

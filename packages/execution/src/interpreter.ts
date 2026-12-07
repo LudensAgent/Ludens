@@ -392,6 +392,12 @@ export async function interpretSkillIr(
   };
 }
 
+function stepLabel(node: SkillIrNode, index: number): string {
+  if (node.type === "call") return node.callId;
+  if (node.type === "if" && node.then.type === "call") return node.then.callId;
+  return `steps[${index}]`;
+}
+
 async function interpretNode(
   input: InterpreterInput,
   node: SkillIrNode,
@@ -408,11 +414,20 @@ async function interpretNode(
     case "sequence": {
       let current = scope;
       let lastStopReason: string | undefined;
+      const continueOnError = node.onError === "continue";
+      const failures: Array<{
+        readonly label: string;
+        readonly status: "failed" | "unknown";
+        readonly code: string;
+        readonly message: string;
+      }> = [];
+      const collectedUntried: string[] = [];
       for (let index = 0; index < node.steps.length; index += 1) {
+        const stepNode = node.steps[index]!;
         const stepPath = childPath(path, `steps[${index}]`);
         const step = await interpretNode(
           input,
-          node.steps[index]!,
+          stepNode,
           current,
           stepPath,
           depth,
@@ -420,11 +435,12 @@ async function interpretNode(
         const stopped =
           step.outcome.status === "completed" &&
           step.outcome.stop === true;
-        if (step.outcome.status !== "completed" || stopped) {
+        if (step.outcome.status === "cancelled" || stopped || (!continueOnError && step.outcome.status !== "completed")) {
           return {
             outcome: step.outcome,
             scope: stopped ? step.scope : current,
             untriedPaths: [
+              ...collectedUntried,
               ...step.untriedPaths,
               ...remainingChildPaths(
                 path,
@@ -435,10 +451,40 @@ async function interpretNode(
             ],
           };
         }
+        if (step.outcome.status !== "completed") {
+          failures.push({
+            label: stepLabel(stepNode, index),
+            status: step.outcome.status,
+            code: step.outcome.code,
+            message: step.outcome.message,
+          });
+          collectedUntried.push(...step.untriedPaths);
+          continue;
+        }
         lastStopReason = step.outcome.stopReason ?? lastStopReason;
+        collectedUntried.push(...step.untriedPaths);
         current = step.scope;
       }
-      return completed(current, undefined, lastStopReason);
+      if (failures.length > 0) {
+        const first = failures[0]!;
+        const allUnknown = failures.every((entry) => entry.status === "unknown");
+        const message =
+          failures.length === 1
+            ? `${first.label}: ${first.message}`
+            : failures
+                .map((entry) => `${entry.label} (${entry.code}): ${entry.message}`)
+                .join("; ");
+        return {
+          outcome: {
+            status: allUnknown ? "unknown" : "failed",
+            code: first.code,
+            message,
+          },
+          scope: current,
+          untriedPaths: collectedUntried,
+        };
+      }
+      return completed(current, undefined, lastStopReason, false, collectedUntried);
     }
     case "call": {
       const evaluated = await evaluateCallInputs(node, scope);

@@ -354,7 +354,7 @@ function tightenedBudget(
 
 function sequencePlanId(args: SkillSequenceArguments): string {
   const digest = createHash("sha256")
-    .update(canonicalJson({ steps: args.steps, limits: args.limits }))
+    .update(canonicalJson({ steps: args.steps, onError: args.onError, limits: args.limits }))
     .digest("hex");
   return `seq-${digest.slice(0, 32)}`;
 }
@@ -778,6 +778,7 @@ export function createSkillExecutionTools(
     const rawSteps = request.arguments.steps as readonly {
       readonly inputs: Readonly<Record<string, unknown>>;
     }[];
+    const onError = args.onError ?? "continue";
     const canonicalRequest: ExecutionStartRequest = {
       ...request,
       arguments: {
@@ -785,11 +786,13 @@ export function createSkillExecutionTools(
           ...step,
           skill: args.steps[index]!.skill,
         })),
+        ...(args.onError === undefined ? {} : { onError: args.onError }),
         ...(args.limits === undefined ? {} : { limits: args.limits }),
       },
     };
     const plan: SequencePlan = {
       planId: sequencePlanId(args),
+      onError,
       steps: args.steps.map((step) => ({
         callId: step.callId,
         ref: step.skill,
@@ -1276,7 +1279,7 @@ export function createSkillExecutionTools(
     {
       name: SKILL_SEQUENCE_TOOL_NAME,
       description:
-        "Run 1-16 ordered Skills back-to-back in one continuous execution without pausing for an LLM turn between steps (e.g., move -> multiple actions -> move). Pass replaceActive: true to cancel and replace an in-flight execution. Stops on failure or false/unknown `when`. Later inputs may reference prior step outputs with {\"$from\":{\"step\":\"<id>\",\"path\":\"<field>\"}}.",
+        "Run 1-16 ordered Skills back-to-back in one continuous execution without pausing for an LLM turn between steps (e.g., research + planet + diplomacy or move -> multiple actions -> move). Defaults to optimistic onError: 'continue' so independent steps still execute when an earlier step fails, returning both succeeded and failed steps together at the end (steps referencing a failed step via $from/when are skipped/failed). Pass onError: 'stop' to halt immediately on the first failure, or replaceActive: true to cancel and replace an in-flight execution. Later inputs may reference prior step outputs with {\"$from\":{\"step\":\"<id>\",\"path\":\"<field>\"}}.",
       parameters: {
         type: "object",
         properties: {
@@ -1318,6 +1321,12 @@ export function createSkillExecutionTools(
               },
               required: ["id", "skill", "inputs"],
             },
+          },
+          onError: {
+            type: "string",
+            enum: ["continue", "stop"],
+            description:
+              "Error policy across steps: 'continue' (default, optimistic) executes remaining independent steps and reports all succeeded and failed steps together; 'stop' halts at the first failure.",
           },
           limits: {
             type: "object",
