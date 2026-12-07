@@ -2689,22 +2689,46 @@ function reconcileBlueprint(
       z: cand.z,
     });
   }
+  let layerGuideTruncated = false;
   const layerGuide = [...layerMap.entries()]
     .sort(([ya], [yb]) => ya - yb)
-    .map(([y, layer]) => ({
-      y,
-      minEyeYForUpFace: y,
-      ...(actorEyePosition === undefined
-        ? {}
-        : { upFaceVisibleFromCurrentEye: actorEyePosition.y > y + 1e-4 }),
-      targets: layer.targets,
-      ...(layer.requiredEmpty.length === 0
-        ? {}
-        : { requiredEmptyCells: layer.requiredEmpty }),
-      ...(layer.temporarySupports.length === 0
-        ? {}
-        : { temporarySupportCells: layer.temporarySupports }),
-    }));
+    .map(([y, layer]) => {
+      const targetsTruncated = layer.targets.length > maxItems;
+      const requiredEmptyTruncated = layer.requiredEmpty.length > maxItems;
+      const temporarySupportsTruncated = layer.temporarySupports.length > maxItems;
+      if (targetsTruncated || requiredEmptyTruncated || temporarySupportsTruncated) {
+        layerGuideTruncated = true;
+      }
+      return {
+        y,
+        minEyeYForUpFace: y,
+        ...(actorEyePosition === undefined
+          ? {}
+          : { upFaceVisibleFromCurrentEye: actorEyePosition.y > y + 1e-4 }),
+        targets: targetsTruncated ? layer.targets.slice(0, maxItems) : layer.targets,
+        ...(targetsTruncated ? { totalTargets: layer.targets.length } : {}),
+        ...(layer.requiredEmpty.length === 0
+          ? {}
+          : {
+              requiredEmptyCells: requiredEmptyTruncated
+                ? layer.requiredEmpty.slice(0, maxItems)
+                : layer.requiredEmpty,
+              ...(requiredEmptyTruncated
+                ? { totalRequiredEmptyCells: layer.requiredEmpty.length }
+                : {}),
+            }),
+        ...(layer.temporarySupports.length === 0
+          ? {}
+          : {
+              temporarySupportCells: temporarySupportsTruncated
+                ? layer.temporarySupports.slice(0, maxItems)
+                : layer.temporarySupports,
+              ...(temporarySupportsTruncated
+                ? { totalTemporarySupportCells: layer.temporarySupports.length }
+                : {}),
+            }),
+      };
+    });
 
   const complete = scopedCounts.matched === record.cells.length;
   const phases = wholeBlueprint.route?.phases ?? [];
@@ -2815,7 +2839,8 @@ function reconcileBlueprint(
     truncated:
       missing.length > maxItems ||
       misplaced.length > maxItems ||
-      unobserved.length > maxItems,
+      unobserved.length > maxItems ||
+      layerGuideTruncated,
   };
   return {
     data, observedCellStatuses, observedInPlaceTransforms, overall, completion,
@@ -2824,6 +2849,105 @@ function reconcileBlueprint(
       missing, misplaced, unobserved, readyNow, needsVantage,
     },
   };
+}
+
+type ReconcilePayload = ReturnType<typeof reconcileBlueprint>["data"] & {
+  readonly canComplete: boolean;
+  readonly status: SpatialBlueprintLifecycleStatus;
+  readonly statusReason?: string;
+};
+
+interface CompactLayerGuideEntry {
+  readonly y: number;
+  readonly minEyeYForUpFace: number;
+  readonly upFaceVisibleFromCurrentEye?: boolean;
+  readonly targetCount: number;
+  readonly requiredEmptyCount?: number;
+  readonly temporarySupportCount?: number;
+}
+
+const RECONCILE_BUDGET_SAMPLE_LIMITS = [12, 6, 3, 0] as const;
+
+function fitsResponseBudget(value: unknown, maxResponseBytes: number): boolean {
+  return Buffer.byteLength(JSON.stringify(value), "utf8") <= maxResponseBytes;
+}
+
+function fitReconcileResponseToBudget(
+  payload: ReconcilePayload,
+  maxResponseBytes: number,
+): Record<string, unknown> {
+  if (fitsResponseBudget(payload, maxResponseBytes)) return payload;
+
+  const { constructionAnalysis } = payload;
+  const compactLayerGuide: readonly CompactLayerGuideEntry[] | undefined =
+    constructionAnalysis.layerGuide?.map((entry) => {
+      const requiredEmptyCount =
+        entry.totalRequiredEmptyCells ?? entry.requiredEmptyCells?.length;
+      const temporarySupportCount =
+        entry.totalTemporarySupportCells ?? entry.temporarySupportCells?.length;
+      return {
+        y: entry.y,
+        minEyeYForUpFace: entry.minEyeYForUpFace,
+        ...(entry.upFaceVisibleFromCurrentEye === undefined
+          ? {}
+          : { upFaceVisibleFromCurrentEye: entry.upFaceVisibleFromCurrentEye }),
+        targetCount: entry.totalTargets ?? entry.targets.length,
+        ...(requiredEmptyCount !== undefined && requiredEmptyCount > 0
+          ? { requiredEmptyCount }
+          : {}),
+        ...(temporarySupportCount !== undefined && temporarySupportCount > 0
+          ? { temporarySupportCount }
+          : {}),
+      };
+    });
+
+  let candidate: Record<string, unknown> = payload;
+  if (compactLayerGuide !== undefined) {
+    candidate = {
+      ...payload,
+      constructionAnalysis: {
+        ...constructionAnalysis,
+        layerGuide: compactLayerGuide,
+      },
+      truncated: true,
+    };
+    if (fitsResponseBudget(candidate, maxResponseBytes)) return candidate;
+  }
+
+  for (const limit of RECONCILE_BUDGET_SAMPLE_LIMITS) {
+    candidate = {
+      ...payload,
+      ...(payload.resumePhase === undefined
+        ? {}
+        : {
+            resumePhase: {
+              ...payload.resumePhase,
+              remainingCells: payload.resumePhase.remainingCells.slice(0, limit),
+            },
+          }),
+      constructionAnalysis: {
+        ...constructionAnalysis,
+        readyNow: constructionAnalysis.readyNow.slice(0, limit),
+        needsVantage: constructionAnalysis.needsVantage.slice(0, limit),
+        waitingOnBlueprint: constructionAnalysis.waitingOnBlueprint.slice(0, limit),
+        needsTemporarySupport: constructionAnalysis.needsTemporarySupport.slice(0, limit),
+        ...(constructionAnalysis.temporarySupportCandidates === undefined
+          ? {}
+          : {
+              temporarySupportCandidates:
+                constructionAnalysis.temporarySupportCandidates.slice(0, limit),
+            }),
+        ...(compactLayerGuide === undefined ? {} : { layerGuide: compactLayerGuide }),
+      },
+      missing: payload.missing.slice(0, limit),
+      misplaced: payload.misplaced.slice(0, limit),
+      unobserved: payload.unobserved.slice(0, limit),
+      truncated: true,
+    };
+    if (fitsResponseBudget(candidate, maxResponseBytes)) return candidate;
+  }
+
+  return candidate;
 }
 
 function findCandidateVantages(
@@ -4840,12 +4964,17 @@ export function createBlueprintTools(
             observedMap: reconciliation.geometry.observedMap, signal: context.signal,
           })) return cancelled();
           const reconciled = { ...reconciliation.data, canComplete, status: progress.status, statusReason: progress.statusReason };
-          return boundedResponse(BLUEPRINT_TOOL_NAMES.plan, reconciled, maxResponseBytes, {
-            operation, blueprintId, complete: reconciled.complete,
-            missingCount: reconciled.counts.missing,
-            misplacedCount: reconciled.counts.misplaced,
-            unobservedCount: reconciled.counts.unobserved,
-          });
+          return boundedResponse(
+            BLUEPRINT_TOOL_NAMES.plan,
+            fitReconcileResponseToBudget(reconciled, maxResponseBytes),
+            maxResponseBytes,
+            {
+              operation, blueprintId, complete: reconciled.complete,
+              missingCount: reconciled.counts.missing,
+              misplacedCount: reconciled.counts.misplaced,
+              unobservedCount: reconciled.counts.unobserved,
+            },
+          );
         }
 
         return {
