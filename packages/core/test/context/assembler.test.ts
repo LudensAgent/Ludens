@@ -1418,7 +1418,7 @@ test("assembly validates overlay pins at the request boundary", () => {
   const valid = { splitHistoryAt: 2, content: "pin" };
   const cases = [
     ["plain object", {}],
-    ["too many pins", [2, 2, 2, 2, 2].map(() => valid)],
+    ["too many pins", Array.from({ length: 9 }, () => valid)],
     ["non-record pin", [null]],
     ["negative split", [{ ...valid, splitHistoryAt: -1 }]],
     ["empty content", [{ ...valid, content: "" }]],
@@ -1462,12 +1462,10 @@ test("persistent delta pricing counts identical renderings up to eight calls or 
     runAnchor: { ...anchor, maxDeltaRatio: 0.65, previousDeltaRenderedById: evidence },
   });
   assert.equal(churn.layout.runAnchor, 3, "a persistent tombstone does not extend pricing for a changing reading");
-  const fullOverlayPins = [
-    { splitHistoryAt: 2, content: "pin 1" },
-    { splitHistoryAt: 3, content: "pin 2" },
-    { splitHistoryAt: 4, content: "pin 3" },
-    { splitHistoryAt: 5, content: "pin 4" },
-  ];
+  const fullOverlayPins = [2, 3, 4, 5, 6, 7, 8, 9].map((splitHistoryAt, index) => ({
+    splitHistoryAt,
+    content: `pin ${index + 1}`,
+  }));
   for (const [label, calls, historyTokens, maxDeltaRatio, pinned, exhaustedPins = false] of [
     ["no runway", 0, 1, 0.65, true],
     ["one call never triggers under-ratio rotation", 1, 1, 0.65, true],
@@ -1491,7 +1489,11 @@ test("persistent delta pricing counts identical renderings up to eight calls or 
           user("p2", "1"),
           assistant("p3", "1"),
           user("p4", "1"),
-          assistant("after", "3".repeat(Math.max(1, historyTokens - 4))),
+          assistant("p5", "1"),
+          user("p6", "1"),
+          assistant("p7", "1"),
+          user("p8", "1"),
+          assistant("after", "3".repeat(Math.max(1, historyTokens - 8))),
         ]
       : [user(), assistant("after", "3".repeat(historyTokens))];
     const result = assembleContext({
@@ -1660,14 +1662,16 @@ test("an overlay pin records cleared tombstones and respects the per-Epoch cap",
   assert.match(pin.content, /\[signal:retired\] \(cleared/);
   assert.match(pin.content, /v2 /);
 
-  // Four pins already exist: no fifth pin may accumulate, so the delta stays
-  // in the volatile tail.
+  // Four existing pins still leave room up to the eight-pin Epoch cap, while
+  // eight existing pins prevent a ninth pin so the delta stays in the tail.
   const fullHistory = [
     user("u0"), assistant("a1", "3".repeat(2_000)), user("u2"), assistant("a3"),
-    user("u4"), assistant("a5"),
+    user("u4"), assistant("a5"), user("u6"), assistant("a7"),
+    user("u8"), assistant("a9"),
   ];
-  const capped = assembleContext({
+  const fifthAllowed = assembleContext({
     ...input,
+    profile: { ...profile(), maxHistoryMessages: 40 },
     history: fullHistory,
     runAnchor: {
       ...opening,
@@ -1678,10 +1682,25 @@ test("an overlay pin records cleared tombstones and respects the per-Epoch cap",
       })),
     },
   });
+  assert.ok(fifthAllowed.appendedOverlayPin, "fifth pin fits under the eight-pin cap");
+
+  const capped = assembleContext({
+    ...input,
+    profile: { ...profile(), maxHistoryMessages: 40 },
+    history: fullHistory,
+    runAnchor: {
+      ...opening,
+      splitHistoryAt: 1,
+      previousDeltaRenderedById: previousDelta,
+      overlayPins: [2, 3, 4, 5, 6, 7, 8, 9].map((splitHistoryAt) => ({
+        splitHistoryAt, content: `pin ${splitHistoryAt}`,
+      })),
+    },
+  });
   assert.equal(capped.appendedOverlayPin, undefined);
   assert.equal(
     capped.request.messages.filter((message) => message.content?.startsWith("pin ")).length,
-    4
+    8
   );
   assert.ok(capped.reusedAnchorDeltaById?.has(handlesOld.id));
   assert.match(capped.request.messages.at(-1)!.content!, /v2 /);

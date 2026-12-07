@@ -341,7 +341,7 @@ const PERSISTENT_DELTA_AMORTIZATION_CALLS = 8;
 // A frozen overlay pin keeps a byte-identical mid-Epoch delta out of the tail
 // without invalidating post-anchor history cache hits. Bound the per-Epoch
 // accumulation and only pin entries large enough to repay the extra message.
-const MAX_EPOCH_OVERLAY_PINS = 4;
+const MAX_EPOCH_OVERLAY_PINS = 8;
 const MIN_OVERLAY_PIN_TOKENS = 200;
 const MIN_OVERLAY_PIN_REMAINING_CALLS = 3;
 const SUB_MINUTE_RELATIVE_AGE_RE = /\b\d+(?:\.\d+)?s ago\b/;

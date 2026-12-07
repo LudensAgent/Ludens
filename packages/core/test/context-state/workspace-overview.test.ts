@@ -554,13 +554,17 @@ test("project headers prefer the four most recent anchors in the observed space 
       assert.deepEqual(Array.from(line.matchAll(/\b(a\d+) \[Marker\]/g), match => match[1]), expected, label);
       assert.equal(line.match(/ \(\+\d+ more\)$/)?.[0], overflow, label);
     }
+    assert.ok(split.body?.split("\n").some(row => row.startsWith("- Project anchors:") && row.includes("[Marker]")), `${label}: cached body holds project anchors`);
+    assert.ok(!split.activeFocus.includes("[Marker]"), `${label}: activeFocus omits full anchor descriptions`);
+    assert.ok(idle.stateBody?.split("\n").some(row => row.startsWith("- Project anchors:") && row.includes("[Marker]")), `${label}: idle body holds project anchors`);
+    assert.ok(!(idle.stateSummary ?? "").includes("[Marker]"), `${label}: idle summary omits full anchor descriptions`);
     for (const maxOverviewChars of [650, 1_200]) {
       const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars };
       const moved = { ...facts, currentPosition: [123456, 0, 0] as const };
       assert.equal(renderWorkingContextSplit(stage, limits, moved).body,
-        renderWorkingContextSplit(stage, limits, { parentProject }).body, `${label}: stage body at ${maxOverviewChars}`);
+        renderWorkingContextSplit(stage, limits, facts).body, `${label}: stage body invariant across moves at ${maxOverviewChars}`);
       assert.equal(mergeNoActiveWorkspaceFocus({}, limits, moved).stateBody,
-        mergeNoActiveWorkspaceFocus({}, limits, { parentProject }).stateBody, `${label}: idle body at ${maxOverviewChars}`);
+        mergeNoActiveWorkspaceFocus({}, limits, facts).stateBody, `${label}: idle body invariant across moves at ${maxOverviewChars}`);
     }
   }
 });
@@ -649,18 +653,20 @@ test("project headers deduplicate spatially clustered same-space anchors while p
       assert.deepEqual(Array.from(line.matchAll(/\b(a\d+) \[Marker\]/g), match => match[1]), expected, label);
       assert.equal(line.match(/ \(\+\d+ more\)$/)?.[0], overflow, label);
     }
+    assert.ok(split.body?.split("\n").some(row => row.startsWith("- Project anchors:") && row.includes("[Marker]")), `${label}: cached body holds project anchors`);
+    assert.ok(!split.activeFocus.includes("[Marker]"), `${label}: activeFocus omits full anchor descriptions`);
     for (const maxOverviewChars of [650, 1_200]) {
       const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars };
       const moved = { ...facts, currentPosition: [500, 64, -500] as const };
       assert.equal(
         renderWorkingContextSplit(stage, limits, moved).body,
-        renderWorkingContextSplit(stage, limits, { parentProject }).body,
-        `${label}: stage body invariant at ${maxOverviewChars}`
+        renderWorkingContextSplit(stage, limits, facts).body,
+        `${label}: stage body invariant across moves at ${maxOverviewChars}`
       );
       assert.equal(
         mergeNoActiveWorkspaceFocus({}, limits, moved).stateBody,
-        mergeNoActiveWorkspaceFocus({}, limits, { parentProject }).stateBody,
-        `${label}: idle body invariant at ${maxOverviewChars}`
+        mergeNoActiveWorkspaceFocus({}, limits, facts).stateBody,
+        `${label}: idle body invariant across moves at ${maxOverviewChars}`
       );
     }
   }

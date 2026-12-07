@@ -503,7 +503,9 @@ function prepareProjectAnchorLine(
     return { id, description, tag, suffix, width: description.length + tag.budgetChars + suffix.length };
   });
   const recent = selectSpatiallyDiverseAnchors(candidates, count, "static");
-  // Keep the row cached unless an omitted qualified anchor can displace a default one.
+  // Prefer matching anchors when an omitted qualified anchor can displace a default one
+  // in the observer's current space. Static anchor descriptions stay in the cached body for
+  // the active space (rebuilding only on rare space changes) while live tags stay in focus.
   const variesBySpace = candidates.some(candidate =>
     !recent.includes(candidate) &&
     candidate.tag.staticSpace !== undefined &&
@@ -555,8 +557,8 @@ function prepareProjectAnchorLine(
       const liveTags = tags.length ? `Project anchors: ${tags.join("; ")}` : undefined;
       return {
         text,
-        bodyText: variesBySpace ? "" : bodyText + end,
-        liveFocus: variesBySpace ? text.trimStart() : liveTags,
+        bodyText: bodyText + end,
+        liveFocus: liveTags,
       };
     },
   };
