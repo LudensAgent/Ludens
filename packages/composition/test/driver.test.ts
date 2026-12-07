@@ -732,6 +732,11 @@ describe("Session Driver", () => {
     );
     assert.match(
       summary.note,
+      /you may also use skill__author to distill it into a reusable multi-step derived Skill and optionally bind learned skills via reflex__set; creating or binding a Skill is optional\./
+    );
+    assert.doesNotMatch(summary.note, /you must use skill__author/);
+    assert.match(
+      summary.note,
       /Explicit prerequisite milestones \(linked via parentMilestoneId\) count as milestone progress rather than rework\./
     );
     assert.match(
