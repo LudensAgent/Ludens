@@ -3312,8 +3312,8 @@ describe("blueprint__plan", () => {
     for (const [label, extra, actual, phaseId, expected] of [
       ["default before roof", {}, "empty", "roof", ["place_or_set"]],
       ["explicit cleanup", { phaseId: "cleanup" }, "empty", "cleanup", ["clear"]],
-      ["observe roof complete", {}, "panel", "roof", []],
-      ["default after roof", {}, "panel", "cleanup", ["clear"]],
+      ["explicit roof complete", { phaseId: "roof" }, "panel", "roof", []],
+      ["default auto-advances after roof", {}, "panel", "cleanup", ["clear"]],
     ] as const) {
       const result = parseBody<{ phase: { phaseId: string }; batch: Array<{ action: string }> }>(
         await tool.handler({
@@ -5293,6 +5293,163 @@ describe("blueprint__plan", () => {
       assert.equal(body.counts.unobserved, 40);
       assert.ok(body.unobserved.length <= 12);
       assert.equal(body.truncated, true);
+    });
+  });
+
+  it("auto-resolves live actor pose when omitted, honors next_batch maxCells/limit up to 24, and surfaces nextVantages and stepReachableVantage", async (t) => {
+    await t.test("resolveActorPose supplies live pose when omitted and yields to explicit pose", async () => {
+      let calls = 0;
+      const store = createInMemorySpatialBlueprintStore();
+      const cells = [
+        { x: 2, y: 1, z: 0, expect: "panel" },
+        { x: 10, y: 1, z: 0, expect: "panel" },
+      ];
+      await store.save({
+        blueprintId: "live_pose", revision: 1, status: "planned", title: "Live pose",
+        ...buildBlueprintMetadata(cells), cells, updatedAt: 1,
+      });
+      const [tool] = createBlueprintTools({
+        store,
+        resolveActorPose: () => {
+          calls += 1;
+          return { actorPosition: { x: 0.5, y: 1, z: 0.5 }, actorEyePosition: { x: 0.5, y: 2.62, z: 0.5 } };
+        },
+      });
+      const observed = [
+        { x: 2, y: 0, z: 0, actual: "stone" }, { x: 2, y: 1, z: 0, actual: "empty" },
+        { x: 10, y: 0, z: 0, actual: "stone" }, { x: 10, y: 1, z: 0, actual: "empty" },
+        // Walkable stance at (9, 1, 0) for the far cell at x=10
+        { x: 9, y: 0, z: 0, actual: "stone" }, { x: 9, y: 1, z: 0, actual: "empty" }, { x: 9, y: 2, z: 0, actual: "empty" },
+      ];
+      const auto = parseBody<{
+        batch: Array<{ x: number }>;
+        nextVantages?: Array<{ x: number; y: number; z: number }>;
+        hint: string;
+      }>(await tool!.handler({ operation: "next_batch", blueprintId: "live_pose", observed }, CTX));
+      assert.equal(calls, 1);
+      assert.deepEqual(auto.batch.map((c) => c.x), [2]);
+      assert.deepEqual(auto.nextVantages?.map(({ x, y, z }) => [x, y, z]), [[9, 1, 0]]);
+      assert.match(auto.hint, /nextVantages\[0\]/);
+
+      // Explicit pose bypasses resolveActorPose
+      const explicit = parseBody<{ batch: Array<{ x: number }> }>(await tool!.handler({
+        operation: "next_batch", blueprintId: "live_pose", observed,
+        actorPosition: { x: 9.5, y: 1, z: 0.5 }, actorEyePosition: { x: 9.5, y: 2.62, z: 0.5 },
+      }, CTX));
+      assert.equal(calls, 1);
+      assert.deepEqual(explicit.batch.map((c) => c.x), [10]);
+    });
+
+    await t.test("next_batch defaults to 12, honors limit alias up to 24, and rejects 25", async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      const cells = Array.from({ length: 24 }, (_, i) => ({ x: i % 6, y: 1, z: Math.floor(i / 6), expect: "panel" }));
+      await store.save({
+        blueprintId: "wide_batch", revision: 1, status: "planned", title: "Wide batch",
+        ...buildBlueprintMetadata(cells), cells, updatedAt: 1,
+      });
+      const [tool] = createBlueprintTools({ store });
+      const observed = cells.flatMap(({ x, z }) => [
+        { x, y: 0, z, actual: "stone" },
+        { x, y: 1, z, actual: "empty" },
+      ]);
+      for (const [label, extra, expectedLen] of [
+        ["default 12", {}, 12],
+        ["limit alias 18", { limit: 18 }, 18],
+        ["maxCells 24", { maxCells: 24 }, 24],
+      ] as const) {
+        const res = parseBody<{ batch: unknown[] }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "wide_batch", observed, ...extra,
+        }, CTX));
+        assert.equal(res.batch.length, expectedLen, label);
+      }
+      const tooMany = await tool!.handler({
+        operation: "next_batch", blueprintId: "wide_batch", observed, maxCells: 25,
+      }, CTX);
+      assert.equal(tooMany.status, "failed");
+      assert.equal(tooMany.metadata?.errorCode, "invalid_arguments");
+    });
+
+    await t.test("stepReachableVantage surfaces a same-level stance when elevated vantages fill candidateVantages", async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      // 4 elevated targets at y=75 reachable from 3 rooftop stances at y=74, plus 1 ground target at y=70 reachable from y=70
+      const cells = [
+        { x: 10, y: 75, z: 10, expect: "panel" },
+        { x: 11, y: 75, z: 10, expect: "panel" },
+        { x: 12, y: 75, z: 10, expect: "panel" },
+        { x: 10, y: 70, z: 10, expect: "panel" },
+      ];
+      await store.save({
+        blueprintId: "elevated_vantages", revision: 1, status: "planned", title: "Elevated vantages",
+        ...buildBlueprintMetadata(cells), cells, updatedAt: 1,
+      });
+      const [tool] = createBlueprintTools({ store });
+      const observed = [
+        // Support & empty targets
+        { x: 10, y: 74, z: 10, actual: "stone" }, { x: 11, y: 74, z: 10, actual: "stone" }, { x: 12, y: 74, z: 10, actual: "stone" },
+        { x: 10, y: 75, z: 10, actual: "empty" }, { x: 11, y: 75, z: 10, actual: "empty" }, { x: 12, y: 75, z: 10, actual: "empty" },
+        { x: 10, y: 69, z: 10, actual: "stone" }, { x: 10, y: 70, z: 10, actual: "empty" },
+        // 3 rooftop stances at y=74 (each reaches all 3 rooftop targets)
+        ...[9, 10, 11].flatMap((x) => [
+          { x, y: 73, z: 11, actual: "stone" },
+          { x, y: 74, z: 11, actual: "empty" },
+          { x, y: 75, z: 11, actual: "empty" },
+        ]),
+        // 1 ground stance at y=70 (reaches only 1 ground target)
+        { x: 9, y: 69, z: 10, actual: "stone" },
+        { x: 9, y: 70, z: 10, actual: "empty" },
+        { x: 9, y: 71, z: 10, actual: "empty" },
+      ];
+      const res = parseBody<{
+        candidateVantages?: Array<{ y: number; reachableTargets: number }>;
+        stepReachableVantage?: { x: number; y: number; z: number; reachableTargets: number };
+      }>(await tool!.handler({
+        operation: "next_batch", blueprintId: "elevated_vantages", observed,
+        actorPosition: { x: 0.5, y: 70, z: 10.5 }, actorEyePosition: { x: 0.5, y: 71.62, z: 10.5 },
+      }, CTX));
+      assert.equal(res.candidateVantages?.length, 3);
+      assert.ok(res.candidateVantages!.every((v) => v.y === 74));
+      assert.partialDeepStrictEqual(res.stepReachableVantage, { x: 9, y: 70, z: 10, reachableTargets: 1 });
+    });
+
+    await t.test("does not cap a horizontally enclosed lower-layer floor solid in the same phase", async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      // 3x3 subfloor at y=70 with center (1,70,1) missing and 4 cardinal neighbors solid, plus floor at y=71
+      const subfloor = [0, 1, 2].flatMap((x) => [0, 1, 2].map((z) => ({ x, y: 70, z, expect: "cobble" })));
+      const floor = [
+        { x: 0, y: 71, z: 1, expect: "plank" },
+        { x: 1, y: 71, z: 1, expect: "plank" },
+      ];
+      const cells = [...subfloor, ...floor];
+      await store.save({
+        blueprintId: "stacked_slab", revision: 1, status: "planned", title: "Stacked slab",
+        ...buildBlueprintMetadata(cells), cells,
+        route: { phases: [{ phaseId: "p2_floor", title: "Floor", cells }] },
+        updatedAt: 1,
+      });
+      const [tool] = createBlueprintTools({ store });
+      // (1,70,1) is missing with no visible support from eye, while (0,71,1) is matched and adjacent to (1,71,1)
+      const observed = [
+        ...subfloor.map((c) => ({ ...c, actual: c.x === 1 && c.z === 1 ? "empty" : "cobble" })),
+        { x: 0, y: 71, z: 1, actual: "plank" },
+        { x: 1, y: 71, z: 1, actual: "empty" },
+      ];
+      const res = parseBody<{ batch: Array<{ x: number; y: number; z: number }> }>(await tool!.handler({
+        operation: "next_batch", blueprintId: "stacked_slab", observed,
+        actorPosition: { x: 0.5, y: 72, z: 1.5 }, actorEyePosition: { x: 0.5, y: 73.62, z: 1.5 },
+      }, CTX));
+      // (1,70,1) has visible side supports so it must be placed BEFORE (1,71,1); if (1,70,1) is unobserved, (1,71,1) must NOT cap over it.
+      const idx70 = res.batch.findIndex((c) => c.x === 1 && c.y === 70 && c.z === 1);
+      const idx71 = res.batch.findIndex((c) => c.x === 1 && c.y === 71 && c.z === 1);
+      assert.ok(idx70 !== -1, "lower subfloor cell scheduled");
+      assert.ok(idx71 === -1 || idx70 < idx71, "lower cell placed before upper cap");
+
+      // Now hide (1,70,1) as unobserved -> (1,71,1) must NOT be scheduled on top of it
+      const observedHidden = observed.filter((c) => !(c.x === 1 && c.y === 70 && c.z === 1));
+      const blocked = parseBody<{ batch: Array<{ x: number; y: number; z: number }> }>(await tool!.handler({
+        operation: "next_batch", blueprintId: "stacked_slab", observed: observedHidden,
+        actorPosition: { x: 0.5, y: 72, z: 1.5 }, actorEyePosition: { x: 0.5, y: 73.62, z: 1.5 },
+      }, CTX));
+      assert.equal(blocked.batch.some((c) => c.x === 1 && c.y === 71 && c.z === 1), false);
     });
   });
 });

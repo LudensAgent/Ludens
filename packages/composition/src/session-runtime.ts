@@ -2273,6 +2273,22 @@ export async function createSessionRuntime(
     world: input.world,
     environment: cognitionEnvironment,
     ...(hasAdapterSpatialHooks || input.host.observeSpatialRegion === undefined ? {} : { resolveSpaceId }),
+    resolveActorPose: () => {
+      if (
+        input.host.readHealth().state !== "ready" ||
+        lastActorPosition === undefined ||
+        clock() - lastActorPosition.observedAt > BLUEPRINT_OBSERVATION_MAX_AGE_MS ||
+        (lastActorPosition.spaceId !== undefined && lastDimension !== undefined &&
+          lastDimension !== "unknown" && lastActorPosition.spaceId !== lastDimension)
+      ) {
+        return undefined;
+      }
+      const { x, y, z } = lastActorPosition;
+      return {
+        actorPosition: { x, y, z },
+        actorEyePosition: { x, y: y + 1.62, z },
+      };
+    },
     ...(knowledgeDomains === undefined ? {} : { knowledgeDomains }),
     ...(spatial === undefined
       ? {}

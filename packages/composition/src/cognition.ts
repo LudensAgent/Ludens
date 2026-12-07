@@ -123,6 +123,7 @@ import {
   type BlueprintDesignDomainSpec,
   type BlueprintDesignJobRecord,
   type BlueprintDesignJobStore,
+  type BlueprintToolsOptions,
   type CognitiveEconomicCandidateInput,
   type FacilityApronMaterialCell,
   type FacilityApronPitPatch,
@@ -222,6 +223,8 @@ export interface CognitionOptions {
   readonly spatial?: CognitionSpatialOptions;
   /** Live space identity for hosts that expose region reads without a spatial provider. */
   readonly resolveSpaceId?: NonNullable<CognitionSpatialOptions["resolveSpaceId"]>;
+  /** Live actor position and eye height used by blueprint planning when callers omit pose arguments. */
+  readonly resolveActorPose?: BlueprintToolsOptions["resolveActorPose"];
   /** Trusted module states supplied by the caller; never inferred here. */
   readonly cognitiveStates?: ReadonlyMap<string, unknown>;
   /** Current Agent-declared requirements, read for economics when no stock targets override them. */
@@ -1574,6 +1577,7 @@ export async function createCognitionLayer(
       clock,
       onChanged: onBlueprintChanged,
       ...(resolveSpaceId === undefined ? {} : { resolveSpaceId }),
+      ...(options.resolveActorPose === undefined ? {} : { resolveActorPose: options.resolveActorPose }),
       ...(readObservedRegion === undefined ? {} : { readObservedRegion }),
       ...(domainSpec?.nonSupportingLabels === undefined
         ? {}
