@@ -2863,12 +2863,10 @@ test("the cached workspace body and current method survive changing live facts a
   }
   const macro = renderWorkingContextSplit(stage, undefined, { ...continuity, ...macroFacts });
   assert.notEqual(macro.body, reference);
-  for (const fact of ["Project rework fact:", "Recent stage time fact:", "Recurring resupply fact:"]) {
+  for (const fact of ["Project rework fact:", "Durable depletion fact:", "Recent stage time fact:", "Recurring resupply fact:"]) {
     assert.ok(macro.body?.includes(fact), `${fact} anchored in body`);
     assert.ok(!macro.activeFocus.includes(fact), `${fact} left the focus`);
   }
-  assert.ok(macro.activeFocus.includes("Durable depletion fact:"), "Durable depletion fact stays in volatile focus");
-  assert.ok(!macro.body?.includes("Durable depletion fact:"), "Durable depletion fact does not churn cached body");
   for (const [label, fields] of [
     ["active rows before the method exceed the focus budget", {
       milestones: stage.milestones?.map(item => ({ ...item, status: "active" as const })),
@@ -2912,6 +2910,7 @@ test("split layout anchors slow macro facts in a byte-stable body while live obs
     "Workspace ws_1 (revision 3, open, stage, gathering)",
     "Goal: Gather fiber safely",
     "Project rework fact:",
+    "Durable depletion fact:",
     "Recent stage time fact:",
     "Recurring resupply fact:",
     "Next-stage agenda",
@@ -2926,19 +2925,31 @@ test("split layout anchors slow macro facts in a byte-stable body while live obs
     assert.ok(overview.includes(fact), `${fact} kept in the overview`);
     assert.ok(combined.includes(fact), `${fact} kept in body + focus`);
   }
-  assert.ok(base.activeFocus.includes("Durable depletion fact:"), "ticking durable depletion stays in focus");
-  assert.ok(!base.body!.includes("Durable depletion fact:"), "ticking durable depletion stays out of body");
+  assert.ok(base.body!.includes("Durable depletion fact: probe depleted 2x (replaced 1x) over ~15min online."), "long-lived durable depletion quantizes into 15-min bucket in body");
+  assert.ok(overview.includes("Durable depletion fact: probe depleted 2x (replaced 1x) over ~10min online."), "overview retains exact durable duration");
+  // Short (<10min) durable depletion stays exact in volatile focus.
+  const shortDepletion = renderWorkingContextSplit(stage, undefined, {
+    ...macroFacts,
+    durableDepletionFacts: [{ resource: "probe", depletedCount: 2, replacedCount: 1, onlineWindowMs: 180_000 }],
+  });
+  assert.ok(shortDepletion.activeFocus.includes("Durable depletion fact: probe depleted 2x (replaced 1x) over ~3min online."));
+  assert.ok(!shortDepletion.body!.includes("Durable depletion fact:"));
   // Per-step observations must not move the cached body by a single byte.
   for (const [label, live] of [
     ["affect", { affectSummary: "Focused and curious" }],
     ["stage age", { stageOnlineMs: 900_000, stageRuns: 40 }],
     ["session burn", { sessionBurnRates: [{ resource: "fiber", kind: "count", consumed: 4, onlineWindowMs: 1_200_000, remainingCarried: 3 }] }],
-    ["durable clock tick", { durableDepletionFacts: [{ resource: "probe", depletedCount: 2, replacedCount: 1, onlineWindowMs: 660_000 }] }],
+    ["durable clock tick inside 15min bucket", { durableDepletionFacts: [{ resource: "probe", depletedCount: 2, replacedCount: 1, onlineWindowMs: 660_000 }] }],
     ["moved", { currentPosition: [123, 45, 678] }],
   ] as const) {
     const next = renderWorkingContextSplit(stage, undefined, { ...macroFacts, ...live });
     assert.equal(next.body, base.body, label);
   }
+  const nextBucket = renderWorkingContextSplit(stage, undefined, {
+    ...macroFacts,
+    durableDepletionFacts: [{ resource: "probe", depletedCount: 2, replacedCount: 1, onlineWindowMs: 1_380_000 }],
+  });
+  assert.ok(nextBucket.body!.includes("Durable depletion fact: probe depleted 2x (replaced 1x) over ~30min online."));
   const churned = renderWorkingContextSplit(stage, undefined, {
     ...macroFacts, affectSummary: "Focused and curious", stageOnlineMs: 900_000, stageRuns: 40,
     sessionBurnRates: [{ resource: "fiber", kind: "count", consumed: 4, onlineWindowMs: 1_200_000, remainingCarried: 3 }],

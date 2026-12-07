@@ -41,6 +41,8 @@ export const STALE_SUMMARY_REVISION_LAG = 3;
 const STALE_SUMMARY_NEWER_FINDINGS = 2;
 const PROGRESS_FACT_RUN_THRESHOLD = 100;
 const DETOUR_AGE_FACT_MIN_MS = 5 * 60_000;
+const DURABLE_DEPLETION_CACHE_MIN_WINDOW_MS = 10 * 60_000;
+const DURABLE_DEPLETION_BUCKET_MS = 15 * 60_000;
 const COMMITMENT_DWELL_HINT_RUNS = 3;
 const SWITCH_FACT_MIN_COUNT = 2;
 const DEFAULT_SWITCH_WINDOW_RUNS = 60;
@@ -774,33 +776,47 @@ function projectReworkLine(facts?: WorkspaceRuntimeFacts, stageParentId?: string
   return `Project rework fact: ${fact.resupplyStagesSinceParentMilestone} recent gathering/production stages (~${Math.round(fact.resupplyOnlineMs / 60_000)}min online) completed with 0 parent project milestones advanced.`;
 }
 
-function durableDepletionLine(
+function renderDurableDepletion(
   facts?: readonly WorkspaceDurableDepletionEntry[],
   carriedCounts?: ReadonlyMap<string, number>,
-) {
+  allowBodyCache = false,
+): { readonly text: string; readonly cacheable: boolean } | undefined {
   if (!facts?.length) return undefined;
-  const durationOf = (onlineWindowMs: number) =>
-    onlineWindowMs === 0 ? "~0sec" : approximateDuration(onlineWindowMs / 1_000);
-  const labelOf = (resource: string) => truncateOverviewText(resource, MAX_OVERVIEW_EVIDENCE_CHARS);
   const individual = facts
     .filter(({ depletedCount, replacedCount, itemCount }) =>
       itemCount === undefined && (depletedCount >= 2 || (depletedCount >= 1 && replacedCount >= 1)))
-    .slice(0, 4).map(({ resource, depletedCount, replacedCount, unitMaxDurability, onlineWindowMs }) => {
+    .slice(0, 4);
+  const family = facts.filter(({ itemCount }) => itemCount !== undefined).slice(0, 1);
+  const rendered = [...individual, ...family];
+  if (!rendered.length) return undefined;
+  const cacheable = allowBodyCache &&
+    rendered.every(({ onlineWindowMs }) => onlineWindowMs >= DURABLE_DEPLETION_CACHE_MIN_WINDOW_MS);
+  const durationOf = (onlineWindowMs: number) => {
+    if (onlineWindowMs === 0) return "~0sec";
+    const effectiveMs = cacheable
+      ? Math.max(
+          DURABLE_DEPLETION_BUCKET_MS,
+          Math.round(onlineWindowMs / DURABLE_DEPLETION_BUCKET_MS) * DURABLE_DEPLETION_BUCKET_MS,
+        )
+      : onlineWindowMs;
+    return approximateDuration(effectiveMs / 1_000);
+  };
+  const labelOf = (resource: string) => truncateOverviewText(resource, MAX_OVERVIEW_EVIDENCE_CHARS);
+  const entries = [
+    ...individual.map(({ resource, depletedCount, replacedCount, unitMaxDurability, onlineWindowMs }) => {
       const carried = carriedCounts === undefined ? undefined : lookupAssetCount(carriedCounts, resource);
       const details = [
         replacedCount > 0 && `replaced ${replacedCount}x`,
         unitMaxDurability !== undefined && `unit capacity ${unitMaxDurability} dur`,
         carried !== undefined && Number.isFinite(carried) && carried >= 0 && `now ${carried} carried`,
       ].filter(Boolean).join(", ");
-      const duration = durationOf(onlineWindowMs);
-      return `${labelOf(resource)} depleted ${depletedCount}x${details ? ` (${details})` : ""} over ${duration} online`;
-    });
-  const family = facts.filter(({ itemCount }) => itemCount !== undefined).slice(0, 1)
-    .map(({ resource, depletedCount, replacedCount, itemCount, onlineWindowMs }) =>
+      return `${labelOf(resource)} depleted ${depletedCount}x${details ? ` (${details})` : ""} over ${durationOf(onlineWindowMs)} online`;
+    }),
+    ...family.map(({ resource, depletedCount, replacedCount, itemCount, onlineWindowMs }) =>
       `${labelOf(resource)} combined depleted ${depletedCount}x across ${itemCount} items ` +
-      `(${replacedCount}x replaced) over ${durationOf(onlineWindowMs)} online`);
-  const entries = [...individual, ...family];
-  return entries.length ? `Durable depletion fact: ${entries.join("; ")}.` : undefined;
+      `(${replacedCount}x replaced) over ${durationOf(onlineWindowMs)} online`),
+  ];
+  return { text: `Durable depletion fact: ${entries.join("; ")}.`, cacheable };
 }
 
 function resourceRateFact(
@@ -1611,13 +1627,18 @@ function workingContextLines(
       if (line) macro(line, render);
     }
     if (checklistComplete || isResupplyStage || isRetrospective || hasLowDurabilityGear) {
-      // Keep durable depletion in volatile focus: its per-item rolling `~Nmin online`
-      // counters tick every minute and would otherwise churn the cached workspace body.
-      const depletion = durableDepletionLine(
+      // Anchor long-lived (>=10min) durable depletion in cached body with 15-minute
+      // bucketed durations so minute-by-minute ticks do not churn the cached body,
+      // while keeping volatile focus slim. Short (<10min) windows stay exact in focus.
+      const depletion = renderDurableDepletion(
         runtimeFacts?.durableDepletionFacts,
         runtimeFacts?.assetCounts ?? runtimeFacts?.reportedAssetCounts,
+        layout === "split",
       );
-      if (depletion) focus(depletion);
+      if (depletion) {
+        if (depletion.cacheable) body(depletion.text);
+        else focus(depletion.text);
+      }
     }
   }
   const carriedNeeds = workspaceCarriedNeeds(workspace, runtimeFacts);
@@ -2358,10 +2379,10 @@ export function mergeNoActiveWorkspaceFocus(
   const switchFact = goalSwitchingFact(runtimeFacts);
   const perimeterFact = facilityPerimeterFact(runtimeFacts);
   const rework = projectReworkLine(runtimeFacts);
-  const depletion = durableDepletionLine(
+  const depletion = renderDurableDepletion(
     runtimeFacts?.durableDepletionFacts,
     runtimeFacts?.assetCounts ?? runtimeFacts?.reportedAssetCounts,
-  );
+  )?.text;
   const storage = runtimeFacts?.storageSummaryFact?.trim();
   const hasContinuity = parent || runtimeFacts?.suspendedStages?.length || runtimeFacts?.openAgendas?.length || switchFact || perimeterFact;
   if (!hasContinuity && !rework && !depletion && !storage) return base;
