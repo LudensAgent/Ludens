@@ -1385,15 +1385,15 @@ function formatNeedHoldings(
   if (recalled !== 0 || (!carried && !hasPartialHave && remembered && !placed)) holdings.push(`${recalled === undefined ? "unknown" : `${recalled}${unit}`} remembered (unverified)`);
   const available = (have ?? 0) + placed;
   const verifiedTotal = available + (stored ?? 0);
-  const remaining = roundMetricValue(quantity - verifiedTotal - (recalled ?? 0));
+  const verifiedShort = roundMetricValue(quantity - verifiedTotal);
   let status: string;
   if (have !== undefined && have >= quantity) {
     status = stagePlacement !== undefined && (placed > 0 || (stored ?? 0) > 0 || (recalled ?? 0) > 0) ? "met carried" : "met";
   } else if (available >= quantity) status = "met";
   else if (verifiedTotal >= quantity) status = "covered with storage";
-  else if (remaining <= 0) status = "covered with remembered";
   else if (hasPartialHave || have === undefined || stored === undefined || recalled === undefined) status = "unknown";
-  else status = `short ${remaining}${unit}`;
+  else if (recalled > 0) status = `short ${verifiedShort}${unit} verified; ${recalled}${unit} remembered`;
+  else status = `short ${verifiedShort}${unit}`;
   return `${resource} ${holdings.join(" + ")} / ${quantity}${unit} [${status}]${suffix}`;
 }
 
@@ -1490,9 +1490,11 @@ function formatAnchorLocationTag(
     const dy = anchorPos[1] - currentPosition[1];
     const dz = anchorPos[2] - currentPosition[2];
     const dist = Math.round(Math.hypot(dx, dy, dz));
-    const roundedDy = Math.round(dy);
-    const dyText = roundedDy > 0 ? `+${roundedDy}` : String(roundedDy);
-    text = ` [~${dist}m, dy=${dyText}]`;
+    const signed = (delta: number) => {
+      const rounded = Math.round(delta);
+      return rounded > 0 ? `+${rounded}` : String(rounded);
+    };
+    text = ` [~${dist}m, dx=${signed(dx)}, dy=${signed(dy)}, dz=${signed(dz)}]`;
   }
   return { text, budgetChars, anchorSpace, staticSpace, anchorPos, explicit: candidate?.explicit };
 }
@@ -1938,10 +1940,10 @@ function workingContextLines(
         const status = have >= quantity ? "met" : `short ${short}${unit}`;
         return `${resource} ${have}/${quantity}${unit} [${status}]${suffix}`;
       }
-      const remaining = roundMetricValue(quantity - have - stored);
+      const verifiedShort = roundMetricValue(quantity - have);
       const status = have >= quantity
         ? "met carried"
-        : remaining <= 0 ? "covered with remembered" : `short ${remaining}${unit}`;
+        : `short ${verifiedShort}${unit} verified; ${stored}${unit} remembered`;
       return `${resource} ${have}${unit} carried + ${stored}${unit} remembered (unverified) / ${quantity}${unit} [${status}]${suffix}`;
     });
     focus(`Declared needs (${basis}): ${formattedNeeds.join(", ")}`);

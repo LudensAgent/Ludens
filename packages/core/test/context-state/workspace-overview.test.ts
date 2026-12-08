@@ -1239,11 +1239,11 @@ test("reconciles declared needs and annotates anchor distances when runtime fact
   const text = merged.stateSummary ?? "";
   assert.match(
     text,
-    /- anc_1 \[mine_mouth\]: \(-539, 67, 133\) \[~2m, dy=0\] — surface entrance/
+    /- anc_1 \[mine_mouth\]: \(-539, 67, 133\) \[~2m, dx=-2, dy=0, dz=0\] — surface entrance/
   );
   assert.match(
     text,
-    /- anc_2 \[deep_frontier\]: \(-539, 49, 133\) \[~18m, dy=-18\] — tunnel bottom/
+    /- anc_2 \[deep_frontier\]: \(-539, 49, 133\) \[~18m, dx=-2, dy=-18, dz=0\] — tunnel bottom/
   );
   assert.match(text, /- anc_3 \[landmark\]: north harbor$/m);
   assert.match(
@@ -1258,30 +1258,31 @@ test("stage and project anchors show distances only within comparable spaces", (
     currentSpace: "atlas:surface", currentPosition: [15, 64, -32],
   } as const;
   for (const [label, location, facts, tag] of [
-    ["portal range", "transit_gate @15..16,64..65,-32", observed, " [~1m, dy=+1]"],
-    ["bare landmark", "portal (15,64,-32)", observed, " [~0m, dy=0]"],
-    ["fixture", "beacon @15,64,-32", observed, " [~0m, dy=0]"],
-    ["qualified fixture", "atlas:transit_gate @15,64,-32", observed, " [~0m, dy=0]"],
+    ["portal range", "transit_gate @15..16,64..65,-32", observed, " [~1m, dx=+1, dy=+1, dz=0]"],
+    ["bare landmark", "portal (15,64,-32)", observed, " [~0m, dx=0, dy=0, dz=0]"],
+    ["fixture", "beacon @15,64,-32", observed, " [~0m, dx=0, dy=0, dz=0]"],
+    ["qualified fixture", "atlas:transit_gate @15,64,-32", observed, " [~0m, dx=0, dy=0, dz=0]"],
     ["catalog alias", "the_cavern @ 10, 64, -20", observed, " [space: the_cavern]"],
     ["qualified space", "atlas:the_cavern @ 10, 64, -20", observed, " [space: atlas:the_cavern]"],
     ["cross-space tuple", "the_lower (0,3,4)", { currentSpace: "atlas:upper", currentPosition: [0, 0, 0] }, " [space: the_lower]"],
-    ["alias with unqualified observer", "atlas:the_UPPER @ 0,3,4", { currentSpace: " UPPER ", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
-    ["alias with matching namespace", "atlas:the_UPPER @ 0,3,4", { currentSpace: " ATLAS : upper ", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
+    ["alias with unqualified observer", "atlas:the_UPPER @ 0,3,4", { currentSpace: " UPPER ", currentPosition: [0, 0, 0] }, " [~5m, dx=0, dy=+3, dz=+4]"],
+    ["alias with matching namespace", "atlas:the_UPPER @ 0,3,4", { currentSpace: " ATLAS : upper ", currentPosition: [0, 0, 0] }, " [~5m, dx=0, dy=+3, dz=+4]"],
     ["alias with distinct namespace", "atlas:the_UPPER @ 0,3,4", { currentSpace: "survey:upper", currentPosition: [0, 0, 0] }, " [space: atlas:the_UPPER]"],
-    ["local name follows the last colon", "group:atlas:the-upper @ 0,3,4", { currentSpace: "GROUP:ATLAS:upper", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
-    ["Unicode alias with empty namespace", "atlas:the_北2 @ 0,3,4", { currentSpace: " :北2 ", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
-    ["signed coordinates after space", "zone_2 -4,+3,0", { currentSpace: "ns:the-zone_2", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
+    ["local name follows the last colon", "group:atlas:the-upper @ 0,3,4", { currentSpace: "GROUP:ATLAS:upper", currentPosition: [0, 0, 0] }, " [~5m, dx=0, dy=+3, dz=+4]"],
+    ["Unicode alias with empty namespace", "atlas:the_北2 @ 0,3,4", { currentSpace: " :北2 ", currentPosition: [0, 0, 0] }, " [~5m, dx=0, dy=+3, dz=+4]"],
+    ["signed coordinates after space", "zone_2 -4,+3,0", { currentSpace: "ns:the-zone_2", currentPosition: [0, 0, 0] }, " [~5m, dx=-4, dy=+3, dz=0]"],
     ["short suffix keeps its prefix", "the_a @ 0,3,4", { currentSpace: "a", currentPosition: [0, 0, 0] }, " [space: the_a]"],
-    ["unqualified signed coordinates", "+0,-3,+4", { currentSpace: "lower", currentPosition: [0, 0, 0] }, " [~5m, dy=-3]"],
-    ["same normalized space", "atlas:upper @ 0,3,4", { currentSpace: " UPPER ", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
+    ["unqualified signed coordinates", "+0,-3,+4", { currentSpace: "lower", currentPosition: [0, 0, 0] }, " [~5m, dx=0, dy=-3, dz=+4]"],
+    ["same normalized space", "atlas:upper @ 0,3,4", { currentSpace: " UPPER ", currentPosition: [0, 0, 0] }, " [~5m, dx=0, dy=+3, dz=+4]"],
     ["distinct namespaces", "atlas:upper @ 0,3,4", { currentSpace: "survey:upper", currentPosition: [0, 0, 0] }, " [space: atlas:upper]"],
     ["different space", "atlas:upper @ 0,3,4", { currentSpace: "atlas:lower", currentPosition: [0, 0, 0] }, " [space: atlas:upper]"],
     ["different space without coordinates", '{"dimension":"lower"}', { currentSpace: "upper" }, " [space: lower]"],
     ["same space without coordinates", '{"space":"upper"}', { currentSpace: "upper", currentPosition: [0, 0, 0] }, ""],
     ["same space without position", "in upper (0,3,4)", { currentSpace: "upper" }, ""],
-    ["undeclared observer space", "upper: 0,3,4", { currentPosition: [0, 6, 0] }, " [~5m, dy=-3]"],
-    ["unqualified coordinates", "coords: 0,3,4", { currentSpace: "upper", currentPosition: [0, 3, 4] }, " [~0m, dy=0]"],
-    ["preposition before coordinates", "near 0,3,4", { currentSpace: "upper", currentPosition: [0, 0, 0] }, " [~5m, dy=+3]"],
+    ["undeclared observer space", "upper: 0,3,4", { currentPosition: [0, 6, 0] }, " [~5m, dx=0, dy=-3, dz=+4]"],
+    ["unqualified coordinates", "coords: 0,3,4", { currentSpace: "upper", currentPosition: [0, 3, 4] }, " [~0m, dx=0, dy=0, dz=0]"],
+    ["preposition before coordinates", "near 0,3,4", { currentSpace: "upper", currentPosition: [0, 0, 0] }, " [~5m, dx=0, dy=+3, dz=+4]"],
+    ["negative-z delta stays signed", "upper @ 30,19,-45", { currentSpace: "upper", currentPosition: [30, 21, -52] }, " [~7m, dx=0, dy=-2, dz=+7]"],
     ["landmark", "north harbor", { currentSpace: "lower", currentPosition: [0, 0, 0] }, ""],
   ] as const) {
     const anchor = { id: "a1", label: "gate", location, note: "survey", createdAt: 1 };
@@ -1384,10 +1385,10 @@ test("the four newest same-space project anchors stay in the cached body across 
   const reference = renderWorkingContextSplit(stage, undefined, { parentProject }).body;
   for (const [label, observer, tag] of [
     ["unknown position", {}, undefined],
-    ["nearby", { currentPosition: [0, 0, 0], currentSpace: "upper" }, "a6 [~6m, dy=0]"],
-    ["far away", { currentPosition: [206, 0, 0], currentSpace: "upper" }, "a6 [~200m, dy=0]"],
+    ["nearby", { currentPosition: [0, 0, 0], currentSpace: "upper" }, "a6 [~6m, dx=+6, dy=0, dz=0]"],
+    ["far away", { currentPosition: [206, 0, 0], currentSpace: "upper" }, "a6 [~200m, dx=-200, dy=0, dz=0]"],
     ["different space", { currentSpace: "lower" }, "a6 [space: upper]"],
-    ["catalog excludes upper", { currentSpace: "lower", currentPosition: [0, 0, 0], knownSpaces: [] }, "a6 [~6m, dy=0]"],
+    ["catalog excludes upper", { currentSpace: "lower", currentPosition: [0, 0, 0], knownSpaces: [] }, "a6 [~6m, dx=+6, dy=0, dz=0]"],
   ] as const) {
     const facts = { parentProject, ...observer };
     const split = renderWorkingContextSplit(stage, undefined, facts);
@@ -1481,17 +1482,17 @@ test("reconciles need budgets with carried and remembered quantities by provenan
       expected: "parts 7 remembered (unverified) / 5 (reserve), spool 0 remembered (unverified) / 3",
     },
     {
-      label: "storage covers the remainder but does not establish possession",
+      label: "remembered storage does not count as verified coverage",
       facts: { assetCounts: new Map([["part", 2]]), storageAssetCounts: new Map([["part", 3]]) },
-      expected: "parts 2 carried + 3 remembered (unverified) / 5 [covered with remembered] (reserve), spool 0/3 [short 3]",
+      expected: "parts 2 carried + 3 remembered (unverified) / 5 [short 3 verified; 3 remembered] (reserve), spool 0/3 [short 3]",
     },
     {
-      label: "carried alone meets the budget and remembered storage leaves a residual shortfall",
+      label: "carried alone meets the budget and remembered storage never reduces verified shortfall",
       facts: {
         assetCounts: new Map([["part", 5], ["spool", 1]]),
         storageAssetCounts: new Map([["part", 8], ["spool", 1]]),
       },
-      expected: "parts 5 carried + 8 remembered (unverified) / 5 [met carried] (reserve), spool 1 carried + 1 remembered (unverified) / 3 [short 1]",
+      expected: "parts 5 carried + 8 remembered (unverified) / 5 [met carried] (reserve), spool 1 carried + 1 remembered (unverified) / 3 [short 2 verified; 1 remembered]",
     },
   ];
   for (const { label, facts, expected } of cases) {
@@ -1514,8 +1515,8 @@ test("project reserves report standing targets and distinguish carried, verified
       "observed vs budget", "parts 5 carried / 5 [met]"],
     ["verified balance", { reportedAssetCounts: count(2), verifiedStorageAssetCounts: count(3), storageAssetCounts: count(7) },
       "reported carried and verified storage and remembered storage vs budget", "parts 2 carried + 3 stored + 7 remembered (unverified) / 5 [covered with storage]"],
-    ["remembered balance", { assetCounts: count(1), storageAssetCounts: count(4) },
-      "carried and remembered storage vs budget", "parts 1 carried + 4 remembered (unverified) / 5 [covered with remembered]"],
+    ["remembered balance stays unverified", { assetCounts: count(1), storageAssetCounts: count(4) },
+      "carried and remembered storage vs budget", "parts 1 carried + 4 remembered (unverified) / 5 [short 4 verified; 4 remembered]"],
     ["visible shortfall", { assetCounts: count(1), verifiedStorageAssetCounts: count(1) },
       "carried and verified storage vs budget", "parts 1 carried + 1 stored / 5 [short 3]"],
     ["ambiguous holdings", { assetCounts: ambiguous }, "observed vs budget", "parts unknown carried / 5 [unknown]"],
@@ -1553,7 +1554,7 @@ test("project reserve and anchor updates preserve both cached bodies under a tig
   const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 650 };
   const body = renderWorkingContextSplit(stage, limits, { parentProject }).body;
   const mergedBody = mergeNoActiveWorkspaceFocus({}, limits, { parentProject }).stateBody;
-  for (const [count, position, distance] of [[9, [0, 0, 0], "~5m, dy=+3"], [10, [0, 3, 4], "~0m, dy=0"]] as const) {
+  for (const [count, position, distance] of [[9, [0, 0, 0], "~5m, dx=0, dy=+3, dz=+4"], [10, [0, 3, 4], "~0m, dx=0, dy=0, dz=0"]] as const) {
     const runtime = { parentProject, assetCounts: new Map([["part", count]]), currentSpace: "upper", currentPosition: position };
     const split = renderWorkingContextSplit(stage, limits, runtime);
     const merged = mergeNoActiveWorkspaceFocus({}, limits, runtime);
@@ -1593,9 +1594,9 @@ test("partial carried quantities reconcile stage needs and project reserves as l
     ["verified storage", { ...partial, carriedOrigin: "reported", verifiedStorageAssetCounts: new Map([["ingot", 2]]) },
       "(partial reported carried and verified storage vs budget): ingot >=3 carried (partial) + 2 stored / 5 [covered with storage]",
       "(partial reported carried and verified storage vs budget): ingot >=3 carried (partial) + 2 stored / 5 [covered with storage]"],
-    ["remembered storage", { ...partial, storageAssetCounts: new Map([["ingot", 2]]) },
-      "(partial carried and remembered storage vs budget): ingot >=3 carried (partial) + 2 remembered (unverified) / 5 [covered with remembered]",
-      "(partial carried and remembered storage vs budget): ingot >=3 carried (partial) + 2 remembered (unverified) / 5 [covered with remembered]"],
+    ["remembered storage stays unknown with partial carried", { ...partial, storageAssetCounts: new Map([["ingot", 2]]) },
+      "(partial carried and remembered storage vs budget): ingot >=3 carried (partial) + 2 remembered (unverified) / 5 [unknown]",
+      "(partial carried and remembered storage vs budget): ingot >=3 carried (partial) + 2 remembered (unverified) / 5 [unknown]"],
     ["storage with no matching stock", { ...partial, verifiedStorageAssetCounts: new Map([["ore", 4]]), storageAssetCounts: new Map([["ore", 2]]) },
       "(partial carried and verified storage and remembered storage vs budget): ingot >=3 carried (partial) / 5 [unknown]",
       "(partial carried and verified storage and remembered storage vs budget): ingot >=3 carried (partial) / 5 [unknown]"],
@@ -1632,8 +1633,8 @@ test("declared needs credit confirmed placements alongside carried inventory", (
       "tile 7 carried + 4 placed / 10 [met]", undefined],
     ["one still needed", { ...reported, placedAssetCounts: placed(2) },
       "tile 7 carried + 2 placed / 10 [short 1]", "Reported carried shortfalls: tile short 1 (after 2 placed)."],
-    ["remembered storage covers the balance", { ...carried, ...remembered, placedAssetCounts: placed(2) },
-      "tile 7 carried + 2 placed + 1 remembered (unverified) / 10 [covered with remembered]", "Observed carried shortfalls: tile short 1 (after 2 placed)."],
+    ["remembered storage does not mark shortfall covered", { ...carried, ...remembered, placedAssetCounts: placed(2) },
+      "tile 7 carried + 2 placed + 1 remembered (unverified) / 10 [short 1 verified; 1 remembered]", "Observed carried shortfalls: tile short 1 (after 2 placed)."],
     ["unknown carried amount", { placedAssetCounts: placed(4) },
       "tile unknown carried + 4 placed / 10 [unknown]", undefined],
   ] as const) {
@@ -1649,13 +1650,13 @@ test("declared needs separate verified storage and placements from remembered co
   const stage = workspaceOf({ needs: [{ resource: "fiber", quantity: 8, note: "trial" }] });
   const count = (n: number) => new Map([["lab:fiber", n]]);
   for (const verifiedStorageAssetCounts of [undefined, new Map<string, number>()]) {
-    for (const facts of [
-      { assetCounts: count(1), placedAssetCounts: count(3), storageAssetCounts: count(4) },
-      { placedAssetCounts: count(3), storageAssetCounts: count(5) },
-    ]) {
+    for (const [facts, expectedStatus] of [
+      [{ assetCounts: count(1), placedAssetCounts: count(3), storageAssetCounts: count(4) }, "short 4 verified; 4 remembered"],
+      [{ placedAssetCounts: count(3), storageAssetCounts: count(5) }, "unknown"],
+    ] as const) {
       const overview = renderWorkingContextOverview(stage, undefined, { ...facts, verifiedStorageAssetCounts });
       const line = overview.split("\n").find(entry => entry.startsWith("Declared needs"));
-      assert.equal(line?.match(/ \[([^\]]+)\] \(trial\)/)?.[1], "covered with remembered", line);
+      assert.equal(line?.match(/ \[([^\]]+)\] \(trial\)/)?.[1], expectedStatus, line);
     }
   }
   const ambiguous = new Map([["a:fiber", 8], ["b:fiber", 6]]);
@@ -1668,12 +1669,12 @@ test("declared needs separate verified storage and placements from remembered co
       "carried and placed and verified storage", "2 carried + 6 placed + 3 stored / 8 [met]"],
     ["verified storage covers the balance", { assetCounts: count(2), placedAssetCounts: count(3), verifiedStorageAssetCounts: count(3) },
       "carried and placed and verified storage", "2 carried + 3 placed + 3 stored / 8 [covered with storage]"],
-    ["remembered storage covers the balance", { assetCounts: count(1), verifiedStorageAssetCounts: count(3), storageAssetCounts: count(4) },
-      "carried and verified storage and remembered storage", "1 carried + 3 stored + 4 remembered (unverified) / 8 [covered with remembered]"],
-    ["combined shortfall", { reportedAssetCounts: count(0), verifiedStorageAssetCounts: count(2), storageAssetCounts: count(1) },
-      "reported carried and verified storage and remembered storage", "0 carried + 2 stored + 1 remembered (unverified) / 8 [short 5]"],
-    ["two storage sources without inventory", { verifiedStorageAssetCounts: count(3), storageAssetCounts: count(5) },
-      "verified storage and remembered storage", "unknown carried + 3 stored + 5 remembered (unverified) / 8 [covered with remembered]"],
+    ["remembered storage does not cover verified shortfall", { assetCounts: count(1), verifiedStorageAssetCounts: count(3), storageAssetCounts: count(4) },
+      "carried and verified storage and remembered storage", "1 carried + 3 stored + 4 remembered (unverified) / 8 [short 4 verified; 4 remembered]"],
+    ["combined shortfall excludes unverified remembered stock", { reportedAssetCounts: count(0), verifiedStorageAssetCounts: count(2), storageAssetCounts: count(1) },
+      "reported carried and verified storage and remembered storage", "0 carried + 2 stored + 1 remembered (unverified) / 8 [short 6 verified; 1 remembered]"],
+    ["two storage sources without inventory stay unknown", { verifiedStorageAssetCounts: count(3), storageAssetCounts: count(5) },
+      "verified storage and remembered storage", "unknown carried + 3 stored + 5 remembered (unverified) / 8 [unknown]"],
     ["no evidence of inventory", { verifiedStorageAssetCounts: count(0) },
       "verified storage", "unknown carried + 0 stored / 8 [unknown]"],
     ["ambiguous stored quantity", { assetCounts: count(1), verifiedStorageAssetCounts: ambiguous },
@@ -3184,7 +3185,7 @@ test("ResourceMetricCatalog aggregates interchangeable supplies in Declared need
         storageAssetCounts: new Map([["peat", 10], ["volatile_sludge", 20]]),
       },
       expected: [
-        "Declared needs (carried and remembered storage vs budget): fuel 47 MJ carried + 20 MJ remembered (unverified) / 60 MJ [covered with remembered] (expedition energy)",
+        "Declared needs (carried and remembered storage vs budget): fuel 47 MJ carried + 20 MJ remembered (unverified) / 60 MJ [short 13 MJ verified; 20 MJ remembered] (expedition energy)",
         "Carried supplies & gear fact (observed): stacks volatile_sludge x5, coal_block x4, timber x3; fuel 47 MJ (69.2 bonus) [coal_block x4 (+8/+12.8), timber x3 (+5/+6)] (excluded: volatile_sludge x5).",
         "Observed carried shortfalls: fuel short 13 MJ.",
       ],

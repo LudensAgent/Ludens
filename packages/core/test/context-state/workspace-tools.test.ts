@@ -773,3 +773,61 @@ test("workspace tools declare session side effects and no permissions", () => {
   assert.deepEqual(tool.permissions, []);
   assert.equal(tool.availability, "available");
 });
+
+test("omitted expectedRevision reports currentRevision for existing workspaces without mutating state", async () => {
+  const { tool, store } = toolOf();
+  const created = await store.create({
+    sessionId: SESSION,
+    horizon: "stage",
+    goal: "Track ore",
+    checklist: ["Inspect site"],
+  });
+  const bumped = await store.update({
+    sessionId: SESSION,
+    workspaceId: created.workspaceId,
+    expectedRevision: 1,
+    operationId: "bump_rev",
+    summary: "Survey started",
+  });
+  assert.equal(bumped.revision, 2);
+
+  for (const [label, args, expectedMessage, expectedDetails] of [
+    [
+      "update existing workspace",
+      { operation: "update", workspaceId: created.workspaceId, summary: "No rev" },
+      `expectedRevision is required (current revision for ${created.workspaceId} is 2)`,
+      { workspaceId: created.workspaceId, currentRevision: 2 },
+    ],
+    [
+      "suspend existing workspace",
+      { operation: "suspend", workspaceId: created.workspaceId, switchKind: "blocked", switchReason: "Wait" },
+      `expectedRevision is required (current revision for ${created.workspaceId} is 2)`,
+      { workspaceId: created.workspaceId, currentRevision: 2 },
+    ],
+    [
+      "close existing workspace",
+      { operation: "close", workspaceId: created.workspaceId },
+      `expectedRevision is required (current revision for ${created.workspaceId} is 2)`,
+      { workspaceId: created.workspaceId, currentRevision: 2 },
+    ],
+    [
+      "update unknown workspace does not fabricate a revision",
+      { operation: "update", workspaceId: "ws_missing", summary: "No rev" },
+      "expectedRevision is required",
+      undefined,
+    ],
+  ] as const) {
+    const result = await tool.handler(args, contextOf(label));
+    assert.equal(result.status, "failed", label);
+    assert.equal(result.metadata?.errorCode, "invalid_request", label);
+    assert.deepEqual(result.metadata?.details, expectedDetails, label);
+    const body = parsed(result);
+    assert.equal(body.message, expectedMessage, label);
+    assert.deepEqual(body.details, expectedDetails, label);
+  }
+
+  const unchanged = await store.get(SESSION, created.workspaceId);
+  assert.equal(unchanged?.revision, 2);
+  assert.equal(unchanged?.lifecycle, "open");
+  assert.equal(unchanged?.summary, "Survey started");
+});

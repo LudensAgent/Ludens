@@ -37,8 +37,35 @@ export interface WorkspaceToolsOptions {
   readonly currentFacts?: (context: ToolCallContext) => WorkspaceRuntimeFacts | undefined;
 }
 
-function invalid(message: string): WorkingContextError {
-  return new WorkingContextError("invalid_request", message);
+function invalid(
+  message: string,
+  details?: Record<string, unknown>
+): WorkingContextError {
+  return new WorkingContextError(
+    "invalid_request",
+    message,
+    details === undefined ? undefined : { details }
+  );
+}
+
+async function requireExpectedRevision(
+  store: WorkingContextStore,
+  sessionId: string,
+  workspaceId: string,
+  args: Record<string, unknown>
+): Promise<number> {
+  const expectedRevision = optionalPositiveInteger(args, "expectedRevision");
+  if (expectedRevision !== undefined) {
+    return expectedRevision;
+  }
+  const existing = await store.get(sessionId, workspaceId);
+  if (existing !== null) {
+    throw invalid(
+      `expectedRevision is required (current revision for ${workspaceId} is ${existing.revision})`,
+      { workspaceId, currentRevision: existing.revision }
+    );
+  }
+  throw invalid("expectedRevision is required");
 }
 
 function requiredString(
@@ -989,13 +1016,12 @@ export function createWorkspaceTools(
             }
             case "update": {
               const workspaceId = requiredString(args, "workspaceId");
-              const expectedRevision = optionalPositiveInteger(
-                args,
-                "expectedRevision"
+              const expectedRevision = await requireExpectedRevision(
+                store,
+                context.sessionId,
+                workspaceId,
+                args
               );
-              if (expectedRevision === undefined) {
-                throw invalid("expectedRevision is required");
-              }
               const summary = optionalString(args, "summary");
               const parentWorkspaceId =
                 args.parentWorkspaceId === undefined
@@ -1171,13 +1197,12 @@ export function createWorkspaceTools(
             case "suspend":
             case "close": {
               const workspaceId = requiredString(args, "workspaceId");
-              const expectedRevision = optionalPositiveInteger(
-                args,
-                "expectedRevision"
+              const expectedRevision = await requireExpectedRevision(
+                store,
+                context.sessionId,
+                workspaceId,
+                args
               );
-              if (expectedRevision === undefined) {
-                throw invalid("expectedRevision is required");
-              }
               const switchKind = optionalSwitchKind(args, "switchKind");
               const switchReason = optionalString(args, "switchReason");
               const revisionReason = optionalString(args, "revisionReason");

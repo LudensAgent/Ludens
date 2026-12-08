@@ -1598,7 +1598,7 @@ describe("SessionService", () => {
     assert.match(tails.at(-1) ?? "", /3 movement executions/);
     assert.match(tails.at(-1) ?? "", /Gathering burn-rate fact: charge -3 over ~3sec online.*9 carried/);
     assert.match(tails.at(-1) ?? "", /upper \(0,0,0\) \[space: upper\]/);
-    assert.match(tails.at(-1) ?? "", /bench \(0,0,0\) \[~48m, dy=0\]/);
+    assert.match(tails.at(-1) ?? "", /bench \(0,0,0\) \[~48m, dx=-48, dy=0, dz=0\]/);
     assert.match(tails.at(-1) ?? "", /corridor \(0,0,0\) \[space: corridor\]/);
     await store.update({ sessionId: port.sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision,
       goalKind: "exploration", operationId: "survey-route" });
@@ -1692,7 +1692,7 @@ describe("SessionService", () => {
     // Prove intra-run execution facts update the exploration ledger before recordRunFinished!
     await port.runtime.run({ trigger: { type: "user_input", content: "Advance two steps in one run." } });
     assert.match(tails.at(-1) ?? "", /overworld \(100,70,-268\) \[space: overworld\]/);
-    assert.match(tails.at(-1) ?? "", /the_nether \(15,64,-32\) \[~32m, dy=0\]/);
+    assert.match(tails.at(-1) ?? "", /the_nether \(15,64,-32\) \[~32m, dx=0, dy=0, dz=\+32\]/);
     assert.match(tails.at(-1) ?? "",
       /Exploration route fact: ~32m net new-territory span @\(15,64,-64\) \(~32m in 3 new 16m sectors, ~32m net from stage start\)\./);
     await fx.service.recordRunFinished("session-1");
