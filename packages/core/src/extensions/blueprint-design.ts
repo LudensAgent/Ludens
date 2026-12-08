@@ -1181,7 +1181,7 @@ function buildDesignSystemPrompt(
     "You cannot execute game actions, mutate the world, or alter the Agent's goal.",
     "Inspect the ground heightmap, depressions/pits, clearable cover and perimeter apron drops. Flag out-of-bounds perimeter drops and assumptions about unobserved terrain in route.warnings.",
     `Keep all 1..${MAX_LARGE_BLUEPRINT_CELLS} expanded unique cells inside siteBounds. Use exact domain labels for solids, fluids and features, and "empty" for required clearance and openings.`,
-    "Use compact inclusive box regions[] and point cells[] for details. A hollow box includes all six faces. Later regions, then cells, replace earlier entries at the same coordinate. Regions and object cells accept optional properties and role. A point without properties can use [x,y,z,expect,phaseId,role?].",
+    "Use compact inclusive box regions[] and point cells[] for details. Later regions, then cells, replace earlier entries at the same coordinate. For enclosed structures, prefer four explicit perimeter wall regions over hollow:true (a hollow:true box fills all six faces, including top and bottom planes). Order regions[] from outer/structural layers to interior cutouts: (1) exterior clearance collar, (2) continuous solid floor slab, (3) perimeter walls, (4) interior \"empty\" headroom strictly above the floor (AFTER all wall regions so walls never overwrite the interior into a solid mass), (5) passable doorway/opening cutouts (at least 1x2, AFTER walls), (6) roof, and (7) interior features (leaving doorway approach and exit cells clear). Regions and object cells accept optional properties and role. A point without properties can use [x,y,z,expect,phaseId,role?].",
     'For repairs, extensions or new walkable access (stairs, ramps, walkways, bridges, landings) to an existing structure, portal or threshold, include retained structure, frame and walkway cells inside siteBounds in regions[] or cells[]. Initial reconciliation matches existing cells at zero build cost and keeps them in completionBaseline for future damage patrol. Tag rough pit backfill and observed subgrade footing with "role": "subgrade". Do not declare unobserved underground "role": "subgrade" layers beneath already-observed solid ground unless the cell directly above is planned "empty".',
     "Provide continuous walkable access from observed perimeter ground to elevated thresholds, doorways, portals and platforms inside siteBounds, with at most one cell of rise per horizontal step and unobstructed headroom.",
     "Tag each region and cell with phaseId. In route.phases give 1..8 ordered, resumable phases with explicit dependsOn edges. The tags supply each phase's cells.",
@@ -1191,14 +1191,17 @@ function buildDesignSystemPrompt(
     "Return only one JSON object. The example illustrates the format. Choose dimensions, coordinates and material IDs for the actual brief.",
     JSON.stringify({
       title: "Shell with an open doorway",
-      note: "The covering leaves the east wall top available for roof access.",
+      note: "Four explicit perimeter walls avoid hollow:true top/bottom fill; interior clearance and doorway follow the walls so nothing overwrites them. The covering leaves the east wall top available for roof access.",
       regions: [
         { min: [9, 71, 19], max: [19, 74, 29], expect: "empty", phaseId: "p4_cleanup" },
         { min: [10, 70, 20], max: [18, 70, 28], expect: "<foundation_id>", phaseId: "p1_clear_level" },
-        { min: [10, 71, 20], max: [18, 73, 28], expect: "<wall_id>", hollow: true, phaseId: "p2_shell" },
+        { min: [10, 71, 20], max: [18, 73, 20], expect: "<wall_id>", phaseId: "p2_shell" },
+        { min: [10, 71, 28], max: [18, 73, 28], expect: "<wall_id>", phaseId: "p2_shell" },
+        { min: [10, 71, 21], max: [10, 73, 27], expect: "<wall_id>", phaseId: "p2_shell" },
+        { min: [18, 71, 21], max: [18, 73, 27], expect: "<wall_id>", phaseId: "p2_shell" },
         { min: [11, 71, 21], max: [17, 73, 27], expect: "empty", phaseId: "p1_clear_level" },
+        { min: [14, 71, 20], max: [14, 72, 20], expect: "empty", phaseId: "p2_shell" },
         { min: [10, 74, 20], max: [17, 74, 28], expect: "<roof_id>", properties: { facing: "north" }, phaseId: "p3_roof_and_openings" },
-        { min: [14, 71, 20], max: [14, 72, 20], expect: "empty", phaseId: "p3_roof_and_openings" },
         { min: [17, 71, 21], max: [17, 73, 27], expect: "empty", phaseId: "p4_cleanup" },
       ],
       cells: [
@@ -1209,7 +1212,7 @@ function buildDesignSystemPrompt(
           {
             phaseId: "p1_clear_level",
             title: "Clear and level",
-            goal: "Establish a supported floor and clear interior.",
+            goal: "Establish a continuous supported floor and clear interior.",
             dependsOn: [],
             suggestedVantage: [14, 71, 20],
           },
@@ -1218,7 +1221,7 @@ function buildDesignSystemPrompt(
             title: "Raise the shell",
             dependsOn: ["p1_clear_level"],
             suggestedVantage: [14, 71, 21],
-            note: "Work from lower walls up and keep the doorway clear.",
+            note: "Work from lower walls up and keep the 1x2 doorway clear.",
           },
           {
             phaseId: "p3_roof_and_openings",

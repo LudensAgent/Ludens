@@ -736,15 +736,19 @@ test("blueprint__design preserves reasoning and the output budget on initial and
 
 test("the architect's compact example saves a multi-material layout with clear standing space in every phase", async () => {
   const store = createInMemorySpatialBlueprintStore();
+  let capturedPrompt = "";
+  let capturedExample = "";
   const { tool, completed } = makeDesigner({
     store,
     modelName: "test",
     model: {
       id: "example-reader",
       async generate(request) {
-        const prompt = request.messages.find((message) => message.role === "system")?.content;
-        const example = prompt?.split("\n").find((line) => line.startsWith("{"));
+        const prompt = request.messages.find((message) => message.role === "system")?.content ?? "";
+        const example = prompt.split("\n").find((line) => line.startsWith("{"));
         assert.ok(example, "expected a compact JSON example in the system prompt");
+        capturedPrompt = prompt;
+        capturedExample = example;
         return {
           content: example,
           finishReason: "stop",
@@ -759,8 +763,29 @@ test("the architect's compact example saves a multi-material layout with clear s
     siteBounds: { min: { x: 0, y: 64, z: 0 }, max: { x: 20, y: 76, z: 30 } },
   });
   assert.equal((await completed).job.status, "completed");
+  assert.match(capturedPrompt, /four explicit perimeter wall regions.*hollow:true.*six faces/i);
+  assert.match(capturedPrompt, /interior "empty" headroom.*AFTER all wall regions/i);
+  assert.match(capturedPrompt, /doorway\/opening cutouts.*1x2.*AFTER walls/i);
+  const parsedExample = JSON.parse(capturedExample) as { regions: readonly { hollow?: boolean }[] };
+  assert.ok(parsedExample.regions.every((region) => !region.hollow), "example should use explicit perimeter walls instead of hollow:true");
   const saved = await store.get("example");
   assert.ok(saved?.route);
+  const byCoord = new Map(saved.cells.map((cell) => [`${cell.x},${cell.y},${cell.z}`, cell]));
+  for (let x = 10; x <= 18; x += 1) {
+    for (let z = 20; z <= 28; z += 1) {
+      assert.equal(byCoord.get(`${x},70,${z}`)?.expect, "<foundation_id>", `continuous floor at (${x},70,${z})`);
+    }
+  }
+  for (let y = 71; y <= 73; y += 1) {
+    for (let x = 11; x <= 17; x += 1) {
+      for (let z = 21; z <= 27; z += 1) {
+        const expected = x === 12 && y === 71 && z === 22 ? "<feature_id>" : "empty";
+        assert.equal(byCoord.get(`${x},${y},${z}`)?.expect, expected, `hollow interior at (${x},${y},${z})`);
+      }
+    }
+  }
+  assert.equal(byCoord.get("14,71,20")?.expect, "empty", "doorway lower opening");
+  assert.equal(byCoord.get("14,72,20")?.expect, "empty", "doorway upper opening");
   const solids = saved.cells.filter((cell) => cell.expect !== "empty");
   assert.ok(new Set(solids.map((cell) => cell.y)).size >= 3, "the example should span multiple structural levels");
   const materials = new Set(solids.map((cell) => cell.expect));
