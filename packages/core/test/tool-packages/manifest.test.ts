@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   ToolPackageError,
+  createReferenceToolPackages,
   defineToolPackage,
   isToolPackageError,
 } from "@ludens/core/tool-packages/index.ts";
@@ -363,6 +364,16 @@ test("defineToolPackage hash changes with model-visible content", () => {
   const updated = defineToolPackage(changed);
 
   assert.notEqual(original.contentHash, updated.contentHash);
+});
+
+test("reference resource-access package documents both knowledge and spatial lookup boundaries", () => {
+  const pkg = createReferenceToolPackages().find((entry) => entry.manifest.id === "resource-access");
+  assert.ok(pkg);
+  const guide = pkg.manifest.quickGuide;
+  assert.match(guide, /source "knowledge" to verify exact-version game mechanics/i);
+  assert.match(guide, /source "spatial" for observed spatial facts/i);
+  assert.match(guide, /Discovery does not authorize execution\./);
+  assert.doesNotMatch(guide, /\b(?:minecraft|lava|ore|pickaxe|crafting)\b/i);
 });
 
 test("guideOnly packages may declare no tools", () => {
