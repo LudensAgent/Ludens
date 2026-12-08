@@ -41,6 +41,8 @@ export const STALE_SUMMARY_REVISION_LAG = 3;
 const STALE_SUMMARY_NEWER_FINDINGS = 2;
 const PROGRESS_FACT_RUN_THRESHOLD = 100;
 const DETOUR_AGE_FACT_MIN_MS = 5 * 60_000;
+const DURABLE_DEPLETION_CACHE_MIN_WINDOW_MS = 10 * 60_000;
+const DURABLE_DEPLETION_BUCKET_MS = 15 * 60_000;
 const COMMITMENT_DWELL_HINT_RUNS = 3;
 const SWITCH_FACT_MIN_COUNT = 2;
 const DEFAULT_SWITCH_WINDOW_RUNS = 60;
@@ -146,6 +148,23 @@ export interface WorkspaceRouteLedgerFacts {
   readonly furthestUnvisitedPosition?: readonly [number, number, number];
 }
 
+/** Furthest observed reach within one Cartesian octant of a space. */
+export interface WorkspaceSpaceFrontierBearing {
+  /** Axis-relative 8-way octant label (`-Z`, `+X/-Z`, `+X`, `+X/+Z`, `+Z`, `-X/+Z`, `-X`, `-X/-Z`). */
+  readonly octant: string;
+  readonly maxRadiusM: number;
+  readonly furthestPosition: readonly [number, number, number];
+}
+
+/** Cumulative cross-stage exploration coverage envelope for one space. */
+export interface WorkspaceSpaceFrontierEnvelope {
+  readonly space: string;
+  readonly origin: readonly [number, number, number];
+  readonly totalHorizontalSectors: number;
+  readonly maxRadiusM: number;
+  readonly bearings: readonly WorkspaceSpaceFrontierBearing[];
+}
+
 export interface WorkspaceResourceRateEntry {
   readonly resource: string;
   readonly kind: "count" | "durability" | "metric";
@@ -205,6 +224,27 @@ export interface ApproachExpenditureLedgerFact {
   readonly totalKnownCommuteM: number;
   readonly detourCount: number;
   readonly setbackCount: number;
+  /**
+   * Project-wide cumulative facts since the last parent milestone completion.
+   * Unlike per-approach counters, these never reset when `approachId` or
+   * `targetMilestoneId` changes without completing a milestone.
+   */
+  readonly projectSinceLastMilestone?: {
+    readonly onlineMs: number;
+    readonly approachSwitches: number;
+    readonly setbacks: number;
+    readonly stagesInterruptedBySetback: number;
+  };
+  /** Times the Agent reaffirmed the current approach within this scope without advancing a parent milestone. */
+  readonly reaffirmsWithoutMilestone?: number;
+  /** Last observed stages in this approach scope, oldest first, bounded to the most recent five. */
+  readonly recentStages?: ReadonlyArray<{
+    readonly workspaceId: string;
+    readonly goalKind: WorkingContextGoalKind;
+    readonly goal?: string;
+    readonly onlineMs: number;
+    readonly closed: boolean;
+  }>;
   readonly byGoalKind: Readonly<Partial<Record<WorkingContextGoalKind, {
     readonly stages: number;
     readonly onlineMs: number;
@@ -293,6 +333,8 @@ export interface WorkspaceRuntimeFacts {
     readonly cumulativeKnownPathM: number;
     readonly totalVisitedSectors: number;
   };
+  /** Cross-stage cumulative explored envelope for the active space. */
+  readonly spaceFrontierEnvelope?: WorkspaceSpaceFrontierEnvelope;
   readonly recentStageMixFact?: {
     readonly resupplyStages: number;
     readonly resupplyOnlineMs: number;
@@ -493,7 +535,9 @@ function prepareProjectAnchorLine(
     return { id, description, tag, suffix, width: description.length + tag.budgetChars + suffix.length };
   });
   const recent = selectSpatiallyDiverseAnchors(candidates, count, "static");
-  // Keep the row cached unless an omitted qualified anchor can displace a default one.
+  // Prefer matching anchors when an omitted qualified anchor can displace a default one
+  // in the observer's current space. Static anchor descriptions stay in the cached body for
+  // the active space (rebuilding only on rare space changes) while live tags stay in focus.
   const variesBySpace = candidates.some(candidate =>
     !recent.includes(candidate) &&
     candidate.tag.staticSpace !== undefined &&
@@ -545,8 +589,8 @@ function prepareProjectAnchorLine(
       const liveTags = tags.length ? `Project anchors: ${tags.join("; ")}` : undefined;
       return {
         text,
-        bodyText: variesBySpace ? "" : bodyText + end,
-        liveFocus: variesBySpace ? text.trimStart() : liveTags,
+        bodyText: bodyText + end,
+        liveFocus: liveTags,
       };
     },
   };
@@ -576,13 +620,19 @@ function projectApproachLedgerLine(
   if (fact?.projectWorkspaceId !== projectWorkspaceId || fact.closedStagesWithoutMilestone < 1) return undefined;
   const { closedStagesWithoutMilestone: stages, topLosses } = fact;
   const duration = (ms: number) => ms === 0 ? "0min" : approximateDuration(ms / 1000);
+  const budgetSuffix = expanded && fact.expectedStages !== undefined && stages > fact.expectedStages
+    ? ` (est <=${fact.expectedStages})`
+    : "";
   const details = [
-    `${stages} closed ${stages === 1 ? "stage" : "stages"} without milestone progress`,
+    `${stages} closed ${stages === 1 ? "stage" : "stages"}${budgetSuffix} without milestone progress`,
     `${duration(fact.totalOnlineMs)} online`,
     `${duration(fact.reworkAndUpkeepOnlineMs)} rework/upkeep`,
   ];
   if (fact.totalKnownCommuteM > 0) details.push(`${fact.totalKnownCommuteM < 1 ? "<1" : Math.round(fact.totalKnownCommuteM)}m known commute`);
   if (fact.setbackCount > 0) details.push(`${fact.setbackCount} ${fact.setbackCount === 1 ? "setback" : "setbacks"}`);
+  if ((fact.reaffirmsWithoutMilestone ?? 0) > 0) {
+    details.push(`${fact.reaffirmsWithoutMilestone} ${fact.reaffirmsWithoutMilestone === 1 ? "reaffirm" : "reaffirms"}`);
+  }
   if (topLosses.length) {
     const unitOf = (kind: "count" | "durability" | "metric", unit?: string) =>
       kind === "durability" ? "dur" : kind === "metric" ? unit ?? "metric" : "units";
@@ -759,26 +809,47 @@ function projectReworkLine(facts?: WorkspaceRuntimeFacts, stageParentId?: string
   return `Project rework fact: ${fact.resupplyStagesSinceParentMilestone} recent gathering/production stages (~${Math.round(fact.resupplyOnlineMs / 60_000)}min online) completed with 0 parent project milestones advanced.`;
 }
 
-function durableDepletionLine(facts?: readonly WorkspaceDurableDepletionEntry[]) {
+function renderDurableDepletion(
+  facts?: readonly WorkspaceDurableDepletionEntry[],
+  carriedCounts?: ReadonlyMap<string, number>,
+  allowBodyCache = false,
+): { readonly text: string; readonly cacheable: boolean } | undefined {
   if (!facts?.length) return undefined;
-  const durationOf = (onlineWindowMs: number) =>
-    onlineWindowMs === 0 ? "~0sec" : approximateDuration(onlineWindowMs / 1_000);
-  const labelOf = (resource: string) => truncateOverviewText(resource, MAX_OVERVIEW_EVIDENCE_CHARS);
   const individual = facts
     .filter(({ depletedCount, replacedCount, itemCount }) =>
       itemCount === undefined && (depletedCount >= 2 || (depletedCount >= 1 && replacedCount >= 1)))
-    .slice(0, 4).map(({ resource, depletedCount, replacedCount, unitMaxDurability, onlineWindowMs }) => {
-      const details = [replacedCount > 0 && `replaced ${replacedCount}x`,
-        unitMaxDurability !== undefined && `unit capacity ${unitMaxDurability} dur`].filter(Boolean).join(", ");
-      const duration = durationOf(onlineWindowMs);
-      return `${labelOf(resource)} depleted ${depletedCount}x${details ? ` (${details})` : ""} over ${duration} online`;
-    });
-  const family = facts.filter(({ itemCount }) => itemCount !== undefined).slice(0, 1)
-    .map(({ resource, depletedCount, replacedCount, itemCount, onlineWindowMs }) =>
+    .slice(0, 4);
+  const family = facts.filter(({ itemCount }) => itemCount !== undefined).slice(0, 1);
+  const rendered = [...individual, ...family];
+  if (!rendered.length) return undefined;
+  const cacheable = allowBodyCache &&
+    rendered.every(({ onlineWindowMs }) => onlineWindowMs >= DURABLE_DEPLETION_CACHE_MIN_WINDOW_MS);
+  const durationOf = (onlineWindowMs: number) => {
+    if (onlineWindowMs === 0) return "~0sec";
+    const effectiveMs = cacheable
+      ? Math.max(
+          DURABLE_DEPLETION_BUCKET_MS,
+          Math.round(onlineWindowMs / DURABLE_DEPLETION_BUCKET_MS) * DURABLE_DEPLETION_BUCKET_MS,
+        )
+      : onlineWindowMs;
+    return approximateDuration(effectiveMs / 1_000);
+  };
+  const labelOf = (resource: string) => truncateOverviewText(resource, MAX_OVERVIEW_EVIDENCE_CHARS);
+  const entries = [
+    ...individual.map(({ resource, depletedCount, replacedCount, unitMaxDurability, onlineWindowMs }) => {
+      const carried = carriedCounts === undefined ? undefined : lookupAssetCount(carriedCounts, resource);
+      const details = [
+        replacedCount > 0 && `replaced ${replacedCount}x`,
+        unitMaxDurability !== undefined && `unit capacity ${unitMaxDurability} dur`,
+        carried !== undefined && Number.isFinite(carried) && carried >= 0 && `now ${carried} carried`,
+      ].filter(Boolean).join(", ");
+      return `${labelOf(resource)} depleted ${depletedCount}x${details ? ` (${details})` : ""} over ${durationOf(onlineWindowMs)} online`;
+    }),
+    ...family.map(({ resource, depletedCount, replacedCount, itemCount, onlineWindowMs }) =>
       `${labelOf(resource)} combined depleted ${depletedCount}x across ${itemCount} items ` +
-      `(${replacedCount}x replaced) over ${durationOf(onlineWindowMs)} online`);
-  const entries = [...individual, ...family];
-  return entries.length ? `Durable depletion fact: ${entries.join("; ")}.` : undefined;
+      `(${replacedCount}x replaced) over ${durationOf(onlineWindowMs)} online`),
+  ];
+  return { text: `Durable depletion fact: ${entries.join("; ")}.`, cacheable };
 }
 
 function resourceRateFact(
@@ -1336,15 +1407,15 @@ function formatNeedHoldings(
   if (recalled !== 0 || (!carried && !hasPartialHave && remembered && !placed)) holdings.push(`${recalled === undefined ? "unknown" : `${recalled}${unit}`} remembered (unverified)`);
   const available = (have ?? 0) + placed;
   const verifiedTotal = available + (stored ?? 0);
-  const remaining = roundMetricValue(quantity - verifiedTotal - (recalled ?? 0));
+  const verifiedShort = roundMetricValue(quantity - verifiedTotal);
   let status: string;
   if (have !== undefined && have >= quantity) {
     status = stagePlacement !== undefined && (placed > 0 || (stored ?? 0) > 0 || (recalled ?? 0) > 0) ? "met carried" : "met";
   } else if (available >= quantity) status = "met";
   else if (verifiedTotal >= quantity) status = "covered with storage";
-  else if (remaining <= 0) status = "covered with remembered";
   else if (hasPartialHave || have === undefined || stored === undefined || recalled === undefined) status = "unknown";
-  else status = `short ${remaining}${unit}`;
+  else if (recalled > 0) status = `short ${verifiedShort}${unit} verified; ${recalled}${unit} remembered`;
+  else status = `short ${verifiedShort}${unit}`;
   return `${resource} ${holdings.join(" + ")} / ${quantity}${unit} [${status}]${suffix}`;
 }
 
@@ -1441,9 +1512,11 @@ function formatAnchorLocationTag(
     const dy = anchorPos[1] - currentPosition[1];
     const dz = anchorPos[2] - currentPosition[2];
     const dist = Math.round(Math.hypot(dx, dy, dz));
-    const roundedDy = Math.round(dy);
-    const dyText = roundedDy > 0 ? `+${roundedDy}` : String(roundedDy);
-    text = ` [~${dist}m, dy=${dyText}]`;
+    const signed = (delta: number) => {
+      const rounded = Math.round(delta);
+      return rounded > 0 ? `+${rounded}` : String(rounded);
+    };
+    text = ` [~${dist}m, dx=${signed(dx)}, dy=${signed(dy)}, dz=${signed(dz)}]`;
   }
   return { text, budgetChars, anchorSpace, staticSpace, anchorPos, explicit: candidate?.explicit };
 }
@@ -1589,10 +1662,18 @@ function workingContextLines(
       if (line) macro(line, render);
     }
     if (checklistComplete || isResupplyStage || isRetrospective || hasLowDurabilityGear) {
-      // Keep durable depletion in volatile focus: its per-item rolling `~Nmin online`
-      // counters tick every minute and would otherwise churn the cached workspace body.
-      const depletion = durableDepletionLine(runtimeFacts?.durableDepletionFacts);
-      if (depletion) focus(depletion);
+      // Anchor long-lived (>=10min) durable depletion in cached body with 15-minute
+      // bucketed durations so minute-by-minute ticks do not churn the cached body,
+      // while keeping volatile focus slim. Short (<10min) windows stay exact in focus.
+      const depletion = renderDurableDepletion(
+        runtimeFacts?.durableDepletionFacts,
+        runtimeFacts?.assetCounts ?? runtimeFacts?.reportedAssetCounts,
+        layout === "split",
+      );
+      if (depletion) {
+        if (depletion.cacheable) body(depletion.text);
+        else focus(depletion.text);
+      }
     }
   }
   const carriedNeeds = workspaceCarriedNeeds(workspace, runtimeFacts);
@@ -1685,6 +1766,14 @@ function workingContextLines(
       const explorationMinutes = Math.round(mix.explorationOnlineMs / 60_000);
       macro(`Recent stage time fact: ~${resupplyMinutes}min online across ${mix.resupplyStages} gathering/production stages vs ~${explorationMinutes}min across ${mix.explorationStages} exploration ${mix.explorationStages === 1 ? "stage" : "stages"} in the last ${mix.windowStages} closed stages.`, orientation);
     }
+  }
+  if (
+    workspace.lifecycle === "open" &&
+    (effectiveGoalKind === "exploration" || runtimeFacts?.isMacroRetrospective === true) &&
+    runtimeFacts?.spaceFrontierEnvelope !== undefined &&
+    runtimeFacts.spaceFrontierEnvelope.totalHorizontalSectors >= 2
+  ) {
+    focus(formatSpaceFrontierEnvelopeFact(runtimeFacts.spaceFrontierEnvelope));
   }
   if (workspace.lifecycle === "open" && workspace.horizon === "project") {
     focus(`Stage scope fact: active workspace is a long-horizon project. Create a bounded horizon:"stage" workspace for the active phase linked via parentWorkspaceId:"${workspace.workspaceId}". This project remains pinned as the header.`);
@@ -1881,10 +1970,10 @@ function workingContextLines(
         const status = have >= quantity ? "met" : `short ${short}${unit}`;
         return `${resource} ${have}/${quantity}${unit} [${status}]${suffix}`;
       }
-      const remaining = roundMetricValue(quantity - have - stored);
+      const verifiedShort = roundMetricValue(quantity - have);
       const status = have >= quantity
         ? "met carried"
-        : remaining <= 0 ? "covered with remembered" : `short ${remaining}${unit}`;
+        : `short ${verifiedShort}${unit} verified; ${stored}${unit} remembered`;
       return `${resource} ${have}${unit} carried + ${stored}${unit} remembered (unverified) / ${quantity}${unit} [${status}]${suffix}`;
     });
     focus(`Declared needs (${basis}): ${formattedNeeds.join(", ")}`);
@@ -1897,10 +1986,40 @@ function workingContextLines(
       `${resource} declared in needs across ${stageCount} recent stages (targets: ${quantities.join(", ")})`);
     macro(`Recurring resupply fact: ${entries.join("; ")}.`, orientation);
   }
+  let planStabilityLine: (typeof lines)[number] | undefined;
+  let progressFactLine: (typeof lines)[number] | undefined;
+  let recentFindingsFocusLine: (typeof lines)[number] | undefined;
+  const hasBlockedChecklistItem = (workspace.checklist ?? []).some(
+    (item) => item.status === "blocked"
+  );
+  const protectContinuityFacts =
+    (workspace.unfinishedRevisions ?? 0) >= 2 || hasBlockedChecklistItem;
   if ((workspace.unfinishedRevisions ?? 0) >= 2) {
+    const route = stageFacts?.stageRouteFacts;
+    const revisitPct =
+      (workspace.unfinishedRevisions ?? 0) >= 3 &&
+      route !== undefined &&
+      route.cumulativePathM >= 200
+        ? Math.round(
+            (Math.max(
+              0,
+              route.knownCommuteM ??
+                route.cumulativePathM -
+                  (route.unvisitedPathM ??
+                    (route.unvisitedSectors ? route.cumulativePathM : 0))
+            ) /
+              route.cumulativePathM) *
+              100
+          )
+        : undefined;
+    const commuteNote =
+      revisitPct !== undefined && revisitPct >= 65
+        ? ` (${revisitPct}% of stage travel in revisited sectors)`
+        : "";
     focus(
-      `Plan stability fact: ${workspace.unfinishedRevisions} unfinished goal/checklist revision(s) since last completed item; consider setDetour + anchors to reuse reached progress instead of rewriting the plan.`
+      `Plan stability fact: ${workspace.unfinishedRevisions} unfinished goal/checklist revision(s) since last completed item${commuteNote}; consider setDetour + anchors to reuse reached progress instead of rewriting the plan.`
     );
+    planStabilityLine = lines.at(-1);
   }
   if (
     !checklistComplete &&
@@ -1939,6 +2058,21 @@ function workingContextLines(
     focus(
       `Progress fact: ${stageFacts.runsSinceLastProgress} run(s)${elapsedSuffix} since last checklist/milestone completion${blockedSuffix}${methodSuffix}${actionsSuffix}.`
     );
+    progressFactLine = lines.at(-1);
+  }
+  if (
+    workspace.lifecycle === "open" &&
+    workspace.horizon === "stage" &&
+    workspace.findings.length > 0 &&
+    ((workspace.unfinishedRevisions ?? 0) >= 2 || hasBlockedChecklistItem)
+  ) {
+    const latestTwo = workspace.findings
+      .slice(-2)
+      .reverse()
+      .map((finding) => truncateOverviewText(finding.statement, 110))
+      .join(" | ");
+    focus(`Recent findings: ${latestTwo}`);
+    recentFindingsFocusLine = lines.at(-1);
   }
   if (workspace.constraints.length > 0) {
     body("Constraints:");
@@ -2065,14 +2199,38 @@ function workingContextLines(
       const hint = room >= marker.length ? marker : "...[workspace overview truncated]";
       return hint.length <= room ? [text, hint].filter(Boolean).join("\n") : text;
     }
-    // Keep the complete method when earlier live facts would consume its space.
-    const method = section === "focus" && currentMethodLine && currentMethodLine.text.length <= truncatedBudget
-      ? currentMethodLine : undefined;
-    let remaining = truncatedBudget - (method ? method.text.length + 1 : 0);
+    // Keep the complete method and critical continuity facts when earlier live
+    // facts would consume focus space.
+    const protectedLines: (typeof lines)[number][] = [];
+    if (section === "focus") {
+      const candidates = protectContinuityFacts
+        ? [
+            currentMethodLine,
+            planStabilityLine,
+            progressFactLine,
+            recentFindingsFocusLine,
+          ]
+        : [currentMethodLine];
+      let protectedBudget = 0;
+      for (const candidate of candidates) {
+        if (candidate === undefined) continue;
+        const nextBudget =
+          protectedBudget === 0
+            ? candidate.text.length
+            : protectedBudget + 1 + candidate.text.length;
+        if (nextBudget <= truncatedBudget) {
+          protectedLines.push(candidate);
+          protectedBudget = nextBudget;
+        }
+      }
+    }
+    const protectedSet = new Set(protectedLines);
+    const protectedReserve = protectedLines.reduce((sum, line) => sum + line.text.length + 1, 0);
+    let remaining = truncatedBudget - protectedReserve;
     const kept: typeof lines = [];
     let focusHeaderFallback: { index: number; remaining: number } | undefined;
     for (const line of rows) {
-      if (line === method) remaining += line.text.length + 1;
+      if (protectedSet.has(line)) remaining += line.text.length + 1;
       if (line === elidedFocusHeader?.line && remaining > 0) {
         focusHeaderFallback = { index: kept.length, remaining };
       }
@@ -2089,7 +2247,9 @@ function workingContextLines(
         text: elidedFocusHeader.text.slice(0, focusHeaderFallback.remaining), section: "focus",
       });
     }
-    if (method && !kept.includes(method)) kept.push(method);
+    for (const protectedLine of protectedLines) {
+      if (!kept.includes(protectedLine)) kept.push(protectedLine);
+    }
     const text = kept.map(line => line.text).join("\n");
     if (section === "body") return text && !text.endsWith("...") ? `${text}...` : text;
     return [text, marker].filter(Boolean).join("\n");
@@ -2174,6 +2334,24 @@ function formatExplorationRouteFact(route: WorkspaceRouteLedgerFacts): string {
     ? `~${unvisitedPath}m in ${newSectorLabel}, ~${knownCommute}m in ${knownLabel}; ~${net}m net from stage start`
     : `~${unvisitedPath}m in ${newSectorLabel}, ~${net}m net from stage start`;
   return `Exploration route fact: ~${span}m net new-territory span${pos} (${detail})${revisits}.`;
+}
+
+function formatSpaceFrontierEnvelopeFact(envelope: WorkspaceSpaceFrontierEnvelope): string {
+  const origin = envelope.origin.map(Math.round).join(",");
+  const maxRadius = Math.round(envelope.maxRadiusM);
+  const base = `Space explored envelope (${envelope.space}, origin (${origin})): ${envelope.totalHorizontalSectors} horiz 16m sectors, max ~${maxRadius}m`;
+  if (envelope.bearings.length === 0) {
+    return `${base} (local area only).`;
+  }
+  const shown = envelope.bearings
+    .slice(0, 4)
+    .map(({ octant, maxRadiusM, furthestPosition }) =>
+      `${octant}: ~${Math.round(maxRadiusM)}m @(${furthestPosition.map(Math.round).join(",")})`
+    )
+    .join("; ");
+  const extraCount = envelope.bearings.length - 4;
+  const more = extraCount > 0 ? `; +${extraCount} ${extraCount === 1 ? "octant" : "octants"}` : "";
+  return `${base} [${shown}${more}].`;
 }
 
 function carriedGear(runtimeFacts?: WorkspaceRuntimeFacts) {
@@ -2333,7 +2511,10 @@ export function mergeNoActiveWorkspaceFocus(
   const switchFact = goalSwitchingFact(runtimeFacts);
   const perimeterFact = facilityPerimeterFact(runtimeFacts);
   const rework = projectReworkLine(runtimeFacts);
-  const depletion = durableDepletionLine(runtimeFacts?.durableDepletionFacts);
+  const depletion = renderDurableDepletion(
+    runtimeFacts?.durableDepletionFacts,
+    runtimeFacts?.assetCounts ?? runtimeFacts?.reportedAssetCounts,
+  )?.text;
   const storage = runtimeFacts?.storageSummaryFact?.trim();
   const hasContinuity = parent || runtimeFacts?.suspendedStages?.length || runtimeFacts?.openAgendas?.length || switchFact || perimeterFact;
   if (!hasContinuity && !rework && !depletion && !storage) return base;

@@ -134,6 +134,30 @@ export interface SkillAuthorSubagentLimits {
   readonly maxStoredJobs?: number;
 }
 
+/**
+ * Authoritative read-only contract facts for one Skill, supplied to the
+ * conversational authoring mode. The worker never re-derives these facts from
+ * model text; they are rendered into the initial brief verbatim.
+ */
+export interface SkillAuthorContractDetail {
+  readonly ref: SkillRef;
+  readonly description: string;
+  readonly readOnly: boolean;
+  readonly inputContractRef?: string;
+  readonly outputContractRef?: string;
+  readonly inputSchema?: unknown;
+  readonly outputSchema?: unknown;
+  readonly existingCode?: string;
+  readonly existingVerify?: string;
+}
+
+/** Compact one-line catalog entry used to advertise remaining Skills. */
+export interface SkillAuthorCatalogSummaryEntry {
+  readonly skillId: string;
+  readonly description: string;
+  readonly readOnly: boolean;
+}
+
 export interface SkillAuthorOpenCandidateSummary {
   readonly ref: SkillRef;
   readonly candidateRevision: number;
@@ -170,6 +194,28 @@ export interface SkillAuthorSubagentOptions {
     | { readonly signature: string; readonly requiredInputKeys: readonly string[] }
     | undefined
   >;
+  /**
+   * Enables Blueprint-style conversational authoring when provided. The worker
+   * pre-fetches authoritative contracts, asks the model for one flat JSON
+   * object (`tools: []`), and repairs validation failures conversationally
+   * instead of driving a tool-calling loop.
+   */
+  readonly readSkillContracts?: (
+    skillIdOrRef: string | SkillRef,
+  ) => Promise<SkillAuthorContractDetail | undefined>;
+  /**
+   * Optional compact catalog summary used to advertise remaining Skills in the
+   * conversational brief. Missing or failing summaries degrade gracefully.
+   */
+  readonly listCatalogSummary?: () => Promise<
+    readonly SkillAuthorCatalogSummaryEntry[]
+  >;
+  /** Thinking guidance appended to the conversational brief. Defaults to `DEFAULT_AUTHOR_THINKING_GUIDANCE`; pass `""` to disable. */
+  readonly thinkingGuidance?: string;
+  /** Repair-turn thinking guidance. Defaults to `DEFAULT_AUTHOR_REPAIR_THINKING_GUIDANCE`; pass `""` to disable. */
+  readonly repairThinkingGuidance?: string;
+  /** Maximum conversational attempts (default 4, clamped to 1..8). */
+  readonly maxConversationalAttempts?: number;
   readonly store?: SkillAuthorJobStore;
   /**
    * Optional stable persistence key (e.g. sessionKey) shared across core
@@ -214,7 +260,17 @@ const MAX_TRIAL_SUGGESTION_CHARS = 800;
 const MAX_LIMITATIONS_CHARS = 1_000;
 const MAX_TAIL_SUMMARY_CHARS = 120;
 const MAX_LENGTH_RECOVERY_RETRIES = 2;
+const MAX_CONVERSATIONAL_ATTEMPTS = 4;
+const MAX_TRUNCATION_RECOVERY_ATTEMPTS = 1;
+const MAX_CONVERSATIONAL_PREFETCH = 8;
+const MAX_CATALOG_SUMMARY_LINES = 40;
+const MAX_CONVERSATIONAL_DRAFT_CHARS = 32_000;
 const RECENT_TAIL_WINDOW_MS = 2 * 60_000;
+
+export const DEFAULT_AUTHOR_THINKING_GUIDANCE =
+  "Thinking budget (STRICT): Keep your internal reasoning under ~140 words total (max 4 short bullets: inputs/outputs, step order & api.call contracts, error/hazard handling, limits/verify). Do NOT repeat contract fields already provided, do NOT do line-by-line dry-runs, and do NOT loop on 'Wait/Actually' self-debates. Pick the first clean, valid design and emit the single JSON object immediately.";
+export const DEFAULT_AUTHOR_REPAIR_THINKING_GUIDANCE =
+  "Thinking budget (STRICT): Keep internal reasoning under ~100 words. Locate ONLY the exact lines/fields causing the reported validation errors, apply the minimal targeted fix without redesigning the rest of the skill, and output the complete repaired JSON object immediately.";
 const AUTHOR_NOTIFICATION_GUIDANCE =
   'You are automatically notified on completion or failure. Do not poll skill__author(operation:"status") to check progress. Use status for details after a notice or to diagnose a specific issue.';
 const UNTRIED_VALIDATED_TAIL_WINDOW_MS = 30 * 60_000;
@@ -609,7 +665,7 @@ function buildSystemPrompt(
     "If `derive` or `revise` fails with a JSON, syntax, schema, or limit error, fix the reported error and retry immediately while model and tool budget remains.",
     "5. When `derive` or `revise` returns a candidate `ref`, ALWAYS call `skill__manage({ op: 'validate', payload: { ref } })` with that exact ref before calling `author__finish`. If validation reports errors, use the diagnostics to revise and validate again within budget. Once validation passes, call `author__finish` immediately.",
     "6. Prefer <= 4 required top-level inputs and use literals for fixed tuning values. Preserve caller-relevant optional controls from target Base Skills (tool or item selectors, safety floors, mode flags) as concise Schema-1 fields listed in `optional`. Pass them through when supplied. Shorten descriptions to fit the argument budget.",
-    "7. skill__manage(derive/revise) rejects a skillId matching a `kind: \"base\"` Skill in its namespace. These Skills are adapter-backed and immutable. Use a distinct wrapper skillId. Either `revise` a matching open derived wrapper or `derive` a wrapper with a new `skillId`.",
+    "7. skill__manage(derive/revise) rejects a skillId matching a `kind: \"base\"` Skill in its namespace. Base Skills are adapter-backed and immutable. Do NOT author thin single-base-skill wrappers (such as `*_reliable`, `*_robust`, `*_verified`, or `*_safe` that merely add pre-flight checks or retries around a single base action). If the requested intent only patches or wraps one base Skill without composing multiple capabilities or a genuine multi-step procedure, finish immediately with `author__finish({ status: \"cannot_complete\", ... })` explaining that single-base reliability belongs in Agent experience/strategy or the Adapter. Otherwise, `revise` a matching open derived wrapper or `derive` a workflow composing multiple capabilities with a new `skillId`.",
     "Before calling `derive`, check any existing open derived candidates listed in the prompt: reuse, `revise`, or `merge` an existing candidate for the same task instead of inventing duplicate skillIds under a different category prefix (e.g. `category_b.<task>` when `category_a.<task>` already exists). Never create probe or temporary dummy skills (`*_probe*`, `*_tmp`).",
     "8. Never fabricate validation results or refs. When finished (or blocked), call `author__finish` once with a concise factual handoff.",
   ];
@@ -685,7 +741,318 @@ function extractManageFacts(
 }
 
 function isPassingValidationStatus(status: string | undefined): boolean {
-  return status === "passed" || status === "valid";
+  return (
+    status === "passed" || status === "valid" || status === "passed_with_warnings"
+  );
+}
+
+/* -------------------- Conversational authoring helpers -------------------- */
+
+function lineNumbered(text: string): string {
+  return text
+    .split("\n")
+    .map((line, index) => `${index + 1}: ${line}`)
+    .join("\n");
+}
+
+/** Strips a leading `${namespace}.` or `${namespace}/` prefix. */
+function stripSkillNamespacePrefix(value: string, namespace: string): string {
+  for (const separator of [".", "/"]) {
+    const prefix = `${namespace}${separator}`;
+    if (value.startsWith(prefix)) {
+      return value.slice(prefix.length);
+    }
+  }
+  return value;
+}
+
+/**
+ * Normalizes a dependency id to a bare Base Skill id. When the model included
+ * the namespace prefix, any trailing `@version#hash` suffix is removed too.
+ */
+function normalizeDependencyId(value: string, namespace: string): string {
+  for (const separator of [".", "/"]) {
+    const prefix = `${namespace}${separator}`;
+    if (value.startsWith(prefix)) {
+      return value.slice(prefix.length).replace(/@.*$/, "");
+    }
+  }
+  return value;
+}
+
+function bumpPatchVersion(version: string | undefined): string {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version ?? "");
+  if (match === null) {
+    return "1.0.1";
+  }
+  return `${match[1]}.${match[2]}.${Number(match[3]) + 1}`;
+}
+
+function stripTrailingJsonCommas(text: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let next = i + 1;
+      while (next < text.length && /\s/.test(text[next]!)) next += 1;
+      if (text[next] === "}" || text[next] === "]") {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Extracts exactly one flat JSON object from conversational model output.
+ * Markdown fences, trailing commas, and redundant trailing `}` characters are
+ * tolerated; concatenated objects and trailing non-brace prose are rejected.
+ */
+function extractConversationalJson(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error("model returned empty content");
+  }
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  const candidate = fenced !== null ? fenced[1]!.trim() : trimmed;
+  const firstBrace = candidate.indexOf("{");
+  if (firstBrace < 0) {
+    throw new Error("model output did not contain a JSON object");
+  }
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let end = -1;
+  for (let i = firstBrace; i < candidate.length; i += 1) {
+    const ch = candidate[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      depth += 1;
+      continue;
+    }
+    if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+  if (end < firstBrace) {
+    throw new Error("model output contained an incomplete JSON object");
+  }
+
+  const tail = candidate.slice(end + 1).trim();
+  if (tail.length > 0 && !/^[}\s]*$/.test(tail)) {
+    throw new Error("model output contained trailing text after the JSON object");
+  }
+
+  const slice = candidate.slice(firstBrace, end + 1);
+  try {
+    return JSON.parse(slice);
+  } catch (error) {
+    const cleaned = stripTrailingJsonCommas(slice);
+    if (cleaned === slice) {
+      throw error;
+    }
+    return JSON.parse(cleaned);
+  }
+}
+
+function buildConversationalSystemPrompt(
+  allowedNamespaces?: readonly string[],
+): string {
+  const parts = [
+    "You are an isolated asynchronous Skill Authoring Subagent. The parent Agent selects the goal and delegates this bounded authoring step; you produce exactly one derived Skill candidate.",
+    "Return ONLY one JSON object in the final response content. Do not emit prose before or after it and do not use markdown fences.",
+    "Allowed response shapes:",
+    '1. Derived skill draft: {"skillId":"<domain>.<snake_case_name>","description":"<=95 char first sentence","changeSummary":"...","inputSchema":{"type":"object","fields":{...},"optional":[...]},"outputSchema":{"type":"object","fields":{...},"optional":[...]},"dependencies":{"<alias>":"<bareBaseSkillId>"},"code":"...","verify":"...","limits":{"maxCalls":6,"maxDurationMs":180000,"maxSleepMsPerCall":5000,"maxTotalSleepMs":30000}}',
+    '2. Refusal when the request only wraps a single immutable base Skill or lacks required capabilities: {"status":"cannot_complete","summary":"...","limitations":"..."}',
+    "ludens.skill-js rules (strict):",
+    '1. SkillDataSchema syntax is { type: "object", fields: { ... }, optional?: ["fieldName"] }. NEVER use type "enum" (use { type: "string", enum: [...] }) and NEVER use per-field "required".',
+    "2. `dependencies` maps short aliases to bare Base Skill IDs WITHOUT a namespace prefix.",
+    "3. `code` and `verify` MUST be PLAIN JAVASCRIPT ONLY (no TypeScript syntax: no `: Type`, no `as Type`, no interface or type declarations; checked under strict checkJs).",
+    "4. `api.call` returns { ok: true, output, summary } or { ok: false, error?: string | { code, message }, summary }. ALWAYS check `if (res.ok === false)` (NOT `!res.ok`) before reading `res.error` or `res.output`. Extract error text with typeof res.error === 'string' ? res.error : (res.error?.message ?? res.summary ?? 'failed'). NEVER write `res.output ?? {}` or `res.output || {}` (that widens to `{}` and fails checkJs); read fields directly via `res.output?.field`.",
+    "5. Match every `api.call` input strictly to its authoritative inputContract (no extra undeclared fields). Use conditional spread `...(inputs.opt !== undefined ? { opt: inputs.opt } : {})` for optional passthrough. Every `return` must satisfy all non-optional outputSchema fields.",
+    "6. `verify` is optional and read-only: return { ok: boolean, reason?: string, evidence?: Record<string, unknown> }. Never rubber-stamp failure states as ok: true. `limits.maxCalls` covers ALL api.call calls across BOTH code and verify combined; verify sleeps at most 10000ms.",
+    "7. Single-base-skill wrapper ban: if the intent only wraps one base Skill without composing multiple capabilities or a genuine multi-step procedure, return the cannot_complete object instead of a wrapper.",
+    "Never fabricate refs or validation results; the runtime performs the actual derive/revise and validate operations.",
+  ];
+  const namespaces = (allowedNamespaces ?? []).filter(
+    (entry) => entry.trim().length > 0,
+  );
+  if (namespaces.length > 0) {
+    parts.push(
+      `Authorized Skill namespaces: ${namespaces.join(", ")}. Omit the namespace prefix from skillId; the runtime wraps the candidate under the first authorized namespace.`,
+    );
+  }
+  return parts.join("\n");
+}
+
+function renderContractDetail(detail: SkillAuthorContractDetail): string[] {
+  const lines = [
+    `- ${detail.ref.namespace}/${detail.ref.skillId}@${detail.ref.version} (readOnly: ${detail.readOnly})`,
+    `  description: ${detail.description}`,
+  ];
+  if (detail.inputContractRef !== undefined) {
+    lines.push(`  inputContractRef: ${detail.inputContractRef}`);
+  }
+  if (detail.outputContractRef !== undefined) {
+    lines.push(`  outputContractRef: ${detail.outputContractRef}`);
+  }
+  if (detail.inputSchema !== undefined) {
+    lines.push(`  inputSchema: ${JSON.stringify(detail.inputSchema)}`);
+  }
+  if (detail.outputSchema !== undefined) {
+    lines.push(`  outputSchema: ${JSON.stringify(detail.outputSchema)}`);
+  }
+  if (detail.existingCode !== undefined) {
+    lines.push(`  existingCode (line-numbered):\n${lineNumbered(detail.existingCode)}`);
+  }
+  if (detail.existingVerify !== undefined) {
+    lines.push(`  existingVerify (line-numbered):\n${lineNumbered(detail.existingVerify)}`);
+  }
+  return lines;
+}
+
+function formatDraftInputHint(
+  skillId: string,
+  inputSchema: Record<string, unknown>,
+): string | undefined {
+  const fields = inputSchema.fields;
+  if (!isPlainRecord(fields)) {
+    return undefined;
+  }
+  const optional = Array.isArray(inputSchema.optional)
+    ? inputSchema.optional.filter(
+        (entry): entry is string => typeof entry === "string",
+      )
+    : [];
+  const parts = Object.entries(fields).map(([name, schema]) => {
+    const type =
+      isPlainRecord(schema) && typeof schema.type === "string"
+        ? schema.type
+        : "unknown";
+    return `${name}${optional.includes(name) ? "?" : ""}: ${type}`;
+  });
+  return parts.length === 0 ? undefined : `${skillId}(${parts.join(", ")})`;
+}
+
+interface NormalizedConversationalDraft {
+  readonly skillId: string;
+  readonly description: string;
+  readonly changeSummary: string;
+  readonly inputSchema: Record<string, unknown>;
+  readonly outputSchema: Record<string, unknown>;
+  readonly dependencies: Record<string, string>;
+  readonly code: string;
+  readonly verify?: string;
+  readonly limits?: Record<string, unknown>;
+}
+
+function requireNonEmptyString(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+function requireJsonObject(value: unknown, label: string): Record<string, unknown> {
+  if (!isPlainRecord(value)) {
+    throw new Error(`${label} must be a JSON object`);
+  }
+  return value;
+}
+
+function normalizeConversationalDraft(
+  value: unknown,
+  namespace: string,
+): NormalizedConversationalDraft {
+  const draft = requireJsonObject(value, "skill draft");
+  const rawSkillId = requireNonEmptyString(draft.skillId, "skillId");
+  const skillId = stripSkillNamespacePrefix(rawSkillId, namespace);
+  const description = requireNonEmptyString(draft.description, "description");
+  const inputSchema = requireJsonObject(draft.inputSchema, "inputSchema");
+  const outputSchema = requireJsonObject(draft.outputSchema, "outputSchema");
+  const code = requireNonEmptyString(draft.code, "code");
+  const changeSummary =
+    typeof draft.changeSummary === "string" && draft.changeSummary.trim().length > 0
+      ? draft.changeSummary.trim()
+      : `Author ${skillId}`;
+
+  const rawDependencies =
+    draft.dependencies === undefined
+      ? {}
+      : requireJsonObject(draft.dependencies, "dependencies");
+  const dependencies: Record<string, string> = {};
+  for (const [alias, target] of Object.entries(rawDependencies)) {
+    if (typeof target !== "string" || target.trim().length === 0) {
+      throw new Error(`dependencies.${alias} must be a non-empty string`);
+    }
+    dependencies[alias] = normalizeDependencyId(target.trim(), namespace);
+  }
+
+  if (draft.verify !== undefined && typeof draft.verify !== "string") {
+    throw new Error("verify must be a string when present");
+  }
+  if (draft.limits !== undefined && !isPlainRecord(draft.limits)) {
+    throw new Error("limits must be a JSON object when present");
+  }
+
+  return {
+    skillId,
+    description,
+    changeSummary,
+    inputSchema,
+    outputSchema,
+    dependencies,
+    code,
+    ...(draft.verify === undefined ? {} : { verify: draft.verify }),
+    ...(draft.limits === undefined
+      ? {}
+      : { limits: draft.limits as Record<string, unknown> }),
+  };
+}
+
+function parseContentJson(content: string): unknown {
+  try {
+    return JSON.parse(content);
+  } catch {
+    return undefined;
+  }
 }
 
 export function createSkillAuthorSubagent(
@@ -720,6 +1087,13 @@ export function createSkillAuthorSubagent(
   const maxStoredJobs = Math.max(
     1,
     Math.floor(options.limits?.maxStoredJobs ?? DEFAULT_MAX_STORED_JOBS),
+  );
+  const authorThinkingGuidance = options.thinkingGuidance ?? DEFAULT_AUTHOR_THINKING_GUIDANCE;
+  const authorRepairThinkingGuidance =
+    options.repairThinkingGuidance ?? DEFAULT_AUTHOR_REPAIR_THINKING_GUIDANCE;
+  const maxConversationalAttempts = Math.min(
+    8,
+    Math.max(1, Math.floor(options.maxConversationalAttempts ?? MAX_CONVERSATIONAL_ATTEMPTS)),
   );
 
   const jobsByScope = new Map<string, SkillAuthorJobRecord[]>();
@@ -898,7 +1272,7 @@ export function createSkillAuthorSubagent(
         ? []
         : [`Desired skillId: ${desiredSkillId}`]),
       ...(baseCollision ? [
-        `Desired skillId "${desiredSkillId}" collides with an immutable base Skill. Use a distinct wrapper skillId.`,
+        `Desired skillId "${desiredSkillId}" collides with an immutable base Skill. Base Skills are adapter-backed and immutable; do NOT author a thin single-base-skill wrapper. If the intent only wraps one base Skill without composing multiple capabilities or a genuine multi-step procedure, call author__finish({ status: "cannot_complete", ... }) explaining that single-base reliability belongs in Agent experience/strategy or the Adapter. Otherwise compose multiple capabilities with a new skillId.`,
       ] : []),
       ...(job.targetSkills.length === 0
         ? []
@@ -907,7 +1281,14 @@ export function createSkillAuthorSubagent(
       ...contractLines,
       ...existingCandidateLines,
       "",
-      ...(options.reasoning?.enabled ? ["Keep reasoning focused on exact contract compliance and reported validation errors."] : []),
+      ...(options.reasoning?.enabled
+        ? [
+            options.thinkingGuidance !== undefined &&
+            options.thinkingGuidance.length > 0
+              ? options.thinkingGuidance
+              : "Keep reasoning focused on exact contract compliance and reported validation errors.",
+          ]
+        : []),
       "Use the supplied contracts and inspect additional contracts as needed. Finish with `author__finish`.",
     ];
 
@@ -1006,7 +1387,644 @@ export function createSkillAuthorSubagent(
       }
     };
 
+    const conversational =
+      job.mode !== "retire_review" && options.readSkillContracts !== undefined;
+
+    /**
+     * Blueprint-style conversational authoring: pre-fetch authoritative
+     * contracts, ask for one flat JSON object with no tools, then repair
+     * validation failures conversationally. Returns true when the job reached a
+     * terminal state; false asks the caller to fall back to the tool loop.
+     */
+    const runConversationalMode = async (): Promise<boolean> => {
+      const readContracts = options.readSkillContracts;
+      if (readContracts === undefined) {
+        return false;
+      }
+
+      const catalogSummary = await Promise.race<
+        readonly SkillAuthorCatalogSummaryEntry[]
+      >([
+        Promise.resolve()
+          .then(() => options.listCatalogSummary?.())
+          .then((rows) => [...(rows ?? [])])
+          .catch(() => []),
+        interrupted.then(() => []),
+      ]);
+
+      const candidateIds: string[] = [];
+      const pushCandidateId = (value: string): void => {
+        const trimmed = value.trim();
+        if (trimmed.length > 0 && !candidateIds.includes(trimmed)) {
+          candidateIds.push(trimmed);
+        }
+      };
+      for (const target of job.targetSkills) {
+        pushCandidateId(target);
+      }
+      if (desiredSkillId !== undefined) {
+        const matchesOpen =
+          bareDesiredSkillId !== undefined &&
+          existingCandidates.some(
+            (entry) =>
+              entry.ref.skillId === bareDesiredSkillId ||
+              `${entry.ref.namespace}/${entry.ref.skillId}` === desiredSkillId,
+          );
+        if (job.mode === "revise" || matchesOpen) {
+          pushCandidateId(desiredSkillId);
+        }
+      }
+      const catalogProse = `${job.intent}\n${constraints ?? ""}`;
+      for (const entry of catalogSummary) {
+        if (catalogProse.includes(entry.skillId)) {
+          pushCandidateId(entry.skillId);
+        }
+      }
+
+      const requestedIds = candidateIds.slice(0, MAX_CONVERSATIONAL_PREFETCH);
+      const fetchedDetails = await Promise.all(
+        requestedIds.map((id) =>
+          Promise.race<SkillAuthorContractDetail | undefined>([
+            Promise.resolve()
+              .then(() => readContracts(id))
+              .catch(() => undefined),
+            interrupted.then(() => undefined),
+          ]),
+        ),
+      );
+      const prefetchedDetails = fetchedDetails.filter(
+        (detail): detail is SkillAuthorContractDetail => detail !== undefined,
+      );
+
+      if (controller.signal.aborted) {
+        await finishJob({
+          status: timedOut ? "failed" : "cancelled",
+          stage: job.stage,
+          errorCode: timedOut ? "timeout" : "cancelled",
+          errorMessage: timedOut
+            ? `skill authoring exceeded ${maxDurationMs}ms`
+            : "skill authoring job was cancelled",
+        });
+        return true;
+      }
+
+      if (prefetchedDetails.length === 0 && catalogSummary.length === 0) {
+        return false;
+      }
+
+      const namespace =
+        options.allowedNamespaces?.find((entry) => entry.trim().length > 0)?.trim() ??
+        prefetchedDetails[0]?.ref.namespace ??
+        existingCandidates[0]?.ref.namespace;
+      if (namespace === undefined) {
+        await finishJob({
+          status: "failed",
+          stage: "failed",
+          errorCode: "namespace_unresolved",
+          summary:
+            "Conversational authoring could not resolve an authorized namespace.",
+          errorMessage:
+            "Provide allowedNamespaces or a pre-fetched Skill contract with a namespace.",
+        });
+        return true;
+      }
+
+      const namespaces = (options.allowedNamespaces ?? []).filter(
+        (entry) => entry.trim().length > 0,
+      );
+      const prefetchedSkillIds = new Set(
+        prefetchedDetails.map((detail) => detail.ref.skillId),
+      );
+      const requestedIdSet = new Set(requestedIds);
+      const remainingCatalogLines = catalogSummary
+        .filter(
+          (entry) =>
+            !prefetchedSkillIds.has(entry.skillId) &&
+            !requestedIdSet.has(entry.skillId),
+        )
+        .slice(0, MAX_CATALOG_SUMMARY_LINES)
+        .map(
+          (entry) =>
+            `- ${entry.skillId}${entry.readOnly ? " (read-only)" : ""}: ${boundedText(entry.description, 100)}`,
+        );
+
+      const briefLines = [
+        `Mode: ${job.mode}`,
+        `Intent: ${job.intent}`,
+        ...(desiredSkillId === undefined
+          ? []
+          : [`Desired skillId: ${desiredSkillId}`]),
+        ...(baseCollision
+          ? [
+              `Desired skillId "${desiredSkillId}" collides with an immutable base Skill. Base Skills are adapter-backed and immutable; do NOT author a thin single-base-skill wrapper. If the intent only wraps one base Skill without composing multiple capabilities or a genuine multi-step procedure, return the cannot_complete object. Otherwise compose multiple capabilities with a new skillId.`,
+            ]
+          : []),
+        ...(namespaces.length === 0
+          ? []
+          : [`Authorized namespaces: ${namespaces.join(", ")}`]),
+        ...(job.targetSkills.length === 0
+          ? []
+          : [`Target Skills: ${job.targetSkills.join(", ")}`]),
+        ...(constraints === undefined ? [] : [`Constraints: ${constraints}`]),
+        "",
+        "Authoritative Skill contracts:",
+        ...(prefetchedDetails.length === 0
+          ? ["(none pre-fetched)"]
+          : prefetchedDetails.flatMap(renderContractDetail)),
+        ...(remainingCatalogLines.length === 0
+          ? []
+          : [
+              "",
+              "Other authorized Skills (catalog summary):",
+              ...remainingCatalogLines,
+            ]),
+        ...existingCandidateLines,
+        ...(authorThinkingGuidance.length === 0
+          ? []
+          : ["", authorThinkingGuidance]),
+        "Return ONLY the single JSON object now.",
+      ];
+
+      const conversationalSystemMessage: MindMessage = {
+        id: `msg_sys_${job.jobId}`,
+        role: "system",
+        content: buildConversationalSystemPrompt(options.allowedNamespaces),
+        createdAt: clock(),
+      };
+      const initialBriefUserMessage: MindMessage = {
+        id: `msg_usr_${job.jobId}`,
+        role: "user",
+        content: briefLines.join("\n"),
+        createdAt: clock(),
+      };
+
+      const mergeLineage =
+        job.mode === "merge"
+          ? (() => {
+              const sources = prefetchedDetails
+                .filter((detail) =>
+                  job.targetSkills.some(
+                    (target) =>
+                      target === detail.ref.skillId ||
+                      target === `${detail.ref.namespace}/${detail.ref.skillId}`,
+                  ),
+                )
+                .map((detail) => detail.ref);
+              return sources.length === 0
+                ? undefined
+                : { relation: "combined-from", sources };
+            })()
+          : undefined;
+
+      const findExistingVersion = (skillId: string): string | undefined =>
+        existingCandidates.find(
+          (entry) =>
+            entry.ref.skillId === skillId ||
+            `${entry.ref.namespace}/${entry.ref.skillId}` === skillId,
+        )?.ref.version ??
+        prefetchedDetails.find(
+          (detail) =>
+            detail.ref.skillId === skillId ||
+            `${detail.ref.namespace}/${detail.ref.skillId}` === skillId,
+        )?.ref.version;
+
+      let previousDraftExcerpt: string | undefined;
+      let repairInstruction: string | undefined;
+      let lastDiagnostics: string[] = [];
+      let lastErrorSummary = "Skill authoring validation did not pass.";
+      let lastCode: string | undefined;
+      let lastVerify: string | undefined;
+      let truncationRecoveries = 0;
+      let maxAttempts = maxConversationalAttempts;
+      let createdCandidate = false;
+
+      const buildRepairContent = (): string => {
+        const parts: string[] = [];
+        if (repairInstruction !== undefined) {
+          parts.push(repairInstruction);
+        }
+        if (lastDiagnostics.length > 0) {
+          parts.push(
+            "Validation diagnostics:",
+            ...lastDiagnostics.map((line) => `- ${line}`),
+          );
+        }
+        if (lastCode !== undefined) {
+          parts.push("Current code (line-numbered):", lineNumbered(lastCode));
+        }
+        if (lastVerify !== undefined) {
+          parts.push(
+            "Current verify (line-numbered):",
+            lineNumbered(lastVerify),
+          );
+        }
+        if (authorRepairThinkingGuidance.length > 0) {
+          parts.push(authorRepairThinkingGuidance);
+        }
+        parts.push("Return ONLY the complete corrected JSON object.");
+        return parts.join("\n");
+      };
+
+      const requestRepair = (
+        instruction: string,
+        excerpt: string | undefined,
+        code: string | undefined,
+        verify: string | undefined,
+        diagnostics: string[],
+      ): void => {
+        repairInstruction = instruction;
+        previousDraftExcerpt =
+          excerpt === undefined || excerpt.length === 0
+            ? "[empty assistant response]"
+            : excerpt.slice(0, MAX_CONVERSATIONAL_DRAFT_CHARS);
+        lastCode = code;
+        lastVerify = verify;
+        lastDiagnostics = diagnostics;
+      };
+
+      let attempt = 0;
+      while (attempt < maxAttempts) {
+        attempt += 1;
+        if (controller.signal.aborted) {
+          await finishJob({
+            status: timedOut ? "failed" : "cancelled",
+            stage: job.stage,
+            errorCode: timedOut ? "timeout" : "cancelled",
+            errorMessage: timedOut
+              ? `skill authoring exceeded ${maxDurationMs}ms`
+              : "skill authoring job was cancelled",
+          });
+          return true;
+        }
+        if (modelCalls >= maxModelCalls) {
+          await finishJob({
+            status: "failed",
+            stage: "failed",
+            errorCode: "budget_exceeded",
+            errorMessage: `skill authoring reached maxModelCalls (${maxModelCalls})`,
+            summary: lastErrorSummary,
+          });
+          return true;
+        }
+        modelCalls += 1;
+
+        const requestMessages: MindMessage[] =
+          repairInstruction === undefined
+            ? [conversationalSystemMessage, initialBriefUserMessage]
+            : [
+                conversationalSystemMessage,
+                initialBriefUserMessage,
+                {
+                  id: `msg_conv_asst_${job.jobId}_${attempt}`,
+                  role: "assistant",
+                  content: previousDraftExcerpt ?? "[empty assistant response]",
+                  createdAt: clock(),
+                },
+                {
+                  id: `msg_conv_fix_${job.jobId}_${attempt}`,
+                  role: "user",
+                  content: buildRepairContent(),
+                  createdAt: clock(),
+                },
+              ];
+
+        const response = await options.model.generate(
+          {
+            requestId: `mcall_skauth_${job.jobId}_${modelCalls}` as ModelCallId,
+            model: options.modelName,
+            messages: requestMessages,
+            tools: [],
+            maxOutputTokens,
+            ...(options.reasoning === undefined
+              ? {}
+              : { reasoning: options.reasoning }),
+            metadata: {
+              subagent: "skill_author",
+              jobId: job.jobId,
+              mode: job.mode,
+              sessionId: job.sessionId,
+            },
+          },
+          controller.signal,
+        );
+
+        const rawContent = response.content?.trim() ?? "";
+        if (response.finishReason === "length") {
+          if (truncationRecoveries < MAX_TRUNCATION_RECOVERY_ATTEMPTS) {
+            truncationRecoveries += 1;
+            maxAttempts += 1;
+          }
+          lastErrorSummary =
+            "output_truncated: the model hit maxOutputTokens before completing the JSON object.";
+          requestRepair(
+            "Your previous response was truncated mid-JSON. Emit the complete JSON object immediately with compact code.",
+            rawContent.slice(0, 2_000),
+            undefined,
+            undefined,
+            [],
+          );
+          continue;
+        }
+
+        let draftValue: unknown;
+        try {
+          draftValue = extractConversationalJson(rawContent);
+        } catch (parseError) {
+          const message = errorMessage(parseError);
+          lastErrorSummary = `invalid_output: ${message}`;
+          requestRepair(
+            `Your previous response could not be parsed: ${message}. Return ONLY a single valid flat JSON object.`,
+            rawContent.slice(0, 2_000),
+            undefined,
+            undefined,
+            [],
+          );
+          continue;
+        }
+        if (!isPlainRecord(draftValue)) {
+          lastErrorSummary = "invalid_output: expected a JSON object";
+          requestRepair(
+            "Your previous response was not a JSON object. Return ONLY a single flat JSON object.",
+            rawContent.slice(0, 2_000),
+            undefined,
+            undefined,
+            [],
+          );
+          continue;
+        }
+
+        if (draftValue.status === "cannot_complete") {
+          const summary =
+            typeof draftValue.summary === "string" &&
+            draftValue.summary.trim().length > 0
+              ? boundedText(draftValue.summary.trim(), MAX_SUMMARY_CHARS)
+              : "Skill authoring cannot complete this request.";
+          const limitations =
+            typeof draftValue.limitations === "string" &&
+            draftValue.limitations.trim().length > 0
+              ? boundedText(draftValue.limitations.trim(), MAX_LIMITATIONS_CHARS)
+              : undefined;
+          await finishJob({
+            status: "failed",
+            stage: "finished",
+            errorCode: "cannot_complete",
+            summary,
+            errorMessage: limitations ?? summary,
+          });
+          return true;
+        }
+
+        let draft: NormalizedConversationalDraft;
+        try {
+          draft = normalizeConversationalDraft(draftValue, namespace);
+        } catch (normalizeError) {
+          const message = errorMessage(normalizeError);
+          lastErrorSummary = `schema_error: ${message}`;
+          requestRepair(
+            `Your previous JSON object failed schema checks: ${message}. Fix it and return ONLY the complete corrected JSON object.`,
+            JSON.stringify(draftValue).slice(0, MAX_CONVERSATIONAL_DRAFT_CHARS),
+            typeof draftValue.code === "string" ? draftValue.code : undefined,
+            typeof draftValue.verify === "string" ? draftValue.verify : undefined,
+            [],
+          );
+          continue;
+        }
+
+        const existingVersion = findExistingVersion(draft.skillId);
+        const useRevise =
+          createdCandidate || job.mode === "revise" || existingVersion !== undefined;
+        const op: "derive" | "revise" = useRevise ? "revise" : "derive";
+        const version =
+          createdCandidate && candidateRef !== undefined
+            ? bumpPatchVersion(candidateRef.version)
+            : useRevise
+              ? bumpPatchVersion(existingVersion)
+              : "1.0.0";
+
+        const payload = {
+          changeSummary: draft.changeSummary,
+          definition: {
+            kind: "derived" as const,
+            namespace,
+            skillId: draft.skillId,
+            version,
+            description: draft.description,
+            execution: {
+              type: "derived" as const,
+              artifact: {
+                id: draft.skillId,
+                version,
+                content: {
+                  format: "ludens.skill-js" as const,
+                  schemaVersion: 1,
+                  inputSchema: draft.inputSchema,
+                  outputSchema: draft.outputSchema,
+                  dependencies: draft.dependencies,
+                  code: draft.code,
+                  ...(draft.verify === undefined ? {} : { verify: draft.verify }),
+                  ...(draft.limits === undefined
+                    ? {}
+                    : { limits: draft.limits }),
+                },
+              },
+            },
+            ...(mergeLineage === undefined ? {} : { lineage: mergeLineage }),
+          },
+        };
+
+        lastCode = draft.code;
+        lastVerify = draft.verify;
+        if (toolCalls >= maxToolCalls) {
+          await finishJob({
+            status: "failed",
+            stage: "failed",
+            errorCode: "budget_exceeded",
+            errorMessage: `skill authoring reached maxToolCalls (${maxToolCalls})`,
+            summary: lastErrorSummary,
+          });
+          return true;
+        }
+        toolCalls += 1;
+        let manageResult: ToolHandlerResult;
+        try {
+          manageResult = await options.managementTool.handler(
+            { op, payload },
+            {
+              ...parentContext,
+              toolCallId: `skauth_conv_${job.jobId}_${toolCalls}`,
+              signal: controller.signal,
+            },
+          );
+        } catch (toolError) {
+          if (controller.signal.aborted) {
+            throw toolError;
+          }
+          const message = errorMessage(toolError);
+          lastErrorSummary = `tool_error: ${message}`;
+          requestRepair(
+            `The ${op} operation failed: ${message}. Fix the draft and return the complete JSON object.`,
+            JSON.stringify(draftValue).slice(0, MAX_CONVERSATIONAL_DRAFT_CHARS),
+            draft.code,
+            draft.verify,
+            [],
+          );
+          continue;
+        }
+        if (manageResult.status !== "completed") {
+          const message = boundedText(manageResult.content, 1_200);
+          lastErrorSummary = `management_${op}_failed: ${message}`;
+          requestRepair(
+            `The ${op} operation rejected this draft: ${message}. Fix the reported problem and return the complete JSON object.`,
+            JSON.stringify(draftValue).slice(0, MAX_CONVERSATIONAL_DRAFT_CHARS),
+            draft.code,
+            draft.verify,
+            [],
+          );
+          continue;
+        }
+
+        const facts = extractManageFacts(op, manageResult);
+        const refinedRef = facts.candidateRef;
+        if (refinedRef === undefined) {
+          lastErrorSummary = `management_${op}_missing_ref: the operation did not return a candidate ref.`;
+          requestRepair(
+            `The ${op} operation succeeded but did not return a candidate ref. Return the complete corrected JSON object.`,
+            JSON.stringify(draftValue).slice(0, MAX_CONVERSATIONAL_DRAFT_CHARS),
+            draft.code,
+            draft.verify,
+            [],
+          );
+          continue;
+        }
+        candidateRef = refinedRef;
+        createdCandidate = true;
+        validationStatus = undefined;
+        artifacts.set(refinedRef.contentHash, facts);
+
+        if (toolCalls >= maxToolCalls) {
+          await finishJob({
+            status: "failed",
+            stage: "failed",
+            errorCode: "budget_exceeded",
+            errorMessage: `skill authoring reached maxToolCalls (${maxToolCalls})`,
+            summary: lastErrorSummary,
+          });
+          return true;
+        }
+        toolCalls += 1;
+        let validationResult: ToolHandlerResult;
+        try {
+          validationResult = await options.managementTool.handler(
+            { op: "validate", payload: { ref: refinedRef } },
+            {
+              ...parentContext,
+              toolCallId: `skauth_conv_${job.jobId}_${toolCalls}`,
+              signal: controller.signal,
+            },
+          );
+        } catch (toolError) {
+          if (controller.signal.aborted) {
+            throw toolError;
+          }
+          const message = errorMessage(toolError);
+          lastErrorSummary = `validation_tool_error: ${message}`;
+          requestRepair(
+            `Validation could not run: ${message}. Fix the draft and return the complete JSON object.`,
+            JSON.stringify(draftValue).slice(0, MAX_CONVERSATIONAL_DRAFT_CHARS),
+            draft.code,
+            draft.verify,
+            [],
+          );
+          continue;
+        }
+
+        const validationParsed = parseContentJson(validationResult.content);
+        const validationRecord =
+          isPlainRecord(validationParsed) &&
+          isPlainRecord(validationParsed.validation)
+            ? validationParsed.validation
+            : undefined;
+        const parsedRecord =
+          isPlainRecord(validationParsed) && isPlainRecord(validationParsed.record)
+            ? validationParsed.record
+            : undefined;
+        const status = !isPlainRecord(validationParsed)
+          ? undefined
+          : typeof validationRecord?.status === "string"
+            ? validationRecord.status
+            : typeof parsedRecord?.status === "string"
+              ? parsedRecord.status
+              : typeof validationParsed.validationStatus === "string"
+                ? validationParsed.validationStatus
+                : typeof validationParsed.status === "string"
+                  ? validationParsed.status
+                  : undefined;
+
+        if (
+          validationResult.status === "completed" &&
+          isPassingValidationStatus(status)
+        ) {
+          validationStatus = status;
+          const inputHint = formatDraftInputHint(
+            draft.skillId,
+            draft.inputSchema,
+          );
+          await finishJob({
+            status: "completed",
+            stage: "completed",
+            summary: draft.changeSummary,
+            ...(inputHint === undefined ? {} : { inputHint }),
+          });
+          return true;
+        }
+
+        if (validationResult.status === "completed" && status !== undefined) {
+          validationStatus = status;
+        }
+        lastErrorSummary =
+          validationResult.status !== "completed"
+            ? `validation_tool_${validationResult.status}: ${boundedText(validationResult.content, 1_200)}`
+            : `validation_failed: ${status ?? "unknown"}`;
+        const rawDiagnostics = !isPlainRecord(validationParsed)
+          ? []
+          : (validationRecord?.diagnostics ??
+            parsedRecord?.diagnostics ??
+            validationParsed.diagnostics ??
+            []);
+        const diagnostics = Array.isArray(rawDiagnostics)
+          ? rawDiagnostics.map((entry) =>
+              typeof entry === "string"
+                ? boundedText(entry, 500)
+                : boundedText(JSON.stringify(entry) ?? String(entry), 500),
+            )
+          : [];
+        const failureDiagnostics =
+          validationResult.status === "completed"
+            ? diagnostics
+            : [boundedText(validationResult.content, 1_200)];
+        requestRepair(
+          "Validation failed for the previous candidate. Fix ONLY the reported problems without redesigning the rest of the skill.",
+          JSON.stringify(draftValue).slice(0, MAX_CONVERSATIONAL_DRAFT_CHARS),
+          draft.code,
+          draft.verify,
+          failureDiagnostics,
+        );
+      }
+
+      await finishJob({
+        status: "failed",
+        stage: "failed",
+        errorCode: "validation_failed",
+        summary: lastErrorSummary,
+        errorMessage: lastErrorSummary,
+      });
+      return true;
+    };
+
     try {
+      if (conversational && (await runConversationalMode())) {
+        return;
+      }
       while (modelCalls < maxModelCalls) {
         if (controller.signal.aborted) {
           await finishJob({

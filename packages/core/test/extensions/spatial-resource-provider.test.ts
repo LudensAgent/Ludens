@@ -717,3 +717,46 @@ test("spatial anchor summaries rank multi-unit approximate patches, retain neare
     assert.ok(!entries.slice(0, 12).some(line => line.includes("(20,0,0)")), label);
   }
 });
+
+test("unmatched query fallback prioritizes semantic places and containers ahead of raw resource patches", async () => {
+  const providerId = "spatial:fallback-priority";
+  const frameRef = resourceRef(providerId, "spatial-frame", "frame-1", "f1");
+  const voxel = createFakeVoxelProvider({ providerId, frameRef });
+  const scope = makeScope({ providerId, spaceId: voxel.spaceId, representation: "voxel-3d", frameRef });
+  const anchors: SpatialAnchorFact[] = [
+    ...Array.from({ length: 12 }, (_, index) => ({
+      id: `res-${index}`, category: "resource" as const, label: `timber_patch_${index}`,
+      coordinates: [10 + index * 5, 0, 0], observedAt: 1, approximateRadius: 8, observedCount: 10,
+      note: "Verbose timber patch note that should not crowd out landmarks.",
+    })),
+    { id: "place-1", category: "place", label: "base_camp", coordinates: [40, 0, 0], observedAt: 2 },
+    { id: "container-1", category: "container", label: "supply_chest", coordinates: [42, 0, 0], observedAt: 2 },
+    { id: "self-1", category: "place", label: "mine_shaft", origin: "self_placed", coordinates: [50, 0, 0], observedAt: 2 },
+  ];
+  const facts = createSpatialFactsBridge({
+    binding: makeBinding({ providerId }),
+    port: {
+      ...voxel,
+      async searchAnchors({ query, limit }) {
+        const filtered = query ? anchors.filter(a => a.label.includes(query)) : anchors;
+        return { anchors: filtered.slice(0, limit), totalMatched: filtered.length, truncated: false, diagnostics: emptyDiagnostics() };
+      },
+    },
+  });
+  const spatial = createSpatialResourceProvider({
+    provider: createSpatialCognitionProvider({ facts }),
+    facts, scope, resourceScope: { type: "world", worldId: scope.worldId },
+    target: { kind: "metric-window", bounds: { kind: "bounds-3d", frameRef, min: [0, 0, 0], max: [0, 0, 0] } },
+    limits: SPATIAL_DEFAULT_LIMITS,
+    maxContentChars: 1_200,
+  });
+  const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([spatial]) });
+  const res = await spatial.query({ query: "village" }, service.createCallContext());
+  const content = res.entries[0]?.content ?? "";
+  assert.match(content, /no anchors matched "village"/);
+  assert.match(content, /mine_shaft/);
+  assert.match(content, /base_camp/);
+  assert.match(content, /supply_chest/);
+  assert.ok(content.indexOf("mine_shaft") < content.indexOf("base_camp"));
+  assert.ok(content.indexOf("base_camp") < content.indexOf("timber_patch_0"));
+});

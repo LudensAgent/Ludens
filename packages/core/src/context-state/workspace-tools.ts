@@ -37,8 +37,35 @@ export interface WorkspaceToolsOptions {
   readonly currentFacts?: (context: ToolCallContext) => WorkspaceRuntimeFacts | undefined;
 }
 
-function invalid(message: string): WorkingContextError {
-  return new WorkingContextError("invalid_request", message);
+function invalid(
+  message: string,
+  details?: Record<string, unknown>
+): WorkingContextError {
+  return new WorkingContextError(
+    "invalid_request",
+    message,
+    details === undefined ? undefined : { details }
+  );
+}
+
+async function requireExpectedRevision(
+  store: WorkingContextStore,
+  sessionId: string,
+  workspaceId: string,
+  args: Record<string, unknown>
+): Promise<number> {
+  const expectedRevision = optionalPositiveInteger(args, "expectedRevision");
+  if (expectedRevision !== undefined) {
+    return expectedRevision;
+  }
+  const existing = await store.get(sessionId, workspaceId);
+  if (existing !== null) {
+    throw invalid(
+      `expectedRevision is required (current revision for ${workspaceId} is ${existing.revision})`,
+      { workspaceId, currentRevision: existing.revision }
+    );
+  }
+  throw invalid("expectedRevision is required");
 }
 
 function requiredString(
@@ -989,13 +1016,12 @@ export function createWorkspaceTools(
             }
             case "update": {
               const workspaceId = requiredString(args, "workspaceId");
-              const expectedRevision = optionalPositiveInteger(
-                args,
-                "expectedRevision"
+              const expectedRevision = await requireExpectedRevision(
+                store,
+                context.sessionId,
+                workspaceId,
+                args
               );
-              if (expectedRevision === undefined) {
-                throw invalid("expectedRevision is required");
-              }
               const summary = optionalString(args, "summary");
               const parentWorkspaceId =
                 args.parentWorkspaceId === undefined
@@ -1171,13 +1197,12 @@ export function createWorkspaceTools(
             case "suspend":
             case "close": {
               const workspaceId = requiredString(args, "workspaceId");
-              const expectedRevision = optionalPositiveInteger(
-                args,
-                "expectedRevision"
+              const expectedRevision = await requireExpectedRevision(
+                store,
+                context.sessionId,
+                workspaceId,
+                args
               );
-              if (expectedRevision === undefined) {
-                throw invalid("expectedRevision is required");
-              }
               const switchKind = optionalSwitchKind(args, "switchKind");
               const switchReason = optionalString(args, "switchReason");
               const revisionReason = optionalString(args, "revisionReason");
@@ -1254,7 +1279,7 @@ export function createContextManagementPackage({ workspace = true, agenda = fals
         ...(agenda ? ["context__agenda records future stage goals, ideas, and open questions."] : []),
         ...(workspace ? [
           "context__workspace projects active project/stage goals, milestones, checklist, detour, anchors, needs, and findings into runtime context.",
-          "Horizons: horizon:'project' (select:false if background) holds milestones; horizon:'stage' (parentWorkspaceId, null to unlink) scopes one current-stage objective or project slice to 3-6 steps — close the workspace when that stage finishes and advance the milestone.",
+          "Horizons: horizon:'project' (select:false if background) holds milestones; horizon:'stage' (parentWorkspaceId, null to unlink) scopes a current-stage objective or project slice (3-6 steps, or multi-leg exploration via anchors) — close the workspace when that stage finishes.",
           "update requires workspaceId + expectedRevision; use milestoneOps/checklistOps (revisionReason required to change goal or drop open items).",
           "Side work: use anchors + setDetour/clearDetour for brief detours; for multi-step prerequisites, create a horizon:'stage' workspace with switchKind, switchReason, and exitCriterion (suspends up to 3 stages; close when done and select prior workspace with reopen:true).",
           "Leaving an unfinished stage via create/select/suspend requires switchKind + switchReason; suspend/close never complete a goal.",

@@ -1418,7 +1418,7 @@ test("assembly validates overlay pins at the request boundary", () => {
   const valid = { splitHistoryAt: 2, content: "pin" };
   const cases = [
     ["plain object", {}],
-    ["too many pins", [2, 2, 2, 2, 2].map(() => valid)],
+    ["too many pins", Array.from({ length: 17 }, () => valid)],
     ["non-record pin", [null]],
     ["negative split", [{ ...valid, splitHistoryAt: -1 }]],
     ["empty content", [{ ...valid, content: "" }]],
@@ -1462,12 +1462,11 @@ test("persistent delta pricing counts identical renderings up to eight calls or 
     runAnchor: { ...anchor, maxDeltaRatio: 0.65, previousDeltaRenderedById: evidence },
   });
   assert.equal(churn.layout.runAnchor, 3, "a persistent tombstone does not extend pricing for a changing reading");
-  const fullOverlayPins = [
-    { splitHistoryAt: 2, content: "pin 1" },
-    { splitHistoryAt: 3, content: "pin 2" },
-    { splitHistoryAt: 4, content: "pin 3" },
-    { splitHistoryAt: 5, content: "pin 4" },
-  ];
+  const fullOverlayPins = Array.from({ length: 16 }, (_, index) => ({
+    splitHistoryAt: index + 2,
+    content: `pin ${index + 1}`,
+  }));
+  const breakEvenAtSaturated = 20 * deltaTokens - newAnchorTokens;
   for (const [label, calls, historyTokens, maxDeltaRatio, pinned, exhaustedPins = false] of [
     ["no runway", 0, 1, 0.65, true],
     ["one call never triggers under-ratio rotation", 1, 1, 0.65, true],
@@ -1479,6 +1478,8 @@ test("persistent delta pricing counts identical renderings up to eight calls or 
     ["eight calls prefer overlay pin over rotation when slot available", 8, breakEvenAtCap - 1, 0.65, true],
     ["eight calls exceed cost by one when overlay pins exhausted", 8, breakEvenAtCap - 1, 0.65, false, true],
     ["eight-call cap", 30, breakEvenAtCap, 0.65, true],
+    ["saturated pins extend amortization to twenty calls and rotate when bleeding exceeds history", 20, breakEvenAtSaturated - 1, 0.65, false, true],
+    ["saturated pins retain anchor when twenty-call break-even is met", 20, breakEvenAtSaturated, 0.65, true, true],
     ["over-ratio persistent cost breaks even", 30, breakEvenAtCap, 0.01, true],
     ["over-ratio persistent cost prefers overlay pin when slot available", 30, breakEvenAtCap - 1, 0.01, true],
     ["over-ratio persistent cost exceeds by one when overlay pins exhausted", 30, breakEvenAtCap - 1, 0.01, false, true],
@@ -1487,11 +1488,10 @@ test("persistent delta pricing counts identical renderings up to eight calls or 
     const history = exhaustedPins
       ? [
           user(),
-          assistant("p1", "1"),
-          user("p2", "1"),
-          assistant("p3", "1"),
-          user("p4", "1"),
-          assistant("after", "3".repeat(Math.max(1, historyTokens - 4))),
+          ...Array.from({ length: 16 }, (_, index) =>
+            index % 2 === 0 ? assistant(`p${index + 1}`, "1") : user(`p${index + 1}`, "1")
+          ),
+          assistant("after", "3".repeat(Math.max(1, historyTokens - 16))),
         ]
       : [user(), assistant("after", "3".repeat(historyTokens))];
     const result = assembleContext({
@@ -1513,7 +1513,7 @@ test("persistent delta pricing counts identical renderings up to eight calls or 
     // With the split layout active, three or more remaining calls let the
     // repeated delta become an append-only overlay pin instead of a per-call
     // tail. A plain same-Run anchor without split layout keeps the delta.
-    if (calls >= 3 && maxDeltaRatio !== undefined) {
+    if (calls >= 3 && maxDeltaRatio !== undefined && !exhaustedPins) {
       const pin = result.appendedOverlayPin;
       assert.ok(pin !== undefined, label);
       assert.equal(result.reusedAnchorDeltaById?.size, 0, label);
@@ -1660,28 +1660,50 @@ test("an overlay pin records cleared tombstones and respects the per-Epoch cap",
   assert.match(pin.content, /\[signal:retired\] \(cleared/);
   assert.match(pin.content, /v2 /);
 
-  // Four pins already exist: no fifth pin may accumulate, so the delta stays
-  // in the volatile tail.
+  // Eight existing pins still leave room up to the sixteen-pin Epoch cap, while
+  // sixteen existing pins prevent a seventeenth pin so the delta stays in the tail.
   const fullHistory = [
-    user("u0"), assistant("a1", "3".repeat(2_000)), user("u2"), assistant("a3"),
-    user("u4"), assistant("a5"),
+    user("u0"),
+    assistant("a1", "3".repeat(2_000)),
+    ...Array.from({ length: 16 }, (_, index) =>
+      index % 2 === 0 ? user(`u${index + 2}`) : assistant(`a${index + 2}`)
+    ),
   ];
-  const capped = assembleContext({
+  const ninthAllowed = assembleContext({
     ...input,
+    profile: { ...profile(), maxHistoryMessages: 60 },
     history: fullHistory,
     runAnchor: {
       ...opening,
       splitHistoryAt: 1,
       previousDeltaRenderedById: previousDelta,
-      overlayPins: [2, 3, 4, 5].map((splitHistoryAt) => ({
-        splitHistoryAt, content: `pin ${splitHistoryAt}`,
+      overlayPins: Array.from({ length: 8 }, (_, index) => ({
+        splitHistoryAt: index + 2,
+        content: `pin ${index + 2}`,
+      })),
+    },
+  });
+  assert.ok(ninthAllowed.appendedOverlayPin, "ninth pin fits under the sixteen-pin cap");
+
+  const capped = assembleContext({
+    ...input,
+    // Keep runway short enough that retaining the 16-pin Epoch beats rotating.
+    profile: { ...profile(), maxHistoryMessages: fullHistory.length + 6 },
+    history: fullHistory,
+    runAnchor: {
+      ...opening,
+      splitHistoryAt: 1,
+      previousDeltaRenderedById: previousDelta,
+      overlayPins: Array.from({ length: 16 }, (_, index) => ({
+        splitHistoryAt: index + 2,
+        content: `pin ${index + 2}`,
       })),
     },
   });
   assert.equal(capped.appendedOverlayPin, undefined);
   assert.equal(
     capped.request.messages.filter((message) => message.content?.startsWith("pin ")).length,
-    4
+    16
   );
   assert.ok(capped.reusedAnchorDeltaById?.has(handlesOld.id));
   assert.match(capped.request.messages.at(-1)!.content!, /v2 /);

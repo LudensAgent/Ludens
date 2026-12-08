@@ -1993,10 +1993,245 @@ describe("learning detectors", () => {
         label: "fractional runStepCount",
         payload: { runId: null, steps: [], broken: false, window: [], runStepCount: 1.5 },
       },
+      {
+        label: "invalid lastRunSkillKey",
+        payload: { runId: null, steps: [], broken: false, window: [], lastRunSkillKey: "" },
+      },
     ];
     for (const bad of badSnapshots) {
       const target = createRepeatedSuccessSequenceDetector();
       assert.throws(() => target.restore!(bad.payload), Error, bad.label);
+    }
+  });
+
+  it("detects a 4-step multi-skill workflow across interstitial failures and read-only steps", () => {
+    const detector = createRepeatedSuccessSequenceDetector();
+    const refC: SkillRef = { ...REF_A, skillId: "c", contentHash: "hc" };
+    const refD: SkillRef = { ...REF_A, skillId: "d", contentHash: "hd" };
+    const refOther: SkillRef = { ...REF_A, skillId: "e", contentHash: "he" };
+    const refRead: SkillRef = { ...REF_A, skillId: "inspect", contentHash: "hread" };
+    const exec = (
+      id: string,
+      runId: string,
+      skillRef: SkillRef,
+      at: number,
+      opts: { status?: ExecutionStatus; worldChanged?: boolean } = {}
+    ): LearningSignal[] => [
+      ...detector.onFact(
+        executionFact(at, {
+          executionId: id,
+          runId,
+          skillRef,
+          inputSignature: id,
+          status: opts.status ?? "completed",
+          worldChanged: opts.worldChanged ?? true,
+        }),
+        context(at)
+      ),
+    ];
+    const collected: LearningSignal[] = [
+      ...exec("w1", "v1", REF_A, 1_000),
+      ...exec("w2", "v2", REF_B, 2_000),
+      ...exec("w3", "v3", refC, 3_000),
+      ...exec("w4", "v4", refD, 4_000),
+      // Transient failure between workflow repetitions.
+      ...exec("w5", "v5", refOther, 5_000, { status: "failed", worldChanged: false }),
+      ...exec("w6", "v6", REF_A, 6_000),
+      ...exec("w7", "v7", REF_B, 7_000),
+      ...exec("w8", "v8", refC, 8_000),
+      ...exec("w9", "v9", refD, 9_000),
+      // Read-only inspection between workflow repetitions.
+      ...exec("w10", "v10", refRead, 10_000, { worldChanged: false }),
+      ...exec("w11", "v11", REF_A, 11_000),
+      ...exec("w12", "v12", REF_B, 12_000),
+      ...exec("w13", "v13", refC, 13_000),
+      ...exec("w14", "v14", refD, 14_000),
+    ];
+    // Earlier evaluations may emit shorter prefix snippets; the completed
+    // workflow must be the last recurring_workflow and keep all four steps.
+    const workflow = collected
+      .filter(
+        (entry) =>
+          entry.kind === "repeated_success_sequence" &&
+          entry.facts.pattern === "recurring_workflow"
+      )
+      .at(-1);
+    assert.ok(workflow !== undefined, "expected a 4-step recurring_workflow");
+    assert.equal(workflow.facts.sequenceLength, 4, "must not truncate to 2 steps");
+    assert.equal(workflow.facts.steps, "a -> b -> c -> d");
+    assert.equal(workflow.facts.repetitions, 3);
+    assert.equal(workflow.facts.distinctSkills, 4);
+    assert.equal(workflow.facts.distinctRuns, 3);
+  });
+
+  it("reports distinctSkills and distinctRuns across repeated-success patterns", () => {
+    const cases: {
+      name: string;
+      feed: (detector: LearningDetector) => LearningSignal[];
+      expected: {
+        pattern?: string;
+        sequenceLength: number;
+        distinctSkills: number;
+        distinctRuns?: number;
+      };
+    }[] = [
+      {
+        name: "single_skill_batch",
+        feed: (detector) => {
+          const signals: LearningSignal[] = [];
+          for (let index = 1; index <= 4; index += 1) {
+            signals.push(
+              ...detector.onFact(
+                executionFact(index * 1_000, {
+                  executionId: `batch-${index}`,
+                  runId: "batch-run",
+                  skillRef: REF_A,
+                  inputSignature: `slot-${index}`,
+                }),
+                context(index * 1_000)
+              )
+            );
+          }
+          return signals;
+        },
+        expected: {
+          pattern: "single_skill_batch",
+          sequenceLength: 1,
+          distinctSkills: 1,
+        },
+      },
+      {
+        name: "cross_run_cycle",
+        feed: (detector) =>
+          [REF_A, REF_B, REF_A, REF_B, REF_A, REF_B].flatMap((ref, index) =>
+            feedRun(detector, {
+              runId: `cycle-${index}`,
+              at: index * 10_000,
+              signature: `cycle-sig-${index}`,
+              refs: [ref],
+            })
+          ),
+        expected: {
+          pattern: "cross_run_cycle",
+          sequenceLength: 2,
+          distinctSkills: 2,
+          distinctRuns: 6,
+        },
+      },
+      {
+        name: "within-run repeated sequence",
+        feed: (detector) =>
+          [0, 1, 2].flatMap((index) =>
+            feedRun(detector, {
+              runId: `same-${index}`,
+              at: index * MINUTE,
+              signature: "same",
+              refs: [REF_A, REF_B],
+            })
+          ),
+        expected: { sequenceLength: 2, distinctSkills: 2 },
+      },
+    ];
+    for (const testCase of cases) {
+      const signals = testCase.feed(createRepeatedSuccessSequenceDetector());
+      const signal = signals.find((entry) => {
+        if (entry.kind !== "repeated_success_sequence") return false;
+        return testCase.expected.pattern === undefined
+          ? entry.facts.pattern === undefined && entry.facts.steps === "a -> b"
+          : entry.facts.pattern === testCase.expected.pattern;
+      });
+      assert.ok(signal !== undefined, testCase.name);
+      assert.equal(
+        signal.facts.sequenceLength,
+        testCase.expected.sequenceLength,
+        testCase.name
+      );
+      assert.equal(
+        signal.facts.distinctSkills,
+        testCase.expected.distinctSkills,
+        testCase.name
+      );
+      if (testCase.expected.distinctRuns !== undefined) {
+        assert.equal(
+          signal.facts.distinctRuns,
+          testCase.expected.distinctRuns,
+          testCase.name
+        );
+      }
+    }
+  });
+
+  it("keeps within-run workflows across read-only steps but breaks on failed or repeated no-op steps", () => {
+    const refRead: SkillRef = { ...REF_A, skillId: "inspect", contentHash: "hread" };
+    const cases: {
+      name: string;
+      steps: readonly {
+        readonly ref: SkillRef;
+        readonly status?: ExecutionStatus;
+        readonly worldChanged?: boolean;
+      }[];
+      emits: boolean;
+    }[] = [
+      {
+        name: "read-only inspection between mutating steps",
+        steps: [
+          { ref: REF_A },
+          { ref: refRead, worldChanged: false },
+          { ref: REF_B },
+        ],
+        emits: true,
+      },
+      {
+        name: "failed step",
+        steps: [
+          { ref: REF_A },
+          { ref: REF_B, status: "failed", worldChanged: false },
+          { ref: REF_B },
+        ],
+        emits: false,
+      },
+      {
+        name: "repeated no-op of the same skill",
+        steps: [
+          { ref: REF_A },
+          { ref: REF_A, worldChanged: false },
+          { ref: REF_B },
+        ],
+        emits: false,
+      },
+    ];
+    for (const testCase of cases) {
+      const detector = createRepeatedSuccessSequenceDetector();
+      const signals: LearningSignal[] = [];
+      for (let run = 0; run < 3; run += 1) {
+        testCase.steps.forEach((step, index) => {
+          signals.push(
+            ...detector.onFact(
+              executionFact(run * MINUTE + index, {
+                executionId: `${testCase.name}-${run}-${index}`,
+                runId: `run-${run}`,
+                skillRef: step.ref,
+                inputSignature: `step-${index}`,
+                status: step.status ?? "completed",
+                worldChanged: step.worldChanged ?? true,
+              }),
+              context(run * MINUTE + index)
+            )
+          );
+        });
+        signals.push(
+          ...detector.onFact(
+            sessionFact(run * MINUTE + 100, `run-${run}`),
+            context(run * MINUTE + 100)
+          )
+        );
+      }
+      const repeated = signals.filter(
+        (entry) =>
+          entry.kind === "repeated_success_sequence" &&
+          entry.facts.pattern === undefined
+      );
+      assert.equal(repeated.length > 0, testCase.emits, testCase.name);
     }
   });
 });

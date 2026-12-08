@@ -66,19 +66,30 @@ import type {
 } from "@ludens/core/tools/types.ts";
 
 const MAX_DESIGN_SITE_VOLUME = 32_768;
-const MAX_DESIGN_SUBAGENT_ATTEMPTS = 2;
+const HOLLOW_SPAN_BELOW_COLUMN_THRESHOLD = 4;
+const MAX_EXISTING_BRIEF_MATERIALS = 12;
+const MAX_EXISTING_BRIEF_PHASES = 8;
+export const MAX_DESIGN_SUBAGENT_ATTEMPTS = 4;
 const MAX_TRUNCATION_RECOVERY_ATTEMPTS = 1;
+export const MAX_REPAIR_DRAFT_CHARS = 32_000;
+const MAX_RECENT_FAILED_DRAFTS = 8;
+const RECENT_FAILED_DRAFT_TTL_MS = 15 * 60_000;
+const MIN_REUSABLE_DRAFT_CHARS = 100;
 export const DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS = 16_384 * 4;
 /** Total worker deadline in milliseconds across generation, truncation recovery, and validation repair. */
 export const DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS = 360_000;
 /** Model request timeout cap in milliseconds for each design attempt. */
 export const DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS = 210_000;
+export const DEFAULT_DESIGN_THINKING_GUIDANCE =
+  "Thinking budget (STRICT): Keep your internal reasoning under ~120 words total (max 4 short bullets: footprint/height & silhouette, architectural hierarchy & lived-in details matching intent, 3-5 phase order, bounds/support/access check). Do NOT enumerate coordinates cell-by-cell or debate alternatives. Commit to one cohesive, well-proportioned layout and emit the single JSON object immediately.";
+export const DEFAULT_DESIGN_REPAIR_THINKING_GUIDANCE =
+  "Thinking budget (STRICT): Keep internal reasoning under ~120 words. Locate only the lines causing the reported validation errors, apply the minimal targeted fix without redesigning the rest of the plan, and output the complete repaired JSON object immediately.";
 const MAX_STORED_DESIGN_JOBS = 32;
 const RECENT_DESIGN_FAILURE_MS = 2 * 60_000;
 const RECENT_TERMINAL_DESIGN_JOB_WINDOW_MS = 30 * 60_000;
 const DESIGN_NOTIFICATION_GUIDANCE =
   'You are automatically notified on completion or failure. Do not poll blueprint__design(operation:"status") to check progress. Use status for details after a notice or to diagnose a specific issue.';
-const MAX_DESIGN_REGIONS = 64;
+const MAX_DESIGN_REGIONS = 160;
 
 /** Canonical game-agnostic 3D voxel blueprint payload exchanged with codecs. */
 export interface CanonicalSpatialBlueprint {
@@ -489,7 +500,7 @@ export interface BlueprintDesignDomainSpec {
   readonly placementGeometryFailureReasons?: readonly string[];
   /**
    * Optional domain-specific static feasibility validator executed on every
-   * Subagent design before persistence. Errors trigger one bounded repair pass
+   * Subagent design before persistence. Errors trigger bounded repair passes
    * and block invalid persistence; warnings are surfaced honestly to the Mind.
    */
   readonly validateDesign?: (input: {
@@ -513,6 +524,10 @@ export interface BlueprintDesignToolOptions {
   readonly model: ModelProvider;
   readonly modelName: string;
   readonly reasoning?: ReasoningRequest;
+  /** Optional guidance appended to the end of the initial design user brief. Pass "" to disable. */
+  readonly thinkingGuidance?: string;
+  /** Optional guidance appended to the end of every repair user prompt. Pass "" to disable. */
+  readonly repairThinkingGuidance?: string;
   readonly domainSpec?: BlueprintDesignDomainSpec;
   readonly readObservedRegion?: (
     bounds: SpatialBlueprintBounds,
@@ -564,7 +579,7 @@ function readString(value: unknown, label: string, maxLength: number): string {
 }
 
 function normalizeOptionalText(value: unknown, label: string, maxLength: number): string | undefined {
-  if (value === undefined) return undefined;
+  if (value === undefined || value === null) return undefined;
   if (typeof value !== "string") {
     throw new DesignInputError(`${label} must be a non-empty string`);
   }
@@ -572,6 +587,7 @@ function normalizeOptionalText(value: unknown, label: string, maxLength: number)
 }
 
 function normalizeOptionalStringList(value: unknown, label: string, maxLength: number, maxItems = 24): unknown {
+  if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value)) return value;
   const out = value
     .flatMap((item, index) => {
@@ -661,6 +677,40 @@ function readSiteBounds(value: unknown): SpatialBlueprintBounds {
   return { min, max };
 }
 
+function stripTrailingJsonCommas(text: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let next = i + 1;
+      while (next < text.length && /\s/.test(text[next]!)) next += 1;
+      if (text[next] === "}" || text[next] === "]") {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function extractJsonObject(raw: string): unknown {
   const trimmed = raw.trim();
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
@@ -670,7 +720,14 @@ function extractJsonObject(raw: string): unknown {
   if (firstBrace < 0 || lastBrace <= firstBrace) {
     throw new Error("subagent output did not contain a JSON object");
   }
-  return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+  const slice = candidate.slice(firstBrace, lastBrace + 1);
+  try {
+    return JSON.parse(slice);
+  } catch (parseError) {
+    const cleaned = stripTrailingJsonCommas(slice);
+    if (cleaned === slice) throw parseError;
+    return JSON.parse(cleaned);
+  }
 }
 
 function cellKey(x: number, y: number, z: number): string {
@@ -858,6 +915,21 @@ function assertInBounds(
   }
 }
 
+function readSubagentCellRole(
+  value: unknown,
+  expect: string,
+  label: string
+): SpatialBlueprintCell["role"] {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new Error(`${label} must be a string when provided`);
+  }
+  if (value.trim().toLowerCase() === "subgrade") {
+    return readBlueprintCellRole("subgrade", expect, label);
+  }
+  return undefined;
+}
+
 function parseSubagentDesignOutput(
   rawText: string,
   siteBounds: SpatialBlueprintBounds
@@ -878,7 +950,7 @@ function parseSubagentDesignOutput(
   >();
   const referencedPhaseIds = new Set<string>();
 
-  if (parsed.regions !== undefined) {
+  if (parsed.regions !== undefined && parsed.regions !== null) {
     if (!Array.isArray(parsed.regions) || parsed.regions.length > MAX_DESIGN_REGIONS) {
       throw new Error(`regions must be an array of at most ${MAX_DESIGN_REGIONS} box regions`);
     }
@@ -887,11 +959,18 @@ function parseSubagentDesignOutput(
       if (!isRecord(reg)) {
         throw new Error(`regions[${r}] must be an object`);
       }
-      const min = readFlexCoord(reg.min, `regions[${r}].min`);
-      const max = readFlexCoord(reg.max, `regions[${r}].max`);
-      if (min.x > max.x || min.y > max.y || min.z > max.z) {
-        throw new Error(`regions[${r}].min must be <= max on every axis`);
-      }
+      const rawMin = readFlexCoord(reg.min, `regions[${r}].min`);
+      const rawMax = readFlexCoord(reg.max, `regions[${r}].max`);
+      const min: SpatialCellCoord = {
+        x: Math.min(rawMin.x, rawMax.x),
+        y: Math.min(rawMin.y, rawMax.y),
+        z: Math.min(rawMin.z, rawMax.z),
+      };
+      const max: SpatialCellCoord = {
+        x: Math.max(rawMin.x, rawMax.x),
+        y: Math.max(rawMin.y, rawMax.y),
+        z: Math.max(rawMin.z, rawMax.z),
+      };
       assertInBounds(min, siteBounds, `regions[${r}].min`);
       assertInBounds(max, siteBounds, `regions[${r}].max`);
       const vol =
@@ -902,9 +981,9 @@ function parseSubagentDesignOutput(
         );
       }
       const expect = readString(reg.expect, `regions[${r}].expect`, 80);
-      const role = readBlueprintCellRole(reg.role, expect, `regions[${r}].role`);
+      const role = readSubagentCellRole(reg.role, expect, `regions[${r}].role`);
       const phaseId =
-        reg.phaseId === undefined
+        reg.phaseId === undefined || reg.phaseId === null
           ? undefined
           : readString(reg.phaseId, `regions[${r}].phaseId`, 64);
       if (phaseId !== undefined) referencedPhaseIds.add(phaseId);
@@ -945,7 +1024,7 @@ function parseSubagentDesignOutput(
     }
   }
 
-  if (parsed.cells !== undefined) {
+  if (parsed.cells !== undefined && parsed.cells !== null) {
     if (!Array.isArray(parsed.cells)) {
       throw new Error("cells must be an array");
     }
@@ -954,7 +1033,6 @@ function parseSubagentDesignOutput(
         `cells length ${parsed.cells.length} exceeds max ${MAX_LARGE_BLUEPRINT_CELLS}`
       );
     }
-    const explicitSeen = new Set<string>();
     for (let i = 0; i < parsed.cells.length; i += 1) {
       const entry = parsed.cells[i];
       let coord: SpatialCellCoord;
@@ -965,17 +1043,17 @@ function parseSubagentDesignOutput(
       if (Array.isArray(entry) && entry.length >= 4 && entry.length <= 6) {
         coord = readFlexCoord(entry.slice(0, 3), `cells[${i}]`);
         expect = readString(entry[3], `cells[${i}][3]`, 80);
-        role = readBlueprintCellRole(entry[5], expect, `cells[${i}][5] (role)`);
+        role = readSubagentCellRole(entry[5], expect, `cells[${i}][5] (role)`);
         phaseId =
-          entry[4] === undefined
+          entry[4] === undefined || entry[4] === null
             ? undefined
             : readString(entry[4], `cells[${i}][4]`, 64);
       } else if (isRecord(entry)) {
         coord = readIntCoord(entry, `cells[${i}]`);
         expect = readString(entry.expect, `cells[${i}].expect`, 80);
-        role = readBlueprintCellRole(entry.role, expect, `cells[${i}].role`);
+        role = readSubagentCellRole(entry.role, expect, `cells[${i}].role`);
         phaseId =
-          entry.phaseId === undefined
+          entry.phaseId === undefined || entry.phaseId === null
             ? undefined
             : readString(entry.phaseId, `cells[${i}].phaseId`, 64);
         properties =
@@ -989,10 +1067,6 @@ function parseSubagentDesignOutput(
       }
       assertInBounds(coord, siteBounds, `cells[${i}]`);
       const k = cellKey(coord.x, coord.y, coord.z);
-      if (explicitSeen.has(k)) {
-        throw new Error(`cells[${i}] duplicates coordinate (${k})`);
-      }
-      explicitSeen.add(k);
       if (phaseId !== undefined) referencedPhaseIds.add(phaseId);
       cellMap.set(k, {
         cell: {
@@ -1055,16 +1129,15 @@ function parseSubagentDesignOutput(
     }
     hasAssignedPhase = true;
     const normalizedVantage =
-      rawPhase.suggestedVantage === undefined
+      rawPhase.suggestedVantage === undefined || rawPhase.suggestedVantage === null
         ? undefined
         : readFlexCoord(rawPhase.suggestedVantage, `phase(${pid}).suggestedVantage`);
     return [{
       ...rawPhase,
       goal: normalizeOptionalText(rawPhase.goal, `route.phases[${idx}].goal`, 300),
       note: normalizeOptionalText(rawPhase.note, `route.phases[${idx}].note`, 500),
-      ...(normalizedVantage === undefined
-        ? {}
-        : { suggestedVantage: normalizedVantage }),
+      dependsOn: rawPhase.dependsOn === null ? undefined : rawPhase.dependsOn,
+      suggestedVantage: normalizedVantage,
       cells: hasExplicitCells ? rawPhase.cells : derivedCells,
     }];
   });
@@ -1105,11 +1178,12 @@ function buildDesignSystemPrompt(
     "You are an isolated L5 Spatial Blueprint Architect subagent.",
     "Keep internal reasoning brief. Plan with box regions[] bounds and emit the compact JSON object promptly.",
     "Design a structurally complete 3D integer-cell layout within siteBounds. Match the footprint, height, functional spaces and multi-material composition requested in Design intent. Size each space for its intended use and assign available materials to their roles within the Agent's constraints.",
+    "Match architectural refinement to Design intent: keep emergency shelters, utility structures and targeted repairs compact, while giving dwellings, camps and landmarks clear visual hierarchy and lived-in character. Compose buildings across distinct tiers (base/plinth, structural corner/beam frame, infill walls with recessed openings, and stepped or overhanging roof silhouette) rather than flat monotone boxes. Give main entrances a welcoming transition (steps, awning, framing or lighting), group interior features into purposeful functional zones around clear walkways, and use spare margin inside siteBounds for subtle exterior accents without bloating cells[].",
     "You cannot execute game actions, mutate the world, or alter the Agent's goal.",
     "Inspect the ground heightmap, depressions/pits, clearable cover and perimeter apron drops. Flag out-of-bounds perimeter drops and assumptions about unobserved terrain in route.warnings.",
     `Keep all 1..${MAX_LARGE_BLUEPRINT_CELLS} expanded unique cells inside siteBounds. Use exact domain labels for solids, fluids and features, and "empty" for required clearance and openings.`,
-    "Use compact inclusive box regions[] and point cells[] for details. A hollow box includes all six faces. Later regions, then cells, replace earlier entries at the same coordinate. Regions and object cells accept optional properties and role. A point without properties can use [x,y,z,expect,phaseId,role?].",
-    'For repairs, extensions or new walkable access (stairs, ramps, walkways, bridges, landings) to an existing structure, portal or threshold, include retained structure, frame and walkway cells inside siteBounds in regions[] or cells[]. Initial reconciliation matches existing cells at zero build cost and keeps them in completionBaseline for future damage patrol. Tag rough pit backfill and subgrade footing with "role": "subgrade".',
+    "Use compact inclusive box regions[] and point cells[] for details. Later regions, then cells, replace earlier entries at the same coordinate. For enclosed structures, prefer four explicit perimeter wall regions over hollow:true (a hollow:true box fills all six faces, including top and bottom planes). Order regions[] from outer/structural layers to interior cutouts: (1) exterior clearance collar, (2) continuous solid floor slab, (3) perimeter walls, (4) interior \"empty\" headroom strictly above the floor (AFTER all wall regions so walls never overwrite the interior into a solid mass), (5) passable doorway/opening cutouts (at least 1x2, AFTER walls), (6) roof, and (7) interior features (leaving doorway approach and exit cells clear). Regions and object cells accept optional properties and role. A point without properties can use [x,y,z,expect,phaseId,role?].",
+    'For repairs, extensions or new walkable access (stairs, ramps, walkways, bridges, landings) to an existing structure, portal or threshold, include retained structure, frame and walkway cells inside siteBounds in regions[] or cells[]. Initial reconciliation matches existing cells at zero build cost and keeps them in completionBaseline for future damage patrol. Tag rough pit backfill and observed subgrade footing with "role": "subgrade". Do not declare unobserved underground "role": "subgrade" layers beneath already-observed solid ground unless the cell directly above is planned "empty".',
     "Provide continuous walkable access from observed perimeter ground to elevated thresholds, doorways, portals and platforms inside siteBounds, with at most one cell of rise per horizontal step and unobstructed headroom.",
     "Tag each region and cell with phaseId. In route.phases give 1..8 ordered, resumable phases with explicit dependsOn edges. The tags supply each phase's cells.",
     'In p1_clear_level, backfill pits under foundations, floors and thresholds down to observed solid ground. Mark required clearance with expect: "empty" and describe clearing an obstructed future solid in phase.note. Build supported layers bottom-up and preserve access for requested coverings and interior details.',
@@ -1117,18 +1191,29 @@ function buildDesignSystemPrompt(
     'If upper layers or roofs may need temporary step-up supports, add a final cleanup phase with dependsOn edges to those phases. Reserve expect: "empty" clearance for their locations in a 1-cell exterior perimeter collar within siteBounds and in interior access spaces. Preserve permanent features and terrain. Reconciliation flags leftover supports there as misplaced for removal.',
     "Return only one JSON object. The example illustrates the format. Choose dimensions, coordinates and material IDs for the actual brief.",
     JSON.stringify({
-      title: "Shell with an open doorway",
-      note: "The covering leaves the east wall top available for roof access.",
+      title: "Framed shell with recessed openings and lit doorway",
+      note: "Four explicit perimeter walls with corner frame posts avoid hollow:true top/bottom fill; interior clearance and doorway follow the walls so nothing overwrites them. The covering leaves the east wall top available for roof access.",
       regions: [
         { min: [9, 71, 19], max: [19, 74, 29], expect: "empty", phaseId: "p4_cleanup" },
         { min: [10, 70, 20], max: [18, 70, 28], expect: "<foundation_id>", phaseId: "p1_clear_level" },
-        { min: [10, 71, 20], max: [18, 73, 28], expect: "<wall_id>", hollow: true, phaseId: "p2_shell" },
+        { min: [10, 71, 20], max: [18, 73, 20], expect: "<wall_id>", phaseId: "p2_shell" },
+        { min: [10, 71, 28], max: [18, 73, 28], expect: "<wall_id>", phaseId: "p2_shell" },
+        { min: [10, 71, 21], max: [10, 73, 27], expect: "<wall_id>", phaseId: "p2_shell" },
+        { min: [18, 71, 21], max: [18, 73, 27], expect: "<wall_id>", phaseId: "p2_shell" },
+        { min: [10, 71, 20], max: [10, 73, 20], expect: "<pillar_id>", phaseId: "p2_shell" },
+        { min: [18, 71, 20], max: [18, 73, 20], expect: "<pillar_id>", phaseId: "p2_shell" },
+        { min: [10, 71, 28], max: [10, 73, 28], expect: "<pillar_id>", phaseId: "p2_shell" },
+        { min: [18, 71, 28], max: [18, 73, 28], expect: "<pillar_id>", phaseId: "p2_shell" },
         { min: [11, 71, 21], max: [17, 73, 27], expect: "empty", phaseId: "p1_clear_level" },
+        { min: [14, 71, 20], max: [14, 72, 20], expect: "empty", phaseId: "p2_shell" },
         { min: [10, 74, 20], max: [17, 74, 28], expect: "<roof_id>", properties: { facing: "north" }, phaseId: "p3_roof_and_openings" },
-        { min: [14, 71, 20], max: [14, 72, 20], expect: "empty", phaseId: "p3_roof_and_openings" },
         { min: [17, 71, 21], max: [17, 73, 27], expect: "empty", phaseId: "p4_cleanup" },
       ],
       cells: [
+        { x: 12, y: 72, z: 20, expect: "<window_id>", phaseId: "p2_shell" },
+        { x: 16, y: 72, z: 20, expect: "<window_id>", phaseId: "p2_shell" },
+        { x: 13, y: 72, z: 19, expect: "<light_id>", properties: { facing: "north" }, phaseId: "p3_roof_and_openings" },
+        { x: 15, y: 72, z: 19, expect: "<light_id>", properties: { facing: "north" }, phaseId: "p3_roof_and_openings" },
         { x: 12, y: 71, z: 22, expect: "<feature_id>", phaseId: "p3_roof_and_openings" },
       ],
       route: {
@@ -1136,7 +1221,7 @@ function buildDesignSystemPrompt(
           {
             phaseId: "p1_clear_level",
             title: "Clear and level",
-            goal: "Establish a supported floor and clear interior.",
+            goal: "Establish a continuous supported floor and clear interior.",
             dependsOn: [],
             suggestedVantage: [14, 71, 20],
           },
@@ -1145,7 +1230,7 @@ function buildDesignSystemPrompt(
             title: "Raise the shell",
             dependsOn: ["p1_clear_level"],
             suggestedVantage: [14, 71, 21],
-            note: "Work from lower walls up and keep the doorway clear.",
+            note: "Work from lower walls up and keep the 1x2 doorway clear.",
           },
           {
             phaseId: "p3_roof_and_openings",
@@ -1294,6 +1379,31 @@ export function formatBlueprintDesignJobsTail(
   return lines.join("\n");
 }
 
+interface RecentFailedDraft {
+  readonly siteBoundsKey: string;
+  readonly baseRevision?: number;
+  readonly draftJson: string;
+  readonly failureSummary: string;
+  readonly recordedAt: number;
+}
+
+function formatSiteBoundsKey(bounds: SpatialBlueprintBounds): string {
+  return `${bounds.min.x},${bounds.min.y},${bounds.min.z}:${bounds.max.x},${bounds.max.y},${bounds.max.z}`;
+}
+
+function isReusableDraft(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length < MIN_REUSABLE_DRAFT_CHARS) return false;
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  return firstBrace >= 0 && lastBrace > firstBrace;
+}
+
+function formatFailureSummary(errors: readonly string[], fallback: string): string {
+  const lines = errors.slice(0, 8).map((line) => `- ${line}`).join("\n");
+  return (lines.length > 0 ? lines : `- ${fallback}`).slice(0, 1_200);
+}
+
 /** Stop waiting even when a model or observation provider ignores its signal. */
 async function readUntilAborted<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
   signal.throwIfAborted();
@@ -1321,6 +1431,12 @@ export function createBlueprintDesignSubagent(
     : DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS;
   const boundSessionId = options.sessionId;
   const systemPrompt = buildDesignSystemPrompt(options.domainSpec);
+  const designThinkingGuidance = (
+    options.thinkingGuidance ?? DEFAULT_DESIGN_THINKING_GUIDANCE
+  ).trim();
+  const repairThinkingGuidance = (
+    options.repairThinkingGuidance ?? DEFAULT_DESIGN_REPAIR_THINKING_GUIDANCE
+  ).trim();
   const inPlaceTransformations = compileBlueprintInPlaceTransformations(options.domainSpec?.inPlaceTransformations);
   const { equivalentMaterials, equivalentPlaceWithByTarget } = compileBlueprintEquivalentMaterialRules(
     options.domainSpec?.equivalentMaterialGroups,
@@ -1334,8 +1450,37 @@ export function createBlueprintDesignSubagent(
   const blueprintLimitMessage = `blueprint limit (${MAX_SPATIAL_BLUEPRINTS}) reached; delete an unused blueprint first`;
   const activeControllers = new Map<string, ActiveDesignJob>();
   const activeWorkers = new Set<Promise<void>>();
+  const recentFailedDrafts = new Map<string, RecentFailedDraft>();
   let disposed = false;
   let persistenceLock = Promise.resolve();
+
+  const recordFailedDraft = (blueprintId: string, entry: RecentFailedDraft) => {
+    recentFailedDrafts.delete(blueprintId);
+    recentFailedDrafts.set(blueprintId, entry);
+    while (recentFailedDrafts.size > MAX_RECENT_FAILED_DRAFTS) {
+      const oldestKey = recentFailedDrafts.keys().next().value;
+      if (oldestKey === undefined) break;
+      recentFailedDrafts.delete(oldestKey);
+    }
+  };
+
+  const readReusableFailedDraft = (
+    blueprintId: string,
+    siteBoundsKey: string,
+    baseRevision: number | undefined,
+    now: number
+  ): RecentFailedDraft | undefined => {
+    const cached = recentFailedDrafts.get(blueprintId);
+    if (cached === undefined) return undefined;
+    if (now - cached.recordedAt > RECENT_FAILED_DRAFT_TTL_MS || cached.baseRevision !== baseRevision) {
+      recentFailedDrafts.delete(blueprintId);
+      return undefined;
+    }
+    if (cached.siteBoundsKey !== siteBoundsKey) {
+      return undefined;
+    }
+    return cached;
+  };
 
   const withJobLock = <T>(work: () => Promise<T>): Promise<T> => {
     const next = persistenceLock.then(work);
@@ -1427,9 +1572,9 @@ export function createBlueprintDesignSubagent(
   const tool: RegisteredTool = {
     name: BLUEPRINT_TOOL_NAMES.design,
     description:
-      `design starts an asynchronous background architect without blocking gameplay. Requires blueprintId, intent and siteBounds (volume <=${MAX_DESIGN_SITE_VOLUME}). ` +
-      `Saves validated multi-material blueprints (<=${MAX_LARGE_BLUEPRINT_CELLS} cells) with resumable route.phases. ` +
-      "Completion and failure are auto-notified. Do not poll status. Use status for details or diagnosis, list_jobs for history, or cancel to stop.",
+      `Quick background spatial layout helper — pass blueprintId, a brief intent, and siteBounds (volume <=${MAX_DESIGN_SITE_VOLUME}) for any small or large multi-cell layout (cultivated plot, enclosure, path/stair, site grading, or shelter/building). ` +
+      `Runs in the background while you keep playing, reconciles existing blocks, and saves a ready-to-use plan (<=${MAX_LARGE_BLUEPRINT_CELLS} cells) for blueprint__plan. ` +
+      "Auto-notifies on completion or failure (do not poll status); status, list_jobs, and cancel are optional.",
     parameters: BLUEPRINT_DESIGN_PARAMETERS,
     category: "cognition",
     executionMode: "immediate",
@@ -1557,6 +1702,7 @@ export function createBlueprintDesignSubagent(
         };
       }
       if (operation === "status") return jobResponse("status", found);
+      recentFailedDrafts.delete(found.blueprintId);
       const active = activeControllers.get(found.jobId);
       if (active === undefined) return jobResponse("cancel", found, false);
       if (!active.controller.signal.aborted) {
@@ -1676,7 +1822,16 @@ export function createBlueprintDesignSubagent(
     const controller = new AbortController();
     if (disposed) controller.abort(new Error("runtime disconnected"));
     const worker = Promise.resolve()
-      .then(() => runWorker(initial, controller, availableMaterials, constraints, actorPosition))
+      .then(() =>
+        runWorker(
+          initial,
+          controller,
+          existing,
+          availableMaterials,
+          constraints,
+          actorPosition
+        )
+      )
       .finally(() => {
         activeControllers.delete(jobId);
         activeWorkers.delete(worker);
@@ -1688,17 +1843,77 @@ export function createBlueprintDesignSubagent(
     return launch;
   }
 
+  function formatExistingBlueprintRevisionBrief(
+    existing: SpatialBlueprintRecord
+  ): readonly string[] {
+    const { min, max } = existing.bounds;
+    const status = existing.status ?? "planned";
+    const lines: string[] = [
+      `Existing blueprint being revised (revision ${existing.revision}, status=${status}): "${existing.title}"`,
+      `Existing bounds: min=(${min.x},${min.y},${min.z}) max=(${max.x},${max.y},${max.z}) | cells=${existing.cells.length} (solid=${existing.solidCount}, empty=${existing.emptyCount})`,
+    ];
+    const materialEntries = Object.entries(existing.countsByExpect)
+      .filter(([label]) => label !== "empty")
+      .sort(([aLabel, aCount], [bLabel, bCount]) =>
+        bCount - aCount || aLabel.localeCompare(bLabel)
+      );
+    if (materialEntries.length > 0) {
+      const topMaterials = materialEntries
+        .slice(0, MAX_EXISTING_BRIEF_MATERIALS)
+        .map(([label, count]) => `${label} x${count}`)
+        .join(", ");
+      const overflow =
+        materialEntries.length > MAX_EXISTING_BRIEF_MATERIALS
+          ? ` (+${materialEntries.length - MAX_EXISTING_BRIEF_MATERIALS} more)`
+          : "";
+      lines.push(`Existing material totals: ${topMaterials}${overflow}`);
+    }
+    if (existing.progress !== undefined) {
+      const {
+        matchedCells,
+        totalCells,
+        missingCells,
+        misplacedCells,
+        unobservedCells,
+        phases,
+      } = existing.progress;
+      lines.push(
+        `Existing progress: matched=${matchedCells}/${totalCells} (missing=${missingCells}, misplaced=${misplacedCells}, unobserved=${unobservedCells})`
+      );
+      if (phases !== undefined && phases.length > 0) {
+        const phaseSummary = phases
+          .slice(0, MAX_EXISTING_BRIEF_PHASES)
+          .map((phase) => `${phase.phaseId}: ${phase.matched}/${phase.total}`)
+          .join(", ");
+        const phaseOverflow =
+          phases.length > MAX_EXISTING_BRIEF_PHASES
+            ? ` (+${phases.length - MAX_EXISTING_BRIEF_PHASES} more)`
+            : "";
+        lines.push(`Existing phases: ${phaseSummary}${phaseOverflow}`);
+      }
+    }
+    lines.push(
+      "Revision scope: preserve the existing footprint, elevation, material scale, and already-matched structure unless Design intent explicitly requests changing them; apply only the requested revision."
+    );
+    return lines;
+  }
+
   async function runWorker(
     currentJob: BlueprintDesignJobRecord,
     controller: AbortController,
+    existing: SpatialBlueprintRecord | null,
     availableMaterials?: readonly string[],
     constraints?: readonly string[],
     actorPosition?: SpatialCellCoord
   ): Promise<void> {
+    const baseRevision = existing?.revision;
     const workerStartedAt = clock();
     const { jobId, blueprintId, intent, siteBounds } = currentJob;
+    const siteBoundsKey = formatSiteBoundsKey(siteBounds);
     const { signal } = controller;
     let timedOut = false;
+    let lastReusableDraft: string | undefined;
+    let lastErrors: string[] = [];
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort(new Error("blueprint design timed out"));
@@ -1716,16 +1931,37 @@ export function createBlueprintDesignSubagent(
           : [];
       const { min, max } = siteBounds;
       let footingY = min.y;
-      for (const { x, y, z, status } of observedCells) {
-        if (status === "observed" && x >= min.x && x <= max.x && z >= min.z && z <= max.z &&
-            y >= min.y - 4 && y < footingY) {
-          footingY = y;
+      const openBelow1 = new Set<string>();
+      const openBelow2 = new Set<string>();
+      for (const { x, y, z, status, empty, actual } of observedCells) {
+        if (
+          status !== "observed" ||
+          x < min.x || x > max.x ||
+          z < min.z || z > max.z ||
+          y >= min.y || y < min.y - 4
+        ) {
+          continue;
+        }
+        const isOpen =
+          empty || actual === null || actual === "empty" || nonSupportingLabels.has(actual);
+        if (!isOpen) {
+          if (y < footingY) footingY = y;
+        } else if (y === min.y - 1) {
+          openBelow1.add(`${x},${z}`);
+        } else if (y === min.y - 2) {
+          openBelow2.add(`${x},${z}`);
         }
       }
+      let hollowBelowColumns = 0;
+      for (const col of openBelow1) {
+        if (openBelow2.has(col)) hollowBelowColumns += 1;
+      }
+      const hasHollowSpanBelow = hollowBelowColumns >= HOLLOW_SPAN_BELOW_COLUMN_THRESHOLD;
       const expandedVolume = (max.x - min.x + 1) * (max.y - footingY + 1) * (max.z - min.z + 1);
-      const effectiveSiteBounds = footingY < min.y && expandedVolume <= MAX_DESIGN_SITE_VOLUME
-        ? { min: { ...min, y: footingY }, max }
-        : siteBounds;
+      const effectiveSiteBounds =
+        !hasHollowSpanBelow && footingY < min.y && expandedVolume <= MAX_DESIGN_SITE_VOLUME
+          ? { min: { ...min, y: footingY }, max }
+          : siteBounds;
       const siteSummary = summarizeObservedSiteForDesign(
         siteBounds,
         observedCells,
@@ -1736,6 +1972,11 @@ export function createBlueprintDesignSubagent(
         `Blueprint ID: ${blueprintId}`,
         `Design intent: ${intent}`,
         `Site bounds: min=(${min.x},${effectiveSiteBounds.min.y},${min.z}) max=(${max.x},${max.y},${max.z})`,
+        ...(hasHollowSpanBelow
+          ? [
+              `Observed open space (${hollowBelowColumns} columns >= 2 cells deep) exists directly below siteBounds.min.y (${min.y}); keep all planned cells at y >= ${min.y} and do not backfill the open space below.`,
+            ]
+          : []),
         ...(actorPosition === undefined
           ? []
           : [
@@ -1750,34 +1991,68 @@ export function createBlueprintDesignSubagent(
               "Agent constraints:",
               ...constraints.map((item) => `- ${item}`),
             ]),
+        ...(existing === null ? [] : ["", ...formatExistingBlueprintRevisionBrief(existing)]),
         "",
         "Observed site terrain (facts only; unobserved cells are unknown):",
         siteSummary,
+        ...(designThinkingGuidance.length === 0 ? [] : ["", designThinkingGuidance]),
       ];
 
-      const messages: Array<{
+      type DesignMessage = {
         id: string;
         role: "system" | "user" | "assistant";
         content: string;
         createdAt: number;
-      }> = [
-        {
-          id: `bpd_sys_${randomUUID()}`,
-          role: "system",
-          content: systemPrompt,
-          createdAt: clock(),
-        },
-        {
-          id: `bpd_usr_${randomUUID()}`,
-          role: "user",
-          content: briefLines.join("\n"),
-          createdAt: clock(),
-        },
-      ];
+      };
+      const systemMessage: DesignMessage = {
+        id: `bpd_sys_${randomUUID()}`,
+        role: "system",
+        content: systemPrompt,
+        createdAt: clock(),
+      };
+      const initialBriefUserMessage: DesignMessage = {
+        id: `bpd_usr_${randomUUID()}`,
+        role: "user",
+        content: briefLines.join("\n"),
+        createdAt: clock(),
+      };
+      const appendRepairGuidance = (instruction: string): string =>
+        repairThinkingGuidance.length === 0
+          ? instruction
+          : `${instruction}\n\n${repairThinkingGuidance}`;
+
+      const priorDraft = readReusableFailedDraft(
+        blueprintId,
+        siteBoundsKey,
+        baseRevision,
+        workerStartedAt
+      );
+      let repairTurn: readonly [DesignMessage, DesignMessage] | undefined =
+        priorDraft === undefined
+          ? undefined
+          : [
+              {
+                id: `bpd_asst_${randomUUID()}`,
+                role: "assistant",
+                content: priorDraft.draftJson.slice(0, MAX_REPAIR_DRAFT_CHARS),
+                createdAt: clock(),
+              },
+              {
+                id: `bpd_fix_${randomUUID()}`,
+                role: "user",
+                content: appendRepairGuidance(
+                  [
+                    "A previous design attempt for this blueprint and siteBounds failed validation with:",
+                    priorDraft.failureSummary,
+                    "Revise this previous draft with minimal targeted fixes to resolve every error and return ONLY the complete repaired JSON object.",
+                  ].join("\n")
+                ),
+                createdAt: clock(),
+              },
+            ];
 
       let accepted: ParsedSubagentDesign | null = null;
       let finalWarnings: string[] = [];
-      let lastErrors: string[] = [];
       let attemptsUsed = 0;
       let truncationRecoveries = 0;
       let maxAttempts = MAX_DESIGN_SUBAGENT_ATTEMPTS;
@@ -1796,16 +2071,20 @@ export function createBlueprintDesignSubagent(
         attemptsUsed = attempt;
         currentJob = await persistJob({
           ...currentJob,
-          stage: attempt === 1 ? "generating" : "repairing",
+          stage: attempt === 1 && priorDraft === undefined ? "generating" : "repairing",
           attemptsUsed,
           updatedAt: clock(),
         });
 
+        const requestMessages =
+          repairTurn === undefined
+            ? [systemMessage, initialBriefUserMessage]
+            : [systemMessage, initialBriefUserMessage, ...repairTurn];
         const response = await readUntilAborted(signal, () => options.model.generate(
           {
             requestId: `bpd_${randomUUID()}`,
             model: options.modelName,
-            messages: [...messages],
+            messages: requestMessages,
             tools: [],
             maxOutputTokens: DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS,
             timeoutMs: attemptTimeoutMs,
@@ -1826,10 +2105,13 @@ export function createBlueprintDesignSubagent(
         const usedReasoningFallback =
           !truncated && contentOutput.length === 0 && reasoningOutput.length > 0;
         const rawOutput = usedReasoningFallback ? reasoningOutput : contentOutput;
+        if (!truncated && isReusableDraft(rawOutput)) {
+          lastReusableDraft = rawOutput.trim().slice(0, MAX_REPAIR_DRAFT_CHARS);
+        }
         const requestRepair = (instruction: string) => {
           if (attempt >= maxAttempts) return;
-          const excerpt = rawOutput.slice(0, truncated ? 2_000 : 6_000);
-          messages.push(
+          const excerpt = rawOutput.slice(0, truncated ? 2_000 : MAX_REPAIR_DRAFT_CHARS);
+          repairTurn = [
             {
               id: `bpd_asst_${randomUUID()}`,
               role: "assistant",
@@ -1838,8 +2120,13 @@ export function createBlueprintDesignSubagent(
                 : "[empty assistant response]"),
               createdAt: clock(),
             },
-            { id: `bpd_fix_${randomUUID()}`, role: "user", content: instruction, createdAt: clock() }
-          );
+            {
+              id: `bpd_fix_${randomUUID()}`,
+              role: "user",
+              content: appendRepairGuidance(instruction),
+              createdAt: clock(),
+            },
+          ];
         };
         if (truncated) {
           if (truncationRecoveries < MAX_TRUNCATION_RECOVERY_ATTEMPTS) {
@@ -1910,16 +2197,28 @@ export function createBlueprintDesignSubagent(
 
       if (accepted === null) {
         const now = clock();
-        await persistJob({
-          ...currentJob,
-          status: "failed",
-          stage: "validating",
-          attemptsUsed,
-          errorCode: "design_validation_failed",
-          errorMessage: lastErrors[0] ?? "blueprint validation failed",
-          errors: lastErrors,
-          updatedAt: now,
-          endedAt: now,
+        await withJobLock(() => {
+          signal.throwIfAborted();
+          if (lastReusableDraft !== undefined) {
+            recordFailedDraft(blueprintId, {
+              siteBoundsKey,
+              ...(baseRevision === undefined ? {} : { baseRevision }),
+              draftJson: lastReusableDraft,
+              failureSummary: formatFailureSummary(lastErrors, "blueprint validation failed"),
+              recordedAt: now,
+            });
+          }
+          return saveJobUnlocked({
+            ...currentJob,
+            status: "failed",
+            stage: "validating",
+            attemptsUsed,
+            errorCode: "design_validation_failed",
+            errorMessage: lastErrors[0] ?? "blueprint validation failed",
+            errors: lastErrors,
+            updatedAt: now,
+            endedAt: now,
+          });
         });
         return;
       }
@@ -2010,6 +2309,7 @@ export function createBlueprintDesignSubagent(
       await withJobLock(async () => {
         signal.throwIfAborted();
         await options.store.save(record);
+        recentFailedDrafts.delete(blueprintId);
         if (options.onChanged !== undefined) {
           const records = await options.store.list().catch(() => undefined);
           if (records !== undefined) notifyObserver(() => options.onChanged?.(records));
@@ -2032,6 +2332,17 @@ export function createBlueprintDesignSubagent(
           cancelledByAgent: activeControllers.get(jobId)?.cancelledByAgent === true,
         });
         const now = clock();
+        if (classified.status === "cancelled") {
+          recentFailedDrafts.delete(blueprintId);
+        } else if (classified.status === "failed" && lastReusableDraft !== undefined) {
+          recordFailedDraft(blueprintId, {
+            siteBoundsKey,
+            ...(baseRevision === undefined ? {} : { baseRevision }),
+            draftJson: lastReusableDraft,
+            failureSummary: formatFailureSummary(lastErrors, classified.message),
+            recordedAt: now,
+          });
+        }
         await saveJobUnlocked({
           ...currentJob,
           status: classified.status,
@@ -2053,6 +2364,7 @@ export function createBlueprintDesignSubagent(
     readActiveCount: () => activeControllers.size,
     async dispose() {
       disposed = true;
+      recentFailedDrafts.clear();
       for (const { controller } of activeControllers.values()) {
         controller.abort(new Error("runtime disconnected"));
       }

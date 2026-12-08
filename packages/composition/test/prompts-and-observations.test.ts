@@ -93,6 +93,8 @@ test("stage guidance is stable and affect guidance follows the session switch", 
     assert.match(system, /when closing a stage.*completed milestones.*reusable route or location anchors.*parent project/i);
     assert.match(system, /update or drop obsolete context__agenda items as appropriate/i);
     assert.match(system, /inspect the failure facts and try a concrete adjustment before abandoning/i);
+    assert.match(system, /Distinguish a local execution or capability blocker.*from a disproven goal.*returning to a previously blocked item.*oscillate between unfinished plans/i);
+    assert.doesNotMatch(system, /\b(?:minecraft|lava|obsidian|nether|pickaxe)\b/i);
     assert.match(system, /promote_after_trial.*active release.*reflex__set/i);
     assert.doesNotMatch(system, /bounded event-triggered standing orders/i);
     for (const [guidance, pattern, expected] of [
@@ -103,6 +105,7 @@ test("stage guidance is stable and affect guidance follows the session switch", 
       ["mutually exclusive exploration vs gathering", /goalKind.*mutually exclusive.*exploration.*unknown.*gathering.*raw materials/i, true],
       ["carried supplies and commute tradeoff", /Carried supplies & gear fact.*Exploration drain fact.*revisited sectors.*duplicate.*circling/i, true],
       ["batch choice", /you can weigh round-trip travel time and distance.*Gathering burn-rate fact.*carry and stack headroom.*tool wear.*batch/i, true],
+      ["exact-version knowledge lookup", /version-sensitive mechanics.*you can verify exact-version facts via resource__query\(source:"knowledge"\).*rather than assuming cross-version memory/i, true],
       ["route choice", /you can record portals, junctions, bridges, tunnels, shafts, and frontier endpoints as anchors.*promoteToParent.*reuse.*frontier/i, true],
       ["exploration evidence", /Exploration drain fact.*revisited sectors.*duplicate.*circling/i, true],
       ["operator identity", /^Operator-provided identity:\nYou are a field researcher\.$/m, persona !== undefined],

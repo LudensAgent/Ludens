@@ -48,6 +48,7 @@ const PAYLOAD_SEGMENT_PATTERN = /^[A-Za-z0-9_-]{1,48}$/;
 const MAX_PAYLOAD_DEPTH = 4;
 const MAX_FIELD_LENGTH = 128;
 const MAX_INPUT_DEPTH = 6;
+const MAX_NOTE_CHARS = 200;
 
 export interface ReflexCondition {
   readonly field: ReflexField;
@@ -62,6 +63,8 @@ export interface StandingOrder {
   readonly skill: SkillRef;
   readonly inputs: Readonly<Record<string, unknown>>;
   readonly interruptActive?: boolean;
+  /** Optional Agent-authored label explaining why this standing order exists. */
+  readonly note?: string;
   readonly createdAt: number;
   readonly expiresAt: number;
   readonly maxTriggers: number;
@@ -459,6 +462,13 @@ function parseOrder(value: unknown): StandingOrder {
       ? undefined
       : numeric("lastPreemptedAt");
   const interruptActive = value.interruptActive;
+  const note = value.note;
+  if (
+    note !== undefined &&
+    (typeof note !== "string" || note.length > MAX_NOTE_CHARS)
+  ) {
+    throw new ReflexError("corrupt", "standing order note is invalid");
+  }
   return {
     id,
     eventType,
@@ -466,6 +476,7 @@ function parseOrder(value: unknown): StandingOrder {
     skill: skill as unknown as SkillRef,
     inputs,
     ...(interruptActive === undefined ? {} : { interruptActive }),
+    ...(note === undefined || note.trim().length === 0 ? {} : { note: note.trim() }),
     createdAt: numeric("createdAt"),
     expiresAt: numeric("expiresAt"),
     maxTriggers: numeric("maxTriggers"),
@@ -784,6 +795,18 @@ export function createReflexTools(
           description:
             "Minimum seconds between accepted starts (0–3600, default 5 unless overridden by session config).",
         },
+        note: {
+          type: "string",
+          maxLength: MAX_NOTE_CHARS,
+          description:
+            "Optional brief note describing the standing order's intent (up to 200 characters).",
+        },
+        description: {
+          type: "string",
+          maxLength: MAX_NOTE_CHARS,
+          description:
+            "Alias for note: optional brief description of the standing order (up to 200 characters).",
+        },
       },
       required: ["eventType", "conditions", "skill", "inputs"],
       additionalProperties: false,
@@ -807,6 +830,17 @@ export function createReflexTools(
           typeof args.interruptActive !== "boolean"
         ) {
           invalid("interruptActive must be a boolean");
+        }
+        const rawNote = args.note ?? args.description;
+        let note: string | undefined;
+        if (rawNote !== undefined) {
+          if (typeof rawNote !== "string" || rawNote.length > MAX_NOTE_CHARS) {
+            invalid(`note/description must be a string of at most ${MAX_NOTE_CHARS} characters`);
+          }
+          const trimmed = rawNote.trim();
+          if (trimmed.length > 0) {
+            note = trimmed;
+          }
         }
         const expiresInSeconds =
           typeof args.expiresInSeconds === "number"
@@ -866,6 +900,7 @@ export function createReflexTools(
           skill,
           inputs,
           ...(args.interruptActive === true ? { interruptActive: true } : {}),
+          ...(note === undefined ? {} : { note }),
           createdAt: now,
           expiresAt: now + expiresInSeconds * 1_000,
           maxTriggers,

@@ -9,6 +9,7 @@
  */
 
 import type { ContextSignal } from "@ludens/core/context";
+import type { WorkspaceSpaceFrontierEnvelope } from "@ludens/core/context-state";
 import type { MindRuntimeRunInput } from "@ludens/core/runtime";
 import type { SessionService } from "@ludens/composition/session-service";
 import {
@@ -65,10 +66,14 @@ export type DriverServicePort = Pick<
     Pick<
       SessionService,
       | "workspace"
+      | "agenda"
       | "consumeGoalStagnationEscalation"
       | "withMacroRetrospectiveGate"
       | "peekMacroRetrospective"
       | "consumeMacroRetrospective"
+      | "registerMacroRetrospectiveDeferral"
+      | "isRetrospectiveSafeToRun"
+      | "retrospectiveContext"
       | "subscribePeerChatTriggers"
       | "consumePeerChatWakeup"
     >
@@ -139,6 +144,11 @@ interface DriverSession {
   unsubscribeReflex?: () => void;
   unsubscribeContinuation?: () => void;
   unsubscribePeerChat?: () => void;
+  unsubscribeRetroDeferral?: () => void;
+  /** True while one evaluation is in flight. */
+  evaluating: boolean;
+  /** Prevents repeated microtask ticks from one deferred notice burst. */
+  deferredRetroTickScheduled: boolean;
   tickChain: Promise<void> | undefined;
   lastError: string | null;
   consecutiveFailures: number;
@@ -315,6 +325,8 @@ export function createSessionDriver(
       wakeupChangeSeq: 0,
       wakeupSeqAtRunStart: null,
       supersededSleepWakeupId: null,
+      evaluating: false,
+      deferredRetroTickScheduled: false,
       tickChain: undefined,
       lastError: null,
       consecutiveFailures: 0,
@@ -499,6 +511,19 @@ export function createSessionDriver(
     if (!state.active) {
       return;
     }
+    state.evaluating = true;
+    state.deferredRetroTickScheduled = false;
+    try {
+      await evaluateSession(sessionKey, state);
+    } finally {
+      state.evaluating = false;
+    }
+  };
+
+  const evaluateSession = async (
+    sessionKey: string,
+    state: DriverSession
+  ): Promise<void> => {
     const record = await options.service.get(sessionKey);
     if (record === null) {
       return;
@@ -773,8 +798,16 @@ export function createSessionDriver(
       spec?.driver.idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
     if (!activeSleepWakeup && options.service.consumeMacroRetrospective &&
         typeof port.runtime.getPendingEventCount === "function") {
-      // A drain can retain events or deliver a higher-priority wakeup.
-      if (await port.runtime.getPendingEventCount(port.sessionId) > 0 ||
+      // Only queued urgent events (or a pending response wakeup) outrank a
+      // scheduled strategic turn. A non-urgent retained event must not starve
+      // the retrospective: it stays queued and is processed on the next tick
+      // once the review completes.
+      const hasBlockingPendingEvents =
+        typeof port.runtime.hasUrgentPendingEvents === "function"
+          ? await port.runtime.hasUrgentPendingEvents(port.sessionId)
+          : (await port.runtime.getPendingEventCount(port.sessionId)) > 0;
+      if (hasBlockingPendingEvents ||
+          options.service.isRetrospectiveSafeToRun?.(sessionKey, now) === false ||
           state.pendingReflexWakeup || state.pendingContinuationWakeup || state.pendingPeerChatWakeup) {
         return;
       }
@@ -802,6 +835,69 @@ export function createSessionDriver(
             ),
           };
         }
+        const recentStagesSummary = (ledger.recentStages ?? []).map((stage) => ({
+          goalKind: stage.goalKind,
+          ...(stage.goal !== undefined && { goal: stage.goal }),
+          onlineMinutes: Math.round(stage.onlineMs / 60_000),
+          closed: stage.closed,
+        }));
+        const projectSinceSummary =
+          ledger.projectSinceLastMilestone === undefined
+            ? undefined
+            : {
+                onlineMinutes: Math.round(
+                  ledger.projectSinceLastMilestone.onlineMs / 60_000
+                ),
+                approachSwitches:
+                  ledger.projectSinceLastMilestone.approachSwitches,
+                setbacks: ledger.projectSinceLastMilestone.setbacks,
+                stagesInterruptedBySetback:
+                  ledger.projectSinceLastMilestone.stagesInterruptedBySetback,
+              };
+        let droppedAgendaAlternatives:
+          | ReadonlyArray<{
+              readonly id: string;
+              readonly text: string;
+              readonly note?: string;
+            }>
+          | undefined;
+        let openLearningOpportunities:
+          | ReadonlyArray<{
+              readonly key: string;
+              readonly kind: string;
+              readonly severity: string;
+              readonly occurrences: number;
+            }>
+          | undefined;
+        let activeReflexCount: number | undefined;
+        let exploredEnvelope: WorkspaceSpaceFrontierEnvelope | undefined;
+        if (options.service.retrospectiveContext !== undefined) {
+          try {
+            const ctx = await options.service.retrospectiveContext(sessionKey, now);
+            droppedAgendaAlternatives = ctx.droppedAgendaAlternatives;
+            openLearningOpportunities = ctx.openLearningOpportunities;
+            activeReflexCount = ctx.activeReflexCount;
+            exploredEnvelope = ctx.exploredEnvelope;
+          } catch {
+            // Read-only retrospective context is best-effort; never block review delivery.
+          }
+        } else if (options.service.agenda !== undefined) {
+          try {
+            const dropped = await options.service.agenda(sessionKey, {
+              status: "dropped",
+              limit: 5,
+            });
+            if (dropped.length > 0) {
+              droppedAgendaAlternatives = dropped.map((item) => ({
+                id: item.id,
+                text: item.text,
+                ...(item.note !== undefined && { note: item.note }),
+              }));
+            }
+          } catch {
+            // Read-only agenda snapshot is best-effort; never block retrospective delivery.
+          }
+        }
         const retroSignal = signal({
           sessionKey, kind: "macro_retrospective", source: "macro_retrospective", createdAt: now,
           summary: JSON.stringify({
@@ -812,16 +908,44 @@ export function createSessionDriver(
               projectWorkspaceId: ledger.projectWorkspaceId,
               ...(ledger.targetMilestoneId !== undefined && { targetMilestoneId: ledger.targetMilestoneId }),
               ...(ledger.approachId !== undefined && { approachId: ledger.approachId }),
+              ...(ledger.expectedStages !== undefined && { expectedStages: ledger.expectedStages }),
               closedStagesWithoutMilestone: ledger.closedStagesWithoutMilestone,
+              ...(ledger.expectedStages !== undefined && ledger.expectedStages > 0 &&
+                ledger.closedStagesWithoutMilestone > ledger.expectedStages && {
+                  stageBudgetOverrunRatio:
+                    Math.round((ledger.closedStagesWithoutMilestone / ledger.expectedStages) * 10) / 10,
+                }),
+              ...((ledger.reaffirmsWithoutMilestone ?? 0) > 0 && {
+                reaffirmsWithoutMilestone: ledger.reaffirmsWithoutMilestone,
+              }),
               totalOnlineMinutes: Math.round(ledger.totalOnlineMs / 60_000),
               reworkAndUpkeepMinutes: Math.round(ledger.reworkAndUpkeepOnlineMs / 60_000),
               knownCommuteMeters: Math.round(ledger.totalKnownCommuteM),
               topLosses: ledger.topLosses,
+              ...(projectSinceSummary !== undefined && {
+                projectSinceLastMilestone: projectSinceSummary,
+              }),
               ...(Object.keys(byGoalKindSummary).length > 0
                 ? { byGoalKind: byGoalKindSummary }
                 : {}),
+              ...(recentStagesSummary.length > 0
+                ? { recentStages: recentStagesSummary }
+                : {}),
             },
-            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure vs milestone progress. You may query knowledge/world/cognitive__analyze to compare upfront capability/infrastructure investments against recurring per-stage losses, update parent project milestones/approach via context__workspace, switch agendas, or call reaffirmApproach:true if you judge the current approach remains sound. Explicit prerequisite milestones (linked via parentMilestoneId) count as milestone progress rather than rework.",
+            ...(exploredEnvelope !== undefined && {
+              exploredEnvelope: {
+                ...exploredEnvelope,
+                bearings: exploredEnvelope.bearings.slice(0, 6),
+              },
+            }),
+            ...(droppedAgendaAlternatives !== undefined && droppedAgendaAlternatives.length > 0 && {
+              droppedAgendaAlternatives,
+            }),
+            ...(openLearningOpportunities !== undefined && openLearningOpportunities.length > 0 && {
+              openLearningOpportunities,
+            }),
+            ...(activeReflexCount !== undefined && { activeReflexCount }),
+            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure, recentStages, and reaffirmsWithoutMilestone vs milestone progress (and stageBudgetOverrunRatio, projectSinceLastMilestone, exploredEnvelope, droppedAgendaAlternatives, or openLearningOpportunities when present). Before updating context__workspace or calling reaffirmApproach:true, you may make read-only queries (resource__query for knowledge/spatial, cognitive__analyze) to verify game-mechanic, environment, or resource constraints and compare upfront capability/infrastructure investments against recurring per-stage losses. When stages overrun expectedStages or a search repeatedly returns empty, explicitly check whether the blocked sub-goal is truly a hard prerequisite for downstream milestones (or can be reordered/split) and whether exploredEnvelope reach matches the target's spatial scale (or calls for multi-leg checkpointed frontier progression rather than short single-leg round-trips). If you have been repeating a multi-step procedure or reactive maneuver across stages, you may also use skill__author to distill it into a reusable multi-step derived Skill and optionally bind learned skills via reflex__set; creating or binding a Skill is optional. Closing or switching a stage does not automatically update parent findings or constraints or drop superseded context__agenda items; record observed environmental constraints in findings, remove outdated constraints (removeConstraintIds), and drop or revise outdated agenda entries if they no longer fit. After recording your workspace/agenda decision, stop calling tools and reply with a brief text summary to end this review turn so action tools resume immediately on the next turn.",
           }),
         });
         state.limited = false;
@@ -1101,6 +1225,75 @@ export function createSessionDriver(
     return next;
   };
 
+  /**
+   * Event-policy hook registered while this Driver is active. It reports
+   * whether a pending macro retrospective owns the next idle thinking
+   * opportunity, so non-urgent event wakeups stay queued instead of waking a
+   * `fast` Run first. It never consumes the review, never drops an event, and
+   * never blocks an urgent (high/critical) event.
+   */
+  const canDeferNonUrgentForMacroRetrospective = async (
+    sessionKey: string
+  ): Promise<boolean> => {
+    const state = stateFor(sessionKey);
+    if (
+      !state.active ||
+      state.pendingInitialRun ||
+      state.pendingReflexWakeup ||
+      state.pendingContinuationWakeup ||
+      state.pendingPeerChatWakeup ||
+      options.service.peekMacroRetrospective?.(sessionKey) === undefined ||
+      options.service.isRetrospectiveSafeToRun?.(sessionKey, clock()) === false
+    ) {
+      return false;
+    }
+    const record = await options.service.get(sessionKey);
+    if (
+      record === null ||
+      record.phase !== "running" ||
+      !record.briefDelivered
+    ) {
+      return false;
+    }
+    const wakeup = await options.wakeups.read(sessionKey);
+    const now = clock();
+    if (
+      hasActiveSleepWakeup(state, wakeup) ||
+      (wakeup !== null && wakeup.at <= now)
+    ) {
+      return false;
+    }
+    const spec = await options.service.spec(sessionKey);
+    const maxRuns =
+      spec?.limits.maxRunsPerHour ?? DEFAULT_SESSION_LIMITS.maxRunsPerHour;
+    const maxConsecutiveFailures =
+      spec?.limits.maxConsecutiveFailedRuns ??
+      DEFAULT_SESSION_LIMITS.maxConsecutiveFailedRuns;
+    if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
+      return false;
+    }
+    // A deferred background notice arriving while the Driver is idle would
+    // otherwise wait for the next heartbeat timer. Wake one immediate
+    // evaluation so the retrospective runs and the queue drains promptly.
+    if (
+      !state.evaluating &&
+      !state.running &&
+      !state.deferredRetroTickScheduled
+    ) {
+      state.deferredRetroTickScheduled = true;
+      queueMicrotask(() => {
+        state.deferredRetroTickScheduled = false;
+        if (state.active && !state.evaluating && !state.running) {
+          void tick(sessionKey).catch((error: unknown) => {
+            state.lastError =
+              error instanceof Error ? error.message : String(error);
+          });
+        }
+      });
+    }
+    return true;
+  };
+
   const missedWakeup = async (
     sessionKey: string,
     startedAt: number
@@ -1215,6 +1408,12 @@ export function createSessionDriver(
             });
           }
         });
+      state.unsubscribeRetroDeferral?.();
+      state.unsubscribeRetroDeferral =
+        options.service.registerMacroRetrospectiveDeferral?.(
+          sessionKey,
+          () => canDeferNonUrgentForMacroRetrospective(sessionKey)
+        );
       state.unsubscribeObserver = port?.observer.subscribe((event) => {
         if (event.kind === "tool:batch_after") {
           state.toolBatchCount += 1;
@@ -1358,6 +1557,8 @@ export function createSessionDriver(
       state.unsubscribeContinuation = undefined;
       state.unsubscribePeerChat?.();
       state.unsubscribePeerChat = undefined;
+      state.unsubscribeRetroDeferral?.();
+      state.unsubscribeRetroDeferral = undefined;
       if (state.running === undefined) {
         return;
       }

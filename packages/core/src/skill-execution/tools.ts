@@ -429,7 +429,8 @@ export function createSkillExecutionTools(
       return { executionId, status: "stopped" as const };
     }
     const snapshot = await options.runtime.getStatus(executionId);
-    return snapshot && isExecutionTerminalStatus(snapshot.status)
+    return snapshot &&
+      (isExecutionTerminalStatus(snapshot.status) || snapshot.status === "unknown")
       ? snapshot
       : undefined;
   };
@@ -449,7 +450,9 @@ export function createSkillExecutionTools(
     if (outcome.kind !== "requested") return outcome;
     const snapshot = await waitForStop(async (waitSignal) => {
       const snap = await options.execution.getStatus(executionId, access, waitSignal);
-      return isExecutionTerminalStatus(snap.status) ? snap : undefined;
+      return isExecutionTerminalStatus(snap.status) || snap.status === "unknown"
+        ? snap
+        : undefined;
     }, settleWaitMs, signal);
     return snapshot === undefined ? outcome : { kind: "confirmed" as const, snapshot };
   };

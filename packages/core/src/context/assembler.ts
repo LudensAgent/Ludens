@@ -335,13 +335,15 @@ const TAIL_CLOSING = "</runtime_context>";
 const CROSS_RUN_DELTA_AMORTIZATION_CALLS = 4;
 // The cache discount cancels on both sides: rotate for a persistent delta when
 // persistentDeltaTokens * K > postAnchorHistoryTokens + newAnchorTokens.
-// Live epochs averaged 6.5 calls. Cap savings at eight calls because other
-// state changes can end the epoch before a small delta repays a rotation.
+// Cap normal savings at eight calls; once overlay pins are exhausted, price
+// across the remaining Epoch window (up to 24 calls) so a saturated Epoch
+// rotates cleanly instead of bleeding unpinnable deltas for dozens of calls.
 const PERSISTENT_DELTA_AMORTIZATION_CALLS = 8;
+const SATURATED_PERSISTENT_DELTA_AMORTIZATION_CALLS = 24;
 // A frozen overlay pin keeps a byte-identical mid-Epoch delta out of the tail
 // without invalidating post-anchor history cache hits. Bound the per-Epoch
 // accumulation and only pin entries large enough to repay the extra message.
-const MAX_EPOCH_OVERLAY_PINS = 4;
+const MAX_EPOCH_OVERLAY_PINS = 16;
 const MIN_OVERLAY_PIN_TOKENS = 200;
 const MIN_OVERLAY_PIN_REMAINING_CALLS = 3;
 const SUB_MINUTE_RELATIVE_AGE_RE = /\b\d+(?:\.\d+)?s ago\b/;
@@ -717,8 +719,13 @@ export function assembleContextForBuild(
     const remainingCallsBeforeTrim = Math.floor(
       Math.max(0, input.profile.maxHistoryMessages - input.history.length) / 2
     );
+    const existingOverlayPins = runAnchor.overlayPins ?? [];
+    const pinsExhausted = existingOverlayPins.length >= MAX_EPOCH_OVERLAY_PINS;
     const persistentAmortizationCalls = Math.min(
-      PERSISTENT_DELTA_AMORTIZATION_CALLS, remainingCallsBeforeTrim
+      pinsExhausted
+        ? SATURATED_PERSISTENT_DELTA_AMORTIZATION_CALLS
+        : PERSISTENT_DELTA_AMORTIZATION_CALLS,
+      remainingCallsBeforeTrim
     );
     // Within a Run, only price deltas from the layout that separates volatile observations.
     const previousDelta = isCrossRunAnchor || input.splitVolatileTail === true
@@ -747,12 +754,11 @@ export function assembleContextForBuild(
     const postAnchorHistoryTokens = () => historyMessageTokens
       .slice(runAnchor.splitHistoryAt)
       .reduce((total, tokens) => total + tokens, 0);
-    const existingOverlayPins = runAnchor.overlayPins ?? [];
     const lastPinSplitHistoryAt =
       existingOverlayPins.at(-1)?.splitHistoryAt ?? runAnchor.splitHistoryAt;
     const overlayPinSlotAvailable =
       (isCrossRunAnchor || input.splitVolatileTail === true) &&
-      existingOverlayPins.length < MAX_EPOCH_OVERLAY_PINS &&
+      !pinsExhausted &&
       input.history.length > lastPinSplitHistoryAt &&
       remainingCallsBeforeTrim >= MIN_OVERLAY_PIN_REMAINING_CALLS;
     const canAppendOverlayPin =

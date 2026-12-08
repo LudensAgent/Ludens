@@ -694,7 +694,30 @@ export function createSessionStehStore(
       await state.writeTail;
       await hydrateFromDisk(sessionKey, state);
 
-      const weights = resolveStehPricingWeights(model, pricingWeights);
+      // Chronological appends and changes to exclusions can reuse the stable timestamp order.
+      if (state.recordsNeedSort) {
+        state.records.sort((a, b) => a.at - b.at);
+        state.recordsNeedSort = false;
+      }
+
+      let recordedModel: string | undefined;
+      if (model === undefined) {
+        for (let i = state.records.length - 1; i >= 0; i--) {
+          const record = state.records[i]!;
+          if (
+            record.kind === "call" &&
+            (coreSessionId === undefined || record.sid === coreSessionId) &&
+            record.model !== undefined
+          ) {
+            recordedModel = record.model;
+            break;
+          }
+        }
+      }
+      const weights = resolveStehPricingWeights(
+        model ?? recordedModel,
+        pricingWeights
+      );
       const pricingKey = weightsKey(weights);
 
       const excluded = [
@@ -747,11 +770,6 @@ export function createSessionStehStore(
         }
       }
 
-      // Chronological appends and changes to exclusions can reuse the stable timestamp order.
-      if (state.recordsNeedSort) {
-        state.records.sort((a, b) => a.at - b.at);
-        state.recordsNeedSort = false;
-      }
       const segments: PersistedCallRecord[][] = [];
       const actions: PersistedActionRecord[] = [];
       const metrics = new Map<PersistedCallRecord, StehCallMetrics>();

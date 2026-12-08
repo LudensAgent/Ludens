@@ -968,3 +968,198 @@ test("legacy open project workspaces track stall clocks and emit factual stage_r
   assert.equal(afterSwitch.recentStages?.at(-1)?.outcome, "switched");
   assert.ok(afterSwitch.vector.frustration < frustrationBeforeSwitch);
 });
+
+test("frontier-aware affect suppresses false penalties for partial progress, multi-leg exploration, and active expansion while preserving stationary/circling penalties and premature-abandon tempering", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "affect-frontier-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence() });
+  const stageA = await store.create({
+    sessionId: "s",
+    horizon: "stage",
+    goal: "Explore east for livestock",
+    summary: "Search east",
+    checklist: ["Locate livestock"],
+  });
+  const stageB: WorkingContext = {
+    ...stageA,
+    workspaceId: "stage-b",
+    goal: "Switch to backup task",
+    summary: "Backup",
+    checklist: [{ id: "chk_b", text: "Run backup", status: "pending", updatedAt: 0 }],
+  };
+
+  // 1. partial_progress executions never count as failures or inflate frustration/boredom.
+  const partialCtrl = new AffectSessionController({
+    sessionDir: join(dir, "partial"),
+    sessionKey: "s",
+    clock: () => 0,
+    config: { enabled: true },
+  });
+  const baseRun = {
+    workspace: stageA,
+    hasToolCalls: true,
+    isWaiting: false,
+    offlineIntervals: [],
+    pausedIntervals: [],
+    openAgendas: [],
+    suspendedStages: [],
+  };
+  await partialCtrl.recordRun({ ...baseRun, at: 0 });
+  for (let i = 0; i < 6; i++) {
+    await partialCtrl.recordExecution({
+      at: (i + 1) * 10_000,
+      offlineIntervals: [],
+      pausedIntervals: [],
+      skillId: "move.explore_toward",
+      status: "partial_progress",
+      repetitionDetected: false,
+    });
+  }
+  const afterPartial = partialCtrl.readCognitionState(60_000, [], []);
+  assert.equal(afterPartial.stage?.recentFailuresCount, 0, "partial_progress must not count as failure");
+  assert.equal(afterPartial.vector.frustration, 0, "partial_progress must not raise frustration");
+  assert.deepEqual(afterPartial.recentDrivers, [], "partial_progress must not log failure drivers");
+
+  // 2. Repeated same-skill completions that expand the frontier reset sameActionStreak (no >=5 boredom spike),
+  //    whereas circling/stationary completions still trigger the streak penalty.
+  for (const [label, frontierExpanded, expectedBoredomDeltaPositive] of [
+    ["frontier-expanding multi-leg exploration", true, false],
+    ["stationary/circling same-skill loop", false, true],
+  ] as const) {
+    const ctrl = new AffectSessionController({
+      sessionDir: join(dir, label.replace(/[^a-z]+/g, "-")),
+      sessionKey: "s",
+      clock: () => 0,
+      config: { enabled: true },
+    });
+    await ctrl.setVector({ energy: 0.8, boredom: 0.2, frustration: 0.1, satisfaction: 0.4, curiosity: 0.5 });
+    for (let i = 0; i < 6; i++) {
+      await ctrl.recordExecution({
+        at: 0,
+        offlineIntervals: [],
+        pausedIntervals: [],
+        skillId: "move.explore_toward",
+        status: "completed",
+        repetitionDetected: false,
+        frontierExpanded,
+      });
+    }
+    const boredom = ctrl.readCognitionState(0, [], []).vector.boredom;
+    if (expectedBoredomDeltaPositive) {
+      assert.ok(boredom > 0.17, `${label}: 5th & 6th completions should raise boredom (got ${boredom})`);
+    } else {
+      assert.ok(boredom < 0.15, `${label}: frontier expansion should not trigger streak boredom (got ${boredom})`);
+    }
+  }
+
+  // 3. activelyExpandingFrontier suppresses stagnant_run and grants mild 4-sector novelty (persisted across restart),
+  //    while non-expanding stalled runs (or allBlocked) still apply stagnant_run.
+  for (const [label, opts, expectStagnantFrustration] of [
+    ["active frontier expansion", { activelyExpandingFrontier: true, unvisitedHorizontalSectors: 4 }, false],
+    ["circling visited sectors", { activelyExpandingFrontier: false, unvisitedHorizontalSectors: 4 }, true],
+    ["active expansion with all checklist blocked", { activelyExpandingFrontier: true, unvisitedHorizontalSectors: 4, allBlocked: true }, true],
+  ] as const) {
+    const sessionDir = join(dir, label.replace(/[^a-z]+/g, "-"));
+    const ctrl = new AffectSessionController({
+      sessionDir,
+      sessionKey: "s",
+      clock: () => 0,
+      config: { enabled: true, stallRuns: 1 },
+    });
+    const ws = opts.allBlocked
+      ? { ...stageA, checklist: stageA.checklist!.map((c) => ({ ...c, status: "blocked" as const })) }
+      : stageA;
+    await ctrl.setVector({ energy: 0.8, boredom: 0.3, frustration: 0.2, satisfaction: 0.4, curiosity: 0.5 });
+    await ctrl.recordRun({
+      ...baseRun,
+      workspace: ws,
+      at: 0,
+      activelyExpandingFrontier: opts.activelyExpandingFrontier,
+      unvisitedHorizontalSectors: opts.unvisitedHorizontalSectors,
+    });
+    const vec = ctrl.readCognitionState(0, [], []).vector;
+    if (expectStagnantFrustration) {
+      assert.ok(vec.frustration > 0.2, `${label}: stagnant_run should raise frustration (got ${vec.frustration})`);
+    } else {
+      assert.equal(vec.frustration, 0.2, `${label}: stagnant_run must be suppressed`);
+      assert.ok(vec.curiosity > 0.5, `${label}: crossing 4-sector tier should emit mild novelty`);
+      // Persisted tier prevents re-awarding novelty for the same tier after restart.
+      await ctrl.flush();
+      const restored = new AffectSessionController({
+        sessionDir,
+        sessionKey: "s",
+        clock: () => 0,
+        config: { enabled: true, stallRuns: 1 },
+      });
+      await restored.load();
+      // Same tier after restart must not re-fire; next tier within 120s cooldown stays suppressed, then fires once elapsed.
+      const beforeSameTier = restored.readCognitionState(60_000, [], []).vector.curiosity;
+      await restored.recordRun({
+        ...baseRun,
+        workspace: ws,
+        at: 60_000,
+        activelyExpandingFrontier: true,
+        unvisitedHorizontalSectors: 4,
+      });
+      assert.ok(
+        restored.readCognitionState(60_000, [], []).vector.curiosity <= beforeSameTier + 1e-9,
+        "same 4-sector tier must not re-fire novelty after restart",
+      );
+      const beforeCooldown = restored.readCognitionState(90_000, [], []).vector.curiosity;
+      await restored.recordRun({
+        ...baseRun,
+        workspace: ws,
+        at: 90_000,
+        activelyExpandingFrontier: true,
+        unvisitedHorizontalSectors: 8,
+      });
+      assert.ok(
+        restored.readCognitionState(90_000, [], []).vector.curiosity <= beforeCooldown + 1e-9,
+        "novelty cooldown holds for next tier within 120s",
+      );
+      const beforeThirdTier = restored.readCognitionState(200_000, [], []).vector.curiosity;
+      await restored.recordRun({
+        ...baseRun,
+        workspace: ws,
+        at: 200_000,
+        activelyExpandingFrontier: true,
+        unvisitedHorizontalSectors: 12,
+      });
+      assert.ok(
+        restored.readCognitionState(200_000, [], []).vector.curiosity > beforeThirdTier,
+        "crossing a new 4-sector tier after 120s cooldown emits mild novelty",
+      );
+    }
+  }
+
+  // 4. Premature abandon tempers stage_switched relief unless switching from genuine struggle.
+  for (const [label, frustration, stageOnlineMs, recentUnfinishedSwitches, expected] of [
+    ["first quick 0-progress abandon", 0.3, 5 * 60_000, 1, [0.8, 0.4, 0.27]],
+    ["repeated unfinished switch even after 20m", 0.3, 20 * 60_000, 2, [0.8, 0.4, 0.27]],
+    ["first switch after long 20m stage keeps normal relief", 0.3, 20 * 60_000, 1, [0.8, 0.35, 0.195]],
+    ["genuine high-frustration struggle keeps struggle relief", 0.55, 5 * 60_000, 2, [0.9, 0.25, 0.3575]],
+  ] as const) {
+    const ctrl = new AffectSessionController({
+      sessionDir: join(dir, label.replace(/[^a-z0-9]+/g, "-")),
+      sessionKey: "s",
+      clock: () => 0,
+      config: { enabled: true, stallRuns: 100 },
+    });
+    await ctrl.recordRun({ ...baseRun, at: 0 });
+    await ctrl.recordRun({ ...baseRun, at: stageOnlineMs });
+    await ctrl.setVector({ energy: 0.8, boredom: 0.4, frustration, satisfaction: 0.4, curiosity: 0.5 });
+    await ctrl.recordRun({
+      ...baseRun,
+      workspace: stageB,
+      previousWorkspace: stageA,
+      at: stageOnlineMs,
+      recentUnfinishedSwitches,
+    });
+    const vec = ctrl.readCognitionState(stageOnlineMs, [], []).vector;
+    assert.deepEqual(
+      [vec.energy, vec.boredom, vec.frustration].map((n) => Number(n.toFixed(6))),
+      expected,
+      label,
+    );
+  }
+});

@@ -982,4 +982,61 @@ describe("reflex tools and engine", () => {
       assert.match(notices[1]?.summary ?? "", /payload\.missingField/);
     });
   });
+
+  it("accepts optional note or description alias on reflex__set and persists note", async () => {
+    await withDir(async (dataDir) => {
+      const store = createReflexStore({ dataDir });
+      const tools = createReflexTools({
+        store,
+        sessionKey: "session-1",
+        resolveSkill: async () => SKILL,
+        clock: () => 1_000,
+      });
+      const setTool = tools.find((tool) => tool.name === REFLEX_TOOL_NAMES.set);
+      assert.ok(setTool);
+
+      const viaDescription = await setTool.handler(
+        {
+          eventType: "entity_entered",
+          conditions: [{ field: "urgency", op: "eq", value: "high" }],
+          skill: "grid.move_step",
+          inputs: { target: "east" },
+          description: "Retreat from nearby hostile",
+        },
+        {} as never
+      );
+      assert.equal(viaDescription.status, "completed");
+
+      const viaNote = await setTool.handler(
+        {
+          eventType: "entity_entered",
+          conditions: [],
+          skill: "grid.move_step",
+          inputs: { target: "west" },
+          note: "Second standing rule",
+        },
+        {} as never
+      );
+      assert.equal(viaNote.status, "completed");
+
+      const tooLong = await setTool.handler(
+        {
+          eventType: "entity_entered",
+          conditions: [],
+          skill: "grid.move_step",
+          inputs: { target: "west" },
+          description: "x".repeat(201),
+        },
+        {} as never
+      );
+      assert.equal(tooLong.status, "failed");
+
+      // Reload from disk using a fresh store instance to verify persistence validation.
+      const reloaded = await createReflexStore({ dataDir }).list("session-1");
+      assert.deepEqual(
+        reloaded.map((entry) => entry.note),
+        ["Retreat from nearby hostile", "Second standing rule"]
+      );
+    });
+  });
 });

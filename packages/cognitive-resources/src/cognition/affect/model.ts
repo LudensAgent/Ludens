@@ -146,11 +146,14 @@ export function applyAffectEvent(
       curiosity += 0.10;
       break;
     case "stage_switched":
-      frustration *= 0.65;
       if (event.fromStruggle) {
+        frustration *= 0.65;
         energy += 0.10;
         boredom -= 0.15;
+      } else if (event.prematureAbandon) {
+        frustration *= 0.90;
       } else {
+        frustration *= 0.65;
         boredom -= 0.05;
       }
       break;

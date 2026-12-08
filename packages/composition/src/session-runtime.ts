@@ -40,7 +40,7 @@ import {
   stampedSourcesForSession,
 } from "@ludens/composition/events";
 import { startObservationFeed } from "@ludens/composition/observations";
-import { normalizeResourceKey } from "@ludens/composition/goal-progress";
+import { isMovementAction, normalizeResourceKey } from "@ludens/composition/goal-progress";
 import { STAGE_LEDGER_GUIDE } from "@ludens/composition/prompts";
 import {
   createSkillLayer,
@@ -412,6 +412,12 @@ export interface CreateSessionRuntimeInput {
     readonly executionId: string;
     readonly skillLabel: string;
   } | null;
+  /**
+   * Optional composition hook that keeps non-urgent event wakeups queued while
+   * a scheduled strategic turn (such as a pending macro retrospective) is ready
+   * to run. High and critical events never defer.
+   */
+  readonly shouldDeferNonUrgentWakeup?: () => boolean | Promise<boolean>;
   /** Optional read-only inspection of any currently running P6 execution. */
   readonly getActiveExecution?: () =>
     | Promise<{ readonly executionId: string; readonly label?: string } | null>
@@ -473,7 +479,13 @@ export interface CreateSessionRuntimeInput {
   readonly toolPackages?: MindRuntimeToolPackageOptions;
   readonly readAffectState?: () => AffectCognitionState | undefined;
   readonly readObservedExpenditureBaseline?: () => ObservedExpenditureBaseline | undefined;
-  readonly onExecutionOutcome?: (outcome: { skillId: string; status: string; repetitionDetected: boolean; at: number }) => void;
+  readonly onExecutionOutcome?: (outcome: {
+    skillId: string;
+    status: string;
+    repetitionDetected: boolean;
+    displacementM?: number;
+    at: number;
+  }) => void;
   /** Adapter-observed self spaces for this session's anchor catalog. */
   readonly onObservedSpace?: (space: string) => void;
   readonly readVisitedSpatialCells?: (spaceId?: string) => ReadonlyArray<readonly number[]>;
@@ -899,15 +911,19 @@ function mergePeerChatSignal(
   };
 }
 
+const PARTIAL_PROGRESS_DISPLACEMENT_M = 16;
+
 export interface ExecutionRepetitionSample {
   readonly skillId: string;
   readonly targetKey?: string;
   readonly status: string;
   readonly reason?: string;
+  readonly partialProgress?: boolean;
   readonly at: number;
 }
 
 function isHardFailureSample(entry: ExecutionRepetitionSample): boolean {
+  if (entry.partialProgress === true) return false;
   if (entry.status !== "failed") return entry.status === "unknown";
   return entry.reason === undefined || !BOUNDED_BUDGET_STOP_REASONS.has(entry.reason);
 }
@@ -1150,7 +1166,7 @@ export function createExecutionRepetitionTracker(
         placementGeometryFailures >= 3 &&
         options?.blueprintToolsAvailable === true &&
         options?.hasActiveBlueprint === false
-          ? ' Repeated placement geometry failures observed with no active spatial blueprint; if building a multi-cell structure, optional blueprint__design (which reconciles already-placed cells in siteBounds) + blueprint__plan(operation:"next_batch") computes reachable steps, visible {support, face}, and vantages.'
+          ? ' Repeated placement geometry failures observed with no active spatial blueprint; for any multi-cell layout (structure, plot, enclosure, stair, or grading), lightweight blueprint__design (runs in background, reconciles existing cells in siteBounds) + blueprint__plan(operation:"next_batch") computes reachable steps, visible {support, face}, and vantages.'
           : "";
       return {
         id: "session.repetition-facts",
@@ -1380,6 +1396,20 @@ export function formatCompactInputParams(
   return `${ordered.slice(0, maxFields).join(", ")}, ...`;
 }
 
+/**
+ * Collapse whitespace and keep the first sentence, falling back to a bounded
+ * prefix with an ellipsis. Both base and derived skill indexes share this so a
+ * description is never repeated in two slightly different truncations.
+ */
+function conciseSkillSentence(cleaned: string, maxChars = 96): string {
+  const sentenceEnd = cleaned.search(/[.!?。！？](?:\s|$)/);
+  if (sentenceEnd > 0 && sentenceEnd <= maxChars) {
+    return cleaned.slice(0, sentenceEnd + 1);
+  }
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, maxChars - 3).trimEnd()}...`;
+}
+
 export function formatBaseSkillCatalog(
   entries: ReadonlyArray<{
     readonly skillId: string;
@@ -1396,15 +1426,8 @@ export function formatBaseSkillCatalog(
     const id = entry.skillId.trim();
     if (id.length === 0 || byId.has(id)) continue;
     const cleaned = entry.description.replace(/\s+/g, " ").trim();
-    const sentenceEnd = cleaned.search(/[.!?。！？](?:\s|$)/);
-    const firstSentence =
-      sentenceEnd > 0 && sentenceEnd <= 96
-        ? cleaned.slice(0, sentenceEnd + 1)
-        : cleaned.length <= 96
-          ? cleaned
-          : `${cleaned.slice(0, 93).trimEnd()}...`;
     byId.set(id, {
-      description: firstSentence,
+      description: conciseSkillSentence(cleaned),
       ...(entry.params === undefined ? {} : { params: entry.params }),
     });
   }
@@ -1420,6 +1443,111 @@ export function formatBaseSkillCatalog(
     "Base skills (call by skillId; capability__list/resource__read for nested schemas):",
     ...lines,
   ].join("\n");
+}
+
+export interface DerivedSkillIndexEntry {
+  readonly skillId: string;
+  readonly description: string;
+  readonly params?: string;
+  readonly status: "active" | "candidate";
+  /** Exact `namespace/skillId@version#contentHash` for unpromoted candidates. */
+  readonly refString?: string;
+}
+
+const DERIVED_SKILL_SENTENCE_CHARS = 95;
+
+/**
+ * Render the Agent-visible index of learned (derived) Skills for the dynamic
+ * `<runtime_context>` tail. It is deliberately separate from
+ * `formatBaseSkillCatalog` so the cached system prompt stays byte-stable while
+ * learned Skills appear and change. Returns `undefined` when no derived Skill
+ * exists, so a session with none pays zero context tokens.
+ */
+export function formatDerivedSkillIndex(
+  entries: readonly DerivedSkillIndexEntry[],
+  options?: { readonly maxActive?: number; readonly maxCandidates?: number },
+): string | undefined {
+  const maxActive = Math.max(0, options?.maxActive ?? 12);
+  const maxCandidates = Math.max(0, options?.maxCandidates ?? 3);
+  const activeById = new Map<
+    string,
+    { readonly description: string; readonly params?: string }
+  >();
+  const candidateById = new Map<
+    string,
+    {
+      readonly description: string;
+      readonly params?: string;
+      readonly refString: string;
+    }
+  >();
+  for (const entry of entries) {
+    const id = entry.skillId.trim();
+    if (id.length === 0) continue;
+    const description = conciseSkillSentence(
+      entry.description.replace(/\s+/g, " ").trim(),
+      DERIVED_SKILL_SENTENCE_CHARS,
+    );
+    const params = entry.params === undefined ? {} : { params: entry.params };
+    if (entry.status === "active") {
+      if (!activeById.has(id)) {
+        activeById.set(id, { description, ...params });
+      }
+    } else if (entry.refString !== undefined && !candidateById.has(id)) {
+      candidateById.set(id, { description, refString: entry.refString, ...params });
+    }
+  }
+  // A promoted skill must never also appear as a pending candidate.
+  for (const id of activeById.keys()) candidateById.delete(id);
+
+  const compareIds = (a: string, b: string): number =>
+    a < b ? -1 : a > b ? 1 : 0;
+  const active = [...activeById.entries()]
+    .sort((a, b) => compareIds(a[0], b[0]))
+    .slice(0, maxActive);
+  const candidates = [...candidateById.entries()]
+    .sort((a, b) => compareIds(a[0], b[0]))
+    .slice(0, maxCandidates);
+
+  const lines: string[] = [];
+  if (active.length > 0) {
+    lines.push(
+      "Learned skills (active derived; call via skill__execute by skillId or bind via reflex__set):",
+    );
+    for (const [id, info] of active) {
+      const head = info.params === undefined ? id : `${id}(${info.params})`;
+      lines.push(
+        info.description.length > 0
+          ? `- ${head}: ${info.description}`
+          : `- ${head}`,
+      );
+    }
+    if (activeById.size > active.length) {
+      lines.push(
+        `(+${activeById.size - active.length} more active derived skills; use capability__list to inspect all)`,
+      );
+    }
+  }
+  if (candidates.length > 0) {
+    lines.push(
+      "Pending derived candidates (trial via skill__execute with exact ref, then skill__manage promote_after_trial):",
+    );
+    for (const [id, info] of candidates) {
+      const head = info.params === undefined ? id : `${id}(${info.params})`;
+      const reference = `${head} [ref=${info.refString}]`;
+      lines.push(
+        info.description.length > 0
+          ? `- ${reference}: ${info.description}`
+          : `- ${reference}`,
+      );
+    }
+    if (candidateById.size > candidates.length) {
+      lines.push(
+        `(+${candidateById.size - candidates.length} more candidates)`,
+      );
+    }
+  }
+  return lines.length === 0 ? undefined : lines.join("\n");
 }
 
 function stableSkillCatalogPrompts(
@@ -1618,7 +1746,10 @@ export async function createSessionRuntime(
           value: environmentFacts.gameVersion,
         };
   const executionBindings = input.baseImplementations.entries.map(
-    (entry) => entry.identity
+    (entry) => ({
+      ...entry.identity,
+      ...(entry.readOnly === true ? { readOnly: true as const } : {}),
+    })
   );
 
   const grant = input.grants.find(
@@ -1663,6 +1794,13 @@ export async function createSessionRuntime(
     readonly includesChatSend?: boolean;
     readonly originRunId?: string;
     readonly standingOrder?: true;
+    readonly startPosition?: {
+      readonly x: number;
+      readonly y: number;
+      readonly z: number;
+      readonly spaceId?: string;
+      readonly observedAt: number;
+    };
   }
   const activeExecMeta = new Map<string, ActiveExecutionMeta>();
   // The L4 observer consumes repetition metadata independently of P6 completion delivery.
@@ -1765,6 +1903,11 @@ export async function createSessionRuntime(
   const historicalActiveRefsByIdentity = new Map<string, SkillRef>();
   const openCandidateHeadByKey = new Map<string, SkillRef>();
   const shadowedCandidateHeadByKey = new Map<string, SkillRef>();
+  // Learned-skill tail cache. Populated at startup and refreshed after a Skill
+  // mutation, so the per-turn context reader never performs discovery I/O.
+  let cachedDerivedSkillIndex: string | undefined;
+  let cachedDerivedSkillIndexUpdatedAt = 0;
+  let onSkillIndexMutated: (() => void) | undefined;
   let resolveInstalledSkillImpl = buildInstalledSkillResolver([]);
   const rebuildInstalledSkillResolver = (): void => {
     resolveInstalledSkillImpl = buildInstalledSkillResolver(
@@ -1826,6 +1969,7 @@ export async function createSessionRuntime(
       shadowedCandidateHeadByKey.set(key, ref);
     }
     rebuildInstalledSkillResolver();
+    onSkillIndexMutated?.();
   };
   const resolveInstalledSkill = (handle: string): SkillRef | undefined =>
     resolveInstalledSkillImpl(handle);
@@ -1844,12 +1988,11 @@ export async function createSessionRuntime(
     authoringSubagent: {
       model: input.blueprintModel ?? input.model,
       modelName: input.profiles.deliberate.model,
-      // The isolated author uses reasoning regardless of the main loop's cache settings.
+      // Empirical benchmark with strict tail thinkingGuidance: high effort achieves
+      // 100% validation pass rate with lower total latency and higher JS quality than low/disabled.
       reasoning: {
         enabled: true,
-        effort: input.profiles.deliberate.reasoning?.enabled === true
-          ? (input.profiles.deliberate.reasoning.effort ?? "low")
-          : "low",
+        effort: "high",
       },
       principalKey: input.profileId,
       ...(input.skillAuthorStore === undefined
@@ -1861,9 +2004,15 @@ export async function createSessionRuntime(
       ...(input.onSkillAuthorUpdated === undefined
         ? {}
         : { onJobUpdated: input.onSkillAuthorUpdated }),
-      ...(input.onSkillAuthorCompleted === undefined
-        ? {}
-        : { onJobCompleted: input.onSkillAuthorCompleted }),
+      // Author completion can publish a candidate without going through the
+      // management tool, so refresh the learned-skill tail here as well.
+      onJobCompleted: (record) => {
+        try {
+          input.onSkillAuthorCompleted?.(record);
+        } finally {
+          onSkillIndexMutated?.();
+        }
+      },
     },
     clock,
   });
@@ -1883,74 +2032,79 @@ export async function createSessionRuntime(
     readonly description: string;
     readonly params?: string;
   }[] = [];
-  {
-    type DiscoveryItem = Awaited<ReturnType<typeof skills.discovery.list>>["items"][number];
-    const rankActive = (item: DiscoveryItem) => {
-      const registration = item.owner.registration;
-      const bound = executionBindings.length > 0 && (item.kind === "base"
-        ? registration?.status === "registered" && executionBindings.some(binding =>
-            binding.bindingKey === registration.implementation.bindingKey &&
-            binding.implementationId === registration.implementation.implementationId &&
-            binding.implementationVersion === registration.implementation.implementationVersion &&
-            (binding.registrationId === undefined || binding.registrationId === registration.registrationId) &&
-            (binding.providerRegistrationRevision === undefined || binding.providerRegistrationRevision === registration.providerRegistrationRevision))
-        : item.requiredImplementations !== undefined && item.requiredImplementations.every(required =>
-            executionBindings.some(binding =>
-              binding.bindingKey === required.bindingKey &&
-              binding.implementationId === required.implementationId &&
-              binding.implementationVersion === required.implementationVersion)));
-      const release = item.release?.status === "active" ? item.release : undefined;
-      return {
-        item,
-        bound: Number(bound),
-        compatible: Number(item.compatibility.status === "compatible"),
-        isDefault: Number(release?.isDefault === true),
-        revision: release?.releaseRevision ?? -1,
-        version: /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(item.ref.version),
-        identity: skillRefIdentityKey(item.ref),
-      };
+  type DiscoveryItem = Awaited<ReturnType<typeof skills.discovery.list>>["items"][number];
+  const rankActive = (item: DiscoveryItem) => {
+    const registration = item.owner.registration;
+    const bound = executionBindings.length > 0 && (item.kind === "base"
+      ? registration?.status === "registered" && executionBindings.some(binding =>
+          binding.bindingKey === registration.implementation.bindingKey &&
+          binding.implementationId === registration.implementation.implementationId &&
+          binding.implementationVersion === registration.implementation.implementationVersion &&
+          (binding.registrationId === undefined || binding.registrationId === registration.registrationId) &&
+          (binding.providerRegistrationRevision === undefined || binding.providerRegistrationRevision === registration.providerRegistrationRevision))
+      : item.requiredImplementations !== undefined && item.requiredImplementations.every(required =>
+          executionBindings.some(binding =>
+            binding.bindingKey === required.bindingKey &&
+            binding.implementationId === required.implementationId &&
+            binding.implementationVersion === required.implementationVersion)));
+    const release = item.release?.status === "active" ? item.release : undefined;
+    return {
+      item,
+      bound: Number(bound),
+      compatible: Number(item.compatibility.status === "compatible"),
+      isDefault: Number(release?.isDefault === true),
+      revision: release?.releaseRevision ?? -1,
+      version: /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(item.ref.version),
+      identity: skillRefIdentityKey(item.ref),
     };
-    const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
-    const compareActive = (a: ReturnType<typeof rankActive>, b: ReturnType<typeof rankActive>) => {
-      const rank = a.bound - b.bound || a.compatible - b.compatible ||
-        a.isDefault - b.isDefault || a.revision - b.revision;
-      if (rank !== 0) return rank;
-      if (a.version === null || b.version === null) {
-        return compareText(a.item.ref.version, b.item.ref.version) || compareText(a.identity, b.identity);
-      }
-      for (const index of [1, 2, 3]) {
-        const difference = BigInt(a.version[index]!) - BigInt(b.version[index]!);
+  };
+  const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+  const compareActive = (a: ReturnType<typeof rankActive>, b: ReturnType<typeof rankActive>) => {
+    const rank = a.bound - b.bound || a.compatible - b.compatible ||
+      a.isDefault - b.isDefault || a.revision - b.revision;
+    if (rank !== 0) return rank;
+    if (a.version === null || b.version === null) {
+      return compareText(a.item.ref.version, b.item.ref.version) || compareText(a.identity, b.identity);
+    }
+    for (const index of [1, 2, 3]) {
+      const difference = BigInt(a.version[index]!) - BigInt(b.version[index]!);
+      if (difference !== 0n) return difference > 0n ? 1 : -1;
+    }
+    const aPrerelease = a.version[4];
+    const bPrerelease = b.version[4];
+    if (aPrerelease === undefined || bPrerelease === undefined) {
+      return Number(aPrerelease === undefined) - Number(bPrerelease === undefined) ||
+        compareText(a.identity, b.identity);
+    }
+    const aParts = aPrerelease.split(".");
+    const bParts = bPrerelease.split(".");
+    for (let index = 0; index < Math.min(aParts.length, bParts.length); index += 1) {
+      const left = aParts[index]!;
+      const right = bParts[index]!;
+      const leftNumeric = /^\d+$/.test(left);
+      const rightNumeric = /^\d+$/.test(right);
+      if (leftNumeric && rightNumeric) {
+        const difference = BigInt(left) - BigInt(right);
         if (difference !== 0n) return difference > 0n ? 1 : -1;
+      } else {
+        const difference = Number(rightNumeric) - Number(leftNumeric) || compareText(left, right);
+        if (difference !== 0) return difference;
       }
-      const aPrerelease = a.version[4];
-      const bPrerelease = b.version[4];
-      if (aPrerelease === undefined || bPrerelease === undefined) {
-        return Number(aPrerelease === undefined) - Number(bPrerelease === undefined) ||
-          compareText(a.identity, b.identity);
-      }
-      const aParts = aPrerelease.split(".");
-      const bParts = bPrerelease.split(".");
-      for (let index = 0; index < Math.min(aParts.length, bParts.length); index += 1) {
-        const left = aParts[index]!;
-        const right = bParts[index]!;
-        const leftNumeric = /^\d+$/.test(left);
-        const rightNumeric = /^\d+$/.test(right);
-        if (leftNumeric && rightNumeric) {
-          const difference = BigInt(left) - BigInt(right);
-          if (difference !== 0n) return difference > 0n ? 1 : -1;
-        } else {
-          const difference = Number(rightNumeric) - Number(leftNumeric) || compareText(left, right);
-          if (difference !== 0) return difference;
-        }
-      }
-      return aParts.length - bParts.length || compareText(a.identity, b.identity);
-    };
+    }
+    return aParts.length - bParts.length || compareText(a.identity, b.identity);
+  };
+  /**
+   * One bounded discovery pass. Startup and post-mutation refreshes share it so
+   * ranking, candidate-head selection and page bounds never diverge.
+   */
+  const scanSkillDiscovery = async () => {
     const primaryActive = new Map<string, ReturnType<typeof rankActive>>();
     const primaryBase = new Map<string, ReturnType<typeof rankActive>>();
     const openCandidates: {
       readonly ref: SkillRef;
       readonly revision: number;
     }[] = [];
+    const itemByIdentity = new Map<string, DiscoveryItem>();
     let cursor: string | undefined;
     for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
       const page = await skills.discovery.list({
@@ -1960,6 +2114,7 @@ export async function createSessionRuntime(
         ...(cursor === undefined ? {} : { cursor }),
       });
       for (const item of page.items) {
+        itemByIdentity.set(skillRefIdentityKey(item.ref), item);
         const isActiveBase =
           item.kind === "base" &&
           item.owner.registration?.status === "registered";
@@ -1992,10 +2147,74 @@ export async function createSessionRuntime(
       if (page.nextCursor === undefined) break;
       cursor = page.nextCursor;
     }
-    for (const [key, { item }] of primaryActive) {
+    return { primaryActive, primaryBase, openCandidates, itemByIdentity };
+  };
+  type SkillDiscoveryScan = Awaited<ReturnType<typeof scanSkillDiscovery>>;
+
+  const derivedSkillIndexEntry = (
+    item: DiscoveryItem,
+    status: DerivedSkillIndexEntry["status"],
+  ): DerivedSkillIndexEntry => {
+    const schema = item.inlineInputSchema ??
+      (item.inputContract === undefined
+        ? undefined
+        : contractsByRef.get(
+            `${item.inputContract.id}@${item.inputContract.version}`,
+          )?.input);
+    const params = formatCompactInputParams(schema);
+    return {
+      skillId: item.ref.skillId,
+      description: item.description,
+      ...(params === undefined ? {} : { params }),
+      status,
+      ...(status === "candidate"
+        ? {
+            refString: `${item.ref.namespace}/${item.ref.skillId}@${item.ref.version}#${item.ref.contentHash}`,
+          }
+        : {}),
+    };
+  };
+  /**
+   * Rebuild only the learned-skill tail from one scan. Active derived releases
+   * are listed first; open candidate heads are listed separately unless an
+   * active release already owns the same readable name.
+   */
+  const updateDerivedSkillIndex = (scan: SkillDiscoveryScan): void => {
+    const entries: DerivedSkillIndexEntry[] = [];
+    for (const { item } of scan.primaryActive.values()) {
+      if (item.kind === "derived") {
+        entries.push(derivedSkillIndexEntry(item, "active"));
+      }
+    }
+    const activeKeys = new Set(scan.primaryActive.keys());
+    const candidateHeads = new Map<
+      string,
+      { readonly ref: SkillRef; readonly revision: number }
+    >();
+    for (const entry of scan.openCandidates) {
+      const key = `${entry.ref.namespace}/${entry.ref.skillId}`;
+      if (activeKeys.has(key)) continue;
+      const previous = candidateHeads.get(key);
+      if (previous === undefined || entry.revision >= previous.revision) {
+        candidateHeads.set(key, entry);
+      }
+    }
+    for (const entry of candidateHeads.values()) {
+      const item = scan.itemByIdentity.get(skillRefIdentityKey(entry.ref));
+      if (item !== undefined) {
+        entries.push(derivedSkillIndexEntry(item, "candidate"));
+      }
+    }
+    cachedDerivedSkillIndex = formatDerivedSkillIndex(entries);
+    cachedDerivedSkillIndexUpdatedAt = clock();
+  };
+
+  {
+    const scan = await scanSkillDiscovery();
+    for (const [key, { item }] of scan.primaryActive) {
       primaryActiveRefByKey.set(key, item.ref);
     }
-    for (const { item } of primaryBase.values()) {
+    for (const { item } of scan.primaryBase.values()) {
       const contract = item.inputContract === undefined
         ? undefined
         : contractsByRef.get(`${item.inputContract.id}@${item.inputContract.version}`);
@@ -2007,7 +2226,7 @@ export async function createSessionRuntime(
       });
     }
     const highestOpenCandidateRevision = new Map<string, number>();
-    for (const entry of openCandidates) {
+    for (const entry of scan.openCandidates) {
       const key = `${entry.ref.namespace}/${entry.ref.skillId}`;
       const previousRevision = highestOpenCandidateRevision.get(key) ?? -1;
       if (entry.revision >= previousRevision) {
@@ -2020,7 +2239,21 @@ export async function createSessionRuntime(
       }
     }
     rebuildInstalledSkillResolver();
+    updateDerivedSkillIndex(scan);
   }
+  // Mutations are rare, so re-scanning after one is cheap; a generation token
+  // keeps an older in-flight scan from overwriting a newer one. The per-turn
+  // context reader itself never performs discovery I/O.
+  let derivedSkillIndexRefreshGeneration = 0;
+  const refreshDerivedSkillIndex = async (): Promise<void> => {
+    const generation = ++derivedSkillIndexRefreshGeneration;
+    const scan = await scanSkillDiscovery();
+    if (generation !== derivedSkillIndexRefreshGeneration) return;
+    updateDerivedSkillIndex(scan);
+  };
+  onSkillIndexMutated = () => {
+    void refreshDerivedSkillIndex().catch(() => undefined);
+  };
   let activeSessionIdForTail: SessionId | undefined;
   let blueprintDesignSequence = 0;
   const blueprintDesignEvents = {
@@ -2059,6 +2292,22 @@ export async function createSessionRuntime(
     world: input.world,
     environment: cognitionEnvironment,
     ...(hasAdapterSpatialHooks || input.host.observeSpatialRegion === undefined ? {} : { resolveSpaceId }),
+    resolveActorPose: () => {
+      if (
+        input.host.readHealth().state !== "ready" ||
+        lastActorPosition === undefined ||
+        clock() - lastActorPosition.observedAt > BLUEPRINT_OBSERVATION_MAX_AGE_MS ||
+        (lastActorPosition.spaceId !== undefined && lastDimension !== undefined &&
+          lastDimension !== "unknown" && lastActorPosition.spaceId !== lastDimension)
+      ) {
+        return undefined;
+      }
+      const { x, y, z } = lastActorPosition;
+      return {
+        actorPosition: { x, y, z },
+        actorEyePosition: { x, y: y + 1.62, z },
+      };
+    },
     ...(knowledgeDomains === undefined ? {} : { knowledgeDomains }),
     ...(spatial === undefined
       ? {}
@@ -2203,9 +2452,25 @@ export async function createSessionRuntime(
       : { placementGeometryFailureReasons: new Set(declaredPlacementReasons) }
   );
   const focusAlignmentTracker = createFocusAlignmentTracker();
+  const PLAN_CHURN_ESCALATION_COOLDOWN_MS = 180_000;
+  const PLAN_CHURN_REVISIONS_THRESHOLD = 3;
+  const PLAN_CHURN_FAILURE_WINDOW_MS = 60_000;
+  const FOCUS_DRIFT_TTL_MS = 300_000;
   let cachedActiveWorkspaceId: string | undefined;
   let cachedActiveChecklistItemId: string | undefined;
   let cachedActiveDetour = false;
+  let cachedUnfinishedRevisions = 0;
+  const cachedBlockedChecklistItems = new Map<string, string>();
+  let pendingFocusDrift:
+    | {
+        readonly targetItemId: string;
+        readonly blockedNote: string;
+        readonly activeItemId?: string;
+        readonly at: number;
+      }
+    | undefined;
+  let recentExecutionFailureAt: number | undefined;
+  let lastPlanChurnEscalationAt: number | undefined;
   const syncActiveChecklistItem = (
     workspace: WorkingContext | null,
     forceReplace: boolean
@@ -2215,6 +2480,9 @@ export async function createSessionRuntime(
         cachedActiveWorkspaceId = undefined;
         cachedActiveChecklistItemId = undefined;
         cachedActiveDetour = false;
+        cachedUnfinishedRevisions = 0;
+        cachedBlockedChecklistItems.clear();
+        pendingFocusDrift = undefined;
       }
       return;
     }
@@ -2225,13 +2493,34 @@ export async function createSessionRuntime(
       cachedActiveWorkspaceId = undefined;
       cachedActiveChecklistItemId = undefined;
       cachedActiveDetour = false;
+      cachedUnfinishedRevisions = 0;
+      cachedBlockedChecklistItems.clear();
+      pendingFocusDrift = undefined;
       return;
     }
+    const workspaceChanged = cachedActiveWorkspaceId !== workspace.workspaceId;
     cachedActiveWorkspaceId = workspace.workspaceId;
     cachedActiveChecklistItemId = workspace.checklist?.find(
       (item) => item.status === "active"
     )?.id;
     cachedActiveDetour = workspace.detour !== undefined;
+    cachedUnfinishedRevisions = workspace.unfinishedRevisions ?? 0;
+    cachedBlockedChecklistItems.clear();
+    for (const item of workspace.checklist ?? []) {
+      if (item.status === "blocked") {
+        cachedBlockedChecklistItems.set(
+          item.id,
+          item.note?.trim() || item.text
+        );
+      }
+    }
+    if (
+      pendingFocusDrift !== undefined &&
+      (workspaceChanged ||
+        !cachedBlockedChecklistItems.has(pendingFocusDrift.targetItemId))
+    ) {
+      pendingFocusDrift = undefined;
+    }
   };
   const agenda = input.contextState?.enabled === false ? undefined : input.contextState?.agenda?.store;
   const workspaceSnapshots = new Map<SessionId, { active?: WorkingContext; project?: WorkingContext }>();
@@ -2633,7 +2922,15 @@ export async function createSessionRuntime(
       const oldest = activeExecMeta.keys().next().value;
       if (oldest !== undefined) activeExecMeta.delete(oldest);
     }
-    activeExecMeta.set(executionId, meta);
+    const startPosition =
+      meta.startPosition ??
+      (lastActorPosition !== undefined && clock() - lastActorPosition.observedAt <= 120_000
+        ? { ...lastActorPosition }
+        : undefined);
+    activeExecMeta.set(
+      executionId,
+      startPosition === undefined ? meta : { ...meta, startPosition }
+    );
     if (!meta.standingOrder && activeRunTrace !== undefined) {
       if (activeRunTrace.actions.length >= 8) {
         activeRunTrace.actions.shift();
@@ -2662,6 +2959,9 @@ export async function createSessionRuntime(
     }
     const failureReason =
       status === "failed" ? extractFailureReasonCode(summary) : undefined;
+    if (status === "failed") {
+      recentExecutionFailureAt = at;
+    }
     if (runningSkill?.executionId === executionId) {
       runningSkill = undefined;
     }
@@ -2686,14 +2986,28 @@ export async function createSessionRuntime(
     const meta = activeExecMeta.get(executionId);
     if (meta === undefined) return;
     activeExecMeta.delete(executionId);
-    const { includesChatSend, originRunId, standingOrder, ...sampleMeta } = meta;
-    const sample = {
+    const { includesChatSend, originRunId, standingOrder, startPosition, ...sampleMeta } = meta;
+    const position = lastActorPosition;
+    const displacementM =
+      startPosition !== undefined &&
+      position !== undefined &&
+      position.observedAt >= startPosition.observedAt &&
+      clock() - position.observedAt <= 120_000 &&
+      position.spaceId === startPosition.spaceId
+        ? Math.hypot(position.x - startPosition.x, position.z - startPosition.z)
+        : undefined;
+    const partialProgress =
+      status === "failed" &&
+      isMovementAction(meta.skillId) &&
+      displacementM !== undefined &&
+      displacementM >= PARTIAL_PROGRESS_DISPLACEMENT_M;
+    const sample: ExecutionRepetitionSample = {
       ...sampleMeta,
       status,
       ...(failureReason === undefined ? {} : { reason: failureReason }),
+      ...(partialProgress ? { partialProgress: true } : {}),
       at,
     };
-    const position = lastActorPosition;
     if (position !== undefined && input.host.readHealth().state === "ready" &&
         clock() - position.observedAt <= 120_000) {
       const insideActiveBlueprint = cognition.readActiveBlueprints().some(({ status, spaceId, bounds }) => {
@@ -2713,19 +3027,40 @@ export async function createSessionRuntime(
       retirePeerChatForActiveRun(originRunId);
     }
     repetitionTracker.record(sample);
+    const outcomeStatus = partialProgress
+      ? "partial_progress"
+      : status === "failed" && !isHardFailureSample(sample)
+        ? "budget_stopped"
+        : status;
     input.onExecutionOutcome?.({
       skillId: meta.skillId,
-      status: status === "failed" && !isHardFailureSample(sample) ? "budget_stopped" : status,
+      status: outcomeStatus,
       at,
       repetitionDetected: repetitionTracker.signal(at) !== undefined,
+      ...(displacementM === undefined ? {} : { displacementM }),
     });
   };
   const READ_ONLY_PROBE_SKILL_PATTERN =
     /(?:^|[._-])(?:status|observe|inspect(?:[._-]box)?|query|list|read|find|facts)$/i;
   const isReadOnlyProbeSkillId = (skillId: string): boolean =>
     READ_ONLY_PROBE_SKILL_PATTERN.test(skillId);
+  const IDLE_WAKEUP_WINDOW_MS = 15 * 60_000;
+  const IDLE_WAKEUP_ESCALATE_CONSECUTIVE = 2;
+  const IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS = 180;
   let consecutiveIdleWakeups = 0;
   let idleWaitScheduledSeconds = 0;
+  const idleWakeupHistory: Array<{ readonly at: number; readonly seconds: number }> = [];
+  const windowIdleWaitSeconds = (now: number): number => {
+    const cutoff = now - IDLE_WAKEUP_WINDOW_MS;
+    while (idleWakeupHistory.length > 0 && idleWakeupHistory[0]!.at < cutoff) {
+      idleWakeupHistory.shift();
+    }
+    return idleWakeupHistory.reduce((sum, entry) => sum + entry.seconds, 0);
+  };
+  const shouldEscalateIdleWakeup = (windowSeconds: number): boolean =>
+    consecutiveIdleWakeups >= 1 &&
+    (consecutiveIdleWakeups >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE ||
+      windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS);
   const resetIdleWaitStreak = (): void => {
     consecutiveIdleWakeups = 0;
     idleWaitScheduledSeconds = 0;
@@ -3410,8 +3745,10 @@ export async function createSessionRuntime(
                   Number.isFinite(rawAfter) &&
                   rawAfter > 0
                 ) {
+                  const rounded = Math.round(rawAfter);
                   consecutiveIdleWakeups += 1;
-                  idleWaitScheduledSeconds += Math.round(rawAfter);
+                  idleWaitScheduledSeconds += rounded;
+                  idleWakeupHistory.push({ at: clock(), seconds: rounded });
                 }
                 return res;
               },
@@ -3706,6 +4043,22 @@ export async function createSessionRuntime(
             });
           }
         }
+        // Learned (derived) Skills change during a session, so they live in the
+        // volatile tail instead of the cached system prompt. The cache is
+        // refreshed on mutation, never per turn, and is absent when the
+        // session has no derived Skills (zero token overhead).
+        if (
+          cachedDerivedSkillIndex !== undefined &&
+          cachedDerivedSkillIndex.length > 0
+        ) {
+          out.push({
+            id: "skill:learned_index",
+            kind: "observation" as const,
+            source: "skill_catalog",
+            summary: cachedDerivedSkillIndex,
+            createdAt: cachedDerivedSkillIndexUpdatedAt,
+          });
+        }
         const repetitionSignal = repetitionTracker.signal(clock(), {
           blueprintToolsAvailable: hasBlueprintDesignTool,
           hasActiveBlueprint: hasActiveSpatialBlueprintWork(
@@ -3759,18 +4112,49 @@ export async function createSessionRuntime(
           consecutiveIdleWakeups >= 1 &&
           idleWaitScheduledSeconds >= 60
         ) {
+          const now = clock();
           const minutes = Math.round(idleWaitScheduledSeconds / 60);
           const durationText =
             minutes >= 1 ? `~${minutes}m` : `${idleWaitScheduledSeconds}s`;
           const wakeupNoun =
             consecutiveIdleWakeups === 1 ? "wakeup" : "wakeups";
+          const windowSeconds = windowIdleWaitSeconds(now);
+          const windowNote =
+            windowSeconds > idleWaitScheduledSeconds
+              ? ` (~${Math.max(1, Math.round(windowSeconds / 60))}m total scheduled wait in the last 15m)`
+              : "";
+          const escalatedReviewNote = shouldEscalateIdleWakeup(windowSeconds)
+            ? " Review current state, available local resources/actions, or another agenda item before scheduling another idle wait."
+            : "";
           out.push({
             id: "session:idle-wait",
             kind: "observation",
             source: "runtime",
-            summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled ${wakeupNoun} (${durationText} scheduled) with no non-read-only skill execution in between. Continuing to wait, choosing bounded non-conflicting work (including via setDetour / focusRef:"detour"), or suspending the stage for another context__agenda item is your choice; background world timers also advance while you act.`,
-            createdAt: clock(),
+            summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled ${wakeupNoun} (${durationText} scheduled)${windowNote} with no non-read-only skill execution in between. Continuing to wait, choosing bounded non-conflicting work (including via setDetour / focusRef:"detour"), or suspending the stage for another context__agenda item is your choice; background world timers also advance while you act.${escalatedReviewNote}`,
+            createdAt: now,
           });
+        }
+        if (pendingFocusDrift !== undefined) {
+          const now = clock();
+          if (now - pendingFocusDrift.at > FOCUS_DRIFT_TTL_MS) {
+            pendingFocusDrift = undefined;
+          } else {
+            const activeNote =
+              pendingFocusDrift.activeItemId !== undefined
+                ? ` while active item ${pendingFocusDrift.activeItemId} remains open`
+                : "";
+            const reasonSnippet =
+              pendingFocusDrift.blockedNote.length > 90
+                ? `${pendingFocusDrift.blockedNote.slice(0, 90)}...`
+                : pendingFocusDrift.blockedNote;
+            out.push({
+              id: "session:focus-drift",
+              kind: "observation",
+              source: "runtime",
+              summary: `Focus drift fact: a recent action targeted blocked checklist item ${pendingFocusDrift.targetItemId} (${reasonSnippet})${activeNote} without updating the workspace plan. Confirm whether new evidence or a different method/capability resolves the prior blocker before committing more travel or rework.`,
+              createdAt: pendingFocusDrift.at,
+            });
+          }
         }
         if (activeSessionIdForTail !== undefined) {
           const focusAlignmentSignal = focusAlignmentTracker.signal(
@@ -3879,6 +4263,9 @@ export async function createSessionRuntime(
         }
         return ids;
       },
+      ...(input.shouldDeferNonUrgentWakeup === undefined
+        ? {}
+        : { shouldDeferNonUrgentWakeup: input.shouldDeferNonUrgentWakeup }),
       onWakeupRunAccepted: async (observation) => {
         activeWakeupSignals = { runId: observation.runId };
         const { trigger } = observation;
@@ -3996,6 +4383,23 @@ export async function createSessionRuntime(
               skillLabel: observation.skillLabel,
               at: observation.at,
             });
+            if (observation.focusRef !== undefined) {
+              const blockedNote = cachedBlockedChecklistItems.get(
+                observation.focusRef
+              );
+              if (blockedNote !== undefined) {
+                pendingFocusDrift = {
+                  targetItemId: observation.focusRef,
+                  blockedNote,
+                  ...(cachedActiveChecklistItemId === undefined
+                    ? {}
+                    : { activeItemId: cachedActiveChecklistItemId }),
+                  at: observation.at,
+                };
+              } else if (observation.focusRef === cachedActiveChecklistItemId) {
+                pendingFocusDrift = undefined;
+              }
+            }
           },
           handles: { ...activeHandles, projectSkillRef: handles.projectSkillRef },
           clock,
@@ -4116,7 +4520,59 @@ export async function createSessionRuntime(
     })(),
     ...(input.reasoning === undefined
       ? {}
-      : { reasoning: input.reasoning }),
+      : {
+          reasoning:
+            input.reasoning.modeDefaults === undefined
+              ? input.reasoning
+              : {
+                  ...input.reasoning,
+                  modeDefaults: (trigger) => {
+                    const baseDefault = input.reasoning!.modeDefaults!(trigger);
+                    if (
+                      hasScheduleWakeupTool &&
+                      trigger.type === "scheduled" &&
+                      trigger.reason === "agent_wakeup" &&
+                      baseDefault?.mode === "fast" &&
+                      shouldEscalateIdleWakeup(windowIdleWaitSeconds(clock()))
+                    ) {
+                      return {
+                        mode: "deliberate",
+                        reason: "runtime escalation: repeated idle wakeup review",
+                        source: "runtime",
+                      };
+                    }
+                    if (
+                      (trigger.type === "execution_completed" ||
+                        trigger.type === "execution_failed" ||
+                        trigger.type === "game_event") &&
+                      baseDefault?.mode === "fast"
+                    ) {
+                      const now = clock();
+                      const cooldownClear =
+                        lastPlanChurnEscalationAt === undefined ||
+                        now - lastPlanChurnEscalationAt >= PLAN_CHURN_ESCALATION_COOLDOWN_MS;
+                      const activeDrift =
+                        pendingFocusDrift !== undefined &&
+                        now - pendingFocusDrift.at <= FOCUS_DRIFT_TTL_MS;
+                      const churnAfterFailure =
+                        cachedUnfinishedRevisions >= PLAN_CHURN_REVISIONS_THRESHOLD &&
+                        recentExecutionFailureAt !== undefined &&
+                        now - recentExecutionFailureAt <= PLAN_CHURN_FAILURE_WINDOW_MS;
+                      if (cooldownClear && (activeDrift || churnAfterFailure)) {
+                        lastPlanChurnEscalationAt = now;
+                        return {
+                          mode: "deliberate",
+                          reason: activeDrift
+                            ? "runtime escalation: action targeted blocked checklist item"
+                            : "runtime escalation: high plan churn after failure",
+                          source: "runtime",
+                        };
+                      }
+                    }
+                    return baseDefault;
+                  },
+                },
+        }),
     ...(input.lease === undefined ? {} : { lease: input.lease }),
     observability: { hooks: observer.hooks },
     clock,
@@ -4577,10 +5033,13 @@ export async function createSessionRuntime(
       };
     };
     const stopStandingOrderResults = input.stores.l4.subscribe((event) => {
+      const settledUnknown =
+        event.type === "important_event" && event.status === "unknown";
       if (
         event.type !== "completed" &&
         event.type !== "failed" &&
-        event.type !== "cancelled"
+        event.type !== "cancelled" &&
+        !settledUnknown
       ) {
         return;
       }

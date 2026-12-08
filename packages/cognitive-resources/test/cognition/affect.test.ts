@@ -57,6 +57,8 @@ test("events change only their specified dimensions", () => {
     [{ type: "stage_switched" }, { stalled: true }, [0.5, 0.45, 0.325, 0.5, 0.5]],
     [{ type: "stage_switched", fromStruggle: false }, undefined, [0.5, 0.45, 0.325, 0.5, 0.5]],
     [{ type: "stage_switched", fromStruggle: true }, undefined, [0.6, 0.35, 0.325, 0.5, 0.5]],
+    [{ type: "stage_switched", prematureAbandon: true }, undefined, [0.5, 0.5, 0.45, 0.5, 0.5]],
+    [{ type: "stage_switched", prematureAbandon: true, fromStruggle: true }, undefined, [0.6, 0.35, 0.325, 0.5, 0.5]],
   ];
   for (const [event, opts, expected] of cases) {
     expectVector(affect.applyAffectEvent(middle, event, opts), expected, JSON.stringify({ event, opts }));

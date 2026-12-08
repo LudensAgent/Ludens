@@ -1220,6 +1220,150 @@ test("inventory slot coalesces duplicate qualifier-free stacks while preserving 
   assert.equal(runtimeFacts?.assetCounts?.get("ingot"), 74);
 });
 
+test("inventory slot groups duplicate durability-annotated tools highest-first while preserving metadata boundaries", () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly raw: string;
+    readonly expected: string;
+    readonly counts?: Readonly<Record<string, number>>;
+  }> = [
+    {
+      label: "eight duplicate durable tools sort highest-first and bound middle slots",
+      raw: [
+        "cutter x1 (5/131) [s39]",
+        "cutter x1 (131/131) [s22]",
+        "cutter x1 (80/131) [s27]",
+        "cutter x1 (131/131) [s19]",
+        "cutter x1 (40/131) [s30]",
+        "cutter x1 (131/131) [s9]",
+        "cutter x1 (131/131) [s25]",
+        "cutter x1 (131/131) [s24]",
+      ].join(", ") + " (2 empty, e.g. s1,s2)",
+      expected:
+        "cutter x8 [s9:131/131, s19:131/131, s22:131/131, s24:131/131, s25:131/131, +2 more, s39:5/131] (2 empty, e.g. s1,s2)",
+      counts: { cutter: 8 },
+    },
+    {
+      label: "equal durability ratio sorts by higher remaining then ascending slot",
+      raw: "cutter x1 (25/50) [s1], cutter x1 (50/100) [s2], cutter x1 (50/100) [s10], cutter x1 (50/100) [s3]",
+      expected: "cutter x4 [s2:50/100, s3:50/100, s10:50/100, s1:25/50]",
+      counts: { cutter: 4 },
+    },
+    {
+      label: "distinct non-durability metadata and equipment slots are never merged",
+      raw: [
+        "cutter x1 (131/131) [s19]",
+        "cutter x1 (100/131) [s45 off-hand]",
+        "cutter x1 (90/131) [off-hand]",
+        "cutter x1 (80/131) [equipped]",
+        "cutter x1 (131/131; mod:a) [s1]",
+        "cutter x1 (70/131; mod:a) [s2]",
+        "cutter x1 (120/131; mod:b) [s3]",
+        "cutter x1 (60/131) [s20]",
+        "vial x1 (tonic) [s4]",
+        "vial x1 (tonic) [s5]",
+      ].join(", "),
+      expected: [
+        "cutter x2 [s19:131/131, s20:60/131]",
+        "cutter x2 [s45 off-hand:100/131, off-hand:90/131]",
+        "cutter x1 (80/131) [equipped]",
+        "cutter x2 (mod:a) [s1:131/131, s2:70/131]",
+        "cutter x1 (120/131; mod:b) [s3]",
+        "vial x1 (tonic) [s4]",
+        "vial x1 (tonic) [s5]",
+      ].join(", "),
+      counts: { cutter: 8, vial: 2 },
+    },
+    {
+      label: "comma-separated and multi-parenthetical metadata stay intact and never merge across distinct tags",
+      raw: "cutter x1 (131/131, mod:a, tier:2) [s1], cutter x1 (70/131) (mod:a; tier:2) [s2], cutter x1 (120/131, mod:b) [s3]",
+      expected: "cutter x2 (mod:a; tier:2) [s1:131/131, s2:70/131], cutter x1 (120/131, mod:b) [s3]",
+    },
+    {
+      label: "missing slot ids and mixed slotted/unslotted entries format cleanly",
+      raw: "cutter x1 (50/100), cutter x1 (100/100), cutter x1 (100/100) [s4], cutter x1 (50/100)",
+      expected: "cutter x4 [s4:100/100, 100/100, 50/100, 50/100]",
+      counts: { cutter: 4 },
+    },
+    {
+      label: "durability without max sorts by remaining descending and keeps formatting",
+      raw: "probe x1 (40 dur) [s2], probe x1 (dur: 120) [s1], cell x1 (50/?) [s4], cell x1 (120/?) [s3], gauge x1 (0/0) [s6], gauge x1 (0/0) [s5]",
+      expected: "probe x2 [s1:dur: 120, s2:40 dur], cell x2 [s3:120/?, s4:50/?], gauge x2 [s5:0/0, s6:0/0]",
+      counts: { probe: 2, cell: 2, gauge: 2 },
+    },
+    {
+      label: "stackable durable items preserve per-slot quantity and keep pre-compacted stacks intact",
+      raw: "fiber x11 [s1:5,s2:3,s3:3], gauge x2 (20/100) [s4], gauge x1 (35/100) [s6]",
+      expected: "fiber x11 [s1:5,s2:3,s3:3], gauge x3 [s6:35/100, s4:20/100x2]",
+      counts: { fiber: 11, gauge: 3 },
+    },
+    {
+      label: "malformed or ambiguous durability entries remain verbatim alongside valid groups",
+      raw: [
+        "bad0 x0 (10/10) [s1]",
+        "bad2 x1 (10/20, 5/10) [s2]",
+        "bad3 x1 (10/20, 5 dur) [s3]",
+        "bad4 x1 (10/9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999) [s4]",
+        "bad5 x1 (9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 dur) [s5]",
+        "bad6 x1 (   ) [s6]",
+        "cutter x1 (10/100) [s7]",
+        "cutter x1 (80/100) [s8]",
+      ].join(", "),
+      expected: [
+        "bad0 x0 (10/10) [s1]",
+        "bad2 x1 (10/20, 5/10) [s2]",
+        "bad3 x1 (10/20, 5 dur) [s3]",
+        "bad4 x1 (10/9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999) [s4]",
+        "bad5 x1 (9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 dur) [s5]",
+        "bad6 x1 (   ) [s6]",
+        "cutter x2 [s8:80/100, s7:10/100]",
+      ].join(", "),
+    },
+    {
+      label: "single durable item stays unchanged even alongside another unique item",
+      raw: "cutter x1 (131/131) [s19], lamp x4 [s20]",
+      expected: "cutter x1 (131/131) [s19], lamp x4 [s20]",
+      counts: { cutter: 1, lamp: 4 },
+    },
+  ];
+
+  const declaration = { selfSubject: SELF, fields: { inventory: "inventory.slots" } };
+  for (const tc of cases) {
+    const entry = fact(SELF, "inventory.slots", tc.raw, 1_000);
+    const signal = createStateSnapshotSignal({
+      declaration,
+      facts: [entry],
+      executions: [],
+      online: true,
+      now: 2_000,
+    });
+    const invLine = signal?.summary.split("\n")[1] ?? "";
+    assert.equal(invLine, `- inventory: ${tc.expected} (observedAt 1000)`, tc.label);
+    if (tc.counts !== undefined) {
+      const expectedCounts = new Map(Object.entries(tc.counts));
+      const displayed = invLine.match(/^- inventory: (.+) \(observedAt 1000\)$/)?.[1] ?? "";
+      assert.deepEqual(parseAssetCounts(displayed, "complete"), expectedCounts, `${tc.label}: displayed counts`);
+      assert.deepEqual(extractWorkspaceRuntimeFacts([entry], declaration)?.assetCounts, expectedCounts, `${tc.label}: raw counts`);
+    }
+  }
+
+  // Large inventory of 25 duplicate durable items remains compact and within value budget.
+  const many = Array.from({ length: 25 }, (_, i) => `cutter x1 (${i + 1}/131) [s${i + 1}]`).join(", ");
+  const boundedSignal = createStateSnapshotSignal({
+    declaration,
+    facts: [fact(SELF, "inventory.slots", many, 1_000)],
+    executions: [],
+    online: true,
+    now: 2_000,
+  });
+  const boundedLine = boundedSignal?.summary.split("\n")[1] ?? "";
+  assert.equal(
+    boundedLine,
+    "- inventory: cutter x25 [s25:25/131, s24:24/131, s23:23/131, s22:22/131, s21:21/131, +19 more, s1:1/131] (observedAt 1000)",
+  );
+  assert.ok(boundedLine.length < STATE_SNAPSHOT_MAX_VALUE_CHARS);
+});
+
 test("tight inventory reports observed slot occupancy and combined wear for duplicate equipment", () => {
   const bulk = "fiber x11 [s1:5,s2:3,s3:3]";
   const worn = "gauge x2 (20/100) [s4], gauge x1 (1/30) [s5]";

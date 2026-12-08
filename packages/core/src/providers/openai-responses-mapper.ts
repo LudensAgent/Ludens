@@ -16,6 +16,7 @@ import type {
 } from "@ludens/core/protocol/model.ts";
 import type { OpenAiResponseContext } from "@ludens/core/providers/openai-chat-mapper.ts";
 import type { OpenAiCacheFields } from "@ludens/core/providers/openai-chat-types.ts";
+import { parseToolArguments } from "@ludens/core/providers/tool-arguments.ts";
 
 const OPENAI_TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 const RUNTIME_CONTEXT_PREFIX = "<runtime_context>\n";
@@ -432,37 +433,6 @@ export function toOpenAiResponsesRequest(
   }
 
   return body;
-}
-
-interface ParsedToolArguments {
-  arguments: Record<string, unknown>;
-  rawArguments: string;
-  argumentsError?: string;
-}
-
-function parseToolArguments(rawArguments: string): ParsedToolArguments {
-  if (rawArguments.trim() === "") {
-    return { arguments: {}, rawArguments };
-  }
-
-  try {
-    const parsed: unknown = JSON.parse(rawArguments);
-    if (isRecord(parsed)) {
-      return { arguments: parsed, rawArguments };
-    }
-    return {
-      arguments: {},
-      rawArguments,
-      argumentsError: "Tool arguments must be a JSON object",
-    };
-  } catch (error) {
-    return {
-      arguments: {},
-      rawArguments,
-      argumentsError:
-        error instanceof Error ? error.message : "Invalid tool arguments JSON",
-    };
-  }
 }
 
 function mapResponsesUsage(value: unknown): {

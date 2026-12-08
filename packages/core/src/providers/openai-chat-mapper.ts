@@ -24,6 +24,7 @@ import type {
   OpenAiToolCall,
   ReasoningDialect,
 } from "@ludens/core/providers/openai-chat-types.ts";
+import { parseToolArguments } from "@ludens/core/providers/tool-arguments.ts";
 
 export interface OpenAiResponseContext {
   providerId: ProviderId;
@@ -374,37 +375,6 @@ function mapContent(value: unknown): string | undefined {
     throw protocolError("choices[0].message.content must be a string or null");
   }
   return value;
-}
-
-interface ParsedToolArguments {
-  arguments: Record<string, unknown>;
-  rawArguments: string;
-  argumentsError?: string;
-}
-
-function parseToolArguments(rawArguments: string): ParsedToolArguments {
-  if (rawArguments.trim() === "") {
-    return { arguments: {}, rawArguments };
-  }
-
-  try {
-    const parsed: unknown = JSON.parse(rawArguments);
-    if (isRecord(parsed)) {
-      return { arguments: parsed, rawArguments };
-    }
-    return {
-      arguments: {},
-      rawArguments,
-      argumentsError: "Tool arguments must be a JSON object",
-    };
-  } catch (error) {
-    return {
-      arguments: {},
-      rawArguments,
-      argumentsError:
-        error instanceof Error ? error.message : "Invalid tool arguments JSON",
-    };
-  }
 }
 
 function mapToolCall(value: unknown, index: number): ToolCall {

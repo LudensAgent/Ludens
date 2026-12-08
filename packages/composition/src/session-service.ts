@@ -115,6 +115,7 @@ import {
 } from "@ludens/composition/learning-signals";
 import {
   createGenericLearningDetectorRegistrations,
+  type ExecutionFactData,
   type ReflexPreemptionFactData,
   type SetbackDeclaration,
 } from "@ludens/composition/learning-detectors";
@@ -218,6 +219,7 @@ import {
   type AssetDurabilityReading,
   type WorkingContext,
   type WorkingContextStore,
+  type WorkspaceSpaceFrontierEnvelope,
 } from "@ludens/core/context-state";
 import type { ModelProvider } from "@ludens/core/providers";
 import {
@@ -419,6 +421,45 @@ export interface SessionService {
   withMacroRetrospectiveGate<T>(sessionKey: string, fn: () => Promise<T>): Promise<T>;
   peekMacroRetrospective?(sessionKey: string): ReturnType<GoalProgressTracker["peekMacroRetrospective"]>;
   consumeMacroRetrospective?(sessionKey: string): ReturnType<GoalProgressTracker["consumeMacroRetrospective"]>;
+  /**
+   * Registers a per-Session predicate consulted by the event policy. While it
+   * returns true, non-urgent (low/normal) event wakeups stay queued so a
+   * pending scheduled strategic turn keeps the next thinking opportunity.
+   * Returns an unsubscribe function.
+   */
+  registerMacroRetrospectiveDeferral?(
+    sessionKey: string,
+    predicate: () => boolean | Promise<boolean>
+  ): () => void;
+  /**
+   * Read-only quiescent-safety check for scheduling action-paused
+   * `macro_retrospective` turns. Returns false while awaiting recovery from a
+   * severe setback or within the acute hazard settle window.
+   */
+  isRetrospectiveSafeToRun?(sessionKey: string, now?: number): boolean;
+  /**
+   * Read-only bounded context for a `macro_retrospective` turn: previously
+   * dropped agenda alternatives, unaddressed recurring learning opportunities,
+   * and the count of currently active standing orders (reflexes).
+   */
+  retrospectiveContext?(
+    sessionKey: string,
+    now?: number
+  ): Promise<{
+    readonly droppedAgendaAlternatives?: ReadonlyArray<{
+      readonly id: string;
+      readonly text: string;
+      readonly note?: string;
+    }>;
+    readonly openLearningOpportunities?: ReadonlyArray<{
+      readonly key: string;
+      readonly kind: string;
+      readonly severity: string;
+      readonly occurrences: number;
+    }>;
+    readonly activeReflexCount?: number;
+    readonly exploredEnvelope?: WorkspaceSpaceFrontierEnvelope;
+  }>;
   /** Current adapter connection facts for the Driver's heartbeat signal. */
   adapterHealth(sessionKey: string): AdapterHealth | null;
   /**
@@ -568,10 +609,120 @@ function emitLearningWakeups(
  * toggle reasoning mode and invalidate the model KV cache.
  */
 export const DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD = 6;
+/** Default upper bound on model calls inside one action-paused `macro_retrospective` turn. */
+export const DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS = 4;
+/** Acute hazard quiet window before an action-paused retrospective or severe learning wakeup fires. */
+export const RETROSPECTIVE_HAZARD_QUIET_MS = 20_000;
+/** Brief settle window after a recovery/respawn signal before allowing action-paused review. */
+export const RETROSPECTIVE_RECOVERY_SETTLE_MS = 5_000;
+/** Safety fallback ceiling so games without explicit recovery signals never block review forever. */
+export const RETROSPECTIVE_RECOVERY_FALLBACK_MS = 120_000;
+
+const RECOVERY_SIGNAL_RE = /(?:^|\.)(?:respawn|respawned|revive|revived|recovered)$/i;
+
+export interface SessionHazardTracker {
+  observeSignal(signal: GameSignal, now: number): void;
+  isSafeForReview(now: number): boolean;
+}
+
+/**
+ * Tracks game-agnostic acute hazard and unresolved severe-setback windows from
+ * normalized signals so action-paused strategic reviews and slow-mode
+ * auto-escalations do not fire while the Agent is dead or under acute attack.
+ */
+export function createSessionHazardTracker(options?: {
+  readonly hazardQuietMs?: number;
+  readonly recoverySettleMs?: number;
+  readonly recoveryFallbackMs?: number;
+}): SessionHazardTracker {
+  const hazardQuietMs = options?.hazardQuietMs ?? RETROSPECTIVE_HAZARD_QUIET_MS;
+  const recoverySettleMs =
+    options?.recoverySettleMs ?? RETROSPECTIVE_RECOVERY_SETTLE_MS;
+  const recoveryFallbackMs =
+    options?.recoveryFallbackMs ?? RETROSPECTIVE_RECOVERY_FALLBACK_MS;
+  let awaitingRecovery = false;
+  let awaitingRecoverySince: number | undefined;
+  let hazardQuietUntil = 0;
+
+  return {
+    observeSignal(signal, now) {
+      const driverKind = classifySignalForAffect(signal)?.driverKind;
+      if (driverKind === "severe_setback") {
+        awaitingRecovery = true;
+        awaitingRecoverySince = now;
+        hazardQuietUntil = Math.max(hazardQuietUntil, now + hazardQuietMs);
+        return;
+      }
+      if (RECOVERY_SIGNAL_RE.test(signal.type)) {
+        awaitingRecovery = false;
+        awaitingRecoverySince = undefined;
+        hazardQuietUntil = Math.max(hazardQuietUntil, now + recoverySettleMs);
+        return;
+      }
+      if (
+        driverKind === "minor_setback" ||
+        (signal.urgency === "critical" &&
+          signal.category !== "learning" &&
+          signal.category !== "execution" &&
+          signal.category !== "system")
+      ) {
+        hazardQuietUntil = Math.max(hazardQuietUntil, now + hazardQuietMs);
+      }
+    },
+    isSafeForReview(now) {
+      if (
+        awaitingRecovery &&
+        awaitingRecoverySince !== undefined &&
+        now - awaitingRecoverySince < recoveryFallbackMs
+      ) {
+        return false;
+      }
+      return now >= hazardQuietUntil;
+    },
+  };
+}
+
+export interface LearningAwareModePolicyOptions extends DefaultModePolicyOptions {
+  /**
+   * Consumes a pending runtime escalation (stagnation, affect, or stage-boundary
+   * planning) on non-urgent execution completion runs when the base policy
+   * would otherwise keep or select `fast` mode.
+   */
+  readonly consumeEscalation?: () => boolean;
+  /**
+   * Returns true while the session is in an acute hazard or unresolved
+   * severe-setback window. Real-time `game_event` triggers stay in `fast` mode
+   * rather than auto-escalating to slower `deliberate` reasoning.
+   */
+  readonly isEmergencyActive?: () => boolean;
+}
+
+/**
+ * Non-urgent completion triggers are routine wakeups that follow a finished
+ * execution. Urgent game events, failures, operator input, and explicit
+ * scheduled reasons keep their own fact-driven mode suggestion.
+ */
+function isNonUrgentCompletionTrigger(
+  trigger: MindTrigger | undefined
+): boolean {
+  if (trigger === undefined) return false;
+  switch (trigger.type) {
+    case "execution_completed":
+      return true;
+    case "game_event":
+      return trigger.event === "execution_completed";
+    case "scheduled":
+      return (
+        trigger.reason === "continuation_result" && trigger.mode === undefined
+      );
+    default:
+      return false;
+  }
+}
 
 export function createLearningAwareModePolicy(
   pendingDeliberatePrefixes: Set<string>,
-  policyOptions?: DefaultModePolicyOptions
+  policyOptions?: LearningAwareModePolicyOptions
 ): ModePolicy {
   const base = createDefaultModePolicy({
     ...policyOptions,
@@ -583,6 +734,35 @@ export function createLearningAwareModePolicy(
   return {
     evaluate(input) {
       const decision = base.evaluate(input);
+      if (
+        policyOptions?.isEmergencyActive?.() === true &&
+        input.trigger?.type === "game_event" &&
+        input.currentMode === "fast" &&
+        (decision.source === "policy" || decision.source === "event_suggestion")
+      ) {
+        return {
+          mode: "fast",
+          previousMode: input.currentMode,
+          changed: false,
+          reason: "acute emergency game event kept in fast mode",
+          source: "runtime",
+        };
+      }
+      if (
+        decision.mode === "fast" &&
+        input.suggestedMode !== undefined &&
+        policyOptions?.consumeEscalation !== undefined &&
+        isNonUrgentCompletionTrigger(input.trigger) &&
+        policyOptions.consumeEscalation()
+      ) {
+        return {
+          mode: "deliberate",
+          previousMode: input.currentMode,
+          changed: input.currentMode !== "deliberate",
+          reason: "runtime escalation: progress or stagnation review",
+          source: "runtime",
+        };
+      }
       if (
         input.suggestedMode !== "deliberate" ||
         input.suggestionSource !== "event" ||
@@ -681,6 +861,7 @@ interface LiveSession {
   readonly affectController?: AffectSessionController;
   readonly pausedIntervals: { current: readonly OfflineTimeInterval[] };
   readonly goalProgress: GoalProgressTracker;
+  readonly hazardTracker: SessionHazardTracker;
   readonly flushVisitedSectors: (options?: { readonly force?: boolean }) => Promise<void>;
   readonly worldLedger: ReturnType<typeof createSessionWorldLedger>;
   readonly workspaceStore: WorkingContextStore;
@@ -782,6 +963,116 @@ export function extractDisposalObservation(
     return { disposedCounts: new Map([[name, count]]) };
   }
   return { suppressCountLosses: true };
+}
+
+const SEQUENCE_SKILL_NAMESPACE = "ludens.sequence";
+const SEQUENCE_TOP_LEVEL_STEP_PATH = /^root\/steps\[\d+\]$/;
+
+type ExecutionTerminalStatus = ExecutionFactData["status"];
+
+function isTerminalExecutionStatus(
+  value: string
+): value is ExecutionTerminalStatus {
+  return value === "completed" || value === "failed" || value === "cancelled";
+}
+
+interface ExecutionLearningCall {
+  readonly path: string;
+  readonly callId: string;
+  readonly ref: SkillRef;
+  readonly status: string;
+  readonly inputs?: Readonly<Record<string, unknown>>;
+  readonly observedAt?: number;
+  readonly error?: { readonly code?: string };
+}
+
+/**
+ * The material fields learning extraction reads. Narrower than
+ * `ExecutionMaterial` so the fact builder is a pure, directly testable seam.
+ */
+export interface ExecutionLearningMaterial {
+  readonly description: {
+    readonly root: SkillRef;
+    readonly inputs: unknown;
+  };
+  readonly origin: { readonly runId?: string } | null;
+  readonly report: {
+    readonly calls: readonly ExecutionLearningCall[];
+  };
+}
+
+export interface ExecutionLearningFactInput {
+  readonly executionId: string;
+  readonly material: ExecutionLearningMaterial;
+  readonly status: ExecutionTerminalStatus;
+  readonly statusErrorCode?: string;
+  readonly performedBy: ExecutionFactData["performedBy"];
+  readonly worldChanged: boolean;
+  /** Observation time shared by every fact so detectors see monotonic time. */
+  readonly at: number;
+}
+
+/**
+ * Builds the execution learning facts for one terminal execution.
+ *
+ * `ludens.sequence` executes Agent-authored multi-step plans whose skillId is
+ * content-addressed (including concrete inputs), so reporting only the root
+ * hides the repeated base-skill workflow inside it and pollutes detectors with
+ * one-off `seq-*` identities. When top-level step calls were reported, emit one
+ * fact per terminal step in execution order; otherwise fall back to the root
+ * fact so failed-before-first-step executions stay visible.
+ */
+export function extractExecutionLearningFacts(
+  input: ExecutionLearningFactInput
+): readonly LearningFact[] {
+  const {
+    executionId,
+    material,
+    status,
+    statusErrorCode,
+    performedBy,
+    worldChanged,
+    at,
+  } = input;
+  const rootFact: ExecutionFactData = {
+    executionId,
+    skillRef: material.description.root,
+    runId: material.origin?.runId ?? "unknown",
+    inputSignature: canonicalizeJson(material.description.inputs),
+    status,
+    performedBy,
+    worldChanged,
+    ...(statusErrorCode === undefined ? {} : { errorCode: statusErrorCode }),
+  };
+  if (material.description.root.namespace !== SEQUENCE_SKILL_NAMESPACE) {
+    return [{ source: "execution", at, data: rootFact }];
+  }
+  const stepCalls = material.report.calls.filter(
+    (call): call is ExecutionLearningCall & {
+      readonly status: ExecutionTerminalStatus;
+    } =>
+      SEQUENCE_TOP_LEVEL_STEP_PATH.test(call.path) &&
+      isTerminalExecutionStatus(call.status)
+  );
+  if (stepCalls.length === 0) {
+    return [{ source: "execution", at, data: rootFact }];
+  }
+  return stepCalls.map((call, index) => {
+    const fact: ExecutionFactData = {
+      executionId:
+        call.callId.length > 0
+          ? `${executionId}#${call.callId}`
+          : `${executionId}#step-${index}`,
+      skillRef: call.ref,
+      runId: rootFact.runId,
+      inputSignature: canonicalizeJson(call.inputs ?? {}),
+      status: call.status,
+      performedBy,
+      worldChanged: call.status === "completed" && worldChanged,
+      ...(call.error?.code === undefined ? {} : { errorCode: call.error.code }),
+    };
+    return { source: "execution", at, data: fact };
+  });
 }
 
 async function loadExplorationLedger(sessionDir: string) {
@@ -1398,13 +1689,23 @@ export function buildSessionRetrospectiveProfile(
     return undefined;
   }
   const templates = resolveSessionTemplates(models);
+  const retrospectiveOverrides: Partial<ReasoningProfileTemplate> =
+    models.retrospectiveTemplate.maxModelCalls === undefined
+      ? {
+          ...models.retrospectiveTemplate,
+          maxModelCalls: Math.min(
+            templates.deliberate.maxModelCalls,
+            DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS
+          ),
+        }
+      : models.retrospectiveTemplate;
   return buildReasoningProfiles({
     provider: models.provider.providerId,
     models: {
       fast: models.fast,
       deliberate: models.deliberate,
     },
-    deliberate: mergeTemplate(templates.deliberate, models.retrospectiveTemplate),
+    deliberate: mergeTemplate(templates.deliberate, retrospectiveOverrides),
   }).deliberate;
 }
 
@@ -1662,6 +1963,10 @@ export function createSessionService(
   const live = new Map<string, LiveSession>();
   const ledgerReader = createWorldLedgerReader();
   const macroRetrospectiveSessions = new Set<string>();
+  const macroRetrospectiveDeferrals = new Map<
+    string,
+    () => boolean | Promise<boolean>
+  >();
   const modeDecisions = new Map<string, ModeChangeRecord>();
   const continuationQueue = createContinuationQueue();
   const pauseTimeoutMs = options.pauseTimeoutMs ?? 30_000;
@@ -2414,11 +2719,12 @@ export function createSessionService(
               recorded: true,
             };
           }
-          const isTerminal =
+          const isSettled =
             started.status === "completed" ||
             started.status === "failed" ||
-            started.status === "cancelled";
-          if (!isTerminal) {
+            started.status === "cancelled" ||
+            started.status === "unknown";
+          if (!isSettled) {
             continuation.inFlight = {
               executionId: started.executionId,
               skill: item.skill,
@@ -2452,6 +2758,9 @@ export function createSessionService(
         ...initialExplorationLedger,
         ...(facts.resourceMetrics && { resourceMetrics: facts.resourceMetrics }),
       });
+      let lastExecFrontier:
+        | { readonly workspaceId: string; readonly unvisitedHorizontalSectors: number }
+        | undefined;
       const visitedWriteQueue = createSerialQueue();
       const flushVisitedSectors = (flushOpts?: { readonly force?: boolean }): Promise<void> =>
         visitedWriteQueue.serialize(async () => {
@@ -2483,9 +2792,18 @@ export function createSessionService(
           ...(macroRetrospectiveSessions.has(record.sessionKey) && { isMacroRetrospective: true }) };
       };
       const toolActivity = { seenInRun: false };
+      const hazardTracker = createSessionHazardTracker();
       let reflexEngine: ReflexEngine | undefined;
       const profiles = buildModels(profile);
-      const retrospectiveProfile = buildSessionRetrospectiveProfile(profile.models);
+      const retrospectiveProfile =
+        buildSessionRetrospectiveProfile(profile.models) ??
+        Object.freeze({
+          ...profiles.deliberate,
+          maxModelCalls: Math.min(
+            profiles.deliberate.maxModelCalls,
+            DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS
+          ),
+        });
       const preSubscribeAt = clock();
       handle = await createSessionRuntime({
         module: moduleEntry.module,
@@ -2509,6 +2827,8 @@ export function createSessionService(
                 executionId: continuation.inFlight.executionId,
                 skillLabel: `${continuation.inFlight.skill.namespace}/${continuation.inFlight.skill.skillId}@${continuation.inFlight.skill.version}`,
               },
+        shouldDeferNonUrgentWakeup: () =>
+          macroRetrospectiveDeferrals.get(record.sessionKey)?.() ?? false,
         getActiveExecution,
         cancelActiveContinuation: async (executionId, reason) => {
           if (continuation.inFlight?.executionId !== executionId) {
@@ -2608,8 +2928,22 @@ export function createSessionService(
         },
         onExecutionOutcome: (outcome) => {
           peerChat.recordExecutionOutcome(outcome);
+          const unobserved = [...offlineIntervalsRef.current, ...pausedIntervalsRef.current];
+          const progressSnap = goalProgress.snapshot(outcome.at, unobserved);
+          const currentUnvisited = progressSnap?.unvisitedHorizontalSectors ?? 0;
+          const frontierExpanded =
+            progressSnap !== undefined &&
+            ((lastExecFrontier?.workspaceId === progressSnap.workspaceId &&
+              currentUnvisited > lastExecFrontier.unvisitedHorizontalSectors) ||
+              (lastExecFrontier?.workspaceId !== progressSnap.workspaceId &&
+                currentUnvisited >= 2 &&
+                progressSnap.activelyExpandingFrontier === true));
+          lastExecFrontier = progressSnap
+            ? { workspaceId: progressSnap.workspaceId, unvisitedHorizontalSectors: currentUnvisited }
+            : undefined;
           affectController?.recordExecution({
             ...outcome,
+            ...(frontierExpanded ? { frontierExpanded: true } : {}),
             offlineIntervals: offlineIntervalsRef.current,
             pausedIntervals: pausedIntervalsRef.current,
           });
@@ -2695,13 +3029,15 @@ export function createSessionService(
           isMacroRetrospectiveActive: () => macroRetrospectiveSessions.has(record.sessionKey),
         }),
         onSignal: (signal) => {
+          const signalNow = clock();
+          hazardTracker.observeSignal(signal, signalNow);
           peerChat.recordSignal(signal);
           if (classifySignalForAffect(signal)?.driverKind === "severe_setback") goalProgress.recordSetback();
           affectController?.recordSignal(signal, offlineIntervalsRef.current, pausedIntervalsRef.current);
           void (async () => {
             const observed = await learning.observe({
               source: "event",
-              at: clock(),
+              at: signalNow,
               data: {
                 eventId: signal.id,
                 type: signal.type,
@@ -2712,7 +3048,10 @@ export function createSessionService(
                   : {}),
               },
             });
-            if (observed.some((entry) => entry.severity === "severe")) {
+            if (
+              observed.some((entry) => entry.severity === "severe") &&
+              hazardTracker.isSafeForReview(clock())
+            ) {
               const wakeups = await learning.hub.drainWakeups(
                 record.sessionKey,
                 clock()
@@ -2737,36 +3076,23 @@ export function createSessionService(
         },
         reasoning: {
           policy: createLearningAwareModePolicy(
-            learning.pendingDeliberatePrefixes
-          ),
-          modeDefaults: (trigger) => {
-            const base = defaultModeForTrigger(trigger, modeDefaults);
-            if (
-              base?.mode === "fast" &&
-              (trigger.type === "execution_completed" ||
-                (trigger.type === "scheduled" &&
-                  trigger.reason === "continuation_result" &&
-                  trigger.mode === undefined)) &&
-              goalProgress.consumePlanningEscalation()
-            ) {
-              return {
-                mode: "deliberate",
-                reason: "runtime escalation: stage boundary planning",
-                source: "runtime",
-              };
+            learning.pendingDeliberatePrefixes,
+            {
+              consumeEscalation: () => {
+                const affectEscalation =
+                  affectController?.consumeEscalation() ?? false;
+                return goalProgress.consumeEscalation() || affectEscalation;
+              },
+              isEmergencyActive: () => !hazardTracker.isSafeForReview(clock()),
             }
-            return base;
-          },
-          ...(retrospectiveProfile === undefined
-            ? {}
-            : {
-                resolveRunProfile: ({ trigger, mode }) =>
-                  mode === "deliberate" &&
-                  trigger.type === "scheduled" &&
-                  trigger.reason === "macro_retrospective"
-                    ? retrospectiveProfile
-                    : undefined,
-              }),
+          ),
+          modeDefaults: (trigger) => defaultModeForTrigger(trigger, modeDefaults),
+          resolveRunProfile: ({ trigger, mode }) =>
+            mode === "deliberate" &&
+            trigger.type === "scheduled" &&
+            trigger.reason === "macro_retrospective"
+              ? retrospectiveProfile
+              : undefined,
           onModeChange: (record) => {
             modeDecisions.set(record.sessionId, record);
           },
@@ -3100,25 +3426,22 @@ export function createSessionService(
         goalProgress.recordExecution({ actions, status, startedAt: material.report.startedAt,
           endedAt: material.report.endedAt ?? now, offlineIntervals: offline, pausedIntervals: paused });
         void flushVisitedSectors();
-        await learning.observe({
-          source: "execution",
+        const facts = extractExecutionLearningFacts({
+          executionId,
+          material,
+          status,
+          ...(statusRecord?.error?.code === undefined
+            ? {}
+            : { statusErrorCode: statusRecord.error.code }),
+          performedBy: isStandingOrderOrigin(material.origin?.toolCallId)
+            ? "agent_standing_order"
+            : "agent_tool",
+          worldChanged: start !== undefined && learning.observationCount > start,
           at: clock(),
-          data: {
-            executionId,
-            skillRef: material.description.root,
-            runId: material.origin?.runId ?? "unknown",
-            inputSignature: canonicalizeJson(material.description.inputs),
-            status,
-            performedBy: isStandingOrderOrigin(material.origin?.toolCallId)
-              ? "agent_standing_order"
-              : "agent_tool",
-            worldChanged:
-              start !== undefined && learning.observationCount > start,
-            ...(statusRecord?.error?.code === undefined
-              ? {}
-              : { errorCode: statusRecord.error.code }),
-          },
         });
+        for (const fact of facts) {
+          await learning.observe(fact);
+        }
       };
       const tryDispatchQueuedOnComplete = async (
         priorExecutionId: string,
@@ -3190,12 +3513,19 @@ export function createSessionService(
           }
           return false;
         }
-        continuation.inFlight = {
-          executionId: dispatched.executionId,
-          skill: staged.skill,
-          startedAt: clock(),
-          ...(staged.note === undefined ? {} : { note: staged.note }),
-        };
+        const isSettled =
+          dispatched.status === "completed" ||
+          dispatched.status === "failed" ||
+          dispatched.status === "cancelled" ||
+          dispatched.status === "unknown";
+        if (!isSettled) {
+          continuation.inFlight = {
+            executionId: dispatched.executionId,
+            skill: staged.skill,
+            startedAt: clock(),
+            ...(staged.note === undefined ? {} : { note: staged.note }),
+          };
+        }
         signals.push({
           id: `continuation:started:${dispatched.executionId}:${clock()}`,
           kind: "event",
@@ -3447,6 +3777,7 @@ export function createSessionService(
         continuation,
         learning,
         goalProgress,
+        hazardTracker,
         flushVisitedSectors,
         worldLedger,
         agendaStore,
@@ -3597,6 +3928,7 @@ export function createSessionService(
       await session.flushVisitedSectors({ force: true });
     } finally {
       macroRetrospectiveSessions.delete(session.spec.sessionKey);
+      macroRetrospectiveDeferrals.delete(session.spec.sessionKey);
       try {
         await flushLearningOnClose(session.learning);
       } finally {
@@ -4489,6 +4821,68 @@ export function createSessionService(
       };
     },
 
+    registerMacroRetrospectiveDeferral(sessionKey, predicate) {
+      macroRetrospectiveDeferrals.set(sessionKey, predicate);
+      return () => {
+        if (macroRetrospectiveDeferrals.get(sessionKey) === predicate) {
+          macroRetrospectiveDeferrals.delete(sessionKey);
+        }
+      };
+    },
+
+    isRetrospectiveSafeToRun(sessionKey, now) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return true;
+      }
+      return session.hazardTracker.isSafeForReview(now ?? clock());
+    },
+
+    async retrospectiveContext(sessionKey, now) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return {};
+      }
+      const at = now ?? clock();
+      const [dropped, opportunities, orders] = await Promise.all([
+        session.agendaStore.list({ status: "dropped", limit: 5 }).catch(() => []),
+        session.learning?.hub.list(sessionKey, { limit: 20 }).catch(() => []) ?? Promise.resolve([]),
+        session.reflexStore?.list(sessionKey).catch(() => []) ?? Promise.resolve(undefined),
+      ]);
+      const droppedAgendaAlternatives = dropped.map((item) => ({
+        id: item.id,
+        text: item.text,
+        ...(item.note !== undefined && { note: item.note }),
+      }));
+      const openLearningOpportunities = opportunities
+        .filter((opp) => opp.status === "open" || opp.status === "delivered")
+        .sort((left, right) => right.occurrences - left.occurrences)
+        .slice(0, 5)
+        .map((opp) => ({
+          key: opp.key,
+          kind: opp.kind,
+          severity: opp.severity,
+          occurrences: opp.occurrences,
+        }));
+      const activeReflexCount =
+        orders === undefined
+          ? undefined
+          : orders.filter(
+              (order) => order.expiresAt > at && order.triggerCount < order.maxTriggers
+            ).length;
+      const exploredEnvelope = session.goalProgress.runtimeFacts(
+        at,
+        session.offlineIntervals.current,
+        session.pausedIntervals.current,
+      )?.spaceFrontierEnvelope;
+      return {
+        ...(droppedAgendaAlternatives.length > 0 && { droppedAgendaAlternatives }),
+        ...(openLearningOpportunities.length > 0 && { openLearningOpportunities }),
+        ...(activeReflexCount !== undefined && { activeReflexCount }),
+        ...(exploredEnvelope !== undefined && { exploredEnvelope }),
+      };
+    },
+
     consumeGoalStagnationEscalation(sessionKey) {
       const session = live.get(sessionKey);
       const affectEscalation = session?.affectController?.consumeEscalation() ?? false;
@@ -4844,11 +5238,21 @@ export function createSessionService(
             const runtimeStatus = scheduledWait ? await session.handle.runtime.getSessionStatus(sid) : undefined;
             const hasActiveExecution = (runtimeStatus?.runningExecutionIds?.length ?? 0) > 0 ||
               (runtimeStatus?.openExecutionIds?.length ?? 0) > 0 || session.continuation.inFlight !== null;
+            const progressSnap = session.goalProgress.snapshot(now, unobservedIntervals);
             const review = await session.affectController.recordRun({
               ...run,
               parentProject: activeWorkspace?.horizon === "project" || (activeWorkspace ?? previousWorkspace)?.parentWorkspaceId
                 ? parentProject : null,
               openAgendas, suspendedStages, isWaiting: scheduledWait && !hasActiveExecution,
+              ...(progressSnap?.activelyExpandingFrontier !== undefined && {
+                activelyExpandingFrontier: progressSnap.activelyExpandingFrontier,
+              }),
+              ...(progressSnap?.unvisitedHorizontalSectors !== undefined && {
+                unvisitedHorizontalSectors: progressSnap.unvisitedHorizontalSectors,
+              }),
+              ...(progressSnap !== undefined && {
+                recentUnfinishedSwitches: progressSnap.recentUnfinishedSwitches,
+              }),
             });
             if (review) {
               const { triggers } = JSON.parse(review.summary) as { triggers: string[] };
@@ -4930,8 +5334,10 @@ export function createSessionService(
               learning.triage.trigger(passive.map((entry) => entry.opportunity));
             }
           }
-          const wakeups = await learning.hub.drainWakeups(sessionKey, clock());
-          emitLearningWakeups(learning, wakeups);
+          if (session.hazardTracker.isSafeForReview(clock())) {
+            const wakeups = await learning.hub.drainWakeups(sessionKey, clock());
+            emitLearningWakeups(learning, wakeups);
+          }
         } catch (error) {
           options.onLearningError?.(sessionKey, error);
         }
