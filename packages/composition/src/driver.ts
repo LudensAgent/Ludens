@@ -9,6 +9,7 @@
  */
 
 import type { ContextSignal } from "@ludens/core/context";
+import type { WorkspaceSpaceFrontierEnvelope } from "@ludens/core/context-state";
 import type { MindRuntimeRunInput } from "@ludens/core/runtime";
 import type { SessionService } from "@ludens/composition/session-service";
 import {
@@ -857,12 +858,14 @@ export function createSessionDriver(
             }>
           | undefined;
         let activeReflexCount: number | undefined;
+        let exploredEnvelope: WorkspaceSpaceFrontierEnvelope | undefined;
         if (options.service.retrospectiveContext !== undefined) {
           try {
             const ctx = await options.service.retrospectiveContext(sessionKey, now);
             droppedAgendaAlternatives = ctx.droppedAgendaAlternatives;
             openLearningOpportunities = ctx.openLearningOpportunities;
             activeReflexCount = ctx.activeReflexCount;
+            exploredEnvelope = ctx.exploredEnvelope;
           } catch {
             // Read-only retrospective context is best-effort; never block review delivery.
           }
@@ -893,7 +896,13 @@ export function createSessionDriver(
               projectWorkspaceId: ledger.projectWorkspaceId,
               ...(ledger.targetMilestoneId !== undefined && { targetMilestoneId: ledger.targetMilestoneId }),
               ...(ledger.approachId !== undefined && { approachId: ledger.approachId }),
+              ...(ledger.expectedStages !== undefined && { expectedStages: ledger.expectedStages }),
               closedStagesWithoutMilestone: ledger.closedStagesWithoutMilestone,
+              ...(ledger.expectedStages !== undefined && ledger.expectedStages > 0 &&
+                ledger.closedStagesWithoutMilestone > ledger.expectedStages && {
+                  stageBudgetOverrunRatio:
+                    Math.round((ledger.closedStagesWithoutMilestone / ledger.expectedStages) * 10) / 10,
+                }),
               ...((ledger.reaffirmsWithoutMilestone ?? 0) > 0 && {
                 reaffirmsWithoutMilestone: ledger.reaffirmsWithoutMilestone,
               }),
@@ -911,6 +920,12 @@ export function createSessionDriver(
                 ? { recentStages: recentStagesSummary }
                 : {}),
             },
+            ...(exploredEnvelope !== undefined && {
+              exploredEnvelope: {
+                ...exploredEnvelope,
+                bearings: exploredEnvelope.bearings.slice(0, 6),
+              },
+            }),
             ...(droppedAgendaAlternatives !== undefined && droppedAgendaAlternatives.length > 0 && {
               droppedAgendaAlternatives,
             }),
@@ -918,7 +933,7 @@ export function createSessionDriver(
               openLearningOpportunities,
             }),
             ...(activeReflexCount !== undefined && { activeReflexCount }),
-            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure, recentStages, and reaffirmsWithoutMilestone vs milestone progress (and projectSinceLastMilestone, droppedAgendaAlternatives, or openLearningOpportunities when present). Before updating context__workspace or calling reaffirmApproach:true, you may make read-only queries (resource__query for knowledge/spatial, cognitive__analyze) to verify game-mechanic, environment, or resource constraints and compare upfront capability/infrastructure investments against recurring per-stage losses. If you have been repeating a multi-step procedure or reactive maneuver across stages, you may also use skill__author to distill it into a reusable multi-step derived Skill and optionally bind learned skills via reflex__set; creating or binding a Skill is optional. Closing or switching a stage does not automatically update parent findings or constraints or drop superseded context__agenda items; record observed environmental constraints in findings, remove outdated constraints (removeConstraintIds), and drop or revise outdated agenda entries if they no longer fit. After recording your workspace/agenda decision, stop calling tools and reply with a brief text summary to end this review turn so action tools resume immediately on the next turn.",
+            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure, recentStages, and reaffirmsWithoutMilestone vs milestone progress (and stageBudgetOverrunRatio, projectSinceLastMilestone, exploredEnvelope, droppedAgendaAlternatives, or openLearningOpportunities when present). Before updating context__workspace or calling reaffirmApproach:true, you may make read-only queries (resource__query for knowledge/spatial, cognitive__analyze) to verify game-mechanic, environment, or resource constraints and compare upfront capability/infrastructure investments against recurring per-stage losses. When stages overrun expectedStages or a search repeatedly returns empty, explicitly check whether the blocked sub-goal is truly a hard prerequisite for downstream milestones (or can be reordered/split) and whether exploredEnvelope reach matches the target's spatial scale (or calls for multi-leg checkpointed frontier progression rather than short single-leg round-trips). If you have been repeating a multi-step procedure or reactive maneuver across stages, you may also use skill__author to distill it into a reusable multi-step derived Skill and optionally bind learned skills via reflex__set; creating or binding a Skill is optional. Closing or switching a stage does not automatically update parent findings or constraints or drop superseded context__agenda items; record observed environmental constraints in findings, remove outdated constraints (removeConstraintIds), and drop or revise outdated agenda entries if they no longer fit. After recording your workspace/agenda decision, stop calling tools and reply with a brief text summary to end this review turn so action tools resume immediately on the next turn.",
           }),
         });
         state.limited = false;

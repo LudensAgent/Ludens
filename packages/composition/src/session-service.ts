@@ -219,6 +219,7 @@ import {
   type AssetDurabilityReading,
   type WorkingContext,
   type WorkingContextStore,
+  type WorkspaceSpaceFrontierEnvelope,
 } from "@ludens/core/context-state";
 import type { ModelProvider } from "@ludens/core/providers";
 import {
@@ -457,6 +458,7 @@ export interface SessionService {
       readonly occurrences: number;
     }>;
     readonly activeReflexCount?: number;
+    readonly exploredEnvelope?: WorkspaceSpaceFrontierEnvelope;
   }>;
   /** Current adapter connection facts for the Driver's heartbeat signal. */
   adapterHealth(sessionKey: string): AdapterHealth | null;
@@ -4828,10 +4830,16 @@ export function createSessionService(
           : orders.filter(
               (order) => order.expiresAt > at && order.triggerCount < order.maxTriggers
             ).length;
+      const exploredEnvelope = session.goalProgress.runtimeFacts(
+        at,
+        session.offlineIntervals.current,
+        session.pausedIntervals.current,
+      )?.spaceFrontierEnvelope;
       return {
         ...(droppedAgendaAlternatives.length > 0 && { droppedAgendaAlternatives }),
         ...(openLearningOpportunities.length > 0 && { openLearningOpportunities }),
         ...(activeReflexCount !== undefined && { activeReflexCount }),
+        ...(exploredEnvelope !== undefined && { exploredEnvelope }),
       };
     },
 

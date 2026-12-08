@@ -3429,3 +3429,96 @@ test("enriches strategic boundaries with storage distribution and more project f
   assert.ok(retrospectiveBody.includes("Finding 2") && retrospectiveBody.includes("Finding 6"), retrospectiveBody);
   assert.ok(!retrospectiveBody.includes("Finding 1"));
 });
+
+test("renders cumulative space frontier envelope in exploration stages and macro retrospective only, and shows overrun budget in retrospective", () => {
+  const project = workspaceOf({ workspaceId: "project", horizon: "project" });
+  const envelope = {
+    space: "overworld",
+    origin: [0, 64, 0] as const,
+    totalHorizontalSectors: 14,
+    maxRadiusM: 197,
+    bearings: [
+      { octant: "-Z", maxRadiusM: 197, furthestPosition: [31, 68, -197] as const },
+      { octant: "+X", maxRadiusM: 88, furthestPosition: [88, 47, 0] as const },
+      { octant: "+Z", maxRadiusM: 55, furthestPosition: [0, 70, 55] as const },
+      { octant: "-X", maxRadiusM: 44, furthestPosition: [-44, 76, 0] as const },
+      { octant: "+X/-Z", maxRadiusM: 32, furthestPosition: [22, 65, -22] as const },
+    ],
+  };
+  const expectedLine =
+    "Space explored envelope (overworld, origin (0,64,0)): 14 horiz 16m sectors, max ~197m " +
+    "[-Z: ~197m @(31,68,-197); +X: ~88m @(88,47,0); +Z: ~55m @(0,70,55); -X: ~44m @(-44,76,0); +1 octant].";
+
+  for (const [label, ws, facts, expected] of [
+    [
+      "exploration stage shows top 4 octants plus overflow",
+      workspaceOf({ horizon: "stage", goalKind: "exploration" }),
+      { spaceFrontierEnvelope: envelope },
+      expectedLine,
+    ],
+    [
+      "local-only envelope reports local area only",
+      workspaceOf({ horizon: "stage", goalKind: "exploration" }),
+      { spaceFrontierEnvelope: { ...envelope, maxRadiusM: 10, bearings: [] } },
+      "Space explored envelope (overworld, origin (0,64,0)): 14 horiz 16m sectors, max ~10m (local area only).",
+    ],
+    [
+      "macro retrospective shows envelope even on gathering stage",
+      workspaceOf({ horizon: "stage", goalKind: "gathering", parentWorkspaceId: "project" }),
+      { parentProject: project, spaceFrontierEnvelope: envelope, isMacroRetrospective: true },
+      expectedLine,
+    ],
+    [
+      "ordinary gathering stage omits envelope",
+      workspaceOf({ horizon: "stage", goalKind: "gathering" }),
+      { spaceFrontierEnvelope: envelope },
+      undefined,
+    ],
+    [
+      "single-sector envelope stays hidden",
+      workspaceOf({ horizon: "stage", goalKind: "exploration" }),
+      { spaceFrontierEnvelope: { ...envelope, totalHorizontalSectors: 1 } },
+      undefined,
+    ],
+    [
+      "closed exploration stage omits envelope",
+      workspaceOf({ horizon: "stage", goalKind: "exploration", lifecycle: "closed" }),
+      { spaceFrontierEnvelope: envelope },
+      undefined,
+    ],
+  ] as const) {
+    const split = renderWorkingContextSplit(ws, undefined, facts);
+    const focusLines = split.activeFocus.split("\n");
+    const found = focusLines.find((line) => line.startsWith("Space explored envelope"));
+    assert.equal(found, expected, label);
+    assert.doesNotMatch(split.body ?? "", /Space explored envelope/, label);
+  }
+
+  const overrunLedger: ApproachExpenditureLedgerFact = {
+    projectWorkspaceId: "project",
+    approachId: "app_3",
+    expectedStages: 3,
+    closedStagesWithoutMilestone: 8,
+    stagesSinceLastRetrospective: 3,
+    totalOnlineMs: 600_000,
+    reworkAndUpkeepOnlineMs: 120_000,
+    totalMovementOnlineMs: 60_000,
+    totalKnownCommuteM: 200,
+    detourCount: 0,
+    setbackCount: 1,
+    byGoalKind: {},
+    topLosses: [],
+  };
+  const stage = workspaceOf({ horizon: "stage", parentWorkspaceId: "project" });
+  const retroOverview = renderWorkingContextOverview(stage, undefined, {
+    parentProject: project,
+    approachLedgerFact: overrunLedger,
+    isMacroRetrospective: true,
+  });
+  assert.match(retroOverview, /- Approach ledger \(app_3\): 8 closed stages \(est <=3\) without milestone progress/);
+  const normalOverview = renderWorkingContextOverview(stage, undefined, {
+    parentProject: project,
+    approachLedgerFact: overrunLedger,
+  });
+  assert.match(normalOverview, /- Approach ledger \(app_3\): 8 closed stages without milestone progress/);
+});

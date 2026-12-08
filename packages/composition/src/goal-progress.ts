@@ -21,6 +21,8 @@ import {
   type WorkspaceResourceRateEntry,
   type WorkspaceRouteLedgerFacts,
   type WorkspaceRuntimeFacts,
+  type WorkspaceSpaceFrontierBearing,
+  type WorkspaceSpaceFrontierEnvelope,
 } from "@ludens/core/context-state";
 
 export interface OfflineTimeInterval {
@@ -243,6 +245,7 @@ export interface ExplorationLedgerFile {
   readonly formatVersion: 1;
   readonly updatedAt: number;
   readonly spaces: Record<string, string[]>;
+  readonly spaceOrigins?: Readonly<Record<string, Position>>;
   readonly visitedPositions?: Readonly<Record<string, ReadonlyArray<Position>>>;
   readonly activeStage?: PersistedActiveStageState;
   readonly spaceStagnation?: Readonly<Record<string, PersistedSpaceStagnation>>;
@@ -281,6 +284,7 @@ export interface GoalProgressTrackerOptions {
   readonly sessionKey: string;
   /** Previously persisted visited coarse sectors keyed by normalized space id. */
   readonly initialVisitedSectors?: Readonly<Record<string, readonly string[]>>;
+  readonly initialSpaceOrigins?: Readonly<Record<string, Position>>;
   readonly initialVisitedPositions?: Readonly<Record<string, ReadonlyArray<Position>>>;
   /** Previously persisted open-stage route and duration state. */
   readonly initialActiveStage?: PersistedActiveStageState;
@@ -860,7 +864,7 @@ function parseDurableDepletions(value: unknown) {
 
 /** Validates and extracts persisted exploration ledger data from untrusted JSON. */
 export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrackerOptions,
-  "initialVisitedSectors" | "initialVisitedPositions" | "initialActiveStage" |
+  "initialVisitedSectors" | "initialSpaceOrigins" | "initialVisitedPositions" | "initialActiveStage" |
   "initialSpaceStagnation" | "initialRecentStageNeeds" | "initialRecentClosedStages" | "initialProjectRework" | "initialDurableDepletions" | "initialApproachLedger"
 > | undefined {
   if (!isPlainRecord(raw)) return undefined;
@@ -874,6 +878,11 @@ export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrack
     }
     if (Object.keys(spaces).length > 0) initialVisitedSectors = spaces;
   }
+  const spaceOrigins = isPlainRecord(raw.spaceOrigins)
+    ? Object.entries(raw.spaceOrigins).flatMap(([space, pos]) =>
+        space.trim() && isPosition(pos) ? [[space.trim().toLowerCase(), pos] as const] : []
+      )
+    : [];
   const visitedPositions = isPlainRecord(raw.visitedPositions)
     ? Object.entries(raw.visitedPositions).flatMap(([space, entries]) => {
         const positions = Array.isArray(entries) ? entries.filter(isPosition) : [];
@@ -1011,12 +1020,13 @@ export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrack
   const initialProjectRework = parseProjectRework(raw.projectRework);
   const initialApproachLedger = isApproachLedgerState(raw.approachLedger) ? raw.approachLedger : undefined;
   const initialDurableDepletions = parseDurableDepletions(raw.durableDepletions);
-  if (!initialVisitedSectors && !visitedPositions.length && !initialActiveStage &&
+  if (!initialVisitedSectors && !spaceOrigins.length && !visitedPositions.length && !initialActiveStage &&
     !spaceStagnation.size && !recentStageNeeds.size && !recentClosedStages.size && !initialProjectRework && !initialDurableDepletions && !initialApproachLedger) {
     return undefined;
   }
   return {
     ...(initialVisitedSectors && { initialVisitedSectors }),
+    ...(spaceOrigins.length > 0 && { initialSpaceOrigins: Object.fromEntries(spaceOrigins) }),
     ...(visitedPositions.length > 0 && { initialVisitedPositions: Object.fromEntries(visitedPositions) }),
     ...(initialActiveStage && { initialActiveStage }),
     ...(spaceStagnation.size > 0 && { initialSpaceStagnation: Object.fromEntries(spaceStagnation) }),
@@ -1029,6 +1039,90 @@ export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrack
 }
 
 type DiscontinuityKind = "offline" | "space_return";
+
+const FRONTIER_OCTANTS = ["-Z", "+X/-Z", "+X", "+X/+Z", "+Z", "-X/+Z", "-X", "-X/-Z"] as const;
+const MIN_FRONTIER_OCTANT_RADIUS_M = 16;
+
+function parseSectorCenter(sector: string): Position | undefined {
+  const parts = sector.split(",");
+  if (parts.length !== 3) return undefined;
+  const sx = Number(parts[0]);
+  const sy = Number(parts[1]);
+  const sz = Number(parts[2]);
+  if (!Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(sz)) return undefined;
+  return [sx * 16 + 8, sy * 8 + 4, sz * 16 + 8];
+}
+
+function computeSpaceFrontierEnvelope(
+  space: string,
+  visitedSectors: ReadonlySet<string> | undefined,
+  horizontalSectors: ReadonlySet<string> | undefined,
+  visitedPositions: ReadonlyMap<string, Position> | undefined,
+  explicitOrigin: Position | undefined,
+  currentRoute: StageTrajectory | undefined,
+): WorkspaceSpaceFrontierEnvelope | undefined {
+  const totalHorizontalSectors = horizontalSectors?.size ?? 0;
+  if (totalHorizontalSectors < 2) return undefined;
+  const firstVisited = visitedPositions?.values().next().value as Position | undefined;
+  const firstSector = visitedSectors?.values().next().value as string | undefined;
+  const origin = explicitOrigin ?? firstVisited ?? (firstSector ? parseSectorCenter(firstSector) : undefined);
+  if (origin === undefined) return undefined;
+  const [ox, oy, oz] = origin;
+
+  let maxRadiusM = 0;
+  const octants = new Map<number, { maxRadiusM: number; furthestPosition: Position }>();
+  const consider = (pos: Position) => {
+    const dx = pos[0] - ox;
+    const dz = pos[2] - oz;
+    const h = Math.hypot(dx, dz);
+    if (h > maxRadiusM) maxRadiusM = h;
+    if (h < MIN_FRONTIER_OCTANT_RADIUS_M) return;
+    const index = Math.round((Math.atan2(dx, -dz) * 4) / Math.PI + 8) % 8;
+    const prev = octants.get(index);
+    if (prev === undefined || h > prev.maxRadiusM) {
+      octants.set(index, { maxRadiusM: h, furthestPosition: pos });
+    }
+  };
+
+  const exactHorizSectors = new Set<string>();
+  const addExact = (pos: Position | undefined) => {
+    if (pos === undefined) return;
+    exactHorizSectors.add(`${Math.floor(pos[0] / 16)},${Math.floor(pos[2] / 16)}`);
+    consider(pos);
+  };
+  for (const pos of visitedPositions?.values() ?? []) {
+    addExact(pos);
+  }
+  addExact(currentRoute?.furthestPosition);
+  addExact(currentRoute?.furthestUnvisitedPosition);
+  for (const sector of visitedSectors ?? []) {
+    const parts = sector.split(",");
+    if (parts.length !== 3) continue;
+    if (exactHorizSectors.has(`${parts[0]},${parts[2]}`)) continue;
+    const center = parseSectorCenter(sector);
+    if (center !== undefined) consider(center);
+  }
+
+  const bearings: WorkspaceSpaceFrontierBearing[] = [...octants.entries()]
+    .sort((a, b) => b[1].maxRadiusM - a[1].maxRadiusM || a[0] - b[0])
+    .map(([index, entry]) => ({
+      octant: FRONTIER_OCTANTS[index]!,
+      maxRadiusM: Math.round(entry.maxRadiusM),
+      furthestPosition: [
+        Math.round(entry.furthestPosition[0]),
+        Math.round(entry.furthestPosition[1]),
+        Math.round(entry.furthestPosition[2]),
+      ],
+    }));
+
+  return {
+    space,
+    origin: [Math.round(ox), Math.round(oy), Math.round(oz)],
+    totalHorizontalSectors,
+    maxRadiusM: Math.round(maxRadiusM),
+    bearings,
+  };
+}
 
 interface StageTrajectory {
   origin: Position;
@@ -1563,6 +1657,7 @@ export function createGoalProgressTracker(
   let visitHorizon: WorkingContext["horizon"];
   const visitedSectorsBySpace = new Map<string, Set<string>>();
   const visitedHorizontalSectorsBySpace = new Map<string, Set<string>>();
+  const spaceOriginBySpace = new Map<string, Position>();
   const recentVisitedPositionsBySpace = new Map<string, Map<string, Position>>();
   let lastTrailSample: { at: number; spaceKey: string; position: Position } | undefined;
   const spaceStagnation = new Map<string, PersistedSpaceStagnation>();
@@ -1682,6 +1777,21 @@ export function createGoalProgressTracker(
   for (const [space, positions] of Object.entries(options.initialVisitedPositions ?? {})) {
     restoreVisitedPositions(space.trim().toLowerCase(), positions);
   }
+  for (const [space, origin] of Object.entries(options.initialSpaceOrigins ?? {})) {
+    const key = space.trim().toLowerCase();
+    if (key && isPosition(origin)) setBoundedRecent(spaceOriginBySpace, key, origin, MAX_TRACKED_SPACES);
+  }
+  // Seed legacy ledgers (which predate spaceOrigins) from their earliest restored
+  // position or sector so the first post-restart observation does not relocate origin.
+  for (const spaceKey of new Set([...visitedSectorsBySpace.keys(), ...recentVisitedPositionsBySpace.keys()])) {
+    if (!spaceKey || spaceOriginBySpace.has(spaceKey)) continue;
+    const firstPos = recentVisitedPositionsBySpace.get(spaceKey)?.values().next().value as Position | undefined;
+    const firstSector = visitedSectorsBySpace.get(spaceKey)?.values().next().value as string | undefined;
+    const fallback = firstPos ?? (firstSector ? parseSectorCenter(firstSector) : undefined);
+    if (fallback !== undefined) {
+      setBoundedRecent(spaceOriginBySpace, spaceKey, fallback, MAX_TRACKED_SPACES);
+    }
+  }
   for (const [space, entry] of Object.entries(options.initialSpaceStagnation ?? {})) {
     const key = space.trim().toLowerCase();
     if (key) setBoundedRecent(spaceStagnation, key, entry, MAX_TRACKED_SPACES);
@@ -1779,6 +1889,7 @@ export function createGoalProgressTracker(
     observedPauses = undefined;
     visitedSectorsBySpace.clear();
     visitedHorizontalSectorsBySpace.clear();
+    spaceOriginBySpace.clear();
     recentVisitedPositionsBySpace.clear();
     lastTrailSample = undefined;
     seenNamedSpace = false;
@@ -2202,6 +2313,10 @@ export function createGoalProgressTracker(
     }
     if (position && (spaceKey || !seenNamedSpace) &&
       !offlineIntervals?.some(interval => interval.from <= at && at < (interval.to ?? Infinity))) {
+      if (spaceKey && !spaceOriginBySpace.has(spaceKey)) {
+        setBoundedRecent(spaceOriginBySpace, spaceKey, [Math.floor(position[0]), Math.floor(position[1]), Math.floor(position[2])], MAX_TRACKED_SPACES);
+        markStageStateDirty();
+      }
       const cells = recentVisitedPositionsBySpace.get(spaceKey) ?? new Map<string, Position>();
       let mostRecentCell = lastTrailSample?.position.map(Math.floor).join(",");
       const remember = (x: number, y: number, z: number) => {
@@ -2715,6 +2830,7 @@ export function createGoalProgressTracker(
         offlineIntervals?.some(interval => (interval.to ?? Infinity) > spaceSampleAt && interval.from <= now)
         ? undefined : (latestSpace ?? sessionSpace)?.trim().toLowerCase();
       let spaceFrontierStagnation: WorkspaceRuntimeFacts["spaceFrontierStagnation"];
+      let spaceFrontierEnvelope: WorkspaceRuntimeFacts["spaceFrontierEnvelope"];
       if (activeSpaceKey) {
         const prior = spaceStagnation.get(activeSpaceKey);
         const current = visitWorkspaceId !== null && effectiveHorizon !== "project" ? routesBySpace.get(activeSpaceKey) : undefined;
@@ -2725,6 +2841,14 @@ export function createGoalProgressTracker(
             cumulativeKnownPathM: (prior?.cumulativeKnownPathM ?? 0) + (knownRoute?.cumulativePathM ?? 0),
             totalVisitedSectors: visitedHorizontalSectorsBySpace.get(activeSpaceKey)?.size ?? visitedSectorsBySpace.get(activeSpaceKey)?.size ?? 0 };
         }
+        spaceFrontierEnvelope = computeSpaceFrontierEnvelope(
+          activeSpaceKey,
+          visitedSectorsBySpace.get(activeSpaceKey),
+          visitedHorizontalSectorsBySpace.get(activeSpaceKey),
+          recentVisitedPositionsBySpace.get(activeSpaceKey),
+          spaceOriginBySpace.get(activeSpaceKey),
+          current,
+        );
       }
       const quantities = new Map<string, number[]>();
       for (const needs of [...recentStageNeeds.values()].reverse()) {
@@ -2804,12 +2928,13 @@ export function createGoalProgressTracker(
         const fact = `${base}${detail}`;
         return fact.length <= 220 ? fact : `${fact.slice(0, 219)}…`;
       })();
-      const historyFacts = recurringResupplyFacts.length > 0 || recentStageMixFact || spaceFrontierStagnation || projectReworkFact || approachLedgerFact ? {
+      const historyFacts = recurringResupplyFacts.length > 0 || recentStageMixFact || spaceFrontierStagnation || spaceFrontierEnvelope || projectReworkFact || approachLedgerFact ? {
         ...(approachLedgerFact && { approachLedgerFact }),
         ...(recurringResupplyFacts.length > 0 && { recurringResupplyFacts }),
         ...(recentStageMixFact && { recentStageMixFact }),
         ...(projectReworkFact && { projectReworkFact }),
         ...(spaceFrontierStagnation && { spaceFrontierStagnation }),
+        ...(spaceFrontierEnvelope && { spaceFrontierEnvelope }),
       } : undefined;
       const storageFact = storageSummaryFact ? { storageSummaryFact } : undefined;
       if (snap === undefined && !hasMidRunStageVisit) {
@@ -3011,6 +3136,7 @@ export function createGoalProgressTracker(
             }),
           })),
         } }),
+        ...(spaceOriginBySpace.size > 0 && { spaceOrigins: Object.fromEntries(spaceOriginBySpace) }),
         ...(visitedPositions.length > 0 && { visitedPositions: Object.fromEntries(visitedPositions) }),
         ...(spaceStagnation.size > 0 && { spaceStagnation: Object.fromEntries(spaceStagnation) }),
         ...(recentStageNeeds.size > 0 && { recentStageNeeds: [...recentStageNeeds].map(([workspaceId, needs]) => ({ workspaceId, needs })) }),

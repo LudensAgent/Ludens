@@ -443,6 +443,8 @@ function queueRetrospective(
     { stages: number; onlineMs: number; knownCommuteM?: number }
   > = {},
   extraLedger: {
+    readonly expectedStages?: number;
+    readonly closedStagesWithoutMilestone?: number;
     readonly reaffirmsWithoutMilestone?: number;
     readonly recentStages?: ReadonlyArray<{
       readonly workspaceId: string;
@@ -769,10 +771,19 @@ describe("Session Driver", () => {
           { key: "setback:player.death", kind: "setback", severity: "severe", occurrences: 43 },
         ],
         activeReflexCount: 0,
+        exploredEnvelope: {
+          space: "overworld",
+          origin: [0, 64, 0] as const,
+          totalHorizontalSectors: 14,
+          maxRadiusM: 197,
+          bearings: [{ octant: "-Z", maxRadiusM: 197, furthestPosition: [31, 68, -197] as const }],
+        },
       }),
     });
     const key = "session-1";
     queueRetrospective(service, undefined, {
+      expectedStages: 3,
+      closedStagesWithoutMilestone: 8,
       projectSinceLastMilestone: {
         onlineMs: 3_600_000,
         approachSwitches: 3,
@@ -790,11 +801,25 @@ describe("Session Driver", () => {
     await driver.tick(key);
     assert.equal(runs.length, 1);
     const parsed = JSON.parse(runs[0].signals![0].summary) as {
-      readonly approachLedger: { readonly projectSinceLastMilestone?: unknown };
+      readonly approachLedger: {
+        readonly expectedStages?: number;
+        readonly stageBudgetOverrunRatio?: number;
+        readonly projectSinceLastMilestone?: unknown;
+      };
+      readonly exploredEnvelope?: unknown;
       readonly droppedAgendaAlternatives?: unknown;
       readonly openLearningOpportunities?: unknown;
       readonly activeReflexCount?: number;
     };
+    assert.equal(parsed.approachLedger.expectedStages, 3);
+    assert.equal(parsed.approachLedger.stageBudgetOverrunRatio, 2.7);
+    assert.deepEqual(parsed.exploredEnvelope, {
+      space: "overworld",
+      origin: [0, 64, 0],
+      totalHorizontalSectors: 14,
+      maxRadiusM: 197,
+      bearings: [{ octant: "-Z", maxRadiusM: 197, furthestPosition: [31, 68, -197] }],
+    });
     assert.deepEqual(parsed.approachLedger.projectSinceLastMilestone, {
       onlineMinutes: 60,
       approachSwitches: 3,

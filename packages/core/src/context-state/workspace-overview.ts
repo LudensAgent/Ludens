@@ -148,6 +148,23 @@ export interface WorkspaceRouteLedgerFacts {
   readonly furthestUnvisitedPosition?: readonly [number, number, number];
 }
 
+/** Furthest observed reach within one Cartesian octant of a space. */
+export interface WorkspaceSpaceFrontierBearing {
+  /** Axis-relative 8-way octant label (`-Z`, `+X/-Z`, `+X`, `+X/+Z`, `+Z`, `-X/+Z`, `-X`, `-X/-Z`). */
+  readonly octant: string;
+  readonly maxRadiusM: number;
+  readonly furthestPosition: readonly [number, number, number];
+}
+
+/** Cumulative cross-stage exploration coverage envelope for one space. */
+export interface WorkspaceSpaceFrontierEnvelope {
+  readonly space: string;
+  readonly origin: readonly [number, number, number];
+  readonly totalHorizontalSectors: number;
+  readonly maxRadiusM: number;
+  readonly bearings: readonly WorkspaceSpaceFrontierBearing[];
+}
+
 export interface WorkspaceResourceRateEntry {
   readonly resource: string;
   readonly kind: "count" | "durability" | "metric";
@@ -316,6 +333,8 @@ export interface WorkspaceRuntimeFacts {
     readonly cumulativeKnownPathM: number;
     readonly totalVisitedSectors: number;
   };
+  /** Cross-stage cumulative explored envelope for the active space. */
+  readonly spaceFrontierEnvelope?: WorkspaceSpaceFrontierEnvelope;
   readonly recentStageMixFact?: {
     readonly resupplyStages: number;
     readonly resupplyOnlineMs: number;
@@ -601,8 +620,11 @@ function projectApproachLedgerLine(
   if (fact?.projectWorkspaceId !== projectWorkspaceId || fact.closedStagesWithoutMilestone < 1) return undefined;
   const { closedStagesWithoutMilestone: stages, topLosses } = fact;
   const duration = (ms: number) => ms === 0 ? "0min" : approximateDuration(ms / 1000);
+  const budgetSuffix = expanded && fact.expectedStages !== undefined && stages > fact.expectedStages
+    ? ` (est <=${fact.expectedStages})`
+    : "";
   const details = [
-    `${stages} closed ${stages === 1 ? "stage" : "stages"} without milestone progress`,
+    `${stages} closed ${stages === 1 ? "stage" : "stages"}${budgetSuffix} without milestone progress`,
     `${duration(fact.totalOnlineMs)} online`,
     `${duration(fact.reworkAndUpkeepOnlineMs)} rework/upkeep`,
   ];
@@ -1745,6 +1767,14 @@ function workingContextLines(
       macro(`Recent stage time fact: ~${resupplyMinutes}min online across ${mix.resupplyStages} gathering/production stages vs ~${explorationMinutes}min across ${mix.explorationStages} exploration ${mix.explorationStages === 1 ? "stage" : "stages"} in the last ${mix.windowStages} closed stages.`, orientation);
     }
   }
+  if (
+    workspace.lifecycle === "open" &&
+    (effectiveGoalKind === "exploration" || runtimeFacts?.isMacroRetrospective === true) &&
+    runtimeFacts?.spaceFrontierEnvelope !== undefined &&
+    runtimeFacts.spaceFrontierEnvelope.totalHorizontalSectors >= 2
+  ) {
+    focus(formatSpaceFrontierEnvelopeFact(runtimeFacts.spaceFrontierEnvelope));
+  }
   if (workspace.lifecycle === "open" && workspace.horizon === "project") {
     focus(`Stage scope fact: active workspace is a long-horizon project. Create a bounded horizon:"stage" workspace for the active phase linked via parentWorkspaceId:"${workspace.workspaceId}". This project remains pinned as the header.`);
   } else if (workspace.lifecycle === "open") {
@@ -2233,6 +2263,24 @@ function formatExplorationRouteFact(route: WorkspaceRouteLedgerFacts): string {
     ? `~${unvisitedPath}m in ${newSectorLabel}, ~${knownCommute}m in ${knownLabel}; ~${net}m net from stage start`
     : `~${unvisitedPath}m in ${newSectorLabel}, ~${net}m net from stage start`;
   return `Exploration route fact: ~${span}m net new-territory span${pos} (${detail})${revisits}.`;
+}
+
+function formatSpaceFrontierEnvelopeFact(envelope: WorkspaceSpaceFrontierEnvelope): string {
+  const origin = envelope.origin.map(Math.round).join(",");
+  const maxRadius = Math.round(envelope.maxRadiusM);
+  const base = `Space explored envelope (${envelope.space}, origin (${origin})): ${envelope.totalHorizontalSectors} horiz 16m sectors, max ~${maxRadius}m`;
+  if (envelope.bearings.length === 0) {
+    return `${base} (local area only).`;
+  }
+  const shown = envelope.bearings
+    .slice(0, 4)
+    .map(({ octant, maxRadiusM, furthestPosition }) =>
+      `${octant}: ~${Math.round(maxRadiusM)}m @(${furthestPosition.map(Math.round).join(",")})`
+    )
+    .join("; ");
+  const extraCount = envelope.bearings.length - 4;
+  const more = extraCount > 0 ? `; +${extraCount} ${extraCount === 1 ? "octant" : "octants"}` : "";
+  return `${base} [${shown}${more}].`;
 }
 
 function carriedGear(runtimeFacts?: WorkspaceRuntimeFacts) {

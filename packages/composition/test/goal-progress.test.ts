@@ -3076,4 +3076,50 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     assert.ok(tracker.signal(20 * 90_000));
     assert.equal(JSON.stringify(checked), before, "facts never rewrite the observed workspace");
   });
+
+  it("tracks cross-stage space frontier envelope across octants and restores legacy ledgers without spaceOrigins", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "frontier-envelope" });
+    const stage1 = workspace({ workspaceId: "stage-1", goalKind: "exploration" });
+    const stage2 = workspace({ workspaceId: "stage-2", goalKind: "exploration" });
+    tracker.observeWorld({ workspace: stage1, currentSpace: "overworld", currentPosition: [0, 64, 0], at: 1_000 });
+    tracker.observeWorld({ workspace: stage1, currentSpace: "overworld", currentPosition: [31, 68, -197], at: 2_000 });
+    tracker.observeWorld({ workspace: stage2, currentSpace: "overworld", currentPosition: [88, 50, 0], at: 3_000 });
+    tracker.observeWorld({ workspace: stage2, currentSpace: "overworld", currentPosition: [-44, 76, 0], at: 4_000 });
+
+    const envelope = tracker.runtimeFacts(4_000)?.spaceFrontierEnvelope;
+    assert.deepEqual(envelope, {
+      space: "overworld",
+      origin: [0, 64, 0],
+      totalHorizontalSectors: 4,
+      maxRadiusM: 199,
+      bearings: [
+        { octant: "-Z", maxRadiusM: 199, furthestPosition: [31, 68, -197] },
+        { octant: "+X", maxRadiusM: 88, furthestPosition: [88, 50, 0] },
+        { octant: "-X", maxRadiusM: 44, furthestPosition: [-44, 76, 0] },
+      ],
+    });
+
+    const exported = tracker.exportExplorationLedger(4_000);
+    assert.deepEqual(exported.spaceOrigins, { overworld: [0, 64, 0] });
+
+    // Round-trip via parseExplorationLedgerFile preserves spaceOrigins.
+    const parsed = parseExplorationLedgerFile(exported);
+    assert.deepEqual(parsed?.initialSpaceOrigins, { overworld: [0, 64, 0] });
+
+    // Legacy ledger without spaceOrigins falls back cleanly to persisted sector centers
+    // even when the first post-restart observation occurs far from the historical origin.
+    const legacyParsed = parseExplorationLedgerFile({
+      formatVersion: 1,
+      updatedAt: 5_000,
+      spaces: { the_nether: ["0,8,0", "0,8,-13"] },
+    });
+    const legacyTracker = createGoalProgressTracker({ sessionKey: "legacy-envelope", ...legacyParsed });
+    legacyTracker.observeWorld({ workspace: stage2, currentSpace: "the_nether", currentPosition: [8, 68, -200], at: 6_000 });
+    const legacyEnvelope = legacyTracker.runtimeFacts(6_000)?.spaceFrontierEnvelope;
+    assert.equal(legacyEnvelope?.space, "the_nether");
+    assert.deepEqual(legacyEnvelope?.origin, [8, 68, 8]);
+    assert.equal(legacyEnvelope?.totalHorizontalSectors, 2);
+    assert.equal(legacyEnvelope?.bearings[0]?.octant, "-Z");
+    assert.equal(legacyEnvelope?.bearings[0]?.maxRadiusM, 208);
+  });
 });
