@@ -2719,11 +2719,12 @@ export function createSessionService(
               recorded: true,
             };
           }
-          const isTerminal =
+          const isSettled =
             started.status === "completed" ||
             started.status === "failed" ||
-            started.status === "cancelled";
-          if (!isTerminal) {
+            started.status === "cancelled" ||
+            started.status === "unknown";
+          if (!isSettled) {
             continuation.inFlight = {
               executionId: started.executionId,
               skill: item.skill,
@@ -3492,12 +3493,19 @@ export function createSessionService(
           }
           return false;
         }
-        continuation.inFlight = {
-          executionId: dispatched.executionId,
-          skill: staged.skill,
-          startedAt: clock(),
-          ...(staged.note === undefined ? {} : { note: staged.note }),
-        };
+        const isSettled =
+          dispatched.status === "completed" ||
+          dispatched.status === "failed" ||
+          dispatched.status === "cancelled" ||
+          dispatched.status === "unknown";
+        if (!isSettled) {
+          continuation.inFlight = {
+            executionId: dispatched.executionId,
+            skill: staged.skill,
+            startedAt: clock(),
+            ...(staged.note === undefined ? {} : { note: staged.note }),
+          };
+        }
         signals.push({
           id: `continuation:started:${dispatched.executionId}:${clock()}`,
           kind: "event",

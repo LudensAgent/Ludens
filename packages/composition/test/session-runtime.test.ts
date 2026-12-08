@@ -1076,6 +1076,78 @@ describe("createSessionRuntime", () => {
     });
   });
 
+  it("forwards L4 unknown execution events to queuedExecutionResults and standingOrderResults", async () => {
+    await withRuntime(async (input) => {
+      let l4Listener: ((event: {
+        type: string;
+        executionId: string;
+        status: string;
+        summary: string;
+        occurredAt: number;
+        revision: number;
+      }) => void) | undefined;
+      const baseSubscribe = input.stores.l4.subscribe.bind(input.stores.l4);
+      const handle = await createSessionRuntime({
+        ...input,
+        stores: {
+          ...input.stores,
+          l4: {
+            ...input.stores.l4,
+            subscribe(listener) {
+              const unsubscribe = baseSubscribe(listener);
+              l4Listener = listener as typeof l4Listener;
+              return unsubscribe;
+            },
+          },
+        },
+      });
+      try {
+        const queuedEvents: Array<{ executionId: string; status: string }> = [];
+        const standingEvents: Array<{ executionId: string; status: string }> = [];
+        handle.queuedExecutionResults?.subscribe((event) => {
+          queuedEvents.push({ executionId: event.executionId, status: event.status });
+        });
+        handle.standingOrderResults?.subscribe((event) => {
+          standingEvents.push({ executionId: event.executionId, status: event.status });
+        });
+        assert.ok(l4Listener, "expected L4 subscriber to be registered");
+        // In-flight important_event milestones must not clear or finish continuations.
+        l4Listener({
+          type: "important_event",
+          executionId: `queued_${handle.sessionId}_next_unknown_1`,
+          status: "running",
+          summary: "still running milestone",
+          occurredAt: 1_900,
+          revision: 1,
+        });
+        l4Listener({
+          type: "important_event",
+          executionId: `queued_${handle.sessionId}_next_unknown_1`,
+          status: "unknown",
+          summary: "target_no_longer_observed",
+          occurredAt: 2_000,
+          revision: 2,
+        });
+        l4Listener({
+          type: "important_event",
+          executionId: `standing_${handle.sessionId}_reflex_unknown_1`,
+          status: "unknown",
+          summary: "unconfirmed",
+          occurredAt: 2_100,
+          revision: 3,
+        });
+        assert.deepEqual(queuedEvents, [
+          { executionId: `queued_${handle.sessionId}_next_unknown_1`, status: "unknown" },
+        ]);
+        assert.deepEqual(standingEvents, [
+          { executionId: `standing_${handle.sessionId}_reflex_unknown_1`, status: "unknown" },
+        ]);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
   it("preserves deliver-once external messages during an in-flight pre-plan", async () => {
     await withRuntime(async (input) => {
       let running = true;

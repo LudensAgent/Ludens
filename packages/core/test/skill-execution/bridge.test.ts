@@ -3597,6 +3597,7 @@ test("explicit replacement waits for a staged continuation to stop", async (t) =
     for (const scenario of [
       { name: "marker clears", clears: true, expected: "stopped" },
       { name: "L4 confirms stop after the marker clears", clears: true, l4: "cancelled", expected: "cancelled" },
+      { name: "L4 settled to unknown after the marker clears", clears: true, l4: "unknown", expected: "unknown" },
       { name: "L4 is still running after the marker clears", clears: true, l4: "running" },
       { name: "L4 has no status after the marker clears", clears: true, l4: "missing" },
       { name: "marker never clears", clears: false },
@@ -3632,9 +3633,12 @@ test("explicit replacement waits for a staged continuation to stop", async (t) =
               if (scenario.l4 === "missing") return null;
               return {
                 executionId,
-                status: ++statusReads > 1 && (finishedAfterTimeout || scenario.l4 === "cancelled")
-                  ? "cancelled"
-                  : "running",
+                status:
+                  scenario.l4 === "unknown"
+                    ? "unknown"
+                    : ++statusReads > 1 && (finishedAfterTimeout || scenario.l4 === "cancelled")
+                      ? "cancelled"
+                      : "running",
                 summary: "staged continuation",
                 updatedAt: 3_000,
                 resultRefs: [],

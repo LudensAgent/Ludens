@@ -4828,10 +4828,13 @@ export async function createSessionRuntime(
       };
     };
     const stopStandingOrderResults = input.stores.l4.subscribe((event) => {
+      const settledUnknown =
+        event.type === "important_event" && event.status === "unknown";
       if (
         event.type !== "completed" &&
         event.type !== "failed" &&
-        event.type !== "cancelled"
+        event.type !== "cancelled" &&
+        !settledUnknown
       ) {
         return;
       }
