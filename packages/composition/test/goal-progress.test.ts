@@ -5,6 +5,7 @@ import type { WorkingContext } from "@ludens/core/context-state";
 import {
   computeOnlineElapsedMs,
   createGoalProgressTracker,
+  isMovementAction,
   parseExplorationLedgerFile,
   type WorldLedger,
   extractObservedExecutionActions,
@@ -3121,5 +3122,207 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     assert.equal(legacyEnvelope?.totalHorizontalSectors, 2);
     assert.equal(legacyEnvelope?.bearings[0]?.octant, "-Z");
     assert.equal(legacyEnvelope?.bearings[0]?.maxRadiusM, 208);
+  });
+
+  it("interpolates intermediate 16m horizontal sectors for walked steps while rejecting high-speed teleports and offline gaps", () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly start: readonly [number, number, number];
+      readonly end: readonly [number, number, number];
+      readonly elapsedMs: number;
+      readonly offline?: boolean;
+      readonly expectedMinSectors: number;
+      readonly expectedMaxSectors: number;
+    }> = [
+      {
+        label: "150m walked step in 30s (5 m/s) records traversed horizontal sectors",
+        start: [0, 64, 0],
+        end: [150, 64, 0],
+        elapsedMs: 30_000,
+        expectedMinSectors: 9,
+        expectedMaxSectors: 11,
+      },
+      {
+        label: "150m instant teleport in 1s (150 m/s) records only start and end sectors",
+        start: [0, 64, 0],
+        end: [150, 64, 0],
+        elapsedMs: 1_000,
+        expectedMinSectors: 2,
+        expectedMaxSectors: 2,
+      },
+      {
+        label: "150m displacement across an offline gap is not interpolated",
+        start: [0, 64, 0],
+        end: [150, 64, 0],
+        elapsedMs: 60_000,
+        offline: true,
+        expectedMinSectors: 2,
+        expectedMaxSectors: 2,
+      },
+    ];
+    for (const tc of cases) {
+      const tracker = createGoalProgressTracker({ sessionKey: `interp-${tc.label}` });
+      const stage = stageOf("explore-leg");
+      tracker.observeWorld({ workspace: stage, currentSpace: "overworld", currentPosition: tc.start, at: 10_000 });
+      const offlineIntervals = tc.offline ? [{ from: 15_000, to: 25_000 }] : undefined;
+      tracker.observeWorld({
+        workspace: stage,
+        currentSpace: "overworld",
+        currentPosition: tc.end,
+        at: 10_000 + tc.elapsedMs,
+        ...(offlineIntervals ? { offlineIntervals } : {}),
+      });
+      const routeFacts = tracker.runtimeFacts(10_000 + tc.elapsedMs, offlineIntervals)?.stageRouteFacts;
+      const sectors = routeFacts?.unvisitedHorizontalSectors ?? routeFacts?.unvisitedSectors ?? 0;
+      assert.ok(
+        sectors >= tc.expectedMinSectors && sectors <= tc.expectedMaxSectors,
+        `${tc.label}: expected ${tc.expectedMinSectors}..${tc.expectedMaxSectors} sectors, got ${sectors}`,
+      );
+    }
+  });
+
+  it("defers routine duration-channel macro_retrospective and suppresses stage_stalled during active frontier expansion while preserving urgent triggers and stationary stalls", () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly mode: "expanding" | "circling_visited" | "expanding_with_setback" | "expanding_then_stalled";
+      readonly expectRetrospective: boolean;
+      readonly expectStageStalled: boolean;
+    }> = [
+      {
+        label: "active frontier expansion defers routine duration retrospective",
+        mode: "expanding",
+        expectRetrospective: false,
+        expectStageStalled: false,
+      },
+      {
+        label: "circling already-visited sectors still triggers stage_stalled retrospective",
+        mode: "circling_visited",
+        expectRetrospective: true,
+        expectStageStalled: true,
+      },
+      {
+        label: "fresh setback during expansion still fires retrospective immediately",
+        mode: "expanding_with_setback",
+        expectRetrospective: true,
+        expectStageStalled: true,
+      },
+      {
+        label: "stopping expansion for >5m and >6 runs restores stage_stalled retrospective",
+        mode: "expanding_then_stalled",
+        expectRetrospective: true,
+        expectStageStalled: true,
+      },
+    ];
+
+    for (const tc of cases) {
+      const tracker = createGoalProgressTracker({ sessionKey: `macro-frontier-${tc.mode}` });
+      const stage = stageOf(`exp-${tc.mode}`, "general");
+      // Pre-seed visited sectors for circling_visited mode in an earlier stage.
+      if (tc.mode === "circling_visited") {
+        const prior = stageOf("prior-visit", "general");
+        for (let step = 0; step <= 25; step++) {
+          tracker.observeWorld({
+            workspace: prior,
+            parentProject: project,
+            currentSpace: "overworld",
+            currentPosition: [step * 20, 64, 0],
+            at: step * 5_000,
+          });
+        }
+      }
+      const baseTime = 200_000;
+      tracker.observeWorld({
+        workspace: stage,
+        parentProject: project,
+        currentSpace: "overworld",
+        currentPosition: [0, 64, 0],
+        at: baseTime,
+      });
+
+      const totalRuns = tc.mode === "expanding_then_stalled" ? 28 : 20;
+      for (let run = 1; run <= totalRuns; run++) {
+        const at = baseTime + run * 100_000;
+        const shouldMoveOutward =
+          tc.mode === "expanding" ||
+          tc.mode === "expanding_with_setback" ||
+          (tc.mode === "expanding_then_stalled" && run <= 18);
+        const pos: readonly [number, number, number] = shouldMoveOutward
+          ? [run * 24, 64, 0]
+          : tc.mode === "circling_visited"
+            ? [(run % 4) * 20, 64, 0]
+            : [18 * 24, 64, 0];
+        if (tc.mode === "expanding_with_setback" && run === 20) {
+          tracker.recordSetback();
+        }
+        tracker.recordRun({
+          workspace: stage,
+          parentProject: project,
+          currentSpace: "overworld",
+          currentPosition: pos,
+          at,
+          hasToolCalls: true,
+        });
+      }
+
+      const endAt = baseTime + totalRuns * 100_000;
+      const snap = tracker.snapshot(endAt);
+      const retro = tracker.peekMacroRetrospective(endAt);
+      assert.equal(
+        retro !== undefined,
+        tc.expectRetrospective,
+        `${tc.label}: retrospective presence (activelyExpandingFrontier=${String(snap?.activelyExpandingFrontier)})`,
+      );
+      assert.equal(
+        retro?.triggerReasons.includes("stage_stalled") ?? false,
+        tc.expectStageStalled,
+        `${tc.label}: stage_stalled presence`,
+      );
+    }
+
+    // Run-window expiration (>6 runs without new horizontal sectors) also ends active expansion within 5m.
+    const runWindowTracker = createGoalProgressTracker({ sessionKey: "frontier-run-window" });
+    const runStage = stageOf("exp-run-window", "general");
+    runWindowTracker.observeWorld({
+      workspace: runStage,
+      parentProject: project,
+      currentSpace: "overworld",
+      currentPosition: [0, 64, 0],
+      at: 0,
+    });
+    runWindowTracker.recordRun({
+      workspace: runStage,
+      parentProject: project,
+      currentSpace: "overworld",
+      currentPosition: [24, 64, 0],
+      at: 10_000,
+      hasToolCalls: true,
+    });
+    assert.equal(runWindowTracker.snapshot(10_000)?.activelyExpandingFrontier, true);
+    for (let i = 1; i <= 7; i++) {
+      runWindowTracker.recordRun({
+        workspace: runStage,
+        parentProject: project,
+        currentSpace: "overworld",
+        currentPosition: [24, 64, 0],
+        at: 10_000 + i * 5_000,
+        hasToolCalls: true,
+      });
+    }
+    assert.equal(
+      runWindowTracker.snapshot(45_000)?.activelyExpandingFrontier,
+      undefined,
+      "7 runs without new horizontal sectors expires activelyExpandingFrontier even within 5m",
+    );
+
+    // Movement action classification helper matches movement verbs and rejects non-movement verbs.
+    for (const [action, expected] of [
+      ["move.explore_toward", true],
+      ["move.travel_to", true],
+      ["grid.move_step", true],
+      ["item.craft", false],
+      ["world.observe", false],
+    ] as const) {
+      assert.equal(isMovementAction(action), expected, action);
+    }
   });
 });

@@ -4566,6 +4566,189 @@ describe("createSessionRuntime", () => {
     });
   });
 
+  it("classifies movement executions with >=16m observed displacement as partial_progress instead of hard failures", async () => {
+    await withRuntime(async (input) => {
+      const moveSkill = await registerMoveStep(input.stores);
+      const base = GRIDWORLD_BASE_SKILLS[0];
+      const baseDef = gridworldBaseDefinitionFor(base.skillId);
+      const { ref: nonMoveSkill } = await input.stores.registry.registerBase(
+        {
+          definition: { ...baseDef, skillId: "item.craft" },
+          providerRegistrationRevision: "r1",
+          contract: baseDef.execution.contract,
+          implementation: {
+            bindingKey: base.bindingKey,
+            implementationId: base.implementationId,
+            implementationVersion: base.implementationVersion,
+          },
+          mutationId: "m-item-craft-partial-test",
+          expectedRevision: 0,
+        },
+        {
+          actorId: "installer",
+          source: "test",
+          providerId: "gridworld-package",
+          permissions: ["registry.read", "registry.base.register"],
+          readableNamespaces: ["gridworld"],
+        }
+      );
+      const outcomes: Array<{ skillId: string; status: string; repetitionDetected: boolean; displacementM?: number }> = [];
+      let now = 10_000;
+      let space = "overworld";
+      let receive: ((batch: WorldObservationBatch) => void) | undefined;
+      let moveEndPos: { x: number; y: number; z: number; spaceId: string } | undefined;
+
+      const host: GameAdapterHost = Object.create(input.host);
+      host.readEnvironmentIdentity = async () => ({
+        ...(await input.host.readEnvironmentIdentity()),
+        dimension: space,
+        stateSnapshot: { selfSubject: { kind: "entity", id: "agent" }, fields: { position: "gridworld:position" } },
+      });
+      host.subscribeObservations = (listener) => {
+        receive = listener;
+        return () => {
+          receive = undefined;
+        };
+      };
+      const feed = new EventEmitter();
+      let ingestPosition: ((x: number, y: number, z: number, nextSpace: string) => Promise<void>) | undefined;
+
+      const handle = await createSessionRuntime({
+        ...input,
+        host,
+        leaseManager: createLeaseManager(host),
+        clock: () => now,
+        stores: {
+          ...input.stores,
+          l4: {
+            ...input.stores.l4,
+            async start({ executionId }) {
+              if (moveEndPos && ingestPosition) {
+                now += 5_000;
+                await ingestPosition(moveEndPos.x, moveEndPos.y, moveEndPos.z, moveEndPos.spaceId);
+              }
+              return { kind: "accepted", executionId, status: "failed", summary: "open_water_ahead: stopped at coast" };
+            },
+          },
+        },
+        onExecutionOutcome: (outcome) => outcomes.push(outcome),
+        model: {
+          id: "fake",
+          async generate(request) {
+            return {
+              finishReason: "stop",
+              content: "observed",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      const unsubscribe = handle.observer.subscribe((event) => {
+        if (["observation_ingested", "observation_ingest_failed", "observation_rejected"].includes(event.kind)) {
+          feed.emit("ingested", event);
+        }
+      });
+      ingestPosition = async (x, y, z, nextSpace) => {
+        space = nextSpace;
+        const address = { worldId: WORLD.worldId, generation: WORLD.generation };
+        const world = { ...address, adapterId: "gridworld", gameId: "gridworld" };
+        const ingested = once(feed, "ingested", { signal: AbortSignal.timeout(5_000) });
+        assert.ok(receive);
+        receive({
+          world,
+          observations: [
+            {
+              observationId: `dim-${now}`,
+              kind: "assertion",
+              world,
+              origin: "observed",
+              observedAt: now,
+              recordedAt: now,
+              source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: now },
+              evidenceRefs: [],
+              subject: { ...address, kind: "entity", entityId: "agent" },
+              property: { namespace: "gridworld", name: "dimension" },
+              value: { type: "string", value: nextSpace },
+            },
+            {
+              observationId: `pos-${now}`,
+              kind: "assertion",
+              world,
+              origin: "observed",
+              observedAt: now,
+              recordedAt: now,
+              source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: now },
+              evidenceRefs: [],
+              subject: { ...address, kind: "entity", entityId: "agent" },
+              property: { namespace: "gridworld", name: "position" },
+              value: { type: "json", schemaId: "position-v1", value: { x, y, z } },
+            },
+          ],
+        });
+        const [event] = (await ingested) as [SessionObserverEvent];
+        assert.equal(event.kind, "observation_ingested", JSON.stringify(event.payload));
+      };
+      try {
+        const dispatch = handle.dispatchQueuedSkill;
+        assert.ok(dispatch);
+        const cases: ReadonlyArray<{
+          readonly label: string;
+          readonly skill: typeof moveSkill;
+          readonly start: readonly [number, number, number, string];
+          readonly end: readonly [number, number, number, string];
+          readonly expectedStatus: string;
+          readonly expectedDisplacement?: number;
+        }> = [
+          {
+            label: "movement advancing 48m reports partial_progress",
+            skill: moveSkill,
+            start: [0, 64, 0, "overworld"],
+            end: [48, 64, 0, "overworld"],
+            expectedStatus: "partial_progress",
+            expectedDisplacement: 48,
+          },
+          {
+            label: "movement stuck at 6m stays hard failed",
+            skill: moveSkill,
+            start: [48, 64, 0, "overworld"],
+            end: [54, 64, 0, "overworld"],
+            expectedStatus: "failed",
+            expectedDisplacement: 6,
+          },
+          {
+            label: "non-movement skill stays failed even after 40m drift",
+            skill: nonMoveSkill,
+            start: [54, 64, 0, "overworld"],
+            end: [94, 64, 0, "overworld"],
+            expectedStatus: "failed",
+            expectedDisplacement: 40,
+          },
+          {
+            label: "cross-space movement jump ignores coordinates and stays failed",
+            skill: moveSkill,
+            start: [94, 64, 0, "overworld"],
+            end: [200, 64, 0, "the_nether"],
+            expectedStatus: "failed",
+            expectedDisplacement: undefined,
+          },
+        ];
+
+        for (const [idx, tc] of cases.entries()) {
+          now += 1_000;
+          await ingestPosition(tc.start[0], tc.start[1], tc.start[2], tc.start[3]);
+          moveEndPos = { x: tc.end[0], y: tc.end[1], z: tc.end[2], spaceId: tc.end[3] };
+          await dispatch({ id: `partial-${idx}`, skill: tc.skill, inputs: { target: `t-${idx}` } });
+          const outcome = outcomes.pop();
+          assert.equal(outcome?.status, tc.expectedStatus, tc.label);
+          assert.equal(outcome?.displacementM, tc.expectedDisplacement, tc.label);
+        }
+      } finally {
+        unsubscribe();
+        await handle.close();
+      }
+    });
+  });
+
   it("createExecutionRepetitionTracker stays silent on healthy progress and emits factual signal on failure bursts or target oscillation", () => {
     const cases: ReadonlyArray<{
       readonly label: string;

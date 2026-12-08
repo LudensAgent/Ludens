@@ -74,13 +74,14 @@ export class AffectSessionController {
   private stage: AffectStageSnapshot | undefined;
   private recentStages: readonly AffectStageHistoryEntry[] = [];
   private recentDrivers: readonly AffectDriver[] = [];
-  private executions: { ok: boolean; skillId: string }[] = [];
+  private executions: { ok: boolean; skillId: string; frontierExpanded?: true }[] = [];
   private stageStartedAt = 0;
   private lastProgressAt = 0;
   private milestoneDone = 0;
   private milestoneWorkspaceId?: string;
   private stagesCompletedSinceMilestoneProgress = 0;
   private lastMilestoneReviewStages = 0;
+  private lastFrontierNoveltyTier = 0;
   private reviewClock: AffectReviewClock = {
     lastReviewOnlineMs: 0,
     lastReviewTotalRuns: 0,
@@ -129,7 +130,10 @@ export class AffectSessionController {
         typeof sample.skillId !== "string"
       )
         throw new Error("Invalid affect-state execution");
-      return { ok: sample.ok, skillId: sample.skillId };
+      const frontierExpanded = "frontierExpanded" in sample ? sample.frontierExpanded : undefined;
+      if (frontierExpanded !== undefined && typeof frontierExpanded !== "boolean")
+        throw new Error("Invalid affect-state execution");
+      return { ok: sample.ok, skillId: sample.skillId, ...(frontierExpanded ? { frontierExpanded: true } : {}) };
     });
     this.vector = state.vector;
     this.updatedAt = Math.max(state.now, observingSince ?? state.now);
@@ -147,6 +151,8 @@ export class AffectSessionController {
     this.stagesCompletedSinceMilestoneProgress = row.stagesCompletedSinceMilestoneProgress === undefined
       ? 0 : counter(row.stagesCompletedSinceMilestoneProgress, "stagesCompletedSinceMilestoneProgress");
     this.lastMilestoneReviewStages = state.lastMilestoneReviewStages ?? 0;
+    this.lastFrontierNoveltyTier = row.lastFrontierNoveltyTier === undefined
+      ? 0 : counter(row.lastFrontierNoveltyTier, "lastFrontierNoveltyTier");
     this.sequence = counter(row.sequence, "sequence");
     this.lastReviewAt =
       row.lastReviewAt === undefined ? undefined : counter(row.lastReviewAt, "lastReviewAt");
@@ -222,6 +228,7 @@ export class AffectSessionController {
       milestoneDone: this.milestoneDone,
       milestoneWorkspaceId: this.milestoneWorkspaceId,
       stagesCompletedSinceMilestoneProgress: this.stagesCompletedSinceMilestoneProgress,
+      lastFrontierNoveltyTier: this.lastFrontierNoveltyTier,
       sequence: this.sequence,
       lastReviewAt: this.lastReviewAt,
       lastMinorSetbackAt: this.lastMinorSetbackAt,
@@ -274,7 +281,14 @@ export class AffectSessionController {
     return this.save();
   }
 
-  recordExecution(input: Observation & { skillId: string; status: string; repetitionDetected: boolean }) {
+  recordExecution(
+    input: Observation & {
+      skillId: string;
+      status: string;
+      repetitionDetected: boolean;
+      frontierExpanded?: boolean;
+    },
+  ) {
     const definitive = input.status === "completed" || input.status === "failed";
     const shouldApplyRepetition =
       input.repetitionDetected &&
@@ -290,13 +304,17 @@ export class AffectSessionController {
     const stalled = this.advance(input.at, input.offlineIntervals, input.pausedIntervals, this.lastMode);
     if (definitive) {
       const ok = input.status === "completed";
-      this.executions = [...this.executions, { ok, skillId: input.skillId }].slice(
-        -this.config.recentFailureWindow,
-      );
-      const sameActionStreak = this.executions.reduce(
-        (count, sample) => (sample.skillId === input.skillId ? count + 1 : 0),
-        0,
-      );
+      const frontierExpanded = ok && input.frontierExpanded === true;
+      const entry: { ok: boolean; skillId: string; frontierExpanded?: true } = frontierExpanded
+        ? { ok, skillId: input.skillId, frontierExpanded: true }
+        : { ok, skillId: input.skillId };
+      this.executions = [...this.executions, entry].slice(-this.config.recentFailureWindow);
+      const sameActionStreak = frontierExpanded
+        ? 0
+        : this.executions.reduce(
+            (count, sample) => (sample.skillId === input.skillId && !sample.frontierExpanded ? count + 1 : 0),
+            0,
+          );
       this.vector = applyAffectEvent(
         this.vector,
         ok ? { type: "execution_completed", sameActionStreak } : { type: "execution_failed" },
@@ -327,6 +345,9 @@ export class AffectSessionController {
       suspendedStages: readonly WorkingContextSummary[];
       previousWorkspace?: WorkingContext | null;
       parentProject?: WorkingContext | null;
+      activelyExpandingFrontier?: boolean;
+      unvisitedHorizontalSectors?: number;
+      recentUnfinishedSwitches?: number;
     },
   ): Promise<ContextSignal | undefined> {
     const { at, hasToolCalls, offlineIntervals, pausedIntervals } = input;
@@ -400,12 +421,22 @@ export class AffectSessionController {
         if (countStage) this.stagesCompletedSinceMilestoneProgress += 1;
       } else {
         const fromStruggle = previousStalled || this.vector.energy < 0.45 || this.vector.frustration >= 0.5;
+        const unfinishedSwitches = input.recentUnfinishedSwitches ?? 0;
+        const prematureAbandon =
+          !fromStruggle &&
+          (unfinishedSwitches >= 2 ||
+            (unfinishedSwitches >= 1 &&
+              previous.checklistDone === 0 &&
+              previous.stageOnlineMs < 15 * 60_000));
         this.vector = applyAffectEvent(this.vector, {
-          type: "stage_switched", ...(fromStruggle ? { fromStruggle: true } : {}),
+          type: "stage_switched",
+          ...(fromStruggle ? { fromStruggle: true } : {}),
+          ...(prematureAbandon ? { prematureAbandon: true } : {}),
         });
       }
       this.stage = undefined;
       this.executions = [];
+      this.lastFrontierNoveltyTier = 0;
     }
     if (ws) {
       const checklist = (ws.checklist ?? []).filter((item) => item.status !== "dropped");
@@ -442,14 +473,29 @@ export class AffectSessionController {
         recentExecutionsCount: this.executions.length,
         recentFailuresCount: this.executions.filter((sample) => !sample.ok).length,
       };
+      const frontierSectors = input.unvisitedHorizontalSectors ?? 0;
+      const frontierTier = Math.floor(frontierSectors / 4);
+      if (input.activelyExpandingFrontier === true && frontierTier > this.lastFrontierNoveltyTier) {
+        this.lastFrontierNoveltyTier = frontierTier;
+        if (
+          this.lastNoveltyAt === undefined ||
+          computeOnlineElapsedMs(this.lastNoveltyAt, at, [...offlineIntervals, ...pausedIntervals]) >= NOVELTY_COOLDOWN_MS
+        ) {
+          this.lastNoveltyAt = at;
+          this.vector = applyAffectEvent(this.vector, { type: "novelty", strength: 0.35 });
+          this.driver("novelty", `frontier_expansion:${frontierSectors}`, at);
+        }
+      }
+      const allBlocked = blockedCount > 0 && !pendingCount;
       if (
         !progress &&
         hasToolCalls &&
+        !(input.activelyExpandingFrontier === true && !allBlocked) &&
         evaluateAffectReview(this.readCognitionState(at, offlineIntervals, pausedIntervals)).stalled
       ) {
         this.vector = applyAffectEvent(this.vector, {
           type: "stagnant_run",
-          allBlocked: blockedCount > 0 && !pendingCount,
+          allBlocked,
         });
       }
     }

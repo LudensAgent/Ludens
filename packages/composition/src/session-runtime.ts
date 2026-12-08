@@ -40,7 +40,7 @@ import {
   stampedSourcesForSession,
 } from "@ludens/composition/events";
 import { startObservationFeed } from "@ludens/composition/observations";
-import { normalizeResourceKey } from "@ludens/composition/goal-progress";
+import { isMovementAction, normalizeResourceKey } from "@ludens/composition/goal-progress";
 import { STAGE_LEDGER_GUIDE } from "@ludens/composition/prompts";
 import {
   createSkillLayer,
@@ -479,7 +479,13 @@ export interface CreateSessionRuntimeInput {
   readonly toolPackages?: MindRuntimeToolPackageOptions;
   readonly readAffectState?: () => AffectCognitionState | undefined;
   readonly readObservedExpenditureBaseline?: () => ObservedExpenditureBaseline | undefined;
-  readonly onExecutionOutcome?: (outcome: { skillId: string; status: string; repetitionDetected: boolean; at: number }) => void;
+  readonly onExecutionOutcome?: (outcome: {
+    skillId: string;
+    status: string;
+    repetitionDetected: boolean;
+    displacementM?: number;
+    at: number;
+  }) => void;
   /** Adapter-observed self spaces for this session's anchor catalog. */
   readonly onObservedSpace?: (space: string) => void;
   readonly readVisitedSpatialCells?: (spaceId?: string) => ReadonlyArray<readonly number[]>;
@@ -905,15 +911,19 @@ function mergePeerChatSignal(
   };
 }
 
+const PARTIAL_PROGRESS_DISPLACEMENT_M = 16;
+
 export interface ExecutionRepetitionSample {
   readonly skillId: string;
   readonly targetKey?: string;
   readonly status: string;
   readonly reason?: string;
+  readonly partialProgress?: boolean;
   readonly at: number;
 }
 
 function isHardFailureSample(entry: ExecutionRepetitionSample): boolean {
+  if (entry.partialProgress === true) return false;
   if (entry.status !== "failed") return entry.status === "unknown";
   return entry.reason === undefined || !BOUNDED_BUDGET_STOP_REASONS.has(entry.reason);
 }
@@ -1784,6 +1794,13 @@ export async function createSessionRuntime(
     readonly includesChatSend?: boolean;
     readonly originRunId?: string;
     readonly standingOrder?: true;
+    readonly startPosition?: {
+      readonly x: number;
+      readonly y: number;
+      readonly z: number;
+      readonly spaceId?: string;
+      readonly observedAt: number;
+    };
   }
   const activeExecMeta = new Map<string, ActiveExecutionMeta>();
   // The L4 observer consumes repetition metadata independently of P6 completion delivery.
@@ -2865,7 +2882,15 @@ export async function createSessionRuntime(
       const oldest = activeExecMeta.keys().next().value;
       if (oldest !== undefined) activeExecMeta.delete(oldest);
     }
-    activeExecMeta.set(executionId, meta);
+    const startPosition =
+      meta.startPosition ??
+      (lastActorPosition !== undefined && clock() - lastActorPosition.observedAt <= 120_000
+        ? { ...lastActorPosition }
+        : undefined);
+    activeExecMeta.set(
+      executionId,
+      startPosition === undefined ? meta : { ...meta, startPosition }
+    );
     if (!meta.standingOrder && activeRunTrace !== undefined) {
       if (activeRunTrace.actions.length >= 8) {
         activeRunTrace.actions.shift();
@@ -2918,14 +2943,28 @@ export async function createSessionRuntime(
     const meta = activeExecMeta.get(executionId);
     if (meta === undefined) return;
     activeExecMeta.delete(executionId);
-    const { includesChatSend, originRunId, standingOrder, ...sampleMeta } = meta;
-    const sample = {
+    const { includesChatSend, originRunId, standingOrder, startPosition, ...sampleMeta } = meta;
+    const position = lastActorPosition;
+    const displacementM =
+      startPosition !== undefined &&
+      position !== undefined &&
+      position.observedAt >= startPosition.observedAt &&
+      clock() - position.observedAt <= 120_000 &&
+      position.spaceId === startPosition.spaceId
+        ? Math.hypot(position.x - startPosition.x, position.z - startPosition.z)
+        : undefined;
+    const partialProgress =
+      status === "failed" &&
+      isMovementAction(meta.skillId) &&
+      displacementM !== undefined &&
+      displacementM >= PARTIAL_PROGRESS_DISPLACEMENT_M;
+    const sample: ExecutionRepetitionSample = {
       ...sampleMeta,
       status,
       ...(failureReason === undefined ? {} : { reason: failureReason }),
+      ...(partialProgress ? { partialProgress: true } : {}),
       at,
     };
-    const position = lastActorPosition;
     if (position !== undefined && input.host.readHealth().state === "ready" &&
         clock() - position.observedAt <= 120_000) {
       const insideActiveBlueprint = cognition.readActiveBlueprints().some(({ status, spaceId, bounds }) => {
@@ -2945,11 +2984,17 @@ export async function createSessionRuntime(
       retirePeerChatForActiveRun(originRunId);
     }
     repetitionTracker.record(sample);
+    const outcomeStatus = partialProgress
+      ? "partial_progress"
+      : status === "failed" && !isHardFailureSample(sample)
+        ? "budget_stopped"
+        : status;
     input.onExecutionOutcome?.({
       skillId: meta.skillId,
-      status: status === "failed" && !isHardFailureSample(sample) ? "budget_stopped" : status,
+      status: outcomeStatus,
       at,
       repetitionDetected: repetitionTracker.signal(at) !== undefined,
+      ...(displacementM === undefined ? {} : { displacementM }),
     });
   };
   const READ_ONLY_PROBE_SKILL_PATTERN =

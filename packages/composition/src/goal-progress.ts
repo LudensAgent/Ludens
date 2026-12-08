@@ -1215,35 +1215,35 @@ function observePosition(
   spaceHorizontalVisited?: Set<string>,
   onSectorAdded?: (addedHorizontal: boolean) => void,
   discontinuity?: DiscontinuityKind,
-  onRouteChanged?: () => void
+  onRouteChanged?: () => void,
+  elapsedMs?: number
 ): StageTrajectory {
   const [x, y, z] = position;
   const sector = sectorKey(x, y, z);
   const horizSector = `${Math.floor(x / 16)},${Math.floor(z / 16)}`;
   const subcell = subcellKey(x, y, z);
-  const classifyHorizontal = (unvisited: Set<string>, priorVisited: Set<string>): { inUnvisited: boolean; addedNew: boolean } => {
-    if (!spaceHorizontalVisited) return { inUnvisited: true, addedNew: false };
-    if (unvisited.has(horizSector)) return { inUnvisited: true, addedNew: false };
-    if (priorVisited.has(horizSector)) return { inUnvisited: false, addedNew: false };
-    if (spaceHorizontalVisited.has(horizSector)) {
-      recordBoundedSet(priorVisited, horizSector, MAX_STAGE_SECTORS);
+  const classifyVisitedKey = (
+    key: string,
+    spaceSet: Set<string> | undefined,
+    unvisited: Set<string>,
+    priorVisited: Set<string>
+  ): { inUnvisited: boolean; addedNew: boolean } => {
+    if (!spaceSet) return { inUnvisited: true, addedNew: false };
+    if (unvisited.has(key)) return { inUnvisited: true, addedNew: false };
+    if (priorVisited.has(key)) return { inUnvisited: false, addedNew: false };
+    if (spaceSet.has(key)) {
+      recordBoundedSet(priorVisited, key, MAX_STAGE_SECTORS);
       return { inUnvisited: false, addedNew: false };
     }
-    recordBoundedSet(unvisited, horizSector, MAX_STAGE_SECTORS);
-    const addedNew = recordVisitedSector(spaceHorizontalVisited, horizSector);
-    return { inUnvisited: true, addedNew };
+    recordBoundedSet(unvisited, key, MAX_STAGE_SECTORS);
+    return { inUnvisited: true, addedNew: recordVisitedSector(spaceSet, key) };
   };
+  const classifyHorizontal = (unvisited: Set<string>, priorVisited: Set<string>) =>
+    classifyVisitedKey(horizSector, spaceHorizontalVisited, unvisited, priorVisited);
   const classifySector = (unvisited: Set<string>, priorVisited: Set<string>, addedHorizontal: boolean): boolean => {
-    if (!spaceVisited) return true;
-    if (unvisited.has(sector)) return true;
-    if (priorVisited.has(sector)) return false;
-    if (spaceVisited.has(sector)) {
-      recordBoundedSet(priorVisited, sector, MAX_STAGE_SECTORS);
-      return false;
-    }
-    recordBoundedSet(unvisited, sector, MAX_STAGE_SECTORS);
-    if (recordVisitedSector(spaceVisited, sector) || addedHorizontal) onSectorAdded?.(addedHorizontal);
-    return true;
+    const classified = classifyVisitedKey(sector, spaceVisited, unvisited, priorVisited);
+    if (classified.addedNew || addedHorizontal) onSectorAdded?.(addedHorizontal);
+    return classified.inUnvisited;
   };
   if (!route) {
     const unvisitedSectors = new Set<string>();
@@ -1316,6 +1316,36 @@ function observePosition(
     }
     onRouteChanged?.();
     return route;
+  }
+  const horizStep = Math.hypot(x - prevLast[0], z - prevLast[2]);
+  const plausibleWalk =
+    elapsedMs === undefined ||
+    (elapsedMs > 0 && horizStep / (elapsedMs / 1000) <= MAX_INTERPOLATED_TRAVEL_SPEED_MPS);
+  if (horizStep >= 16 && horizStep <= MAX_INTERPOLATED_HORIZONTAL_STEP_M && plausibleWalk) {
+    const steps = Math.min(32, Math.ceil(horizStep / 8));
+    let addedIntermediateHorizontal = false;
+    let addedIntermediateSector = false;
+    for (let i = 1; i < steps; i += 1) {
+      const t = i / steps;
+      const midX = prevLast[0] + (x - prevLast[0]) * t;
+      const midY = prevLast[1] + (y - prevLast[1]) * t;
+      const midZ = prevLast[2] + (z - prevLast[2]) * t;
+      const midHorizKey = `${Math.floor(midX / 16)},${Math.floor(midZ / 16)}`;
+      if (midHorizKey !== prevHorizSector && midHorizKey !== horizSector) {
+        if (classifyVisitedKey(midHorizKey, spaceHorizontalVisited, route.unvisitedHorizontalSectors, route.priorHorizontalSectors).addedNew) {
+          addedIntermediateHorizontal = true;
+        }
+      }
+      const midSector = sectorKey(midX, midY, midZ);
+      if (midSector !== route.lastSector && midSector !== sector) {
+        if (classifyVisitedKey(midSector, spaceVisited, route.unvisitedSectors, route.priorVisitedSectors).addedNew) {
+          addedIntermediateSector = true;
+        }
+      }
+    }
+    if (addedIntermediateSector || addedIntermediateHorizontal) {
+      onSectorAdded?.(addedIntermediateHorizontal);
+    }
   }
   if (step >= 0.5) {
     route.cumulativePathM += step;
@@ -1401,6 +1431,8 @@ export interface GoalProgressSnapshot extends ProjectMilestoneFacts {
   readonly activeStageRuns: number;
   readonly recentUnfinishedSwitches: number;
   readonly switchWindowRuns: number;
+  readonly activelyExpandingFrontier?: boolean;
+  readonly unvisitedHorizontalSectors?: number;
 }
 
 export interface GoalProgressTracker {
@@ -1469,7 +1501,15 @@ const DEFAULT_STAGNATION_TIME_MIN_RUNS = 20;
 const DEFAULT_MACRO_RETRO_MIN_ONLINE_MS = 30 * 60_000;
 const DEFAULT_MACRO_RETRO_COOLDOWN_ONLINE_MS = 25 * 60_000;
 const DEFAULT_MACRO_RETRO_STAGE_STALLED_MS = 20 * 60_000;
+const ACTIVE_FRONTIER_EXPANSION_WINDOW_MS = 5 * 60_000;
+const ACTIVE_FRONTIER_EXPANSION_MAX_RUNS = 6;
+const MAX_INTERPOLATED_TRAVEL_SPEED_MPS = 12;
+const MAX_INTERPOLATED_HORIZONTAL_STEP_M = 256;
 const MOVEMENT_ACTION_RE = /(?:^|[._/-])(?:travel_to|walk_waypoints|move(?:[._-]?step|[._-]?to)?|approach|explore_toward|descend|ascend|swim|pillar|navigate)$/i;
+
+export function isMovementAction(action: string): boolean {
+  return MOVEMENT_ACTION_RE.test(action);
+}
 
 /**
  * Computes online elapsed milliseconds between `from` and `to`, subtracting
@@ -1591,6 +1631,10 @@ export function createGoalProgressTracker(
   let route: StageTrajectory | undefined;
   let stageSpaceStartedAt = 0;
   let lastPositionAt: number | undefined;
+  let lastFrontierExpansionAt: number | undefined;
+  let lastFrontierExpansionRun: number | undefined;
+  let setbackSinceLastExpansion = false;
+  let setbackSinceLastRetrospective = false;
   const stageDrainTotals = new Map<string, ConsumptionTotal>();
   let activeWorkspace: WorkingContext | undefined;
   const recentStageNeeds = new Map<string, readonly WorkingContextNeed[]>();
@@ -1707,6 +1751,9 @@ export function createGoalProgressTracker(
     routesBySpace.clear();
     route = undefined;
     lastPositionAt = undefined;
+    lastFrontierExpansionAt = undefined;
+    lastFrontierExpansionRun = undefined;
+    setbackSinceLastExpansion = false;
     stageDrainTotals.clear();
   };
   const clearStagnation = (): void => {
@@ -1882,6 +1929,7 @@ export function createGoalProgressTracker(
 
   const clearState = (): void => {
     clearStagnation();
+    setbackSinceLastRetrospective = false;
     approach = undefined;
     approachVisit = undefined;
     affectCoveredThroughRun = -1;
@@ -1930,6 +1978,21 @@ export function createGoalProgressTracker(
     runsSinceLastProgress >= stagnationTimeMinRuns &&
     lastProgressAt !== undefined &&
     computeOnlineElapsedMs(lastProgressAt, now, gaps) >= stagnationOnlineMs;
+
+  const isActivelyExpandingFrontier = (now: number, gaps?: readonly OfflineTimeInterval[]): boolean => {
+    if (visitWorkspaceId === null || visitHorizon === "project") return false;
+    if (setbackSinceLastExpansion || lastFrontierExpansionAt === undefined) return false;
+    if (computeOnlineElapsedMs(lastFrontierExpansionAt, now, gaps) > ACTIVE_FRONTIER_EXPANSION_WINDOW_MS) {
+      return false;
+    }
+    if (
+      lastFrontierExpansionRun !== undefined &&
+      totalRuns - lastFrontierExpansionRun > ACTIVE_FRONTIER_EXPANSION_MAX_RUNS
+    ) {
+      return false;
+    }
+    return true;
+  };
 
   const meetsStagnationCondition = (now: number, offlineIntervals?: readonly OfflineTimeInterval[]): boolean => {
     if (trackedChecklistComplete) return false;
@@ -2047,6 +2110,20 @@ export function createGoalProgressTracker(
       projectSince.onlineMs >= macroRetroMinOnlineMs &&
       approach.lastRetrospectiveAtOnlineMs === undefined;
     if (!stageCountGate && !durationGate && !projectSwitchGate) return;
+    const gaps = unobservedIntervals(observedOffline, observedPauses);
+    const expandingNow = isActivelyExpandingFrontier(at, gaps);
+    const hasLowVerifiedRunway = fact.topLosses.some(
+      loss => loss.verifiedStageRunway !== undefined && loss.verifiedStageRunway < 1.5
+    );
+    const suppressStalledForExpansion = expandingNow && !setbackSinceLastRetrospective;
+    if (
+      suppressStalledForExpansion &&
+      !stageCountGate &&
+      !projectSwitchGate &&
+      !hasLowVerifiedRunway
+    ) {
+      return;
+    }
     const { expectedStages, closedStagesWithoutMilestone } = fact;
     if (expectedStages !== undefined) {
       const limit = approach.reaffirmedAtStageCount === undefined ? expectedStages : approach.reaffirmedAtStageCount + Math.max(2, expectedStages);
@@ -2059,11 +2136,10 @@ export function createGoalProgressTracker(
       addReviewReason(approach, "repeated_setbacks");
     }
     if (projectSwitchGate) addReviewReason(approach, "milestone_stalled");
-    if (fact.topLosses.some(loss => loss.verifiedStageRunway !== undefined && loss.verifiedStageRunway < 1.5)) {
+    if (hasLowVerifiedRunway) {
       addReviewReason(approach, "low_verified_runway");
     }
-    const gaps = unobservedIntervals(observedOffline, observedPauses);
-    if (trackedWorkspaceId !== null && trackedHorizon !== "project" && !trackedChecklistComplete &&
+    if (!suppressStalledForExpansion && trackedWorkspaceId !== null && trackedHorizon !== "project" && !trackedChecklistComplete &&
       lastProgressAt !== undefined && runsSinceLastProgress >= stagnationTimeMinRuns &&
       computeOnlineElapsedMs(lastProgressAt, at, gaps) >= macroRetroStageStalledMs) {
       addReviewReason(approach, "stage_stalled");
@@ -2460,12 +2536,16 @@ export function createGoalProgressTracker(
       if (spaceKey) routesBySpace.delete("");
       const existingRoute = routesBySpace.get(spaceKey);
       const priorCommuteM = existingRoute?.knownCommuteM ?? 0;
+      const priorUnvisitedHoriz = existingRoute?.unvisitedHorizontalSectors.size ?? 0;
+      const priorFrontierRadiusM = existingRoute?.maxFrontierRadiusM ?? 0;
       const offlineGap = lastPositionAt !== undefined && overlapsOffline(lastPositionAt);
       const discontinuity: DiscontinuityKind | undefined = offlineGap
         ? "offline"
         : spaceChanged && existingRoute !== undefined
           ? "space_return"
           : undefined;
+      const hadGap = discontinuity !== undefined || existingRoute?.pendingDiscontinuity !== undefined;
+      const elapsedMs = !hadGap && lastPositionAt !== undefined ? at - lastPositionAt : undefined;
       const updated = observePosition(
         existingRoute,
         position,
@@ -2473,8 +2553,21 @@ export function createGoalProgressTracker(
         spaceHorizontalVisitedSet(spaceKey),
         (addedHorizontal) => markSectorAdded(spaceKey, addedHorizontal),
         discontinuity,
-        markStageStateDirty
+        markStageStateDirty,
+        elapsedMs
       );
+      if (!hadGap && existingRoute !== undefined) {
+        const horizKeyAfter = `${Math.floor(position[0] / 16)},${Math.floor(position[2] / 16)}`;
+        const expandedHorizSectors = updated.unvisitedHorizontalSectors.size > priorUnvisitedHoriz;
+        const expandedRadiusInUnvisited =
+          updated.unvisitedHorizontalSectors.has(horizKeyAfter) &&
+          updated.maxFrontierRadiusM - priorFrontierRadiusM >= 16;
+        if (expandedHorizSectors || expandedRadiusInUnvisited) {
+          lastFrontierExpansionAt = at;
+          lastFrontierExpansionRun = totalRuns;
+          setbackSinceLastExpansion = false;
+        }
+      }
       if (approachVisit && approachVisit === outgoingVisit) {
         approachVisit.stage.knownCommuteM += updated.knownCommuteM - priorCommuteM;
       }
@@ -2711,6 +2804,12 @@ export function createGoalProgressTracker(
         activeStageRuns: trackedHorizon === "project" ? 0 : stageRuns,
         recentUnfinishedSwitches: unfinishedSwitchRuns.length,
         switchWindowRuns,
+        ...(isActivelyExpandingFrontier(now, offlineIntervals)
+          ? { activelyExpandingFrontier: true }
+          : {}),
+        ...(route !== undefined
+          ? { unvisitedHorizontalSectors: route.unvisitedHorizontalSectors.size }
+          : {}),
         ...projectFacts(),
       };
     },
@@ -2731,9 +2830,11 @@ export function createGoalProgressTracker(
       const { pendingMacroRetrospectiveReasons, lastRetrospectiveAtStageCount,
         lastRetrospectiveAtOnlineMs: previousLastRetrospectiveAtOnlineMs } = ledger;
       const previousAffectCoverage = affectCoveredThroughRun;
+      const previousSetbackSinceLastRetrospective = setbackSinceLastRetrospective;
       ledger.pendingMacroRetrospectiveReasons = [];
       ledger.lastRetrospectiveAtStageCount = review.approachLedger.closedStagesWithoutMilestone;
       ledger.lastRetrospectiveAtOnlineMs = review.approachLedger.totalOnlineMs;
+      setbackSinceLastRetrospective = false;
       // Affect is reported after recordRun for the turn about to start.
       affectCoveredThroughRun = observedRuns + 1;
       stageStateDirty = true;
@@ -2745,10 +2846,13 @@ export function createGoalProgressTracker(
         ledger.lastRetrospectiveAtStageCount = lastRetrospectiveAtStageCount;
         ledger.lastRetrospectiveAtOnlineMs = previousLastRetrospectiveAtOnlineMs;
         affectCoveredThroughRun = previousAffectCoverage;
+        setbackSinceLastRetrospective = previousSetbackSinceLastRetrospective;
         stageStateDirty = true;
       } };
     },
     recordSetback() {
+      setbackSinceLastExpansion = true;
+      setbackSinceLastRetrospective = true;
       if (approach) {
         approach.setbackCount++;
         approach.projectSetbackCount = (approach.projectSetbackCount ?? approach.setbackCount - 1) + 1;

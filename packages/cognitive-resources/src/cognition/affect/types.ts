@@ -36,7 +36,7 @@ export type AffectEvent =
   | { readonly type: "checklist_progress"; readonly microStageChurn?: boolean }
   | { readonly type: "stage_completed"; readonly microStageChurn?: boolean }
   | { readonly type: "milestone_completed" }
-  | { readonly type: "stage_switched"; readonly fromStruggle?: boolean };
+  | { readonly type: "stage_switched"; readonly fromStruggle?: boolean; readonly prematureAbandon?: boolean };
 
 export interface AffectDriver {
   readonly kind: string;

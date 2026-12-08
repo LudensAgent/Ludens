@@ -2758,6 +2758,9 @@ export function createSessionService(
         ...initialExplorationLedger,
         ...(facts.resourceMetrics && { resourceMetrics: facts.resourceMetrics }),
       });
+      let lastExecFrontier:
+        | { readonly workspaceId: string; readonly unvisitedHorizontalSectors: number }
+        | undefined;
       const visitedWriteQueue = createSerialQueue();
       const flushVisitedSectors = (flushOpts?: { readonly force?: boolean }): Promise<void> =>
         visitedWriteQueue.serialize(async () => {
@@ -2925,8 +2928,22 @@ export function createSessionService(
         },
         onExecutionOutcome: (outcome) => {
           peerChat.recordExecutionOutcome(outcome);
+          const unobserved = [...offlineIntervalsRef.current, ...pausedIntervalsRef.current];
+          const progressSnap = goalProgress.snapshot(outcome.at, unobserved);
+          const currentUnvisited = progressSnap?.unvisitedHorizontalSectors ?? 0;
+          const frontierExpanded =
+            progressSnap !== undefined &&
+            ((lastExecFrontier?.workspaceId === progressSnap.workspaceId &&
+              currentUnvisited > lastExecFrontier.unvisitedHorizontalSectors) ||
+              (lastExecFrontier?.workspaceId !== progressSnap.workspaceId &&
+                currentUnvisited >= 2 &&
+                progressSnap.activelyExpandingFrontier === true));
+          lastExecFrontier = progressSnap
+            ? { workspaceId: progressSnap.workspaceId, unvisitedHorizontalSectors: currentUnvisited }
+            : undefined;
           affectController?.recordExecution({
             ...outcome,
+            ...(frontierExpanded ? { frontierExpanded: true } : {}),
             offlineIntervals: offlineIntervalsRef.current,
             pausedIntervals: pausedIntervalsRef.current,
           });
@@ -5206,11 +5223,21 @@ export function createSessionService(
             const runtimeStatus = scheduledWait ? await session.handle.runtime.getSessionStatus(sid) : undefined;
             const hasActiveExecution = (runtimeStatus?.runningExecutionIds?.length ?? 0) > 0 ||
               (runtimeStatus?.openExecutionIds?.length ?? 0) > 0 || session.continuation.inFlight !== null;
+            const progressSnap = session.goalProgress.snapshot(now, unobservedIntervals);
             const review = await session.affectController.recordRun({
               ...run,
               parentProject: activeWorkspace?.horizon === "project" || (activeWorkspace ?? previousWorkspace)?.parentWorkspaceId
                 ? parentProject : null,
               openAgendas, suspendedStages, isWaiting: scheduledWait && !hasActiveExecution,
+              ...(progressSnap?.activelyExpandingFrontier !== undefined && {
+                activelyExpandingFrontier: progressSnap.activelyExpandingFrontier,
+              }),
+              ...(progressSnap?.unvisitedHorizontalSectors !== undefined && {
+                unvisitedHorizontalSectors: progressSnap.unvisitedHorizontalSectors,
+              }),
+              ...(progressSnap !== undefined && {
+                recentUnfinishedSwitches: progressSnap.recentUnfinishedSwitches,
+              }),
             });
             if (review) {
               const { triggers } = JSON.parse(review.summary) as { triggers: string[] };
