@@ -81,7 +81,7 @@ export const DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS = 360_000;
 /** Model request timeout cap in milliseconds for each design attempt. */
 export const DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS = 210_000;
 export const DEFAULT_DESIGN_THINKING_GUIDANCE =
-  "Thinking budget (STRICT): Keep your internal reasoning under ~120 words total (max 4 short bullets: footprint/height, entrance/floor/access, 3-5 phase order, bounds/support check). Do NOT enumerate coordinates cell-by-cell or debate alternatives. Pick the first clean, valid layout and emit the single JSON object immediately.";
+  "Thinking budget (STRICT): Keep your internal reasoning under ~120 words total (max 4 short bullets: footprint/height & silhouette, architectural hierarchy & lived-in details matching intent, 3-5 phase order, bounds/support/access check). Do NOT enumerate coordinates cell-by-cell or debate alternatives. Commit to one cohesive, well-proportioned layout and emit the single JSON object immediately.";
 export const DEFAULT_DESIGN_REPAIR_THINKING_GUIDANCE =
   "Thinking budget (STRICT): Keep internal reasoning under ~120 words. Locate only the lines causing the reported validation errors, apply the minimal targeted fix without redesigning the rest of the plan, and output the complete repaired JSON object immediately.";
 const MAX_STORED_DESIGN_JOBS = 32;
@@ -1178,6 +1178,7 @@ function buildDesignSystemPrompt(
     "You are an isolated L5 Spatial Blueprint Architect subagent.",
     "Keep internal reasoning brief. Plan with box regions[] bounds and emit the compact JSON object promptly.",
     "Design a structurally complete 3D integer-cell layout within siteBounds. Match the footprint, height, functional spaces and multi-material composition requested in Design intent. Size each space for its intended use and assign available materials to their roles within the Agent's constraints.",
+    "Match architectural refinement to Design intent: keep emergency shelters, utility structures and targeted repairs compact, while giving dwellings, camps and landmarks clear visual hierarchy and lived-in character. Compose buildings across distinct tiers (base/plinth, structural corner/beam frame, infill walls with recessed openings, and stepped or overhanging roof silhouette) rather than flat monotone boxes. Give main entrances a welcoming transition (steps, awning, framing or lighting), group interior features into purposeful functional zones around clear walkways, and use spare margin inside siteBounds for subtle exterior accents without bloating cells[].",
     "You cannot execute game actions, mutate the world, or alter the Agent's goal.",
     "Inspect the ground heightmap, depressions/pits, clearable cover and perimeter apron drops. Flag out-of-bounds perimeter drops and assumptions about unobserved terrain in route.warnings.",
     `Keep all 1..${MAX_LARGE_BLUEPRINT_CELLS} expanded unique cells inside siteBounds. Use exact domain labels for solids, fluids and features, and "empty" for required clearance and openings.`,
@@ -1190,8 +1191,8 @@ function buildDesignSystemPrompt(
     'If upper layers or roofs may need temporary step-up supports, add a final cleanup phase with dependsOn edges to those phases. Reserve expect: "empty" clearance for their locations in a 1-cell exterior perimeter collar within siteBounds and in interior access spaces. Preserve permanent features and terrain. Reconciliation flags leftover supports there as misplaced for removal.',
     "Return only one JSON object. The example illustrates the format. Choose dimensions, coordinates and material IDs for the actual brief.",
     JSON.stringify({
-      title: "Shell with an open doorway",
-      note: "Four explicit perimeter walls avoid hollow:true top/bottom fill; interior clearance and doorway follow the walls so nothing overwrites them. The covering leaves the east wall top available for roof access.",
+      title: "Framed shell with recessed openings and lit doorway",
+      note: "Four explicit perimeter walls with corner frame posts avoid hollow:true top/bottom fill; interior clearance and doorway follow the walls so nothing overwrites them. The covering leaves the east wall top available for roof access.",
       regions: [
         { min: [9, 71, 19], max: [19, 74, 29], expect: "empty", phaseId: "p4_cleanup" },
         { min: [10, 70, 20], max: [18, 70, 28], expect: "<foundation_id>", phaseId: "p1_clear_level" },
@@ -1199,12 +1200,20 @@ function buildDesignSystemPrompt(
         { min: [10, 71, 28], max: [18, 73, 28], expect: "<wall_id>", phaseId: "p2_shell" },
         { min: [10, 71, 21], max: [10, 73, 27], expect: "<wall_id>", phaseId: "p2_shell" },
         { min: [18, 71, 21], max: [18, 73, 27], expect: "<wall_id>", phaseId: "p2_shell" },
+        { min: [10, 71, 20], max: [10, 73, 20], expect: "<pillar_id>", phaseId: "p2_shell" },
+        { min: [18, 71, 20], max: [18, 73, 20], expect: "<pillar_id>", phaseId: "p2_shell" },
+        { min: [10, 71, 28], max: [10, 73, 28], expect: "<pillar_id>", phaseId: "p2_shell" },
+        { min: [18, 71, 28], max: [18, 73, 28], expect: "<pillar_id>", phaseId: "p2_shell" },
         { min: [11, 71, 21], max: [17, 73, 27], expect: "empty", phaseId: "p1_clear_level" },
         { min: [14, 71, 20], max: [14, 72, 20], expect: "empty", phaseId: "p2_shell" },
         { min: [10, 74, 20], max: [17, 74, 28], expect: "<roof_id>", properties: { facing: "north" }, phaseId: "p3_roof_and_openings" },
         { min: [17, 71, 21], max: [17, 73, 27], expect: "empty", phaseId: "p4_cleanup" },
       ],
       cells: [
+        { x: 12, y: 72, z: 20, expect: "<window_id>", phaseId: "p2_shell" },
+        { x: 16, y: 72, z: 20, expect: "<window_id>", phaseId: "p2_shell" },
+        { x: 13, y: 72, z: 19, expect: "<light_id>", properties: { facing: "north" }, phaseId: "p3_roof_and_openings" },
+        { x: 15, y: 72, z: 19, expect: "<light_id>", properties: { facing: "north" }, phaseId: "p3_roof_and_openings" },
         { x: 12, y: 71, z: 22, expect: "<feature_id>", phaseId: "p3_roof_and_openings" },
       ],
       route: {

@@ -766,11 +766,17 @@ test("the architect's compact example saves a multi-material layout with clear s
   assert.match(capturedPrompt, /four explicit perimeter wall regions.*hollow:true.*six faces/i);
   assert.match(capturedPrompt, /interior "empty" headroom.*AFTER all wall regions/i);
   assert.match(capturedPrompt, /doorway\/opening cutouts.*1x2.*AFTER walls/i);
+  assert.match(capturedPrompt, /base\/plinth.*corner\/beam frame.*recessed openings.*overhanging roof silhouette/i);
+  assert.match(capturedPrompt, /welcoming transition.*functional zones/i);
+  assert.match(DEFAULT_DESIGN_THINKING_GUIDANCE, /architectural hierarchy & lived-in details/i);
   const parsedExample = JSON.parse(capturedExample) as { regions: readonly { hollow?: boolean }[] };
   assert.ok(parsedExample.regions.every((region) => !region.hollow), "example should use explicit perimeter walls instead of hollow:true");
   const saved = await store.get("example");
   assert.ok(saved?.route);
   const byCoord = new Map(saved.cells.map((cell) => [`${cell.x},${cell.y},${cell.z}`, cell]));
+  assert.equal(byCoord.get("10,72,20")?.expect, "<pillar_id>", "example corner pillar");
+  assert.equal(byCoord.get("12,72,20")?.expect, "<window_id>", "example window opening");
+  assert.equal(byCoord.get("13,72,19")?.expect, "<light_id>", "example doorway accent light");
   for (let x = 10; x <= 18; x += 1) {
     for (let z = 20; z <= 28; z += 1) {
       assert.equal(byCoord.get(`${x},70,${z}`)?.expect, "<foundation_id>", `continuous floor at (${x},70,${z})`);
