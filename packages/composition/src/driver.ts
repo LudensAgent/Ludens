@@ -24,6 +24,7 @@ import type {
   ScheduledWakeup,
   WakeupStore,
 } from "@ludens/composition/wakeups";
+import type { RetrospectivePreferredMode } from "@ludens/composition/retrospective";
 
 /** Legacy short active-workspace follow-up interval when an analysis-only turn ends. */
 const ACTIVE_WORKSPACE_FOLLOWUP_MS = 3_000;
@@ -354,7 +355,10 @@ export function createSessionDriver(
 
   const runOnce = async (
     sessionKey: string,
-    input: MindRuntimeRunInput
+    input: MindRuntimeRunInput,
+    runOptions?: {
+      readonly retrospectivePreferredMode?: RetrospectivePreferredMode;
+    }
   ): Promise<string> => {
     const state = stateFor(sessionKey);
     const port = await options.service.driverPort(sessionKey);
@@ -410,7 +414,11 @@ export function createSessionDriver(
         });
         // The runtime can accept another Run while the Driver persists this one's result.
         result = retrospective && options.service.withMacroRetrospectiveGate
-          ? await options.service.withMacroRetrospectiveGate(sessionKey, run)
+          ? await options.service.withMacroRetrospectiveGate(
+              sessionKey,
+              run,
+              runOptions?.retrospectivePreferredMode
+            )
           : await run();
         signalsDelivered = true;
         state.pendingSignals.length = 0;
@@ -819,41 +827,81 @@ export function createSessionDriver(
           return;
         }
         const ledger = review.approachLedger;
-        const byGoalKindSummary: Record<string, {
-          stages: number;
-          avgOnlineMinutes: number;
-          avgKnownCommuteMeters: number;
-        }> = {};
-        for (const [goalKind, entry] of Object.entries(ledger.byGoalKind ?? {})) {
-          if (entry === undefined || entry.stages <= 0) continue;
-          byGoalKindSummary[goalKind] = {
-            stages: entry.stages,
-            avgOnlineMinutes:
-              Math.round((entry.onlineMs / entry.stages / 60_000) * 10) / 10,
-            avgKnownCommuteMeters: Math.round(
-              (entry.knownCommuteM ?? 0) / entry.stages
-            ),
+        let approachLedgerPayload: Record<string, unknown> | undefined;
+        if (ledger !== undefined) {
+          const byGoalKindSummary: Record<string, {
+            stages: number;
+            avgOnlineMinutes: number;
+            avgKnownCommuteMeters: number;
+          }> = {};
+          for (const [goalKind, entry] of Object.entries(ledger.byGoalKind ?? {})) {
+            if (entry === undefined || entry.stages <= 0) continue;
+            byGoalKindSummary[goalKind] = {
+              stages: entry.stages,
+              avgOnlineMinutes:
+                Math.round((entry.onlineMs / entry.stages / 60_000) * 10) / 10,
+              avgKnownCommuteMeters: Math.round(
+                (entry.knownCommuteM ?? 0) / entry.stages
+              ),
+            };
+          }
+          const recentStagesSummary = (ledger.recentStages ?? []).map((stage) => ({
+            goalKind: stage.goalKind,
+            ...(stage.goal !== undefined && { goal: stage.goal }),
+            onlineMinutes: Math.round(stage.onlineMs / 60_000),
+            closed: stage.closed,
+          }));
+          const projectSinceSummary =
+            ledger.projectSinceLastMilestone === undefined
+              ? undefined
+              : {
+                  onlineMinutes: Math.round(
+                    ledger.projectSinceLastMilestone.onlineMs / 60_000
+                  ),
+                  approachSwitches:
+                    ledger.projectSinceLastMilestone.approachSwitches,
+                  setbacks: ledger.projectSinceLastMilestone.setbacks,
+                  stagesInterruptedBySetback:
+                    ledger.projectSinceLastMilestone.stagesInterruptedBySetback,
+                };
+          approachLedgerPayload = {
+            projectWorkspaceId: ledger.projectWorkspaceId,
+            ...(ledger.targetMilestoneId !== undefined && { targetMilestoneId: ledger.targetMilestoneId }),
+            ...(ledger.approachId !== undefined && { approachId: ledger.approachId }),
+            ...(ledger.expectedStages !== undefined && { expectedStages: ledger.expectedStages }),
+            closedStagesWithoutMilestone: ledger.closedStagesWithoutMilestone,
+            ...(ledger.expectedStages !== undefined && ledger.expectedStages > 0 &&
+              ledger.closedStagesWithoutMilestone > ledger.expectedStages && {
+                stageBudgetOverrunRatio:
+                  Math.round((ledger.closedStagesWithoutMilestone / ledger.expectedStages) * 10) / 10,
+              }),
+            ...((ledger.reaffirmsWithoutMilestone ?? 0) > 0 && {
+              reaffirmsWithoutMilestone: ledger.reaffirmsWithoutMilestone,
+            }),
+            totalOnlineMinutes: Math.round(ledger.totalOnlineMs / 60_000),
+            reworkAndUpkeepMinutes: Math.round(ledger.reworkAndUpkeepOnlineMs / 60_000),
+            knownCommuteMeters: Math.round(ledger.totalKnownCommuteM),
+            topLosses: ledger.topLosses,
+            ...(projectSinceSummary !== undefined && {
+              projectSinceLastMilestone: projectSinceSummary,
+            }),
+            ...(Object.keys(byGoalKindSummary).length > 0
+              ? { byGoalKind: byGoalKindSummary }
+              : {}),
+            ...(recentStagesSummary.length > 0
+              ? { recentStages: recentStagesSummary }
+              : {}),
           };
         }
-        const recentStagesSummary = (ledger.recentStages ?? []).map((stage) => ({
-          goalKind: stage.goalKind,
-          ...(stage.goal !== undefined && { goal: stage.goal }),
-          onlineMinutes: Math.round(stage.onlineMs / 60_000),
-          closed: stage.closed,
-        }));
-        const projectSinceSummary =
-          ledger.projectSinceLastMilestone === undefined
-            ? undefined
-            : {
-                onlineMinutes: Math.round(
-                  ledger.projectSinceLastMilestone.onlineMs / 60_000
-                ),
-                approachSwitches:
-                  ledger.projectSinceLastMilestone.approachSwitches,
-                setbacks: ledger.projectSinceLastMilestone.setbacks,
-                stagesInterruptedBySetback:
-                  ledger.projectSinceLastMilestone.stagesInterruptedBySetback,
-              };
+        const triggerProposalsPayload =
+          review.triggerProposals !== undefined && review.triggerProposals.length > 0
+            ? review.triggerProposals.map((proposal) => ({
+                itemId: proposal.itemId,
+                reason: proposal.reason,
+                ...(proposal.phase !== undefined && { phase: proposal.phase }),
+                ...(proposal.facts !== undefined && { facts: proposal.facts }),
+              }))
+            : undefined;
         let droppedAgendaAlternatives:
           | ReadonlyArray<{
               readonly id: string;
@@ -904,34 +952,12 @@ export function createSessionDriver(
             fact: "macro_retrospective",
             actionDispatchPausedForThisTurn: true,
             triggerReasons: review.triggerReasons,
-            approachLedger: {
-              projectWorkspaceId: ledger.projectWorkspaceId,
-              ...(ledger.targetMilestoneId !== undefined && { targetMilestoneId: ledger.targetMilestoneId }),
-              ...(ledger.approachId !== undefined && { approachId: ledger.approachId }),
-              ...(ledger.expectedStages !== undefined && { expectedStages: ledger.expectedStages }),
-              closedStagesWithoutMilestone: ledger.closedStagesWithoutMilestone,
-              ...(ledger.expectedStages !== undefined && ledger.expectedStages > 0 &&
-                ledger.closedStagesWithoutMilestone > ledger.expectedStages && {
-                  stageBudgetOverrunRatio:
-                    Math.round((ledger.closedStagesWithoutMilestone / ledger.expectedStages) * 10) / 10,
-                }),
-              ...((ledger.reaffirmsWithoutMilestone ?? 0) > 0 && {
-                reaffirmsWithoutMilestone: ledger.reaffirmsWithoutMilestone,
-              }),
-              totalOnlineMinutes: Math.round(ledger.totalOnlineMs / 60_000),
-              reworkAndUpkeepMinutes: Math.round(ledger.reworkAndUpkeepOnlineMs / 60_000),
-              knownCommuteMeters: Math.round(ledger.totalKnownCommuteM),
-              topLosses: ledger.topLosses,
-              ...(projectSinceSummary !== undefined && {
-                projectSinceLastMilestone: projectSinceSummary,
-              }),
-              ...(Object.keys(byGoalKindSummary).length > 0
-                ? { byGoalKind: byGoalKindSummary }
-                : {}),
-              ...(recentStagesSummary.length > 0
-                ? { recentStages: recentStagesSummary }
-                : {}),
-            },
+            ...(approachLedgerPayload !== undefined && {
+              approachLedger: approachLedgerPayload,
+            }),
+            ...(triggerProposalsPayload !== undefined && {
+              triggerProposals: triggerProposalsPayload,
+            }),
             ...(exploredEnvelope !== undefined && {
               exploredEnvelope: {
                 ...exploredEnvelope,
@@ -945,14 +971,20 @@ export function createSessionDriver(
               openLearningOpportunities,
             }),
             ...(activeReflexCount !== undefined && { activeReflexCount }),
-            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure, recentStages, and reaffirmsWithoutMilestone vs milestone progress (and stageBudgetOverrunRatio, projectSinceLastMilestone, exploredEnvelope, droppedAgendaAlternatives, or openLearningOpportunities when present). Before updating context__workspace or calling reaffirmApproach:true, you may make read-only queries (resource__query for knowledge/spatial, cognitive__analyze) to verify game-mechanic, environment, or resource constraints and compare upfront capability/infrastructure investments against recurring per-stage losses. When stages overrun expectedStages or a search repeatedly returns empty, explicitly check whether the blocked sub-goal is truly a hard prerequisite for downstream milestones (or can be reordered/split) and whether exploredEnvelope reach matches the target's spatial scale (or calls for multi-leg checkpointed frontier progression rather than short single-leg round-trips). If you have been repeating a multi-step procedure or reactive maneuver across stages, you may also use skill__author to distill it into a reusable multi-step derived Skill and optionally bind learned skills via reflex__set; creating or binding a Skill is optional. Closing or switching a stage does not automatically update parent findings or constraints or drop superseded context__agenda items; record observed environmental constraints in findings, remove outdated constraints (removeConstraintIds), and drop or revise outdated agenda entries if they no longer fit. After recording your workspace/agenda decision, stop calling tools and reply with a brief text summary to end this review turn so action tools resume immediately on the next turn.",
+            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure, recentStages, and reaffirmsWithoutMilestone vs milestone progress (and triggerProposals, stageBudgetOverrunRatio, projectSinceLastMilestone, exploredEnvelope, droppedAgendaAlternatives, or openLearningOpportunities when present). Before updating context__workspace or calling reaffirmApproach:true, you may make read-only queries (resource__query for knowledge/spatial, cognitive__analyze) to verify game-mechanic, environment, or resource constraints and compare upfront capability/infrastructure investments against recurring per-stage losses. When stages overrun expectedStages or a search repeatedly returns empty, explicitly check whether the blocked sub-goal is truly a hard prerequisite for downstream milestones (or can be reordered/split) and whether exploredEnvelope reach matches the target's spatial scale (or calls for multi-leg checkpointed frontier progression rather than short single-leg round-trips). If you have been repeating a multi-step procedure or reactive maneuver across stages, you may also use skill__author to distill it into a reusable multi-step derived Skill and optionally bind learned skills via reflex__set; creating or binding a Skill is optional. Closing or switching a stage does not automatically update parent findings or constraints or drop superseded context__agenda items; record observed environmental constraints in findings, remove outdated constraints (removeConstraintIds), and drop or revise outdated agenda entries if they no longer fit. After recording your workspace/agenda decision, stop calling tools and reply with a brief text summary to end this review turn so action tools resume immediately on the next turn.",
           }),
         });
         state.limited = false;
-        const retroStatus = await runOnce(sessionKey, {
-          trigger: { type: "scheduled", reason: "macro_retrospective" },
-          signals: [retroSignal],
-        });
+        const retroStatus = await runOnce(
+          sessionKey,
+          {
+            trigger: { type: "scheduled", reason: "macro_retrospective" },
+            signals: [retroSignal],
+          },
+          review.preferredMode === undefined
+            ? undefined
+            : { retrospectivePreferredMode: review.preferredMode }
+        );
         if (retroStatus === "skipped_active_run" || retroStatus === "skipped_non_quiescent") {
           review.restore();
           return;

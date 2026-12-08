@@ -35,6 +35,7 @@
     "./profiles": "./src/profiles.ts",
     "./prompts": "./src/prompts.ts",
     "./reflex": "./src/reflex.ts",
+    "./retrospective": "./src/retrospective.ts",
     "./session-runtime": "./src/session-runtime.ts",
     "./session-service": "./src/session-service.ts",
     "./session-state": "./src/session-state.ts",

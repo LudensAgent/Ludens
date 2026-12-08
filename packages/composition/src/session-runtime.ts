@@ -407,6 +407,18 @@ export interface CreateSessionRuntimeInput {
    * the immediate P6 handoff.
    */
   readonly shortActionWaitMs?: number;
+  /**
+   * Consecutive idle `agent_wakeup` runs without mutating action before
+   * escalating the next wakeup to `deliberate`. 0 disables consecutive-count
+   * escalation; omitted preserves 2.
+   */
+  readonly idleWakeupEscalateConsecutive?: number;
+  /**
+   * Cumulative idle sleep seconds inside the rolling 15-minute window before
+   * escalating the next `agent_wakeup` to `deliberate`. 0 disables window
+   * escalation; omitted preserves 180 s.
+   */
+  readonly idleWakeupEscalateWindowSeconds?: number;
   /** Optional inspection/cancel hooks for an in-flight staged continuation. */
   readonly getActiveContinuation?: () => {
     readonly executionId: string;
@@ -3041,12 +3053,14 @@ export async function createSessionRuntime(
     });
   };
   const READ_ONLY_PROBE_SKILL_PATTERN =
-    /(?:^|[._-])(?:status|observe|inspect(?:[._-]box)?|query|list|read|find|facts)$/i;
+    /(?:^|[._-])(?:status|observe|inspect(?:[._-][a-z0-9_]+)?|query|list|read|find|facts)$/i;
   const isReadOnlyProbeSkillId = (skillId: string): boolean =>
     READ_ONLY_PROBE_SKILL_PATTERN.test(skillId);
   const IDLE_WAKEUP_WINDOW_MS = 15 * 60_000;
-  const IDLE_WAKEUP_ESCALATE_CONSECUTIVE = 2;
-  const IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS = 180;
+  const idleWakeupEscalateConsecutive =
+    input.idleWakeupEscalateConsecutive ?? 2;
+  const idleWakeupEscalateWindowSeconds =
+    input.idleWakeupEscalateWindowSeconds ?? 180;
   let consecutiveIdleWakeups = 0;
   let idleWaitScheduledSeconds = 0;
   const idleWakeupHistory: Array<{ readonly at: number; readonly seconds: number }> = [];
@@ -3059,8 +3073,10 @@ export async function createSessionRuntime(
   };
   const shouldEscalateIdleWakeup = (windowSeconds: number): boolean =>
     consecutiveIdleWakeups >= 1 &&
-    (consecutiveIdleWakeups >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE ||
-      windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS);
+    ((idleWakeupEscalateConsecutive > 0 &&
+      consecutiveIdleWakeups >= idleWakeupEscalateConsecutive) ||
+      (idleWakeupEscalateWindowSeconds > 0 &&
+        windowSeconds >= idleWakeupEscalateWindowSeconds));
   const resetIdleWaitStreak = (): void => {
     consecutiveIdleWakeups = 0;
     idleWaitScheduledSeconds = 0;

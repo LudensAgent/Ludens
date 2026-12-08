@@ -42,6 +42,11 @@ import type {
   SkillAdapterPort,
 } from "@ludens/execution";
 import type { DriverConfig } from "@ludens/composition/profiles";
+import type {
+  RetrospectiveItemDescriptor,
+  RetrospectiveTriggerHandle,
+  SessionRetrospectiveConfig,
+} from "@ludens/composition/retrospective";
 
 /** JSON-Schema subset rendered by the console for operator connection input. */
 export type ConnectionSchema = Readonly<Record<string, unknown>>;
@@ -262,6 +267,16 @@ export interface GameAdapterHost {
   readSpatialIdentity?(spaceId: string): AdapterSpatialIdentity | undefined;
   readHealth(): AdapterHealth;
   /**
+   * Optional session-scoped hook binding for adapter-detected factual
+   * retrospective checkpoints. Composition calls this on Session start with a
+   * handle bound to that Session's `RetrospectiveCoordinator` and invokes the
+   * returned cleanup callback on Session stop.
+   */
+  bindRetrospectiveHook?(
+    binding: ExecutionBindingRef,
+    handle: RetrospectiveTriggerHandle
+  ): () => void;
+  /**
    * Optional in-place reconnect preserving the host instance and shared
    * eventSource object. Absent means a supervisor rebuilds the runtime instead.
    */
@@ -334,6 +349,18 @@ export interface GameAdapterModule {
    * always override these defaults.
    */
   readonly defaultDriver?: DriverConfig;
+  /**
+   * Declarative catalog of adapter-provided optional retrospective items.
+   * Pure metadata so consoles and Session Spec validation can list and toggle
+   * items before a Session starts.
+   */
+  readonly retrospectiveItems?: readonly RetrospectiveItemDescriptor[];
+  /**
+   * Optional per-game default retrospective switches and thresholds. Applied
+   * as defaults when creating a Session; explicit `spec.retrospective` fields
+   * always override these defaults.
+   */
+  readonly defaultRetrospective?: SessionRetrospectiveConfig;
 }
 
 /**

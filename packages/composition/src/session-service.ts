@@ -48,6 +48,14 @@ import {
   type GameAdapterHost,
   type GameAdapterModule,
 } from "@ludens/composition/adapter-module";
+import {
+  createRetrospectiveCoordinator,
+  mergeRetrospectiveConfig,
+  type ConsumedMacroRetrospective,
+  type PendingMacroRetrospective,
+  type RetrospectiveCoordinator,
+  type RetrospectivePreferredMode,
+} from "@ludens/composition/retrospective";
 import type {
   AdapterCatalog,
   CatalogAdapterPackage,
@@ -358,6 +366,7 @@ export type SessionUpdate = Partial<
     | "actionThought"
     | "externalSignals"
     | "supervision"
+    | "retrospective"
   >
 >;
 
@@ -418,9 +427,13 @@ export interface SessionService {
   /** Consumes one pending deliberate-mode escalation when goal progress stagnates. */
   consumeGoalStagnationEscalation?(sessionKey: string): boolean;
   /** Pause external action dispatch for the duration of one scheduled review Run. */
-  withMacroRetrospectiveGate<T>(sessionKey: string, fn: () => Promise<T>): Promise<T>;
-  peekMacroRetrospective?(sessionKey: string): ReturnType<GoalProgressTracker["peekMacroRetrospective"]>;
-  consumeMacroRetrospective?(sessionKey: string): ReturnType<GoalProgressTracker["consumeMacroRetrospective"]>;
+  withMacroRetrospectiveGate<T>(
+    sessionKey: string,
+    fn: () => Promise<T>,
+    preferredMode?: RetrospectivePreferredMode
+  ): Promise<T>;
+  peekMacroRetrospective?(sessionKey: string): PendingMacroRetrospective | undefined;
+  consumeMacroRetrospective?(sessionKey: string): ConsumedMacroRetrospective | undefined;
   /**
    * Registers a per-Session predicate consulted by the event policy. While it
    * returns true, non-urgent (low/normal) event wakeups stay queued so a
@@ -648,23 +661,30 @@ export function createSessionHazardTracker(options?: {
     observeSignal(signal, now) {
       const driverKind = classifySignalForAffect(signal)?.driverKind;
       if (driverKind === "severe_setback") {
-        awaitingRecovery = true;
-        awaitingRecoverySince = now;
-        hazardQuietUntil = Math.max(hazardQuietUntil, now + hazardQuietMs);
+        if (recoveryFallbackMs > 0) {
+          awaitingRecovery = true;
+          awaitingRecoverySince = now;
+        }
+        if (hazardQuietMs > 0) {
+          hazardQuietUntil = Math.max(hazardQuietUntil, now + hazardQuietMs);
+        }
         return;
       }
       if (RECOVERY_SIGNAL_RE.test(signal.type)) {
         awaitingRecovery = false;
         awaitingRecoverySince = undefined;
-        hazardQuietUntil = Math.max(hazardQuietUntil, now + recoverySettleMs);
+        if (recoverySettleMs > 0 && hazardQuietMs > 0) {
+          hazardQuietUntil = Math.max(hazardQuietUntil, now + recoverySettleMs);
+        }
         return;
       }
       if (
-        driverKind === "minor_setback" ||
-        (signal.urgency === "critical" &&
-          signal.category !== "learning" &&
-          signal.category !== "execution" &&
-          signal.category !== "system")
+        hazardQuietMs > 0 &&
+        (driverKind === "minor_setback" ||
+          (signal.urgency === "critical" &&
+            signal.category !== "learning" &&
+            signal.category !== "execution" &&
+            signal.category !== "system"))
       ) {
         hazardQuietUntil = Math.max(hazardQuietUntil, now + hazardQuietMs);
       }
@@ -861,6 +881,8 @@ interface LiveSession {
   readonly affectController?: AffectSessionController;
   readonly pausedIntervals: { current: readonly OfflineTimeInterval[] };
   readonly goalProgress: GoalProgressTracker;
+  readonly retrospective: RetrospectiveCoordinator;
+  readonly unbindRetrospectiveHook?: () => void;
   readonly hazardTracker: SessionHazardTracker;
   readonly flushVisitedSectors: (options?: { readonly force?: boolean }) => Promise<void>;
   readonly worldLedger: ReturnType<typeof createSessionWorldLedger>;
@@ -1962,7 +1984,10 @@ export function createSessionService(
   };
   const live = new Map<string, LiveSession>();
   const ledgerReader = createWorldLedgerReader();
-  const macroRetrospectiveSessions = new Set<string>();
+  const macroRetrospectiveSessions = new Map<
+    string,
+    RetrospectivePreferredMode
+  >();
   const macroRetrospectiveDeferrals = new Map<
     string,
     () => boolean | Promise<boolean>
@@ -2109,6 +2134,7 @@ export function createSessionService(
       readonly actionThought?: unknown;
       readonly externalSignals?: unknown;
       readonly supervision?: unknown;
+      readonly retrospective?: unknown;
       readonly profileId?: unknown;
       readonly packageId?: unknown;
       readonly worldKey?: unknown;
@@ -2123,7 +2149,8 @@ export function createSessionService(
       raw.affect === null ||
       raw.actionThought === null ||
       raw.externalSignals === null ||
-      raw.supervision === null
+      raw.supervision === null ||
+      raw.retrospective === null
     ) {
       throw new SessionServiceError(
         "invalid_configuration",
@@ -2391,6 +2418,7 @@ export function createSessionService(
           ].join("\n");
     let handle: SessionRuntimeHandle | undefined;
     let closeLedger: (() => Promise<void>) | undefined;
+    let unbindRetrospectiveHook: (() => void) | undefined;
     let openingLearning: LearningRuntime | undefined;
     let externalSignals: ExternalSignalSampler | undefined;
     const peerChatTriggerListeners = new Set<(sessionKey: string) => void>();
@@ -2753,10 +2781,57 @@ export function createSessionService(
       });
       const sessionDir = join(options.dataDir, "sessions", record.sessionKey);
       const initialExplorationLedger = await loadExplorationLedger(sessionDir);
+      const effectiveRetrospectiveConfig = mergeRetrospectiveConfig(
+        moduleEntry.module.defaultRetrospective,
+        spec.retrospective
+      );
+      let retrospective!: RetrospectiveCoordinator;
+      let retrospectiveDirty = false;
+      const builtInThresholds = effectiveRetrospectiveConfig?.builtInThresholds;
       const goalProgress = createGoalProgressTracker({
         sessionKey: record.sessionKey,
         ...initialExplorationLedger,
+        ...(builtInThresholds?.minOnlineMs === undefined
+          ? {}
+          : { macroRetrospectiveMinOnlineMs: builtInThresholds.minOnlineMs }),
+        ...(builtInThresholds?.cooldownOnlineMs === undefined
+          ? {}
+          : {
+              macroRetrospectiveCooldownOnlineMs:
+                builtInThresholds.cooldownOnlineMs,
+            }),
+        ...(builtInThresholds?.stageStalledMs === undefined
+          ? {}
+          : {
+              macroRetrospectiveStageStalledMs:
+                builtInThresholds.stageStalledMs,
+            }),
+        isMacroRetrospectiveReasonEnabled: (reason) =>
+          retrospective.isBuiltInReasonEnabled(reason),
         ...(facts.resourceMetrics && { resourceMetrics: facts.resourceMetrics }),
+      });
+      retrospective = createRetrospectiveCoordinator({
+        ...(moduleEntry.module.retrospectiveItems === undefined
+          ? {}
+          : { adapterItems: moduleEntry.module.retrospectiveItems }),
+        ...(effectiveRetrospectiveConfig === undefined
+          ? {}
+          : { config: effectiveRetrospectiveConfig }),
+        clock,
+        ...(initialExplorationLedger?.initialRetrospectiveState === undefined
+          ? {}
+          : { initialState: initialExplorationLedger.initialRetrospectiveState }),
+        ledgerSource: {
+          peek: (now, offline, paused) =>
+            goalProgress.peekMacroRetrospective(now, offline, paused),
+          consume: (now, offline, paused) =>
+            goalProgress.consumeMacroRetrospective(now, offline, paused),
+          readApproachLedger: (now, offline, paused) =>
+            goalProgress.readApproachLedger(now, offline, paused),
+        },
+        onDirty: () => {
+          retrospectiveDirty = true;
+        },
       });
       let lastExecFrontier:
         | { readonly workspaceId: string; readonly unvisitedHorizontalSectors: number }
@@ -2765,12 +2840,21 @@ export function createSessionService(
       const flushVisitedSectors = (flushOpts?: { readonly force?: boolean }): Promise<void> =>
         visitedWriteQueue.serialize(async () => {
           const now = clock();
-          if (!goalProgress.consumeVisitedDirty({ force: flushOpts?.force === true, now })) {
+          const goalDirty = goalProgress.consumeVisitedDirty({
+            force: flushOpts?.force === true,
+            now,
+          });
+          if (!goalDirty && !retrospectiveDirty) {
             return;
           }
+          retrospectiveDirty = false;
+          const retrospectiveState = retrospective.exportState();
           await writeJsonAtomic(
             join(sessionDir, "visited-sectors.json"),
-            goalProgress.exportExplorationLedger(now),
+            {
+              ...goalProgress.exportExplorationLedger(now),
+              ...(retrospectiveState === undefined ? {} : { retrospectiveState }),
+            },
             { compact: true }
           );
         }).catch(() => undefined);
@@ -2792,7 +2876,14 @@ export function createSessionService(
           ...(macroRetrospectiveSessions.has(record.sessionKey) && { isMacroRetrospective: true }) };
       };
       const toolActivity = { seenInRun: false };
-      const hazardTracker = createSessionHazardTracker();
+      const hazardTracker = createSessionHazardTracker({
+        ...(spec.driver.hazardQuietMs === undefined
+          ? {}
+          : { hazardQuietMs: spec.driver.hazardQuietMs }),
+        ...(spec.driver.hazardRecoveryFallbackMs === undefined
+          ? {}
+          : { recoveryFallbackMs: spec.driver.hazardRecoveryFallbackMs }),
+      });
       let reflexEngine: ReflexEngine | undefined;
       const profiles = buildModels(profile);
       const retrospectiveProfile =
@@ -2820,6 +2911,18 @@ export function createSessionService(
         gameVersionScheme: plan.plan.manifest.game.supportedVersions.scheme,
         shortActionWaitMs:
           spec.driver.shortActionWaitMs ?? DEFAULT_SHORT_ACTION_WAIT_MS,
+        ...(spec.driver.idleWakeupEscalateConsecutive === undefined
+          ? {}
+          : {
+              idleWakeupEscalateConsecutive:
+                spec.driver.idleWakeupEscalateConsecutive,
+            }),
+        ...(spec.driver.idleWakeupEscalateWindowSeconds === undefined
+          ? {}
+          : {
+              idleWakeupEscalateWindowSeconds:
+                spec.driver.idleWakeupEscalateWindowSeconds,
+            }),
         getActiveContinuation: () =>
           continuation.inFlight === null
             ? null
@@ -3083,14 +3186,18 @@ export function createSessionService(
                   affectController?.consumeEscalation() ?? false;
                 return goalProgress.consumeEscalation() || affectEscalation;
               },
-              isEmergencyActive: () => !hazardTracker.isSafeForReview(clock()),
+              isEmergencyActive: () =>
+                spec.driver.emergencyFastRouting === false
+                  ? false
+                  : !hazardTracker.isSafeForReview(clock()),
             }
           ),
           modeDefaults: (trigger) => defaultModeForTrigger(trigger, modeDefaults),
           resolveRunProfile: ({ trigger, mode }) =>
             mode === "deliberate" &&
             trigger.type === "scheduled" &&
-            trigger.reason === "macro_retrospective"
+            trigger.reason === "macro_retrospective" &&
+            macroRetrospectiveSessions.get(record.sessionKey) !== "deliberate"
               ? retrospectiveProfile
               : undefined,
           onModeChange: (record) => {
@@ -3761,6 +3868,10 @@ export function createSessionService(
         },
         preSubscribeAt
       );
+      unbindRetrospectiveHook = host.bindRetrospectiveHook?.(
+        binding,
+        retrospective.handle()
+      );
       return {
         handle,
         host,
@@ -3777,6 +3888,10 @@ export function createSessionService(
         continuation,
         learning,
         goalProgress,
+        retrospective,
+        ...(unbindRetrospectiveHook === undefined
+          ? {}
+          : { unbindRetrospectiveHook }),
         hazardTracker,
         flushVisitedSectors,
         worldLedger,
@@ -3794,6 +3909,11 @@ export function createSessionService(
       };
     } catch (error) {
       if (openingLearning) openingLearning.phase = "closing";
+      try {
+        unbindRetrospectiveHook?.();
+      } catch {
+        // Ignore cleanup errors during failed startup.
+      }
       peerChat.close();
       await externalSignals?.close().catch(() => undefined);
       await handle?.close().catch(() => undefined);
@@ -3920,6 +4040,11 @@ export function createSessionService(
       session.learning.phase = "closing";
     }
     try {
+      try {
+        session.unbindRetrospectiveHook?.();
+      } catch {
+        // Ignore adapter hook unbind failures during close.
+      }
       session.peerChat.close();
       await session.externalSignals?.close().catch(() => undefined);
       await session.learning?.triage?.dispose();
@@ -3984,18 +4109,26 @@ export function createSessionService(
       }
       const partition = resolveMemoryPartition(profile, rawSpec.worldKey);
       validateExternalSignalsForSpec(rawSpec.externalSignals);
-      const effectiveSpec: SessionSpec =
-        entry.module.defaultDriver === undefined
-          ? rawSpec
+      const effectiveRetrospective = mergeRetrospectiveConfig(
+        entry.module.defaultRetrospective,
+        rawSpec.retrospective
+      );
+      const effectiveSpec: SessionSpec = {
+        ...rawSpec,
+        ...(entry.module.defaultDriver === undefined
+          ? {}
           : {
-              ...rawSpec,
               driver: {
                 ...entry.module.defaultDriver,
                 ...Object.fromEntries(
                   Object.entries(rawSpec.driver).filter(([, value]) => value !== undefined)
                 ),
               },
-            };
+            }),
+        ...(effectiveRetrospective === undefined
+          ? {}
+          : { retrospective: effectiveRetrospective }),
+      };
       const persisted = await specStore.create(effectiveSpec, {
         profileId: profile.profileId,
         memoryScope: profile.memoryScope,
@@ -4084,6 +4217,10 @@ export function createSessionService(
         update.supervision === undefined
           ? persisted.supervision
           : update.supervision;
+      const nextRetrospective =
+        update.retrospective === undefined
+          ? persisted.retrospective
+          : update.retrospective;
       validateExternalSignalsForSpec(nextExternalSignals);
       await options.specs.update(sessionKey, persisted.revision, {
         sessionKey,
@@ -4114,6 +4251,9 @@ export function createSessionService(
         ...(nextSupervision === undefined
           ? {}
           : { supervision: nextSupervision }),
+        ...(nextRetrospective === undefined
+          ? {}
+          : { retrospective: nextRetrospective }),
       });
       // Editing settings does not erase why a previous start failed, and it is
       // not an observation of the game world.
@@ -4792,8 +4932,11 @@ export function createSessionService(
       return modeDecisions.get(session.handle.sessionId) ?? null;
     },
 
-    async withMacroRetrospectiveGate(sessionKey, fn) {
-      macroRetrospectiveSessions.add(sessionKey);
+    async withMacroRetrospectiveGate(sessionKey, fn, preferredMode) {
+      macroRetrospectiveSessions.set(
+        sessionKey,
+        preferredMode ?? "retrospective"
+      );
       try {
         return await fn();
       } finally {
@@ -4803,13 +4946,21 @@ export function createSessionService(
 
     peekMacroRetrospective(sessionKey) {
       const session = live.get(sessionKey);
-      return session?.goalProgress.peekMacroRetrospective(clock(), session.offlineIntervals.current, session.pausedIntervals.current);
+      return session?.retrospective.peek(
+        clock(),
+        session.offlineIntervals.current,
+        session.pausedIntervals.current
+      );
     },
 
     consumeMacroRetrospective(sessionKey) {
       const session = live.get(sessionKey);
       if (!session) return undefined;
-      const review = session.goalProgress.consumeMacroRetrospective(clock(), session.offlineIntervals.current, session.pausedIntervals.current);
+      const review = session.retrospective.consume(
+        clock(),
+        session.offlineIntervals.current,
+        session.pausedIntervals.current
+      );
       if (!review) return undefined;
       void session.flushVisitedSectors({ force: true });
       return {

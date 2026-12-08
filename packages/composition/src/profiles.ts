@@ -26,6 +26,7 @@ import {
   assertSafePathSegment,
 } from "@ludens/composition/path-segments";
 import type { MemoryPartitionScope } from "@ludens/composition/stores";
+import type { SessionRetrospectiveConfig } from "@ludens/composition/retrospective";
 import { createSerialQueue } from "@ludens/composition/packages/serialize";
 import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
 
@@ -188,6 +189,38 @@ export interface DriverConfig {
   readonly reflexEnabled?: boolean;
   /** Minimum delay between two standing-order triggers. Defaults to 5. */
   readonly reflexCooldownSeconds?: number;
+  /**
+   * Consecutive idle `agent_wakeup` runs without mutating action before
+   * escalating the next wakeup to `deliberate`. 0 disables consecutive-count
+   * escalation; omitted preserves the legacy default of 2. Validated 0..100.
+   */
+  readonly idleWakeupEscalateConsecutive?: number;
+  /**
+   * Cumulative idle sleep seconds inside the rolling 15-minute window before
+   * escalating the next `agent_wakeup` to `deliberate`. 0 disables rolling-window
+   * escalation; omitted preserves the legacy default of 180 s. Validated 0..86400.
+   */
+  readonly idleWakeupEscalateWindowSeconds?: number;
+  /**
+   * When true (default), acute hazard or unresolved severe-setback windows keep
+   * real-time `game_event` triggers in `fast` mode instead of escalating to
+   * slower `deliberate` reasoning. Set false for grand-strategy games where
+   * strategic crises should enter `deliberate` immediately.
+   */
+  readonly emergencyFastRouting?: boolean;
+  /**
+   * Quiet window (ms) after acute hazard signals before action-paused reviews
+   * may fire. 0 disables quiet-window deferral; omitted preserves 20000 ms.
+   * Validated 0..600000.
+   */
+  readonly hazardQuietMs?: number;
+  /**
+   * Fallback ceiling (ms) while awaiting a recovery/respawn signal after a
+   * severe setback before action-paused reviews resume. 0 disables awaiting
+   * recovery signals (for games without respawn events); omitted preserves
+   * 120000 ms. Validated 0..600000.
+   */
+  readonly hazardRecoveryFallbackMs?: number;
 }
 
 export interface SessionSpec {
@@ -230,6 +263,11 @@ export interface SessionSpec {
    * decisions or overrides explicit operator stop/pause actions.
    */
   readonly supervision?: SessionSupervisionConfig;
+  /**
+   * Optional macro-retrospective trigger switches, cooldown, and built-in
+   * timing thresholds. Omitted inherits adapter defaults, then built-in defaults.
+   */
+  readonly retrospective?: SessionRetrospectiveConfig;
 }
 
 export interface SessionSupervisionConfig {
@@ -922,6 +960,51 @@ function validateDriverConfig(value: unknown): DriverConfig {
           return value.reflexEnabled;
         })();
   const reflexCooldownSeconds = seconds("reflexCooldownSeconds", true);
+  const idleWakeupEscalateConsecutive =
+    value.idleWakeupEscalateConsecutive === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.idleWakeupEscalateConsecutive,
+          "driver.idleWakeupEscalateConsecutive",
+          0,
+          100
+        );
+  const idleWakeupEscalateWindowSeconds =
+    value.idleWakeupEscalateWindowSeconds === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.idleWakeupEscalateWindowSeconds,
+          "driver.idleWakeupEscalateWindowSeconds",
+          0,
+          86_400
+        );
+  const emergencyFastRouting =
+    value.emergencyFastRouting === undefined
+      ? undefined
+      : (() => {
+          if (typeof value.emergencyFastRouting !== "boolean") {
+            return invalid("driver.emergencyFastRouting must be a boolean");
+          }
+          return value.emergencyFastRouting;
+        })();
+  const hazardQuietMs =
+    value.hazardQuietMs === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.hazardQuietMs,
+          "driver.hazardQuietMs",
+          0,
+          600_000
+        );
+  const hazardRecoveryFallbackMs =
+    value.hazardRecoveryFallbackMs === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.hazardRecoveryFallbackMs,
+          "driver.hazardRecoveryFallbackMs",
+          0,
+          600_000
+        );
   return {
     ...(idleHeartbeatSeconds === undefined ? {} : { idleHeartbeatSeconds }),
     ...(maxIdleHeartbeatSeconds === undefined
@@ -943,6 +1026,17 @@ function validateDriverConfig(value: unknown): DriverConfig {
     ...(reflexCooldownSeconds === undefined
       ? {}
       : { reflexCooldownSeconds }),
+    ...(idleWakeupEscalateConsecutive === undefined
+      ? {}
+      : { idleWakeupEscalateConsecutive }),
+    ...(idleWakeupEscalateWindowSeconds === undefined
+      ? {}
+      : { idleWakeupEscalateWindowSeconds }),
+    ...(emergencyFastRouting === undefined ? {} : { emergencyFastRouting }),
+    ...(hazardQuietMs === undefined ? {} : { hazardQuietMs }),
+    ...(hazardRecoveryFallbackMs === undefined
+      ? {}
+      : { hazardRecoveryFallbackMs }),
   };
 }
 
@@ -1290,6 +1384,115 @@ function validateSessionSupervision(
   };
 }
 
+const RETROSPECTIVE_KEYS = new Set([
+  "enabled",
+  "items",
+  "minIntervalMs",
+  "builtInThresholds",
+]);
+
+const RETROSPECTIVE_THRESHOLD_KEYS = new Set([
+  "minOnlineMs",
+  "cooldownOnlineMs",
+  "stageStalledMs",
+]);
+
+function validateSessionRetrospective(
+  value: unknown
+): SessionRetrospectiveConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) invalid("retrospective must be an object");
+  for (const key of Object.keys(value)) {
+    if (!RETROSPECTIVE_KEYS.has(key)) {
+      invalid(`retrospective.${key} is not supported`);
+    }
+  }
+  if (value.enabled !== undefined && typeof value.enabled !== "boolean") {
+    invalid("retrospective.enabled must be a boolean");
+  }
+  let items: Readonly<Record<string, boolean>> | undefined;
+  if (value.items !== undefined) {
+    if (!isRecord(value.items)) {
+      invalid("retrospective.items must be an object");
+    }
+    const entries = Object.entries(value.items);
+    if (entries.length > 64) {
+      invalid("retrospective.items must contain at most 64 entries");
+    }
+    const parsed: Record<string, boolean> = {};
+    for (const [itemId, flag] of entries) {
+      if (itemId.trim().length === 0 || itemId.length > 128) {
+        invalid(`retrospective.items.${itemId} must be a non-empty identifier`);
+      }
+      if (typeof flag !== "boolean") {
+        invalid(`retrospective.items.${itemId} must be a boolean`);
+      }
+      parsed[itemId] = flag;
+    }
+    items = parsed;
+  }
+  const minIntervalMs =
+    value.minIntervalMs === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.minIntervalMs,
+          "retrospective.minIntervalMs",
+          0,
+          86_400_000
+        );
+  let builtInThresholds:
+    | SessionRetrospectiveConfig["builtInThresholds"]
+    | undefined;
+  if (value.builtInThresholds !== undefined) {
+    if (!isRecord(value.builtInThresholds)) {
+      invalid("retrospective.builtInThresholds must be an object");
+    }
+    for (const key of Object.keys(value.builtInThresholds)) {
+      if (!RETROSPECTIVE_THRESHOLD_KEYS.has(key)) {
+        invalid(`retrospective.builtInThresholds.${key} is not supported`);
+      }
+    }
+    const minOnlineMs =
+      value.builtInThresholds.minOnlineMs === undefined
+        ? undefined
+        : assertBoundedInteger(
+            value.builtInThresholds.minOnlineMs,
+            "retrospective.builtInThresholds.minOnlineMs",
+            60_000,
+            86_400_000
+          );
+    const cooldownOnlineMs =
+      value.builtInThresholds.cooldownOnlineMs === undefined
+        ? undefined
+        : assertBoundedInteger(
+            value.builtInThresholds.cooldownOnlineMs,
+            "retrospective.builtInThresholds.cooldownOnlineMs",
+            60_000,
+            86_400_000
+          );
+    const stageStalledMs =
+      value.builtInThresholds.stageStalledMs === undefined
+        ? undefined
+        : assertBoundedInteger(
+            value.builtInThresholds.stageStalledMs,
+            "retrospective.builtInThresholds.stageStalledMs",
+            60_000,
+            86_400_000
+          );
+    builtInThresholds = {
+      ...(minOnlineMs === undefined ? {} : { minOnlineMs }),
+      ...(cooldownOnlineMs === undefined ? {} : { cooldownOnlineMs }),
+      ...(stageStalledMs === undefined ? {} : { stageStalledMs }),
+    };
+  }
+  return {
+    ...(value.enabled === undefined ? {} : { enabled: value.enabled }),
+    ...(items === undefined ? {} : { items }),
+    ...(minIntervalMs === undefined ? {} : { minIntervalMs }),
+    ...(builtInThresholds === undefined ? {} : { builtInThresholds }),
+  };
+}
+
 export function validateSessionSpec(input: unknown): SessionSpec {
   if (!isRecord(input)) {
     invalid("session spec must be an object");
@@ -1309,6 +1512,7 @@ export function validateSessionSpec(input: unknown): SessionSpec {
   const actionThought = validateSessionActionThought(input.actionThought);
   const externalSignals = validateSessionExternalSignals(input.externalSignals);
   const supervision = validateSessionSupervision(input.supervision);
+  const retrospective = validateSessionRetrospective(input.retrospective);
   return {
     sessionKey,
     profileId,
@@ -1322,6 +1526,7 @@ export function validateSessionSpec(input: unknown): SessionSpec {
     ...(actionThought === undefined ? {} : { actionThought }),
     ...(externalSignals === undefined ? {} : { externalSignals }),
     ...(supervision === undefined ? {} : { supervision }),
+    ...(retrospective === undefined ? {} : { retrospective }),
     limits: validateLimits(input.limits),
     grants: validateGrants(input.grants),
     driver: validateDriverConfig(input.driver),

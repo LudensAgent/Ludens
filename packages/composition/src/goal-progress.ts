@@ -24,6 +24,10 @@ import {
   type WorkspaceSpaceFrontierBearing,
   type WorkspaceSpaceFrontierEnvelope,
 } from "@ludens/core/context-state";
+import {
+  parseRetrospectiveCoordinatorState,
+  type PersistedRetrospectiveCoordinatorState,
+} from "@ludens/composition/retrospective";
 
 export interface OfflineTimeInterval {
   readonly from: number;
@@ -254,6 +258,7 @@ export interface ExplorationLedgerFile {
   readonly projectRework?: PersistedProjectRework;
   readonly approachLedger?: PersistedApproachLedgerState;
   readonly durableDepletions?: ReadonlyArray<{ readonly resource: string; readonly changes: readonly DurableChange[] }>;
+  readonly retrospectiveState?: PersistedRetrospectiveCoordinatorState;
 }
 
 export interface GoalProgressTrackerOptions {
@@ -277,6 +282,13 @@ export interface GoalProgressTrackerOptions {
   readonly macroRetrospectiveCooldownOnlineMs?: number;
   /** Online time without checklist progress in an active non-project stage before reporting `stage_stalled`. */
   readonly macroRetrospectiveStageStalledMs?: number;
+  /**
+   * Optional per-reason filter supplied by `RetrospectiveCoordinator` so
+   * disabled built-in retrospective items never enqueue pending reasons.
+   */
+  readonly isMacroRetrospectiveReasonEnabled?: (reason: MacroRetrospectiveReason) => boolean;
+  /** Optional persisted state for `RetrospectiveCoordinator` loaded alongside this ledger. */
+  readonly initialRetrospectiveState?: PersistedRetrospectiveCoordinatorState;
   /** Sliding window in runs used to detect repeated unfinished stage switching. */
   readonly switchWindowRuns?: number;
   /** Unfinished stage switches within `switchWindowRuns` before emitting thrashing facts & escalating. */
@@ -865,7 +877,7 @@ function parseDurableDepletions(value: unknown) {
 /** Validates and extracts persisted exploration ledger data from untrusted JSON. */
 export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrackerOptions,
   "initialVisitedSectors" | "initialSpaceOrigins" | "initialVisitedPositions" | "initialActiveStage" |
-  "initialSpaceStagnation" | "initialRecentStageNeeds" | "initialRecentClosedStages" | "initialProjectRework" | "initialDurableDepletions" | "initialApproachLedger"
+  "initialSpaceStagnation" | "initialRecentStageNeeds" | "initialRecentClosedStages" | "initialProjectRework" | "initialDurableDepletions" | "initialApproachLedger" | "initialRetrospectiveState"
 > | undefined {
   if (!isPlainRecord(raw)) return undefined;
   let initialVisitedSectors: Record<string, readonly string[]> | undefined;
@@ -1020,8 +1032,9 @@ export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrack
   const initialProjectRework = parseProjectRework(raw.projectRework);
   const initialApproachLedger = isApproachLedgerState(raw.approachLedger) ? raw.approachLedger : undefined;
   const initialDurableDepletions = parseDurableDepletions(raw.durableDepletions);
+  const initialRetrospectiveState = parseRetrospectiveCoordinatorState(raw.retrospectiveState);
   if (!initialVisitedSectors && !spaceOrigins.length && !visitedPositions.length && !initialActiveStage &&
-    !spaceStagnation.size && !recentStageNeeds.size && !recentClosedStages.size && !initialProjectRework && !initialDurableDepletions && !initialApproachLedger) {
+    !spaceStagnation.size && !recentStageNeeds.size && !recentClosedStages.size && !initialProjectRework && !initialDurableDepletions && !initialApproachLedger && !initialRetrospectiveState) {
     return undefined;
   }
   return {
@@ -1035,6 +1048,7 @@ export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrack
     ...(initialProjectRework && { initialProjectRework }),
     ...(initialApproachLedger && { initialApproachLedger }),
     ...(initialDurableDepletions && { initialDurableDepletions }),
+    ...(initialRetrospectiveState && { initialRetrospectiveState }),
   };
 }
 
@@ -2090,6 +2104,7 @@ export function createGoalProgressTracker(
   };
 
   const addReviewReason = (ledger: ApproachExpenditureLedger, reason: MacroRetrospectiveReason) => {
+    if (options.isMacroRetrospectiveReasonEnabled?.(reason) === false) return;
     if (ledger.pendingMacroRetrospectiveReasons.includes(reason)) return;
     ledger.pendingMacroRetrospectiveReasons = [...ledger.pendingMacroRetrospectiveReasons, reason];
     stageStateDirty = true;
