@@ -7,6 +7,7 @@ import { it } from "node:test";
 import { createToolAccessPolicy, DEFAULT_ALLOWED_TOOLS } from "@ludens/composition/access-policy";
 import { deriveEnvironmentBindingId } from "@ludens/composition/events";
 import { createLeaseManager } from "@ludens/composition/lease";
+import { defaultModeForTrigger, resolveModeDefaults } from "@ludens/composition/mode-defaults";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
 import { createReflexStore, createReflexTools, REFLEX_TOOL_NAMES } from "@ludens/composition/reflex";
 import { createSessionRuntime, type CreateSessionRuntimeInput } from "@ludens/composition/session-runtime";
@@ -499,6 +500,191 @@ it("surfaces cache-stable standing reflexes and idle-wait streak facts in runtim
         await handle.runtime.run({ trigger: { type: "user_input", content: "after-act" } });
         const afterActTail = tails.at(-1)!.split("<runtime_context>").at(-1)!;
         assert.doesNotMatch(afterActTail, /Idle wait fact:/);
+      } finally {
+        await handle.close();
+      }
+    } finally {
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, { baseImplementations });
+});
+
+it("escalates repeated fast idle wakeups to deliberate mode across a rolling 15m window without blocking wakeup scheduling", async () => {
+  const baseImplementations = {
+    entries: createGridworldImplementations((bindingKey) => {
+      const entry = GRIDWORLD_BASE_SKILLS.find((skill) => skill.bindingKey === bindingKey);
+      assert.ok(entry !== undefined);
+      return {
+        bindingKey,
+        implementationId: entry.implementationId,
+        implementationVersion: entry.implementationVersion,
+        registrationId: `reg-${entry.skillId}`,
+        providerRegistrationRevision: "1",
+      };
+    }),
+  };
+
+  await withRuntimeFixture(async (input) => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-idle-escalate-"));
+    try {
+      const { registry } = input.stores;
+      const move = GRIDWORLD_BASE_SKILLS[0];
+      const moveBase = gridworldBaseDefinitionFor(move.skillId);
+      await registry.registerBase({
+        definition: moveBase,
+        contract: moveBase.execution.contract,
+        implementation: {
+          bindingKey: move.bindingKey,
+          implementationId: move.implementationId,
+          implementationVersion: move.implementationVersion,
+        },
+        providerRegistrationRevision: "1",
+        mutationId: "register-move-idle",
+        expectedRevision: 0,
+      }, { actorId: "installer", source: "test", providerId: "gridworld", permissions: ["registry.base.register"] });
+      let now = Date.now();
+      const wakeups = createWakeupStore({ dataDir });
+      const wakeupTool = createScheduleWakeupTool({
+        store: wakeups,
+        sessionKey: "s-idle",
+        clock: () => now,
+      });
+      const modeDefaults = resolveModeDefaults();
+      const recordedModes: Array<{ readonly mode: string; readonly reason: string }> = [];
+      let currentMode = "fast";
+      const tails: string[] = [];
+      let nextCall: ToolCall | undefined;
+
+      const wrappedL4: typeof input.stores.l4 = {
+        ...input.stores.l4,
+        async start(startInput) {
+          return {
+            kind: "accepted",
+            executionId: startInput.executionId,
+            status: "completed",
+            summary: "moved",
+            revision: 1,
+          };
+        },
+      };
+      const handle = await createSessionRuntime({
+        ...input,
+        stores: { ...input.stores, l4: wrappedL4 },
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            context: {
+              ...input.profiles.fast.context,
+              maxDynamicEntries: 16,
+              budget: { maxInputTokens: 64_000, maxOutputTokens: 2_000 },
+            },
+          },
+          deliberate: {
+            ...input.profiles.deliberate,
+            context: {
+              ...input.profiles.deliberate.context,
+              maxDynamicEntries: 16,
+              budget: {
+                maxInputTokens: 64_000,
+                maxOutputTokens: input.profiles.deliberate.maxOutputTokens,
+              },
+            },
+          },
+        },
+        clock: () => now,
+        lease: { ttlMs: 3_600_000 },
+        shortActionWaitMs: 3_000,
+        additionalTools: [wakeupTool],
+        additionalToolPackages: [
+          {
+            manifest: {
+              id: "test-idle-wakeup",
+              version: "1.0.0",
+              title: "Test wakeup",
+              description: "Wakeup tool for idle escalation test.",
+              tags: ["wakeup"],
+              toolNames: [wakeupTool.name],
+              quickGuide: "Test wakeup tool.",
+              documents: [],
+            },
+            documents: [],
+          },
+        ],
+        additionalPreloadedPackageIds: ["test-idle-wakeup"],
+        accessPolicy: createToolAccessPolicy({ allowedTools: [...DEFAULT_ALLOWED_TOOLS] }),
+        reasoning: {
+          modeDefaults: (trigger) => defaultModeForTrigger(trigger, modeDefaults),
+          onModeChange: (record) => {
+            currentMode = record.nextMode;
+            recordedModes.push({ mode: record.nextMode, reason: record.reason });
+          },
+        },
+        model: {
+          id: "fake",
+          async generate(request) {
+            tails.push(
+              request.messages
+                .filter((m) => m.content?.includes("<runtime_context>"))
+                .map((m) => m.content)
+                .join("\n")
+            );
+            const metadata = { providerId: "fake", model: request.model };
+            const call = nextCall;
+            nextCall = undefined;
+            return call === undefined
+              ? { finishReason: "stop", content: "Done.", metadata }
+              : { finishReason: "tool_calls", toolCalls: [call], metadata };
+          },
+        },
+      });
+      try {
+        const runWakeup = async () => {
+          const beforeLen = recordedModes.length;
+          await handle.runtime.run({
+            trigger: { type: "scheduled", reason: "agent_wakeup", mode: "fast" },
+          });
+          return {
+            runMode: currentMode,
+            changes: recordedModes.slice(beforeLen),
+            tail: tails.at(-1)!.split("<runtime_context>").at(-1)!,
+          };
+        };
+
+        // 1st short fast wakeup (<180s window): stays fast.
+        nextCall = { id: "w1", name: "session__schedule_wakeup", arguments: { afterSeconds: 70, mode: "fast", note: "wait 1" } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "schedule-1" } });
+        const wake1 = await runWakeup();
+        assert.equal(wake1.runMode, "fast", JSON.stringify(wake1));
+
+        // 2nd consecutive fast wakeup: escalates to deliberate + surfaces review reminder; scheduling still succeeds.
+        nextCall = { id: "w2", name: "session__schedule_wakeup", arguments: { afterSeconds: 70, mode: "fast", note: "wait 2" } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "schedule-2" } });
+        const wake2 = await runWakeup();
+        assert.equal(wake2.runMode, "deliberate", JSON.stringify(wake2));
+        assert.match(wake2.tail, /Idle wait fact: 2 consecutive scheduled wakeups/);
+        assert.match(wake2.tail, /Review current state/);
+
+        // A single non-read-only move resets consecutive streak, but a 3rd wait within 15m (total 210s >= 180s)
+        // still escalates agent_wakeup to deliberate and reports cumulative 15m wait total.
+        nextCall = { id: "act", name: "skill__execute", arguments: { skill: move.skillId, inputs: { target: "east" } } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "reposition" } });
+        now += 60_000;
+        nextCall = { id: "w3", name: "session__schedule_wakeup", arguments: { afterSeconds: 70, mode: "fast", note: "wait 3" } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "schedule-3" } });
+        const wake3 = await runWakeup();
+        assert.equal(wake3.runMode, "deliberate", JSON.stringify(wake3));
+        assert.match(wake3.tail, /total scheduled wait in the last 15m/);
+
+        // After the 15m rolling window expires and an action runs, a fresh single short fast wakeup stays fast.
+        nextCall = { id: "act2", name: "skill__execute", arguments: { skill: move.skillId, inputs: { target: "west" } } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "act-later" } });
+        now += 16 * 60_000;
+        nextCall = { id: "w4", name: "session__schedule_wakeup", arguments: { afterSeconds: 60, mode: "fast", note: "fresh wait" } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "schedule-4" } });
+        const wake4 = await runWakeup();
+        assert.equal(wake4.runMode, "fast", JSON.stringify(wake4));
+        assert.doesNotMatch(wake4.tail, /total scheduled wait in the last 15m/);
       } finally {
         await handle.close();
       }

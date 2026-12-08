@@ -3001,8 +3001,23 @@ export async function createSessionRuntime(
     /(?:^|[._-])(?:status|observe|inspect(?:[._-]box)?|query|list|read|find|facts)$/i;
   const isReadOnlyProbeSkillId = (skillId: string): boolean =>
     READ_ONLY_PROBE_SKILL_PATTERN.test(skillId);
+  const IDLE_WAKEUP_WINDOW_MS = 15 * 60_000;
+  const IDLE_WAKEUP_ESCALATE_CONSECUTIVE = 2;
+  const IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS = 180;
   let consecutiveIdleWakeups = 0;
   let idleWaitScheduledSeconds = 0;
+  const idleWakeupHistory: Array<{ readonly at: number; readonly seconds: number }> = [];
+  const windowIdleWaitSeconds = (now: number): number => {
+    const cutoff = now - IDLE_WAKEUP_WINDOW_MS;
+    while (idleWakeupHistory.length > 0 && idleWakeupHistory[0]!.at < cutoff) {
+      idleWakeupHistory.shift();
+    }
+    return idleWakeupHistory.reduce((sum, entry) => sum + entry.seconds, 0);
+  };
+  const shouldEscalateIdleWakeup = (windowSeconds: number): boolean =>
+    consecutiveIdleWakeups >= 1 &&
+    (consecutiveIdleWakeups >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE ||
+      windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS);
   const resetIdleWaitStreak = (): void => {
     consecutiveIdleWakeups = 0;
     idleWaitScheduledSeconds = 0;
@@ -3687,8 +3702,10 @@ export async function createSessionRuntime(
                   Number.isFinite(rawAfter) &&
                   rawAfter > 0
                 ) {
+                  const rounded = Math.round(rawAfter);
                   consecutiveIdleWakeups += 1;
-                  idleWaitScheduledSeconds += Math.round(rawAfter);
+                  idleWaitScheduledSeconds += rounded;
+                  idleWakeupHistory.push({ at: clock(), seconds: rounded });
                 }
                 return res;
               },
@@ -4052,17 +4069,26 @@ export async function createSessionRuntime(
           consecutiveIdleWakeups >= 1 &&
           idleWaitScheduledSeconds >= 60
         ) {
+          const now = clock();
           const minutes = Math.round(idleWaitScheduledSeconds / 60);
           const durationText =
             minutes >= 1 ? `~${minutes}m` : `${idleWaitScheduledSeconds}s`;
           const wakeupNoun =
             consecutiveIdleWakeups === 1 ? "wakeup" : "wakeups";
+          const windowSeconds = windowIdleWaitSeconds(now);
+          const windowNote =
+            windowSeconds > idleWaitScheduledSeconds
+              ? ` (~${Math.max(1, Math.round(windowSeconds / 60))}m total scheduled wait in the last 15m)`
+              : "";
+          const escalatedReviewNote = shouldEscalateIdleWakeup(windowSeconds)
+            ? " Review current state, available local resources/actions, or another agenda item before scheduling another idle wait."
+            : "";
           out.push({
             id: "session:idle-wait",
             kind: "observation",
             source: "runtime",
-            summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled ${wakeupNoun} (${durationText} scheduled) with no non-read-only skill execution in between. Continuing to wait, choosing bounded non-conflicting work (including via setDetour / focusRef:"detour"), or suspending the stage for another context__agenda item is your choice; background world timers also advance while you act.`,
-            createdAt: clock(),
+            summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled ${wakeupNoun} (${durationText} scheduled)${windowNote} with no non-read-only skill execution in between. Continuing to wait, choosing bounded non-conflicting work (including via setDetour / focusRef:"detour"), or suspending the stage for another context__agenda item is your choice; background world timers also advance while you act.${escalatedReviewNote}`,
+            createdAt: now,
           });
         }
         if (activeSessionIdForTail !== undefined) {
@@ -4412,7 +4438,31 @@ export async function createSessionRuntime(
     })(),
     ...(input.reasoning === undefined
       ? {}
-      : { reasoning: input.reasoning }),
+      : {
+          reasoning:
+            input.reasoning.modeDefaults === undefined
+              ? input.reasoning
+              : {
+                  ...input.reasoning,
+                  modeDefaults: (trigger) => {
+                    const baseDefault = input.reasoning!.modeDefaults!(trigger);
+                    if (
+                      hasScheduleWakeupTool &&
+                      trigger.type === "scheduled" &&
+                      trigger.reason === "agent_wakeup" &&
+                      baseDefault?.mode === "fast" &&
+                      shouldEscalateIdleWakeup(windowIdleWaitSeconds(clock()))
+                    ) {
+                      return {
+                        mode: "deliberate",
+                        reason: "runtime escalation: repeated idle wakeup review",
+                        source: "runtime",
+                      };
+                    }
+                    return baseDefault;
+                  },
+                },
+        }),
     ...(input.lease === undefined ? {} : { lease: input.lease }),
     observability: { hooks: observer.hooks },
     clock,
