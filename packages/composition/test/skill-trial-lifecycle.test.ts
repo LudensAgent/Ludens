@@ -14,6 +14,10 @@ import { createSessionRuntime, type CreateSessionRuntimeInput } from "@ludens/co
 import { createDeploymentLockedClosureValidator, DERIVED_SKILL_CONTRACT_REF } from "@ludens/composition/skills";
 import { createDeploymentStores } from "@ludens/composition/stores";
 import { createScheduleWakeupTool, createWakeupStore } from "@ludens/composition/wakeups";
+import {
+  createInMemoryWorkingContextPersistence,
+  createWorkingContextStore,
+} from "@ludens/core/context-state";
 import type { ToolCall } from "@ludens/core/protocol";
 import {
   buildReasoningProfiles,
@@ -690,6 +694,331 @@ it("escalates repeated fast idle wakeups to deliberate mode across a rolling 15m
       }
     } finally {
       await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, { baseImplementations });
+});
+
+it("surfaces focus-drift facts and escalates fast event runs to deliberate when an action targets a blocked checklist item", async () => {
+  const baseImplementations = {
+    entries: createGridworldImplementations((bindingKey) => {
+      const entry = GRIDWORLD_BASE_SKILLS.find((skill) => skill.bindingKey === bindingKey);
+      assert.ok(entry !== undefined);
+      return {
+        bindingKey,
+        implementationId: entry.implementationId,
+        implementationVersion: entry.implementationVersion,
+        registrationId: `reg-${entry.skillId}`,
+        providerRegistrationRevision: "1",
+      };
+    }),
+  };
+
+  await withRuntimeFixture(async (input) => {
+    const { registry } = input.stores;
+    const move = GRIDWORLD_BASE_SKILLS[0];
+    const moveBase = gridworldBaseDefinitionFor(move.skillId);
+    await registry.registerBase(
+      {
+        definition: moveBase,
+        contract: moveBase.execution.contract,
+        implementation: {
+          bindingKey: move.bindingKey,
+          implementationId: move.implementationId,
+          implementationVersion: move.implementationVersion,
+        },
+        providerRegistrationRevision: "1",
+        mutationId: "register-move-drift",
+        expectedRevision: 0,
+      },
+      {
+        actorId: "installer",
+        source: "test",
+        providerId: "gridworld",
+        permissions: ["registry.base.register"],
+      }
+    );
+    let now = Date.now();
+    const workspaceStore = createWorkingContextStore({
+      persistence: createInMemoryWorkingContextPersistence(),
+      clock: () => now,
+    });
+    const modeDefaults = resolveModeDefaults();
+    let currentMode = "fast";
+    const recordedModes: Array<{ readonly mode: string; readonly reason: string }> = [];
+    const tails: string[] = [];
+    let nextCall: ToolCall | undefined;
+    let l4Starts = 0;
+    const wrappedL4: typeof input.stores.l4 = {
+      ...input.stores.l4,
+      async start(startInput) {
+        l4Starts += 1;
+        return {
+          kind: "accepted",
+          executionId: startInput.executionId,
+          status: "completed",
+          summary: "moved",
+          revision: 1,
+        };
+      },
+    };
+    const handle = await createSessionRuntime({
+      ...input,
+      stores: { ...input.stores, l4: wrappedL4 },
+      contextState: { enabled: true, workspace: { store: workspaceStore } },
+      profiles: {
+        ...input.profiles,
+        fast: {
+          ...input.profiles.fast,
+          context: {
+            ...input.profiles.fast.context,
+            maxDynamicEntries: 16,
+            budget: { maxInputTokens: 64_000, maxOutputTokens: 2_000 },
+          },
+        },
+        deliberate: {
+          ...input.profiles.deliberate,
+          context: {
+            ...input.profiles.deliberate.context,
+            maxDynamicEntries: 16,
+            budget: {
+              maxInputTokens: 64_000,
+              maxOutputTokens: input.profiles.deliberate.maxOutputTokens,
+            },
+          },
+        },
+      },
+      clock: () => now,
+      lease: { ttlMs: 3_600_000 },
+      shortActionWaitMs: 3_000,
+      accessPolicy: createToolAccessPolicy({ allowedTools: [...DEFAULT_ALLOWED_TOOLS] }),
+      reasoning: {
+        modeDefaults: (trigger) => defaultModeForTrigger(trigger, modeDefaults),
+        onModeChange: (record) => {
+          currentMode = record.nextMode;
+          recordedModes.push({ mode: record.nextMode, reason: record.reason });
+        },
+      },
+      model: {
+        id: "fake",
+        async generate(request) {
+          tails.push(
+            request.messages
+              .filter((m) => m.content?.includes("<runtime_context>"))
+              .map((m) => m.content)
+              .join("\n")
+          );
+          const metadata = { providerId: "fake", model: request.model };
+          const call = nextCall;
+          nextCall = undefined;
+          return call === undefined
+            ? { finishReason: "stop", content: "Done.", metadata }
+            : { finishReason: "tool_calls", toolCalls: [call], metadata };
+        },
+      },
+    });
+    try {
+      const runWithStep = async (trigger: Parameters<typeof handle.runtime.run>[0]["trigger"]) => {
+        now += 1_000;
+        return handle.runtime.run({ trigger });
+      };
+
+      // Seed an open stage with active chk_1 and blocked chk_2.
+      nextCall = {
+        id: "ws1",
+        name: "context__workspace",
+        arguments: {
+          operation: "create",
+          horizon: "stage",
+          goal: "Survey eastern region",
+          checklist: ["Explore east", "Probe lower tunnel"],
+          activateFirst: true,
+        },
+      };
+      await runWithStep({ type: "user_input", content: "setup-stage" });
+      const activeWs = await workspaceStore.getActive(handle.sessionId);
+      assert.ok(activeWs !== null, "expected active stage workspace");
+      const activeId = activeWs.checklist?.[0]?.id;
+      const blockedId = activeWs.checklist?.[1]?.id;
+      assert.ok(activeId !== undefined && blockedId !== undefined);
+      nextCall = {
+        id: "ws2",
+        name: "context__workspace",
+        arguments: {
+          operation: "update",
+          workspaceId: activeWs.workspaceId,
+          expectedRevision: activeWs.revision,
+          checklistOps: [{ op: "mark_blocked", id: blockedId, note: "solid rock observed" }],
+        },
+      };
+      await runWithStep({ type: "user_input", content: "block-second" });
+
+      // Settle into fast mode first, then target the blocked item during a fast run.
+      // Runtime must NOT block execution (autonomy preserved), records focus drift,
+      // and escalates the next fast completion run from fast -> deliberate.
+      nextCall = {
+        id: "act_blocked",
+        name: "skill__execute",
+        arguments: { skill: move.skillId, focusRef: blockedId, inputs: { target: "down" } },
+      };
+      await runWithStep({
+        type: "execution_completed",
+        externalExecutionId: "exec-drift-trigger",
+        result: { summary: "ready" },
+      });
+      assert.equal(currentMode, "fast", "initial completion settles into fast mode");
+      assert.equal(l4Starts, 1, "runtime must not block execution targeting a blocked item");
+
+      await runWithStep({
+        type: "execution_completed",
+        externalExecutionId: "exec-drift-1",
+        result: { summary: "moved" },
+      });
+      assert.equal(currentMode, "deliberate");
+      assert.equal(
+        recordedModes.at(-1)?.reason,
+        "runtime escalation: action targeted blocked checklist item"
+      );
+      assert.match(
+        tails.at(-1)!,
+        new RegExp(
+          `Focus drift fact: a recent action targeted blocked checklist item ${blockedId} \\(solid rock observed\\) while active item ${activeId} remains open`
+        )
+      );
+
+      // Cooldown prevents spamming deliberate on immediate subsequent completions.
+      await runWithStep({
+        type: "execution_completed",
+        externalExecutionId: "exec-drift-2",
+        result: { summary: "moved again" },
+      });
+      assert.equal(currentMode, "fast");
+
+      // Returning to the active item clears Focus drift fact.
+      nextCall = {
+        id: "act_active",
+        name: "skill__execute",
+        arguments: { skill: move.skillId, focusRef: activeId, inputs: { target: "east" } },
+      };
+      await runWithStep({ type: "user_input", content: "return-to-active" });
+      now += 200_000;
+      await runWithStep({
+        type: "execution_completed",
+        externalExecutionId: "exec-drift-3",
+        result: { summary: "moved east" },
+      });
+      assert.equal(currentMode, "fast");
+      assert.doesNotMatch(tails.at(-1)!.split("<runtime_context>").at(-1)!, /Focus drift fact:/);
+
+      // Switching directly to a different open stage clears pendingFocusDrift even when
+      // the new stage also has a blocked item with the same sequential checklist ID (chk_2).
+      const secondStage = await workspaceStore.create({
+        sessionId: handle.sessionId,
+        horizon: "stage",
+        goal: "Survey western ridge",
+        checklist: ["Scout west", "Check cliff edge"],
+        activateFirst: true,
+        select: false,
+      });
+      const newSecondId = secondStage.checklist?.[1]?.id;
+      assert.equal(newSecondId, blockedId, "new stage reuses sequential checklist id");
+      await workspaceStore.update({
+        sessionId: handle.sessionId,
+        workspaceId: secondStage.workspaceId,
+        expectedRevision: secondStage.revision,
+        operationId: "op-block-second",
+        checklistOps: [{ op: "mark_blocked", id: newSecondId!, note: "steep drop" }],
+      });
+      nextCall = {
+        id: "act_blocked_again",
+        name: "skill__execute",
+        arguments: { skill: move.skillId, focusRef: blockedId, inputs: { target: "down" } },
+      };
+      await runWithStep({ type: "user_input", content: "drift-again" });
+      nextCall = {
+        id: "ws_select_new",
+        name: "context__workspace",
+        arguments: {
+          operation: "select",
+          workspaceId: secondStage.workspaceId,
+          switchKind: "reprioritize",
+          switchReason: "shift to western ridge",
+        },
+      };
+      await runWithStep({ type: "user_input", content: "switch-stage" });
+      const newWs = await workspaceStore.getActive(handle.sessionId);
+      assert.ok(newWs !== null && newWs.workspaceId === secondStage.workspaceId);
+      now += 200_000;
+      await runWithStep({
+        type: "execution_completed",
+        externalExecutionId: "exec-after-switch",
+        result: { summary: "moved west" },
+      });
+      assert.equal(currentMode, "fast", "switching workspace must clear prior workspace focus drift");
+      assert.doesNotMatch(tails.at(-1)!.split("<runtime_context>").at(-1)!, /Focus drift fact:/);
+
+      // High unfinished plan revisions (>=3) + recent execution failure within 60s
+      // escalates the next fast completion/event run to deliberate (with cooldown).
+      let rev = (await workspaceStore.getActive(handle.sessionId))!.revision;
+      for (const goal of ["Revise goal 1", "Revise goal 2", "Revise goal 3"]) {
+        nextCall = {
+          id: `ws_rev_${rev}`,
+          name: "context__workspace",
+          arguments: {
+            operation: "update",
+            workspaceId: newWs.workspaceId,
+            expectedRevision: rev,
+            goal,
+            revisionReason: "testing plan churn escalation",
+          },
+        };
+        await runWithStep({ type: "user_input", content: goal });
+        rev += 1;
+      }
+      const churnWs = await workspaceStore.getActive(handle.sessionId);
+      assert.ok((churnWs?.unfinishedRevisions ?? 0) >= 3);
+
+      // Settle to fast mode, then trigger a failed execution via L4 to record recentExecutionFailureAt.
+      const prevStart = wrappedL4.start;
+      wrappedL4.start = async (startInput) => ({
+        kind: "accepted",
+        executionId: startInput.executionId,
+        status: "failed",
+        summary: "blocked_by_wall",
+        revision: 1,
+      });
+      nextCall = {
+        id: "act_fail",
+        name: "skill__execute",
+        arguments: { skill: move.skillId, inputs: { target: "west" } },
+      };
+      await runWithStep({
+        type: "execution_completed",
+        externalExecutionId: "exec-pre-fail",
+        result: { summary: "settled" },
+      });
+      assert.equal(currentMode, "fast");
+      wrappedL4.start = prevStart;
+
+      await runWithStep({
+        type: "execution_completed",
+        externalExecutionId: "exec-churn-escalate",
+        result: { summary: "follow-up" },
+      });
+      assert.equal(currentMode, "deliberate", "high plan churn after recent failure should escalate");
+      assert.equal(
+        recordedModes.at(-1)?.reason,
+        "runtime escalation: high plan churn after failure"
+      );
+
+      // Immediate second completion stays fast due to 180s cooldown.
+      await runWithStep({
+        type: "execution_completed",
+        externalExecutionId: "exec-churn-cooldown",
+        result: { summary: "follow-up-2" },
+      });
+      assert.equal(currentMode, "fast");
+    } finally {
+      await handle.close();
     }
   }, { baseImplementations });
 });

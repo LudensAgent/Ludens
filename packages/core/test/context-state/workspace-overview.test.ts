@@ -3522,3 +3522,74 @@ test("renders cumulative space frontier envelope in exploration stages and macro
   });
   assert.match(normalOverview, /- Approach ledger \(app_3\): 8 closed stages without milestone progress/);
 });
+
+test("protects progress facts and recent findings from focus truncation and reports revisited commute share on high churn", () => {
+  const stage = workspaceOf({
+    horizon: "stage",
+    goalKind: "exploration",
+    unfinishedRevisions: 5,
+    currentMethod: "Survey the eastern ridge before switching plans.",
+    checklist: [
+      { id: "chk_active", text: "Explore eastern ridge", status: "active", updatedAt: 10 },
+      { id: "chk_blocked", text: "Probe lower tunnel", status: "blocked", note: "16m solid rock", updatedAt: 9 },
+    ],
+    findings: [
+      { id: "f1", kind: "extracted", statement: "Earlier test reading at north sector.", evidenceRefs: [], createdAt: 1 },
+      { id: "f2", kind: "extracted", statement: "Lower tunnel probed 16m with no opening observed.", evidenceRefs: [], createdAt: 2 },
+      { id: "f3", kind: "extracted", statement: "Eastern crossing blocked by wide water channel.", evidenceRefs: [], createdAt: 3 },
+    ],
+    anchors: Array.from({ length: 6 }, (_, i) => ({
+      id: `a${i}`,
+      label: `Checkpoint ${i}`,
+      location: `overworld @ (${i * 20}, 64, 0)`,
+      createdAt: 1,
+      note: "Long recorded route detail to push focus over maxOverviewChars. ".repeat(6),
+    })),
+  });
+  const facts: WorkspaceRuntimeFacts = {
+    runsSinceLastProgress: 120,
+    onlineNowMs: 1_800_000,
+    stageRouteFacts: {
+      cumulativePathM: 1_000,
+      knownCommuteM: 750,
+      unvisitedPathM: 250,
+      unvisitedSectors: 4,
+      priorVisitedSectors: 15,
+      netDisplacementM: 40,
+      maxFrontierRadiusM: 80,
+      revisitedSectors: 9,
+    },
+  };
+  const { activeFocus } = renderWorkingContextSplit(
+    stage,
+    { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 900 },
+    facts
+  );
+  assert.match(activeFocus, /Plan stability fact: 5 unfinished goal\/checklist revision\(s\) since last completed item \(75% of stage travel in revisited sectors\)/);
+  assert.match(activeFocus, /Progress fact: 120 run\(s\).*1 blocked/);
+  assert.match(activeFocus, /Recent findings: Eastern crossing blocked by wide water channel\. \| Lower tunnel probed 16m with no opening observed\./);
+  assert.match(activeFocus, /workspace overview truncated/);
+
+  // Negative case: without plan churn (<2 unfinished revisions) or blocked items,
+  // Recent findings is omitted from focus and Progress fact does not claim protected budget.
+  const calmStage = workspaceOf({
+    horizon: "stage",
+    goalKind: "exploration",
+    unfinishedRevisions: 1,
+    currentMethod: "Survey the eastern ridge steadily.",
+    checklist: [
+      { id: "chk_active", text: "Explore eastern ridge", status: "active", updatedAt: 10 },
+    ],
+    findings: stage.findings,
+    anchors: stage.anchors,
+  });
+  const { activeFocus: calmFocus } = renderWorkingContextSplit(
+    calmStage,
+    { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 500 },
+    facts
+  );
+  assert.doesNotMatch(calmFocus, /Recent findings:/);
+  assert.doesNotMatch(calmFocus, /Plan stability fact:/);
+  assert.match(calmFocus, /Current method: Survey the eastern ridge steadily\./);
+  assert.doesNotMatch(calmFocus, /Progress fact:/);
+});

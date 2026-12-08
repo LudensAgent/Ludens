@@ -1986,10 +1986,40 @@ function workingContextLines(
       `${resource} declared in needs across ${stageCount} recent stages (targets: ${quantities.join(", ")})`);
     macro(`Recurring resupply fact: ${entries.join("; ")}.`, orientation);
   }
+  let planStabilityLine: (typeof lines)[number] | undefined;
+  let progressFactLine: (typeof lines)[number] | undefined;
+  let recentFindingsFocusLine: (typeof lines)[number] | undefined;
+  const hasBlockedChecklistItem = (workspace.checklist ?? []).some(
+    (item) => item.status === "blocked"
+  );
+  const protectContinuityFacts =
+    (workspace.unfinishedRevisions ?? 0) >= 2 || hasBlockedChecklistItem;
   if ((workspace.unfinishedRevisions ?? 0) >= 2) {
+    const route = stageFacts?.stageRouteFacts;
+    const revisitPct =
+      (workspace.unfinishedRevisions ?? 0) >= 3 &&
+      route !== undefined &&
+      route.cumulativePathM >= 200
+        ? Math.round(
+            (Math.max(
+              0,
+              route.knownCommuteM ??
+                route.cumulativePathM -
+                  (route.unvisitedPathM ??
+                    (route.unvisitedSectors ? route.cumulativePathM : 0))
+            ) /
+              route.cumulativePathM) *
+              100
+          )
+        : undefined;
+    const commuteNote =
+      revisitPct !== undefined && revisitPct >= 65
+        ? ` (${revisitPct}% of stage travel in revisited sectors)`
+        : "";
     focus(
-      `Plan stability fact: ${workspace.unfinishedRevisions} unfinished goal/checklist revision(s) since last completed item; consider setDetour + anchors to reuse reached progress instead of rewriting the plan.`
+      `Plan stability fact: ${workspace.unfinishedRevisions} unfinished goal/checklist revision(s) since last completed item${commuteNote}; consider setDetour + anchors to reuse reached progress instead of rewriting the plan.`
     );
+    planStabilityLine = lines.at(-1);
   }
   if (
     !checklistComplete &&
@@ -2028,6 +2058,21 @@ function workingContextLines(
     focus(
       `Progress fact: ${stageFacts.runsSinceLastProgress} run(s)${elapsedSuffix} since last checklist/milestone completion${blockedSuffix}${methodSuffix}${actionsSuffix}.`
     );
+    progressFactLine = lines.at(-1);
+  }
+  if (
+    workspace.lifecycle === "open" &&
+    workspace.horizon === "stage" &&
+    workspace.findings.length > 0 &&
+    ((workspace.unfinishedRevisions ?? 0) >= 2 || hasBlockedChecklistItem)
+  ) {
+    const latestTwo = workspace.findings
+      .slice(-2)
+      .reverse()
+      .map((finding) => truncateOverviewText(finding.statement, 110))
+      .join(" | ");
+    focus(`Recent findings: ${latestTwo}`);
+    recentFindingsFocusLine = lines.at(-1);
   }
   if (workspace.constraints.length > 0) {
     body("Constraints:");
@@ -2154,14 +2199,38 @@ function workingContextLines(
       const hint = room >= marker.length ? marker : "...[workspace overview truncated]";
       return hint.length <= room ? [text, hint].filter(Boolean).join("\n") : text;
     }
-    // Keep the complete method when earlier live facts would consume its space.
-    const method = section === "focus" && currentMethodLine && currentMethodLine.text.length <= truncatedBudget
-      ? currentMethodLine : undefined;
-    let remaining = truncatedBudget - (method ? method.text.length + 1 : 0);
+    // Keep the complete method and critical continuity facts when earlier live
+    // facts would consume focus space.
+    const protectedLines: (typeof lines)[number][] = [];
+    if (section === "focus") {
+      const candidates = protectContinuityFacts
+        ? [
+            currentMethodLine,
+            planStabilityLine,
+            progressFactLine,
+            recentFindingsFocusLine,
+          ]
+        : [currentMethodLine];
+      let protectedBudget = 0;
+      for (const candidate of candidates) {
+        if (candidate === undefined) continue;
+        const nextBudget =
+          protectedBudget === 0
+            ? candidate.text.length
+            : protectedBudget + 1 + candidate.text.length;
+        if (nextBudget <= truncatedBudget) {
+          protectedLines.push(candidate);
+          protectedBudget = nextBudget;
+        }
+      }
+    }
+    const protectedSet = new Set(protectedLines);
+    const protectedReserve = protectedLines.reduce((sum, line) => sum + line.text.length + 1, 0);
+    let remaining = truncatedBudget - protectedReserve;
     const kept: typeof lines = [];
     let focusHeaderFallback: { index: number; remaining: number } | undefined;
     for (const line of rows) {
-      if (line === method) remaining += line.text.length + 1;
+      if (protectedSet.has(line)) remaining += line.text.length + 1;
       if (line === elidedFocusHeader?.line && remaining > 0) {
         focusHeaderFallback = { index: kept.length, remaining };
       }
@@ -2178,7 +2247,9 @@ function workingContextLines(
         text: elidedFocusHeader.text.slice(0, focusHeaderFallback.remaining), section: "focus",
       });
     }
-    if (method && !kept.includes(method)) kept.push(method);
+    for (const protectedLine of protectedLines) {
+      if (!kept.includes(protectedLine)) kept.push(protectedLine);
+    }
     const text = kept.map(line => line.text).join("\n");
     if (section === "body") return text && !text.endsWith("...") ? `${text}...` : text;
     return [text, marker].filter(Boolean).join("\n");

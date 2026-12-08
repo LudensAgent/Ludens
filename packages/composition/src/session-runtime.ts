@@ -2452,9 +2452,25 @@ export async function createSessionRuntime(
       : { placementGeometryFailureReasons: new Set(declaredPlacementReasons) }
   );
   const focusAlignmentTracker = createFocusAlignmentTracker();
+  const PLAN_CHURN_ESCALATION_COOLDOWN_MS = 180_000;
+  const PLAN_CHURN_REVISIONS_THRESHOLD = 3;
+  const PLAN_CHURN_FAILURE_WINDOW_MS = 60_000;
+  const FOCUS_DRIFT_TTL_MS = 300_000;
   let cachedActiveWorkspaceId: string | undefined;
   let cachedActiveChecklistItemId: string | undefined;
   let cachedActiveDetour = false;
+  let cachedUnfinishedRevisions = 0;
+  const cachedBlockedChecklistItems = new Map<string, string>();
+  let pendingFocusDrift:
+    | {
+        readonly targetItemId: string;
+        readonly blockedNote: string;
+        readonly activeItemId?: string;
+        readonly at: number;
+      }
+    | undefined;
+  let recentExecutionFailureAt: number | undefined;
+  let lastPlanChurnEscalationAt: number | undefined;
   const syncActiveChecklistItem = (
     workspace: WorkingContext | null,
     forceReplace: boolean
@@ -2464,6 +2480,9 @@ export async function createSessionRuntime(
         cachedActiveWorkspaceId = undefined;
         cachedActiveChecklistItemId = undefined;
         cachedActiveDetour = false;
+        cachedUnfinishedRevisions = 0;
+        cachedBlockedChecklistItems.clear();
+        pendingFocusDrift = undefined;
       }
       return;
     }
@@ -2474,13 +2493,34 @@ export async function createSessionRuntime(
       cachedActiveWorkspaceId = undefined;
       cachedActiveChecklistItemId = undefined;
       cachedActiveDetour = false;
+      cachedUnfinishedRevisions = 0;
+      cachedBlockedChecklistItems.clear();
+      pendingFocusDrift = undefined;
       return;
     }
+    const workspaceChanged = cachedActiveWorkspaceId !== workspace.workspaceId;
     cachedActiveWorkspaceId = workspace.workspaceId;
     cachedActiveChecklistItemId = workspace.checklist?.find(
       (item) => item.status === "active"
     )?.id;
     cachedActiveDetour = workspace.detour !== undefined;
+    cachedUnfinishedRevisions = workspace.unfinishedRevisions ?? 0;
+    cachedBlockedChecklistItems.clear();
+    for (const item of workspace.checklist ?? []) {
+      if (item.status === "blocked") {
+        cachedBlockedChecklistItems.set(
+          item.id,
+          item.note?.trim() || item.text
+        );
+      }
+    }
+    if (
+      pendingFocusDrift !== undefined &&
+      (workspaceChanged ||
+        !cachedBlockedChecklistItems.has(pendingFocusDrift.targetItemId))
+    ) {
+      pendingFocusDrift = undefined;
+    }
   };
   const agenda = input.contextState?.enabled === false ? undefined : input.contextState?.agenda?.store;
   const workspaceSnapshots = new Map<SessionId, { active?: WorkingContext; project?: WorkingContext }>();
@@ -2919,6 +2959,9 @@ export async function createSessionRuntime(
     }
     const failureReason =
       status === "failed" ? extractFailureReasonCode(summary) : undefined;
+    if (status === "failed") {
+      recentExecutionFailureAt = at;
+    }
     if (runningSkill?.executionId === executionId) {
       runningSkill = undefined;
     }
@@ -4091,6 +4134,28 @@ export async function createSessionRuntime(
             createdAt: now,
           });
         }
+        if (pendingFocusDrift !== undefined) {
+          const now = clock();
+          if (now - pendingFocusDrift.at > FOCUS_DRIFT_TTL_MS) {
+            pendingFocusDrift = undefined;
+          } else {
+            const activeNote =
+              pendingFocusDrift.activeItemId !== undefined
+                ? ` while active item ${pendingFocusDrift.activeItemId} remains open`
+                : "";
+            const reasonSnippet =
+              pendingFocusDrift.blockedNote.length > 90
+                ? `${pendingFocusDrift.blockedNote.slice(0, 90)}...`
+                : pendingFocusDrift.blockedNote;
+            out.push({
+              id: "session:focus-drift",
+              kind: "observation",
+              source: "runtime",
+              summary: `Focus drift fact: a recent action targeted blocked checklist item ${pendingFocusDrift.targetItemId} (${reasonSnippet})${activeNote} without updating the workspace plan. Confirm whether new evidence or a different method/capability resolves the prior blocker before committing more travel or rework.`,
+              createdAt: pendingFocusDrift.at,
+            });
+          }
+        }
         if (activeSessionIdForTail !== undefined) {
           const focusAlignmentSignal = focusAlignmentTracker.signal(
             activeSessionIdForTail,
@@ -4318,6 +4383,23 @@ export async function createSessionRuntime(
               skillLabel: observation.skillLabel,
               at: observation.at,
             });
+            if (observation.focusRef !== undefined) {
+              const blockedNote = cachedBlockedChecklistItems.get(
+                observation.focusRef
+              );
+              if (blockedNote !== undefined) {
+                pendingFocusDrift = {
+                  targetItemId: observation.focusRef,
+                  blockedNote,
+                  ...(cachedActiveChecklistItemId === undefined
+                    ? {}
+                    : { activeItemId: cachedActiveChecklistItemId }),
+                  at: observation.at,
+                };
+              } else if (observation.focusRef === cachedActiveChecklistItemId) {
+                pendingFocusDrift = undefined;
+              }
+            }
           },
           handles: { ...activeHandles, projectSkillRef: handles.projectSkillRef },
           clock,
@@ -4458,6 +4540,34 @@ export async function createSessionRuntime(
                         reason: "runtime escalation: repeated idle wakeup review",
                         source: "runtime",
                       };
+                    }
+                    if (
+                      (trigger.type === "execution_completed" ||
+                        trigger.type === "execution_failed" ||
+                        trigger.type === "game_event") &&
+                      baseDefault?.mode === "fast"
+                    ) {
+                      const now = clock();
+                      const cooldownClear =
+                        lastPlanChurnEscalationAt === undefined ||
+                        now - lastPlanChurnEscalationAt >= PLAN_CHURN_ESCALATION_COOLDOWN_MS;
+                      const activeDrift =
+                        pendingFocusDrift !== undefined &&
+                        now - pendingFocusDrift.at <= FOCUS_DRIFT_TTL_MS;
+                      const churnAfterFailure =
+                        cachedUnfinishedRevisions >= PLAN_CHURN_REVISIONS_THRESHOLD &&
+                        recentExecutionFailureAt !== undefined &&
+                        now - recentExecutionFailureAt <= PLAN_CHURN_FAILURE_WINDOW_MS;
+                      if (cooldownClear && (activeDrift || churnAfterFailure)) {
+                        lastPlanChurnEscalationAt = now;
+                        return {
+                          mode: "deliberate",
+                          reason: activeDrift
+                            ? "runtime escalation: action targeted blocked checklist item"
+                            : "runtime escalation: high plan churn after failure",
+                          source: "runtime",
+                        };
+                      }
                     }
                     return baseDefault;
                   },

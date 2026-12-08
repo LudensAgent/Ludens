@@ -93,6 +93,8 @@ test("stage guidance is stable and affect guidance follows the session switch", 
     assert.match(system, /when closing a stage.*completed milestones.*reusable route or location anchors.*parent project/i);
     assert.match(system, /update or drop obsolete context__agenda items as appropriate/i);
     assert.match(system, /inspect the failure facts and try a concrete adjustment before abandoning/i);
+    assert.match(system, /Distinguish a local execution or capability blocker.*from a disproven goal.*returning to a previously blocked item.*oscillate between unfinished plans/i);
+    assert.doesNotMatch(system, /\b(?:minecraft|lava|obsidian|nether|pickaxe)\b/i);
     assert.match(system, /promote_after_trial.*active release.*reflex__set/i);
     assert.doesNotMatch(system, /bounded event-triggered standing orders/i);
     for (const [guidance, pattern, expected] of [
