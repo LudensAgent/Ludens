@@ -23,6 +23,7 @@ import type {
   LlmTraceDetailView,
   LlmTraceSummaryView,
   PackageDetailView,
+  PackageLifecycleEventView,
   Paginated,
   PlanOutcomeView,
   ProviderCheckResultWire,
@@ -62,6 +63,7 @@ import {
   parseMessageAccepted,
   parseNextMode,
   parseOperationAccepted,
+  parseOperationRecord,
   parsePackageDetail,
   parsePaginated,
   parsePlanResponse,
@@ -212,6 +214,10 @@ export interface ApiClient {
     packageId: string,
     options?: WriteOptions
   ): Promise<AdapterOperationAccepted>;
+  getOperation(
+    operationId: string,
+    options?: RequestOptions
+  ): Promise<PackageLifecycleEventView>;
 
   listProviders(
     page?: PageOptions,
@@ -653,6 +659,14 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/retry`,
         parseOperationAccepted,
         writeOptions(options)
+      );
+    },
+    getOperation(operationId, options) {
+      return request<PackageLifecycleEventView>(
+        "GET",
+        `${API_PREFIX}/operations/${encodeURIComponent(operationId)}`,
+        parseOperationRecord,
+        readOptions(options)
       );
     },
 

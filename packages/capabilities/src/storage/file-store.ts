@@ -48,9 +48,38 @@ import type {
 import { parseRegistryState } from "@ludensagent/capabilities/storage/validate-state";
 
 const ENVELOPE_FIELDS = ["schemaVersion", "stateHash", "state"] as const;
+const RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 
 export interface FileRegistryStoreOptions {
   readonly filePath: string;
+  /** Test seam for atomic rename retry behavior. */
+  readonly rename?: (from: string, to: string) => Promise<void>;
+}
+
+async function renameWithRetry(
+  renameFn: (from: string, to: string) => Promise<void>,
+  from: string,
+  to: string,
+): Promise<void> {
+  const maxAttempts = 9;
+  let delayMs = 2;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await renameFn(from, to);
+      return;
+    } catch (error) {
+      const code = (error as { readonly code?: unknown } | null)?.code;
+      if (
+        attempt >= maxAttempts ||
+        typeof code !== "string" ||
+        !RENAME_RETRY_CODES.has(code)
+      ) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      delayMs = Math.min(delayMs * 2, 50);
+    }
+  }
 }
 
 function isErrno(error: unknown, code: string): boolean {
@@ -175,6 +204,7 @@ export function createFileRegistryStore(
   }
 
   const filePath = options.filePath;
+  const renameFn = options.rename ?? rename;
   const lockPath = `${filePath}.lock`;
   let state = createEmptyState();
   let opened = false;
@@ -336,7 +366,7 @@ export function createFileRegistryStore(
         }
 
         try {
-          await rename(temporary, filePath);
+          await renameWithRetry(renameFn, temporary, filePath);
         } catch (error) {
           await unlink(temporary).catch(() => undefined);
           // The official snapshot may or may not have been replaced. Fail

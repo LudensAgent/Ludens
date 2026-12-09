@@ -29,6 +29,7 @@ import type {
   LlmTraceSummaryView,
   MemoryPartitionView,
   PackageDetailView,
+  PackageLifecycleEventView,
   PackageRecordView,
   Paginated,
   PlanOutcomeView,
@@ -622,6 +623,35 @@ export function parseOperationAccepted(
   return {
     operationId: text(entry["operationId"], "operation.operationId"),
     status: text(entry["status"], "operation.status"),
+  };
+}
+
+export function parseOperationRecord(
+  value: unknown
+): PackageLifecycleEventView {
+  const entry = object(value, "operationRecord");
+  const rawResult = entry["result"];
+  const result =
+    rawResult === null || rawResult === undefined
+      ? null
+      : (() => {
+          const obj = object(rawResult, "operationRecord.result");
+          return {
+            ok: obj["ok"] ?? null,
+            code: obj["code"] ?? null,
+            step: obj["step"] ?? null,
+          };
+        })();
+  return {
+    operationId: text(entry["operationId"], "operationRecord.operationId"),
+    kind: text(entry["kind"], "operationRecord.kind"),
+    packageId: text(entry["packageId"], "operationRecord.packageId"),
+    actor: text(entry["actor"], "operationRecord.actor"),
+    status: text(entry["status"], "operationRecord.status"),
+    startedAt: number(entry["startedAt"], "operationRecord.startedAt"),
+    finishedAt: nullable(entry["finishedAt"], "operationRecord.finishedAt", number),
+    error: nullable(entry["error"], "operationRecord.error", text),
+    result,
   };
 }
 

@@ -175,9 +175,58 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
     const last = events.at(-1);
     return last === undefined ? undefined : (last.data as GateStateEventView);
   }, [snapshot.events]);
-  const activeEvent = active === null
-    ? undefined
-    : lifecycleEvents.find((event) => event.operationId === active.operationId);
+  const [polledEvent, setPolledEvent] = useState<PackageLifecycleEventView | undefined>();
+  const streamActiveEvent = useMemo(() => {
+    if (active === null) return undefined;
+    // Iterate from the newest event so "completed" / "failed" supersedes the
+    // initial "running" event emitted when the operation was accepted.
+    for (let i = lifecycleEvents.length - 1; i >= 0; i -= 1) {
+      if (lifecycleEvents[i]!.operationId === active.operationId) {
+        return lifecycleEvents[i];
+      }
+    }
+    return undefined;
+  }, [active, lifecycleEvents]);
+  const activeEvent =
+    streamActiveEvent !== undefined && streamActiveEvent.status !== "running"
+      ? streamActiveEvent
+      : polledEvent !== undefined && polledEvent.operationId === active?.operationId
+        ? polledEvent
+        : streamActiveEvent;
+
+  // Fallback polling via GET /operations/:id so SSE lag/disconnect can never
+  // leave an adapter install/enable operation stuck in "running".
+  useEffect(() => {
+    if (active === null || (activeEvent !== undefined && activeEvent.status !== "running")) {
+      return;
+    }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let consecutiveErrors = 0;
+    const opId = active.operationId;
+    const poll = async () => {
+      try {
+        const record = await api.getOperation(opId, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        consecutiveErrors = 0;
+        setPolledEvent(record);
+        if (record.status === "running") {
+          timer = setTimeout(() => void poll(), 1_200);
+        }
+      } catch {
+        if (controller.signal.aborted) return;
+        consecutiveErrors += 1;
+        if (consecutiveErrors < 5) {
+          timer = setTimeout(() => void poll(), 2_000 * consecutiveErrors);
+        }
+      }
+    };
+    timer = setTimeout(() => void poll(), 1_000);
+    return () => {
+      controller.abort();
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [active?.operationId, activeEvent?.status, api]);
 
   useEffect(() => {
     if (activeEvent === undefined || activeEvent.status === "running") {
@@ -193,6 +242,7 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
     setPlan(undefined);
     setDialog(null);
     setActive(null);
+    setPolledEvent(undefined);
     writeKey.current = undefined;
   }, [selectedId]);
 
@@ -220,6 +270,7 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
     if (result !== undefined) {
       writeKey.current = undefined;
       if (selectedIdRef.current === selectedId) {
+        setPolledEvent(undefined);
         setActive({
           operationId: result.operationId,
           kind,

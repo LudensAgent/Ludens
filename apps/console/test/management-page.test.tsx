@@ -511,3 +511,149 @@ describe("audit page", () => {
     expect(container.textContent).toContain("已显示全部记录");
   });
 });
+
+describe("adapters lifecycle completion", () => {
+  it("transitions out of running when a later package.lifecycle SSE event completes the same operationId", async () => {
+    let sourceRef:
+      | {
+          readonly emit: (type: string, id: number, data: unknown) => void;
+        }
+      | undefined;
+    let adapterStateValue: "installed" | "enabled" = "installed";
+    let detailCalls = 0;
+
+    const api = createApiClient({
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const path = url.split("?", 2)[0] ?? "";
+        const method = init?.method ?? "GET";
+        if (path.endsWith("/stream-ticket")) {
+          return json({ ticket: "t", expiresAt: 1, sessions: [] });
+        }
+        if (path.endsWith("/health")) {
+          return json(healthSample);
+        }
+        if (path.endsWith("/sessions")) {
+          return json({ items: [] });
+        }
+        if (path.endsWith("/adapters")) {
+          return json({
+            items: [{ ...catalogEntry, state: adapterStateValue }],
+          });
+        }
+        if (path.endsWith("/adapters/ludens.gridworld") && method === "GET") {
+          detailCalls += 1;
+          return json({
+            ...detail,
+            catalog: { ...catalogEntry, state: adapterStateValue },
+            record: { ...detail.record, state: adapterStateValue },
+          });
+        }
+        if (path.endsWith("/adapters/ludens.gridworld/enable")) {
+          return json({ operationId: "op-enable-1", status: "running" });
+        }
+        return json({});
+      }) as typeof fetch,
+    });
+
+    const stream = createStreamStore({
+      issueTicket: (sessions) => api.issueStreamTicket(sessions),
+      createEventSource: () => {
+        const listeners = new Map<string, (event: Event) => void>();
+        const source: EventSourceLike = {
+          onopen: null,
+          onerror: null,
+          addEventListener(type, listener) {
+            listeners.set(type, listener);
+          },
+          close() {
+            listeners.clear();
+          },
+        };
+        sourceRef = {
+          emit(type, id, data) {
+            listeners.get(type)?.({
+              type,
+              lastEventId: String(id),
+              data: JSON.stringify(data),
+            } as unknown as Event);
+          },
+        };
+        return source;
+      },
+    });
+    stream.start([]);
+
+    const services: ConsoleServices = {
+      api,
+      auth: createAuthStore(),
+      stream,
+      setStreamSession: () => undefined,
+      developerMode: true,
+    };
+
+    act(() => {
+      root.render(
+        <ConsoleProvider services={services}>
+          <AdaptersPage />
+        </ConsoleProvider>
+      );
+    });
+    await flush();
+    await flush();
+
+    // Open enable confirmation modal and trigger Enable.
+    const enableOpen = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("启用…")
+    );
+    expect(enableOpen).toBeDefined();
+    act(() => enableOpen!.click());
+    await flush();
+
+    const confirmEnable = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("确认启用")
+    );
+    expect(confirmEnable).toBeDefined();
+    act(() => confirmEnable!.click());
+    await flush();
+
+    // Emit initial "running" event first, then "completed" event for the SAME operationId.
+    act(() => {
+      sourceRef!.emit("package.lifecycle", 1, {
+        operationId: "op-enable-1",
+        kind: "package.enable",
+        packageId: "ludens.gridworld",
+        actor: "operator",
+        status: "running",
+        startedAt: 1,
+        finishedAt: null,
+        error: null,
+        result: null,
+      });
+    });
+    await flush();
+    expect(container.textContent).toContain("正在执行 启用");
+
+    const callsBeforeComplete = detailCalls;
+    adapterStateValue = "enabled";
+    act(() => {
+      sourceRef!.emit("package.lifecycle", 2, {
+        operationId: "op-enable-1",
+        kind: "package.enable",
+        packageId: "ludens.gridworld",
+        actor: "operator",
+        status: "completed",
+        startedAt: 1,
+        finishedAt: 2,
+        error: null,
+        result: { ok: true, code: null, step: null },
+      });
+    });
+    await flush();
+    await flush();
+
+    expect(container.textContent).not.toContain("正在执行 启用");
+    expect(detailCalls).toBeGreaterThan(callsBeforeComplete);
+    stream.stop();
+  });
+});

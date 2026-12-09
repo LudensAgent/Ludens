@@ -14,6 +14,7 @@ import type {
 } from "@ludensagent/composition/packages";
 import { API_PREFIX } from "@ludensagent/control-plane/api-types";
 import { HttpError, type ControlRoute } from "@ludensagent/control-plane/http";
+import { sanitizeOperatorError } from "@ludensagent/control-plane/operator-errors";
 import type { OperationRegistry } from "@ludensagent/control-plane/operations";
 import { paginate } from "@ludensagent/control-plane/pagination";
 import { pageInput } from "@ludensagent/control-plane/route-utils";
@@ -122,5 +123,45 @@ export function createAdapterRoutes(
     actionRoute("uninstall"),
     actionRoute("upgrade"),
     actionRoute("retry"),
+    {
+      method: "GET",
+      path: `${API_PREFIX}/operations/:operationId`,
+      handler: (context) => {
+        const operationId = context.params["operationId"]!;
+        const record = operations.get(operationId);
+        if (record === null) {
+          throw new HttpError(
+            404,
+            "not_found",
+            `operation ${operationId} not found`
+          );
+        }
+        const result =
+          typeof record.result === "object" && record.result !== null
+            ? (record.result as Record<string, unknown>)
+            : null;
+        return {
+          status: 200,
+          body: {
+            operationId: record.operationId,
+            kind: record.kind,
+            packageId: record.packageId,
+            actor: record.actor,
+            status: record.status,
+            startedAt: record.startedAt,
+            finishedAt: record.finishedAt ?? null,
+            error: sanitizeOperatorError(record.error) ?? null,
+            result:
+              result === null
+                ? null
+                : {
+                    ok: result["ok"] ?? null,
+                    code: result["ok"] === false ? result["code"] ?? null : null,
+                    step: result["step"] ?? null,
+                  },
+          },
+        };
+      },
+    },
   ];
 }

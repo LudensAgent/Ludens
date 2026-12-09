@@ -2044,3 +2044,30 @@ test("file store reports invalid paths and lock release failures", async () => {
     await rm(`${filePath}.lock`, { recursive: true, force: true });
   });
 });
+
+test("file store retries transient Windows EPERM/EBUSY/EACCES rename errors without closing", async () => {
+  await withTempDir(async (directory) => {
+    const filePath = join(directory, "registry.json");
+    const { rename: fsRename } = await import("node:fs/promises");
+    let failures = 0;
+    const store = createFileRegistryStore({
+      filePath,
+      async rename(from, to) {
+        if (failures < 3) {
+          failures += 1;
+          const code = failures === 1 ? "EPERM" : failures === 2 ? "EBUSY" : "EACCES";
+          throw Object.assign(new Error(`transient ${code}`), { code });
+        }
+        await fsRename(from, to);
+      },
+    });
+    const initial = await store.open();
+    const next = {
+      ...initial,
+      registryRevision: initial.registryRevision + 1,
+    };
+    await store.commit(next, { expectedAggregates: {} });
+    assert.equal(failures, 3);
+    await store.close();
+  });
+});
