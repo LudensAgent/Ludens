@@ -10,6 +10,8 @@ describe("resolveView", () => {
     { name: "empty hash defaults to overview", hash: "", view: { page: "overview" } },
     { name: "root hash is overview", hash: "#/", view: { page: "overview" } },
     { name: "overview", hash: "#/overview", view: { page: "overview" } },
+    { name: "setup", hash: "#/setup", view: { page: "setup" } },
+    { name: "setup rejects an id", hash: "#/setup/x", view: { page: "missing" } },
     { name: "sessions list", hash: "#/sessions", view: { page: "sessions" } },
     { name: "new session", hash: "#/sessions/new", view: { page: "sessions", id: "new" } },
     {
@@ -24,6 +26,8 @@ describe("resolveView", () => {
     { name: "profile detail", hash: "#/profiles/new", view: { page: "profiles", id: "new" } },
     { name: "models", hash: "#/models", view: { page: "models" } },
     { name: "audit", hash: "#/audit", view: { page: "audit" } },
+    { name: "settings", hash: "#/settings", view: { page: "settings" } },
+    { name: "settings rejects an id", hash: "#/settings/x", view: { page: "missing" } },
     { name: "voxel atlas", hash: "#/voxel-atlas", view: { page: "voxel-atlas" } },
     {
       name: "voxel atlas with session",

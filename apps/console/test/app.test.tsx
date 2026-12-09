@@ -79,6 +79,7 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  localStorage.removeItem("ludens.console.developerMode");
   window.location.hash = "#/overview";
   container = document.createElement("div");
   document.body.append(container);
@@ -133,6 +134,131 @@ describe("console shell", () => {
     expect(container.textContent).toContain("本地无鉴权模式");
     expect(container.textContent).toContain("总览");
     expect(container.textContent).not.toContain("退出登录");
+  });
+
+  it("renders the setup wizard without the navigation sidebar", async () => {
+    window.location.hash = "#/setup";
+    const backend = createBackend((url) =>
+      url.endsWith("/health") ? healthy() : json(sampleBodyFor(url, "POST"))
+    );
+    await render(backend);
+
+    expect(container.querySelector("#console-sidebar")).toBeNull();
+    expect(container.textContent).toContain("可视化安装与快速上手");
+  });
+
+  it("hides voxel-atlas and blueprints until developer mode is enabled in settings", async () => {
+    window.location.hash = "#/settings";
+    const backend = createBackend((url) =>
+      url.endsWith("/health") ? healthy() : json(sampleBodyFor(url, "POST"))
+    );
+    await render(backend);
+
+    expect(container.querySelector('nav a[href="#/voxel-atlas"]')).toBeNull();
+    expect(container.querySelector('nav a[href="#/blueprints"]')).toBeNull();
+
+    const toggle = container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="开发者模式"]'
+    );
+    expect(toggle).not.toBeNull();
+    expect(toggle!.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => {
+      toggle!.click();
+    });
+    await flush();
+
+    expect(toggle!.getAttribute("aria-checked")).toBe("true");
+    expect(localStorage.getItem("ludens.console.developerMode")).toBe("true");
+    expect(container.querySelector('nav a[href="#/voxel-atlas"]')).not.toBeNull();
+    expect(container.querySelector('nav a[href="#/blueprints"]')).not.toBeNull();
+  });
+
+  it("gates direct access to voxel-atlas when developer mode is disabled", async () => {
+    window.location.hash = "#/voxel-atlas";
+    const backend = createBackend((url) =>
+      url.endsWith("/health") ? healthy() : json(sampleBodyFor(url, "POST"))
+    );
+    await render(backend);
+
+    expect(container.textContent).toContain("开发者模式");
+    expect(container.textContent).toContain("立即开启开发者模式");
+  });
+
+  it("redirects configured instances away from #/setup and hides the setup nav link", async () => {
+    window.location.hash = "#/setup";
+    const setupConfiguredBody = {
+      available: true,
+      configured: true,
+      environment: {
+        nodeVersion: "v22.0.0",
+        platform: "win32-x64",
+        dataDir: "~/.ludens/data",
+        pluginsDir: "~/.ludens/plugins",
+        listenUrl: "http://127.0.0.1:7778",
+      },
+      plugins: [],
+      memory: { backend: "sqlite", sqliteNote: "per-session" },
+      summary: { enabledAdapterCount: 1, providerCount: 1, profileCount: 1, sessionCount: 0 },
+    };
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/setup/status")) return json(setupConfiguredBody);
+      return json(sampleBodyFor(url, "GET"));
+    });
+    try {
+      const backend = createBackend((url) =>
+        url.endsWith("/health") ? healthy() : json(sampleBodyFor(url, "POST"))
+      );
+      await render(backend);
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      await flush();
+
+      expect(window.location.hash).toBe("#/overview");
+      expect(container.querySelector('nav a[href="#/setup"]')).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("redirects unconfigured instances from #/overview to #/setup automatically", async () => {
+    window.location.hash = "#/overview";
+    const setupUnconfiguredBody = {
+      available: true,
+      configured: false,
+      environment: {
+        nodeVersion: "v22.0.0",
+        platform: "win32-x64",
+        dataDir: "~/.ludens/data",
+        pluginsDir: "~/.ludens/plugins",
+        listenUrl: "http://127.0.0.1:7778",
+      },
+      plugins: [],
+      memory: { backend: "sqlite", sqliteNote: "per-session" },
+      summary: { enabledAdapterCount: 0, providerCount: 0, profileCount: 0, sessionCount: 0 },
+    };
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/setup/status")) return json(setupUnconfiguredBody);
+      return json(sampleBodyFor(url, "GET"));
+    });
+    try {
+      const backend = createBackend((url) =>
+        url.endsWith("/health") ? healthy() : json(sampleBodyFor(url, "POST"))
+      );
+      await render(backend);
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      await flush();
+
+      expect(window.location.hash).toBe("#/setup");
+      expect(container.querySelector("#console-sidebar")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("collapses and restores the navigation rail without dropping its labels", async () => {

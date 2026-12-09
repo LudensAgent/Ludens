@@ -1,6 +1,6 @@
 {
   "name": "@ludensagent/console",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -27,6 +27,7 @@
     "./ui": "./src/ui.tsx",
     "./pages/adapter-summary": "./src/pages/adapter-summary.ts",
     "./pages/connection-schema": "./src/pages/connection-schema.ts",
+    "./pages/llm-cost": "./src/pages/llm-cost.ts",
     "./pages/session-draft": "./src/pages/session-draft.ts",
     "./pages/session-selectors": "./src/pages/session-selectors.ts",
     "./pages/use-action": "./src/pages/use-action.ts",

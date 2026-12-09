@@ -6,6 +6,7 @@ import type {
 import { describeApiError } from "@ludensagent/console/api/errors";
 import { useResource } from "@ludensagent/console/api/use-resource";
 import { useConsole } from "@ludensagent/console/console-context";
+import { tr, useLocale } from "@ludensagent/console/i18n";
 import {
   initialConnectionValues,
   parseConnectionSchema,
@@ -32,19 +33,40 @@ import {
   worldKeyError,
 } from "@ludensagent/console/pages/session-draft";
 import { newWriteKey, useAction } from "@ludensagent/console/pages/use-action";
-import { IconArrowLeft, IconCheck, IconPlay } from "@ludensagent/console/icons";
+import { IconArrowLeft, IconCheck, IconPlay, IconRefresh } from "@ludensagent/console/icons";
 import { useToast } from "@ludensagent/console/toast";
 import { Badge, PageHeader } from "@ludensagent/console/ui";
 import styles from "./sessions.module.css";
 
 const steps = ["档案与适配器", "连接与世界", "建议与上限", "确认"];
 
-function randomSessionKey(profileId: string): string {
+const RANDOM_ADJECTIVES = [
+  "swift", "calm", "bright", "amber", "clear", "keen", "vivid", "wild", "crisp", "quiet",
+  "bold", "steady", "silver", "sunny", "misty", "lunar", "cedar", "coral", "frost", "meadow",
+] as const;
+
+const RANDOM_NOUNS = [
+  "fox", "pine", "brook", "ridge", "cove", "hawk", "moss", "spark", "vale", "otter",
+  "peak", "fern", "crane", "flint", "grove", "lynx", "trail", "harbor", "comet", "stone",
+] as const;
+
+function randomSessionKey(): string {
+  const adj = RANDOM_ADJECTIVES[Math.floor(Math.random() * RANDOM_ADJECTIVES.length)] ?? "swift";
+  const noun = RANDOM_NOUNS[Math.floor(Math.random() * RANDOM_NOUNS.length)] ?? "fox";
+  const suffix =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().slice(0, 3)
+      : Math.random().toString(36).slice(2, 5);
+  return `${adj}-${noun}-${suffix}`;
+}
+
+function randomWorldKey(): string {
+  const noun = RANDOM_NOUNS[Math.floor(Math.random() * RANDOM_NOUNS.length)] ?? "vale";
   const suffix =
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID().slice(0, 4)
-      : Math.random().toString(16).slice(2, 6);
-  return `${profileId}-${suffix}`;
+      : Math.random().toString(36).slice(2, 6);
+  return `world-${noun}-${suffix}`;
 }
 
 function FieldError({
@@ -60,7 +82,14 @@ function FieldError({
 }
 
 export function NewSessionPage() {
-  const { api } = useConsole();
+  useLocale();
+  const { api, developerMode = false } = useConsole();
+  const stepLabels = [
+    tr("档案与适配器", "Profile & Adapter"),
+    tr("连接与世界", "Connection & World"),
+    tr("建议与上限", "Goals & Limits"),
+    tr("确认", "Review"),
+  ];
   const toast = useToast();
   const [step, setStep] = useState(0);
   const [profileId, setProfileId] = useState("");
@@ -187,7 +216,7 @@ export function NewSessionPage() {
   useEffect(() => {
     if (profileId === "" && profileList[0] !== undefined) {
       setProfileId(profileList[0].profileId);
-      if (sessionKey === "") setSessionKey(randomSessionKey(profileList[0].profileId));
+      if (sessionKey === "") setSessionKey(randomSessionKey());
     }
   }, [profileId, profileList, sessionKey]);
 
@@ -517,16 +546,16 @@ export function NewSessionPage() {
         eyebrow={
           <a className={styles.back} href="#/sessions">
             <IconArrowLeft size={13} />
-            <span>Session 列表</span>
+            <span>{tr("Session 列表", "Sessions")}</span>
           </a>
         }
-        title="新建 Session"
-        description="选择档案、连接世界并设置运行约束。"
+        title={tr("新建 Session", "New Session")}
+        description={tr("选择档案、连接世界并设置运行约束。", "Choose a profile, configure connection & world, and set runtime limits.")}
       />
-      <ol className={styles.steps} aria-label="新建进度">
-        {steps.map((label, index) => (
+      <ol className={styles.steps} aria-label={tr("新建进度", "Creation Progress")}>
+        {stepLabels.map((label, index) => (
           <li
-            key={label}
+            key={steps[index]}
             aria-current={index === step ? "step" : undefined}
             data-done={index < step ? "true" : undefined}
           >
@@ -551,7 +580,7 @@ export function NewSessionPage() {
         ))}
       </ol>
       <form className={`panel stack ${styles.wizard}`} onSubmit={forward} autoComplete="off" noValidate>
-        <h2 ref={headingRef} tabIndex={-1}>{steps[step]}</h2>
+        <h2 ref={headingRef} tabIndex={-1}>{stepLabels[step]}</h2>
         {step === 0 && (
           <div className="stack">
             {profiles.error !== undefined && <p className="note" role="alert">{describeApiError(profiles.error)}</p>}
@@ -565,7 +594,7 @@ export function NewSessionPage() {
                 <FieldError message={errors.package} />
               </div>
             ) : (
-              <div className="form-grid">
+              <div className={styles.threeColGrid}>
                 <label className="field">Agent 档案
                   <select
                     name="profile"
@@ -573,7 +602,7 @@ export function NewSessionPage() {
                     onChange={(event) => {
                       const next = event.currentTarget.value;
                       setProfileId(next);
-                      if (sessionKey === "") setSessionKey(randomSessionKey(next));
+                      if (sessionKey === "") setSessionKey(randomSessionKey());
                     }}
                   >
                     {profileList.map((entry) => (
@@ -615,123 +644,205 @@ export function NewSessionPage() {
                   <FieldError message={errors.package} />
                 </label>
                 <label className="field">Session 标识
-                  <input
-                    name="sessionKey"
-                    required
-                    value={sessionKey}
-                    aria-invalid={errors.sessionKey !== undefined}
-                    aria-describedby={errors.sessionKey === undefined ? undefined : "session-key-error"}
-                    onChange={(event) => setSessionKey(event.currentTarget.value)}
-                    placeholder="brave-fox-1"
-                  />
-                  <small className="muted">唯一标识；之后可用它打开同一个 Session。</small>
+                  <div className={styles.inputWithAction}>
+                    <input
+                      name="sessionKey"
+                      required
+                      value={sessionKey}
+                      aria-invalid={errors.sessionKey !== undefined}
+                      aria-describedby={errors.sessionKey === undefined ? undefined : "session-key-error"}
+                      onChange={(event) => setSessionKey(event.currentTarget.value)}
+                      placeholder="swift-fox-a1b"
+                    />
+                    <button
+                      type="button"
+                      className="button sm"
+                      aria-label="随机生成 Session 名称"
+                      onClick={() => {
+                        setSessionKey(randomSessionKey());
+                        setErrors((prev) => {
+                          if (prev.sessionKey === undefined) return prev;
+                          const { sessionKey: _removed, ...rest } = prev;
+                          return rest;
+                        });
+                      }}
+                    >
+                      <IconRefresh size={13} />
+                      <span>随机</span>
+                    </button>
+                  </div>
+                  <small className="muted">唯一标识；可手动输入或点击「随机」生成。</small>
                   <FieldError id="session-key-error" message={errors.sessionKey} />
                 </label>
               </div>
             )}
           </div>
         )}
-        {step === 1 && (
+        {step === 1 && (() => {
+          const allFields = schema?.fields ?? [];
+          const requiredInputs = allFields.filter((f) => f.required && f.type !== "boolean");
+          const optionalInputs = allFields.filter((f) => !f.required && f.type !== "boolean");
+          const booleanFields = allFields.filter((f) => f.type === "boolean");
+          const primaryInputs = requiredInputs.length > 0 ? requiredInputs : optionalInputs;
+          const secondaryInputs = requiredInputs.length > 0 ? optionalInputs : [];
+
+          const renderInputField = (field: (typeof allFields)[number]) => {
+            const error = errors[`connection.${field.key}`];
+            return (
+              <label className="field" key={field.key}>
+                <span className={styles.fieldLabelRow}>
+                  {field.label}{field.required ? " *" : ""}
+                </span>
+                {field.type === "enum" ? (
+                  <select
+                    name={field.key}
+                    aria-invalid={error !== undefined}
+                    aria-describedby={error === undefined ? undefined : `${field.key}-error`}
+                    value={String(connectionValues[field.key] ?? "")}
+                    onChange={(event) => setConnectionValues({
+                      ...connectionValues,
+                      [field.key]: event.currentTarget.value,
+                    })}
+                  >
+                    {!field.required && <option value="">未设置</option>}
+                    {(field.enumValues ?? []).map((value) => (
+                      <option key={String(value)} value={String(value)}>{String(value)}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    name={field.key}
+                    type={field.type === "string" ? (field.secret ? "password" : "text") : "number"}
+                    aria-invalid={error !== undefined}
+                    aria-describedby={error === undefined ? undefined : `${field.key}-error`}
+                    step={field.type === "integer" ? 1 : field.type === "number" ? "any" : undefined}
+                    min={field.minimum}
+                    max={field.maximum}
+                    value={String(connectionValues[field.key] ?? "")}
+                    autoComplete={field.secret ? "new-password" : "off"}
+                    onChange={(event) => setConnectionValues({
+                      ...connectionValues,
+                      [field.key]: event.currentTarget.value,
+                    })}
+                  />
+                )}
+                {field.description !== undefined && <small className="muted">{field.description}</small>}
+                <FieldError id={`${field.key}-error`} message={error} />
+              </label>
+            );
+          };
+
+          return (
           <div className="stack">
-            {connectionSchema.loading ? (
-              <p className="muted" role="status">正在读取连接参数…</p>
-            ) : connectionSchema.error !== undefined ? (
-              <>
-                <p className="note" role="alert">{describeApiError(connectionSchema.error)}</p>
-                <button className="button" type="button" onClick={connectionSchema.reload}>重试</button>
-              </>
-            ) : schemaError !== undefined ? (
-              <>
-                <p className="note" role="alert">{describeApiError(schemaError)}</p>
-                <button className="button" type="button" onClick={connectionSchema.reload}>重试</button>
-              </>
-            ) : schema === undefined ? (
-              <p className="muted">该适配器没有声明连接参数。</p>
-            ) : (
-              <div className="form-grid">
-                {schema.fields.map((field) => {
-                  const error = errors[`connection.${field.key}`];
-                  return field.type === "boolean" ? (
-                    <label className={styles.check} key={field.key}>
-                      <input
-                        name={field.key}
-                        type="checkbox"
-                        checked={connectionValues[field.key] === true}
-                        onChange={(event) => setConnectionValues({
-                          ...connectionValues,
-                          [field.key]: event.currentTarget.checked,
-                        })}
-                      />
-                      {field.label}{field.required ? " *" : ""}
-                      <FieldError message={error} />
-                    </label>
-                  ) : (
-                    <label className="field" key={field.key}>
-                      {field.label}{field.required ? " *" : ""}
-                      {field.type === "enum" ? (
-                        <select
-                          name={field.key}
-                          aria-invalid={error !== undefined}
-                          aria-describedby={error === undefined ? undefined : `${field.key}-error`}
-                          value={String(connectionValues[field.key] ?? "")}
-                          onChange={(event) => setConnectionValues({
-                            ...connectionValues,
-                            [field.key]: event.currentTarget.value,
-                          })}
-                        >
-                          {!field.required && <option value="">未设置</option>}
-                          {(field.enumValues ?? []).map((value) => (
-                            <option key={String(value)} value={String(value)}>{String(value)}</option>
-                          ))}
-                        </select>
-                      ) : (
-                        <input
-                          name={field.key}
-                          type={field.type === "string" ? (field.secret ? "password" : "text") : "number"}
-                          aria-invalid={error !== undefined}
-                          aria-describedby={error === undefined ? undefined : `${field.key}-error`}
-                          step={field.type === "integer" ? 1 : field.type === "number" ? "any" : undefined}
-                          min={field.minimum}
-                          max={field.maximum}
-                          value={String(connectionValues[field.key] ?? "")}
-                          autoComplete={field.secret ? "new-password" : "off"}
-                          onChange={(event) => setConnectionValues({
-                            ...connectionValues,
-                            [field.key]: event.currentTarget.value,
-                          })}
-                        />
-                      )}
-                      {field.description !== undefined && <small className="muted">{field.description}</small>}
-                      <FieldError id={`${field.key}-error`} message={error} />
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-            {schema !== undefined && schema.unsupported.length > 0 && (
-              <p className="note" role="alert">
-                以下连接字段类型暂不支持：
-                {schema.unsupported.map((field) => `${field.key} (${field.type})`).join(", ")}。
-              </p>
-            )}
-            <label className="field">世界标识 <code>worldKey</code>
-              <input
-                name="worldKey"
-                required
-                value={worldKey}
-                aria-invalid={errors.worldKey !== undefined}
-                aria-describedby={errors.worldKey === undefined ? undefined : "world-key-error"}
-                onChange={(event) => setWorldKey(event.currentTarget.value)}
-                placeholder="grid-lab-01"
-              />
-              <small className="muted">
-                世界标识用于标识目标游戏世界/存档；每个 Session 的记忆与派生技能互相独立。
-              </small>
-              <FieldError id="world-key-error" message={errors.worldKey} />
-            </label>
+            <div className={styles.connectionColumns}>
+              <section className={styles.subCard} aria-label="适配器连接参数">
+                <div className={styles.subCardTitle}>
+                  <h3>适配器连接参数</h3>
+                  {requiredInputs.length > 0 && (
+                    <Badge tone="info">必填 {requiredInputs.length} 项</Badge>
+                  )}
+                </div>
+                {connectionSchema.loading ? (
+                  <p className="muted" role="status">正在读取连接参数…</p>
+                ) : connectionSchema.error !== undefined ? (
+                  <>
+                    <p className="note" role="alert">{describeApiError(connectionSchema.error)}</p>
+                    <button className="button sm" type="button" onClick={connectionSchema.reload}>重试</button>
+                  </>
+                ) : schemaError !== undefined ? (
+                  <>
+                    <p className="note" role="alert">{describeApiError(schemaError)}</p>
+                    <button className="button sm" type="button" onClick={connectionSchema.reload}>重试</button>
+                  </>
+                ) : schema === undefined || primaryInputs.length === 0 ? (
+                  <p className="muted">该适配器没有声明必填连接参数。</p>
+                ) : (
+                  <div className="form-grid">
+                    {primaryInputs.map(renderInputField)}
+                  </div>
+                )}
+                {schema !== undefined && schema.unsupported.length > 0 && (
+                  <p className="note" role="alert">
+                    以下连接字段类型暂不支持：
+                    {schema.unsupported.map((field) => `${field.key} (${field.type})`).join(", ")}。
+                  </p>
+                )}
+              </section>
+
+              <section className={styles.subCard} aria-label="世界标识与附加选项">
+                <div className={styles.subCardTitle}>
+                  <h3>世界标识与附加选项</h3>
+                  <Badge>独立记忆分区</Badge>
+                </div>
+                <label className="field">
+                  <span>世界标识</span>
+                  <small className="muted">
+                    用于区分不同的游戏世界或存档（仅支持字母、数字、点、下划线和短横线），可直接点「随机」生成。当前暂不支持跨存档、跨游戏共用同一世界标识，请为每个存档使用独立标识，切勿混用。
+                  </small>
+                  <div className={styles.inputWithAction}>
+                    <input
+                      name="worldKey"
+                      required
+                      value={worldKey}
+                      aria-invalid={errors.worldKey !== undefined}
+                      aria-describedby={errors.worldKey === undefined ? undefined : "world-key-error"}
+                      onChange={(event) => setWorldKey(event.currentTarget.value)}
+                      placeholder="world-vale-01"
+                    />
+                    <button
+                      type="button"
+                      className="button sm"
+                      aria-label="随机生成世界标识"
+                      onClick={() => {
+                        setWorldKey(randomWorldKey());
+                        setErrors((prev) => {
+                          if (prev.worldKey === undefined) return prev;
+                          const { worldKey: _removed, ...rest } = prev;
+                          return rest;
+                        });
+                      }}
+                    >
+                      <IconRefresh size={13} />
+                      <span>随机</span>
+                    </button>
+                  </div>
+                  <FieldError id="world-key-error" message={errors.worldKey} />
+                </label>
+
+                {booleanFields.length > 0 && (
+                  <div className={styles.toggleRow}>
+                    {booleanFields.map((field) => {
+                      const error = errors[`connection.${field.key}`];
+                      return (
+                        <label className={styles.check} key={field.key}>
+                          <input
+                            name={field.key}
+                            type="checkbox"
+                            checked={connectionValues[field.key] === true}
+                            onChange={(event) => setConnectionValues({
+                              ...connectionValues,
+                              [field.key]: event.currentTarget.checked,
+                            })}
+                          />
+                          <span>{field.label}{field.required ? " *" : ""}</span>
+                          <FieldError message={error} />
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {secondaryInputs.length > 0 && (
+                  <div className="form-grid">
+                    {secondaryInputs.map(renderInputField)}
+                  </div>
+                )}
+              </section>
+            </div>
             <FieldError message={errors.schema} />
           </div>
-        )}
+          );
+        })()}
         {step === 2 && (
           <div className="stack">
             <div className="form-grid">
@@ -752,6 +863,8 @@ export function NewSessionPage() {
                   onChange={(event) => setNotes(event.currentTarget.value)}
                 />
               </label>
+            </div>
+            <div className={styles.autoFormGrid}>
               <label className="field">每小时 Run 上限
                 <input name="maxRuns" type="number" min={1} step={1} required value={maxRuns} onChange={(event) => setMaxRuns(event.currentTarget.value)} />
                 <FieldError message={errors.maxRuns} />
@@ -783,19 +896,30 @@ export function NewSessionPage() {
               <input type="checkbox" checked={reflex} onChange={(event) => setReflex(event.currentTarget.checked)} />
               允许 Agent 登记常备响应（默认关闭）
             </label>
-            <label className={styles.check}>
-              <input type="checkbox" checked={llmTrace} onChange={(event) => setLlmTrace(event.currentTarget.checked)} />
-              记录 LLM 输入/输出调试文件（默认关闭；仅操作员本地可读）
-            </label>
-            <label className={styles.check}>
-              <input
-                name="skillMetrics"
-                type="checkbox"
-                checked={skillMetrics}
-                onChange={(event) => setSkillMetrics(event.currentTarget.checked)}
-              />
-              采集 Skill 调用与失败率统计指标（默认关闭；仅操作员本地可读）
-            </label>
+            {developerMode ? (
+              <>
+                <label className={styles.check}>
+                  <input type="checkbox" checked={llmTrace} onChange={(event) => setLlmTrace(event.currentTarget.checked)} />
+                  记录 LLM 输入/输出调试文件（开发者模式，默认关闭；仅操作员本地可读）
+                </label>
+                <p className={styles.diskWarnNote} role="note">
+                  <strong>磁盘空间提示：</strong>开启 LLM 调用记录会保存每次完整的请求提示词与模型回复，长期运行会占用较多的磁盘空间；如果仅需查看 Token 消耗与费用，无需开启此项。
+                </p>
+                <label className={styles.check}>
+                  <input
+                    name="skillMetrics"
+                    type="checkbox"
+                    checked={skillMetrics}
+                    onChange={(event) => setSkillMetrics(event.currentTarget.checked)}
+                  />
+                  采集 Skill 调用与失败率统计指标（开发者模式，默认关闭；仅操作员本地可读）
+                </label>
+              </>
+            ) : (
+              <small className="muted">
+                LLM 调用调试记录与 Skill 异常统计属于开发者模式配置；普通运行默认自动统计 Token 与费用（不占磁盘空间），如需深入调试可在「设置 → 开发者模式」开启。
+              </small>
+            )}
             <label className={styles.check}>
               <input
                 name="affectEnabled"
@@ -973,8 +1097,18 @@ export function NewSessionPage() {
               <dd className="mono">{maxRuns} / {maxTokens.trim() || "不设"} / {maxFailures.trim() || "不设"}</dd>
               <dt>空闲心跳</dt><dd className="mono">{heartbeat} 秒{heartbeat === "0" ? "（关闭）" : ""}</dd>
               <dt>常备响应</dt><dd>{reflex ? "允许登记" : "关闭"}</dd>
-              <dt>LLM 调试记录</dt><dd>{llmTrace ? "开启" : "关闭"}</dd>
-              <dt>Skill 失败率指标</dt><dd>{skillMetrics ? "开启" : "关闭"}</dd>
+              {(developerMode || llmTrace) && (
+                <>
+                  <dt>LLM 调试记录</dt>
+                  <dd>{llmTrace ? "开启（将占用较多磁盘空间）" : "关闭"}</dd>
+                </>
+              )}
+              {(developerMode || skillMetrics) && (
+                <>
+                  <dt>Skill 失败率指标</dt>
+                  <dd>{skillMetrics ? "开启" : "关闭"}</dd>
+                </>
+              )}
               <dt>情绪认知模块（Affect）</dt><dd>{affectEnabled ? "开启" : "关闭"}</dd>
               <dt>动作前内心想法</dt>
               <dd>

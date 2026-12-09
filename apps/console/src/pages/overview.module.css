@@ -222,6 +222,55 @@
   transition: width var(--motion-base);
 }
 
+.costSessionList {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.costSessionRow {
+  display: grid;
+  gap: 6px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--fill-subtle);
+}
+
+.costSessionHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-size: 0.85rem;
+}
+
+.costSessionMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.costShareTrack {
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--fill);
+  overflow: hidden;
+}
+
+.costShareFill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
 .editor {
   display: flex;
   align-items: end;

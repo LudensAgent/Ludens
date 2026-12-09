@@ -9,6 +9,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { SessionStateView } from "@ludensagent/control-plane/api-types";
 import { useConsole } from "@ludensagent/console/console-context";
+import { toggleLocale, tr, useLocale } from "@ludensagent/console/i18n";
 import {
   IconActivity,
   IconBlueprint,
@@ -16,12 +17,15 @@ import {
   IconCpu,
   IconCube,
   IconDashboard,
+  IconGlobe,
   IconMoon,
   IconPanelLeft,
   IconPlus,
   IconPuzzle,
   IconSearch,
   IconShield,
+  IconSliders,
+  IconSparkles,
   IconUserCog,
 } from "@ludensagent/console/icons";
 import { sessionPhase } from "@ludensagent/console/pages/session-selectors";
@@ -30,7 +34,7 @@ import styles from "./command-palette.module.css";
 
 interface CommandEntry {
   readonly id: string;
-  readonly group: "页面" | "Session" | "操作";
+  readonly group: string;
   readonly title: string;
   readonly subtitle?: string;
   readonly badge?: {
@@ -43,15 +47,22 @@ interface CommandEntry {
 }
 
 function CommandPaletteDialog({
+  developerMode = false,
+  setupAvailable = true,
   onClose,
   onCycleTheme,
   onToggleRail,
+  onToggleDeveloperMode,
 }: {
+  readonly developerMode?: boolean;
+  readonly setupAvailable?: boolean;
   readonly onClose: () => void;
   readonly onCycleTheme: () => void;
   readonly onToggleRail: () => void;
+  readonly onToggleDeveloperMode?: () => void;
 }) {
   const { api } = useConsole();
+  const locale = useLocale();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const [sessions, setSessions] = useState<readonly SessionStateView[]>([]);
@@ -96,87 +107,117 @@ function CommandPaletteDialog({
       onClose();
     };
 
+    const groupPage = tr("页面", "Pages");
+    const groupSession = tr("Session", "Sessions");
+    const groupAction = tr("操作", "Actions");
+
     const pages: CommandEntry[] = [
       {
         id: "nav-overview",
-        group: "页面",
-        title: "总览仪表盘",
-        subtitle: "当前 Session 概览、Token 缓存与 Run 耗时",
+        group: groupPage,
+        title: tr("总览仪表盘", "Overview Dashboard"),
+        subtitle: tr("当前 Session 概览、LLM 开销与 Run 耗时", "Active session status, LLM cost & run latency"),
         keywords: "overview dashboard 总览 首页",
         icon: <IconDashboard size={15} />,
         run: () => navigate("#/overview"),
       },
       {
         id: "nav-sessions",
-        group: "页面",
-        title: "Session 列表",
-        subtitle: "查看并进入所有自主 Session 观察台",
+        group: groupPage,
+        title: tr("Session 列表", "Sessions"),
+        subtitle: tr("查看并进入所有自主 Session 观察台", "Inspect and manage all autonomous sessions"),
         keywords: "sessions list 会话 观察台",
         icon: <IconActivity size={15} />,
         run: () => navigate("#/sessions"),
       },
       {
         id: "nav-new-session",
-        group: "页面",
-        title: "新建 Session",
-        subtitle: "配置档案、游戏适配器与运行约束",
+        group: groupPage,
+        title: tr("新建 Session", "New Session"),
+        subtitle: tr("配置档案、游戏适配器与运行约束", "Configure profile, game adapter & runtime limits"),
         keywords: "new create session 新建 创建",
         icon: <IconPlus size={15} />,
         run: () => navigate("#/sessions/new"),
       },
-      {
-        id: "nav-voxel-atlas",
-        group: "页面",
-        title: "体素地图",
-        subtitle: "查看 Session 的三维空间体素记忆、事实标记与红石寻路模拟",
-        keywords: "voxel atlas map 3d spatial tools 体素 地图 空间 工具",
-        icon: <IconCube size={15} />,
-        run: () => navigate("#/voxel-atlas"),
-      },
-      {
-        id: "nav-blueprints",
-        group: "页面",
-        title: "空间蓝图",
-        subtitle: "查看三维蓝图、施工对账与设计任务",
-        keywords: "blueprints spatial studio schematic tools 空间 蓝图 施工 阶段 工具",
-        icon: <IconBlueprint size={15} />,
-        run: () => navigate("#/blueprints"),
-      },
+      ...(developerMode
+        ? [
+            {
+              id: "nav-voxel-atlas",
+              group: groupPage,
+              title: tr("体素地图", "Voxel Atlas"),
+              subtitle: tr("查看 Session 的三维空间体素记忆、事实标记与寻路模拟", "Inspect 3D voxel spatial memory, pins & pathfinding"),
+              keywords: "voxel atlas map 3d spatial tools 体素 地图 空间 工具",
+              icon: <IconCube size={15} />,
+              run: () => navigate("#/voxel-atlas"),
+            },
+            {
+              id: "nav-blueprints",
+              group: groupPage,
+              title: tr("空间蓝图", "Spatial Blueprints"),
+              subtitle: tr("查看三维蓝图、施工对账与设计任务", "Inspect 3D blueprints, build reconciliation & jobs"),
+              keywords: "blueprints spatial studio schematic tools 空间 蓝图 施工 阶段 工具",
+              icon: <IconBlueprint size={15} />,
+              run: () => navigate("#/blueprints"),
+            },
+          ]
+        : []),
+      ...(setupAvailable
+        ? [
+            {
+              id: "nav-setup",
+              group: groupPage,
+              title: tr("安装向导", "Setup Wizard"),
+              subtitle: tr("一键安装游戏适配器、配置大模型、选择记忆引擎与创建首个档案", "Install adapter, configure LLM, memory & initial profile"),
+              keywords: "setup wizard install onboarding 安装 向导 初始化",
+              icon: <IconSparkles size={15} />,
+              run: () => navigate("#/setup"),
+            },
+          ]
+        : []),
       {
         id: "nav-adapters",
-        group: "页面",
-        title: "适配器管理",
-        subtitle: "游戏包安装、预检、启用与卸载",
+        group: groupPage,
+        title: tr("适配器管理", "Game Adapters"),
+        subtitle: tr("游戏包安装、预检、启用与卸载", "Install, preflight, enable & uninstall adapters"),
         keywords: "adapters packages 适配器 游戏包",
         icon: <IconPuzzle size={15} />,
         run: () => navigate("#/adapters"),
       },
       {
         id: "nav-models",
-        group: "页面",
-        title: "模型 Provider",
-        subtitle: "配置大模型接口地址、密钥与连接检查",
+        group: groupPage,
+        title: tr("模型 Provider", "Model Providers"),
+        subtitle: tr("配置大模型接口地址、密钥与连接检查", "Configure LLM endpoints, API keys & health checks"),
         keywords: "models providers llm 模型",
         icon: <IconCpu size={15} />,
         run: () => navigate("#/models"),
       },
       {
         id: "nav-profiles",
-        group: "页面",
-        title: "Agent 档案",
-        subtitle: "管理人格、记忆作用域与双心智预算",
+        group: groupPage,
+        title: tr("Agent 档案", "Agent Profiles"),
+        subtitle: tr("管理人格、记忆作用域与双心智预算", "Manage personas, memory isolation & mind budgets"),
         keywords: "profiles persona mind 档案 人格 心智",
         icon: <IconUserCog size={15} />,
         run: () => navigate("#/profiles"),
       },
       {
         id: "nav-audit",
-        group: "页面",
-        title: "审计日志",
-        subtitle: "查看操作员动作、脱敏参数与执行结果",
+        group: groupPage,
+        title: tr("审计日志", "Audit Log"),
+        subtitle: tr("查看操作员动作、脱敏参数与执行结果", "Inspect operator actions, redacted inputs & results"),
         keywords: "audit logs 审计 记录",
         icon: <IconShield size={15} />,
         run: () => navigate("#/audit"),
+      },
+      {
+        id: "nav-settings",
+        group: groupPage,
+        title: tr("设置", "Settings"),
+        subtitle: tr("开发者模式开关与控制台偏好", "Developer mode and console preferences"),
+        keywords: "settings developer mode 设置 开发者 模式",
+        icon: <IconSliders size={15} />,
+        run: () => navigate("#/settings"),
       },
     ];
 
@@ -184,7 +225,7 @@ function CommandPaletteDialog({
       const phase = sessionPhase(session.phase);
       return {
         id: `session-${session.sessionKey}`,
-        group: "Session",
+        group: groupSession,
         title: session.sessionKey,
         subtitle: `${session.packageId} · ${session.worldKey}`,
         badge: { label: phase.label, tone: phase.tone },
@@ -196,10 +237,22 @@ function CommandPaletteDialog({
 
     const actions: CommandEntry[] = [
       {
+        id: "act-lang",
+        group: groupAction,
+        title: tr("切换语言 (Switch to English)", "Switch Language (切换为中文)"),
+        subtitle: tr("在简体中文与 English 界面间切换", "Toggle between English and Simplified Chinese"),
+        keywords: "language locale i18n english chinese 语言 英文 中文",
+        icon: <IconGlobe size={15} />,
+        run: () => {
+          toggleLocale();
+          onClose();
+        },
+      },
+      {
         id: "act-theme",
-        group: "操作",
-        title: "切换外观主题",
-        subtitle: "在深色、浅色与跟随系统之间切换",
+        group: groupAction,
+        title: tr("切换外观主题", "Cycle Theme"),
+        subtitle: tr("在深色、浅色与跟随系统之间切换", "Switch between dark, light, and system themes"),
         keywords: "theme dark light system 主题 深色 浅色",
         icon: <IconMoon size={15} />,
         run: () => {
@@ -209,9 +262,9 @@ function CommandPaletteDialog({
       },
       {
         id: "act-rail",
-        group: "操作",
-        title: "切换侧边导航栏",
-        subtitle: "展开或收起左侧导航栏以扩大视野",
+        group: groupAction,
+        title: tr("切换侧边导航栏", "Toggle Sidebar"),
+        subtitle: tr("展开或收起左侧导航栏以扩大视野", "Expand or collapse the left navigation rail"),
         keywords: "sidebar rail collapse expand 侧边栏 收起 展开",
         icon: <IconPanelLeft size={15} />,
         run: () => {
@@ -219,10 +272,30 @@ function CommandPaletteDialog({
           onClose();
         },
       },
+      ...(onToggleDeveloperMode === undefined
+        ? []
+        : [
+            {
+              id: "act-dev-mode",
+              group: groupAction,
+              title: developerMode
+                ? tr("关闭开发者模式", "Disable Developer Mode")
+                : tr("开启开发者模式", "Enable Developer Mode"),
+              subtitle: developerMode
+                ? tr("隐藏体素地图、空间蓝图与高级调试工具", "Hide Voxel Atlas, Blueprints & debug tools")
+                : tr("显示体素地图、空间蓝图、LLM 追踪与 Skill 统计", "Show Voxel Atlas, Blueprints, LLM Trace & Skill Metrics"),
+              keywords: "developer mode dev tools 开发者 模式 体素 蓝图",
+              icon: <IconSliders size={15} />,
+              run: () => {
+                onToggleDeveloperMode();
+                onClose();
+              },
+            },
+          ]),
     ];
 
     return [...sessionItems, ...pages, ...actions];
-  }, [sessions, onClose, onCycleTheme, onToggleRail]);
+  }, [locale, sessions, developerMode, setupAvailable, onClose, onCycleTheme, onToggleRail, onToggleDeveloperMode]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -278,8 +351,8 @@ function CommandPaletteDialog({
           aria-activedescendant={activeOptionId}
           aria-autocomplete="list"
           className={styles.input}
-          placeholder="搜索页面、Session 或快捷操作…"
-          aria-label="搜索命令"
+          placeholder={tr("搜索页面、Session 或快捷操作…", "Search pages, sessions, or actions…")}
+          aria-label={tr("搜索命令", "Search commands")}
           value={query}
           onChange={(event) => {
             setQuery(event.currentTarget.value);
@@ -304,7 +377,9 @@ function CommandPaletteDialog({
       </div>
       <div id={listboxId} className={styles.list} role="listbox" aria-label="快捷结果">
         {filtered.length === 0 ? (
-          <p className={`${styles.empty} muted`}>没有匹配的页面、Session 或操作。</p>
+          <p className={`${styles.empty} muted`}>
+            {tr("没有匹配的页面、Session 或操作。", "No matching pages, sessions, or actions.")}
+          </p>
         ) : (
           filtered.map((entry, index) => (
             <button
@@ -357,21 +432,30 @@ function CommandPaletteDialog({
 
 export function CommandPalette({
   open,
+  developerMode = false,
+  setupAvailable = true,
   onClose,
   onCycleTheme,
   onToggleRail,
+  onToggleDeveloperMode,
 }: {
   readonly open: boolean;
+  readonly developerMode?: boolean;
+  readonly setupAvailable?: boolean;
   readonly onClose: () => void;
   readonly onCycleTheme: () => void;
   readonly onToggleRail: () => void;
+  readonly onToggleDeveloperMode?: () => void;
 }) {
   if (!open) return null;
   return (
     <CommandPaletteDialog
+      developerMode={developerMode}
+      setupAvailable={setupAvailable}
       onClose={onClose}
       onCycleTheme={onCycleTheme}
       onToggleRail={onToggleRail}
+      onToggleDeveloperMode={onToggleDeveloperMode}
     />
   );
 }

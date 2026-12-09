@@ -1,17 +1,26 @@
 /**
- * Stable message keys for the console shell.
+ * Bilingual i18n store (`zh-CN` / `en`) for Ludens Agent Console.
  *
- * Product text stays Chinese-first; later pages add keys here instead of new
- * inline literals, so a locale pack can be introduced without touching layout.
+ * Defaults to `zh-CN`, persists user preference in `localStorage`, and exposes
+ * a reactive `useLocale()` hook plus `t(key)` and inline `tr(zh, en)` helpers
+ * so switching language updates the entire console instantaneously.
  */
 
-export const messages = {
+import { useSyncExternalStore } from "react";
+
+export type Locale = "zh-CN" | "en";
+
+const LOCALE_STORAGE_KEY = "ludens.console.locale";
+
+const zhMessages = {
   "nav.overview": "总览",
+  "nav.setup": "安装向导",
   "nav.sessions": "Session",
   "nav.adapters": "适配器",
   "nav.models": "模型",
   "nav.profiles": "档案",
   "nav.audit": "审计",
+  "nav.settings": "设置",
   "nav.voxelAtlas": "体素地图",
   "nav.blueprints": "空间蓝图",
   "nav.label": "控制台主导航",
@@ -27,7 +36,8 @@ export const messages = {
   "topbar.breadcrumb": "当前位置",
   "topbar.openCommand": "打开命令面板",
   "topbar.commandPlaceholder": "搜索页面或 Session…",
-  "topbar.brandSub": "Observatory",
+  "topbar.brandSub": "",
+  "topbar.switchLang": "切换语言",
   "theme.label": "外观主题",
   "theme.system": "跟随系统",
   "theme.light": "浅色",
@@ -97,8 +107,169 @@ export const messages = {
   "error.internal_error": "控制面内部错误，请查看服务日志。",
 } as const;
 
-export type MessageKey = keyof typeof messages;
+export type MessageKey = keyof typeof zhMessages;
+
+const enMessages: Readonly<Record<MessageKey, string>> = {
+  "nav.overview": "Overview",
+  "nav.setup": "Setup Wizard",
+  "nav.sessions": "Sessions",
+  "nav.adapters": "Adapters",
+  "nav.models": "Models",
+  "nav.profiles": "Profiles",
+  "nav.audit": "Audit",
+  "nav.settings": "Settings",
+  "nav.voxelAtlas": "Voxel Atlas",
+  "nav.blueprints": "Blueprints",
+  "nav.label": "Primary Navigation",
+  "nav.content": "Console Content",
+  "nav.group.observe": "Workspace",
+  "nav.group.tools": "Tools",
+  "nav.group.configure": "Configure",
+  "nav.group.system": "System",
+  "nav.collapseRail": "Collapse sidebar",
+  "nav.expandRail": "Expand sidebar",
+  "nav.newSession": "New Session",
+  "nav.newProfile": "New Profile",
+  "topbar.breadcrumb": "Breadcrumb",
+  "topbar.openCommand": "Open Command Palette",
+  "topbar.commandPlaceholder": "Search pages or sessions…",
+  "topbar.brandSub": "",
+  "topbar.switchLang": "Switch language",
+  "theme.label": "Theme",
+  "theme.system": "System",
+  "theme.light": "Light",
+  "theme.dark": "Dark",
+
+  "connection.idle": "Disconnected",
+  "connection.connecting": "Connecting",
+  "connection.open": "Connected",
+  "connection.reconnecting": "Reconnecting",
+  "connection.gap": "Catching up",
+  "connection.unauthorized": "Unauthorized",
+  "connection.failed": "Connection failed",
+  "mode.local": "Local mode (no auth)",
+  "mode.token": "Signed in with token",
+  "action.signOut": "Sign out",
+
+  "gate.title": "Connecting to Control Plane",
+  "gate.checking": "Checking local control plane availability…",
+  "gate.retry": "Retry",
+
+  "login.eyebrow": "Ludens Agent Console",
+  "login.title": "Sign in with console token",
+  "login.hintPrefix": "The first-run token is stored in your data directory at",
+  "login.hintSuffix": ". Credentials stay in page memory only and clear on refresh.",
+  "login.token": "Console token",
+  "login.submit": "Sign in",
+  "login.busy": "Connecting…",
+  "login.empty": "Please enter the console token.",
+  "login.note": "The control plane listens on localhost by default. Remote access requires a TLS reverse proxy.",
+  "login.enteringTitle": "Entering Console",
+  "login.enteringDescription": "Returning to the page you requested.",
+
+  "notFound.title": "Page Not Found",
+  "notFound.description": "Choose a page from the sidebar.",
+  "notFound.back": "Back to Overview",
+
+  "error.network": "Cannot reach the control plane. Make sure Ludens is running and check the port.",
+  "error.unauthorized": "Invalid token. Please verify and try again.",
+  "error.invalid_response": "Control plane returned an unexpected response schema.",
+  "error.host_not_allowed": "Control plane only accepts local hosts. Open from 127.0.0.1 or localhost.",
+  "error.session_not_found": "Session not found; it may have been deleted.",
+  "error.session_not_live": "This session does not have an active runtime.",
+  "error.invalid_phase": "This action is not allowed in the current session phase.",
+  "error.invalid_transition": "Session state transition is not permitted.",
+  "error.run_active": "A run is currently executing in this session. Try again shortly.",
+  "error.no_active_run": "There is no active run to interrupt.",
+  "error.invalid_input": "Input failed server validation.",
+  "error.revision_conflict": "Resource was modified elsewhere. Reload and review before retrying.",
+  "error.already_exists": "An item with this identifier already exists.",
+  "error.profile_in_use": "Profile is still referenced by a session and cannot be deleted.",
+  "error.provider_in_use": "Provider is still referenced by a profile and cannot be deleted.",
+  "error.provider_not_found": "Provider not found.",
+  "error.profile_not_found": "Profile not found.",
+  "error.package_not_found": "Game adapter package not found in catalog.",
+  "error.package_not_enabled": "Adapter package is not enabled yet.",
+  "error.sessions_active": "Active sessions still reference this package. Stop them first.",
+  "error.gate_timeout": "Operation gate timed out. Please retry.",
+  "error.invalid_limit": "Invalid pagination limit.",
+  "error.invalid_cursor": "Invalid pagination cursor. Reload the list.",
+  "error.idempotency_conflict": "Idempotency key was already used with a different request.",
+  "error.idempotency_in_progress": "An identical request is still in progress.",
+  "error.too_many_streams": "Maximum concurrent event streams reached.",
+  "error.voxel_map_not_found": "No spatial voxel map data found for this session.",
+  "error.blueprint_not_found": "Spatial blueprint not found.",
+  "error.voxel_map_capacity": "Selected region exceeds voxel capacity. Narrow the selection.",
+  "error.voxel_map_unsupported": "Unsupported voxel database schema for this viewer.",
+  "error.internal_error": "Internal control plane error. Check server logs.",
+};
+
+/** Backwards-compatible default Chinese dictionary export. */
+export const messages = zhMessages;
+
+function readInitialLocale(): Locale {
+  try {
+    const saved = localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (saved === "en" || saved === "zh-CN") {
+      return saved;
+    }
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+  return "zh-CN";
+}
+
+let currentLocale: Locale = readInitialLocale();
+const listeners = new Set<() => void>();
+
+function applyDocumentLang(locale: Locale): void {
+  if (typeof document !== "undefined") {
+    document.documentElement.lang = locale;
+  }
+}
+
+applyDocumentLang(currentLocale);
+
+export function getLocale(): Locale {
+  return currentLocale;
+}
+
+export function setLocale(next: Locale): void {
+  if (next === currentLocale) return;
+  currentLocale = next;
+  try {
+    localStorage.setItem(LOCALE_STORAGE_KEY, next);
+  } catch {
+    // Ignore storage errors.
+  }
+  applyDocumentLang(next);
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+export function toggleLocale(): Locale {
+  const next: Locale = currentLocale === "zh-CN" ? "en" : "zh-CN";
+  setLocale(next);
+  return next;
+}
+
+export function subscribeLocale(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function useLocale(): Locale {
+  return useSyncExternalStore(subscribeLocale, getLocale, getLocale);
+}
 
 export function t(key: MessageKey): string {
-  return messages[key];
+  return currentLocale === "en" ? enMessages[key] : zhMessages[key];
+}
+
+/** Inline bilingual helper for page-level copy. */
+export function tr(zh: string, en: string): string {
+  return currentLocale === "en" ? en : zh;
 }

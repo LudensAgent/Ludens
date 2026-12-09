@@ -1,0 +1,127 @@
+/* Console Settings Page — aligned 100% with Console .content shell */
+
+.settings {
+  width: 100%;
+}
+
+.section {
+  display: grid;
+  gap: 1.05rem;
+}
+
+.settingRow {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px 24px;
+}
+
+.settingCopy {
+  display: grid;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.settingTitleRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settingTitleRow h2 {
+  font-size: 1.05rem;
+  font-weight: 650;
+}
+
+.featureList {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  align-items: stretch;
+  gap: clamp(12px, 1.4vw, 18px);
+}
+
+.featureItem {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  gap: 0.45rem;
+  padding: clamp(14px, 1.5vw, 18px);
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+}
+
+.featureAction {
+  margin-top: auto;
+  padding-top: 0.35rem;
+}
+
+.featureHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.96rem;
+  font-weight: 620;
+  color: var(--ink);
+}
+
+.featureHead svg {
+  color: var(--accent-ink);
+  flex: 0 0 auto;
+}
+
+.featureDesc {
+  font-size: 0.88rem;
+  color: var(--muted);
+  line-height: 1.52;
+}
+
+/* Accessible Pill Toggle Switch */
+.switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 44px;
+  height: 25px;
+  padding: 2px;
+  flex: 0 0 auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--fill);
+  transition: background-color var(--motion-fast), border-color var(--motion-fast);
+}
+
+.switch[aria-checked="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.switchThumb {
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  background: var(--panel);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+  transform: translateX(0);
+  transition: transform 180ms var(--ease-out);
+}
+
+.switch[aria-checked="true"] .switchThumb {
+  transform: translateX(19px);
+}
+
+.divider {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 0;
+}
+
+@media (max-width: 640px) {
+  .featureList {
+    grid-template-columns: 1fr;
+  }
+  .settingRow {
+    flex-direction: column;
+  }
+}

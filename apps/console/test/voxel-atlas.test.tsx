@@ -70,6 +70,7 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  localStorage.setItem("ludens.console.developerMode", "true");
   window.location.hash = "#/voxel-atlas";
   container = document.createElement("div");
   document.body.append(container);
@@ -77,6 +78,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  localStorage.removeItem("ludens.console.developerMode");
   act(() => root.unmount());
   container.remove();
 });

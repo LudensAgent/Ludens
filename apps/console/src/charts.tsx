@@ -413,7 +413,27 @@ export function InteractiveAreaChart({
       </div>
 
       {rows.length === 0 ? (
-        <div className="chart-empty muted">{empty}</div>
+        <div className="chart-empty muted">
+          <svg
+            className="chart-empty-skeleton"
+            viewBox="0 0 360 140"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <line x1="0" y1="30" x2="360" y2="30" className="chart-grid-line" />
+            <line x1="0" y1="75" x2="360" y2="75" className="chart-grid-line" />
+            <line x1="0" y1="120" x2="360" y2="120" className="chart-grid-line" />
+            <path
+              d="M0 112 C48 96, 86 62, 138 74 C188 86, 232 42, 286 52 C320 58, 342 36, 360 40 L360 128 L0 128 Z"
+              className="chart-empty-area"
+            />
+            <path
+              d="M0 112 C48 96, 86 62, 138 74 C188 86, 232 42, 286 52 C320 58, 342 36, 360 40"
+              className="chart-empty-line"
+            />
+          </svg>
+          <span className="chart-empty-label">{empty}</span>
+        </div>
       ) : (
         <div
           ref={wrapRef}
@@ -644,7 +664,26 @@ export function InteractiveBarChart({
       </div>
 
       {rows.length === 0 ? (
-        <div className="chart-empty muted">{empty}</div>
+        <div className="chart-empty muted">
+          <svg
+            className="chart-empty-skeleton"
+            viewBox="0 0 360 140"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <line x1="0" y1="30" x2="360" y2="30" className="chart-grid-line" />
+            <line x1="0" y1="75" x2="360" y2="75" className="chart-grid-line" />
+            <line x1="0" y1="120" x2="360" y2="120" className="chart-grid-line" />
+            <rect x="24" y="84" width="26" height="36" rx="5" className="chart-empty-bar" />
+            <rect x="70" y="58" width="26" height="62" rx="5" className="chart-empty-bar" />
+            <rect x="116" y="72" width="26" height="48" rx="5" className="chart-empty-bar" />
+            <rect x="162" y="42" width="26" height="78" rx="5" className="chart-empty-bar" />
+            <rect x="208" y="64" width="26" height="56" rx="5" className="chart-empty-bar" />
+            <rect x="254" y="50" width="26" height="70" rx="5" className="chart-empty-bar" />
+            <rect x="300" y="76" width="26" height="44" rx="5" className="chart-empty-bar" />
+          </svg>
+          <span className="chart-empty-label">{empty}</span>
+        </div>
       ) : (
         <div
           ref={wrapRef}

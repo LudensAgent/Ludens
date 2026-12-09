@@ -44,7 +44,7 @@ export function LoginPage({ returnTo }: { returnTo?: string }) {
             <img className={styles.logo} src={logoUrl} width={34} height={34} alt="" />
             <div>
               <p className={styles.eyebrow}>{t("login.eyebrow")}</p>
-              <span className="muted" style={{ fontSize: 11.5 }}>Precision Agent Observatory</span>
+              <span className="muted" style={{ fontSize: 11.5 }}>Ludens Agent Console</span>
             </div>
           </div>
           <h1>{t("login.title")}</h1>

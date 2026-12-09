@@ -162,6 +162,7 @@ describe("new session wizard", () => {
         createEventSource: () => new FakeSource(),
       }),
       setStreamSession: () => undefined,
+      developerMode: true,
     };
     act(() => {
       root.render(
@@ -200,6 +201,7 @@ describe("new session wizard", () => {
         createEventSource: () => new FakeSource(),
       }),
       setStreamSession: () => undefined,
+      developerMode: true,
     };
     act(() => {
       root.render(
@@ -279,6 +281,7 @@ describe("new session wizard", () => {
         createEventSource: () => new FakeSource(),
       }),
       setStreamSession: () => undefined,
+      developerMode: true,
     };
     act(() => {
       root.render(
@@ -294,6 +297,13 @@ describe("new session wizard", () => {
     setValue(keyInput, "");
     await submit(container.querySelector("form")!);
     expect(container.textContent).toContain("「Session 标识」");
+
+    const randomBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="随机生成 Session 名称"]'
+    );
+    expect(randomBtn).not.toBeNull();
+    act(() => randomBtn!.click());
+    expect(keyInput.value).toMatch(/^[a-z]+-[a-z]+-[a-z0-9]{3}$/);
 
     setValue(keyInput, "alpha");
     await submit(container.querySelector("form")!);

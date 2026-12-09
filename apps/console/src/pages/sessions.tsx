@@ -6,6 +6,7 @@ import type {
   SessionAffectStatusView,
   SessionStateView,
   SkillActivityResponse,
+  SkillAuthorJobView,
   SkillSummaryView,
   StandingOrderView,
   WorkingContextView,
@@ -14,6 +15,7 @@ import type {
 import { isApiError } from "@ludensagent/console/api/client";
 import { useResource } from "@ludensagent/console/api/use-resource";
 import { useConsole } from "@ludensagent/console/console-context";
+import { tr, useLocale } from "@ludensagent/console/i18n";
 import { formatTime, shortTime } from "@ludensagent/console/format";
 import {
   IconActivity,
@@ -41,8 +43,16 @@ import {
   IconZap,
   type IconProps,
 } from "@ludensagent/console/icons";
+import {
+  calculateLlmCost,
+  extractSessionTokenTotals,
+  formatCompactTokens,
+  formatCurrency,
+  loadSavedPricing,
+} from "@ludensagent/console/pages/llm-cost";
 import { SessionLlmPanel } from "@ludensagent/console/pages/session-llm-panel";
 import { SessionMindPanel } from "@ludensagent/console/pages/session-mind-panel";
+import { SessionUsagePanel } from "@ludensagent/console/pages/session-usage-panel";
 import {
   ExecutionJournalView,
   SessionRunDetail,
@@ -92,26 +102,31 @@ const tabs: readonly {
     | "overview"
     | "workspace"
     | "mind"
+    | "usage"
     | "llm"
     | "skills"
     | "skill-metrics"
     | "events"
     | "timeline";
   readonly label: string;
+  readonly enLabel: string;
   readonly Icon: ComponentType<IconProps>;
+  readonly devOnly?: boolean;
 }[] = [
-  { id: "overview", label: "观察台", Icon: IconActivity },
-  { id: "workspace", label: "工作区与 Driver", Icon: IconLayers },
-  { id: "mind", label: "情绪与议程", Icon: IconBrain },
-  { id: "llm", label: "LLM 追踪", Icon: IconSparkles },
-  { id: "skills", label: "技能", Icon: IconWrench },
-  { id: "skill-metrics", label: "Skill 异常统计", Icon: IconAlert },
-  { id: "events", label: "实时事件", Icon: IconRadio },
-  { id: "timeline", label: "时间线", Icon: IconClock },
+  { id: "overview", label: "观察台", enLabel: "Overview", Icon: IconActivity },
+  { id: "workspace", label: "工作区与 Driver", enLabel: "Workspace & Driver", Icon: IconLayers },
+  { id: "mind", label: "情绪与议程", enLabel: "Mind & Agenda", Icon: IconBrain },
+  { id: "usage", label: "LLM 费用", enLabel: "LLM Cost", Icon: IconSparkles },
+  { id: "llm", label: "LLM 追踪", enLabel: "LLM Trace", Icon: IconTerminal, devOnly: true },
+  { id: "skills", label: "技能", enLabel: "Skills", Icon: IconWrench },
+  { id: "skill-metrics", label: "Skill 异常统计", enLabel: "Skill Metrics", Icon: IconAlert, devOnly: true },
+  { id: "events", label: "实时事件", enLabel: "Live Events", Icon: IconRadio },
+  { id: "timeline", label: "时间线", enLabel: "Timeline", Icon: IconClock },
 ];
 
 export function SessionsPage() {
-  const { api, stream, setStreamSession } = useConsole();
+  useLocale();
+  const { api, stream, setStreamSession, developerMode = false } = useConsole();
   const [query, setQuery] = useState("");
   const [phaseFilter, setPhaseFilter] = useState<"all" | "active" | "stopped" | "failed">("all");
 
@@ -187,8 +202,11 @@ export function SessionsPage() {
   return (
     <div className="stack view-enter">
       <PageHeader
-        title="Session"
-        description="管理并实时观察各个自主 Agent Session 的状态、世界模型与运行记录。"
+        title={tr("Session", "Sessions")}
+        description={tr(
+          "管理并实时观察各个自主 Agent Session 的状态、世界模型与运行记录。",
+          "Manage and observe autonomous agent sessions, world models, and execution history."
+        )}
         actions={
           <>
             <button
@@ -198,11 +216,11 @@ export function SessionsPage() {
               disabled={sessions.loading}
             >
               <IconRefresh size={14} />
-              <span>刷新</span>
+              <span>{tr("刷新", "Refresh")}</span>
             </button>
             <a className="button primary sm" href="#/sessions/new">
               <IconPlus size={14} />
-              <span>新建 Session</span>
+              <span>{tr("新建 Session", "New Session")}</span>
             </a>
           </>
         }
@@ -322,18 +340,28 @@ export function SessionsPage() {
                           <a className="button sm" href={url}>
                             观察台
                           </a>
-                          <a className="button sm text" href={`${url}?tab=llm`}>
-                            LLM
+                          <a className="button sm text" href={`${url}?tab=usage`}>
+                            LLM 费用
                           </a>
-                          <a
-                            className="button sm text"
-                            href={`#/voxel-atlas?session=${encodeURIComponent(session.sessionKey)}`}
-                          >
-                            体素地图
-                          </a>
-                          <a className="button sm text" href={`#/blueprints?session=${encodeURIComponent(session.sessionKey)}`}>
-                            空间蓝图
-                          </a>
+                          {developerMode && (
+                            <>
+                              <a className="button sm text" href={`${url}?tab=llm`}>
+                                LLM 追踪
+                              </a>
+                              <a
+                                className="button sm text"
+                                href={`#/voxel-atlas?session=${encodeURIComponent(session.sessionKey)}`}
+                              >
+                                体素地图
+                              </a>
+                              <a
+                                className="button sm text"
+                                href={`#/blueprints?session=${encodeURIComponent(session.sessionKey)}`}
+                              >
+                                空间蓝图
+                              </a>
+                            </>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -357,7 +385,13 @@ export function SessionPage({
   tab?: string;
   runId?: string;
 }) {
-  const { api, stream, setStreamSession } = useConsole();
+  const {
+    api,
+    stream,
+    setStreamSession,
+    developerMode = false,
+    setDeveloperMode,
+  } = useConsole();
   const toast = useToast();
   const snapshot = useStreamSnapshot(stream);
   const live = useMemo(() => reduceSessionEvents(snapshot.events), [snapshot.events]);
@@ -636,6 +670,12 @@ export function SessionPage({
       persistedSteh,
     ]
   );
+  const sessionCostSummary = useMemo(() => {
+    const totals = extractSessionTokenTotals(persistedSteh, live.modelCalls);
+    const pricing = loadSavedPricing(totals.modelHint);
+    const cost = calculateLlmCost(totals, pricing, steh.averageMegaETokPerHour);
+    return { totals, pricing, cost };
+  }, [persistedSteh, live.modelCalls, steh.averageMegaETokPerHour]);
   const phaseValue = state?.phase ?? "unknown";
   const phase = sessionPhase(phaseValue);
   const settingsEditable =
@@ -710,7 +750,10 @@ export function SessionPage({
     );
     if (result !== undefined) {
       setMessage("");
-      const feedback = "操作员消息已受理；结果可通过 Run 时间线查看。";
+      const feedback = tr(
+        "操作员消息已受理；结果可通过 Run 时间线查看。",
+        "Operator message accepted; check the Run timeline."
+      );
       setNotice(feedback);
       toast.push(feedback, "info");
     }
@@ -734,6 +777,7 @@ export function SessionPage({
     if (
       selectedRunId !== undefined &&
       id !== "mind" &&
+      id !== "usage" &&
       id !== "llm" &&
       id !== "skills" &&
       id !== "skill-metrics"
@@ -838,17 +882,21 @@ export function SessionPage({
                 <span>{settingsEditable ? "Session 设置" : "查看配置"}</span>
               </button>
             )}
-            <a
-              className="button sm"
-              href={`#/voxel-atlas?session=${encodeURIComponent(sessionKey)}`}
-            >
-              <IconCube size={13} />
-              <span>体素地图</span>
-            </a>
-            <a className="button sm" href={`#/blueprints?session=${encodeURIComponent(sessionKey)}`}>
-              <IconBlueprint size={13} />
-              <span>空间蓝图</span>
-            </a>
+            {developerMode && (
+              <>
+                <a
+                  className="button sm"
+                  href={`#/voxel-atlas?session=${encodeURIComponent(sessionKey)}`}
+                >
+                  <IconCube size={13} />
+                  <span>体素地图</span>
+                </a>
+                <a className="button sm" href={`#/blueprints?session=${encodeURIComponent(sessionKey)}`}>
+                  <IconBlueprint size={13} />
+                  <span>空间蓝图</span>
+                </a>
+              </>
+            )}
             <button
               className="button sm"
               type="button"
@@ -966,8 +1014,10 @@ export function SessionPage({
       <ErrorNote error={lifecycle.error} />
 
       {/* Navigation Tabs */}
-      <nav className={styles.tabs} aria-label="观察台视图">
-        {tabs.map(({ id, label, Icon }) => {
+      <nav className={styles.tabs} aria-label={tr("观察台视图", "Session Views")}>
+        {tabs
+          .filter((item) => !item.devOnly || developerMode)
+          .map(({ id, label, enLabel, Icon }) => {
           const count =
             id === "skills"
               ? skills.length
@@ -989,7 +1039,7 @@ export function SessionPage({
               aria-current={id === activeTab ? "page" : undefined}
             >
               <Icon size={14} />
-              <span>{label}</span>
+              <span>{tr(label, enLabel)}</span>
               {count !== undefined && count > 0 && (
                 <span className={styles.tabCount}>{count}</span>
               )}
@@ -1010,38 +1060,76 @@ export function SessionPage({
           {/* Unified 4-Metric KPI Strip */}
           <section className="kpi-strip" aria-label="Session 关键指标">
             <div className="kpi-cell">
-              <div className="kpi-cell-head">
-                <IconSparkles size={14} />
-                <span>平均 / 瞬时 STEH</span>
-              </div>
-              <div className="kpi-cell-val">
-                <strong className="mono">
-                  {steh.averageMegaETokPerHour === undefined
-                    ? "—"
-                    : `${steh.averageMegaETokPerHour.toFixed(2)} M/h`}
-                </strong>
-                {steh.instantaneousMegaETokPerHour !== undefined && (
-                  <span
-                    className="delta-pill"
-                    data-tone={steh.confidence === "standard" ? "positive" : "info"}
-                  >
-                    瞬时 {steh.instantaneousMegaETokPerHour.toFixed(2)} M/h
-                  </span>
-                )}
-              </div>
-              <small className="kpi-cell-sub">
-                {steh.available
-                  ? `创建至今 ${steh.activeWindows} 活跃窗 (${steh.confidence === "standard" ? "正式" : "收敛中"})`
-                  : `本次观察输入 ${tokens.observedInput.toLocaleString("zh-CN")}`}
-                {tokens.cacheKnown && tokens.hitRate !== undefined
-                  ? ` · 命中 ${(tokens.hitRate * 100).toFixed(1)}%`
-                  : ""}
-                {" · "}
-                <a className={styles.inline} href={tabHref("llm")}>
-                  <span>LLM 追踪</span>
-                  <IconArrowUpRight size={11} />
-                </a>
-              </small>
+              {developerMode ? (
+                <>
+                  <div className="kpi-cell-head">
+                    <IconSparkles size={14} />
+                    <span>平均 / 瞬时 STEH</span>
+                  </div>
+                  <div className="kpi-cell-val">
+                    <strong className="mono">
+                      {steh.averageMegaETokPerHour === undefined
+                        ? "—"
+                        : `${steh.averageMegaETokPerHour.toFixed(2)} M/h`}
+                    </strong>
+                    {steh.instantaneousMegaETokPerHour !== undefined && (
+                      <span
+                        className="delta-pill"
+                        data-tone={steh.confidence === "standard" ? "positive" : "info"}
+                      >
+                        瞬时 {steh.instantaneousMegaETokPerHour.toFixed(2)} M/h
+                      </span>
+                    )}
+                  </div>
+                  <small className="kpi-cell-sub">
+                    {steh.available
+                      ? `创建至今 ${steh.activeWindows} 活跃窗 (${steh.confidence === "standard" ? "正式" : "收敛中"})`
+                      : `本次观察输入 ${tokens.observedInput.toLocaleString("zh-CN")}`}
+                    {tokens.cacheKnown && tokens.hitRate !== undefined
+                      ? ` · 命中 ${(tokens.hitRate * 100).toFixed(1)}%`
+                      : ""}
+                    {" · "}
+                    <a className={styles.inline} href={tabHref("usage")}>
+                      <span>LLM 费用</span>
+                      <IconArrowUpRight size={11} />
+                    </a>
+                    {" · "}
+                    <a className={styles.inline} href={tabHref("llm")}>
+                      <span>LLM 追踪</span>
+                      <IconArrowUpRight size={11} />
+                    </a>
+                  </small>
+                </>
+              ) : (
+                <>
+                  <div className="kpi-cell-head">
+                    <IconSparkles size={14} />
+                    <span>LLM 参考费用</span>
+                  </div>
+                  <div className="kpi-cell-val">
+                    <strong className="mono">
+                      {formatCurrency(
+                        sessionCostSummary.cost.totalCost,
+                        sessionCostSummary.pricing.currency
+                      )}
+                    </strong>
+                    {sessionCostSummary.totals.hitRate !== undefined && (
+                      <span className="delta-pill" data-tone="positive">
+                        命中 {(sessionCostSummary.totals.hitRate * 100).toFixed(1)}%
+                      </span>
+                    )}
+                  </div>
+                  <small className="kpi-cell-sub">
+                    输入 {formatCompactTokens(sessionCostSummary.totals.inputTokens)} · 输出{" "}
+                    {formatCompactTokens(sessionCostSummary.totals.outputTokens)}
+                    {" · "}
+                    <a className={styles.inline} href={tabHref("usage")}>
+                      <span>LLM 费用</span>
+                      <IconArrowUpRight size={11} />
+                    </a>
+                  </small>
+                </>
+              )}
             </div>
             <div className="kpi-cell">
               <div className="kpi-cell-head">
@@ -1191,23 +1279,24 @@ export function SessionPage({
             runDetailError={runDetail.error}
             live={live}
             executions={executions}
+            developerMode={developerMode}
           />
 
           {/* Full-Width Operator Interaction Bar */}
-          <section className={`panel stack-sm ${styles.operatorBar}`} aria-label="操作员输入">
+          <section className={`panel stack-sm ${styles.operatorBar}`} aria-label={tr("操作员输入", "Operator Input")}>
             <form className={styles.compose} onSubmit={submitMessage}>
               <label className="field">
-                <span>操作员消息</span>
+                <span>{tr("操作员消息", "Operator Message")}</span>
                 <input
                   name="message"
                   value={message}
                   onChange={(event) => setMessage(event.currentTarget.value)}
                   placeholder={
                     phaseValue !== "running"
-                      ? "Session 未在运行中，启动后可发送建议"
+                      ? tr("Session 未在运行中，启动后可发送建议", "Session is not running; start it to send suggestions")
                       : activeRunId !== undefined
-                        ? "当前有 Run 正在执行，结束后可发送建议"
-                        : "输入给 Agent 的建议（Agent 可采纳、修改或忽略）"
+                        ? tr("当前有 Run 正在执行，结束后可发送建议", "A Run is active; send suggestions after it finishes")
+                        : tr("输入给 Agent 的建议（Agent 可采纳、修改或忽略）", "Enter a suggestion for the Agent (it may adopt, modify, or ignore)")
                   }
                   required
                   disabled={
@@ -1228,12 +1317,15 @@ export function SessionPage({
                 }
               >
                 <IconSend size={14} />
-                <span>{messaging.busy ? "发送中…" : "发送"}</span>
+                <span>{messaging.busy ? tr("发送中…", "Sending…") : tr("发送", "Send")}</span>
               </button>
             </form>
             <div className={styles.composeFoot}>
               <small className="muted">
-                操作员消息是建议，不是指令覆盖；Agent 可以采用、修改或忽略。
+                {tr(
+                  "操作员消息是建议，不是指令覆盖；Agent 可以采用、修改或忽略。",
+                  "Operator messages are suggestions, not command overrides; the Agent may adopt, modify, or ignore them."
+                )}
               </small>
               <details className={styles.inlineDetails}>
                 <summary>高级 · 下一次 Run 心智覆盖</summary>
@@ -1348,6 +1440,15 @@ export function SessionPage({
             detail.data !== undefined ? () => setSettingsOpen(true) : undefined
           }
         />
+      ) : activeTab === "usage" ? (
+        <SessionUsagePanel
+          sessionKey={sessionKey}
+          live={live}
+          state={state}
+          persistedSteh={persistedSteh}
+          developerMode={developerMode}
+          onRefresh={() => detail.reload()}
+        />
       ) : activeTab === "skills" ? (
         <SkillsTab
           sessionKey={sessionKey}
@@ -1362,28 +1463,80 @@ export function SessionPage({
           }}
         />
       ) : activeTab === "skill-metrics" ? (
-        <div className="stack view-enter">
-          <SessionSkillMetricsPanel
-            sessionKey={sessionKey}
-            initialRunId={runId}
-            reloadToken={skillMetricsReload}
-            onOpenSettings={
-              detail.data !== undefined ? () => setSettingsOpen(true) : undefined
-            }
-          />
-        </div>
+        developerMode ? (
+          <div className="stack view-enter">
+            <SessionSkillMetricsPanel
+              sessionKey={sessionKey}
+              initialRunId={runId}
+              reloadToken={skillMetricsReload}
+              onOpenSettings={
+                detail.data !== undefined ? () => setSettingsOpen(true) : undefined
+              }
+            />
+          </div>
+        ) : (
+          <section className="panel">
+            <EmptyState
+              icon={<IconAlert size={18} />}
+              title="Skill 异常统计属于开发者模式"
+              description="开启开发者模式后，可查看 Skill 调用失败率统计并在 Session 设置中配置采集开关。"
+              action={
+                <div className="toolbar">
+                  {setDeveloperMode !== undefined && (
+                    <button
+                      type="button"
+                      className="button primary sm"
+                      onClick={() => setDeveloperMode(true)}
+                    >
+                      开启开发者模式
+                    </button>
+                  )}
+                  <a className="button sm" href="#/settings">
+                    前往设置
+                  </a>
+                </div>
+              }
+            />
+          </section>
+        )
       ) : activeTab === "events" ? (
         <EventsTab live={live} />
       ) : activeTab === "llm" ? (
-        <SessionLlmPanel
-          live={live}
-          sessionKey={sessionKey}
-          runId={runId}
-          maxTokensPerHour={detail.data?.limits?.maxTokensPerHour}
-          executions={executions}
-          state={state}
-          persistedSteh={persistedSteh}
-        />
+        developerMode ? (
+          <SessionLlmPanel
+            live={live}
+            sessionKey={sessionKey}
+            runId={runId}
+            maxTokensPerHour={detail.data?.limits?.maxTokensPerHour}
+            executions={executions}
+            state={state}
+            persistedSteh={persistedSteh}
+          />
+        ) : (
+          <section className="panel">
+            <EmptyState
+              icon={<IconTerminal size={18} />}
+              title="LLM 完整请求追踪属于开发者模式"
+              description="如果只需查看 Token 消耗与参考费用，可直接使用「LLM 费用」页；如需查看完整提示词与模型回复，请先开启开发者模式。"
+              action={
+                <div className="toolbar">
+                  <a className="button primary sm" href={tabHref("usage")}>
+                    查看 LLM 费用
+                  </a>
+                  {setDeveloperMode !== undefined && (
+                    <button
+                      type="button"
+                      className="button sm"
+                      onClick={() => setDeveloperMode(true)}
+                    >
+                      开启开发者模式
+                    </button>
+                  )}
+                </div>
+              }
+            />
+          </section>
+        )
       ) : (
         <TimelineTab state={state} />
       )}
@@ -1849,6 +2002,204 @@ function skillRefLabel(ref: unknown): string | null {
   return `${ns.length > 0 ? `${ns}.` : ""}${id}${ver.length > 0 ? `@${ver}` : ""}`;
 }
 
+const AUTHOR_MODE_META: Readonly<
+  Record<string, { readonly label: string; readonly verb: string }>
+> = {
+  derive: { label: "新学技能", verb: "编写并封装一项新技能" },
+  revise: { label: "优化修复", verb: "针对已有技能进行问题修复与改进" },
+  merge: { label: "合并整理", verb: "将多个相近技能合并精简" },
+  retire: { label: "淘汰停用", verb: "评估并停用不再适用的技能" },
+};
+
+const AUTHOR_STATUS_LABEL: Readonly<Record<string, string>> = {
+  completed: "已完成",
+  running: "后台编写中",
+  queued: "排队等待",
+  failed: "执行失败",
+  cancelled: "已取消",
+  timed_out: "已超时",
+};
+
+const AUTHOR_STAGE_LABEL: Readonly<Record<string, string>> = {
+  queued: "等待启动",
+  starting: "正在启动",
+  researching: "调研与分析",
+  authoring: "编写技能代码",
+  validating: "自动校验测试",
+  registering: "写入技能库",
+  completed: "流程结束",
+  failed: "中途受阻",
+};
+
+const VALIDATION_LABEL: Readonly<Record<string, { readonly label: string; readonly tone: "positive" | "critical" | "warning" | "neutral" }>> = {
+  passed: { label: "校验通过", tone: "positive" },
+  failed: { label: "校验未通过", tone: "critical" },
+  pending: { label: "待校验", tone: "warning" },
+  skipped: { label: "未执行校验", tone: "neutral" },
+};
+
+const TRIGGER_EVENT_LABEL: Readonly<Record<string, string>> = {
+  "ludens.learning.opportunity": "检测到可学习机会",
+  "ludens.skill.recurring_failure": "技能反复失败触发改进",
+  "ludens.skill.author.completed": "后台技能编写完成",
+  "ludens.skill.author.failed": "后台技能编写失败",
+};
+
+const MANAGE_OP_LABEL: Readonly<Record<string, string>> = {
+  register: "注册技能",
+  deprecate: "标记弃用",
+  disable: "禁用技能",
+  enable: "重新启用",
+  promote: "转正发布",
+  revoke: "撤销候选",
+  inspect: "查看详情",
+  list: "查询目录",
+  author: "委托后台编写",
+};
+
+function friendlySkillName(raw: string): string {
+  const cleaned = raw.replace(/^[^./]+\./u, "").replace(/@.+$/u, "");
+  return cleaned.length > 0 ? cleaned : raw;
+}
+
+function summarizeAuthorJobInChinese(job: SkillAuthorJobView): {
+  readonly headline: string;
+  readonly plainSummary: string;
+} {
+  const modeMeta = AUTHOR_MODE_META[job.mode] ?? {
+    label: job.mode,
+    verb: "处理技能任务",
+  };
+  const targetName =
+    job.candidateRef !== undefined
+      ? `${job.candidateRef.skillId} (v${job.candidateRef.version})`
+      : job.desiredSkillId !== undefined && job.desiredSkillId.length > 0
+        ? job.desiredSkillId
+        : job.targetSkills.length > 0
+          ? job.targetSkills.map(friendlySkillName).join(" / ")
+          : "未命名技能";
+
+  const headline = `${modeMeta.label} · ${targetName}`;
+
+  const parts: string[] = [];
+  if (job.targetSkills.length > 0) {
+    const names = job.targetSkills.slice(0, 3).map((s) => `「${friendlySkillName(s)}」`).join("、");
+    parts.push(`Agent 在后台尝试针对 ${names} ${modeMeta.verb}`);
+  } else if (job.desiredSkillId) {
+    parts.push(`Agent 在后台尝试${modeMeta.verb}「${job.desiredSkillId}」`);
+  } else {
+    parts.push(`Agent 在后台尝试${modeMeta.verb}`);
+  }
+
+  if (job.status === "completed") {
+    if (job.candidateRef !== undefined) {
+      parts.push(
+        `已产出候选版本 ${job.candidateRef.skillId}@${job.candidateRef.version}`
+      );
+    } else {
+      parts.push("任务已完成");
+    }
+    if (job.validationStatus === "passed") {
+      parts.push("并通过自动校验，可进入试用或调用");
+    } else if (job.validationStatus === "failed") {
+      parts.push("但自动校验未通过，尚未生效");
+    }
+  } else if (job.status === "running" || job.status === "queued") {
+    const stageText = AUTHOR_STAGE_LABEL[job.stage] ?? job.stage;
+    parts.push(`目前处于「${stageText}」阶段，不阻塞主游戏进程`);
+  } else if (job.status === "failed" || job.status === "timed_out") {
+    parts.push(
+      job.errorCode !== undefined
+        ? `未能成功完成（原因代码：${job.errorCode}）`
+        : "执行过程中遇到问题未能完成"
+    );
+  } else if (job.status === "cancelled") {
+    parts.push("任务已被取消");
+  }
+
+  // Extract a concise topic hint from intent if it contains Chinese characters or recognizable keywords.
+  const hasChineseIntent = /[\u4e00-\u9fff]/u.test(job.intent);
+  const intentHint = hasChineseIntent
+    ? job.intent.replace(/\s+/gu, " ").trim().slice(0, 80)
+    : undefined;
+
+  const plainSummary =
+    intentHint !== undefined
+      ? `${parts.join("，")}。任务诉求：${intentHint}${job.intent.length > 80 ? "…" : ""}`
+      : `${parts.join("，")}。`;
+
+  return { headline, plainSummary };
+}
+
+function PaginationBar({
+  total,
+  page,
+  pageSize,
+  onPageChange,
+  onPageSizeChange,
+  unit = "条",
+}: {
+  readonly total: number;
+  readonly page: number;
+  readonly pageSize: number;
+  readonly onPageChange: (nextPage: number) => void;
+  readonly onPageSizeChange: (nextSize: number) => void;
+  readonly unit?: string;
+}) {
+  if (total <= 10 && pageSize === 10) return null;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const start = total === 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const end = Math.min(total, safePage * pageSize);
+
+  return (
+    <div className={styles.paginationBar} role="navigation" aria-label="列表分页">
+      <span className={styles.paginationInfo}>
+        显示第 <strong className="mono">{start}–{end}</strong> {unit}，共{" "}
+        <strong className="mono">{total}</strong> {unit}（第{" "}
+        <span className="mono">{safePage} / {totalPages}</span> 页）
+      </span>
+      <div className={styles.paginationControls}>
+        <label className={styles.pageSizeLabel}>
+          <span>每页</span>
+          <select
+            className={styles.pageSizeSelect}
+            value={pageSize}
+            onChange={(event) => {
+              onPageSizeChange(Number(event.currentTarget.value));
+              onPageChange(1);
+            }}
+          >
+            {[10, 20, 50].map((size) => (
+              <option key={size} value={size}>
+                {size} {unit}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className={styles.paginationButtons}>
+          <button
+            type="button"
+            className="button sm"
+            disabled={safePage <= 1}
+            onClick={() => onPageChange(safePage - 1)}
+          >
+            上一页
+          </button>
+          <button
+            type="button"
+            className="button sm"
+            disabled={safePage >= totalPages}
+            onClick={() => onPageChange(safePage + 1)}
+          >
+            下一页
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function SkillsTab({
   sessionKey,
   skills,
@@ -1868,6 +2219,28 @@ function SkillsTab({
 }) {
   const [query, setQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<"all" | "derived" | "candidate" | "base">("all");
+  const [jobFilter, setJobFilter] = useState<"all" | "running" | "completed" | "failed">("all");
+  const [jobPage, setJobPage] = useState(1);
+  const [jobPageSize, setJobPageSize] = useState(10);
+  const [managePage, setManagePage] = useState(1);
+  const [managePageSize, setManagePageSize] = useState(10);
+  const [triggerPage, setTriggerPage] = useState(1);
+  const [triggerPageSize, setTriggerPageSize] = useState(10);
+  const [skillPage, setSkillPage] = useState(1);
+  const [skillPageSize, setSkillPageSize] = useState(10);
+
+  useEffect(() => {
+    setJobPage(1);
+  }, [jobFilter, sessionKey]);
+
+  useEffect(() => {
+    setSkillPage(1);
+  }, [query, kindFilter, sessionKey]);
+
+  useEffect(() => {
+    setManagePage(1);
+    setTriggerPage(1);
+  }, [sessionKey]);
 
   const counts = useMemo(() => {
     let derived = 0;
@@ -1903,8 +2276,41 @@ function SkillsTab({
   }, [skills, query, kindFilter]);
 
   const authorJobs = activity?.authorJobs ?? [];
+  const filteredAuthorJobs = useMemo(() => {
+    if (jobFilter === "all") return authorJobs;
+    if (jobFilter === "running") {
+      return authorJobs.filter((j) => j.status === "running" || j.status === "queued");
+    }
+    if (jobFilter === "completed") {
+      return authorJobs.filter((j) => j.status === "completed");
+    }
+    return authorJobs.filter(
+      (j) => j.status === "failed" || j.status === "cancelled" || j.status === "timed_out"
+    );
+  }, [authorJobs, jobFilter]);
   const manageCalls = activity?.manageCalls ?? [];
   const learningTriggers = activity?.learningTriggers ?? [];
+
+  const safeJobPage = Math.min(jobPage, Math.max(1, Math.ceil(filteredAuthorJobs.length / jobPageSize)));
+  const pagedAuthorJobs = filteredAuthorJobs.slice(
+    (safeJobPage - 1) * jobPageSize,
+    safeJobPage * jobPageSize
+  );
+  const safeManagePage = Math.min(managePage, Math.max(1, Math.ceil(manageCalls.length / managePageSize)));
+  const pagedManageCalls = manageCalls.slice(
+    (safeManagePage - 1) * managePageSize,
+    safeManagePage * managePageSize
+  );
+  const safeTriggerPage = Math.min(triggerPage, Math.max(1, Math.ceil(learningTriggers.length / triggerPageSize)));
+  const pagedLearningTriggers = learningTriggers.slice(
+    (safeTriggerPage - 1) * triggerPageSize,
+    safeTriggerPage * triggerPageSize
+  );
+  const safeSkillPage = Math.min(skillPage, Math.max(1, Math.ceil(filtered.length / skillPageSize)));
+  const pagedSkills = filtered.slice(
+    (safeSkillPage - 1) * skillPageSize,
+    safeSkillPage * skillPageSize
+  );
   const liveManageEvents = useMemo(
     () =>
       [...live.skillEvents]
@@ -1922,13 +2328,37 @@ function SkillsTab({
   return (
     <div className="stack view-enter">
       {/* Async Skill Authoring Subagent Jobs */}
-      <section className="panel stack">
+      <section className="panel stack" aria-label="后台技能学习与编写任务">
         <div className={styles.sectionHead}>
-          <h2>异步 Skill Subagent 任务（skill__author）</h2>
-          <div className="toolbar">
+          <div className={styles.traceRow}>
+            <h2>后台技能学习与编写任务（skill__author）</h2>
             <Badge tone={authorJobs.some((j) => j.status === "running") ? "info" : "neutral"}>
-              {authorJobs.filter((j) => j.status === "running").length} 运行中 / {authorJobs.length} 条记录
+              {authorJobs.filter((j) => j.status === "running").length} 运行中 / 共 {authorJobs.length} 条
             </Badge>
+          </div>
+          <div className="toolbar">
+            {authorJobs.length > 0 && (
+              <div className="filter-pills" role="group" aria-label="筛选技能编写任务">
+                {(
+                  [
+                    ["all", "全部"],
+                    ["running", "进行中"],
+                    ["completed", "已完成"],
+                    ["failed", "未成功"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className="filter-pill"
+                    aria-pressed={jobFilter === key}
+                    onClick={() => setJobFilter(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
             <button className="button sm" type="button" onClick={onRefresh}>
               <IconRefresh size={13} />
               <span>刷新</span>
@@ -1937,61 +2367,146 @@ function SkillsTab({
         </div>
         <ErrorNote error={activityError} />
         {authorJobs.length === 0 ? (
-          <p className="muted">
-            尚无后台 Skill 编写/合并任务。Agent 调用 <code>skill__author</code> 后会在此实时展示后台状态与校验结果，不阻塞主线程。
-          </p>
+          <EmptyState
+            icon={<IconWrench size={18} />}
+            title="尚无后台技能编写任务"
+            description="当 Agent 在游戏中发现可以沉淀为新技能的流程，或需要修复反复出错的旧技能时，会在后台异步编写并自动验证，不会打断当前游戏操作。"
+          />
+        ) : filteredAuthorJobs.length === 0 ? (
+          <EmptyState
+            title="当前筛选条件下没有技能任务"
+            description="可切换到「全部」查看该 Session 的所有后台技能学习记录。"
+          />
         ) : (
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th scope="col">时间</th>
-                  <th scope="col">模式 / 阶段</th>
-                  <th scope="col">状态</th>
-                  <th scope="col">意图与产出</th>
-                  <th scope="col">消耗</th>
-                </tr>
-              </thead>
-              <tbody>
-                {authorJobs.map((job) => (
-                  <tr key={job.jobId}>
-                    <td className="mono">{shortTime(job.updatedAt)}</td>
-                    <td>
-                      <div className={styles.traceRow}>
-                        <Badge tone="info">{job.mode}</Badge>
-                        <code className="muted">{job.stage}</code>
-                      </div>
-                    </td>
-                    <td>
-                      <Badge tone={statusTone(job.status)}>{job.status}</Badge>
-                      {job.validationStatus !== undefined && (
-                        <div className="muted">校验: {job.validationStatus}</div>
+          <>
+            <div className={styles.authorJobList}>
+              {pagedAuthorJobs.map((job) => {
+              const { headline, plainSummary } = summarizeAuthorJobInChinese(job);
+              const modeMeta = AUTHOR_MODE_META[job.mode];
+              const validation =
+                job.validationStatus === undefined
+                  ? undefined
+                  : VALIDATION_LABEL[job.validationStatus];
+              const durationMs =
+                job.completedAt !== undefined && job.completedAt >= job.createdAt
+                  ? job.completedAt - job.createdAt
+                  : job.updatedAt >= job.createdAt
+                    ? job.updatedAt - job.createdAt
+                    : undefined;
+              const statusKey =
+                job.status === "completed"
+                  ? "completed"
+                  : job.status === "running" || job.status === "queued"
+                    ? "running"
+                    : "failed";
+
+              return (
+                <article
+                  key={job.jobId}
+                  className={styles.authorJobCard}
+                  data-status={statusKey}
+                >
+                  <header className={styles.authorJobHead}>
+                    <div className={styles.authorJobTitle}>
+                      <Badge
+                        tone={statusTone(job.status)}
+                        dot={job.status === "running"}
+                        live={job.status === "running"}
+                      >
+                        {AUTHOR_STATUS_LABEL[job.status] ?? job.status}
+                      </Badge>
+                      <Badge tone="info">{modeMeta?.label ?? job.mode}</Badge>
+                      <strong>{headline}</strong>
+                    </div>
+                    <div className={styles.authorJobMeta}>
+                      <span className="mono">{shortTime(job.updatedAt)}</span>
+                      {durationMs !== undefined && durationMs > 0 && (
+                        <span className="mono">耗时 {formatDuration(durationMs)}</span>
                       )}
-                    </td>
-                    <td>
-                      <div>{job.intent}</div>
-                      {job.candidateRef !== undefined && (
-                        <div className="mono">
-                          候选: <code>{job.candidateRef.namespace}.{job.candidateRef.skillId}@{job.candidateRef.version}</code>
+                      <span className="mono">
+                        思考 {job.modelCalls} 次 · 工具 {job.toolCalls} 次
+                      </span>
+                    </div>
+                  </header>
+
+                  <p className={styles.authorJobSummary}>{plainSummary}</p>
+
+                  <div className={styles.authorJobSkills}>
+                    <Badge tone="neutral">
+                      阶段：{AUTHOR_STAGE_LABEL[job.stage] ?? job.stage}
+                    </Badge>
+                    {validation !== undefined && (
+                      <Badge tone={validation.tone}>{validation.label}</Badge>
+                    )}
+                    {job.candidateRef !== undefined && (
+                      <Badge tone="positive">
+                        产出：<code>{job.candidateRef.skillId}@{job.candidateRef.version}</code>
+                      </Badge>
+                    )}
+                    {job.targetSkills.map((skill) => (
+                      <Badge key={skill} tone="neutral">
+                        涉及 <code>{friendlySkillName(skill)}</code>
+                      </Badge>
+                    ))}
+                  </div>
+
+                  {job.errorMessage !== undefined && (
+                    <p className="note" role="status">
+                      失败说明（{job.errorCode ?? "error"}）：{job.errorMessage}
+                    </p>
+                  )}
+
+                  <details className={styles.authorJobDetails}>
+                    <summary>查看原始任务说明与技术详情</summary>
+                    <div className={styles.authorJobRawGrid}>
+                      <div className={styles.authorJobRawBlock}>
+                        <strong>原始意图（Intent）</strong>
+                        <p>{job.intent}</p>
+                      </div>
+                      {job.summary !== undefined && job.summary.length > 0 && (
+                        <div className={styles.authorJobRawBlock}>
+                          <strong>编写结果摘要（Summary）</strong>
+                          <p>{job.summary}</p>
                         </div>
                       )}
-                      {job.summary !== undefined && (
-                        <small className="muted">{job.summary}</small>
+                      {job.inputHint !== undefined && job.inputHint.length > 0 && (
+                        <div className={styles.authorJobRawBlock}>
+                          <strong>调用参数提示</strong>
+                          <pre className="mono">{job.inputHint}</pre>
+                        </div>
                       )}
-                      {job.errorMessage !== undefined && (
-                        <small className="muted">
-                          [{job.errorCode ?? "error"}] {job.errorMessage}
-                        </small>
+                      {job.trialSuggestion !== undefined && job.trialSuggestion.length > 0 && (
+                        <div className={styles.authorJobRawBlock}>
+                          <strong>试用建议</strong>
+                          <p>{job.trialSuggestion}</p>
+                        </div>
                       )}
-                    </td>
-                    <td className="mono">
-                      LLM {job.modelCalls} / 工具 {job.toolCalls}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                      <div className={styles.authorJobMeta}>
+                        <span className="mono">任务 ID：{job.jobId}</span>
+                        {job.sourceRunId !== undefined && (
+                          <a
+                            href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(job.sourceRunId)}`}
+                            className="mono"
+                          >
+                            来源 Run {compactRunId(job.sourceRunId)}
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  </details>
+                </article>
+              );
+            })}
+            </div>
+            <PaginationBar
+              total={filteredAuthorJobs.length}
+              page={safeJobPage}
+              pageSize={jobPageSize}
+              onPageChange={setJobPage}
+              onPageSizeChange={setJobPageSize}
+              unit="条任务"
+            />
+          </>
         )}
       </section>
 
@@ -2008,9 +2523,10 @@ function SkillsTab({
           </div>
         </div>
         {manageCalls.length === 0 && learningTriggers.length === 0 && liveManageEvents.length === 0 ? (
-          <p className="muted">
-            当前 Session 尚未观测到 <code>skill__manage</code> / <code>skill__author</code> 调用或学习反思触发。
-          </p>
+          <EmptyState
+            title="暂无技能管理或学习触发记录"
+            description="当 Agent 主动管理技能目录，或系统在反复受阻后提醒 Agent 总结新技能时，会记录在此。"
+          />
         ) : (
           <div className="stack">
             {manageCalls.length > 0 && (
@@ -2019,22 +2535,27 @@ function SkillsTab({
                   <thead>
                     <tr>
                       <th scope="col">时间</th>
-                      <th scope="col">工具 / 操作</th>
+                      <th scope="col">操作</th>
                       <th scope="col">目标技能</th>
-                      <th scope="col">状态</th>
-                      <th scope="col">Run / 返回摘要</th>
+                      <th scope="col">结果</th>
+                      <th scope="col">关联 Run / 说明</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {manageCalls.map((call) => (
+                    {pagedManageCalls.map((call) => (
                       <tr key={call.callId}>
                         <td className="mono">{shortTime(call.at)}</td>
                         <td>
-                          <code>{call.toolName}</code> · <Badge tone="info">{call.operation}</Badge>
+                          <Badge tone="info">
+                            {MANAGE_OP_LABEL[call.operation] ?? call.operation}
+                          </Badge>{" "}
+                          <code className="muted">{call.toolName}</code>
                         </td>
                         <td className="mono">{call.targetSkill ?? "—"}</td>
                         <td>
-                          <Badge tone={statusTone(call.status)}>{call.status}</Badge>
+                          <Badge tone={statusTone(call.status)}>
+                            {AUTHOR_STATUS_LABEL[call.status] ?? call.status}
+                          </Badge>
                         </td>
                         <td>
                           {call.runId !== undefined && (
@@ -2051,6 +2572,14 @@ function SkillsTab({
                     ))}
                   </tbody>
                 </table>
+                <PaginationBar
+                  total={manageCalls.length}
+                  page={safeManagePage}
+                  pageSize={managePageSize}
+                  onPageChange={setManagePage}
+                  onPageSizeChange={setManagePageSize}
+                  unit="条调用"
+                />
               </div>
             )}
 
@@ -2060,24 +2589,30 @@ function SkillsTab({
                   <thead>
                     <tr>
                       <th scope="col">触发时间</th>
-                      <th scope="col">学习事件</th>
+                      <th scope="col">触发原因</th>
                       <th scope="col">心智模式</th>
-                      <th scope="col">Run 状态</th>
-                      <th scope="col">Run / 摘要</th>
+                      <th scope="col">执行结果</th>
+                      <th scope="col">关联 Run / 说明</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {learningTriggers.map((item) => (
+                    {pagedLearningTriggers.map((item) => (
                       <tr key={item.runId}>
                         <td className="mono">{shortTime(item.at)}</td>
-                        <td><code>{item.event}</code></td>
+                        <td>
+                          <Badge tone="info">
+                            {TRIGGER_EVENT_LABEL[item.event] ?? item.event}
+                          </Badge>
+                        </td>
                         <td>
                           <Badge tone={item.reasoningMode === "deliberate" ? "info" : "neutral"}>
                             {MODE_LABELS[item.reasoningMode] ?? item.reasoningMode}
                           </Badge>
                         </td>
                         <td>
-                          <Badge tone={statusTone(item.status)}>{item.status}</Badge>
+                          <Badge tone={statusTone(item.status)}>
+                            {AUTHOR_STATUS_LABEL[item.status] ?? item.status}
+                          </Badge>
                         </td>
                         <td>
                           <a
@@ -2092,6 +2627,14 @@ function SkillsTab({
                     ))}
                   </tbody>
                 </table>
+                <PaginationBar
+                  total={learningTriggers.length}
+                  page={safeTriggerPage}
+                  pageSize={triggerPageSize}
+                  onPageChange={setTriggerPage}
+                  onPageSizeChange={setTriggerPageSize}
+                  unit="条触发"
+                />
               </div>
             )}
 
@@ -2100,14 +2643,21 @@ function SkillsTab({
                 {liveManageEvents.slice(0, 15).map((ev, index) => (
                   <li key={`${ev.observationId ?? "ev"}-${index}`}>
                     <span>
-                      <strong>{ev.operation ?? "更新"}</strong>
+                      <strong>
+                        {ev.operation === undefined
+                          ? "技能状态更新"
+                          : MANAGE_OP_LABEL[ev.operation] ?? ev.operation}
+                      </strong>
                       {skillRefLabel(ev.ref) !== null && (
                         <> · <code>{skillRefLabel(ev.ref)}</code></>
                       )}
-                      {" "}({ev.source ?? "unknown"})
                     </span>
                     <div className={styles.traceRow}>
-                      <Badge tone={statusTone(ev.status ?? "unknown")}>{ev.status ?? "unknown"}</Badge>
+                      <Badge tone={statusTone(ev.status ?? "unknown")}>
+                        {ev.status === undefined
+                          ? "未知"
+                          : AUTHOR_STATUS_LABEL[ev.status] ?? ev.status}
+                      </Badge>
                       <span className="muted mono">{formatTime(ev.recordedAt)}</span>
                     </div>
                   </li>
@@ -2182,7 +2732,7 @@ function SkillsTab({
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((skill) => (
+                {pagedSkills.map((skill) => (
                   <tr key={`${skill.namespace}.${skill.skillId}@${skill.version}.${skill.contentHash.slice(0, 12)}`}>
                     <th scope="row">
                       <code>
@@ -2220,6 +2770,14 @@ function SkillsTab({
                 ))}
               </tbody>
             </table>
+            <PaginationBar
+              total={filtered.length}
+              page={safeSkillPage}
+              pageSize={skillPageSize}
+              onPageChange={setSkillPage}
+              onPageSizeChange={setSkillPageSize}
+              unit="个技能"
+            />
           </div>
         )}
         <small className="muted">

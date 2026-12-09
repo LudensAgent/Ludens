@@ -43,7 +43,7 @@ export function SessionSettingsModal({
   readonly onSaved: () => void;
   readonly onClose: () => void;
 }) {
-  const { api } = useConsole();
+  const { api, developerMode = false } = useConsole();
   const toast = useToast();
   const spec = detail.spec;
   const [namespaces, setNamespaces] = useState(
@@ -445,7 +445,7 @@ export function SessionSettingsModal({
         </div>
 
         <div className={styles.settingsGroup}>
-          <h3>Driver 与调试开关</h3>
+          <h3>{developerMode ? "Driver 与调试开关" : "Driver 开关"}</h3>
           <div className="stack-sm">
             <label className={styles.check}>
               <input
@@ -455,23 +455,34 @@ export function SessionSettingsModal({
               />
               启用常备响应（reflex）
             </label>
-            <label className={styles.check}>
-              <input
-                type="checkbox"
-                checked={llmTrace}
-                onChange={(event) => setLlmTrace(event.currentTarget.checked)}
-              />
-              记录 LLM 输入/输出调试文件（下次启动生效）
-            </label>
-            <label className={styles.check}>
-              <input
-                name="skillMetrics"
-                type="checkbox"
-                checked={skillMetrics}
-                onChange={(event) => setSkillMetrics(event.currentTarget.checked)}
-              />
-              采集 Skill 调用与失败率统计指标（下次启动生效）
-            </label>
+            {developerMode ? (
+              <>
+                <label className={styles.check}>
+                  <input
+                    type="checkbox"
+                    checked={llmTrace}
+                    onChange={(event) => setLlmTrace(event.currentTarget.checked)}
+                  />
+                  记录 LLM 输入/输出调试文件（下次启动生效）
+                </label>
+                <p className={styles.diskWarnNote} role="note">
+                  <strong>磁盘空间提示：</strong>开启 LLM 调用记录会保存每次完整的输入与输出日志，长期运行会占用较多的磁盘空间；仅查看 Token 消耗与费用无需开启此项。
+                </p>
+                <label className={styles.check}>
+                  <input
+                    name="skillMetrics"
+                    type="checkbox"
+                    checked={skillMetrics}
+                    onChange={(event) => setSkillMetrics(event.currentTarget.checked)}
+                  />
+                  采集 Skill 调用与失败率统计指标（下次启动生效）
+                </label>
+              </>
+            ) : (
+              <small className="muted">
+                LLM 调试追踪与 Skill 异常指标可在「设置 → 开发者模式」开启后配置（当前已保存的状态保持不变）。
+              </small>
+            )}
           </div>
         </div>
 

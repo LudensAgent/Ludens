@@ -1,0 +1,783 @@
+/* Visual Setup Wizard — Ludens Console v2.1 (Wide & Fluid Responsive) */
+
+.wizard {
+  max-width: min(1560px, 100%);
+  margin-inline: auto;
+  width: 100%;
+}
+
+/* Environment & Readiness Strip */
+.envStrip {
+  display: grid;
+  gap: 0.75rem;
+  padding: clamp(12px, 1.4vw, 18px) clamp(16px, 2vw, 24px);
+}
+
+.envRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.envChips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.envChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0.2rem 0.68rem;
+  border-radius: 999px;
+  background: var(--fill-subtle);
+  border: 1px solid var(--line);
+  font-size: 0.84rem;
+  color: var(--ink-secondary);
+}
+
+.envChip svg {
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+
+.readinessMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.88rem;
+  font-weight: 560;
+  color: var(--ink-secondary);
+}
+
+.progressTrack {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fill);
+  overflow: hidden;
+}
+
+.progressFill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--brand-gradient);
+  transition: width 320ms var(--ease-out);
+}
+
+/* 4-Step Horizontal Stepper */
+.stepper {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: stretch;
+  gap: clamp(8px, 1vw, 14px);
+}
+
+.stepTab {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: start;
+  align-content: start;
+  height: 100%;
+  gap: 0.72rem;
+  padding: clamp(12px, 1.3vw, 16px) clamp(12px, 1.5vw, 18px);
+  text-align: start;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  transition:
+    border-color var(--motion-fast),
+    background-color var(--motion-fast),
+    box-shadow var(--motion-fast),
+    transform 120ms ease;
+}
+
+.stepTab:hover {
+  border-color: var(--line-strong);
+  background: var(--fill-subtle);
+}
+
+.stepTab[data-active="true"] {
+  border-color: var(--accent);
+  background: var(--panel);
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-sm);
+}
+
+.stepTab[data-done="true"]:not([data-active="true"]) {
+  border-color: color-mix(in srgb, var(--positive-dot) 35%, var(--line));
+}
+
+.stepIndex {
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 0.82rem;
+  font-weight: 680;
+  font-variant-numeric: tabular-nums;
+  background: var(--fill);
+  color: var(--muted);
+  border: 1px solid var(--line);
+  flex: 0 0 auto;
+  margin-top: 1px;
+  transition: background-color var(--motion-fast), color var(--motion-fast), border-color var(--motion-fast);
+}
+
+.stepTab[data-active="true"] .stepIndex {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+}
+
+.stepTab[data-done="true"] .stepIndex {
+  background: var(--positive-soft);
+  color: var(--positive);
+  border-color: color-mix(in srgb, var(--positive-dot) 40%, transparent);
+}
+
+.stepTab[data-active="true"][data-done="true"] .stepIndex {
+  background: var(--positive-dot);
+  color: #ffffff;
+  border-color: var(--positive-dot);
+}
+
+.stepCopy {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.stepTitle {
+  font-size: 0.94rem;
+  font-weight: 630;
+  color: var(--ink);
+  line-height: 1.3;
+}
+
+.stepSubtitle {
+  font-size: 0.8rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Main Step Card */
+.stageCard {
+  display: grid;
+  gap: clamp(16px, 1.8vw, 24px);
+  padding: clamp(18px, 2.2vw, 30px) clamp(18px, 2.6vw, 34px);
+}
+
+.stageHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 1rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.stageHeadCopy {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.stageHeadCopy h2 {
+  font-size: clamp(1.08rem, 0.98rem + 0.32vw, 1.28rem);
+  font-weight: 660;
+  letter-spacing: -0.015em;
+}
+
+.stageHeadCopy p {
+  font-size: 0.92rem;
+}
+
+.stageFoot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+}
+
+/* Step 1 — Game Adapter Cards */
+.pluginGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(14px, 1.6vw, 22px);
+  align-items: stretch;
+}
+
+.pluginCard {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  gap: 0.95rem;
+  padding: clamp(16px, 1.8vw, 24px);
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  transition: border-color var(--motion-fast), box-shadow var(--motion-fast);
+}
+
+.pluginFooter {
+  margin-top: auto;
+  padding-top: 0.45rem;
+}
+
+.pluginCard[data-featured="true"] {
+  background: var(--panel);
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-sm);
+}
+
+.pluginCard[data-enabled="true"] {
+  border-color: color-mix(in srgb, var(--positive-dot) 45%, var(--line));
+}
+
+.pluginTop {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pluginIdentity {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.8rem;
+  min-width: 0;
+}
+
+.pluginIcon {
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border: 1px solid var(--accent-border);
+  flex: 0 0 auto;
+}
+
+.pluginIconMuted {
+  background: var(--fill);
+  color: var(--ink-secondary);
+  border-color: var(--line);
+}
+
+.pluginTitleBlock {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.pluginTitleRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pluginTitleRow h3 {
+  font-size: 1.02rem;
+  font-weight: 650;
+}
+
+.pluginDesc {
+  font-size: 0.9rem;
+  line-height: 1.58;
+  color: var(--ink-secondary);
+}
+
+.pkgChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pkgChips code {
+  font-size: 0.8rem;
+}
+
+.sourceBox {
+  display: grid;
+  gap: 0.65rem;
+  padding: 0.85rem 0.95rem;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+}
+
+.sourceHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sourceLabel {
+  font-size: 0.84rem;
+  font-weight: 580;
+  color: var(--ink-secondary);
+}
+
+/* Install Progress Timeline */
+.timeline {
+  display: grid;
+  gap: 0.68rem;
+  padding: 0.9rem 1rem;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.timelineHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.timelineSteps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.48rem;
+}
+
+.timelineStep {
+  display: grid;
+  grid-template-columns: 18px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.88rem;
+  color: var(--muted);
+}
+
+.timelineStep[data-status="running"] {
+  color: var(--accent-ink);
+  font-weight: 560;
+}
+
+.timelineStep[data-status="completed"] {
+  color: var(--ink);
+}
+
+.timelineStep[data-status="failed"] {
+  color: var(--critical);
+  font-weight: 560;
+}
+
+.stepDot {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  border: 1.5px solid var(--line-strong);
+  color: var(--muted);
+}
+
+.timelineStep[data-status="completed"] .stepDot {
+  background: var(--positive-soft);
+  border-color: var(--positive-dot);
+  color: var(--positive);
+}
+
+.timelineStep[data-status="running"] .stepDot {
+  border-color: var(--accent);
+  border-top-color: transparent;
+  animation: wizardSpin 0.8s linear infinite;
+}
+
+.timelineStep[data-status="failed"] .stepDot {
+  background: var(--critical-soft);
+  border-color: var(--critical-dot);
+  color: var(--critical);
+}
+
+.logPre {
+  margin: 0;
+  padding: 0.7rem 0.85rem;
+  border-radius: 8px;
+  background: var(--fill-subtle);
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  line-height: 1.55;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  color: var(--ink-secondary);
+}
+
+/* Step 2 — Provider Presets */
+.presetGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: stretch;
+  gap: clamp(10px, 1.1vw, 14px);
+}
+
+.presetCard {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  gap: 0.38rem;
+  padding: clamp(12px, 1.3vw, 16px) clamp(14px, 1.5vw, 18px);
+  text-align: start;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  transition:
+    border-color var(--motion-fast),
+    background-color var(--motion-fast),
+    box-shadow var(--motion-fast);
+}
+
+.presetFoot {
+  margin-top: auto;
+  padding-top: 0.3rem;
+}
+
+.presetCard:hover {
+  border-color: var(--line-strong);
+  background: var(--panel);
+}
+
+.presetCard[data-selected="true"] {
+  background: var(--panel);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.presetTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.presetName {
+  font-size: 0.96rem;
+  font-weight: 640;
+  color: var(--ink);
+}
+
+.presetMeta {
+  font-size: 0.83rem;
+  color: var(--muted);
+  line-height: 1.48;
+}
+
+.secretWrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.secretWrap input {
+  padding-inline-end: 2.5rem;
+}
+
+.secretToggle {
+  position: absolute;
+  inset-inline-end: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  width: 2rem;
+  height: 2rem;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+}
+
+.secretToggle:hover {
+  background: var(--fill);
+  color: var(--ink);
+}
+
+.savedList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0.78rem 0.95rem;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  align-items: center;
+}
+
+/* Step 3 — Memory Engine Cards */
+.memoryGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(14px, 1.5vw, 20px);
+  align-items: stretch;
+}
+
+.choiceCard {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  gap: 0.8rem;
+  padding: clamp(16px, 1.8vw, 24px);
+  text-align: start;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  cursor: pointer;
+  transition:
+    border-color var(--motion-fast),
+    background-color var(--motion-fast),
+    box-shadow var(--motion-fast);
+}
+
+.choiceCard:hover {
+  border-color: var(--line-strong);
+  background: var(--panel);
+}
+
+.choiceCard[data-selected="true"] {
+  background: var(--panel);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.choiceHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.choiceTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 1.02rem;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.radioRing {
+  width: 1.15rem;
+  height: 1.15rem;
+  border-radius: 50%;
+  border: 2px solid var(--line-strong);
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+}
+
+.choiceCard[data-selected="true"] .radioRing {
+  border-color: var(--accent);
+}
+
+.choiceCard[data-selected="true"] .radioRing::after {
+  content: "";
+  width: 0.52rem;
+  height: 0.52rem;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.bulletList {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.88rem;
+  color: var(--ink-secondary);
+}
+
+.advancedBox {
+  display: grid;
+  gap: 1rem;
+  padding: clamp(14px, 1.6vw, 20px) clamp(16px, 1.8vw, 22px);
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+}
+
+/* Step 4 — Persona Templates & Launch Card */
+.personaGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: stretch;
+  gap: clamp(10px, 1.2vw, 16px);
+}
+
+.personaCard {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  gap: 0.45rem;
+  padding: clamp(14px, 1.5vw, 18px);
+  text-align: start;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  transition:
+    border-color var(--motion-fast),
+    background-color var(--motion-fast),
+    box-shadow var(--motion-fast);
+}
+
+.personaCard:hover {
+  border-color: var(--line-strong);
+  background: var(--panel);
+}
+
+.personaCard[data-selected="true"] {
+  background: var(--panel);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.launchCard {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 16px clamp(18px, 2.4vw, 32px);
+  align-items: center;
+  padding: clamp(16px, 1.8vw, 24px) clamp(18px, 2.2vw, 28px);
+  border-radius: var(--radius);
+  border: 1px solid var(--accent-border);
+  background: linear-gradient(
+    135deg,
+    var(--accent-soft) 0%,
+    var(--panel) 58%
+  );
+}
+
+.launchCopy {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.launchSteps {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+  display: grid;
+  gap: 0.3rem;
+  font-size: 0.89rem;
+  color: var(--ink-secondary);
+}
+
+.launchActions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.checkRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.fullSpan {
+  grid-column: 1 / -1;
+}
+
+.inlineInputRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inlineInputRow input {
+  flex: 1 1 auto;
+}
+
+@keyframes wizardSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Responsive Breakpoints (Container + Viewport for zoom & resolution scaling) */
+@container (max-width: 980px) {
+  .stepper {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .presetGrid,
+  .personaGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 860px) {
+  .pluginGrid,
+  .memoryGrid {
+    grid-template-columns: 1fr;
+  }
+  .launchCard {
+    grid-template-columns: 1fr;
+  }
+  .launchActions {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+}
+
+@container (max-width: 600px) {
+  .stepper,
+  .presetGrid,
+  .personaGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 960px) {
+  .stepper {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .pluginGrid,
+  .memoryGrid {
+    grid-template-columns: 1fr;
+  }
+  .presetGrid,
+  .personaGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .launchCard {
+    grid-template-columns: 1fr;
+  }
+  .launchActions {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 600px) {
+  .stepper,
+  .presetGrid,
+  .personaGrid {
+    grid-template-columns: 1fr;
+  }
+  .stageCard {
+    padding: 16px;
+  }
+}

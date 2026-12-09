@@ -553,6 +553,7 @@ export const SessionRunDetail = memo(function SessionRunDetail({
   runDetailError,
   live,
   executions,
+  developerMode = false,
 }: {
   readonly sessionKey: string;
   readonly resolvedRun: RunSummary | undefined;
@@ -563,6 +564,7 @@ export const SessionRunDetail = memo(function SessionRunDetail({
   readonly runDetailError: unknown;
   readonly live: SessionLiveModel;
   readonly executions: readonly ExecutionSummary[];
+  readonly developerMode?: boolean;
 }) {
   const [view, setView] = useState<"summary" | "transcript">("summary");
   const [selectedExecIndex, setSelectedExecIndex] = useState(0);
@@ -722,20 +724,32 @@ export const SessionRunDetail = memo(function SessionRunDetail({
           )}
           <a
             className="button sm text"
-            href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=llm&run=${encodeURIComponent(runId)}`}
+            href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=usage`}
           >
             <IconSparkles size={13} />
-            <span>LLM 追踪</span>
+            <span>LLM 费用</span>
             <IconArrowUpRight size={13} />
           </a>
-          <a
-            className="button sm text"
-            href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=skill-metrics&run=${encodeURIComponent(runId)}`}
-          >
-            <IconAlert size={13} />
-            <span>Skill 统计</span>
-            <IconArrowUpRight size={13} />
-          </a>
+          {developerMode && (
+            <>
+              <a
+                className="button sm text"
+                href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=llm&run=${encodeURIComponent(runId)}`}
+              >
+                <IconSparkles size={13} />
+                <span>LLM 追踪</span>
+                <IconArrowUpRight size={13} />
+              </a>
+              <a
+                className="button sm text"
+                href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=skill-metrics&run=${encodeURIComponent(runId)}`}
+              >
+                <IconAlert size={13} />
+                <span>Skill 统计</span>
+                <IconArrowUpRight size={13} />
+              </a>
+            </>
+          )}
         </div>
       </header>
 
@@ -852,13 +866,19 @@ export const SessionRunDetail = memo(function SessionRunDetail({
                 输入摘要 · {inputSummary ?? "控制面未提供模型输入摘要"}
               </p>
               <p className="muted">
-                推理摘要 · 控制面未提供结构化 reasoning 摘要；完整思考过程见{" "}
-                <a
-                  href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=llm&run=${encodeURIComponent(runId)}`}
-                >
-                  LLM 追踪
-                </a>
-                。
+                {developerMode ? (
+                  <>
+                    推理摘要 · 控制面未提供结构化 reasoning 摘要；完整思考过程见{" "}
+                    <a
+                      href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=llm&run=${encodeURIComponent(runId)}`}
+                    >
+                      LLM 追踪
+                    </a>
+                    。
+                  </>
+                ) : (
+                  "推理摘要 · 控制面未提供结构化 reasoning 摘要（开启开发者模式后可在 LLM 追踪查看完整思考过程）。"
+                )}
               </p>
             </details>
           </section>

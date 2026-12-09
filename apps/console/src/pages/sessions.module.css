@@ -48,12 +48,12 @@
 .steps {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
+  gap: clamp(8px, 1vw, 12px);
   list-style: none;
   padding: 0;
   margin: 0;
   color: var(--muted);
-  max-width: 58rem;
+  width: 100%;
 }
 
 .steps li {
@@ -114,7 +114,15 @@
   color: var(--positive);
 }
 
-.wizard { max-width: 58rem; }
+.wizard { width: 100%; }
+@media (max-width: 820px) {
+  .steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  .steps { grid-template-columns: minmax(0, 1fr); }
+}
+.inputWithAction { display: flex; align-items: center; gap: 8px; }
+.inputWithAction input { flex: 1 1 auto; }
 .check { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
 .meta { font-size: 12.5px; }
 
@@ -715,8 +723,19 @@
 .bottomGrid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
+  align-items: stretch;
   gap: 16px;
+}
+
+.bottomGrid > section {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.bottomGrid .sectionHead {
+  min-height: 32px;
 }
 
 .facts {
@@ -1198,31 +1217,95 @@
 }
 
 /* Affect & Agenda Tab */
+.affectKpiGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.affectKpiTile {
+  display: grid;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  min-width: 0;
+}
+
+.affectKpiLabel {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.affectKpiVal {
+  font-size: 0.96rem;
+  font-weight: 660;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .affectList {
   display: grid;
-  gap: 12px;
+  gap: 10px;
 }
 
 .affectRow {
   display: grid;
-  gap: 6px;
-  padding: 10px 12px;
+  gap: 8px;
+  padding: 12px 14px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 11px;
   background: var(--fill-subtle);
+  transition: border-color var(--motion-fast);
+}
+
+.affectRow:hover {
+  border-color: var(--line-strong);
 }
 
 .affectRowHead {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
-  font-size: 13px;
+  gap: 4px 10px;
+  font-size: 0.9rem;
 }
+
+.affectPct {
+  font-family: var(--mono);
+  font-size: 0.84rem;
+  font-weight: 650;
+  color: var(--accent-ink);
+}
+
+.affectMeterTrack {
+  height: 5px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--fill);
+  overflow: hidden;
+}
+
+.affectMeterFill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 180ms var(--ease-out);
+}
+
+.affectMeterFill[data-tone="positive"] { background: var(--positive-dot); }
+.affectMeterFill[data-tone="warning"] { background: var(--warning-dot); }
+.affectMeterFill[data-tone="critical"] { background: var(--critical-dot); }
+.affectMeterFill[data-tone="info"] { background: var(--sky); }
 
 .affectControls {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 84px;
+  grid-template-columns: minmax(0, 1fr) 86px;
   align-items: center;
   gap: 10px;
 }
@@ -1233,28 +1316,59 @@
 }
 
 .affectNumber {
-  width: 84px;
+  width: 86px;
   padding: 4px 8px;
   font-family: var(--mono);
-  font-size: 12.5px;
+  font-size: 0.85rem;
   text-align: right;
 }
 
+.agendaScrollHost {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 380px;
+}
+
 .agendaList {
-  display: grid;
-  gap: 8px;
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   margin: 0;
-  padding: 0;
+  padding: 0 4px 2px 0;
   list-style: none;
+  overflow-y: auto;
 }
 
 .agendaItem {
   display: grid;
-  gap: 6px;
-  padding: 11px 13px;
+  gap: 7px;
+  padding: 13px 15px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-inline-start: 3px solid var(--line-strong);
+  border-radius: 11px;
   background: var(--fill-subtle);
+  transition: border-color var(--motion-fast), background-color var(--motion-fast);
+}
+
+.agendaItem:hover {
+  border-color: var(--line-strong);
+  background: var(--panel);
+}
+
+.agendaItem[data-status="active"] {
+  border-inline-start-color: var(--accent);
+  background: var(--panel);
+}
+
+.agendaItem[data-status="done"] {
+  border-inline-start-color: var(--positive-dot);
+}
+
+.agendaItem[data-status="dropped"] {
+  border-inline-start-color: var(--warning-dot);
+  opacity: 0.88;
 }
 
 .agendaItemHead {
@@ -1266,9 +1380,20 @@
 }
 
 .agendaText {
-  font-size: 13.5px;
-  line-height: 1.45;
+  font-size: 0.94rem;
+  font-weight: 540;
+  line-height: 1.5;
+  color: var(--ink);
   overflow-wrap: anywhere;
+}
+
+.agendaNote {
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-size: 0.82rem;
+  color: var(--ink-secondary);
 }
 
 .agendaMeta {
@@ -1276,32 +1401,366 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
-  font-size: 11.5px;
+  font-size: 0.78rem;
   color: var(--muted);
 }
 
 .workspaceCard {
-  gap: 12px;
-  padding: 16px;
+  gap: 14px;
+  padding: clamp(16px, 1.8vw, 22px);
+  border-inline-start-width: 3px;
+  background: var(--panel);
   overflow-wrap: anywhere;
 }
 
 .workspaceCard h3, .workspaceCard h4, .workspaceCard p { margin: 0; }
-.workspaceCard h3 { font-size: 16px; }
+.workspaceCard h3 { font-size: 1.04rem; font-weight: 650; }
 .workspaceCard p, .workspaceCard dd { white-space: pre-wrap; }
 
 .workspaceRecords {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
-  align-items: start;
-  gap: 12px 20px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  align-items: stretch;
+  gap: 12px;
 }
 .workspaceRecords:empty { display: none; }
-.workspaceRecordGroup { min-width: 0; border-top: 1px solid var(--line); padding-top: 8px; }
-.workspaceRecordGroup h4 { font-size: 13px; color: var(--ink-secondary); }
-.workspaceRecordGroup ul { display: grid; gap: 8px; margin: 8px 0 0; padding: 0; list-style: none; }
-.workspaceRecordGroup li { display: grid; justify-items: start; gap: 3px; font-size: 13px; }
+.workspaceRecordGroup {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--fill-subtle);
+}
+.workspaceRecordGroup h4 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.86rem;
+  font-weight: 640;
+  color: var(--ink-secondary);
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.workspaceRecordGroup ul {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 0 4px 0 0;
+  list-style: none;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.workspaceRecordGroup li { display: grid; justify-items: start; gap: 4px; font-size: 0.88rem; }
 .workspaceRecordGroup small, .workspaceRecordGroup code { color: var(--muted); }
+
+/* Affect Disabled Skeleton Fill */
+.affectSkeletonWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1 1 auto;
+}
+
+.affectSkeletonRows {
+  display: grid;
+  gap: 10px;
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.affectSkeletonCard {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 11px;
+  border: 1px dashed var(--line-strong);
+  background: var(--fill-subtle);
+}
+
+.affectSkeletonBar {
+  height: 8px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--fill) 0%, var(--line) 50%, var(--fill) 100%);
+  background-size: 200% 100%;
+  animation: skel-shimmer 2.2s ease-in-out infinite;
+}
+
+/* Async Skill Subagent Job Cards */
+.authorJobList {
+  display: grid;
+  gap: 12px;
+}
+
+.authorJobCard {
+  display: grid;
+  gap: 10px;
+  padding: 15px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--line-strong);
+  background: var(--fill-subtle);
+  transition: border-color var(--motion-fast), background-color var(--motion-fast);
+}
+
+.authorJobCard:hover {
+  border-color: var(--line-strong);
+  background: var(--panel);
+}
+
+.authorJobCard[data-status="running"] {
+  border-inline-start-color: var(--accent);
+  background: var(--panel);
+}
+
+.authorJobCard[data-status="completed"] {
+  border-inline-start-color: var(--positive-dot);
+}
+
+.authorJobCard[data-status="failed"] {
+  border-inline-start-color: var(--critical-dot);
+}
+
+.authorJobHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.authorJobTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.authorJobTitle strong {
+  font-size: 0.96rem;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.authorJobMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.authorJobSummary {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
+.authorJobSkills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.authorJobDetails {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 0.84rem;
+}
+
+.authorJobDetails summary {
+  color: var(--accent-ink);
+  font-size: 0.83rem;
+}
+
+.authorJobRawGrid {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.authorJobRawBlock {
+  display: grid;
+  gap: 4px;
+}
+
+.authorJobRawBlock strong {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.authorJobRawBlock p,
+.authorJobRawBlock pre {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* LLM Usage & Cost Panel */
+.usageMixBar {
+  display: flex;
+  height: 12px;
+  width: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--fill);
+  gap: 2px;
+}
+
+.usageSegHit {
+  background: var(--positive-dot);
+  height: 100%;
+}
+
+.usageSegMiss {
+  background: var(--sky);
+  height: 100%;
+}
+
+.usageSegOut {
+  background: var(--accent);
+  height: 100%;
+}
+
+.usageLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 0.82rem;
+  color: var(--ink-secondary);
+}
+
+.usageLegend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.usageDotHit,
+.usageDotMiss,
+.usageDotOut {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+}
+
+.usageDotHit { background: var(--positive-dot); }
+.usageDotMiss { background: var(--sky); }
+.usageDotOut { background: var(--accent); }
+
+.pricingInputs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.diskWarnNote {
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--warning-dot) 38%, var(--line));
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+/* Game-agnostic New Session form layout */
+.threeColGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px 18px;
+  align-items: start;
+}
+
+.autoFormGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px 16px;
+  align-items: start;
+}
+
+.connectionColumns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: stretch;
+}
+
+.subCard {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 18px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  min-width: 0;
+}
+
+.subCardTitle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.subCardTitle h3 {
+  margin: 0;
+  font-size: 0.94rem;
+  font-weight: 640;
+  color: var(--ink);
+}
+
+.fieldLabelRow {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.toggleRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+
+@media (max-width: 960px) {
+  .threeColGrid,
+  .connectionColumns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 720px) {
+  .affectKpiGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .pricingInputs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 
 /* Responsive Breakpoints */
 @media (max-width: 1140px) {
@@ -1320,6 +1779,11 @@
     max-height: 15rem;
   }
   .bottomGrid { grid-template-columns: minmax(0, 1fr); }
+  .agendaScrollHost { min-height: 0; }
+  .agendaList {
+    position: static;
+    max-height: 540px;
+  }
   .llmWorkspace {
     grid-template-columns: minmax(0, 1fr);
     height: auto;

@@ -70,6 +70,22 @@ export function EmptyState({
 }) {
   return (
     <div className="empty-state">
+      <div className="empty-state-skeleton" aria-hidden="true">
+        <div className="empty-state-skel-row">
+          <span className="empty-state-skel-dot" />
+          <span className="empty-state-skel-bar" style={{ width: "62%" }} />
+          <span className="empty-state-skel-bar" style={{ width: "22%", marginInlineStart: "auto" }} />
+        </div>
+        <div className="empty-state-skel-row">
+          <span className="empty-state-skel-dot" />
+          <span className="empty-state-skel-bar" style={{ width: "48%" }} />
+          <span className="empty-state-skel-bar" style={{ width: "30%", marginInlineStart: "auto" }} />
+        </div>
+        <div className="empty-state-skel-row">
+          <span className="empty-state-skel-dot" />
+          <span className="empty-state-skel-bar" style={{ width: "74%" }} />
+        </div>
+      </div>
       <span className="empty-state-icon" aria-hidden="true">
         {icon ?? <IconLayers size={18} />}
       </span>

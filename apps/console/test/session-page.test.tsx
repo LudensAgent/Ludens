@@ -98,6 +98,7 @@ function createServices(options: {
   readonly onSource?: (source: FakeSource) => void;
   readonly respond?: (path: string, method: string) => unknown;
   readonly onCall?: (path: string, method: string, init?: RequestInit) => void;
+  readonly developerMode?: boolean;
 } = {}): { services: ConsoleServices; stream: StreamStore } {
   const api = createApiClient({
     fetch: (async (input: string | URL | Request, init?: RequestInit) => {
@@ -129,6 +130,7 @@ function createServices(options: {
       auth: createAuthStore(),
       stream,
       setStreamSession: () => undefined,
+      developerMode: options.developerMode ?? true,
     },
   };
 }
@@ -833,6 +835,7 @@ describe("session observatory", () => {
       auth: createAuthStore(),
       stream,
       setStreamSession: () => undefined,
+      developerMode: true,
     };
 
     await render(<SessionPage sessionKey="alpha" />, services);
@@ -981,6 +984,7 @@ describe("session observatory", () => {
       auth: createAuthStore(),
       stream,
       setStreamSession: () => undefined,
+      developerMode: true,
     };
 
     await render(<SessionPage sessionKey="alpha" tab="skill-metrics" />, services);
@@ -1681,5 +1685,30 @@ describe("overview", () => {
 
     await render(<OverviewPage />, services);
     expect(container.textContent).toContain("平均 0.71 M/h");
+  });
+
+  it("gates LLM trace and skill-metrics tabs behind developer mode while keeping LLM cost tab accessible", async () => {
+    const { services } = createServices({ developerMode: false });
+
+    await render(<SessionPage sessionKey="alpha" tab="usage" />, services);
+    const navLinks = Array.from(container.querySelectorAll("nav a")).map((a) =>
+      a.textContent?.trim()
+    );
+    expect(navLinks.some((t) => t?.includes("LLM 费用"))).toBe(true);
+    expect(navLinks.some((t) => t?.includes("LLM 追踪"))).toBe(false);
+    expect(navLinks.some((t) => t?.includes("Skill 异常统计"))).toBe(false);
+    expect(container.textContent).toContain("参考预估总费用");
+    expect(container.textContent).toContain("不记录完整提示词与模型回复");
+    expect(container.textContent).not.toContain("STEH");
+
+    await render(<SessionPage sessionKey="alpha" />, services);
+    expect(container.textContent).toContain("LLM 参考费用");
+    expect(container.textContent).not.toContain("STEH");
+
+    await render(<SessionPage sessionKey="alpha" tab="llm" />, services);
+    expect(container.textContent).toContain("LLM 完整请求追踪属于开发者模式");
+
+    await render(<SessionPage sessionKey="alpha" tab="skill-metrics" />, services);
+    expect(container.textContent).toContain("Skill 异常统计属于开发者模式");
   });
 });

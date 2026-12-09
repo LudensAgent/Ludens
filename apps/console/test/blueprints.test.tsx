@@ -152,11 +152,13 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 let host: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
+  localStorage.setItem("ludens.console.developerMode", "true");
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
 });
 afterEach(() => {
+  localStorage.removeItem("ludens.console.developerMode");
   act(() => root.unmount());
   host.remove();
 });

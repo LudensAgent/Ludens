@@ -1,13 +1,43 @@
 .shell {
   --rail-motion: 220ms cubic-bezier(.22, 1, .36, 1);
   display: grid;
-  grid-template-columns: 236px minmax(0, 1fr);
+  grid-template-columns: clamp(216px, 15vw, 256px) minmax(0, 1fr);
   min-height: 100dvh;
   transition: grid-template-columns var(--rail-motion);
 }
 
 .shell[data-collapsed="true"] {
   grid-template-columns: 64px minmax(0, 1fr);
+}
+
+/* Focused Full-Width Shell for Setup Wizard (No Sidebar) */
+.setupShell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+  background: var(--canvas);
+}
+
+.setupTopbar {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 3.5rem;
+  padding: 0.6rem clamp(16px, 3vw, 48px);
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  backdrop-filter: blur(10px);
+}
+
+.setupMain {
+  flex: 1 1 auto;
+  min-width: 0;
+  container-type: inline-size;
+  padding: clamp(18px, 2.2vw, 34px) clamp(16px, 3vw, 48px) 56px;
 }
 
 /* Soft Neutral Sidebar (Feedzy Style) */
@@ -403,6 +433,29 @@
 }
 
 /* Soft-Filled Search Trigger Pill (Feedzy Style) */
+.langToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 580;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color var(--motion-fast), background-color var(--motion-fast), color var(--motion-fast);
+}
+
+.langToggle:hover {
+  border-color: var(--line-strong);
+  background: var(--fill);
+  color: var(--ink);
+}
+
 .commandTrigger {
   display: inline-flex;
   align-items: center;
@@ -435,9 +488,9 @@
 
 .content {
   width: 100%;
-  max-width: 1520px;
+  max-width: min(1760px, 100%);
   margin-inline: auto;
-  padding: 22px clamp(16px, 2.4vw, 32px) 40px;
+  padding: clamp(16px, 2vw, 28px) clamp(16px, 2.8vw, 44px) 44px;
 }
 
 .contentFull {
@@ -445,6 +498,48 @@
   height: calc(100dvh - 54px);
   padding: 0;
   overflow: hidden;
+}
+
+.workspaceFooter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 16px;
+  padding: 12px clamp(16px, 2.8vw, 44px) 18px;
+  border-top: 1px solid var(--line);
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.workspaceFooter a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  text-decoration: none;
+  font-weight: 540;
+}
+
+.workspaceFooter a:hover {
+  color: var(--accent-ink);
+  text-decoration: underline;
+}
+
+.versionTag {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  margin-top: 2px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  font-weight: 560;
+  line-height: 1.45;
+  color: var(--muted);
 }
 
 /* Probing Gate */

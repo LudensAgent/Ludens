@@ -9,6 +9,7 @@
 
 export type View =
   | { readonly page: "overview" }
+  | { readonly page: "setup" }
   | {
       readonly page: "sessions";
       readonly id?: string;
@@ -19,6 +20,7 @@ export type View =
   | { readonly page: "models" }
   | { readonly page: "profiles"; readonly id?: string }
   | { readonly page: "audit" }
+  | { readonly page: "settings" }
   | { readonly page: "voxel-atlas"; readonly sessionKey?: string }
   | { readonly page: "blueprints"; readonly sessionKey?: string; readonly blueprintId?: string }
   | { readonly page: "login"; readonly returnTo?: string }
@@ -87,10 +89,12 @@ export function resolveView(hash: string): View {
 
   switch (page) {
     case "overview":
+    case "setup":
       return id === undefined ? { page } : { page: "missing" };
     case "models":
       return id === undefined ? { page } : { page: "missing" };
     case "audit":
+    case "settings":
       return id === undefined ? { page } : { page: "missing" };
     case "voxel-atlas":
     case "blueprints": {

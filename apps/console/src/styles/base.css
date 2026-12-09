@@ -81,7 +81,9 @@
   --motion-base: 220ms var(--ease-out);
   --mono: "JetBrains Mono", "IBM Plex Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
 
-  font: 13.5px/1.55 "Inter", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+  font-family: "Inter", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+  font-size: clamp(14px, 12.6px + 0.18vw, 16.5px);
+  line-height: 1.55;
   color: var(--ink);
   background: var(--canvas);
   -webkit-font-smoothing: antialiased;
@@ -247,21 +249,21 @@ a {
 }
 :where(h1, h2, h3, h4, p, dl, dd, figure) { margin: 0; }
 h1 {
-  font-size: clamp(20px, 2.1vw, 24px);
+  font-size: clamp(1.35rem, 1.15rem + 0.55vw, 1.72rem);
   font-weight: 680;
   line-height: 1.25;
   letter-spacing: -0.025em;
   color: var(--ink);
 }
 h2 {
-  font-size: 14.5px;
+  font-size: 1.05rem;
   font-weight: 630;
   line-height: 1.35;
   letter-spacing: -0.012em;
   color: var(--ink);
 }
 h3 {
-  font-size: 13.5px;
+  font-size: 0.96rem;
   font-weight: 620;
   line-height: 1.4;
   color: var(--ink);
@@ -318,7 +320,7 @@ kbd {
   min-width: 0;
 }
 .page-header-eyebrow {
-  font-size: 12px;
+  font-size: 0.84rem;
   font-weight: 560;
   color: var(--muted);
   display: inline-flex;
@@ -326,7 +328,7 @@ kbd {
   gap: 6px;
 }
 .page-header p {
-  font-size: 13px;
+  font-size: 0.92rem;
 }
 
 /* Unified Horizontal KPI Strip Card (Feedzy Signature Pattern) */
@@ -338,6 +340,9 @@ kbd {
   border-radius: var(--radius);
   box-shadow: var(--shadow-sm);
   overflow: hidden;
+}
+.kpi-strip[data-cols="3"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .kpi-cell {
   display: grid;
@@ -401,13 +406,13 @@ kbd {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 34px;
-  padding: 6px 13px;
+  min-height: 2.35rem;
+  padding: 0.42rem 0.9rem;
   color: var(--ink);
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 9px;
-  font-size: 13px;
+  font-size: 0.9rem;
   font-weight: 540;
   text-align: center;
   text-decoration: none;
@@ -459,9 +464,9 @@ kbd {
   color: var(--ink);
 }
 .button.sm {
-  min-height: 29px;
-  padding: 4px 10px;
-  font-size: 12.5px;
+  min-height: 2rem;
+  padding: 0.28rem 0.7rem;
+  font-size: 0.86rem;
   border-radius: 8px;
 }
 .button.icon-only {
@@ -487,12 +492,12 @@ kbd {
   align-items: center;
   gap: 5px;
   max-width: 100%;
-  padding: 2.5px 9px;
+  padding: 0.16rem 0.62rem;
   background: var(--fill-subtle);
   border: 1px solid var(--line);
   border-radius: 999px;
   color: var(--ink-secondary);
-  font-size: 11.5px;
+  font-size: 0.8rem;
   font-weight: 580;
   line-height: 1.45;
   white-space: nowrap;
@@ -593,19 +598,19 @@ kbd {
 }
 
 /* Forms */
-.field { display: grid; gap: 5px; min-width: 0; }
-.field > span:first-child { font-size: 12.5px; font-weight: 580; color: var(--ink-secondary); }
-.field :where(small, .muted) { font-size: 12px; }
-.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 14px; }
+.field { display: grid; gap: 0.35rem; min-width: 0; }
+.field > span:first-child { font-size: 0.88rem; font-weight: 580; color: var(--ink-secondary); }
+.field :where(small, .muted) { font-size: 0.82rem; }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: clamp(12px, 1.4vw, 18px); }
 :where(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
   width: 100%;
   min-width: 0;
-  padding: 8px 11px;
+  padding: 0.52rem 0.74rem;
   border: 1px solid var(--line);
   border-radius: 9px;
   background: var(--fill-subtle);
   color: var(--ink);
-  font-size: 13px;
+  font-size: 0.9rem;
   transition: border-color var(--motion-fast), box-shadow var(--motion-fast), background-color var(--motion-fast);
 }
 :where(input:not([type="checkbox"]):not([type="radio"]), select, textarea):hover:not(:disabled) {
@@ -624,13 +629,13 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 
 /* Notes & Alerts */
 .note {
-  padding: 10px 14px;
+  padding: 0.68rem 0.95rem;
   border: 1px solid var(--line);
   border-inline-start: 3px solid var(--accent);
   border-radius: 9px;
   background: var(--fill-subtle);
   color: var(--ink-secondary);
-  font-size: 12.5px;
+  font-size: 0.88rem;
   line-height: 1.55;
 }
 .note[role="alert"] {
@@ -936,16 +941,56 @@ details[open] > summary + * { margin-top: 8px; }
   transition: opacity var(--motion-fast), fill var(--motion-fast);
 }
 .chart-empty {
+  position: relative;
   flex: 1 1 auto;
   display: grid;
   place-items: center;
   min-height: 210px;
-  padding: 28px 14px;
+  padding: 24px 16px;
   text-align: center;
   border: 1px dashed var(--line-strong);
-  border-radius: 10px;
-  background: var(--fill-subtle);
-  font-size: 12.5px;
+  border-radius: 12px;
+  background:
+    radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--line-strong) 45%, transparent) 1px, transparent 0)
+    0 0 / 16px 16px,
+    var(--fill-subtle);
+  font-size: 0.86rem;
+  overflow: hidden;
+}
+.chart-empty-skeleton {
+  position: absolute;
+  inset: 14px 18px;
+  width: calc(100% - 36px);
+  height: calc(100% - 28px);
+  pointer-events: none;
+  opacity: 0.55;
+}
+.chart-empty-bar {
+  fill: var(--fill-hover);
+  animation: skeletonPulse 2.4s ease-in-out infinite;
+}
+.chart-empty-area {
+  fill: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.chart-empty-line {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: 2;
+  stroke-dasharray: 5 5;
+}
+.chart-empty-label {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  backdrop-filter: blur(6px);
+  box-shadow: var(--shadow-sm);
+  color: var(--muted);
+  font-size: 0.84rem;
 }
 .chart-details {
   color: var(--muted);
@@ -983,23 +1028,66 @@ details[open] > summary + * { margin-top: 8px; }
   white-space: nowrap;
 }
 
-/* Empty State */
+/* Empty State with Subtle Skeleton Wireframe */
 .empty-state {
+  position: relative;
+  flex: 1 1 auto;
   display: grid;
   justify-items: center;
+  align-content: center;
   text-align: center;
-  gap: 8px;
-  padding: 32px 20px;
+  gap: 0.55rem;
+  min-height: 176px;
+  padding: clamp(24px, 3vw, 38px) 22px;
   border: 1px dashed var(--line-strong);
   border-radius: var(--radius);
-  background: var(--fill-subtle);
+  background:
+    radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--line-strong) 42%, transparent) 1px, transparent 0)
+    0 0 / 18px 18px,
+    var(--fill-subtle);
   color: var(--muted);
+  overflow: hidden;
+}
+.empty-state-skeleton {
+  display: grid;
+  gap: 7px;
+  width: min(260px, 82%);
+  margin-bottom: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 78%, transparent);
+  opacity: 0.85;
+}
+.empty-state-skel-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.empty-state-skel-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  flex: 0 0 auto;
+}
+.empty-state-skel-bar {
+  height: 7px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--fill) 0%,
+    var(--fill-hover) 50%,
+    var(--fill) 100%
+  );
+  background-size: 200% 100%;
+  animation: skeletonShimmer 2.6s ease-in-out infinite;
 }
 .empty-state-icon {
   display: grid;
   place-items: center;
-  width: 38px;
-  height: 38px;
+  width: 40px;
+  height: 40px;
   border-radius: 11px;
   border: 1px solid var(--line);
   background: var(--panel);
@@ -1008,7 +1096,12 @@ details[open] > summary + * { margin-top: 8px; }
 }
 .empty-state strong {
   color: var(--ink);
-  font-size: 14px;
+  font-size: 0.96rem;
+}
+.empty-state p {
+  max-width: 42ch;
+  font-size: 0.86rem;
+  line-height: 1.55;
 }
 
 /* Toast Viewport */
@@ -1128,6 +1221,15 @@ details[open] > summary + * { margin-top: 8px; }
 @keyframes pulseDot {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.82); }
+}
+@keyframes skeletonShimmer {
+  0% { background-position: 100% 0; opacity: 0.65; }
+  50% { background-position: 0 0; opacity: 1; }
+  100% { background-position: -100% 0; opacity: 0.65; }
+}
+@keyframes skeletonPulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.85; }
 }
 
 @media (max-width: 1180px) {

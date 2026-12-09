@@ -12,6 +12,8 @@ export interface ConsoleServices {
    * the SSE ticket scoped to that Session so frames can be attributed.
    */
   setStreamSession(sessionKey: string | null): void;
+  readonly developerMode?: boolean;
+  setDeveloperMode?: (enabled: boolean) => void;
 }
 
 const ConsoleContext = createContext<ConsoleServices | null>(null);

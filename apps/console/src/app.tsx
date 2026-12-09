@@ -12,6 +12,7 @@ import {
   type ApiClient,
 } from "@ludensagent/console/api/client";
 import { describeApiError } from "@ludensagent/console/api/errors";
+import { fetchSetupStatus, resetSetupMock, type SetupStatusView } from "@ludensagent/console/api/setup";
 import { authStore } from "@ludensagent/console/auth/session";
 import type { AuthStore } from "@ludensagent/console/auth/store";
 import { CommandPalette } from "@ludensagent/console/command-palette";
@@ -20,7 +21,7 @@ import {
   useConsole,
   type ConsoleServices,
 } from "@ludensagent/console/console-context";
-import { t, type MessageKey } from "@ludensagent/console/i18n";
+import { t, toggleLocale, tr, useLocale, type MessageKey } from "@ludensagent/console/i18n";
 import {
   IconActivity,
   IconBlueprint,
@@ -28,6 +29,8 @@ import {
   IconCpu,
   IconCube,
   IconDashboard,
+  IconGitHub,
+  IconGlobe,
   IconLogOut,
   IconMonitor,
   IconMoon,
@@ -36,6 +39,8 @@ import {
   IconPuzzle,
   IconSearch,
   IconShield,
+  IconSliders,
+  IconSparkles,
   IconSun,
   IconUserCog,
   type IconProps,
@@ -44,6 +49,8 @@ import { AuditPage, AdaptersPage, ModelsPage, ProfilesPage } from "@ludensagent/
 import { LoginPage } from "@ludensagent/console/pages/login";
 import { OverviewPage } from "@ludensagent/console/pages/overview";
 import { NewSessionPage, SessionPage, SessionsPage } from "@ludensagent/console/pages/sessions";
+import { SettingsPage } from "@ludensagent/console/pages/settings";
+import { SetupPage } from "@ludensagent/console/pages/setup";
 import { VoxelAtlasPage } from "@ludensagent/console/pages/voxel-atlas";
 import { BlueprintsPage } from "@ludensagent/console/pages/blueprints";
 import { resolveView, type View } from "@ludensagent/console/routing";
@@ -51,8 +58,11 @@ import { createStreamStore, type StreamStatus, type StreamStore } from "@ludensa
 import { useStreamSnapshot } from "@ludensagent/console/stream/use-stream";
 import { ToastProvider } from "@ludensagent/console/toast";
 import { PageHeader } from "@ludensagent/console/ui";
+import pkg from "../package.json";
 import logoUrl from "./assets/logo.svg";
 import styles from "./app.module.css";
+
+const APP_VERSION = typeof pkg.version === "string" && pkg.version.length > 0 ? pkg.version : "0.1.0";
 
 interface NavItem {
   readonly page: View["page"];
@@ -66,10 +76,12 @@ const menu: readonly NavItem[] = [
   { page: "sessions", labelKey: "nav.sessions", group: "observe", Icon: IconActivity },
   { page: "voxel-atlas", labelKey: "nav.voxelAtlas", group: "tools", Icon: IconCube },
   { page: "blueprints", labelKey: "nav.blueprints", group: "tools", Icon: IconBlueprint },
+  { page: "setup", labelKey: "nav.setup", group: "configure", Icon: IconSparkles },
   { page: "adapters", labelKey: "nav.adapters", group: "configure", Icon: IconPuzzle },
   { page: "models", labelKey: "nav.models", group: "configure", Icon: IconCpu },
   { page: "profiles", labelKey: "nav.profiles", group: "configure", Icon: IconUserCog },
   { page: "audit", labelKey: "nav.audit", group: "system", Icon: IconShield },
+  { page: "settings", labelKey: "nav.settings", group: "system", Icon: IconSliders },
 ];
 
 const NAV_GROUPS = [
@@ -94,6 +106,7 @@ const streamLabels: Readonly<Record<StreamStatus, MessageKey>> = {
 
 type ThemePreference = "light" | "dark" | "system";
 const THEME_STORAGE_KEY = "ludens.console.theme";
+const DEVELOPER_MODE_STORAGE_KEY = "ludens.console.developerMode";
 const THEME_ORDER: readonly ThemePreference[] = ["light", "dark", "system"];
 const THEME_LABELS: Readonly<Record<ThemePreference, MessageKey>> = {
   light: "theme.light",
@@ -117,6 +130,14 @@ function readTheme(): ThemePreference {
     // Ignore restricted storage environments.
   }
   return "light";
+}
+
+function readDeveloperMode(): boolean {
+  try {
+    return localStorage.getItem(DEVELOPER_MODE_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
 }
 
 function applyTheme(preference: ThemePreference): void {
@@ -174,13 +195,39 @@ function ConnectionStatus() {
 
 function Brand() {
   return (
-    <a className={styles.brand} href="#/overview" aria-label="Ludens 总览">
+    <a className={styles.brand} href="#/overview" aria-label="Ludens Agent 总览">
       <img className={styles.logo} src={logoUrl} width={28} height={28} alt="" />
       <span className={`${styles.brandCopy} ${styles.railText}`}>
-        <span className={styles.wordmark}>Ludens</span>
-        <span className={styles.brandSub}>{t("topbar.brandSub")}</span>
+        <span className={styles.wordmark}>Ludens Agent</span>
+        <span className={styles.versionTag}>v{APP_VERSION}</span>
       </span>
     </a>
+  );
+}
+
+function WorkspaceFooter() {
+  return (
+    <footer className={styles.workspaceFooter} aria-label="版权声明与外部链接">
+      <span>© {new Date().getFullYear()} Ludens Agent</span>
+      <a
+        href="https://www.ludensagent.com"
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label="访问 Ludens Agent 官网"
+      >
+        <IconGlobe size={14} />
+        <span>ludensagent.com</span>
+      </a>
+      <a
+        href="https://github.com/LudensAgent"
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label="访问 Ludens Agent GitHub"
+      >
+        <IconGitHub size={14} />
+        <span>GitHub</span>
+      </a>
+    </footer>
   );
 }
 
@@ -193,6 +240,8 @@ function breadcrumbTrail(view: View): readonly { readonly label: string; readonl
   switch (view.page) {
     case "overview":
       return [{ label: t("nav.overview") }];
+    case "setup":
+      return [{ label: t("nav.setup") }];
     case "sessions":
       if (view.id === "new") {
         return [
@@ -222,6 +271,8 @@ function breadcrumbTrail(view: View): readonly { readonly label: string; readonl
           ];
     case "audit":
       return [{ label: t("nav.audit") }];
+    case "settings":
+      return [{ label: t("nav.settings") }];
     case "voxel-atlas":
     case "blueprints": {
       const label = t(view.page === "blueprints" ? "nav.blueprints" : "nav.voxelAtlas");
@@ -239,10 +290,74 @@ function breadcrumbTrail(view: View): readonly { readonly label: string; readonl
   }
 }
 
-function signedInContent(view: View) {
+function DeveloperToolGate({
+  title,
+  onEnable,
+}: {
+  readonly title: string;
+  readonly onEnable: () => void;
+}) {
+  return (
+    <div className="stack view-enter">
+      <PageHeader
+        title={title}
+        description={tr(
+          "该页面属于开发者调试工具，默认隐藏以保持控制台简洁。",
+          "This view is a developer diagnostic tool, hidden by default to keep the console focused."
+        )}
+      />
+      <section className="panel stack" aria-label={tr("开发者模式提示", "Developer Mode Notice")}>
+        <p className="muted">
+          {tr(
+            "请在「设置」中开启开发者模式后查看体素地图与空间蓝图工作台。",
+            "Enable Developer Mode in Settings to access Voxel Atlas and Spatial Blueprints."
+          )}
+        </p>
+        <div className="toolbar">
+          <button type="button" className="button primary sm" onClick={onEnable}>
+            <IconSliders size={14} />
+            <span>{tr("立即开启开发者模式", "Enable Developer Mode")}</span>
+          </button>
+          <a className="button sm" href="#/settings">
+            <span>{tr("前往设置", "Open Settings")}</span>
+          </a>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function isSetupConfigured(status: SetupStatusView | null): boolean {
+  if (status === null || !status.available) {
+    return false;
+  }
+  if (typeof status.configured === "boolean") {
+    return status.configured;
+  }
+  return (
+    status.summary.enabledAdapterCount > 0 &&
+    status.summary.providerCount > 0 &&
+    status.summary.profileCount > 0
+  );
+}
+
+function signedInContent(
+  view: View,
+  options: {
+    readonly developerMode: boolean;
+    readonly onSetDeveloperMode: (enabled: boolean) => void;
+    readonly theme: ThemePreference;
+    readonly onSetTheme: (preference: ThemePreference) => void;
+    readonly setupConfigured: boolean;
+    readonly setupMockMode: boolean;
+    readonly onResetMockSetup?: () => Promise<void>;
+  }
+) {
   switch (view.page) {
     case "overview":
       return <OverviewPage />;
+    case "setup":
+      return <SetupPage />;
     case "sessions":
       return view.id === "new"
         ? <NewSessionPage />
@@ -250,9 +365,23 @@ function signedInContent(view: View) {
           ? <SessionPage key={view.id} sessionKey={view.id} tab={view.tab} runId={view.runId} />
           : <SessionsPage />;
     case "voxel-atlas":
-      return <VoxelAtlasPage sessionKey={view.sessionKey} />;
+      return options.developerMode ? (
+        <VoxelAtlasPage sessionKey={view.sessionKey} />
+      ) : (
+        <DeveloperToolGate
+          title={t("nav.voxelAtlas")}
+          onEnable={() => options.onSetDeveloperMode(true)}
+        />
+      );
     case "blueprints":
-      return <BlueprintsPage sessionKey={view.sessionKey} blueprintId={view.blueprintId} />;
+      return options.developerMode ? (
+        <BlueprintsPage sessionKey={view.sessionKey} blueprintId={view.blueprintId} />
+      ) : (
+        <DeveloperToolGate
+          title={t("nav.blueprints")}
+          onEnable={() => options.onSetDeveloperMode(true)}
+        />
+      );
     case "adapters":
       return <AdaptersPage packageId={view.id} />;
     case "models":
@@ -261,6 +390,18 @@ function signedInContent(view: View) {
       return <ProfilesPage key={view.id ?? ""} profileId={view.id} />;
     case "audit":
       return <AuditPage />;
+    case "settings":
+      return (
+        <SettingsPage
+          developerMode={options.developerMode}
+          onSetDeveloperMode={options.onSetDeveloperMode}
+          theme={options.theme}
+          onSetTheme={options.onSetTheme}
+          setupConfigured={options.setupConfigured}
+          setupMockMode={options.setupMockMode}
+          onResetMockSetup={options.onResetMockSetup}
+        />
+      );
     case "login":
       return (
         <PageHeader
@@ -281,6 +422,7 @@ function signedInContent(view: View) {
 }
 
 export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
+  const locale = useLocale();
   const { api, auth, stream } = backend;
   const hash = useSyncExternalStore(subscribeToRoute, currentHash);
   const authSnapshot = useSyncExternalStore(auth.subscribe, auth.getSnapshot);
@@ -290,7 +432,13 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
   const [theme, setTheme] = useState<ThemePreference>(readTheme);
+  const [developerMode, setDeveloperModeState] = useState<boolean>(readDeveloperMode);
+  const [setupStatus, setSetupStatus] = useState<SetupStatusView | null>(null);
+  const [setupProbed, setSetupProbed] = useState(false);
+  const [setupSkipped, setSetupSkipped] = useState(false);
+  const [activeInWizard, setActiveInWizard] = useState(false);
   const view = resolveView(hash);
+  const setupConfigured = isSetupConfigured(setupStatus);
   const label = pageTitle(view);
   const crumbs = breadcrumbTrail(view);
   const railToggleLabel = t(railCollapsed ? "nav.expandRail" : "nav.collapseRail");
@@ -306,6 +454,90 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
       // Ignore restricted storage environments.
     }
   }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DEVELOPER_MODE_STORAGE_KEY, developerMode ? "true" : "false");
+    } catch {
+      // Ignore restricted storage environments.
+    }
+  }, [developerMode]);
+
+  const setDeveloperMode = useCallback((enabled: boolean) => {
+    setDeveloperModeState(enabled);
+  }, []);
+
+  const refreshSetupStatus = useCallback(async () => {
+    if (!signedIn) return;
+    try {
+      const next = await fetchSetupStatus(auth.getToken());
+      setSetupStatus(next);
+    } catch {
+      setSetupStatus(null);
+    } finally {
+      setSetupProbed(true);
+    }
+  }, [signedIn, auth]);
+
+  useEffect(() => {
+    if (!signedIn) {
+      setSetupStatus(null);
+      setSetupProbed(false);
+      setActiveInWizard(false);
+      return;
+    }
+    void refreshSetupStatus();
+  }, [signedIn, refreshSetupStatus]);
+
+  // Track whether the user entered `#/setup` while still unconfigured so
+  // completing Step 4 does not abruptly yank them off the final launch card.
+  useEffect(() => {
+    if (view.page === "setup") {
+      if (setupProbed && !setupConfigured) {
+        setActiveInWizard(true);
+      }
+      return;
+    }
+    if (activeInWizard) {
+      setActiveInWizard(false);
+      void refreshSetupStatus();
+    }
+  }, [view.page, setupProbed, setupConfigured, activeInWizard, refreshSetupStatus]);
+
+  // Gate `#/setup` strictly to unconfigured instances; redirect unconfigured
+  // root visits straight into `#/setup`.
+  useEffect(() => {
+    if (!signedIn || !setupProbed) return;
+    if (view.page === "setup" && setupConfigured && !activeInWizard) {
+      window.location.hash = "#/overview";
+      return;
+    }
+    if (
+      setupStatus?.available === true &&
+      !setupConfigured &&
+      !setupSkipped &&
+      (hash === "" || hash === "#" || hash === "#/" || view.page === "overview")
+    ) {
+      window.location.hash = "#/setup";
+    }
+  }, [
+    signedIn,
+    setupProbed,
+    setupStatus?.available,
+    setupConfigured,
+    setupSkipped,
+    activeInWizard,
+    hash,
+    view.page,
+  ]);
+
+  const handleResetMockSetup = useCallback(async () => {
+    const next = await resetSetupMock(auth.getToken());
+    setSetupStatus(next);
+    setSetupSkipped(false);
+    setActiveInWizard(true);
+    window.location.hash = "#/setup";
+  }, [auth]);
 
   const cycleTheme = useCallback(() => {
     setTheme((current) => {
@@ -339,8 +571,8 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
   }, [signedIn]);
 
   useEffect(() => {
-    document.title = label ? `${label} · Ludens` : t("notFound.title");
-  }, [label]);
+    document.title = label ? `${label} · Ludens Agent` : t("notFound.title");
+  }, [label, locale]);
 
   useEffect(() => {
     if (authSnapshot.kind !== "probing") {
@@ -393,10 +625,12 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
 
   useEffect(() => {
     if (
+      view.page === "setup" ||
       view.page === "adapters" ||
       view.page === "models" ||
       view.page === "profiles" ||
       view.page === "audit" ||
+      view.page === "settings" ||
       view.page === "voxel-atlas" ||
       view.page === "blueprints" ||
       view.page === "missing"
@@ -416,8 +650,8 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
   }, []);
 
   const services = useMemo<ConsoleServices>(
-    () => ({ api, auth, stream, setStreamSession }),
-    [api, auth, stream, setStreamSession]
+    () => ({ api, auth, stream, setStreamSession, developerMode, setDeveloperMode }),
+    [api, auth, stream, setStreamSession, developerMode, setDeveloperMode]
   );
 
   const signOut = () => {
@@ -468,6 +702,56 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
     );
   }
 
+  if (view.page === "setup") {
+    if (setupProbed && setupConfigured && !activeInWizard) {
+      return null;
+    }
+    return (
+      <ConsoleProvider services={services}>
+        <ToastProvider>
+          <div className={styles.setupShell}>
+            <header className={styles.setupTopbar}>
+              <Brand />
+              <div className={styles.topbarActions}>
+                <button
+                  type="button"
+                  className={styles.langToggle}
+                  onClick={toggleLocale}
+                  aria-label={locale === "zh-CN" ? "Switch to English" : "切换为中文"}
+                  title={locale === "zh-CN" ? "Switch to English" : "切换为中文"}
+                >
+                  <IconGlobe size={14} />
+                  <span>{locale === "zh-CN" ? "中 / EN" : "EN / 中"}</span>
+                </button>
+                <button
+                  className="button sm text"
+                  type="button"
+                  aria-label={`${t("theme.label")}：${t(THEME_LABELS[theme])}`}
+                  title={`${t("theme.label")}：${t(THEME_LABELS[theme])}`}
+                  onClick={cycleTheme}
+                >
+                  <ThemeIcon theme={theme} />
+                  <span>{t(THEME_LABELS[theme])}</span>
+                </button>
+                <a
+                  className="button sm"
+                  href="#/overview"
+                  onClick={() => setSetupSkipped(true)}
+                >
+                  <span>{tr("进入控制台", "Open Console")}</span>
+                </a>
+              </div>
+            </header>
+            <main className={styles.setupMain} aria-label={label ?? t("nav.setup")}>
+              <SetupPage onExitSetup={() => setSetupSkipped(true)} />
+            </main>
+            <WorkspaceFooter />
+          </div>
+        </ToastProvider>
+      </ConsoleProvider>
+    );
+  }
+
   return (
     <ConsoleProvider services={services}>
       <ToastProvider>
@@ -492,13 +776,14 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
             </div>
 
             <nav className={styles.navigation} aria-label={t("nav.label")}>
-              {NAV_GROUPS.map((group) => (
+              {NAV_GROUPS.filter((group) => developerMode || group.id !== "tools").map((group) => (
                 <div key={group.id} className={styles.navGroup}>
                   <span className={`${styles.navGroupTitle} ${styles.railText}`}>
                     {t(group.labelKey)}
                   </span>
                   {menu
                     .filter((item) => item.group === group.id)
+                    .filter((item) => !(item.page === "setup" && setupConfigured))
                     .map(({ page, labelKey, Icon }) => (
                       <a
                         key={page}
@@ -555,7 +840,7 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
             <header className={styles.topbar}>
               <nav className={styles.breadcrumbs} aria-label={t("topbar.breadcrumb")}>
                 <a className={styles.crumbRoot} href="#/overview">
-                  Ludens
+                  Ludens Agent
                 </a>
                 {crumbs.map((crumb, index) => (
                   <span key={`${crumb.label}-${index}`} className={styles.crumbItem}>
@@ -570,6 +855,16 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
               </nav>
 
               <div className={styles.topbarActions}>
+                <button
+                  type="button"
+                  className={styles.langToggle}
+                  onClick={toggleLocale}
+                  aria-label={locale === "zh-CN" ? "Switch to English" : "切换为中文"}
+                  title={locale === "zh-CN" ? "Switch to English" : "切换为中文"}
+                >
+                  <IconGlobe size={14} />
+                  <span>{locale === "zh-CN" ? "中 / EN" : "EN / 中"}</span>
+                </button>
                 <button
                   type="button"
                   className={styles.commandTrigger}
@@ -592,20 +887,38 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
             <main className={styles.view} aria-label={label ?? t("nav.content")}>
               <div
                 className={
-                  view.page === "voxel-atlas" || view.page === "blueprints" ? styles.contentFull : styles.content
+                  developerMode && (view.page === "voxel-atlas" || view.page === "blueprints")
+                    ? styles.contentFull
+                    : styles.content
                 }
               >
-                {signedInContent(view)}
+                {signedInContent(view, {
+                  developerMode,
+                  onSetDeveloperMode: setDeveloperMode,
+                  theme,
+                  onSetTheme: setTheme,
+                  setupConfigured,
+                  setupMockMode: setupStatus?.mockMode === true,
+                  ...(setupStatus?.mockMode === true
+                    ? { onResetMockSetup: handleResetMockSetup }
+                    : {}),
+                })}
               </div>
             </main>
+            {!(developerMode && (view.page === "voxel-atlas" || view.page === "blueprints")) && (
+              <WorkspaceFooter />
+            )}
           </div>
         </div>
 
         <CommandPalette
           open={commandOpen}
+          developerMode={developerMode}
+          setupAvailable={!setupConfigured}
           onClose={closeCommand}
           onCycleTheme={cycleTheme}
           onToggleRail={toggleRail}
+          onToggleDeveloperMode={() => setDeveloperMode(!developerMode)}
         />
       </ToastProvider>
     </ConsoleProvider>

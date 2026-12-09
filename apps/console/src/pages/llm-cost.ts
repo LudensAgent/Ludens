@@ -1,0 +1,507 @@
+/**
+ * Pure Token & Cost estimation helpers for the operator console.
+ *
+ * Computes session-level and all-session-aggregate token totals and reference
+ * costs strictly from lightweight telemetry (`steh` + live `model:after`
+ * frames), without requiring full `debug.llmTrace` request/response logs.
+ */
+
+import type { SessionStehTelemetryView } from "@ludensagent/control-plane/api-types";
+import type { LiveModelCall } from "@ludensagent/console/stream/session-model";
+
+export type CurrencyCode = "CNY" | "USD";
+
+export interface LlmPricingConfig {
+  readonly presetId: string;
+  readonly currency: CurrencyCode;
+  /** Price per 1,000,000 cached input tokens. */
+  readonly cacheHitPerMillion: number;
+  /** Price per 1,000,000 uncached (cache-miss) input tokens. */
+  readonly cacheMissPerMillion: number;
+  /** Price per 1,000,000 output tokens. */
+  readonly outputPerMillion: number;
+}
+
+export interface LlmPricingPreset extends LlmPricingConfig {
+  readonly label: string;
+  readonly note: string;
+  readonly matchPatterns: readonly string[];
+}
+
+export const LLM_PRICING_PRESETS: readonly LlmPricingPreset[] = [
+  {
+    presetId: "deepseek-flash-offpeak",
+    label: "DeepSeek Flash · 空闲时段（官方）",
+    note: "¥0.02 命中 / ¥1.00 未命中 / ¥4.00 输出（每百万 Token）",
+    currency: "CNY",
+    cacheHitPerMillion: 0.02,
+    cacheMissPerMillion: 1.0,
+    outputPerMillion: 4.0,
+    matchPatterns: ["deepseek-flash", "deepseek-v4.1-flash", "deepseek-v4-flash"],
+  },
+  {
+    presetId: "deepseek-flash-peak",
+    label: "DeepSeek Flash · 高峰时段（官方）",
+    note: "¥0.04 命中 / ¥2.00 未命中 / ¥8.00 输出（每百万 Token）",
+    currency: "CNY",
+    cacheHitPerMillion: 0.04,
+    cacheMissPerMillion: 2.0,
+    outputPerMillion: 8.0,
+    matchPatterns: [],
+  },
+  {
+    presetId: "deepseek-v4-pro-offpeak",
+    label: "DeepSeek V4 Pro · 空闲时段（参考）",
+    note: "¥0.16 命中 / ¥4.80 未命中 / ¥14.40 输出（每百万 Token）",
+    currency: "CNY",
+    cacheHitPerMillion: 0.16,
+    cacheMissPerMillion: 4.8,
+    outputPerMillion: 14.4,
+    matchPatterns: ["deepseek-v4-pro", "deepseek-pro"],
+  },
+  {
+    presetId: "gpt-6.2-sol",
+    label: "OpenAI GPT-6.2 Sol（参考）",
+    note: "$0.25 命中 / $2.50 未命中 / $10.00 输出（每百万 Token）",
+    currency: "USD",
+    cacheHitPerMillion: 0.25,
+    cacheMissPerMillion: 2.5,
+    outputPerMillion: 10.0,
+    matchPatterns: ["gpt-6.2-sol", "gpt-6"],
+  },
+  {
+    presetId: "claude-sonnet-5.5",
+    label: "Anthropic Claude Sonnet 5.5（参考）",
+    note: "$0.30 命中 / $3.00 未命中 / $15.00 输出（每百万 Token）",
+    currency: "USD",
+    cacheHitPerMillion: 0.3,
+    cacheMissPerMillion: 3.0,
+    outputPerMillion: 15.0,
+    matchPatterns: ["claude-sonnet", "claude-opus"],
+  },
+  {
+    presetId: "gemini-4-neon",
+    label: "Google Gemini 4 Neon（参考）",
+    note: "$0.15 命中 / $1.25 未命中 / $5.00 输出（每百万 Token）",
+    currency: "USD",
+    cacheHitPerMillion: 0.15,
+    cacheMissPerMillion: 1.25,
+    outputPerMillion: 5.0,
+    matchPatterns: ["gemini-4"],
+  },
+  {
+    presetId: "local-free",
+    label: "本地模型（Ollama · 免费）",
+    note: "本地推理不产生 API 费用",
+    currency: "CNY",
+    cacheHitPerMillion: 0,
+    cacheMissPerMillion: 0,
+    outputPerMillion: 0,
+    matchPatterns: ["ollama", "qwen", "gemma", "llama"],
+  },
+];
+
+const PRICING_STORAGE_KEY = "ludens.console.llmPricing.v1";
+const STEH_WINDOWS_PER_HOUR = 30; // 120s sealed window => 30 windows/hour
+
+export function defaultPricingForModel(modelHint?: string): LlmPricingConfig {
+  const normalized = (modelHint ?? "").toLowerCase();
+  if (normalized.length > 0) {
+    const matched = LLM_PRICING_PRESETS.find((preset) =>
+      preset.matchPatterns.some((pattern) => normalized.includes(pattern))
+    );
+    if (matched !== undefined) {
+      return {
+        presetId: matched.presetId,
+        currency: matched.currency,
+        cacheHitPerMillion: matched.cacheHitPerMillion,
+        cacheMissPerMillion: matched.cacheMissPerMillion,
+        outputPerMillion: matched.outputPerMillion,
+      };
+    }
+  }
+  const fallback = LLM_PRICING_PRESETS[0]!;
+  return {
+    presetId: fallback.presetId,
+    currency: fallback.currency,
+    cacheHitPerMillion: fallback.cacheHitPerMillion,
+    cacheMissPerMillion: fallback.cacheMissPerMillion,
+    outputPerMillion: fallback.outputPerMillion,
+  };
+}
+
+export function loadSavedPricing(modelHint?: string): LlmPricingConfig {
+  try {
+    const raw = localStorage.getItem(PRICING_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed === "object" && parsed !== null) {
+        const rec = parsed as Record<string, unknown>;
+        const currency = rec["currency"] === "USD" ? "USD" : "CNY";
+        const hit = Number(rec["cacheHitPerMillion"]);
+        const miss = Number(rec["cacheMissPerMillion"]);
+        const out = Number(rec["outputPerMillion"]);
+        if (
+          Number.isFinite(hit) && hit >= 0 &&
+          Number.isFinite(miss) && miss >= 0 &&
+          Number.isFinite(out) && out >= 0
+        ) {
+          return {
+            presetId: typeof rec["presetId"] === "string" ? rec["presetId"] : "custom",
+            currency,
+            cacheHitPerMillion: hit,
+            cacheMissPerMillion: miss,
+            outputPerMillion: out,
+          };
+        }
+      }
+    }
+  } catch {
+    // Ignore storage failures in restricted browsers / tests.
+  }
+  return defaultPricingForModel(modelHint);
+}
+
+export function savePricing(config: LlmPricingConfig): void {
+  try {
+    localStorage.setItem(PRICING_STORAGE_KEY, JSON.stringify(config));
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+export function clearSavedPricing(): void {
+  try {
+    localStorage.removeItem(PRICING_STORAGE_KEY);
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+interface ExtendedStehWindow {
+  readonly endAt: number;
+  readonly actionsPerHour: number;
+  readonly eTokPerHour: number;
+  readonly eTokPerCall: number;
+  readonly callsPerHour?: number;
+  readonly breakdown?: {
+    readonly hitBase?: number;
+    readonly hitGrowth?: number;
+    readonly missBreak?: number;
+    readonly missDelta?: number;
+    readonly missTail?: number;
+    readonly out?: number;
+  };
+}
+
+interface ExtendedStehTailCall {
+  readonly at: number;
+  readonly eTok: number;
+  readonly operationId?: string;
+  readonly runId?: string;
+  readonly inputTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly cacheMissTokens?: number;
+  readonly outputTokens?: number;
+}
+
+interface ExtendedStehTelemetry extends SessionStehTelemetryView {
+  readonly weights?: {
+    readonly hit?: number;
+    readonly miss?: number;
+    readonly out?: number;
+    readonly model?: string;
+  };
+  readonly sealedWindows: readonly ExtendedStehWindow[];
+  readonly tailCalls: readonly ExtendedStehTailCall[];
+}
+
+export interface SessionTokenTotals {
+  readonly callCount: number;
+  readonly inputTokens: number;
+  readonly cacheHitTokens: number;
+  readonly cacheMissTokens: number;
+  readonly outputTokens: number;
+  readonly totalETok: number;
+  readonly hitRate: number | undefined;
+  readonly cacheKnown: boolean;
+  readonly windowCount: number;
+  readonly modelHint: string | undefined;
+  /**
+   * `persisted_exact`: reconstructed from persisted sealed windows + tail calls
+   * `live_only`: only from currently observed SSE calls (or tail calls)
+   * `etok_only`: persisted telemetry has only ETok windows without token breakdown
+   * `empty`: no model calls observed yet
+   */
+  readonly source: "persisted_exact" | "live_only" | "etok_only" | "empty";
+  readonly recentCalls: readonly RecentTokenCall[];
+}
+
+export interface RecentTokenCall {
+  readonly id: string;
+  readonly at: number;
+  readonly runId?: string;
+  readonly model?: string;
+  readonly inputTokens: number;
+  readonly cacheHitTokens: number;
+  readonly cacheMissTokens: number;
+  readonly outputTokens: number;
+}
+
+export function extractSessionTokenTotals(
+  persistedSteh?: SessionStehTelemetryView | null,
+  liveModelCalls: readonly LiveModelCall[] = [],
+  fallbackModelHint?: string
+): SessionTokenTotals {
+  const steh = (persistedSteh ?? undefined) as ExtendedStehTelemetry | undefined;
+  const hitWeight =
+    typeof steh?.weights?.hit === "number" && steh.weights.hit > 0
+      ? steh.weights.hit
+      : 0.1;
+  const missWeight =
+    typeof steh?.weights?.miss === "number" && steh.weights.miss > 0
+      ? steh.weights.miss
+      : 1.0;
+  const outWeight =
+    typeof steh?.weights?.out === "number" && steh.weights.out > 0
+      ? steh.weights.out
+      : 1.5;
+
+  let modelHint =
+    typeof steh?.weights?.model === "string" && steh.weights.model.length > 0
+      ? steh.weights.model
+      : fallbackModelHint;
+
+  let callCount = 0;
+  let cacheHitTokens = 0;
+  let cacheMissTokens = 0;
+  let outputTokens = 0;
+  let totalETok = 0;
+  let hasPersistedBreakdown = false;
+  let hasAnyCacheInfo = false;
+  const windowCount = steh?.sealedWindows.length ?? 0;
+
+  if (steh !== undefined) {
+    for (const win of steh.sealedWindows) {
+      const winETok = (win.eTokPerHour || 0) / STEH_WINDOWS_PER_HOUR;
+      totalETok += winETok;
+      const winCalls =
+        typeof win.callsPerHour === "number" && Number.isFinite(win.callsPerHour)
+          ? win.callsPerHour / STEH_WINDOWS_PER_HOUR
+          : win.eTokPerCall > 0
+            ? winETok / win.eTokPerCall
+            : 0;
+      callCount += winCalls;
+
+      const b = win.breakdown;
+      if (b !== undefined && winCalls > 0) {
+        hasPersistedBreakdown = true;
+        hasAnyCacheInfo = true;
+        const hitETokPerCall = (b.hitBase ?? 0) + (b.hitGrowth ?? 0);
+        const missETokPerCall = (b.missBreak ?? 0) + (b.missDelta ?? 0) + (b.missTail ?? 0);
+        const outETokPerCall = b.out ?? 0;
+        cacheHitTokens += (hitETokPerCall / hitWeight) * winCalls;
+        cacheMissTokens += (missETokPerCall / missWeight) * winCalls;
+        outputTokens += (outETokPerCall / outWeight) * winCalls;
+      }
+    }
+  }
+
+  const seenOpIds = new Set<string>();
+  const recentCalls: RecentTokenCall[] = [];
+
+  if (steh !== undefined) {
+    for (let idx = 0; idx < steh.tailCalls.length; idx += 1) {
+      const tc = steh.tailCalls[idx]!;
+      if (tc.operationId !== undefined) seenOpIds.add(tc.operationId);
+      callCount += 1;
+      totalETok += tc.eTok || 0;
+      if (typeof tc.inputTokens === "number" && tc.inputTokens >= 0) {
+        const hit = typeof tc.cacheReadTokens === "number" ? Math.max(0, tc.cacheReadTokens) : 0;
+        const miss =
+          typeof tc.cacheMissTokens === "number"
+            ? Math.max(0, tc.cacheMissTokens)
+            : Math.max(0, tc.inputTokens - hit);
+        const out = typeof tc.outputTokens === "number" ? Math.max(0, tc.outputTokens) : 0;
+        if (typeof tc.cacheReadTokens === "number" || typeof tc.cacheMissTokens === "number") {
+          hasAnyCacheInfo = true;
+        }
+        cacheHitTokens += hit;
+        cacheMissTokens += miss;
+        outputTokens += out;
+        recentCalls.push({
+          id: tc.operationId ?? `tail-${idx}-${tc.at}`,
+          at: tc.at,
+          ...(tc.runId === undefined ? {} : { runId: tc.runId }),
+          ...(modelHint === undefined ? {} : { model: modelHint }),
+          inputTokens: tc.inputTokens,
+          cacheHitTokens: hit,
+          cacheMissTokens: miss,
+          outputTokens: out,
+        });
+      }
+    }
+  }
+
+  // Merge deduplicated live SSE calls that happened after persisted snapshot.
+  const latestPersistedAt = Math.max(
+    steh?.sealedWindows[steh.sealedWindows.length - 1]?.endAt ?? 0,
+    steh?.tailCalls[steh.tailCalls.length - 1]?.at ?? 0
+  );
+
+  for (const call of liveModelCalls) {
+    if (modelHint === undefined && call.model !== undefined && call.model.length > 0) {
+      modelHint = call.model;
+    }
+    if (call.operationId !== undefined && seenOpIds.has(call.operationId)) {
+      continue;
+    }
+    if (latestPersistedAt > 0 && call.at <= latestPersistedAt) {
+      continue;
+    }
+    if (call.inputTokens === undefined || call.inputTokens <= 0) {
+      continue;
+    }
+    if (call.operationId !== undefined) seenOpIds.add(call.operationId);
+    const hit = call.cacheReadTokens ?? 0;
+    const miss = call.cacheMissTokens ?? Math.max(0, call.inputTokens - hit);
+    const out = call.outputTokens ?? 0;
+    if (call.cacheReadTokens !== undefined || call.cacheMissTokens !== undefined) {
+      hasAnyCacheInfo = true;
+    }
+    callCount += 1;
+    cacheHitTokens += hit;
+    cacheMissTokens += miss;
+    outputTokens += out;
+    totalETok += hitWeight * hit + missWeight * miss + outWeight * out;
+    recentCalls.push({
+      id: call.operationId ?? `live-${call.id}`,
+      at: call.at,
+      ...(call.runId === undefined ? {} : { runId: call.runId }),
+      ...(call.model === undefined ? {} : { model: call.model }),
+      inputTokens: call.inputTokens,
+      cacheHitTokens: hit,
+      cacheMissTokens: miss,
+      outputTokens: out,
+    });
+  }
+
+  const roundedCalls = Math.round(callCount);
+  const roundedHit = Math.round(cacheHitTokens);
+  const roundedMiss = Math.round(cacheMissTokens);
+  const roundedOut = Math.round(outputTokens);
+  const inputTokens = roundedHit + roundedMiss;
+  const hitRate = hasAnyCacheInfo && inputTokens > 0 ? roundedHit / inputTokens : undefined;
+
+  let source: SessionTokenTotals["source"] = "empty";
+  if (hasPersistedBreakdown) {
+    source = "persisted_exact";
+  } else if (inputTokens > 0 || roundedOut > 0) {
+    source = "live_only";
+  } else if (totalETok > 0) {
+    source = "etok_only";
+  }
+
+  recentCalls.sort((a, b) => b.at - a.at);
+
+  return {
+    callCount: roundedCalls,
+    inputTokens,
+    cacheHitTokens: roundedHit,
+    cacheMissTokens: roundedMiss,
+    outputTokens: roundedOut,
+    totalETok,
+    hitRate,
+    cacheKnown: hasAnyCacheInfo,
+    windowCount,
+    modelHint,
+    source,
+    recentCalls: recentCalls.slice(0, 30),
+  };
+}
+
+export interface LlmCostBreakdown {
+  readonly currency: CurrencyCode;
+  readonly totalCost: number;
+  readonly hitCost: number;
+  readonly missCost: number;
+  readonly outputCost: number;
+  readonly uncachedCost: number;
+  readonly savedByCache: number;
+  readonly hourlyCost: number | undefined;
+}
+
+export function calculateLlmCost(
+  totals: SessionTokenTotals,
+  pricing: LlmPricingConfig,
+  averageMegaETokPerHour?: number
+): LlmCostBreakdown {
+  const M = 1_000_000;
+  let hitCost: number;
+  let missCost: number;
+  let outputCost: number;
+  let totalCost: number;
+  let uncachedCost: number;
+  let savedByCache: number;
+
+  if (totals.source === "etok_only") {
+    // Fallback when only ETok is persisted (1 ETok ≈ 1 cache-miss token equivalent).
+    hitCost = 0;
+    missCost = (totals.totalETok / M) * pricing.cacheMissPerMillion;
+    outputCost = 0;
+    totalCost = missCost;
+    uncachedCost = missCost;
+    savedByCache = 0;
+  } else {
+    hitCost = (totals.cacheHitTokens / M) * pricing.cacheHitPerMillion;
+    missCost = (totals.cacheMissTokens / M) * pricing.cacheMissPerMillion;
+    outputCost = (totals.outputTokens / M) * pricing.outputPerMillion;
+    totalCost = hitCost + missCost + outputCost;
+    uncachedCost = (totals.inputTokens / M) * pricing.cacheMissPerMillion + outputCost;
+    savedByCache = Math.max(0, uncachedCost - totalCost);
+  }
+
+  const hourlyCost =
+    averageMegaETokPerHour !== undefined && Number.isFinite(averageMegaETokPerHour)
+      ? averageMegaETokPerHour * pricing.cacheMissPerMillion
+      : undefined;
+
+  return {
+    currency: pricing.currency,
+    totalCost,
+    hitCost,
+    missCost,
+    outputCost,
+    uncachedCost,
+    savedByCache,
+    hourlyCost,
+  };
+}
+
+export function calculateSingleCallCost(
+  call: Pick<RecentTokenCall, "cacheHitTokens" | "cacheMissTokens" | "outputTokens">,
+  pricing: LlmPricingConfig
+): number {
+  const M = 1_000_000;
+  return (
+    (call.cacheHitTokens / M) * pricing.cacheHitPerMillion +
+    (call.cacheMissTokens / M) * pricing.cacheMissPerMillion +
+    (call.outputTokens / M) * pricing.outputPerMillion
+  );
+}
+
+export function formatCurrency(amount: number, currency: CurrencyCode): string {
+  const symbol = currency === "USD" ? "$" : "¥";
+  if (!Number.isFinite(amount) || amount <= 0) return `${symbol}0.00`;
+  if (amount < 0.01) return `${symbol}${amount.toFixed(4)}`;
+  if (amount < 100) return `${symbol}${amount.toFixed(2)}`;
+  return `${symbol}${amount.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+export function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens >= 1_000_000_000) return `${(tokens / 1_000_000_000).toFixed(2)}B`;
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
+  if (tokens >= 10_000) return `${(tokens / 1_000).toFixed(1)}K`;
+  return Math.round(tokens).toLocaleString("zh-CN");
+}

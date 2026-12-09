@@ -16,6 +16,7 @@ import { isApiError } from "@ludensagent/console/api/client";
 import { useResource } from "@ludensagent/console/api/use-resource";
 import { useConsole } from "@ludensagent/console/console-context";
 import { formatIsoTime } from "@ludensagent/console/format";
+import { tr, useLocale } from "@ludensagent/console/i18n";
 import {
   adapterState,
   enableConfirmation,
@@ -50,7 +51,26 @@ import {
 import styles from "./management.module.css";
 
 function Loading({ label }: { label: string }) {
-  return <p className="muted" role="status">{label}</p>;
+  return (
+    <div className={styles.loadingSkeleton} role="status" aria-label={label}>
+      <div className={styles.loadingRow} aria-hidden="true">
+        <span className="empty-state-skel-dot" />
+        <span className="empty-state-skel-bar" style={{ width: "52%" }} />
+        <span className="empty-state-skel-bar" style={{ width: "18%", marginInlineStart: "auto" }} />
+      </div>
+      <div className={styles.loadingRow} aria-hidden="true">
+        <span className="empty-state-skel-dot" />
+        <span className="empty-state-skel-bar" style={{ width: "68%" }} />
+        <span className="empty-state-skel-bar" style={{ width: "14%", marginInlineStart: "auto" }} />
+      </div>
+      <div className={styles.loadingRow} aria-hidden="true">
+        <span className="empty-state-skel-dot" />
+        <span className="empty-state-skel-bar" style={{ width: "44%" }} />
+        <span className="empty-state-skel-bar" style={{ width: "22%", marginInlineStart: "auto" }} />
+      </div>
+      <p className="muted" style={{ fontSize: "0.84rem" }}>{label}</p>
+    </div>
+  );
 }
 
 type AdapterDialog = "plan" | "enable" | "disable" | "uninstall";
@@ -76,6 +96,7 @@ function LifecycleResult({
 }
 
 export function AdaptersPage({ packageId }: { packageId?: string }) {
+  useLocale();
   const { api, stream } = useConsole();
   const toast = useToast();
   const snapshot = useStreamSnapshot(stream);
@@ -231,12 +252,15 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
   return (
     <div className="stack view-enter">
       <PageHeader
-        title="适配器"
-        description="查看游戏包、知识资产和生命周期。安装不等于授权；授予仍按 Session 配置。"
+        title={tr("适配器", "Game Adapters")}
+        description={tr(
+          "查看游戏包、知识资产和生命周期。安装不等于授权；授予仍按 Session 配置。",
+          "Manage game adapter packages, knowledge assets, and lifecycle. Permissions are still granted per session."
+        )}
         actions={
           <button className="button sm" type="button" onClick={() => { catalog.reload(); sessions.reload(); }} disabled={catalog.loading}>
             <IconRefresh size={14} />
-            <span>刷新</span>
+            <span>{tr("刷新", "Refresh")}</span>
           </button>
         }
       />
@@ -269,9 +293,22 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
           {catalog.loading && catalog.data === undefined ? (
             <Loading label="正在读取目录…" />
           ) : entries.length === 0 ? (
-            <p className="muted">当前部署未提供可用的游戏包目录。</p>
+            <EmptyState
+              icon={<IconPuzzle size={18} />}
+              title="目录中暂无游戏包"
+              description="当前部署未提供可用的游戏包目录。"
+            />
           ) : filteredEntries.length === 0 ? (
-            <p className="muted">没有匹配当前搜索的游戏包。</p>
+            <EmptyState
+              icon={<IconPuzzle size={18} />}
+              title="没有匹配的游戏包"
+              description="没有匹配当前搜索的游戏包。"
+              action={
+                <button className="button sm" type="button" onClick={() => setQuery("")}>
+                  清除筛选
+                </button>
+              }
+            />
           ) : (
             <div className="table-scroll">
               <table className="data-table">
@@ -303,9 +340,20 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
 
         {selectedEntry === undefined ? (
           <section className={`panel ${styles.section}`}>
-            <h2>找不到该游戏包</h2>
-            <p className="muted">请从目录选择一个已链接的包。</p>
-            <a className="button" href="#/adapters">返回目录</a>
+            {packageId !== undefined ? (
+              <EmptyState
+                icon={<IconPuzzle size={18} />}
+                title="找不到该游戏包"
+                description="请从目录选择一个已链接的包。"
+                action={<a className="button sm" href="#/adapters">返回目录</a>}
+              />
+            ) : (
+              <EmptyState
+                icon={<IconPuzzle size={18} />}
+                title="选择或安装游戏适配器"
+                description="安装并启用游戏包后，可在此查看知识资产、契约、基础技能与预检结果。"
+              />
+            )}
           </section>
         ) : (
           <section className={`panel ${styles.section}`} aria-label={`${selectedEntry.gameId} 包详情`}>
@@ -540,6 +588,7 @@ function PlanFacts({ detail }: { detail: PackageDetailView }) {
 }
 
 export function ModelsPage() {
+  useLocale();
   const { api } = useConsole();
   const providers = useResource((signal) => api.listProviders({ limit: 200 }, { signal }), []);
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined);
@@ -550,12 +599,15 @@ export function ModelsPage() {
   return (
     <div className="stack view-enter">
       <PageHeader
-        title="模型"
-        description="配置 Agent 心智使用的模型 Provider。密钥只显示掩码。"
+        title={tr("模型", "Model Providers")}
+        description={tr(
+          "配置 Agent 心智使用的模型 Provider。密钥只显示掩码。",
+          "Configure LLM providers used by agent minds. API keys are always masked."
+        )}
         actions={
           <button className="button primary sm" type="button" onClick={() => { setCreating(true); setSelectedId(undefined); }}>
             <IconPlus size={14} />
-            <span>添加 Provider</span>
+            <span>{tr("添加 Provider", "Add Provider")}</span>
           </button>
         }
       />
@@ -572,7 +624,21 @@ export function ModelsPage() {
           {providers.loading && providers.data === undefined ? (
             <Loading label="正在读取 Provider…" />
           ) : list.length === 0 ? (
-            <p className="muted">尚未配置 Provider。</p>
+            <EmptyState
+              icon={<IconCpu size={18} />}
+              title="尚未配置 Provider"
+              description="添加一个大模型接口后，Agent 档案即可绑定并进行连通性测试。"
+              action={
+                <button
+                  className="button primary sm"
+                  type="button"
+                  onClick={() => { setCreating(true); setSelectedId(undefined); }}
+                >
+                  <IconPlus size={14} />
+                  <span>添加 Provider</span>
+                </button>
+              }
+            />
           ) : (
             <div className="stack">
               {list.map((provider) => (
@@ -594,7 +660,7 @@ export function ModelsPage() {
             </div>
           )}
         </section>
-        {(creating || selected !== undefined) && (
+        {creating || selected !== undefined ? (
           <ProviderForm
             key={creating ? "new" : selected?.providerId}
             provider={creating ? undefined : selected}
@@ -602,6 +668,24 @@ export function ModelsPage() {
             onSaved={(view) => { setCreating(false); setSelectedId(view.providerId); providers.reload(); }}
             onDeleted={() => { setSelectedId(undefined); setCreating(false); providers.reload(); }}
           />
+        ) : (
+          <section className={`panel ${styles.section}`}>
+            <EmptyState
+              icon={<IconCpu size={18} />}
+              title="选择或添加模型 Provider"
+              description="在左侧选择已有 Provider 查看接口配置并测试连通性，或点击右上角添加新的模型接口。"
+              action={
+                <button
+                  className="button sm"
+                  type="button"
+                  onClick={() => { setCreating(true); setSelectedId(undefined); }}
+                >
+                  <IconPlus size={14} />
+                  <span>添加 Provider</span>
+                </button>
+              }
+            />
+          </section>
         )}
       </div>
     </div>
@@ -889,6 +973,7 @@ function buildMindTemplate(
 }
 
 export function ProfilesPage({ profileId }: { profileId?: string }) {
+  useLocale();
   const { api } = useConsole();
   const profiles = useResource((signal) => api.listProfiles({ limit: 200 }, { signal }), []);
   const providers = useResource((signal) => api.listProviders({ limit: 200 }, { signal }), []);
@@ -903,12 +988,15 @@ export function ProfilesPage({ profileId }: { profileId?: string }) {
   return (
     <div className="stack view-enter">
       <PageHeader
-        title="档案"
-        description="管理人格、记忆作用域和两套心智。Agent 会根据需要自行请求切换。"
+        title={tr("档案", "Agent Profiles")}
+        description={tr(
+          "管理人格、记忆作用域和两套心智。Agent 会根据需要自行请求切换。",
+          "Manage agent personas, memory isolation, and fast/deliberate mind templates."
+        )}
         actions={
           <a className="button primary sm" href="#/profiles/new">
             <IconPlus size={14} />
-            <span>新建档案</span>
+            <span>{tr("新建档案", "New Profile")}</span>
           </a>
         }
       />
@@ -1214,7 +1302,7 @@ function ProfileForm({
                   placeholder="留空则不额外约束思考篇幅"
                 />
                 <small className="muted">
-                  仅在启用 reasoning 且内容非空时追加至末尾动态上下文，不影响历史 KV 缓存前缀（最多 {MAX_THINKING_GUIDANCE_CHARS} 字符）。
+                  <strong>默认优化（限制 LLM 过度思考）：</strong>仅在启用 reasoning 且内容非空时追加至末尾动态上下文，不影响历史 KV 缓存前缀（最多 {MAX_THINKING_GUIDANCE_CHARS} 字符）。
                 </small>
               </label>
               <div className="form-grid">
@@ -1227,7 +1315,7 @@ function ProfileForm({
           );
         })}
       </section>
-      <p className="muted">以上预算默认值与核心快速 / 深度模板一致（控制面当前未提供单独的默认值读取端点）。Agent 会根据需要自行请求切换；操作员只配置两套心智，不决定何时使用。</p>
+      <p className="note">以上预算默认值与核心快速 / 深度模板一致（控制面当前未提供单独的默认值读取端点）。Agent 会根据需要自行请求切换；操作员只配置两套心智，不决定何时使用。</p>
       {!creating && confirmDelete && (
         <Modal
           title={`删除 ${profile.displayName}？`}
@@ -1251,6 +1339,7 @@ function paramSummary(params: unknown): string {
 }
 
 export function AuditPage() {
+  useLocale();
   const { api } = useConsole();
   const first = useResource((signal) => api.listAudit({ limit: 100 }, { signal }), []);
   const [entries, setEntries] = useState<readonly AuditEntryBody[]>([]);
@@ -1300,12 +1389,15 @@ export function AuditPage() {
   return (
     <div className="stack view-enter">
       <PageHeader
-        title="审计"
-        description="按时间查看操作员动作、脱敏参数和结果。"
+        title={tr("审计", "Audit Log")}
+        description={tr(
+          "按时间查看操作员动作、脱敏参数和结果。",
+          "Chronological record of operator actions, redacted arguments, and outcomes."
+        )}
         actions={
           <button className="button sm" type="button" onClick={first.reload} disabled={first.loading}>
             <IconRefresh size={14} />
-            <span>刷新</span>
+            <span>{tr("刷新", "Refresh")}</span>
           </button>
         }
       />
@@ -1359,7 +1451,20 @@ export function AuditPage() {
         ) : ordered.length === 0 ? (
           <EmptyState title="该范围暂无审计记录" />
         ) : filtered.length === 0 ? (
-          <p className="muted">没有匹配当前筛选条件的审计记录。</p>
+          <EmptyState
+            icon={<IconShield size={18} />}
+            title="没有匹配的审计记录"
+            description="没有匹配当前筛选条件的审计记录。"
+            action={
+              <button
+                className="button sm"
+                type="button"
+                onClick={() => { setQuery(""); setResultFilter("all"); }}
+              >
+                重置筛选
+              </button>
+            }
+          />
         ) : (
           <div className="table-scroll">
             <table className="data-table">
