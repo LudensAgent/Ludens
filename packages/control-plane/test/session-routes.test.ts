@@ -835,6 +835,98 @@ describe("session routes", { timeout: 30_000 }, () => {
     }
   });
 
+  it("interrupts an in-flight Run and delivers an operator message atomically when interrupt is true", async () => {
+    let callIndex = 0;
+    let firstAborted = false;
+    let notifyFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      notifyFirstStarted = resolve;
+    });
+    let secondRequestText = "";
+    let notifySecondCompleted!: () => void;
+    const secondCompleted = new Promise<void>((resolve) => {
+      notifySecondCompleted = resolve;
+    });
+
+    const scriptedFetch: typeof fetch = (_input, init) => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        notifyFirstStarted();
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              firstAborted = true;
+              reject(init.signal?.reason ?? new Error("aborted"));
+            },
+            { once: true }
+          );
+        });
+      }
+      secondRequestText = typeof init?.body === "string" ? init.body : "";
+      notifySecondCompleted();
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            id: "cmpl-2",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: "received suggestion" },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+      );
+    };
+
+    const harness = await startApp({ providerFetch: scriptedFetch });
+    try {
+      await prepare(harness);
+      await createSession(harness);
+      const startRes = await postJson(
+        harness.url,
+        "/api/v1/sessions/s1/start",
+        {}
+      );
+      assert.equal(startRes.status, 200);
+      await firstStarted;
+
+      const msgRes = await postJson(
+        harness.url,
+        "/api/v1/sessions/s1/messages",
+        { content: "check the north cave", interrupt: true }
+      );
+      assert.equal(msgRes.status, 202);
+      const msgBody = (await msgRes.json()) as {
+        accepted?: boolean;
+        trigger?: string;
+        annotation?: string;
+        interruptedRunId?: string;
+      };
+      assert.equal(msgBody.accepted, true);
+      assert.equal(msgBody.trigger, "user_input");
+      assert.equal(msgBody.annotation, "operator_message");
+      assert.equal(typeof msgBody.interruptedRunId, "string");
+      assert.equal(firstAborted, true);
+
+      await secondCompleted;
+      assert.match(secondRequestText, /check the north cave/);
+
+      const stopRes = await postJson(
+        harness.url,
+        "/api/v1/sessions/s1/stop",
+        {}
+      );
+      assert.equal(stopRes.status, 200);
+    } finally {
+      await stopApp(harness);
+    }
+  });
+
   it("defaults deliberate reasoning effort to low for deepseek providers when unset", async () => {
     const seenBodies: Array<Record<string, unknown>> = [];
     let notifyFirstCall!: () => void;

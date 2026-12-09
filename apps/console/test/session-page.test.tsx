@@ -1711,4 +1711,63 @@ describe("overview", () => {
     await render(<SessionPage sessionKey="alpha" tab="skill-metrics" />, services);
     expect(container.textContent).toContain("Skill 异常统计属于开发者模式");
   });
+
+  it("allows sending operator messages while a Run is active with interrupt: true", async () => {
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    const { services } = createServices({
+      onCall: (path, method, init) => {
+        if (path.endsWith("/sessions/alpha/messages") && method === "POST" && init?.body !== undefined) {
+          sentPayloads.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        }
+      },
+      respond: (path, method) => {
+        if (path.endsWith("/sessions/alpha") && method === "GET") {
+          return {
+            ...sessionDetailSample,
+            state: { ...sessionStateSample, phase: "running" },
+            counters: {
+              runsThisWindow: 3,
+              activeRun: { runId: "run-active-99", turnId: "turn-99" },
+              openExecutions: 0,
+            },
+          };
+        }
+        if (path.endsWith("/sessions/alpha/messages") && method === "POST") {
+          return {
+            accepted: true,
+            trigger: "user_input",
+            annotation: "operator_message",
+            interruptedRunId: "run-active-99",
+          };
+        }
+        if (path.endsWith("/sessions/alpha/runs")) return { items: [] };
+        return { items: [], workspace: null };
+      },
+    });
+
+    await render(<SessionPage sessionKey="alpha" />, services);
+    const input = container.querySelector<HTMLInputElement>('input[name="message"]');
+    expect(input).not.toBeNull();
+    expect(input!.disabled).toBe(false);
+
+    const submitButton = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("中断并发送")
+    );
+    expect(submitButton).toBeDefined();
+    expect(submitButton!.disabled).toBe(false);
+
+    act(() => {
+      setValue(input!, "先回基地补充食物");
+    });
+    const form = input!.closest("form")!;
+    act(() => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    expect(sentPayloads).toEqual([
+      { content: "先回基地补充食物", interrupt: true },
+    ]);
+    expect(container.textContent).toContain("已中断 Run #");
+  });
 });

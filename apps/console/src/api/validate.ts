@@ -558,6 +558,7 @@ export function parseMessageAccepted(value: unknown): {
   readonly accepted: boolean;
   readonly trigger: string;
   readonly annotation?: string;
+  readonly interruptedRunId?: string;
 } {
   const entry = object(value, "messageAccepted");
   return {
@@ -569,6 +570,14 @@ export function parseMessageAccepted(value: unknown): {
           annotation: text(
             entry["annotation"],
             "messageAccepted.annotation"
+          ),
+        }),
+    ...(entry["interruptedRunId"] === undefined
+      ? {}
+      : {
+          interruptedRunId: text(
+            entry["interruptedRunId"],
+            "messageAccepted.interruptedRunId"
           ),
         }),
   };

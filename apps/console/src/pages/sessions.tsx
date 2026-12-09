@@ -746,14 +746,20 @@ export function SessionPage({
     const content = message.trim();
     if (content.length === 0) return;
     const result = await messaging.run(() =>
-      api.sendSessionMessage(sessionKey, content)
+      api.sendSessionMessage(sessionKey, content, { interrupt: true })
     );
     if (result !== undefined) {
       setMessage("");
-      const feedback = tr(
-        "操作员消息已受理；结果可通过 Run 时间线查看。",
-        "Operator message accepted; check the Run timeline."
-      );
+      const feedback =
+        result.interruptedRunId !== undefined
+          ? tr(
+              `已中断 Run #${compactRunId(result.interruptedRunId)} 并受理操作员消息；结果可通过 Run 时间线查看。`,
+              `Interrupted Run #${compactRunId(result.interruptedRunId)} and accepted operator message; check the Run timeline.`
+            )
+          : tr(
+              "操作员消息已受理；结果可通过 Run 时间线查看。",
+              "Operator message accepted; check the Run timeline."
+            );
       setNotice(feedback);
       toast.push(feedback, "info");
     }
@@ -1295,13 +1301,12 @@ export function SessionPage({
                     phaseValue !== "running"
                       ? tr("Session 未在运行中，启动后可发送建议", "Session is not running; start it to send suggestions")
                       : activeRunId !== undefined
-                        ? tr("当前有 Run 正在执行，结束后可发送建议", "A Run is active; send suggestions after it finishes")
+                        ? tr("当前有 Run 正在执行，发送将自动中断并立即送达（Agent 可采纳、修改或忽略）", "A Run is active — sending will interrupt it and deliver immediately (Agent may adopt, modify, or ignore)")
                         : tr("输入给 Agent 的建议（Agent 可采纳、修改或忽略）", "Enter a suggestion for the Agent (it may adopt, modify, or ignore)")
                   }
                   required
                   disabled={
                     phaseValue !== "running" ||
-                    activeRunId !== undefined ||
                     messaging.busy
                   }
                   autoComplete="off"
@@ -1312,20 +1317,32 @@ export function SessionPage({
                 type="submit"
                 disabled={
                   phaseValue !== "running" ||
-                  activeRunId !== undefined ||
                   messaging.busy
                 }
               >
-                <IconSend size={14} />
-                <span>{messaging.busy ? tr("发送中…", "Sending…") : tr("发送", "Send")}</span>
+                {activeRunId !== undefined ? <IconZap size={14} /> : <IconSend size={14} />}
+                <span>
+                  {messaging.busy
+                    ? activeRunId !== undefined
+                      ? tr("中断并发送中…", "Interrupting & sending…")
+                      : tr("发送中…", "Sending…")
+                    : activeRunId !== undefined
+                      ? tr("中断并发送", "Interrupt & Send")
+                      : tr("发送", "Send")}
+                </span>
               </button>
             </form>
             <div className={styles.composeFoot}>
               <small className="muted">
-                {tr(
-                  "操作员消息是建议，不是指令覆盖；Agent 可以采用、修改或忽略。",
-                  "Operator messages are suggestions, not command overrides; the Agent may adopt, modify, or ignore them."
-                )}
+                {activeRunId !== undefined
+                  ? tr(
+                      "当前有 Run 执行中；发送会自动中断该 Run 并立即送达建议，Agent 仍可自行决定采纳、修改或忽略。",
+                      "A Run is active; sending will interrupt it and deliver immediately. The Agent still decides whether to adopt, modify, or ignore it."
+                    )
+                  : tr(
+                      "操作员消息是建议，不是指令覆盖；Agent 可以采用、修改或忽略。",
+                      "Operator messages are suggestions, not command overrides; the Agent may adopt, modify, or ignore them."
+                    )}
               </small>
               <details className={styles.inlineDetails}>
                 <summary>高级 · 下一次 Run 心智覆盖</summary>

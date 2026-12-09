@@ -322,11 +322,12 @@ export interface ApiClient {
   sendSessionMessage(
     sessionKey: string,
     content: string,
-    options?: WriteOptions
+    options?: WriteOptions & { readonly interrupt?: boolean }
   ): Promise<{
     readonly accepted: boolean;
     readonly trigger: string;
     readonly annotation?: string;
+    readonly interruptedRunId?: string;
   }>;
   setNextMode(
     sessionKey: string,
@@ -878,11 +879,20 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         accepted: boolean;
         trigger: string;
         annotation?: string;
+        interruptedRunId?: string;
       }>(
         "POST",
         `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/messages`,
         parseMessageAccepted,
-        { ...writeOptions(options), body: { content } }
+        {
+          ...writeOptions(options),
+          body: {
+            content,
+            ...(options?.interrupt === undefined
+              ? {}
+              : { interrupt: options.interrupt }),
+          },
+        }
       );
     },
     setNextMode(sessionKey, mode, reason, options) {

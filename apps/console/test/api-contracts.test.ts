@@ -105,6 +105,10 @@ describe("api client endpoint contracts", () => {
     await api.resumeSession("alpha");
     await api.stopSession("alpha");
     await api.sendSessionMessage("alpha", "hello");
+    const interruptAccepted = await api.sendSessionMessage("alpha", "urgent", {
+      interrupt: true,
+    });
+    expect(interruptAccepted.accepted).toBe(true);
     await api.setNextMode("alpha", "fast");
     await api.setNextMode("alpha", "deliberate", "operator");
     await api.interruptSession("alpha");
@@ -138,6 +142,7 @@ describe("api client endpoint contracts", () => {
       { method: "POST", url: "/api/v1/sessions/alpha/resume" },
       { method: "POST", url: "/api/v1/sessions/alpha/stop" },
       { method: "POST", url: "/api/v1/sessions/alpha/messages" },
+      { method: "POST", url: "/api/v1/sessions/alpha/messages" },
       { method: "POST", url: "/api/v1/sessions/alpha/next-mode" },
       { method: "POST", url: "/api/v1/sessions/alpha/next-mode" },
       { method: "POST", url: "/api/v1/sessions/alpha/interrupt" },
@@ -156,14 +161,15 @@ describe("api client endpoint contracts", () => {
     expect(summary[11]!.body).toEqual({});
     expect(summary[12]!.body).toEqual({ interrupt: true });
     expect(summary[15]!.body).toEqual({ content: "hello" });
-    expect(summary[16]!.body).toEqual({ mode: "fast" });
-    expect(summary[17]!.body).toEqual({
+    expect(summary[16]!.body).toEqual({ content: "urgent", interrupt: true });
+    expect(summary[17]!.body).toEqual({ mode: "fast" });
+    expect(summary[18]!.body).toEqual({
       mode: "deliberate",
       reason: "operator",
     });
-    expect(summary[18]!.body).toEqual({});
-    expect(summary[19]!.body).toEqual({ reason: "operator" });
-    expect(summary[20]!.body).toEqual({
+    expect(summary[19]!.body).toEqual({});
+    expect(summary[20]!.body).toEqual({ reason: "operator" });
+    expect(summary[21]!.body).toEqual({
       vector: { frustration: 0.75, curiosity: 0.5 },
     });
   });

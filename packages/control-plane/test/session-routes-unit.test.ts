@@ -61,6 +61,9 @@ function build(options: {
     options?: { readonly waitForFirstRun?: boolean }
   ) => Promise<void>;
   readonly activeRun?: { runId: string; turnId: string };
+  readonly getActiveRun?: () => { runId: string; turnId: string } | undefined;
+  readonly interruptRunImpl?: (runId: string, reason: string) => Promise<void>;
+  readonly messageInterruptTimeoutMs?: number;
   readonly runError?: unknown;
   readonly runImpl?: (input: Record<string, unknown>) => Promise<unknown>;
   readonly runs?: readonly unknown[];
@@ -105,7 +108,10 @@ function build(options: {
     runtime: {
       async getSessionStatus() {
         return {
-          activeRun: options.activeRun,
+          activeRun:
+            options.getActiveRun !== undefined
+              ? options.getActiveRun()
+              : options.activeRun,
           openExecutionIds: [],
           ...(options.mode === undefined
             ? {}
@@ -119,8 +125,11 @@ function build(options: {
       ) {
         modeCalls.push({ mode, reason });
       },
-      async interruptRun(_id: string, runId: string) {
+      async interruptRun(_id: string, runId: string, reason: string) {
         interruptCalls.push(runId);
+        if (options.interruptRunImpl !== undefined) {
+          await options.interruptRunImpl(runId, reason);
+        }
       },
       async run(input: Record<string, unknown>) {
         runCalls.push(input);
@@ -318,6 +327,9 @@ function build(options: {
     stores,
     catalog,
     dataDir: options.dataDir ?? ".",
+    ...(options.messageInterruptTimeoutMs === undefined
+      ? {}
+      : { messageInterruptTimeoutMs: options.messageInterruptTimeoutMs }),
     ...(options.onSessionLive === undefined
       ? {}
       : { onSessionLive: options.onSessionLive }),
@@ -940,6 +952,173 @@ describe("session route edge cases", () => {
       annotation: "operator_message",
       note: "the Run result is observable via runs and SSE",
     });
+  });
+
+  it("interrupts an active Run and delivers operator messages atomically when interrupt is true", async () => {
+    const reasons: string[] = [];
+    let currentRun: { runId: string; turnId: string } | undefined = {
+      runId: "run-active-1",
+      turnId: "turn-1",
+    };
+    const { handler, interruptCalls, runCalls } = build({
+      getActiveRun: () => currentRun,
+      interruptRunImpl: async (_runId, reason) => {
+        reasons.push(reason);
+        currentRun = undefined;
+      },
+    });
+    const route = handler("POST", "/api/v1/sessions/:sessionKey/messages");
+    const result = await route.handler(
+      context(route.params, { content: "switch to mining", interrupt: true })
+    );
+    assert.equal(result.status, 202);
+    assert.deepEqual(interruptCalls, ["run-active-1"]);
+    assert.deepEqual(reasons, ["operator_message"]);
+    assert.equal(runCalls.length, 1);
+    const trigger = runCalls[0]!["trigger"] as Record<string, unknown>;
+    assert.equal(trigger["type"], "user_input");
+    assert.equal(trigger["content"], "[operator_message] switch to mining");
+    assert.deepEqual(result.body, {
+      accepted: true,
+      trigger: "user_input",
+      annotation: "operator_message",
+      interruptedRunId: "run-active-1",
+      note: "the Run result is observable via runs and SSE",
+    });
+  });
+
+  it("handles interrupt-message edge cases (idle session, racing run, timeout, invalid input, interrupt error)", async () => {
+    // 1. No active Run: delivers without interrupting and omits interruptedRunId.
+    {
+      const { handler, interruptCalls } = build({});
+      const route = handler("POST", "/api/v1/sessions/:sessionKey/messages");
+      const result = await route.handler(
+        context(route.params, { content: "hello idle", interrupt: true })
+      );
+      assert.equal(result.status, 202);
+      assert.deepEqual(interruptCalls, []);
+      assert.deepEqual(result.body, {
+        accepted: true,
+        trigger: "user_input",
+        annotation: "operator_message",
+        note: "the Run result is observable via runs and SSE",
+      });
+    }
+
+    // 2. A racing Run slips in after the first interrupt (session_busy): interrupts the usurper and succeeds.
+    {
+      let currentRun: { runId: string; turnId: string } | undefined = {
+        runId: "run-1",
+        turnId: "turn-1",
+      };
+      let runAttempt = 0;
+      const { handler, interruptCalls } = build({
+        getActiveRun: () => currentRun,
+        interruptRunImpl: async () => {
+          currentRun = undefined;
+        },
+        runImpl: async () => {
+          runAttempt += 1;
+          if (runAttempt === 1) {
+            currentRun = { runId: "run-racer-2", turnId: "turn-2" };
+            throw Object.assign(new Error("busy"), { code: "session_busy" });
+          }
+          return { status: "completed" };
+        },
+      });
+      const route = handler("POST", "/api/v1/sessions/:sessionKey/messages");
+      const result = await route.handler(
+        context(route.params, { content: "beat the racer", interrupt: true })
+      );
+      assert.equal(result.status, 202);
+      assert.deepEqual(interruptCalls, ["run-1", "run-racer-2"]);
+      assert.equal(
+        (result.body as Record<string, unknown>)["interruptedRunId"],
+        "run-racer-2"
+      );
+    }
+
+    // 3. Stale run on interruptRun (session_busy): re-checks and delivers.
+    {
+      let currentRun: { runId: string; turnId: string } | undefined = {
+        runId: "run-stale",
+        turnId: "turn-1",
+      };
+      const { handler } = build({
+        getActiveRun: () => currentRun,
+        interruptRunImpl: async () => {
+          currentRun = undefined;
+          throw Object.assign(new Error("stale run"), { code: "session_busy" });
+        },
+      });
+      const route = handler("POST", "/api/v1/sessions/:sessionKey/messages");
+      const result = await route.handler(
+        context(route.params, { content: "stale handled", interrupt: true })
+      );
+      assert.equal(result.status, 202);
+      assert.equal(
+        (result.body as Record<string, unknown>)["interruptedRunId"],
+        undefined
+      );
+    }
+
+    // 4. Non-boolean interrupt rejected with 400 invalid_input.
+    {
+      const { handler } = build({});
+      const route = handler("POST", "/api/v1/sessions/:sessionKey/messages");
+      await assert.rejects(
+        async () =>
+          route.handler(
+            context(route.params, { content: "bad", interrupt: "yes" })
+          ),
+        (error: unknown) =>
+          error instanceof HttpError &&
+          error.status === 400 &&
+          error.code === "invalid_input"
+      );
+    }
+
+    // 5. Interrupt timeout returns 409 run_active without hanging.
+    {
+      const { handler } = build({
+        activeRun: { runId: "run-stuck", turnId: "turn-1" },
+        messageInterruptTimeoutMs: 25,
+        interruptRunImpl: async () => new Promise<void>(() => undefined),
+      });
+      const route = handler("POST", "/api/v1/sessions/:sessionKey/messages");
+      await assert.rejects(
+        async () =>
+          route.handler(
+            context(route.params, { content: "timeout", interrupt: true })
+          ),
+        (error: unknown) =>
+          error instanceof HttpError &&
+          error.status === 409 &&
+          error.code === "run_active"
+      );
+    }
+
+    // 6. Unexpected interrupt error returns 500 run_interrupt_failed with sanitized path.
+    {
+      const { handler } = build({
+        activeRun: { runId: "run-err", turnId: "turn-1" },
+        interruptRunImpl: async () => {
+          throw new Error("cannot open /var/lib/ludens/secret.json");
+        },
+      });
+      const route = handler("POST", "/api/v1/sessions/:sessionKey/messages");
+      await assert.rejects(
+        async () =>
+          route.handler(
+            context(route.params, { content: "err", interrupt: true })
+          ),
+        (error: unknown) =>
+          error instanceof HttpError &&
+          error.status === 500 &&
+          error.code === "run_interrupt_failed" &&
+          error.message === "cannot open [path]"
+      );
+    }
   });
 
   it("pauses a resumed Session when the Driver cannot restart", async () => {

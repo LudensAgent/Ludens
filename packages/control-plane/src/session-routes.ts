@@ -69,6 +69,8 @@ export interface SessionRoutesOptions {
   readonly catalog: AdapterCatalog;
   readonly dataDir: string;
   readonly clock?: () => number;
+  /** Maximum time to wait for an active Run to stop when `POST /messages` sets `interrupt: true`. */
+  readonly messageInterruptTimeoutMs?: number;
   /**
    * Called once a Session's runtime exists and before its Driver starts the
    * opening Run. The observer subscription must be in place first, otherwise
@@ -114,6 +116,43 @@ function publicState(record: SessionStateRecord): SessionStateRecord {
 
 function publicDriverError(value: unknown): string | null {
   return sanitizeOperatorError(value) ?? null;
+}
+
+const DEFAULT_MESSAGE_INTERRUPT_TIMEOUT_MS = 10_000;
+const MAX_MESSAGE_INTERRUPT_ATTEMPTS = 5;
+
+function errorCodeOf(error: unknown): string {
+  return typeof error === "object" && error !== null && "code" in error
+    ? String((error as { code?: unknown }).code)
+    : "";
+}
+
+async function awaitWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number
+): Promise<
+  | { readonly status: "resolved"; readonly value: T }
+  | { readonly status: "rejected"; readonly error: unknown }
+  | { readonly status: "timed_out" }
+> {
+  const settled = promise.then(
+    (value) => ({ status: "resolved" as const, value }),
+    (error: unknown) => ({ status: "rejected" as const, error })
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<{ readonly status: "timed_out" }>((resolve) => {
+    timer = setTimeout(
+      () => resolve({ status: "timed_out" }),
+      Math.max(1, timeoutMs)
+    );
+  });
+  try {
+    return await Promise.race([settled, timeout]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 function reasonText(value: unknown): string | undefined {
@@ -640,81 +679,204 @@ export function createSessionRoutes(
       path: `${API_PREFIX}/sessions/:sessionKey/messages`,
       handler: async (context) => {
         const sessionKey = context.params["sessionKey"]!;
-        const state = await requireSession(sessionKey);
-        if (state.phase !== "running") {
-          throw new HttpError(
-            409,
-            "invalid_phase",
-            `session ${sessionKey} is ${state.phase}`
-          );
-        }
         const body = objectBody(context.body);
         const content = requiredString(body["content"], "content");
-        const port = await requireLive(sessionKey);
-        const runActiveError = (): HttpError =>
-          new HttpError(
-            409,
-            "run_active",
-            "the session is already running a Run"
+        const rawInterrupt = body["interrupt"];
+        if (rawInterrupt !== undefined && typeof rawInterrupt !== "boolean") {
+          throw new HttpError(
+            400,
+            "invalid_input",
+            "interrupt must be a boolean"
           );
-        const status = await port.runtime.getSessionStatus(port.sessionId);
-        if (status.activeRun !== undefined) {
-          throw runActiveError();
         }
+        const interrupt = rawInterrupt === true;
         const annotation = `[operator_message] ${content}`;
-        let settleAccepted!: () => void;
-        let rejectAccepted!: (error: unknown) => void;
-        const accepted = new Promise<void>((resolve, reject) => {
-          settleAccepted = resolve;
-          rejectAccepted = reject;
-        });
-        // Wait for this specific Run to be accepted by MindRuntime (via
-        // `onAccepted`) or fail pre-acceptance (`session_busy` / startup error)
-        // instead of polling `activeRun`, which could belong to a concurrent
-        // wakeup Run.
-        void port.runtime
-          .run({
-            sessionId: port.sessionId,
-            trigger: { type: "user_input", content: annotation },
-            onAccepted() {
-              settleAccepted();
-            },
-          })
-          .then(
-            () => {
-              settleAccepted();
-            },
-            (error: unknown) => {
-              rejectAccepted(error);
+        const runActiveError = (
+          message = "the session is already running a Run"
+        ): HttpError => new HttpError(409, "run_active", message);
+        const startMessageRun = async (
+          port: Awaited<ReturnType<typeof requireLive>>
+        ): Promise<"accepted" | "session_busy"> => {
+          let settleAccepted!: () => void;
+          let rejectAccepted!: (error: unknown) => void;
+          const accepted = new Promise<void>((resolve, reject) => {
+            settleAccepted = resolve;
+            rejectAccepted = reject;
+          });
+          // Wait for this specific Run to be accepted by MindRuntime (via
+          // `onAccepted`) or fail pre-acceptance (`session_busy` / startup error)
+          // instead of polling `activeRun`, which could belong to a concurrent
+          // wakeup Run.
+          void port.runtime
+            .run({
+              sessionId: port.sessionId,
+              trigger: { type: "user_input", content: annotation },
+              onAccepted() {
+                settleAccepted();
+              },
+            })
+            .then(
+              () => {
+                settleAccepted();
+              },
+              (error: unknown) => {
+                rejectAccepted(error);
+              }
+            );
+          try {
+            await accepted;
+            return "accepted";
+          } catch (error) {
+            if (errorCodeOf(error) === "session_busy") {
+              return "session_busy";
             }
-          );
-        try {
-          await accepted;
-        } catch (error) {
-          const code =
-            typeof error === "object" && error !== null && "code" in error
-              ? String((error as { code?: unknown }).code)
-              : "";
-          if (code === "session_busy") {
+            const rawMessage =
+              error instanceof Error ? error.message : String(error);
+            throw new HttpError(
+              500,
+              "run_start_failed",
+              sanitizeOperatorError(rawMessage) ?? "run failed to start"
+            );
+          }
+        };
+
+        if (!interrupt) {
+          const state = await requireSession(sessionKey);
+          if (state.phase !== "running") {
+            throw new HttpError(
+              409,
+              "invalid_phase",
+              `session ${sessionKey} is ${state.phase}`
+            );
+          }
+          const port = await requireLive(sessionKey);
+          const status = await port.runtime.getSessionStatus(port.sessionId);
+          if (status.activeRun !== undefined) {
             throw runActiveError();
           }
-          const rawMessage =
-            error instanceof Error ? error.message : String(error);
-          throw new HttpError(
-            500,
-            "run_start_failed",
-            sanitizeOperatorError(rawMessage) ?? "run failed to start"
-          );
+          const outcome = await startMessageRun(port);
+          if (outcome === "session_busy") {
+            throw runActiveError();
+          }
+          return {
+            status: 202,
+            body: {
+              accepted: true,
+              trigger: "user_input",
+              annotation: "operator_message",
+              note: "the Run result is observable via runs and SSE",
+            },
+          };
         }
-        return {
-          status: 202,
-          body: {
-            accepted: true,
-            trigger: "user_input",
-            annotation: "operator_message",
-            note: "the Run result is observable via runs and SSE",
-          },
-        };
+
+        // Atomic interrupt-and-deliver inside the per-Session lock so an
+        // operator suggestion does not race with pause/stop or lose the slot
+        // between interrupting an active Run and starting the message Run.
+        return serializeSession(sessionKey, async () => {
+          const interruptTimeoutMs =
+            options.messageInterruptTimeoutMs ??
+            DEFAULT_MESSAGE_INTERRUPT_TIMEOUT_MS;
+          const deadline = clock() + interruptTimeoutMs;
+          let interruptedRunId: string | undefined;
+
+          for (
+            let attempt = 0;
+            attempt < MAX_MESSAGE_INTERRUPT_ATTEMPTS;
+            attempt += 1
+          ) {
+            const state = await requireSession(sessionKey);
+            if (state.phase !== "running") {
+              throw new HttpError(
+                409,
+                "invalid_phase",
+                `session ${sessionKey} is ${state.phase}`
+              );
+            }
+            const port = await requireLive(sessionKey);
+            const status = await port.runtime.getSessionStatus(port.sessionId);
+            if (status.activeRun !== undefined) {
+              const activeId = status.activeRun.runId;
+              const remaining = deadline - clock();
+              if (remaining <= 0) {
+                throw runActiveError(
+                  "the active Run did not stop in time after interrupt"
+                );
+              }
+              if (interruptedRunId === activeId) {
+                await new Promise<void>((resolve) => {
+                  setTimeout(resolve, Math.min(10, Math.max(1, remaining)));
+                });
+              }
+              const interruptRemaining = deadline - clock();
+              if (interruptRemaining <= 0) {
+                throw runActiveError(
+                  "the active Run did not stop in time after interrupt"
+                );
+              }
+              const outcome = await awaitWithTimeout(
+                port.runtime.interruptRun(
+                  port.sessionId,
+                  activeId,
+                  "operator_message"
+                ),
+                interruptRemaining
+              );
+              if (outcome.status === "timed_out") {
+                throw runActiveError(
+                  "the active Run did not stop in time after interrupt"
+                );
+              }
+              if (outcome.status === "rejected") {
+                if (errorCodeOf(outcome.error) === "session_busy") {
+                  continue;
+                }
+                const rawMessage =
+                  outcome.error instanceof Error
+                    ? outcome.error.message
+                    : String(outcome.error);
+                throw new HttpError(
+                  500,
+                  "run_interrupt_failed",
+                  sanitizeOperatorError(rawMessage) ??
+                    "failed to interrupt active Run"
+                );
+              }
+              interruptedRunId = activeId;
+              const refreshed = await requireSession(sessionKey);
+              if (refreshed.phase !== "running") {
+                throw new HttpError(
+                  409,
+                  "invalid_phase",
+                  `session ${sessionKey} is ${refreshed.phase}`
+                );
+              }
+            }
+
+            const startResult = await startMessageRun(port);
+            if (startResult === "accepted") {
+              return {
+                status: 202,
+                body: {
+                  accepted: true,
+                  trigger: "user_input",
+                  annotation: "operator_message",
+                  ...(interruptedRunId === undefined
+                    ? {}
+                    : { interruptedRunId }),
+                  note: "the Run result is observable via runs and SSE",
+                },
+              };
+            }
+            if (clock() >= deadline) {
+              throw runActiveError(
+                "the session remained busy after interrupting the active Run"
+              );
+            }
+          }
+          throw runActiveError(
+            "the session remained busy after interrupting the active Run"
+          );
+        });
       },
     },
     {
