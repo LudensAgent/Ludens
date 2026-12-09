@@ -16,7 +16,7 @@
  * L5.0; the composition deactivates/closes and registers a replacement.
  */
 
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts/types";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts/types";
 
 export const PROVIDER_DOMAINS = ["memory", "knowledge"] as const;
 

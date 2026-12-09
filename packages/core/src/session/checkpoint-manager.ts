@@ -5,14 +5,14 @@ import {
   isNonNegativeInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import { isSummaryMessage } from "@ludens/core/protocol/message.ts";
-import { parseActiveContextSnapshot } from "@ludens/core/session/active-context-store.ts";
-import { isCheckpointReason } from "@ludens/core/session/checkpoint-utils.ts";
-import { SessionError, invalidInput } from "@ludens/core/session/errors.ts";
-import { checkToolPairing } from "@ludens/core/session/message-validation.ts";
-import { assertSafePathSegment } from "@ludens/core/session/session-io.ts";
-import type { CheckpointStore, SessionStores, TranscriptLookup } from "@ludens/core/session/storage.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { isSummaryMessage } from "@ludensagent/core/protocol/message.ts";
+import { parseActiveContextSnapshot } from "@ludensagent/core/session/active-context-store.ts";
+import { isCheckpointReason } from "@ludensagent/core/session/checkpoint-utils.ts";
+import { SessionError, invalidInput } from "@ludensagent/core/session/errors.ts";
+import { checkToolPairing } from "@ludensagent/core/session/message-validation.ts";
+import { assertSafePathSegment } from "@ludensagent/core/session/session-io.ts";
+import type { CheckpointStore, SessionStores, TranscriptLookup } from "@ludensagent/core/session/storage.ts";
 import type {
   ActiveContextItem,
   ActiveContextSnapshot,
@@ -25,7 +25,7 @@ import type {
   MindSession,
   SessionId,
   TranscriptEntry,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 export type RestoreRepair = DiagnosticNote;
 

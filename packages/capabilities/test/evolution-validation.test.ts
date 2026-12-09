@@ -15,13 +15,13 @@ import {
   readHistoricalDefinition,
   readSkillBehaviorProfiles,
   recordCandidateValidation,
-} from "@ludens/capabilities/evolution";
+} from "@ludensagent/capabilities/evolution";
 import {
   createSkillRegistry,
   RegistryError,
   type RegistryContext,
-} from "@ludens/capabilities/registry";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/registry";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 
 import {
   baseDefinition,

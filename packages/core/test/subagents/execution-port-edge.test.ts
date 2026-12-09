@@ -1,22 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import {
   createInMemoryResearchArtifactStore,
   type ResearchArtifactStore,
   type ResearchExecutionRecord,
-} from "@ludens/core/subagents/artifact-store.ts";
+} from "@ludensagent/core/subagents/artifact-store.ts";
 import {
   createSubagentExecutionPort,
   SUBAGENT_COMPUTE_BINDING,
   SUBAGENT_RESEARCH_CAPABILITY,
-} from "@ludens/core/subagents/execution-port.ts";
+} from "@ludensagent/core/subagents/execution-port.ts";
 import type {
   DelegatedResearchResources,
   IsolatedResearchRunner,
   ResearchRunOutcome,
-} from "@ludens/core/subagents/types.ts";
+} from "@ludensagent/core/subagents/types.ts";
 
 type RunInput = Parameters<IsolatedResearchRunner["run"]>[0];
 

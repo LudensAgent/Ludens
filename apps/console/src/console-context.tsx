@@ -1,7 +1,7 @@
 import { createContext, useContext, type ReactNode } from "react";
-import type { ApiClient } from "@ludens/console/api/client";
-import type { AuthStore } from "@ludens/console/auth/store";
-import type { StreamStore } from "@ludens/console/stream/store";
+import type { ApiClient } from "@ludensagent/console/api/client";
+import type { AuthStore } from "@ludensagent/console/auth/store";
+import type { StreamStore } from "@ludensagent/console/stream/store";
 
 export interface ConsoleServices {
   readonly api: ApiClient;

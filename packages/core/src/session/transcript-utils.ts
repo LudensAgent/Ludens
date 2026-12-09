@@ -1,14 +1,14 @@
 import {
   isNonNegativeInteger,
   isPositiveInteger,
-} from "@ludens/core/protocol/guards.ts";
-import { invalidInput } from "@ludens/core/session/errors.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { invalidInput } from "@ludensagent/core/session/errors.ts";
 import type {
   ToolCallId,
   TranscriptEntry,
   TranscriptRange,
   TranscriptSearchResult,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 export function normalizeTranscriptRange(
   range?: TranscriptRange

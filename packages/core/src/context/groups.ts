@@ -1,18 +1,18 @@
-import type { TurnId } from "@ludens/core/protocol/ids.ts";
+import type { TurnId } from "@ludensagent/core/protocol/ids.ts";
 import {
   isSummaryMessage,
   type MindMessage,
-} from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/protocol/message.ts";
 import type {
   ActiveContextItem,
   MindTrigger,
-} from "@ludens/core/session/types.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
-import { messagesForContextSizing } from "@ludens/core/context/message-sizing.ts";
+} from "@ludensagent/core/session/types.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
+import { messagesForContextSizing } from "@ludensagent/core/context/message-sizing.ts";
 import type {
   ContextMessageGroup,
   TokenEstimator,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 /** One ordered item from the Active Context plus post-anchor transcript. */
 export type ContextGroupingEntry = ActiveContextItem;

@@ -1,7 +1,16 @@
 {
-  "name": "@ludens/core",
+  "name": "@ludensagent/core",
   "version": "0.1.0",
   "description": "Ludens core: human-like mind, layered memory, learned code skills, body runtime, LLM layer, agent archive, and the two minimal IO interfaces.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LudensAgent/Ludens.git",
+    "directory": "packages/core"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
@@ -51,9 +60,9 @@
     "bench:cache": "node bench/cache-replay.ts"
   },
   "dependencies": {
-    "@ludens/capabilities": "0.1.0",
-    "@ludens/cognitive-resources": "0.1.0",
-    "@ludens/execution": "0.1.0"
+    "@ludensagent/capabilities": "0.1.0",
+    "@ludensagent/cognitive-resources": "0.1.0",
+    "@ludensagent/execution": "0.1.0"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",

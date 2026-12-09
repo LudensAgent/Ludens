@@ -12,24 +12,24 @@ import {
   type ExternalExecutionRequest,
   type ExternalStartReply,
   type ExternalStatusReply,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import {
   isNonEmptyString,
   isPlainObject,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { validateReasoningProfile } from "@ludens/core/reasoning/profiles.ts";
-import type { ReasoningProfile } from "@ludens/core/reasoning/types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { validateReasoningProfile } from "@ludensagent/core/reasoning/profiles.ts";
+import type { ReasoningProfile } from "@ludensagent/core/reasoning/types.ts";
 import {
   readResearchTaskInput,
   validateResearchBudget,
   validateResearchGrant,
-} from "@ludens/core/subagents/delegation.ts";
+} from "@ludensagent/core/subagents/delegation.ts";
 import type {
   ResearchArtifact,
   ResearchArtifactStore,
   ResearchExecutionRecord,
-} from "@ludens/core/subagents/artifact-store.ts";
+} from "@ludensagent/core/subagents/artifact-store.ts";
 import {
   SubagentError,
   type DelegatedResearchResources,
@@ -37,7 +37,7 @@ import {
   type ResearchBudget,
   type ResearchGrant,
   type ResearchRunOutcome,
-} from "@ludens/core/subagents/types.ts";
+} from "@ludensagent/core/subagents/types.ts";
 
 export const SUBAGENT_COMPUTE_BINDING: ExecutionBinding = Object.freeze({
   portId: "subagent_research",

@@ -6,21 +6,21 @@
 
 import { createHash } from "node:crypto";
 
-import type { EvidenceRef } from "@ludens/cognitive-resources/contracts";
+import type { EvidenceRef } from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialFrame,
   SpatialScope,
   SpatialWorkLimits,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
-import type { SpatialWindowSnapshot } from "@ludens/cognitive-resources/spatial/contracts/facts";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
+import type { SpatialWindowSnapshot } from "@ludensagent/cognitive-resources/spatial/contracts/facts";
 import type {
   SpatialInformationNeed,
   SpatialPartialReason,
   SpatialProjection,
   SpatialProjectionRef,
   SpatialView,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
-import type { SpatialAnalysisOutput } from "@ludens/cognitive-resources/spatial/analysis/types";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
+import type { SpatialAnalysisOutput } from "@ludensagent/cognitive-resources/spatial/analysis/types";
 
 export interface BuildProjectionInput {
   readonly providerId: string;

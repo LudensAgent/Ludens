@@ -18,7 +18,7 @@ import {
   type ProviderHealth,
   type ResourceDiagnostics,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   MemoryApplicability,
   MemoryClaimKind,
@@ -32,23 +32,23 @@ import type {
   MemoryRetireResult,
   MemoryWriteInput,
   MemoryWriteResult,
-} from "@ludens/cognitive-resources/memory/contracts";
+} from "@ludensagent/cognitive-resources/memory/contracts";
 import {
   canonicalMemoryWritePayload,
-} from "@ludens/cognitive-resources/memory/idempotency";
+} from "@ludensagent/cognitive-resources/memory/idempotency";
 import type {
   MemoryBackend,
   MemoryRecordLookup,
   MemoryRetriever,
   MemoryStore,
-} from "@ludens/cognitive-resources/memory/ports";
+} from "@ludensagent/cognitive-resources/memory/ports";
 import {
   DEFAULT_LIMIT,
   RESOURCE_TYPE,
   invalidInput,
   sameScope,
   scopeKey,
-} from "@ludens/cognitive-resources/memory/sqlite/shared";
+} from "@ludensagent/cognitive-resources/memory/sqlite/shared";
 
 export type HindsightRecallBudget = "low" | "mid" | "high";
 export type HindsightFactType = "world" | "experience" | "observation";

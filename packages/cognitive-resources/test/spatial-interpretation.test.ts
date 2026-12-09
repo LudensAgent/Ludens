@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   isDomainProviderError,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   SPATIAL_DEFAULT_LIMITS,
   createSpatialCognitionProvider,
@@ -11,12 +11,12 @@ import {
   type SpatialFactsPort,
   type SpatialProjection,
   type SpatialScope,
-} from "@ludens/cognitive-resources/spatial";
-import { interpretSpatialStructure } from "@ludens/cognitive-resources/spatial/interpretation/analyze";
+} from "@ludensagent/cognitive-resources/spatial";
+import { interpretSpatialStructure } from "@ludensagent/cognitive-resources/spatial/interpretation/analyze";
 import type {
   SpatialArchetype,
   SpatialArchetypeSource,
-} from "@ludens/cognitive-resources/spatial/interpretation/types";
+} from "@ludensagent/cognitive-resources/spatial/interpretation/types";
 import {
   createFakeGridProvider,
   makeBinding,

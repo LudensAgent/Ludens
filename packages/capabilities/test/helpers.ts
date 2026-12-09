@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-import { RegistryError } from "@ludens/capabilities/registry";
+import { RegistryError } from "@ludensagent/capabilities/registry";
 
 export const fixtureHash = (character: string): string =>
   `sha256:${character.repeat(64)}`;

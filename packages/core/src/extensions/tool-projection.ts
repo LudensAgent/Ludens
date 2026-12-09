@@ -18,28 +18,28 @@
  * this module never guesses a target, widens scope, or alters provider order.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { decodeSkillDocumentId } from "@ludens/capabilities/discovery";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { decodeSkillDocumentId } from "@ludensagent/capabilities/discovery";
 import type {
   ContextEntry,
   DocumentReference,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import type {
   CapabilityDescriptor,
   CapabilityPage,
   ResourceQueryResult,
   ResourceReadResult,
   ResourceRef,
-} from "@ludens/core/extensions/types.ts";
-import { decodeResourceIdentity } from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/types.ts";
+import { decodeResourceIdentity } from "@ludensagent/core/extensions/validation.ts";
 import {
   metadataField,
   worldObservedAt,
   worldProperty,
   worldSubject,
   worldValue,
-} from "@ludens/core/extensions/world-facts.ts";
-import { isRecord } from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/extensions/world-facts.ts";
+import { isRecord } from "@ludensagent/core/protocol/guards.ts";
 
 export const DEFAULT_MAX_HANDLES_PER_KIND = 512;
 export const DEFAULT_RECENT_SKILL_MAPPINGS = 18;

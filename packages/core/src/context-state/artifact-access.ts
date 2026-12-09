@@ -5,17 +5,17 @@ import {
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { MessageId, SessionId } from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { MessageId, SessionId } from "@ludensagent/core/protocol/ids.ts";
 import {
   isToolResultStatus,
   type MindMessage,
-} from "@ludens/core/protocol/message.ts";
-import type { TokenEstimator } from "@ludens/core/context/types.ts";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import type { TranscriptEntry } from "@ludens/core/session/types.ts";
-import { ContextArtifactError } from "@ludens/core/context-state/errors.ts";
+} from "@ludensagent/core/protocol/message.ts";
+import type { TokenEstimator } from "@ludensagent/core/context/types.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { TranscriptEntry } from "@ludensagent/core/session/types.ts";
+import { ContextArtifactError } from "@ludensagent/core/context-state/errors.ts";
 import {
   CONTEXT_ARTIFACT_PREFIX,
   DEFAULT_CONTEXT_ARTIFACT_LIMITS,
@@ -30,7 +30,7 @@ import {
   type ContextArtifactReadContext,
   type ContextArtifactReadRequest,
   type ContextArtifactSource,
-} from "@ludens/core/context-state/types.ts";
+} from "@ludensagent/core/context-state/types.ts";
 
 const MEDIA_TYPE = "text/plain; charset=utf-8";
 const CONTENT_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;

@@ -1,7 +1,7 @@
 import type {
   TokenEstimator,
-} from "@ludens/core/context/types.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 
 /** Per-session correction for the character-class token estimator. */
 export interface TokenCalibrator {

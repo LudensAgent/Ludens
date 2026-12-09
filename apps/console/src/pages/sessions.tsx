@@ -10,11 +10,11 @@ import type {
   StandingOrderView,
   WorkingContextView,
   WorldStateView,
-} from "@ludens/control-plane/api-types";
-import { isApiError } from "@ludens/console/api/client";
-import { useResource } from "@ludens/console/api/use-resource";
-import { useConsole } from "@ludens/console/console-context";
-import { formatTime, shortTime } from "@ludens/console/format";
+} from "@ludensagent/control-plane/api-types";
+import { isApiError } from "@ludensagent/console/api/client";
+import { useResource } from "@ludensagent/console/api/use-resource";
+import { useConsole } from "@ludensagent/console/console-context";
+import { formatTime, shortTime } from "@ludensagent/console/format";
 import {
   IconActivity,
   IconAlert,
@@ -40,15 +40,15 @@ import {
   IconWrench,
   IconZap,
   type IconProps,
-} from "@ludens/console/icons";
-import { SessionLlmPanel } from "@ludens/console/pages/session-llm-panel";
-import { SessionMindPanel } from "@ludens/console/pages/session-mind-panel";
+} from "@ludensagent/console/icons";
+import { SessionLlmPanel } from "@ludensagent/console/pages/session-llm-panel";
+import { SessionMindPanel } from "@ludensagent/console/pages/session-mind-panel";
 import {
   ExecutionJournalView,
   SessionRunDetail,
-} from "@ludens/console/pages/session-run-detail";
-import { SessionSettingsModal } from "@ludens/console/pages/session-settings-modal";
-import { SessionSkillMetricsPanel } from "@ludens/console/pages/session-skill-metrics";
+} from "@ludensagent/console/pages/session-run-detail";
+import { SessionSettingsModal } from "@ludensagent/console/pages/session-settings-modal";
+import { SessionSkillMetricsPanel } from "@ludensagent/console/pages/session-skill-metrics";
 import {
   MODE_LABELS,
   SOURCE_LABELS,
@@ -67,25 +67,25 @@ import {
   worldRows,
   type ExecutionSummary,
   type RunSummary,
-} from "@ludens/console/pages/session-selectors";
-import { useAction } from "@ludens/console/pages/use-action";
+} from "@ludensagent/console/pages/session-selectors";
+import { useAction } from "@ludensagent/console/pages/use-action";
 import {
   reduceSessionEvents,
   type SessionLiveModel,
-} from "@ludens/console/stream/session-model";
-import { useGapReload } from "@ludens/console/stream/use-gap-reload";
-import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
-import { useToast } from "@ludens/console/toast";
+} from "@ludensagent/console/stream/session-model";
+import { useGapReload } from "@ludensagent/console/stream/use-gap-reload";
+import { useStreamSnapshot } from "@ludensagent/console/stream/use-stream";
+import { useToast } from "@ludensagent/console/toast";
 import {
   Badge,
   EmptyState,
   ErrorNote,
   Modal,
   PageHeader,
-} from "@ludens/console/ui";
+} from "@ludensagent/console/ui";
 import styles from "./sessions.module.css";
 
-export { NewSessionPage } from "@ludens/console/pages/new-session";
+export { NewSessionPage } from "@ludensagent/console/pages/new-session";
 
 const tabs: readonly {
   readonly id:

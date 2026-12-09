@@ -2,14 +2,14 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createApiClient } from "@ludens/console/api/client";
-import { createAuthStore } from "@ludens/console/auth/store";
+import { createApiClient } from "@ludensagent/console/api/client";
+import { createAuthStore } from "@ludensagent/console/auth/store";
 import {
   ConsoleProvider,
   type ConsoleServices,
-} from "@ludens/console/console-context";
-import { LoginPage } from "@ludens/console/pages/login";
-import { createStreamStore } from "@ludens/console/stream/store";
+} from "@ludensagent/console/console-context";
+import { LoginPage } from "@ludensagent/console/pages/login";
+import { createStreamStore } from "@ludensagent/console/stream/store";
 import { healthSample } from "./api-samples";
 
 const globalWithAct = globalThis as typeof globalThis & {

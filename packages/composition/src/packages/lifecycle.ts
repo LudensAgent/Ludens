@@ -7,41 +7,41 @@
  * starts a Run or grants a Skill; those remain Agent/Session decisions.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   RegistryError,
   type ExactSkillView,
   type RegistryContext,
-} from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/registry";
 import {
   canonicalizeJson,
   withContentHash,
-} from "@ludens/capabilities/registry/content-hash";
-import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
-import { createSkillValidator } from "@ludens/capabilities/validation/validator";
+} from "@ludensagent/capabilities/registry/content-hash";
+import type { ContractDefinition } from "@ludensagent/capabilities/validation/contracts";
+import { createSkillValidator } from "@ludensagent/capabilities/validation/validator";
 import {
   isDomainProviderError,
   type DomainCallContext,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   KnowledgeIngestionInput,
   KnowledgeIngestionResult,
-} from "@ludens/cognitive-resources/knowledge";
-import type { DeploymentStores } from "@ludens/composition/stores";
+} from "@ludensagent/cognitive-resources/knowledge";
+import type { DeploymentStores } from "@ludensagent/composition/stores";
 import {
   AdmissionGateError,
   createAdmissionGate,
   type AdmissionGate,
-} from "@ludens/composition/packages/admission-gate";
+} from "@ludensagent/composition/packages/admission-gate";
 import {
   toCatalogEntry,
   type AdapterCatalog,
-} from "@ludens/composition/packages/catalog";
-import { sha256Digest } from "@ludens/composition/packages/digest";
-import { createPackageLoader } from "@ludens/composition/packages/loader";
-import { createSerialQueue } from "@ludens/composition/packages/serialize";
-import { PackageStateError } from "@ludens/composition/packages/state-store";
-import type { PackageStateStore } from "@ludens/composition/packages/state-store";
+} from "@ludensagent/composition/packages/catalog";
+import { sha256Digest } from "@ludensagent/composition/packages/digest";
+import { createPackageLoader } from "@ludensagent/composition/packages/loader";
+import { createSerialQueue } from "@ludensagent/composition/packages/serialize";
+import { PackageStateError } from "@ludensagent/composition/packages/state-store";
+import type { PackageStateStore } from "@ludensagent/composition/packages/state-store";
 import type {
   ActivationOutcome,
   BaseSkillPlan,
@@ -57,7 +57,7 @@ import type {
   PackageRecord,
   PackageRegistrationDetail,
   PlanOutcome,
-} from "@ludens/composition/packages/types";
+} from "@ludensagent/composition/packages/types";
 
 export interface PackageLifecycleOptions {
   readonly catalog: AdapterCatalog;

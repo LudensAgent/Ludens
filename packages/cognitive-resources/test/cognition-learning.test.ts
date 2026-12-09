@@ -7,13 +7,13 @@ import { test } from "node:test";
 import {
   DomainProviderError,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   createBehavioralTrait,
   createStockPolicy,
   type BehavioralTrait,
   type StockPolicy,
-} from "@ludens/cognitive-resources/cognition/economics";
+} from "@ludensagent/cognitive-resources/cognition/economics";
 import {
   createInMemoryCognitiveAssetStorage,
   createInMemoryCognitiveAssetStore,
@@ -24,7 +24,7 @@ import {
   type CognitiveAssetStorage,
   type CognitiveLearningService,
   type LearningEvidenceDescriptor,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import type {
   MemoryExactRef,
   MemoryProvider,
@@ -32,7 +32,7 @@ import type {
   MemoryReadResult,
   MemoryWriteInput,
   MemoryWriteResult,
-} from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/memory";
 import { learningRecord, project } from "./cognition-asset-helpers.ts";
 
 const SCOPE: ResourceScope = { type: "agent", agentId: "agent-1" };
@@ -1396,7 +1396,7 @@ test("a missing behavioral-trait target becomes a definite failure", async () =>
 
 test("canonical JSON is stable for primitives, arrays and objects", async () => {
   const { canonicalJson } = await import(
-    "@ludens/cognitive-resources/cognition/learning/canonical"
+    "@ludensagent/cognitive-resources/cognition/learning/canonical"
   );
   assert.equal(canonicalJson(null), "null");
   assert.equal(canonicalJson(true), "true");

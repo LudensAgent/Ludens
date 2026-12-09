@@ -1,15 +1,15 @@
 import type {
   ContextProfile,
   ContextRetrievalPlan,
-} from "@ludens/core/context/types.ts";
-import type { ReasoningRequest } from "@ludens/core/protocol/model.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { ReasoningRequest } from "@ludensagent/core/protocol/model.ts";
 import type {
   MindTrigger,
   ReasoningMode,
   RunId,
   SessionId,
   TurnId,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 /** Complete execution configuration for one reasoning mode. */
 export interface ReasoningProfile {

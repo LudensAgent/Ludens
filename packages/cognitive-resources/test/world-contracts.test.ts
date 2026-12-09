@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 import {
   canonicalJson,
   canonicalWorldPropertyValue,
@@ -33,11 +33,11 @@ import {
   worldRevisionToken,
   worldSubjectId,
   worldSubjectKey,
-} from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/world";
 import {
   worldFactAddressKey,
   worldPartitionKey,
-} from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/ports";
 import {
   createWorldContractConsumer,
   worldConsumerIdentity,

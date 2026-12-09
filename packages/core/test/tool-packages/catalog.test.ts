@@ -5,13 +5,13 @@ import {
   ToolPackageError,
   createToolPackageCatalog,
   isToolPackageError,
-} from "@ludens/core/tool-packages/index.ts";
+} from "@ludensagent/core/tool-packages/index.ts";
 import type {
   ToolPackageDiscoveryResult,
   ToolPackageReadResult,
-} from "@ludens/core/tool-packages/types.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/tool-packages/types.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import { testTool } from "../tools/helpers.ts";
 
 interface PackageOverrides {

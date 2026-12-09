@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createAgentLoop } from "@ludens/core/agent/agent-loop.ts";
-import type { AgentRequestBuilder } from "@ludens/core/agent/types.ts";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
-import type { ModelRequest } from "@ludens/core/protocol/model.ts";
-import { validateMessageBatch } from "@ludens/core/session/message-validation.ts";
-import type { ToolCall, ToolResult } from "@ludens/core/protocol/message.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
-import type { ToolCallContext } from "@ludens/core/tools/types.ts";
+import { createAgentLoop } from "@ludensagent/core/agent/agent-loop.ts";
+import type { AgentRequestBuilder } from "@ludensagent/core/agent/types.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
+import type { ModelRequest } from "@ludensagent/core/protocol/model.ts";
+import { validateMessageBatch } from "@ludensagent/core/session/message-validation.ts";
+import type { ToolCall, ToolResult } from "@ludensagent/core/protocol/message.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import type { ToolCallContext } from "@ludensagent/core/tools/types.ts";
 import {
   TOOL_PACKAGE_TOOL_NAMES,
   ToolPackageError,
@@ -22,7 +22,7 @@ import {
   type ToolDisclosureLimits,
   type ToolDisclosureRunLimits,
   type ToolPackageCatalog,
-} from "@ludens/core/tool-packages/index.ts";
+} from "@ludensagent/core/tool-packages/index.ts";
 import {
   createAgentHarness,
   metadataOf,

@@ -1,11 +1,11 @@
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 import type {
   DistillationEvidenceRef,
   DistillationReceipt,
   StoredDistillationCandidate,
   SubmitDistillationInput,
   SubmitDistillationResult,
-} from "@ludens/core/context-state/distillation-types.ts";
+} from "@ludensagent/core/context-state/distillation-types.ts";
 
 export const CONTEXT_MANAGEMENT_PACKAGE_ID = "context-management";
 export const MAX_PLAN_TEXT_CHARS = 240;

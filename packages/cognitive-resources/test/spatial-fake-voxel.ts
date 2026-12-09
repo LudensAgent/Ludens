@@ -6,7 +6,7 @@
 import {
   DomainProviderError,
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   type SpatialDescribeResult,
   type SpatialElementFact,
@@ -15,7 +15,7 @@ import {
   type SpatialReadWindowResult,
   type SpatialScope,
   type SpatialValidateRefsResult,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 import {
   emptyDiagnostics,
   makeScope,

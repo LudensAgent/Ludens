@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 
-import { isNonEmptyString, isRecord } from "@ludens/core/protocol/guards.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
+import { isNonEmptyString, isRecord } from "@ludensagent/core/protocol/guards.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
 import type {
   ContextMessageGroup,
   ContextProjectionEntry,
@@ -10,7 +10,7 @@ import type {
   ContextProjectionReceipt,
   ContextProjectionTrace,
   TokenEstimator,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 const CONTENT_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]*$/;

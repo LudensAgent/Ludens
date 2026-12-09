@@ -5,16 +5,16 @@ import {
   ExecutionError,
   invalidExecutionInput,
   isExecutionError,
-} from "@ludens/core/execution/errors.ts";
+} from "@ludensagent/core/execution/errors.ts";
 import {
   isExecutionStatus,
   isExecutionTerminalStatus,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import type {
   ExecutionOrigin,
   ExecutionStartRequest,
   ExecutionSnapshot,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import {
   EXECUTION_LIMITS,
   validateExecutionAccessContext,
@@ -29,7 +29,7 @@ import {
   validateExternalExecutionRequest,
   validateExternalStartReply,
   validateExternalStatusReply,
-} from "@ludens/core/execution/validation.ts";
+} from "@ludensagent/core/execution/validation.ts";
 
 function origin(
   overrides: Partial<ExecutionOrigin> = {}

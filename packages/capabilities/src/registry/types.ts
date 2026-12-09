@@ -12,7 +12,7 @@ import type {
   GameVersionRequirement,
   SkillKind,
   SkillRef,
-} from "@ludens/capabilities/contracts";
+} from "@ludensagent/capabilities/contracts";
 
 export const CONTENT_SCHEMA_VERSION = 1 as const;
 export const CANONICALIZATION_VERSION = 1 as const;

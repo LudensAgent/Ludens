@@ -4,12 +4,12 @@
  * adapter and keeps one document-id format.
  */
 
-import type { ContextEntry } from "@ludens/core/context/types.ts";
+import type { ContextEntry } from "@ludensagent/core/context/types.ts";
 import {
   COGNITIVE_ASSET_TYPES,
   type CognitiveAssetSummary,
   type CognitiveAssetType,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 
 const DOCUMENT_PREFIX = "cognitive:";
 const DEFAULT_MAX_CONTENT_CHARS = 2_000;

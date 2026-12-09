@@ -4,7 +4,7 @@ import { test } from "node:test";
 import {
   DomainProviderError,
   type EvidenceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   createCognitiveRegistry,
   parseCognitiveBudget,
@@ -12,7 +12,7 @@ import {
   type CognitiveEvaluationResult,
   type CognitiveEventResult,
   type CognitiveReflectionResult,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   CONTRIBUTION,
   EVALUATION_RESULT,

@@ -12,13 +12,13 @@ import type {
   Confidence,
   EvidenceRef,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts/types";
-import type { CognitiveAssessmentStatus } from "@ludens/cognitive-resources/cognition/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
+import type { CognitiveAssessmentStatus } from "@ludensagent/cognitive-resources/cognition/contracts/types";
 import {
   PROJECT_BLOCKER_KINDS,
   type ProjectBlockerKind,
   type ProjectProgress,
-} from "@ludens/cognitive-resources/cognition/projects/types";
+} from "@ludensagent/cognitive-resources/cognition/projects/types";
 
 export const ASSESSMENT_CHECK_STATUSES = [
   "verified",

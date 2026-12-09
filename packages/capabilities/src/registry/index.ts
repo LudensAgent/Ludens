@@ -5,12 +5,12 @@
  * the cohesive Registry facade. Storage backends remain internal seams.
  */
 
-export { RegistryError } from "@ludens/capabilities/registry/errors";
+export { RegistryError } from "@ludensagent/capabilities/registry/errors";
 export type {
   CommitState,
   RegistryErrorCode,
   RegistryErrorDetail,
-} from "@ludens/capabilities/registry/errors";
+} from "@ludensagent/capabilities/registry/errors";
 export type {
   BaseSkillDefinitionInput,
   BaseSkillExecution,
@@ -47,13 +47,13 @@ export type {
   TrialRecord,
   UsageRecord,
   ValidationRecord,
-} from "@ludens/capabilities/registry/types";
-export { createSkillRegistry } from "@ludens/capabilities/registry/registry";
+} from "@ludensagent/capabilities/registry/types";
+export { createSkillRegistry } from "@ludensagent/capabilities/registry/registry";
 export type {
   SkillRegistry,
   SkillRegistryOptions,
-} from "@ludens/capabilities/registry/registry";
+} from "@ludensagent/capabilities/registry/registry";
 export {
   computeContentHash,
   contentHashOfDefinition,
-} from "@ludens/capabilities/registry/content-hash";
+} from "@ludensagent/capabilities/registry/content-hash";

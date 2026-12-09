@@ -6,7 +6,7 @@ import type {
   SessionId,
   ToolCallId,
   TurnId,
-} from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/protocol/ids.ts";
 
 export type MessageRole = "system" | "user" | "assistant" | "tool";
 

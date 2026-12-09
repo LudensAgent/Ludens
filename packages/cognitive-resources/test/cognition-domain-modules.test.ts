@@ -11,8 +11,8 @@ import {
   createProject,
   createStockPolicy,
   type EconomicCandidate,
-} from "@ludens/cognitive-resources/cognition";
-import { parseCognitiveDomainResults } from "@ludens/cognitive-resources/cognition/contracts/validation";
+} from "@ludensagent/cognitive-resources/cognition";
+import { parseCognitiveDomainResults } from "@ludensagent/cognitive-resources/cognition/contracts/validation";
 import { evidence, expectInvalid } from "./cognition-test-helpers.ts";
 import {
   behavioralTrait,

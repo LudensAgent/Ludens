@@ -12,7 +12,7 @@ import type {
   ToolCallId,
   ToolResultStatus,
   TurnId,
-} from "@ludens/core/protocol";
+} from "@ludensagent/core/protocol";
 
 export type {
   ExternalExecutionId,

@@ -2,10 +2,10 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ConsoleApp, type ConsoleBackend } from "@ludens/console/app";
-import { createApiClient } from "@ludens/console/api/client";
-import { createAuthStore } from "@ludens/console/auth/store";
-import { createStreamStore, type EventSourceLike } from "@ludens/console/stream/store";
+import { ConsoleApp, type ConsoleBackend } from "@ludensagent/console/app";
+import { createApiClient } from "@ludensagent/console/api/client";
+import { createAuthStore } from "@ludensagent/console/auth/store";
+import { createStreamStore, type EventSourceLike } from "@ludensagent/console/stream/store";
 import { createDatabaseClient } from "../src/voxel-atlas/data/client";
 import type { WorkerRequest, WorkerResponse } from "../src/voxel-atlas/data/protocol";
 import { createHeightSlider, type HeightRange } from "../src/voxel-atlas/height-slider";

@@ -1,23 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
-import type { GameAdapterPort } from "@ludens/core/extensions/adapter-registry.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
+import type { GameAdapterPort } from "@ludensagent/core/extensions/adapter-registry.ts";
 import type {
   CapabilityProvider,
   ResourceBinding,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import {
   DEFAULT_FAST_REASONING_TEMPLATE,
   buildReasoningProfiles,
-} from "@ludens/core/reasoning/profiles.ts";
-import { isMindRuntimeError } from "@ludens/core/runtime/errors.ts";
-import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
+import { isMindRuntimeError } from "@ludensagent/core/runtime/errors.ts";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime/index.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
 import {
   TOOL_PACKAGE_TOOL_NAMES,
   createReferenceToolPackages,
-} from "@ludens/core/tool-packages/index.ts";
+} from "@ludensagent/core/tool-packages/index.ts";
 import {
   createFakeProvider,
   metadataOf,

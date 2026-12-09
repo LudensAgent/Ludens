@@ -3,9 +3,9 @@
  * only; this module never calls a Memory store and never rewrites prior events.
  */
 
-import type { MemoryWriteInput } from "@ludens/cognitive-resources/memory/contracts";
-import type { EconomicExperience } from "@ludens/cognitive-resources/cognition/economics/types";
-import { parseEconomicExperience } from "@ludens/cognitive-resources/cognition/economics/validation";
+import type { MemoryWriteInput } from "@ludensagent/cognitive-resources/memory/contracts";
+import type { EconomicExperience } from "@ludensagent/cognitive-resources/cognition/economics/types";
+import { parseEconomicExperience } from "@ludensagent/cognitive-resources/cognition/economics/validation";
 
 export function economicMemoryCandidate(
   experience: EconomicExperience,

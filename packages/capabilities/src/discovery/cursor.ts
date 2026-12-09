@@ -14,18 +14,18 @@ import type {
   GameVersion,
   SkillKind,
   SkillRef,
-} from "@ludens/capabilities/contracts";
+} from "@ludensagent/capabilities/contracts";
 import {
   SKILL_COMPATIBILITY_MODES,
   type SkillCompatibilityMode,
-} from "@ludens/capabilities/discovery/types";
-import type { RegistryContext } from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/discovery/types";
+import type { RegistryContext } from "@ludensagent/capabilities/registry";
 import type {
   CandidateStatus,
   RegistrationStatus,
   ReleaseStatus,
-} from "@ludens/capabilities/registry/types";
-import { invalidDiscoveryInput } from "@ludens/capabilities/discovery/errors";
+} from "@ludensagent/capabilities/registry/types";
+import { invalidDiscoveryInput } from "@ludensagent/capabilities/discovery/errors";
 
 const CURSOR_PREFIX = "sdcur_";
 const HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;

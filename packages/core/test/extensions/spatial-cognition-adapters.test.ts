@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { parseContextEntry } from "@ludens/core/context/validation.ts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
-import { createResourceService } from "@ludens/core/extensions/resources.ts";
-import { createContextPorts } from "@ludens/core/extensions/context-router.ts";
-import { createSpatialContextPort } from "@ludens/core/extensions/spatial-context-adapter.ts";
+import { parseContextEntry } from "@ludensagent/core/context/validation.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
+import { createResourceService } from "@ludensagent/core/extensions/resources.ts";
+import { createContextPorts } from "@ludensagent/core/extensions/context-router.ts";
+import { createSpatialContextPort } from "@ludensagent/core/extensions/spatial-context-adapter.ts";
 import {
   createSpatialResourceProvider,
   type ResolvedSpatialResourceContext,
-} from "@ludens/core/extensions/spatial-resource-provider.ts";
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/core/extensions/spatial-resource-provider.ts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 import {
   SPATIAL_DEFAULT_LIMITS,
   createSpatialProviderIdentity,
@@ -23,7 +23,7 @@ import {
   type SpatialReadTarget,
   type SpatialResult,
   type SpatialScope,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 
 import { TEST_ACCESS } from "./helpers.ts";
 import { resourceView } from "./resource-helpers.ts";

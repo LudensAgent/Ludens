@@ -5,22 +5,22 @@
  * A check performs one minimal model call and reports provider usage verbatim.
  */
 
-import type { ProfileStore } from "@ludens/composition/profiles";
-import { API_PREFIX } from "@ludens/control-plane/api-types";
-import { HttpError, type ControlRoute } from "@ludens/control-plane/http";
-import { paginate } from "@ludens/control-plane/pagination";
+import type { ProfileStore } from "@ludensagent/composition/profiles";
+import { API_PREFIX } from "@ludensagent/control-plane/api-types";
+import { HttpError, type ControlRoute } from "@ludensagent/control-plane/http";
+import { paginate } from "@ludensagent/control-plane/pagination";
 import type {
   ProviderDraft,
   ProviderSecret,
   ProviderStore,
-} from "@ludens/control-plane/providers";
+} from "@ludensagent/control-plane/providers";
 import {
   objectBody,
   optionalQueryRevision,
   optionalRevision,
   pageInput,
   requiredString,
-} from "@ludens/control-plane/route-utils";
+} from "@ludensagent/control-plane/route-utils";
 
 export interface ProviderRoutesOptions {
   readonly providers: ProviderStore;

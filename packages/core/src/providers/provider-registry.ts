@@ -1,7 +1,7 @@
-import { ProviderError } from "@ludens/core/protocol/errors.ts";
-import { isNonEmptyString } from "@ludens/core/protocol/guards.ts";
-import type { ProviderId } from "@ludens/core/protocol/ids.ts";
-import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
+import { ProviderError } from "@ludensagent/core/protocol/errors.ts";
+import { isNonEmptyString } from "@ludensagent/core/protocol/guards.ts";
+import type { ProviderId } from "@ludensagent/core/protocol/ids.ts";
+import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
 
 export interface ProviderRegistry {
   register(provider: ModelProvider): void;

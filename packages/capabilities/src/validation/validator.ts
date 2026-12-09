@@ -7,31 +7,31 @@
  * an Adapter, or mutates the Registry.
  */
 
-import { parseDerivedArtifact } from "@ludens/capabilities/js/parser";
+import { parseDerivedArtifact } from "@ludensagent/capabilities/js/parser";
 import {
   SKILL_JS_FORMAT,
   SKILL_JS_LIMIT_KEYS,
   type SkillJsLimits,
   type SkillJsDocument,
-} from "@ludens/capabilities/js/types";
+} from "@ludensagent/capabilities/js/types";
 import {
   validateJsDependencies,
   validateJsDocument,
-} from "@ludens/capabilities/js/validator";
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { SKILL_IR_LIMIT_KEYS } from "@ludens/capabilities/ir/types";
+} from "@ludensagent/capabilities/js/validator";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { SKILL_IR_LIMIT_KEYS } from "@ludensagent/capabilities/ir/types";
 import type {
   SkillIrDocument,
   SkillIrLimits,
   SkillIrNode,
   SkillIrParseSuccess,
-} from "@ludens/capabilities/ir/types";
-import { RegistryError } from "@ludens/capabilities/registry/errors";
-import type { ExactSkillView } from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/ir/types";
+import { RegistryError } from "@ludensagent/capabilities/registry/errors";
+import type { ExactSkillView } from "@ludensagent/capabilities/registry";
 import {
   skillRefKey,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
+} from "@ludensagent/capabilities/registry/identity";
 import {
   validateCondition,
   validateExpressionRecord,
@@ -41,15 +41,15 @@ import {
   type ContractResolver,
   type DataFlowScope,
   type SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/validation/contracts";
 import {
   SkillValidationFailure,
   failure,
-} from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/validation/diagnostics";
 import type {
   SkillValidationDiagnostic,
   SkillValidationErrorCode,
-} from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/validation/diagnostics";
 
 export const SKILL_VALIDATOR_ID = "ludens.skill-validator";
 export const SKILL_VALIDATOR_VERSION = "1";

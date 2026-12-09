@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import {
   DomainProviderError,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   knowledgeChunkId,
   knowledgeChunkRef,
@@ -18,22 +18,22 @@ import {
   knowledgeSectionRef,
   KnowledgeParseError,
   parseMarkdownDocument,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 import type {
   KnowledgeExactRef,
   KnowledgeIngestionInput,
   KnowledgeSourceIdentity,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 import {
   createLocalKnowledgeSourceReader,
-} from "@ludens/cognitive-resources/knowledge-local-source";
+} from "@ludensagent/cognitive-resources/knowledge-local-source";
 import {
   createSqliteKnowledgeProvider,
   createWorkerSqliteKnowledgeProvider,
-} from "@ludens/cognitive-resources/knowledge-sqlite";
+} from "@ludensagent/cognitive-resources/knowledge-sqlite";
 import type {
   SqliteKnowledgeProvider,
-} from "@ludens/cognitive-resources/knowledge-sqlite";
+} from "@ludensagent/cognitive-resources/knowledge-sqlite";
 
 const SCOPE = { type: "agent", agentId: "agent:knowledge" } as const;
 const CONTEXT = { scope: SCOPE };

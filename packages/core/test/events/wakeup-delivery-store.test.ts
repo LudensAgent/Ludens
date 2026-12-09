@@ -11,12 +11,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { EventError } from "@ludens/core/events/errors.ts";
-import { createFileWakeupDeliveryStore } from "@ludens/core/events/file-wakeup-delivery-store.ts";
+import { EventError } from "@ludensagent/core/events/errors.ts";
+import { createFileWakeupDeliveryStore } from "@ludensagent/core/events/file-wakeup-delivery-store.ts";
 import type {
   EventDecision,
   MindEvent,
-} from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/types.ts";
 import {
   createInMemoryWakeupDeliveryStore,
   createSessionWakeupPort,
@@ -24,7 +24,7 @@ import {
   validateWakeupDeliveryRecord,
   type WakeupDeliveryRecord,
   type WakeupRequest,
-} from "@ludens/core/events/wakeup.ts";
+} from "@ludensagent/core/events/wakeup.ts";
 import { createInMemoryHarness } from "../session/helpers.ts";
 
 async function withStore(

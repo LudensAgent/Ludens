@@ -3,10 +3,10 @@ import { test } from "node:test";
 
 import {
   DomainProviderError,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   canonicalMemoryWritePayload,
-} from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/memory";
 import type {
   MemoryProvider,
   MemoryQuery,
@@ -14,7 +14,7 @@ import type {
   MemoryRecord,
   MemoryRecordSummary,
   MemoryWriteInput,
-} from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/memory";
 
 const EMPTY_DIAGNOSTICS = {
   completeness: "complete" as const,

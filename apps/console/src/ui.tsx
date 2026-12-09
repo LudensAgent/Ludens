@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { describeApiError } from "@ludens/console/api/errors";
-import { formatJsonSafe } from "@ludens/console/format";
-import { IconCheck, IconClose, IconCopy, IconLayers } from "@ludens/console/icons";
+import { describeApiError } from "@ludensagent/console/api/errors";
+import { formatJsonSafe } from "@ludensagent/console/format";
+import { IconCheck, IconClose, IconCopy, IconLayers } from "@ludensagent/console/icons";
 
 export type BadgeTone = "neutral" | "info" | "positive" | "warning" | "critical";
 

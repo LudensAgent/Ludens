@@ -4,14 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { createSkillLockedClosureValidator } from "@ludens/capabilities/resolution";
-import type { RegistryContext } from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { createLeaseManager } from "@ludens/composition/lease";
-import { createCompositionPrompts } from "@ludens/composition/prompts";
-import { createSessionRuntime } from "@ludens/composition/session-runtime";
-import { createDeploymentStores } from "@ludens/composition/stores";
-import { deriveEnvironmentBindingId } from "@ludens/composition/events";
+import { createSkillLockedClosureValidator } from "@ludensagent/capabilities/resolution";
+import type { RegistryContext } from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { createLeaseManager } from "@ludensagent/composition/lease";
+import { createCompositionPrompts } from "@ludensagent/composition/prompts";
+import { createSessionRuntime } from "@ludensagent/composition/session-runtime";
+import { createDeploymentStores } from "@ludensagent/composition/stores";
+import { deriveEnvironmentBindingId } from "@ludensagent/composition/events";
 import {
   createGridworldAdapterModule,
   createGridworldImplementations,
@@ -21,15 +21,15 @@ import {
   GRIDWORLD_MANIFEST,
   GridworldHost,
   gridworldBaseDefinition,
-} from "@ludens/gridworld-adapter";
-import type { BaseImplementationIdentity } from "@ludens/execution";
-import type { ModelProvider } from "@ludens/core/providers";
-import type { ModelResponse } from "@ludens/core/protocol";
+} from "@ludensagent/gridworld-adapter";
+import type { BaseImplementationIdentity } from "@ludensagent/execution";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { ModelResponse } from "@ludensagent/core/protocol";
 import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning";
+} from "@ludensagent/core/reasoning";
 
 const WORLD = { worldKey: "world-1", worldId: "world-1", generation: "gen-1" };
 const BINDING = { portId: "gridworld-port", scopeId: "world-1" };

@@ -3,17 +3,17 @@ import { MessageChannel, Worker } from "node:worker_threads";
 import {
   DomainProviderError,
   type ProviderHealth,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   WorldModelCallContext,
   WorldModelProvider,
   WorldModelProviderOptions,
-} from "@ludens/cognitive-resources/world";
-import { createWorldProviderIdentity } from "@ludens/cognitive-resources/world/provider";
+} from "@ludensagent/cognitive-resources/world";
+import { createWorldProviderIdentity } from "@ludensagent/cognitive-resources/world/provider";
 import {
   DEFAULT_SQLITE_WORLD_PROVIDER_ID,
   type SqliteWorldStoreOptions,
-} from "@ludens/cognitive-resources/world/sqlite/backend";
+} from "@ludensagent/cognitive-resources/world/sqlite/backend";
 import {
   REQUEST_CANCELLED,
   REQUEST_PENDING,
@@ -27,7 +27,7 @@ import {
   type WorldWorkerData,
   type WorldWorkerRequest,
   type WorldWorkerResponse,
-} from "@ludens/cognitive-resources/world/sqlite/worker-protocol";
+} from "@ludensagent/cognitive-resources/world/sqlite/worker-protocol";
 
 export interface WorkerSqliteWorldModelProviderOptions
   extends Omit<SqliteWorldStoreOptions, "walAutoCheckpointPages">,

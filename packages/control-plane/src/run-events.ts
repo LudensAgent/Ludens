@@ -8,11 +8,11 @@
  * transitions that HTTP routes did not already report.
  */
 
-import type { SessionStateRecord, SessionStateStore } from "@ludens/composition/session-state";
-import type { DeploymentStores } from "@ludens/composition/stores";
-import type { EventHub } from "@ludens/control-plane/event-hub";
-import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
-import type { TranscriptAssistantOutput, TranscriptStore } from "@ludens/core/session";
+import type { SessionStateRecord, SessionStateStore } from "@ludensagent/composition/session-state";
+import type { DeploymentStores } from "@ludensagent/composition/stores";
+import type { EventHub } from "@ludensagent/control-plane/event-hub";
+import { sanitizeOperatorError } from "@ludensagent/control-plane/operator-errors";
+import type { TranscriptAssistantOutput, TranscriptStore } from "@ludensagent/core/session";
 
 const TERMINAL_RUNS: ReadonlySet<string> = new Set([
   "completed",

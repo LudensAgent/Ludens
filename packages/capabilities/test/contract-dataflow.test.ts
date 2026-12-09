@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { SkillCondition, SkillValueExpression } from "@ludens/capabilities/ir/types";
+import type { SkillCondition, SkillValueExpression } from "@ludensagent/capabilities/ir/types";
 import {
   assertSchemaAssignable,
   dataSchemaAtPath,
@@ -13,8 +13,8 @@ import {
   type ContractDefinition,
   type DataFlowScope,
   type SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
-import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/validation/contracts";
+import { SkillValidationFailure } from "@ludensagent/capabilities/validation/diagnostics";
 
 const stringSchema: SkillDataSchema = { type: "string" };
 const numberSchema: SkillDataSchema = { type: "number" };

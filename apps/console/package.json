@@ -1,5 +1,5 @@
 {
-  "name": "@ludens/console",
+  "name": "@ludensagent/console",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -34,13 +34,14 @@
     "./styles/*": "./src/styles/*"
   },
   "dependencies": {
+    "@ludensagent/minecraft-3d-memory": "0.11.8",
     "@sqlite.org/sqlite-wasm": "^3.54.1-build1",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "three": "^0.187.0"
   },
   "devDependencies": {
-    "@ludens/control-plane": "0.1.0",
+    "@ludensagent/control-plane": "0.1.0",
     "@types/react": "18.3.28",
     "@types/react-dom": "18.3.7",
     "@types/three": "^0.187.0",

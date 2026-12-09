@@ -4,10 +4,10 @@ import test from "node:test";
 import {
   SPATIAL_DEFAULT_LIMITS, createSpatialCognitionProvider, createSpatialFactsBridge,
   type SpatialAnchorFact, type SpatialAnchorSearchQuery, type SpatialBounds3, type SpatialElementFact,
-} from "@ludens/cognitive-resources/spatial";
-import { createResourceService } from "@ludens/core/extensions/resources.ts";
-import { createSectionedVoxelSpatialFactsPort } from "@ludens/core/extensions/spatial-facts-bridge.ts";
-import { createSpatialResourceProvider } from "@ludens/core/extensions/spatial-resource-provider.ts";
+} from "@ludensagent/cognitive-resources/spatial";
+import { createResourceService } from "@ludensagent/core/extensions/resources.ts";
+import { createSectionedVoxelSpatialFactsPort } from "@ludensagent/core/extensions/spatial-facts-bridge.ts";
+import { createSpatialResourceProvider } from "@ludensagent/core/extensions/spatial-resource-provider.ts";
 import {
   createFakeGridProvider, emptyDiagnostics, makeBinding, makeScope, metricFrame3D, resourceRef,
 } from "../../../cognitive-resources/test/spatial-fake-providers.ts";

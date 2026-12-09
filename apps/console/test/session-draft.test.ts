@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AgentProfileView } from "@ludens/control-plane/api-types";
+import type { AgentProfileView } from "@ludensagent/control-plane/api-types";
 import {
   buildSessionSpec,
   DEFAULT_ACTION_THOUGHT_GUIDANCE,
@@ -8,7 +8,7 @@ import {
   splitNamespaces,
   validateActionThoughtDraft,
   worldKeyError,
-} from "@ludens/console/pages/session-draft";
+} from "@ludensagent/console/pages/session-draft";
 
 const profile: AgentProfileView = {
   profileId: "alpha",

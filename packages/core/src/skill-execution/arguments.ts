@@ -1,21 +1,21 @@
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import type {
   SkillCondition,
   SkillValueExpression,
-} from "@ludens/capabilities/ir/types";
+} from "@ludensagent/capabilities/ir/types";
 import {
   MAX_SEQUENCE_STEPS,
   SEQUENCE_PLAN_ID_PATTERN,
-} from "@ludens/capabilities/resolution";
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
+} from "@ludensagent/capabilities/resolution";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
 import {
   isCursorHandle,
   isDocumentHandle,
-} from "@ludens/core/extensions/tool-projection.ts";
+} from "@ludensagent/core/extensions/tool-projection.ts";
 import {
   isNonEmptyString,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 
 const DIRECT_TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$/;
 

@@ -11,23 +11,23 @@ import {
   createPackageStateStore,
   type GameAdapterHost,
   type GameAdapterModule,
-} from "@ludens/composition";
-import { createSessionDriver } from "@ludens/composition/driver";
+} from "@ludensagent/composition";
+import { createSessionDriver } from "@ludensagent/composition/driver";
 import {
   createProfileStore,
   createSessionSpecStore,
   validateSessionSpec,
   type PersistedSessionSpec,
   type SessionSpec,
-} from "@ludens/composition/profiles";
+} from "@ludensagent/composition/profiles";
 import {
   createSessionService,
   SessionServiceError,
-} from "@ludens/composition/session-service";
+} from "@ludensagent/composition/session-service";
 import {
   createSessionStateStore,
   type SessionStateRecord,
-} from "@ludens/composition/session-state";
+} from "@ludensagent/composition/session-state";
 import {
   createSessionSupervisor,
   isNonRetryableSupervisionError,
@@ -35,10 +35,10 @@ import {
   type SupervisorDriverPort,
   type SupervisorServicePort,
   type SupervisorTimer,
-} from "@ludens/composition/session-supervisor";
-import { createDeploymentStores } from "@ludens/composition/stores";
-import { createWakeupStore } from "@ludens/composition/wakeups";
-import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
+} from "@ludensagent/composition/session-supervisor";
+import { createDeploymentStores } from "@ludensagent/composition/stores";
+import { createWakeupStore } from "@ludensagent/composition/wakeups";
+import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";
 
 interface ScheduledTask {
   readonly id: number;

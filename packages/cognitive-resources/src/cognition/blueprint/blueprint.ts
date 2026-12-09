@@ -11,19 +11,19 @@ import {
   parseBlueprintRevisionInput,
   parseCreateBlueprintInput,
   parseReviseBlueprintOptions,
-} from "@ludens/cognitive-resources/cognition/blueprint/validation";
+} from "@ludensagent/cognitive-resources/cognition/blueprint/validation";
 import {
   appendRevisionAsset,
   currentRevisionAsset,
   readRevisionAsset,
-} from "@ludens/cognitive-resources/cognition/revision-chain";
+} from "@ludensagent/cognitive-resources/cognition/revision-chain";
 import type {
   Blueprint,
   BlueprintRevision,
   BlueprintRevisionInput,
   CreateBlueprintInput,
   ReviseBlueprintOptions,
-} from "@ludens/cognitive-resources/cognition/blueprint/types";
+} from "@ludensagent/cognitive-resources/cognition/blueprint/types";
 
 export function createBlueprint(input: CreateBlueprintInput): Blueprint {
   const parsed = parseCreateBlueprintInput(input);

@@ -11,7 +11,7 @@
  * generation's state implicitly.
  */
 
-import type { ResourceRef, ResourceScope } from "@ludens/cognitive-resources/contracts";
+import type { ResourceRef, ResourceScope } from "@ludensagent/cognitive-resources/contracts";
 
 export const WORLD_DEFAULT_GENERATION = "default" as const;
 

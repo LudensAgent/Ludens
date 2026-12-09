@@ -2,14 +2,14 @@
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createApiClient } from "@ludens/console/api/client";
-import { createAuthStore } from "@ludens/console/auth/store";
-import { AreaSparkline, InteractiveAreaChart, InteractiveBarChart } from "@ludens/console/charts";
-import { CommandPalette } from "@ludens/console/command-palette";
-import { ConsoleProvider, type ConsoleServices } from "@ludens/console/console-context";
-import { createStreamStore } from "@ludens/console/stream/store";
-import { ToastProvider, useToast, type ToastTone } from "@ludens/console/toast";
-import { Badge, CopyButton, EmptyState, ErrorNote, JsonBlock, Modal, PageHeader } from "@ludens/console/ui";
+import { createApiClient } from "@ludensagent/console/api/client";
+import { createAuthStore } from "@ludensagent/console/auth/store";
+import { AreaSparkline, InteractiveAreaChart, InteractiveBarChart } from "@ludensagent/console/charts";
+import { CommandPalette } from "@ludensagent/console/command-palette";
+import { ConsoleProvider, type ConsoleServices } from "@ludensagent/console/console-context";
+import { createStreamStore } from "@ludensagent/console/stream/store";
+import { ToastProvider, useToast, type ToastTone } from "@ludensagent/console/toast";
+import { Badge, CopyButton, EmptyState, ErrorNote, JsonBlock, Modal, PageHeader } from "@ludensagent/console/ui";
 import { sessionStateSample } from "./api-samples";
 
 const globalWithAct = globalThis as typeof globalThis & {

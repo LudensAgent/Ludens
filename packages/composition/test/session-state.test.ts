@@ -9,7 +9,7 @@ import {
   createSessionStateStore,
   validateSessionState,
   type SessionStateRecord,
-} from "@ludens/composition/session-state";
+} from "@ludensagent/composition/session-state";
 
 function record(
   overrides: Partial<SessionStateRecord> = {}

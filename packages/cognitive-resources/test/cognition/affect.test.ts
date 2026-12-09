@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAffectCognitionModule, createCognitiveRegistry, DEFAULT_COGNITIVE_BUDGET } from "@ludens/cognitive-resources/cognition";
-import * as affect from "@ludens/cognitive-resources/cognition/affect";
+import { createAffectCognitionModule, createCognitiveRegistry, DEFAULT_COGNITIVE_BUDGET } from "@ludensagent/cognitive-resources/cognition";
+import * as affect from "@ludensagent/cognitive-resources/cognition/affect";
 
 const middle = Object.freeze({ energy: 0.5, boredom: 0.5, frustration: 0.5, satisfaction: 0.5, curiosity: 0.5 });
 

@@ -1,7 +1,7 @@
 import type {
   ContextEntry,
   DocumentReference,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import type {
   CapabilityDescriptor,
   CapabilityProvider,
@@ -10,7 +10,7 @@ import type {
   MemoryProvider,
   ResourceReadRequest,
   WorldModelProvider,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 
 function entry(
   overrides: Partial<ContextEntry> & Pick<ContextEntry, "id">,

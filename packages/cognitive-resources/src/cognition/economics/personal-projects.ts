@@ -5,13 +5,13 @@
 
 import {
   parsePersonalProjectCandidate,
-} from "@ludens/cognitive-resources/cognition/economics/validation";
-import type { EvidenceRef } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/cognition/economics/validation";
+import type { EvidenceRef } from "@ludensagent/cognitive-resources/contracts";
 import type {
   PersonalProjectCandidate,
   PersonalProjectCandidateStatus,
-} from "@ludens/cognitive-resources/cognition/economics/types";
-import { invalid } from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/economics/types";
+import { invalid } from "@ludensagent/cognitive-resources/cognition/validation-support";
 
 export function createPersonalProjectCandidate(
   candidate: PersonalProjectCandidate,

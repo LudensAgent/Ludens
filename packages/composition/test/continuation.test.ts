@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { createToolHandleStore } from "@ludens/core/extensions";
-import { validateToolArguments } from "@ludens/core/tools";
+import { createToolHandleStore } from "@ludensagent/core/extensions";
+import { validateToolArguments } from "@ludensagent/core/tools";
 import {
   SKILL_QUEUE_NEXT_TOOL_NAME,
   createContinuationQueue,
   createQueueNextTool,
-} from "@ludens/composition/continuation";
+} from "@ludensagent/composition/continuation";
 
 const SAMPLE_SKILL = {
   namespace: "game.sample",

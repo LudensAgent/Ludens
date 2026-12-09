@@ -2,16 +2,16 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import type {
   AgentProfileView,
   SessionStateView,
-} from "@ludens/control-plane/api-types";
-import { describeApiError } from "@ludens/console/api/errors";
-import { useResource } from "@ludens/console/api/use-resource";
-import { useConsole } from "@ludens/console/console-context";
+} from "@ludensagent/control-plane/api-types";
+import { describeApiError } from "@ludensagent/console/api/errors";
+import { useResource } from "@ludensagent/console/api/use-resource";
+import { useConsole } from "@ludensagent/console/console-context";
 import {
   initialConnectionValues,
   parseConnectionSchema,
   validateConnection,
   type ParsedConnectionSchema,
-} from "@ludens/console/pages/connection-schema";
+} from "@ludensagent/console/pages/connection-schema";
 import {
   buildSessionSpec,
   DEFAULT_ACTION_THOUGHT_GUIDANCE,
@@ -30,11 +30,11 @@ import {
   validateActionThoughtDraft,
   validateSupervisionDraft,
   worldKeyError,
-} from "@ludens/console/pages/session-draft";
-import { newWriteKey, useAction } from "@ludens/console/pages/use-action";
-import { IconArrowLeft, IconCheck, IconPlay } from "@ludens/console/icons";
-import { useToast } from "@ludens/console/toast";
-import { Badge, PageHeader } from "@ludens/console/ui";
+} from "@ludensagent/console/pages/session-draft";
+import { newWriteKey, useAction } from "@ludensagent/console/pages/use-action";
+import { IconArrowLeft, IconCheck, IconPlay } from "@ludensagent/console/icons";
+import { useToast } from "@ludensagent/console/toast";
+import { Badge, PageHeader } from "@ludensagent/console/ui";
 import styles from "./sessions.module.css";
 
 const steps = ["档案与适配器", "连接与世界", "建议与上限", "确认"];

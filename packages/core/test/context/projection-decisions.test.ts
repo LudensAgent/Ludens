@@ -4,8 +4,8 @@ import test from "node:test";
 import {
   createProjectionDecisionStore,
   DEFAULT_MAX_PROJECTION_DECISIONS,
-} from "@ludens/core/context/projection-decisions.ts";
-import type { ContextProjectionEntry } from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/projection-decisions.ts";
+import type { ContextProjectionEntry } from "@ludensagent/core/context/types.ts";
 
 function entry(messageId: string): ContextProjectionEntry {
   return {

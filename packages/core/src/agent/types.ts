@@ -3,21 +3,21 @@ import type {
   RunId,
   SessionId,
   TurnId,
-} from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/protocol/ids.ts";
 import type {
   MindMessage,
   ToolCall,
   ToolResult,
-} from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/protocol/message.ts";
 import type {
   ModelRequest,
   ToolDefinition,
-} from "@ludens/core/protocol/model.ts";
-import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import type { ReasoningMode } from "@ludens/core/session/types.ts";
-import type { ToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/protocol/model.ts";
+import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { ReasoningMode } from "@ludensagent/core/session/types.ts";
+import type { ToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 
 export interface AgentRunBudget {
   maxModelCalls: number;

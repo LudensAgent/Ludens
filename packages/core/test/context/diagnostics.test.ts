@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ContextError } from "@ludens/core/context/errors.ts";
-import { createContextRetriever } from "@ludens/core/context/retriever.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
+import { createContextRetriever } from "@ludensagent/core/context/retriever.ts";
 import type {
   ContextEntry,
   ContextRetrievalDiagnostics,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 function entry(
   id: string,

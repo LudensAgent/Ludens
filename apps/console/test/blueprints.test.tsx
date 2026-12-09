@@ -2,11 +2,11 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ConsoleApp } from "@ludens/console/app";
-import { createAuthStore } from "@ludens/console/auth/store";
-import { createStreamStore } from "@ludens/console/stream/store";
-import { createApiClient } from "@ludens/console/api/client";
-import { parseSessionBlueprintDetail, parseSessionBlueprintsList, ResponseValidationError } from "@ludens/console/api/validate";
+import { ConsoleApp } from "@ludensagent/console/app";
+import { createAuthStore } from "@ludensagent/console/auth/store";
+import { createStreamStore } from "@ludensagent/console/stream/store";
+import { createApiClient } from "@ludensagent/console/api/client";
+import { parseSessionBlueprintDetail, parseSessionBlueprintsList, ResponseValidationError } from "@ludensagent/console/api/validate";
 import { blueprintDetailSample, blueprintListSample, sampleBodyFor, sessionStateSample, voxelRegionSample, voxelSummarySample } from "./api-samples";
 import { jsonResponse, recorder } from "./api-helpers";
 import { decodeLocalBlueprint } from "../src/blueprint-studio/local-import";

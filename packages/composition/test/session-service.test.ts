@@ -15,19 +15,19 @@ import {
   type AdapterCatalog,
   type OperatorRef,
   type PackageLifecycle,
-} from "@ludens/composition/packages";
-import type { AdapterEventSource, AdapterHostInput, GameAdapterHost, GameAdapterModule } from "@ludens/composition/adapter-module";
-import type { MemoryPartitionScope } from "@ludens/composition/stores";
-import { createDeploymentStores } from "@ludens/composition/stores";
-import { createFileLearningOpportunityStore } from "@ludens/composition/learning-signals";
-import { createWakeupStore } from "@ludens/composition/wakeups";
+} from "@ludensagent/composition/packages";
+import type { AdapterEventSource, AdapterHostInput, GameAdapterHost, GameAdapterModule } from "@ludensagent/composition/adapter-module";
+import type { MemoryPartitionScope } from "@ludensagent/composition/stores";
+import { createDeploymentStores } from "@ludensagent/composition/stores";
+import { createFileLearningOpportunityStore } from "@ludensagent/composition/learning-signals";
+import { createWakeupStore } from "@ludensagent/composition/wakeups";
 import {
   createProfileStore,
   createSessionSpecStore,
   type ProfileStore,
   type SessionSpec,
   type SessionSpecStore,
-} from "@ludens/composition/profiles";
+} from "@ludensagent/composition/profiles";
 import {
   buildSessionReasoningProfiles,
   createLearningAwareModePolicy,
@@ -38,34 +38,34 @@ import {
   SessionServiceError,
   type SessionService,
   type SessionServiceOptions,
-} from "@ludens/composition/session-service";
+} from "@ludensagent/composition/session-service";
 import {
   createSessionStateStore,
   type SessionStateRecord,
   type SessionStateStore,
-} from "@ludens/composition/session-state";
-import type { SessionObserver, StandingOrderExecutionResult } from "@ludens/composition/session-runtime";
-import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts";
-import { createWorldModelProvider, type WorldAssertionObservation, type WorldIngestionResult, type WorldObservationBatch } from "@ludens/cognitive-resources/world";
-import { createInMemoryWorldStore } from "@ludens/cognitive-resources/world/in-memory";
+} from "@ludensagent/composition/session-state";
+import type { SessionObserver, StandingOrderExecutionResult } from "@ludensagent/composition/session-runtime";
+import { CONTRACT_VERSION } from "@ludensagent/cognitive-resources/contracts";
+import { createWorldModelProvider, type WorldAssertionObservation, type WorldIngestionResult, type WorldObservationBatch } from "@ludensagent/cognitive-resources/world";
+import { createInMemoryWorldStore } from "@ludensagent/cognitive-resources/world/in-memory";
 import {
   createFileWorkingContextPersistence,
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
   resolveSuspendedStages,
-} from "@ludens/core/context-state";
-import type { ModelProvider } from "@ludens/core/providers";
-import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
-import type { TranscriptEntry } from "@ludens/core/session";
+} from "@ludensagent/core/context-state";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { ModelRequest, ModelResponse } from "@ludensagent/core/protocol";
+import type { TranscriptEntry } from "@ludensagent/core/session";
 import { REFERENCE } from "./packages-fixtures.ts";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import type { RegistryContext } from "@ludens/capabilities/registry";
-import { createDeploymentLockedClosureValidator } from "@ludens/composition/skills";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import type { RegistryContext } from "@ludensagent/capabilities/registry";
+import { createDeploymentLockedClosureValidator } from "@ludensagent/composition/skills";
 import {
   GRIDWORLD_BASE_SKILLS,
   GRIDWORLD_CONTRACTS,
   gridworldBaseDefinitionFor,
-} from "@ludens/gridworld-adapter";
+} from "@ludensagent/gridworld-adapter";
 
 const PACKAGE_ID = "ludens.gridworld";
 const OPERATOR: OperatorRef = { actorId: "operator", source: "test" };
@@ -201,7 +201,7 @@ async function fixture(
     readonly enable?: boolean;
     readonly memoryProvider?: (
       scope: MemoryPartitionScope
-    ) => import("@ludens/cognitive-resources/memory").MemoryProvider;
+    ) => import("@ludensagent/cognitive-resources/memory").MemoryProvider;
     readonly modelFor?: () => ModelProvider | Promise<ModelProvider>;
     readonly onReflexTriggered?: (sessionKey: string) => void;
     readonly onReflexError?: (sessionKey: string, error: unknown) => void;
@@ -345,7 +345,7 @@ async function fixture(
         : {
             hostFactory: (input: {
               module: GameAdapterModule;
-              host: import("@ludens/composition/adapter-module").AdapterHostInput;
+              host: import("@ludensagent/composition/adapter-module").AdapterHostInput;
             }) => options.hostFactory!(input),
           }),
       ...(options.hostDataDirFor === undefined
@@ -4029,7 +4029,7 @@ describe("SessionService", () => {
       hostFactory: async ({ module, host }) => {
         hostModule = module;
         return REFERENCE.createHost(
-          host as import("@ludens/composition/adapter-module").AdapterHostInput
+          host as import("@ludensagent/composition/adapter-module").AdapterHostInput
         );
       },
     }).then(async (fx) => {
@@ -4660,7 +4660,7 @@ describe("SessionService", () => {
           contentHash: definition.contentHash,
         };
         const reflexStore = (
-          await import("@ludens/composition/reflex")
+          await import("@ludensagent/composition/reflex")
         ).createReflexStore({ dataDir: fx.dataDir });
         const order = {
           eventType: "never_matches",
@@ -5269,7 +5269,7 @@ describe("SessionService", () => {
         });
         assert.equal(run.status, "completed");
         const reflexStore = (
-          await import("@ludens/composition/reflex")
+          await import("@ludensagent/composition/reflex")
         ).createReflexStore({ dataDir: fx.dataDir });
         const deadline = Date.now() + 3_000;
         let orders = await reflexStore.list("session-1");
@@ -5376,7 +5376,7 @@ describe("SessionService", () => {
         });
         assert.equal(run.status, "completed");
         const reflexStore = (
-          await import("@ludens/composition/reflex")
+          await import("@ludensagent/composition/reflex")
         ).createReflexStore({ dataDir: fx.dataDir });
         const orders = await reflexStore.list("session-1");
         assert.equal(orders.length, 1);
@@ -5447,7 +5447,7 @@ describe("SessionService", () => {
           spec({ driver: { reflexEnabled: true } })
         );
         const reflexStore = (
-          await import("@ludens/composition/reflex")
+          await import("@ludensagent/composition/reflex")
         ).createReflexStore({ dataDir: fx.dataDir });
         await fx.service.start("session-1");
         const port = await fx.service.driverPort("session-1");
@@ -6115,7 +6115,7 @@ describe("SessionService", () => {
     await fixture({
       hostFactory: async ({ module, host }) => {
         const inner = await module.createHost(
-          host as import("@ludens/composition/adapter-module").AdapterHostInput
+          host as import("@ludensagent/composition/adapter-module").AdapterHostInput
         );
         const origOpenLease = inner.openLease.bind(inner);
         const wrapOpenLease = (
@@ -6206,7 +6206,7 @@ describe("SessionService", () => {
     await fixture({
       hostFactory: async ({ module, host }) => {
         const inner = await module.createHost(
-          host as import("@ludens/composition/adapter-module").AdapterHostInput
+          host as import("@ludensagent/composition/adapter-module").AdapterHostInput
         );
         return new Proxy(inner, {
           get(target, prop, receiver) {
@@ -6282,7 +6282,7 @@ describe("SessionService", () => {
       modelFor: () => ({ id: "scripted", async generate() { return responses.shift() ?? stopResponse(); } }) as ModelProvider,
       hostFactory: async ({ module, host }) => {
         const inner = await module.createHost(
-          host as import("@ludens/composition/adapter-module").AdapterHostInput
+          host as import("@ludensagent/composition/adapter-module").AdapterHostInput
         );
         return new Proxy(inner, {
           get(target, prop, receiver) {
@@ -6460,7 +6460,7 @@ describe("SessionService", () => {
           });
         }
         await fx.service.flushLearning!("session-1");
-        const snapshot: import("@ludens/composition/learning-signals").LearningHubSnapshot =
+        const snapshot: import("@ludensagent/composition/learning-signals").LearningHubSnapshot =
           JSON.parse(await readFile(loPath, "utf8"));
         const reverts = new Map(snapshot.opportunities
           .filter(entry => entry.kind === "effect_reverted")
@@ -7028,7 +7028,7 @@ describe("SessionService", () => {
       lockedClosureValidator: true,
       hostFactory: async ({ module, host: hostInput }) => {
         const rawHost = await module.createHost(
-          hostInput as import("@ludens/composition/adapter-module").AdapterHostInput
+          hostInput as import("@ludensagent/composition/adapter-module").AdapterHostInput
         );
         return new Proxy(rawHost, {
           get(target, property, receiver) {

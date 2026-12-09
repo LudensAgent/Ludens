@@ -9,18 +9,18 @@
 import type {
   Confidence,
   ResourceDiagnostics,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   CognitiveContextContribution,
   CognitiveContextRequest,
   CognitiveEvaluationRequest,
   CognitiveEvaluationResult,
   CognitiveFinding,
-} from "@ludens/cognitive-resources/cognition/contracts";
-import type { CognitiveModule } from "@ludens/cognitive-resources/cognition/core/module";
+} from "@ludensagent/cognitive-resources/cognition/contracts";
+import type { CognitiveModule } from "@ludensagent/cognitive-resources/cognition/core/module";
 import type {
   CognitiveModuleDescriptor,
-} from "@ludens/cognitive-resources/cognition/contracts/types";
+} from "@ludensagent/cognitive-resources/cognition/contracts/types";
 import type {
   FacilityHistory,
   FacilityStructure,
@@ -29,7 +29,7 @@ import type {
   MaintenanceState,
   OperationalState,
   ProductionState,
-} from "@ludens/cognitive-resources/cognition/environment/types";
+} from "@ludensagent/cognitive-resources/cognition/environment/types";
 
 export interface EnvironmentCognitionState {
   readonly facilityId: string;

@@ -9,9 +9,9 @@
 
 import { createHash } from "node:crypto";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
-import type { LearningSignalDeclaration } from "@ludens/composition/adapter-module";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
+import type { LearningSignalDeclaration } from "@ludensagent/composition/adapter-module";
 import type {
   EvidenceRef,
   LearningDetector,
@@ -20,7 +20,7 @@ import type {
   LearningFact,
   LearningFacts,
   LearningSignal,
-} from "@ludens/composition/learning-signals";
+} from "@ludensagent/composition/learning-signals";
 
 export const LEARNING_WINDOW_MS = 30 * 60_000;
 export const REPEATED_SEQUENCE_MIN = 2;

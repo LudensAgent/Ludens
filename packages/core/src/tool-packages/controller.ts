@@ -1,20 +1,20 @@
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isNonEmptyString,
   isPositiveInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
-import type { ToolCall, ToolResult } from "@ludens/core/protocol/message.ts";
-import type { ToolExposureSnapshot, ToolRegistry } from "@ludens/core/tools/registry.ts";
-import type { ToolCallContext } from "@ludens/core/tools/types.ts";
-import { ToolPackageError } from "@ludens/core/tool-packages/errors.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
+import type { ToolCall, ToolResult } from "@ludensagent/core/protocol/message.ts";
+import type { ToolExposureSnapshot, ToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import type { ToolCallContext } from "@ludensagent/core/tools/types.ts";
+import { ToolPackageError } from "@ludensagent/core/tool-packages/errors.ts";
 import {
   createToolExposureSnapshot,
   validateToolDisclosureLimits,
   type ToolExposureResult,
-} from "@ludens/core/tool-packages/exposure.ts";
+} from "@ludensagent/core/tool-packages/exposure.ts";
 import {
   TOOL_PACKAGE_LIMITS,
   type ToolDisclosureLimits,
@@ -25,7 +25,7 @@ import {
   type ToolPackageReadRequest,
   type ToolPackageReadResult,
   type ToolPackage,
-} from "@ludens/core/tool-packages/types.ts";
+} from "@ludensagent/core/tool-packages/types.ts";
 
 export interface ToolDisclosureControllerOptions {
   /** Session-owned registration view. The controller never registers tools. */

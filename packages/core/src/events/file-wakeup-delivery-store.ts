@@ -12,18 +12,18 @@ import { join } from "node:path";
 import {
   EventError,
   invalidEventInput,
-} from "@ludens/core/events/errors.ts";
+} from "@ludensagent/core/events/errors.ts";
 import {
   prepareWakeupDeliverySave,
   validateWakeupDeliveryRecord,
   type WakeupDeliveryRecord,
   type WakeupDeliveryStore,
-} from "@ludens/core/events/wakeup.ts";
+} from "@ludensagent/core/events/wakeup.ts";
 import {
   isNonEmptyString,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { SessionId } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { SessionId } from "@ludensagent/core/session/types.ts";
 
 export interface FileWakeupDeliveryStoreOptions {
   dataDir: string;

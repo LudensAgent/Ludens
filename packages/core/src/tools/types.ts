@@ -4,9 +4,9 @@ import type {
   SessionId,
   ToolCallId,
   TurnId,
-} from "@ludens/core/protocol/ids.ts";
-import type { ToolResultStatus } from "@ludens/core/protocol/message.ts";
-import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
+} from "@ludensagent/core/protocol/ids.ts";
+import type { ToolResultStatus } from "@ludensagent/core/protocol/message.ts";
+import type { ToolDefinition } from "@ludensagent/core/protocol/model.ts";
 
 /** Provider-facing tool definition, re-exported from the protocol layer. */
 export type { ToolDefinition };

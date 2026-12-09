@@ -13,7 +13,7 @@ import {
   transitionProject,
   type BlueprintRevisionInput,
   type DesignAlternative,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   SCOPE,
   evidence,

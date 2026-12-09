@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 import {
   createFatalErrorHandlers,
   createIpcMessageHandler,
-} from "@ludens/control-plane/cli";
+} from "@ludensagent/control-plane/cli";
 import {
   EXIT_FATAL_CRASH,
   parseDaemonArgs,
@@ -20,7 +20,7 @@ import {
   startDaemon,
   stopDaemon,
   type ChildIpcMessage,
-} from "@ludens/control-plane/daemon";
+} from "@ludensagent/control-plane/daemon";
 
 const ROOT = resolve(import.meta.dirname, "../../..");
 const CATALOG = resolve(ROOT, "examples/control-plane/adapters.catalog.ts");

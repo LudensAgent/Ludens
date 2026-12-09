@@ -1,30 +1,30 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { describeSignature } from "@ludens/capabilities/validation/schema-description";
-import { validateJsDocument } from "@ludens/capabilities/js/validator";
-import { skillRefKey } from "@ludens/capabilities/registry/identity";
-import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
-import type { SkillDefinitionInput } from "@ludens/capabilities/registry";
-import { createSkillRegistry } from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
-import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
+import { describeSignature } from "@ludensagent/capabilities/validation/schema-description";
+import { validateJsDocument } from "@ludensagent/capabilities/js/validator";
+import { skillRefKey } from "@ludensagent/capabilities/registry/identity";
+import { encodeSkillDocumentId } from "@ludensagent/capabilities/discovery";
+import type { SkillDefinitionInput } from "@ludensagent/capabilities/registry";
+import { createSkillRegistry } from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
+import type { ContractDefinition } from "@ludensagent/capabilities/validation/contracts";
 import {
   createDeploymentLockedClosureValidator,
   createSkillLayer,
   createSkillToolPackage,
-} from "@ludens/composition/skills";
+} from "@ludensagent/composition/skills";
 import {
   createExecutionMaterial,
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   createResourceService,
   DEFAULT_RESOURCE_QUERY_LIMITS,
-} from "@ludens/core/extensions";
-import { SKILL_MANAGE_TOOL_NAME } from "@ludens/core/skill-management/tools.ts";
+} from "@ludensagent/core/extensions";
+import { SKILL_MANAGE_TOOL_NAME } from "@ludensagent/core/skill-management/tools.ts";
 
 const CONTRACTS: readonly ContractDefinition[] = [
   {

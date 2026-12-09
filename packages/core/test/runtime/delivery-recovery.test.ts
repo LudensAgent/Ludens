@@ -4,22 +4,22 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import test from "node:test";
 
-import { createFileWakeupDeliveryStore } from "@ludens/core/events/file-wakeup-delivery-store.ts";
-import type { GameSignal } from "@ludens/core/events/types.ts";
+import { createFileWakeupDeliveryStore } from "@ludensagent/core/events/file-wakeup-delivery-store.ts";
+import type { GameSignal } from "@ludensagent/core/events/types.ts";
 import {
   createInMemoryWakeupDeliveryStore,
   createWakeupDeliveryKey,
   type WakeupDeliveryRecord,
   type WakeupDeliveryStore,
-} from "@ludens/core/events/wakeup.ts";
-import { buildReasoningProfiles } from "@ludens/core/reasoning/profiles.ts";
+} from "@ludensagent/core/events/wakeup.ts";
+import { buildReasoningProfiles } from "@ludensagent/core/reasoning/profiles.ts";
 import {
   createMindRuntimeInst,
-} from "@ludens/core/runtime/index.ts";
-import type { MindRuntimeInstOptions } from "@ludens/core/runtime/types.ts";
-import { createFileSessionStorage } from "@ludens/core/session/file-storage.ts";
-import { nodeFileOps } from "@ludens/core/session/session-io.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
+} from "@ludensagent/core/runtime/index.ts";
+import type { MindRuntimeInstOptions } from "@ludensagent/core/runtime/types.ts";
+import { createFileSessionStorage } from "@ludensagent/core/session/file-storage.ts";
+import { nodeFileOps } from "@ludensagent/core/session/session-io.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
 import {
   createFakeProvider,
   textResponse,

@@ -6,17 +6,17 @@
  * unknown field, node, source, operator, or over-limit structure fails closed.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   deepFreeze,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
+} from "@ludensagent/capabilities/registry/identity";
 import {
   DEFAULT_SKILL_IR_LIMITS,
   SKILL_IR_FORMAT,
   SKILL_IR_LIMIT_KEYS,
   SKILL_IR_SCHEMA_VERSION,
-} from "@ludens/capabilities/ir/types";
+} from "@ludensagent/capabilities/ir/types";
 import type {
   ResolvedSkillIrLimits,
   SkillComparisonOperator,
@@ -27,12 +27,12 @@ import type {
   SkillIrParseResult,
   SkillValueExpression,
   SkillValuePath,
-} from "@ludens/capabilities/ir/types";
+} from "@ludensagent/capabilities/ir/types";
 import {
   SkillValidationFailure,
   failure,
-} from "@ludens/capabilities/validation/diagnostics";
-import { readSkillDataSchema } from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/validation/diagnostics";
+import { readSkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
 
 const MAX_PATH_SEGMENT_CHARS = 200;
 const MAX_PATH_SEGMENTS = 16;

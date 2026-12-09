@@ -1,5 +1,5 @@
-export * from "@ludens/core/runtime/errors.ts";
-export * from "@ludens/core/runtime/types.ts";
+export * from "@ludensagent/core/runtime/errors.ts";
+export * from "@ludensagent/core/runtime/types.ts";
 export {
   createMindRuntimeInst,
-} from "@ludens/core/runtime/runtime.ts";
+} from "@ludensagent/core/runtime/runtime.ts";

@@ -15,20 +15,20 @@
  */
 import { writeFile } from "node:fs/promises";
 
-import { createContextEngine } from "@ludens/core/context/context-engine.ts";
+import { createContextEngine } from "@ludensagent/core/context/context-engine.ts";
 import {
   DEFAULT_DELIBERATE_CONTEXT_PROFILE,
   DEFAULT_FAST_CONTEXT_PROFILE,
   type ContextEntry,
   type ContextProfile,
-} from "@ludens/core/context/types.ts";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
-import type { MindTrigger } from "@ludens/core/session/types.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
+} from "@ludensagent/core/context/types.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { ToolDefinition } from "@ludensagent/core/protocol/model.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
+import type { MindTrigger } from "@ludensagent/core/session/types.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
 import { compareStrings, mean, parseOutPath, percent } from "./helpers.ts";
 
 const RUNS = 10;

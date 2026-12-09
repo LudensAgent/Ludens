@@ -13,10 +13,10 @@ import type {
   SkillIrDocument,
   SkillIrNode,
   SkillValueExpression,
-} from "@ludens/capabilities/ir/types";
-import type { FixedExecutionNode } from "@ludens/capabilities/resolution/fixed-description";
-import type { CallOutput } from "@ludens/execution/contracts";
-import { skillRefKey } from "@ludens/execution/description";
+} from "@ludensagent/capabilities/ir/types";
+import type { FixedExecutionNode } from "@ludensagent/capabilities/resolution/fixed-description";
+import type { CallOutput } from "@ludensagent/execution/contracts";
+import { skillRefKey } from "@ludensagent/execution/description";
 
 export type NodeOutcome =
   | {

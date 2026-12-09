@@ -1,4 +1,4 @@
-import type { TokenEstimator } from "@ludens/core/context/types.ts";
+import type { TokenEstimator } from "@ludensagent/core/context/types.ts";
 
 export const TRUNCATION_MARKER = "[…truncated…]";
 

@@ -10,20 +10,20 @@ import {
   type ContextArtifactAccess,
   type ContextArtifactAdmissionInput,
   type ContextArtifactLimits,
-} from "@ludens/core/context-state/index.ts";
+} from "@ludensagent/core/context-state/index.ts";
 import {
   contentHashOf,
   encodeArtifactId,
-} from "@ludens/core/context-state/artifact-access.ts";
+} from "@ludensagent/core/context-state/artifact-access.ts";
 import {
   ContextArtifactError,
   isContextArtifactError,
-} from "@ludens/core/context-state/errors.ts";
-import { createContextStateTools } from "@ludens/core/context-state/tools.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import { createFileSessionStorage } from "@ludens/core/session/file-storage.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+} from "@ludensagent/core/context-state/errors.ts";
+import { createContextStateTools } from "@ludensagent/core/context-state/tools.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import { createFileSessionStorage } from "@ludensagent/core/session/file-storage.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
 import {
   assistantToolCall,
   createClock,

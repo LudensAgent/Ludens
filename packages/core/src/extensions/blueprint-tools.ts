@@ -17,14 +17,14 @@ import {
   boundedResponse,
   failureResult,
   isRecord,
-} from "@ludens/core/extensions/l5-tool-support.ts";
-import { validateToolArguments } from "@ludens/core/tools/validation.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+} from "@ludensagent/core/extensions/l5-tool-support.ts";
+import { validateToolArguments } from "@ludensagent/core/tools/validation.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
   ToolHandlerResult,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 
 export const BLUEPRINT_TOOL_NAMES = {
   plan: "blueprint__plan",

@@ -6,9 +6,9 @@ import {
   DEFAULT_EVOLUTION_LIMITS,
   EVOLUTION_LIMIT_KEYS,
   type SkillEvolutionLimits,
-} from "@ludens/capabilities/evolution/types";
-import { invalidInput } from "@ludens/capabilities/registry/errors";
-import { assertKnownKeys } from "@ludens/capabilities/registry/identity";
+} from "@ludensagent/capabilities/evolution/types";
+import { invalidInput } from "@ludensagent/capabilities/registry/errors";
+import { assertKnownKeys } from "@ludensagent/capabilities/registry/identity";
 
 export type ResolvedEvolutionLimits = {
   readonly [key in (typeof EVOLUTION_LIMIT_KEYS)[number]]: number;

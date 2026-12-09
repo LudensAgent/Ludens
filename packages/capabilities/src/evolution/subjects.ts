@@ -2,13 +2,13 @@
  * Exact-ref validation shared by L6.5 analysis inputs.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { invalidInput } from "@ludens/capabilities/registry/errors";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { invalidInput } from "@ludensagent/capabilities/registry/errors";
 import {
   readArray,
   skillRefKey,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
+} from "@ludensagent/capabilities/registry/identity";
 
 export function readExactRefs(
   value: unknown,

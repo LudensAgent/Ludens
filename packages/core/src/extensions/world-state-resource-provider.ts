@@ -14,15 +14,15 @@ import type {
   ResourceSearchRequest,
   WorldModelProvider as CoreWorldStateProvider,
   WorldStateSnapshotFieldQuery,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import {
   assertProviderResourceRef,
   mapDomainProviderError,
   worldFactScopeForAdapter,
   worldStateEntryFromDomain,
   worldStateWithOfflineFreshness,
-} from "@ludens/core/extensions/cognitive-resource-mapping.ts";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
 import {
   WORLD_PROPERTY_LIMITS,
   WORLD_QUERY_LIMITS,
@@ -32,7 +32,7 @@ import {
   type WorldStateQuery,
   type WorldStateQueryResult,
   type WorldSubjectRef,
-} from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/world";
 
 export interface WorldSelfSubject {
   readonly kind: "entity" | "object";

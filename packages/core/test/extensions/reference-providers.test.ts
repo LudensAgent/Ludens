@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { resolveCapabilityAvailability } from "@ludens/core/extensions/capabilities.ts";
-import { createResourceService } from "@ludens/core/extensions/resources.ts";
-import type { ResourceView } from "@ludens/core/extensions/resources.ts";
+import { resolveCapabilityAvailability } from "@ludensagent/core/extensions/capabilities.ts";
+import { createResourceService } from "@ludensagent/core/extensions/resources.ts";
+import type { ResourceView } from "@ludensagent/core/extensions/resources.ts";
 import {
   deriveExecutionBindingKey,
-} from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/validation.ts";
 import type {
   CapabilityDescriptor,
   CapabilityPage,
   ResourceAccessContext,
   ResourceProvider,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import {
   createCurrentObservationProvider,
   createEconomicEstimateProvider,

@@ -2,16 +2,16 @@
 import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useResource } from "@ludens/console/api/use-resource";
-import { newWriteKey, useAction, type ActionController } from "@ludens/console/pages/use-action";
-import { useConsole } from "@ludens/console/console-context";
+import { useResource } from "@ludensagent/console/api/use-resource";
+import { newWriteKey, useAction, type ActionController } from "@ludensagent/console/pages/use-action";
+import { useConsole } from "@ludensagent/console/console-context";
 import {
   createStreamStore,
   type EventSourceLike,
   type StreamStore,
-} from "@ludens/console/stream/store";
-import { useGapReload } from "@ludens/console/stream/use-gap-reload";
-import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
+} from "@ludensagent/console/stream/store";
+import { useGapReload } from "@ludensagent/console/stream/use-gap-reload";
+import { useStreamSnapshot } from "@ludensagent/console/stream/use-stream";
 
 const globalWithAct = globalThis as typeof globalThis & {
   IS_REACT_ACT_ENVIRONMENT?: boolean;

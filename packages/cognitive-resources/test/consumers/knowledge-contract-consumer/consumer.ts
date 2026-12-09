@@ -6,12 +6,12 @@
 
 import type {
   DomainProviderIdentity,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   KnowledgeIngestionProvider,
   KnowledgeIngestionResult,
   KnowledgeProvider,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 
 const EMPTY_DIAGNOSTICS = {
   completeness: "complete" as const,

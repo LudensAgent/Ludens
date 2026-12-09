@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { isApiError } from "@ludens/console/api/client";
-import { describeApiError } from "@ludens/console/api/errors";
-import { useResource } from "@ludens/console/api/use-resource";
-import { useConsole } from "@ludens/console/console-context";
-import { IconBlueprint, IconPlus, IconRefresh } from "@ludens/console/icons";
+import { isApiError } from "@ludensagent/console/api/client";
+import { describeApiError } from "@ludensagent/console/api/errors";
+import { useResource } from "@ludensagent/console/api/use-resource";
+import { useConsole } from "@ludensagent/console/console-context";
+import { IconBlueprint, IconPlus, IconRefresh } from "@ludensagent/console/icons";
 import { decodeLocalBlueprint } from "../blueprint-studio/local-import";
 import { dimensions, lifecycleLabels, type StudioBlueprint } from "../blueprint-studio/model";
 import { BlueprintWorkbench } from "../blueprint-studio/workbench";

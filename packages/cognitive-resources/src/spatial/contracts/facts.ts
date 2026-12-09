@@ -16,12 +16,12 @@ import type {
   ResourceDiagnostics,
   ResourceRef,
   EvidenceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   SPATIAL_ELEMENT_SPAN_KEYS,
   type SpatialConnectionDirection,
   type SpatialElementSpan,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 import type {
   SpatialBounds,
   SpatialCoverage,
@@ -32,7 +32,7 @@ import type {
   SpatialRepresentationKind,
   SpatialScope,
   SpatialWorkLimits,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 
 /** Port operation identifiers. They are capabilities, not LLM tools. */
 export const SPATIAL_OPERATION_IDS = [

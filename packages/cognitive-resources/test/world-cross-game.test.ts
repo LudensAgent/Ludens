@@ -16,7 +16,7 @@ import {
   type WorldEntityRef,
   type WorldModelCallContext,
   type WorldObjectRef,
-} from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/world";
 import {
   assertion,
   batch,

@@ -7,21 +7,21 @@ import { test } from "node:test";
 
 import {
   DomainProviderError,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   MemoryExactRef,
   MemoryRecord,
   MemoryWriteInput,
-} from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/memory";
 import {
   createSqliteMemoryBackend,
-} from "@ludens/cognitive-resources/memory/sqlite/backend";
+} from "@ludensagent/cognitive-resources/memory/sqlite/backend";
 import {
   createMemoryProvider,
-} from "@ludens/cognitive-resources/memory-sqlite";
+} from "@ludensagent/cognitive-resources/memory-sqlite";
 import type {
   MemoryBackend,
-} from "@ludens/cognitive-resources/memory-sqlite";
+} from "@ludensagent/cognitive-resources/memory-sqlite";
 
 // These tests cross the internal Memory ports directly. They exercise
 // contract guarantees (authority, scope, anchors, cursor validation) that the

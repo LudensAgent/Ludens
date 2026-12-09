@@ -1,5 +1,5 @@
-import type { MessageRole } from "@ludens/core/protocol/message.ts";
-import type { ReasoningEffort } from "@ludens/core/protocol/model.ts";
+import type { MessageRole } from "@ludensagent/core/protocol/message.ts";
+import type { ReasoningEffort } from "@ludensagent/core/protocol/model.ts";
 
 export function isRecord(
   value: unknown

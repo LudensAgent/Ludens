@@ -1,7 +1,17 @@
 {
-  "name": "@ludens/cognitive-resources",
+  "name": "@ludensagent/cognitive-resources",
   "version": "0.1.0",
   "description": "Game-agnostic cognitive and information resource contracts for the Ludens agent framework.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LudensAgent/Ludens.git",
+    "directory": "packages/cognitive-resources"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "private": true,
   "type": "module",
   "exports": {

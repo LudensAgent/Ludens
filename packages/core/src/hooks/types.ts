@@ -3,15 +3,15 @@ import type {
   RunId,
   SessionId,
   TurnId,
-} from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/protocol/ids.ts";
 import type {
   FinishReason,
   TokenUsage,
-} from "@ludens/core/protocol/model.ts";
+} from "@ludensagent/core/protocol/model.ts";
 import type {
   ContextCacheSegmentKind,
   ContextHistoryTrace,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 /**
  * Lifecycle observation points. Hooks only observe; they never approve tools,

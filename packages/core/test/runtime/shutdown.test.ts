@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { GameAdapterPort } from "@ludens/core/extensions/adapter-registry.ts";
-import type { ResourceBinding } from "@ludens/core/extensions/types.ts";
-import { createHookManager } from "@ludens/core/hooks/manager.ts";
-import { buildReasoningProfiles } from "@ludens/core/reasoning/profiles.ts";
-import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
-import { createInMemorySessionLeaseStore } from "@ludens/core/session/lease.ts";
+import type { GameAdapterPort } from "@ludensagent/core/extensions/adapter-registry.ts";
+import type { ResourceBinding } from "@ludensagent/core/extensions/types.ts";
+import { createHookManager } from "@ludensagent/core/hooks/manager.ts";
+import { buildReasoningProfiles } from "@ludensagent/core/reasoning/profiles.ts";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime/index.ts";
+import { createInMemorySessionLeaseStore } from "@ludensagent/core/session/lease.ts";
 import {
   createFakeProvider,
   textResponse,

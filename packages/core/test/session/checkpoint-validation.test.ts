@@ -4,13 +4,13 @@ import test from "node:test";
 import {
   latestValidCheckpoint,
   validateActiveContextSnapshot,
-} from "@ludens/core/session/checkpoint-manager.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
+} from "@ludensagent/core/session/checkpoint-manager.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
 import type {
   ActiveContextSnapshot,
   MindSession,
   TranscriptEntry,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 import {
   assistantToolCall,
   expectSessionError,

@@ -4,30 +4,30 @@ import test from "node:test";
 import {
   contentHashOf,
   encodeArtifactId,
-} from "@ludens/core/context-state/artifact-access.ts";
-import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
+} from "@ludensagent/core/context-state/artifact-access.ts";
+import { CONTEXT_STATE_TOOL_NAMES } from "@ludensagent/core/context-state/types.ts";
 import type {
   WorkingContext,
   WorkingContextStore,
-} from "@ludens/core/context-state/workspace-types.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
 import type {
   MindSession,
   TranscriptEntry,
-} from "@ludens/core/session/types.ts";
-import { createProjectionDecisionStore } from "@ludens/core/context/projection-decisions.ts";
-import { renderProjectedToolContent } from "@ludens/core/context/projection.ts";
+} from "@ludensagent/core/session/types.ts";
+import { createProjectionDecisionStore } from "@ludensagent/core/context/projection-decisions.ts";
+import { renderProjectedToolContent } from "@ludensagent/core/context/projection.ts";
 import type {
   ContextProjectionDecisionStore,
   ContextProjectionEntry,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   buildProjectionPlan,
   createProjectionBoundaryTracker,
   ProjectionPlanLimitError,
-} from "@ludens/core/runtime/projection-plan.ts";
+} from "@ludensagent/core/runtime/projection-plan.ts";
 
 const SESSION = "ses_plan" as SessionId;
 

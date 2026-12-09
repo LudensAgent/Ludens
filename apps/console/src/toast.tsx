@@ -17,7 +17,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { IconAlert, IconCheck, IconClose, IconSparkles } from "@ludens/console/icons";
+import { IconAlert, IconCheck, IconClose, IconSparkles } from "@ludensagent/console/icons";
 
 export type ToastTone = "info" | "positive" | "warning" | "critical";
 

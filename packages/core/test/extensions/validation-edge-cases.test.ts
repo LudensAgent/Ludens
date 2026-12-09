@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
-import type { ExtensionErrorCode } from "@ludens/core/extensions/errors.ts";
-import type { ResourceProvider } from "@ludens/core/extensions/types.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
+import type { ExtensionErrorCode } from "@ludensagent/core/extensions/errors.ts";
+import type { ResourceProvider } from "@ludensagent/core/extensions/types.ts";
 import {
   decodeResourceIdentity,
   deriveExecutionBindingKey,
@@ -23,7 +23,7 @@ import {
   providerMatchesAccess,
   resolveResourceQueryLimits,
   sameAccess,
-} from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/validation.ts";
 import {
   capabilityDescriptor,
   capabilityProvider,

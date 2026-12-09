@@ -7,11 +7,11 @@ import { test } from "node:test";
 
 import {
   DomainProviderError,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   createSqliteMemoryProvider,
   createWorkerSqliteMemoryProvider,
-} from "@ludens/cognitive-resources/memory-sqlite";
+} from "@ludensagent/cognitive-resources/memory-sqlite";
 import type {
   MemoryCallContext,
   MemoryExactRef,
@@ -19,7 +19,7 @@ import type {
   MemoryQuery,
   MemoryReadInput,
   MemoryWriteInput,
-} from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/memory";
 
 // Some tests use a second SQLite connection or a trigger to simulate storage
 // corruption, schema damage, and insert races that cannot occur through the

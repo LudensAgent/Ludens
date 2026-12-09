@@ -1,34 +1,34 @@
 import {
   ProviderError,
   isProviderError,
-} from "@ludens/core/protocol/errors.ts";
-import type { ProviderErrorCode } from "@ludens/core/protocol/errors.ts";
+} from "@ludensagent/core/protocol/errors.ts";
+import type { ProviderErrorCode } from "@ludensagent/core/protocol/errors.ts";
 import {
   isNonEmptyString,
   isReasoningEffort,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { ProviderId } from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { ProviderId } from "@ludensagent/core/protocol/ids.ts";
 import type {
   ModelRequest,
   ReasoningRequest,
-} from "@ludens/core/protocol/model.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
+} from "@ludensagent/core/protocol/model.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
 import {
   fromOpenAiChatResponse,
   toOpenAiChatRequest,
-} from "@ludens/core/providers/openai-chat-mapper.ts";
+} from "@ludensagent/core/providers/openai-chat-mapper.ts";
 import {
   fromOpenAiResponsesResponse,
   toOpenAiResponsesRequest,
   type OpenAiServiceTier,
-} from "@ludens/core/providers/openai-responses-mapper.ts";
+} from "@ludensagent/core/providers/openai-responses-mapper.ts";
 import type {
   MaxTokensField,
   OpenAiCacheFields,
   ReasoningDialect,
-} from "@ludens/core/providers/openai-chat-types.ts";
-import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
+} from "@ludensagent/core/providers/openai-chat-types.ts";
+import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
 
 export type OpenAiApiMode = "chat_completions" | "responses";
 export type { OpenAiServiceTier };

@@ -4,12 +4,12 @@ import { describe, it } from "node:test";
 import type {
   AdapterLease,
   GameAdapterHost,
-} from "@ludens/composition/adapter-module";
-import { createLeaseManager } from "@ludens/composition/lease";
+} from "@ludensagent/composition/adapter-module";
+import { createLeaseManager } from "@ludensagent/composition/lease";
 import type {
   ExecutionBindingRef,
   SkillAdapterPort,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 
 const BINDING: ExecutionBindingRef = { portId: "p", scopeId: "s" };
 

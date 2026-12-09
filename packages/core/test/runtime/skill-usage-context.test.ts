@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ModelRequest } from "@ludens/core/protocol";
+import type { ModelRequest } from "@ludensagent/core/protocol";
 import { textResponse, toolResponse } from "../agent/helpers.ts";
 import {
   createLiveComposition,

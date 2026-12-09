@@ -1,7 +1,7 @@
 import type {
   AffectCognitionState, AffectDriver, AffectEvent, AffectReviewAssessment, AffectReviewTrigger, AffectStageSnapshot,
   AffectConfig, AffectMode, AffectVector,
-} from "@ludens/cognitive-resources/cognition/affect/types";
+} from "@ludensagent/cognitive-resources/cognition/affect/types";
 
 export const DEFAULT_AFFECT_VECTOR = Object.freeze({
   energy: 0.9, boredom: 0.2, frustration: 0, satisfaction: 0.4, curiosity: 0.6,

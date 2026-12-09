@@ -1,30 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
-import { createInMemoryExecutionJournal } from "@ludens/core/execution/journal.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
+import { createInMemoryExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
 import {
   createExecutionNoticeBridge,
   settleClosingWakeups,
-} from "@ludens/core/execution/notice-bridge.ts";
-import type { ReceiptInspection } from "@ludens/core/execution/receipt-barrier.ts";
-import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
+} from "@ludensagent/core/execution/notice-bridge.ts";
+import type { ReceiptInspection } from "@ludensagent/core/execution/receipt-barrier.ts";
+import type { ExecutionJournal } from "@ludensagent/core/execution/journal.ts";
 import type {
   ExecutionControlRecord,
   ExecutionNotice,
   NoticeDeliveryRecord,
-} from "@ludens/core/execution/types.ts";
-import type { EventManager } from "@ludens/core/events/event-manager.ts";
-import { EventError } from "@ludens/core/events/errors.ts";
+} from "@ludensagent/core/execution/types.ts";
+import type { EventManager } from "@ludensagent/core/events/event-manager.ts";
+import { EventError } from "@ludensagent/core/events/errors.ts";
 import type {
   EventDecision,
   EventProcessResult,
   MindEvent,
   PublishResult,
   WakeupResult,
-} from "@ludens/core/events/types.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/events/types.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
 
 const origin = {
   sessionId: "ses_1",

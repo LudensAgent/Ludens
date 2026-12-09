@@ -14,7 +14,7 @@
 import {
   DomainProviderError,
   isDomainProviderError,
-} from "@ludens/cognitive-resources/contracts/errors";
+} from "@ludensagent/cognitive-resources/contracts/errors";
 import {
   parseResourceScope,
   type Confidence,
@@ -22,9 +22,9 @@ import {
   type ResourceDiagnostics,
   type ResourceIssue,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
-import type { CognitiveDomainResults } from "@ludens/cognitive-resources/cognition/contracts/domain-results";
-import { deepFreeze } from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/contracts";
+import type { CognitiveDomainResults } from "@ludensagent/cognitive-resources/cognition/contracts/domain-results";
+import { deepFreeze } from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   DEFAULT_COGNITIVE_BUDGET,
   type CognitiveAssessmentStatus,
@@ -51,7 +51,7 @@ import {
   type CognitiveReflectionRequest,
   type CognitiveReflectionResult,
   type CognitiveStateSummary,
-} from "@ludens/cognitive-resources/cognition/contracts/types";
+} from "@ludensagent/cognitive-resources/cognition/contracts/types";
 import {
   parseCognitiveBudget,
   parseCognitiveContextContribution,
@@ -63,8 +63,8 @@ import {
   parseCognitiveModuleDescriptor,
   parseCognitiveReflectionRequest,
   parseCognitiveReflectionResult,
-} from "@ludens/cognitive-resources/cognition/contracts/validation";
-import type { CognitiveModule } from "@ludens/cognitive-resources/cognition/core/module";
+} from "@ludensagent/cognitive-resources/cognition/contracts/validation";
+import type { CognitiveModule } from "@ludensagent/cognitive-resources/cognition/core/module";
 
 const MAX_AGGREGATE_SUMMARY_CHARS = 4_000;
 const MAX_AGGREGATE_REFERENCES = 256;

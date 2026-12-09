@@ -5,15 +5,15 @@ import type {
   RunId,
   SessionId,
   TurnId,
-} from "@ludens/core/protocol/ids.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/protocol/ids.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
 import type {
   ModelRequest,
   ReasoningRequest,
   ToolDefinition,
-} from "@ludens/core/protocol/model.ts";
-import type { TokenCalibrator } from "@ludens/core/context/token-calibration.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+} from "@ludensagent/core/protocol/model.ts";
+import type { TokenCalibrator } from "@ludensagent/core/context/token-calibration.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
 import type {
   CheckpointId,
   DocumentReference,
@@ -21,7 +21,7 @@ import type {
   MindTrigger,
   ReasoningMode,
   TranscriptSequence,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 /** Reasoning strategies are selected upstream (P4); P3 only consumes them. */
 export type ContextReasoningMode = ReasoningMode;

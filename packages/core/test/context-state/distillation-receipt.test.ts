@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { parseDistillationReceipt } from "@ludens/core/context-state/distillation-receipt.ts";
+import { parseDistillationReceipt } from "@ludensagent/core/context-state/distillation-receipt.ts";
 import {
   SESSION,
   createTestStore,

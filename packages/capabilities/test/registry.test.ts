@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   createSkillRegistry,
   RegistryError,
@@ -10,9 +10,9 @@ import {
   type RegistryContext,
   type SkillDefinitionInput,
   type SkillRegistryOptions,
-} from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 
 import { expectInvalidInput } from "./helpers.ts";
 

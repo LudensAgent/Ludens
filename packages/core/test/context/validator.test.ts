@@ -1,24 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { assembleContext } from "@ludens/core/context/assembler.ts";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
-import { createContextValidator } from "@ludens/core/context/validator.ts";
+import { assembleContext } from "@ludensagent/core/context/assembler.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
+import { createContextValidator } from "@ludensagent/core/context/validator.ts";
 import type {
   ContextProfile,
   ContextValidationInput,
-} from "@ludens/core/context/types.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
 import type {
   ModelRequest,
   ToolDefinition,
-} from "@ludens/core/protocol/model.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+} from "@ludensagent/core/protocol/model.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
 import type {
   MindSession,
   TranscriptEntry,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 import { createInMemoryHarness } from "../session/helpers.ts";
 
 const estimator = createTokenEstimator({

@@ -10,7 +10,7 @@ import type {
   Confidence,
   ResourceDiagnostics,
   ResourceIssue,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   CognitiveContextContribution,
   CognitiveContextRequest,
@@ -18,11 +18,11 @@ import type {
   CognitiveEvaluationResult,
   CognitiveFinding,
   EconomicTraitAssessment,
-} from "@ludens/cognitive-resources/cognition/contracts";
-import type { CognitiveModule } from "@ludens/cognitive-resources/cognition/core/module";
+} from "@ludensagent/cognitive-resources/cognition/contracts";
+import type { CognitiveModule } from "@ludensagent/cognitive-resources/cognition/core/module";
 import type {
   CognitiveModuleDescriptor,
-} from "@ludens/cognitive-resources/cognition/contracts/types";
+} from "@ludensagent/cognitive-resources/cognition/contracts/types";
 import type {
   BehavioralTrait,
   EconomicCandidate,
@@ -36,26 +36,26 @@ import type {
   ResourceUseFact,
   StockGapAssessment,
   StockPolicy,
-} from "@ludens/cognitive-resources/cognition/economics/types";
-import type { CognitiveProject } from "@ludens/cognitive-resources/cognition/projects/types";
+} from "@ludensagent/cognitive-resources/cognition/economics/types";
+import type { CognitiveProject } from "@ludensagent/cognitive-resources/cognition/projects/types";
 import {
   analyzeProjectEconomy,
-} from "@ludens/cognitive-resources/cognition/economics/project-economy";
+} from "@ludensagent/cognitive-resources/cognition/economics/project-economy";
 import {
   compareEconomicCandidates,
-} from "@ludens/cognitive-resources/cognition/economics/opportunity-cost";
+} from "@ludensagent/cognitive-resources/cognition/economics/opportunity-cost";
 import {
   economicMemoryCandidate,
-} from "@ludens/cognitive-resources/cognition/economics/experience";
+} from "@ludensagent/cognitive-resources/cognition/economics/experience";
 import {
   assessBehavioralTrait,
-} from "@ludens/cognitive-resources/cognition/economics/traits";
+} from "@ludensagent/cognitive-resources/cognition/economics/traits";
 import {
   analyzeResourceEconomy,
-} from "@ludens/cognitive-resources/cognition/economics/resource-economy";
+} from "@ludensagent/cognitive-resources/cognition/economics/resource-economy";
 import {
   analyzeStockGap,
-} from "@ludens/cognitive-resources/cognition/economics/policy";
+} from "@ludensagent/cognitive-resources/cognition/economics/policy";
 
 export interface EconomicCognitionState {
   readonly snapshots: readonly ResourceAssetSnapshot[];

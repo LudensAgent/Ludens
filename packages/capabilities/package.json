@@ -1,7 +1,17 @@
 {
-  "name": "@ludens/capabilities",
+  "name": "@ludensagent/capabilities",
   "version": "0.1.0",
   "description": "Game-agnostic capability contracts for the Ludens agent framework.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LudensAgent/Ludens.git",
+    "directory": "packages/capabilities"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "private": true,
   "type": "module",
   "exports": {

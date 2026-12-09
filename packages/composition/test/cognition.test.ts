@@ -10,16 +10,16 @@ import {
   createFileSpatialBlueprintStore,
   type CognitionLayer,
   type CognitionOptions,
-} from "@ludens/composition/cognition";
-import { createDirectorySpatialBlueprintStore } from "@ludens/composition/blueprint-directory-store";
-import { createDeploymentStores } from "@ludens/composition/stores";
-import { deriveEnvironmentBindingId } from "@ludens/composition/events";
+} from "@ludensagent/composition/cognition";
+import { createDirectorySpatialBlueprintStore } from "@ludensagent/composition/blueprint-directory-store";
+import { createDeploymentStores } from "@ludensagent/composition/stores";
+import { deriveEnvironmentBindingId } from "@ludensagent/composition/events";
 import {
   createGridworldAdapterModule,
   GRIDWORLD_EVENT_SOURCE_ID,
   GRIDWORLD_SPATIAL_FRAME,
   GRIDWORLD_SPATIAL_SPACE,
-} from "@ludens/gridworld-adapter";
+} from "@ludensagent/gridworld-adapter";
 import {
   buildBlueprintMetadata,
   createResourceService,
@@ -30,15 +30,15 @@ import {
   type L3SpatialEnvironmentIdentity,
   type SpatialBlueprintRecord,
   type SpatialCellCoord,
-} from "@ludens/core/extensions";
-import type { ModelRequest } from "@ludens/core/protocol";
-import type { ToolCallContext } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/extensions";
+import type { ModelRequest } from "@ludensagent/core/protocol";
+import type { ToolCallContext } from "@ludensagent/core/tools/types.ts";
 import {
   createInMemoryCognitiveAssetStore, createJsonFileCognitiveAssetStorage, createProject,
   type CognitiveAssetSnapshot, type EconomicDomainResults, type ObservedExpenditureBaseline,
-} from "@ludens/cognitive-resources/cognition";
-import { SPATIAL_DEFAULT_LIMITS, type SpatialFactsPort } from "@ludens/cognitive-resources/spatial";
-import type { WorldObservationInput } from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/cognition";
+import { SPATIAL_DEFAULT_LIMITS, type SpatialFactsPort } from "@ludensagent/cognitive-resources/spatial";
+import type { WorldObservationInput } from "@ludensagent/cognitive-resources/world";
 
 const WORLD = { worldKey: "world-1", worldId: "world-1", generation: "gen-1" };
 

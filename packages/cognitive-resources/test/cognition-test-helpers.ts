@@ -9,7 +9,7 @@ import {
   DomainProviderError,
   type EvidenceRef,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   DEFAULT_COGNITIVE_BUDGET,
   createProject,
@@ -27,7 +27,7 @@ import {
   type ProgressMetric,
   type ProjectBlocker,
   type ProjectProgress,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 
 export const SCOPE: ResourceScope = {
   type: "project",

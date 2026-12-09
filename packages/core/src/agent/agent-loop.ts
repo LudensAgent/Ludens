@@ -7,24 +7,24 @@ import {
   isPlainObject,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { MessageId } from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { MessageId } from "@ludensagent/core/protocol/ids.ts";
 import {
   isToolResultStatus,
   toolResultToMessage,
   type MindMessage,
   type ToolCall,
   type ToolResult,
-} from "@ludens/core/protocol/message.ts";
-import { isFinishReason } from "@ludens/core/protocol/model.ts";
-import type { ModelRequest, ModelResponse } from "@ludens/core/protocol/model.ts";
+} from "@ludensagent/core/protocol/message.ts";
+import { isFinishReason } from "@ludensagent/core/protocol/model.ts";
+import type { ModelRequest, ModelResponse } from "@ludensagent/core/protocol/model.ts";
 import {
   errorMessage,
   isProviderError,
-} from "@ludens/core/protocol/errors.ts";
-import { AgentLoopError } from "@ludens/core/agent/errors.ts";
-import { isToolExposureSnapshot } from "@ludens/core/tools/registry.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/protocol/errors.ts";
+import { AgentLoopError } from "@ludensagent/core/agent/errors.ts";
+import { isToolExposureSnapshot } from "@ludensagent/core/tools/registry.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import type {
   AgentLoop,
   AgentLoopDependencies,
@@ -32,16 +32,16 @@ import type {
   AgentRunEndReason,
   AgentRunInput,
   AgentRunResult,
-} from "@ludens/core/agent/types.ts";
-import { parseToolCallShape } from "@ludens/core/session/tool-call.ts";
-import { isReasoningMode } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/agent/types.ts";
+import { parseToolCallShape } from "@ludensagent/core/session/tool-call.ts";
+import { isReasoningMode } from "@ludensagent/core/session/types.ts";
 import type {
   FailureInfo,
   RunId,
   RunStatus,
   SessionId,
   TurnId,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 interface RunOutcome {
   status: AgentRunResult["status"];

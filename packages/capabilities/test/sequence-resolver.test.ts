@@ -5,7 +5,7 @@ import {
   createSkillResolver,
   sequenceMatchesDescription,
   type SequencePlan,
-} from "@ludens/capabilities/resolution";
+} from "@ludensagent/capabilities/resolution";
 
 import {
   agentContext,

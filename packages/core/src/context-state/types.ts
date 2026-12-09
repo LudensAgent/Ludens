@@ -4,13 +4,13 @@ import type {
   SessionId,
   ToolCallId,
   TurnId,
-} from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/protocol/ids.ts";
 import type {
   MindMessage,
   ToolCall,
   ToolResult,
   ToolResultStatus,
-} from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/protocol/message.ts";
 
 /** Stable provider-facing tool name for reading persisted result artifacts. */
 export const CONTEXT_STATE_TOOL_NAMES = {

@@ -7,19 +7,19 @@
  * the rest of the projection remain internal seams.
  */
 
-export { createSkillDiscovery } from "@ludens/capabilities/discovery/discovery";
+export { createSkillDiscovery } from "@ludensagent/capabilities/discovery/discovery";
 export {
   decodeSkillDocumentId,
   encodeSkillDocumentId,
-} from "@ludens/capabilities/discovery/projection";
+} from "@ludensagent/capabilities/discovery/projection";
 export {
   SkillDiscoveryError,
-} from "@ludens/capabilities/discovery/errors";
+} from "@ludensagent/capabilities/discovery/errors";
 export type {
   SkillDiscoveryErrorCode,
   SkillDiscoveryErrorDetail,
-} from "@ludens/capabilities/discovery/errors";
-export { SKILL_COMPATIBILITY_MODES } from "@ludens/capabilities/discovery/types";
+} from "@ludensagent/capabilities/discovery/errors";
+export { SKILL_COMPATIBILITY_MODES } from "@ludensagent/capabilities/discovery/types";
 export type {
   SkillCompatibilityMode,
   SkillDiscovery,
@@ -41,4 +41,4 @@ export type {
   SkillDiscoveryQuery,
   SkillDiscoveryRegistrationOwner,
   SkillDiscoveryRelease,
-} from "@ludens/capabilities/discovery/types";
+} from "@ludensagent/capabilities/discovery/types";

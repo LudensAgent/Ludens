@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 
 import {
   isDomainProviderError,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   type SpatialEntityAnchor,
-} from "@ludens/cognitive-resources/spatial";
-import { createSpatialEntityRegistry } from "@ludens/cognitive-resources/spatial/identity/registry";
+} from "@ludensagent/cognitive-resources/spatial";
+import { createSpatialEntityRegistry } from "@ludensagent/cognitive-resources/spatial/identity/registry";
 import {
   makeScope,
   resourceRef,

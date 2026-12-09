@@ -13,18 +13,18 @@
  *   oversized text is cleanly truncated at the projection seam.
  */
 
-import type { AffectVector } from "@ludens/cognitive-resources/cognition/affect";
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { AffectVector } from "@ludensagent/cognitive-resources/cognition/affect";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import type {
   WorkingContext,
   WorkingContextStore,
-} from "@ludens/core/context-state";
-import type { ModelProvider } from "@ludens/core/providers";
-import type { ModelRequest, ModelResponse, ToolCall } from "@ludens/core/protocol";
+} from "@ludensagent/core/context-state";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { ModelRequest, ModelResponse, ToolCall } from "@ludensagent/core/protocol";
 import {
   DEFAULT_ACTION_THOUGHT_MAX_CHARS,
   type SessionActionThoughtConfig,
-} from "@ludens/composition/profiles";
+} from "@ludensagent/composition/profiles";
 
 export const ACTION_THOUGHT_TOOL_NAMES: ReadonlySet<string> = new Set([
   "skill__execute",

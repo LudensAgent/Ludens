@@ -12,20 +12,20 @@
  * task ready or complete.
  */
 
-import { invalid } from "@ludens/cognitive-resources/cognition/validation-support";
+import { invalid } from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   parseConstructionPlan,
   parseConstructionPlanRevision,
   parseConstructionPlanRevisionInput,
   parseCreateConstructionPlanInput,
   parseReviseConstructionPlanOptions,
-} from "@ludens/cognitive-resources/cognition/construction/validation";
+} from "@ludensagent/cognitive-resources/cognition/construction/validation";
 import {
   appendRevisionAsset,
   currentRevisionAsset,
   readRevisionAsset,
-} from "@ludens/cognitive-resources/cognition/revision-chain";
-import { resourceKey } from "@ludens/cognitive-resources/cognition/record-validation";
+} from "@ludensagent/cognitive-resources/cognition/revision-chain";
+import { resourceKey } from "@ludensagent/cognitive-resources/cognition/record-validation";
 import type {
   CapabilityRequirement,
   ConstructionBlocker,
@@ -42,12 +42,12 @@ import type {
   ResourceEstimateEntry,
   ResourceFact,
   ReviseConstructionPlanOptions,
-} from "@ludens/cognitive-resources/cognition/construction/types";
+} from "@ludensagent/cognitive-resources/cognition/construction/types";
 import type {
   ResourceDiagnostics,
   ResourceIssue,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
 
 const CORE_ID = "core";
 const MAX_DERIVED_ENTRIES = 256;

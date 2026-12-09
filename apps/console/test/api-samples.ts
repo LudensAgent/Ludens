@@ -1,5 +1,5 @@
 /** Minimal valid payloads used by the REST boundary tests. */
-import type { SessionBlueprintDetailView, SessionBlueprintsListView } from "@ludens/control-plane/api-types";
+import type { SessionBlueprintDetailView, SessionBlueprintsListView } from "@ludensagent/control-plane/api-types";
 
 export const healthSample = {
   status: "ok",

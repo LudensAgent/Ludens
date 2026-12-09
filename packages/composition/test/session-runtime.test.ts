@@ -10,16 +10,16 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   createAdapterModuleValidator,
   type GameAdapterHost,
-} from "@ludens/composition/adapter-module";
-import { createDirectorySpatialBlueprintStore } from "@ludens/composition/blueprint-directory-store";
-import { createContinuationQueue, createQueueNextTool } from "@ludens/composition/continuation";
-import { createLeaseManager } from "@ludens/composition/lease";
-import { createPeerChatCoordinator } from "@ludens/composition/peer-chat";
-import { createCompositionPrompts } from "@ludens/composition/prompts";
+} from "@ludensagent/composition/adapter-module";
+import { createDirectorySpatialBlueprintStore } from "@ludensagent/composition/blueprint-directory-store";
+import { createContinuationQueue, createQueueNextTool } from "@ludensagent/composition/continuation";
+import { createLeaseManager } from "@ludensagent/composition/lease";
+import { createPeerChatCoordinator } from "@ludensagent/composition/peer-chat";
+import { createCompositionPrompts } from "@ludensagent/composition/prompts";
 import {
   createDeploymentLockedClosureValidator,
   DERIVED_SKILL_CONTRACT_REF,
-} from "@ludens/composition/skills";
+} from "@ludensagent/composition/skills";
 import {
   buildInstalledSkillResolver,
   createExecutionRepetitionTracker,
@@ -31,9 +31,9 @@ import {
   type CreateSessionRuntimeInput,
   type SessionObserverEvent,
   type SpatialDwellSample,
-} from "@ludens/composition/session-runtime";
-import { createDeploymentStores } from "@ludens/composition/stores";
-import { deriveEnvironmentBindingId } from "@ludens/composition/events";
+} from "@ludensagent/composition/session-runtime";
+import { createDeploymentStores } from "@ludensagent/composition/stores";
+import { deriveEnvironmentBindingId } from "@ludensagent/composition/events";
 import {
   createGridworldAdapterModule,
   createGridworldImplementations,
@@ -43,35 +43,35 @@ import {
   GRIDWORLD_SPATIAL_FRAME,
   GRIDWORLD_SPATIAL_SPACE,
   gridworldBaseDefinitionFor,
-} from "@ludens/gridworld-adapter";
+} from "@ludensagent/gridworld-adapter";
 import type {
   AdapterInputValidationRequest,
   BaseImplementationIdentity,
   SkillExecutionLifecycleEvent,
-} from "@ludens/execution";
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { ModelProvider } from "@ludens/core/providers";
-import { createInMemoryExecutionJournal } from "@ludens/core/execution";
+} from "@ludensagent/execution";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import { createInMemoryExecutionJournal } from "@ludensagent/core/execution";
 import type {
   ModelRequest,
   ModelResponse,
   ToolCall,
-} from "@ludens/core/protocol";
+} from "@ludensagent/core/protocol";
 import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning";
-import { buildBlueprintMetadata, type BlueprintDesignJobRecord, type L3SpatialEnvironmentIdentity } from "@ludens/core/extensions";
+} from "@ludensagent/core/reasoning";
+import { buildBlueprintMetadata, type BlueprintDesignJobRecord, type L3SpatialEnvironmentIdentity } from "@ludensagent/core/extensions";
 import {
   createAgendaStore,
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
   type ExtractedWorkspaceAnchorLocation,
   type WorkspaceRuntimeFacts,
-} from "@ludens/core/context-state";
-import type { ContextSignal } from "@ludens/core/context";
-import type { WorldIngestionResult, WorldObservationBatch, WorldPropertyValue } from "@ludens/cognitive-resources/world";
+} from "@ludensagent/core/context-state";
+import type { ContextSignal } from "@ludensagent/core/context";
+import type { WorldIngestionResult, WorldObservationBatch, WorldPropertyValue } from "@ludensagent/cognitive-resources/world";
 
 const IDENTITIES = new Map<string, BaseImplementationIdentity>(
   GRIDWORLD_BASE_SKILLS.map((skill, index) => [
@@ -3585,8 +3585,8 @@ describe("createSessionRuntime", () => {
   });
 
   it("allows synthetic SEQUENCE_NAMESPACE in session grants while still denying ungranted step namespaces", async () => {
-    const { createSessionGrantAuthority } = await import("@ludens/composition/grants");
-    const { SEQUENCE_NAMESPACE } = await import("@ludens/capabilities/resolution");
+    const { createSessionGrantAuthority } = await import("@ludensagent/composition/grants");
+    const { SEQUENCE_NAMESPACE } = await import("@ludensagent/capabilities/resolution");
     const authority = createSessionGrantAuthority(
       [{ grantRef: "grant-seq", allowedNamespaces: ["gridworld"] }],
       "ses-seq"
@@ -3624,7 +3624,7 @@ describe("createSessionRuntime", () => {
       const toolResults: string[] = [];
       const guides: string[] = [];
       let systemPrompt = "";
-      const contextStateMod = await import("@ludens/core/context-state");
+      const contextStateMod = await import("@ludensagent/core/context-state");
       const workspaceStore = contextStateMod.createWorkingContextStore({
         persistence: contextStateMod.createInMemoryWorkingContextPersistence(),
       });

@@ -18,7 +18,7 @@
 
 import { randomUUID } from "node:crypto";
 
-import type { ContextSignal } from "@ludens/core/context";
+import type { ContextSignal } from "@ludensagent/core/context";
 import {
   CompositionStoreError,
   DEFAULT_EXTERNAL_SIGNAL_BUFFER_SIZE,
@@ -26,7 +26,7 @@ import {
   DEFAULT_EXTERNAL_SIGNAL_MAX_ITEMS,
   DEFAULT_EXTERNAL_SIGNAL_TTL_SECONDS,
   type SessionExternalSignalsConfig,
-} from "@ludens/composition/profiles";
+} from "@ludensagent/composition/profiles";
 
 export const HTTP_INBOX_CHANNEL_ID = "http_inbox";
 export const MAX_EXTERNAL_SIGNAL_TEXT_CHARS = 240;

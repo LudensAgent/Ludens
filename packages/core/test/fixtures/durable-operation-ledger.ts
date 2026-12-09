@@ -16,7 +16,7 @@ import type {
   AdapterOperationResult,
   AdapterOperationStatus,
   BaseImplementationIdentity,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 
 export const OPERATION_LEDGER_FORMAT = "ludens.test.operation-ledger";
 export const OPERATION_LEDGER_VERSION = 1;

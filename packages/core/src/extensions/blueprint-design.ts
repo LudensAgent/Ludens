@@ -28,7 +28,7 @@ import {
   boundedResponse,
   failureResult,
   isRecord,
-} from "@ludens/core/extensions/l5-tool-support.ts";
+} from "@ludensagent/core/extensions/l5-tool-support.ts";
 import {
   BLUEPRINT_TOOL_NAMES,
   MAX_LARGE_BLUEPRINT_CELLS,
@@ -55,15 +55,15 @@ import {
   type SpatialCellCoord,
   type SpatialConstructionPhase,
   type SpatialConstructionRoute,
-} from "@ludens/core/extensions/blueprint-tools.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
-import type { ReasoningRequest } from "@ludens/core/protocol/model.ts";
-import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
+} from "@ludensagent/core/extensions/blueprint-tools.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
+import type { ReasoningRequest } from "@ludensagent/core/protocol/model.ts";
+import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
   ToolHandlerResult,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 
 const MAX_DESIGN_SITE_VOLUME = 32_768;
 const MAX_DESIGN_SUBAGENT_ATTEMPTS = 2;

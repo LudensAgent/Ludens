@@ -6,7 +6,7 @@
  * place prevents the two layers from drifting.
  */
 
-import type { ExecutionProgressSequenceGap } from "@ludens/core/execution/types.ts";
+import type { ExecutionProgressSequenceGap } from "@ludensagent/core/execution/types.ts";
 
 export function normalizeProgressGaps(
   gaps: readonly ExecutionProgressSequenceGap[],

@@ -1,16 +1,16 @@
-import { createEventIngress } from "@ludens/core/events/ingress.ts";
-import type { EventIngress } from "@ludens/core/events/ingress.ts";
-import type { EventManager } from "@ludens/core/events/event-manager.ts";
+import { createEventIngress } from "@ludensagent/core/events/ingress.ts";
+import type { EventIngress } from "@ludensagent/core/events/ingress.ts";
+import type { EventManager } from "@ludensagent/core/events/event-manager.ts";
 import type {
   GameEventNormalizer,
   GameEventSource,
   GameSignal,
   PublishResult,
   SourceReplayCursor,
-} from "@ludens/core/events/types.ts";
-import { invalidEventInput } from "@ludens/core/events/errors.ts";
-import { isPositiveInteger } from "@ludens/core/protocol/guards.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/events/types.ts";
+import { invalidEventInput } from "@ludensagent/core/events/errors.ts";
+import { isPositiveInteger } from "@ludensagent/core/protocol/guards.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 
 export type SessionEventDiagnostic =
   | {

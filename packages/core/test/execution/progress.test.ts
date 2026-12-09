@@ -4,12 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
 import {
   createFileExecutionJournal,
   createInMemoryExecutionJournal,
-} from "@ludens/core/execution/journal.ts";
-import { createExecutionRuntime } from "@ludens/core/execution/runtime.ts";
+} from "@ludensagent/core/execution/journal.ts";
+import { createExecutionRuntime } from "@ludensagent/core/execution/runtime.ts";
 import type {
   ExecutionAccessContext,
   ExecutionJournal,
@@ -20,8 +20,8 @@ import type {
   ExternalExecutionEvent,
   ExternalExecutionRequest,
   ExternalStartReply,
-} from "@ludens/core/execution";
-import type { ExecutionRef } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/execution";
+import type { ExecutionRef } from "@ludensagent/core/session/types.ts";
 
 const ACCESS: ExecutionAccessContext = {
   sessionId: "ses_progress",

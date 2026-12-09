@@ -1,6 +1,6 @@
 import { parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
 
-import { DomainProviderError, type DomainCallContext, type DomainProvider } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError, type DomainCallContext, type DomainProvider } from "@ludensagent/cognitive-resources/contracts";
 import {
   REQUEST_CANCELLED,
   REQUEST_COMMITTING,

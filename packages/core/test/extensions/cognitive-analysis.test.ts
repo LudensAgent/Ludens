@@ -7,26 +7,26 @@ import {
   type CognitiveInitContext,
   type CognitiveModule,
   type CognitiveModuleDescriptor,
-} from "@ludens/cognitive-resources/cognition";
-import type { ResourceRef } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/cognition";
+import type { ResourceRef } from "@ludensagent/cognitive-resources/contracts";
 import {
   createCognitiveAnalysisPort,
   type CognitiveEconomicCandidateInput,
   type CognitiveInputResolution,
   type ResolveCognitiveInputsRequest,
-} from "@ludens/core/extensions/cognitive-analysis.ts";
+} from "@ludensagent/core/extensions/cognitive-analysis.ts";
 import {
   COGNITIVE_TOOL_NAMES,
   createCognitiveTools,
-} from "@ludens/core/extensions/cognitive-tools.ts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
-import { createCognitiveLearningToolPackages } from "@ludens/core/tool-packages";
-import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/extensions/cognitive-tools.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
+import { createCognitiveLearningToolPackages } from "@ludensagent/core/tool-packages";
+import { createToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 
 const SCOPE = { type: "global" } as const;
 const REF: ResourceRef = {

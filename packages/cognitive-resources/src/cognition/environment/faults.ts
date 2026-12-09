@@ -6,11 +6,11 @@
 
 import type {
   FaultDiagnosis,
-} from "@ludens/cognitive-resources/cognition/environment/types";
-import { parseFaultDiagnosisInput } from "@ludens/cognitive-resources/cognition/environment/validation";
-import { deepFreeze } from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/environment/types";
+import { parseFaultDiagnosisInput } from "@ludensagent/cognitive-resources/cognition/environment/validation";
+import { deepFreeze } from "@ludensagent/cognitive-resources/cognition/validation-support";
 
-export type { FaultDiagnosisInput } from "@ludens/cognitive-resources/cognition/environment/types";
+export type { FaultDiagnosisInput } from "@ludensagent/cognitive-resources/cognition/environment/types";
 
 export function diagnoseFault(input: unknown): FaultDiagnosis {
   const parsed = parseFaultDiagnosisInput(input);

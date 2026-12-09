@@ -8,7 +8,7 @@ import {
   parseProvenance,
   parseResourceRef,
   parseResourceScope,
-} from "@ludens/cognitive-resources/contracts/validation";
+} from "@ludensagent/cognitive-resources/contracts/validation";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -20,13 +20,13 @@ import {
   readOneOf,
   readOptionalString,
   readRecord,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   parseEvidenceArray,
   parseResourceRefArray,
-} from "@ludens/cognitive-resources/cognition/record-validation";
-import { assertLinearRevisionChain } from "@ludens/cognitive-resources/cognition/revision-chain";
-import { resourceKey } from "@ludens/cognitive-resources/cognition/record-validation";
+} from "@ludensagent/cognitive-resources/cognition/record-validation";
+import { assertLinearRevisionChain } from "@ludensagent/cognitive-resources/cognition/revision-chain";
+import { resourceKey } from "@ludensagent/cognitive-resources/cognition/record-validation";
 import {
   BEHAVIORAL_TRAIT_STATUSES,
   ECONOMIC_EXPERIENCE_KINDS,
@@ -51,7 +51,7 @@ import {
   type StockPolicyRevision,
   type StockTarget,
   type TraitEvidence,
-} from "@ludens/cognitive-resources/cognition/economics/types";
+} from "@ludensagent/cognitive-resources/cognition/economics/types";
 
 const MAX_ID_CHARS = 200;
 const MAX_TEXT_CHARS = 2_000;

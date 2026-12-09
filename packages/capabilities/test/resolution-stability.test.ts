@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { SkillDefinitionInput, SkillRegistry } from "@ludens/capabilities/registry";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import type { SkillDefinitionInput, SkillRegistry } from "@ludensagent/capabilities/registry";
 import {
   createSkillResolver,
   type ContractResolver,
@@ -10,7 +10,7 @@ import {
   type SkillResolutionErrorCode,
   type SkillResolver,
   type TrustedResolveEnvironment,
-} from "@ludens/capabilities/resolution";
+} from "@ludensagent/capabilities/resolution";
 
 import {
   agentContext,

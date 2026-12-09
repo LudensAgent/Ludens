@@ -2,7 +2,7 @@ import {
   serializeBlockState,
   type CollisionShape,
   type CollisionShapeProvider,
-} from "curio-minecraft-3d-memory";
+} from "@ludensagent/minecraft-3d-memory";
 import collisionJson from "./collision-data.json?raw";
 
 type CollisionData = {

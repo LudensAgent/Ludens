@@ -6,22 +6,22 @@
  * two nodes. Only a transition-link is a declared topology connection.
  */
 
-import type { EvidenceRef } from "@ludens/cognitive-resources/contracts";
+import type { EvidenceRef } from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialDependencyRef,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import type {
   SpatialTopologyEdge,
   SpatialTopologyNode,
   SpatialUnknownArea,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 import type {
   SpatialAnalysisInput,
   SpatialAnalysisOutput,
-} from "@ludens/cognitive-resources/spatial/analysis/types";
+} from "@ludensagent/cognitive-resources/spatial/analysis/types";
 import {
   resolveConnectionDirection,
-} from "@ludens/cognitive-resources/spatial/analysis/direction";
+} from "@ludensagent/cognitive-resources/spatial/analysis/direction";
 import {
   baseDependencies,
   completionOf,
@@ -29,7 +29,7 @@ import {
   coverageGapReason,
   partitionDependencies,
   unknownDependencies,
-} from "@ludens/cognitive-resources/spatial/analysis/common";
+} from "@ludensagent/cognitive-resources/spatial/analysis/common";
 
 export const TOPOLOGY_ALGORITHM_ID = "spatial-topology-analysis";
 

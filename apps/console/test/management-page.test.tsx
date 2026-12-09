@@ -2,12 +2,12 @@
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createApiClient } from "@ludens/console/api/client";
-import { createAuthStore } from "@ludens/console/auth/store";
+import { createApiClient } from "@ludensagent/console/api/client";
+import { createAuthStore } from "@ludensagent/console/auth/store";
 import {
   ConsoleProvider,
   type ConsoleServices,
-} from "@ludens/console/console-context";
+} from "@ludensagent/console/console-context";
 import {
   AdaptersPage,
   AuditPage,
@@ -15,11 +15,11 @@ import {
   DEFAULT_FAST_THINKING_GUIDANCE,
   ModelsPage,
   ProfilesPage,
-} from "@ludens/console/pages/management";
+} from "@ludensagent/console/pages/management";
 import {
   createStreamStore,
   type EventSourceLike,
-} from "@ludens/console/stream/store";
+} from "@ludensagent/console/stream/store";
 import { healthSample, profileSample, providerSample } from "./api-samples";
 
 const globalWithAct = globalThis as typeof globalThis & {
@@ -43,7 +43,7 @@ const catalogEntry = {
   packageVersion: "1.0.0",
   adapterId: "gridworld",
   gameId: "gridworld",
-  moduleId: "@ludens/gridworld-adapter",
+  moduleId: "@ludensagent/gridworld-adapter",
   runtimeVersion: "1.0.0",
   moduleDigest: "module-digest",
   manifestDigest: "manifest-digest",

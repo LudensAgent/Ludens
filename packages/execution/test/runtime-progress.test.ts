@@ -6,13 +6,13 @@ import {
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
   deriveMaterialRef,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import type {
   AdapterOperationProgress,
   ExecutionMaterialStore,
   SkillAdapterPort,
   SkillExecutionLifecycleEvent,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   allowAllGrants,
   createFakeAdapter,

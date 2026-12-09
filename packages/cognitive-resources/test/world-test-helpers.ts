@@ -11,15 +11,15 @@ import {
   type WorldObservationBatch,
   type WorldRetractionObservation,
   type WorldEntityRef,
-} from "@ludens/cognitive-resources/world";
-import { createInMemoryWorldStore } from "@ludens/cognitive-resources/world/in-memory";
+} from "@ludensagent/cognitive-resources/world";
+import { createInMemoryWorldStore } from "@ludensagent/cognitive-resources/world/in-memory";
 import type {
   WorldFactAddress,
   WorldPartition,
   WorldProjectionRecord,
   WorldStore,
   WorldStoredObservation,
-} from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/ports";
 
 export const WORLD = {
   worldId: "world-1",

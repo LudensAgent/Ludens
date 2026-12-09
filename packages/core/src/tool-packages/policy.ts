@@ -1,11 +1,11 @@
-import { isNonEmptyString, isRecord } from "@ludens/core/protocol/guards.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+import { isNonEmptyString, isRecord } from "@ludensagent/core/protocol/guards.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 import type {
   ToolAccessDecision,
   ToolAccessPolicy,
   ToolAccessRequest,
-} from "@ludens/core/tools/dispatcher.ts";
-import { TOOL_PACKAGE_TOOL_NAMES } from "@ludens/core/tool-packages/types.ts";
+} from "@ludensagent/core/tools/dispatcher.ts";
+import { TOOL_PACKAGE_TOOL_NAMES } from "@ludensagent/core/tool-packages/types.ts";
 
 const MANAGEMENT_TOOL_NAMES: ReadonlySet<string> = new Set(
   Object.values(TOOL_PACKAGE_TOOL_NAMES)

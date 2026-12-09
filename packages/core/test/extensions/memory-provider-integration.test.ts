@@ -4,15 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { parseContextEntry } from "@ludens/core/context/validation.ts";
+import { parseContextEntry } from "@ludensagent/core/context/validation.ts";
 import {
   createMemoryContextPort,
-} from "@ludens/core/extensions/memory-context-adapter.ts";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
-import type { MemoryWriteInput } from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/core/extensions/memory-context-adapter.ts";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
+import type { MemoryWriteInput } from "@ludensagent/cognitive-resources/memory";
 import {
   createSqliteMemoryProvider,
-} from "@ludens/cognitive-resources/memory-sqlite";
+} from "@ludensagent/cognitive-resources/memory-sqlite";
 
 const SCOPE: ResourceScope = { type: "agent", agentId: "agent:fixture" };
 const CONTEXT = { scope: SCOPE };

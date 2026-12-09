@@ -23,16 +23,16 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { encodeSkillDocumentId } from "@ludensagent/capabilities/discovery";
 import {
   DEFAULT_RESOURCE_QUERY_LIMITS,
   type CapabilityPage,
   type CapabilityProvider,
   type ResourceCallContext,
   type ResourceQueryResult,
-} from "@ludens/core/extensions";
-import { isSkillDescriptorUnrunnable } from "@ludens/core/extensions/tool-projection.ts";
+} from "@ludensagent/core/extensions";
+import { isSkillDescriptorUnrunnable } from "@ludensagent/core/extensions/tool-projection.ts";
 import {
   errorMessage,
   type MindMessage,
@@ -40,14 +40,14 @@ import {
   type ReasoningRequest,
   type SessionId,
   type ToolDefinition,
-} from "@ludens/core/protocol";
-import type { ModelProvider } from "@ludens/core/providers";
-import type { DerivedSkillCoverage } from "@ludens/core/skill-management/types.ts";
+} from "@ludensagent/core/protocol";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { DerivedSkillCoverage } from "@ludensagent/core/skill-management/types.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
   ToolHandlerResult,
-} from "@ludens/core/tools";
+} from "@ludensagent/core/tools";
 
 export const SKILL_AUTHOR_TOOL_NAME = "skill__author";
 

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createApiClient } from "@ludens/console/api/client";
+import { createApiClient } from "@ludensagent/console/api/client";
 import { jsonResponse, recorder } from "./api-helpers";
 import { healthSample, sampleBodyFor } from "./api-samples";
 

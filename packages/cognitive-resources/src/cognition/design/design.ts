@@ -7,19 +7,19 @@
 
 import {
   parseDesignStudy,
-} from "@ludens/cognitive-resources/cognition/design/validation";
+} from "@ludensagent/cognitive-resources/cognition/design/validation";
 import {
   CREATE_DESIGN_STUDY_INPUT_KEYS,
   type CreateDesignStudyInput,
   type DesignAlternativeComparison,
   type DesignComparison,
   type DesignStudy,
-} from "@ludens/cognitive-resources/cognition/design/types";
+} from "@ludensagent/cognitive-resources/cognition/design/types";
 import {
   assertKnownKeys,
   readNonNegativeInteger,
   readRecord,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 
 export function createDesignStudy(
   input: CreateDesignStudyInput,

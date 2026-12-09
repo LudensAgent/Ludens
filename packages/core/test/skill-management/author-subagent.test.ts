@@ -1,23 +1,23 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
-import type { CapabilityProvider } from "@ludens/core/extensions";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { encodeSkillDocumentId } from "@ludensagent/capabilities/discovery";
+import type { CapabilityProvider } from "@ludensagent/core/extensions";
 import {
   validateModelRequest,
   type ModelRequest,
   type ModelResponse,
-} from "@ludens/core/protocol";
-import type { ModelProvider } from "@ludens/core/providers";
-import { toOpenAiChatRequest } from "@ludens/core/providers/openai-chat-mapper.ts";
+} from "@ludensagent/core/protocol";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import { toOpenAiChatRequest } from "@ludensagent/core/providers/openai-chat-mapper.ts";
 import {
   createMemorySkillAuthorJobStore,
   createSkillAuthorSubagent,
   formatSkillAuthorJobsTail,
   type SkillAuthorJobRecord,
-} from "@ludens/core/skill-management";
-import type { RegisteredTool, ToolCallContext } from "@ludens/core/tools";
+} from "@ludensagent/core/skill-management";
+import type { RegisteredTool, ToolCallContext } from "@ludensagent/core/tools";
 
 const BASE_REF: SkillRef = {
   namespace: "minecraft",

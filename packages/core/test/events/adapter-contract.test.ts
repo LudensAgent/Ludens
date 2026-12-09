@@ -4,15 +4,15 @@ import test from "node:test";
 import {
   EventError,
   isEventError,
-} from "@ludens/core/events/errors.ts";
-import { normalizeGameSignal } from "@ludens/core/events/normalize.ts";
-import type { GameSignal } from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/errors.ts";
+import { normalizeGameSignal } from "@ludensagent/core/events/normalize.ts";
+import type { GameSignal } from "@ludensagent/core/events/types.ts";
 import {
   EVENT_LIMITS,
   validateEventDecision,
   validateGameSignal,
   validateMindEvent,
-} from "@ludens/core/events/validation.ts";
+} from "@ludensagent/core/events/validation.ts";
 
 function signal(overrides: Partial<GameSignal> = {}): GameSignal {
   return {

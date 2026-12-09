@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   SPATIAL_DEFAULT_LIMITS,
   createSpatialCognitionProvider,
@@ -11,7 +11,7 @@ import {
   type SpatialFactsPort,
   type SpatialOverviewQuery,
   type SpatialScope,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 import {
   makeBinding,
   makeContext,

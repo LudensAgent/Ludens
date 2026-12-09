@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   createSkillDiscovery,
   decodeSkillDocumentId,
@@ -10,40 +10,40 @@ import {
   type SkillDiscovery,
   type SkillDiscoveryErrorCode,
   type SkillDiscoveryItem,
-} from "@ludens/capabilities/discovery";
+} from "@ludensagent/capabilities/discovery";
 import {
   createSkillRegistry,
   type RegistryContext,
   type SkillDefinitionInput,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 import {
   validateDataValue,
   type ContractDefinition,
   type ContractResolver,
   type SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
-import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
-import { createCapabilityResolver } from "@ludens/core/extensions/capabilities.ts";
-import { createSkillCapabilityProvider } from "@ludens/core/extensions/capability-provider.ts";
+} from "@ludensagent/capabilities/validation/contracts";
+import { SkillValidationFailure } from "@ludensagent/capabilities/validation/diagnostics";
+import { createCapabilityResolver } from "@ludensagent/core/extensions/capabilities.ts";
+import { createSkillCapabilityProvider } from "@ludensagent/core/extensions/capability-provider.ts";
 import {
   ExtensionError,
   isExtensionError,
-} from "@ludens/core/extensions/errors.ts";
-import { createResourceService } from "@ludens/core/extensions/resources.ts";
+} from "@ludensagent/core/extensions/errors.ts";
+import { createResourceService } from "@ludensagent/core/extensions/resources.ts";
 import type {
   CapabilityDescriptor,
   CapabilityProvider,
   ResourceCallContext,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import {
   decodeResourceIdentity,
   encodeDocumentIdentity,
   parseCapabilityDescriptor,
-} from "@ludens/core/extensions/validation.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/extensions/validation.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 
 import { TEST_ACCESS } from "./helpers.ts";
 import { resourceView, TEST_LIMITS } from "./resource-helpers.ts";

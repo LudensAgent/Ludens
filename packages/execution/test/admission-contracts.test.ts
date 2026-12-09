@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { FixedExecutionDescription } from "@ludens/capabilities/resolution/fixed-description";
+import type { FixedExecutionDescription } from "@ludensagent/capabilities/resolution/fixed-description";
 import {
   createExecutionMaterial,
   createFileExecutionMaterialStore,
@@ -13,7 +13,7 @@ import {
   sameBinding,
   sameEnvironment,
   sameImplementationIdentity,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   accountCall,
   accountLoopIteration,
@@ -24,8 +24,8 @@ import {
   reserveEffects,
   settleEffects,
   totalConsumed,
-} from "@ludens/execution/budget";
-import { verifyFixedDescription } from "@ludens/execution/description";
+} from "@ludensagent/execution/budget";
+import { verifyFixedDescription } from "@ludensagent/execution/description";
 import {
   BASE_REF,
   IMPLEMENTATION,

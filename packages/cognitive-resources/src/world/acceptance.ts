@@ -24,33 +24,33 @@ import type {
   ResourceDiagnostics,
   ResourceIssue,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   normalizeGeneration,
   worldSubjectId,
   type WorldFactScope,
-} from "@ludens/cognitive-resources/world/identity";
+} from "@ludensagent/cognitive-resources/world/identity";
 import {
   canonicalJson,
   canonicalWorldPropertyValue,
-} from "@ludens/cognitive-resources/world/property";
+} from "@ludensagent/cognitive-resources/world/property";
 import {
   WORLD_BATCH_LIMITS,
   type WorldAssertionObservation,
   type WorldObservationBatch,
   type WorldObservationInput,
   type WorldRetractionObservation,
-} from "@ludens/cognitive-resources/world/observation";
+} from "@ludensagent/cognitive-resources/world/observation";
 import type {
   WorldChangeEvent,
   WorldStateRevision,
-} from "@ludens/cognitive-resources/world/state";
-import { worldRevisionToken } from "@ludens/cognitive-resources/world/state";
+} from "@ludensagent/cognitive-resources/world/state";
+import { worldRevisionToken } from "@ludensagent/cognitive-resources/world/state";
 import type {
   WorldIngestionItemResult,
   WorldIngestionResult,
   WorldIngestionStatus,
-} from "@ludens/cognitive-resources/world/query";
+} from "@ludensagent/cognitive-resources/world/query";
 import {
   worldFactAddressKey,
   worldPartitionKey,
@@ -61,7 +61,7 @@ import {
   type WorldStoredObservation,
   type WorldStore,
   type WorldStoreTransaction,
-} from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/ports";
 import {
   compareWorldObservationOrder,
   latestAssertionPerSource,
@@ -70,7 +70,7 @@ import {
   worldObservationSourceKey,
   worldStateSignature,
   type WorldProjectionCause,
-} from "@ludens/cognitive-resources/world/projection";
+} from "@ludensagent/cognitive-resources/world/projection";
 
 const MAX_INGESTION_ISSUES = 32;
 

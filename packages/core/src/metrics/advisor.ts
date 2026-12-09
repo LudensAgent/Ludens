@@ -1,4 +1,4 @@
-import type { MetricsSnapshot } from "@ludens/core/metrics/types.ts";
+import type { MetricsSnapshot } from "@ludensagent/core/metrics/types.ts";
 
 export const DEFAULT_ADVISOR_MIN_SAMPLES = 20;
 

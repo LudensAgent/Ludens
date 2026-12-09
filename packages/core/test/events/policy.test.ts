@@ -4,21 +4,21 @@ import test from "node:test";
 import {
   MAX_CONTEXT_QUERY_LENGTH,
   toContextRetrievalPlan,
-} from "@ludens/core/events/context-requirements.ts";
-import { EventError } from "@ludens/core/events/errors.ts";
+} from "@ludensagent/core/events/context-requirements.ts";
+import { EventError } from "@ludensagent/core/events/errors.ts";
 import {
   createDefaultEventPolicy,
   type DefaultEventPolicyOptions,
-} from "@ludens/core/events/policy.ts";
+} from "@ludensagent/core/events/policy.ts";
 import type {
   EventDecision,
   MindEvent,
   MindEventContext,
-} from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/types.ts";
 import {
   EVENT_LIMITS,
   validateEventDecision,
-} from "@ludens/core/events/validation.ts";
+} from "@ludensagent/core/events/validation.ts";
 
 function event(overrides: Partial<MindEvent> = {}): MindEvent {
   return {

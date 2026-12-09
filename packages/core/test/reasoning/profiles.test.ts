@@ -4,11 +4,11 @@ import test from "node:test";
 import {
   DEFAULT_DELIBERATE_CONTEXT_PROFILE,
   DEFAULT_FAST_CONTEXT_PROFILE,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   isReasoningError,
   ReasoningError,
-} from "@ludens/core/reasoning/errors.ts";
+} from "@ludensagent/core/reasoning/errors.ts";
 import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
@@ -17,11 +17,11 @@ import {
   toAgentRunBudget,
   validateReasoningProfile,
   validateReasoningProfiles,
-} from "@ludens/core/reasoning/profiles.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
 import type {
   BuildReasoningProfilesInput,
   ReasoningProfileTemplate,
-} from "@ludens/core/reasoning/types.ts";
+} from "@ludensagent/core/reasoning/types.ts";
 
 const fastTemplate: ReasoningProfileTemplate = {
   reasoning: { enabled: false },

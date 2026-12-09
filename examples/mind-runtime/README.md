@@ -11,7 +11,7 @@ entry for the Final acceptance composition.
 These example files import the package source by relative path because this
 repository has no root workspace link. They are not the external-consumer
 check; that is recorded separately in the Final task document using a temporary
-`node_modules/@ludens/core` link and the documented public subpaths.
+`node_modules/@ludensagent/core` link and the documented public subpaths.
 
 | Example | Shows |
 |---|---|

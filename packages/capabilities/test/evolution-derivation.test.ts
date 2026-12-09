@@ -1,20 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   createDerivedCandidate,
   createMergeCandidate,
   readHistoricalDefinition,
   reviseDerivedCandidate,
-} from "@ludens/capabilities/evolution";
+} from "@ludensagent/capabilities/evolution";
 import {
   createSkillRegistry,
   RegistryError,
   type RegistryContext,
   type SkillDefinitionInput,
-} from "@ludens/capabilities/registry";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/registry";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 
 import {
   baseDefinition,

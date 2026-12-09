@@ -11,7 +11,7 @@ import type {
   AdapterEnvironmentSnapshot,
   BaseImplementationIdentity,
   ExecutionBindingRef,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;

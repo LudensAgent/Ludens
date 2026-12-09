@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ReasoningError } from "@ludens/core/reasoning/errors.ts";
+import { ReasoningError } from "@ludensagent/core/reasoning/errors.ts";
 import {
   createReasoningModeManager,
   MAX_MODE_REQUEST_REASON_LENGTH,
-} from "@ludens/core/reasoning/mode-manager.ts";
-import { createInMemoryReasoningRequestStore } from "@ludens/core/reasoning/pending-requests.ts";
-import type { ModePolicy } from "@ludens/core/reasoning/policy.ts";
-import { buildReasoningProfiles } from "@ludens/core/reasoning/profiles.ts";
-import type { ModeChangeRecord } from "@ludens/core/reasoning/types.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import type { SessionStorage } from "@ludens/core/session/storage.ts";
-import type { MindSession } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/reasoning/mode-manager.ts";
+import { createInMemoryReasoningRequestStore } from "@ludensagent/core/reasoning/pending-requests.ts";
+import type { ModePolicy } from "@ludensagent/core/reasoning/policy.ts";
+import { buildReasoningProfiles } from "@ludensagent/core/reasoning/profiles.ts";
+import type { ModeChangeRecord } from "@ludensagent/core/reasoning/types.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { SessionStorage } from "@ludensagent/core/session/storage.ts";
+import type { MindSession } from "@ludensagent/core/session/types.ts";
 import {
   createIds,
   createInMemoryHarness,

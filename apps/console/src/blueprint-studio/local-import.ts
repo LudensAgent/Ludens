@@ -1,7 +1,7 @@
-import type { BlueprintCellView } from "@ludens/control-plane/api-types";
+import type { BlueprintCellView } from "@ludensagent/control-plane/api-types";
 import {
   parseBlueprintAnnotations, parseBlueprintBlock, parseBlueprintCell, parseBlueprintMetadata,
-} from "@ludens/console/api/validate";
+} from "@ludensagent/console/api/validate";
 import { REGION_LIMITS } from "../voxel-atlas/region-limits";
 import type { StudioBlueprint } from "./model";
 

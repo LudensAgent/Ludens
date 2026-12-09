@@ -1,9 +1,9 @@
-import type { TokenUsage } from "@ludens/core/protocol/model.ts";
+import type { TokenUsage } from "@ludensagent/core/protocol/model.ts";
 import type {
   ExternalExecutionId,
   RunId,
   SessionId,
-} from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/protocol/ids.ts";
 
 export const METRIC_KINDS = [
   "model",

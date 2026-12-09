@@ -11,7 +11,7 @@ import {
   main,
   parseServeArgs,
   type RunningControlPlane,
-} from "@ludens/control-plane/cli";
+} from "@ludensagent/control-plane/cli";
 
 const ROOT = resolve(import.meta.dirname, "../../..");
 const CATALOG = resolve(ROOT, "examples/control-plane/adapters.catalog.ts");

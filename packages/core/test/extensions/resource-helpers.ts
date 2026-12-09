@@ -1,8 +1,8 @@
-import type { ResourceView } from "@ludens/core/extensions/resources.ts";
+import type { ResourceView } from "@ludensagent/core/extensions/resources.ts";
 import type {
   ResourceProvider,
   ResourceQueryLimits,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import { TEST_ACCESS } from "./helpers.ts";
 
 export const TEST_LIMITS: ResourceQueryLimits = {

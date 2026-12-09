@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ToolResultPersistenceInput } from "@ludens/core/agent/types.ts";
+import type { ToolResultPersistenceInput } from "@ludensagent/core/agent/types.ts";
 import {
   createAgentHarness,
   runInputOf,

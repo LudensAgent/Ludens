@@ -6,15 +6,15 @@ import {
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
   deriveMaterialRef,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import type {
   AdapterEffectDeclaration,
   AdapterEffectReserveReply,
   ExecutionMaterial,
   ExecutionMaterialStore,
   SkillGrantAuthority,
-} from "@ludens/execution";
-import { SkillExecutionError } from "@ludens/execution";
+} from "@ludensagent/execution";
+import { SkillExecutionError } from "@ludensagent/execution";
 import {
   IMPLEMENTATION,
   allowAllGrants,

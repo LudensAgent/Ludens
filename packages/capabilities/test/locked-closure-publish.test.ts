@@ -4,16 +4,16 @@ import { test } from "node:test";
 import {
   createSkillLockedClosureValidator,
   type ContractResolver,
-} from "@ludens/capabilities/resolution";
+} from "@ludensagent/capabilities/resolution";
 import {
   createSkillRegistry,
   RegistryError,
   type LockedClosureValidator,
   type SkillDefinitionInput,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
-import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/registry";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
+import { SkillValidationFailure } from "@ludensagent/capabilities/validation/diagnostics";
 
 import {
   agentContext,

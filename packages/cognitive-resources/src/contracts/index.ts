@@ -5,8 +5,8 @@
  * only cross-domain semantics, errors, and runtime parsers.
  */
 
-export * from "@ludens/cognitive-resources/contracts/types";
-export * from "@ludens/cognitive-resources/contracts/provider";
-export * from "@ludens/cognitive-resources/contracts/operations";
-export * from "@ludens/cognitive-resources/contracts/errors";
-export * from "@ludens/cognitive-resources/contracts/validation";
+export * from "@ludensagent/cognitive-resources/contracts/types";
+export * from "@ludensagent/cognitive-resources/contracts/provider";
+export * from "@ludensagent/cognitive-resources/contracts/operations";
+export * from "@ludensagent/cognitive-resources/contracts/errors";
+export * from "@ludensagent/cognitive-resources/contracts/validation";

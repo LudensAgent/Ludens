@@ -6,7 +6,7 @@ import {
   createStockPolicy,
   type CognitiveAsset,
   type CognitiveAssetProvider,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import type {
   MemoryExactRef,
   MemoryProvider,
@@ -14,15 +14,15 @@ import type {
   MemoryReadResult,
   MemoryRecord,
   MemoryWriteResult,
-} from "@ludens/cognitive-resources/memory";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/cognitive-resources/memory";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
 import {
   createCognitiveLearningEvidenceReader,
   createLearningEvidenceBridge,
   createMemoryLearningEvidenceReader,
   type LearningEvidenceReader,
-} from "@ludens/core/extensions/learning-evidence.ts";
+} from "@ludensagent/core/extensions/learning-evidence.ts";
 
 const SCOPE: ResourceScope = { type: "agent", agentId: "agent-1" };
 
@@ -395,7 +395,7 @@ test("bridge rejects reader identity changes and unanchored memory reads", async
 
 test("project evidence uses the project update time and a declared origin", async () => {
   const { createProject } = await import(
-    "@ludens/cognitive-resources/cognition"
+    "@ludensagent/cognitive-resources/cognition"
   );
   const project = createProject({
     id: "project-1",

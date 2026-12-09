@@ -17,12 +17,12 @@ import {
   parseResourceScope,
   type EvidenceRef,
   type ResourceDiagnostics,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   COGNITIVE_DOMAIN_RESULTS_KEYS,
   COGNITIVE_DOMAIN_RESULT_KINDS,
   type CognitiveDomainResults,
-} from "@ludens/cognitive-resources/cognition/contracts/domain-results";
+} from "@ludensagent/cognitive-resources/cognition/contracts/domain-results";
 import {
   COGNITIVE_ASSESSMENT_STATUSES,
   COGNITIVE_BUDGET_KEYS,
@@ -59,7 +59,7 @@ import {
   type CognitiveReflectionResult,
   type CognitiveStateSummary,
   type ValidationCondition,
-} from "@ludens/cognitive-resources/cognition/contracts/types";
+} from "@ludensagent/cognitive-resources/cognition/contracts/types";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -73,7 +73,7 @@ import {
   readOptionalString,
   readRecord,
   readStringArray,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 
 const MAX_ID_CHARS = 200;
 const MAX_VERSION_CHARS = 100;

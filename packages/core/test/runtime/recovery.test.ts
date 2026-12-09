@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildReasoningProfiles } from "@ludens/core/reasoning/profiles.ts";
-import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
+import { buildReasoningProfiles } from "@ludensagent/core/reasoning/profiles.ts";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime/index.ts";
 import {
   createFakeProvider,
   textResponse,

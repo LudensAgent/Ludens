@@ -14,9 +14,9 @@ import { open, readFile, rename, rm } from "node:fs/promises";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 
-import { deepFreeze } from "@ludens/capabilities/registry/identity";
-import { renameWithRetry } from "@ludens/core/fs";
-import { createSerialQueue } from "@ludens/composition/packages/serialize";
+import { deepFreeze } from "@ludensagent/capabilities/registry/identity";
+import { renameWithRetry } from "@ludensagent/core/fs";
+import { createSerialQueue } from "@ludensagent/composition/packages/serialize";
 import {
   INSTALL_STEPS,
   PACKAGE_STATES,
@@ -27,7 +27,7 @@ import {
   type PackageState,
   type PackageStateSnapshot,
   type PackageStepRecord,
-} from "@ludens/composition/packages/types";
+} from "@ludensagent/composition/packages/types";
 
 export type PackageStateErrorCode =
   | "state_corrupt"

@@ -1,8 +1,8 @@
 /**
- * Bit-packing helpers matching `curio-minecraft-3d-memory`'s section layout.
+ * Bit-packing helpers matching `@ludensagent/minecraft-3d-memory`'s section layout.
  *
  * Kept self-contained so browser workers and simulation only import from the
- * public entry of `curio-minecraft-3d-memory`.
+ * public entry of `@ludensagent/minecraft-3d-memory`.
  */
 
 /** Width in bits required to address `paletteLength` distinct block states. */

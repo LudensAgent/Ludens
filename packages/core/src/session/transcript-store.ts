@@ -1,24 +1,24 @@
-import type { MindMessage } from "@ludens/core/protocol";
+import type { MindMessage } from "@ludensagent/core/protocol";
 import {
   isNonNegativeInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import { validateMessageBatch } from "@ludens/core/session/message-validation.ts";
-import { createJsonlCollection } from "@ludens/core/session/session-cache.ts";
-import type { SessionCache } from "@ludens/core/session/session-cache.ts";
-import type { SessionIo } from "@ludens/core/session/session-io.ts";
-import { parseStoredMessage } from "@ludens/core/session/stored-message.ts";
-import type { TranscriptStore } from "@ludens/core/session/storage.ts";
-import { clone } from "@ludens/core/session/store-utils.ts";
-import { createTranscriptRecords } from "@ludens/core/session/transcript-index.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import { validateMessageBatch } from "@ludensagent/core/session/message-validation.ts";
+import { createJsonlCollection } from "@ludensagent/core/session/session-cache.ts";
+import type { SessionCache } from "@ludensagent/core/session/session-cache.ts";
+import type { SessionIo } from "@ludensagent/core/session/session-io.ts";
+import { parseStoredMessage } from "@ludensagent/core/session/stored-message.ts";
+import type { TranscriptStore } from "@ludensagent/core/session/storage.ts";
+import { clone } from "@ludensagent/core/session/store-utils.ts";
+import { createTranscriptRecords } from "@ludensagent/core/session/transcript-index.ts";
 import {
   entriesInRange,
   normalizeSearchLimit,
   normalizeTranscriptRange,
   pendingAfter,
   searchTranscriptEntries,
-} from "@ludens/core/session/transcript-utils.ts";
+} from "@ludensagent/core/session/transcript-utils.ts";
 import type {
   MessageId,
   SessionId,
@@ -29,7 +29,7 @@ import type {
   TranscriptRange,
   TranscriptSearchResult,
   TranscriptSequence,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 
 function corrupt(message: string, cause?: unknown): SessionError {

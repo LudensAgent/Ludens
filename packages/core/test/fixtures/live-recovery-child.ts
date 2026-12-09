@@ -18,11 +18,11 @@ import type {
   AdapterEffectDeclaration,
   AdapterEnvironmentSnapshot,
   ExecutionMaterialStore,
-} from "@ludens/execution";
-import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
-import { createFileExecutionJournal } from "@ludens/core/execution/journal.ts";
-import { createFileExecutionMaterialStore } from "@ludens/execution";
-import { createFileSessionStorage } from "@ludens/core/session/file-storage.ts";
+} from "@ludensagent/execution";
+import type { ExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import { createFileExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import { createFileExecutionMaterialStore } from "@ludensagent/execution";
+import { createFileSessionStorage } from "@ludensagent/core/session/file-storage.ts";
 import {
   controlledEnvironment,
   createControlledGrant,

@@ -8,8 +8,8 @@
  * the trusted state supplied for the call.
  */
 
-import type { MemoryWriteInput } from "@ludens/cognitive-resources/memory/contracts";
-import type { AffectDomainResults } from "@ludens/cognitive-resources/cognition/affect/types";
+import type { MemoryWriteInput } from "@ludensagent/cognitive-resources/memory/contracts";
+import type { AffectDomainResults } from "@ludensagent/cognitive-resources/cognition/affect/types";
 import type {
   EconomicCandidateComparison,
   EconomicExperience,
@@ -18,8 +18,8 @@ import type {
   ProjectEconomyAssessment,
   ResourceEconomyAssessment,
   StockGapAssessment,
-} from "@ludens/cognitive-resources/cognition/economics/types";
-import type { BehavioralTraitAssessment } from "@ludens/cognitive-resources/cognition/economics/traits";
+} from "@ludensagent/cognitive-resources/cognition/economics/types";
+import type { BehavioralTraitAssessment } from "@ludensagent/cognitive-resources/cognition/economics/traits";
 import type {
   FacilityHistory,
   FacilityStructure,
@@ -28,7 +28,7 @@ import type {
   MaintenanceState,
   OperationalState,
   ProductionState,
-} from "@ludens/cognitive-resources/cognition/environment/types";
+} from "@ludensagent/cognitive-resources/cognition/environment/types";
 
 export type EconomicTraitAssessment = BehavioralTraitAssessment & {
   readonly traitId: string;

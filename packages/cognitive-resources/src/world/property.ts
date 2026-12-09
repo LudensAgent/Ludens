@@ -6,7 +6,7 @@
  * explicit `json` value with a schema id and size/depth limits.
  */
 
-import type { ResourceRef } from "@ludens/cognitive-resources/contracts";
+import type { ResourceRef } from "@ludensagent/cognitive-resources/contracts";
 
 export interface WorldPropertyKey {
   readonly namespace: string;

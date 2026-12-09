@@ -1,20 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createAgentLoop } from "@ludens/core/agent/agent-loop.ts";
-import type { ModelRequest } from "@ludens/core/protocol/model.ts";
+import { createAgentLoop } from "@ludensagent/core/agent/agent-loop.ts";
+import type { ModelRequest } from "@ludensagent/core/protocol/model.ts";
 import type {
   ToolExposureSnapshot,
   ToolRegistry,
-} from "@ludens/core/tools/registry.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/tools/registry.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import {
   TOOL_PACKAGE_TOOL_NAMES,
   ToolPackageError,
   createToolExposureSnapshot,
   createToolPackageCatalog,
   isToolPackageError,
-} from "@ludens/core/tool-packages/index.ts";
+} from "@ludensagent/core/tool-packages/index.ts";
 import {
   createAgentHarness,
   metadataOf,

@@ -1,21 +1,21 @@
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { skillRefKey } from "@ludens/capabilities/registry/identity";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { skillRefKey } from "@ludensagent/capabilities/registry/identity";
 import type {
   ContextEntry,
   ContextSignal,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   baseDocumentRef,
   DEFAULT_RECENT_SKILL_MAPPINGS,
   MAX_USAGE_SIGNATURE_CHARS,
   isSkillHandle,
   type ToolHandleStore,
-} from "@ludens/core/extensions/tool-projection.ts";
-import type { ResourceRef } from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/tool-projection.ts";
+import type { ResourceRef } from "@ludensagent/core/extensions/types.ts";
 import {
   isNonEmptyString,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 
 /**
  * K4: at most five recently read Skill contracts travel in the runtime tail.

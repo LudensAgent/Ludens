@@ -5,8 +5,8 @@
  * stay backend-specific.
  */
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts/types";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts/types";
 
 export const RESOURCE_TYPE = "memory" as const;
 export const DEFAULT_LIMIT = 20;

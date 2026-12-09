@@ -1,6 +1,6 @@
-import { openSqliteKnowledgeBackend } from "@ludens/cognitive-resources/knowledge/sqlite/backend";
-import { composeKnowledgeProvider } from "@ludens/cognitive-resources/knowledge/sqlite/provider";
-import type { KnowledgeWorkerProvider } from "@ludens/cognitive-resources/knowledge/sqlite/worker-protocol";
+import { openSqliteKnowledgeBackend } from "@ludensagent/cognitive-resources/knowledge/sqlite/backend";
+import { composeKnowledgeProvider } from "@ludensagent/cognitive-resources/knowledge/sqlite/provider";
+import type { KnowledgeWorkerProvider } from "@ludensagent/cognitive-resources/knowledge/sqlite/worker-protocol";
 import { serveSqliteWorker } from "../../sqlite/worker-host.ts";
 
 await serveSqliteWorker<KnowledgeWorkerProvider>(async (options, hooks) => {

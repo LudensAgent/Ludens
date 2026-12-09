@@ -4,13 +4,13 @@ import test from "node:test";
 import {
   createDelegationLedger,
   createSharedAdmissionWindow,
-} from "@ludens/core/subagents/admission.ts";
+} from "@ludensagent/core/subagents/admission.ts";
 import {
   SubagentError,
   type AdmissionBlocker,
   type DelegationAdmissionPolicy,
   type ResearchBudget,
-} from "@ludens/core/subagents/types.ts";
+} from "@ludensagent/core/subagents/types.ts";
 
 function budget(
   overrides: Partial<ResearchBudget> = {}

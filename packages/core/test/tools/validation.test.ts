@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ToolArgumentIssue } from "@ludens/core/tools/types.ts";
+import type { ToolArgumentIssue } from "@ludensagent/core/tools/types.ts";
 import {
   validateToolArguments,
   validateToolParameterSchema,
-} from "@ludens/core/tools/validation.ts";
+} from "@ludensagent/core/tools/validation.ts";
 
 interface ArgumentCase {
   name: string;

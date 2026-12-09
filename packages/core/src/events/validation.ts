@@ -2,16 +2,16 @@ import {
   isNonNegativeInteger,
   isPlainObject,
   isPositiveInteger,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 import {
   EventError,
   invalidEventInput,
-} from "@ludens/core/events/errors.ts";
+} from "@ludensagent/core/events/errors.ts";
 import {
   EVENT_EVIDENCE_SOURCES,
   EVENT_HANDLINGS,
   EVENT_URGENCIES,
-} from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/types.ts";
 import type {
   ContextRequirements,
   EventDecision,
@@ -22,12 +22,12 @@ import type {
   GameSignal,
   MindEvent,
   MindEventContext,
-} from "@ludens/core/events/types.ts";
-import { isReasoningMode } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/events/types.ts";
+import { isReasoningMode } from "@ludensagent/core/session/types.ts";
 import type {
   RunStatus,
   SessionStatus,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 // Mirrors the P1 status unions; P1 does not export runtime arrays.
 const SESSION_STATUSES: readonly SessionStatus[] = [

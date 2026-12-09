@@ -1,4 +1,4 @@
-import { isNonNegativeInteger } from "@ludens/core/protocol/guards.ts";
+import { isNonNegativeInteger } from "@ludensagent/core/protocol/guards.ts";
 
 /**
  * Resolves the transcript portion of the history watermarks after accounting

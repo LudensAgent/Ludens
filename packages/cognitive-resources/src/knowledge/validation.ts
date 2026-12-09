@@ -7,11 +7,11 @@
  * the two boundaries from drifting apart.
  */
 
-import type { Provenance } from "@ludens/cognitive-resources/contracts/types";
+import type { Provenance } from "@ludensagent/cognitive-resources/contracts/types";
 import type {
   KnowledgeSourceAuthority,
   KnowledgeVerification,
-} from "@ludens/cognitive-resources/knowledge/contracts";
+} from "@ludensagent/cognitive-resources/knowledge/contracts";
 
 export const APPLICABILITY_KEYS = [
   "gameVersion",

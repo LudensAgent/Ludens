@@ -5,19 +5,19 @@ import type {
   ExecutionStartResult,
   ExecutionStatus,
   ExecutionValidity,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import {
   EXECUTION_START_UNKNOWN_CODE,
   isExecutionError,
-} from "@ludens/core/execution/errors.ts";
-import type { ExecutionError } from "@ludens/core/execution/errors.ts";
-import { isNonEmptyString } from "@ludens/core/protocol/guards.ts";
-import type { SessionId } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/execution/errors.ts";
+import type { ExecutionError } from "@ludensagent/core/execution/errors.ts";
+import { isNonEmptyString } from "@ludensagent/core/protocol/guards.ts";
+import type { SessionId } from "@ludensagent/core/session/types.ts";
 import type {
   ToolCallContext,
   ToolHandler,
   ToolHandlerResult,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 
 const MAX_SUMMARY_CHARS = 500;
 const TERMINAL_POLL_MS = 25;

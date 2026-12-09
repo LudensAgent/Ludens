@@ -16,11 +16,11 @@ import type {
   ContextPortResult,
   ContextPortSearchRequest,
   SpatialPort,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   mapDomainProviderError,
-} from "@ludens/core/extensions/cognitive-resource-mapping.ts";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialCognitionProvider,
   SpatialProjection,
@@ -28,7 +28,7 @@ import type {
   SpatialResult,
   SpatialScope,
   SpatialWorkLimits,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 
 export interface SpatialContextAdapterOptions {
   /** Already-selected, authorized L5.4 provider. */

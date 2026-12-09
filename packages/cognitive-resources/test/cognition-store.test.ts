@@ -9,7 +9,7 @@ import {
   createPlan,
   revisePlan,
   type CognitiveAssetStore,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   allAssets,
   assessment,

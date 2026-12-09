@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 import type {
   WorldModelProvider,
   WorldStateRevision,
-} from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/world";
 import type {
   WorldChangeListQuery,
   WorldProjectionListQuery,
-} from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/ports";
 import {
   ADDRESS,
   assertion,

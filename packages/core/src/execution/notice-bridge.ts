@@ -1,11 +1,11 @@
-import { isClosingWakeupNotice } from "@ludens/core/execution/close-guard.ts";
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
-import type { ExecutionReceiptBarrier } from "@ludens/core/execution/receipt-barrier.ts";
-import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
+import { isClosingWakeupNotice } from "@ludensagent/core/execution/close-guard.ts";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
+import type { ExecutionReceiptBarrier } from "@ludensagent/core/execution/receipt-barrier.ts";
+import type { ExecutionJournal } from "@ludensagent/core/execution/journal.ts";
 import {
   formatResultReportHint,
   trimRedundantExecutionPrefix,
-} from "@ludens/core/execution/tool-handler.ts";
+} from "@ludensagent/core/execution/tool-handler.ts";
 import {
   isExecutionClosed,
   isExecutionTerminalStatus,
@@ -15,19 +15,19 @@ import {
   type ExecutionNoticeSink,
   type ExecutionNoticeWakeupState,
   type NoticeDeliveryRecord,
-} from "@ludens/core/execution/types.ts";
-import type { EventManager } from "@ludens/core/events/event-manager.ts";
-import { isEventError } from "@ludens/core/events/errors.ts";
+} from "@ludensagent/core/execution/types.ts";
+import type { EventManager } from "@ludensagent/core/events/event-manager.ts";
+import { isEventError } from "@ludensagent/core/events/errors.ts";
 import type {
   EventDecision,
   MindEvent,
   MindEventContext,
   WakeupResult,
-} from "@ludens/core/events/types.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
-import { isRecord } from "@ludens/core/protocol/guards.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/events/types.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
+import { isRecord } from "@ludensagent/core/protocol/guards.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 
 const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_BACKOFF_MS = 1_000;

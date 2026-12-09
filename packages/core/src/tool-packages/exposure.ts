@@ -1,26 +1,26 @@
-import { estimateRuntimeMessageTokens } from "@ludens/core/context/guidance.ts";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+import { estimateRuntimeMessageTokens } from "@ludensagent/core/context/guidance.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
 import {
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 import {
   createToolRegistry,
   type ToolExposureMetadata,
   type ToolExposurePackageRef,
   type ToolExposureSnapshot,
   type ToolRegistry,
-} from "@ludens/core/tools/registry.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
-import { ToolPackageError } from "@ludens/core/tool-packages/errors.ts";
+} from "@ludensagent/core/tools/registry.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
+import { ToolPackageError } from "@ludensagent/core/tool-packages/errors.ts";
 import {
   TOOL_PACKAGE_TOOL_NAMES,
   type ToolDisclosureLimits,
   type ToolDisclosureRunLimits,
   type ToolPackageCatalog,
-} from "@ludens/core/tool-packages/types.ts";
+} from "@ludensagent/core/tool-packages/types.ts";
 
 export const DEFAULT_TOOL_DISCLOSURE_LIMITS = {
   maxVisibleTools: 32,

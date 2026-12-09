@@ -17,9 +17,9 @@ import {
   createFileExecutionJournal,
   createInMemoryExecutionJournal,
   type ExecutionJournal,
-} from "@ludens/core/execution/journal.ts";
-import { createExecutionRuntime } from "@ludens/core/execution/runtime.ts";
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
+} from "@ludensagent/core/execution/journal.ts";
+import { createExecutionRuntime } from "@ludensagent/core/execution/runtime.ts";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
 import type {
   ExecutionAccessContext,
   ExecutionControlRecord,
@@ -29,7 +29,7 @@ import type {
   ExternalExecutionEvent,
   ExternalExecutionRequest,
   ExternalStartReply,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 
 const ACCESS: ExecutionAccessContext = {
   sessionId: "ses_replay",

@@ -14,16 +14,16 @@ import type {
   EvidenceRef,
   ResourceDiagnostics,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts/types";
-import type { Blueprint } from "@ludens/cognitive-resources/cognition/blueprint/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
+import type { Blueprint } from "@ludensagent/cognitive-resources/cognition/blueprint/types";
 import type {
   ProjectConstraint,
   ProjectDependency,
   Quantity,
   ResourceRequirement,
-} from "@ludens/cognitive-resources/cognition/projects/types";
-import type { ValidationCondition } from "@ludens/cognitive-resources/cognition/contracts/types";
-import type { PlanAssumption } from "@ludens/cognitive-resources/cognition/planning/types";
+} from "@ludensagent/cognitive-resources/cognition/projects/types";
+import type { ValidationCondition } from "@ludensagent/cognitive-resources/cognition/contracts/types";
+import type { PlanAssumption } from "@ludensagent/cognitive-resources/cognition/planning/types";
 
 export const CAPABILITY_CRITICALITIES = ["required", "optional"] as const;
 

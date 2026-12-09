@@ -12,8 +12,8 @@ import type {
   GameVersionRequirement,
   SkillKind,
   SkillRef,
-} from "@ludens/capabilities/contracts";
-import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/contracts";
+import type { SkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
 import type {
   ContractRef,
   LineageRelation,
@@ -22,7 +22,7 @@ import type {
   SkillDefinition,
   SkillDefinitionInput,
   TrialOutcome,
-} from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/registry";
 
 export const EVOLUTION_LIMIT_KEYS = [
   "maxSubjects",

@@ -1,16 +1,16 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { isMainThread, parentPort } from "node:worker_threads";
 
-import { WORLD_QUERY_LIMITS, worldFactScopeId, worldRevisionToken, worldSubjectId, type WorldModelProvider, type WorldStateItem } from "@ludens/cognitive-resources/world";
-import { createInMemoryWorldStore } from "@ludens/cognitive-resources/world/in-memory";
-import type { WorldPartition, WorldStore } from "@ludens/cognitive-resources/world/ports";
-import { readWorldCurrent, worldPartitionFor } from "@ludens/cognitive-resources/world/read";
-import { parseStoredWorldProjection } from "@ludens/cognitive-resources/world/validation";
-import { DEFAULT_WORLD_FRESHNESS_POLICY, isCognitionObjectFact } from "@ludens/composition/cognition";
-import type { AdapterEnvironmentFacts } from "@ludens/composition/adapter-module";
-import type { GoalProgressRunObservation, VerifiedContainer, WorldLedger } from "@ludens/composition/goal-progress";
-import type { SessionStateRecord } from "@ludens/composition/session-state";
-import { parseAssetCounts, parseAssetDurability, parsePosition3D, type AssetDurabilityReading } from "@ludens/core/context-state";
+import { WORLD_QUERY_LIMITS, worldFactScopeId, worldRevisionToken, worldSubjectId, type WorldModelProvider, type WorldStateItem } from "@ludensagent/cognitive-resources/world";
+import { createInMemoryWorldStore } from "@ludensagent/cognitive-resources/world/in-memory";
+import type { WorldPartition, WorldStore } from "@ludensagent/cognitive-resources/world/ports";
+import { readWorldCurrent, worldPartitionFor } from "@ludensagent/cognitive-resources/world/read";
+import { parseStoredWorldProjection } from "@ludensagent/cognitive-resources/world/validation";
+import { DEFAULT_WORLD_FRESHNESS_POLICY, isCognitionObjectFact } from "@ludensagent/composition/cognition";
+import type { AdapterEnvironmentFacts } from "@ludensagent/composition/adapter-module";
+import type { GoalProgressRunObservation, VerifiedContainer, WorldLedger } from "@ludensagent/composition/goal-progress";
+import type { SessionStateRecord } from "@ludensagent/composition/session-state";
+import { parseAssetCounts, parseAssetDurability, parsePosition3D, type AssetDurabilityReading } from "@ludensagent/core/context-state";
 import { scheduler } from "node:timers/promises";
 
 export interface WorldLedgerWorkerRequest {

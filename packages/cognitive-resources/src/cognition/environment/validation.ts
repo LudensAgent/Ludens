@@ -10,7 +10,7 @@ import {
   parseConfidence,
   parseResourceRef,
   parseResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   ComponentObservationState,
   FacilityComponent,
@@ -34,7 +34,7 @@ import type {
   ProductionAvailability,
   ProductionObservation,
   StalenessOptions,
-} from "@ludens/cognitive-resources/cognition/environment/types";
+} from "@ludensagent/cognitive-resources/cognition/environment/types";
 import {
   COMPONENT_OBSERVATION_STATES,
   FACILITY_HISTORY_EVENT_KINDS,
@@ -44,7 +44,7 @@ import {
   MAINTENANCE_SIGNAL_KINDS,
   MAINTENANCE_URGENCIES,
   OPERATIONAL_STATUSES,
-} from "@ludens/cognitive-resources/cognition/environment/types";
+} from "@ludensagent/cognitive-resources/cognition/environment/types";
 import {
   deepFreeze,
   readBoundedArray,
@@ -57,11 +57,11 @@ import {
   readStringArray,
   assertKnownKeys,
   invalid,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   parseEvidenceArray,
   parseResourceRefArray,
-} from "@ludens/cognitive-resources/cognition/record-validation";
+} from "@ludensagent/cognitive-resources/cognition/record-validation";
 
 const MAX_ID_CHARS = 200;
 const MAX_TEXT_CHARS = 2_000;

@@ -6,8 +6,8 @@
  * have their own analyzers.
  */
 
-import type { SpatialAnalysisInput, SpatialAnalysisOutput } from "@ludens/cognitive-resources/spatial/analysis/types";
-import { analyzeGridCells } from "@ludens/cognitive-resources/spatial/analysis/grid-kernel";
+import type { SpatialAnalysisInput, SpatialAnalysisOutput } from "@ludensagent/cognitive-resources/spatial/analysis/types";
+import { analyzeGridCells } from "@ludensagent/cognitive-resources/spatial/analysis/grid-kernel";
 
 export const GRID_2D_ALGORITHM_ID = "spatial-grid-2d-analysis";
 

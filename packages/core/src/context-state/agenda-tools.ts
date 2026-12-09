@@ -1,10 +1,10 @@
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
-import { isPositiveInteger } from "@ludens/core/protocol/guards.ts";
-import { AGENDA_HORIZONS, AGENDA_KINDS, type AgendaLimits, type AgendaStore } from "@ludens/core/context-state/agenda-types.ts";
-import { assertAgendaFields, resolveAgendaLimits } from "@ludens/core/context-state/agenda-store.ts";
-import { WorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
-import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
-import { completedToolResult, toolFailure } from "@ludens/core/context-state/tool-response.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
+import { isPositiveInteger } from "@ludensagent/core/protocol/guards.ts";
+import { AGENDA_HORIZONS, AGENDA_KINDS, type AgendaLimits, type AgendaStore } from "@ludensagent/core/context-state/agenda-types.ts";
+import { assertAgendaFields, resolveAgendaLimits } from "@ludensagent/core/context-state/agenda-store.ts";
+import { WorkingContextError } from "@ludensagent/core/context-state/workspace-errors.ts";
+import { CONTEXT_STATE_TOOL_NAMES } from "@ludensagent/core/context-state/types.ts";
+import { completedToolResult, toolFailure } from "@ludensagent/core/context-state/tool-response.ts";
 
 function formatAgendaRelativeAge(now: number, timestamp: number): string | undefined {
   if (!Number.isFinite(now) || !Number.isFinite(timestamp) || timestamp <= 0) {

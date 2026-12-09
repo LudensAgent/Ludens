@@ -21,7 +21,7 @@ import {
   type ResourceAmountSource,
   type ResourceAssetSnapshot,
   type TraitEvidence,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   evidence,
   expectInvalid,

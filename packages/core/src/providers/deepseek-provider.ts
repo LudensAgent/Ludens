@@ -1,10 +1,10 @@
-import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
+import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
 import {
   createOpenAiCompatibleProvider,
-} from "@ludens/core/providers/openai-compatible-provider.ts";
+} from "@ludensagent/core/providers/openai-compatible-provider.ts";
 import type {
   OpenAiCompatibleProviderOptions,
-} from "@ludens/core/providers/openai-compatible-provider.ts";
+} from "@ludensagent/core/providers/openai-compatible-provider.ts";
 
 export type DeepSeekProviderOptions = Omit<
   OpenAiCompatibleProviderOptions,

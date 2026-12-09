@@ -7,7 +7,7 @@
  * invents cells outside the snapshot.
  */
 
-import type { EvidenceRef } from "@ludens/cognitive-resources/contracts";
+import type { EvidenceRef } from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialCompletionStatus,
   SpatialAssessmentStatus,
@@ -17,14 +17,14 @@ import type {
   SpatialTopologyView,
   SpatialUnknownArea,
   SpatialView,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 import type {
   SpatialDependencyRef,
   SpatialFrame,
   SpatialScope,
   SpatialWorkLimits,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
-import type { SpatialWindowSnapshot } from "@ludens/cognitive-resources/spatial/contracts/facts";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
+import type { SpatialWindowSnapshot } from "@ludensagent/cognitive-resources/spatial/contracts/facts";
 
 export interface SpatialAnalysisInput {
   readonly scope: SpatialScope;

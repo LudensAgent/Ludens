@@ -7,19 +7,19 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
-import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts";
-import type { KnowledgeProvider } from "@ludens/cognitive-resources/knowledge";
-import type { MemoryProvider } from "@ludens/cognitive-resources/memory";
-import type { ExecutionControlRecord } from "@ludens/core/execution";
-import { createWakeupDeliveryKey } from "@ludens/core/events";
+import { CONTRACT_VERSION } from "@ludensagent/cognitive-resources/contracts";
+import type { KnowledgeProvider } from "@ludensagent/cognitive-resources/knowledge";
+import type { MemoryProvider } from "@ludensagent/cognitive-resources/memory";
+import type { ExecutionControlRecord } from "@ludensagent/core/execution";
+import { createWakeupDeliveryKey } from "@ludensagent/core/events";
 import type {
   KnowledgeStore,
   MemoryPartitionScope,
-} from "@ludens/composition/stores";
+} from "@ludensagent/composition/stores";
 import {
   createDeploymentStores,
   hindsightBankIdForScope,
-} from "@ludens/composition/stores";
+} from "@ludensagent/composition/stores";
 
 async function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), "ludens-stores-"));

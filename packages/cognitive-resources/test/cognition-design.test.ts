@@ -8,7 +8,7 @@ import {
   type DesignAlternative,
   type DesignCoverage,
   type DesignRequirement,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   evidence,
   expectInvalid,

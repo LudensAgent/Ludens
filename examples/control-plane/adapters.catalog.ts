@@ -5,7 +5,7 @@
  * Nothing here is loaded from a package manifest.
  */
 
-import { defineAdapterCatalog } from "@ludens/composition/packages";
-import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
+import { defineAdapterCatalog } from "@ludensagent/composition/packages";
+import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";
 
 export default defineAdapterCatalog([createGridworldAdapterModule()]);

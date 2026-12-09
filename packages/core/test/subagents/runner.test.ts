@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ResourceView } from "@ludens/core/extensions/resources.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+import type { ResourceView } from "@ludensagent/core/extensions/resources.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 import type {
   ModelRequest,
   ModelResponse,
-} from "@ludens/core/protocol/model.ts";
-import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
-import { createDelegatedResearchResources } from "@ludens/core/subagents/delegation.ts";
-import { createIsolatedResearchRunner } from "@ludens/core/subagents/runner.ts";
+} from "@ludensagent/core/protocol/model.ts";
+import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
+import { createDelegatedResearchResources } from "@ludensagent/core/subagents/delegation.ts";
+import { createIsolatedResearchRunner } from "@ludensagent/core/subagents/runner.ts";
 import {
   REPORT_TOOL_NAME,
-} from "@ludens/core/subagents/report-tool.ts";
+} from "@ludensagent/core/subagents/report-tool.ts";
 import type {
   DelegatedResearchResources,
   ResearchBudget,
@@ -21,7 +21,7 @@ import type {
   ResearchRunConfig,
   ResearchRunOutcome,
   ResearchTaskInput,
-} from "@ludens/core/subagents/types.ts";
+} from "@ludensagent/core/subagents/types.ts";
 import {
   completeResult,
   documentReference,

@@ -6,14 +6,14 @@
  * package creates no Session, starts no Run and grants no Skill.
  */
 
-import type { GameVersionRequirement, SkillRef } from "@ludens/capabilities/contracts";
-import type { BaseSkillDefinitionInput } from "@ludens/capabilities/registry";
-import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
+import type { GameVersionRequirement, SkillRef } from "@ludensagent/capabilities/contracts";
+import type { BaseSkillDefinitionInput } from "@ludensagent/capabilities/registry";
+import type { ContractDefinition } from "@ludensagent/capabilities/validation/contracts";
 import type {
   KnowledgeApplicability,
   KnowledgeDomainDescriptor,
   KnowledgeSourceAuthority,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 
 /**
  * Error codes returned by the loader and lifecycle.

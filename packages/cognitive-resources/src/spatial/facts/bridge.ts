@@ -12,8 +12,8 @@
 import {
   DomainProviderError,
   isDomainProviderError,
-} from "@ludens/cognitive-resources/contracts/errors";
-import type { ResourceDiagnostics } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts/errors";
+import type { ResourceDiagnostics } from "@ludensagent/cognitive-resources/contracts";
 import {
   assertSpatialBinding,
   spatialScopeKey,
@@ -21,7 +21,7 @@ import {
   type SpatialScope,
   type SpatialWorkLimits,
   type SpatialWorldBinding,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import {
   SPATIAL_FACTS_LIMITS,
   type SpatialAnchorSearchQuery,
@@ -38,7 +38,7 @@ import {
   type SpatialSubscription,
   type SpatialValidateRefsQuery,
   type SpatialValidateRefsResult,
-} from "@ludens/cognitive-resources/spatial/contracts/facts";
+} from "@ludensagent/cognitive-resources/spatial/contracts/facts";
 import {
   parseSpatialAnchorSearchQuery,
   parseSpatialAnchorSearchResult,
@@ -51,7 +51,7 @@ import {
   parseSpatialValidateRefsQuery,
   parseSpatialValidateRefsResult,
   parseSpatialWorldBinding,
-} from "@ludens/cognitive-resources/spatial/validation";
+} from "@ludensagent/cognitive-resources/spatial/validation";
 
 export interface SpatialFactsBridgeOptions {
   readonly port: SpatialFactsPort;

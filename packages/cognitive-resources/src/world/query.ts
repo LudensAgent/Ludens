@@ -10,14 +10,14 @@ import type {
   ResourceDiagnostics,
   ResourceIssue,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   WorldIdentity,
   WorldSubjectRef,
-} from "@ludens/cognitive-resources/world/identity";
+} from "@ludensagent/cognitive-resources/world/identity";
 import type {
   WorldFactOrigin,
-} from "@ludens/cognitive-resources/world/observation";
+} from "@ludensagent/cognitive-resources/world/observation";
 import type {
   WorldChangeKind,
   WorldChangeEvent,
@@ -25,12 +25,12 @@ import type {
   WorldKnowledgeState,
   WorldKnowledgeStatus,
   WorldStateItem,
-} from "@ludens/cognitive-resources/world/state";
+} from "@ludensagent/cognitive-resources/world/state";
 import type {
   WorldPropertyKey,
   WorldPropertyValue,
-} from "@ludens/cognitive-resources/world/property";
-import type { WorldEntityRef } from "@ludens/cognitive-resources/world/identity";
+} from "@ludensagent/cognitive-resources/world/property";
+import type { WorldEntityRef } from "@ludensagent/cognitive-resources/world/identity";
 
 export const WORLD_QUERY_LIMITS = {
   defaultLimit: 32,

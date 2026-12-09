@@ -1,23 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ContextPromptSource } from "@ludens/core/context/types.ts";
-import { createHookManager } from "@ludens/core/hooks/manager.ts";
-import { createMetricsCollector } from "@ludens/core/metrics/collector.ts";
-import { createDefaultModePolicy } from "@ludens/core/reasoning/policy.ts";
-import { createInMemoryReasoningRequestStore } from "@ludens/core/reasoning/pending-requests.ts";
+import type { ContextPromptSource } from "@ludensagent/core/context/types.ts";
+import { createHookManager } from "@ludensagent/core/hooks/manager.ts";
+import { createMetricsCollector } from "@ludensagent/core/metrics/collector.ts";
+import { createDefaultModePolicy } from "@ludensagent/core/reasoning/policy.ts";
+import { createInMemoryReasoningRequestStore } from "@ludensagent/core/reasoning/pending-requests.ts";
 import {
   createMindRuntimeInst,
   isMindRuntimeError,
-} from "@ludens/core/runtime/index.ts";
-import type { MindRuntimeErrorCode } from "@ludens/core/runtime/errors.ts";
-import type { MindRuntimeInstOptions } from "@ludens/core/runtime/types.ts";
-import { buildReasoningProfiles } from "@ludens/core/reasoning/profiles.ts";
+} from "@ludensagent/core/runtime/index.ts";
+import type { MindRuntimeErrorCode } from "@ludensagent/core/runtime/errors.ts";
+import type { MindRuntimeInstOptions } from "@ludensagent/core/runtime/types.ts";
+import { buildReasoningProfiles } from "@ludensagent/core/reasoning/profiles.ts";
 import {
   createInMemorySessionStorage,
-} from "@ludens/core/session/in-memory-storage.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
-import type { SessionStorage } from "@ludens/core/session/storage.ts";
+} from "@ludensagent/core/session/in-memory-storage.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { SessionStorage } from "@ludensagent/core/session/storage.ts";
 import { createFakeProvider } from "../agent/helpers.ts";
 import { createClock } from "../session/helpers.ts";
 import { testTool } from "../tools/helpers.ts";

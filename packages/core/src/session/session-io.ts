@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, rm, stat, truncate, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
-import { renameWithRetry } from "@ludens/core/fs";
-import { SessionError } from "@ludens/core/session/errors.ts";
+import { renameWithRetry } from "@ludensagent/core/fs";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
 
 interface FileStat {
   isDirectory(): boolean;

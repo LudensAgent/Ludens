@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ContextPromptInput } from "@ludens/core/context";
-import { createCompositionPrompts } from "@ludens/composition/prompts";
+import type { ContextPromptInput } from "@ludensagent/core/context";
+import { createCompositionPrompts } from "@ludensagent/composition/prompts";
 
 test("output rules allow parallel read-only Skill calls and limit mutating calls per turn", () => {
   const prompt = createCompositionPrompts().systemPrompt({

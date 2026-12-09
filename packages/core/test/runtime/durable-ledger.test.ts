@@ -7,7 +7,7 @@ import test from "node:test";
 import type {
   AdapterOperationRequest,
   BaseImplementationIdentity,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   OperationLedgerError,
   createFileOperationLedger,

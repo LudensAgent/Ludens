@@ -12,20 +12,20 @@ import {
   computeFixedDescriptionFingerprint,
   type FixedExecutionDescription,
   type FixedExecutionNode,
-} from "@ludens/capabilities/resolution/fixed-description";
-import { SKILL_IR_FORMAT } from "@ludens/capabilities/ir/types";
+} from "@ludensagent/capabilities/resolution/fixed-description";
+import { SKILL_IR_FORMAT } from "@ludensagent/capabilities/ir/types";
 import type {
   SkillIrDocument,
   SkillIrNode,
-} from "@ludens/capabilities/ir/types";
-import type { SkillRef } from "@ludens/capabilities/contracts";
+} from "@ludensagent/capabilities/ir/types";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   SUPPORTED_FIXED_EXECUTION_SCHEMA_VERSION,
-} from "@ludens/execution/contracts";
-import { executionFailure } from "@ludens/execution/errors";
+} from "@ludensagent/execution/contracts";
+import { executionFailure } from "@ludensagent/execution/errors";
 
-import { readRuntimeLimits } from "@ludens/capabilities/js/parser";
-import { readSkillDataSchema } from "@ludens/capabilities/validation/contracts";
+import { readRuntimeLimits } from "@ludensagent/capabilities/js/parser";
+import { readSkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
 
 const SHA256_PATTERN = /^sha256:[0-9a-f]{64}$/;
 

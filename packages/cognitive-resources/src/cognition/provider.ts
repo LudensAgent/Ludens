@@ -13,21 +13,21 @@
 
 import {
   DomainProviderError,
-} from "@ludens/cognitive-resources/contracts/errors";
+} from "@ludensagent/cognitive-resources/contracts/errors";
 import {
   CONTRACT_VERSION,
   type DomainCallContext,
   type ResourceDiagnostics,
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
-import { parseResourceRef } from "@ludens/cognitive-resources/contracts/validation";
+} from "@ludensagent/cognitive-resources/contracts";
+import { parseResourceRef } from "@ludensagent/cognitive-resources/contracts/validation";
 import {
   COGNITIVE_ASSET_TYPES,
   type CognitiveAsset,
   type CognitiveAssetStore,
   type CognitiveAssetSummary,
   type CognitiveAssetType,
-} from "@ludens/cognitive-resources/cognition/store";
+} from "@ludensagent/cognitive-resources/cognition/store";
 import {
   assertKnownKeys,
   readBoundedArray,
@@ -36,7 +36,7 @@ import {
   readOptionalString,
   readRecord,
   invalid,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 
 const DEFAULT_MAX_ITEMS = 12;
 const MAX_QUERY_TEXT_CHARS = 2_000;

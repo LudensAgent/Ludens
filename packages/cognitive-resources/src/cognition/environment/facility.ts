@@ -3,20 +3,20 @@
  * never inferred from spatial proximity; components use open domain kinds.
  */
 
-import type { EvidenceRef } from "@ludens/cognitive-resources/contracts";
+import type { EvidenceRef } from "@ludensagent/cognitive-resources/contracts";
 import type {
   FacilityIdentity,
   FacilityStructure,
   FacilityStructureChange,
-} from "@ludens/cognitive-resources/cognition/environment/types";
+} from "@ludensagent/cognitive-resources/cognition/environment/types";
 import {
   parseFacilityIdentity,
   parseFacilityStructure,
-} from "@ludens/cognitive-resources/cognition/environment/validation";
+} from "@ludensagent/cognitive-resources/cognition/environment/validation";
 import {
   deepFreeze,
   invalid,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 
 export function createFacilityIdentity(value: unknown): FacilityIdentity {
   return parseFacilityIdentity(value);

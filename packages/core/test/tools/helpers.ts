@@ -1,8 +1,8 @@
-import type { ToolCall } from "@ludens/core/protocol/message.ts";
+import type { ToolCall } from "@ludensagent/core/protocol/message.ts";
 import type {
   RegisteredTool,
   ToolContext,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 
 export function testContext(signal?: AbortSignal): ToolContext {
   return {

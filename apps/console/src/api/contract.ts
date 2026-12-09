@@ -1,8 +1,8 @@
 /** Transport constants shared by the REST client and the SSE store. */
 
-import type { ControlEventTypeView } from "@ludens/control-plane/api-types";
+import type { ControlEventTypeView } from "@ludensagent/control-plane/api-types";
 
-/** Mirrors `API_PREFIX` in `@ludens/control-plane/api-types`. */
+/** Mirrors `API_PREFIX` in `@ludensagent/control-plane/api-types`. */
 export const API_PREFIX = "/api/v1";
 
 /**

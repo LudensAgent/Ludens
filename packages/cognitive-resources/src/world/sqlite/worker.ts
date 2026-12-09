@@ -1,11 +1,11 @@
 import { parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 import {
   createWorldModelProvider,
   type WorldModelCallContext,
-} from "@ludens/cognitive-resources/world";
-import { openSqliteWorldStore } from "@ludens/cognitive-resources/world/sqlite/backend";
+} from "@ludensagent/cognitive-resources/world";
+import { openSqliteWorldStore } from "@ludensagent/cognitive-resources/world/sqlite/backend";
 import {
   REQUEST_CANCELLED,
   REQUEST_COMMITTING,
@@ -16,7 +16,7 @@ import {
   type WorldWorkerData,
   type WorldWorkerRequest,
   type WorldWorkerResponse,
-} from "@ludens/cognitive-resources/world/sqlite/worker-protocol";
+} from "@ludensagent/cognitive-resources/world/sqlite/worker-protocol";
 
 const port = parentPort;
 if (port === null) throw new Error("world SQLite worker requires a parent port");

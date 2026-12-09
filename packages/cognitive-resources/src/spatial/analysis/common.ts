@@ -11,14 +11,14 @@ import type {
   SpatialDependencyRef,
   SpatialElementState,
   SpatialFrame,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import type {
   SpatialPartialReason,
   SpatialUnknownArea,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 import type {
   SpatialAnalysisInput,
-} from "@ludens/cognitive-resources/spatial/analysis/types";
+} from "@ludensagent/cognitive-resources/spatial/analysis/types";
 
 export function coverageGapReason(
   state: SpatialElementState,

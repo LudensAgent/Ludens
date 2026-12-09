@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import type { RunDetailView } from "@ludens/control-plane/api-types";
-import { formatJsonSafe, shortTime } from "@ludens/console/format";
+import type { RunDetailView } from "@ludensagent/control-plane/api-types";
+import { formatJsonSafe, shortTime } from "@ludensagent/console/format";
 import {
   IconActivity,
   IconAlert,
@@ -10,7 +10,7 @@ import {
   IconClock,
   IconSparkles,
   IconWrench,
-} from "@ludens/console/icons";
+} from "@ludensagent/console/icons";
 import {
   MODE_LABELS,
   SOURCE_LABELS,
@@ -32,9 +32,9 @@ import {
   type ExecutionSummary,
   type RunSummary,
   type ToolCallExecutionRecord,
-} from "@ludens/console/pages/session-selectors";
-import type { SessionLiveModel } from "@ludens/console/stream/session-model";
-import { Badge, CopyButton, EmptyState, ErrorNote, JsonBlock } from "@ludens/console/ui";
+} from "@ludensagent/console/pages/session-selectors";
+import type { SessionLiveModel } from "@ludensagent/console/stream/session-model";
+import { Badge, CopyButton, EmptyState, ErrorNote, JsonBlock } from "@ludensagent/console/ui";
 import styles from "./sessions.module.css";
 
 const TOOL_STATUS_LABELS: Readonly<Record<ToolCallExecutionRecord["status"], string>> = {

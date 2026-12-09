@@ -5,11 +5,11 @@ import type {
   WorldAssertionObservation,
   WorldKnowledgeState,
   WorldPropertyValue,
-} from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/world";
 import type {
   WorldProjectionRecord,
   WorldStoredObservation,
-} from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/ports";
 import {
   compareWorldObservationOrder,
   latestAssertionPerSource,
@@ -18,7 +18,7 @@ import {
   worldProjectionQueryTerms,
   worldProjectionTextMatches,
   worldStateSignature,
-} from "@ludens/cognitive-resources/world/projection";
+} from "@ludensagent/cognitive-resources/world/projection";
 import {
   ADDRESS,
   assertion as observation,

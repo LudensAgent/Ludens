@@ -1,10 +1,10 @@
-import { ProviderError } from "@ludens/core/protocol/errors.ts";
+import { ProviderError } from "@ludensagent/core/protocol/errors.ts";
 import {
   isNonEmptyString,
   isReasoningEffort,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { MindMessage, ToolCall } from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { MindMessage, ToolCall } from "@ludensagent/core/protocol/message.ts";
 import type {
   ModelRequest,
   ModelResponse,
@@ -13,9 +13,9 @@ import type {
   ReasoningRequest,
   TokenUsage,
   ToolDefinition,
-} from "@ludens/core/protocol/model.ts";
-import type { OpenAiResponseContext } from "@ludens/core/providers/openai-chat-mapper.ts";
-import type { OpenAiCacheFields } from "@ludens/core/providers/openai-chat-types.ts";
+} from "@ludensagent/core/protocol/model.ts";
+import type { OpenAiResponseContext } from "@ludensagent/core/providers/openai-chat-mapper.ts";
+import type { OpenAiCacheFields } from "@ludensagent/core/providers/openai-chat-types.ts";
 
 const OPENAI_TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 const RUNTIME_CONTEXT_PREFIX = "<runtime_context>\n";

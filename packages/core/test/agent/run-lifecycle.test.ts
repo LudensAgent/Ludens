@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { AgentLoopError } from "@ludens/core/agent/errors.ts";
-import { createAgentLoop } from "@ludens/core/agent/agent-loop.ts";
-import type { AgentRequestBuilder } from "@ludens/core/agent/types.ts";
-import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import type { ToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
-import { createEchoTool } from "@ludens/core/tools/examples/index.ts";
+import { AgentLoopError } from "@ludensagent/core/agent/errors.ts";
+import { createAgentLoop } from "@ludensagent/core/agent/agent-loop.ts";
+import type { AgentRequestBuilder } from "@ludensagent/core/agent/types.ts";
+import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { ToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import { createEchoTool } from "@ludensagent/core/tools/examples/index.ts";
 import { delay, testTool } from "../tools/helpers.ts";
 import {
   abortableResponse,

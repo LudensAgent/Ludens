@@ -1,7 +1,7 @@
 import type {
   ContextProjectionDecisionStore,
   ContextProjectionEntry,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 /** Bounded first-seen projection decisions kept per Session composition. */
 export const DEFAULT_MAX_PROJECTION_DECISIONS = 1024;

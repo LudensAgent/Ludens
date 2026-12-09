@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createFocusAlignmentTracker } from "@ludens/core/skill-execution";
+import { createFocusAlignmentTracker } from "@ludensagent/core/skill-execution";
 
 test("focus signals report recent annotations only for a trailing streak or an unaligned majority", () => {
   const item = "chk_1";

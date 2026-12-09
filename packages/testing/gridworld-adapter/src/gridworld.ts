@@ -13,22 +13,22 @@ import type {
   AdapterLease,
   GameAdapterHost,
   GameAdapterModule,
-} from "@ludens/composition/adapter-module";
-import type { GameAdapterPort } from "@ludens/core/extensions";
+} from "@ludensagent/composition/adapter-module";
+import type { GameAdapterPort } from "@ludensagent/core/extensions";
 import type {
   GameEventNormalizer,
   GameEventSource,
   GameSignal,
-} from "@ludens/core/events";
-import type { SessionId } from "@ludens/core/protocol";
+} from "@ludensagent/core/events";
+import type { SessionId } from "@ludensagent/core/protocol";
 import type {
   WorldObservationBatch,
   WorldObservationInput,
   WorldPropertyKey,
   WorldPropertyValue,
   WorldSubjectRef,
-} from "@ludens/cognitive-resources/world";
-import type { SpatialFactsPort } from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/world";
+import type { SpatialFactsPort } from "@ludensagent/cognitive-resources/spatial";
 import {
   createSectionedVoxelSpatialFactsPort,
   type SectionedVoxelKey,
@@ -36,7 +36,7 @@ import {
   type SectionedVoxelSection,
   type SectionedVoxelSource,
   type SectionedVoxelWindow,
-} from "@ludens/core/extensions";
+} from "@ludensagent/core/extensions";
 import type {
   AdapterOperationProgress,
   AdapterOperationProgressReplay,
@@ -46,12 +46,12 @@ import type {
   BaseSkillImplementation,
   ExecutionBindingRef,
   SkillAdapterPort,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 
 export const GRIDWORLD_ADAPTER_ID = "gridworld";
 export const GRIDWORLD_GAME_ID = "gridworld";
 export const GRIDWORLD_RUNTIME_VERSION = "0.1.0";
-export const GRIDWORLD_MODULE_ID = "@ludens/gridworld-adapter";
+export const GRIDWORLD_MODULE_ID = "@ludensagent/gridworld-adapter";
 export const GRIDWORLD_PACKAGE_ID = "ludens.gridworld";
 export const GRIDWORLD_PACKAGE_VERSION = "1.0.0";
 export const GRIDWORLD_NAMESPACE = "gridworld";

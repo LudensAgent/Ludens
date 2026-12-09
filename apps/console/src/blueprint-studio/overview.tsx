@@ -1,6 +1,6 @@
 import { useMemo } from "react";
-import type { BlueprintDesignJobView } from "@ludens/control-plane/api-types";
-import { IconBlueprint, IconLayers } from "@ludens/console/icons";
+import type { BlueprintDesignJobView } from "@ludensagent/control-plane/api-types";
+import { IconBlueprint, IconLayers } from "@ludensagent/console/icons";
 import { dimensions, lifecycleLabels, type StudioBlueprint } from "./model";
 import { cellKey } from "./scene";
 import styles from "./studio.module.css";

@@ -3,9 +3,9 @@ import {
   isPositiveInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import { ToolPackageError } from "@ludens/core/tool-packages/errors.ts";
-import { defineToolPackage } from "@ludens/core/tool-packages/manifest.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { ToolPackageError } from "@ludensagent/core/tool-packages/errors.ts";
+import { defineToolPackage } from "@ludensagent/core/tool-packages/manifest.ts";
 import {
   TOOL_PACKAGE_LIMITS,
   type ToolPackage,
@@ -19,7 +19,7 @@ import {
   type ToolPackageMatch,
   type ToolPackageReadResult,
   type ToolPackageDocumentSection,
-} from "@ludens/core/tool-packages/types.ts";
+} from "@ludensagent/core/tool-packages/types.ts";
 
 export const DEFAULT_TOOL_PACKAGE_CATALOG_LIMITS = {
   pageSize: 5,

@@ -6,90 +6,90 @@
  * handle exposes the runtime plus a read-only observer stream for F4.
  */
 
-import type { ObservedExpenditureBaseline } from "@ludens/cognitive-resources/cognition";
-import type { AffectCognitionState } from "@ludens/cognitive-resources/cognition/affect";
+import type { ObservedExpenditureBaseline } from "@ludensagent/cognitive-resources/cognition";
+import type { AffectCognitionState } from "@ludensagent/cognitive-resources/cognition/affect";
 import type {
   AdapterEnvironmentFacts,
   AdapterWorldIdentity,
   GameAdapterHost,
   GameAdapterModule,
   GamePackageManifestIdentity,
-} from "@ludens/composition/adapter-module";
+} from "@ludensagent/composition/adapter-module";
 import {
   createAdapterModuleValidator,
   resolveAdapterSpatialOptions,
-} from "@ludens/composition/adapter-module";
-import type { AdapterLeaseManager } from "@ludens/composition/lease";
+} from "@ludensagent/composition/adapter-module";
+import type { AdapterLeaseManager } from "@ludensagent/composition/lease";
 import type {
   DeploymentStores,
   MemoryPartitionScope,
-} from "@ludens/composition/stores";
-import type { SessionGrantConfig } from "@ludens/composition/grants";
-import { createSessionGrantAuthority } from "@ludens/composition/grants";
-import { createToolAccessPolicy } from "@ludens/composition/access-policy";
-import { ACTION_THOUGHT_TOOL_NAMES } from "@ludens/composition/action-thought";
+} from "@ludensagent/composition/stores";
+import type { SessionGrantConfig } from "@ludensagent/composition/grants";
+import { createSessionGrantAuthority } from "@ludensagent/composition/grants";
+import { createToolAccessPolicy } from "@ludensagent/composition/access-policy";
+import { ACTION_THOUGHT_TOOL_NAMES } from "@ludensagent/composition/action-thought";
 import type {
   BlueprintCultivationReport,
   BlueprintIntegrityAlert,
   CognitionSpatialOptions,
   FacilityApronReport,
-} from "@ludens/composition/cognition";
-import { createCognitionLayer, DEFAULT_WORLD_FRESHNESS_POLICY } from "@ludens/composition/cognition";
+} from "@ludensagent/composition/cognition";
+import { createCognitionLayer, DEFAULT_WORLD_FRESHNESS_POLICY } from "@ludensagent/composition/cognition";
 import {
   deriveEnvironmentBindingId,
   stampedSourcesForSession,
-} from "@ludens/composition/events";
-import { startObservationFeed } from "@ludens/composition/observations";
-import { normalizeResourceKey } from "@ludens/composition/goal-progress";
-import { STAGE_LEDGER_GUIDE } from "@ludens/composition/prompts";
+} from "@ludensagent/composition/events";
+import { startObservationFeed } from "@ludensagent/composition/observations";
+import { normalizeResourceKey } from "@ludensagent/composition/goal-progress";
+import { STAGE_LEDGER_GUIDE } from "@ludensagent/composition/prompts";
 import {
   createSkillLayer,
   createSkillToolPackage,
-} from "@ludens/composition/skills";
-import type { SkillMetricsRecorder } from "@ludens/composition/skill-metrics";
+} from "@ludensagent/composition/skills";
+import type { SkillMetricsRecorder } from "@ludensagent/composition/skill-metrics";
 import {
   formatSkillAuthorJobsTail,
   type SkillAuthorJobRecord,
   type SkillAuthorJobStore,
-} from "@ludens/core/skill-management";
+} from "@ludensagent/core/skill-management";
 import {
   createCognitiveLearningToolPackages,
   createReferenceToolPackages,
-} from "@ludens/core/tool-packages";
+} from "@ludensagent/core/tool-packages";
 import {
   validateDataValue,
   type ContractDefinition,
-} from "@ludens/capabilities/validation/contracts";
-import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
-import type { GameVersion, SkillRef } from "@ludens/capabilities/contracts";
+} from "@ludensagent/capabilities/validation/contracts";
+import { SkillValidationFailure } from "@ludensagent/capabilities/validation/diagnostics";
+import type { GameVersion, SkillRef } from "@ludensagent/capabilities/contracts";
 import type {
   BaseImplementationCatalogInput,
-} from "@ludens/composition/adapter-module";
+} from "@ludensagent/composition/adapter-module";
 import type {
   ExecutionBindingRef,
   SkillGrantAuthority,
-} from "@ludens/execution";
-import type { ExecutionRuntime } from "@ludens/core/execution";
+} from "@ludensagent/execution";
+import type { ExecutionRuntime } from "@ludensagent/core/execution";
 import {
   createExecutionMaterial,
   deriveMaterialRef,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import type {
   WorldIngestionResult,
   WorldObservationBatch,
-} from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/world";
 import type {
   FixedBaseExecution,
   TrustedResolveEnvironment,
-} from "@ludens/capabilities/resolution";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/capabilities/resolution";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
 import type {
   ContextPromptSource,
   ContextSignal,
-} from "@ludens/core/context";
+} from "@ludensagent/core/context";
 import type {
   ToolPackageInput,
-} from "@ludens/core/tool-packages";
+} from "@ludensagent/core/tool-packages";
 import type {
   MindRuntimeContextStateOptions,
   MindRuntimeInst,
@@ -100,14 +100,14 @@ import type {
   MindRuntimeReasoningOptions,
   MindRuntimeRestoreResult,
   MindRuntimeToolPackageOptions,
-} from "@ludens/core/runtime";
-import { createMindRuntimeInst } from "@ludens/core/runtime";
-import type { ModelProvider } from "@ludens/core/providers";
-import type { ReasoningProfiles } from "@ludens/core/reasoning";
+} from "@ludensagent/core/runtime";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { ReasoningProfiles } from "@ludensagent/core/reasoning";
 import type {
   RegisteredTool,
   ToolAccessPolicy,
-} from "@ludens/core/tools";
+} from "@ludensagent/core/tools";
 import {
   aggregatePlacedBlueprintMaterials,
   BLUEPRINT_TOOL_NAMES,
@@ -128,7 +128,7 @@ import {
   type ResourceBinding,
   type SpatialBlueprintRecord,
   type ToolHandleStore,
-} from "@ludens/core/extensions";
+} from "@ludensagent/core/extensions";
 import {
   DEFAULT_AGENDA_LIMITS,
   createInMemoryWorkingContextPersistence,
@@ -141,14 +141,14 @@ import {
   type ExtractedWorkspaceAnchorLocation,
   type WorkingContext,
   type WorkingContextStore,
-} from "@ludens/core/context-state";
-import { createHookManager, HOOK_EVENT_NAMES } from "@ludens/core/hooks";
+} from "@ludensagent/core/context-state";
+import { createHookManager, HOOK_EVENT_NAMES } from "@ludensagent/core/hooks";
 import {
   createFocusAlignmentTracker,
   createSkillExecutionPort,
   createSkillExecutionTools,
   SKILL_EXECUTE_TOOL_NAME,
-} from "@ludens/core/skill-execution";
+} from "@ludensagent/core/skill-execution";
 import {
   errorMessage,
   type ReasoningRequest,
@@ -156,15 +156,15 @@ import {
   type SessionId,
   type ToolCallId,
   type TurnId,
-} from "@ludens/core/protocol";
-import { REFLEX_TOOL_NAMES } from "@ludens/composition/reflex";
-import { SCHEDULE_WAKEUP_TOOL_NAME } from "@ludens/composition/wakeups";
-import { validateGameSignal, type GameSignal, type WakeupRateLimitOptions } from "@ludens/core/events";
+} from "@ludensagent/core/protocol";
+import { REFLEX_TOOL_NAMES } from "@ludensagent/composition/reflex";
+import { SCHEDULE_WAKEUP_TOOL_NAME } from "@ludensagent/composition/wakeups";
+import { validateGameSignal, type GameSignal, type WakeupRateLimitOptions } from "@ludensagent/core/events";
 import type {
   ActivationOutcome,
   PackageActivationInput,
   PackageErrorCode,
-} from "@ludens/composition/packages/types";
+} from "@ludensagent/composition/packages/types";
 
 /**
  * Minimal activation seam supplied by the package lifecycle (F2-T4). It

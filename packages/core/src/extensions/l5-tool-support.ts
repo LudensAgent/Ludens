@@ -9,10 +9,10 @@
 import type {
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
-import { isExtensionError } from "@ludens/core/extensions/errors.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
-import type { ToolHandlerResult } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/cognitive-resources/contracts";
+import { isExtensionError } from "@ludensagent/core/extensions/errors.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
+import type { ToolHandlerResult } from "@ludensagent/core/tools/types.ts";
 
 export const L5_TOOL_DEFAULT_MAX_RESPONSE_BYTES = 32_768;
 export const L5_TOOL_MAX_RESPONSE_BYTES = 131_072;

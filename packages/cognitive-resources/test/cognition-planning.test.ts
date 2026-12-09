@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 import {
   analyzePlanRevision,
   createPlan,
@@ -10,8 +10,8 @@ import {
   revisePlan,
   setCurrentPlanRef,
   type PlanRevisionInput,
-} from "@ludens/cognitive-resources/cognition";
-import { parsePlan } from "@ludens/cognitive-resources/cognition/planning/validation";
+} from "@ludensagent/cognitive-resources/cognition";
+import { parsePlan } from "@ludensagent/cognitive-resources/cognition/planning/validation";
 import {
   SCOPE,
   baseProject,

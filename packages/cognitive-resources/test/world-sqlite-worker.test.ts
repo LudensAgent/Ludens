@@ -8,13 +8,13 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
-import { createWorldModelProvider } from "@ludens/cognitive-resources/world";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
+import { createWorldModelProvider } from "@ludensagent/cognitive-resources/world";
 import {
   createSqliteWorldStore,
   createWorkerSqliteWorldModelProvider,
   type WorkerSqliteWorldModelProviderOptions,
-} from "@ludens/cognitive-resources/world-sqlite";
+} from "@ludensagent/cognitive-resources/world-sqlite";
 import {
   assertion,
   batch,
@@ -287,7 +287,7 @@ test("worker startup failure makes health unavailable and closes cleanly", async
 
 test("worker exit rejects pending calls and idle providers do not hold the process open", async () => {
   const run = promisify(execFile);
-  const entry = import.meta.resolve("@ludens/cognitive-resources/world-sqlite");
+  const entry = import.meta.resolve("@ludensagent/cognitive-resources/world-sqlite");
   const script = `
     import assert from "node:assert/strict";
     import { createWorkerSqliteWorldModelProvider } from ${JSON.stringify(entry)};

@@ -2,10 +2,10 @@ import {
   isAbortSignal,
   isNonNegativeInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { isCancelled } from "@ludens/core/context/abort.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
-import { truncateTextToTokens } from "@ludens/core/context/truncate.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { isCancelled } from "@ludensagent/core/context/abort.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
+import { truncateTextToTokens } from "@ludensagent/core/context/truncate.ts";
 import type {
   ContextEntry,
   ContextExtractor,
@@ -13,7 +13,7 @@ import type {
   ExtractionRequest,
   ExtractionResult,
   TokenEstimator,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 function invalid(message: string): ContextError {
   return new ContextError("invalid_request", message);

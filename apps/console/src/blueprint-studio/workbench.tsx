@@ -1,9 +1,9 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import type { BlueprintCellCoordView, BlueprintCellView, BlueprintDesignJobView } from "@ludens/control-plane/api-types";
-import { describeApiError } from "@ludens/console/api/errors";
-import { useResource } from "@ludens/console/api/use-resource";
-import { useConsole } from "@ludens/console/console-context";
-import { IconBlueprint, IconClose, IconEye, IconLayers, IconLayoutGrid } from "@ludens/console/icons";
+import type { BlueprintCellCoordView, BlueprintCellView, BlueprintDesignJobView } from "@ludensagent/control-plane/api-types";
+import { describeApiError } from "@ludensagent/console/api/errors";
+import { useResource } from "@ludensagent/console/api/use-resource";
+import { useConsole } from "@ludensagent/console/console-context";
+import { IconBlueprint, IconClose, IconEye, IconLayers, IconLayoutGrid } from "@ludensagent/console/icons";
 import { createHeightSlider, type HeightRange, type HeightSliderController } from "../voxel-atlas/height-slider";
 import { isAir } from "../voxel-atlas/material";
 import type { StudioBlueprint } from "./model";

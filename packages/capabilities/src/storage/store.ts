@@ -6,9 +6,9 @@
  * those decisions belong to the Registry facade.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { RegistryError } from "@ludens/capabilities/registry/errors";
-import { deepFreeze } from "@ludens/capabilities/registry/identity";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { RegistryError } from "@ludensagent/capabilities/registry/errors";
+import { deepFreeze } from "@ludensagent/capabilities/registry/identity";
 import type {
   BaseRegistration,
   CandidateRevision,
@@ -19,7 +19,7 @@ import type {
   TrialRecord,
   UsageRecord,
   ValidationRecord,
-} from "@ludens/capabilities/registry/types";
+} from "@ludensagent/capabilities/registry/types";
 
 export const STORE_SCHEMA_VERSION = 1 as const;
 

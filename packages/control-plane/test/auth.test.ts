@@ -9,7 +9,7 @@ import {
   loadOrCreateConsoleToken,
   MIN_CONSOLE_TOKEN_LENGTH,
   verifyBearerToken,
-} from "@ludens/control-plane/auth";
+} from "@ludensagent/control-plane/auth";
 
 const VALID = "a".repeat(MIN_CONSOLE_TOKEN_LENGTH);
 

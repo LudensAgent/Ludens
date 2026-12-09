@@ -1,5 +1,5 @@
-import type { CapabilityDescriptor } from "@ludens/core/extensions/types.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
+import type { CapabilityDescriptor } from "@ludensagent/core/extensions/types.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 
 export interface CapabilityAvailabilityOptions {
   isToolAvailable(name: string): boolean;

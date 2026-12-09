@@ -17,7 +17,7 @@
     "runtimeVersion": "0.1.0",
     "runtime": {
       "language": "typescript",
-      "moduleId": "@ludens/gridworld-adapter"
+      "moduleId": "@ludensagent/gridworld-adapter"
     }
   },
   "dependencies": [],

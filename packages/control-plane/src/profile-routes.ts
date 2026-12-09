@@ -12,18 +12,18 @@ import type {
   ProfileStore,
   SessionSpecStore,
   ProfileSecret,
-} from "@ludens/composition/profiles";
-import { validateProfileSecret } from "@ludens/composition/profiles";
-import type { SessionStateStore } from "@ludens/composition/session-state";
-import { API_PREFIX } from "@ludens/control-plane/api-types";
-import { HttpError, type ControlRoute } from "@ludens/control-plane/http";
-import { paginate } from "@ludens/control-plane/pagination";
+} from "@ludensagent/composition/profiles";
+import { validateProfileSecret } from "@ludensagent/composition/profiles";
+import type { SessionStateStore } from "@ludensagent/composition/session-state";
+import { API_PREFIX } from "@ludensagent/control-plane/api-types";
+import { HttpError, type ControlRoute } from "@ludensagent/control-plane/http";
+import { paginate } from "@ludensagent/control-plane/pagination";
 import {
   objectBody,
   optionalQueryRevision,
   optionalRevision,
   pageInput,
-} from "@ludens/control-plane/route-utils";
+} from "@ludensagent/control-plane/route-utils";
 
 const CLOSED_PHASES: ReadonlySet<string> = new Set(["stopped", "failed"]);
 

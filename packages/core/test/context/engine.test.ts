@@ -1,20 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createContextEngine } from "@ludens/core/context/context-engine.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+import { createContextEngine } from "@ludensagent/core/context/context-engine.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
 import type {
   ContextBuildRequest,
   ContextEngine,
   ContextProfile,
-} from "@ludens/core/context/types.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import type { MindSession } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { ToolDefinition } from "@ludensagent/core/protocol/model.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { MindSession } from "@ludensagent/core/session/types.ts";
 import {
   assistantToolCall,
   createInMemoryHarness,

@@ -7,9 +7,9 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { promisify } from "node:util";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
-import { createWorkerSqliteKnowledgeProvider } from "@ludens/cognitive-resources/knowledge-sqlite";
-import { createWorkerSqliteMemoryProvider } from "@ludens/cognitive-resources/memory-sqlite";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
+import { createWorkerSqliteKnowledgeProvider } from "@ludensagent/cognitive-resources/knowledge-sqlite";
+import { createWorkerSqliteMemoryProvider } from "@ludensagent/cognitive-resources/memory-sqlite";
 
 const context = { scope: { type: "agent", agentId: "fixture" } } as const;
 
@@ -84,8 +84,8 @@ test("worker open propagates invalid options and unsupported on-disk schemas", a
 
 test("pending calls reject after worker exit and idle workers allow the process to exit", async () => {
   const run = promisify(execFile);
-  const memory = import.meta.resolve("@ludens/cognitive-resources/memory-sqlite");
-  const knowledge = import.meta.resolve("@ludens/cognitive-resources/knowledge-sqlite");
+  const memory = import.meta.resolve("@ludensagent/cognitive-resources/memory-sqlite");
+  const knowledge = import.meta.resolve("@ludensagent/cognitive-resources/knowledge-sqlite");
   const open = `
     import assert from "node:assert/strict";
     import { createWorkerSqliteMemoryProvider } from ${JSON.stringify(memory)};

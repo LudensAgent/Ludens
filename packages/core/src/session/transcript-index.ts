@@ -1,6 +1,6 @@
-import type { TranscriptLookup, TranscriptStore } from "@ludens/core/session/storage.ts";
-import { clone } from "@ludens/core/session/store-utils.ts";
-import type { MessageId, RunId, SessionId, ToolCall, ToolCallId, TranscriptEntry } from "@ludens/core/session/types.ts";
+import type { TranscriptLookup, TranscriptStore } from "@ludensagent/core/session/storage.ts";
+import { clone } from "@ludensagent/core/session/store-utils.ts";
+import type { MessageId, RunId, SessionId, ToolCall, ToolCallId, TranscriptEntry } from "@ludensagent/core/session/types.ts";
 
 export function createTranscriptRecords(entries: TranscriptEntry[] = []) {
   const messages = new Map<MessageId, TranscriptEntry>();

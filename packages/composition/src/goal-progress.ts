@@ -6,7 +6,7 @@
  * are scoped to the parent project's current milestone and declared approach.
  */
 
-import type { ContextSignal } from "@ludens/core/context";
+import type { ContextSignal } from "@ludensagent/core/context";
 import {
   STALE_SUMMARY_REVISION_LAG,
   WORKING_CONTEXT_GOAL_KINDS,
@@ -21,7 +21,7 @@ import {
   type WorkspaceResourceRateEntry,
   type WorkspaceRouteLedgerFacts,
   type WorkspaceRuntimeFacts,
-} from "@ludens/core/context-state";
+} from "@ludensagent/core/context-state";
 
 export interface OfflineTimeInterval {
   readonly from: number;

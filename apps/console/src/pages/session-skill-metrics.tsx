@@ -5,10 +5,10 @@ import type {
   SkillMetricSkillView,
   SkillMetricSourceView,
   SkillMetricsResponse,
-} from "@ludens/control-plane/api-types";
-import { useResource } from "@ludens/console/api/use-resource";
-import { useConsole } from "@ludens/console/console-context";
-import { formatTime, shortTime } from "@ludens/console/format";
+} from "@ludensagent/control-plane/api-types";
+import { useResource } from "@ludensagent/console/api/use-resource";
+import { useConsole } from "@ludensagent/console/console-context";
+import { formatTime, shortTime } from "@ludensagent/console/format";
 import {
   IconActivity,
   IconArrowUpRight,
@@ -18,12 +18,12 @@ import {
   IconSliders,
   IconWrench,
   IconZap,
-} from "@ludens/console/icons";
+} from "@ludensagent/console/icons";
 import {
   compactRunId,
   formatDuration,
-} from "@ludens/console/pages/session-selectors";
-import { Badge, ErrorNote } from "@ludens/console/ui";
+} from "@ludensagent/console/pages/session-selectors";
+import { Badge, ErrorNote } from "@ludensagent/console/ui";
 import styles from "./sessions.module.css";
 
 type BadgeTone = NonNullable<Parameters<typeof Badge>[0]["tone"]>;

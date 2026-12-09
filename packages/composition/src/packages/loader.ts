@@ -11,24 +11,24 @@ import { readFile, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { BaseSkillDefinitionInput } from "@ludens/capabilities/registry";
-import { normalizeDefinitionInput } from "@ludens/capabilities/registry/identity";
+import type { BaseSkillDefinitionInput } from "@ludensagent/capabilities/registry";
+import { normalizeDefinitionInput } from "@ludensagent/capabilities/registry/identity";
 import {
   readContractDefinition,
   type ContractDefinition,
-} from "@ludens/capabilities/validation/contracts";
-import type { KnowledgeDomainDescriptor } from "@ludens/cognitive-resources/knowledge";
-import type { GameAdapterModule } from "@ludens/composition/adapter-module";
+} from "@ludensagent/capabilities/validation/contracts";
+import type { KnowledgeDomainDescriptor } from "@ludensagent/cognitive-resources/knowledge";
+import type { GameAdapterModule } from "@ludensagent/composition/adapter-module";
 import {
   PackageValidationError,
   parseGameManifest,
   requirementIsCompatible,
-} from "@ludens/composition/packages/manifest";
+} from "@ludensagent/composition/packages/manifest";
 import {
   computeManifestDigest,
   computeModuleDigest,
   sha256Digest,
-} from "@ludens/composition/packages/digest";
+} from "@ludensagent/composition/packages/digest";
 import type {
   BaseSkillPlan,
   ContractAssetPlan,
@@ -39,7 +39,7 @@ import type {
   PackageRecord,
   PlanOutcome,
   SchemaAssetPlan,
-} from "@ludens/composition/packages/types";
+} from "@ludensagent/composition/packages/types";
 
 /**
  * Recorded identity used to decide whether an operator approval still

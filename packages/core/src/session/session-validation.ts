@@ -3,9 +3,9 @@ import {
   isNonNegativeInteger,
   isPlainObject,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { SessionError, invalidInput } from "@ludens/core/session/errors.ts";
-import { isReasoningMode } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { SessionError, invalidInput } from "@ludensagent/core/session/errors.ts";
+import { isReasoningMode } from "@ludensagent/core/session/types.ts";
 import type {
   ExecutionRef,
   ExecutionRefStatus,
@@ -13,7 +13,7 @@ import type {
   MindTrigger,
   ReasoningMode,
   RunCounterDelta,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 
 function isJsonValue(value: unknown, seen: Set<object>): boolean {

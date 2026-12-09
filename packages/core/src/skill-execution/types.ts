@@ -1,24 +1,24 @@
 import type {
   ResolveResult,
   SequencePlan,
-} from "@ludens/capabilities/resolution";
+} from "@ludensagent/capabilities/resolution";
 import type {
   TrustedResolveEnvironment,
-} from "@ludens/capabilities/resolution";
-import type { SkillRef } from "@ludens/capabilities/contracts";
+} from "@ludensagent/capabilities/resolution";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import type {
   AdapterEffectDeclaration,
   ExecutionMaterialStore,
   SkillAdapterPort,
   SkillExecutionRuntime,
   SkillGrantAuthority,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import type {
   ExecutionActor,
   ExecutionRuntime,
-} from "@ludens/core/execution/types.ts";
-import type { ToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
-import type { SessionId } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/execution/types.ts";
+import type { ToolHandleStore } from "@ludensagent/core/extensions/tool-projection.ts";
+import type { SessionId } from "@ludensagent/core/session/types.ts";
 
 /** Stable Skill bridge tool names. They are P6 capabilities and P1 refs. */
 export const SKILL_EXECUTE_TOOL_NAME = "skill__execute";

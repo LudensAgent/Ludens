@@ -4,16 +4,16 @@ import {
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { MindTrigger } from "@ludens/core/session/types.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { MindTrigger } from "@ludensagent/core/session/types.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
 import {
   hasMalformedTextEncoding,
   MAX_THINKING_GUIDANCE_CHARS,
   THINKING_GUIDANCE_HEADER,
-} from "@ludens/core/context/guidance.ts";
-import { contextProfileFieldIssue } from "@ludens/core/context/profile.ts";
-import { DEFAULT_TAIL_BUDGET_RATIO } from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/guidance.ts";
+import { contextProfileFieldIssue } from "@ludensagent/core/context/profile.ts";
+import { DEFAULT_TAIL_BUDGET_RATIO } from "@ludensagent/core/context/types.ts";
 import type {
   ContextEntry,
   ContextEntryOrigin,
@@ -25,13 +25,13 @@ import type {
   ContextSelectionRequest,
   ContextSelectionResult,
   ContextSignal,
-} from "@ludens/core/context/types.ts";
-import { estimateEntryTokens } from "@ludens/core/context/token-estimator.ts";
+} from "@ludensagent/core/context/types.ts";
+import { estimateEntryTokens } from "@ludensagent/core/context/token-estimator.ts";
 import {
   parseContextEntry,
   parseContextSignal,
   validateContextFocus,
-} from "@ludens/core/context/validation.ts";
+} from "@ludensagent/core/context/validation.ts";
 
 const FRESHNESS_RANK = {
   current: 3,

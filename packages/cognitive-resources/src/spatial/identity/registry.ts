@@ -13,10 +13,10 @@ import {
   DomainProviderError,
   type EvidenceRef,
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialScope,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import type {
   SpatialEntity,
   SpatialEntityAnchor,
@@ -25,7 +25,7 @@ import type {
   SpatialEntityLifecycle,
   SpatialEntityRef,
   SpatialProjectionRef,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 
 export interface SpatialEntityRegistration {
   readonly kind: SpatialEntityKind;

@@ -11,49 +11,49 @@ import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
-import type { RegistryContext } from "@ludens/capabilities/registry";
-import type { AdapterCatalog } from "@ludens/composition/packages";
-import type { SessionSpec } from "@ludens/composition/profiles";
-import type { SessionUpdate } from "@ludens/composition/session-service";
-import type { SessionDriver } from "@ludens/composition/driver";
-import { createReflexStore } from "@ludens/composition/reflex";
-import type { SessionService } from "@ludens/composition/session-service";
-import { createLlmTraceRecorder } from "@ludens/composition/llm-trace";
-import { createSkillMetricsRecorder } from "@ludens/composition/skill-metrics";
-import type { SessionStateRecord } from "@ludens/composition/session-state";
-import type { SessionSupervisor } from "@ludens/composition/session-supervisor";
-import type { DeploymentStores } from "@ludens/composition/stores";
+import type { RegistryContext } from "@ludensagent/capabilities/registry";
+import type { AdapterCatalog } from "@ludensagent/composition/packages";
+import type { SessionSpec } from "@ludensagent/composition/profiles";
+import type { SessionUpdate } from "@ludensagent/composition/session-service";
+import type { SessionDriver } from "@ludensagent/composition/driver";
+import { createReflexStore } from "@ludensagent/composition/reflex";
+import type { SessionService } from "@ludensagent/composition/session-service";
+import { createLlmTraceRecorder } from "@ludensagent/composition/llm-trace";
+import { createSkillMetricsRecorder } from "@ludensagent/composition/skill-metrics";
+import type { SessionStateRecord } from "@ludensagent/composition/session-state";
+import type { SessionSupervisor } from "@ludensagent/composition/session-supervisor";
+import type { DeploymentStores } from "@ludensagent/composition/stores";
 import {
   MAX_EXTERNAL_SIGNAL_INGEST_BATCH,
   type ExternalSignalInput,
-} from "@ludens/composition/external-signals";
-import { API_PREFIX, type AffectVectorView } from "@ludens/control-plane/api-types";
+} from "@ludensagent/composition/external-signals";
+import { API_PREFIX, type AffectVectorView } from "@ludensagent/control-plane/api-types";
 import {
   BlueprintReaderError,
   readSessionBlueprintDetail,
   readSessionBlueprintsList,
-} from "@ludens/control-plane/blueprint-reader";
-import { isMissingFileError } from "@ludens/control-plane/fs-errors";
-import { HttpError, type ControlRoute, type HttpResult } from "@ludens/control-plane/http";
-import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
-import { paginate } from "@ludens/control-plane/pagination";
+} from "@ludensagent/control-plane/blueprint-reader";
+import { isMissingFileError } from "@ludensagent/control-plane/fs-errors";
+import { HttpError, type ControlRoute, type HttpResult } from "@ludensagent/control-plane/http";
+import { sanitizeOperatorError } from "@ludensagent/control-plane/operator-errors";
+import { paginate } from "@ludensagent/control-plane/pagination";
 import {
   objectBody,
   optionalRevision,
   pageInput,
   requiredString,
-} from "@ludens/control-plane/route-utils";
+} from "@ludensagent/control-plane/route-utils";
 import {
   readSessionVoxelRegion,
   readSessionVoxelSummary,
   resolveSessionVoxelDbPath,
   VoxelMapReaderError,
-} from "@ludens/control-plane/voxel-map-reader";
-import { workspaceAnchorMarkers } from "@ludens/control-plane/voxel-workspace-anchors";
+} from "@ludensagent/control-plane/voxel-map-reader";
+import { workspaceAnchorMarkers } from "@ludensagent/control-plane/voxel-workspace-anchors";
 import {
   createSessionStehStore,
   type SessionStehStore,
-} from "@ludens/control-plane/steh-telemetry";
+} from "@ludensagent/control-plane/steh-telemetry";
 
 export interface SessionRoutesOptions {
   readonly service: Omit<SessionService, "workspaces"> & { readonly workspaces?: SessionService["workspaces"] };
@@ -84,7 +84,7 @@ export interface SessionRoutesOptions {
   ) => void | Promise<void>;
 }
 
-export { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
+export { sanitizeOperatorError } from "@ludensagent/control-plane/operator-errors";
 
 /**
  * Mutable Session fields plus the identity fields the operator may resend

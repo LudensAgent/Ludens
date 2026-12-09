@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 import {
   emptyWorldFreshnessPolicy,
   evaluateWorldFreshness,
@@ -9,7 +9,7 @@ import {
   type WorldFactAssertionRef,
   type WorldKnowledgeState,
   type WorldPropertyValue,
-} from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/world";
 
 const PROPERTY = { namespace: "fixture", name: "health" } as const;
 

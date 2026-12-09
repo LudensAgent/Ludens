@@ -4,20 +4,20 @@ import { describe, it } from "node:test";
 import {
   DomainProviderError,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   MemoryCallContext,
   MemoryProvider,
   MemoryWriteInput,
   MemoryWriteResult,
-} from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/memory";
 import {
   createMemoryTools,
   DEFAULT_VOLATILE_MEMORY_WINDOW_MS,
   MEMORY_TOOL_NAMES,
-} from "@ludens/core/extensions/memory-tools.ts";
-import { createToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
-import type { ToolCallContext } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/extensions/memory-tools.ts";
+import { createToolHandleStore } from "@ludensagent/core/extensions/tool-projection.ts";
+import type { ToolCallContext } from "@ludensagent/core/tools/types.ts";
 import {
   createAgentHarness,
   metadataOf,

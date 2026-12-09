@@ -2,13 +2,13 @@ import type {
   RunId,
   SessionId,
   TurnId,
-} from "@ludens/core/protocol/ids.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/protocol/ids.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
 import type {
   ReasoningMode,
   RunStatus,
   SessionStatus,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 export const EVENT_URGENCIES = [
   "low",

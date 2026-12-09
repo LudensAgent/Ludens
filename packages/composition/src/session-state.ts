@@ -12,11 +12,11 @@ import type { Dirent } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import type { AdapterWorldIdentity } from "@ludens/composition/adapter-module";
-import { createSerialQueue } from "@ludens/composition/packages/serialize";
-import { assertSafePathSegment } from "@ludens/composition/path-segments";
-import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
-import type { MemoryPartitionScope } from "@ludens/composition/stores";
+import type { AdapterWorldIdentity } from "@ludensagent/composition/adapter-module";
+import { createSerialQueue } from "@ludensagent/composition/packages/serialize";
+import { assertSafePathSegment } from "@ludensagent/composition/path-segments";
+import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
+import type { MemoryPartitionScope } from "@ludensagent/composition/stores";
 
 export const SESSION_PHASES = [
   "created",

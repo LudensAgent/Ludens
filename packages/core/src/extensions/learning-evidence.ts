@@ -16,7 +16,7 @@ import {
   parseResourceRef,
   type ResourceRef,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   LEARNING_SOURCE_KINDS,
   type LearningClaimOrigin,
@@ -24,13 +24,13 @@ import {
   type LearningEvidenceDescriptor,
   type LearningEvidenceResolution,
   type LearningSourceKind,
-} from "@ludens/cognitive-resources/cognition/learning";
-import type { MemoryExactRef, MemoryProvider } from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/cognition/learning";
+import type { MemoryExactRef, MemoryProvider } from "@ludensagent/cognitive-resources/memory";
 import type {
   CognitiveAsset,
   CognitiveAssetProvider,
-} from "@ludens/cognitive-resources/cognition";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/cognitive-resources/cognition";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
 
 export interface LearningEvidenceReaderResult {
   /** Exact ref actually read. Identity must match the requested ref. */

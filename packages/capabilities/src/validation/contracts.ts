@@ -6,16 +6,16 @@
  * so a malformed trusted contract fails closed as unavailable.
  */
 
-import type { ContractRef } from "@ludens/capabilities/registry/types";
+import type { ContractRef } from "@ludensagent/capabilities/registry/types";
 import type {
   SkillCondition,
   SkillValueExpression,
-} from "@ludens/capabilities/ir/types";
+} from "@ludensagent/capabilities/ir/types";
 import {
   SkillValidationFailure,
   failure,
-} from "@ludens/capabilities/validation/diagnostics";
-import { deepFreeze } from "@ludens/capabilities/registry/identity";
+} from "@ludensagent/capabilities/validation/diagnostics";
+import { deepFreeze } from "@ludensagent/capabilities/registry/identity";
 
 /**
  * Semantic facts the closed structure cannot express. All fields are

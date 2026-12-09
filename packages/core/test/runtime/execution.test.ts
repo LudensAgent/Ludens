@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
 import {
   createInMemoryExecutionJournal,
   type ExecutionJournal,
-} from "@ludens/core/execution/journal.ts";
-import { createLongRunningToolHandler } from "@ludens/core/execution/tool-handler.ts";
+} from "@ludensagent/core/execution/journal.ts";
+import { createLongRunningToolHandler } from "@ludensagent/core/execution/tool-handler.ts";
 import type {
   ExecutionBinding,
   ExecutionControlRecord,
@@ -17,33 +17,33 @@ import type {
   ExternalExecutionEvent,
   ExternalExecutionRequest,
   NoticeDeliveryRecord,
-} from "@ludens/core/execution/types.ts";
-import type { GameAdapterPort } from "@ludens/core/extensions/adapter-registry.ts";
-import type { ResourceBinding } from "@ludens/core/extensions/types.ts";
-import { deriveExecutionBindingKey } from "@ludens/core/extensions/validation.ts";
-import { createHookManager } from "@ludens/core/hooks/manager.ts";
-import { createMetricsCollector } from "@ludens/core/metrics/collector.ts";
+} from "@ludensagent/core/execution/types.ts";
+import type { GameAdapterPort } from "@ludensagent/core/extensions/adapter-registry.ts";
+import type { ResourceBinding } from "@ludensagent/core/extensions/types.ts";
+import { deriveExecutionBindingKey } from "@ludensagent/core/extensions/validation.ts";
+import { createHookManager } from "@ludensagent/core/hooks/manager.ts";
+import { createMetricsCollector } from "@ludensagent/core/metrics/collector.ts";
 import {
   buildReasoningProfiles,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning/profiles.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
 import {
   createMindRuntimeInst,
   isMindRuntimeError,
-} from "@ludens/core/runtime/index.ts";
+} from "@ludensagent/core/runtime/index.ts";
 import type {
   MindRuntimeExecutionOptions,
   MindRuntimeInstOptions,
-} from "@ludens/core/runtime/types.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
-import { createInMemoryResearchArtifactStore } from "@ludens/core/subagents/artifact-store.ts";
-import { SUBAGENT_COMPUTE_BINDING } from "@ludens/core/subagents/execution-port.ts";
+} from "@ludensagent/core/runtime/types.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
+import { createInMemoryResearchArtifactStore } from "@ludensagent/core/subagents/artifact-store.ts";
+import { SUBAGENT_COMPUTE_BINDING } from "@ludensagent/core/subagents/execution-port.ts";
 import type {
   DelegatedResearchResources,
   SharedAdmissionWindow,
-} from "@ludens/core/subagents/types.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/subagents/types.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import {
   createFakeProvider,
   textResponse,

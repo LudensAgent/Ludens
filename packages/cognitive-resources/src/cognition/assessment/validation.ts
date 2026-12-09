@@ -11,18 +11,18 @@ import {
   parseConfidence,
   parseResourceRef,
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   COGNITIVE_ASSESSMENT_STATUSES,
   type CognitiveAssessmentStatus,
-} from "@ludens/cognitive-resources/cognition/contracts/types";
-import { aggregateAssessmentStatus } from "@ludens/cognitive-resources/cognition/assessment/status";
-import { parseProjectProgress } from "@ludens/cognitive-resources/cognition/projects/validation";
+} from "@ludensagent/cognitive-resources/cognition/contracts/types";
+import { aggregateAssessmentStatus } from "@ludensagent/cognitive-resources/cognition/assessment/status";
+import { parseProjectProgress } from "@ludensagent/cognitive-resources/cognition/projects/validation";
 import {
   collectIds,
   parseEvidenceArray,
   parseExactRevisionRef,
-} from "@ludens/cognitive-resources/cognition/record-validation";
+} from "@ludensagent/cognitive-resources/cognition/record-validation";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -34,7 +34,7 @@ import {
   readOptionalString,
   readRecord,
   readStringArray,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   ASSESSMENT_CHECK_KEYS,
   ASSESSMENT_CHECK_STATUSES,
@@ -54,7 +54,7 @@ import {
   type AssessmentRisk,
   type AttemptBlocker,
   type PlanAttempt,
-} from "@ludens/cognitive-resources/cognition/assessment/types";
+} from "@ludensagent/cognitive-resources/cognition/assessment/types";
 
 const MAX_ID_CHARS = 200;
 const MAX_TEXT_CHARS = 2_000;

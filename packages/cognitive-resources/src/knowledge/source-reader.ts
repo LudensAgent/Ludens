@@ -13,12 +13,12 @@
 
 import { readFile } from "node:fs/promises";
 
-import { knowledgeHash } from "@ludens/cognitive-resources/knowledge/hash";
+import { knowledgeHash } from "@ludensagent/cognitive-resources/knowledge/hash";
 import type {
   KnowledgeSourceContent,
   KnowledgeSourceReader,
   KnowledgeSourceRef,
-} from "@ludens/cognitive-resources/knowledge/ports";
+} from "@ludensagent/cognitive-resources/knowledge/ports";
 
 export function createLocalKnowledgeSourceReader(): KnowledgeSourceReader {
   return {

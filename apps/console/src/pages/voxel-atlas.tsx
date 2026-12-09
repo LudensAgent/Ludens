@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
-import { useResource } from "@ludens/console/api/use-resource";
-import { useConsole } from "@ludens/console/console-context";
+import { useResource } from "@ludensagent/console/api/use-resource";
+import { useConsole } from "@ludensagent/console/console-context";
 import {
   mountVoxelAtlas,
   type VoxelAtlasController,

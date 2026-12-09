@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   analyzeSkillConflicts,
   buildConflictRegressionScenarios,
   type SkillInteractionObservation,
-} from "@ludens/capabilities/evolution";
-import { RegistryError } from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/evolution";
+import { RegistryError } from "@ludensagent/capabilities/registry";
 
 import {
   baseDefinition,

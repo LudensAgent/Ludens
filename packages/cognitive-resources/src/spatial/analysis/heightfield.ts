@@ -7,13 +7,13 @@
  * ranges and slopes only. It does not produce free-space regions or walls.
  */
 
-import type { EvidenceRef } from "@ludens/cognitive-resources/contracts";
+import type { EvidenceRef } from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialBounds,
   SpatialDependencyRef,
   SpatialFrame,
   SpatialScope,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import type {
   SpatialBoundary,
   SpatialGeometryView,
@@ -23,14 +23,14 @@ import type {
   SpatialTopologyNode,
   SpatialUnknownArea,
   SpatialUnknownSeam,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 import type {
   SpatialElementFact,
-} from "@ludens/cognitive-resources/spatial/contracts/facts";
+} from "@ludensagent/cognitive-resources/spatial/contracts/facts";
 import type {
   SpatialAnalysisInput,
   SpatialAnalysisOutput,
-} from "@ludens/cognitive-resources/spatial/analysis/types";
+} from "@ludensagent/cognitive-resources/spatial/analysis/types";
 import {
   baseDependencies,
   completionOf,
@@ -39,10 +39,10 @@ import {
   frameSpacing,
   partitionDependencies,
   unknownDependencies,
-} from "@ludens/cognitive-resources/spatial/analysis/common";
+} from "@ludensagent/cognitive-resources/spatial/analysis/common";
 import {
   resolveConnectionDirection,
-} from "@ludens/cognitive-resources/spatial/analysis/direction";
+} from "@ludensagent/cognitive-resources/spatial/analysis/direction";
 
 export const HEIGHTFIELD_ALGORITHM_ID = "spatial-heightfield-analysis";
 

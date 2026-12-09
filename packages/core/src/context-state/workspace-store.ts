@@ -9,17 +9,17 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isNonEmptyString,
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
-import { CONTEXT_ARTIFACT_PREFIX, CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
-import { WorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
+import { CONTEXT_ARTIFACT_PREFIX, CONTEXT_STATE_TOOL_NAMES } from "@ludensagent/core/context-state/types.ts";
+import { WorkingContextError } from "@ludensagent/core/context-state/workspace-errors.ts";
 import type {
   DistillationConstraint,
   DistillationCoverage,
@@ -31,7 +31,7 @@ import type {
   StoredDistillationCandidate,
   SubmitDistillationInput,
   SubmitDistillationResult,
-} from "@ludens/core/context-state/distillation-types.ts";
+} from "@ludensagent/core/context-state/distillation-types.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   MAX_PLAN_TEXT_CHARS,
@@ -66,7 +66,7 @@ import {
   type WorkingContextStore,
   type WorkingContextSummary,
   type WorkingContextSwitchKind,
-} from "@ludens/core/context-state/workspace-types.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
 
 const MAX_CHECKLIST_ITEMS = 16;
 const MAX_MILESTONES = 12;

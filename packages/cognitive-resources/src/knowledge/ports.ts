@@ -27,11 +27,11 @@
  * store/index transaction.
  */
 
-import type { ProviderHealth } from "@ludens/cognitive-resources/contracts/provider";
+import type { ProviderHealth } from "@ludensagent/cognitive-resources/contracts/provider";
 import type {
   Freshness,
   Provenance,
-} from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
 import type {
   KnowledgeAnchoredRef,
   KnowledgeApplicability,
@@ -39,7 +39,7 @@ import type {
   KnowledgeSearchItem,
   KnowledgeSourceAuthority,
   KnowledgeVerification,
-} from "@ludens/cognitive-resources/knowledge/contracts";
+} from "@ludensagent/cognitive-resources/knowledge/contracts";
 import type {
   KnowledgeChunkDescriptor,
   KnowledgeDocumentDescriptor,
@@ -47,7 +47,7 @@ import type {
   KnowledgeSectionDescriptor,
   KnowledgeSourceIdentity,
   ParsedKnowledgeDocument,
-} from "@ludens/cognitive-resources/knowledge/ingestion";
+} from "@ludensagent/cognitive-resources/knowledge/ingestion";
 
 export interface KnowledgeDocumentRevisionRecord {
   readonly document: KnowledgeDocumentDescriptor;

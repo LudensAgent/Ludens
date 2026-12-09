@@ -4,8 +4,8 @@ import {
   emptySessionModel,
   reduceSessionEvents,
   type SessionLiveModel,
-} from "@ludens/console/stream/session-model";
-import type { StreamEvent } from "@ludens/console/stream/store";
+} from "@ludensagent/console/stream/session-model";
+import type { StreamEvent } from "@ludensagent/console/stream/store";
 
 function frame(
   id: number,

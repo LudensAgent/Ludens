@@ -6,8 +6,8 @@
  * silently widening a query.
  */
 
-import type { SkillKind } from "@ludens/capabilities/contracts";
-import { invalidDiscoveryInput } from "@ludens/capabilities/discovery/errors";
+import type { SkillKind } from "@ludensagent/capabilities/contracts";
+import { invalidDiscoveryInput } from "@ludensagent/capabilities/discovery/errors";
 
 const MAX_NAMESPACE_CHARS = 200;
 

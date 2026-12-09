@@ -11,13 +11,13 @@ import type {
   ContextProvenance,
   ContextRetrievalDiagnostics,
   DocumentReference,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   ExtensionError,
   type ExtensionErrorCode,
-} from "@ludens/core/extensions/errors.ts";
-import { encodeResourceIdentity } from "@ludens/core/extensions/validation.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+} from "@ludensagent/core/extensions/errors.ts";
+import { encodeResourceIdentity } from "@ludensagent/core/extensions/validation.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isDomainProviderError,
   parseResourceRef,
@@ -29,12 +29,12 @@ import {
   type ResourceDiagnostics,
   type ResourceRef,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   KnowledgeAnchoredRef,
   KnowledgeResourceType,
-} from "@ludens/cognitive-resources/knowledge";
-import type { MemoryRecordSummary } from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/knowledge";
+import type { MemoryRecordSummary } from "@ludensagent/cognitive-resources/memory";
 import {
   latestAssertionTime,
   normalizeWorldFactScope,
@@ -46,7 +46,7 @@ import {
   type WorldKnowledgeState,
   type WorldPropertyValue,
   type WorldStateItem,
-} from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/world";
 
 const DOMAIN_ERROR_TO_EXTENSION: Readonly<
   Record<DomainProviderErrorCode, ExtensionErrorCode>

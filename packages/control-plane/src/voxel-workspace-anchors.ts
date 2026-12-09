@@ -1,8 +1,8 @@
 import {
   extractWorkspaceAnchorLocations,
   type WorkingContext,
-} from "@ludens/core/context-state";
-import type { VoxelFactMarkerView } from "@ludens/control-plane/api-types";
+} from "@ludensagent/core/context-state";
+import type { VoxelFactMarkerView } from "@ludensagent/control-plane/api-types";
 
 export interface WorkspaceAnchorMarkerOptions {
   readonly worldId: string;

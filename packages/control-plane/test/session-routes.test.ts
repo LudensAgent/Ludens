@@ -8,9 +8,9 @@ import {
   createFileAgendaPersistence,
   createFileWorkingContextPersistence,
   createWorkingContextStore,
-} from "@ludens/core/context-state";
-import type { AgendaListResponse, SessionDetailView, WorkingContextView } from "@ludens/control-plane/api-types";
-import type { AgentProfileDraft } from "@ludens/composition/profiles";
+} from "@ludensagent/core/context-state";
+import type { AgendaListResponse, SessionDetailView, WorkingContextView } from "@ludensagent/control-plane/api-types";
+import type { AgentProfileDraft } from "@ludensagent/composition/profiles";
 import {
   AUTH,
   errorCodeOf,

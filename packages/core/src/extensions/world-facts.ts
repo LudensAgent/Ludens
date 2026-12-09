@@ -1,5 +1,5 @@
-import type { ContextEntry } from "@ludens/core/context/types.ts";
-import { isRecord } from "@ludens/core/protocol/guards.ts";
+import type { ContextEntry } from "@ludensagent/core/context/types.ts";
+import { isRecord } from "@ludensagent/core/protocol/guards.ts";
 
 /**
  * Generic readers for world-state fact entries. The P7 provider already

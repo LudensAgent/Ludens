@@ -11,7 +11,7 @@ import {
   matchGameVersion,
   type GameVersion,
   type SkillRef,
-} from "@ludens/capabilities/contracts";
+} from "@ludensagent/capabilities/contracts";
 import {
   CURSOR_VERSION,
   SORT_VERSION,
@@ -21,21 +21,21 @@ import {
   encodeDiscoveryCursor,
   sameFilters,
   versionDigest,
-} from "@ludens/capabilities/discovery/cursor";
+} from "@ludensagent/capabilities/discovery/cursor";
 import type {
   CatalogFingerprintEntry,
   DiscoveryCursorPayload,
   NormalizedDiscoveryFilters,
-} from "@ludens/capabilities/discovery/cursor";
+} from "@ludensagent/capabilities/discovery/cursor";
 import {
   invalidDiscoveryInput,
   mapRegistryError,
   SkillDiscoveryError,
-} from "@ludens/capabilities/discovery/errors";
+} from "@ludensagent/capabilities/discovery/errors";
 import {
   compareSkillRefs,
   searchRank,
-} from "@ludens/capabilities/discovery/matching";
+} from "@ludensagent/capabilities/discovery/matching";
 import {
   validateBoolean,
   validateCursor,
@@ -43,15 +43,15 @@ import {
   validateNamespaces,
   validateQueryString,
   validateSkillKindFilter,
-} from "@ludens/capabilities/discovery/input";
+} from "@ludensagent/capabilities/discovery/input";
 import {
   boundIssues,
   buildCatalog,
   readCatalogEntry,
   toDiscoveryDocument,
   toDiscoveryItem,
-} from "@ludens/capabilities/discovery/projection";
-import type { HydratedCatalogEntry } from "@ludens/capabilities/discovery/projection";
+} from "@ludensagent/capabilities/discovery/projection";
+import type { HydratedCatalogEntry } from "@ludensagent/capabilities/discovery/projection";
 import {
   SKILL_COMPATIBILITY_MODES,
   type SkillCompatibilityMode,
@@ -64,20 +64,20 @@ import {
   type SkillDiscoveryOptions,
   type SkillDiscoveryPage,
   type SkillDiscoveryQuery,
-} from "@ludens/capabilities/discovery/types";
+} from "@ludensagent/capabilities/discovery/types";
 import type {
   RegistryContext,
   RegistryPermission,
   SkillRegistry,
-} from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/registry";
 import {
   assertKnownKeys,
   deepFreeze,
   readArray,
   readNonEmptyString,
   readPlainObject,
-} from "@ludens/capabilities/registry/identity";
-import { REGISTRY_PERMISSIONS } from "@ludens/capabilities/registry/types";
+} from "@ludensagent/capabilities/registry/identity";
+import { REGISTRY_PERMISSIONS } from "@ludensagent/capabilities/registry/types";
 
 const DEFAULT_MAX_CATALOG_ENTRIES = 1_000;
 const DEFAULT_MAX_HYDRATION_CONCURRENCY = 8;

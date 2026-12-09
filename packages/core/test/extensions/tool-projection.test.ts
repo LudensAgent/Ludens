@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { encodeSkillDocumentId } from "@ludensagent/capabilities/discovery";
 import type {
   ContextEntry,
   DocumentReference,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   createToolHandleStore,
   DEFAULT_MAX_HANDLES_PER_KIND,
@@ -15,8 +15,8 @@ import {
   projectReadResult,
   projectWorldStatus,
   resolveCursorInput,
-} from "@ludens/core/extensions/tool-projection.ts";
-import { encodeResourceIdentity } from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/tool-projection.ts";
+import { encodeResourceIdentity } from "@ludensagent/core/extensions/validation.ts";
 
 const SAMPLE_SKILL_REF: SkillRef = {
   namespace: "minecraft.java",

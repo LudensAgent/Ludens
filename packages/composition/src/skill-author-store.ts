@@ -9,13 +9,13 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-import { assertSafePathSegment } from "@ludens/composition/path-segments";
+import { assertSafePathSegment } from "@ludensagent/composition/path-segments";
 import {
   SKILL_AUTHOR_JOB_STATUSES,
   SKILL_AUTHOR_MODES,
   type SkillAuthorJobRecord,
   type SkillAuthorJobStore,
-} from "@ludens/core/skill-management";
+} from "@ludensagent/core/skill-management";
 
 export interface FileSkillAuthorJobStoreOptions {
   readonly dataDir: string;

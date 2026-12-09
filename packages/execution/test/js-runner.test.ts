@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { runJsPhase } from "@ludens/execution/js-runner";
+import { runJsPhase } from "@ludensagent/execution/js-runner";
 
 for (const [label, code, expected] of [
   ["arithmetic", "return inputs.x * 3;", 12],

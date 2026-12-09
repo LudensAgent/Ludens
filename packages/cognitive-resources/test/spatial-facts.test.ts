@@ -6,7 +6,7 @@ import {
   DomainProviderError,
   isDomainProviderError,
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   SPATIAL_DEFAULT_LIMITS,
   createSpatialFactsBridge,
@@ -33,7 +33,7 @@ import {
   type SpatialScope,
   type SpatialValidateRefsResult,
   type SpatialWindowSnapshot,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 import {
   createFakeGridProvider,
   createFakeLayeredProvider,

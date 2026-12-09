@@ -10,27 +10,27 @@
 import {
   parseResourceDiagnostics,
   parseResourceRef,
-} from "@ludens/cognitive-resources/contracts";
-import { DEFAULT_COGNITIVE_BUDGET } from "@ludens/cognitive-resources/cognition/contracts/types";
-import { parseValidationCondition } from "@ludens/cognitive-resources/cognition/contracts/validation";
-import { parseBlueprint } from "@ludens/cognitive-resources/cognition/blueprint/validation";
-import type { Blueprint } from "@ludens/cognitive-resources/cognition/blueprint/types";
+} from "@ludensagent/cognitive-resources/contracts";
+import { DEFAULT_COGNITIVE_BUDGET } from "@ludensagent/cognitive-resources/cognition/contracts/types";
+import { parseValidationCondition } from "@ludensagent/cognitive-resources/cognition/contracts/validation";
+import { parseBlueprint } from "@ludensagent/cognitive-resources/cognition/blueprint/validation";
+import type { Blueprint } from "@ludensagent/cognitive-resources/cognition/blueprint/types";
 import {
   parseProjectConstraint,
   parseProjectDependency,
   parseQuantity,
   parseResourceRequirement,
-} from "@ludens/cognitive-resources/cognition/projects/validation";
-import { assertLinearRevisionChain } from "@ludens/cognitive-resources/cognition/revision-chain";
-import { parsePlanAssumption } from "@ludens/cognitive-resources/cognition/planning/validation";
-import type { PlanAssumption } from "@ludens/cognitive-resources/cognition/planning/types";
+} from "@ludensagent/cognitive-resources/cognition/projects/validation";
+import { assertLinearRevisionChain } from "@ludensagent/cognitive-resources/cognition/revision-chain";
+import { parsePlanAssumption } from "@ludensagent/cognitive-resources/cognition/planning/validation";
+import type { PlanAssumption } from "@ludensagent/cognitive-resources/cognition/planning/types";
 import {
   collectIds,
   parseEvidenceArray,
   parseExactRevisionRef,
   parseOptionalEvidence,
   resourceKey,
-} from "@ludens/cognitive-resources/cognition/record-validation";
+} from "@ludensagent/cognitive-resources/cognition/record-validation";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -44,7 +44,7 @@ import {
   readOptionalString,
   readRecord,
   readStringArray,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   CAPABILITY_CRITICALITIES,
   CAPABILITY_REQUIREMENT_KEYS,
@@ -90,14 +90,14 @@ import {
   type ResourceEstimateEntry,
   type ResourceFact,
   type ReviseConstructionPlanOptions,
-} from "@ludens/cognitive-resources/cognition/construction/types";
-import type { EvidenceRef } from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/cognition/construction/types";
+import type { EvidenceRef } from "@ludensagent/cognitive-resources/contracts/types";
 import type {
   ProjectConstraint,
   ProjectDependency,
   ResourceRequirement,
-} from "@ludens/cognitive-resources/cognition/projects/types";
-import type { ValidationCondition } from "@ludens/cognitive-resources/cognition/contracts/types";
+} from "@ludensagent/cognitive-resources/cognition/projects/types";
+import type { ValidationCondition } from "@ludensagent/cognitive-resources/cognition/contracts/types";
 
 const MAX_ID_CHARS = 200;
 const MAX_TEXT_CHARS = 2_000;

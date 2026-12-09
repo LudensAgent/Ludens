@@ -1,10 +1,10 @@
-import type { ResourceDiagnostics } from "@ludens/cognitive-resources/contracts";
+import type { ResourceDiagnostics } from "@ludensagent/cognitive-resources/contracts";
 import type {
   CognitiveContextRequest, CognitiveEvaluationRequest, CognitiveFinding,
-} from "@ludens/cognitive-resources/cognition/contracts";
-import type { CognitiveModule } from "@ludens/cognitive-resources/cognition/core/module";
-import type { AffectCognitionState, AffectReviewAssessment } from "@ludens/cognitive-resources/cognition/affect/types";
-import { evaluateAffectReview } from "@ludens/cognitive-resources/cognition/affect/model";
+} from "@ludensagent/cognitive-resources/cognition/contracts";
+import type { CognitiveModule } from "@ludensagent/cognitive-resources/cognition/core/module";
+import type { AffectCognitionState, AffectReviewAssessment } from "@ludensagent/cognitive-resources/cognition/affect/types";
+import { evaluateAffectReview } from "@ludensagent/cognitive-resources/cognition/affect/model";
 
 export interface AffectCognitionModuleOptions {
   readonly id?: string;

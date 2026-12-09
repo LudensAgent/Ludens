@@ -1,19 +1,19 @@
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 import type {
   ContextProjectionPlan,
   ContextProjectionReceipt,
   ContextProjectionVerifier,
-} from "@ludens/core/context/types.ts";
-import { ContextArtifactError } from "@ludens/core/context-state/errors.ts";
-import { retainedConclusionIssue } from "@ludens/core/context-state/projection-conclusions.ts";
+} from "@ludensagent/core/context/types.ts";
+import { ContextArtifactError } from "@ludensagent/core/context-state/errors.ts";
+import { retainedConclusionIssue } from "@ludensagent/core/context-state/projection-conclusions.ts";
 import type {
   ContextArtifactAccess,
   ContextArtifactReadContext,
-} from "@ludens/core/context-state/types.ts";
-import { WorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
+} from "@ludensagent/core/context-state/types.ts";
+import { WorkingContextError } from "@ludensagent/core/context-state/workspace-errors.ts";
 import type {
   WorkingContextStore,
-} from "@ludens/core/context-state/workspace-types.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
 
 export interface ProjectionVerifierDeps {
   readonly access: Pick<ContextArtifactAccess, "describe">;

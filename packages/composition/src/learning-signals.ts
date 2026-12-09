@@ -11,9 +11,9 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
-import { assertSafePathSegment } from "@ludens/composition/path-segments";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
+import { assertSafePathSegment } from "@ludensagent/composition/path-segments";
 
 export const LEARNING_SIGNAL_KINDS = [
   "repeated_success_sequence",

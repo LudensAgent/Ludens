@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   isDomainProviderError,
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   SPATIAL_DEFAULT_LIMITS,
   boundsFrameRef,
@@ -32,7 +32,7 @@ import {
   type SpatialCoverage,
   type SpatialScope,
   type SpatialWindowSnapshot,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 import {
   parseSpatialAnchorFact,
   parseSpatialAnchorSearchResult,
@@ -46,7 +46,7 @@ import {
   parseSpatialRefValidation,
   parseSpatialValidateRefsResult,
   parseSpatialWindowSnapshot,
-} from "@ludens/cognitive-resources/spatial/validation";
+} from "@ludensagent/cognitive-resources/spatial/validation";
 
 const frameRef: ResourceRef = {
   providerId: "spatial:test",

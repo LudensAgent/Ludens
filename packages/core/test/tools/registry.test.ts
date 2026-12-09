@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ToolError } from "@ludens/core/tools/errors.ts";
-import type { ToolErrorCode } from "@ludens/core/tools/errors.ts";
+import { ToolError } from "@ludensagent/core/tools/errors.ts";
+import type { ToolErrorCode } from "@ludensagent/core/tools/errors.ts";
 import {
   createToolRegistry,
   isToolExposureSnapshot,
-} from "@ludens/core/tools/registry.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/registry.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 import { testTool } from "./helpers.ts";
 
 function expectToolError(

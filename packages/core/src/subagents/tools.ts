@@ -1,15 +1,15 @@
-import { isExecutionError } from "@ludens/core/execution/errors.ts";
-import { createLongRunningToolHandler } from "@ludens/core/execution/tool-handler.ts";
+import { isExecutionError } from "@ludensagent/core/execution/errors.ts";
+import { createLongRunningToolHandler } from "@ludensagent/core/execution/tool-handler.ts";
 import type {
   ExecutionBinding,
   ExecutionRuntime,
-} from "@ludens/core/execution/types.ts";
-import type { ResearchExecutionRecord, ResearchArtifactStore } from "@ludens/core/subagents/artifact-store.ts";
+} from "@ludensagent/core/execution/types.ts";
+import type { ResearchExecutionRecord, ResearchArtifactStore } from "@ludensagent/core/subagents/artifact-store.ts";
 import {
   SUBAGENT_COMPUTE_BINDING,
   SUBAGENT_RESEARCH_CAPABILITY,
-} from "@ludens/core/subagents/execution-port.ts";
-import type { RegisteredTool, ToolCallContext } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/subagents/execution-port.ts";
+import type { RegisteredTool, ToolCallContext } from "@ludensagent/core/tools/types.ts";
 
 const DEFAULT_MAX_RESULT_BYTES = 12_000;
 const MIN_RESULT_BYTES = 512;

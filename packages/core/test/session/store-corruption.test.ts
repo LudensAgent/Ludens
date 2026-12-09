@@ -9,14 +9,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createFileActiveContextStore } from "@ludens/core/session/active-context-store.ts";
-import { createFileCheckpointStore } from "@ludens/core/session/checkpoint-store.ts";
-import { createFileSessionStorage } from "@ludens/core/session/file-storage.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
-import { createFileSessionStore } from "@ludens/core/session/session-store.ts";
-import { createSessionIo } from "@ludens/core/session/session-io.ts";
-import type { SessionIo } from "@ludens/core/session/session-io.ts";
-import { createFileTranscriptStore } from "@ludens/core/session/transcript-store.ts";
+import { createFileActiveContextStore } from "@ludensagent/core/session/active-context-store.ts";
+import { createFileCheckpointStore } from "@ludensagent/core/session/checkpoint-store.ts";
+import { createFileSessionStorage } from "@ludensagent/core/session/file-storage.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
+import { createFileSessionStore } from "@ludensagent/core/session/session-store.ts";
+import { createSessionIo } from "@ludensagent/core/session/session-io.ts";
+import type { SessionIo } from "@ludensagent/core/session/session-io.ts";
+import { createFileTranscriptStore } from "@ludensagent/core/session/transcript-store.ts";
 import {
   assistantToolCall,
   createClock,
@@ -506,7 +506,7 @@ test("file session store skips temp and non-directory entries", async () => {
 
 test("in-memory stores reject duplicates and missing updates", async () => {
   const { createInMemorySessionStorage } = await import(
-    "@ludens/core/session/in-memory-storage.ts"
+    "@ludensagent/core/session/in-memory-storage.ts"
   );
   const storage = createInMemorySessionStorage();
   await storage.init();

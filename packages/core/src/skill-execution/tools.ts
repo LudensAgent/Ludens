@@ -7,38 +7,38 @@ import type {
   SequencePlan,
   StaticBudgetGrant,
   TrustedResolveEnvironment,
-} from "@ludens/capabilities/resolution";
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { SkillValueExpression } from "@ludens/capabilities/ir/types";
+} from "@ludensagent/capabilities/resolution";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import type { SkillValueExpression } from "@ludensagent/capabilities/ir/types";
 import {
   createExecutionMaterial,
   deriveMaterialRef,
   SkillExecutionError,
   type SkillAdapterPort,
-} from "@ludens/execution";
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
-import { isRecord } from "@ludens/core/protocol/guards.ts";
-import { deriveIdempotencyKey } from "@ludens/core/execution/journal.ts";
-import { createLongRunningToolHandler } from "@ludens/core/execution/tool-handler.ts";
+} from "@ludensagent/execution";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
+import { isRecord } from "@ludensagent/core/protocol/guards.ts";
+import { deriveIdempotencyKey } from "@ludensagent/core/execution/journal.ts";
+import { createLongRunningToolHandler } from "@ludensagent/core/execution/tool-handler.ts";
 import {
   isExecutionTerminalStatus,
   type ExecutionAccessContext,
   type ExecutionSnapshot,
   type ExecutionStartRequest,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import type {
   RegisteredTool,
   ToolArgumentValidator,
   ToolHandler,
   ToolHandlerResult,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 import {
   canonicalJson,
   readSkillSequenceArguments,
   readSkillStartArguments,
   type SkillSequenceArguments,
   type SkillSequenceStepArguments,
-} from "@ludens/core/skill-execution/arguments.ts";
+} from "@ludensagent/core/skill-execution/arguments.ts";
 import {
   SKILL_CANCEL_TOOL_NAME,
   SKILL_EXECUTE_TOOL_NAME,
@@ -47,7 +47,7 @@ import {
   SKILL_STATUS_TOOL_NAME,
   type SkillExecutionToolOptions,
   type SkillFocusRefObservation,
-} from "@ludens/core/skill-execution/types.ts";
+} from "@ludensagent/core/skill-execution/types.ts";
 
 function bounded(content: string): string {
   return content.length <= 2_000 ? content : `${content.slice(0, 1_997)}...`;

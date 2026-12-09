@@ -20,7 +20,7 @@ import {
   type ProjectConstraint,
   type ProjectDependency,
   type ProjectProgress,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   parseBlockerCloseOptions,
   parseCognitiveProject,
@@ -37,7 +37,7 @@ import {
   parseProjectTransitionOptions,
   parseQuantity,
   parseResourceRequirement,
-} from "@ludens/cognitive-resources/cognition/projects/validation";
+} from "@ludensagent/cognitive-resources/cognition/projects/validation";
 import {
   SCOPE,
   baseProject,

@@ -1,34 +1,34 @@
 import {
   MAX_CONTEXT_QUERY_LENGTH,
   toContextRetrievalPlan,
-} from "@ludens/core/events/context-requirements.ts";
-import { invalidEventInput } from "@ludens/core/events/errors.ts";
+} from "@ludensagent/core/events/context-requirements.ts";
+import { invalidEventInput } from "@ludensagent/core/events/errors.ts";
 import type {
   ContextRequirements,
   EventDecision,
   MindEvent,
   WakeupResult,
-} from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/types.ts";
 import {
   validateEventDecision,
   validateMindEvent,
-} from "@ludens/core/events/validation.ts";
-import type { ContextRetrievalPlan } from "@ludens/core/context/types.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+} from "@ludensagent/core/events/validation.ts";
+import type { ContextRetrievalPlan } from "@ludensagent/core/context/types.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isNonEmptyString,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import { isTerminalStatus } from "@ludens/core/session/storage.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import { isTerminalStatus } from "@ludensagent/core/session/storage.ts";
 import type {
   MindTrigger,
   MindTurn,
   RunId,
   SessionId,
   TurnId,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 export interface WakeupRequest {
   sessionId: SessionId;

@@ -10,19 +10,19 @@
 import type {
   Confidence,
   EvidenceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   WorldIdentity,
   WorldSubjectRef,
-} from "@ludens/cognitive-resources/world/identity";
+} from "@ludensagent/cognitive-resources/world/identity";
 import type {
   WorldApplicability,
   WorldAssertionObservation,
-} from "@ludens/cognitive-resources/world/observation";
+} from "@ludensagent/cognitive-resources/world/observation";
 import type {
   WorldPropertyKey,
   WorldPropertyValue,
-} from "@ludens/cognitive-resources/world/property";
+} from "@ludensagent/cognitive-resources/world/property";
 
 export const WORLD_EXECUTION_RESULT_STATUSES = [
   "completed",

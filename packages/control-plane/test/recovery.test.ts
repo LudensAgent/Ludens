@@ -5,13 +5,13 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
-import { createControlPlaneApp, type ControlPlaneApp } from "@ludens/control-plane/app";
-import { loadControlPlaneConfig } from "@ludens/control-plane/config";
+import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";
+import { createControlPlaneApp, type ControlPlaneApp } from "@ludensagent/control-plane/app";
+import { loadControlPlaneConfig } from "@ludensagent/control-plane/config";
 import {
   createSessionStateStore,
   type SessionStateRecord,
-} from "@ludens/composition/session-state";
+} from "@ludensagent/composition/session-state";
 
 const PACKAGE_ID = "ludens.gridworld";
 

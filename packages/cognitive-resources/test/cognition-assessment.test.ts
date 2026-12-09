@@ -16,8 +16,8 @@ import {
   type AssessmentCheck,
   type AssessmentCheckStatus,
   type CreateAssessmentInput,
-} from "@ludens/cognitive-resources/cognition";
-import { parseAssessment } from "@ludens/cognitive-resources/cognition/assessment/validation";
+} from "@ludensagent/cognitive-resources/cognition";
+import { parseAssessment } from "@ludensagent/cognitive-resources/cognition/assessment/validation";
 import {
   evidence,
   expectInvalid,

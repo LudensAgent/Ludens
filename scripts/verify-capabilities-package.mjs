@@ -7,9 +7,9 @@ import {
   buildReasoningProfiles,
   createInMemorySessionStorage,
   createMindRuntimeInst,
-} from "@ludens/core";
-import { matchGameVersion as matchGameVersionFromRoot } from "@ludens/capabilities";
-import { matchGameVersion } from "@ludens/capabilities/contracts";
+} from "@ludensagent/core";
+import { matchGameVersion as matchGameVersionFromRoot } from "@ludensagent/capabilities";
+import { matchGameVersion } from "@ludensagent/capabilities/contracts";
 
 const verifyVersionContract = () => {
   const exact = {
@@ -100,10 +100,10 @@ const verifyCoreLifecycle = async () => {
 const verifyPublicResolution = () => {
   const repoRoot = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
   const coreResolved = realpathSync(
-    fileURLToPath(import.meta.resolve("@ludens/core")),
+    fileURLToPath(import.meta.resolve("@ludensagent/core")),
   );
   const contractsResolved = realpathSync(
-    fileURLToPath(import.meta.resolve("@ludens/capabilities/contracts")),
+    fileURLToPath(import.meta.resolve("@ludensagent/capabilities/contracts")),
   );
 
   assert.equal(

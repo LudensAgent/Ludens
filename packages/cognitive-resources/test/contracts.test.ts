@@ -14,7 +14,7 @@ import {
   parseResourceRef,
   parseResourceIssue,
   parseResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 
 const sourceRef = {
   providerId: "knowledge:wiki",

@@ -7,12 +7,12 @@
  * concrete game backend.
  *
  * Only caller-input parsers are re-exported here. Module-output parsers stay
- * behind `@ludens/cognitive-resources/cognition/contracts/validation`, which is
+ * behind `@ludensagent/cognitive-resources/cognition/contracts/validation`, which is
  * the seam used by the registry and module authors, mirroring the spatial
  * entry's input/output split.
  */
 
-export * from "@ludens/cognitive-resources/cognition/contracts";
+export * from "@ludensagent/cognitive-resources/cognition/contracts";
 export {
   parseCognitiveBudget,
   parseCognitiveCallContext,
@@ -21,19 +21,19 @@ export {
   parseCognitiveEvent,
   parseCognitiveModuleDescriptor,
   parseCognitiveReflectionRequest,
-} from "@ludens/cognitive-resources/cognition/contracts/validation";
-export * from "@ludens/cognitive-resources/cognition/core/module";
-export * from "@ludens/cognitive-resources/cognition/core/registry";
-export * from "@ludens/cognitive-resources/cognition/projects";
-export * from "@ludens/cognitive-resources/cognition/planning";
-export * from "@ludens/cognitive-resources/cognition/design";
-export * from "@ludens/cognitive-resources/cognition/blueprint";
-export * from "@ludens/cognitive-resources/cognition/construction";
-export * from "@ludens/cognitive-resources/cognition/assessment";
-export * from "@ludens/cognitive-resources/cognition/affect";
-export * from "@ludens/cognitive-resources/cognition/economics";
-export * from "@ludens/cognitive-resources/cognition/environment";
-export * from "@ludens/cognitive-resources/cognition/learning";
+} from "@ludensagent/cognitive-resources/cognition/contracts/validation";
+export * from "@ludensagent/cognitive-resources/cognition/core/module";
+export * from "@ludensagent/cognitive-resources/cognition/core/registry";
+export * from "@ludensagent/cognitive-resources/cognition/projects";
+export * from "@ludensagent/cognitive-resources/cognition/planning";
+export * from "@ludensagent/cognitive-resources/cognition/design";
+export * from "@ludensagent/cognitive-resources/cognition/blueprint";
+export * from "@ludensagent/cognitive-resources/cognition/construction";
+export * from "@ludensagent/cognitive-resources/cognition/assessment";
+export * from "@ludensagent/cognitive-resources/cognition/affect";
+export * from "@ludensagent/cognitive-resources/cognition/economics";
+export * from "@ludensagent/cognitive-resources/cognition/environment";
+export * from "@ludensagent/cognitive-resources/cognition/learning";
 export {
   COGNITIVE_ASSET_TYPES,
   createInMemoryCognitiveAssetStore,
@@ -47,8 +47,8 @@ export {
   type CognitiveAssetStoreOptions,
   type CognitiveAssetSummary,
   type CognitiveAssetType,
-} from "@ludens/cognitive-resources/cognition/store";
-export * from "@ludens/cognitive-resources/cognition/storage";
+} from "@ludensagent/cognitive-resources/cognition/store";
+export * from "@ludensagent/cognitive-resources/cognition/storage";
 export {
   createCognitiveAssetProvider,
   type CognitiveAssetProvider,
@@ -58,4 +58,4 @@ export {
   type CognitiveAssetQueryResult,
   type CognitiveAssetReadRequest,
   type CognitiveAssetReadResult,
-} from "@ludens/cognitive-resources/cognition/provider";
+} from "@ludensagent/cognitive-resources/cognition/provider";

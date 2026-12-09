@@ -10,11 +10,11 @@
 
 import { createHash } from "node:crypto";
 
-import type { EvidenceRef } from "@ludens/cognitive-resources/contracts";
+import type { EvidenceRef } from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialDependencyRef,
   SpatialWorkLimits,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import type {
   SpatialAssessment,
   SpatialAssessmentStatus,
@@ -23,12 +23,12 @@ import type {
   SpatialInterpretationView,
   SpatialPartialReason,
   SpatialProjection,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 import type {
   SpatialArchetype,
   SpatialArchetypeApplicability,
   SpatialArchetypeFeature,
-} from "@ludens/cognitive-resources/spatial/interpretation/types";
+} from "@ludensagent/cognitive-resources/spatial/interpretation/types";
 
 export interface InterpretSpatialInput {
   readonly projection: SpatialProjection;

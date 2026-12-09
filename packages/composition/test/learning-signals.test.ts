@@ -19,8 +19,8 @@ import {
   type LearningSignalHubOptions,
   type LearningSignalKind,
   type LearningSeverity,
-} from "@ludens/composition/learning-signals";
-import { createUntriedCandidateDetector } from "@ludens/composition/skill-lifecycle";
+} from "@ludensagent/composition/learning-signals";
+import { createUntriedCandidateDetector } from "@ludensagent/composition/skill-lifecycle";
 
 const START = Date.parse("2026-11-20T00:00:00.000Z");
 const MINUTE = 60_000;

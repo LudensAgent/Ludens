@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createFileSessionStorage } from "@ludens/core/session/file-storage.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
-import type { SessionStorage } from "@ludens/core/session/storage.ts";
+import { createFileSessionStorage } from "@ludensagent/core/session/file-storage.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { SessionStorage } from "@ludensagent/core/session/storage.ts";
 import { createClock, createIds } from "./helpers.ts";
 
 async function runWithStorage(

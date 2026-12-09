@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { FixedExecutionDescription } from "@ludens/capabilities/resolution/fixed-description";
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { FixedExecutionDescription } from "@ludensagent/capabilities/resolution/fixed-description";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   createExecutionMaterial,
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
   deriveMaterialRef,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   allowAllGrants,
   BASE_REF,

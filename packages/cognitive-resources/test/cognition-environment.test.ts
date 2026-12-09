@@ -14,7 +14,7 @@ import {
   diagnoseFault,
   type FacilityComponent,
   type FacilityIdentity,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import { evidence, expectInvalid } from "./cognition-test-helpers.ts";
 
 const SPATIAL_ENTITY = {

@@ -1,9 +1,9 @@
-import type { DistillationEvidenceRef } from "@ludens/core/context-state/distillation-types.ts";
-import type { WorkingContext } from "@ludens/core/context-state/workspace-types.ts";
+import type { DistillationEvidenceRef } from "@ludensagent/core/context-state/distillation-types.ts";
+import type { WorkingContext } from "@ludensagent/core/context-state/workspace-types.ts";
 import type {
   ContextProjectedEvidenceRef,
   ContextProjectionEntry,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 /**
  * The first retained conclusion that the live workspace no longer proves.

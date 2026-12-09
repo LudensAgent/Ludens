@@ -11,9 +11,9 @@
 export {
   createSqliteWorldStore,
   type SqliteWorldStoreOptions,
-} from "@ludens/cognitive-resources/world/sqlite/backend";
+} from "@ludensagent/cognitive-resources/world/sqlite/backend";
 export {
   createWorkerSqliteWorldModelProvider,
   type WorkerSqliteWorldModelProviderOptions,
-} from "@ludens/cognitive-resources/world/sqlite/worker-provider";
-export type * from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/sqlite/worker-provider";
+export type * from "@ludensagent/cognitive-resources/world/ports";

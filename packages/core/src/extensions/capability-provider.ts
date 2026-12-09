@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
-import type { SkillKind, SkillRef } from "@ludens/capabilities/contracts";
-import type { ContractRef } from "@ludens/capabilities/registry";
+import type { SkillKind, SkillRef } from "@ludensagent/capabilities/contracts";
+import type { ContractRef } from "@ludensagent/capabilities/registry";
 import {
   SKILL_COMPATIBILITY_MODES,
   SkillDiscoveryError,
@@ -12,25 +12,25 @@ import {
   type SkillDiscoveryDocument,
   type SkillDiscoveryIssue,
   type SkillDiscoveryItem,
-} from "@ludens/capabilities/discovery";
+} from "@ludensagent/capabilities/discovery";
 import {
   readContractDefinition,
   type ContractDefinition,
   type ContractResolver,
   type SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/validation/contracts";
 import {
   describeDataSchema,
   describeSignature,
-} from "@ludens/capabilities/validation/schema-description";
+} from "@ludensagent/capabilities/validation/schema-description";
 import type {
   ContextEntry,
   DocumentReference,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   ExtensionError,
   isExtensionError,
-} from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/core/extensions/errors.ts";
 import type {
   CapabilityDescriptor,
   CapabilityPage,
@@ -41,18 +41,18 @@ import type {
   ResourceReadRequest,
   ResourceReadResult,
   ResourceSearchRequest,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import {
   decodeResourceIdentity,
   invalidExtensionInput,
   parseResourceProviderIdentity,
-} from "@ludens/core/extensions/validation.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+} from "@ludensagent/core/extensions/validation.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { ToolAvailability } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { ToolAvailability } from "@ludensagent/core/tools/types.ts";
 
 const MAX_PROVIDER_NAME_CHARS = 200;
 const MAX_PROVIDER_VERSION_CHARS = 100;

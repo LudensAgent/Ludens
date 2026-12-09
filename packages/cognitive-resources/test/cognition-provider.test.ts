@@ -7,7 +7,7 @@ import {
   type DomainCallContext,
   type DomainProviderErrorCode,
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   createCognitiveAssetProvider,
   createInMemoryCognitiveAssetStore,
@@ -16,7 +16,7 @@ import {
   revisePlan,
   type CognitiveAsset,
   type CognitiveAssetStore,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   allAssets,
   attempt,

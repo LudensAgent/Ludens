@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createInMemoryWorkingContextPersistence, createWorkspaceTools } from "@ludens/core/context-state";
-import { validateToolArguments } from "@ludens/core/tools/validation.ts";
+import { createInMemoryWorkingContextPersistence, createWorkspaceTools } from "@ludensagent/core/context-state";
+import { validateToolArguments } from "@ludensagent/core/tools/validation.ts";
 import { testContext } from "../tools/helpers.ts";
 import { createTestStore, SESSION, updateOf } from "./workspace-test-helpers.ts";
 

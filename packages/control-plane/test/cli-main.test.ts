@@ -5,10 +5,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 
-import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
-import { createControlPlaneApp } from "@ludens/control-plane/app";
-import { startControlPlane } from "@ludens/control-plane/cli";
-import { loadControlPlaneConfig } from "@ludens/control-plane/config";
+import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";
+import { createControlPlaneApp } from "@ludensagent/control-plane/app";
+import { startControlPlane } from "@ludensagent/control-plane/cli";
+import { loadControlPlaneConfig } from "@ludensagent/control-plane/config";
 
 const ROOT = resolve(import.meta.dirname, "../../..");
 const CATALOG = resolve(ROOT, "examples/control-plane/adapters.catalog.ts");

@@ -12,12 +12,12 @@ import {
   parsePlanRevision,
   parsePlanRevisionInput,
   parseRevisePlanOptions,
-} from "@ludens/cognitive-resources/cognition/planning/validation";
+} from "@ludensagent/cognitive-resources/cognition/planning/validation";
 import {
   appendRevisionAsset,
   currentRevisionAsset,
   readRevisionAsset,
-} from "@ludens/cognitive-resources/cognition/revision-chain";
+} from "@ludensagent/cognitive-resources/cognition/revision-chain";
 import type {
   CreatePlanInput,
   Plan,
@@ -25,7 +25,7 @@ import type {
   PlanRevision,
   PlanRevisionInput,
   RevisePlanOptions,
-} from "@ludens/cognitive-resources/cognition/planning/types";
+} from "@ludensagent/cognitive-resources/cognition/planning/types";
 
 export function createPlan(input: CreatePlanInput): Plan {
   const parsed = parseCreatePlanInput(input);

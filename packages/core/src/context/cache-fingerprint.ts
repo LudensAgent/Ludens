@@ -1,15 +1,15 @@
 import { createHash } from "node:crypto";
 
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { ModelRequest } from "@ludens/core/protocol/model.ts";
-import { messagesForContextSizing } from "@ludens/core/context/message-sizing.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { ModelRequest } from "@ludensagent/core/protocol/model.ts";
+import { messagesForContextSizing } from "@ludensagent/core/context/message-sizing.ts";
 import type {
   ContextCacheComparison,
   ContextCacheSegments,
   ContextCacheTrace,
   ContextRequestLayout,
   TokenEstimator,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 /**
  * Request fingerprinting for prompt-cache attribution.

@@ -7,8 +7,8 @@ import { describe, it } from "node:test";
 import {
   createFileSkillAuthorJobStore,
   readPersistedSkillAuthorJobs,
-} from "@ludens/composition/skill-author-store";
-import type { SkillAuthorJobRecord } from "@ludens/core/skill-management";
+} from "@ludensagent/composition/skill-author-store";
+import type { SkillAuthorJobRecord } from "@ludensagent/core/skill-management";
 
 function sampleJob(index: number): SkillAuthorJobRecord {
   return {

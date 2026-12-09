@@ -17,26 +17,26 @@ import {
   DEFAULT_SKILL_JS_LIMITS,
   type SKILL_JS_SCHEMA_VERSION,
   type SkillJsDocument,
-} from "@ludens/capabilities/js/types";
-import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/js/types";
+import type { SkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
 import { createHash } from "node:crypto";
 
 import type {
   GameVersion,
   GameVersionRequirement,
   SkillRef,
-} from "@ludens/capabilities/contracts";
-import type { SkillIrDocument, SkillIrNode } from "@ludens/capabilities/ir/types";
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
-import type { ContractRef } from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/contracts";
+import type { SkillIrDocument, SkillIrNode } from "@ludensagent/capabilities/ir/types";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
+import type { ContractRef } from "@ludensagent/capabilities/registry";
 import {
   deepFreeze,
   skillRefKey,
-} from "@ludens/capabilities/registry/identity";
+} from "@ludensagent/capabilities/registry/identity";
 import type {
   SkillClosureNode,
   SkillClosureResult,
-} from "@ludens/capabilities/resolution/dependency-graph";
+} from "@ludensagent/capabilities/resolution/dependency-graph";
 
 export const FIXED_EXECUTION_FORMAT = "ludens.fixed-execution" as const;
 export const FIXED_EXECUTION_SCHEMA_VERSION = 1 as const;

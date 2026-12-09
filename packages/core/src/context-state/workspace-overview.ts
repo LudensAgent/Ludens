@@ -1,8 +1,8 @@
-import { DEFAULT_AGENDA_LIMITS, type AgendaItemSummary } from "@ludens/core/context-state/agenda-types.ts";
-import type { ContextFocus } from "@ludens/core/context/types.ts";
-import { isRecord } from "@ludens/core/protocol/guards.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
-import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
+import { DEFAULT_AGENDA_LIMITS, type AgendaItemSummary } from "@ludensagent/core/context-state/agenda-types.ts";
+import type { ContextFocus } from "@ludensagent/core/context/types.ts";
+import { isRecord } from "@ludensagent/core/protocol/guards.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
+import { CONTEXT_STATE_TOOL_NAMES } from "@ludensagent/core/context-state/types.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   type WorkingContext,
@@ -16,7 +16,7 @@ import {
   type WorkingContextNeed,
   type WorkingContextStore,
   type WorkingContextSummary,
-} from "@ludens/core/context-state/workspace-types.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
 
 const MAX_OVERVIEW_FINDINGS = 4;
 const MAX_OVERVIEW_FINDING_CHARS = 140;

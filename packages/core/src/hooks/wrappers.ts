@@ -8,47 +8,47 @@ const RETRIEVAL_SNAPSHOT_COUNTS = {
 import type {
   ContextEngine,
   RetrievalSnapshotStatus,
-} from "@ludens/core/context/types.ts";
-import type { EventManager } from "@ludens/core/events/event-manager.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { EventManager } from "@ludensagent/core/events/event-manager.ts";
 import type {
   EventDecision,
   MindEvent,
   GameSignal,
   MindEventContext,
   PublishResult,
-} from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/types.ts";
 import type {
   HookEnvelope,
   HookEventName,
   HookManager,
   HookPayloadMap,
-} from "@ludens/core/hooks/types.ts";
+} from "@ludensagent/core/hooks/types.ts";
 import type {
   MetricsCollector,
   MetricKind,
   MetricScope,
-} from "@ludens/core/metrics/types.ts";
+} from "@ludensagent/core/metrics/types.ts";
 import type {
   ExternalExecutionId,
   RunId,
   SessionId,
   TurnId,
-} from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/protocol/ids.ts";
 import {
   isNonEmptyString,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 import type {
   ModelRequest,
   ModelResponse,
   TokenUsage,
-} from "@ludens/core/protocol/model.ts";
-import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
-import type { MindSession } from "@ludens/core/session/types.ts";
-import type { ToolCall, ToolResult } from "@ludens/core/protocol/message.ts";
-import type { ToolContext } from "@ludens/core/tools/types.ts";
-import type { ToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/protocol/model.ts";
+import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
+import type { MindSession } from "@ludensagent/core/session/types.ts";
+import type { ToolCall, ToolResult } from "@ludensagent/core/protocol/message.ts";
+import type { ToolContext } from "@ludensagent/core/tools/types.ts";
+import type { ToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 
 const CODE_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
 const MAX_TOOL_NAMES = 16;

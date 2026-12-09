@@ -1,22 +1,22 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { createToolAccessPolicy, DEFAULT_ALLOWED_TOOLS } from "@ludens/composition/access-policy";
-import { SCHEDULE_WAKEUP_TOOL_NAME } from "@ludens/composition/wakeups";
+import { createToolAccessPolicy, DEFAULT_ALLOWED_TOOLS } from "@ludensagent/composition/access-policy";
+import { SCHEDULE_WAKEUP_TOOL_NAME } from "@ludensagent/composition/wakeups";
 import {
   createSessionGrantAuthority,
   type SessionGrantConfig,
-} from "@ludens/composition/grants";
-import { createCompositionPrompts } from "@ludens/composition/prompts";
+} from "@ludensagent/composition/grants";
+import { createCompositionPrompts } from "@ludensagent/composition/prompts";
 import {
   deriveEnvironmentBindingId,
   stampedSourcesForSession,
-} from "@ludens/composition/events";
-import { startObservationFeed } from "@ludens/composition/observations";
-import type { GameAdapterHost } from "@ludens/composition/adapter-module";
-import type { GameSignal } from "@ludens/core/events";
-import type { ContextPromptInput } from "@ludens/core/context/types.ts";
-import type { WorldObservationBatch } from "@ludens/cognitive-resources/world";
+} from "@ludensagent/composition/events";
+import { startObservationFeed } from "@ludensagent/composition/observations";
+import type { GameAdapterHost } from "@ludensagent/composition/adapter-module";
+import type { GameSignal } from "@ludensagent/core/events";
+import type { ContextPromptInput } from "@ludensagent/core/context/types.ts";
+import type { WorldObservationBatch } from "@ludensagent/cognitive-resources/world";
 
 const BINDING = { portId: "p", scopeId: "s" };
 const ROOT = {

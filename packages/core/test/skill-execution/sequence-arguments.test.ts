@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { readSkillSequenceArguments } from "@ludens/core/skill-execution/arguments.ts";
+import { readSkillSequenceArguments } from "@ludensagent/core/skill-execution/arguments.ts";
 
 const SKILL = {
   namespace: "fixture.game",

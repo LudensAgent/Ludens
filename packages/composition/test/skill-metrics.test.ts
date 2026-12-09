@@ -5,43 +5,43 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { FixedExecutionDescription } from "@ludens/capabilities/resolution/fixed-description";
-import type { ModelResponse } from "@ludens/core/protocol";
-import type { ModelProvider } from "@ludens/core/providers";
-import type { RegisteredTool, ToolCallContext, ToolHandlerResult } from "@ludens/core/tools";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import type { FixedExecutionDescription } from "@ludensagent/capabilities/resolution/fixed-description";
+import type { ModelResponse } from "@ludensagent/core/protocol";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { RegisteredTool, ToolCallContext, ToolHandlerResult } from "@ludensagent/core/tools";
 import type {
   CallOutput,
   ExecutionCallReport,
   ExecutionMaterial,
   SkillExecutionStatus,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 
 import {
   createAdapterCatalog,
   createPackageLifecycle,
   createPackageStateStore,
-} from "@ludens/composition/packages";
+} from "@ludensagent/composition/packages";
 import {
   createContinuationQueue,
   createQueueNextTool,
-} from "@ludens/composition/continuation";
+} from "@ludensagent/composition/continuation";
 import {
   CompositionStoreError,
   createProfileStore,
   createSessionSpecStore,
   validateSessionSpec,
-} from "@ludens/composition/profiles";
-import { createSessionService } from "@ludens/composition/session-service";
-import { createSessionStateStore } from "@ludens/composition/session-state";
+} from "@ludensagent/composition/profiles";
+import { createSessionService } from "@ludensagent/composition/session-service";
+import { createSessionStateStore } from "@ludensagent/composition/session-state";
 import {
   aggregateSkillMetrics,
   extractMaterialSkillRecords,
   createSkillMetricsRecorder,
   type SkillMetricRecord,
-} from "@ludens/composition/skill-metrics";
-import { createDeploymentStores } from "@ludens/composition/stores";
-import type { GridworldHost } from "@ludens/gridworld-adapter";
+} from "@ludensagent/composition/skill-metrics";
+import { createDeploymentStores } from "@ludensagent/composition/stores";
+import type { GridworldHost } from "@ludensagent/gridworld-adapter";
 import { REFERENCE } from "./packages-fixtures.ts";
 
 const NOW = 1_700_000_000_000;

@@ -1,4 +1,4 @@
-import type { BlueprintCellCoordView, BlueprintCellObservedStatusView, BlueprintCellView, BlueprintProgressView, BlueprintRouteView } from "@ludens/control-plane/api-types";
+import type { BlueprintCellCoordView, BlueprintCellObservedStatusView, BlueprintCellView, BlueprintProgressView, BlueprintRouteView } from "@ludensagent/control-plane/api-types";
 import type { HeightRange } from "../voxel-atlas/height-slider";
 import { blockColor, blockName } from "../voxel-atlas/material";
 

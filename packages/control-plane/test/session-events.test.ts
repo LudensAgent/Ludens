@@ -4,9 +4,9 @@ import { describe, it } from "node:test";
 import type {
   SessionObserver,
   SessionObserverEvent,
-} from "@ludens/composition/session-runtime";
-import { createEventHub } from "@ludens/control-plane/event-hub";
-import { createSessionEventProjector } from "@ludens/control-plane/session-events";
+} from "@ludensagent/composition/session-runtime";
+import { createEventHub } from "@ludensagent/control-plane/event-hub";
+import { createSessionEventProjector } from "@ludensagent/control-plane/session-events";
 
 describe("session event projection", () => {
   it("projects every supported observer fact", async () => {

@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
-import { createFileSessionStorage } from "@ludens/core/session/file-storage.ts";
-import { createSessionIo, nodeFileOps } from "@ludens/core/session/session-io.ts";
-import type { FileOps } from "@ludens/core/session/session-io.ts";
-import type { SessionStores } from "@ludens/core/session/storage.ts";
-import type { ExecutionRef, MindRun, MindTurn } from "@ludens/core/session/types.ts";
+import { createFileSessionStorage } from "@ludensagent/core/session/file-storage.ts";
+import { createSessionIo, nodeFileOps } from "@ludensagent/core/session/session-io.ts";
+import type { FileOps } from "@ludensagent/core/session/session-io.ts";
+import type { SessionStores } from "@ludensagent/core/session/storage.ts";
+import type { ExecutionRef, MindRun, MindTurn } from "@ludensagent/core/session/types.ts";
 import { assistantToolCall, expectSessionError, userMessage } from "./helpers.ts";
 
 const sessionId = "ses_1";

@@ -7,15 +7,15 @@
  * game server is involved.
  */
 
-import { createFileExecutionJournal } from "@ludens/core/execution/journal.ts";
-import { createExecutionRuntime } from "@ludens/core/execution/runtime.ts";
+import { createFileExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import { createExecutionRuntime } from "@ludensagent/core/execution/runtime.ts";
 import type {
   ExecutionAccessContext,
   ExecutionPort,
   ExecutionProgressReplayRequest,
   ExternalExecutionEvent,
   ExternalStartReply,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 
 const SESSION_ID = "ses_progress_restart";
 const ACCESS: ExecutionAccessContext = { sessionId: SESSION_ID, actor: "agent" };

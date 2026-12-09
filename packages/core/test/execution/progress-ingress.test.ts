@@ -3,16 +3,16 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
 import {
   createInMemoryExecutionJournal,
   type ExecutionJournal,
-} from "@ludens/core/execution/journal.ts";
+} from "@ludensagent/core/execution/journal.ts";
 import {
   createExecutionRuntime,
   createProgressIngress,
   type ExecutionProgressIngressMetrics,
-} from "@ludens/core/execution";
+} from "@ludensagent/core/execution";
 import type {
   ExecutionAccessContext,
   ExecutionProgressRecord,
@@ -21,8 +21,8 @@ import type {
   ExternalExecutionRequest,
   ExternalStartReply,
   ExecutionPort,
-} from "@ludens/core/execution";
-import type { ExecutionRef } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/execution";
+import type { ExecutionRef } from "@ludensagent/core/session/types.ts";
 
 const ACCESS: ExecutionAccessContext = {
   sessionId: "ses_ingress",

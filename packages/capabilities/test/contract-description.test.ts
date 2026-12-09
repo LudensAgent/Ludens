@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
+import type { SkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
 import {
   describeDataSchema,
   describeSignature,
-} from "@ludens/capabilities/validation/schema-description";
+} from "@ludensagent/capabilities/validation/schema-description";
 
 interface DescriptionCase {
   readonly id: string;

@@ -7,7 +7,7 @@ import {
   currentBlueprintRevision,
   type BlueprintRevisionInput,
   type BlueprintRepresentation,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import { evidence, expectInvalid } from "./cognition-test-helpers.ts";
 
 const FRAME = {

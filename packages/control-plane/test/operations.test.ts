@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { createOperationRegistry } from "@ludens/control-plane/operations";
+import { createOperationRegistry } from "@ludensagent/control-plane/operations";
 
 async function settle(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 5));

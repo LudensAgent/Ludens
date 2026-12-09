@@ -1,24 +1,24 @@
 import { randomUUID } from "node:crypto";
 
-import { AgentLoopError } from "@ludens/core/agent/errors.ts";
-import { createAgentLoop } from "@ludens/core/agent/agent-loop.ts";
-import { createContextAgentRequestBuilder } from "@ludens/core/agent/context-request-builder.ts";
+import { AgentLoopError } from "@ludensagent/core/agent/errors.ts";
+import { createAgentLoop } from "@ludensagent/core/agent/agent-loop.ts";
+import { createContextAgentRequestBuilder } from "@ludensagent/core/agent/context-request-builder.ts";
 import type {
   AgentRequestBuilder,
   AgentRunResult,
   ToolResultPersistenceInput,
-} from "@ludens/core/agent/types.ts";
-import { createContextEngine } from "@ludens/core/context/context-engine.ts";
+} from "@ludensagent/core/agent/types.ts";
+import { createContextEngine } from "@ludensagent/core/context/context-engine.ts";
 import {
   createTokenCalibrator,
   type TokenCalibrator,
-} from "@ludens/core/context/token-calibration.ts";
+} from "@ludensagent/core/context/token-calibration.ts";
 import type {
   ToolCall,
   ToolResult,
-} from "@ludens/core/protocol/message.ts";
-import { MAX_PROJECTION_ENTRIES } from "@ludens/core/context/projection.ts";
-import { createProjectionDecisionStore } from "@ludens/core/context/projection-decisions.ts";
+} from "@ludensagent/core/protocol/message.ts";
+import { MAX_PROJECTION_ENTRIES } from "@ludensagent/core/context/projection.ts";
+import { createProjectionDecisionStore } from "@ludensagent/core/context/projection-decisions.ts";
 import {
   STATE_SNAPSHOT_FIELDS,
   type ContextEngine,
@@ -28,29 +28,29 @@ import {
   type ContextPromptSource,
   type ContextRetrievalPlan,
   type ContextSignal,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   createContextArtifactAccess,
   validateContextArtifactLimits,
-} from "@ludens/core/context-state/artifact-access.ts";
-import { createAgendaTools } from "@ludens/core/context-state/agenda-tools.ts";
-import { resolveAgendaLimits } from "@ludens/core/context-state/agenda-store.ts";
-import type { AgendaLimits, AgendaStore } from "@ludens/core/context-state/agenda-types.ts";
-import { createContextStateTools } from "@ludens/core/context-state/tools.ts";
+} from "@ludensagent/core/context-state/artifact-access.ts";
+import { createAgendaTools } from "@ludensagent/core/context-state/agenda-tools.ts";
+import { resolveAgendaLimits } from "@ludensagent/core/context-state/agenda-store.ts";
+import type { AgendaLimits, AgendaStore } from "@ludensagent/core/context-state/agenda-types.ts";
+import { createContextStateTools } from "@ludensagent/core/context-state/tools.ts";
 import {
   CONTEXT_STATE_TOOL_NAMES,
   DEFAULT_CONTEXT_ARTIFACT_LIMITS,
   type ContextArtifactAccess,
   type ContextArtifactLimits,
-} from "@ludens/core/context-state/types.ts";
-import { createDistillationTool } from "@ludens/core/context-state/distillation-tool.ts";
-import { createProjectionVerifier } from "@ludens/core/context-state/projection-verifier.ts";
-import { parseDistillationReceipt } from "@ludens/core/context-state/distillation-receipt.ts";
+} from "@ludensagent/core/context-state/types.ts";
+import { createDistillationTool } from "@ludensagent/core/context-state/distillation-tool.ts";
+import { createProjectionVerifier } from "@ludensagent/core/context-state/projection-verifier.ts";
+import { parseDistillationReceipt } from "@ludensagent/core/context-state/distillation-receipt.ts";
 import {
   buildProjectionPlan,
   createProjectionBoundaryTracker,
   type ProjectionBoundaryTracker,
-} from "@ludens/core/runtime/projection-plan.ts";
+} from "@ludensagent/core/runtime/projection-plan.ts";
 import {
   mergeNoActiveWorkspaceFocus,
   mergeWorkingContextFocus,
@@ -58,40 +58,40 @@ import {
   resolveParentProject,
   resolveSuspendedStages,
   type WorkspaceRuntimeFacts,
-} from "@ludens/core/context-state/workspace-overview.ts";
+} from "@ludensagent/core/context-state/workspace-overview.ts";
 import {
   createFencedWorkingContextStore,
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
   validateWorkingContextLimits,
-} from "@ludens/core/context-state/workspace-store.ts";
+} from "@ludensagent/core/context-state/workspace-store.ts";
 import {
   createContextManagementPackage,
   createWorkspaceTools,
   type WorkspaceToolsOptions,
-} from "@ludens/core/context-state/workspace-tools.ts";
+} from "@ludensagent/core/context-state/workspace-tools.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   type WorkingContextLimits,
   type WorkingContextStore,
-} from "@ludens/core/context-state/workspace-types.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
 import {
   parseContextSignal,
   validateContextFocus,
-} from "@ludens/core/context/validation.ts";
-import { createExecutionCloseGuard } from "@ludens/core/execution/close-guard.ts";
-import type { ExecutionCloseGuard } from "@ludens/core/execution/close-guard.ts";
+} from "@ludensagent/core/context/validation.ts";
+import { createExecutionCloseGuard } from "@ludensagent/core/execution/close-guard.ts";
+import type { ExecutionCloseGuard } from "@ludensagent/core/execution/close-guard.ts";
 import {
   createInMemoryExecutionJournal,
   type ExecutionJournal,
-} from "@ludens/core/execution/journal.ts";
+} from "@ludensagent/core/execution/journal.ts";
 import {
   createExecutionNoticeBridge,
   settleClosingWakeups,
-} from "@ludens/core/execution/notice-bridge.ts";
-import { SKILL_RESULT_TOOL_NAME } from "@ludens/core/skill-execution/types.ts";
-import { createExecutionReceiptBarrier } from "@ludens/core/execution/receipt-barrier.ts";
-import { createExecutionRuntime } from "@ludens/core/execution/runtime.ts";
+} from "@ludensagent/core/execution/notice-bridge.ts";
+import { SKILL_RESULT_TOOL_NAME } from "@ludensagent/core/skill-execution/types.ts";
+import { createExecutionReceiptBarrier } from "@ludensagent/core/execution/receipt-barrier.ts";
+import { createExecutionRuntime } from "@ludensagent/core/execution/runtime.ts";
 import {
   isExecutionClosed,
   type ExecutionNotice,
@@ -101,29 +101,29 @@ import {
   type ExecutionRecoveryReport,
   type ExecutionRuntime,
   type ExternalExecutionRequest,
-} from "@ludens/core/execution/types.ts";
-import { createEventManager } from "@ludens/core/events/event-manager.ts";
-import type { EventManager } from "@ludens/core/events/event-manager.ts";
-import { createEventIngress } from "@ludens/core/events/ingress.ts";
-import type { EventIngress } from "@ludens/core/events/ingress.ts";
+} from "@ludensagent/core/execution/types.ts";
+import { createEventManager } from "@ludensagent/core/events/event-manager.ts";
+import type { EventManager } from "@ludensagent/core/events/event-manager.ts";
+import { createEventIngress } from "@ludensagent/core/events/ingress.ts";
+import type { EventIngress } from "@ludensagent/core/events/ingress.ts";
 import {
   createSessionEventBinding,
-} from "@ludens/core/events/source-binding.ts";
+} from "@ludensagent/core/events/source-binding.ts";
 import type {
   SessionEventDiagnostic,
-} from "@ludens/core/events/source-binding.ts";
+} from "@ludensagent/core/events/source-binding.ts";
 import type {
   EventProcessResult,
   GameSignal,
   MindEvent,
   MindEventContext,
-} from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/types.ts";
 import {
   createInMemoryWakeupDeliveryStore,
   createSessionWakeupPort,
   createWakeupDeliveryKey,
   turnEndedBeforeRunMessage,
-} from "@ludens/core/events/wakeup.ts";
+} from "@ludensagent/core/events/wakeup.ts";
 import type {
   RunInterruptPort,
   SessionWakeupStartInput,
@@ -132,7 +132,7 @@ import type {
   WakeupDeliveryRecord,
   WakeupDeliveryStore,
   WakeupPort,
-} from "@ludens/core/events/wakeup.ts";
+} from "@ludensagent/core/events/wakeup.ts";
 import {
   createGameExtensionRegistry,
   type AdapterInitialContext,
@@ -140,36 +140,36 @@ import {
   type ExtensionChangeBlocker,
   type ExtensionLifecycleGuard,
   type GameExtensionRegistry,
-} from "@ludens/core/extensions/adapter-registry.ts";
-import { isExtensionError } from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/core/extensions/adapter-registry.ts";
+import { isExtensionError } from "@ludensagent/core/extensions/errors.ts";
 import {
   createResourceTools,
   createWorldStatusTool,
   WORLD_STATUS_TOOL_NAME,
-} from "@ludens/core/extensions/resource-tools.ts";
+} from "@ludensagent/core/extensions/resource-tools.ts";
 import {
   createToolHandleStore,
   type ToolHandleStore,
-} from "@ludens/core/extensions/tool-projection.ts";
+} from "@ludensagent/core/extensions/tool-projection.ts";
 import {
   activeSkillHandlesSignal,
   createSkillUsageLedger,
   type SkillUsageLedger,
-} from "@ludens/core/extensions/skill-usage.ts";
-import { readStateSnapshotWithFacts } from "@ludens/core/extensions/state-snapshot.ts";
-import { deriveExecutionBindingKey } from "@ludens/core/extensions/validation.ts";
-import { createHookManager } from "@ludens/core/hooks/manager.ts";
-import type { HookManager } from "@ludens/core/hooks/types.ts";
+} from "@ludensagent/core/extensions/skill-usage.ts";
+import { readStateSnapshotWithFacts } from "@ludensagent/core/extensions/state-snapshot.ts";
+import { deriveExecutionBindingKey } from "@ludensagent/core/extensions/validation.ts";
+import { createHookManager } from "@ludensagent/core/hooks/manager.ts";
+import type { HookManager } from "@ludensagent/core/hooks/types.ts";
 import {
   observeSessionReady,
   wrapContextEngine,
   wrapEventManager,
   wrapModelProvider,
   wrapToolDispatcher,
-} from "@ludens/core/hooks/wrappers.ts";
-import { createMetricsCollector } from "@ludens/core/metrics/collector.ts";
-import type { MetricsCollector } from "@ludens/core/metrics/types.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+} from "@ludensagent/core/hooks/wrappers.ts";
+import { createMetricsCollector } from "@ludensagent/core/metrics/collector.ts";
+import type { MetricsCollector } from "@ludensagent/core/metrics/types.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isAbortSignal,
   isNonEmptyString,
@@ -177,33 +177,33 @@ import {
   isPositiveInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 import type {
   ModelRequest,
   TokenUsage,
-} from "@ludens/core/protocol/model.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
-import { createReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
-import type { ReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
+} from "@ludensagent/core/protocol/model.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
+import { createReasoningModeManager } from "@ludensagent/core/reasoning/mode-manager.ts";
+import type { ReasoningModeManager } from "@ludensagent/core/reasoning/mode-manager.ts";
 import {
   toAgentRunBudget,
   validateReasoningProfiles,
-} from "@ludens/core/reasoning/profiles.ts";
-import { createReasoningModeRequestTool } from "@ludens/core/reasoning/request-tool.ts";
-import type { ReasoningProfiles } from "@ludens/core/reasoning/types.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import type { SessionErrorCode } from "@ludens/core/session/errors.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
+import { createReasoningModeRequestTool } from "@ludensagent/core/reasoning/request-tool.ts";
+import type { ReasoningProfiles } from "@ludensagent/core/reasoning/types.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import type { SessionErrorCode } from "@ludensagent/core/session/errors.ts";
 import {
   createInMemorySessionLeaseStore,
   createSessionLeaseOwnerId,
   DEFAULT_SESSION_LEASE_TTL_MS,
   SessionLeaseError,
   type SessionLease,
-} from "@ludens/core/session/lease.ts";
-import type { IdPrefix, SessionManager } from "@ludens/core/session/session-manager.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
-import { validateMindTrigger } from "@ludens/core/session/session-validation.ts";
-import { isTerminalStatus } from "@ludens/core/session/storage.ts";
+} from "@ludensagent/core/session/lease.ts";
+import type { IdPrefix, SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
+import { validateMindTrigger } from "@ludensagent/core/session/session-validation.ts";
+import { isTerminalStatus } from "@ludensagent/core/session/storage.ts";
 import type {
   MindRun,
   MindSession,
@@ -214,58 +214,58 @@ import type {
   RunId,
   SessionId,
   TurnId,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 import {
   createInMemoryResearchArtifactStore,
   type ResearchArtifactStore,
-} from "@ludens/core/subagents/artifact-store.ts";
+} from "@ludensagent/core/subagents/artifact-store.ts";
 import {
   createSubagentExecutionPort,
   SUBAGENT_RESEARCH_CAPABILITY,
   type ResearchWorkSpec,
-} from "@ludens/core/subagents/execution-port.ts";
-import { createResearchTools } from "@ludens/core/subagents/tools.ts";
+} from "@ludensagent/core/subagents/execution-port.ts";
+import { createResearchTools } from "@ludensagent/core/subagents/tools.ts";
 import {
   SubagentError,
   type IsolatedResearchRunner,
   type SharedAdmissionWindow,
-} from "@ludens/core/subagents/types.ts";
-import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
+} from "@ludensagent/core/subagents/types.ts";
+import { createToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
 import type {
   ToolAccessPolicy,
   ToolDispatcher,
   ToolDispatcherDeps,
-} from "@ludens/core/tools/dispatcher.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
-import { createToolPackageCatalog } from "@ludens/core/tool-packages/catalog.ts";
+} from "@ludensagent/core/tools/dispatcher.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
+import { createToolPackageCatalog } from "@ludensagent/core/tool-packages/catalog.ts";
 import {
   ToolPackageError,
   isToolPackageError,
-} from "@ludens/core/tool-packages/errors.ts";
-import { createToolDisclosureController } from "@ludens/core/tool-packages/controller.ts";
-import { validateToolDisclosureLimits } from "@ludens/core/tool-packages/exposure.ts";
-import type { ToolDisclosureController } from "@ludens/core/tool-packages/controller.ts";
-import { createToolPackageAccessPolicy } from "@ludens/core/tool-packages/policy.ts";
-import { createToolPackageTools } from "@ludens/core/tool-packages/tools.ts";
+} from "@ludensagent/core/tool-packages/errors.ts";
+import { createToolDisclosureController } from "@ludensagent/core/tool-packages/controller.ts";
+import { validateToolDisclosureLimits } from "@ludensagent/core/tool-packages/exposure.ts";
+import type { ToolDisclosureController } from "@ludensagent/core/tool-packages/controller.ts";
+import { createToolPackageAccessPolicy } from "@ludensagent/core/tool-packages/policy.ts";
+import { createToolPackageTools } from "@ludensagent/core/tool-packages/tools.ts";
 import {
   TOOL_PACKAGE_LIMITS,
   TOOL_PACKAGE_TOOL_NAMES,
   type ToolDisclosureLimits,
   type ToolDisclosureRunLimits,
   type ToolPackageCatalog,
-} from "@ludens/core/tool-packages/types.ts";
+} from "@ludensagent/core/tool-packages/types.ts";
 import {
   isMindRuntimeError,
   MindRuntimeError,
-} from "@ludens/core/runtime/errors.ts";
-import type { MindRuntimeErrorCode } from "@ludens/core/runtime/errors.ts";
-import { CLEANUP_STEP_NAMES } from "@ludens/core/runtime/types.ts";
+} from "@ludensagent/core/runtime/errors.ts";
+import type { MindRuntimeErrorCode } from "@ludensagent/core/runtime/errors.ts";
+import { CLEANUP_STEP_NAMES } from "@ludensagent/core/runtime/types.ts";
 import type {
   ResourceBinding,
   ResourceProvider,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import type {
   CreateMindSessionInput,
   MindRuntimeAdapterOptions,
@@ -295,7 +295,7 @@ import type {
   WakeupDeliveryRecoveryReport,
   WakeupRunFinishObservation,
   WakeupRunObservation,
-} from "@ludens/core/runtime/types.ts";
+} from "@ludensagent/core/runtime/types.ts";
 
 interface ResolvedSubagentOptions {
   runner: IsolatedResearchRunner;

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ContextEntry } from "@ludens/core/context/types.ts";
-import type { WorldModelProvider } from "@ludens/core/extensions/types.ts";
-import type { ModelRequest } from "@ludens/core/protocol";
+import type { ContextEntry } from "@ludensagent/core/context/types.ts";
+import type { WorldModelProvider } from "@ludensagent/core/extensions/types.ts";
+import type { ModelRequest } from "@ludensagent/core/protocol";
 import { textResponse, toolResponse } from "../agent/helpers.ts";
 import {
   createControlledAdapter,

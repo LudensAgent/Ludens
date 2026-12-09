@@ -1,4 +1,4 @@
-import type { LandSearchResult } from "curio-minecraft-3d-memory";
+import type { LandSearchResult } from "@ludensagent/minecraft-3d-memory";
 import type { RegionData, Vec3 } from "../types";
 
 export type SimulationOptions = {

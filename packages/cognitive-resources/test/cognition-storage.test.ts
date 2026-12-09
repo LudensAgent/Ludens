@@ -14,7 +14,7 @@ import {
   openCognitiveAssetStore,
   saveCognitiveAssetStore,
   type CognitiveAssetSnapshot,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   assessment,
   blueprint,

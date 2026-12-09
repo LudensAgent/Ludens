@@ -10,17 +10,17 @@ import {
   createApiClient,
   isApiError,
   type ApiClient,
-} from "@ludens/console/api/client";
-import { describeApiError } from "@ludens/console/api/errors";
-import { authStore } from "@ludens/console/auth/session";
-import type { AuthStore } from "@ludens/console/auth/store";
-import { CommandPalette } from "@ludens/console/command-palette";
+} from "@ludensagent/console/api/client";
+import { describeApiError } from "@ludensagent/console/api/errors";
+import { authStore } from "@ludensagent/console/auth/session";
+import type { AuthStore } from "@ludensagent/console/auth/store";
+import { CommandPalette } from "@ludensagent/console/command-palette";
 import {
   ConsoleProvider,
   useConsole,
   type ConsoleServices,
-} from "@ludens/console/console-context";
-import { t, type MessageKey } from "@ludens/console/i18n";
+} from "@ludensagent/console/console-context";
+import { t, type MessageKey } from "@ludensagent/console/i18n";
 import {
   IconActivity,
   IconBlueprint,
@@ -39,18 +39,18 @@ import {
   IconSun,
   IconUserCog,
   type IconProps,
-} from "@ludens/console/icons";
-import { AuditPage, AdaptersPage, ModelsPage, ProfilesPage } from "@ludens/console/pages/management";
-import { LoginPage } from "@ludens/console/pages/login";
-import { OverviewPage } from "@ludens/console/pages/overview";
-import { NewSessionPage, SessionPage, SessionsPage } from "@ludens/console/pages/sessions";
-import { VoxelAtlasPage } from "@ludens/console/pages/voxel-atlas";
-import { BlueprintsPage } from "@ludens/console/pages/blueprints";
-import { resolveView, type View } from "@ludens/console/routing";
-import { createStreamStore, type StreamStatus, type StreamStore } from "@ludens/console/stream/store";
-import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
-import { ToastProvider } from "@ludens/console/toast";
-import { PageHeader } from "@ludens/console/ui";
+} from "@ludensagent/console/icons";
+import { AuditPage, AdaptersPage, ModelsPage, ProfilesPage } from "@ludensagent/console/pages/management";
+import { LoginPage } from "@ludensagent/console/pages/login";
+import { OverviewPage } from "@ludensagent/console/pages/overview";
+import { NewSessionPage, SessionPage, SessionsPage } from "@ludensagent/console/pages/sessions";
+import { VoxelAtlasPage } from "@ludensagent/console/pages/voxel-atlas";
+import { BlueprintsPage } from "@ludensagent/console/pages/blueprints";
+import { resolveView, type View } from "@ludensagent/console/routing";
+import { createStreamStore, type StreamStatus, type StreamStore } from "@ludensagent/console/stream/store";
+import { useStreamSnapshot } from "@ludensagent/console/stream/use-stream";
+import { ToastProvider } from "@ludensagent/console/toast";
+import { PageHeader } from "@ludensagent/console/ui";
 import logoUrl from "./assets/logo.svg";
 import styles from "./app.module.css";
 

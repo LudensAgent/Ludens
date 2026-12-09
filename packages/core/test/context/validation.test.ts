@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ContextError } from "@ludens/core/context/errors.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
 import {
   parseContextEntry,
   parseContextSignal,
   parseDocumentReference,
-} from "@ludens/core/context/validation.ts";
+} from "@ludensagent/core/context/validation.ts";
 
 const VALID_ENTRY = {
   id: "entry_1",

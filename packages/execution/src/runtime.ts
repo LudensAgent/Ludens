@@ -10,12 +10,12 @@
  * added by L4-C; the admission and state model are shared.
  */
 
-import { runSkillJs, type JsRunnerOptions } from "@ludens/execution/js-runner";
+import { runSkillJs, type JsRunnerOptions } from "@ludensagent/execution/js-runner";
 import { createHash } from "node:crypto";
 
 import type {
   FixedExecutionNode,
-} from "@ludens/capabilities/resolution/fixed-description";
+} from "@ludensagent/capabilities/resolution/fixed-description";
 import type {
   AdapterEffectDeclaration,
   AdapterEffectSettleRequest,
@@ -44,24 +44,24 @@ import type {
   SkillExecutionStatus,
   SkillExecutionStatusRecord,
   SkillResultPage,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 import {
   EXECUTION_MATERIAL_FORMAT,
   EXECUTION_MATERIAL_SCHEMA_VERSION,
   INTERPRETER_VERSION,
   JS_INTERPRETER_VERSION,
   SUPPORTED_INTERPRETER_VERSIONS,
-} from "@ludens/execution/contracts";
-import type { AdmissionResult } from "@ludens/execution/admission";
+} from "@ludensagent/execution/contracts";
+import type { AdmissionResult } from "@ludensagent/execution/admission";
 import {
   admitExecution,
   mergeEffectLimits,
-} from "@ludens/execution/admission";
+} from "@ludensagent/execution/admission";
 import {
   bindingFailure,
   sameEnvironment,
   sameImplementationIdentity,
-} from "@ludens/execution/adapter";
+} from "@ludensagent/execution/adapter";
 import {
   accountCall,
   accountLoopIteration,
@@ -71,27 +71,27 @@ import {
   reservedDeclarations,
   reserveEffects,
   settleEffects,
-} from "@ludens/execution/budget";
+} from "@ludensagent/execution/budget";
 import {
   sameSkillRef,
   skillRefKey,
   verifyFixedDescription,
-} from "@ludens/execution/description";
+} from "@ludensagent/execution/description";
 import {
   interpretSkillIr,
   remainingUntriedPaths,
   type CallRequest,
   type InterpreterHooks,
   type NodeOutcome,
-} from "@ludens/execution/interpreter";
+} from "@ludensagent/execution/interpreter";
 import {
   executionFailure,
   isSkillExecutionError,
-} from "@ludens/execution/errors";
+} from "@ludensagent/execution/errors";
 import {
   resultRefFor,
   serializeReport,
-} from "@ludens/execution/material-store";
+} from "@ludensagent/execution/material-store";
 
 const ROOT_PATH = "root";
 const DEFAULT_RESULT_BYTES = 16_384;

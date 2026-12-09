@@ -1,19 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import type { DocumentReference } from "@ludens/core/session/types.ts";
+import type { DocumentReference } from "@ludensagent/core/session/types.ts";
 import {
   isNonEmptyString,
   isNonNegativeInteger,
   isPlainObject,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { ResourceRef } from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { ResourceRef } from "@ludensagent/core/extensions/types.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
-} from "@ludens/core/tools/types.ts";
-import type { ResearchEvidenceReceipt } from "@ludens/core/subagents/types.ts";
+} from "@ludensagent/core/tools/types.ts";
+import type { ResearchEvidenceReceipt } from "@ludensagent/core/subagents/types.ts";
 
 const DEFAULT_MAX_EXCERPT_CHARS = 400;
 const DEFAULT_MAX_REFERENCES = 64;

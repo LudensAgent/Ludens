@@ -1,27 +1,27 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   createSkillDiscovery,
   SkillDiscoveryError,
-} from "@ludens/capabilities/discovery";
+} from "@ludensagent/capabilities/discovery";
 import {
   compareCodePoints,
   compareSkillRefs,
   searchRank,
-} from "@ludens/capabilities/discovery/matching";
+} from "@ludensagent/capabilities/discovery/matching";
 import {
   decodeSkillDocumentId,
   readCatalogEntry,
   toDiscoveryItem,
-} from "@ludens/capabilities/discovery/projection";
+} from "@ludensagent/capabilities/discovery/projection";
 import {
   RegistryError,
   type RegistryContext,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
+} from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
 
 import {
   agentContext,

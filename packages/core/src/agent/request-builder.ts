@@ -3,21 +3,21 @@ import { randomUUID } from "node:crypto";
 import {
   isNonEmptyString,
   isPositiveInteger,
-} from "@ludens/core/protocol/guards.ts";
-import type { ModelCallId } from "@ludens/core/protocol/ids.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { ModelCallId } from "@ludensagent/core/protocol/ids.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
 import type {
   ModelRequest,
   ReasoningRequest,
-} from "@ludens/core/protocol/model.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import { AgentLoopError } from "@ludens/core/agent/errors.ts";
+} from "@ludensagent/core/protocol/model.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import { AgentLoopError } from "@ludensagent/core/agent/errors.ts";
 import type {
   AgentModelResolution,
   AgentRequestBuilder,
   AgentRunResolutionInput,
-} from "@ludens/core/agent/types.ts";
+} from "@ludensagent/core/agent/types.ts";
 
 const DEFAULT_MAX_HISTORY_MESSAGES = 100;
 

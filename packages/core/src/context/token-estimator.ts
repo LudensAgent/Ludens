@@ -1,11 +1,11 @@
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { ToolDefinition } from "@ludensagent/core/protocol/model.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
 import type {
   ContextEntry,
   TokenEstimator,
   TokenEstimatorOptions,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 /**
  * Starting values only. They are deliberately conservative (CJK, digits,

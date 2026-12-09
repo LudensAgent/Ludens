@@ -1,18 +1,18 @@
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import type {
   SkillDataSchema,
   TrialEvidence,
-} from "@ludens/capabilities/evolution";
+} from "@ludensagent/capabilities/evolution";
 import type {
   ContractRef,
   RegistryContext,
   SkillRegistry,
   TrialOutcome,
-} from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/registry";
 import type {
   ExecutionBindingRef,
   ExecutionMaterialStore,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 
 export interface DerivedSkillCoverage {
   readonly ref: SkillRef;

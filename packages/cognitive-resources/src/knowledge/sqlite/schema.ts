@@ -9,7 +9,7 @@
 
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 
-import type { KnowledgeChunkDescriptor } from "@ludens/cognitive-resources/knowledge/ingestion";
+import type { KnowledgeChunkDescriptor } from "@ludensagent/cognitive-resources/knowledge/ingestion";
 
 export const KNOWLEDGE_STORE_SCHEMA_VERSION = 4;
 

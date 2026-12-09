@@ -7,9 +7,9 @@
  * than silently downgraded.
  */
 
-import type { GameVersion, SkillRef } from "@ludens/capabilities/contracts";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { RegistryError } from "@ludens/capabilities/registry/errors";
+import type { GameVersion, SkillRef } from "@ludensagent/capabilities/contracts";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { RegistryError } from "@ludensagent/capabilities/registry/errors";
 import {
   CONTENT_HASH_PATTERN,
   DEFINITION_SEMANTIC_FIELDS,
@@ -17,7 +17,7 @@ import {
   skillIdentityKey,
   skillRefKey,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
+} from "@ludensagent/capabilities/registry/identity";
 import type {
   BaseRegistration,
   CandidateRevision,
@@ -36,18 +36,18 @@ import type {
   UsageRecord,
   ValidationRecord,
   ValidationStatus,
-} from "@ludens/capabilities/registry/types";
-import { CONTENT_SCHEMA_VERSION } from "@ludens/capabilities/registry/types";
-import { STORE_SCHEMA_VERSION } from "@ludens/capabilities/storage/store";
+} from "@ludensagent/capabilities/registry/types";
+import { CONTENT_SCHEMA_VERSION } from "@ludensagent/capabilities/registry/types";
+import { STORE_SCHEMA_VERSION } from "@ludensagent/capabilities/storage/store";
 import type {
   AggregateState,
   MutationReceipt,
   RegistryState,
-} from "@ludens/capabilities/storage/store";
+} from "@ludensagent/capabilities/storage/store";
 import {
   candidateKey,
   mutationKey,
-} from "@ludens/capabilities/storage/store";
+} from "@ludensagent/capabilities/storage/store";
 
 function corrupt(
   path: string,

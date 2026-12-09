@@ -1,17 +1,17 @@
-# @ludens/execution (L4)
+# @ludensagent/execution (L4)
 
 L4 is the single generic Skill executor. It accepts an exact
-`FixedExecutionDescription` produced by `@ludens/capabilities/resolution`,
+`FixedExecutionDescription` produced by `@ludensagent/capabilities/resolution`,
 revalidates it against the current trusted environment and grant, executes
 base/derived Skills through a narrow Adapter Port, and reports facts without
 choosing goals, methods, or extra resource spending.
 
 ## Boundary
 
-- L4 does not depend on `@ludens/core`, Session/Run, the Agent Loop, a model
+- L4 does not depend on `@ludensagent/core`, Session/Run, the Agent Loop, a model
   client, or a game SDK.
 - L4 consumes only the capabilities fixed-description contract
-  (`@ludens/capabilities/resolution/fixed-description`), IR types, and the
+  (`@ludensagent/capabilities/resolution/fixed-description`), IR types, and the
   base `contracts` surface. It does not import the Resolver, Registry,
   Discovery, or validation implementation. `resolution/fixed-description` is
   the exact description contract module; its transitive imports are pure
@@ -159,8 +159,8 @@ behaviour, exercised here against a terminal P6 Notice.
 ## Validation
 
 ```bash
-npm run typecheck --workspace @ludens/execution
-npm test --workspace @ludens/execution
+npm run typecheck --workspace @ludensagent/execution
+npm test --workspace @ludensagent/execution
 node --test --experimental-test-coverage "test/**/*.test.ts"
 ```
 

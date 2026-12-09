@@ -18,24 +18,24 @@ import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 import type {
   Freshness,
   Provenance,
-} from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
 import type {
   KnowledgeApplicability,
   KnowledgeExactRef,
   KnowledgeSearchItem,
   KnowledgeSourceAuthority,
   KnowledgeVerification,
-} from "@ludens/cognitive-resources/knowledge/contracts";
+} from "@ludensagent/cognitive-resources/knowledge/contracts";
 import type {
   KnowledgeChunkDescriptor,
   KnowledgeDocumentDescriptor,
   KnowledgeSectionDescriptor,
   KnowledgeSourceIdentity,
-} from "@ludens/cognitive-resources/knowledge/ingestion";
+} from "@ludensagent/cognitive-resources/knowledge/ingestion";
 import type {
   KnowledgeBackend,
   KnowledgeDocumentIdentity,
@@ -53,16 +53,16 @@ import type {
   KnowledgeSourceSnapshot,
   KnowledgeSourceSnapshotStore,
   KnowledgeStoreTransaction,
-} from "@ludens/cognitive-resources/knowledge/ports";
-import { knowledgeHash } from "@ludens/cognitive-resources/knowledge/hash";
+} from "@ludensagent/cognitive-resources/knowledge/ports";
+import { knowledgeHash } from "@ludensagent/cognitive-resources/knowledge/hash";
 import {
   KnowledgeSchemaVersionError,
   SELECT_KNOWLEDGE_FTS_CHUNKS_SQL,
   applyKnowledgeStoreSchema,
   prepareKnowledgeFtsWriter,
   readKnowledgeFtsChunks,
-} from "@ludens/cognitive-resources/knowledge/sqlite/schema";
-import { DEFAULT_KNOWLEDGE_PROVIDER_ID } from "@ludens/cognitive-resources/knowledge/sqlite/shared";
+} from "@ludensagent/cognitive-resources/knowledge/sqlite/schema";
+import { DEFAULT_KNOWLEDGE_PROVIDER_ID } from "@ludensagent/cognitive-resources/knowledge/sqlite/shared";
 import type { SqliteWorkerHooks } from "../../sqlite/worker-protocol.ts";
 import {
   APPLICABILITY_KEYS,
@@ -71,7 +71,7 @@ import {
   errorMessage,
   externalSourceProvenance,
   isOneOf,
-} from "@ludens/cognitive-resources/knowledge/validation";
+} from "@ludensagent/cognitive-resources/knowledge/validation";
 
 const SNIPPET_MAX_CHARS = 320;
 

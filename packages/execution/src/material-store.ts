@@ -15,12 +15,12 @@ import type {
   ExecutionMaterial,
   ExecutionMaterialStore,
   MaterialCreateResult,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 import {
   EXECUTION_MATERIAL_FORMAT,
   EXECUTION_MATERIAL_SCHEMA_VERSION,
-} from "@ludens/execution/contracts";
-import { executionFailure } from "@ludens/execution/errors";
+} from "@ludensagent/execution/contracts";
+import { executionFailure } from "@ludensagent/execution/errors";
 
 const MATERIAL_FORMAT_VERSION = 1;
 const MAX_PENDING_PAGE = 100;

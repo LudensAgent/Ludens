@@ -13,17 +13,17 @@
 
 import type {
   DomainCallContext,
-} from "@ludens/cognitive-resources/contracts/provider";
+} from "@ludensagent/cognitive-resources/contracts/provider";
 import type {
   ResourceDiagnostics,
-} from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
 import type {
   KnowledgeAnchoredRef,
   KnowledgeApplicability,
   KnowledgeSourceAuthority,
   KnowledgeVerification,
-} from "@ludens/cognitive-resources/knowledge/contracts";
-import { knowledgeHash } from "@ludens/cognitive-resources/knowledge/hash";
+} from "@ludensagent/cognitive-resources/knowledge/contracts";
+import { knowledgeHash } from "@ludensagent/cognitive-resources/knowledge/hash";
 
 /** Parser changes must be able to trigger a rebuild of stored documents. */
 export const KNOWLEDGE_PARSER_VERSION = 1;

@@ -1,16 +1,16 @@
-import { createContextPorts } from "@ludens/core/extensions/context-router.ts";
-import { createResourceTools } from "@ludens/core/extensions/resource-tools.ts";
+import { createContextPorts } from "@ludensagent/core/extensions/context-router.ts";
+import { createResourceTools } from "@ludensagent/core/extensions/resource-tools.ts";
 import {
   createResourceService,
   type ResourceService,
   type ResourceView,
-} from "@ludens/core/extensions/resources.ts";
-import type { ContextPorts } from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/extensions/resources.ts";
+import type { ContextPorts } from "@ludensagent/core/context/types.ts";
 import type {
   ResourceAccessContext,
   ResourceProvider,
-} from "@ludens/core/extensions/types.ts";
-import { providerMatchesAccess } from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/types.ts";
+import { providerMatchesAccess } from "@ludensagent/core/extensions/validation.ts";
 import {
   isNonEmptyString,
   isNonNegativeInteger,
@@ -18,14 +18,14 @@ import {
   isPositiveInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
   ToolHandlerResult,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 import {
   SubagentError,
   type DelegatedResearchResources,
@@ -34,7 +34,7 @@ import {
   type DelegationAdmissionPolicy,
   type ResearchBudget,
   type ResearchGrant,
-} from "@ludens/core/subagents/types.ts";
+} from "@ludensagent/core/subagents/types.ts";
 
 const MAX_TASK_CHARS = 20_000;
 const MAX_INPUT_TEXT_CHARS = 16_000;

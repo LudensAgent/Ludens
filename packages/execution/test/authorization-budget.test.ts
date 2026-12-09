@@ -5,19 +5,19 @@ import type {
   SkillIrDocument,
   SkillIrNode,
   SkillValueExpression,
-} from "@ludens/capabilities/ir/types";
-import type { FixedExecutionDescription } from "@ludens/capabilities/resolution/fixed-description";
+} from "@ludensagent/capabilities/ir/types";
+import type { FixedExecutionDescription } from "@ludensagent/capabilities/resolution/fixed-description";
 import {
   createExecutionMaterial,
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
   deriveMaterialRef,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import type {
   AdapterEffectDeclaration,
   SkillGrantAuthority,
   SkillGrantCheck,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   BASE_REF,
   NESTED_CHILD_REF,

@@ -8,7 +8,7 @@ import {
   createProviderStore,
   ProviderStoreError,
   type ProviderStore,
-} from "@ludens/control-plane/providers";
+} from "@ludensagent/control-plane/providers";
 
 async function withStore(
   run: (store: ProviderStore, dataDir: string) => Promise<void>

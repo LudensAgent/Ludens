@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { AgentLoopError } from "@ludens/core/agent/errors.ts";
-import { createSimpleAgentRequestBuilder } from "@ludens/core/agent/request-builder.ts";
-import type { SimpleAgentRequestBuilderOptions } from "@ludens/core/agent/request-builder.ts";
-import { isProviderError } from "@ludens/core/protocol/errors.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import { createEchoTool } from "@ludens/core/tools/examples/index.ts";
+import { AgentLoopError } from "@ludensagent/core/agent/errors.ts";
+import { createSimpleAgentRequestBuilder } from "@ludensagent/core/agent/request-builder.ts";
+import type { SimpleAgentRequestBuilderOptions } from "@ludensagent/core/agent/request-builder.ts";
+import { isProviderError } from "@ludensagent/core/protocol/errors.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import { createEchoTool } from "@ludensagent/core/tools/examples/index.ts";
 import {
   assistantToolCall,
   createInMemoryHarness,

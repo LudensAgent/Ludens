@@ -6,5 +6,5 @@
  * assessment records live in their own cognition submodules.
  */
 
-export * from "@ludens/cognitive-resources/cognition/contracts/types";
-export * from "@ludens/cognitive-resources/cognition/contracts/domain-results";
+export * from "@ludensagent/cognitive-resources/cognition/contracts/types";
+export * from "@ludensagent/cognitive-resources/cognition/contracts/domain-results";

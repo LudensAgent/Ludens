@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createFileSessionStorage } from "@ludens/core/session/file-storage.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
-import type { ReasoningMode } from "@ludens/core/session/types.ts";
+import { createFileSessionStorage } from "@ludensagent/core/session/file-storage.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { ReasoningMode } from "@ludensagent/core/session/types.ts";
 import {
   createClock,
   createIds,

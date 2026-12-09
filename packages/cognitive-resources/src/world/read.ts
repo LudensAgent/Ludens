@@ -16,7 +16,7 @@ import {
   type ResourceDiagnostics,
   type ResourceIssue,
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   normalizeGeneration,
   normalizeWorldFactScope,
@@ -24,24 +24,24 @@ import {
   type WorldFactScope,
   type WorldIdentity,
   type WorldSubjectRef,
-} from "@ludens/cognitive-resources/world/identity";
-import type { WorldFactOrigin } from "@ludens/cognitive-resources/world/observation";
+} from "@ludensagent/cognitive-resources/world/identity";
+import type { WorldFactOrigin } from "@ludensagent/cognitive-resources/world/observation";
 import {
   worldPropertyKeyText,
   type WorldPropertyKey,
   type WorldPropertyValue,
-} from "@ludens/cognitive-resources/world/property";
+} from "@ludensagent/cognitive-resources/world/property";
 import {
   evaluateWorldFreshness,
   type WorldFreshnessPolicy,
-} from "@ludens/cognitive-resources/world/freshness";
+} from "@ludensagent/cognitive-resources/world/freshness";
 import {
   worldRevisionNumber,
   type WorldChangeEvent,
   type WorldFreshnessStatus,
   type WorldKnowledgeState,
   type WorldStateItem,
-} from "@ludens/cognitive-resources/world/state";
+} from "@ludensagent/cognitive-resources/world/state";
 import {
   compareWorldText,
   worldFactAddressKey,
@@ -51,7 +51,7 @@ import {
   type WorldProjectionRecord,
   type WorldStore,
   type WorldStoreTransaction,
-} from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/ports";
 import type {
   WorldChangeQuery,
   WorldChangeQueryResult,
@@ -63,8 +63,8 @@ import type {
   WorldUnknownItem,
   WorldUnknownQuery,
   WorldUnknownQueryResult,
-} from "@ludens/cognitive-resources/world/query";
-import { WORLD_QUERY_LIMITS } from "@ludens/cognitive-resources/world/query";
+} from "@ludensagent/cognitive-resources/world/query";
+import { WORLD_QUERY_LIMITS } from "@ludensagent/cognitive-resources/world/query";
 
 const MAX_SCAN_PAGES = 8;
 const MAX_HISTORY_CHANGES = 1_000;

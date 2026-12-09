@@ -14,15 +14,15 @@ import type {
   LockedClosureValidator,
   RegistryContext,
   SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
-import { skillRefKey } from "@ludens/capabilities/registry/identity";
-import type { ContractResolver } from "@ludens/capabilities/validation/contracts";
-import { failure } from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/registry";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
+import { skillRefKey } from "@ludensagent/capabilities/registry/identity";
+import type { ContractResolver } from "@ludensagent/capabilities/validation/contracts";
+import { failure } from "@ludensagent/capabilities/validation/diagnostics";
 import {
   buildSkillClosure,
   type SkillClosureLimits,
-} from "@ludens/capabilities/resolution/dependency-graph";
+} from "@ludensagent/capabilities/resolution/dependency-graph";
 
 export interface SkillLockedClosureValidatorOptions {
   /**

@@ -7,8 +7,8 @@
 
 import type {
   ContractDefinition,
-} from "@ludens/capabilities/validation/contracts";
-import type { BaseSkillDefinitionInput } from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/validation/contracts";
+import type { BaseSkillDefinitionInput } from "@ludensagent/capabilities/registry";
 import {
   GRIDWORLD_GAME_ID,
   GRIDWORLD_GAME_VERSION,
@@ -17,7 +17,7 @@ import {
   GRIDWORLD_PACKAGE_ID,
   GRIDWORLD_PACKAGE_VERSION,
   GRIDWORLD_RUNTIME_VERSION,
-} from "@ludens/gridworld-adapter/gridworld";
+} from "@ludensagent/gridworld-adapter/gridworld";
 
 export const GRIDWORLD_CONTRACT_IDS = {
   targetInput: "ludens.gridworld.contract.target.input",

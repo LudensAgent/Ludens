@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { parseHealth, parseSessionDetail, parseSessionSpec } from "@ludens/console/api/validate";
+import { parseHealth, parseSessionDetail, parseSessionSpec } from "@ludensagent/console/api/validate";
 import {
   buildSessionSpec,
   validateSupervisionDraft,
-} from "@ludens/console/pages/session-draft";
-import { applySessionEvent, emptySessionModel } from "@ludens/console/stream/session-model";
+} from "@ludensagent/console/pages/session-draft";
+import { applySessionEvent, emptySessionModel } from "@ludensagent/console/stream/session-model";
 
 describe("console Session supervision contract and reducer", () => {
   it("validates supervision draft defaults, bounds, and cross-field rules", () => {

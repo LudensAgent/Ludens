@@ -4,7 +4,7 @@ import { testContext } from "../tools/helpers.ts";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAgendaStore, createAgendaTools, createFileAgendaPersistence, createInMemoryAgendaPersistence, type AgendaItem } from "@ludens/core/context-state";
+import { createAgendaStore, createAgendaTools, createFileAgendaPersistence, createInMemoryAgendaPersistence, type AgendaItem } from "@ludensagent/core/context-state";
 
 test("agenda deduplicates matching open and active items across languages", async () => {
   for (const [original, similar] of [

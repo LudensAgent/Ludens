@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
-import type { SessionDetailView } from "@ludens/control-plane/api-types";
-import { useConsole } from "@ludens/console/console-context";
+import type { SessionDetailView } from "@ludensagent/control-plane/api-types";
+import { useConsole } from "@ludensagent/console/console-context";
 import {
   DEFAULT_ACTION_THOUGHT_GUIDANCE,
   DEFAULT_SUPERVISION_HEALTH_CHECK_SECONDS,
@@ -16,10 +16,10 @@ import {
   splitNamespaces,
   validateActionThoughtDraft,
   validateSupervisionDraft,
-} from "@ludens/console/pages/session-draft";
-import { useAction } from "@ludens/console/pages/use-action";
-import { useToast } from "@ludens/console/toast";
-import { Badge, ErrorNote, Modal } from "@ludens/console/ui";
+} from "@ludensagent/console/pages/session-draft";
+import { useAction } from "@ludensagent/console/pages/use-action";
+import { useToast } from "@ludensagent/console/toast";
+import { Badge, ErrorNote, Modal } from "@ludensagent/console/ui";
 import styles from "./sessions.module.css";
 
 /**

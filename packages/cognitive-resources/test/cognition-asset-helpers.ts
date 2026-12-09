@@ -2,7 +2,7 @@
  * Minimal valid L5.5 assets shared by store, provider and integration tests.
  */
 
-import type { ResourceRef } from "@ludens/cognitive-resources/contracts";
+import type { ResourceRef } from "@ludensagent/cognitive-resources/contracts";
 import {
   createAssessment,
   createBehavioralTrait,
@@ -15,15 +15,15 @@ import {
   createStockPolicy,
   type Blueprint,
   type CognitiveAsset,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   computeProposalDigest,
   parseLearningProposalInput,
   parseLearningRecord,
-} from "@ludens/cognitive-resources/cognition/learning/validation";
+} from "@ludensagent/cognitive-resources/cognition/learning/validation";
 import type {
   LearningEvidenceDescriptor,
-} from "@ludens/cognitive-resources/cognition/learning/types";
+} from "@ludensagent/cognitive-resources/cognition/learning/types";
 import { evidence } from "./cognition-test-helpers.ts";
 
 export const PLAN_REF: ResourceRef = {

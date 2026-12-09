@@ -16,14 +16,14 @@ import {
 import fs from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { DomainProviderError, isDomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
-import { parseResourceRef } from "@ludens/cognitive-resources/contracts/validation";
+import { DomainProviderError, isDomainProviderError } from "@ludensagent/cognitive-resources/contracts/errors";
+import { parseResourceRef } from "@ludensagent/cognitive-resources/contracts/validation";
 import {
   createInMemoryCognitiveAssetStore,
   isValidatedStoreSnapshot,
   type CognitiveAssetSnapshot,
   type CognitiveAssetStore,
-} from "@ludens/cognitive-resources/cognition/store";
+} from "@ludensagent/cognitive-resources/cognition/store";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -32,7 +32,7 @@ import {
   readNonNegativeInteger,
   readRecord,
   invalid,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 
 const MAX_ID_CHARS = 200;
 const MAX_SNAPSHOT_ENTRIES = 10_000;

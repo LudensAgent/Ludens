@@ -1,4 +1,4 @@
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 
 /** One evidence reference claimed by a distillation draft. */
 export type DistillationFreshness =

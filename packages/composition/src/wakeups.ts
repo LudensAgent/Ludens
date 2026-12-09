@@ -11,12 +11,12 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
-import type { ReasoningMode } from "@ludens/core/session";
-import type { RegisteredTool } from "@ludens/core/tools";
+import type { ReasoningMode } from "@ludensagent/core/session";
+import type { RegisteredTool } from "@ludensagent/core/tools";
 
-import { createSerialQueue } from "@ludens/composition/packages/serialize";
-import { assertSafePathSegment } from "@ludens/composition/path-segments";
-import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
+import { createSerialQueue } from "@ludensagent/composition/packages/serialize";
+import { assertSafePathSegment } from "@ludensagent/composition/path-segments";
+import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
 
 export const SCHEDULE_WAKEUP_TOOL_NAME = "session__schedule_wakeup";
 export const MAX_SCHEDULE_WAKEUP_SECONDS = 120;

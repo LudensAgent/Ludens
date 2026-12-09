@@ -1,16 +1,16 @@
 import type {
   MindMessage,
   ToolCall,
-} from "@ludens/core/protocol";
+} from "@ludensagent/core/protocol";
 import {
   isMessageRole,
   isNonEmptyString,
   isNonNegativeInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import { parseStoredMetadata } from "@ludens/core/session/metadata-validation.ts";
-import { parseToolCallShape } from "@ludens/core/session/tool-call.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import { parseStoredMetadata } from "@ludensagent/core/session/metadata-validation.ts";
+import { parseToolCallShape } from "@ludensagent/core/session/tool-call.ts";
 
 type StoredMessageCorruptCode = "session_corrupt" | "transcript_corrupt";
 

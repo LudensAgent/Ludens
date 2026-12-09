@@ -5,18 +5,18 @@
  * trigger acquisition, consumption or allocation.
  */
 
-import { resourceKey } from "@ludens/cognitive-resources/cognition/record-validation";
+import { resourceKey } from "@ludensagent/cognitive-resources/cognition/record-validation";
 import {
   appendRevisionDocument,
   currentRevisionDocument,
-} from "@ludens/cognitive-resources/cognition/revision-chain";
-import { availableOf } from "@ludens/cognitive-resources/cognition/economics/resource-economy";
-import { invalid } from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/revision-chain";
+import { availableOf } from "@ludensagent/cognitive-resources/cognition/economics/resource-economy";
+import { invalid } from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   parseResourceAssetSnapshot,
   parseStockPolicy,
   parseStockPolicyRevision,
-} from "@ludens/cognitive-resources/cognition/economics/validation";
+} from "@ludensagent/cognitive-resources/cognition/economics/validation";
 import type {
   ResourceAssetSnapshot,
   StockGap,
@@ -24,7 +24,7 @@ import type {
   StockPolicy,
   StockPolicyRevision,
   StockTarget,
-} from "@ludens/cognitive-resources/cognition/economics/types";
+} from "@ludensagent/cognitive-resources/cognition/economics/types";
 
 export interface CreateStockPolicyInput {
   readonly id: string;

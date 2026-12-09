@@ -9,20 +9,20 @@ import type {
   AdapterLease,
   GameAdapterHost,
   GameAdapterModule,
-} from "@ludens/composition/adapter-module";
+} from "@ludensagent/composition/adapter-module";
 import {
   formatAdapterConformanceReport,
   runAdapterConformance,
   type AdapterConformanceHarness,
   type ConformanceOperationCase,
-} from "@ludens/composition/conformance";
+} from "@ludensagent/composition/conformance";
 import {
   createGridworldAdapterModule,
   createGridworldImplementations,
   GridworldHost,
   GRIDWORLD_BASE_SKILLS,
-} from "@ludens/gridworld-adapter";
-import type { BaseImplementationIdentity } from "@ludens/execution";
+} from "@ludensagent/gridworld-adapter";
+import type { BaseImplementationIdentity } from "@ludensagent/execution";
 
 const BINDING = { portId: "conformance-port", scopeId: "conformance-world" };
 const WORLD = {

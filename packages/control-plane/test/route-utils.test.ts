@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { HttpError } from "@ludens/control-plane/http";
+import { HttpError } from "@ludensagent/control-plane/http";
 import {
   MAX_PAGE_LIMIT,
   paginate,
-} from "@ludens/control-plane/pagination";
+} from "@ludensagent/control-plane/pagination";
 import {
   objectBody,
   optionalRevision,
   pageInput,
   requiredString,
-} from "@ludens/control-plane/route-utils";
+} from "@ludensagent/control-plane/route-utils";
 
 function expectHttp(
   run: () => unknown,

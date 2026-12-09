@@ -1,12 +1,12 @@
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
 import type {
   ActiveContextSnapshot,
   MindSession,
   TranscriptEntry,
   TranscriptSequence,
   TurnId,
-} from "@ludens/core/session/types.ts";
-import type { SequenceCoverage } from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/session/types.ts";
+import type { SequenceCoverage } from "@ludensagent/core/context/types.ts";
 
 /**
  * Deterministic history window start for block-aligned trimming.

@@ -15,7 +15,7 @@ import {
   parseResourceRef,
   parseResourceScope,
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 
 function sameDependency(
   left: { ref: ResourceRef; epoch: string },

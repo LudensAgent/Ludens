@@ -4,35 +4,35 @@ import test, { type TestContext } from "node:test";
 import {
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
-} from "@ludens/core/context-state/workspace-store.ts";
+} from "@ludensagent/core/context-state/workspace-store.ts";
 import {
   createInMemoryExecutionJournal,
   type ExecutionJournal,
-} from "@ludens/core/execution/journal.ts";
-import { createLongRunningToolHandler } from "@ludens/core/execution/tool-handler.ts";
+} from "@ludensagent/core/execution/journal.ts";
+import { createLongRunningToolHandler } from "@ludensagent/core/execution/tool-handler.ts";
 import type {
   ExecutionBinding,
   ExecutionPort,
   ExecutionRuntime,
   ExternalExecutionEvent,
   ExternalExecutionRequest,
-} from "@ludens/core/execution/types.ts";
-import type { GameAdapterPort } from "@ludens/core/extensions/adapter-registry.ts";
+} from "@ludensagent/core/execution/types.ts";
+import type { GameAdapterPort } from "@ludensagent/core/extensions/adapter-registry.ts";
 import type {
   CapabilityProvider,
   CognitiveProvider,
   ResourceBinding,
   ResourceProvider,
-} from "@ludens/core/extensions/types.ts";
-import { deriveExecutionBindingKey } from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/types.ts";
+import { deriveExecutionBindingKey } from "@ludensagent/core/extensions/validation.ts";
 import {
   DEFAULT_FAST_REASONING_TEMPLATE,
   buildReasoningProfiles,
-} from "@ludens/core/reasoning/profiles.ts";
-import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
-import { createReferenceToolPackages } from "@ludens/core/tool-packages/index.ts";
-import type { ToolPackageInput } from "@ludens/core/tool-packages/types.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime/index.ts";
+import { createReferenceToolPackages } from "@ludensagent/core/tool-packages/index.ts";
+import type { ToolPackageInput } from "@ludensagent/core/tool-packages/types.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 import {
   createFakeProvider,
   metadataOf,

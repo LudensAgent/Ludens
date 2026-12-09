@@ -1,10 +1,10 @@
-import type { EventManager } from "@ludens/core/events/event-manager.ts";
-import { invalidEventInput } from "@ludens/core/events/errors.ts";
+import type { EventManager } from "@ludensagent/core/events/event-manager.ts";
+import { invalidEventInput } from "@ludensagent/core/events/errors.ts";
 import type {
   GameEventNormalizer,
   GameEventSource,
-} from "@ludens/core/events/types.ts";
-import { isRecord } from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/events/types.ts";
+import { isRecord } from "@ludensagent/core/protocol/guards.ts";
 
 export interface EventIngressOptions {
   source: GameEventSource;

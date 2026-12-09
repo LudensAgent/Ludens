@@ -5,14 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import type { AuditLog } from "@ludens/control-plane/audit";
-import { loadControlPlaneConfig } from "@ludens/control-plane/config";
-import { HttpError, type ControlRoute } from "@ludens/control-plane/http";
-import type { IdempotencyStore } from "@ludens/control-plane/idempotency";
+import type { AuditLog } from "@ludensagent/control-plane/audit";
+import { loadControlPlaneConfig } from "@ludensagent/control-plane/config";
+import { HttpError, type ControlRoute } from "@ludensagent/control-plane/http";
+import type { IdempotencyStore } from "@ludensagent/control-plane/idempotency";
 import {
   createControlPlaneServer,
   type ControlPlaneServer,
-} from "@ludens/control-plane/server";
+} from "@ludensagent/control-plane/server";
 
 const TOKEN = "t".repeat(32);
 const AUTH = { authorization: `Bearer ${TOKEN}` };

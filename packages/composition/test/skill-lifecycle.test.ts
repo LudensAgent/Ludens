@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import type {
   CandidateView,
   ExactSkillView,
@@ -10,7 +10,7 @@ import type {
   RegistrySkillSummary,
   SkillDefinition,
   TrialRecord,
-} from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/registry";
 import {
   createCatalogHygieneDetector,
   createExecutionLifecycleObservation,
@@ -20,13 +20,13 @@ import {
   createUntriedCandidateDetector,
   type RegistryFact,
   type SkillLifecycleRegistryPort,
-} from "@ludens/composition/skill-lifecycle";
+} from "@ludensagent/composition/skill-lifecycle";
 import type {
   LearningDetector,
   LearningDetectorContext,
   LearningFact,
   LearningSignal,
-} from "@ludens/composition/learning-signals";
+} from "@ludensagent/composition/learning-signals";
 
 const START = Date.parse("2026-11-20T00:00:00.000Z");
 const MINUTE = 60_000;

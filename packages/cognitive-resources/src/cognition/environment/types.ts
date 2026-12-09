@@ -12,7 +12,7 @@ import type {
   EvidenceRef,
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 
 export const FACILITY_LIFECYCLE_STATUSES = [
   "proposed",

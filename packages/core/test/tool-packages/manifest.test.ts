@@ -5,7 +5,7 @@ import {
   ToolPackageError,
   defineToolPackage,
   isToolPackageError,
-} from "@ludens/core/tool-packages/index.ts";
+} from "@ludensagent/core/tool-packages/index.ts";
 
 // Deliberately mutable so negative cases can corrupt a valid fixture.
 function validInput() {

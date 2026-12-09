@@ -1,16 +1,16 @@
-import { parseSkillIr } from "@ludens/capabilities/ir/parser";
-import type { SkillIrLimits } from "@ludens/capabilities/ir/types";
-import { invalidInput } from "@ludens/capabilities/registry/errors";
+import { parseSkillIr } from "@ludensagent/capabilities/ir/parser";
+import type { SkillIrLimits } from "@ludensagent/capabilities/ir/types";
+import { invalidInput } from "@ludensagent/capabilities/registry/errors";
 import {
   assertKnownKeys,
   readPlainObject,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
-import { readSkillDataSchema } from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/registry/identity";
+import { readSkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
 import {
   failure,
   SkillValidationFailure,
-} from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/validation/diagnostics";
 import {
   DEFAULT_SKILL_JS_LIMITS,
   SKILL_JS_FORMAT,
@@ -18,7 +18,7 @@ import {
   type SkillJsDocument,
   type SkillJsLimits,
   type SkillJsRuntimeLimits,
-} from "@ludens/capabilities/js/types";
+} from "@ludensagent/capabilities/js/types";
 
 export function detectDerivedArtifactFormat(content: string): string | null {
   try {

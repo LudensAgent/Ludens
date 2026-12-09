@@ -2,8 +2,8 @@ import {
   isNonEmptyString,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { DistillationReceipt } from "@ludens/core/context-state/distillation-types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { DistillationReceipt } from "@ludensagent/core/context-state/distillation-types.ts";
 
 /**
  * Parses only the receipt fields the runtime itself wrote on the successful

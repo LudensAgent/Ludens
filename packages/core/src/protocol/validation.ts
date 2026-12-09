@@ -1,15 +1,15 @@
-import { ProviderError } from "@ludens/core/protocol/errors.ts";
+import { ProviderError } from "@ludensagent/core/protocol/errors.ts";
 import {
   isNonEmptyString,
   isPlainObject,
   isReasoningEffort,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { ToolCall } from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { ToolCall } from "@ludensagent/core/protocol/message.ts";
 import type {
   ModelRequest,
   ReasoningRequest,
-} from "@ludens/core/protocol/model.ts";
+} from "@ludensagent/core/protocol/model.ts";
 
 interface ToolCallState {
   seenIds: Set<string>;

@@ -1,11 +1,11 @@
 import type {
   ContextRetrievalPlan,
   ContextRetrievalSource,
-} from "@ludens/core/context/types.ts";
-import { invalidEventInput } from "@ludens/core/events/errors.ts";
-import type { ContextRequirements } from "@ludens/core/events/types.ts";
-import { CONTEXT_REQUIREMENT_FIELDS } from "@ludens/core/events/validation.ts";
-import { isPositiveInteger } from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/context/types.ts";
+import { invalidEventInput } from "@ludensagent/core/events/errors.ts";
+import type { ContextRequirements } from "@ludensagent/core/events/types.ts";
+import { CONTEXT_REQUIREMENT_FIELDS } from "@ludensagent/core/events/validation.ts";
+import { isPositiveInteger } from "@ludensagent/core/protocol/guards.ts";
 
 export const MAX_CONTEXT_QUERY_LENGTH = 512;
 

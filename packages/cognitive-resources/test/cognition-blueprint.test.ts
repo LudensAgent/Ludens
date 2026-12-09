@@ -10,8 +10,8 @@ import {
   reviseBlueprint,
   type BlueprintRepresentation,
   type BlueprintRevisionInput,
-} from "@ludens/cognitive-resources/cognition";
-import { parseBlueprint } from "@ludens/cognitive-resources/cognition/blueprint/validation";
+} from "@ludensagent/cognitive-resources/cognition";
+import { parseBlueprint } from "@ludensagent/cognitive-resources/cognition/blueprint/validation";
 import {
   evidence,
   expectInvalid,

@@ -13,25 +13,25 @@
  * supplied by composition, not evidence produced by the Adapter.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   createSkillDiscovery,
   type SkillDiscovery,
-} from "@ludens/capabilities/discovery";
-import { createSkillValidator } from "@ludens/capabilities/validation/validator";
+} from "@ludensagent/capabilities/discovery";
+import { createSkillValidator } from "@ludensagent/capabilities/validation/validator";
 import {
   createSkillLockedClosureValidator,
   createSkillResolver,
   type TrustedResolveEnvironment,
-} from "@ludens/capabilities/resolution";
+} from "@ludensagent/capabilities/resolution";
 import {
   createSkillRegistry,
   type RegistryContext,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { createFileRegistryStore } from "@ludens/capabilities/storage/file-store";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { createFileRegistryStore } from "@ludensagent/capabilities/storage/file-store";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 import type {
   AdapterEffectDeclaration,
   AdapterEffectReserveReply,
@@ -45,51 +45,51 @@ import type {
   SkillAdapterPort,
   SkillGrantAuthority,
   SkillGrantDecision,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
   type ExecutionMaterialStore,
   type SkillExecutionRuntime,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   createInMemoryExecutionJournal,
   type ExecutionJournal,
-} from "@ludens/core/execution/journal.ts";
-import type { ExecutionRuntime } from "@ludens/core/execution/types.ts";
-import type { GameAdapterPort } from "@ludens/core/extensions/adapter-registry.ts";
+} from "@ludensagent/core/execution/journal.ts";
+import type { ExecutionRuntime } from "@ludensagent/core/execution/types.ts";
+import type { GameAdapterPort } from "@ludensagent/core/extensions/adapter-registry.ts";
 import type {
   ResourceBinding,
   ResourceProvider,
-} from "@ludens/core/extensions/types.ts";
-import { createSkillCapabilityProvider } from "@ludens/core/extensions/capability-provider.ts";
-import { deriveExecutionBindingKey } from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/types.ts";
+import { createSkillCapabilityProvider } from "@ludensagent/core/extensions/capability-provider.ts";
+import { deriveExecutionBindingKey } from "@ludensagent/core/extensions/validation.ts";
 import {
   buildReasoningProfiles,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning/profiles.ts";
-import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime/index.ts";
 import type {
   MindRuntimeInst,
   MindRuntimeInstOptions,
   MindRuntimeStateSnapshotOptions,
   MindRuntimeToolPackageOptions,
-} from "@ludens/core/runtime/types.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import type { SessionStorage } from "@ludens/core/session/storage.ts";
-import { createSkillExecutionPort } from "@ludens/core/skill-execution/port.ts";
-import { createSkillExecutionTools } from "@ludens/core/skill-execution/tools.ts";
-import { createSkillManagementTools } from "@ludens/core/skill-management/tools.ts";
+} from "@ludensagent/core/runtime/types.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import type { SessionStorage } from "@ludensagent/core/session/storage.ts";
+import { createSkillExecutionPort } from "@ludensagent/core/skill-execution/port.ts";
+import { createSkillExecutionTools } from "@ludensagent/core/skill-execution/tools.ts";
+import { createSkillManagementTools } from "@ludensagent/core/skill-management/tools.ts";
 import type {
   ToolAccessPolicy,
   ToolAccessRequest,
-} from "@ludens/core/tools/dispatcher.ts";
+} from "@ludensagent/core/tools/dispatcher.ts";
 import type {
   ContractDefinition,
   ContractResolver,
   SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
-import type { SkillDefinitionInput } from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/validation/contracts";
+import type { SkillDefinitionInput } from "@ludensagent/capabilities/registry";
 import {
   createFakeProvider,
   type FakeProvider,

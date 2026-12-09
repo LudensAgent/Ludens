@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import type { SessionService } from "@ludens/composition/session-service";
-import { createEventHub } from "@ludens/control-plane/event-hub";
+import type { SessionService } from "@ludensagent/composition/session-service";
+import { createEventHub } from "@ludensagent/control-plane/event-hub";
 import {
   createRouteTable,
   HttpError,
   type RequestContext,
-} from "@ludens/control-plane/http";
-import { createStreamRoutes } from "@ludens/control-plane/stream-routes";
-import { createStreamTicketStore } from "@ludens/control-plane/stream-tickets";
+} from "@ludensagent/control-plane/http";
+import { createStreamRoutes } from "@ludensagent/control-plane/stream-routes";
+import { createStreamTicketStore } from "@ludensagent/control-plane/stream-tickets";
 
 function context(
   response: unknown,

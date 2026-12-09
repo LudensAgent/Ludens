@@ -1,5 +1,5 @@
-import { isPlainObject } from "@ludens/core/protocol/guards.ts";
-import type { ToolArgumentIssue } from "@ludens/core/tools/types.ts";
+import { isPlainObject } from "@ludensagent/core/protocol/guards.ts";
+import type { ToolArgumentIssue } from "@ludensagent/core/tools/types.ts";
 
 const MAX_ISSUES = 10;
 const MAX_VALIDATION_DEPTH = 2;

@@ -6,9 +6,9 @@ import {
   renderProjectedToolContent,
   validateProjectionPlan,
   validateProjectionReceipt,
-} from "@ludens/core/context/projection.ts";
-import type { ContextProjectionPlan } from "@ludens/core/context/types.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/context/projection.ts";
+import type { ContextProjectionPlan } from "@ludensagent/core/context/types.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
 import {
   assistantToolCall,
   toolResultMessage,

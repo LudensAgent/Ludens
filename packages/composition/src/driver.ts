@@ -8,19 +8,19 @@
  * a Skill, and never edits a standing plan.
  */
 
-import type { ContextSignal } from "@ludens/core/context";
-import type { MindRuntimeRunInput } from "@ludens/core/runtime";
-import type { SessionService } from "@ludens/composition/session-service";
+import type { ContextSignal } from "@ludensagent/core/context";
+import type { MindRuntimeRunInput } from "@ludensagent/core/runtime";
+import type { SessionService } from "@ludensagent/composition/session-service";
 import {
   DEFAULT_IDLE_HEARTBEAT_SECONDS,
   DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS,
   DEFAULT_SESSION_LIMITS,
-} from "@ludens/composition/profiles";
-import type { ContinuationStateSnapshot } from "@ludens/composition/continuation";
+} from "@ludensagent/composition/profiles";
+import type { ContinuationStateSnapshot } from "@ludensagent/composition/continuation";
 import type {
   ScheduledWakeup,
   WakeupStore,
-} from "@ludens/composition/wakeups";
+} from "@ludensagent/composition/wakeups";
 
 /** Minimum elapsed quiet runtime before launching one non-blocking pre-plan Run. */
 const PRE_PLAN_DELAY_MS = 20_000;

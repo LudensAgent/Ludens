@@ -2,16 +2,16 @@ import {
   isNonEmptyString,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 import {
   isToolResultStatus as isBaseToolResultStatus,
-} from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/protocol/message.ts";
 import type {
   MessageKind,
   MessageMetadata,
   ToolResultStatus,
-} from "@ludens/core/protocol";
-import { SessionError } from "@ludens/core/session/errors.ts";
+} from "@ludensagent/core/protocol";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
 
 const MESSAGE_KINDS: ReadonlySet<MessageKind> = new Set([
   "summary",

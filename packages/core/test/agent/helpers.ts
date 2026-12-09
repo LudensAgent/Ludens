@@ -1,10 +1,10 @@
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
 import type {
   FinishReason,
   ModelRequest,
   ModelResponse,
-} from "@ludens/core/protocol/model.ts";
-import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
+} from "@ludensagent/core/protocol/model.ts";
+import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
 import type {
   FailureInfo,
   MindRun,
@@ -12,27 +12,27 @@ import type {
   MindTrigger,
   MindTurn,
   RunStatus,
-} from "@ludens/core/session/types.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import type { SessionStorage } from "@ludens/core/session/storage.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
+} from "@ludensagent/core/session/types.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { SessionStorage } from "@ludensagent/core/session/storage.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
 import type {
   AgentLoop,
   AgentLoopDependencies,
   AgentRequestBuilder,
   AgentRunBudget,
-} from "@ludens/core/agent/types.ts";
-import { createAgentLoop } from "@ludens/core/agent/agent-loop.ts";
-import { createSimpleAgentRequestBuilder } from "@ludens/core/agent/request-builder.ts";
+} from "@ludensagent/core/agent/types.ts";
+import { createAgentLoop } from "@ludensagent/core/agent/agent-loop.ts";
+import { createSimpleAgentRequestBuilder } from "@ludensagent/core/agent/request-builder.ts";
 import type {
   ToolAccessPolicy,
   ToolDispatcher,
-} from "@ludens/core/tools/dispatcher.ts";
-import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/dispatcher.ts";
+import { createToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 import { createClock, createIds, userMessage } from "../session/helpers.ts";
 import { testTool } from "../tools/helpers.ts";
 

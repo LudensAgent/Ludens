@@ -4,22 +4,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { createSkillLockedClosureValidator } from "@ludens/capabilities/resolution";
-import type { RegistryContext } from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import type { SkillDefinitionInput } from "@ludens/capabilities/registry";
-import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
-import type { GameAdapterHost } from "@ludens/composition/adapter-module";
-import type { WorldObservationBatch } from "@ludens/cognitive-resources/world";
-import { createSqliteKnowledgeProvider } from "@ludens/cognitive-resources/knowledge-sqlite";
-import { createLeaseManager } from "@ludens/composition/lease";
-import { createCompositionPrompts } from "@ludens/composition/prompts";
-import { createSessionRuntime } from "@ludens/composition/session-runtime";
+import { createSkillLockedClosureValidator } from "@ludensagent/capabilities/resolution";
+import type { RegistryContext } from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import type { SkillDefinitionInput } from "@ludensagent/capabilities/registry";
+import type { ContractDefinition } from "@ludensagent/capabilities/validation/contracts";
+import type { GameAdapterHost } from "@ludensagent/composition/adapter-module";
+import type { WorldObservationBatch } from "@ludensagent/cognitive-resources/world";
+import { createSqliteKnowledgeProvider } from "@ludensagent/cognitive-resources/knowledge-sqlite";
+import { createLeaseManager } from "@ludensagent/composition/lease";
+import { createCompositionPrompts } from "@ludensagent/composition/prompts";
+import { createSessionRuntime } from "@ludensagent/composition/session-runtime";
 import {
   createDeploymentStores,
   type KnowledgeStore,
-} from "@ludens/composition/stores";
-import { deriveEnvironmentBindingId } from "@ludens/composition/events";
+} from "@ludensagent/composition/stores";
+import { deriveEnvironmentBindingId } from "@ludensagent/composition/events";
 import {
   createGridworldAdapterModule,
   createGridworldImplementations,
@@ -32,17 +32,17 @@ import {
   GRIDWORLD_SPATIAL_FRAME,
   GRIDWORLD_SPATIAL_SPACE,
   gridworldBaseDefinitionFor,
-} from "@ludens/gridworld-adapter";
-import type { BaseImplementationIdentity } from "@ludens/execution";
-import type { ModelProvider } from "@ludens/core/providers";
-import type { ModelResponse } from "@ludens/core/protocol";
+} from "@ludensagent/gridworld-adapter";
+import type { BaseImplementationIdentity } from "@ludensagent/execution";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { ModelResponse } from "@ludensagent/core/protocol";
 import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning";
-import type { L3SpatialEnvironmentIdentity } from "@ludens/core/extensions";
-import type { TranscriptEntry } from "@ludens/core/session";
+} from "@ludensagent/core/reasoning";
+import type { L3SpatialEnvironmentIdentity } from "@ludensagent/core/extensions";
+import type { TranscriptEntry } from "@ludensagent/core/session";
 
 const WORLD = { worldKey: "world-1", worldId: "world-1", generation: "gen-1" };
 const BINDING = { portId: "gridworld-port", scopeId: "world-1" };

@@ -1,18 +1,18 @@
-import type { AgendaLimits, AgendaStore } from "@ludens/core/context-state/agenda-types.ts";
-import type { AgentRunResult } from "@ludens/core/agent/types.ts";
+import type { AgendaLimits, AgendaStore } from "@ludensagent/core/context-state/agenda-types.ts";
+import type { AgentRunResult } from "@ludensagent/core/agent/types.ts";
 import type {
   ContextFocus,
   ContextPorts,
   ContextPromptSource,
   ContextSignal,
   StateSnapshotDeclaration,
-} from "@ludens/core/context/types.ts";
-import type { ContextArtifactAccess } from "@ludens/core/context-state/types.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { ContextArtifactAccess } from "@ludensagent/core/context-state/types.ts";
 import type {
   WorkingContextLimits,
   WorkingContextStore,
-} from "@ludens/core/context-state/workspace-types.ts";
-import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
+import type { ExecutionJournal } from "@ludensagent/core/execution/journal.ts";
 import type {
   ExecutionOriginValidator,
   ExecutionPort,
@@ -20,45 +20,45 @@ import type {
   ExecutionRuntime,
   ExecutionVersionGuard,
   ExternalExecutionRequest,
-} from "@ludens/core/execution/types.ts";
-import type { WakeupRateLimitOptions } from "@ludens/core/events/event-manager.ts";
+} from "@ludensagent/core/execution/types.ts";
+import type { WakeupRateLimitOptions } from "@ludensagent/core/events/event-manager.ts";
 import type {
   EventProcessResult,
   GameEventNormalizer,
   GameEventSource,
   GameSignal,
   MindEvent,
-} from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/types.ts";
 import type {
   SessionEventDiagnostic,
-} from "@ludens/core/events/source-binding.ts";
-import type { WakeupDeliveryStore } from "@ludens/core/events/wakeup.ts";
+} from "@ludensagent/core/events/source-binding.ts";
+import type { WakeupDeliveryStore } from "@ludensagent/core/events/wakeup.ts";
 import type {
   AdapterInitialContext,
   GameAdapterPort,
-} from "@ludens/core/extensions/adapter-registry.ts";
-import type { ExtensionViewInfo } from "@ludens/core/extensions/resources.ts";
-import type { ToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
+} from "@ludensagent/core/extensions/adapter-registry.ts";
+import type { ExtensionViewInfo } from "@ludensagent/core/extensions/resources.ts";
+import type { ToolHandleStore } from "@ludensagent/core/extensions/tool-projection.ts";
 import type {
   ResourceBinding,
   ResourceProvider,
-} from "@ludens/core/extensions/types.ts";
-import type { HookManagerOptions } from "@ludens/core/hooks/manager.ts";
-import type { HookManager } from "@ludens/core/hooks/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
+import type { HookManagerOptions } from "@ludensagent/core/hooks/manager.ts";
+import type { HookManager } from "@ludensagent/core/hooks/types.ts";
 import type {
   MetricsCollector,
   MetricsCollectorOptions,
-} from "@ludens/core/metrics/types.ts";
-import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
-import type { ModePolicy } from "@ludens/core/reasoning/policy.ts";
-import type { ModeRequestRateLimit } from "@ludens/core/reasoning/mode-manager.ts";
+} from "@ludensagent/core/metrics/types.ts";
+import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
+import type { ModePolicy } from "@ludensagent/core/reasoning/policy.ts";
+import type { ModeRequestRateLimit } from "@ludensagent/core/reasoning/mode-manager.ts";
 import type {
   ModeChangeRecord,
   ReasoningProfiles,
   ReasoningRequestStore,
-} from "@ludens/core/reasoning/types.ts";
-import type { SessionLeaseStore } from "@ludens/core/session/lease.ts";
-import type { SessionStorage } from "@ludens/core/session/storage.ts";
+} from "@ludensagent/core/reasoning/types.ts";
+import type { SessionLeaseStore } from "@ludensagent/core/session/lease.ts";
+import type { SessionStorage } from "@ludensagent/core/session/storage.ts";
 import type {
   MindSession,
   MindTrigger,
@@ -69,19 +69,19 @@ import type {
   SessionId,
   SessionStatus,
   TurnId,
-} from "@ludens/core/session/types.ts";
-import type { ResearchArtifactStore } from "@ludens/core/subagents/artifact-store.ts";
-import type { ResearchWorkSpec } from "@ludens/core/subagents/execution-port.ts";
+} from "@ludensagent/core/session/types.ts";
+import type { ResearchArtifactStore } from "@ludensagent/core/subagents/artifact-store.ts";
+import type { ResearchWorkSpec } from "@ludensagent/core/subagents/execution-port.ts";
 import type {
   IsolatedResearchRunner,
   SharedAdmissionWindow,
-} from "@ludens/core/subagents/types.ts";
-import type { ToolAccessPolicy, ToolDispatcherDeps } from "@ludens/core/tools/dispatcher.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/subagents/types.ts";
+import type { ToolAccessPolicy, ToolDispatcherDeps } from "@ludensagent/core/tools/dispatcher.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 import type {
   ToolDisclosureLimits,
   ToolPackageInput,
-} from "@ludens/core/tool-packages/types.ts";
+} from "@ludensagent/core/tool-packages/types.ts";
 
 export interface MindRuntimeToolOptions extends Pick<ToolDispatcherDeps, "onInvalidArguments"> {
   /**
@@ -215,7 +215,7 @@ export interface MindRuntimeContextStateWorkspaceOptions {
   readRuntimeFacts?: (
     sessionId: SessionId
   ) => Partial<
-    import("@ludens/core/context-state/workspace-overview.ts").WorkspaceRuntimeFacts
+    import("@ludensagent/core/context-state/workspace-overview.ts").WorkspaceRuntimeFacts
   > | undefined;
 }
 

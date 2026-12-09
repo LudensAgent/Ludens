@@ -1,6 +1,6 @@
-import type { ToolCall } from "@ludens/core/protocol/message.ts";
-import { readToolCallShape } from "@ludens/core/protocol/validation.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
+import type { ToolCall } from "@ludensagent/core/protocol/message.ts";
+import { readToolCallShape } from "@ludensagent/core/protocol/validation.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
 
 export type ToolCallErrorCode =
   | "session_corrupt"

@@ -7,28 +7,28 @@
  * executes a Skill, creates an execution id, or holds runtime state.
  */
 
-import type { GameVersion, SkillRef } from "@ludens/capabilities/contracts";
-import { matchGameVersion } from "@ludens/capabilities/contracts";
-import type { RegistryContext, SkillRegistry } from "@ludens/capabilities/registry";
+import type { GameVersion, SkillRef } from "@ludensagent/capabilities/contracts";
+import { matchGameVersion } from "@ludensagent/capabilities/contracts";
+import type { RegistryContext, SkillRegistry } from "@ludensagent/capabilities/registry";
 import {
   deepFreeze,
   skillRefKey,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
-import type { ContractResolver } from "@ludens/capabilities/validation/contracts";
-import { validateDataValue } from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/registry/identity";
+import type { ContractResolver } from "@ludensagent/capabilities/validation/contracts";
+import { validateDataValue } from "@ludensagent/capabilities/validation/contracts";
 import {
   SkillValidationFailure,
   failure,
-} from "@ludens/capabilities/validation/diagnostics";
-import type { SkillValidationDiagnostic } from "@ludens/capabilities/validation/diagnostics";
-import { SKILL_VALIDATION_LIMIT_KEYS } from "@ludens/capabilities/validation/validator";
+} from "@ludensagent/capabilities/validation/diagnostics";
+import type { SkillValidationDiagnostic } from "@ludensagent/capabilities/validation/diagnostics";
+import { SKILL_VALIDATION_LIMIT_KEYS } from "@ludensagent/capabilities/validation/validator";
 import {
   buildSkillClosure,
   SKILL_CLOSURE_LIMIT_KEYS,
   type SkillClosureLimits,
   type SkillClosureResult,
-} from "@ludens/capabilities/resolution/dependency-graph";
+} from "@ludensagent/capabilities/resolution/dependency-graph";
 import {
   buildFixedDescription,
   buildSequenceFixedDescription,
@@ -36,24 +36,24 @@ import {
   type FixedExecutionDescription,
   type StaticBudgetGrant,
   type StaticBudgetRequest,
-} from "@ludens/capabilities/resolution/fixed-description";
+} from "@ludensagent/capabilities/resolution/fixed-description";
 import {
   SKILL_IR_FORMAT,
   type SkillCondition,
   type SkillIrDocument,
   type SkillValueExpression,
-} from "@ludens/capabilities/ir/types";
-import { parseSkillIr } from "@ludens/capabilities/ir/parser";
+} from "@ludensagent/capabilities/ir/types";
+import { parseSkillIr } from "@ludensagent/capabilities/ir/parser";
 import {
   readContractDefinition,
   type ContractDefinition,
   type SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
-import { describeSignature } from "@ludens/capabilities/validation/schema-description";
+} from "@ludensagent/capabilities/validation/contracts";
+import { describeSignature } from "@ludensagent/capabilities/validation/schema-description";
 import {
   validateIrDocument,
   type SkillCallContract,
-} from "@ludens/capabilities/validation/validator";
+} from "@ludensagent/capabilities/validation/validator";
 
 const DEFAULT_MAX_INPUT_BYTES = 64_000;
 const MAX_INPUT_NODES = 256;

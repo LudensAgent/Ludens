@@ -4,7 +4,7 @@ import test from "node:test";
 import {
   searchRank,
   type SearchableSkill,
-} from "@ludens/capabilities/discovery/matching";
+} from "@ludensagent/capabilities/discovery/matching";
 
 function skill(description: string, skillId = "actor.inspect"): SearchableSkill {
   return {

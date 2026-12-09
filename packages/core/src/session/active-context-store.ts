@@ -2,19 +2,19 @@ import {
   isNonEmptyString,
   isNonNegativeInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import type { SessionIo } from "@ludens/core/session/session-io.ts";
-import { readJsonFile, writeJsonAtomic } from "@ludens/core/session/session-io.ts";
-import { parseStoredMessage } from "@ludens/core/session/stored-message.ts";
-import type { ActiveContextStore } from "@ludens/core/session/storage.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import type { SessionIo } from "@ludensagent/core/session/session-io.ts";
+import { readJsonFile, writeJsonAtomic } from "@ludensagent/core/session/session-io.ts";
+import { parseStoredMessage } from "@ludensagent/core/session/stored-message.ts";
+import type { ActiveContextStore } from "@ludensagent/core/session/storage.ts";
 import type {
   ActiveContextItem,
   ActiveContextSnapshot,
   DocumentReference,
   SessionId,
   TranscriptSequence,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 function corrupt(message: string): SessionError {
   return new SessionError("session_corrupt", message);

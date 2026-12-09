@@ -1,25 +1,25 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { parseSkillIr } from "@ludens/capabilities/ir/parser";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { parseSkillIr } from "@ludensagent/capabilities/ir/parser";
 import {
   computeFixedDescriptionFingerprint,
   type FixedExecutionDescription,
-} from "@ludens/capabilities/resolution";
+} from "@ludensagent/capabilities/resolution";
 import {
   computeContentHash,
   createSkillRegistry,
   type RegistryContext,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
-import { createExecutionMaterial, createInMemoryExecutionMaterialStore } from "@ludens/execution";
+} from "@ludensagent/capabilities/registry";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
+import { createExecutionMaterial, createInMemoryExecutionMaterialStore } from "@ludensagent/execution";
 import {
   createSkillManagementTools,
   SKILL_MANAGE_TOOL_NAME,
-} from "@ludens/core/skill-management";
-import type { ToolCallContext } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/skill-management";
+import type { ToolCallContext } from "@ludensagent/core/tools/types.ts";
 
 const baseDefinition = {
   kind: "base" as const,

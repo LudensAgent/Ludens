@@ -4,21 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { parseContextEntry } from "@ludens/core/context/validation.ts";
+import { parseContextEntry } from "@ludensagent/core/context/validation.ts";
 import {
   createKnowledgeContextPort,
-} from "@ludens/core/extensions/knowledge-context-adapter.ts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/core/extensions/knowledge-context-adapter.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
 import type {
   KnowledgeSourceIdentity,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 import {
   createLocalKnowledgeSourceReader,
-} from "@ludens/cognitive-resources/knowledge-local-source";
+} from "@ludensagent/cognitive-resources/knowledge-local-source";
 import {
   createSqliteKnowledgeProvider,
-} from "@ludens/cognitive-resources/knowledge-sqlite";
+} from "@ludensagent/cognitive-resources/knowledge-sqlite";
 
 // End-to-end L5.2 acceptance: a real repository document, the SQLite/FTS
 // provider, and the existing Core P3 KnowledgePort adapter. The adapter only

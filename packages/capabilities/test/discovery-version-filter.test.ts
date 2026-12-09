@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { GameVersion } from "@ludens/capabilities/contracts";
-import type { SkillCompatibilityMode } from "@ludens/capabilities/discovery";
+import type { GameVersion } from "@ludensagent/capabilities/contracts";
+import type { SkillCompatibilityMode } from "@ludensagent/capabilities/discovery";
 
 import {
   createDiscoveryFixture,

@@ -14,10 +14,10 @@
 import type {
   EvidenceRef,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts/types";
-import type { SpatialBounds } from "@ludens/cognitive-resources/spatial/contracts/identity";
-import type { ValidationCondition } from "@ludens/cognitive-resources/cognition/contracts/types";
-import type { ProjectConstraint } from "@ludens/cognitive-resources/cognition/projects/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
+import type { SpatialBounds } from "@ludensagent/cognitive-resources/spatial/contracts/identity";
+import type { ValidationCondition } from "@ludensagent/cognitive-resources/cognition/contracts/types";
+import type { ProjectConstraint } from "@ludensagent/cognitive-resources/cognition/projects/types";
 
 export const BLUEPRINT_REPRESENTATION_KINDS = [
   "planar-2d",

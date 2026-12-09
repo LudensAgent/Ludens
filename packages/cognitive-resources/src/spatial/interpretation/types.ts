@@ -15,13 +15,13 @@ import type {
   ResourceDiagnostics,
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialScope,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import type {
   SpatialProjectionRef,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 
 export const SPATIAL_ARCHETYPE_FEATURE_KINDS = [
   "region-count",

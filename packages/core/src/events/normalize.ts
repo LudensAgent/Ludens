@@ -1,5 +1,5 @@
-import type { MindEvent } from "@ludens/core/events/types.ts";
-import { validateGameSignal } from "@ludens/core/events/validation.ts";
+import type { MindEvent } from "@ludensagent/core/events/types.ts";
+import { validateGameSignal } from "@ludensagent/core/events/validation.ts";
 
 /**
  * Maps validated Adapter output to the runtime event shape. This is an ingress

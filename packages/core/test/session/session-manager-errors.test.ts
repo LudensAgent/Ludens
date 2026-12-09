@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { SessionError } from "@ludens/core/session/errors.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
-import type { ExecutionRef } from "@ludens/core/session/types.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { ExecutionRef } from "@ludensagent/core/session/types.ts";
 import {
   assistantToolCall,
   createClock,

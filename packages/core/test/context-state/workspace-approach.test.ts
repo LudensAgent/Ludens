@@ -8,7 +8,7 @@ import {
   createFileWorkingContextPersistence,
   type StoredWorkingContextRecord,
   type WorkingContextApproachInput,
-} from "@ludens/core/context-state";
+} from "@ludensagent/core/context-state";
 import { createTestStore, expectWorkspaceError, SESSION, updateOf } from "./workspace-test-helpers.ts";
 
 test("projects record the declared approach and its milestone across reads", async () => {

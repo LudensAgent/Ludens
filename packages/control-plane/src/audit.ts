@@ -9,10 +9,10 @@
 import { appendFile, mkdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 
-import type { AuditEntryBody } from "@ludens/control-plane/api-types";
-import { DEFAULT_AUDIT_MAX_BYTES } from "@ludens/control-plane/config";
-import { isMissingFileError } from "@ludens/control-plane/fs-errors";
-import { isRecord } from "@ludens/control-plane/guards";
+import type { AuditEntryBody } from "@ludensagent/control-plane/api-types";
+import { DEFAULT_AUDIT_MAX_BYTES } from "@ludensagent/control-plane/config";
+import { isMissingFileError } from "@ludensagent/control-plane/fs-errors";
+import { isRecord } from "@ludensagent/control-plane/guards";
 
 export const AUDIT_STRING_LIMIT = 512;
 export const AUDIT_DEPTH_LIMIT = 4;

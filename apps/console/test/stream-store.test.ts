@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "@ludens/console/api/client";
+import { ApiError } from "@ludensagent/console/api/client";
 import {
   createStreamStore,
   type EventSourceLike,
   type StreamStore,
-} from "@ludens/console/stream/store";
+} from "@ludensagent/console/stream/store";
 
 class FakeEventSource implements EventSourceLike {
   onopen: ((event: Event) => void) | null = null;

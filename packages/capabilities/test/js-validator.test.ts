@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { fakeRef, contractMap } from "./closure-helpers.ts";
-import { skillRefKey } from "@ludens/capabilities/registry/identity";
+import { skillRefKey } from "@ludensagent/capabilities/registry/identity";
 import test from "node:test";
 import {
   detectDerivedArtifactFormat,
   parseSkillJs,
   validateJsDocument,
   type SkillJsDocument,
-} from "@ludens/capabilities/js";
+} from "@ludensagent/capabilities/js";
 
 const artifact: SkillJsDocument = {
   format: "ludens.skill-js",

@@ -1,9 +1,9 @@
 import {
   computeOnlineElapsedMs,
   type OfflineTimeInterval,
-} from "@ludens/composition/goal-progress";
-import type { WorkingContextStore } from "@ludens/core/context-state";
-import type { SessionId } from "@ludens/core/protocol";
+} from "@ludensagent/composition/goal-progress";
+import type { WorkingContextStore } from "@ludensagent/core/context-state";
+import type { SessionId } from "@ludensagent/core/protocol";
 
 export const DEFAULT_MAX_SUSPENDED_NEWER_STAGES = 2;
 export const DEFAULT_MAX_SUSPENDED_ONLINE_MS = 90 * 60_000;

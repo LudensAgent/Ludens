@@ -14,8 +14,8 @@ import type {
   SessionStateEventView,
   SessionSupervisionStatusView,
   SkillLifecycleEventView,
-} from "@ludens/control-plane/api-types";
-import type { StreamEvent } from "@ludens/console/stream/store";
+} from "@ludensagent/control-plane/api-types";
+import type { StreamEvent } from "@ludensagent/console/stream/store";
 
 const MAX_RUNS = 50;
 const MAX_CALLS = 200;

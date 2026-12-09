@@ -45,8 +45,8 @@ import type {
   VoxelRegionDataView,
   VoxelRegionQueryView,
   WorldStateView,
-} from "@ludens/control-plane/api-types";
-import { API_PREFIX } from "@ludens/console/api/contract";
+} from "@ludensagent/control-plane/api-types";
+import { API_PREFIX } from "@ludensagent/console/api/contract";
 import {
   parseAffectResponse,
   parseAffectUpdateResponse,
@@ -84,7 +84,7 @@ import {
   parseVoxelRegionData,
   parseWorkspace,
   parseWorld,
-} from "@ludens/console/api/validate";
+} from "@ludensagent/console/api/validate";
 
 export class ApiError extends Error {
   readonly status: number;

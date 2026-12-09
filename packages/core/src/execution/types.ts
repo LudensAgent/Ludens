@@ -5,7 +5,7 @@ import type {
   SessionId,
   ToolCallId,
   TurnId,
-} from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/protocol/ids.ts";
 
 export const EXECUTION_STATUSES = [
   "queued",

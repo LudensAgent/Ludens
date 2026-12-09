@@ -2,9 +2,9 @@ import {
   computeFixedDescriptionFingerprint,
   type FixedExecutionDescription,
   type FixedExecutionNode,
-} from "@ludens/capabilities/resolution/fixed-description";
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { SkillIrDocument } from "@ludens/capabilities/ir/types";
+} from "@ludensagent/capabilities/resolution/fixed-description";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import type { SkillIrDocument } from "@ludensagent/capabilities/ir/types";
 import type {
   AdapterEffectDeclaration,
   AdapterEffectReserveReply,
@@ -23,7 +23,7 @@ import type {
   SkillGrantAuthority,
   SkillExecutionRuntime,
   SkillExecutionStatus,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 export const BASE_REF = {
   namespace: "example.game",

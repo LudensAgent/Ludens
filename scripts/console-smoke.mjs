@@ -14,7 +14,7 @@
  * goal are scripted operator verification inputs, not Agent decisions.
  *
  * Usage:
- *   npm run build --workspace @ludens/console
+ *   npm run build --workspace @ludensagent/console
  *   node scripts/console-smoke.mjs
  */
 
@@ -403,7 +403,7 @@ async function main() {
   const staticInfo = await stat(staticDir).catch(() => null);
   assert.ok(
     staticInfo?.isDirectory(),
-    "apps/console/dist is missing; run `npm run build --workspace @ludens/console`"
+    "apps/console/dist is missing; run `npm run build --workspace @ludensagent/console`"
   );
 
   const tempRoot = await mkdtemp(join(REPO_ROOT, ".console-smoke-"));
@@ -413,7 +413,7 @@ async function main() {
   await writeFile(
     catalogPath,
     [
-      'import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";',
+      'import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";',
       "export default [createGridworldAdapterModule()];",
       "",
     ].join("\n"),

@@ -15,12 +15,12 @@ import {
   type Blueprint,
   type ConstructionDomainPlanner,
   type ConstructionTaskInput,
-} from "@ludens/cognitive-resources/cognition";
-import { planConstructionFromProposal } from "@ludens/cognitive-resources/cognition/construction/domain";
+} from "@ludensagent/cognitive-resources/cognition";
+import { planConstructionFromProposal } from "@ludensagent/cognitive-resources/cognition/construction/domain";
 import {
   parseConstructionPlan,
   parseConstructionPlanRevision,
-} from "@ludens/cognitive-resources/cognition/construction/validation";
+} from "@ludensagent/cognitive-resources/cognition/construction/validation";
 import { evidence, expectInvalid } from "./cognition-test-helpers.ts";
 
 const STONE = {

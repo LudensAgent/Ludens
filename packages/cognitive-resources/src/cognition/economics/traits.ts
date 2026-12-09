@@ -7,22 +7,22 @@
 import type {
   EvidenceRef,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   BehavioralTrait,
   BehavioralTraitRevision,
   TraitEvidence,
-} from "@ludens/cognitive-resources/cognition/economics/types";
+} from "@ludensagent/cognitive-resources/cognition/economics/types";
 import {
   parseBehavioralTrait,
   parseBehavioralTraitRevision,
   parseTraitEvidence,
-} from "@ludens/cognitive-resources/cognition/economics/validation";
-import { invalid } from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/economics/validation";
+import { invalid } from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   appendRevisionDocument,
   currentRevisionDocument,
-} from "@ludens/cognitive-resources/cognition/revision-chain";
+} from "@ludensagent/cognitive-resources/cognition/revision-chain";
 
 export interface CreateBehavioralTraitInput {
   readonly id: string;

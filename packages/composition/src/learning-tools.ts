@@ -7,39 +7,39 @@
 
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { skillRefKey } from "@ludens/capabilities/registry/identity";
-import type { ContextSignal } from "@ludens/core/context";
+import { skillRefKey } from "@ludensagent/capabilities/registry/identity";
+import type { ContextSignal } from "@ludensagent/core/context";
 import type {
   GameEventNormalizer,
   GameEventSource,
   GameSignal,
-} from "@ludens/core/events";
+} from "@ludensagent/core/events";
 import type {
   MindMessage,
   ReasoningRequest,
   SessionId,
-} from "@ludens/core/protocol";
-import type { ModelProvider } from "@ludens/core/providers";
-import type { SkillAuthorJobRecord, SkillAuthorSubagentHandle } from "@ludens/core/skill-management";
+} from "@ludensagent/core/protocol";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { SkillAuthorJobRecord, SkillAuthorSubagentHandle } from "@ludensagent/core/skill-management";
 import {
   createToolDispatcher,
   createToolRegistry,
   type RegisteredTool,
-} from "@ludens/core/tools";
-import type { ToolPackageInput } from "@ludens/core/tool-packages";
-import { skillKeyOf } from "@ludens/composition/learning-detectors";
+} from "@ludensagent/core/tools";
+import type { ToolPackageInput } from "@ludensagent/core/tool-packages";
+import { skillKeyOf } from "@ludensagent/composition/learning-detectors";
 import {
   coveredLearningSkillRefs,
   matchesLearningDependencies,
   supportsLearningDependencyMatching,
-} from "@ludens/composition/learning-signals";
+} from "@ludensagent/composition/learning-signals";
 import type {
   EvidenceRef,
   LearningDeliverable,
   LearningOpportunity,
   LearningOpportunityStatus,
   LearningSignalHub,
-} from "@ludens/composition/learning-signals";
+} from "@ludensagent/composition/learning-signals";
 
 export const LEARNING_OPPORTUNITY_TOOL_NAMES = {
   opportunities: "learning__opportunities",

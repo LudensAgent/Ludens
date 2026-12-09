@@ -15,13 +15,13 @@
  * persisted progress.
  */
 
-import { normalizeProgressGaps } from "@ludens/core/execution/progress-gaps.ts";
-import { EXECUTION_LIMITS } from "@ludens/core/execution/validation.ts";
+import { normalizeProgressGaps } from "@ludensagent/core/execution/progress-gaps.ts";
+import { EXECUTION_LIMITS } from "@ludensagent/core/execution/validation.ts";
 import type {
   ExecutionProgressIngressShutdownResult,
   ExecutionProgressSequenceGap,
   ExternalExecutionEvent,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 
 export type { ExecutionProgressIngressShutdownResult };
 

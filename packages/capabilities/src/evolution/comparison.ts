@@ -7,30 +7,30 @@
  * conditions differ.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { matchGameVersion } from "@ludens/capabilities/contracts";
-import { resolveEvolutionLimits } from "@ludens/capabilities/evolution/limits";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { matchGameVersion } from "@ludensagent/capabilities/contracts";
+import { resolveEvolutionLimits } from "@ludensagent/capabilities/evolution/limits";
 import {
   readSkillBehaviorProfiles,
   type SkillBehaviorReader,
-} from "@ludens/capabilities/evolution/profile";
+} from "@ludensagent/capabilities/evolution/profile";
 import {
   assertSingleNamespace,
   readExactRefs,
-} from "@ludens/capabilities/evolution/subjects";
+} from "@ludensagent/capabilities/evolution/subjects";
 import type {
   CompareSubjectInput,
   SkillComparison,
   SkillComparisonInput,
   SkillComparisonSubject,
   SkillEvidenceReader,
-} from "@ludens/capabilities/evolution/types";
+} from "@ludensagent/capabilities/evolution/types";
 import type {
   RegistryEvidenceRecord,
   TrialRecord,
   ValidationRecord,
-} from "@ludens/capabilities/registry";
-import { invalidInput } from "@ludens/capabilities/registry/errors";
+} from "@ludensagent/capabilities/registry";
+import { invalidInput } from "@ludensagent/capabilities/registry/errors";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -40,7 +40,7 @@ import {
   readPlainObject,
   skillRefKey,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
+} from "@ludensagent/capabilities/registry/identity";
 
 interface LoadedEvidence {
   readonly validations: readonly ValidationRecord[];

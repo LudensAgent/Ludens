@@ -1,25 +1,25 @@
 import type {
   ContextPorts,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import type {
   ExecutionPort,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import type {
   GameEventNormalizer,
   GameEventSource,
-} from "@ludens/core/events/types.ts";
-import { createCapabilityResolver } from "@ludens/core/extensions/capabilities.ts";
-import { createContextPorts } from "@ludens/core/extensions/context-router.ts";
+} from "@ludensagent/core/events/types.ts";
+import { createCapabilityResolver } from "@ludensagent/core/extensions/capabilities.ts";
+import { createContextPorts } from "@ludensagent/core/extensions/context-router.ts";
 import {
   ExtensionError,
   isExtensionError,
-} from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/core/extensions/errors.ts";
 import {
   createResourceService,
   type ExtensionViewInfo,
   type ResourceService,
   type ResourceView,
-} from "@ludens/core/extensions/resources.ts";
+} from "@ludensagent/core/extensions/resources.ts";
 import type {
   CapabilityDescriptor,
   CapabilityListInput,
@@ -33,28 +33,28 @@ import type {
   ResourceQueryResult,
   ResourceReadRequest,
   ResourceReadResult,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import {
   deriveExecutionBindingKey,
   invalidExtensionInput,
   parseResourceProvider,
   providerMatchesAccess,
   resolveResourceQueryLimits,
-} from "@ludens/core/extensions/validation.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+} from "@ludensagent/core/extensions/validation.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isNonEmptyString,
   isPositiveInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import type {
   RegisteredTool,
   ToolProviderPort,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 
 export interface GameAdapterManifest {
   adapterId: string;

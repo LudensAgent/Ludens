@@ -1,5 +1,5 @@
-import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 
 export const SKILL_JS_FORMAT = "ludens.skill-js" as const;
 export const SKILL_JS_SCHEMA_VERSION = 1 as const;

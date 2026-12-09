@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { renameWithRetry } from "@ludens/core/fs";
+import { renameWithRetry } from "@ludensagent/core/fs";
 
 function codedError(code: string): Error & { code: string } {
   return Object.assign(new Error(`rename failed with ${code}`), { code });

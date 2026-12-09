@@ -19,16 +19,16 @@
  */
 import { writeFile } from "node:fs/promises";
 
-import { createContextEngine } from "@ludens/core/context/context-engine.ts";
-import { createTokenCalibrator } from "@ludens/core/context/token-calibration.ts";
-import type { ContextProfile } from "@ludens/core/context/types.ts";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
-import { createDeepSeekProvider } from "@ludens/core/providers/deepseek-provider.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
+import { createContextEngine } from "@ludensagent/core/context/context-engine.ts";
+import { createTokenCalibrator } from "@ludensagent/core/context/token-calibration.ts";
+import type { ContextProfile } from "@ludensagent/core/context/types.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { ToolDefinition } from "@ludensagent/core/protocol/model.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
+import { createDeepSeekProvider } from "@ludensagent/core/providers/deepseek-provider.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
 import { mean, parseOutPath, percent } from "./helpers.ts";
 
 const CALLS = 12;

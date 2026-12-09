@@ -8,13 +8,13 @@ import {
   type CognitiveModule,
   type CognitiveModuleDescriptor,
   type CognitiveRegistry,
-} from "@ludens/cognitive-resources/cognition";
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/cognitive-resources/cognition";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
 import {
   createCognitiveInvocationPort,
-} from "@ludens/core/extensions/cognitive-invocation.ts";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/core/extensions/cognitive-invocation.ts";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
 
 const SCOPE: ResourceScope = { type: "global" };
 const BUDGET = { ...DEFAULT_COGNITIVE_BUDGET, maxAnalysisMs: 1_000 };
@@ -443,7 +443,7 @@ test("cognitive invocation exposes no action or tool surface", () => {
   for (const source of sources) {
     const text = readFileSync(source, "utf8");
     for (const forbidden of [
-      "@ludens/execution",
+      "@ludensagent/execution",
       "execute(",
       "dispatch(",
       "toolRegistry",

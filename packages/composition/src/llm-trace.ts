@@ -16,13 +16,13 @@ import type { BigIntStats } from "node:fs";
 import { appendFile, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-import { createSerialQueue, type SerialQueue } from "@ludens/composition/packages/serialize";
-import type { ModelProvider } from "@ludens/core/providers";
+import { createSerialQueue, type SerialQueue } from "@ludensagent/composition/packages/serialize";
+import type { ModelProvider } from "@ludensagent/core/providers";
 import type {
   ModelRequest,
   ModelResponse,
   TokenUsage,
-} from "@ludens/core/protocol";
+} from "@ludensagent/core/protocol";
 
 export interface LlmTraceSummary {
   /** Trace directory identity; suffixed when request ids collide. */

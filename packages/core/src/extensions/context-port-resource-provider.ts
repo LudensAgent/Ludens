@@ -20,13 +20,13 @@ import type {
   DocumentReference,
   KnowledgePort,
   MemoryPort,
-} from "@ludens/core/context/types.ts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/core/context/types.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
 import {
   decodeMemoryDocumentId,
   mapDomainProviderError,
   memoryDocumentId,
-} from "@ludens/core/extensions/cognitive-resource-mapping.ts";
+} from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
 import type {
   KnowledgeProvider as CoreKnowledgeProvider,
   MemoryProvider as CoreMemoryProvider,
@@ -36,12 +36,12 @@ import type {
   ResourceReadRequest,
   ResourceReadResult,
   ResourceSearchRequest,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import {
   decodeResourceIdentity,
   encodeResourceIdentity,
   type ResourceIdentity,
-} from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/validation.ts";
 
 /**
  * Resource types the P3 knowledge exact-read port accepts. P7 `ResourceRef`

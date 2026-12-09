@@ -6,17 +6,17 @@
  * starts replanning; L7 decides whether to create a new revision.
  */
 
-import { parseBlueprint } from "@ludens/cognitive-resources/cognition/blueprint/validation";
-import type { Blueprint } from "@ludens/cognitive-resources/cognition/blueprint/types";
+import { parseBlueprint } from "@ludensagent/cognitive-resources/cognition/blueprint/validation";
+import type { Blueprint } from "@ludensagent/cognitive-resources/cognition/blueprint/types";
 import type {
   ConstructionImpact,
   ConstructionPlanRevision,
-} from "@ludens/cognitive-resources/cognition/construction/types";
-import { parseConstructionPlanRevision } from "@ludens/cognitive-resources/cognition/construction/validation";
+} from "@ludensagent/cognitive-resources/cognition/construction/types";
+import { parseConstructionPlanRevision } from "@ludensagent/cognitive-resources/cognition/construction/validation";
 import {
   deepFreeze,
   invalid,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 
 function componentKey(value: unknown): string {
   return JSON.stringify(value);

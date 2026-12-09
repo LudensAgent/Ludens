@@ -11,13 +11,13 @@ import {
   type ConstructionPlanRevisionInput,
   type ConstructionTaskInput,
   type CreateConstructionPlanInput,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   parseConstructionPlan,
   parseConstructionTask,
   parseResourceEstimate,
   parseResourceEstimateEntry,
-} from "@ludens/cognitive-resources/cognition/construction/validation";
+} from "@ludensagent/cognitive-resources/cognition/construction/validation";
 import {
   evidence,
   expectInvalid,

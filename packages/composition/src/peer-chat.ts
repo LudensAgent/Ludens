@@ -1,6 +1,6 @@
-import type { ContextSignal } from "@ludens/core/context";
-import type { GameSignal } from "@ludens/core/events";
-import { sanitizeExternalSignalText } from "@ludens/composition/external-signals";
+import type { ContextSignal } from "@ludensagent/core/context";
+import type { GameSignal } from "@ludensagent/core/events";
+import { sanitizeExternalSignalText } from "@ludensagent/composition/external-signals";
 
 export interface CreatePeerChatCoordinatorOptions {
   readonly sessionKey: string;

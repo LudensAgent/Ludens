@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { EventError } from "@ludens/core/events/errors.ts";
-import type { MindEvent } from "@ludens/core/events/types.ts";
+import { EventError } from "@ludensagent/core/events/errors.ts";
+import type { MindEvent } from "@ludensagent/core/events/types.ts";
 import {
   createInMemoryEventQueue,
   type EventQueue,
-} from "@ludens/core/events/queue.ts";
+} from "@ludensagent/core/events/queue.ts";
 import {
   EVENT_LIMITS,
   validateMindEvent,
-} from "@ludens/core/events/validation.ts";
+} from "@ludensagent/core/events/validation.ts";
 
 function event(overrides: Partial<MindEvent> = {}): MindEvent {
   return {

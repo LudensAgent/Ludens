@@ -5,19 +5,19 @@ import { join, relative } from "node:path";
 import { it } from "node:test";
 import { gunzipSync, gzipSync } from "node:zlib";
 
-import { createDirectorySpatialBlueprintStore } from "@ludens/composition/blueprint-directory-store";
-import { createFileBlueprintDesignJobStore } from "@ludens/composition/cognition";
-import type { SessionStateRecord } from "@ludens/composition/session-state";
-import type { SessionBlueprintDetailView, SessionBlueprintsListView } from "@ludens/control-plane/api-types";
-import { readSessionBlueprintDetail, readSessionBlueprintsList } from "@ludens/control-plane/blueprint-reader";
+import { createDirectorySpatialBlueprintStore } from "@ludensagent/composition/blueprint-directory-store";
+import { createFileBlueprintDesignJobStore } from "@ludensagent/composition/cognition";
+import type { SessionStateRecord } from "@ludensagent/composition/session-state";
+import type { SessionBlueprintDetailView, SessionBlueprintsListView } from "@ludensagent/control-plane/api-types";
+import { readSessionBlueprintDetail, readSessionBlueprintsList } from "@ludensagent/control-plane/blueprint-reader";
 import {
   DEFAULT_GENERIC_BLUEPRINT_CODEC,
   type BlueprintDesignJobRecord,
   type BlueprintFormatCodec,
   type SpatialBlueprintProgress,
   type SpatialBlueprintRecord,
-} from "@ludens/core/extensions";
-import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
+} from "@ludensagent/core/extensions";
+import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";
 import { AUTH, errorCodeOf, startApp, stopApp } from "./app-harness.ts";
 
 const session = {

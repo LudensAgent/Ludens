@@ -8,20 +8,20 @@ import {
   sanitizeAndTruncateThought,
   wrapModelProviderForActionThought,
   type AgentThoughtEventData,
-} from "@ludens/composition/action-thought";
+} from "@ludensagent/composition/action-thought";
 import {
   createContinuationQueue,
   createQueueNextTool,
-} from "@ludens/composition/continuation";
-import { createCompositionPrompts } from "@ludens/composition/prompts";
-import type { ContextPromptInput } from "@ludens/core/context";
+} from "@ludensagent/composition/continuation";
+import { createCompositionPrompts } from "@ludensagent/composition/prompts";
+import type { ContextPromptInput } from "@ludensagent/core/context";
 import {
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
   type WorkingContext,
-} from "@ludens/core/context-state";
-import type { ModelProvider } from "@ludens/core/providers";
-import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
+} from "@ludensagent/core/context-state";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { ModelRequest, ModelResponse } from "@ludensagent/core/protocol";
 
 function makeResponse(patch: Partial<ModelResponse> = {}): ModelResponse {
   return {

@@ -1,2 +1,2 @@
-export * from "@ludens/gridworld-adapter/gridworld";
-export * from "@ludens/gridworld-adapter/package-data";
+export * from "@ludensagent/gridworld-adapter/gridworld";
+export * from "@ludensagent/gridworld-adapter/package-data";

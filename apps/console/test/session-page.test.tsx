@@ -2,20 +2,20 @@
 import { StrictMode, act, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createApiClient } from "@ludens/console/api/client";
-import { createAuthStore } from "@ludens/console/auth/store";
+import { createApiClient } from "@ludensagent/console/api/client";
+import { createAuthStore } from "@ludensagent/console/auth/store";
 import {
   ConsoleProvider,
   type ConsoleServices,
-} from "@ludens/console/console-context";
-import { OverviewPage } from "@ludens/console/pages/overview";
-import { SessionMindPanel } from "@ludens/console/pages/session-mind-panel";
-import { SessionPage } from "@ludens/console/pages/sessions";
+} from "@ludensagent/console/console-context";
+import { OverviewPage } from "@ludensagent/console/pages/overview";
+import { SessionMindPanel } from "@ludensagent/console/pages/session-mind-panel";
+import { SessionPage } from "@ludensagent/console/pages/sessions";
 import {
   createStreamStore,
   type EventSourceLike,
   type StreamStore,
-} from "@ludens/console/stream/store";
+} from "@ludensagent/console/stream/store";
 import {
   affectStatusSample,
   agendaListSample,
@@ -1612,7 +1612,7 @@ const catalogEntry = {
   packageVersion: "1.0.0",
   adapterId: "gridworld",
   gameId: "gridworld",
-  moduleId: "@ludens/gridworld-adapter",
+  moduleId: "@ludensagent/gridworld-adapter",
   runtimeVersion: "1.0.0",
   moduleDigest: "md",
   manifestDigest: "fd",

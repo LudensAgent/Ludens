@@ -11,9 +11,9 @@ import {
   createWorkingContextStore,
   type StoredWorkingContextRecord,
   type WorkingContextPersistence,
-} from "@ludens/core/context-state/workspace-store.ts";
-import { isWorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
-import type { WorkingContextStore } from "@ludens/core/context-state/workspace-types.ts";
+} from "@ludensagent/core/context-state/workspace-store.ts";
+import { isWorkingContextError } from "@ludensagent/core/context-state/workspace-errors.ts";
+import type { WorkingContextStore } from "@ludensagent/core/context-state/workspace-types.ts";
 import { createClock } from "../session/helpers.ts";
 import {
   SESSION,

@@ -8,28 +8,28 @@ import {
   COGNITIVE_TOOL_NAMES,
   MEMORY_TOOL_NAMES,
   WORLD_STATUS_TOOL_NAME,
-} from "@ludens/core/extensions";
-import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state";
-import { LEARNING_TOOL_NAMES } from "@ludens/core/extensions";
+} from "@ludensagent/core/extensions";
+import { CONTEXT_STATE_TOOL_NAMES } from "@ludensagent/core/context-state";
+import { LEARNING_TOOL_NAMES } from "@ludensagent/core/extensions";
 import {
   SKILL_AUTHOR_TOOL_NAME,
   SKILL_MANAGE_TOOL_NAME,
-} from "@ludens/core/skill-management";
+} from "@ludensagent/core/skill-management";
 import {
   SKILL_CANCEL_TOOL_NAME,
   SKILL_EXECUTE_TOOL_NAME,
   SKILL_RESULT_TOOL_NAME,
   SKILL_SEQUENCE_TOOL_NAME,
   SKILL_STATUS_TOOL_NAME,
-} from "@ludens/core/skill-execution";
-import { TOOL_PACKAGE_TOOL_NAMES } from "@ludens/core/tool-packages";
-import { LEARNING_OPPORTUNITY_TOOL_NAMES } from "@ludens/composition/learning-tools";
+} from "@ludensagent/core/skill-execution";
+import { TOOL_PACKAGE_TOOL_NAMES } from "@ludensagent/core/tool-packages";
+import { LEARNING_OPPORTUNITY_TOOL_NAMES } from "@ludensagent/composition/learning-tools";
 import type {
   ToolAccessPolicy,
   ToolAccessRequest,
-} from "@ludens/core/tools";
-import { SCHEDULE_WAKEUP_TOOL_NAME } from "@ludens/composition/wakeups";
-import { SKILL_QUEUE_NEXT_TOOL_NAME } from "@ludens/composition/continuation";
+} from "@ludensagent/core/tools";
+import { SCHEDULE_WAKEUP_TOOL_NAME } from "@ludensagent/composition/wakeups";
+import { SKILL_QUEUE_NEXT_TOOL_NAME } from "@ludensagent/composition/continuation";
 
 export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
   SKILL_EXECUTE_TOOL_NAME,

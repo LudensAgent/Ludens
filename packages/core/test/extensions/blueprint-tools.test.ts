@@ -30,9 +30,9 @@ import {
   type SpatialBlueprintProgress,
   type SpatialBlueprintObservedCell,
   type SpatialBlueprintRecord,
-} from "@ludens/core/extensions/blueprint-tools.ts";
-import type { ToolCallContext, ToolHandlerResult } from "@ludens/core/tools/types.ts";
-import { createToolDispatcher, createToolRegistry } from "@ludens/core/tools";
+} from "@ludensagent/core/extensions/blueprint-tools.ts";
+import type { ToolCallContext, ToolHandlerResult } from "@ludensagent/core/tools/types.ts";
+import { createToolDispatcher, createToolRegistry } from "@ludensagent/core/tools";
 import { toolCall } from "../tools/helpers.ts";
 
 const CTX: ToolCallContext = {

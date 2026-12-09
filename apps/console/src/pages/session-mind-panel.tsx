@@ -4,13 +4,13 @@ import type {
   AgendaItemView,
   SessionAffectStatusView,
   WorkingContextView,
-} from "@ludens/control-plane/api-types";
-import { useConsole } from "@ludens/console/console-context";
-import { formatTime, shortTime } from "@ludens/console/format";
-import { IconBrain, IconRefresh, IconSliders } from "@ludens/console/icons";
-import { useAction } from "@ludens/console/pages/use-action";
-import { useToast } from "@ludens/console/toast";
-import { Badge, EmptyState, ErrorNote } from "@ludens/console/ui";
+} from "@ludensagent/control-plane/api-types";
+import { useConsole } from "@ludensagent/console/console-context";
+import { formatTime, shortTime } from "@ludensagent/console/format";
+import { IconBrain, IconRefresh, IconSliders } from "@ludensagent/console/icons";
+import { useAction } from "@ludensagent/console/pages/use-action";
+import { useToast } from "@ludensagent/console/toast";
+import { Badge, EmptyState, ErrorNote } from "@ludensagent/console/ui";
 import styles from "./sessions.module.css";
 
 type AffectDimensionKey = keyof AffectVectorView;

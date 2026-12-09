@@ -12,25 +12,25 @@ import type {
   ContextPortResult,
   ContextPortSearchRequest,
   MemoryPort,
-} from "@ludens/core/context/types.ts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/core/context/types.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
 import {
   assertProviderResourceRef,
   contextResultFromDomain,
   mapDomainProviderError,
   memoryEntryFromDomain,
-} from "@ludens/core/extensions/cognitive-resource-mapping.ts";
-import { decodeResourceIdentity } from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
+import { decodeResourceIdentity } from "@ludensagent/core/extensions/validation.ts";
 import type {
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   MemoryCallContext,
   MemoryExactRef,
   MemoryProvider,
   MemoryQueryResult,
-} from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/memory";
 
 /**
  * A retrieval summary must carry an exact ref so the agent can read the same

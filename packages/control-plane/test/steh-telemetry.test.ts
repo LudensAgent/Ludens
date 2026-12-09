@@ -7,11 +7,11 @@ import { describe, it } from "node:test";
 import type {
   SessionObserver,
   SessionObserverEvent,
-} from "@ludens/composition/session-runtime";
-import { createEventHub } from "@ludens/control-plane/event-hub";
-import { createSessionEventProjector } from "@ludens/control-plane/session-events";
-import { createSessionRoutes } from "@ludens/control-plane/session-routes";
-import { createSessionStehStore } from "@ludens/control-plane/steh-telemetry";
+} from "@ludensagent/composition/session-runtime";
+import { createEventHub } from "@ludensagent/control-plane/event-hub";
+import { createSessionEventProjector } from "@ludensagent/control-plane/session-events";
+import { createSessionRoutes } from "@ludensagent/control-plane/session-routes";
+import { createSessionStehStore } from "@ludensagent/control-plane/steh-telemetry";
 
 describe("session STEH telemetry store", () => {
   it("matches a full-scan window oracle across restarts, gaps and inclusive exclusions", async (test) => {

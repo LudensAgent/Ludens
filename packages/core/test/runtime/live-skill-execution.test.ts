@@ -30,7 +30,7 @@ import {
 import type {
   AdapterInputValidationRequest,
   SkillAdapterPort,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 
 test("resource query/read and skill__manage inspect use the real P7 path", async () => {
   const catalog = await createLiveSkillCatalog();

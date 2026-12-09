@@ -15,57 +15,57 @@ import type {
   EvidenceRef,
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts/types";
-import type { CognitiveAssessmentStatus } from "@ludens/cognitive-resources/cognition/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
+import type { CognitiveAssessmentStatus } from "@ludensagent/cognitive-resources/cognition/contracts/types";
 import type {
   CognitiveProject,
   ProjectStatus,
-} from "@ludens/cognitive-resources/cognition/projects/types";
+} from "@ludensagent/cognitive-resources/cognition/projects/types";
 import type {
   Plan,
   PlanStatus,
-} from "@ludens/cognitive-resources/cognition/planning/types";
-import type { DesignStudy } from "@ludens/cognitive-resources/cognition/design/types";
-import type { Blueprint } from "@ludens/cognitive-resources/cognition/blueprint/types";
-import type { ConstructionPlan } from "@ludens/cognitive-resources/cognition/construction/types";
+} from "@ludensagent/cognitive-resources/cognition/planning/types";
+import type { DesignStudy } from "@ludensagent/cognitive-resources/cognition/design/types";
+import type { Blueprint } from "@ludensagent/cognitive-resources/cognition/blueprint/types";
+import type { ConstructionPlan } from "@ludensagent/cognitive-resources/cognition/construction/types";
 import type {
   Assessment,
   PlanAttempt,
   PlanAttemptStatus,
-} from "@ludens/cognitive-resources/cognition/assessment/types";
+} from "@ludensagent/cognitive-resources/cognition/assessment/types";
 import type {
   BehavioralTrait,
   StockPolicy,
-} from "@ludens/cognitive-resources/cognition/economics/types";
+} from "@ludensagent/cognitive-resources/cognition/economics/types";
 import type {
   LearningApplicationStatus,
   LearningRecord,
   LearningReviewStatus,
-} from "@ludens/cognitive-resources/cognition/learning/types";
+} from "@ludensagent/cognitive-resources/cognition/learning/types";
 import {
   parseLearningRecord,
-} from "@ludens/cognitive-resources/cognition/learning/validation";
+} from "@ludensagent/cognitive-resources/cognition/learning/validation";
 import {
   learningScopeKey,
-} from "@ludens/cognitive-resources/cognition/learning/canonical";
+} from "@ludensagent/cognitive-resources/cognition/learning/canonical";
 import {
   parseBehavioralTrait,
   parseStockPolicy,
-} from "@ludens/cognitive-resources/cognition/economics/validation";
-import { parseResourceRef } from "@ludens/cognitive-resources/contracts/validation";
-import { parseCognitiveProject } from "@ludens/cognitive-resources/cognition/projects/validation";
-import { parsePlan } from "@ludens/cognitive-resources/cognition/planning/validation";
-import { parseDesignStudy } from "@ludens/cognitive-resources/cognition/design/validation";
-import { parseBlueprint } from "@ludens/cognitive-resources/cognition/blueprint/validation";
-import { parseConstructionPlan } from "@ludens/cognitive-resources/cognition/construction/validation";
+} from "@ludensagent/cognitive-resources/cognition/economics/validation";
+import { parseResourceRef } from "@ludensagent/cognitive-resources/contracts/validation";
+import { parseCognitiveProject } from "@ludensagent/cognitive-resources/cognition/projects/validation";
+import { parsePlan } from "@ludensagent/cognitive-resources/cognition/planning/validation";
+import { parseDesignStudy } from "@ludensagent/cognitive-resources/cognition/design/validation";
+import { parseBlueprint } from "@ludensagent/cognitive-resources/cognition/blueprint/validation";
+import { parseConstructionPlan } from "@ludensagent/cognitive-resources/cognition/construction/validation";
 import {
   parseAssessment,
   parsePlanAttempt,
-} from "@ludens/cognitive-resources/cognition/assessment/validation";
+} from "@ludensagent/cognitive-resources/cognition/assessment/validation";
 import {
   deepFreeze,
   invalid,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 
 export const COGNITIVE_ASSET_TYPES = [
   "project",

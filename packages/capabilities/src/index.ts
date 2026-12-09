@@ -1,1 +1,1 @@
-export * from "@ludens/capabilities/contracts";
+export * from "@ludensagent/capabilities/contracts";

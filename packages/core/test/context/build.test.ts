@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ContextError } from "@ludens/core/context/errors.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
 import {
   createTokenEstimator,
   DEFAULT_TOKEN_ESTIMATOR_OPTIONS,
-} from "@ludens/core/context/token-estimator.ts";
+} from "@ludensagent/core/context/token-estimator.ts";
 import {
   applyTrackerSections,
   createContextTracker,
   createTokenBreakdown,
-} from "@ludens/core/context/tracker.ts";
-import type { ContextEntry } from "@ludens/core/context/types.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
+} from "@ludensagent/core/context/tracker.ts";
+import type { ContextEntry } from "@ludensagent/core/context/types.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { ToolDefinition } from "@ludensagent/core/protocol/model.ts";
 
 const UNIT_OPTIONS = {
   asciiCharsPerToken: 4,

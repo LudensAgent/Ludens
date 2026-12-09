@@ -4,13 +4,13 @@ import test from "node:test";
 import {
   ExtensionError,
   isExtensionError,
-} from "@ludens/core/extensions/errors.ts";
-import type { ExtensionErrorCode } from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/core/extensions/errors.ts";
+import type { ExtensionErrorCode } from "@ludensagent/core/extensions/errors.ts";
 import {
   DEFAULT_RESOURCE_QUERY_LIMITS,
   RESOURCE_ENTRY_SOURCES,
   RESOURCE_KINDS,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import {
   decodeResourceIdentity,
   deriveExecutionBindingKey,
@@ -30,7 +30,7 @@ import {
   parseResourceRef,
   resolveResourceQueryLimits,
   sameAccess,
-} from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/validation.ts";
 import {
   capabilityDescriptor,
   capabilityEntry,

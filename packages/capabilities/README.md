@@ -1,4 +1,4 @@
-# @ludens/capabilities
+# @ludensagent/capabilities
 
 Ludens 的能力域包，负责 Skill 定义、精确身份、不可变内容、候选修订、
 发布、生命周期、证据引用和持久化恢复。首期以同仓源码方式消费，不发布
@@ -46,8 +46,8 @@ Ludens 的能力域包，负责 Skill 定义、精确身份、不可变内容、
 ## Registry
 
 ```ts
-import { createSkillRegistry } from "@ludens/capabilities/registry";
-import { createFileRegistryStore } from "@ludens/capabilities/storage/file-store";
+import { createSkillRegistry } from "@ludensagent/capabilities/registry";
+import { createFileRegistryStore } from "@ludensagent/capabilities/storage/file-store";
 
 const registry = createSkillRegistry({
   store: createFileRegistryStore({ filePath: "./data/registry.json" }),
@@ -91,7 +91,7 @@ base 与已发布 release 对普通读者可见。
 ## Discovery
 
 ```ts
-import { createSkillDiscovery } from "@ludens/capabilities/discovery";
+import { createSkillDiscovery } from "@ludensagent/capabilities/discovery";
 
 const discovery = createSkillDiscovery({
   registry,
@@ -138,7 +138,7 @@ const exact = await discovery.read(page.items[0].ref);
 
 ## Core P7 Provider
 
-Core 侧 `@ludens/core/extensions/capability-provider` 的
+Core 侧 `@ludensagent/core/extensions/capability-provider` 的
 `createSkillCapabilityProvider` 将 Discovery 适配为现有
 `CapabilityProvider`：
 

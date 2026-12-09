@@ -31,21 +31,21 @@ import {
 } from "node:fs/promises";
 import { dirname } from "node:path";
 
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
-import { RegistryError } from "@ludens/capabilities/registry/errors";
-import { CONTENT_HASH_PATTERN } from "@ludens/capabilities/registry/identity";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
+import { RegistryError } from "@ludensagent/capabilities/registry/errors";
+import { CONTENT_HASH_PATTERN } from "@ludensagent/capabilities/registry/identity";
 import {
   assertCommitAllowed,
   createEmptyState,
   mutationKey,
   STORE_SCHEMA_VERSION,
-} from "@ludens/capabilities/storage/store";
+} from "@ludensagent/capabilities/storage/store";
 import type {
   MutationReceipt,
   RegistryState,
   RegistryStore,
-} from "@ludens/capabilities/storage/store";
-import { parseRegistryState } from "@ludens/capabilities/storage/validate-state";
+} from "@ludensagent/capabilities/storage/store";
+import { parseRegistryState } from "@ludensagent/capabilities/storage/validate-state";
 
 const ENVELOPE_FIELDS = ["schemaVersion", "stateHash", "state"] as const;
 

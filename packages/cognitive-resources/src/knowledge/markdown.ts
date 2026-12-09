@@ -8,16 +8,16 @@
  * fetching and parsing are deliberately separate.
  */
 
-import { knowledgeHash } from "@ludens/cognitive-resources/knowledge/hash";
+import { knowledgeHash } from "@ludensagent/cognitive-resources/knowledge/hash";
 import {
   KnowledgeParseError,
   KNOWLEDGE_PARSER_VERSION,
-} from "@ludens/cognitive-resources/knowledge/ingestion";
+} from "@ludensagent/cognitive-resources/knowledge/ingestion";
 import type {
   ParsedKnowledgeChunk,
   ParsedKnowledgeDocument,
   ParsedKnowledgeSection,
-} from "@ludens/cognitive-resources/knowledge/ingestion";
+} from "@ludensagent/cognitive-resources/knowledge/ingestion";
 
 const MAX_CHUNK_CHARS = 1_200;
 const HEADING_PATTERN = /^(#{1,6})\s+(.+?)\s*#*\s*$/;

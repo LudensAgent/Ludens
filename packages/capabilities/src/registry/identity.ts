@@ -6,8 +6,8 @@
  * before they can enter the store.
  */
 
-import type { GameVersionRequirement, SkillRef } from "@ludens/capabilities/contracts";
-import { invalidInput } from "@ludens/capabilities/registry/errors";
+import type { GameVersionRequirement, SkillRef } from "@ludensagent/capabilities/contracts";
+import { invalidInput } from "@ludensagent/capabilities/registry/errors";
 import type {
   BaseSkillExecution,
   ContractRef,
@@ -15,7 +15,7 @@ import type {
   LineageDeclaration,
   LineageRelation,
   NormalizedSkillDefinitionInput,
-} from "@ludens/capabilities/registry/types";
+} from "@ludensagent/capabilities/registry/types";
 
 export const CONTENT_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;

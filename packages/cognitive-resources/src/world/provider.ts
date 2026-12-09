@@ -11,23 +11,23 @@ import type {
   DomainCallContext,
   DomainProvider,
   DomainProviderIdentity,
-} from "@ludens/cognitive-resources/contracts/provider";
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
-import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts/types";
-import { ingestWorldObservationBatch } from "@ludens/cognitive-resources/world/acceptance";
+} from "@ludensagent/cognitive-resources/contracts/provider";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts/errors";
+import { CONTRACT_VERSION } from "@ludensagent/cognitive-resources/contracts/types";
+import { ingestWorldObservationBatch } from "@ludensagent/cognitive-resources/world/acceptance";
 import {
   emptyWorldFreshnessPolicy,
   type WorldFreshnessPolicy,
-} from "@ludens/cognitive-resources/world/freshness";
+} from "@ludensagent/cognitive-resources/world/freshness";
 import {
   WORLD_PROVIDER_DOMAIN,
   type WorldFactScope,
   type WorldIdentity,
-} from "@ludens/cognitive-resources/world/identity";
+} from "@ludensagent/cognitive-resources/world/identity";
 import type {
   WorldPartition,
   WorldStore,
-} from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/ports";
 import {
   readWorldAtRevision,
   readWorldChanges,
@@ -36,7 +36,7 @@ import {
   readWorldUnknowns,
   worldPartitionFor,
   type WorldReadOptions,
-} from "@ludens/cognitive-resources/world/read";
+} from "@ludensagent/cognitive-resources/world/read";
 import {
   parseWorldCallContext,
   parseWorldChangeQuery,
@@ -46,7 +46,7 @@ import {
   parseWorldRevisionQuery,
   parseWorldStateQuery,
   parseWorldUnknownQuery,
-} from "@ludens/cognitive-resources/world/validation";
+} from "@ludensagent/cognitive-resources/world/validation";
 import type {
   WorldEntityReadInput,
   WorldEntityReadResult,
@@ -58,10 +58,10 @@ import type {
   WorldStateQueryResult,
   WorldUnknownQuery,
   WorldUnknownQueryResult,
-} from "@ludens/cognitive-resources/world/query";
+} from "@ludensagent/cognitive-resources/world/query";
 import type {
   WorldObservationBatch,
-} from "@ludens/cognitive-resources/world/observation";
+} from "@ludensagent/cognitive-resources/world/observation";
 
 export type WorldModelCallContext = DomainCallContext;
 

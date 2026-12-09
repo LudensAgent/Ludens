@@ -9,7 +9,7 @@ import type {
   PackageDetailView,
   PackageStateView,
   SessionStateView,
-} from "@ludens/control-plane/api-types";
+} from "@ludensagent/control-plane/api-types";
 
 export interface StatePresentation {
   readonly label: string;

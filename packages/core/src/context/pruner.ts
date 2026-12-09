@@ -1,12 +1,12 @@
-import { isNonNegativeInteger, isRecord } from "@ludens/core/protocol/guards.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
+import { isNonNegativeInteger, isRecord } from "@ludensagent/core/protocol/guards.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
 import type {
   ContextEntry,
   ContextFreshness,
   PruneDroppedEntry,
   PruneOptions,
   PruneResult,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 function invalid(message: string): ContextError {
   return new ContextError("invalid_request", message);

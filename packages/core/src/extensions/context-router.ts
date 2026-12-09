@@ -4,13 +4,13 @@ import type {
   ContextPortSearchRequest,
   ContextPorts,
   ContextRetrievalDiagnostics,
-} from "@ludens/core/context/types.ts";
-import type { ResourceService } from "@ludens/core/extensions/resources.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { ResourceService } from "@ludensagent/core/extensions/resources.ts";
 import type {
   ResourceKind,
   ResourceQueryResult,
-} from "@ludens/core/extensions/types.ts";
-import { decodeResourceIdentity } from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/types.ts";
+import { decodeResourceIdentity } from "@ludensagent/core/extensions/validation.ts";
 
 export interface ContextPortsOptions {
   service: ResourceService;

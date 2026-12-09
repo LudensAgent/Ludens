@@ -9,18 +9,18 @@ import type {
   SessionStateView,
   SessionStehTelemetryView,
   WorldStateView,
-} from "@ludens/control-plane/api-types";
-import type { ChartRow } from "@ludens/console/charts";
+} from "@ludensagent/control-plane/api-types";
+import type { ChartRow } from "@ludensagent/console/charts";
 import type {
   LiveExecution,
   LiveModelCall,
   LiveRun,
   LiveToolBatch,
   SessionLiveModel,
-} from "@ludens/console/stream/session-model";
-import { shortTime } from "@ludens/console/format";
+} from "@ludensagent/console/stream/session-model";
+import { shortTime } from "@ludensagent/console/format";
 
-export { formatJsonSafe, type FormattedJson } from "@ludens/console/format";
+export { formatJsonSafe, type FormattedJson } from "@ludensagent/console/format";
 
 export const MODE_LABELS: Readonly<Record<string, string>> = {
   fast: "快速心智",

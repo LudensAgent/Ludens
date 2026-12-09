@@ -6,28 +6,28 @@ import type {
   SkillIrDocument,
   SkillIrNode,
   SkillValueExpression,
-} from "@ludens/capabilities/ir/types";
+} from "@ludensagent/capabilities/ir/types";
 import type {
   FixedExecutionDescription,
   FixedExecutionNode,
-} from "@ludens/capabilities/resolution/fixed-description";
+} from "@ludensagent/capabilities/resolution/fixed-description";
 import {
   createExecutionMaterial,
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
   deriveMaterialRef,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import type {
   CallOutput,
   ExecutionMaterial,
   ExecutionMaterialStore,
   SkillExecutionRuntime,
   SkillExecutionStartOutcome,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   interpretSkillIr,
   remainingUntriedPaths,
-} from "@ludens/execution/interpreter";
+} from "@ludensagent/execution/interpreter";
 import {
   BASE_REF,
   DERIVED_REF,

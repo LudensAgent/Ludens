@@ -4,14 +4,14 @@ import {
   isNonNegativeInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import { isSummaryMessage } from "@ludens/core/protocol/message.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { isSummaryMessage } from "@ludensagent/core/protocol/message.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
 import {
   isMessageKind,
   isToolResultStatus,
-} from "@ludens/core/session/metadata-validation.ts";
-import { parseToolCallShape } from "@ludens/core/session/tool-call.ts";
+} from "@ludensagent/core/session/metadata-validation.ts";
+import { parseToolCallShape } from "@ludensagent/core/session/tool-call.ts";
 import type {
   ActiveContextItem,
   MessageId,
@@ -22,7 +22,7 @@ import type {
   SessionId,
   ToolCall,
   ToolCallId,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 export interface MessageValidationState {
   sessionId: SessionId;

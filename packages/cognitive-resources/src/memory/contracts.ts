@@ -11,7 +11,7 @@
 import type {
   DomainCallContext,
   DomainProvider,
-} from "@ludens/cognitive-resources/contracts/provider";
+} from "@ludensagent/cognitive-resources/contracts/provider";
 import type {
   Confidence,
   EvidenceRef,
@@ -20,7 +20,7 @@ import type {
   ResourceDiagnostics,
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
 
 /**
  * Exact memory identity: at least one content anchor is required. An

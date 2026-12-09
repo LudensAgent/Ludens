@@ -8,13 +8,13 @@
 
 import { createHash } from "node:crypto";
 
-import type { GameVersion, SkillRef } from "@ludens/capabilities/contracts";
+import type { GameVersion, SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   analyzeSkillConflicts,
   assessSourceRetirement,
   compareSkills,
   type SkillComparison,
-} from "@ludens/capabilities/evolution";
+} from "@ludensagent/capabilities/evolution";
 import type {
   CandidateView,
   ExactSkillView,
@@ -25,10 +25,10 @@ import type {
   TrialOutcome,
   TrialRecord,
   ValidationRecord,
-} from "@ludens/capabilities/registry";
-import type { SkillRegistry } from "@ludens/capabilities/registry";
-import type { SkillExecutionLifecycleEvent } from "@ludens/execution";
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
+} from "@ludensagent/capabilities/registry";
+import type { SkillRegistry } from "@ludensagent/capabilities/registry";
+import type { SkillExecutionLifecycleEvent } from "@ludensagent/execution";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
 import type {
   LearningDetector,
   LearningDetectorContext,
@@ -36,7 +36,7 @@ import type {
   LearningFact,
   LearningSignal,
   EvidenceRef,
-} from "@ludens/composition/learning-signals";
+} from "@ludensagent/composition/learning-signals";
 
 type LifecycleRecord = ExactSkillView["lifecycle"][number];
 type LifecycleOperation = LifecycleRecord["operation"];

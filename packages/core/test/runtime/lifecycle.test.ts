@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createFileWakeupDeliveryStore } from "@ludens/core/events/file-wakeup-delivery-store.ts";
-import type { GameSignal } from "@ludens/core/events/types.ts";
-import { buildReasoningProfiles } from "@ludens/core/reasoning/profiles.ts";
-import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
-import { createInMemorySessionLeaseStore } from "@ludens/core/session/lease.ts";
+import { createFileWakeupDeliveryStore } from "@ludensagent/core/events/file-wakeup-delivery-store.ts";
+import type { GameSignal } from "@ludensagent/core/events/types.ts";
+import { buildReasoningProfiles } from "@ludensagent/core/reasoning/profiles.ts";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime/index.ts";
+import { createInMemorySessionLeaseStore } from "@ludensagent/core/session/lease.ts";
 import {
   createFakeProvider,
   textResponse,

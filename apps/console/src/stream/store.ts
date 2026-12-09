@@ -8,9 +8,9 @@
  * with `since`. Repeated ids are ignored.
  */
 
-import { isApiError } from "@ludens/console/api/client";
-import type { TicketResponse } from "@ludens/console/api/client";
-import { API_PREFIX, STREAM_EVENT_TYPES } from "@ludens/console/api/contract";
+import { isApiError } from "@ludensagent/console/api/client";
+import type { TicketResponse } from "@ludensagent/console/api/client";
+import { API_PREFIX, STREAM_EVENT_TYPES } from "@ludensagent/console/api/contract";
 
 const MAX_STREAM_SESSIONS = 20;
 const DEFAULT_MAX_EVENTS = 1_000;

@@ -1,16 +1,16 @@
 import {
   isNonNegativeInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { parseActiveContextSnapshot } from "@ludens/core/session/active-context-store.ts";
-import { createFileActiveContextStore } from "@ludens/core/session/active-context-store.ts";
-import { createFileCheckpointStore } from "@ludens/core/session/checkpoint-store.ts";
-import { parseCheckpointFileName } from "@ludens/core/session/checkpoint-utils.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import { withLock } from "@ludens/core/session/locks.ts";
-import { createSessionCache } from "@ludens/core/session/session-cache.ts";
-import { createCachedFileSessionStore } from "@ludens/core/session/session-store.ts";
-import type { FileOps } from "@ludens/core/session/session-io.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { parseActiveContextSnapshot } from "@ludensagent/core/session/active-context-store.ts";
+import { createFileActiveContextStore } from "@ludensagent/core/session/active-context-store.ts";
+import { createFileCheckpointStore } from "@ludensagent/core/session/checkpoint-store.ts";
+import { parseCheckpointFileName } from "@ludensagent/core/session/checkpoint-utils.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import { withLock } from "@ludensagent/core/session/locks.ts";
+import { createSessionCache } from "@ludensagent/core/session/session-cache.ts";
+import { createCachedFileSessionStore } from "@ludensagent/core/session/session-store.ts";
+import type { FileOps } from "@ludensagent/core/session/session-io.ts";
 import {
   createSessionIo,
   listSessionArtifacts,
@@ -18,15 +18,15 @@ import {
   readJsonLines,
   readdirOrEmpty,
   statOrNull,
-} from "@ludens/core/session/session-io.ts";
+} from "@ludensagent/core/session/session-io.ts";
 import type {
   CheckpointFileInspection,
   SessionInspection,
   SessionStorage,
   SessionStores,
-} from "@ludens/core/session/storage.ts";
-import { createCachedFileTranscriptStore } from "@ludens/core/session/transcript-store.ts";
-import type { SessionId } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/storage.ts";
+import { createCachedFileTranscriptStore } from "@ludensagent/core/session/transcript-store.ts";
+import type { SessionId } from "@ludensagent/core/session/types.ts";
 
 export interface FileSessionStorageOptions {
   dataDir: string;

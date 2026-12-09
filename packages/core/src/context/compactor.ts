@@ -1,14 +1,14 @@
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isAbortSignal,
   isNonEmptyString,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { isSummaryMessage } from "@ludens/core/protocol/message.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { isSummaryMessage } from "@ludensagent/core/protocol/message.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
 import type {
   ActiveContextItem,
   ActiveContextSnapshot,
@@ -16,14 +16,14 @@ import type {
   ExecutionRef,
   MindSession,
   TranscriptEntry,
-} from "@ludens/core/session/types.ts";
-import { isCancelled } from "@ludens/core/context/abort.ts";
-import { ContextError, isContextError } from "@ludens/core/context/errors.ts";
+} from "@ludensagent/core/session/types.ts";
+import { isCancelled } from "@ludensagent/core/context/abort.ts";
+import { ContextError, isContextError } from "@ludensagent/core/context/errors.ts";
 import {
   groupMessages,
   type ContextGroupingEntry,
-} from "@ludens/core/context/groups.ts";
-import { validateContextFocus } from "@ludens/core/context/validation.ts";
+} from "@ludensagent/core/context/groups.ts";
+import { validateContextFocus } from "@ludensagent/core/context/validation.ts";
 import type {
   CompactionRequest,
   CompactionResult,
@@ -35,7 +35,7 @@ import type {
   DocumentReference,
   SequenceCoverage,
   TokenEstimator,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 export interface ContextCompactorDeps {
   sessions: SessionManager;

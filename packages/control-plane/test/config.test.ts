@@ -14,7 +14,7 @@ import {
   DEFAULT_MAX_BODY_BYTES,
   DEFAULT_WORLD_GENERATION,
   loadControlPlaneConfig,
-} from "@ludens/control-plane/config";
+} from "@ludensagent/control-plane/config";
 
 const CWD = resolve("control-plane-config-test");
 const DATA = { dataDir: "data", cwd: CWD, readFile: async () => null };

@@ -11,13 +11,13 @@
 import type {
   ContextPromptInput,
   ContextPromptSource,
-} from "@ludens/core/context";
-import { ACTION_THOUGHT_TOOL_NAMES } from "@ludens/composition/action-thought";
+} from "@ludensagent/core/context";
+import { ACTION_THOUGHT_TOOL_NAMES } from "@ludensagent/composition/action-thought";
 import {
   DEFAULT_ACTION_THOUGHT_MAX_CHARS,
   type SessionActionThoughtConfig,
   type SessionAffectConfig,
-} from "@ludens/composition/profiles";
+} from "@ludensagent/composition/profiles";
 
 export interface CompositionPromptOptions {
   readonly affect?: SessionAffectConfig;

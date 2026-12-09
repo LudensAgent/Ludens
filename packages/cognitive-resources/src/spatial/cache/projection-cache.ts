@@ -6,11 +6,11 @@
  * claim freshness. Eviction is LRU by entry count and approximate bytes.
  */
 
-import type { SpatialDependencyRef } from "@ludens/cognitive-resources/spatial/contracts/identity";
+import type { SpatialDependencyRef } from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import type {
   SpatialProjection,
   SpatialProjectionRef,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 
 export interface SpatialProjectionCacheOptions {
   readonly maxEntries?: number;

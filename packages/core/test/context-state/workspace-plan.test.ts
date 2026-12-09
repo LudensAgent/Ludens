@@ -10,8 +10,8 @@ import {
   renderWorkingContextSplit,
   resolveParentProject,
   resolveSuspendedStages,
-} from "@ludens/core/context-state";
-import type { ToolCallContext } from "@ludens/core/tools";
+} from "@ludensagent/core/context-state";
+import type { ToolCallContext } from "@ludensagent/core/tools";
 
 function callCtx(toolCallId: string): ToolCallContext {
   return {

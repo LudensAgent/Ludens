@@ -5,16 +5,16 @@ import type {
   WorldIngestionResult,
   WorldObservationInput,
   WorldPropertyValue,
-} from "@ludens/cognitive-resources/world";
-import { parseAssetCounts } from "@ludens/core/context-state";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+} from "@ludensagent/cognitive-resources/world";
+import { parseAssetCounts } from "@ludensagent/core/context-state";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
 import type {
   ContextEntry,
   StateSnapshotDeclaration,
-} from "@ludens/core/context/types.ts";
-import type { ResourceService } from "@ludens/core/extensions/resources.ts";
-import { worldStateEntryFromDomain } from "@ludens/core/extensions/cognitive-resource-mapping.ts";
-import type { ResourceQueryResult } from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { ResourceService } from "@ludensagent/core/extensions/resources.ts";
+import { worldStateEntryFromDomain } from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
+import type { ResourceQueryResult } from "@ludensagent/core/extensions/types.ts";
 import {
   STATE_SNAPSHOT_MAX_TOKENS,
   STATE_SNAPSHOT_MAX_VALUE_CHARS,
@@ -25,8 +25,8 @@ import {
   extractWorkspaceRuntimeFacts,
   readStateSnapshotSignal,
   readStateSnapshotWithFacts,
-} from "@ludens/core/extensions/state-snapshot.ts";
-import type { ExecutionRef } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/extensions/state-snapshot.ts";
+import type { ExecutionRef } from "@ludensagent/core/session/types.ts";
 
 const SELF = { kind: "object", id: "atlas:player" } as const;
 

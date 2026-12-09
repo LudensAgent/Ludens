@@ -16,8 +16,8 @@
  * - Never retries permanent configuration/permission errors.
  */
 
-import type { AdapterHealth } from "@ludens/composition/adapter-module";
-import type { DriverStatus } from "@ludens/composition/driver";
+import type { AdapterHealth } from "@ludensagent/composition/adapter-module";
+import type { DriverStatus } from "@ludensagent/composition/driver";
 import {
   DEFAULT_SUPERVISION_HEALTH_CHECK_INTERVAL_SECONDS,
   DEFAULT_SUPERVISION_INITIAL_BACKOFF_SECONDS,
@@ -26,8 +26,8 @@ import {
   DEFAULT_SUPERVISION_STABLE_RESET_SECONDS,
   type PersistedSessionSpec,
   type SessionSupervisionConfig,
-} from "@ludens/composition/profiles";
-import type { SessionStateRecord } from "@ludens/composition/session-state";
+} from "@ludensagent/composition/profiles";
+import type { SessionStateRecord } from "@ludensagent/composition/session-state";
 
 export type SessionSupervisionState =
   | "idle"

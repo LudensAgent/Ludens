@@ -14,8 +14,8 @@
 import type {
   EvidenceRef,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts/types";
-import type { MemoryWriteInput } from "@ludens/cognitive-resources/memory/contracts";
+} from "@ludensagent/cognitive-resources/contracts/types";
+import type { MemoryWriteInput } from "@ludensagent/cognitive-resources/memory/contracts";
 
 /**
  * Compile-time guard: a new semantic write field must be added to the

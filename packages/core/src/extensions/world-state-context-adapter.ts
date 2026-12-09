@@ -11,22 +11,22 @@ import type {
   ContextPortResult,
   ContextPortSearchRequest,
   WorldStatePort,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   assertProviderResourceRef,
   contextResultFromDomain,
   mapDomainProviderError,
   worldFactScopeForAdapter,
   worldStateEntryFromDomain,
-} from "@ludens/core/extensions/cognitive-resource-mapping.ts";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
 import type {
   WorldIdentity,
   WorldModelCallContext,
   WorldModelProvider,
   WorldStateQuery,
   WorldStateQueryResult,
-} from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/world";
 
 export interface WorldStateContextAdapterOptions {
   /** Already-selected, authorized provider. The adapter never registers one. */

@@ -11,7 +11,7 @@ import type {
   SpatialComparison,
   SpatialComparisonChange,
   SpatialProjection,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 
 function countChanges(
   subject: string,

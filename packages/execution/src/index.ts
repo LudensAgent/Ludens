@@ -61,7 +61,7 @@ export type {
   SkillGrantOperation,
   SkillResultPage,
   SkillResultReadInput,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 export {
   EXECUTION_MATERIAL_FORMAT,
@@ -70,13 +70,13 @@ export {
   JS_INTERPRETER_VERSION,
   SUPPORTED_INTERPRETER_VERSIONS,
   SUPPORTED_FIXED_EXECUTION_SCHEMA_VERSION,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 export {
   sameBinding,
   sameEnvironment,
   sameImplementationIdentity,
-} from "@ludens/execution/adapter";
+} from "@ludensagent/execution/adapter";
 
 export {
   createFileExecutionMaterialStore,
@@ -84,34 +84,34 @@ export {
   deriveMaterialRef,
   resultRefFor,
   serializeReport,
-} from "@ludens/execution/material-store";
+} from "@ludensagent/execution/material-store";
 
 export {
   createExecutionMaterial,
   createSkillExecutionRuntime,
-} from "@ludens/execution/runtime";
+} from "@ludensagent/execution/runtime";
 export type {
   ExecutionMaterialDraft,
   SkillExecutionRuntimeOptions,
-} from "@ludens/execution/runtime";
+} from "@ludensagent/execution/runtime";
 
 export {
   createSkillFeedbackConsumer,
-} from "@ludens/execution/feedback";
+} from "@ludensagent/execution/feedback";
 export type {
   SkillFeedbackConsumer,
   SkillFeedbackConsumerOptions,
   SkillFeedbackEvent,
   SkillFeedbackSubscription,
-} from "@ludens/execution/feedback";
+} from "@ludensagent/execution/feedback";
 
 export {
   SKILL_EXECUTION_ERROR_CODES,
   SkillExecutionError,
   executionFailure,
   isSkillExecutionError,
-} from "@ludens/execution/errors";
+} from "@ludensagent/execution/errors";
 export type {
   SkillExecutionErrorCode,
   SkillExecutionErrorDetails,
-} from "@ludens/execution/errors";
+} from "@ludensagent/execution/errors";

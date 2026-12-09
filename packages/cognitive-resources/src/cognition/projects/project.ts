@@ -11,17 +11,17 @@
  * an explicit transition.
  */
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
-import { parseExactRevisionRef } from "@ludens/cognitive-resources/cognition/record-validation";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts/errors";
+import { parseExactRevisionRef } from "@ludensagent/cognitive-resources/cognition/record-validation";
 import type {
   EvidenceRef,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
 import {
   invalid,
   readNonEmptyString,
   readOneOf,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   parseBlockerCloseOptions,
   parseCognitiveProject,
@@ -36,7 +36,7 @@ import {
   parseProjectProgress,
   parseProjectTransitionOptions,
   parseResourceRequirement,
-} from "@ludens/cognitive-resources/cognition/projects/validation";
+} from "@ludensagent/cognitive-resources/cognition/projects/validation";
 import {
   PROJECT_STATUSES,
   PROJECT_STATUS_TRANSITIONS,
@@ -54,7 +54,7 @@ import {
   type ProjectStatus,
   type ProjectTransitionOptions,
   type ResourceRequirement,
-} from "@ludens/cognitive-resources/cognition/projects/types";
+} from "@ludensagent/cognitive-resources/cognition/projects/types";
 
 function notFound(path: string, id: string): DomainProviderError {
   return new DomainProviderError(

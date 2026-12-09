@@ -14,11 +14,11 @@ import type { BigIntStats } from "node:fs";
 import { appendFile, mkdir, open, stat, type FileHandle } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-import type { SkillIrNode } from "@ludens/capabilities/ir/types";
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { ToolCall } from "@ludens/core/protocol";
-import type { RegisteredTool, ToolCallContext } from "@ludens/core/tools";
-import type { ExecutionMaterial } from "@ludens/execution";
+import type { SkillIrNode } from "@ludensagent/capabilities/ir/types";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import type { ToolCall } from "@ludensagent/core/protocol";
+import type { RegisteredTool, ToolCallContext } from "@ludensagent/core/tools";
+import type { ExecutionMaterial } from "@ludensagent/execution";
 
 export type SkillMetricStatus =
   | "completed"

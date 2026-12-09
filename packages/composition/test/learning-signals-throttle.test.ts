@@ -11,7 +11,7 @@ import {
   createLearningSignalHub,
   type LearningHubSnapshot,
   type LearningSignal,
-} from "@ludens/composition/learning-signals";
+} from "@ludensagent/composition/learning-signals";
 
 const now = 1_800_000_000_000;
 const countEvents = {

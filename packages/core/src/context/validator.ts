@@ -1,4 +1,4 @@
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isMessageRole,
   isNonEmptyString,
@@ -6,28 +6,28 @@ import {
   isPositiveInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { ModelRequest } from "@ludens/core/protocol/model.ts";
-import { sameMessageCopy } from "@ludens/core/session/checkpoint-manager.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import { isReasoningMode } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { ModelRequest } from "@ludensagent/core/protocol/model.ts";
+import { sameMessageCopy } from "@ludensagent/core/session/checkpoint-manager.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import { isReasoningMode } from "@ludensagent/core/session/types.ts";
 import type {
   MindTrigger,
   TranscriptEntry,
-} from "@ludens/core/session/types.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
-import { messagesForContextSizing } from "@ludens/core/context/message-sizing.ts";
+} from "@ludensagent/core/session/types.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
+import { messagesForContextSizing } from "@ludensagent/core/context/message-sizing.ts";
 import {
   projectedContentIsBounded,
   renderProjectedToolContent,
   validateProjectionPlan,
   validateProjectionReceipt,
-} from "@ludens/core/context/projection.ts";
+} from "@ludensagent/core/context/projection.ts";
 import {
   parseDocumentReference,
   validateContextFocus,
-} from "@ludens/core/context/validation.ts";
+} from "@ludensagent/core/context/validation.ts";
 import type {
   ContextEntry,
   ContextProjectionPlan,
@@ -37,7 +37,7 @@ import type {
   ContextValidator,
   DocumentReference,
   TokenEstimator,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 export interface ContextValidatorDeps {
   sessions: SessionManager;

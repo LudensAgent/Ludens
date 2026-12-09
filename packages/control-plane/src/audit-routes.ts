@@ -8,11 +8,11 @@
  * local single-process deployment.
  */
 
-import type { AuditEntry, AuditLog } from "@ludens/control-plane/audit";
-import { API_PREFIX } from "@ludens/control-plane/api-types";
-import { HttpError, type ControlRoute } from "@ludens/control-plane/http";
-import { paginate } from "@ludens/control-plane/pagination";
-import { pageInput } from "@ludens/control-plane/route-utils";
+import type { AuditEntry, AuditLog } from "@ludensagent/control-plane/audit";
+import { API_PREFIX } from "@ludensagent/control-plane/api-types";
+import { HttpError, type ControlRoute } from "@ludensagent/control-plane/http";
+import { paginate } from "@ludensagent/control-plane/pagination";
+import { pageInput } from "@ludensagent/control-plane/route-utils";
 
 const READ_PAGE_LIMIT = 500;
 

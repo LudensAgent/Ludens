@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { createAdapterModuleValidator as rootExport } from "@ludens/composition";
+import { createAdapterModuleValidator as rootExport } from "@ludensagent/composition";
 import type {
   AdapterLease,
   AdapterModuleValidationFailureCode,
@@ -9,12 +9,12 @@ import type {
   GameAdapterHost,
   GameAdapterModule,
   GamePackageManifestIdentity,
-} from "@ludens/composition/adapter-module";
+} from "@ludensagent/composition/adapter-module";
 import {
   createAdapterModuleValidator,
   resolveAdapterSpatialOptions,
-} from "@ludens/composition/adapter-module";
-import type { ExecutionBindingRef, SkillAdapterPort } from "@ludens/execution";
+} from "@ludensagent/composition/adapter-module";
+import type { ExecutionBindingRef, SkillAdapterPort } from "@ludensagent/execution";
 
 const BINDING: ExecutionBindingRef = {
   portId: "grid-port",
@@ -24,7 +24,7 @@ const BINDING: ExecutionBindingRef = {
 function baseModule(): GameAdapterModule {
   return {
     descriptor: {
-      moduleId: "@ludens/gridworld-adapter",
+      moduleId: "@ludensagent/gridworld-adapter",
       runtimeVersion: "0.1.0",
       adapterId: "gridworld",
       gameId: "gridworld",
@@ -52,7 +52,7 @@ function baseManifest(): GamePackageManifestIdentity {
     adapter: {
       adapterId: "gridworld",
       runtimeVersion: "0.1.0",
-      runtime: { moduleId: "@ludens/gridworld-adapter" },
+      runtime: { moduleId: "@ludensagent/gridworld-adapter" },
     },
     game: { gameId: "gridworld" },
   };

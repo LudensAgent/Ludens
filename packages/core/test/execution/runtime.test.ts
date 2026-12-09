@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
 import {
   computeRequestFingerprint,
   createInMemoryExecutionJournal,
-} from "@ludens/core/execution/journal.ts";
+} from "@ludensagent/core/execution/journal.ts";
 import {
   createExecutionRegistry,
   type ExecutionRegistry,
-} from "@ludens/core/execution/registry.ts";
-import { createExecutionRuntime } from "@ludens/core/execution/runtime.ts";
-import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
-import type { ExecutionControlRecord } from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/registry.ts";
+import { createExecutionRuntime } from "@ludensagent/core/execution/runtime.ts";
+import type { ExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import type { ExecutionControlRecord } from "@ludensagent/core/execution/types.ts";
 import type {
   ExecutionAccessContext,
   ExecutionPort,
@@ -23,8 +23,8 @@ import type {
   ExternalExecutionRequest,
   ExternalStartReply,
   ExternalStatusReply,
-} from "@ludens/core/execution/types.ts";
-import type { ExecutionRef } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/execution/types.ts";
+import type { ExecutionRef } from "@ludensagent/core/session/types.ts";
 
 const access: ExecutionAccessContext = {
   sessionId: "ses_1",

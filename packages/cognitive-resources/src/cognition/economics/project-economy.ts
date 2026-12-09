@@ -4,9 +4,9 @@
  * intent and explicit commitments.
  */
 
-import { resourceKey } from "@ludens/cognitive-resources/cognition/record-validation";
-import { availableOf } from "@ludens/cognitive-resources/cognition/economics/resource-economy";
-import type { CognitiveProject } from "@ludens/cognitive-resources/cognition/projects/types";
+import { resourceKey } from "@ludensagent/cognitive-resources/cognition/record-validation";
+import { availableOf } from "@ludensagent/cognitive-resources/cognition/economics/resource-economy";
+import type { CognitiveProject } from "@ludensagent/cognitive-resources/cognition/projects/types";
 import type {
   ProjectCommitment,
   ProjectEconomyAssessment,
@@ -14,15 +14,15 @@ import type {
   ProjectPolicyConflict,
   ResourceAssetSnapshot,
   StockPolicy,
-} from "@ludens/cognitive-resources/cognition/economics/types";
+} from "@ludensagent/cognitive-resources/cognition/economics/types";
 import {
   analyzeStockGap,
   currentStockPolicyRevision,
-} from "@ludens/cognitive-resources/cognition/economics/policy";
+} from "@ludensagent/cognitive-resources/cognition/economics/policy";
 import {
   parseProjectCommitment,
   parseResourceAssetSnapshot,
-} from "@ludens/cognitive-resources/cognition/economics/validation";
+} from "@ludensagent/cognitive-resources/cognition/economics/validation";
 
 export interface ProjectEconomyInput {
   readonly project: CognitiveProject;

@@ -9,18 +9,18 @@
  * walls, and window edges are not walls.
  */
 
-import type { EvidenceRef } from "@ludens/cognitive-resources/contracts";
+import type { EvidenceRef } from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialDependencyRef,
   SpatialElementState,
   SpatialFrame,
   SpatialScope,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import type {
   SpatialBounds,
   SpatialCoverageGapReason,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
-import type { SpatialElementFact } from "@ludens/cognitive-resources/spatial/contracts/facts";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
+import type { SpatialElementFact } from "@ludensagent/cognitive-resources/spatial/contracts/facts";
 import type {
   SpatialBoundary,
   SpatialBoundaryDirection,
@@ -32,14 +32,14 @@ import type {
   SpatialTopologyNode,
   SpatialUnknownArea,
   SpatialUnknownSeam,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 import type {
   SpatialAnalysisInput,
   SpatialAnalysisOutput,
-} from "@ludens/cognitive-resources/spatial/analysis/types";
+} from "@ludensagent/cognitive-resources/spatial/analysis/types";
 import {
   resolveConnectionDirection,
-} from "@ludens/cognitive-resources/spatial/analysis/direction";
+} from "@ludensagent/cognitive-resources/spatial/analysis/direction";
 import {
   baseDependencies,
   completionOf,
@@ -48,7 +48,7 @@ import {
   frameSpacing,
   partitionDependencies,
   unknownDependencies,
-} from "@ludens/cognitive-resources/spatial/analysis/common";
+} from "@ludensagent/cognitive-resources/spatial/analysis/common";
 
 interface CellFact {
   readonly coords: readonly number[];

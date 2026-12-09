@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ReasoningError } from "@ludens/core/reasoning/errors.ts";
-import { createReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
-import { buildReasoningProfiles } from "@ludens/core/reasoning/profiles.ts";
-import { createReasoningModeRequestTool } from "@ludens/core/reasoning/request-tool.ts";
-import type { ToolCallContext } from "@ludens/core/tools/types.ts";
-import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+import { ReasoningError } from "@ludensagent/core/reasoning/errors.ts";
+import { createReasoningModeManager } from "@ludensagent/core/reasoning/mode-manager.ts";
+import { buildReasoningProfiles } from "@ludensagent/core/reasoning/profiles.ts";
+import { createReasoningModeRequestTool } from "@ludensagent/core/reasoning/request-tool.ts";
+import type { ToolCallContext } from "@ludensagent/core/tools/types.ts";
+import { createToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import { createInMemoryHarness } from "../session/helpers.ts";
 
 const profiles = buildReasoningProfiles({

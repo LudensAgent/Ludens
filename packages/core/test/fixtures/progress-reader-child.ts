@@ -9,8 +9,8 @@
  * never starts or resumes an execution.
  */
 
-import { createFileExecutionJournal } from "@ludens/core/execution/journal.ts";
-import { createFileExecutionMaterialStore } from "@ludens/execution";
+import { createFileExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import { createFileExecutionMaterialStore } from "@ludensagent/execution";
 
 const [journalDir, materialsDir, executionId] = process.argv.slice(2);
 if (

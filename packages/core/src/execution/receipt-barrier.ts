@@ -1,18 +1,18 @@
 import type {
   ExternalExecutionId,
   MessageId,
-} from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/protocol/ids.ts";
 import {
   isToolResultStatus,
   type ToolResultStatus,
-} from "@ludens/core/protocol/message.ts";
-import { EXECUTION_START_UNKNOWN_CODE } from "@ludens/core/execution/errors.ts";
+} from "@ludensagent/core/protocol/message.ts";
+import { EXECUTION_START_UNKNOWN_CODE } from "@ludensagent/core/execution/errors.ts";
 import {
   isNonEmptyString,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import type { ExecutionOrigin } from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { ExecutionOrigin } from "@ludensagent/core/execution/types.ts";
 
 export type ReceiptInspection =
   | { state: "pending" }

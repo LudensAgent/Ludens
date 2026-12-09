@@ -4,20 +4,20 @@ import test from "node:test";
 import {
   ExtensionError,
   isExtensionError,
-} from "@ludens/core/extensions/errors.ts";
-import type { ExtensionErrorCode } from "@ludens/core/extensions/errors.ts";
-import { createResourceService } from "@ludens/core/extensions/resources.ts";
+} from "@ludensagent/core/extensions/errors.ts";
+import type { ExtensionErrorCode } from "@ludensagent/core/extensions/errors.ts";
+import { createResourceService } from "@ludensagent/core/extensions/resources.ts";
 import type {
   CapabilityListInput,
   CapabilityPage,
   ResourceQueryInput,
   ResourceQueryResult,
-} from "@ludens/core/extensions/types.ts";
-import type { ResourceView } from "@ludens/core/extensions/resources.ts";
+} from "@ludensagent/core/extensions/types.ts";
+import type { ResourceView } from "@ludensagent/core/extensions/resources.ts";
 import {
   parseCapabilityListInput,
   parseResourceQueryInput,
-} from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/validation.ts";
 import {
   capabilityDescriptor,
   capabilityEntry,

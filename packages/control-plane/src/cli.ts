@@ -19,17 +19,17 @@ import {
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { createAuditLog } from "@ludens/control-plane/audit";
+import { createAuditLog } from "@ludensagent/control-plane/audit";
 import {
   createControlPlaneApp,
   type ControlPlaneApp,
-} from "@ludens/control-plane/app";
-import { loadOrCreateConsoleToken } from "@ludens/control-plane/auth";
+} from "@ludensagent/control-plane/app";
+import { loadOrCreateConsoleToken } from "@ludensagent/control-plane/auth";
 import {
   ControlPlaneConfigError,
   loadControlPlaneConfig,
   type ControlPlaneConfig,
-} from "@ludens/control-plane/config";
+} from "@ludensagent/control-plane/config";
 import {
   EXIT_FATAL_CRASH,
   parseDaemonArgs,
@@ -42,11 +42,11 @@ import {
   writeCrashRecordSync,
   type ChildIpcMessage,
   type SupervisorIpcMessage,
-} from "@ludens/control-plane/daemon";
+} from "@ludensagent/control-plane/daemon";
 import {
   createControlPlaneServer,
   type ControlPlaneServer,
-} from "@ludens/control-plane/server";
+} from "@ludensagent/control-plane/server";
 
 interface ServeOptions {
   readonly dataDir: string;
@@ -333,7 +333,7 @@ export function parseServeArgs(argv: readonly string[]): ServeOptions {
 
 async function loadCatalogModules(
   catalogPath: string
-): Promise<readonly import("@ludens/composition/adapter-module").GameAdapterModule[]> {
+): Promise<readonly import("@ludensagent/composition/adapter-module").GameAdapterModule[]> {
   const loaded: unknown = await import(
     pathToFileURL(resolve(catalogPath)).href
   );
@@ -347,7 +347,7 @@ async function loadCatalogModules(
       `catalog ${catalogPath} must export a non-empty adapter module list`
     );
   }
-  return modules as readonly import("@ludens/composition/adapter-module").GameAdapterModule[];
+  return modules as readonly import("@ludensagent/composition/adapter-module").GameAdapterModule[];
 }
 
 export interface RunningControlPlane {

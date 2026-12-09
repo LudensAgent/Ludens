@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { createEventHub } from "@ludens/control-plane/event-hub";
-import { createStreamTicketStore } from "@ludens/control-plane/stream-tickets";
+import { createEventHub } from "@ludensagent/control-plane/event-hub";
+import { createStreamTicketStore } from "@ludensagent/control-plane/stream-tickets";
 
 describe("event hub", () => {
   it("filters by Session, replays and reports gaps", () => {

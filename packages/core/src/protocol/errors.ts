@@ -1,4 +1,4 @@
-import type { ProviderId } from "@ludens/core/protocol/ids.ts";
+import type { ProviderId } from "@ludensagent/core/protocol/ids.ts";
 
 export type ProviderErrorCode =
   | "aborted"

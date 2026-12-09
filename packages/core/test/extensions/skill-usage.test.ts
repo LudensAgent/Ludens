@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { ContextEntry } from "@ludens/core/context/types.ts";
-import { createResourceTools } from "@ludens/core/extensions/resource-tools.ts";
-import { createResourceService } from "@ludens/core/extensions/resources.ts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import type { ContextEntry } from "@ludensagent/core/context/types.ts";
+import { createResourceTools } from "@ludensagent/core/extensions/resource-tools.ts";
+import { createResourceService } from "@ludensagent/core/extensions/resources.ts";
 import {
   activeSkillHandlesSignal,
   createSkillUsageLedger,
   SKILL_USAGE_LIMIT,
-} from "@ludens/core/extensions/skill-usage.ts";
+} from "@ludensagent/core/extensions/skill-usage.ts";
 import {
   createToolHandleStore,
   projectCapabilityPage,
-} from "@ludens/core/extensions/tool-projection.ts";
+} from "@ludensagent/core/extensions/tool-projection.ts";
 import { testContext } from "../tools/helpers.ts";
 import { capabilityDescriptor, capabilityEntry, capabilityProvider, TEST_ACCESS } from "./helpers.ts";
 import { resourceView } from "./resource-helpers.ts";

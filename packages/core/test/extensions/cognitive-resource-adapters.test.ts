@@ -4,25 +4,25 @@ import test from "node:test";
 import {
   parseContextEntry,
   parseDocumentReference,
-} from "@ludens/core/context/validation.ts";
+} from "@ludensagent/core/context/validation.ts";
 import {
   ExtensionError,
   type ExtensionErrorCode,
-} from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/core/extensions/errors.ts";
 import {
   createKnowledgeContextPort,
-} from "@ludens/core/extensions/knowledge-context-adapter.ts";
+} from "@ludensagent/core/extensions/knowledge-context-adapter.ts";
 import {
   createMemoryContextPort,
-} from "@ludens/core/extensions/memory-context-adapter.ts";
+} from "@ludensagent/core/extensions/memory-context-adapter.ts";
 import {
   decodeResourceIdentity,
   encodeResourceIdentity,
-} from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/validation.ts";
 import {
   DomainProviderError,
   type DomainProviderErrorCode,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   KnowledgeCallContext,
   KnowledgeProvider,
@@ -31,14 +31,14 @@ import type {
   KnowledgeSearchInput,
   KnowledgeSearchItem,
   KnowledgeSearchResult,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 import type {
   MemoryCallContext,
   MemoryProvider,
   MemoryQuery,
   MemoryQueryResult,
   MemoryRecordSummary,
-} from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/memory";
 
 const SCOPE = { type: "agent", agentId: "agent:fixture" } as const;
 

@@ -11,11 +11,11 @@ import {
   parseResourceRef,
   type EvidenceRef,
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   invalid,
   readBoundedArray,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 
 const MAX_ARRAY_ENTRIES = 256;
 

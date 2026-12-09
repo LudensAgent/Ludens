@@ -5,28 +5,28 @@ import { join } from "node:path";
 import {
   createFileWorkingContextPersistence,
   createWorkingContextStore,
-} from "@ludens/core/context-state/workspace-store.ts";
-import type { WorkingContextStore } from "@ludens/core/context-state/workspace-types.ts";
-import { createFileExecutionJournal } from "@ludens/core/execution/journal.ts";
-import { createLongRunningToolHandler } from "@ludens/core/execution/tool-handler.ts";
+} from "@ludensagent/core/context-state/workspace-store.ts";
+import type { WorkingContextStore } from "@ludensagent/core/context-state/workspace-types.ts";
+import { createFileExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import { createLongRunningToolHandler } from "@ludensagent/core/execution/tool-handler.ts";
 import type {
   ExecutionBinding,
   ExecutionPort,
   ExecutionRuntime,
   ExternalExecutionRequest,
-} from "@ludens/core/execution/types.ts";
-import { createFileWakeupDeliveryStore } from "@ludens/core/events/file-wakeup-delivery-store.ts";
-import type { GameAdapterPort } from "@ludens/core/extensions/adapter-registry.ts";
-import type { ResourceBinding } from "@ludens/core/extensions/types.ts";
-import { deriveExecutionBindingKey } from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/execution/types.ts";
+import { createFileWakeupDeliveryStore } from "@ludensagent/core/events/file-wakeup-delivery-store.ts";
+import type { GameAdapterPort } from "@ludensagent/core/extensions/adapter-registry.ts";
+import type { ResourceBinding } from "@ludensagent/core/extensions/types.ts";
+import { deriveExecutionBindingKey } from "@ludensagent/core/extensions/validation.ts";
 import {
   DEFAULT_FAST_REASONING_TEMPLATE,
   buildReasoningProfiles,
-} from "@ludens/core/reasoning/profiles.ts";
-import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
-import { createFileSessionStorage } from "@ludens/core/session/file-storage.ts";
-import { createReferenceToolPackages } from "@ludens/core/tool-packages/index.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime/index.ts";
+import { createFileSessionStorage } from "@ludensagent/core/session/file-storage.ts";
+import { createReferenceToolPackages } from "@ludensagent/core/tool-packages/index.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 import {
   createFakeProvider,
   textResponse,

@@ -3,7 +3,7 @@ import type {
   CatalogEntryView,
   PackageDetailView,
   SessionStateView,
-} from "@ludens/control-plane/api-types";
+} from "@ludensagent/control-plane/api-types";
 import {
   adapterState,
   enableConfirmation,
@@ -11,14 +11,14 @@ import {
   packageInUse,
   stepRows,
   uninstallSummary,
-} from "@ludens/console/pages/adapter-summary";
+} from "@ludensagent/console/pages/adapter-summary";
 
 const entry: CatalogEntryView = {
   packageId: "ludens.gridworld",
   packageVersion: "1.0.0",
   adapterId: "gridworld",
   gameId: "gridworld",
-  moduleId: "@ludens/gridworld-adapter",
+  moduleId: "@ludensagent/gridworld-adapter",
   runtimeVersion: "1.0.0",
   moduleDigest: "module-digest",
   manifestDigest: "manifest-digest",

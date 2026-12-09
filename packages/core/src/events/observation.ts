@@ -1,13 +1,13 @@
-import { invalidEventInput } from "@ludens/core/events/errors.ts";
+import { invalidEventInput } from "@ludensagent/core/events/errors.ts";
 import type {
   EventDecision,
   EventEvidence,
   MindEvent,
-} from "@ludens/core/events/types.ts";
-import { isNonNegativeInteger, isRecord } from "@ludens/core/protocol/guards.ts";
-import type { MessageId } from "@ludens/core/protocol/ids.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { SessionId } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/events/types.ts";
+import { isNonNegativeInteger, isRecord } from "@ludensagent/core/protocol/guards.ts";
+import type { MessageId } from "@ludensagent/core/protocol/ids.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { SessionId } from "@ludensagent/core/session/types.ts";
 
 export interface ObservationBuildInput {
   sessionId: SessionId;

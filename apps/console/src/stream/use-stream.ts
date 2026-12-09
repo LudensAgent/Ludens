@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import type { StreamSnapshot, StreamStore } from "@ludens/console/stream/store";
+import type { StreamSnapshot, StreamStore } from "@ludensagent/console/stream/store";
 
 /** Subscribes a component to the immutable stream snapshot. */
 export function useStreamSnapshot(store: StreamStore): StreamSnapshot {

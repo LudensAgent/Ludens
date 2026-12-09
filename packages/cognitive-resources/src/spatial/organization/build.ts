@@ -13,7 +13,7 @@
 import type {
   SpatialScope,
   SpatialWorkLimits,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import type {
   SpatialGeometryView,
   SpatialOrganizationGroup,
@@ -21,7 +21,7 @@ import type {
   SpatialPartialReason,
   SpatialRelationRecord,
   SpatialTopologyView,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 
 export interface SpatialOrganizationInput {
   readonly scope: SpatialScope;

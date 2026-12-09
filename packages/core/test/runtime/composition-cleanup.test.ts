@@ -1,22 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createInMemoryExecutionJournal } from "@ludens/core/execution/journal.ts";
+import { createInMemoryExecutionJournal } from "@ludensagent/core/execution/journal.ts";
 import type {
   ExecutionPort,
   ExternalExecutionEvent,
-} from "@ludens/core/execution/types.ts";
-import type { GameAdapterPort } from "@ludens/core/extensions/adapter-registry.ts";
-import type { ResourceBinding } from "@ludens/core/extensions/types.ts";
-import { deriveExecutionBindingKey } from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/execution/types.ts";
+import type { GameAdapterPort } from "@ludensagent/core/extensions/adapter-registry.ts";
+import type { ResourceBinding } from "@ludensagent/core/extensions/types.ts";
+import { deriveExecutionBindingKey } from "@ludensagent/core/extensions/validation.ts";
 import {
   DEFAULT_FAST_REASONING_TEMPLATE,
   buildReasoningProfiles,
-} from "@ludens/core/reasoning/profiles.ts";
-import { isMindRuntimeError } from "@ludens/core/runtime/errors.ts";
-import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
-import { TOOL_PACKAGE_TOOL_NAMES } from "@ludens/core/tool-packages/index.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
+import { isMindRuntimeError } from "@ludensagent/core/runtime/errors.ts";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime/index.ts";
+import { TOOL_PACKAGE_TOOL_NAMES } from "@ludensagent/core/tool-packages/index.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 import { createFakeProvider } from "../agent/helpers.ts";
 import { testTool } from "../tools/helpers.ts";
 import { createRuntimeHarness } from "./helpers.ts";

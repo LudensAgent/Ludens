@@ -10,11 +10,11 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
-import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
-import { createSerialQueue } from "@ludens/composition/packages/serialize";
-import { ProviderError, type ReasoningEffort } from "@ludens/core/protocol";
-import type { ModelProvider } from "@ludens/core/providers";
-import { createOpenAiCompatibleProvider } from "@ludens/core/providers";
+import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
+import { createSerialQueue } from "@ludensagent/composition/packages/serialize";
+import { ProviderError, type ReasoningEffort } from "@ludensagent/core/protocol";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import { createOpenAiCompatibleProvider } from "@ludensagent/core/providers";
 
 export const PROVIDER_KINDS = ["openai-compatible", "deepseek"] as const;
 export type ProviderKind = (typeof PROVIDER_KINDS)[number];

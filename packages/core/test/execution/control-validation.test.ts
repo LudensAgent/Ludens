@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
 import type {
   ExecutionControlRecord,
   ExecutionOrigin,
   NoticeDeliveryRecord,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import {
   EXECUTION_LIMITS,
   validateExecutionControlRecord,
   validateExecutionNotice,
   validateExecutionProgressReplay,
   validateNoticeDeliveryRecord,
-} from "@ludens/core/execution/validation.ts";
+} from "@ludensagent/core/execution/validation.ts";
 
 function origin(): ExecutionOrigin {
   return {

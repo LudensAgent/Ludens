@@ -4,7 +4,7 @@ import {
   initialConnectionValues,
   parseConnectionSchema,
   validateConnection,
-} from "@ludens/console/pages/connection-schema";
+} from "@ludensagent/console/pages/connection-schema";
 
 const schema = {
   type: "object",

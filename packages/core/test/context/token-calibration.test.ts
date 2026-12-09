@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createContextEngine } from "@ludens/core/context/context-engine.ts";
+import { createContextEngine } from "@ludensagent/core/context/context-engine.ts";
 import {
   createTokenCalibrator,
   scaleTokenEstimator,
-} from "@ludens/core/context/token-calibration.ts";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+} from "@ludensagent/core/context/token-calibration.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
 import type {
   ContextProfile,
   TokenEstimator,
-} from "@ludens/core/context/types.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
 import { createInMemoryHarness } from "../session/helpers.ts";
 
 test("calibration learns a bounded per-session factor", () => {

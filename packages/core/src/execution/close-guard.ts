@@ -1,12 +1,12 @@
-import { invalidExecutionInput } from "@ludens/core/execution/errors.ts";
-import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
+import { invalidExecutionInput } from "@ludensagent/core/execution/errors.ts";
+import type { ExecutionJournal } from "@ludensagent/core/execution/journal.ts";
 import type {
   ExecutionControlRecord,
   NoticeDeliveryRecord,
-} from "@ludens/core/execution/types.ts";
-import { isExecutionClosed } from "@ludens/core/execution/types.ts";
-import { isNonEmptyString, isRecord } from "@ludens/core/protocol/guards.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/execution/types.ts";
+import { isExecutionClosed } from "@ludensagent/core/execution/types.ts";
+import { isNonEmptyString, isRecord } from "@ludensagent/core/protocol/guards.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 
 const PAGE_LIMIT = 100;
 const MAX_PAGES = 10;

@@ -7,8 +7,8 @@
  */
 
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { SessionStateView } from "@ludens/control-plane/api-types";
-import { useConsole } from "@ludens/console/console-context";
+import type { SessionStateView } from "@ludensagent/control-plane/api-types";
+import { useConsole } from "@ludensagent/console/console-context";
 import {
   IconActivity,
   IconBlueprint,
@@ -23,9 +23,9 @@ import {
   IconSearch,
   IconShield,
   IconUserCog,
-} from "@ludens/console/icons";
-import { sessionPhase } from "@ludens/console/pages/session-selectors";
-import { Badge } from "@ludens/console/ui";
+} from "@ludensagent/console/icons";
+import { sessionPhase } from "@ludensagent/console/pages/session-selectors";
+import { Badge } from "@ludensagent/console/ui";
 import styles from "./command-palette.module.css";
 
 interface CommandEntry {

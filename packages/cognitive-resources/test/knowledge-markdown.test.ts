@@ -11,7 +11,7 @@ import {
   knowledgeSectionId,
   knowledgeSectionRef,
   parseMarkdownDocument,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 
 const HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
 

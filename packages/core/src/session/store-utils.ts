@@ -1,4 +1,4 @@
-import { SessionError } from "@ludens/core/session/errors.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
 import type {
   CheckpointSummary,
   ContextCheckpoint,
@@ -6,7 +6,7 @@ import type {
   MindRun,
   MindTurn,
   SessionId,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 export function clone<T>(value: T): T {
   return structuredClone(value);

@@ -4,7 +4,7 @@ import {
   searchLandRoute,
   VoxelMap,
   type VoxelSectionSnapshot,
-} from "curio-minecraft-3d-memory";
+} from "@ludensagent/minecraft-3d-memory";
 import { bitsRequired, setBit, writeCell } from "../palette-bits";
 import type { RegionData, Vec3, ViewerCell } from "../types";
 import { collisionProvider } from "./collision";

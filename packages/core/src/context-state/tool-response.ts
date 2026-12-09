@@ -1,6 +1,6 @@
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
-import { isRecord } from "@ludens/core/protocol/guards.ts";
-import type { ToolHandlerResult } from "@ludens/core/tools/types.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
+import { isRecord } from "@ludensagent/core/protocol/guards.ts";
+import type { ToolHandlerResult } from "@ludensagent/core/tools/types.ts";
 
 const MAX_ERROR_MESSAGE_CHARS = 400;
 const MAX_ERROR_CONTENT_CHARS = 1_200;

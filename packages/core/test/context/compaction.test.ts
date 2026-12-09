@@ -4,22 +4,22 @@ import test from "node:test";
 import {
   createContextCompactor,
   type ContextCompactor,
-} from "@ludens/core/context/compactor.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
-import { createDeterministicSummaryGenerator } from "@ludens/core/context/summary.ts";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
-import { truncateTextToTokens } from "@ludens/core/context/truncate.ts";
+} from "@ludensagent/core/context/compactor.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
+import { createDeterministicSummaryGenerator } from "@ludensagent/core/context/summary.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
+import { truncateTextToTokens } from "@ludensagent/core/context/truncate.ts";
 import type {
   ContextSummaryGenerator,
   ContextSummaryInput,
-} from "@ludens/core/context/types.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
 import type {
   MindSession,
   TranscriptEntry,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 import { createInMemoryHarness } from "../session/helpers.ts";
 
 const estimator = createTokenEstimator({

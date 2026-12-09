@@ -11,12 +11,12 @@
 import type {
   GameVersion,
   SkillRef,
-} from "@ludens/capabilities/contracts";
+} from "@ludensagent/capabilities/contracts";
 import type {
   FixedExecutionDescription,
   StaticBudgetGrant,
   StaticBudgetRequest,
-} from "@ludens/capabilities/resolution/fixed-description";
+} from "@ludensagent/capabilities/resolution/fixed-description";
 
 export const EXECUTION_MATERIAL_FORMAT = "ludens.execution-material" as const;
 export const EXECUTION_MATERIAL_SCHEMA_VERSION = 1 as const;

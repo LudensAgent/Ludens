@@ -1,20 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createContextEngine } from "@ludens/core/context/context-engine.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
-import { createContextRetriever } from "@ludens/core/context/retriever.ts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
-import { DEFAULT_FAST_CONTEXT_PROFILE } from "@ludens/core/context/types.ts";
-import type { ContextRetrievalPlan } from "@ludens/core/context/types.ts";
+import { createContextEngine } from "@ludensagent/core/context/context-engine.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
+import { createContextRetriever } from "@ludensagent/core/context/retriever.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
+import { DEFAULT_FAST_CONTEXT_PROFILE } from "@ludensagent/core/context/types.ts";
+import type { ContextRetrievalPlan } from "@ludensagent/core/context/types.ts";
 import {
   createResourceService,
-} from "@ludens/core/extensions/resources.ts";
-import { createContextPorts } from "@ludens/core/extensions/context-router.ts";
-import { encodeDocumentIdentity } from "@ludens/core/extensions/validation.ts";
-import type { ResourceView } from "@ludens/core/extensions/resources.ts";
-import type { ResourceProvider } from "@ludens/core/extensions/types.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
+} from "@ludensagent/core/extensions/resources.ts";
+import { createContextPorts } from "@ludensagent/core/extensions/context-router.ts";
+import { encodeDocumentIdentity } from "@ludensagent/core/extensions/validation.ts";
+import type { ResourceView } from "@ludensagent/core/extensions/resources.ts";
+import type { ResourceProvider } from "@ludensagent/core/extensions/types.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
 import {
   createInMemoryHarness,
   userMessage,

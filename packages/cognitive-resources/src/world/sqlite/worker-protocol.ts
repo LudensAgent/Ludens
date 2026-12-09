@@ -3,12 +3,12 @@ import type { MessagePort } from "node:worker_threads";
 import {
   DomainProviderError,
   type ProviderHealth,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   WorldModelCallContext,
   WorldModelProvider,
-} from "@ludens/cognitive-resources/world";
-import type { WorkerSqliteWorldModelProviderOptions } from "@ludens/cognitive-resources/world/sqlite/worker-provider";
+} from "@ludensagent/cognitive-resources/world";
+import type { WorkerSqliteWorldModelProviderOptions } from "@ludensagent/cognitive-resources/world/sqlite/worker-provider";
 
 type WorldMethod = Exclude<keyof WorldModelProvider, "identity" | "health" | "close">;
 

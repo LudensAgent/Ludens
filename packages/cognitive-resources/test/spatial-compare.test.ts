@@ -5,8 +5,8 @@ import {
   SpatialProjectionCache,
   type SpatialProjection,
   type SpatialScope,
-} from "@ludens/cognitive-resources/spatial";
-import { compareProjections } from "@ludens/cognitive-resources/spatial/projection/compare";
+} from "@ludensagent/cognitive-resources/spatial";
+import { compareProjections } from "@ludensagent/cognitive-resources/spatial/projection/compare";
 import {
   makeScope,
   resourceRef,

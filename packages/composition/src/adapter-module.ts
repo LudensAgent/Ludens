@@ -9,9 +9,9 @@
  * three identity declarations before activation and fails closed.
  */
 
-import type { StateSnapshotDeclaration } from "@ludens/core/context";
-import type { ResourceMetricCatalog } from "@ludens/core/context-state";
-import type { SessionId } from "@ludens/core/protocol";
+import type { StateSnapshotDeclaration } from "@ludensagent/core/context";
+import type { ResourceMetricCatalog } from "@ludensagent/core/context-state";
+import type { SessionId } from "@ludensagent/core/protocol";
 import type {
   BlueprintDesignDomainSpec,
   L3SpatialEnvironmentIdentity,
@@ -19,12 +19,12 @@ import type {
   GameAdapterPort,
   SpatialBlueprintBounds,
   SpatialBlueprintObservedCell,
-} from "@ludens/core/extensions";
+} from "@ludensagent/core/extensions";
 import type {
   GameEventNormalizer,
   GameEventSource,
-} from "@ludens/core/events";
-import type { WorldObservationBatch } from "@ludens/cognitive-resources/world";
+} from "@ludensagent/core/events";
+import type { WorldObservationBatch } from "@ludensagent/cognitive-resources/world";
 import {
   SPATIAL_REPRESENTATIONS,
   parseSpatialReadTarget,
@@ -34,13 +34,13 @@ import {
   type SpatialScope,
   type SpatialWorkLimits,
   type SpatialWorldBinding,
-} from "@ludens/cognitive-resources/spatial";
-import { parseResourceRef } from "@ludens/cognitive-resources/contracts/validation";
+} from "@ludensagent/cognitive-resources/spatial";
+import { parseResourceRef } from "@ludensagent/cognitive-resources/contracts/validation";
 import type {
   BaseSkillImplementation,
   ExecutionBindingRef,
   SkillAdapterPort,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 
 /** JSON-Schema subset rendered by the console for operator connection input. */
 export type ConnectionSchema = Readonly<Record<string, unknown>>;
@@ -286,7 +286,7 @@ export interface AdapterSpatialOptions {
 
 export interface GameAdapterModule {
   readonly descriptor: {
-    /** npm package name, for example "@ludens/gridworld-adapter". */
+    /** npm package name, for example "@ludensagent/gridworld-adapter". */
     readonly moduleId: string;
     /** Must equal manifest.adapter.runtimeVersion. */
     readonly runtimeVersion: string;

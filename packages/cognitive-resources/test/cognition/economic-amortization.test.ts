@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ResourceRef } from "@ludens/cognitive-resources/contracts";
+import type { ResourceRef } from "@ludensagent/cognitive-resources/contracts";
 import {
   createEconomicCognitionModule,
   type ObservedExpenditureBaseline,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   compareEconomicCandidates,
   type AmortizationEntry,
   type EconomicCandidate,
-} from "@ludens/cognitive-resources/cognition/economics";
+} from "@ludensagent/cognitive-resources/cognition/economics";
 import { evidence, expectInvalid, SCOPE } from "../cognition-test-helpers.ts";
 
 function candidate(id: string, costs: Partial<EconomicCandidate> = {}): EconomicCandidate {

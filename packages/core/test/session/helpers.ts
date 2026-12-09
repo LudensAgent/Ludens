@@ -3,14 +3,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import { createFileSessionStorage } from "@ludens/core/session/file-storage.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
-import type { IdPrefix } from "@ludens/core/session/session-manager.ts";
-import type { SessionStorage } from "@ludens/core/session/storage.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import { createFileSessionStorage } from "@ludensagent/core/session/file-storage.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { IdPrefix } from "@ludensagent/core/session/session-manager.ts";
+import type { SessionStorage } from "@ludensagent/core/session/storage.ts";
 
 export interface Harness {
   storage: SessionStorage;

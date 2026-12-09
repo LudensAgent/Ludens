@@ -10,7 +10,7 @@ import {
   WakeupStoreError,
   createScheduleWakeupTool,
   createWakeupStore,
-} from "@ludens/composition/wakeups";
+} from "@ludensagent/composition/wakeups";
 
 async function withDir(
   run: (dataDir: string) => Promise<void>

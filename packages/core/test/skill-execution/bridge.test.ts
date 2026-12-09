@@ -4,25 +4,25 @@ import test from "node:test";
 import {
   computeFixedDescriptionFingerprint,
   type FixedExecutionDescription,
-} from "@ludens/capabilities/resolution/fixed-description";
+} from "@ludensagent/capabilities/resolution/fixed-description";
 import {
   createSkillResolver,
   type ResolveResult,
   type SequencePlan,
   type TrustedResolveEnvironment,
-} from "@ludens/capabilities/resolution";
-import type { SkillRef } from "@ludens/capabilities/contracts";
+} from "@ludensagent/capabilities/resolution";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   createSkillRegistry,
   type RegistryContext,
   type SkillDefinitionInput,
-} from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 import type {
   ContractDefinition,
   SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/validation/contracts";
 import type {
   AdapterOperationProgress,
   AdapterOperationRequest,
@@ -31,29 +31,29 @@ import type {
   SkillAdapterPort,
   SkillExecutionRuntime,
   SkillGrantAuthority,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   createToolHandleStore,
   type ToolHandleStore,
-} from "@ludens/core/extensions/tool-projection.ts";
+} from "@ludensagent/core/extensions/tool-projection.ts";
 import {
   createExecutionMaterial,
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
   deriveMaterialRef,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   createExecutionNoticeBridge,
   createExecutionRuntime,
   createInMemoryExecutionJournal,
-} from "@ludens/core/execution";
-import type { MindEvent } from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/execution";
+import type { MindEvent } from "@ludensagent/core/events/types.ts";
 import type {
   ExecutionControlRecord,
   ExecutionRuntime,
   ExecutionStatus,
-} from "@ludens/core/execution";
-import { deriveIdempotencyKey } from "@ludens/core/execution/journal.ts";
+} from "@ludensagent/core/execution";
+import { deriveIdempotencyKey } from "@ludensagent/core/execution/journal.ts";
 import {
   SKILL_CANCEL_TOOL_NAME,
   SKILL_EXECUTE_TOOL_NAME,
@@ -64,10 +64,10 @@ import {
   createSkillExecutionPort,
   createSkillExecutionTools,
   readSkillStartArguments,
-} from "@ludens/core/skill-execution";
-import type { SkillExecutionRuntimePort } from "@ludens/core/skill-execution";
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
-import type { ToolCallContext } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/skill-execution";
+import type { SkillExecutionRuntimePort } from "@ludensagent/core/skill-execution";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
+import type { ToolCallContext } from "@ludensagent/core/tools/types.ts";
 
 const SESSION = "session-1";
 const REF: SkillRef = {

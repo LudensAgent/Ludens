@@ -12,7 +12,7 @@
 import {
   DomainProviderError,
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialChangeBatch,
   SpatialChangeListener,
@@ -32,7 +32,7 @@ import type {
   SpatialWorldBinding,
   SpatialFrame,
   SpatialCoverage,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 
 const DEFAULT_LEASE_MS = 5_000;
 const MAX_LEASE_MS = 60_000;

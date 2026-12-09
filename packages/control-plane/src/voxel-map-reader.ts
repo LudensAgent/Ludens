@@ -6,8 +6,8 @@ import type {
   VoxelRegionDataView,
   VoxelRegionLimitPreset,
   VoxelRegionQueryView,
-} from "@ludens/control-plane/api-types";
-import { HttpError } from "@ludens/control-plane/http";
+} from "@ludensagent/control-plane/api-types";
+import { HttpError } from "@ludensagent/control-plane/http";
 import type { VoxelRead, VoxelReply } from "./voxel-map-worker.ts";
 
 export const VOXEL_REGION_LIMITS = {

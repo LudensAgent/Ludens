@@ -5,7 +5,7 @@ import {
   type DomainCallContext,
   type DomainProvider,
   type ProviderHealth,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   REQUEST_CANCELLED,
   REQUEST_PENDING,

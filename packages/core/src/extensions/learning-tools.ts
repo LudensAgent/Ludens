@@ -11,15 +11,15 @@ import {
   EVIDENCE_RELATIONS,
   type EvidenceRelation,
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   LEARNING_SOURCE_KINDS,
   type LearningEvidenceDescriptor,
   type LearningSourceKind,
-} from "@ludens/cognitive-resources/cognition/learning";
+} from "@ludensagent/cognitive-resources/cognition/learning";
 import type {
   CognitiveLearningService,
-} from "@ludens/cognitive-resources/cognition/learning";
+} from "@ludensagent/cognitive-resources/cognition/learning";
 import {
   L5_TOOL_DEFAULT_MAX_RESPONSE_BYTES,
   L5_TOOL_MAX_RESPONSE_BYTES,
@@ -30,16 +30,16 @@ import {
   isRecord,
   readResourceRefArgument,
   resolveSessionBinding,
-} from "@ludens/core/extensions/l5-tool-support.ts";
+} from "@ludensagent/core/extensions/l5-tool-support.ts";
 import type {
   LearningEvidenceBridge,
-} from "@ludens/core/extensions/learning-evidence.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+} from "@ludensagent/core/extensions/learning-evidence.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
   ToolHandlerResult,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 
 export const LEARNING_TOOL_NAMES = {
   propose: "learning__propose",

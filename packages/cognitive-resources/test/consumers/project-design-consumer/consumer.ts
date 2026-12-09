@@ -12,7 +12,7 @@ import {
   type Provenance,
   type ResourceRef,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 
 interface FixtureAssetBase {
   readonly ref: ResourceRef;

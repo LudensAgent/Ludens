@@ -16,8 +16,8 @@ import {
   parseStockPolicyRevision,
   parseStockTarget,
   parseTraitEvidence,
-} from "@ludens/cognitive-resources/cognition/economics/validation";
-import { analyzeResourceEconomy } from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition/economics/validation";
+import { analyzeResourceEconomy } from "@ludensagent/cognitive-resources/cognition";
 import { evidence, expectInvalid } from "./cognition-test-helpers.ts";
 
 const STONE = {

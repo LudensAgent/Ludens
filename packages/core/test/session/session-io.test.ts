@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { SessionError } from "@ludens/core/session/errors.ts";
-import type { FileOps } from "@ludens/core/session/session-io.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import type { FileOps } from "@ludensagent/core/session/session-io.ts";
 import {
   appendJsonLines,
   createSessionDirectory,
@@ -20,7 +20,7 @@ import {
   statOrNull,
   truncateTrailingPartial,
   writeJsonAtomic,
-} from "@ludens/core/session/session-io.ts";
+} from "@ludensagent/core/session/session-io.ts";
 
 function expectCode(fn: () => unknown, code: SessionError["code"]): void {
   assert.throws(fn, (error: unknown) => {

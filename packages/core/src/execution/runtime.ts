@@ -4,20 +4,20 @@ import {
   ExecutionError,
   invalidExecutionInput,
   isExecutionError,
-} from "@ludens/core/execution/errors.ts";
+} from "@ludensagent/core/execution/errors.ts";
 import {
   computeRequestFingerprint,
   deriveIdempotencyKey,
   type ExecutionJournal,
-} from "@ludens/core/execution/journal.ts";
-import { normalizeProgressGaps } from "@ludens/core/execution/progress-gaps.ts";
+} from "@ludensagent/core/execution/journal.ts";
+import { normalizeProgressGaps } from "@ludensagent/core/execution/progress-gaps.ts";
 import {
   createProgressIngress,
   type ExecutionProgressIngressMetrics,
   type ExecutionProgressIngressOutcome,
   type ExecutionProgressIngressShutdownResult,
-} from "@ludens/core/execution/progress-ingress.ts";
-import type { ExecutionRegistry } from "@ludens/core/execution/registry.ts";
+} from "@ludensagent/core/execution/progress-ingress.ts";
+import type { ExecutionRegistry } from "@ludensagent/core/execution/registry.ts";
 import type {
   ExecutionAccessContext,
   ExecutionBinding,
@@ -45,13 +45,13 @@ import type {
   ExternalExecutionRequest,
   ExecutionOriginValidator,
   ExecutionPort,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import {
   isExecutionClosed,
   isExecutionTerminalStatus,
   type ExecutionTerminalStatus,
   type NoticeDeliveryRecord,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import {
   EXECUTION_LIMITS,
   validateExecutionAccessContext,
@@ -64,10 +64,10 @@ import {
   validateExternalStartReply,
   validateExecutionProgressReplay,
   validateExternalStatusReply,
-} from "@ludens/core/execution/validation.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
-import { isRecord } from "@ludens/core/protocol/guards.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+} from "@ludensagent/core/execution/validation.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
+import { isRecord } from "@ludensagent/core/protocol/guards.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
 
 export interface ExecutionRuntimeOptions {
   port: ExecutionPort;

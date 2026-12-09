@@ -6,24 +6,24 @@
  * statuses cannot be claimed without evidence.
  */
 
-import type { EvidenceRef } from "@ludens/cognitive-resources/contracts";
-import { parseValidationCondition } from "@ludens/cognitive-resources/cognition/contracts/validation";
+import type { EvidenceRef } from "@ludensagent/cognitive-resources/contracts";
+import { parseValidationCondition } from "@ludensagent/cognitive-resources/cognition/contracts/validation";
 import {
   parseProjectConstraint,
   parseProjectDependency,
   parseResourceRequirement,
-} from "@ludens/cognitive-resources/cognition/projects/validation";
+} from "@ludensagent/cognitive-resources/cognition/projects/validation";
 import type {
   ProjectConstraint,
   ProjectDependency,
   ResourceRequirement,
-} from "@ludens/cognitive-resources/cognition/projects/types";
+} from "@ludensagent/cognitive-resources/cognition/projects/types";
 import {
   collectIds,
   parseEvidenceArray,
   parseExactRevisionRef,
   parseTypedResourceRef,
-} from "@ludens/cognitive-resources/cognition/record-validation";
+} from "@ludensagent/cognitive-resources/cognition/record-validation";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -34,7 +34,7 @@ import {
   readOneOf,
   readRecord,
   readStringArray,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   PLAN_ACTIVITY_KEYS,
   PLAN_ASSUMPTION_KEYS,
@@ -52,9 +52,9 @@ import {
   type PlanRevision,
   type PlanRevisionInput,
   type RevisePlanOptions,
-} from "@ludens/cognitive-resources/cognition/planning/types";
-import type { ValidationCondition } from "@ludens/cognitive-resources/cognition/contracts/types";
-import { assertLinearRevisionChain } from "@ludens/cognitive-resources/cognition/revision-chain";
+} from "@ludensagent/cognitive-resources/cognition/planning/types";
+import type { ValidationCondition } from "@ludensagent/cognitive-resources/cognition/contracts/types";
+import { assertLinearRevisionChain } from "@ludensagent/cognitive-resources/cognition/revision-chain";
 
 const MAX_ID_CHARS = 200;
 const MAX_STATEMENT_CHARS = 2_000;

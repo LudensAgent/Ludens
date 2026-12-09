@@ -9,30 +9,30 @@ import {
   type SpatialReadTarget,
   type SpatialScope,
   type SpatialWindowSnapshot,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 import {
   analyzeGrid2D,
-} from "@ludens/cognitive-resources/spatial/analysis/grid";
+} from "@ludensagent/cognitive-resources/spatial/analysis/grid";
 import {
   analyzeVoxel3D,
-} from "@ludens/cognitive-resources/spatial/analysis/voxel-3d";
+} from "@ludensagent/cognitive-resources/spatial/analysis/voxel-3d";
 import {
   analyzeLayered,
-} from "@ludens/cognitive-resources/spatial/analysis/layered";
+} from "@ludensagent/cognitive-resources/spatial/analysis/layered";
 import {
   analyzeHeightfield,
-} from "@ludens/cognitive-resources/spatial/analysis/heightfield";
+} from "@ludensagent/cognitive-resources/spatial/analysis/heightfield";
 import {
   analyzeNativeGeometry,
-} from "@ludens/cognitive-resources/spatial/analysis/native-geometry";
-import { analyzeTopology } from "@ludens/cognitive-resources/spatial/analysis/topology";
-import { coverageGapReason } from "@ludens/cognitive-resources/spatial/analysis/common";
-import { selectSpatialAnalysis } from "@ludens/cognitive-resources/spatial/analysis/select";
+} from "@ludensagent/cognitive-resources/spatial/analysis/native-geometry";
+import { analyzeTopology } from "@ludensagent/cognitive-resources/spatial/analysis/topology";
+import { coverageGapReason } from "@ludensagent/cognitive-resources/spatial/analysis/common";
+import { selectSpatialAnalysis } from "@ludensagent/cognitive-resources/spatial/analysis/select";
 import type {
   SpatialAnalysisInput,
   SpatialAnalysisOutput,
-} from "@ludens/cognitive-resources/spatial/analysis/types";
-import { buildProjection } from "@ludens/cognitive-resources/spatial/projection/build";
+} from "@ludensagent/cognitive-resources/spatial/analysis/types";
+import { buildProjection } from "@ludensagent/cognitive-resources/spatial/projection/build";
 import {
   makeScope,
   metricFrame2D,

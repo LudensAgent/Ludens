@@ -8,18 +8,18 @@
  * catalog: adding a module is a deployment change plus restart.
  */
 
-import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
-import type { GameAdapterModule } from "@ludens/composition/adapter-module";
+import type { ContractDefinition } from "@ludensagent/capabilities/validation/contracts";
+import type { GameAdapterModule } from "@ludensagent/composition/adapter-module";
 import {
   createPackageLoader,
   type TrustedModuleFacts,
-} from "@ludens/composition/packages/loader";
+} from "@ludensagent/composition/packages/loader";
 import type {
   CatalogEntry,
   GamePackageManifest,
   PackageErrorCode,
   PackageRecord,
-} from "@ludens/composition/packages/types";
+} from "@ludensagent/composition/packages/types";
 
 export interface CatalogAdapterPackage {
   readonly module: GameAdapterModule;

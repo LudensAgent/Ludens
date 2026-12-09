@@ -11,11 +11,11 @@ import {
   sanitizeExternalSignalText,
   type ExternalSignalChannelFactory,
   type ExternalSignalTimerHost,
-} from "@ludens/composition/external-signals";
+} from "@ludensagent/composition/external-signals";
 import {
   CompositionStoreError,
   validateSessionSpec,
-} from "@ludens/composition/profiles";
+} from "@ludensagent/composition/profiles";
 
 function createFakeTimers() {
   const callbacks = new Map<number, { fn: () => void; ms: number }>();

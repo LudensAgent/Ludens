@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { withLock } from "@ludens/core/session/locks.ts";
+import { withLock } from "@ludensagent/core/session/locks.ts";
 
 test("withLock serializes work and continues after a failure", async () => {
   const locks = new Map<string, Promise<void>>();

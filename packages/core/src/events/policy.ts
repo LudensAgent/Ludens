@@ -1,6 +1,6 @@
-import { mergeContextRequirements } from "@ludens/core/events/context-requirements.ts";
-import { invalidEventInput } from "@ludens/core/events/errors.ts";
-import { EVENT_URGENCIES } from "@ludens/core/events/types.ts";
+import { mergeContextRequirements } from "@ludensagent/core/events/context-requirements.ts";
+import { invalidEventInput } from "@ludensagent/core/events/errors.ts";
+import { EVENT_URGENCIES } from "@ludensagent/core/events/types.ts";
 import type {
   ContextRequirements,
   EventDecision,
@@ -8,21 +8,21 @@ import type {
   EventUrgency,
   MindEvent,
   MindEventContext,
-} from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/types.ts";
 import {
   EVENT_LIMITS,
   validateMindEvent,
   validateMindEventContext,
-} from "@ludens/core/events/validation.ts";
+} from "@ludensagent/core/events/validation.ts";
 import {
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 import type {
   ReasoningMode,
   RunStatus,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 export interface EventPolicyEngine {
   /**

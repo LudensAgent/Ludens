@@ -6,7 +6,7 @@ import type {
   ContextEntryTrace,
   ContextRetrievalTrace,
   ContextTokenBreakdown,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 export interface ContextTracker {
   recordEntry(

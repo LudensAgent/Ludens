@@ -10,7 +10,7 @@
 import {
   DomainProviderError,
   isDomainProviderError,
-} from "@ludens/cognitive-resources/contracts/errors";
+} from "@ludensagent/cognitive-resources/contracts/errors";
 import {
   RESOURCE_DIAGNOSTICS_KEYS,
   parseEvidenceRef,
@@ -20,7 +20,7 @@ import {
   type ResourceDiagnostics,
   type ResourceRef,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   SPATIAL_COVERAGE_GAP_KEYS,
   SPATIAL_COVERAGE_GAP_REASONS,
@@ -52,7 +52,7 @@ import {
   type SpatialScope,
   type SpatialWorkLimits,
   type SpatialWorldBinding,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import {
   SPATIAL_ANCHOR_CATEGORIES,
   SPATIAL_ANCHOR_COUNT_KEYS,
@@ -105,7 +105,7 @@ import {
   type SpatialValidateRefsQuery,
   type SpatialValidateRefsResult,
   type SpatialWindowSnapshot,
-} from "@ludens/cognitive-resources/spatial/contracts/facts";
+} from "@ludensagent/cognitive-resources/spatial/contracts/facts";
 import {
   SPATIAL_COMPARE_QUERY_KEYS,
   SPATIAL_DETAIL_LEVELS,
@@ -117,7 +117,7 @@ import {
   SPATIAL_RELATE_QUERY_KEYS,
   type SpatialCallContext,
   type SpatialQuery,
-} from "@ludens/cognitive-resources/spatial/contracts/query";
+} from "@ludensagent/cognitive-resources/spatial/contracts/query";
 import {
   SPATIAL_CONNECTION_DIRECTIONS,
   SPATIAL_RELATION_KINDS,
@@ -125,7 +125,7 @@ import {
   type SpatialEntityRef,
   type SpatialProjectionRef,
   type SpatialView,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 
 const SPATIAL_AXIS_KEYS = ["name", "unit", "direction"] as const;
 

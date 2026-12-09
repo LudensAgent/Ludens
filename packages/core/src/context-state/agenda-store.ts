@@ -1,13 +1,13 @@
 import * as fs from "node:fs/promises";
 import { dirname } from "node:path";
-import { renameWithRetry } from "@ludens/core/fs";
-import { isNonNegativeInteger, isPositiveInteger, isRecord } from "@ludens/core/protocol/guards.ts";
-import { WorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
+import { renameWithRetry } from "@ludensagent/core/fs";
+import { isNonNegativeInteger, isPositiveInteger, isRecord } from "@ludensagent/core/protocol/guards.ts";
+import { WorkingContextError } from "@ludensagent/core/context-state/workspace-errors.ts";
 import {
   AGENDA_HORIZONS, AGENDA_KINDS, AGENDA_STATUSES, DEFAULT_AGENDA_LIMITS,
   type AgendaAddInput, type AgendaItem, type AgendaLimits, type AgendaPersistence,
   type AgendaRecord, type AgendaStore,
-} from "@ludens/core/context-state/agenda-types.ts";
+} from "@ludensagent/core/context-state/agenda-types.ts";
 
 function invalid(message: string) {
   return new WorkingContextError("invalid_request", message);

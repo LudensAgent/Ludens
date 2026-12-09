@@ -1,19 +1,19 @@
 import { Script } from "node:vm";
 import ts from "typescript";
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   DEFAULT_SKILL_JS_LIMITS,
   type SkillJsDocument,
   type SkillJsLimits,
-} from "@ludens/capabilities/js/types";
-import { readRuntimeLimits } from "@ludens/capabilities/js/parser";
-import { skillRefKey } from "@ludens/capabilities/registry/identity";
-import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/js/types";
+import { readRuntimeLimits } from "@ludensagent/capabilities/js/parser";
+import { skillRefKey } from "@ludensagent/capabilities/registry/identity";
+import type { SkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
 import {
   failure,
   type SkillValidationErrorCode,
-} from "@ludens/capabilities/validation/diagnostics";
-import type { SkillCallContract } from "@ludens/capabilities/validation/validator";
+} from "@ludensagent/capabilities/validation/diagnostics";
+import type { SkillCallContract } from "@ludensagent/capabilities/validation/validator";
 
 const forbiddenNames = new Set(
   "arguments eval Function AsyncFunction GeneratorFunction Proxy Reflect WeakRef FinalizationRegistry SharedArrayBuffer Atomics WebAssembly globalThis global window self process require module exports Buffer __dirname __filename setTimeout setInterval setImmediate queueMicrotask fetch XMLHttpRequest WebSocket Worker".split(

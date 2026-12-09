@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import type { BlueprintBoundsView, BlueprintCellCoordView, BlueprintPhaseView, VoxelCellView } from "@ludens/control-plane/api-types";
+import type { BlueprintBoundsView, BlueprintCellCoordView, BlueprintPhaseView, VoxelCellView } from "@ludensagent/control-plane/api-types";
 import { isDarkTheme, observeTheme } from "../voxel-atlas/theme";
 import { materialColor, type ColorMode, type VisibleBlueprintCell } from "./scene";
 

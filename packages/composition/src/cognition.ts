@@ -9,7 +9,7 @@
  * derived from model arguments.
  */
 
-import { createAffectCognitionModule, type AffectCognitionState } from "@ludens/cognitive-resources/cognition/affect";
+import { createAffectCognitionModule, type AffectCognitionState } from "@ludensagent/cognitive-resources/cognition/affect";
 import { join } from "node:path";
 import { scheduler } from "node:timers/promises";
 
@@ -19,16 +19,16 @@ import type {
   ResourceDiagnostics,
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   KnowledgeProvider,
   KnowledgeSearchInput,
   KnowledgeSearchResult,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 import type {
   MemoryExactRef,
   MemoryProvider,
-} from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/memory";
 import {
   analyzeProjectEconomy,
   analyzeResourceEconomy,
@@ -56,8 +56,8 @@ import {
   type ObservedExpenditureBaseline,
   type ResourceAssetSnapshot,
   type ResourceAmountSource,
-} from "@ludens/cognitive-resources/cognition";
-import { resourceKey } from "@ludens/cognitive-resources/cognition/record-validation";
+} from "@ludensagent/cognitive-resources/cognition";
+import { resourceKey } from "@ludensagent/cognitive-resources/cognition/record-validation";
 import {
   createSpatialCognitionProvider,
   createSpatialFactsBridge,
@@ -67,7 +67,7 @@ import {
   type SpatialScope,
   type SpatialWorkLimits,
   type SpatialWorldBinding,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 import type {
   WorldFreshnessPolicy,
   WorldIdentity,
@@ -75,19 +75,19 @@ import type {
   WorldPropertyValue,
   WorldStateItem,
   WorldStateQuery,
-} from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/world";
 import type {
   AdapterHostInput,
   GameAdapterHost,
-} from "@ludens/composition/adapter-module";
+} from "@ludensagent/composition/adapter-module";
 import type {
   DeploymentStores,
   MemoryPartitionScope,
-} from "@ludens/composition/stores";
+} from "@ludensagent/composition/stores";
 import {
   assertNoCaseCollision,
   assertSafePathSegment,
-} from "@ludens/composition/stores";
+} from "@ludensagent/composition/stores";
 import {
   FACILITY_APRON_WIDTH,
   auditBlueprintIntegrity,
@@ -136,18 +136,18 @@ import {
   type SpatialCellCoord,
   type ToolHandleStore,
   type WorldSelfSubject,
-} from "@ludens/core/extensions";
-import { createDirectorySpatialBlueprintStore } from "@ludens/composition/blueprint-directory-store";
-import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
-import type { ContextPorts } from "@ludens/core/context";
-import type { WorkingContextNeed } from "@ludens/core/context-state";
-import type { ReasoningRequest } from "@ludens/core/protocol";
-import type { ModelProvider } from "@ludens/core/providers";
+} from "@ludensagent/core/extensions";
+import { createDirectorySpatialBlueprintStore } from "@ludensagent/composition/blueprint-directory-store";
+import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
+import type { ContextPorts } from "@ludensagent/core/context";
+import type { WorkingContextNeed } from "@ludensagent/core/context-state";
+import type { ReasoningRequest } from "@ludensagent/core/protocol";
+import type { ModelProvider } from "@ludensagent/core/providers";
 import type {
   OfflineSinceResolver,
   ResourceProvider,
-} from "@ludens/core/extensions";
-import type { RegisteredTool } from "@ludens/core/tools";
+} from "@ludensagent/core/extensions";
+import type { RegisteredTool } from "@ludensagent/core/tools";
 
 export interface CognitionSpatialOptions {
   readonly space: {

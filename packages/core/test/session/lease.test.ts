@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { SessionError } from "@ludens/core/session/errors.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
 import {
   createInMemorySessionLeaseStore,
   createSessionLeaseOwnerId,
   SessionLeaseError,
-} from "@ludens/core/session/lease.ts";
+} from "@ludensagent/core/session/lease.ts";
 
 function isInvalidInput(error: unknown): boolean {
   return error instanceof SessionError && error.code === "invalid_input";

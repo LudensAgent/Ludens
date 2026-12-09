@@ -5,13 +5,13 @@
  * ingest result is reported to the caller for diagnostics.
  */
 
-import type { GameAdapterHost } from "@ludens/composition/adapter-module";
+import type { GameAdapterHost } from "@ludensagent/composition/adapter-module";
 import type {
   WorldIngestionResult,
   WorldModelProvider,
-} from "@ludens/cognitive-resources/world";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
-import type { WorldObservationBatch } from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/world";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
+import type { WorldObservationBatch } from "@ludensagent/cognitive-resources/world";
 
 export interface ObservationFeedOptions {
   readonly host: GameAdapterHost;

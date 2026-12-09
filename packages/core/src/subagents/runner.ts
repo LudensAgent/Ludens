@@ -1,55 +1,55 @@
 import { randomUUID } from "node:crypto";
 
-import { createAgentLoop } from "@ludens/core/agent/agent-loop.ts";
-import { createContextAgentRequestBuilder } from "@ludens/core/agent/context-request-builder.ts";
+import { createAgentLoop } from "@ludensagent/core/agent/agent-loop.ts";
+import { createContextAgentRequestBuilder } from "@ludensagent/core/agent/context-request-builder.ts";
 import type {
   AgentRunBudget,
   AgentRunResult,
-} from "@ludens/core/agent/types.ts";
-import { createContextEngine } from "@ludens/core/context/context-engine.ts";
+} from "@ludensagent/core/agent/types.ts";
+import { createContextEngine } from "@ludensagent/core/context/context-engine.ts";
 import type {
   ContextProfile,
   ContextPromptSource,
-} from "@ludens/core/context/types.ts";
-import type { ModelRequest, ModelResponse } from "@ludens/core/protocol/model.ts";
-import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { ModelRequest, ModelResponse } from "@ludensagent/core/protocol/model.ts";
+import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
 import {
   isNonEmptyString,
   isNonNegativeInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
 import {
   toAgentRunBudget,
   validateReasoningProfile,
-} from "@ludens/core/reasoning/profiles.ts";
-import type { ReasoningProfile } from "@ludens/core/reasoning/types.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
-import type { IdPrefix } from "@ludens/core/session/session-manager.ts";
-import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
+import type { ReasoningProfile } from "@ludensagent/core/reasoning/types.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { IdPrefix } from "@ludensagent/core/session/session-manager.ts";
+import { createToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
 import type {
   ToolAccessDecision,
   ToolAccessRequest,
-} from "@ludens/core/tools/dispatcher.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/dispatcher.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 import {
   attachEvidence,
   createEvidenceLedger,
-} from "@ludens/core/subagents/evidence.ts";
+} from "@ludensagent/core/subagents/evidence.ts";
 import {
   createReportBatchGuard,
   createReportTool,
   REPORT_TOOL_NAME,
   type ReportToolState,
-} from "@ludens/core/subagents/report-tool.ts";
+} from "@ludensagent/core/subagents/report-tool.ts";
 import {
   readResearchTaskInput,
   validateResearchBudget,
   validateResearchGrant,
-} from "@ludens/core/subagents/delegation.ts";
+} from "@ludensagent/core/subagents/delegation.ts";
 import {
   SubagentError,
   type DelegatedResearchResources,
@@ -62,13 +62,13 @@ import {
   type ResearchRunStatus,
   type ResearchTaskInput,
   type ResearchUsageSummary,
-} from "@ludens/core/subagents/types.ts";
+} from "@ludensagent/core/subagents/types.ts";
 import type {
   DocumentReference,
   MindRun,
   MindSession,
   MindTurn,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 const RESEARCH_SYSTEM_PROMPT = [
   "You are an isolated research worker for a parent agent.",

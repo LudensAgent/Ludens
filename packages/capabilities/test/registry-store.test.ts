@@ -12,11 +12,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import type {
   SkillDefinition,
   SkillDefinitionInput,
-} from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/registry";
 import type {
   BaseRegistration,
   CandidateRevision,
@@ -26,28 +26,28 @@ import type {
   TrialRecord,
   UsageRecord,
   ValidationRecord,
-} from "@ludens/capabilities/registry/types";
-import { RegistryError } from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/registry/types";
+import { RegistryError } from "@ludensagent/capabilities/registry";
 import {
   canonicalizeJson,
   withContentHash,
-} from "@ludens/capabilities/registry/content-hash";
+} from "@ludensagent/capabilities/registry/content-hash";
 import {
   skillIdentityKey,
   skillRefKey,
-} from "@ludens/capabilities/registry/identity";
-import { createFileRegistryStore } from "@ludens/capabilities/storage/file-store";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/registry/identity";
+import { createFileRegistryStore } from "@ludensagent/capabilities/storage/file-store";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 import {
   candidateKey,
   createEmptyState,
   mutationKey,
   STORE_SCHEMA_VERSION,
-} from "@ludens/capabilities/storage/store";
+} from "@ludensagent/capabilities/storage/store";
 import type {
   AggregateState,
   MutationReceipt,
-} from "@ludens/capabilities/storage/store";
+} from "@ludensagent/capabilities/storage/store";
 
 import { fixtureHash } from "./helpers.ts";
 

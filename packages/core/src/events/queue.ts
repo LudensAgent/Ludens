@@ -1,25 +1,25 @@
 import {
   cloneContextRequirements,
   mergeContextRequirements,
-} from "@ludens/core/events/context-requirements.ts";
-import { invalidEventInput } from "@ludens/core/events/errors.ts";
+} from "@ludensagent/core/events/context-requirements.ts";
+import { invalidEventInput } from "@ludensagent/core/events/errors.ts";
 import type {
   EventEvidence,
   EventUrgency,
   MindEvent,
   PublishResult,
-} from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/types.ts";
 import {
   EVENT_LIMITS,
   validateMindEvent,
-} from "@ludens/core/events/validation.ts";
+} from "@ludensagent/core/events/validation.ts";
 import {
   isNonEmptyString,
   isNonNegativeInteger,
   isPlainObject,
   isPositiveInteger,
-} from "@ludens/core/protocol/guards.ts";
-import type { SessionId } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { SessionId } from "@ludensagent/core/session/types.ts";
 
 export interface EventQueue {
   enqueue(event: MindEvent): Promise<PublishResult>;

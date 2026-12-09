@@ -1,13 +1,13 @@
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import { isCancelled } from "@ludens/core/context/abort.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
-import { truncateTextToTokens } from "@ludens/core/context/truncate.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import { isCancelled } from "@ludensagent/core/context/abort.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
+import { truncateTextToTokens } from "@ludensagent/core/context/truncate.ts";
 import type {
   ContextSummaryDraft,
   ContextSummaryGenerator,
   ContextSummaryInput,
   TokenEstimator,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 const MAX_EVIDENCE_TOKENS_PER_MESSAGE = 80;
 

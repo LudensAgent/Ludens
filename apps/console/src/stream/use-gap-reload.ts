@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import type { StreamStore } from "@ludens/console/stream/store";
+import type { StreamStore } from "@ludensagent/console/stream/store";
 
 /**
  * Calls `reload` whenever the stream reports a new `gap`, so a page can

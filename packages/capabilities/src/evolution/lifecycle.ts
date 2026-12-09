@@ -11,8 +11,8 @@ import type {
   PublishFactsInput,
   SourceRetirementAssessment,
   SourceRetirementInput,
-} from "@ludens/capabilities/evolution/types";
-import { invalidInput } from "@ludens/capabilities/registry/errors";
+} from "@ludensagent/capabilities/evolution/types";
+import { invalidInput } from "@ludensagent/capabilities/registry/errors";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -20,7 +20,7 @@ import {
   readArray,
   readNonEmptyString,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
+} from "@ludensagent/capabilities/registry/identity";
 
 export function assessPublishFacts(input: PublishFactsInput): PublishFacts {
   if (!isPlainObject(input)) {

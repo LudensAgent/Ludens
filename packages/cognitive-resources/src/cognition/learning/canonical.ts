@@ -7,8 +7,8 @@
 
 import { createHash } from "node:crypto";
 
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts/types";
-import type { MemoryWriteInput } from "@ludens/cognitive-resources/memory/contracts";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts/types";
+import type { MemoryWriteInput } from "@ludensagent/cognitive-resources/memory/contracts";
 
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value === "boolean" || typeof value === "string") {

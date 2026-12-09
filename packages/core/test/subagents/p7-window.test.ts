@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createGameExtensionRegistry } from "@ludens/core/extensions/adapter-registry.ts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
-import type { KnowledgeProvider } from "@ludens/core/extensions/types.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+import { createGameExtensionRegistry } from "@ludensagent/core/extensions/adapter-registry.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
+import type { KnowledgeProvider } from "@ludensagent/core/extensions/types.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import { knowledgeEntry } from "../extensions/helpers.ts";
 
 function deferred(): { promise: Promise<void>; resolve(): void } {

@@ -4,9 +4,9 @@ import { describe, it } from "node:test";
 import {
   BaseImplementationError,
   createPackageBaseImplementations,
-} from "@ludens/composition/base-implementations";
-import type { ExactSkillView, SkillRegistry } from "@ludens/capabilities/registry";
-import type { PackageRecord } from "@ludens/composition/packages/types";
+} from "@ludensagent/composition/base-implementations";
+import type { ExactSkillView, SkillRegistry } from "@ludensagent/capabilities/registry";
+import type { PackageRecord } from "@ludensagent/composition/packages/types";
 
 type BaseRegistration = NonNullable<ExactSkillView["baseRegistration"]>;
 
@@ -22,7 +22,7 @@ function packageRecord(): PackageRecord {
     packageId: "ludens.gridworld",
     packageVersion: "1.0.0",
     adapterId: "gridworld",
-    moduleId: "@ludens/gridworld-adapter",
+    moduleId: "@ludensagent/gridworld-adapter",
     runtimeVersion: "0.1.0",
     moduleDigest: "sha256:m",
     manifestDigest: "sha256:f",

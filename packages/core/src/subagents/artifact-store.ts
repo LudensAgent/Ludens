@@ -7,21 +7,21 @@ import {
   type ExecutionBinding,
   type ExecutionOrigin,
   type ExecutionStatus,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import {
   isNonEmptyString,
   isNonNegativeInteger,
   isPlainObject,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 import type {
   ResearchEvidenceReceipt,
   ResearchReportInput,
   ResearchRunStatus,
   ResearchUsageSummary,
-} from "@ludens/core/subagents/types.ts";
-import type { DocumentReference } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/subagents/types.ts";
+import type { DocumentReference } from "@ludensagent/core/session/types.ts";
 
 export interface ResearchArtifact {
   taskId: string;

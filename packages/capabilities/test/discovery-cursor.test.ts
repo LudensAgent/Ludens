@@ -5,12 +5,12 @@ import {
   SkillDiscoveryError,
   type SkillDiscoveryContext,
   type SkillDiscoveryListInput,
-} from "@ludens/capabilities/discovery";
+} from "@ludensagent/capabilities/discovery";
 import {
   decodeDiscoveryCursor,
   encodeDiscoveryCursor,
-} from "@ludens/capabilities/discovery/cursor";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
+} from "@ludensagent/capabilities/discovery/cursor";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
 
 import {
   agentContext,

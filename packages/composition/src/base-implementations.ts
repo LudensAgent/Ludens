@@ -7,10 +7,10 @@
  * loudly instead of appearing to execute anything.
  */
 
-import type { BaseSkillImplementation } from "@ludens/execution";
-import type { RegistryContext, SkillRegistry } from "@ludens/capabilities/registry";
-import type { PackageRecord } from "@ludens/composition/packages/types";
-import type { BaseImplementationCatalogInput } from "@ludens/composition/adapter-module";
+import type { BaseSkillImplementation } from "@ludensagent/execution";
+import type { RegistryContext, SkillRegistry } from "@ludensagent/capabilities/registry";
+import type { PackageRecord } from "@ludensagent/composition/packages/types";
+import type { BaseImplementationCatalogInput } from "@ludensagent/composition/adapter-module";
 
 export class BaseImplementationError extends Error {
   readonly code:

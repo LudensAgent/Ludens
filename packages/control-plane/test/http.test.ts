@@ -13,7 +13,7 @@ import {
   isDomainError,
   readJsonBody,
   serveStaticFile,
-} from "@ludens/control-plane/http";
+} from "@ludensagent/control-plane/http";
 
 function message(
   headers: Readonly<Record<string, string>>,

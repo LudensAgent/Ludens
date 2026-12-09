@@ -10,7 +10,7 @@ import type {
   SessionAffectConfigView,
   SessionSpecView,
   SessionSupervisionConfigView,
-} from "@ludens/control-plane/api-types";
+} from "@ludensagent/control-plane/api-types";
 
 export const DEFAULT_SUPERVISION_HEALTH_CHECK_SECONDS = 5;
 export const DEFAULT_SUPERVISION_INITIAL_BACKOFF_SECONDS = 5;

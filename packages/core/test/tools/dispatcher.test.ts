@@ -1,25 +1,25 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ToolCall, ToolResult } from "@ludens/core/protocol/message.ts";
-import { ToolError, isToolError } from "@ludens/core/tools/errors.ts";
-import type { ToolErrorCode } from "@ludens/core/tools/errors.ts";
-import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
+import type { ToolCall, ToolResult } from "@ludensagent/core/protocol/message.ts";
+import { ToolError, isToolError } from "@ludensagent/core/tools/errors.ts";
+import type { ToolErrorCode } from "@ludensagent/core/tools/errors.ts";
+import { createToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
 import type {
   ToolAccessDecision,
   ToolDispatcher,
-} from "@ludens/core/tools/dispatcher.ts";
+} from "@ludensagent/core/tools/dispatcher.ts";
 import {
   createAddTool,
   createEchoTool,
   createSleepTool,
-} from "@ludens/core/tools/examples/index.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/tools/examples/index.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import type {
   RegisteredTool,
   ToolHandlerResult,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 import { delay, testContext, testTool, toolCall } from "./helpers.ts";
 
 function registryWith(...tools: RegisteredTool[]): ToolRegistry {

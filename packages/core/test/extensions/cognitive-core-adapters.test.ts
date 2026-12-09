@@ -1,24 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ContextEntry } from "@ludens/core/context/types.ts";
+import type { ContextEntry } from "@ludensagent/core/context/types.ts";
 import {
   createCognitiveContextPort,
-} from "@ludens/core/extensions/cognitive-context-adapter.ts";
+} from "@ludensagent/core/extensions/cognitive-context-adapter.ts";
 import {
   createCognitiveResourceProvider,
-} from "@ludens/core/extensions/cognitive-resource-provider.ts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
-import { createResourceService } from "@ludens/core/extensions/resources.ts";
+} from "@ludensagent/core/extensions/cognitive-resource-provider.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
+import { createResourceService } from "@ludensagent/core/extensions/resources.ts";
 import type {
   ResourceQueryLimits,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import {
   DomainProviderError,
   type EvidenceRef,
   type ResourceRef,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   createAssessment,
   createBlueprint,
@@ -32,7 +32,7 @@ import {
   revisePlan,
   type CognitiveAsset,
   type CognitiveAssetProvider,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import { TEST_ACCESS } from "./helpers.ts";
 import {
   resourceView,

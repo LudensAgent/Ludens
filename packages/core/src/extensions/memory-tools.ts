@@ -11,7 +11,7 @@ import type {
   Confidence,
   Freshness,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   MEMORY_CLAIM_KINDS,
   MEMORY_RECORD_KINDS,
@@ -20,8 +20,8 @@ import {
   type MemoryProvider,
   type MemoryRecordKind,
   type MemoryWriteInput,
-} from "@ludens/cognitive-resources/memory";
-import { decodeMemoryDocumentId } from "@ludens/core/extensions/cognitive-resource-mapping.ts";
+} from "@ludensagent/cognitive-resources/memory";
+import { decodeMemoryDocumentId } from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
 import {
   L5_TOOL_DEFAULT_MAX_RESPONSE_BYTES,
   L5_TOOL_MAX_RESPONSE_BYTES,
@@ -31,17 +31,17 @@ import {
   failureResult,
   readResourceRefArgument,
   resolveSessionBinding,
-} from "@ludens/core/extensions/l5-tool-support.ts";
+} from "@ludensagent/core/extensions/l5-tool-support.ts";
 import {
   isDocumentHandle,
   type ToolHandleStore,
-} from "@ludens/core/extensions/tool-projection.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+} from "@ludensagent/core/extensions/tool-projection.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
   ToolHandlerResult,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 
 export const MEMORY_TOOL_NAMES = {
   record: "memory__record",

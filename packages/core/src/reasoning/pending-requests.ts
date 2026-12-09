@@ -1,8 +1,8 @@
-import type { SessionId } from "@ludens/core/session/types.ts";
+import type { SessionId } from "@ludensagent/core/session/types.ts";
 import type {
   PendingModeRequest,
   ReasoningRequestStore,
-} from "@ludens/core/reasoning/types.ts";
+} from "@ludensagent/core/reasoning/types.ts";
 
 function copyRequest(request: PendingModeRequest): PendingModeRequest {
   return { ...request };

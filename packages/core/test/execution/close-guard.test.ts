@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createExecutionCloseGuard } from "@ludens/core/execution/close-guard.ts";
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
-import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
-import { createInMemoryExecutionJournal } from "@ludens/core/execution/journal.ts";
+import { createExecutionCloseGuard } from "@ludensagent/core/execution/close-guard.ts";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
+import type { ExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import { createInMemoryExecutionJournal } from "@ludensagent/core/execution/journal.ts";
 import type {
   ExecutionControlRecord,
   ExecutionLaunchPhase,
   ExecutionStatus,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 
 const binding = { portId: "port", scopeId: "scope" };
 

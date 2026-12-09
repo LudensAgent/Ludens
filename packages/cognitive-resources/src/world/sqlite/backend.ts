@@ -45,7 +45,7 @@ import {
   type ProviderHealth,
   type ResourceRef,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   normalizeGeneration,
   normalizeWorldFactScope,
@@ -53,25 +53,25 @@ import {
   worldSubjectId,
   type WorldFactScope,
   type WorldSubjectRef,
-} from "@ludens/cognitive-resources/world/identity";
+} from "@ludensagent/cognitive-resources/world/identity";
 import {
   worldPropertyKeyText,
   type WorldPropertyKey,
   type WorldPropertyValue,
-} from "@ludens/cognitive-resources/world/property";
+} from "@ludensagent/cognitive-resources/world/property";
 import {
   compareWorldObservationOrder,
   worldProjectionOrigins,
   worldProjectionQueryTerms,
   worldProjectionSearchText,
-} from "@ludens/cognitive-resources/world/projection";
+} from "@ludensagent/cognitive-resources/world/projection";
 import {
   worldRevisionNumber,
   worldRevisionToken,
   type WorldChangeEvent,
   type WorldKnowledgeState,
   type WorldStateRevision,
-} from "@ludens/cognitive-resources/world/state";
+} from "@ludensagent/cognitive-resources/world/state";
 import type {
   WorldChangeListQuery,
   WorldChangePage,
@@ -84,19 +84,19 @@ import type {
   WorldStoredObservation,
   WorldStore,
   WorldStoreTransaction,
-} from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/ports";
 import {
   compareWorldText,
   worldStateResourceId,
-} from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/ports";
 import {
   parseStoredWorldChange,
   parseStoredWorldProjection,
   parseStoredWorldRevision,
   parseWorldObservation,
-} from "@ludens/cognitive-resources/world/validation";
-import { worldObservationSemanticHash } from "@ludens/cognitive-resources/world/acceptance";
-import { applyWorldStoreSchema } from "@ludens/cognitive-resources/world/sqlite/schema";
+} from "@ludensagent/cognitive-resources/world/validation";
+import { worldObservationSemanticHash } from "@ludensagent/cognitive-resources/world/acceptance";
+import { applyWorldStoreSchema } from "@ludensagent/cognitive-resources/world/sqlite/schema";
 
 export const DEFAULT_SQLITE_WORLD_PROVIDER_ID = "world:sqlite";
 const DEFAULT_MAX_TRANSACTION_DURATION_MS = 15_000;

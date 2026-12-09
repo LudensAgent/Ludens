@@ -13,8 +13,8 @@ export {
   type HindsightFactType,
   type HindsightMemoryBackendOptions,
   type HindsightRecallBudget,
-} from "@ludens/cognitive-resources/memory/hindsight/backend";
+} from "@ludensagent/cognitive-resources/memory/hindsight/backend";
 export {
   createHindsightMemoryProvider,
   type HindsightMemoryProviderOptions,
-} from "@ludens/cognitive-resources/memory/hindsight/provider";
+} from "@ludensagent/cognitive-resources/memory/hindsight/provider";

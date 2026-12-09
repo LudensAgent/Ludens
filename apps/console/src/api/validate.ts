@@ -73,7 +73,7 @@ import type {
   VoxelVec3View,
   WorldStateView,
   WorkingContextView,
-} from "@ludens/control-plane/api-types";
+} from "@ludensagent/control-plane/api-types";
 
 export class ResponseValidationError extends Error {
   constructor(message: string) {

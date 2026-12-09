@@ -1,7 +1,7 @@
 import {
   ExecutionError,
   invalidExecutionInput,
-} from "@ludens/core/execution/errors.ts";
+} from "@ludensagent/core/execution/errors.ts";
 import {
   EXECUTION_ACTORS,
   EXECUTION_KNOWLEDGE_STATES,
@@ -11,7 +11,7 @@ import {
   EXTERNAL_EXECUTION_EVENT_TYPES,
   NOTICE_DELIVERY_STAGES,
   isExecutionTerminalStatus,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import type {
   ExecutionAccessContext,
   ExecutionActor,
@@ -41,10 +41,10 @@ import type {
   ExecutionRefSync,
   NoticeDeliveryRecord,
   NoticeDeliveryStage,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import {
   isPlainObject,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 
 export const EXECUTION_LIMITS = Object.freeze({
   maxIdLength: 256,

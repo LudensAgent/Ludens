@@ -1,6 +1,6 @@
 /** Cursor pagination shared by list routes. */
 
-import { HttpError } from "@ludens/control-plane/http";
+import { HttpError } from "@ludensagent/control-plane/http";
 
 export const DEFAULT_PAGE_LIMIT = 50;
 export const MAX_PAGE_LIMIT = 200;

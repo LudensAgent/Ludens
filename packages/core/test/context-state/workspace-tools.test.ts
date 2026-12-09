@@ -4,20 +4,20 @@ import test from "node:test";
 import {
   createContextManagementPackage,
   createWorkspaceTools,
-} from "@ludens/core/context-state/workspace-tools.ts";
+} from "@ludensagent/core/context-state/workspace-tools.ts";
 import {
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
-} from "@ludens/core/context-state/workspace-store.ts";
+} from "@ludensagent/core/context-state/workspace-store.ts";
 import {
   CONTEXT_MANAGEMENT_PACKAGE_ID,
   DEFAULT_WORKING_CONTEXT_LIMITS,
   type WorkingContext,
   type WorkingContextLimits,
-} from "@ludens/core/context-state/workspace-types.ts";
-import { createToolPackageCatalog } from "@ludens/core/tool-packages/catalog.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
-import { validateToolArguments } from "@ludens/core/tools/validation.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
+import { createToolPackageCatalog } from "@ludensagent/core/tool-packages/catalog.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
+import { validateToolArguments } from "@ludensagent/core/tools/validation.ts";
 import { createClock } from "../session/helpers.ts";
 import { testContext } from "../tools/helpers.ts";
 

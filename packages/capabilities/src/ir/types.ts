@@ -7,9 +7,9 @@
  * unbounded loops, or loop result collection. L4 interprets this document.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
-import type { SkillValidationDiagnostic } from "@ludens/capabilities/validation/diagnostics";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import type { SkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
+import type { SkillValidationDiagnostic } from "@ludensagent/capabilities/validation/diagnostics";
 
 export const SKILL_IR_FORMAT = "ludens.skill-ir" as const;
 export const SKILL_IR_SCHEMA_VERSION = 1 as const;

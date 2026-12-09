@@ -5,9 +5,9 @@ import {
   contentHashOf,
   createContextArtifactAccess,
   encodeArtifactId,
-} from "@ludens/core/context-state/artifact-access.ts";
-import { createDistillationTool } from "@ludens/core/context-state/distillation-tool.ts";
-import { DEFAULT_WORKING_CONTEXT_LIMITS } from "@ludens/core/context-state/workspace-types.ts";
+} from "@ludensagent/core/context-state/artifact-access.ts";
+import { createDistillationTool } from "@ludensagent/core/context-state/distillation-tool.ts";
+import { DEFAULT_WORKING_CONTEXT_LIMITS } from "@ludensagent/core/context-state/workspace-types.ts";
 import {
   assistantToolCall,
   createInMemoryHarness,

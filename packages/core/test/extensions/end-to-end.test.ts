@@ -1,44 +1,44 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createAgentLoop } from "@ludens/core/agent/agent-loop.ts";
-import { createContextAgentRequestBuilder } from "@ludens/core/agent/context-request-builder.ts";
-import { createContextEngine } from "@ludens/core/context/context-engine.ts";
-import type { ContextRetrievalPlan } from "@ludens/core/context/types.ts";
-import { createEventManager } from "@ludens/core/events/event-manager.ts";
+import { createAgentLoop } from "@ludensagent/core/agent/agent-loop.ts";
+import { createContextAgentRequestBuilder } from "@ludensagent/core/agent/context-request-builder.ts";
+import { createContextEngine } from "@ludensagent/core/context/context-engine.ts";
+import type { ContextRetrievalPlan } from "@ludensagent/core/context/types.ts";
+import { createEventManager } from "@ludensagent/core/events/event-manager.ts";
 import {
   createSessionWakeupPort,
   type SessionWakeupStartInput,
-} from "@ludens/core/events/wakeup.ts";
-import type { MindEventContext } from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/wakeup.ts";
+import type { MindEventContext } from "@ludensagent/core/events/types.ts";
 import {
   createGameExtensionRegistry,
   type ExtensionLifecycleGuard,
-} from "@ludens/core/extensions/adapter-registry.ts";
-import { createResourceTools } from "@ludens/core/extensions/resource-tools.ts";
-import { deriveExecutionBindingKey } from "@ludens/core/extensions/validation.ts";
-import { createExecutionReceiptBarrier } from "@ludens/core/execution/receipt-barrier.ts";
-import { createExecutionNoticeBridge } from "@ludens/core/execution/notice-bridge.ts";
-import { createExecutionRuntime } from "@ludens/core/execution/runtime.ts";
-import { createInMemoryExecutionJournal } from "@ludens/core/execution/journal.ts";
-import { createLongRunningToolHandler } from "@ludens/core/execution/tool-handler.ts";
+} from "@ludensagent/core/extensions/adapter-registry.ts";
+import { createResourceTools } from "@ludensagent/core/extensions/resource-tools.ts";
+import { deriveExecutionBindingKey } from "@ludensagent/core/extensions/validation.ts";
+import { createExecutionReceiptBarrier } from "@ludensagent/core/execution/receipt-barrier.ts";
+import { createExecutionNoticeBridge } from "@ludensagent/core/execution/notice-bridge.ts";
+import { createExecutionRuntime } from "@ludensagent/core/execution/runtime.ts";
+import { createInMemoryExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import { createLongRunningToolHandler } from "@ludensagent/core/execution/tool-handler.ts";
 import type {
   ExecutionPort,
   ExternalExecutionEvent,
   ExternalExecutionRequest,
-} from "@ludens/core/execution/types.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
-import { createReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
-import { createDefaultModePolicy } from "@ludens/core/reasoning/policy.ts";
+} from "@ludensagent/core/execution/types.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
+import { createReasoningModeManager } from "@ludensagent/core/reasoning/mode-manager.ts";
+import { createDefaultModePolicy } from "@ludensagent/core/reasoning/policy.ts";
 import {
   buildReasoningProfiles,
   toAgentRunBudget,
-} from "@ludens/core/reasoning/profiles.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
-import type { ToolProviderPort } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import { createToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import type { ToolProviderPort } from "@ludensagent/core/tools/types.ts";
 import {
   createFakeProvider,
   textResponse,

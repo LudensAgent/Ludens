@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
 import {
   isNonEmptyString,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import { isToolName } from "@ludens/core/tools/registry.ts";
-import { ToolPackageError } from "@ludens/core/tool-packages/errors.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { isToolName } from "@ludensagent/core/tools/registry.ts";
+import { ToolPackageError } from "@ludensagent/core/tool-packages/errors.ts";
 import {
   TOOL_PACKAGE_LIMITS,
   type ToolPackage,
@@ -17,7 +17,7 @@ import {
   type ToolPackageDocumentSection,
   type ToolPackageManifest,
   type ToolPackageManifestInput,
-} from "@ludens/core/tool-packages/types.ts";
+} from "@ludensagent/core/tool-packages/types.ts";
 
 const PACKAGE_ID_PATTERN = /^[a-z][a-z0-9_-]*$/;
 const DOCUMENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;

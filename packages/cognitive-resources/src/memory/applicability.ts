@@ -7,7 +7,7 @@
  * `storage_error`), so this module returns a shape result instead of throwing.
  */
 
-import type { MemoryApplicability } from "@ludens/cognitive-resources/memory/contracts";
+import type { MemoryApplicability } from "@ludensagent/cognitive-resources/memory/contracts";
 
 /** Known applicability keys. Unknown keys are rejected, never dropped. */
 export const MEMORY_APPLICABILITY_KEYS = [

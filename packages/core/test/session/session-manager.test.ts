@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
 import type { Harness } from "./helpers.ts";
 import {
   assistantToolCall,

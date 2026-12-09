@@ -1,25 +1,25 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createInMemoryExecutionJournal } from "@ludens/core/execution/journal.ts";
-import { createLongRunningToolHandler } from "@ludens/core/execution/tool-handler.ts";
+import { createInMemoryExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import { createLongRunningToolHandler } from "@ludensagent/core/execution/tool-handler.ts";
 import type {
   ExecutionBinding,
   ExecutionPort,
   ExecutionRuntime,
   ExternalExecutionEvent,
   ExternalExecutionRequest,
-} from "@ludens/core/execution/types.ts";
-import type { GameAdapterPort } from "@ludens/core/extensions/adapter-registry.ts";
-import type { ResourceBinding } from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/execution/types.ts";
+import type { GameAdapterPort } from "@ludensagent/core/extensions/adapter-registry.ts";
+import type { ResourceBinding } from "@ludensagent/core/extensions/types.ts";
 import {
   createMindRuntimeInst,
-} from "@ludens/core/runtime/index.ts";
-import type { MindRuntimeInst } from "@ludens/core/runtime/types.ts";
+} from "@ludensagent/core/runtime/index.ts";
+import type { MindRuntimeInst } from "@ludensagent/core/runtime/types.ts";
 import {
   buildReasoningProfiles,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning/profiles.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
 import {
   createFakeProvider,
   textResponse,

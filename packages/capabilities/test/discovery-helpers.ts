@@ -1,22 +1,22 @@
 import assert from "node:assert/strict";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   createSkillDiscovery,
   SkillDiscoveryError,
   type SkillDiscovery,
   type SkillDiscoveryContext,
   type SkillDiscoveryPage,
-} from "@ludens/capabilities/discovery";
+} from "@ludensagent/capabilities/discovery";
 import {
   createSkillRegistry,
   type RegistryContext,
   type RegistrySkillSummary,
   type SkillDefinitionInput,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 
 export const providerContext: RegistryContext = {
   actorId: "provider-1",

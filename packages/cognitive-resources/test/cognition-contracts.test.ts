@@ -11,7 +11,7 @@ import {
   type CognitiveEvent,
   type CognitiveEventResult,
   type CognitiveReflectionResult,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   parseCognitiveContextContribution,
   parseCognitiveEvaluationResult,
@@ -20,7 +20,7 @@ import {
   parseCognitiveFollowUpRequest,
   parseCognitiveReflectionResult,
   parseCognitiveStateSummary,
-} from "@ludens/cognitive-resources/cognition/contracts/validation";
+} from "@ludensagent/cognitive-resources/cognition/contracts/validation";
 import {
   CONTRIBUTION,
   EVALUATION_RESULT,

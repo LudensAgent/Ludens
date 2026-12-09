@@ -8,17 +8,17 @@ import { DatabaseSync } from "node:sqlite";
 import { it } from "node:test";
 import { promisify } from "node:util";
 
-import type { AdapterCatalog } from "@ludens/composition/packages";
-import type { SessionDriver } from "@ludens/composition/driver";
-import type { SessionService } from "@ludens/composition/session-service";
-import { readPersistedSkillAuthorJobs } from "@ludens/composition/skill-author-store";
-import type { DeploymentStores } from "@ludens/composition/stores";
-import { createSessionRoutes } from "@ludens/control-plane/session-routes";
+import type { AdapterCatalog } from "@ludensagent/composition/packages";
+import type { SessionDriver } from "@ludensagent/composition/driver";
+import type { SessionService } from "@ludensagent/composition/session-service";
+import { readPersistedSkillAuthorJobs } from "@ludensagent/composition/skill-author-store";
+import type { DeploymentStores } from "@ludensagent/composition/stores";
+import { createSessionRoutes } from "@ludensagent/control-plane/session-routes";
 import {
   readSessionVoxelRegion,
   readSessionVoxelSummary,
   VoxelMapReaderError,
-} from "@ludens/control-plane/voxel-map-reader";
+} from "@ludensagent/control-plane/voxel-map-reader";
 
 it("shares a worker across concurrent voxel reads and preserves reader errors", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -83,7 +83,7 @@ it("shares a worker across concurrent voxel reads and preserves reader errors", 
 it("finishes an active voxel read and exits with the idle worker", async () => {
   const run = promisify(execFile);
   const { stdout } = await run(process.execPath, ["--input-type=module", "-e", `
-    import { readSessionVoxelSummary } from "@ludens/control-plane/voxel-map-reader";
+    import { readSessionVoxelSummary } from "@ludensagent/control-plane/voxel-map-reader";
     const missing = new URL(
       "./missing-voxel-" + process.pid + ".sqlite", import.meta.url
     );

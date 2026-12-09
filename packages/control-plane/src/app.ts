@@ -12,8 +12,8 @@ import { join } from "node:path";
 import type {
   AdapterWorldIdentity,
   GameAdapterModule,
-} from "@ludens/composition/adapter-module";
-import { createSessionDriver, type SessionDriver } from "@ludens/composition/driver";
+} from "@ludensagent/composition/adapter-module";
+import { createSessionDriver, type SessionDriver } from "@ludensagent/composition/driver";
 import {
   createAdapterCatalog,
   createAdmissionGate,
@@ -22,73 +22,73 @@ import {
   type AdapterCatalog,
   type AdmissionGate,
   type PackageLifecycle,
-} from "@ludens/composition/packages";
+} from "@ludensagent/composition/packages";
 import {
   createProfileStore,
   createSessionSpecStore,
   type AgentProfile,
   type ProfileStore,
   type SessionSpecStore,
-} from "@ludens/composition/profiles";
+} from "@ludensagent/composition/profiles";
 import {
   createSessionService,
   type SessionService,
   type SessionServiceOptions,
-} from "@ludens/composition/session-service";
+} from "@ludensagent/composition/session-service";
 import {
   createSessionStateStore,
   type SessionStateStore,
-} from "@ludens/composition/session-state";
+} from "@ludensagent/composition/session-state";
 import {
   createSessionSupervisor,
   type SessionSupervisor,
   type SupervisorTimer,
-} from "@ludens/composition/session-supervisor";
+} from "@ludensagent/composition/session-supervisor";
 import {
   createDeploymentStores,
   type DeploymentStores,
-} from "@ludens/composition/stores";
-import { readSupervisionHealthSummary } from "@ludens/control-plane/daemon";
-import { createDeploymentLockedClosureValidator } from "@ludens/composition/skills";
-import { createWakeupStore } from "@ludens/composition/wakeups";
+} from "@ludensagent/composition/stores";
+import { readSupervisionHealthSummary } from "@ludensagent/control-plane/daemon";
+import { createDeploymentLockedClosureValidator } from "@ludensagent/composition/skills";
+import { createWakeupStore } from "@ludensagent/composition/wakeups";
 import {
   createExternalSignalChannelRegistry,
   type ExternalSignalChannelRegistry,
-} from "@ludens/composition/external-signals";
-import type { ModelProvider } from "@ludens/core/providers";
-import { createOpenAiCompatibleProvider } from "@ludens/core/providers";
+} from "@ludensagent/composition/external-signals";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import { createOpenAiCompatibleProvider } from "@ludensagent/core/providers";
 import {
   ControlPlaneConfigError,
   type ControlPlaneConfig,
-} from "@ludens/control-plane/config";
-import type { AuditLog } from "@ludens/control-plane/audit";
-import { createEventHub, type EventHub } from "@ludens/control-plane/event-hub";
-import { createAdapterRoutes } from "@ludens/control-plane/adapters-routes";
-import { createAuditRoutes } from "@ludens/control-plane/audit-routes";
-import type { ControlRoute } from "@ludens/control-plane/http";
+} from "@ludensagent/control-plane/config";
+import type { AuditLog } from "@ludensagent/control-plane/audit";
+import { createEventHub, type EventHub } from "@ludensagent/control-plane/event-hub";
+import { createAdapterRoutes } from "@ludensagent/control-plane/adapters-routes";
+import { createAuditRoutes } from "@ludensagent/control-plane/audit-routes";
+import type { ControlRoute } from "@ludensagent/control-plane/http";
 import {
   createOperationRegistry,
   type OperationRecord,
   type OperationRegistry,
-} from "@ludens/control-plane/operations";
-import { createProfileRoutes } from "@ludens/control-plane/profile-routes";
-import { createProviderRoutes } from "@ludens/control-plane/provider-routes";
+} from "@ludensagent/control-plane/operations";
+import { createProfileRoutes } from "@ludensagent/control-plane/profile-routes";
+import { createProviderRoutes } from "@ludensagent/control-plane/provider-routes";
 import {
   createProviderStore,
   isOfficialOpenAiBaseUrl,
   ProviderStoreError,
   type ProviderStore,
-} from "@ludens/control-plane/providers";
-import { createSessionEventProjector } from "@ludens/control-plane/session-events";
-import { createSessionRoutes } from "@ludens/control-plane/session-routes";
-import { createSessionStehStore } from "@ludens/control-plane/steh-telemetry";
-import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
-import { createRunEventProjector } from "@ludens/control-plane/run-events";
-import { createStreamRoutes } from "@ludens/control-plane/stream-routes";
+} from "@ludensagent/control-plane/providers";
+import { createSessionEventProjector } from "@ludensagent/control-plane/session-events";
+import { createSessionRoutes } from "@ludensagent/control-plane/session-routes";
+import { createSessionStehStore } from "@ludensagent/control-plane/steh-telemetry";
+import { sanitizeOperatorError } from "@ludensagent/control-plane/operator-errors";
+import { createRunEventProjector } from "@ludensagent/control-plane/run-events";
+import { createStreamRoutes } from "@ludensagent/control-plane/stream-routes";
 import {
   createStreamTicketStore,
   type StreamTicketStore,
-} from "@ludens/control-plane/stream-tickets";
+} from "@ludensagent/control-plane/stream-tickets";
 
 const CLOSED_PHASES: ReadonlySet<string> = new Set(["stopped", "failed"]);
 const SHUTDOWN_RUN_TIMEOUT_MS = 30_000;

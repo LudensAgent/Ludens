@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it, type TestContext } from "node:test";
 
-import type { SessionStateRecord } from "@ludens/composition/session-state";
-import type { DeploymentStores } from "@ludens/composition/stores";
-import { createEventHub } from "@ludens/control-plane/event-hub";
-import { createRunEventProjector } from "@ludens/control-plane/run-events";
+import type { SessionStateRecord } from "@ludensagent/composition/session-state";
+import type { DeploymentStores } from "@ludensagent/composition/stores";
+import { createEventHub } from "@ludensagent/control-plane/event-hub";
+import { createRunEventProjector } from "@ludensagent/control-plane/run-events";
 
 const START = 1_000;
 const POLL_MS = 5;

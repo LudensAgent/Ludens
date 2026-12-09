@@ -8,7 +8,7 @@ import {
   assertNoCaseCollision,
   assertSafePathSegment,
   invalidPath,
-} from "@ludens/composition/path-segments";
+} from "@ludensagent/composition/path-segments";
 
 describe("safe path segments", () => {
   it("accepts ordinary identifiers", () => {

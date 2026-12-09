@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ContextError } from "@ludens/core/context/errors.ts";
-import type { ContextProjectionPlan } from "@ludens/core/context/types.ts";
-import { createContextValidator } from "@ludens/core/context/validator.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
-import { sameMessageCopy } from "@ludens/core/session/checkpoint-manager.ts";
+import type { ContextError } from "@ludensagent/core/context/errors.ts";
+import type { ContextProjectionPlan } from "@ludensagent/core/context/types.ts";
+import { createContextValidator } from "@ludensagent/core/context/validator.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
+import { sameMessageCopy } from "@ludensagent/core/session/checkpoint-manager.ts";
 import {
   assistantToolCall,
   toolResultMessage,

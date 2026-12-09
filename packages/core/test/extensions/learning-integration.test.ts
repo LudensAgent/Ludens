@@ -13,25 +13,25 @@ import {
   type CognitiveLearningService,
   type EconomicCognitionState,
   type EconomicExperience,
-} from "@ludens/cognitive-resources/cognition";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
-import type { MemoryProvider } from "@ludens/cognitive-resources/memory";
-import { createSqliteMemoryProvider } from "@ludens/cognitive-resources/memory-sqlite";
+} from "@ludensagent/cognitive-resources/cognition";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
+import type { MemoryProvider } from "@ludensagent/cognitive-resources/memory";
+import { createSqliteMemoryProvider } from "@ludensagent/cognitive-resources/memory-sqlite";
 import {
   createCognitiveAnalysisPort,
-} from "@ludens/core/extensions/cognitive-analysis.ts";
+} from "@ludensagent/core/extensions/cognitive-analysis.ts";
 import {
   createLearningEvidenceBridge,
   type LearningEvidenceReader,
-} from "@ludens/core/extensions/learning-evidence.ts";
+} from "@ludensagent/core/extensions/learning-evidence.ts";
 import {
   createLearningTools,
   LEARNING_TOOL_NAMES,
-} from "@ludens/core/extensions/learning-tools.ts";
+} from "@ludensagent/core/extensions/learning-tools.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 
 const SCOPE: ResourceScope = { type: "agent", agentId: "agent-1" };
 const PROVIDER_ID = "cognitive:assets";

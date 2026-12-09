@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createHookManager } from "@ludens/core/hooks";
-import type { HookManagerOptions } from "@ludens/core/hooks/manager.ts";
+import { createHookManager } from "@ludensagent/core/hooks";
+import type { HookManagerOptions } from "@ludensagent/core/hooks/manager.ts";
 import type {
   HookDiagnostic,
   HookEnvelope,
   HookEventName,
   HookRegistration,
-} from "@ludens/core/hooks/types.ts";
-import { HookError } from "@ludens/core/hooks/types.ts";
+} from "@ludensagent/core/hooks/types.ts";
+import { HookError } from "@ludensagent/core/hooks/types.ts";
 
 const baseEnvelope = {
   eventId: "evt_1",

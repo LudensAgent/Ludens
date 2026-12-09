@@ -2,15 +2,15 @@ import type {
   ExecutionBinding,
   ExecutionControlRecord,
   ExecutionOrigin,
-} from "@ludens/core/execution/types.ts";
-import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
-import { isExecutionClosed } from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
+import type { ExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import { isExecutionClosed } from "@ludensagent/core/execution/types.ts";
 import {
   ExecutionError,
   invalidExecutionInput,
-} from "@ludens/core/execution/errors.ts";
-import { isNonNegativeInteger } from "@ludens/core/protocol/guards.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/execution/errors.ts";
+import { isNonNegativeInteger } from "@ludensagent/core/protocol/guards.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 
 const MAX_REGISTRY_PAGE = 100;
 

@@ -7,8 +7,8 @@
  * last revision.
  */
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
-import { invalid } from "@ludens/cognitive-resources/cognition/validation-support";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts/errors";
+import { invalid } from "@ludensagent/cognitive-resources/cognition/validation-support";
 
 export interface RevisionLink {
   readonly id: string;

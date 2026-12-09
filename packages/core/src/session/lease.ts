@@ -4,9 +4,9 @@ import {
   isNonEmptyString,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import type { SessionId } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import type { SessionId } from "@ludensagent/core/session/types.ts";
 
 /**
  * Runtime ownership lease for one Session. It is not a second Session state

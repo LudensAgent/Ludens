@@ -21,12 +21,12 @@ import {
   createDurableControlledAdapter,
   type DurableStageContext,
 } from "../fixtures/durable-controlled-adapter.ts";
-import { createFileExecutionJournal } from "@ludens/core/execution/journal.ts";
-import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
+import { createFileExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import type { ExecutionJournal } from "@ludensagent/core/execution/journal.ts";
 import {
   createFileExecutionMaterialStore,
   createSkillExecutionRuntime,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   createQueuedProvider,
   executeArgs,

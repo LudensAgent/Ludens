@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
 
-import type { GameAdapterModule } from "@ludens/composition/adapter-module";
+import type { GameAdapterModule } from "@ludensagent/composition/adapter-module";
 import {
   computeManifestDigest,
   computeModuleDigest,
@@ -24,7 +24,7 @@ import {
   parseGameManifest,
   type PackageErrorCode,
   type TrustedModuleFacts,
-} from "@ludens/composition/packages";
+} from "@ludensagent/composition/packages";
 import {
   REFERENCE,
   addIntegrityEntry,
@@ -96,7 +96,7 @@ describe("package loader", () => {
     assert.equal(plan.packageVersion, "1.0.0");
     assert.equal(plan.adapterId, "gridworld");
     assert.equal(plan.gameId, "gridworld");
-    assert.equal(plan.moduleId, "@ludens/gridworld-adapter");
+    assert.equal(plan.moduleId, "@ludensagent/gridworld-adapter");
     assert.equal(plan.runtimeVersion, "0.1.0");
     assert.deepEqual(
       plan.knowledgeDomains.map((domain) => domain.domainId),
@@ -210,7 +210,7 @@ describe("package loader", () => {
       }).plan(REFERENCE);
       assert.equal(outcome.ok, true);
       assert.deepEqual(captured, {
-        moduleId: "@ludens/gridworld-adapter",
+        moduleId: "@ludensagent/gridworld-adapter",
         adapterId: "gridworld",
         gameId: "gridworld",
         runtimeVersion: "0.1.0",
@@ -1648,7 +1648,7 @@ describe("package loader", () => {
           "package.json": `sha256:${sha(packageJson)}`,
           "src/index.ts": `sha256:${sha(entry)}`,
         },
-        moduleId: "@ludens/gridworld-adapter",
+        moduleId: "@ludensagent/gridworld-adapter",
       });
       const expected = `sha256:${createHash("sha256")
         .update(canonical, "utf8")

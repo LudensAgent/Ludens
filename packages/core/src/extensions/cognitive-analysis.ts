@@ -11,27 +11,27 @@
 import type {
   CognitiveContextResult,
   CognitiveEvaluationAggregate,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   COGNITIVE_BUDGET_LIMITS,
   DEFAULT_COGNITIVE_BUDGET,
   createCognitiveRegistry,
   type CognitiveBudget,
   type CognitiveModule,
-} from "@ludens/cognitive-resources/cognition";
-import { parseCognitiveBudget } from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
+import { parseCognitiveBudget } from "@ludensagent/cognitive-resources/cognition";
 import {
   parseResourceRef,
   type ResourceDiagnostics,
   type ResourceRef,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   createCognitiveInvocationPort,
   type CognitiveInvocationResult,
   type CognitiveInvocationStatus,
-} from "@ludens/core/extensions/cognitive-invocation.ts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/core/extensions/cognitive-invocation.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
 
 /** Default and hard ceiling for explicit module selection. */
 export const COGNITIVE_ANALYSIS_MAX_MODULES = 4;

@@ -4,15 +4,15 @@ import test from "node:test";
 import {
   DomainProviderError,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   MemoryCallContext,
   MemoryWriteInput,
-} from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/memory";
 import {
   createHindsightMemoryProvider,
   DEFAULT_HINDSIGHT_PROVIDER_ID,
-} from "@ludens/cognitive-resources/memory-hindsight";
+} from "@ludensagent/cognitive-resources/memory-hindsight";
 
 const SCOPE: ResourceScope = { type: "agent", agentId: "agent-1" };
 const OTHER_SCOPE: ResourceScope = { type: "agent", agentId: "agent-2" };

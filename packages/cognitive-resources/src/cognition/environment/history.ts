@@ -11,15 +11,15 @@
 import type {
   FacilityHistory,
   FacilityHistoryEvent,
-} from "@ludens/cognitive-resources/cognition/environment/types";
+} from "@ludensagent/cognitive-resources/cognition/environment/types";
 import {
   parseFacilityHistory,
   parseFacilityHistoryEvent,
-} from "@ludens/cognitive-resources/cognition/environment/validation";
+} from "@ludensagent/cognitive-resources/cognition/environment/validation";
 import {
   deepFreeze,
   invalid,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 
 export function appendFacilityHistory(
   historyValue: unknown,

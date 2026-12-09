@@ -1,4 +1,4 @@
-import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
+import type { ToolDefinition } from "@ludensagent/core/protocol/model.ts";
 import {
   isNonEmptyString,
   isNonNegativeInteger,
@@ -6,16 +6,16 @@ import {
   isPositiveInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import { ToolError } from "@ludens/core/tools/errors.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { ToolError } from "@ludensagent/core/tools/errors.ts";
 import {
   TOOL_AVAILABILITIES,
   TOOL_CATEGORIES,
   TOOL_EXECUTION_MODES,
   TOOL_SIDE_EFFECTS,
-} from "@ludens/core/tools/types.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
-import { validateToolParameterSchema } from "@ludens/core/tools/validation.ts";
+} from "@ludensagent/core/tools/types.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
+import { validateToolParameterSchema } from "@ludensagent/core/tools/validation.ts";
 
 /**
  * Provider-compatible tool name rule required by the Tool contract.

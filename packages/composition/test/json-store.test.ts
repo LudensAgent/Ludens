@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
+import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
 
 async function withDir(
   run: (directory: string) => Promise<void>

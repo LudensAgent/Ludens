@@ -11,11 +11,11 @@ import type {
   ProviderDraftWireView,
   ProviderWireView,
   ReasoningTemplateView,
-} from "@ludens/control-plane/api-types";
-import { isApiError } from "@ludens/console/api/client";
-import { useResource } from "@ludens/console/api/use-resource";
-import { useConsole } from "@ludens/console/console-context";
-import { formatIsoTime } from "@ludens/console/format";
+} from "@ludensagent/control-plane/api-types";
+import { isApiError } from "@ludensagent/console/api/client";
+import { useResource } from "@ludensagent/console/api/use-resource";
+import { useConsole } from "@ludensagent/console/console-context";
+import { formatIsoTime } from "@ludensagent/console/format";
 import {
   adapterState,
   enableConfirmation,
@@ -23,10 +23,10 @@ import {
   packageInUse,
   stepRows,
   uninstallSummary,
-} from "@ludens/console/pages/adapter-summary";
-import { newWriteKey, useAction } from "@ludens/console/pages/use-action";
-import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
-import { useGapReload } from "@ludens/console/stream/use-gap-reload";
+} from "@ludensagent/console/pages/adapter-summary";
+import { newWriteKey, useAction } from "@ludensagent/console/pages/use-action";
+import { useStreamSnapshot } from "@ludensagent/console/stream/use-stream";
+import { useGapReload } from "@ludensagent/console/stream/use-gap-reload";
 import {
   IconBrain,
   IconCpu,
@@ -37,8 +37,8 @@ import {
   IconTrash,
   IconUserCog,
   IconZap,
-} from "@ludens/console/icons";
-import { useToast } from "@ludens/console/toast";
+} from "@ludensagent/console/icons";
+import { useToast } from "@ludensagent/console/toast";
 import {
   Badge,
   EmptyState,
@@ -46,7 +46,7 @@ import {
   JsonBlock,
   Modal,
   PageHeader,
-} from "@ludens/console/ui";
+} from "@ludensagent/console/ui";
 import styles from "./management.module.css";
 
 function Loading({ label }: { label: string }) {

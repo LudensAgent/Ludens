@@ -20,10 +20,10 @@ import {
   type WorldIngestionResult,
   type WorldObservationBatch,
   type WorldStateItem,
-} from "@ludens/cognitive-resources/world";
-import { worldStateResourceId } from "@ludens/cognitive-resources/world/ports";
-import { worldPartitionFor } from "@ludens/cognitive-resources/world/read";
-import { isCognitionObjectFact, readCognitionObjectSnapshot } from "@ludens/composition/cognition";
+} from "@ludensagent/cognitive-resources/world";
+import { worldStateResourceId } from "@ludensagent/cognitive-resources/world/ports";
+import { worldPartitionFor } from "@ludensagent/cognitive-resources/world/read";
+import { isCognitionObjectFact, readCognitionObjectSnapshot } from "@ludensagent/composition/cognition";
 import {
   adjustStorageCounts,
   adjustStorageDurability,
@@ -47,13 +47,13 @@ import {
   type AdapterWorldIdentity,
   type GameAdapterHost,
   type GameAdapterModule,
-} from "@ludens/composition/adapter-module";
+} from "@ludensagent/composition/adapter-module";
 import type {
   AdapterCatalog,
   CatalogAdapterPackage,
   PackageLifecycle,
-} from "@ludens/composition/packages";
-import type { PackageRecord } from "@ludens/composition/packages/types";
+} from "@ludensagent/composition/packages";
+import type { PackageRecord } from "@ludensagent/composition/packages/types";
 import type {
   AgentProfile,
   AgentProfileModels,
@@ -61,31 +61,31 @@ import type {
   ProfileStore,
   SessionSpec,
   SessionSpecStore,
-} from "@ludens/composition/profiles";
+} from "@ludensagent/composition/profiles";
 import {
   DEFAULT_SHORT_ACTION_WAIT_MS,
   resolveMemoryPartition,
-} from "@ludens/composition/profiles";
-import { createPackageBaseImplementations } from "@ludens/composition/base-implementations";
-import { validateConnection } from "@ludens/composition/connection-schema";
-import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
-import { createSerialQueue } from "@ludens/composition/packages/serialize";
-import { deriveEnvironmentBindingId } from "@ludens/composition/events";
+} from "@ludensagent/composition/profiles";
+import { createPackageBaseImplementations } from "@ludensagent/composition/base-implementations";
+import { validateConnection } from "@ludensagent/composition/connection-schema";
+import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
+import { createSerialQueue } from "@ludensagent/composition/packages/serialize";
+import { deriveEnvironmentBindingId } from "@ludensagent/composition/events";
 import {
   defaultModeForTrigger,
   resolveModeDefaults,
-} from "@ludens/composition/mode-defaults";
-import { createLeaseManager } from "@ludens/composition/lease";
-import { createLlmTraceRecorder } from "@ludens/composition/llm-trace";
-import { createPeerChatCoordinator } from "@ludens/composition/peer-chat";
+} from "@ludensagent/composition/mode-defaults";
+import { createLeaseManager } from "@ludensagent/composition/lease";
+import { createLlmTraceRecorder } from "@ludensagent/composition/llm-trace";
+import { createPeerChatCoordinator } from "@ludensagent/composition/peer-chat";
 import {
   createSkillMetricsRecorder,
   type SkillMetricsRecorder,
-} from "@ludens/composition/skill-metrics";
+} from "@ludensagent/composition/skill-metrics";
 import {
   createGoalSnapshotWorkingContextStore,
   wrapModelProviderForActionThought,
-} from "@ludens/composition/action-thought";
+} from "@ludensagent/composition/action-thought";
 import {
   createExternalSignalChannelRegistry,
   createExternalSignalSampler,
@@ -97,37 +97,37 @@ import {
   type ExternalSignalSampler,
   type ExternalSignalSamplerStatus,
   type ExternalSignalTimerHost,
-} from "@ludens/composition/external-signals";
-import type { AffectVector } from "@ludens/cognitive-resources/cognition/affect";
+} from "@ludensagent/composition/external-signals";
+import type { AffectVector } from "@ludensagent/cognitive-resources/cognition/affect";
 import {
   AffectSessionController,
   classifySignalForAffect,
   loadStoppedSessionAffect,
   type AffectStatusSnapshot,
-} from "@ludens/composition/affect-controller";
-import { createCompositionPrompts } from "@ludens/composition/prompts";
+} from "@ludensagent/composition/affect-controller";
+import { createCompositionPrompts } from "@ludensagent/composition/prompts";
 import {
   createFileLearningOpportunityStore,
   createLearningSignalHub,
   type LearningDeliverable,
   type LearningFact,
   type LearningSignalHub,
-} from "@ludens/composition/learning-signals";
+} from "@ludensagent/composition/learning-signals";
 import {
   createGenericLearningDetectorRegistrations,
   type ReflexPreemptionFactData,
   type SetbackDeclaration,
-} from "@ludens/composition/learning-detectors";
+} from "@ludensagent/composition/learning-detectors";
 import {
   createFileSkillAuthorJobStore,
   readPersistedSkillAuthorJobs,
-} from "@ludens/composition/skill-author-store";
-import type { SkillAuthorJobRecord } from "@ludens/core/skill-management";
+} from "@ludensagent/composition/skill-author-store";
+import type { SkillAuthorJobRecord } from "@ludensagent/core/skill-management";
 import {
   createRegistryLearningDetectorRegistrations,
   createSkillLifecycleReader,
   type SkillLifecycleReader,
-} from "@ludens/composition/skill-lifecycle";
+} from "@ludensagent/composition/skill-lifecycle";
 import {
   createLearningEventSource,
   createLearningToolPackage,
@@ -138,14 +138,14 @@ import {
   LEARNING_TAIL_DRAIN_LIMIT,
   type LearningEventSource,
   type LearningTriageSubagent,
-} from "@ludens/composition/learning-tools";
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { RegistryContext } from "@ludens/capabilities/registry";
+} from "@ludensagent/composition/learning-tools";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import type { RegistryContext } from "@ludensagent/capabilities/registry";
 import {
   createToolAccessPolicy,
   DEFAULT_ALLOWED_TOOLS,
-} from "@ludens/composition/access-policy";
+} from "@ludensagent/composition/access-policy";
 import {
   createGoalProgressTracker,
   extractObservedExecutionActions,
@@ -153,7 +153,7 @@ import {
   type GoalProgressTracker,
   type OfflineTimeInterval,
   type VerifiedContainer,
-} from "@ludens/composition/goal-progress";
+} from "@ludensagent/composition/goal-progress";
 import {
   REFLEX_TOOL_NAMES,
   createReflexEngine,
@@ -161,8 +161,8 @@ import {
   createReflexTools,
   type ReflexEngine,
   type ReflexStore,
-} from "@ludens/composition/reflex";
-import type { ToolPackageInput } from "@ludens/core/tool-packages";
+} from "@ludensagent/composition/reflex";
+import type { ToolPackageInput } from "@ludensagent/core/tool-packages";
 import {
   createSessionRuntime,
   type SessionObserver,
@@ -170,22 +170,22 @@ import {
   type SessionRuntimeHandle,
   type StandingOrderExecutionRequest,
   type StandingOrderExecutionResult,
-} from "@ludens/composition/session-runtime";
+} from "@ludensagent/composition/session-runtime";
 import {
   createSessionStateStore,
   type SessionPhase,
   type SessionStateRecord,
   type SessionStateStore,
   type TimeInterval,
-} from "@ludens/composition/session-state";
-import type { DeploymentStores } from "@ludens/composition/stores";
-import { archiveStaleSuspendedStages } from "@ludens/composition/suspended-stages";
+} from "@ludensagent/composition/session-state";
+import type { DeploymentStores } from "@ludensagent/composition/stores";
+import { archiveStaleSuspendedStages } from "@ludensagent/composition/suspended-stages";
 import {
   SCHEDULE_WAKEUP_TOOL_NAME,
   createScheduleWakeupTool,
   createWakeupStore,
   type WakeupStore,
-} from "@ludens/composition/wakeups";
+} from "@ludensagent/composition/wakeups";
 import {
   SKILL_QUEUE_NEXT_TOOL_NAME,
   createContinuationQueue,
@@ -193,19 +193,19 @@ import {
   type ContinuationInFlight,
   type ContinuationStateSnapshot,
   type QueuedContinuation,
-} from "@ludens/composition/continuation";
-import type { ContextSignal } from "@ludens/core/context";
-import type { GameSignal } from "@ludens/core/events";
+} from "@ludensagent/composition/continuation";
+import type { ContextSignal } from "@ludensagent/core/context";
+import type { GameSignal } from "@ludensagent/core/events";
 import {
   isMindRuntimeError,
   type MindRuntimeRunInput,
-} from "@ludens/core/runtime";
+} from "@ludensagent/core/runtime";
 import {
   createDefaultModePolicy,
   type DefaultModePolicyOptions,
   type ModeChangeRecord,
   type ModePolicy,
-} from "@ludens/core/reasoning";
+} from "@ludensagent/core/reasoning";
 import {
   CONTEXT_MANAGEMENT_PACKAGE_ID,
   CONTEXT_STATE_TOOL_NAMES,
@@ -217,17 +217,17 @@ import {
   type AssetDurabilityReading,
   type WorkingContext,
   type WorkingContextStore,
-} from "@ludens/core/context-state";
-import type { ModelProvider } from "@ludens/core/providers";
+} from "@ludensagent/core/context-state";
+import type { ModelProvider } from "@ludensagent/core/providers";
 import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
   type ReasoningProfileTemplate,
-} from "@ludens/core/reasoning";
-import type { ExecutionBindingRef } from "@ludens/execution";
-import type { L3SpatialEnvironmentIdentity } from "@ludens/core/extensions";
-import type { SessionId } from "@ludens/core/protocol";
+} from "@ludensagent/core/reasoning";
+import type { ExecutionBindingRef } from "@ludensagent/execution";
+import type { L3SpatialEnvironmentIdentity } from "@ludensagent/core/extensions";
+import type { SessionId } from "@ludensagent/core/protocol";
 
 export type SessionAffectStatus = AffectStatusSnapshot;
 

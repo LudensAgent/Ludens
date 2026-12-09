@@ -10,12 +10,12 @@
 import type {
   EvidenceRef,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialBounds,
   SpatialDependencyRef,
   SpatialElementState,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import type {
   SpatialElementSpan,
   SpatialGeometryView,
@@ -26,11 +26,11 @@ import type {
   SpatialTopologyNode,
   SpatialUnknownArea,
   SpatialUnknownSeam,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 import type {
   SpatialAnalysisInput,
   SpatialAnalysisOutput,
-} from "@ludens/cognitive-resources/spatial/analysis/types";
+} from "@ludensagent/cognitive-resources/spatial/analysis/types";
 import {
   baseDependencies,
   completionOf,
@@ -38,10 +38,10 @@ import {
   coverageGapReason,
   partitionDependencies,
   unknownDependencies,
-} from "@ludens/cognitive-resources/spatial/analysis/common";
+} from "@ludensagent/cognitive-resources/spatial/analysis/common";
 import {
   resolveConnectionDirection,
-} from "@ludens/cognitive-resources/spatial/analysis/direction";
+} from "@ludensagent/cognitive-resources/spatial/analysis/direction";
 
 export const NATIVE_GEOMETRY_ALGORITHM_ID = "spatial-native-geometry-analysis";
 

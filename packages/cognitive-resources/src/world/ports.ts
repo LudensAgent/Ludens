@@ -10,29 +10,29 @@
 import type {
   ProviderHealth,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   worldFactScopeId,
   worldSubjectId,
   type WorldFactScope,
   type WorldSubjectRef,
-} from "@ludens/cognitive-resources/world/identity";
+} from "@ludensagent/cognitive-resources/world/identity";
 import type {
   WorldFactOrigin,
   WorldObservationInput,
-} from "@ludens/cognitive-resources/world/observation";
+} from "@ludensagent/cognitive-resources/world/observation";
 import type {
   WorldChangeEvent,
   WorldChangeKind,
   WorldKnowledgeState,
   WorldKnowledgeStatus,
   WorldStateRevision,
-} from "@ludens/cognitive-resources/world/state";
+} from "@ludensagent/cognitive-resources/world/state";
 import {
   worldPropertyKeyText,
   type WorldPropertyKey,
   type WorldPropertyValue,
-} from "@ludens/cognitive-resources/world/property";
+} from "@ludensagent/cognitive-resources/world/property";
 
 export interface WorldPartition {
   readonly scope: WorldFactScope;

@@ -1,11 +1,11 @@
 /** Small request-shape helpers shared by F4 route modules. */
 
-import { HttpError } from "@ludens/control-plane/http";
+import { HttpError } from "@ludensagent/control-plane/http";
 import {
   DEFAULT_PAGE_LIMIT,
   MAX_PAGE_LIMIT,
   type PageInput,
-} from "@ludens/control-plane/pagination";
+} from "@ludensagent/control-plane/pagination";
 
 export function objectBody(body: unknown): Record<string, unknown> {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {

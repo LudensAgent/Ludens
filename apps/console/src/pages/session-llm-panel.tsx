@@ -3,20 +3,20 @@ import type {
   LlmTraceSummaryView,
   SessionStateView,
   SessionStehTelemetryView,
-} from "@ludens/control-plane/api-types";
-import { useResource } from "@ludens/console/api/use-resource";
-import { AreaSparkline, InteractiveAreaChart } from "@ludens/console/charts";
-import { useConsole } from "@ludens/console/console-context";
-import { formatJsonSafe, formatTime, shortTime } from "@ludens/console/format";
-import { IconArrowUpRight, IconRefresh, IconSparkles } from "@ludens/console/icons";
+} from "@ludensagent/control-plane/api-types";
+import { useResource } from "@ludensagent/console/api/use-resource";
+import { AreaSparkline, InteractiveAreaChart } from "@ludensagent/console/charts";
+import { useConsole } from "@ludensagent/console/console-context";
+import { formatJsonSafe, formatTime, shortTime } from "@ludensagent/console/format";
+import { IconArrowUpRight, IconRefresh, IconSparkles } from "@ludensagent/console/icons";
 import {
   formatDuration,
   statusTone,
   stehSummary,
   tokenSummary,
-} from "@ludens/console/pages/session-selectors";
-import type { SessionLiveModel } from "@ludens/console/stream/session-model";
-import { Badge, CopyButton, EmptyState, ErrorNote, JsonBlock } from "@ludens/console/ui";
+} from "@ludensagent/console/pages/session-selectors";
+import type { SessionLiveModel } from "@ludensagent/console/stream/session-model";
+import { Badge, CopyButton, EmptyState, ErrorNote, JsonBlock } from "@ludensagent/console/ui";
 import styles from "./sessions.module.css";
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {

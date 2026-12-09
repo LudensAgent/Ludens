@@ -26,14 +26,14 @@ import type {
   AdapterLease,
   GameAdapterHost,
   GameAdapterModule,
-} from "@ludens/composition/adapter-module";
+} from "@ludensagent/composition/adapter-module";
 import {
   formatAdapterConformanceReport,
   runAdapterConformance,
   type AdapterConformanceHarness,
   type ConformanceEventCase,
   type ConformanceOperationCase,
-} from "@ludens/composition/conformance";
+} from "@ludensagent/composition/conformance";
 import type {
   AdapterOperationProgressReplay,
   AdapterOperationResult,
@@ -41,17 +41,17 @@ import type {
   BaseImplementationIdentity,
   BaseSkillImplementation,
   SkillAdapterPort,
-} from "@ludens/execution";
-import type { GameAdapterManifest } from "@ludens/core/extensions";
+} from "@ludensagent/execution";
+import type { GameAdapterManifest } from "@ludensagent/core/extensions";
 import type {
   GameEventNormalizer,
   GameEventSource,
-} from "@ludens/core/events";
+} from "@ludensagent/core/events";
 import {
   createGridworldAdapterModule,
   createGridworldImplementations,
   GRIDWORLD_BASE_SKILLS,
-} from "@ludens/gridworld-adapter";
+} from "@ludensagent/gridworld-adapter";
 
 const BINDING = { portId: "branches-port", scopeId: "branches-world" };
 const WORLD = {
@@ -467,7 +467,7 @@ const CASES: readonly BranchCase[] = [
         join(directory, "package.json"),
         `${JSON.stringify(
           {
-            name: "@ludens/gridworld-adapter",
+            name: "@ludensagent/gridworld-adapter",
             version: "0.1.0",
             type: "module",
             exports: { ".": "./src/index.ts" },

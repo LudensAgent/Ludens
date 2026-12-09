@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildReasoningProfiles } from "@ludens/core/reasoning/profiles.ts";
-import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
+import { buildReasoningProfiles } from "@ludensagent/core/reasoning/profiles.ts";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime/index.ts";
 import {
   createInMemorySessionLeaseStore,
   SessionLeaseError,
   type SessionLeaseFenceInput,
-} from "@ludens/core/session/lease.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import type { SessionStorage } from "@ludens/core/session/storage.ts";
+} from "@ludensagent/core/session/lease.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import type { SessionStorage } from "@ludensagent/core/session/storage.ts";
 import {
   createFakeProvider,
   textResponse,

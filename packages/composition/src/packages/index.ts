@@ -3,11 +3,11 @@
  * package state, the admission gate and operator lifecycle actions.
  */
 
-export * from "@ludens/composition/packages/types";
-export * from "@ludens/composition/packages/manifest";
-export * from "@ludens/composition/packages/digest";
-export * from "@ludens/composition/packages/loader";
-export * from "@ludens/composition/packages/catalog";
-export * from "@ludens/composition/packages/state-store";
-export * from "@ludens/composition/packages/admission-gate";
-export * from "@ludens/composition/packages/lifecycle";
+export * from "@ludensagent/composition/packages/types";
+export * from "@ludensagent/composition/packages/manifest";
+export * from "@ludensagent/composition/packages/digest";
+export * from "@ludensagent/composition/packages/loader";
+export * from "@ludensagent/composition/packages/catalog";
+export * from "@ludensagent/composition/packages/state-store";
+export * from "@ludensagent/composition/packages/admission-gate";
+export * from "@ludensagent/composition/packages/lifecycle";

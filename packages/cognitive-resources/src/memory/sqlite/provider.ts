@@ -24,17 +24,17 @@ import {
   parseResourceRef,
   parseResourceScope,
   PROVENANCE_KINDS,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   Confidence,
   Freshness,
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
 import {
   MEMORY_CLAIM_KINDS,
   MEMORY_RECORD_KINDS,
-} from "@ludens/cognitive-resources/memory/contracts";
+} from "@ludensagent/cognitive-resources/memory/contracts";
 import type {
   MemoryApplicability,
   MemoryClaimKind,
@@ -48,21 +48,21 @@ import type {
   MemoryRetireResult,
   MemoryWriteInput,
   MemoryWriteResult,
-} from "@ludens/cognitive-resources/memory/contracts";
-import { parseApplicabilityShape } from "@ludens/cognitive-resources/memory/applicability";
+} from "@ludensagent/cognitive-resources/memory/contracts";
+import { parseApplicabilityShape } from "@ludensagent/cognitive-resources/memory/applicability";
 import {
   createSqliteMemoryBackend,
-} from "@ludens/cognitive-resources/memory/sqlite/backend";
+} from "@ludensagent/cognitive-resources/memory/sqlite/backend";
 import type {
   MemoryBackend,
-} from "@ludens/cognitive-resources/memory/ports";
+} from "@ludensagent/cognitive-resources/memory/ports";
 import {
   DEFAULT_LIMIT,
   RESOURCE_TYPE,
   invalidInput,
   isOneOf,
   sameScope,
-} from "@ludens/cognitive-resources/memory/sqlite/shared";
+} from "@ludensagent/cognitive-resources/memory/sqlite/shared";
 
 const MAX_LIMIT = 100;
 const FRESHNESS_STATUSES = [

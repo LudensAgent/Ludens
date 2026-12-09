@@ -11,7 +11,7 @@
  * separate directory and are never part of a Profile read model.
  */
 
-import { resolveAffectConfig } from "@ludens/cognitive-resources/cognition/affect";
+import { resolveAffectConfig } from "@ludensagent/cognitive-resources/cognition/affect";
 import type { Dirent } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -19,15 +19,15 @@ import { join } from "node:path";
 import {
   MAX_THINKING_GUIDANCE_CHARS,
   type ReasoningProfileTemplate,
-} from "@ludens/core/reasoning";
-import type { ReasoningMode } from "@ludens/core/session";
+} from "@ludensagent/core/reasoning";
+import type { ReasoningMode } from "@ludensagent/core/session";
 import {
   assertNoCaseCollision,
   assertSafePathSegment,
-} from "@ludens/composition/path-segments";
-import type { MemoryPartitionScope } from "@ludens/composition/stores";
-import { createSerialQueue } from "@ludens/composition/packages/serialize";
-import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
+} from "@ludensagent/composition/path-segments";
+import type { MemoryPartitionScope } from "@ludensagent/composition/stores";
+import { createSerialQueue } from "@ludensagent/composition/packages/serialize";
+import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
 
 export const MAX_PERSONA_CHARS = 16_000;
 export const MAX_DISPLAY_NAME_CHARS = 200;

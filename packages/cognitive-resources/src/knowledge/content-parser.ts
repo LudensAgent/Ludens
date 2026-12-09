@@ -5,9 +5,9 @@
  * provider or the domain contracts.
  */
 
-import type { KnowledgeContentParser } from "@ludens/cognitive-resources/knowledge/ports";
-import { parseMarkdownDocument } from "@ludens/cognitive-resources/knowledge/markdown";
-import type { ParsedKnowledgeDocument } from "@ludens/cognitive-resources/knowledge/ingestion";
+import type { KnowledgeContentParser } from "@ludensagent/cognitive-resources/knowledge/ports";
+import { parseMarkdownDocument } from "@ludensagent/cognitive-resources/knowledge/markdown";
+import type { ParsedKnowledgeDocument } from "@ludensagent/cognitive-resources/knowledge/ingestion";
 
 function supportsMarkdown(mediaType: string): boolean {
   return mediaType === "text/markdown" || mediaType === "text/plain";

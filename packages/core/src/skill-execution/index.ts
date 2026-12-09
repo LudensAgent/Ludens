@@ -13,7 +13,7 @@ export {
   SKILL_RESULT_TOOL_NAME,
   SKILL_SEQUENCE_TOOL_NAME,
   SKILL_STATUS_TOOL_NAME,
-} from "@ludens/core/skill-execution/types.ts";
+} from "@ludensagent/core/skill-execution/types.ts";
 export type {
   SkillEnvironmentRequest,
   SkillExecutionPortOptions,
@@ -21,29 +21,29 @@ export type {
   SkillExecutionRuntimePort,
   SkillExecutionToolOptions,
   SkillFocusRefObservation,
-} from "@ludens/core/skill-execution/types.ts";
+} from "@ludensagent/core/skill-execution/types.ts";
 export {
   canonicalJson,
   normalizeFocusRef,
   readSkillSequenceArguments,
   readSkillStartArguments,
-} from "@ludens/core/skill-execution/arguments.ts";
+} from "@ludensagent/core/skill-execution/arguments.ts";
 export type {
   SkillHandleResolver,
   SkillSequenceArguments,
   SkillSequenceLimits,
   SkillSequenceStepArguments,
   SkillStartArguments,
-} from "@ludens/core/skill-execution/arguments.ts";
+} from "@ludensagent/core/skill-execution/arguments.ts";
 export {
   createSkillExecutionPort,
-} from "@ludens/core/skill-execution/port.ts";
+} from "@ludensagent/core/skill-execution/port.ts";
 export {
   createSkillExecutionTools,
-} from "@ludens/core/skill-execution/tools.ts";
+} from "@ludensagent/core/skill-execution/tools.ts";
 export {
   createFocusAlignmentTracker,
   type FocusAlignmentSignalOptions,
   type FocusAlignmentTracker,
   type FocusAlignmentTrackerOptions,
-} from "@ludens/core/skill-execution/focus-alignment.ts";
+} from "@ludensagent/core/skill-execution/focus-alignment.ts";

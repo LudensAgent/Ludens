@@ -1,5 +1,5 @@
 {
-  "name": "@ludens/example-composition",
+  "name": "@ludensagent/example-composition",
   "private": true,
   "type": "module",
   "scripts": {

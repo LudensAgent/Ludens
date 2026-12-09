@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import { renameWithRetry } from "@ludens/core/fs";
+import { renameWithRetry } from "@ludensagent/core/fs";
 import {
   mkdir,
   open,
@@ -14,26 +14,26 @@ import { join } from "node:path";
 import {
   ExecutionError,
   invalidExecutionInput,
-} from "@ludens/core/execution/errors.ts";
+} from "@ludensagent/core/execution/errors.ts";
 import type {
   ExecutionBinding,
   ExecutionControlRecord,
   ExecutionOrigin,
   ExecutionValidity,
   ReservationResult,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import {
   isExecutionClosed,
   isExecutionTerminalStatus,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import {
   validateExecutionBinding,
   validateExecutionControlRecord,
   validateExecutionOrigin,
   validateExecutionStartRequest,
-} from "@ludens/core/execution/validation.ts";
-import { isNonNegativeInteger } from "@ludens/core/protocol/guards.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/execution/validation.ts";
+import { isNonNegativeInteger } from "@ludensagent/core/protocol/guards.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 
 const MAX_PENDING_PAGE = 100;
 const JOURNAL_FORMAT_VERSION = 1;

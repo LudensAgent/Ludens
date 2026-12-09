@@ -1,4 +1,4 @@
-import type { CheckpointReason } from "@ludens/core/session/types.ts";
+import type { CheckpointReason } from "@ludensagent/core/session/types.ts";
 
 const CHECKPOINT_FILE = /^(\d{12})-([A-Za-z0-9_-]+)\.json$/;
 

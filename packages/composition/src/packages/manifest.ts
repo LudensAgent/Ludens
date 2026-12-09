@@ -8,13 +8,13 @@
  * and rejects unknown fields, unsafe paths and unsupported v1 features.
  */
 
-import type { GameVersionRequirement } from "@ludens/capabilities/contracts";
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
-import { deepFreeze } from "@ludens/capabilities/registry/identity";
+import type { GameVersionRequirement } from "@ludensagent/capabilities/contracts";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
+import { deepFreeze } from "@ludensagent/capabilities/registry/identity";
 import type {
   KnowledgeApplicability,
   KnowledgeSourceAuthority,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 import type {
   BaseSkillAssetDeclaration,
   ContractAssetDeclaration,
@@ -25,7 +25,7 @@ import type {
   KnowledgeDomainDeclaration,
   PackageDependency,
   PackageErrorCode,
-} from "@ludens/composition/packages/types";
+} from "@ludensagent/composition/packages/types";
 
 export class PackageValidationError extends Error {
   readonly code: PackageErrorCode;

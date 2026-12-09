@@ -14,8 +14,8 @@
 
 import { randomUUID } from "node:crypto";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { RegisteredTool } from "@ludens/core/tools";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import type { RegisteredTool } from "@ludensagent/core/tools";
 
 export const SKILL_QUEUE_NEXT_TOOL_NAME = "skill__queue_next";
 

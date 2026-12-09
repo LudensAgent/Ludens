@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createSessionEventBinding } from "@ludens/core/events/source-binding.ts";
-import type { SessionEventDiagnostic } from "@ludens/core/events/source-binding.ts";
+import { createSessionEventBinding } from "@ludensagent/core/events/source-binding.ts";
+import type { SessionEventDiagnostic } from "@ludensagent/core/events/source-binding.ts";
 import type {
   GameSignal,
   PublishResult,
-} from "@ludens/core/events/types.ts";
-import { validateGameSignal } from "@ludens/core/events/validation.ts";
-import { EventError } from "@ludens/core/events/errors.ts";
+} from "@ludensagent/core/events/types.ts";
+import { validateGameSignal } from "@ludensagent/core/events/validation.ts";
+import { EventError } from "@ludensagent/core/events/errors.ts";
 import {
   createFakeEventSource,
   createFakeNormalizer,

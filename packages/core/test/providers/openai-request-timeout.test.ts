@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { ProviderError, validateModelRequest } from "@ludens/core/protocol";
-import { createOpenAiCompatibleProvider } from "@ludens/core/providers";
+import { ProviderError, validateModelRequest } from "@ludensagent/core/protocol";
+import { createOpenAiCompatibleProvider } from "@ludensagent/core/providers";
 import { baseRequest, bodyOf, createFetch, jsonResponse } from "../helpers.ts";
 
 test("model request validation accepts only integer timeout overrides from 1 through 2147483647", () => {

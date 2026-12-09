@@ -17,8 +17,7 @@
     "test": "npm run test --workspaces"
   },
   "dependencies": {
-    "@ludens/minecraft-adapter": "file:../curio-minecraft-adapter/ludens-minecraft-adapter-0.1.0.tgz",
     "better-sqlite3": "12.11.1",
-    "curio-minecraft-3d-memory": "file:../archive/_b08-contracts/curio-minecraft-3d-memory-0.11.8.tgz"
+    "ludens-agent": "file:../../../Ludens"
   }
 }

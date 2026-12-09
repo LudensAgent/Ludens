@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ContextEntry } from "@ludens/core/context/types.ts";
+import type { ContextEntry } from "@ludensagent/core/context/types.ts";
 import {
   metadataField,
   worldObservedAt,
@@ -9,7 +9,7 @@ import {
   worldSubject,
   worldSubjectIdentity,
   worldValue,
-} from "@ludens/core/extensions/world-facts.ts";
+} from "@ludensagent/core/extensions/world-facts.ts";
 
 function entry(overrides: Partial<ContextEntry> = {}): ContextEntry {
   return {

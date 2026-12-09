@@ -10,7 +10,7 @@ import {
   type GameVersionRequirement,
   type SkillKind,
   type SkillRef,
-} from "@ludens/capabilities/contracts";
+} from "@ludensagent/capabilities/contracts";
 
 interface BehaviorCase {
   readonly id: string;

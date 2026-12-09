@@ -432,21 +432,21 @@ Never claim a review, test, or commit that did not happen.
     type guards in filters.
 -   Follow the existing config self-export pattern in `src/config`.
 -   Import package modules through the package self-reference
-    (`@ludens/core/<module>`), including same-directory source modules;
+    (`@ludensagent/core/<module>`), including same-directory source modules;
     do not use `./...` or `../...` for package modules. Test helpers
     under `packages/core/test` remain relative (`../helpers.ts` /
-    `./helpers.ts`). The public subpaths are `@ludens/core`,
-    `@ludens/core/protocol`, `@ludens/core/providers`,
-    `@ludens/core/fs`, `@ludens/core/session`, `@ludens/core/tools`,
-    `@ludens/core/tool-packages`, `@ludens/core/context`,
-    `@ludens/core/context-state`, `@ludens/core/agent`,
-    `@ludens/core/reasoning`, `@ludens/core/events`,
-    `@ludens/core/execution`, `@ludens/core/extensions`,
-    `@ludens/core/hooks`, `@ludens/core/metrics`,
-    `@ludens/core/subagents`, `@ludens/core/runtime`,
-    `@ludens/core/skill-execution`, and `@ludens/core/skill-management`;
+    `./helpers.ts`). The public subpaths are `@ludensagent/core`,
+    `@ludensagent/core/protocol`, `@ludensagent/core/providers`,
+    `@ludensagent/core/fs`, `@ludensagent/core/session`, `@ludensagent/core/tools`,
+    `@ludensagent/core/tool-packages`, `@ludensagent/core/context`,
+    `@ludensagent/core/context-state`, `@ludensagent/core/agent`,
+    `@ludensagent/core/reasoning`, `@ludensagent/core/events`,
+    `@ludensagent/core/execution`, `@ludensagent/core/extensions`,
+    `@ludensagent/core/hooks`, `@ludensagent/core/metrics`,
+    `@ludensagent/core/subagents`, `@ludensagent/core/runtime`,
+    `@ludensagent/core/skill-execution`, and `@ludensagent/core/skill-management`;
     wildcard subpaths such as
-    `@ludens/core/session/*` are internal seams.
+    `@ludensagent/core/session/*` are internal seams.
 -   In Effect generators, bind services to named variables before
     calling methods; avoid nested service yields.
 -   Avoid speculative abstractions, empty modules, and configuration

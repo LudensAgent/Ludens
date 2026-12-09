@@ -10,10 +10,10 @@
 
 import type {
   SpatialConnectionDirection,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 import type {
   SpatialObservedInterface,
-} from "@ludens/cognitive-resources/spatial/contracts/facts";
+} from "@ludensagent/cognitive-resources/spatial/contracts/facts";
 
 export function resolveConnectionDirection(
   observed: Pick<SpatialObservedInterface, "connectionDirection">,

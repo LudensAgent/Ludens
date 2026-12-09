@@ -6,9 +6,9 @@ import {
   createInMemoryCognitiveAssetStorage,
   openCognitiveAssetStore,
   type LearningEvidenceDescriptor,
-} from "@ludens/cognitive-resources/cognition";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/cognition";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 import type {
   MemoryExactRef,
   MemoryProvider,
@@ -16,22 +16,22 @@ import type {
   MemoryReadResult,
   MemoryWriteInput,
   MemoryWriteResult,
-} from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/memory";
 import {
   DEFAULT_FAST_REASONING_TEMPLATE,
   buildReasoningProfiles,
-} from "@ludens/core/reasoning/profiles.ts";
-import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
-import { createCognitiveLearningToolPackages } from "@ludens/core/tool-packages/index.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime/index.ts";
+import { createCognitiveLearningToolPackages } from "@ludensagent/core/tool-packages/index.ts";
 import {
   createCognitiveAnalysisPort,
-} from "@ludens/core/extensions/cognitive-analysis.ts";
-import { createCognitiveTools } from "@ludens/core/extensions/cognitive-tools.ts";
+} from "@ludensagent/core/extensions/cognitive-analysis.ts";
+import { createCognitiveTools } from "@ludensagent/core/extensions/cognitive-tools.ts";
 import {
   createLearningEvidenceBridge,
   type LearningEvidenceReader,
-} from "@ludens/core/extensions/learning-evidence.ts";
-import { createLearningTools } from "@ludens/core/extensions/learning-tools.ts";
+} from "@ludensagent/core/extensions/learning-evidence.ts";
+import { createLearningTools } from "@ludensagent/core/extensions/learning-tools.ts";
 import {
   createFakeProvider,
   textResponse,

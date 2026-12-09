@@ -5,8 +5,8 @@
 
 import type {
   ImprovementCandidate,
-} from "@ludens/cognitive-resources/cognition/environment/types";
-import { parseImprovementCandidate } from "@ludens/cognitive-resources/cognition/environment/validation";
+} from "@ludensagent/cognitive-resources/cognition/environment/types";
+import { parseImprovementCandidate } from "@ludensagent/cognitive-resources/cognition/environment/validation";
 
 export function createImprovementCandidate(
   value: unknown,

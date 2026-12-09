@@ -15,13 +15,13 @@ import {
   type AffectStageHistoryEntry,
   type AffectStageSnapshot,
   type AffectVector,
-} from "@ludens/cognitive-resources/cognition/affect";
-import type { ContextSignal } from "@ludens/core/context";
-import type { AgendaItemSummary, WorkingContext, WorkingContextSummary } from "@ludens/core/context-state";
-import type { GameSignal } from "@ludens/core/events";
-import { computeOnlineElapsedMs, type OfflineTimeInterval } from "@ludens/composition/goal-progress";
-import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
-import { CompositionStoreError, type SessionAffectConfig } from "@ludens/composition/profiles";
+} from "@ludensagent/cognitive-resources/cognition/affect";
+import type { ContextSignal } from "@ludensagent/core/context";
+import type { AgendaItemSummary, WorkingContext, WorkingContextSummary } from "@ludensagent/core/context-state";
+import type { GameSignal } from "@ludensagent/core/events";
+import { computeOnlineElapsedMs, type OfflineTimeInterval } from "@ludensagent/composition/goal-progress";
+import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
+import { CompositionStoreError, type SessionAffectConfig } from "@ludensagent/composition/profiles";
 
 const REPETITION_AFFECT_COOLDOWN_MS = 90_000;
 const MINOR_SETBACK_COOLDOWN_MS = 15_000;

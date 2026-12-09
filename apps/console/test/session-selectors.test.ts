@@ -5,17 +5,17 @@ import type {
   RunView,
   SessionStateView,
   WorldStateView,
-} from "@ludens/control-plane/api-types";
+} from "@ludensagent/control-plane/api-types";
 import type {
   LiveModelCall,
   LiveRun,
   LiveToolBatch,
-} from "@ludens/console/stream/session-model";
+} from "@ludensagent/console/stream/session-model";
 import {
   formatIsoTime,
   formatTime,
   shortTime,
-} from "@ludens/console/format";
+} from "@ludensagent/console/format";
 import {
   compactRunId,
   contextSnapshotSummary,
@@ -41,8 +41,8 @@ import {
   transcriptToolExecutions,
   triggerText,
   worldRows,
-} from "@ludens/console/pages/session-selectors";
-import { reduceSessionEvents } from "@ludens/console/stream/session-model";
+} from "@ludensagent/console/pages/session-selectors";
+import { reduceSessionEvents } from "@ludensagent/console/stream/session-model";
 
 function restRun(overrides: Partial<RunView> = {}): RunView {
   return {

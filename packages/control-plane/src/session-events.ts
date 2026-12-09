@@ -5,11 +5,11 @@
  * never starts a Run, executes a Skill, or changes Session state.
  */
 
-import type { EventHub } from "@ludens/control-plane/event-hub";
-import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
-import type { SessionStehStore } from "@ludens/control-plane/steh-telemetry";
-import type { SessionObserver } from "@ludens/composition/session-runtime";
-import type { SessionObserverEvent } from "@ludens/composition/session-runtime";
+import type { EventHub } from "@ludensagent/control-plane/event-hub";
+import { sanitizeOperatorError } from "@ludensagent/control-plane/operator-errors";
+import type { SessionStehStore } from "@ludensagent/control-plane/steh-telemetry";
+import type { SessionObserver } from "@ludensagent/composition/session-runtime";
+import type { SessionObserverEvent } from "@ludensagent/composition/session-runtime";
 
 export interface SessionStateFact {
   readonly sessionKey: string;

@@ -1,23 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createAgentLoop } from "@ludens/core/agent/agent-loop.ts";
-import { createContextAgentRequestBuilder } from "@ludens/core/agent/context-request-builder.ts";
-import { createContextEngine } from "@ludens/core/context/context-engine.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
-import { toAgentRunBudget } from "@ludens/core/reasoning/profiles.ts";
-import { buildReasoningProfiles } from "@ludens/core/reasoning/profiles.ts";
-import { createReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
-import type { ReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+import { createAgentLoop } from "@ludensagent/core/agent/agent-loop.ts";
+import { createContextAgentRequestBuilder } from "@ludensagent/core/agent/context-request-builder.ts";
+import { createContextEngine } from "@ludensagent/core/context/context-engine.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
+import { toAgentRunBudget } from "@ludensagent/core/reasoning/profiles.ts";
+import { buildReasoningProfiles } from "@ludensagent/core/reasoning/profiles.ts";
+import { createReasoningModeManager } from "@ludensagent/core/reasoning/mode-manager.ts";
+import type { ReasoningModeManager } from "@ludensagent/core/reasoning/mode-manager.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
 import type {
   MindTrigger,
   MindTurn,
   SessionId,
-} from "@ludens/core/session/types.ts";
-import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import { createEchoTool } from "@ludens/core/tools/examples/index.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/session/types.ts";
+import { createToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import { createEchoTool } from "@ludensagent/core/tools/examples/index.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import {
   createFakeProvider,
   textResponse,

@@ -5,15 +5,15 @@ import type {
   GameEventNormalizer,
   GameEventSource,
   GameSignal,
-} from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/types.ts";
 import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning";
-import type { ContextSignal } from "@ludens/core/context/types.ts";
-import type { MindRuntimeRunObservationSource } from "@ludens/core/runtime/types.ts";
-import { createMindRuntimeInst } from "@ludens/core/runtime";
+} from "@ludensagent/core/reasoning";
+import type { ContextSignal } from "@ludensagent/core/context/types.ts";
+import type { MindRuntimeRunObservationSource } from "@ludensagent/core/runtime/types.ts";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime";
 import {
   createFakeProvider,
   textResponse,

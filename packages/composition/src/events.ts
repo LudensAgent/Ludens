@@ -9,19 +9,19 @@
 
 import { createHash } from "node:crypto";
 
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
 import type {
   AdapterEventSource,
   AdapterWorldIdentity,
-} from "@ludens/composition/adapter-module";
+} from "@ludensagent/composition/adapter-module";
 import type {
   GameEventNormalizer,
   GameSignal,
-} from "@ludens/core/events";
+} from "@ludensagent/core/events";
 import type {
   MindRuntimeSessionEventContext,
   MindRuntimeSessionEventSource,
-} from "@ludens/core/runtime";
+} from "@ludensagent/core/runtime";
 
 export interface EnvironmentBindingInput {
   readonly packageId: string;

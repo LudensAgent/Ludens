@@ -9,17 +9,17 @@
 
 import {
   matchGameVersion,
-} from "@ludens/capabilities/contracts";
+} from "@ludensagent/capabilities/contracts";
 import type {
   GameVersion,
   GameVersionMatch,
   SkillKind,
   SkillRef,
-} from "@ludens/capabilities/contracts";
+} from "@ludensagent/capabilities/contracts";
 import {
   mapRegistryError,
   SkillDiscoveryError,
-} from "@ludens/capabilities/discovery/errors";
+} from "@ludensagent/capabilities/discovery/errors";
 import type {
   SkillDiscoveryCandidate,
   SkillDiscoveryDocument,
@@ -29,15 +29,15 @@ import type {
   SkillDiscoveryItem,
   SkillDiscoveryOwner,
   SkillDiscoveryRelease,
-} from "@ludens/capabilities/discovery/types";
-import { parseDerivedArtifact } from "@ludens/capabilities/js/parser";
-import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
-import { RegistryError } from "@ludens/capabilities/registry/errors";
+} from "@ludensagent/capabilities/discovery/types";
+import { parseDerivedArtifact } from "@ludensagent/capabilities/js/parser";
+import type { SkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
+import { RegistryError } from "@ludensagent/capabilities/registry/errors";
 import {
   deepFreeze,
   skillRefKey,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
+} from "@ludensagent/capabilities/registry/identity";
 import type {
   CandidateView,
   ExactSkillView,
@@ -45,7 +45,7 @@ import type {
   RegistrySkillSummary,
   SkillDefinition,
   SkillRegistry,
-} from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/registry";
 
 type BaseRegistration = NonNullable<ExactSkillView["baseRegistration"]>;
 type SkillRelease = ExactSkillView["releases"][number];

@@ -12,15 +12,15 @@ import type {
   GameVersionRequirement,
   SkillKind,
   SkillRef,
-} from "@ludens/capabilities/contracts";
-import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/contracts";
+import type { SkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
 import type {
   ContractRef,
   LineageRelation,
   RegistryContext,
   SkillRegistry,
-} from "@ludens/capabilities/registry";
-import type { SkillDiscoveryErrorCode } from "@ludens/capabilities/discovery/errors";
+} from "@ludensagent/capabilities/registry";
+import type { SkillDiscoveryErrorCode } from "@ludensagent/capabilities/discovery/errors";
 
 /**
  * Trusted discovery context bound by the composition layer. Query inputs can

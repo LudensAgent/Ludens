@@ -27,14 +27,14 @@ import {
   parseProvenance,
   parseResourceRef,
   parseResourceScope,
-} from "@ludens/cognitive-resources/contracts";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts/types";
 import {
   MEMORY_CLAIM_KINDS,
   MEMORY_RECORD_KINDS,
-} from "@ludens/cognitive-resources/memory/contracts";
-import { parseApplicabilityShape } from "@ludens/cognitive-resources/memory/applicability";
-import { canonicalMemoryWritePayload } from "@ludens/cognitive-resources/memory/idempotency";
+} from "@ludensagent/cognitive-resources/memory/contracts";
+import { parseApplicabilityShape } from "@ludensagent/cognitive-resources/memory/applicability";
+import { canonicalMemoryWritePayload } from "@ludensagent/cognitive-resources/memory/idempotency";
 import type {
   MemoryClaimKind,
   MemoryExactRef,
@@ -47,13 +47,13 @@ import type {
   MemoryRetireResult,
   MemoryWriteInput,
   MemoryWriteResult,
-} from "@ludens/cognitive-resources/memory/contracts";
+} from "@ludensagent/cognitive-resources/memory/contracts";
 import type {
   MemoryBackend,
   MemoryRetriever,
   MemoryStore,
-} from "@ludens/cognitive-resources/memory/ports";
-import { applyMemoryStoreSchema, transaction } from "@ludens/cognitive-resources/memory/sqlite/schema";
+} from "@ludensagent/cognitive-resources/memory/ports";
+import { applyMemoryStoreSchema, transaction } from "@ludensagent/cognitive-resources/memory/sqlite/schema";
 import type { SqliteWorkerHooks } from "../../sqlite/worker-protocol.ts";
 import {
   DEFAULT_LIMIT,
@@ -62,7 +62,7 @@ import {
   isOneOf,
   sameScope,
   scopeKey,
-} from "@ludens/cognitive-resources/memory/sqlite/shared";
+} from "@ludensagent/cognitive-resources/memory/sqlite/shared";
 
 export interface SqliteMemoryBackendOptions {
   readonly filePath: string;

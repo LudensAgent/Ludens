@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ContextError } from "@ludens/core/context/errors.ts";
-import { groupMessages } from "@ludens/core/context/groups.ts";
-import { selectContext } from "@ludens/core/context/selector.ts";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
+import { groupMessages } from "@ludensagent/core/context/groups.ts";
+import { selectContext } from "@ludensagent/core/context/selector.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
 import type {
   ContextEntry,
   ContextMessageGroup,
   ContextProfile,
   ContextSelectionRequest,
-} from "@ludens/core/context/types.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { MindTrigger } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { MindTrigger } from "@ludensagent/core/session/types.ts";
 
 const estimator = createTokenEstimator({
   asciiCharsPerToken: 4,

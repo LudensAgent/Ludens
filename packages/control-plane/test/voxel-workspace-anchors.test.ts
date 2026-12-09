@@ -4,8 +4,8 @@ import { describe, it } from "node:test";
 import type {
   WorkingContext,
   WorkingContextAnchor,
-} from "@ludens/core/context-state";
-import { workspaceAnchorMarkers } from "@ludens/control-plane/voxel-workspace-anchors";
+} from "@ludensagent/core/context-state";
+import { workspaceAnchorMarkers } from "@ludensagent/control-plane/voxel-workspace-anchors";
 
 const anchor = (
   id: string,

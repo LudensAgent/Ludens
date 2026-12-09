@@ -18,18 +18,18 @@ import {
   type EvidenceRelation,
   type ResourceRef,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   MEMORY_RECORD_KINDS,
   type MemoryApplicability,
   type MemoryExactRef,
   type MemoryRecordKind,
   type MemoryWriteInput,
-} from "@ludens/cognitive-resources/memory/contracts";
+} from "@ludensagent/cognitive-resources/memory/contracts";
 import {
   parseBehavioralTraitRevision,
   parseStockPolicyRevision,
-} from "@ludens/cognitive-resources/cognition/economics/validation";
+} from "@ludensagent/cognitive-resources/cognition/economics/validation";
 import {
   invalid,
   assertKnownKeys,
@@ -41,7 +41,7 @@ import {
   readOptionalString,
   readRecord,
   deepFreeze,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   LEARNING_APPLICATION_STATUSES,
   LEARNING_CLAIM_KINDS,
@@ -69,13 +69,13 @@ import {
   type LearningStockPolicyWriteIntent,
   type LearningTargetDraft,
   type LearningWriteIntent,
-} from "@ludens/cognitive-resources/cognition/learning/types";
+} from "@ludensagent/cognitive-resources/cognition/learning/types";
 import {
   canonicalJson,
   learningScopeKey,
   memoryPayloadDigest,
   sha256Digest,
-} from "@ludens/cognitive-resources/cognition/learning/canonical";
+} from "@ludensagent/cognitive-resources/cognition/learning/canonical";
 
 const MAX_ID_CHARS = 200;
 const MAX_SUMMARY_CHARS = 2_000;

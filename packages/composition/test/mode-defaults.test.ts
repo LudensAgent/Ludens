@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import type { MindTrigger } from "@ludens/core/session";
+import type { MindTrigger } from "@ludensagent/core/session";
 
 import {
   defaultModeForTrigger,
   resolveModeDefaults,
-} from "@ludens/composition/mode-defaults";
+} from "@ludensagent/composition/mode-defaults";
 
 const DEFAULTS = resolveModeDefaults();
 

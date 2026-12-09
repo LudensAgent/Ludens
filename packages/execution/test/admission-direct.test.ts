@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { FixedExecutionDescription } from "@ludens/capabilities/resolution/fixed-description";
+import type { FixedExecutionDescription } from "@ludensagent/capabilities/resolution/fixed-description";
 import {
   createExecutionMaterial,
   deriveMaterialRef,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import type {
   AdapterEffectDeclaration,
   ExecutionMaterial,
   SkillAdapterPort,
   SkillGrantAuthority,
-} from "@ludens/execution";
-import { admitExecution } from "@ludens/execution/admission";
+} from "@ludensagent/execution";
+import { admitExecution } from "@ludensagent/execution/admission";
 import {
   IMPLEMENTATION,
   allowAllGrants,

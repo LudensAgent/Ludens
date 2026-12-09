@@ -1,20 +1,20 @@
-export * from "@ludens/core/context-state/types.ts";
-export * from "@ludens/core/context-state/agenda-types.ts";
+export * from "@ludensagent/core/context-state/types.ts";
+export * from "@ludensagent/core/context-state/agenda-types.ts";
 export {
   createAgendaStore, createInMemoryAgendaPersistence, createFileAgendaPersistence,
-} from "@ludens/core/context-state/agenda-store.ts";
-export { createAgendaTools } from "@ludens/core/context-state/agenda-tools.ts";
-export * from "@ludens/core/context-state/errors.ts";
+} from "@ludensagent/core/context-state/agenda-store.ts";
+export { createAgendaTools } from "@ludensagent/core/context-state/agenda-tools.ts";
+export * from "@ludensagent/core/context-state/errors.ts";
 export {
   createContextArtifactAccess,
   type ContextArtifactAccessDeps,
-} from "@ludens/core/context-state/artifact-access.ts";
+} from "@ludensagent/core/context-state/artifact-access.ts";
 export {
   createContextStateTools,
   type ContextStateToolsOptions,
-} from "@ludens/core/context-state/tools.ts";
-export * from "@ludens/core/context-state/workspace-types.ts";
-export * from "@ludens/core/context-state/workspace-errors.ts";
+} from "@ludensagent/core/context-state/tools.ts";
+export * from "@ludensagent/core/context-state/workspace-types.ts";
+export * from "@ludensagent/core/context-state/workspace-errors.ts";
 export {
   createWorkingContextStore,
   createFencedWorkingContextStore,
@@ -26,12 +26,12 @@ export {
   type WorkingContextPersistence,
   type WorkingContextStoreDeps,
   type WorkspaceFence,
-} from "@ludens/core/context-state/workspace-store.ts";
+} from "@ludensagent/core/context-state/workspace-store.ts";
 export {
   createWorkspaceTools,
   createContextManagementPackage,
   type WorkspaceToolsOptions,
-} from "@ludens/core/context-state/workspace-tools.ts";
+} from "@ludensagent/core/context-state/workspace-tools.ts";
 export {
   STALE_SUMMARY_REVISION_LAG,
   computeResourceMetricTotal,
@@ -59,14 +59,14 @@ export {
   type WorkspaceResourceRateEntry,
   type WorkspaceRouteLedgerFacts,
   type WorkspaceRuntimeFacts,
-} from "@ludens/core/context-state/workspace-overview.ts";
+} from "@ludensagent/core/context-state/workspace-overview.ts";
 export {
   createProjectionVerifier,
   type ProjectionVerifierDeps,
-} from "@ludens/core/context-state/projection-verifier.ts";
-export * from "@ludens/core/context-state/distillation-types.ts";
+} from "@ludensagent/core/context-state/projection-verifier.ts";
+export * from "@ludensagent/core/context-state/distillation-types.ts";
 export {
   createDistillationTool,
   type DistillationToolOptions,
-} from "@ludens/core/context-state/distillation-tool.ts";
-export { parseDistillationReceipt } from "@ludens/core/context-state/distillation-receipt.ts";
+} from "@ludensagent/core/context-state/distillation-tool.ts";
+export { parseDistillationReceipt } from "@ludensagent/core/context-state/distillation-receipt.ts";

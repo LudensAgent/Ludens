@@ -10,11 +10,11 @@
 
 import type {
   SpatialDependencyRef,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import type {
   SpatialChangeBatch,
   SpatialFactChange,
-} from "@ludens/cognitive-resources/spatial/contracts/facts";
+} from "@ludensagent/cognitive-resources/spatial/contracts/facts";
 
 export interface SpatialInvalidationTrackerOptions {
   /** Maximum distinct dependency keys held at once. */

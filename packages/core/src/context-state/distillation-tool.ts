@@ -4,19 +4,19 @@ import {
   isPositiveInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
-import type { ContextArtifactAccess } from "@ludens/core/context-state/types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
+import type { ContextArtifactAccess } from "@ludensagent/core/context-state/types.ts";
 import {
   CONTEXT_ARTIFACT_PREFIX,
   CONTEXT_STATE_TOOL_NAMES,
-} from "@ludens/core/context-state/types.ts";
+} from "@ludensagent/core/context-state/types.ts";
 import {
   completedToolResult,
   toolFailure,
-} from "@ludens/core/context-state/tool-response.ts";
+} from "@ludensagent/core/context-state/tool-response.ts";
 import type {
   DistillationConstraint,
   DistillationCoverage,
@@ -24,14 +24,14 @@ import type {
   DistillationEvidenceRef,
   DistillationFinding,
   DistillationFreshness,
-} from "@ludens/core/context-state/distillation-types.ts";
+} from "@ludensagent/core/context-state/distillation-types.ts";
 import {
   WorkingContextError,
-} from "@ludens/core/context-state/workspace-errors.ts";
+} from "@ludensagent/core/context-state/workspace-errors.ts";
 import type {
   WorkingContextLimits,
   WorkingContextStore,
-} from "@ludens/core/context-state/workspace-types.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
 
 export interface DistillationToolOptions {
   readonly store: WorkingContextStore;

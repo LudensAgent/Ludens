@@ -11,7 +11,7 @@ import {
   createConstructionPlan,
   currentConstructionPlanRevision,
   reviseConstructionPlan,
-} from "@ludens/cognitive-resources/cognition/construction/plan";
+} from "@ludensagent/cognitive-resources/cognition/construction/plan";
 import type {
   ComposeConstructionPlanInput,
   ConstructionDomainPlanOutput,
@@ -23,7 +23,7 @@ import type {
   ConstructionTaskInput,
   PlanWithDomainPlannerInput,
   ReviseConstructionPlanOptions,
-} from "@ludens/cognitive-resources/cognition/construction/types";
+} from "@ludensagent/cognitive-resources/cognition/construction/types";
 import {
   COMPOSE_CONSTRUCTION_PLAN_INPUT_KEYS,
   DOMAIN_PLANNING_REQUEST_KEYS,
@@ -31,22 +31,22 @@ import {
   GENERIC_PLANNER_DOMAIN,
   PLAN_WITH_DOMAIN_PLANNER_INPUT_KEYS,
   REPLAN_CONSTRUCTION_PLAN_INPUT_KEYS,
-} from "@ludens/cognitive-resources/cognition/construction/types";
+} from "@ludensagent/cognitive-resources/cognition/construction/types";
 import {
   parseConstructionPlan,
   parseConstructionPlanRevisionInput,
   parseConstructionTaskInput,
   parseReviseConstructionPlanOptions,
-} from "@ludens/cognitive-resources/cognition/construction/validation";
-import { parseBlueprint as parseBlueprintAsset } from "@ludens/cognitive-resources/cognition/blueprint/validation";
+} from "@ludensagent/cognitive-resources/cognition/construction/validation";
+import { parseBlueprint as parseBlueprintAsset } from "@ludensagent/cognitive-resources/cognition/blueprint/validation";
 import {
   blueprintExtensionRequirements,
   type BlueprintExtensionRegistry,
   type BlueprintValidationContext,
-} from "@ludens/cognitive-resources/cognition/blueprint/extensions";
-import { parseResourceRef } from "@ludens/cognitive-resources/contracts/validation";
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
-import { readBoundedArray } from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/blueprint/extensions";
+import { parseResourceRef } from "@ludensagent/cognitive-resources/contracts/validation";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts/errors";
+import { readBoundedArray } from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -55,12 +55,12 @@ import {
   readNonNegativeInteger,
   readRecord,
   readStringArray,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   parseEvidenceArray,
   parseExactRevisionRef,
   parseResourceRefArray,
-} from "@ludens/cognitive-resources/cognition/record-validation";
+} from "@ludensagent/cognitive-resources/cognition/record-validation";
 
 const MAX_ID_CHARS = 200;
 const MAX_ARRAY_ENTRIES = 256;

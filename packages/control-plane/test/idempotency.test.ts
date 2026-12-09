@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { createIdempotencyStore } from "@ludens/control-plane/idempotency";
+import { createIdempotencyStore } from "@ludensagent/control-plane/idempotency";
 
 function store(overrides: { ttlMs?: number; maxEntries?: number } = {}) {
   let now = 1_000;

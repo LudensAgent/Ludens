@@ -4,8 +4,8 @@ import test from "node:test";
 import type {
   ContextBuildResult,
   ContextEngine,
-} from "@ludens/core/context/types.ts";
-import type { EventManager } from "@ludens/core/events/event-manager.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { EventManager } from "@ludensagent/core/events/event-manager.ts";
 import type {
   EventDecision,
   EventProcessResult,
@@ -13,23 +13,23 @@ import type {
   MindEventContext,
   PublishResult,
   WakeupResult,
-} from "@ludens/core/events/types.ts";
-import { createHookManager } from "@ludens/core/hooks/manager.ts";
-import { HOOK_EVENT_NAMES } from "@ludens/core/hooks/types.ts";
-import type { HookEnvelope } from "@ludens/core/hooks/types.ts";
+} from "@ludensagent/core/events/types.ts";
+import { createHookManager } from "@ludensagent/core/hooks/manager.ts";
+import { HOOK_EVENT_NAMES } from "@ludensagent/core/hooks/types.ts";
+import type { HookEnvelope } from "@ludensagent/core/hooks/types.ts";
 import {
   observeSessionReady,
   wrapContextEngine,
   wrapEventManager,
   wrapModelProvider,
   wrapToolDispatcher,
-} from "@ludens/core/hooks/wrappers.ts";
-import type { ToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import type { ToolContext } from "@ludens/core/tools/types.ts";
-import type { ToolCall, ToolResult } from "@ludens/core/protocol/message.ts";
-import { createMetricsCollector } from "@ludens/core/metrics/collector.ts";
-import type { ModelRequest, ModelResponse } from "@ludens/core/protocol/model.ts";
-import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
+} from "@ludensagent/core/hooks/wrappers.ts";
+import type { ToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import type { ToolContext } from "@ludensagent/core/tools/types.ts";
+import type { ToolCall, ToolResult } from "@ludensagent/core/protocol/message.ts";
+import { createMetricsCollector } from "@ludensagent/core/metrics/collector.ts";
+import type { ModelRequest, ModelResponse } from "@ludensagent/core/protocol/model.ts";
+import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
 
 function ids(): (prefix: string) => string {
   let count = 0;

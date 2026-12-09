@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ReasoningError } from "@ludens/core/reasoning/errors.ts";
+import { ReasoningError } from "@ludensagent/core/reasoning/errors.ts";
 import {
   createDefaultModePolicy,
   DEFAULT_MODE_POLICY_OPTIONS,
-} from "@ludens/core/reasoning/policy.ts";
-import type { DefaultModePolicyOptions } from "@ludens/core/reasoning/policy.ts";
+} from "@ludensagent/core/reasoning/policy.ts";
+import type { DefaultModePolicyOptions } from "@ludensagent/core/reasoning/policy.ts";
 import type {
   ModeDecisionSource,
   ModeEvaluationInput,
-} from "@ludens/core/reasoning/types.ts";
-import type { ReasoningMode } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/reasoning/types.ts";
+import type { ReasoningMode } from "@ludensagent/core/session/types.ts";
 
 interface DecisionCase {
   name: string;

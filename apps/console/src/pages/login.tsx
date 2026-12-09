@@ -1,8 +1,8 @@
 import { useState, type FormEvent } from "react";
-import { useConsole } from "@ludens/console/console-context";
-import { describeApiError } from "@ludens/console/api/errors";
-import { t } from "@ludens/console/i18n";
-import { IconEye, IconEyeOff, IconShield } from "@ludens/console/icons";
+import { useConsole } from "@ludensagent/console/console-context";
+import { describeApiError } from "@ludensagent/console/api/errors";
+import { t } from "@ludensagent/console/i18n";
+import { IconEye, IconEyeOff, IconShield } from "@ludensagent/console/icons";
 import logoUrl from "../assets/logo.svg";
 import styles from "./login.module.css";
 

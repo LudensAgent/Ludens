@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 import {
   createWorldModelProvider,
   emptyWorldFreshnessPolicy,
   type WorldFreshnessRule,
   type WorldModelCallContext,
   type WorldModelProvider,
-} from "@ludens/cognitive-resources/world";
-import { createInMemoryWorldStore } from "@ludens/cognitive-resources/world/in-memory";
-import { createSqliteWorldStore } from "@ludens/cognitive-resources/world-sqlite";
-import { readWorldChanges } from "@ludens/cognitive-resources/world/read";
-import type { WorldStore } from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world";
+import { createInMemoryWorldStore } from "@ludensagent/cognitive-resources/world/in-memory";
+import { createSqliteWorldStore } from "@ludensagent/cognitive-resources/world-sqlite";
+import { readWorldChanges } from "@ludensagent/cognitive-resources/world/read";
+import type { WorldStore } from "@ludensagent/cognitive-resources/world/ports";
 import {
   assertion,
   batch,

@@ -5,8 +5,8 @@
  * representations are never converted into voxels to reuse this analyzer.
  */
 
-import type { SpatialAnalysisInput, SpatialAnalysisOutput } from "@ludens/cognitive-resources/spatial/analysis/types";
-import { analyzeGridCells } from "@ludens/cognitive-resources/spatial/analysis/grid-kernel";
+import type { SpatialAnalysisInput, SpatialAnalysisOutput } from "@ludensagent/cognitive-resources/spatial/analysis/types";
+import { analyzeGridCells } from "@ludensagent/cognitive-resources/spatial/analysis/grid-kernel";
 
 export const VOXEL_3D_ALGORITHM_ID = "spatial-voxel-3d-analysis";
 

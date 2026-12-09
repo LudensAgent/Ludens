@@ -1,36 +1,36 @@
-import type { AgentRunBudget } from "@ludens/core/agent/types.ts";
+import type { AgentRunBudget } from "@ludensagent/core/agent/types.ts";
 import {
   hasMalformedTextEncoding,
   MAX_THINKING_GUIDANCE_CHARS,
-} from "@ludens/core/context/guidance.ts";
-import { contextProfileFieldIssue } from "@ludens/core/context/profile.ts";
+} from "@ludensagent/core/context/guidance.ts";
+import { contextProfileFieldIssue } from "@ludensagent/core/context/profile.ts";
 import {
   CONTEXT_RETRIEVAL_SOURCES,
   DEFAULT_DELIBERATE_CONTEXT_PROFILE,
   DEFAULT_FAST_CONTEXT_PROFILE,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import type {
   ContextProfile,
   ContextRetrievalPlan,
   ContextRetrievalSource,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   isNonEmptyString,
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { ReasoningRequest } from "@ludens/core/protocol/model.ts";
-import { readReasoningRequest } from "@ludens/core/protocol/validation.ts";
-import { isReasoningMode } from "@ludens/core/session/types.ts";
-import type { ReasoningMode } from "@ludens/core/session/types.ts";
-import { invalidReasoningInput } from "@ludens/core/reasoning/errors.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { ReasoningRequest } from "@ludensagent/core/protocol/model.ts";
+import { readReasoningRequest } from "@ludensagent/core/protocol/validation.ts";
+import { isReasoningMode } from "@ludensagent/core/session/types.ts";
+import type { ReasoningMode } from "@ludensagent/core/session/types.ts";
+import { invalidReasoningInput } from "@ludensagent/core/reasoning/errors.ts";
 import type {
   BuildReasoningProfilesInput,
   ReasoningProfile,
   ReasoningProfiles,
   ReasoningProfileTemplate,
-} from "@ludens/core/reasoning/types.ts";
+} from "@ludensagent/core/reasoning/types.ts";
 
 const RETRIEVAL_SOURCES: ReadonlySet<string> = new Set(
   CONTEXT_RETRIEVAL_SOURCES

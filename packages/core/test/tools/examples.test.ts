@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
+import { createToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
 import {
   createSleepTool,
   registerExampleTools,
-} from "@ludens/core/tools/examples/index.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/tools/examples/index.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import { testContext, toolCall } from "./helpers.ts";
 
 test("example tools are not registered automatically", () => {

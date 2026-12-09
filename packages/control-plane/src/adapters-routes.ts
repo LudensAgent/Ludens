@@ -7,16 +7,16 @@
  * These routes never create a Session, start a Run or grant a Skill.
  */
 
-import type { AdapterCatalog } from "@ludens/composition/packages";
+import type { AdapterCatalog } from "@ludensagent/composition/packages";
 import type {
   OperatorRef,
   PackageLifecycle,
-} from "@ludens/composition/packages";
-import { API_PREFIX } from "@ludens/control-plane/api-types";
-import { HttpError, type ControlRoute } from "@ludens/control-plane/http";
-import type { OperationRegistry } from "@ludens/control-plane/operations";
-import { paginate } from "@ludens/control-plane/pagination";
-import { pageInput } from "@ludens/control-plane/route-utils";
+} from "@ludensagent/composition/packages";
+import { API_PREFIX } from "@ludensagent/control-plane/api-types";
+import { HttpError, type ControlRoute } from "@ludensagent/control-plane/http";
+import type { OperationRegistry } from "@ludensagent/control-plane/operations";
+import { paginate } from "@ludensagent/control-plane/pagination";
+import { pageInput } from "@ludensagent/control-plane/route-utils";
 
 export interface AdapterRoutesOptions {
   readonly lifecycle: PackageLifecycle;

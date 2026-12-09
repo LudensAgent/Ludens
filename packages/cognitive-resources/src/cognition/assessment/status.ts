@@ -6,11 +6,11 @@
  * missing observation never becomes `complete`.
  */
 
-import type { CognitiveAssessmentStatus } from "@ludens/cognitive-resources/cognition/contracts/types";
+import type { CognitiveAssessmentStatus } from "@ludensagent/cognitive-resources/cognition/contracts/types";
 import type {
   AssessmentCheck,
   AssessmentCheckStatus,
-} from "@ludens/cognitive-resources/cognition/assessment/types";
+} from "@ludensagent/cognitive-resources/cognition/assessment/types";
 
 /**
  * Incomplete or obstructed evidence outranks a verified check: a truncated,

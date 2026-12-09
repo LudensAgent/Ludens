@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createSkillResolver } from "@ludens/capabilities/resolution";
-import type { SkillJsDocument } from "@ludens/capabilities/js";
-import { buildSkillClosure } from "@ludens/capabilities/resolution/dependency-graph";
-import { toDiscoveryItem } from "@ludens/capabilities/discovery/projection";
+import { createSkillResolver } from "@ludensagent/capabilities/resolution";
+import type { SkillJsDocument } from "@ludensagent/capabilities/js";
+import { buildSkillClosure } from "@ludensagent/capabilities/resolution/dependency-graph";
+import { toDiscoveryItem } from "@ludensagent/capabilities/discovery/projection";
 import {
   analyzeSkillConflicts,
   compareSkills,
   mapTrialEvidence,
-} from "@ludens/capabilities/evolution";
+} from "@ludensagent/capabilities/evolution";
 import {
   agentContext,
   assertResolved,

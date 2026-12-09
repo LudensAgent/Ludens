@@ -23,7 +23,7 @@ import type {
   BaseImplementationIdentity,
   BaseSkillImplementation,
   SkillAdapterPort,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   EFFECT_LEDGER_FORMAT,
   EFFECT_LEDGER_VERSION,

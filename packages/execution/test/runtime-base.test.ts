@@ -8,13 +8,13 @@ import {
   createSkillExecutionRuntime,
   deriveMaterialRef,
   serializeReport,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import type {
   AdapterEffectDeclaration,
   ExecutionMaterialStore,
   SkillAdapterPort,
   SkillGrantAuthority,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   BASE_REF,
   allowAllGrants,

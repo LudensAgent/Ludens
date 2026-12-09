@@ -1,7 +1,17 @@
 {
-  "name": "@ludens/execution",
+  "name": "@ludensagent/execution",
   "version": "0.1.0",
   "description": "Game-agnostic Skill execution runtime (L4) for Ludens.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LudensAgent/Ludens.git",
+    "directory": "packages/execution"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "private": true,
   "type": "module",
   "exports": {
@@ -23,7 +33,7 @@
     "test": "node --test \"test/**/*.test.ts\""
   },
   "dependencies": {
-    "@ludens/capabilities": "0.1.0"
+    "@ludensagent/capabilities": "0.1.0"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

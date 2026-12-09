@@ -6,7 +6,7 @@
  * and query it always produces the same order.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 
 const TOKEN_PATTERN = /[\p{L}\p{N}]+/gu;
 

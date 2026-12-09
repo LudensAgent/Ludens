@@ -15,15 +15,15 @@
 import { appendFile, mkdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 
-import type { SessionObserverEvent } from "@ludens/composition/session-runtime";
+import type { SessionObserverEvent } from "@ludensagent/composition/session-runtime";
 import type {
   SessionStehTelemetryView,
   StehSealedWindowView,
   StehTailActionView,
   StehTailCallView,
   TimeIntervalView,
-} from "@ludens/control-plane/api-types";
-import { isMissingFileError } from "@ludens/control-plane/fs-errors";
+} from "@ludensagent/control-plane/api-types";
+import { isMissingFileError } from "@ludensagent/control-plane/fs-errors";
 
 const SESSION_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const STEH_ACTION_TOOLS: ReadonlySet<string> = new Set([

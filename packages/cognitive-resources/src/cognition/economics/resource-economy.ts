@@ -6,14 +6,14 @@
 import type {
   EvidenceRef,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
-import { resourceKey } from "@ludens/cognitive-resources/cognition/record-validation";
-import { invalid } from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/contracts";
+import { resourceKey } from "@ludensagent/cognitive-resources/cognition/record-validation";
+import { invalid } from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   parseResourceAssetSnapshot,
   parseResourceCostFactor,
   parseResourceUseFact,
-} from "@ludens/cognitive-resources/cognition/economics/validation";
+} from "@ludensagent/cognitive-resources/cognition/economics/validation";
 import type {
   ResourceAmount,
   ResourceAssetSnapshot,
@@ -22,7 +22,7 @@ import type {
   ResourceEconomyAssessment,
   ResourceUseFact,
   ResourceValuationEntry,
-} from "@ludens/cognitive-resources/cognition/economics/types";
+} from "@ludensagent/cognitive-resources/cognition/economics/types";
 
 export interface ResourceEconomyInput {
   readonly snapshots: readonly ResourceAssetSnapshot[];

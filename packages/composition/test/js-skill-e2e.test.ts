@@ -1,21 +1,21 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { createSkillRegistry } from "@ludens/capabilities/registry";
-import type { SkillDefinitionInput } from "@ludens/capabilities/registry";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
-import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
-import { DEFAULT_RESUME_BUDGET } from "@ludens/composition/session-runtime";
+import { createSkillRegistry } from "@ludensagent/capabilities/registry";
+import type { SkillDefinitionInput } from "@ludensagent/capabilities/registry";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
+import type { ContractDefinition } from "@ludensagent/capabilities/validation/contracts";
+import { DEFAULT_RESUME_BUDGET } from "@ludensagent/composition/session-runtime";
 import {
   createDeploymentLockedClosureValidator,
   createSkillLayer,
-} from "@ludens/composition/skills";
+} from "@ludensagent/composition/skills";
 import {
   createExecutionMaterial,
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
   type SkillAdapterPort,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 
 const GAME_VERSION = { scheme: "test.semver", value: "1.0.0" } as const;
 const BINDING = { portId: "port-e2e", scopeId: "scope-e2e" } as const;

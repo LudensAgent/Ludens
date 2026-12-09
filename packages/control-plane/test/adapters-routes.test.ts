@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import type { GameAdapterModule } from "@ludens/composition/adapter-module";
-import type { LifecycleResult } from "@ludens/composition/packages";
-import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
-import { createControlPlaneApp } from "@ludens/control-plane/app";
-import { loadControlPlaneConfig } from "@ludens/control-plane/config";
+import type { GameAdapterModule } from "@ludensagent/composition/adapter-module";
+import type { LifecycleResult } from "@ludensagent/composition/packages";
+import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";
+import { createControlPlaneApp } from "@ludensagent/control-plane/app";
+import { loadControlPlaneConfig } from "@ludensagent/control-plane/config";
 import {
   AUTH,
   postJson,

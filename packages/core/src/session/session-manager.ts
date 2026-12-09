@@ -3,33 +3,33 @@ import { randomUUID } from "node:crypto";
 import {
   isNonEmptyString,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { parseActiveContextSnapshot } from "@ludens/core/session/active-context-store.ts";
-import type { RestoreRepair } from "@ludens/core/session/checkpoint-manager.ts";
-import { readTranscriptLookup } from "@ludens/core/session/transcript-index.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { parseActiveContextSnapshot } from "@ludensagent/core/session/active-context-store.ts";
+import type { RestoreRepair } from "@ludensagent/core/session/checkpoint-manager.ts";
+import { readTranscriptLookup } from "@ludensagent/core/session/transcript-index.ts";
 import {
   commitCheckpoint,
   latestValidCheckpoint,
   nextActiveContextVersion,
   validateActiveContextSnapshot,
-} from "@ludens/core/session/checkpoint-manager.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import { validateMessageBatch } from "@ludens/core/session/message-validation.ts";
-import { assertSafePathSegment, assertWorldSessionId } from "@ludens/core/session/session-io.ts";
+} from "@ludensagent/core/session/checkpoint-manager.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import { validateMessageBatch } from "@ludensagent/core/session/message-validation.ts";
+import { assertSafePathSegment, assertWorldSessionId } from "@ludensagent/core/session/session-io.ts";
 import {
   validateExecutionRef,
   validateFailureInfo,
   validateMindTrigger,
   validateReasoningMode,
   validateRunCounterDelta,
-} from "@ludens/core/session/session-validation.ts";
-import type { SessionStorage, SessionStores } from "@ludens/core/session/storage.ts";
-import { clone } from "@ludens/core/session/store-utils.ts";
+} from "@ludensagent/core/session/session-validation.ts";
+import type { SessionStorage, SessionStores } from "@ludensagent/core/session/storage.ts";
+import { clone } from "@ludensagent/core/session/store-utils.ts";
 import {
   isActiveRunStatus,
   isActiveTurnStatus,
   isTerminalStatus,
-} from "@ludens/core/session/storage.ts";
+} from "@ludensagent/core/session/storage.ts";
 import type {
   ActiveContextSnapshot,
   CheckpointDraft,
@@ -59,7 +59,7 @@ import type {
   TranscriptSearchResult,
   TurnId,
   TurnStatus,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 export type IdPrefix = "ses" | "turn" | "run" | "ckpt" | "msg";
 

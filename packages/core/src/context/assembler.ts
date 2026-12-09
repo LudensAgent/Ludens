@@ -1,4 +1,4 @@
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isAbortSignal,
   isMessageRole,
@@ -6,11 +6,11 @@ import {
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { ModelRequest } from "@ludens/core/protocol/model.ts";
-import { isCancelled } from "@ludens/core/context/abort.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { ModelRequest } from "@ludensagent/core/protocol/model.ts";
+import { isCancelled } from "@ludensagent/core/context/abort.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
 import {
   composeRuntimeInstructions,
   hasMalformedTextEncoding,
@@ -18,9 +18,9 @@ import {
   MAX_THINKING_GUIDANCE_CHARS,
   resolveActiveThinkingGuidance,
   THINKING_GUIDANCE_HEADER,
-} from "@ludens/core/context/guidance.ts";
-import { messagesForContextSizing } from "@ludens/core/context/message-sizing.ts";
-import { createTokenBreakdown } from "@ludens/core/context/tracker.ts";
+} from "@ludensagent/core/context/guidance.ts";
+import { messagesForContextSizing } from "@ludensagent/core/context/message-sizing.ts";
+import { createTokenBreakdown } from "@ludensagent/core/context/tracker.ts";
 import type {
   ContextAssemblyRequest,
   ContextAssemblyResult,
@@ -28,8 +28,8 @@ import type {
   ContextRequestLayout,
   ContextRunTailEntrySnapshot,
   ContextTokenBreakdown,
-} from "@ludens/core/context/types.ts";
-import { parseContextEntry } from "@ludens/core/context/validation.ts";
+} from "@ludensagent/core/context/types.ts";
+import { parseContextEntry } from "@ludensagent/core/context/validation.ts";
 
 const EXTERNAL_SOURCES: ReadonlySet<ContextEntry["source"]> = new Set([
   "memory",

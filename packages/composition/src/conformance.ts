@@ -16,20 +16,20 @@
 
 import { performance } from "node:perf_hooks";
 
-import { createAdapterModuleValidator } from "@ludens/composition/adapter-module";
+import { createAdapterModuleValidator } from "@ludensagent/composition/adapter-module";
 import type {
   AdapterHostInput,
   AdapterLease,
   AdapterWorldIdentity,
   GameAdapterHost,
   GameAdapterModule,
-} from "@ludens/composition/adapter-module";
-import { createLeaseManager } from "@ludens/composition/lease";
-import { createPackageLoader } from "@ludens/composition/packages";
-import type { InstallPlan } from "@ludens/composition/packages/types";
-import { EVENT_HANDLINGS } from "@ludens/core/events";
-import type { GameEventNormalizer, GameSignal } from "@ludens/core/events";
-import { ADAPTER_OPERATION_STATUSES } from "@ludens/execution/contracts";
+} from "@ludensagent/composition/adapter-module";
+import { createLeaseManager } from "@ludensagent/composition/lease";
+import { createPackageLoader } from "@ludensagent/composition/packages";
+import type { InstallPlan } from "@ludensagent/composition/packages/types";
+import { EVENT_HANDLINGS } from "@ludensagent/core/events";
+import type { GameEventNormalizer, GameSignal } from "@ludensagent/core/events";
+import { ADAPTER_OPERATION_STATUSES } from "@ludensagent/execution/contracts";
 import type {
   AdapterOperationProgressReplay,
   AdapterOperationProgressReplayPage,
@@ -38,7 +38,7 @@ import type {
   BaseImplementationIdentity,
   BaseSkillImplementation,
   ExecutionBindingRef,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 
 export const CONFORMANCE_CHECK_IDS = [
   "C1",

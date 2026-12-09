@@ -2,11 +2,11 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import type {
   PackageLifecycleEventView,
   SessionStateView,
-} from "@ludens/control-plane/api-types";
-import { describeApiError } from "@ludens/console/api/errors";
-import { useResource } from "@ludens/console/api/use-resource";
-import { InteractiveAreaChart, InteractiveBarChart } from "@ludens/console/charts";
-import { useConsole } from "@ludens/console/console-context";
+} from "@ludensagent/control-plane/api-types";
+import { describeApiError } from "@ludensagent/console/api/errors";
+import { useResource } from "@ludensagent/console/api/use-resource";
+import { InteractiveAreaChart, InteractiveBarChart } from "@ludensagent/console/charts";
+import { useConsole } from "@ludensagent/console/console-context";
 import {
   IconActivity,
   IconArrowUpRight,
@@ -18,7 +18,7 @@ import {
   IconPuzzle,
   IconRadio,
   IconSparkles,
-} from "@ludens/console/icons";
+} from "@ludensagent/console/icons";
 import {
   MODE_LABELS,
   liveActivity,
@@ -27,12 +27,12 @@ import {
   sessionPhase,
   stehSummary,
   tokenSummary,
-} from "@ludens/console/pages/session-selectors";
-import { reduceSessionEvents } from "@ludens/console/stream/session-model";
-import { useGapReload } from "@ludens/console/stream/use-gap-reload";
-import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
-import { useToast } from "@ludens/console/toast";
-import { Badge, EmptyState, PageHeader } from "@ludens/console/ui";
+} from "@ludensagent/console/pages/session-selectors";
+import { reduceSessionEvents } from "@ludensagent/console/stream/session-model";
+import { useGapReload } from "@ludensagent/console/stream/use-gap-reload";
+import { useStreamSnapshot } from "@ludensagent/console/stream/use-stream";
+import { useToast } from "@ludensagent/console/toast";
+import { Badge, EmptyState, PageHeader } from "@ludensagent/console/ui";
 import styles from "./overview.module.css";
 
 const titles = {

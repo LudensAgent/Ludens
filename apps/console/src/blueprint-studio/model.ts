@@ -1,6 +1,6 @@
 import type {
   BlueprintBoundsView, BlueprintPhaseProgressView, BlueprintProgressView, SessionBlueprintDetailView,
-} from "@ludens/control-plane/api-types";
+} from "@ludensagent/control-plane/api-types";
 
 type SessionPlan = SessionBlueprintDetailView["blueprint"];
 

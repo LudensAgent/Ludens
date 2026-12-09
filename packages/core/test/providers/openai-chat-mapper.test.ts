@@ -1,15 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isProviderError } from "@ludens/core/protocol/errors.ts";
-import type { MindMessage, ToolCall } from "@ludens/core/protocol/message.ts";
+import { isProviderError } from "@ludensagent/core/protocol/errors.ts";
+import type { MindMessage, ToolCall } from "@ludensagent/core/protocol/message.ts";
 import type {
   ModelRequest,
   ModelResponse,
   ReasoningRequest,
   ToolDefinition,
-} from "@ludens/core/protocol/model.ts";
-import { fromOpenAiChatResponse, toOpenAiChatRequest } from "@ludens/core/providers/openai-chat-mapper.ts";
-import type { ReasoningDialect } from "@ludens/core/providers/openai-chat-types.ts";
+} from "@ludensagent/core/protocol/model.ts";
+import { fromOpenAiChatResponse, toOpenAiChatRequest } from "@ludensagent/core/providers/openai-chat-mapper.ts";
+import type { ReasoningDialect } from "@ludensagent/core/providers/openai-chat-types.ts";
 import { baseRequest, readFixture, userMessage } from "../helpers.ts";
 
 const context = {

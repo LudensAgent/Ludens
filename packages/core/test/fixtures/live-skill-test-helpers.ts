@@ -6,12 +6,12 @@
 
 import assert from "node:assert/strict";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
 import type {
   ModelRequest,
   ModelResponse,
-} from "@ludens/core/protocol/model.ts";
+} from "@ludensagent/core/protocol/model.ts";
 import type { FakeProvider, FakeResponse } from "../agent/helpers.ts";
 import { textResponse } from "../agent/helpers.ts";
 import type { LiveComposition } from "./live-skill-composition.ts";

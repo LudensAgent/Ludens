@@ -19,8 +19,8 @@
  * cancellation before and after port calls.
  */
 
-import type { ProviderHealth } from "@ludens/cognitive-resources/contracts/provider";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts/types";
+import type { ProviderHealth } from "@ludensagent/cognitive-resources/contracts/provider";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts/types";
 import type {
   MemoryExactRef,
   MemoryQuery,
@@ -30,7 +30,7 @@ import type {
   MemoryRetireResult,
   MemoryWriteInput,
   MemoryWriteResult,
-} from "@ludens/cognitive-resources/memory/contracts";
+} from "@ludensagent/cognitive-resources/memory/contracts";
 
 export type MemoryRecordLookup =
   | { readonly status: "found"; readonly record: MemoryRecord }

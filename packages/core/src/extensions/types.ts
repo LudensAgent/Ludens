@@ -1,11 +1,11 @@
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import type {
   ContextEntry,
   ContextPortSearchRequest,
   DocumentReference,
-} from "@ludens/core/context/types.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
-import type { ToolAvailability } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
+import type { ToolAvailability } from "@ludensagent/core/tools/types.ts";
 
 export const RESOURCE_KINDS = [
   "memory",

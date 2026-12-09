@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { ApiError } from "@ludens/console/api/client";
-import { describeApiError } from "@ludens/console/api/errors";
+import { ApiError } from "@ludensagent/console/api/client";
+import { describeApiError } from "@ludensagent/console/api/errors";
 
 describe("describeApiError", () => {
   it("maps known codes to stable operator descriptions", () => {

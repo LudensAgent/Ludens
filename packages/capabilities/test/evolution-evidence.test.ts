@@ -6,14 +6,14 @@ import {
   recordCandidateValidation,
   type TrialExecutionFact,
   type TrialVerification,
-} from "@ludens/capabilities/evolution";
+} from "@ludensagent/capabilities/evolution";
 import {
   createSkillRegistry,
   RegistryError,
   type RegistryContext,
-} from "@ludens/capabilities/registry";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
-import type { SkillValidationOutcome } from "@ludens/capabilities/evolution";
+} from "@ludensagent/capabilities/registry";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
+import type { SkillValidationOutcome } from "@ludensagent/capabilities/evolution";
 
 import { baseDefinition, baseRef, refOf } from "./evolution-helpers.ts";
 

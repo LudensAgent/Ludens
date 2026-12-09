@@ -1,7 +1,17 @@
 {
-  "name": "@ludens/composition",
+  "name": "@ludensagent/composition",
   "version": "0.1.0",
   "description": "Application composition for Ludens: adapter host/lease, shared deployment stores, and per-Session runtime assembly.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LudensAgent/Ludens.git",
+    "directory": "packages/composition"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "private": true,
   "type": "module",
   "exports": {
@@ -53,13 +63,13 @@
     "test": "node --test \"test/**/*.test.ts\""
   },
   "dependencies": {
-    "@ludens/capabilities": "0.1.0",
-    "@ludens/cognitive-resources": "0.1.0",
-    "@ludens/core": "0.1.0",
-    "@ludens/execution": "0.1.0"
+    "@ludensagent/capabilities": "0.1.0",
+    "@ludensagent/cognitive-resources": "0.1.0",
+    "@ludensagent/core": "0.1.0",
+    "@ludensagent/execution": "0.1.0"
   },
   "devDependencies": {
-    "@ludens/gridworld-adapter": "0.1.0",
+    "@ludensagent/gridworld-adapter": "0.1.0",
     "@types/node": "^24.19.2",
     "typescript": "~5.9.2"
   }

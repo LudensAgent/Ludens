@@ -29,9 +29,9 @@ import {
   type SpatialBlueprintRecord,
   type SpatialBlueprintStore,
   type SpatialConstructionRoute,
-} from "@ludens/core/extensions";
-import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
-import { assertSafePathSegment } from "@ludens/composition/stores";
+} from "@ludensagent/core/extensions";
+import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
+import { assertSafePathSegment } from "@ludensagent/composition/stores";
 
 export interface DirectorySpatialBlueprintStoreOptions {
   /** Adapter-supplied schematic codec; defaults to generic voxel-RLE JSON codec. */

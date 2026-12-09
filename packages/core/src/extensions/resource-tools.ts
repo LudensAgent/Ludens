@@ -1,6 +1,6 @@
-import { isExtensionError } from "@ludens/core/extensions/errors.ts";
-import type { ResourceService } from "@ludens/core/extensions/resources.ts";
-import type { SkillUsageLedger } from "@ludens/core/extensions/skill-usage.ts";
+import { isExtensionError } from "@ludensagent/core/extensions/errors.ts";
+import type { ResourceService } from "@ludensagent/core/extensions/resources.ts";
+import type { SkillUsageLedger } from "@ludensagent/core/extensions/skill-usage.ts";
 import {
   createToolHandleStore,
   isCursorHandle,
@@ -11,7 +11,7 @@ import {
   projectWorldStatus,
   resolveCursorInput,
   type ToolHandleStore,
-} from "@ludens/core/extensions/tool-projection.ts";
+} from "@ludensagent/core/extensions/tool-projection.ts";
 import {
   DEFAULT_RESOURCE_QUERY_LIMITS,
   RESOURCE_KINDS,
@@ -22,14 +22,14 @@ import {
   type ResourceQueryResult,
   type ResourceRef,
   type ResourceToolResultMetadata,
-} from "@ludens/core/extensions/types.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
-import { isRecord } from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/extensions/types.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
+import { isRecord } from "@ludensagent/core/protocol/guards.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
   ToolHandlerResult,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 
 export interface ResourceToolsOptions {
   service: ResourceService;

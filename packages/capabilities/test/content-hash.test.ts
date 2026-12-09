@@ -1,20 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   computeContentHash,
   contentHashOfDefinition,
   RegistryError,
-} from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/registry";
 import {
   canonicalizeJson,
   withContentHash,
-} from "@ludens/capabilities/registry/content-hash";
+} from "@ludensagent/capabilities/registry/content-hash";
 import type {
   SkillDefinition,
   SkillDefinitionInput,
-} from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/registry";
 
 import { expectInvalidInput, fixtureHash } from "./helpers.ts";
 

@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import {
   ConnectionSchemaError,
   validateConnection,
-} from "@ludens/composition/connection-schema";
+} from "@ludensagent/composition/connection-schema";
 
 const SCHEMA = {
   type: "object",

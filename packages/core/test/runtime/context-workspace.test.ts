@@ -1,26 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createAgendaStore } from "@ludens/core/context-state";
-import { createMetricsCollector } from "@ludens/core/metrics/collector.ts";
-import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
+import { createAgendaStore } from "@ludensagent/core/context-state";
+import { createMetricsCollector } from "@ludensagent/core/metrics/collector.ts";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime/index.ts";
 import {
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
-} from "@ludens/core/context-state/workspace-store.ts";
+} from "@ludensagent/core/context-state/workspace-store.ts";
 import type {
   ContextArtifactAccess,
-} from "@ludens/core/context-state/types.ts";
-import type { WorkingContextStore } from "@ludens/core/context-state/workspace-types.ts";
-import type { MindRuntimeRunResult } from "@ludens/core/runtime/types.ts";
+} from "@ludensagent/core/context-state/types.ts";
+import type { WorkingContextStore } from "@ludensagent/core/context-state/workspace-types.ts";
+import type { MindRuntimeRunResult } from "@ludensagent/core/runtime/types.ts";
 import type {
   ToolAccessDecision,
   ToolAccessRequest,
-} from "@ludens/core/tools/dispatcher.ts";
+} from "@ludensagent/core/tools/dispatcher.ts";
 import {
   buildReasoningProfiles,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning/profiles.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
 import {
   createFakeProvider,
   textResponse,

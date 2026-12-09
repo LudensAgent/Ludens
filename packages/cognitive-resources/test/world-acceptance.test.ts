@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 import {
   createWorldModelProvider,
   worldObservationFromExecutionResult,
   type WorldModelCallContext,
-} from "@ludens/cognitive-resources/world";
-import { createInMemoryWorldStore } from "@ludens/cognitive-resources/world/in-memory";
-import type { WorldFactAddress } from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world";
+import { createInMemoryWorldStore } from "@ludensagent/cognitive-resources/world/in-memory";
+import type { WorldFactAddress } from "@ludensagent/cognitive-resources/world/ports";
 import {
   activeCount,
   ADDRESS,

@@ -4,14 +4,14 @@ import {
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
   type WorkingContextPersistence,
-} from "@ludens/core/context-state/workspace-store.ts";
-import { isWorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
+} from "@ludensagent/core/context-state/workspace-store.ts";
+import { isWorkingContextError } from "@ludensagent/core/context-state/workspace-errors.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   type UpdateWorkingContextInput,
   type WorkingContextLimits,
   type WorkingContextStore,
-} from "@ludens/core/context-state/workspace-types.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
 import { createClock } from "../session/helpers.ts";
 
 export const SESSION = "ses_1";

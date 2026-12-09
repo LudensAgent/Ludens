@@ -4,20 +4,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
 import {
   computeRequestFingerprint,
   createFileExecutionJournal,
   createInMemoryExecutionJournal,
   deriveIdempotencyKey,
-} from "@ludens/core/execution/journal.ts";
-import { createExecutionRegistry } from "@ludens/core/execution/registry.ts";
-import { validateExecutionStartRequest } from "@ludens/core/execution/validation.ts";
+} from "@ludensagent/core/execution/journal.ts";
+import { createExecutionRegistry } from "@ludensagent/core/execution/registry.ts";
+import { validateExecutionStartRequest } from "@ludensagent/core/execution/validation.ts";
 import type {
   ExecutionControlRecord,
   ExecutionOrigin,
   NoticeDeliveryRecord,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 
 function origin(
   overrides: Partial<ExecutionOrigin> = {}

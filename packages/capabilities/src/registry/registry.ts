@@ -9,8 +9,8 @@
 
 import { createHash, randomUUID } from "node:crypto";
 
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
-import { RegistryError, invalidInput } from "@ludens/capabilities/registry/errors";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
+import { RegistryError, invalidInput } from "@ludensagent/capabilities/registry/errors";
 import {
   CONTENT_HASH_PATTERN,
   assertKnownKeys,
@@ -22,9 +22,9 @@ import {
   skillIdentityKey,
   skillRefKey,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { REGISTRY_PERMISSIONS } from "@ludens/capabilities/registry/types";
+} from "@ludensagent/capabilities/registry/identity";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { REGISTRY_PERMISSIONS } from "@ludensagent/capabilities/registry/types";
 import type {
   BaseRegistration,
   CandidateRevision,
@@ -59,18 +59,18 @@ import type {
   TrialRecord,
   UsageRecord,
   ValidationRecord,
-} from "@ludens/capabilities/registry/types";
-import type { GameVersion, SkillRef } from "@ludens/capabilities/contracts";
+} from "@ludensagent/capabilities/registry/types";
+import type { GameVersion, SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   candidateKey,
   mutationKey,
-} from "@ludens/capabilities/storage/store";
+} from "@ludensagent/capabilities/storage/store";
 import type {
   AggregateState,
   MutationReceipt,
   RegistryState,
   RegistryStore,
-} from "@ludens/capabilities/storage/store";
+} from "@ludensagent/capabilities/storage/store";
 
 const EMPTY_AGGREGATE: AggregateState = deepFreeze({
   revision: 0,

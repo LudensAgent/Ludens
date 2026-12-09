@@ -1,2 +1,2 @@
-export * from "@ludens/cognitive-resources/memory/contracts";
-export * from "@ludens/cognitive-resources/memory/idempotency";
+export * from "@ludensagent/cognitive-resources/memory/contracts";
+export * from "@ludensagent/cognitive-resources/memory/idempotency";

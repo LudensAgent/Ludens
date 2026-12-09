@@ -5,8 +5,8 @@ import {
   type SpatialChangeBatch,
   type SpatialDependencyRef,
   type SpatialScope,
-} from "@ludens/cognitive-resources/spatial";
-import { createSpatialInvalidationTracker } from "@ludens/cognitive-resources/spatial/invalidation/tracker";
+} from "@ludensagent/cognitive-resources/spatial";
+import { createSpatialInvalidationTracker } from "@ludensagent/cognitive-resources/spatial/invalidation/tracker";
 import {
   makeScope,
   resourceRef,

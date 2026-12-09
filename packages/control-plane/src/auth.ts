@@ -13,7 +13,7 @@ import { dirname } from "node:path";
 import {
   isFileExistsError,
   isMissingFileError,
-} from "@ludens/control-plane/fs-errors";
+} from "@ludensagent/control-plane/fs-errors";
 
 export const MIN_CONSOLE_TOKEN_LENGTH = 32;
 

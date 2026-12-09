@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { parseValidationCondition } from "@ludens/cognitive-resources/cognition/contracts/validation";
-import { sameResourceRef } from "@ludens/cognitive-resources/cognition/record-validation";
+import { parseValidationCondition } from "@ludensagent/cognitive-resources/cognition/contracts/validation";
+import { sameResourceRef } from "@ludensagent/cognitive-resources/cognition/record-validation";
 import {
   evidence,
   expectInvalid,
@@ -15,7 +15,7 @@ import {
   parseDesignRisk,
   parseDesignStudy,
   parseDesignTradeoff,
-} from "@ludens/cognitive-resources/cognition/design/validation";
+} from "@ludensagent/cognitive-resources/cognition/design/validation";
 import {
   parseCreatePlanInput,
   parsePlan,
@@ -24,7 +24,7 @@ import {
   parsePlanRevision,
   parsePlanRevisionInput,
   parseRevisePlanOptions,
-} from "@ludens/cognitive-resources/cognition/planning/validation";
+} from "@ludensagent/cognitive-resources/cognition/planning/validation";
 
 const REQUIREMENT = {
   id: "req-1",

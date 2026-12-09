@@ -3,15 +3,15 @@ import {
   readJsonLines,
   statOrNull,
   truncateTrailingPartial,
-} from "@ludens/core/session/session-io.ts";
-import type { SessionIo } from "@ludens/core/session/session-io.ts";
-import type { createTranscriptRecords } from "@ludens/core/session/transcript-index.ts";
+} from "@ludensagent/core/session/session-io.ts";
+import type { SessionIo } from "@ludensagent/core/session/session-io.ts";
+import type { createTranscriptRecords } from "@ludensagent/core/session/transcript-index.ts";
 import type {
   ExecutionRef,
   MindRun,
   MindTurn,
   SessionId,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 type Collections = {
   turns: Map<string, MindTurn>;

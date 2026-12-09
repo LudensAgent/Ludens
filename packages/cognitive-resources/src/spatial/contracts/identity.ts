@@ -12,8 +12,8 @@
  * module only verifies that a request matches it.
  */
 
-import type { ResourceRef } from "@ludens/cognitive-resources/contracts/types";
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
+import type { ResourceRef } from "@ludensagent/cognitive-resources/contracts/types";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts/errors";
 
 export const SPATIAL_REPRESENTATIONS = [
   "grid-2d",

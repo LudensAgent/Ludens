@@ -1,4 +1,4 @@
-# @ludens/cognitive-resources
+# @ludensagent/cognitive-resources
 
 Shared cognitive and information resource contracts for Ludens. The package
 freezes the vocabulary used by Memory (L5.1), Knowledge (L5.2), World Model
@@ -53,19 +53,19 @@ ADR update. Parsers reject unknown fields; they never silently drop them.
 
 | Subpath | Contents |
 |---|---|
-| `@ludens/cognitive-resources/contracts` | `ResourceRef`, `ResourceScope`, `Provenance`, `EvidenceRef`, `Freshness`, `Confidence`, diagnostics, provider identity/lifecycle/health/error, operation declarations, runtime parsers |
-| `@ludens/cognitive-resources/memory` | `MemoryProvider`, `store`/`read`/`retrieve`, `MemoryRecord`, `MemoryExactRef`, record/claim kinds, write/query results, `canonicalMemoryWritePayload` |
-| `@ludens/cognitive-resources/memory-sqlite` | `createMemoryProvider({backend})` composition, `createSqliteMemoryProvider` convenience factory, backend/port types; explicit persistent implementation over `MemoryStore`/`MemoryRetriever` (see ADR 0021) |
-| `@ludens/cognitive-resources/knowledge` | `KnowledgeProvider`, `discover`/`search`/`read`, anchored refs, applicability and verification facts, Domain/Document/Section/Chunk ingestion model, `KnowledgeIngestionProvider`, Markdown parser and deterministic IDs |
-| `@ludens/cognitive-resources/knowledge-sqlite` | `createKnowledgeProvider({backend})` composition, `createSqliteKnowledgeProvider` convenience factory, backend/port types; explicit SQLite/FTS5 implementation entry (see ADR 0022) |
-| `@ludens/cognitive-resources/knowledge-local-source` | `createLocalKnowledgeSourceReader`; local `KnowledgeSourceReader` adapter |
-| `@ludens/cognitive-resources/world` | `WorldModelProvider`, World identity/entity/object refs, observations/retractions, origin and knowledge-state semantics, revisions/changes, bounded queries and runtime parsers (contracts only; SQLite stays behind `./world-sqlite`) |
-| `@ludens/cognitive-resources/world-sqlite` | `createSqliteWorldStore` and `SqliteWorldStoreOptions`; `WorldStore` port types; explicit SQLite implementation of accepted facts, current projection, changes, revisions and source cursors (see ADR 0023) |
-| `@ludens/cognitive-resources/spatial` | L5.4 V2 general spatial cognition: `SpatialScope`/`SpatialFrame`/representation/limits, read-only `SpatialFactsPort`, representation-aware analyzers, projection/entity/assessment and query/result types, organization, identity registry, invalidation tracker, historical comparison, interpretation ports, runtime parsers, `createSpatialFactsBridge` and `deriveSpatialReadLimits` (Adapter mappings live in Core; see ADR 0025) |
-| `@ludens/cognitive-resources/cognition` | L5.5 General Cognitive Core: `CognitiveModule`/registry, Project/Milestone/Blocker/Progress, immutable Plan/DesignStudy/Blueprint revisions, ConstructionPlan with domain-planner proposals, partial replanning and blueprint-impact analysis, Assessment/PlanAttempt, `createInMemoryCognitiveAssetStore` and the `CognitiveAssetStorage` port with a JSON-file candidate, the read-only `createCognitiveAssetProvider`, Blueprint extensions, Economic Cognition P1–P7, Environment & Infrastructure Cognition, domain planners and Registry-backed economic/environment modules (Core P3/P7 mappings live in Core; see ADR 0026/0027) |
-| `@ludens/cognitive-resources/cognition/economics` | Economic Cognition P1–P7: resource availability/uses/valuation factors, opportunity-cost comparison, revisioned stock policy/gaps, project-economy analysis, Memory write candidates, personal-project decisions and revisable behavioral traits |
-| `@ludens/cognitive-resources/cognition/affect` | Affect evolution from explicit online seconds and supplied events, factual attribution and stage-review readiness for stage and legacy project workspaces. The read-only module exposes the assessment through context and structured evaluation. |
-| `@ludens/cognitive-resources/cognition/environment` | Environment & Infrastructure Cognition: evidence-backed facility identity/structure and structure-change comparison, operational/production/maintenance state aggregation, multi-cause fault diagnosis with counter-evidence, improvement and maintenance candidates (suggested only), and append-only facility history |
+| `@ludensagent/cognitive-resources/contracts` | `ResourceRef`, `ResourceScope`, `Provenance`, `EvidenceRef`, `Freshness`, `Confidence`, diagnostics, provider identity/lifecycle/health/error, operation declarations, runtime parsers |
+| `@ludensagent/cognitive-resources/memory` | `MemoryProvider`, `store`/`read`/`retrieve`, `MemoryRecord`, `MemoryExactRef`, record/claim kinds, write/query results, `canonicalMemoryWritePayload` |
+| `@ludensagent/cognitive-resources/memory-sqlite` | `createMemoryProvider({backend})` composition, `createSqliteMemoryProvider` convenience factory, backend/port types; explicit persistent implementation over `MemoryStore`/`MemoryRetriever` (see ADR 0021) |
+| `@ludensagent/cognitive-resources/knowledge` | `KnowledgeProvider`, `discover`/`search`/`read`, anchored refs, applicability and verification facts, Domain/Document/Section/Chunk ingestion model, `KnowledgeIngestionProvider`, Markdown parser and deterministic IDs |
+| `@ludensagent/cognitive-resources/knowledge-sqlite` | `createKnowledgeProvider({backend})` composition, `createSqliteKnowledgeProvider` convenience factory, backend/port types; explicit SQLite/FTS5 implementation entry (see ADR 0022) |
+| `@ludensagent/cognitive-resources/knowledge-local-source` | `createLocalKnowledgeSourceReader`; local `KnowledgeSourceReader` adapter |
+| `@ludensagent/cognitive-resources/world` | `WorldModelProvider`, World identity/entity/object refs, observations/retractions, origin and knowledge-state semantics, revisions/changes, bounded queries and runtime parsers (contracts only; SQLite stays behind `./world-sqlite`) |
+| `@ludensagent/cognitive-resources/world-sqlite` | `createSqliteWorldStore` and `SqliteWorldStoreOptions`; `WorldStore` port types; explicit SQLite implementation of accepted facts, current projection, changes, revisions and source cursors (see ADR 0023) |
+| `@ludensagent/cognitive-resources/spatial` | L5.4 V2 general spatial cognition: `SpatialScope`/`SpatialFrame`/representation/limits, read-only `SpatialFactsPort`, representation-aware analyzers, projection/entity/assessment and query/result types, organization, identity registry, invalidation tracker, historical comparison, interpretation ports, runtime parsers, `createSpatialFactsBridge` and `deriveSpatialReadLimits` (Adapter mappings live in Core; see ADR 0025) |
+| `@ludensagent/cognitive-resources/cognition` | L5.5 General Cognitive Core: `CognitiveModule`/registry, Project/Milestone/Blocker/Progress, immutable Plan/DesignStudy/Blueprint revisions, ConstructionPlan with domain-planner proposals, partial replanning and blueprint-impact analysis, Assessment/PlanAttempt, `createInMemoryCognitiveAssetStore` and the `CognitiveAssetStorage` port with a JSON-file candidate, the read-only `createCognitiveAssetProvider`, Blueprint extensions, Economic Cognition P1–P7, Environment & Infrastructure Cognition, domain planners and Registry-backed economic/environment modules (Core P3/P7 mappings live in Core; see ADR 0026/0027) |
+| `@ludensagent/cognitive-resources/cognition/economics` | Economic Cognition P1–P7: resource availability/uses/valuation factors, opportunity-cost comparison, revisioned stock policy/gaps, project-economy analysis, Memory write candidates, personal-project decisions and revisable behavioral traits |
+| `@ludensagent/cognitive-resources/cognition/affect` | Affect evolution from explicit online seconds and supplied events, factual attribution and stage-review readiness for stage and legacy project workspaces. The read-only module exposes the assessment through context and structured evaluation. |
+| `@ludensagent/cognitive-resources/cognition/environment` | Environment & Infrastructure Cognition: evidence-backed facility identity/structure and structure-change comparison, operational/production/maintenance state aggregation, multi-cause fault diagnosis with counter-evidence, improvement and maintenance candidates (suggested only), and append-only facility history |
 
 Wildcard subpaths such as `./memory/*`, `./knowledge/*` and `./world/*` are
 technically resolvable but remain internal seams, not a stable consumption
@@ -449,7 +449,7 @@ goal system and not a gameplay strategy library.
 
 ## P3 adapters
 
-`@ludens/core/extensions` owns the adapters; this package does not import
+`@ludensagent/core/extensions` owns the adapters; this package does not import
 Core or L6.
 
 - `createMemoryContextPort` maps `MemoryProvider.retrieve` to
@@ -552,7 +552,7 @@ Core or L6.
   dependencies dirty.
 - No L5 resource tools, Extension Host, Tool Registry or Context Engine are
   introduced here. The World Model domain and provider live in this package;
-  its P3/P7 adapters live in `@ludens/core/extensions`.
+  its P3/P7 adapters live in `@ludensagent/core/extensions`.
 - P3 search requests cannot carry domain cursor, category, or time-window
   filters. Those remain domain/P7 capabilities; `nextCursor` is reported in
   diagnostics but is not round-tripped through P3.
@@ -568,11 +568,11 @@ Core or L6.
 ## Verification
 
 ```bash
-npm run typecheck --workspace @ludens/cognitive-resources
-npm test --workspace @ludens/cognitive-resources
+npm run typecheck --workspace @ludensagent/cognitive-resources
+npm test --workspace @ludensagent/cognitive-resources
 node --test --experimental-test-coverage "packages/cognitive-resources/test/**/*.test.ts"
-npm run typecheck --workspace @ludens/core
-npm test --workspace @ludens/core
+npm run typecheck --workspace @ludensagent/core
+npm test --workspace @ludensagent/core
 node --test packages/core/test/extensions/memory-provider-integration.test.ts
 node --test packages/cognitive-resources/test/knowledge-sqlite.test.ts
 node --test packages/cognitive-resources/test/spatial-facts.test.ts
@@ -596,7 +596,7 @@ review rounds, dependencies, source/storage decisions, and deferred work.
 
 ## L5.6 Learning Control Records
 
-`@ludens/cognitive-resources/cognition/learning` adds the candidate/review/
+`@ludensagent/cognitive-resources/cognition/learning` adds the candidate/review/
 application lifecycle used by L5.6. It reuses the cognitive asset store and
 storage; it is not a second Memory provider.
 
@@ -605,17 +605,17 @@ import {
   createCognitiveLearningService,
   createJsonFileCognitiveAssetStorage,
   openCognitiveAssetStore,
-} from "@ludens/cognitive-resources/cognition";
-import { createSqliteMemoryProvider } from "@ludens/cognitive-resources/memory-sqlite";
+} from "@ludensagent/cognitive-resources/cognition";
+import { createSqliteMemoryProvider } from "@ludensagent/cognitive-resources/memory-sqlite";
 import {
   createLearningEvidenceBridge,
   createMemoryLearningEvidenceReader,
-} from "@ludens/core/extensions";
+} from "@ludensagent/core/extensions";
 import {
   createLearningTools,
-} from "@ludens/core/extensions";
-import { createMindRuntimeInst } from "@ludens/core/runtime";
-import { createCognitiveLearningToolPackages } from "@ludens/core/tool-packages";
+} from "@ludensagent/core/extensions";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime";
+import { createCognitiveLearningToolPackages } from "@ludensagent/core/tool-packages";
 
 const storage = createJsonFileCognitiveAssetStorage({
   path: "cognitive-assets.json",

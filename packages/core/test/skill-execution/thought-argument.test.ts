@@ -4,12 +4,12 @@ import { describe, it } from "node:test";
 import {
   readSkillSequenceArguments,
   readSkillStartArguments,
-} from "@ludens/core/skill-execution/arguments.ts";
-import { createSkillExecutionTools } from "@ludens/core/skill-execution/tools.ts";
+} from "@ludensagent/core/skill-execution/arguments.ts";
+import { createSkillExecutionTools } from "@ludensagent/core/skill-execution/tools.ts";
 import {
   validateToolArguments,
   validateToolParameterSchema,
-} from "@ludens/core/tools";
+} from "@ludensagent/core/tools";
 
 const SKILL = {
   namespace: "fixture.game",

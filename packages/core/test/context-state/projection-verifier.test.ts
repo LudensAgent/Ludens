@@ -1,21 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createProjectionVerifier } from "@ludens/core/context-state/projection-verifier.ts";
-import { ContextArtifactError } from "@ludens/core/context-state/errors.ts";
+import { createProjectionVerifier } from "@ludensagent/core/context-state/projection-verifier.ts";
+import { ContextArtifactError } from "@ludensagent/core/context-state/errors.ts";
 import type {
   ContextArtifactAccess,
   ContextArtifactDescriptor,
-} from "@ludens/core/context-state/types.ts";
+} from "@ludensagent/core/context-state/types.ts";
 import type {
   WorkingContext,
   WorkingContextStore,
-} from "@ludens/core/context-state/workspace-types.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 import type {
   ContextProjectionPlan,
   ContextProjectionVerifier,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 const sessionId = "ses_1" as SessionId;
 const REF = "ctx-artifact:test";

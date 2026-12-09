@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
+import { sanitizeOperatorError } from "@ludensagent/control-plane/operator-errors";
 
 describe("operator error sanitization", () => {
   it("keeps reasons, removes paths and bounds the text", () => {

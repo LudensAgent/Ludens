@@ -18,7 +18,7 @@ import { createDurableControlledAdapter } from "../fixtures/durable-controlled-a
 import {
   createInMemoryExecutionJournal,
   type ExecutionJournal,
-} from "@ludens/core/execution/journal.ts";
+} from "@ludensagent/core/execution/journal.ts";
 import {
   createQueuedProvider,
   executeArgs,

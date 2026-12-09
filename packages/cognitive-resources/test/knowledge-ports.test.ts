@@ -5,12 +5,12 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 
 import type {
   KnowledgeExactRef,
   KnowledgeSearchItem,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 import {
   createMarkdownContentParser,
   knowledgeChunkId,
@@ -18,24 +18,24 @@ import {
   knowledgeDocumentRevision,
   knowledgeSectionId,
   parseMarkdownDocument,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 import type {
   KnowledgeRevisionCommitInput,
-} from "@ludens/cognitive-resources/knowledge/ports";
+} from "@ludensagent/cognitive-resources/knowledge/ports";
 import {
   createLocalKnowledgeSourceReader,
-} from "@ludens/cognitive-resources/knowledge-local-source";
+} from "@ludensagent/cognitive-resources/knowledge-local-source";
 import {
   createKnowledgeProvider,
   createSqliteKnowledgeProvider,
-} from "@ludens/cognitive-resources/knowledge-sqlite";
+} from "@ludensagent/cognitive-resources/knowledge-sqlite";
 import type {
   KnowledgeBackend,
   KnowledgeReadableResource,
-} from "@ludens/cognitive-resources/knowledge-sqlite";
+} from "@ludensagent/cognitive-resources/knowledge-sqlite";
 import {
   createSqliteKnowledgeBackend,
-} from "@ludens/cognitive-resources/knowledge/sqlite/backend";
+} from "@ludensagent/cognitive-resources/knowledge/sqlite/backend";
 
 const SCOPE = { type: "agent", agentId: "agent:ports" } as const;
 const CONTEXT = { scope: SCOPE };

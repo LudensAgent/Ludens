@@ -2,14 +2,14 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { App, ConsoleApp, type ConsoleBackend } from "@ludens/console/app";
-import { ApiError, createApiClient } from "@ludens/console/api/client";
-import { authStore } from "@ludens/console/auth/session";
-import { createAuthStore } from "@ludens/console/auth/store";
+import { App, ConsoleApp, type ConsoleBackend } from "@ludensagent/console/app";
+import { ApiError, createApiClient } from "@ludensagent/console/api/client";
+import { authStore } from "@ludensagent/console/auth/session";
+import { createAuthStore } from "@ludensagent/console/auth/store";
 import {
   createStreamStore,
   type EventSourceLike,
-} from "@ludens/console/stream/store";
+} from "@ludensagent/console/stream/store";
 import { healthSample, sampleBodyFor } from "./api-samples";
 
 const globalWithAct = globalThis as typeof globalThis & {

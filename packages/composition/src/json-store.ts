@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 
-import { renameWithRetry } from "@ludens/core/fs";
+import { renameWithRetry } from "@ludensagent/core/fs";
 
 export async function readJsonFile(
   path: string

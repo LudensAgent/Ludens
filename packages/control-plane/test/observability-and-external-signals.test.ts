@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import type { ExternalSignalChannelFactory } from "@ludens/composition/external-signals";
+import type { ExternalSignalChannelFactory } from "@ludensagent/composition/external-signals";
 import type {
   SessionObserver,
   SessionObserverEvent,
-} from "@ludens/composition/session-runtime";
-import { createEventHub } from "@ludens/control-plane/event-hub";
-import { createSessionEventProjector } from "@ludens/control-plane/session-events";
-import type { AgentProfileDraft } from "@ludens/composition/profiles";
+} from "@ludensagent/composition/session-runtime";
+import { createEventHub } from "@ludensagent/control-plane/event-hub";
+import { createSessionEventProjector } from "@ludensagent/control-plane/session-events";
+import type { AgentProfileDraft } from "@ludensagent/composition/profiles";
 import {
   AUTH,
   errorCodeOf,

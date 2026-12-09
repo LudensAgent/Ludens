@@ -21,13 +21,13 @@ and adapter runtimes are linked statically through an operator-controlled catalo
 
 ## Features
 
-- **Control Plane & Web Console (`@ludens/control-plane`, `@ludens/console`)**: zero-framework `node:http` REST/SSE operator API (`serve`, `supervise`, `daemon`), bearer authentication, one-time SSE tickets, mandatory `Idempotency-Key` on mutations, `steh-telemetry`, redacted JSONL audit logging and IPC daemon supervision, paired with a React 18 + Vite 8 + Three.js console (Overview, 8-tab Session observer with Affect/Agenda/LLM Traces/Skill Metrics, 3D Voxel Atlas, Blueprint Studio, Adapters, Models, Profiles and Audit Log).
-- **Application Composition Kernel (`@ludens/composition`)**: sole production caller of `createMindRuntimeInst`; manages the static adapter catalog, manifest package loader and install saga, ref-counted Adapter Host/Lease lifecycle, shared deployment stores, SessionService/Driver/Supervisor, AffectController, PeerChat, Reflex, learning detectors and skill lifecycle hooks.
-- **Mind Runtime (`@ludens/core`)**: game-agnostic cognitive core orchestrating Sessions, Runs, the Agent Loop, `fast` / `deliberate` reasoning with urgent event preemption, ADR-0030/0031 cache-ordered Context Engine with 80% history token hysteresis, F4 progressive tool-package disclosure, F5 workspace/agenda/distillation, Event/Wakeup queues (P5), Execution Journal & Notices (P6), Resource Service (P7), Hooks, Metrics, Subagents (P8) and built-in `openai-compatible` / `deepseek` providers.
-- **Capabilities (`@ludens/capabilities`)**: zero internal workspace dependencies; exact `SkillRef`, append-only registry for `base` and `derived` skills with publication gates, Schema-1 IR and `ludens.skill-js` AST static validation, scalar input constraints (ADR-0032), one-shot sequences (ADR-0033), discovery, resolution and evolution helpers.
-- **Skill Execution Engine (`@ludens/execution`)**: depends only on `@ludens/capabilities`; built around `SkillAdapterPort` with 5-tuple admission, per-operation Grant re-checks, budgets, effect reservation/settlement ledgers, Schema-1 IR interpreter, isolated Worker `js-runner`, two-phase checkpoints, material stores and orphan fencing/progress replay.
-- **Cognitive & Information Resources (`@ludens/cognitive-resources`)**: zero internal workspace dependencies; on-demand SQLite + Hindsight HTTP Memory, SQLite FTS5 / Markdown Knowledge, conflict-preserving World Model, 6-representation Spatial Cognition (`SpatialFactsPort`), 5D Affect model, General Cognitive Core (projects, planning, design, blueprints, construction, assessment, economics, environment) and learning control records.
-- **Built-in Reference Adapter (`@ludens/gridworld-adapter`)**: self-contained 8×8 gridworld adapter (3 base skills, fault injection, progress replay, spatial voxels and `ludens.game.json` manifest) for verifying composition contracts and end-to-end smoke runs without an external game server.
+- **Control Plane & Web Console (`@ludensagent/control-plane`, `@ludensagent/console`)**: zero-framework `node:http` REST/SSE operator API (`serve`, `supervise`, `daemon`), bearer authentication, one-time SSE tickets, mandatory `Idempotency-Key` on mutations, `steh-telemetry`, redacted JSONL audit logging and IPC daemon supervision, paired with a React 18 + Vite 8 + Three.js console (Overview, 8-tab Session observer with Affect/Agenda/LLM Traces/Skill Metrics, 3D Voxel Atlas, Blueprint Studio, Adapters, Models, Profiles and Audit Log).
+- **Application Composition Kernel (`@ludensagent/composition`)**: sole production caller of `createMindRuntimeInst`; manages the static adapter catalog, manifest package loader and install saga, ref-counted Adapter Host/Lease lifecycle, shared deployment stores, SessionService/Driver/Supervisor, AffectController, PeerChat, Reflex, learning detectors and skill lifecycle hooks.
+- **Mind Runtime (`@ludensagent/core`)**: game-agnostic cognitive core orchestrating Sessions, Runs, the Agent Loop, `fast` / `deliberate` reasoning with urgent event preemption, ADR-0030/0031 cache-ordered Context Engine with 80% history token hysteresis, F4 progressive tool-package disclosure, F5 workspace/agenda/distillation, Event/Wakeup queues (P5), Execution Journal & Notices (P6), Resource Service (P7), Hooks, Metrics, Subagents (P8) and built-in `openai-compatible` / `deepseek` providers.
+- **Capabilities (`@ludensagent/capabilities`)**: zero internal workspace dependencies; exact `SkillRef`, append-only registry for `base` and `derived` skills with publication gates, Schema-1 IR and `ludens.skill-js` AST static validation, scalar input constraints (ADR-0032), one-shot sequences (ADR-0033), discovery, resolution and evolution helpers.
+- **Skill Execution Engine (`@ludensagent/execution`)**: depends only on `@ludensagent/capabilities`; built around `SkillAdapterPort` with 5-tuple admission, per-operation Grant re-checks, budgets, effect reservation/settlement ledgers, Schema-1 IR interpreter, isolated Worker `js-runner`, two-phase checkpoints, material stores and orphan fencing/progress replay.
+- **Cognitive & Information Resources (`@ludensagent/cognitive-resources`)**: zero internal workspace dependencies; on-demand SQLite + Hindsight HTTP Memory, SQLite FTS5 / Markdown Knowledge, conflict-preserving World Model, 6-representation Spatial Cognition (`SpatialFactsPort`), 5D Affect model, General Cognitive Core (projects, planning, design, blueprints, construction, assessment, economics, environment) and learning control records.
+- **Built-in Reference Adapter (`@ludensagent/gridworld-adapter`)**: self-contained 8×8 gridworld adapter (3 base skills, fault injection, progress replay, spatial voxels and `ludens.game.json` manifest) for verifying composition contracts and end-to-end smoke runs without an external game server.
 
 ## How it works
 
@@ -37,14 +37,14 @@ and adapter runtimes are linked statically through an operator-controlled catalo
 
 | Path | Package | Layer | Role |
 |---|---|---|---|
-| [`apps/console`](apps/console) | `@ludens/console` | L5 · Web UI | React 18 + Vite 8 + Three.js operator console (8-tab Sessions, 3D Voxel Atlas, Blueprint Studio, management & audit). |
-| [`packages/control-plane`](packages/control-plane) | `@ludens/control-plane` | L5 · Control Plane | Local HTTP/SSE operator API (`/api/v1`), `ludens` CLI (`serve`/`supervise`/`daemon`), auth, idempotency, `steh-telemetry` and audit log. |
-| [`packages/composition`](packages/composition) | `@ludens/composition` | L4 · Composition Kernel | Sole production `createMindRuntimeInst` assembly point, adapter catalog/host/lease, shared stores, SessionService/Driver/Supervisor and lifecycle hooks. |
-| [`packages/core`](packages/core) | `@ludens/core` | L3 · Mind Runtime | Game-agnostic cognitive core: Agent Loop, Context Engine, Reasoning, P5–P8 subsystems, F4/F5 disclosure & workspace, and LLM Providers. |
-| [`packages/capabilities`](packages/capabilities) | `@ludens/capabilities` | L2 · Domain (Capabilities) | Skill contracts, append-only registry, Schema-1 IR & `ludens.skill-js` AST validation, discovery, resolution and evolution. |
-| [`packages/execution`](packages/execution) | `@ludens/execution` | L2 · Domain (Execution) | `SkillAdapterPort`, admission/grants, budgets, effect ledger, IR interpreter, isolated Worker `js-runner`, checkpoints, material store and replay. |
-| [`packages/cognitive-resources`](packages/cognitive-resources) | `@ludens/cognitive-resources` | L2 · Domain (Cognition) | Memory (SQLite/Hindsight), Knowledge (FTS5), World Model, Spatial Cognition, 5D Affect, General Cognitive Core and learning records. |
-| [`packages/testing/gridworld-adapter`](packages/testing/gridworld-adapter) | `@ludens/gridworld-adapter` | L1 · Game Adapter (Ref) | Neutral 8×8 gridworld adapter used to test composition contracts and run offline smoke checks against an in-process L0 world. |
+| [`apps/console`](apps/console) | `@ludensagent/console` | L5 · Web UI | React 18 + Vite 8 + Three.js operator console (8-tab Sessions, 3D Voxel Atlas, Blueprint Studio, management & audit). |
+| [`packages/control-plane`](packages/control-plane) | `@ludensagent/control-plane` | L5 · Control Plane | Local HTTP/SSE operator API (`/api/v1`), `ludens` CLI (`serve`/`supervise`/`daemon`), auth, idempotency, `steh-telemetry` and audit log. |
+| [`packages/composition`](packages/composition) | `@ludensagent/composition` | L4 · Composition Kernel | Sole production `createMindRuntimeInst` assembly point, adapter catalog/host/lease, shared stores, SessionService/Driver/Supervisor and lifecycle hooks. |
+| [`packages/core`](packages/core) | `@ludensagent/core` | L3 · Mind Runtime | Game-agnostic cognitive core: Agent Loop, Context Engine, Reasoning, P5–P8 subsystems, F4/F5 disclosure & workspace, and LLM Providers. |
+| [`packages/capabilities`](packages/capabilities) | `@ludensagent/capabilities` | L2 · Domain (Capabilities) | Skill contracts, append-only registry, Schema-1 IR & `ludens.skill-js` AST validation, discovery, resolution and evolution. |
+| [`packages/execution`](packages/execution) | `@ludensagent/execution` | L2 · Domain (Execution) | `SkillAdapterPort`, admission/grants, budgets, effect ledger, IR interpreter, isolated Worker `js-runner`, checkpoints, material store and replay. |
+| [`packages/cognitive-resources`](packages/cognitive-resources) | `@ludensagent/cognitive-resources` | L2 · Domain (Cognition) | Memory (SQLite/Hindsight), Knowledge (FTS5), World Model, Spatial Cognition, 5D Affect, General Cognitive Core and learning records. |
+| [`packages/testing/gridworld-adapter`](packages/testing/gridworld-adapter) | `@ludensagent/gridworld-adapter` | L1 · Game Adapter (Ref) | Neutral 8×8 gridworld adapter used to test composition contracts and run offline smoke checks against an in-process L0 world. |
 | [`examples`](examples) | — | Examples | Runnable `MindRuntime`, single-session Gridworld, Control Plane adapter catalog and P8 diagnostics examples. |
 | [`scripts`](scripts) | — | Scripts | Operator verification scripts (`console-smoke.mjs`, `supervise.mjs`, `verify-capabilities-package.mjs`). |
 | [`docs`](docs) | — | Docs | Architecture specs, ADRs (`docs/adr/`), LIPs (`docs/lips/`), runtime guides and operation manuals. |
@@ -61,14 +61,14 @@ cd Ludens
 npm install
 ```
 
-> Root `package.json` currently references optional local tarballs for external Minecraft artifacts (`@ludens/minecraft-adapter` and `curio-minecraft-3d-memory`). For a standalone checkout without those sibling tarballs, remove those entries from `package.json` before `npm install`, or follow the [Minecraft Adapter Deployment Manual](docs/extensions/minecraft-adapter-deployment.md).
+> `@ludensagent/console` depends on the published `@ludensagent/minecraft-3d-memory@0.11.8` package for offline Voxel Atlas pathfinding preview. To connect a live Minecraft Java 1.20.1 server, also install `@ludensagent/minecraft-adapter` following the [Minecraft Adapter Deployment Manual](docs/extensions/minecraft-adapter-deployment.md).
 
 ### Run the Control Plane and Web Console
 
 Build the console static bundle once, then launch the local Control Plane against the built-in Gridworld catalog:
 
 ```sh
-npm run build --workspace @ludens/console
+npm run build --workspace @ludensagent/console
 node packages/control-plane/src/cli.ts serve \
   --data ./.ludens-dev \
   --catalog ./examples/control-plane/adapters.catalog.ts
@@ -92,7 +92,7 @@ node packages/control-plane/src/cli.ts daemon status --data ./.ludens-dev
 node packages/control-plane/src/cli.ts daemon stop --data ./.ludens-dev
 ```
 
-During frontend development, run `npm run dev --workspace @ludens/console` alongside `serve`; Vite proxies `/api` requests to `http://127.0.0.1:7777`.
+During frontend development, run `npm run dev --workspace @ludensagent/console` alongside `serve`; Vite proxies `/api` requests to `http://127.0.0.1:7777`.
 
 ### Run the single-session Gridworld example
 
@@ -109,17 +109,17 @@ Optional environment variables: `LUDENS_MODEL_ID`, `LUDENS_MODEL_DELIBERATE`, `L
 
 ### Embed MindRuntime directly
 
-`createMindRuntimeInst` in `@ludens/core/runtime` is the single authoritative runtime factory:
+`createMindRuntimeInst` in `@ludensagent/core/runtime` is the single authoritative runtime factory:
 
 ```ts
-import { createMindRuntimeInst } from "@ludens/core/runtime";
-import { createInMemorySessionStorage } from "@ludens/core/session";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime";
+import { createInMemorySessionStorage } from "@ludensagent/core/session";
 import {
   DEFAULT_FAST_REASONING_TEMPLATE,
   buildReasoningProfiles,
-} from "@ludens/core/reasoning";
-import type { ContextPromptSource } from "@ludens/core/context";
-import type { ModelProvider } from "@ludens/core/providers";
+} from "@ludensagent/core/reasoning";
+import type { ContextPromptSource } from "@ludensagent/core/context";
+import type { ModelProvider } from "@ludensagent/core/providers";
 
 declare const model: ModelProvider; // e.g. createOpenAiCompatibleProvider(...) or createDeepSeekProvider(...)
 
@@ -156,8 +156,8 @@ See [docs/runtime/mind-runtime.md](docs/runtime/mind-runtime.md) for progressive
 Adapters are statically linked `GameAdapterModule` packages declared in an operator-owned catalog file. Package manifests (`ludens.game.json`, validated against [`docs/architecture/schemas/ludens-game-manifest.schema.json`](docs/architecture/schemas/ludens-game-manifest.schema.json)) carry data only; installing a package or registering a skill never creates an execution grant.
 
 ```ts
-import { defineAdapterCatalog } from "@ludens/composition/packages";
-import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
+import { defineAdapterCatalog } from "@ludensagent/composition/packages";
+import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";
 
 export default defineAdapterCatalog([createGridworldAdapterModule()]);
 ```
@@ -193,8 +193,8 @@ npm run typecheck
 npm test
 
 # Run tests for a single workspace
-npm run test --workspace @ludens/core
-npm run test --workspace @ludens/console
+npm run test --workspace @ludensagent/core
+npm run test --workspace @ludensagent/console
 
 # Node native coverage inside a backend workspace
 node --test --experimental-test-coverage "packages/core/test/**/*.test.ts"
@@ -208,7 +208,7 @@ node examples/mind-runtime/cognition.ts --deny-work
 node scripts/console-smoke.mjs
 
 # Prompt-cache replay benchmark
-npm run bench:cache --workspace @ludens/core
+npm run bench:cache --workspace @ludensagent/core
 ```
 
 Automated suites and scripted examples verify contracts, state transitions, permission boundaries, persistence/recovery and SSE framing. They do not measure real-model decision quality, live game performance or provider billing.
@@ -219,12 +219,12 @@ Automated suites and scripted examples verify contracts, state transitions, perm
 |---|---|
 | [INSTALL.md](INSTALL.md) | Agent-executable installation and verification runbook (`OBJECTIVE`, `DONE WHEN`, guardrails). |
 | [AGENTS.md](AGENTS.md) | Mandatory development rules, Agent autonomy boundaries and review workflow. |
-| [CODING_STANDARDS.md](CODING_STANDARDS.md) | Code review standards, `@ludens/core/<module>` import rules and testing seams. |
+| [CODING_STANDARDS.md](CODING_STANDARDS.md) | Code review standards, `@ludensagent/core/<module>` import rules and testing seams. |
 | [docs/runtime/mind-runtime.md](docs/runtime/mind-runtime.md) | MindRuntime public API, A0–A4 configurations and lifecycle contracts. |
 | [docs/extensions/control-plane-api.md](docs/extensions/control-plane-api.md) | Control Plane CLI, auth, idempotency, REST routes and SSE events. |
 | [docs/extensions/package-lifecycle-operation-manual.md](docs/extensions/package-lifecycle-operation-manual.md) | Adapter package installation, enablement and lifecycle operations. |
 | [docs/extensions/provider-operation-manual.md](docs/extensions/provider-operation-manual.md) | Model provider setup and prompt-cache verification. |
-| [docs/extensions/minecraft-adapter-deployment.md](docs/extensions/minecraft-adapter-deployment.md) | Deploying the external `@ludens/minecraft-adapter` module. |
+| [docs/extensions/minecraft-adapter-deployment.md](docs/extensions/minecraft-adapter-deployment.md) | Deploying the external `@ludensagent/minecraft-adapter` module. |
 | [docs/architecture/l3-game-integration-architecture.md](docs/architecture/l3-game-integration-architecture.md) | Game integration architecture and layer responsibilities. |
 | [docs/architecture/l3-composition-and-trust-boundary.md](docs/architecture/l3-composition-and-trust-boundary.md) | Composition kernel rules and executable-code trust boundary. |
 | [docs/architecture/l5-cognitive-information-resources.md](docs/architecture/l5-cognitive-information-resources.md) | Memory, Knowledge, World Model and Spatial Cognition architecture. |
@@ -236,11 +236,10 @@ Architecture Decision Records (`0001`–`0034`) are maintained in [`docs/adr/`](
 ## Known limitations
 
 - Backend packages run TypeScript source directly on Node.js 24 and do not currently emit `dist` bundles or published npm artifacts.
-- Root `package.json` includes local `file:../...` references to optional external Minecraft tarballs (`@ludens/minecraft-adapter`, `curio-minecraft-3d-memory`), which are not vendored in this repository.
 - Adapter runtimes must be statically linked into the operator catalog and require a control-plane restart to add or upgrade; manifests cannot load executable code at runtime.
 - The local Control Plane targets loopback deployments (`127.0.0.1`); remote TLS termination and reverse-proxy authentication are out of scope for v1.
 - Offline unit tests and scripted examples validate framework mechanisms only; real-model autonomy, live game behavior and provider cache savings require separate live evaluations.
 
 ## License
 
-`@ludens/core` declares the **Apache License 2.0** in [`packages/core/package.json`](packages/core/package.json). A repository-root `LICENSE` file has not yet been added.
+`@ludensagent/core` declares the **Apache License 2.0** in [`packages/core/package.json`](packages/core/package.json). A repository-root `LICENSE` file has not yet been added.

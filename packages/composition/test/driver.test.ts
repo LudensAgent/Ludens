@@ -12,38 +12,38 @@ import type {
   AdapterRunObservation,
   GameAdapterHost,
   GameAdapterModule,
-} from "@ludens/composition/adapter-module";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { gridworldBaseDefinitionFor } from "@ludens/gridworld-adapter";
+} from "@ludensagent/composition/adapter-module";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { gridworldBaseDefinitionFor } from "@ludensagent/gridworld-adapter";
 import {
   createAdapterCatalog,
   createPackageLifecycle,
   createPackageStateStore,
   type OperatorRef,
-} from "@ludens/composition/packages";
+} from "@ludensagent/composition/packages";
 import {
   createProfileStore,
   createSessionSpecStore,
   type SessionSpec,
-} from "@ludens/composition/profiles";
+} from "@ludensagent/composition/profiles";
 import {
   buildSessionReasoningProfiles,
   createSessionService,
-} from "@ludens/composition/session-service";
-import { createSessionStateStore } from "@ludens/composition/session-state";
-import { createDeploymentStores } from "@ludens/composition/stores";
+} from "@ludensagent/composition/session-service";
+import { createSessionStateStore } from "@ludensagent/composition/session-state";
+import { createDeploymentStores } from "@ludensagent/composition/stores";
 import {
   createSessionDriver,
   type DriverServicePort,
   type DriverTimer,
-} from "@ludens/composition/driver";
-import { createWakeupStore, type WakeupStore } from "@ludens/composition/wakeups";
-import type { ContextSignal } from "@ludens/core/context";
-import { createFileWorkingContextPersistence, createWorkingContextStore } from "@ludens/core/context-state";
-import type { ModelProvider } from "@ludens/core/providers";
-import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
-import { DEFAULT_FAST_REASONING_TEMPLATE } from "@ludens/core/reasoning";
-import type { MindRuntimeRunInput } from "@ludens/core/runtime";
+} from "@ludensagent/composition/driver";
+import { createWakeupStore, type WakeupStore } from "@ludensagent/composition/wakeups";
+import type { ContextSignal } from "@ludensagent/core/context";
+import { createFileWorkingContextPersistence, createWorkingContextStore } from "@ludensagent/core/context-state";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { ModelRequest, ModelResponse } from "@ludensagent/core/protocol";
+import { DEFAULT_FAST_REASONING_TEMPLATE } from "@ludensagent/core/reasoning";
+import type { MindRuntimeRunInput } from "@ludensagent/core/runtime";
 import { REFERENCE } from "./packages-fixtures.ts";
 
 const PACKAGE_ID = "ludens.gridworld";
@@ -1413,10 +1413,10 @@ describe("Session Driver", () => {
       await fx.driver.start("session-1");
       assert.equal(fx.requests.length, 1);
       const store = (
-        await import("@ludens/core/context-state")
+        await import("@ludensagent/core/context-state")
       ).createWorkingContextStore({
         persistence: (
-          await import("@ludens/core/context-state")
+          await import("@ludensagent/core/context-state")
         ).createFileWorkingContextPersistence({
           dataDir: join(fx.dataDir, "sessions", "session-1", "workspace"),
         }),

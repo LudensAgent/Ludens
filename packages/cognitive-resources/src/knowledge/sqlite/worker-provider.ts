@@ -1,8 +1,8 @@
-import type { KnowledgeCallContext, KnowledgeIngestionInput } from "@ludens/cognitive-resources/knowledge";
+import type { KnowledgeCallContext, KnowledgeIngestionInput } from "@ludensagent/cognitive-resources/knowledge";
 import {
   prepareKnowledgeIngestion, type SqliteKnowledgeProvider, type SqliteKnowledgeProviderOptions,
-} from "@ludens/cognitive-resources/knowledge/sqlite/provider";
-import type { KnowledgeWorkerProvider } from "@ludens/cognitive-resources/knowledge/sqlite/worker-protocol";
+} from "@ludensagent/cognitive-resources/knowledge/sqlite/provider";
+import type { KnowledgeWorkerProvider } from "@ludensagent/cognitive-resources/knowledge/sqlite/worker-protocol";
 import { openSqliteWorker } from "../../sqlite/worker-client.ts";
 import type { SqliteWorkerOptions } from "../../sqlite/worker-protocol.ts";
 

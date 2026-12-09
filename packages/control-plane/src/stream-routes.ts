@@ -9,15 +9,15 @@
 
 import type { ServerResponse } from "node:http";
 
-import type { SessionService } from "@ludens/composition/session-service";
-import { API_PREFIX } from "@ludens/control-plane/api-types";
-import type { ControlEvent, EventHub } from "@ludens/control-plane/event-hub";
-import { HttpError, type ControlRoute } from "@ludens/control-plane/http";
+import type { SessionService } from "@ludensagent/composition/session-service";
+import { API_PREFIX } from "@ludensagent/control-plane/api-types";
+import type { ControlEvent, EventHub } from "@ludensagent/control-plane/event-hub";
+import { HttpError, type ControlRoute } from "@ludensagent/control-plane/http";
 import {
   objectBody,
   requiredString,
-} from "@ludens/control-plane/route-utils";
-import type { StreamTicketStore } from "@ludens/control-plane/stream-tickets";
+} from "@ludensagent/control-plane/route-utils";
+import type { StreamTicketStore } from "@ludensagent/control-plane/stream-tickets";
 
 const MAX_STREAM_SESSIONS = 20;
 const WRITE_BACKLOG_LIMIT = 1_000_000;

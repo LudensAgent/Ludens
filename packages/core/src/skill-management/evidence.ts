@@ -7,20 +7,20 @@
  * immutable evidence record.
  */
 
-import { parseDerivedArtifact } from "@ludens/capabilities/js/parser";
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import { parseDerivedArtifact } from "@ludensagent/capabilities/js/parser";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   irFactsOfDefinition,
   mapTrialEvidence,
   type TrialExecutionFact,
   type TrialVerification,
-} from "@ludens/capabilities/evolution";
-import { resultRefFor } from "@ludens/execution";
-import type { ExecutionMaterial } from "@ludens/execution";
+} from "@ludensagent/capabilities/evolution";
+import { resultRefFor } from "@ludensagent/execution";
+import type { ExecutionMaterial } from "@ludensagent/execution";
 import {
   ExecutionError,
   invalidExecutionInput,
-} from "@ludens/core/execution/errors.ts";
+} from "@ludensagent/core/execution/errors.ts";
 import type {
   RecordTrialFromExecutionInput,
   RecordTrialResult,
@@ -28,7 +28,7 @@ import type {
   RecordUsageResult,
   SkillEvidenceRecorder,
   SkillEvidenceRecorderOptions,
-} from "@ludens/core/skill-management/types.ts";
+} from "@ludensagent/core/skill-management/types.ts";
 
 function nonEmpty(value: unknown, field: string): string {
   if (typeof value !== "string" || value.length === 0) {

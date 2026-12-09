@@ -7,7 +7,7 @@
  * cross-package error hierarchy.
  */
 
-import { RegistryError } from "@ludens/capabilities/registry/errors";
+import { RegistryError } from "@ludensagent/capabilities/registry/errors";
 
 export type SkillDiscoveryErrorCode =
   | "invalid_input"

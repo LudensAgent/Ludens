@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
 
-import type { GameAdapterModule } from "@ludens/composition/adapter-module";
+import type { GameAdapterModule } from "@ludensagent/composition/adapter-module";
 import {
   AdmissionGateError,
   createAdapterCatalog,
@@ -18,20 +18,20 @@ import {
   type PackageLifecycle,
   type PackageLifecycleOptions,
   type PackageRecord,
-} from "@ludens/composition/packages";
+} from "@ludensagent/composition/packages";
 import {
   createDeploymentStores,
   type KnowledgeStore,
-} from "@ludens/composition/stores";
-import { RegistryError } from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
+} from "@ludensagent/composition/stores";
+import { RegistryError } from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
 import {
   GRIDWORLD_BASE_SKILLS,
   gridworldBaseDefinitionFor,
-} from "@ludens/gridworld-adapter";
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
-import type { KnowledgeIngestionInput } from "@ludens/cognitive-resources/knowledge";
-import type { SkillRegistry } from "@ludens/capabilities/registry";
+} from "@ludensagent/gridworld-adapter";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
+import type { KnowledgeIngestionInput } from "@ludensagent/cognitive-resources/knowledge";
+import type { SkillRegistry } from "@ludensagent/capabilities/registry";
 import {
   REFERENCE,
   editManifest,

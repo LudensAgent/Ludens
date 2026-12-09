@@ -3,11 +3,11 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { describe, it } from "node:test";
 
-import { createAdapterModuleValidator } from "@ludens/composition/adapter-module";
-import type { BaseImplementationIdentity } from "@ludens/execution";
-import { mapL3SpatialScope } from "@ludens/core/extensions";
-import type { GameSignal } from "@ludens/core/events";
-import type { WorldObservationBatch } from "@ludens/cognitive-resources/world";
+import { createAdapterModuleValidator } from "@ludensagent/composition/adapter-module";
+import type { BaseImplementationIdentity } from "@ludensagent/execution";
+import { mapL3SpatialScope } from "@ludensagent/core/extensions";
+import type { GameSignal } from "@ludensagent/core/events";
+import type { WorldObservationBatch } from "@ludensagent/cognitive-resources/world";
 
 import {
   createGridworldAdapterModule,
@@ -24,7 +24,7 @@ import {
   GRIDWORLD_SPATIAL_FRAME,
   GRIDWORLD_SPATIAL_SPACE,
   type GridworldHost,
-} from "@ludens/gridworld-adapter";
+} from "@ludensagent/gridworld-adapter";
 import {
   GRIDWORLD_BASE_SKILLS,
   GRIDWORLD_CONTRACTS,
@@ -33,7 +33,7 @@ import {
   GRIDWORLD_MANIFEST,
   gridworldBaseDefinition,
   gridworldBaseDefinitionFor,
-} from "@ludens/gridworld-adapter";
+} from "@ludensagent/gridworld-adapter";
 
 const BINDING = { portId: "gridworld-port", scopeId: "world-1" };
 

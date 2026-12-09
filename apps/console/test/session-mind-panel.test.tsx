@@ -2,11 +2,11 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createApiClient } from "@ludens/console/api/client";
-import { createAuthStore } from "@ludens/console/auth/store";
-import { ConsoleProvider } from "@ludens/console/console-context";
-import { SessionMindPanel } from "@ludens/console/pages/session-mind-panel";
-import { createStreamStore } from "@ludens/console/stream/store";
+import { createApiClient } from "@ludensagent/console/api/client";
+import { createAuthStore } from "@ludensagent/console/auth/store";
+import { ConsoleProvider } from "@ludensagent/console/console-context";
+import { SessionMindPanel } from "@ludensagent/console/pages/session-mind-panel";
+import { createStreamStore } from "@ludensagent/console/stream/store";
 import { affectStatusSample } from "./api-samples";
 
 const dimensions = [

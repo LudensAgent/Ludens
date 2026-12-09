@@ -3,14 +3,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { AffectSessionController, classifySignalForAffect, loadStoppedSessionAffect } from "@ludens/composition/affect-controller";
+import { AffectSessionController, classifySignalForAffect, loadStoppedSessionAffect } from "@ludensagent/composition/affect-controller";
 import {
   createAgendaStore,
   type WorkingContext,
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
-} from "@ludens/core/context-state";
-import type { GameSignal } from "@ludens/core/events";
+} from "@ludensagent/core/context-state";
+import type { GameSignal } from "@ludensagent/core/events";
 
 const signal = (type: string, urgency: GameSignal["urgency"] = "critical", timestamp = 0): GameSignal => ({
   id: type,

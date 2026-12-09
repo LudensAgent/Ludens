@@ -15,8 +15,8 @@ import {
   CONTRACT_VERSION,
   type ResourceDiagnostics,
   type ResourceIssue,
-} from "@ludens/cognitive-resources/contracts";
-import { parseSpatialQuery } from "@ludens/cognitive-resources/spatial/validation";
+} from "@ludensagent/cognitive-resources/contracts";
+import { parseSpatialQuery } from "@ludensagent/cognitive-resources/spatial/validation";
 import {
   SPATIAL_FACTS_LIMITS,
   type SpatialDescribeResult,
@@ -25,14 +25,14 @@ import {
   type SpatialSpaceDescription,
   type SpatialValidateRefsResult,
   type SpatialWindowSnapshot,
-} from "@ludens/cognitive-resources/spatial/contracts/facts";
+} from "@ludensagent/cognitive-resources/spatial/contracts/facts";
 import {
   assertSpatialBinding,
   spatialScopeKey,
   type SpatialReadTarget,
   type SpatialScope,
   type SpatialWorkLimits,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import {
   type SpatialAssessmentStatus,
   type SpatialCompletionStatus,
@@ -42,7 +42,7 @@ import {
   type SpatialRelationKind,
   type SpatialRelationRecord,
   type SpatialView,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 import {
   createSpatialProviderIdentity,
   type SpatialCallContext,
@@ -53,40 +53,40 @@ import {
   type SpatialRelateQuery,
   type SpatialResult,
   type SpatialWorkStats,
-} from "@ludens/cognitive-resources/spatial/contracts/query";
+} from "@ludensagent/cognitive-resources/spatial/contracts/query";
 import {
   deriveSpatialReadLimits,
   type SpatialFactsBridge,
-} from "@ludens/cognitive-resources/spatial/facts/bridge";
+} from "@ludensagent/cognitive-resources/spatial/facts/bridge";
 import {
   selectSpatialAnalysis,
   type SpatialAnalysisSelection,
-} from "@ludens/cognitive-resources/spatial/analysis/select";
+} from "@ludensagent/cognitive-resources/spatial/analysis/select";
 import type {
   SpatialAnalysisOutput,
-} from "@ludens/cognitive-resources/spatial/analysis/types";
+} from "@ludensagent/cognitive-resources/spatial/analysis/types";
 import {
   buildProjection,
   projectionRequestKey,
-} from "@ludens/cognitive-resources/spatial/projection/build";
+} from "@ludensagent/cognitive-resources/spatial/projection/build";
 import {
   SpatialProjectionCache,
-} from "@ludens/cognitive-resources/spatial/cache/projection-cache";
+} from "@ludensagent/cognitive-resources/spatial/cache/projection-cache";
 import {
   buildOrganization,
-} from "@ludens/cognitive-resources/spatial/organization/build";
+} from "@ludensagent/cognitive-resources/spatial/organization/build";
 import {
   compareProjections,
-} from "@ludens/cognitive-resources/spatial/projection/compare";
+} from "@ludensagent/cognitive-resources/spatial/projection/compare";
 import type {
   SpatialInvalidationTracker,
-} from "@ludens/cognitive-resources/spatial/invalidation/tracker";
+} from "@ludensagent/cognitive-resources/spatial/invalidation/tracker";
 import {
   interpretSpatialStructure,
-} from "@ludens/cognitive-resources/spatial/interpretation/analyze";
+} from "@ludensagent/cognitive-resources/spatial/interpretation/analyze";
 import type {
   SpatialArchetypeSource,
-} from "@ludens/cognitive-resources/spatial/interpretation/types";
+} from "@ludensagent/cognitive-resources/spatial/interpretation/types";
 
 export interface SpatialCognitionProviderOptions {
   readonly facts: SpatialFactsBridge;

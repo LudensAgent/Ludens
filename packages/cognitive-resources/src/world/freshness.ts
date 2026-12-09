@@ -8,17 +8,17 @@
  * global TTL cannot prove a fact false.
  */
 
-import type { Freshness } from "@ludens/cognitive-resources/contracts";
-import type { WorldSubjectRef } from "@ludens/cognitive-resources/world/identity";
+import type { Freshness } from "@ludensagent/cognitive-resources/contracts";
+import type { WorldSubjectRef } from "@ludensagent/cognitive-resources/world/identity";
 import type {
   WorldFactAssertionRef,
   WorldKnowledgeState,
-} from "@ludens/cognitive-resources/world/state";
-import type { WorldFactOrigin } from "@ludens/cognitive-resources/world/observation";
+} from "@ludensagent/cognitive-resources/world/state";
+import type { WorldFactOrigin } from "@ludensagent/cognitive-resources/world/observation";
 import type {
   WorldPropertyKey,
   WorldPropertyValue,
-} from "@ludens/cognitive-resources/world/property";
+} from "@ludensagent/cognitive-resources/world/property";
 
 export interface WorldFreshnessRule {
   /** Optional exact property filter. */

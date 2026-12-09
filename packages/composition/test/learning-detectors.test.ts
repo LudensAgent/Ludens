@@ -18,14 +18,14 @@ import {
   type ReflexPreemptionFactData,
   type SetbackDeclaration,
   type WorldChangeFactData,
-} from "@ludens/composition/learning-detectors";
+} from "@ludensagent/composition/learning-detectors";
 import type {
   LearningDetector,
   LearningDetectorContext,
   LearningFact,
   LearningSignal,
-} from "@ludens/composition/learning-signals";
-import type { SkillRef } from "@ludens/capabilities/contracts";
+} from "@ludensagent/composition/learning-signals";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 
 const START = Date.parse("2026-11-20T00:00:00.000Z");
 const MINUTE = 60_000;

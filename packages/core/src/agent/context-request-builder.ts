@@ -1,26 +1,26 @@
 import { randomUUID } from "node:crypto";
 
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isNonEmptyString,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 import type {
   ModelCallId,
   RunId,
   SessionId,
   TurnId,
-} from "@ludens/core/protocol/ids.ts";
-import type { ReasoningRequest } from "@ludens/core/protocol/model.ts";
-import { AgentLoopError } from "@ludens/core/agent/errors.ts";
+} from "@ludensagent/core/protocol/ids.ts";
+import type { ReasoningRequest } from "@ludensagent/core/protocol/model.ts";
+import { AgentLoopError } from "@ludensagent/core/agent/errors.ts";
 import type {
   AgentBuildInput,
   AgentModelResolution,
   AgentRequestBuilder,
   AgentRunResolutionInput,
-} from "@ludens/core/agent/types.ts";
-import { isContextError } from "@ludens/core/context/errors.ts";
+} from "@ludensagent/core/agent/types.ts";
+import { isContextError } from "@ludensagent/core/context/errors.ts";
 import type {
   CompactionResult,
   ContextBuildResult,
@@ -30,8 +30,8 @@ import type {
   ContextProjectionPlan,
   ContextRetrievalPlan,
   ContextSignal,
-} from "@ludens/core/context/types.ts";
-import type { MindTrigger } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { MindTrigger } from "@ludensagent/core/session/types.ts";
 
 type Resolvable<T> = T | ((input: AgentRunResolutionInput) => T);
 

@@ -4,13 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import type { GameAdapterHost, GameAdapterModule } from "@ludens/composition/adapter-module";
-import type { SupervisorTimer } from "@ludens/composition/session-supervisor";
-import { createControlPlaneApp } from "@ludens/control-plane/app";
-import { createAuditLog } from "@ludens/control-plane/audit";
-import { loadControlPlaneConfig } from "@ludens/control-plane/config";
-import { createControlPlaneServer } from "@ludens/control-plane/server";
-import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
+import type { GameAdapterHost, GameAdapterModule } from "@ludensagent/composition/adapter-module";
+import type { SupervisorTimer } from "@ludensagent/composition/session-supervisor";
+import { createControlPlaneApp } from "@ludensagent/control-plane/app";
+import { createAuditLog } from "@ludensagent/control-plane/audit";
+import { loadControlPlaneConfig } from "@ludensagent/control-plane/config";
+import { createControlPlaneServer } from "@ludensagent/control-plane/server";
+import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";
 
 function createControllableTimer(initialNow = 100_000): {
   readonly clock: () => number;

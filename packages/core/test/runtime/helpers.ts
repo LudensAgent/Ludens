@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 
-import type { ContextPromptSource } from "@ludens/core/context/types.ts";
+import type { ContextPromptSource } from "@ludensagent/core/context/types.ts";
 import {
   isMindRuntimeError,
-} from "@ludens/core/runtime/index.ts";
-import type { MindRuntimeErrorCode } from "@ludens/core/runtime/errors.ts";
-import type { MindRuntimeInstOptions } from "@ludens/core/runtime/types.ts";
-import type { ReasoningProfiles } from "@ludens/core/reasoning/types.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import type { SessionStorage } from "@ludens/core/session/storage.ts";
+} from "@ludensagent/core/runtime/index.ts";
+import type { MindRuntimeErrorCode } from "@ludensagent/core/runtime/errors.ts";
+import type { MindRuntimeInstOptions } from "@ludensagent/core/runtime/types.ts";
+import type { ReasoningProfiles } from "@ludensagent/core/reasoning/types.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import type { SessionStorage } from "@ludensagent/core/session/storage.ts";
 import type { FakeProvider } from "../agent/helpers.ts";
 import { createClock } from "../session/helpers.ts";
 

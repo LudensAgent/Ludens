@@ -2,22 +2,22 @@ import {
   isNonEmptyString,
   isPlainObject,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import type { ToolCall, ToolResult } from "@ludens/core/protocol/message.ts";
-import type { ToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { ToolCall, ToolResult } from "@ludensagent/core/protocol/message.ts";
+import type { ToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import type {
   RegisteredTool,
   ToolArgumentIssue,
   ToolCallContext,
   ToolContext,
-} from "@ludens/core/tools/types.ts";
-import type { EvidenceLedger } from "@ludens/core/subagents/evidence.ts";
+} from "@ludensagent/core/tools/types.ts";
+import type { EvidenceLedger } from "@ludensagent/core/subagents/evidence.ts";
 import type {
   ResearchBudget,
   ResearchConclusionInput,
   ResearchReportInput,
-} from "@ludens/core/subagents/types.ts";
+} from "@ludensagent/core/subagents/types.ts";
 
 export const REPORT_TOOL_NAME = "subagent__report";
 

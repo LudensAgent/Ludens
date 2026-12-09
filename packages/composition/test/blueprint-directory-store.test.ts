@@ -4,13 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { createDirectorySpatialBlueprintStore } from "@ludens/composition/blueprint-directory-store";
+import { createDirectorySpatialBlueprintStore } from "@ludensagent/composition/blueprint-directory-store";
 import {
   DEFAULT_GENERIC_BLUEPRINT_CODEC,
   type BlueprintFormatCodec,
   type SpatialBlueprintCell,
   type SpatialBlueprintRecord,
-} from "@ludens/core/extensions";
+} from "@ludensagent/core/extensions";
 
 function makeLargeBuilding(width: number, depth: number, height: number): SpatialBlueprintRecord {
   const cells: SpatialBlueprintCell[] = [];

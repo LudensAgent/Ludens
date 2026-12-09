@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { parseActiveContextSnapshot } from "@ludens/core/session/active-context-store.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
+import { parseActiveContextSnapshot } from "@ludensagent/core/session/active-context-store.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
 import {
   parseStoredMessage,
   parseStoredToolCalls,
-} from "@ludens/core/session/stored-message.ts";
+} from "@ludensagent/core/session/stored-message.ts";
 import {
   normalizeSearchLimit,
   normalizeTranscriptRange,
   pendingAfter,
   snippetFor,
-} from "@ludens/core/session/transcript-utils.ts";
+} from "@ludensagent/core/session/transcript-utils.ts";
 
 function expectError(fn: () => unknown, code: SessionError["code"]): void {
   assert.throws(fn, (error: unknown) => {

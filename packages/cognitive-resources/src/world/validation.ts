@@ -22,7 +22,7 @@ import {
   type Provenance,
   type ResourceRef,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   normalizeSubjectRef,
   normalizeWorldIdentity,
@@ -38,7 +38,7 @@ import {
   type WorldIdentity,
   type WorldObjectRef,
   type WorldSubjectRef,
-} from "@ludens/cognitive-resources/world/identity";
+} from "@ludensagent/cognitive-resources/world/identity";
 import {
   WORLD_BATCH_LIMITS,
   WORLD_FACT_ORIGINS,
@@ -49,18 +49,18 @@ import {
   type WorldObservationBatch,
   type WorldObservationInput,
   type WorldRetractionObservation,
-} from "@ludens/cognitive-resources/world/observation";
+} from "@ludensagent/cognitive-resources/world/observation";
 import {
   WORLD_PROPERTY_LIMITS,
   WORLD_PROPERTY_VALUE_TYPES,
   isBoundedJson,
   type WorldPropertyKey,
   type WorldPropertyValue,
-} from "@ludens/cognitive-resources/world/property";
+} from "@ludensagent/cognitive-resources/world/property";
 import type {
   WorldFreshnessPolicy,
   WorldFreshnessRule,
-} from "@ludens/cognitive-resources/world/freshness";
+} from "@ludensagent/cognitive-resources/world/freshness";
 import {
   WORLD_CHANGE_KINDS,
   WORLD_KNOWLEDGE_STATUSES,
@@ -71,8 +71,8 @@ import {
   type WorldKnowledgeState,
   type WorldKnowledgeStatus,
   type WorldStateRevision,
-} from "@ludens/cognitive-resources/world/state";
-import type { WorldProjectionRecord } from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/state";
+import type { WorldProjectionRecord } from "@ludensagent/cognitive-resources/world/ports";
 import {
   WORLD_FRESHNESS_STATUSES,
   WORLD_QUERY_LIMITS,
@@ -81,7 +81,7 @@ import {
   type WorldRevisionQuery,
   type WorldStateQuery,
   type WorldUnknownQuery,
-} from "@ludens/cognitive-resources/world/query";
+} from "@ludensagent/cognitive-resources/world/query";
 
 const WORLD_IDENTITY_KEYS = [
   "worldId",

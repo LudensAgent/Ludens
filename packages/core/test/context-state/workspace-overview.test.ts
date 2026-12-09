@@ -4,7 +4,7 @@ import test from "node:test";
 import {
   extractWorkspaceAnchorLocations, parseAssetDurability, resolveEffectiveGoalKind,
   type ApproachExpenditureLedgerFact, type WorkingContextApproach,
-} from "@ludens/core/context-state";
+} from "@ludensagent/core/context-state";
 import {
   mergeNoActiveWorkspaceFocus,
   mergeWorkingContextFocus,
@@ -16,11 +16,11 @@ import {
   resolveParentProject,
   workspaceCarriedNeeds,
   type WorkspaceRuntimeFacts,
-} from "@ludens/core/context-state/workspace-overview.ts";
+} from "@ludensagent/core/context-state/workspace-overview.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   type WorkingContext,
-} from "@ludens/core/context-state/workspace-types.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
 
 function workspaceOf(
   overrides: Partial<WorkingContext> = {}

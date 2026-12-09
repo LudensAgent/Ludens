@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import {
   isSummaryMessage,
   toolResultToMessage,
-} from "@ludens/core/protocol/message.ts";
-import { toOpenAiChatRequest } from "@ludens/core/providers/openai-chat-mapper.ts";
+} from "@ludensagent/core/protocol/message.ts";
+import { toOpenAiChatRequest } from "@ludensagent/core/providers/openai-chat-mapper.ts";
 import { baseRequest } from "../helpers.ts";
 
 test("summary messages are identified by kind or the sum_ id convention", () => {

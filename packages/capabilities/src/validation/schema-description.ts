@@ -12,7 +12,7 @@ import {
   isOptionalField,
   type SkillDataSchema,
   type SkillScalarSchema,
-} from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/validation/contracts";
 
 const INDENT = "  ";
 

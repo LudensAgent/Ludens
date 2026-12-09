@@ -15,7 +15,7 @@ import {
   type PackageRecord,
   type PackageStateSnapshot,
   type TrustedModuleFacts,
-} from "@ludens/composition/packages";
+} from "@ludensagent/composition/packages";
 import { REFERENCE, editManifest, tempPackage } from "./packages-fixtures.ts";
 
 const PACKAGE_ID = "ludens.gridworld";
@@ -27,7 +27,7 @@ function packageRecord(
     packageId: PACKAGE_ID,
     packageVersion: "1.0.0",
     adapterId: "gridworld",
-    moduleId: "@ludens/gridworld-adapter",
+    moduleId: "@ludensagent/gridworld-adapter",
     runtimeVersion: "0.1.0",
     moduleDigest: `sha256:${"a".repeat(64)}`,
     manifestDigest: `sha256:${"b".repeat(64)}`,
@@ -675,7 +675,7 @@ describe("adapter catalog", () => {
     const entry = entries[0]!;
     assert.equal(entry.packageId, PACKAGE_ID);
     assert.equal(entry.packageVersion, "1.0.0");
-    assert.equal(entry.moduleId, "@ludens/gridworld-adapter");
+    assert.equal(entry.moduleId, "@ludensagent/gridworld-adapter");
     assert.equal(catalog.get(PACKAGE_ID), entry);
     assert.equal(catalog.get("missing"), undefined);
     assert.equal(Object.isFrozen(entry), true);

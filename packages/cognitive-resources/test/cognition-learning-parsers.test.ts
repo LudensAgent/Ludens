@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 import {
   computeProposalDigest,
   parseLearningApplication,
@@ -13,10 +13,10 @@ import {
   parseLearningReviewRequest,
   parseLearningWriteIntent,
   parseMemoryWriteInput,
-} from "@ludens/cognitive-resources/cognition/learning/validation";
+} from "@ludensagent/cognitive-resources/cognition/learning/validation";
 import {
   memoryPayloadDigest,
-} from "@ludens/cognitive-resources/cognition/learning/canonical";
+} from "@ludensagent/cognitive-resources/cognition/learning/canonical";
 
 const SOURCE = {
   providerId: "execution:test",

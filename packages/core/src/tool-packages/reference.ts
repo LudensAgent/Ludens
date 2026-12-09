@@ -1,5 +1,5 @@
-import { WORLD_STATUS_TOOL_NAME } from "@ludens/core/extensions/resource-tools.ts";
-import type { ToolPackageInput } from "@ludens/core/tool-packages/types.ts";
+import { WORLD_STATUS_TOOL_NAME } from "@ludensagent/core/extensions/resource-tools.ts";
+import type { ToolPackageInput } from "@ludensagent/core/tool-packages/types.ts";
 
 /**
  * Reference system packages describing the existing P7 resource tools.

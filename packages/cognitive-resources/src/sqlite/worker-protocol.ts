@@ -5,7 +5,7 @@ import {
   DomainProviderError,
   type DomainCallContext,
   type DomainProvider,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 
 // Shared SQLite transport. Only the provider-specific entry points know the operations or options.
 export type Method<P extends DomainProvider> = Exclude<keyof P, keyof DomainProvider> & string;

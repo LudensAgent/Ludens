@@ -15,21 +15,21 @@ import { createHash } from "node:crypto";
 import {
   invalidInput,
   RegistryError,
-} from "@ludens/capabilities/registry/errors";
+} from "@ludensagent/capabilities/registry/errors";
 import {
   DEFINITION_SEMANTIC_FIELDS,
   deepFreeze,
   normalizeDefinitionInput,
-} from "@ludens/capabilities/registry/identity";
+} from "@ludensagent/capabilities/registry/identity";
 import type {
   NormalizedSkillDefinitionInput,
   SkillDefinition,
   SkillDefinitionInput,
-} from "@ludens/capabilities/registry/types";
+} from "@ludensagent/capabilities/registry/types";
 import {
   CANONICALIZATION_VERSION,
   CONTENT_SCHEMA_VERSION,
-} from "@ludens/capabilities/registry/types";
+} from "@ludensagent/capabilities/registry/types";
 
 function compareCodePoints(left: string, right: string): number {
   const leftPoints = Array.from(left);

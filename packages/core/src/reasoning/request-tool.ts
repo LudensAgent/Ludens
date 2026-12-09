@@ -1,14 +1,14 @@
-import { isNonEmptyString } from "@ludens/core/protocol/guards.ts";
+import { isNonEmptyString } from "@ludensagent/core/protocol/guards.ts";
 import {
   invalidReasoningInput,
   isReasoningError,
-} from "@ludens/core/reasoning/errors.ts";
-import type { ReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
-import { MODE_REQUEST_SCOPES } from "@ludens/core/reasoning/types.ts";
-import type { ModeRequestScope } from "@ludens/core/reasoning/types.ts";
-import { REASONING_MODES } from "@ludens/core/session/types.ts";
-import type { ReasoningMode } from "@ludens/core/session/types.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/reasoning/errors.ts";
+import type { ReasoningModeManager } from "@ludensagent/core/reasoning/mode-manager.ts";
+import { MODE_REQUEST_SCOPES } from "@ludensagent/core/reasoning/types.ts";
+import type { ModeRequestScope } from "@ludensagent/core/reasoning/types.ts";
+import { REASONING_MODES } from "@ludensagent/core/session/types.ts";
+import type { ReasoningMode } from "@ludensagent/core/session/types.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 
 export interface ReasoningModeRequestToolOptions {
   /** Only the request operation is needed; the tool never switches modes. */

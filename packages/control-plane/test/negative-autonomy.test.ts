@@ -2,20 +2,20 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import type { AgentProfileDraft } from "@ludens/composition/profiles";
-import type { GameAdapterModule } from "@ludens/composition/adapter-module";
+import type { AgentProfileDraft } from "@ludensagent/composition/profiles";
+import type { GameAdapterModule } from "@ludensagent/composition/adapter-module";
 import {
   createGridworldAdapterModule,
-} from "@ludens/gridworld-adapter";
+} from "@ludensagent/gridworld-adapter";
 import {
   createFileWorkingContextPersistence,
   createWorkingContextStore,
   type WorkingContextStore,
-} from "@ludens/core/context-state";
+} from "@ludensagent/core/context-state";
 import type {
   AdapterOperationRequest,
   BaseImplementationIdentity,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   AUTH,
   postJson,

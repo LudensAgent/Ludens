@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { createAuthStore } from "@ludens/console/auth/store";
-import { authStore } from "@ludens/console/auth/session";
+import { createAuthStore } from "@ludensagent/console/auth/store";
+import { authStore } from "@ludensagent/console/auth/session";
 
 describe("auth store", () => {
   it("exports a shared store that starts probing", () => {

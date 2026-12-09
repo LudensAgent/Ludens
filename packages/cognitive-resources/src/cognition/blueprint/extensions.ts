@@ -7,15 +7,15 @@
  * Descriptors and validators are trusted composition inputs, not model output.
  */
 
-import type { ResourceRef } from "@ludens/cognitive-resources/contracts/types";
-import { parseResourceRef } from "@ludens/cognitive-resources/contracts/validation";
+import type { ResourceRef } from "@ludensagent/cognitive-resources/contracts/types";
+import { parseResourceRef } from "@ludensagent/cognitive-resources/contracts/validation";
 import {
   assertKnownKeys,
   invalid,
   readBoundedArray,
   readRecord,
-} from "@ludens/cognitive-resources/cognition/validation-support";
-import type { BlueprintRevision } from "@ludens/cognitive-resources/cognition/blueprint/types";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
+import type { BlueprintRevision } from "@ludensagent/cognitive-resources/cognition/blueprint/types";
 
 export const BLUEPRINT_EXTENSION_KINDS = [
   "representation",

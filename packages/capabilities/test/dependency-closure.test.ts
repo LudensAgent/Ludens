@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   buildSkillClosure,
   type SkillClosureResult,
-} from "@ludens/capabilities/resolution/dependency-graph";
-import { skillRefKey } from "@ludens/capabilities/registry/identity";
-import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/resolution/dependency-graph";
+import { skillRefKey } from "@ludensagent/capabilities/registry/identity";
+import { SkillValidationFailure } from "@ludensagent/capabilities/validation/diagnostics";
 
 import {
   agentContext,

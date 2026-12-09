@@ -4,28 +4,28 @@ import {
   isPlainObject,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 import {
   isToolResultStatus,
   type ToolCall,
   type ToolResult,
-} from "@ludens/core/protocol/message.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
-import { readToolCallShape } from "@ludens/core/protocol/validation.ts";
-import { ToolError } from "@ludens/core/tools/errors.ts";
-import type { ToolErrorCode } from "@ludens/core/tools/errors.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/protocol/message.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
+import { readToolCallShape } from "@ludensagent/core/protocol/validation.ts";
+import { ToolError } from "@ludensagent/core/tools/errors.ts";
+import type { ToolErrorCode } from "@ludensagent/core/tools/errors.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import type {
   RegisteredTool,
   ToolArgumentIssue,
   ToolCallContext,
   ToolContext,
   ToolHandlerResult,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 import {
   limitToolArgumentIssues,
   validateToolArguments,
-} from "@ludens/core/tools/validation.ts";
+} from "@ludensagent/core/tools/validation.ts";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 

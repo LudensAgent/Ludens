@@ -8,10 +8,10 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { promisify } from "node:util";
 
-import type { ModelProvider } from "@ludens/core/providers";
-import type { ModelResponse } from "@ludens/core/protocol";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { ModelResponse } from "@ludensagent/core/protocol";
 
-import { createLlmTraceRecorder } from "@ludens/composition/llm-trace";
+import { createLlmTraceRecorder } from "@ludensagent/composition/llm-trace";
 
 const NOW = 1_700_000_000_000;
 
@@ -224,7 +224,7 @@ describe("LLM trace recorder", () => {
         paths: reads.mock.calls.map((call) => call.arguments[0]),
         scans: scans.mock.callCount(),
       }));
-    `, import.meta.resolve("@ludens/composition/llm-trace"), JSON.stringify(options)]);
+    `, import.meta.resolve("@ludensagent/composition/llm-trace"), JSON.stringify(options)]);
     const restart: { ids: string[]; paths: string[]; scans: number } = JSON.parse(stdout);
     assert.deepEqual(restart.ids, ["new", ...expected.slice(1)]);
     assert.ok(restart.paths.includes(sidecar), "a fresh process should restore the durable index");

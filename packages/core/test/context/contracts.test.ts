@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ContextError, isContextError } from "@ludens/core/context/errors.ts";
+import { ContextError, isContextError } from "@ludensagent/core/context/errors.ts";
 import {
   DEFAULT_DELIBERATE_CONTEXT_PROFILE,
   DEFAULT_FAST_CONTEXT_PROFILE,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 test("default context profiles match the documented starting budgets", () => {
   const cases = [

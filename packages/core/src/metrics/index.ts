@@ -1,3 +1,3 @@
-export * from "@ludens/core/metrics/types.ts";
-export * from "@ludens/core/metrics/collector.ts";
-export * from "@ludens/core/metrics/advisor.ts";
+export * from "@ludensagent/core/metrics/types.ts";
+export * from "@ludensagent/core/metrics/collector.ts";
+export * from "@ludensagent/core/metrics/advisor.ts";

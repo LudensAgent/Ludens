@@ -12,8 +12,8 @@ import {
   DomainProviderError,
   parseResourceRef,
   parseResourceScope,
-} from "@ludens/cognitive-resources/contracts";
-import type { ResourceDiagnostics } from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts";
+import type { ResourceDiagnostics } from "@ludensagent/cognitive-resources/contracts/types";
 import type {
   KnowledgeApplicability,
   KnowledgeCallContext,
@@ -27,7 +27,7 @@ import type {
   KnowledgeSearchResult,
   KnowledgeSourceAuthority,
   KnowledgeVerification,
-} from "@ludens/cognitive-resources/knowledge/contracts";
+} from "@ludensagent/cognitive-resources/knowledge/contracts";
 import {
   KnowledgeParseError,
   knowledgeDocumentKey,
@@ -35,7 +35,7 @@ import {
   knowledgeRevisionMetadataFingerprint,
   knowledgeSectionId,
   knowledgeChunkId,
-} from "@ludens/cognitive-resources/knowledge/ingestion";
+} from "@ludensagent/cognitive-resources/knowledge/ingestion";
 import type {
   KnowledgeChunkDescriptor,
   KnowledgeDocumentDescriptor,
@@ -45,19 +45,19 @@ import type {
   KnowledgeSectionDescriptor,
   KnowledgeSourceIdentity,
   ParsedKnowledgeDocument,
-} from "@ludens/cognitive-resources/knowledge/ingestion";
+} from "@ludensagent/cognitive-resources/knowledge/ingestion";
 import type {
   KnowledgeBackend,
   KnowledgeContentParser,
   KnowledgeDocumentListEntry,
   KnowledgeDocumentRevisionRecord,
   KnowledgeSourceSnapshot,
-} from "@ludens/cognitive-resources/knowledge/ports";
+} from "@ludensagent/cognitive-resources/knowledge/ports";
 import {
   createSqliteKnowledgeBackend,
-} from "@ludens/cognitive-resources/knowledge/sqlite/backend";
-import { createMarkdownContentParser } from "@ludens/cognitive-resources/knowledge/content-parser";
-import { DEFAULT_KNOWLEDGE_PROVIDER_ID } from "@ludens/cognitive-resources/knowledge/sqlite/shared";
+} from "@ludensagent/cognitive-resources/knowledge/sqlite/backend";
+import { createMarkdownContentParser } from "@ludensagent/cognitive-resources/knowledge/content-parser";
+import { DEFAULT_KNOWLEDGE_PROVIDER_ID } from "@ludensagent/cognitive-resources/knowledge/sqlite/shared";
 import {
   APPLICABILITY_KEYS,
   AUTHORITIES,
@@ -65,7 +65,7 @@ import {
   errorMessage,
   externalSourceProvenance,
   isOneOf,
-} from "@ludens/cognitive-resources/knowledge/validation";
+} from "@ludensagent/cognitive-resources/knowledge/validation";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;

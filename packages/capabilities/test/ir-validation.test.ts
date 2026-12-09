@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { parseSkillIr } from "@ludens/capabilities/ir/parser";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { parseSkillIr } from "@ludensagent/capabilities/ir/parser";
 import {
   createSkillRegistry,
   RegistryError,
@@ -10,20 +10,20 @@ import {
   type RegistryContext,
   type SkillDefinitionInput,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 import {
   createSkillValidator,
   type SkillExactReader,
   type SkillValidationOutcome,
-} from "@ludens/capabilities/validation/validator";
+} from "@ludensagent/capabilities/validation/validator";
 import type {
   ContractDefinition,
   ContractResolver,
   SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
-import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/validation/contracts";
+import { SkillValidationFailure } from "@ludensagent/capabilities/validation/diagnostics";
 
 const providerContext: RegistryContext = {
   actorId: "provider-1",

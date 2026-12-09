@@ -11,11 +11,11 @@ import type {
   Confidence,
   EvidenceRef,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
 import type {
   ProjectConstraint,
   Quantity,
-} from "@ludens/cognitive-resources/cognition/projects/types";
+} from "@ludensagent/cognitive-resources/cognition/projects/types";
 
 export const DESIGN_REQUIREMENT_KINDS = [
   "functional",

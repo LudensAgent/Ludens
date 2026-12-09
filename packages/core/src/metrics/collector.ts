@@ -4,7 +4,7 @@ import {
   isPlainObject,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 import {
   DEFAULT_MAX_COUNT_KEYS,
   DEFAULT_MAX_DEDUPE_KEYS,
@@ -23,8 +23,8 @@ import {
   type MetricsSnapshot,
   type RuntimeMetricFact,
   type UsageAggregate,
-} from "@ludens/core/metrics/types.ts";
-import type { TokenUsage } from "@ludens/core/protocol/model.ts";
+} from "@ludensagent/core/metrics/types.ts";
+import type { TokenUsage } from "@ludensagent/core/protocol/model.ts";
 
 const MAX_ID_CHARS = 256;
 const MAX_CODE_CHARS = 64;

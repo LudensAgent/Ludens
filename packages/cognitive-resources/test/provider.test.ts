@@ -13,7 +13,7 @@ import {
   type DomainProviderIdentity,
   type ProviderDomain,
   type ProviderLifecycleState,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 
 function identity(domain: ProviderDomain = "memory") {
   return {

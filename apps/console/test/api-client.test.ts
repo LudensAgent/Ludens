@@ -3,7 +3,7 @@ import {
   ApiError,
   createApiClient,
   isApiError,
-} from "@ludens/console/api/client";
+} from "@ludensagent/console/api/client";
 import { jsonResponse, recorder } from "./api-helpers";
 import {
   healthSample,

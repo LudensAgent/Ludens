@@ -9,7 +9,7 @@
 
 import type {
   ContextEntry,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import type {
   ResourceCallContext,
   ResourceQueryResult,
@@ -17,19 +17,19 @@ import type {
   ResourceReadResult,
   ResourceSearchRequest,
   SpatialProvider as CoreSpatialProvider,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import {
   mapDomainProviderError,
-} from "@ludens/core/extensions/cognitive-resource-mapping.ts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
 import {
   spatialOverviewEntry,
-} from "@ludens/core/extensions/spatial-context-adapter.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+} from "@ludensagent/core/extensions/spatial-context-adapter.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isDomainProviderError,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   deriveSpatialReadLimits,
   type SpatialAnchorSearchResult,
@@ -41,7 +41,7 @@ import {
   type SpatialResult,
   type SpatialScope,
   type SpatialWorkLimits,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 
 export interface ResolvedSpatialResourceContext {
   readonly provider: SpatialCognitionProvider;

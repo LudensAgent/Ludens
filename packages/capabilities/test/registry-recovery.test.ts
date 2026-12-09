@@ -9,9 +9,9 @@ import { fileURLToPath } from "node:url";
 const packageDirectory = fileURLToPath(new URL("..", import.meta.url));
 
 const writerScript = `
-import { createSkillRegistry } from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { createFileRegistryStore } from "@ludens/capabilities/storage/file-store";
+import { createSkillRegistry } from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { createFileRegistryStore } from "@ludensagent/capabilities/storage/file-store";
 
 const filePath = process.env.LUDENS_REGISTRY_FILE;
 const provider = {
@@ -213,8 +213,8 @@ process.stdout.write(
 `;
 
 const readerScript = `
-import { createSkillRegistry } from "@ludens/capabilities/registry";
-import { createFileRegistryStore } from "@ludens/capabilities/storage/file-store";
+import { createSkillRegistry } from "@ludensagent/capabilities/registry";
+import { createFileRegistryStore } from "@ludensagent/capabilities/storage/file-store";
 
 const filePath = process.env.LUDENS_REGISTRY_FILE;
 const baseRef = JSON.parse(process.env.LUDENS_BASE_REF);

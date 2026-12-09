@@ -1,4 +1,4 @@
-import type { ToolPackageInput } from "@ludens/core/tool-packages/types.ts";
+import type { ToolPackageInput } from "@ludensagent/core/tool-packages/types.ts";
 
 /**
  * Progressive disclosure metadata for the L5.6 cognition and learning tools.

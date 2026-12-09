@@ -6,17 +6,17 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 
-import type { AgentProfileDraft } from "@ludens/composition/profiles";
+import type { AgentProfileDraft } from "@ludensagent/composition/profiles";
 import {
   createFileWorkingContextPersistence,
   createWorkingContextStore,
-} from "@ludens/core/context-state";
+} from "@ludensagent/core/context-state";
 import {
   readSessionVoxelRegion,
   readSessionVoxelSummary,
   resolveSessionVoxelDbPath,
   VoxelMapReaderError,
-} from "@ludens/control-plane/voxel-map-reader";
+} from "@ludensagent/control-plane/voxel-map-reader";
 import {
   AUTH,
   errorCodeOf,

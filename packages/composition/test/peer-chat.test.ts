@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { createPeerChatCoordinator } from "@ludens/composition";
-import type { GameSignal } from "@ludens/core/events";
+import { createPeerChatCoordinator } from "@ludensagent/composition";
+import type { GameSignal } from "@ludensagent/core/events";
 
 function signal(payload: unknown, type = "chat.message"): GameSignal {
   return {

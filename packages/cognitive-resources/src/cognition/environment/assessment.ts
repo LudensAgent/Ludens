@@ -3,7 +3,7 @@
  * Unknown and stale never become operational, productive or healthy.
  */
 
-import type { EvidenceRef } from "@ludens/cognitive-resources/contracts";
+import type { EvidenceRef } from "@ludensagent/cognitive-resources/contracts";
 import type {
   MaintenanceSignal,
   MaintenanceState,
@@ -13,22 +13,22 @@ import type {
   ProductionObservation,
   ProductionState,
   StalenessOptions,
-} from "@ludens/cognitive-resources/cognition/environment/types";
+} from "@ludensagent/cognitive-resources/cognition/environment/types";
 import {
   parseMaintenanceSignal,
   parseOperationalObservation,
   parseProductionAvailability,
   parseProductionObservation,
   parseStalenessOptions,
-} from "@ludens/cognitive-resources/cognition/environment/validation";
+} from "@ludensagent/cognitive-resources/cognition/environment/validation";
 import {
   assertKnownKeys,
   deepFreeze,
   readBoundedArray,
   readNonEmptyString,
   readRecord,
-} from "@ludens/cognitive-resources/cognition/validation-support";
-import { parseResourceRefArray } from "@ludens/cognitive-resources/cognition/record-validation";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
+import { parseResourceRefArray } from "@ludensagent/cognitive-resources/cognition/record-validation";
 
 const MAX_ARRAY_ENTRIES = 256;
 

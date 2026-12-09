@@ -9,18 +9,18 @@
 import {
   parseConfidence,
   parseResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   parseProjectConstraint,
   parseQuantity,
-} from "@ludens/cognitive-resources/cognition/projects/validation";
-import type { ProjectConstraint } from "@ludens/cognitive-resources/cognition/projects/types";
+} from "@ludensagent/cognitive-resources/cognition/projects/validation";
+import type { ProjectConstraint } from "@ludensagent/cognitive-resources/cognition/projects/types";
 import {
   collectIds,
   parseEvidenceArray,
   parseOptionalEvidence,
   parseResourceRefArray,
-} from "@ludens/cognitive-resources/cognition/record-validation";
+} from "@ludensagent/cognitive-resources/cognition/record-validation";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -31,7 +31,7 @@ import {
   readOneOf,
   readOptionalString,
   readRecord,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   DESIGN_ALTERNATIVE_KEYS,
   DESIGN_COVERAGE_KEYS,
@@ -53,7 +53,7 @@ import {
   type DesignRisk,
   type DesignStudy,
   type DesignTradeoff,
-} from "@ludens/cognitive-resources/cognition/design/types";
+} from "@ludensagent/cognitive-resources/cognition/design/types";
 
 const MAX_ID_CHARS = 200;
 const MAX_TEXT_CHARS = 2_000;

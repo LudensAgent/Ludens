@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { EventError } from "@ludens/core/events/errors.ts";
+import { EventError } from "@ludensagent/core/events/errors.ts";
 import {
   createObservationBuilder,
   type ObservationBuildInput,
-} from "@ludens/core/events/observation.ts";
+} from "@ludensagent/core/events/observation.ts";
 import type {
   EventDecision,
   MindEvent,
-} from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/types.ts";
 import { createInMemoryHarness } from "../session/helpers.ts";
 
 function event(overrides: Partial<MindEvent> = {}): MindEvent {

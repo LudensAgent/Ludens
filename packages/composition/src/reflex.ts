@@ -12,14 +12,14 @@ import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { GameSignal } from "@ludens/core/events";
-import { errorMessage } from "@ludens/core/protocol";
-import type { RegisteredTool } from "@ludens/core/tools";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import type { GameSignal } from "@ludensagent/core/events";
+import { errorMessage } from "@ludensagent/core/protocol";
+import type { RegisteredTool } from "@ludensagent/core/tools";
 
-import { createSerialQueue } from "@ludens/composition/packages/serialize";
-import { assertSafePathSegment } from "@ludens/composition/path-segments";
-import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
+import { createSerialQueue } from "@ludensagent/composition/packages/serialize";
+import { assertSafePathSegment } from "@ludensagent/composition/path-segments";
+import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
 
 export const REFLEX_TOOL_NAMES = {
   set: "reflex__set",

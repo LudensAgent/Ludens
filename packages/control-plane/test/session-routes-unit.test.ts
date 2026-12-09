@@ -4,20 +4,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import type { AdapterCatalog } from "@ludens/composition/packages";
-import type { SessionDriver } from "@ludens/composition/driver";
-import type { SessionService } from "@ludens/composition/session-service";
-import type { SessionStateRecord } from "@ludens/composition/session-state";
-import type { DeploymentStores } from "@ludens/composition/stores";
+import type { AdapterCatalog } from "@ludensagent/composition/packages";
+import type { SessionDriver } from "@ludensagent/composition/driver";
+import type { SessionService } from "@ludensagent/composition/session-service";
+import type { SessionStateRecord } from "@ludensagent/composition/session-state";
+import type { DeploymentStores } from "@ludensagent/composition/stores";
 import {
   createRouteTable,
   HttpError,
   type RequestContext,
-} from "@ludens/control-plane/http";
+} from "@ludensagent/control-plane/http";
 import {
   createSessionRoutes,
   sanitizeOperatorError,
-} from "@ludens/control-plane/session-routes";
+} from "@ludensagent/control-plane/session-routes";
 
 const STATE: SessionStateRecord = {
   sessionKey: "s1",

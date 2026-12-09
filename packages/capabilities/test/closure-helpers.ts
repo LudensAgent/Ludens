@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   createSkillRegistry,
   RegistryError,
@@ -10,23 +10,23 @@ import {
   type SkillDefinition,
   type SkillDefinitionInput,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/registry";
 import {
   createSkillLockedClosureValidator,
   type ResolveFailure,
   type ResolveResult,
   type SkillResolutionErrorCode,
   type TrustedResolveEnvironment,
-} from "@ludens/capabilities/resolution";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { skillRefKey } from "@ludens/capabilities/registry/identity";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/resolution";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { skillRefKey } from "@ludensagent/capabilities/registry/identity";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 import type {
   ContractDefinition,
   ContractResolver,
   SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
-import type { SkillExactReader } from "@ludens/capabilities/validation/validator";
+} from "@ludensagent/capabilities/validation/contracts";
+import type { SkillExactReader } from "@ludensagent/capabilities/validation/validator";
 
 export function trustedBudget(
   overrides: Partial<TrustedResolveEnvironment["budget"]> = {},

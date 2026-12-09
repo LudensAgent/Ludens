@@ -1,6 +1,6 @@
-import type { MemoryProvider } from "@ludens/cognitive-resources/memory";
-import { openSqliteMemoryBackend } from "@ludens/cognitive-resources/memory/sqlite/backend";
-import { createMemoryProvider } from "@ludens/cognitive-resources/memory/sqlite/provider";
+import type { MemoryProvider } from "@ludensagent/cognitive-resources/memory";
+import { openSqliteMemoryBackend } from "@ludensagent/cognitive-resources/memory/sqlite/backend";
+import { createMemoryProvider } from "@ludensagent/cognitive-resources/memory/sqlite/provider";
 import { serveSqliteWorker } from "../../sqlite/worker-host.ts";
 
 await serveSqliteWorker<MemoryProvider>(async (options, hooks, clock) => {

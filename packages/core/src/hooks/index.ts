@@ -1,3 +1,3 @@
-export * from "@ludens/core/hooks/types.ts";
-export * from "@ludens/core/hooks/manager.ts";
-export * from "@ludens/core/hooks/wrappers.ts";
+export * from "@ludensagent/core/hooks/types.ts";
+export * from "@ludensagent/core/hooks/manager.ts";
+export * from "@ludensagent/core/hooks/wrappers.ts";

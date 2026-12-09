@@ -1,19 +1,19 @@
-import type { ContextPorts } from "@ludens/core/context/types.ts";
-import type { ResourceView } from "@ludens/core/extensions/resources.ts";
+import type { ContextPorts } from "@ludensagent/core/context/types.ts";
+import type { ResourceView } from "@ludensagent/core/extensions/resources.ts";
 import type {
   ResourceAccessContext,
   ResourceRef,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import type {
   ExternalExecutionId,
   RunId,
   SessionId,
   ToolCallId,
   TurnId,
-} from "@ludens/core/protocol/ids.ts";
-import type { DocumentReference } from "@ludens/core/session/types.ts";
-import type { ReasoningProfile } from "@ludens/core/reasoning/types.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/protocol/ids.ts";
+import type { DocumentReference } from "@ludensagent/core/session/types.ts";
+import type { ReasoningProfile } from "@ludensagent/core/reasoning/types.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 
 export const SUBAGENT_ERROR_CODES = [
   "invalid_grant",

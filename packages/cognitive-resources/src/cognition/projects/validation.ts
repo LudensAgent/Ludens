@@ -12,8 +12,8 @@ import {
   parseResourceRef,
   parseResourceScope,
   type EvidenceRef,
-} from "@ludens/cognitive-resources/contracts";
-import { parseExactRevisionRef } from "@ludens/cognitive-resources/cognition/record-validation";
+} from "@ludensagent/cognitive-resources/contracts";
+import { parseExactRevisionRef } from "@ludensagent/cognitive-resources/cognition/record-validation";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -26,7 +26,7 @@ import {
   readOptionalString,
   readRecord,
   readStringArray,
-} from "@ludens/cognitive-resources/cognition/validation-support";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
 import {
   BLOCKER_CLOSE_KEYS,
   COGNITIVE_PROJECT_KEYS,
@@ -72,7 +72,7 @@ import {
   type ProgressMetric,
   type Quantity,
   type ResourceRequirement,
-} from "@ludens/cognitive-resources/cognition/projects/types";
+} from "@ludensagent/cognitive-resources/cognition/projects/types";
 
 const MAX_ID_CHARS = 200;
 const MAX_TITLE_CHARS = 500;

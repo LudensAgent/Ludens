@@ -10,13 +10,13 @@
 import type {
   EvidenceRef,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts/types";
-import type { ValidationCondition } from "@ludens/cognitive-resources/cognition/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
+import type { ValidationCondition } from "@ludensagent/cognitive-resources/cognition/contracts/types";
 import type {
   ProjectConstraint,
   ProjectDependency,
   ResourceRequirement,
-} from "@ludens/cognitive-resources/cognition/projects/types";
+} from "@ludensagent/cognitive-resources/cognition/projects/types";
 
 export const PLAN_STATUSES = [
   "draft",

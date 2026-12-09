@@ -1,24 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createSkillResolver } from "@ludens/capabilities/resolution";
+import { createSkillResolver } from "@ludensagent/capabilities/resolution";
 import {
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   createExecutionRuntime,
   createInMemoryExecutionJournal,
   type ExecutionStartRequest,
-} from "@ludens/core/execution";
+} from "@ludensagent/core/execution";
 import {
   createSkillExecutionPort,
   createSkillExecutionTools,
   readSkillSequenceArguments,
   readSkillStartArguments,
   type SkillFocusRefObservation,
-} from "@ludens/core/skill-execution";
-import { createToolDispatcher, createToolRegistry } from "@ludens/core/tools";
+} from "@ludensagent/core/skill-execution";
+import { createToolDispatcher, createToolRegistry } from "@ludensagent/core/tools";
 import {
   agentContext,
   allowAllTools,

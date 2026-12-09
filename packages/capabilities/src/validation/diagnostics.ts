@@ -6,7 +6,7 @@
  * artifacts, or game SDK payloads.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 
 export type SkillValidationErrorCode =
   | "invalid_skill_ref"

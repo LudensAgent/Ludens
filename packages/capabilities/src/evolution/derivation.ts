@@ -7,37 +7,37 @@
  * artifact, or a lineage/source that was silently turned into a runtime dependency.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { irFactsOfDefinition } from "@ludens/capabilities/evolution/ir-facts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { irFactsOfDefinition } from "@ludensagent/capabilities/evolution/ir-facts";
 import type {
   HistoricalDefinition,
   CandidateRevisionRequest,
   DerivationOutcome,
   DerivationRequest,
-} from "@ludens/capabilities/evolution/types";
-import { parseSkillIr } from "@ludens/capabilities/ir/parser";
+} from "@ludensagent/capabilities/evolution/types";
+import { parseSkillIr } from "@ludensagent/capabilities/ir/parser";
 import {
   detectDerivedArtifactFormat,
   parseSkillJs,
-} from "@ludens/capabilities/js/parser";
-import { SKILL_JS_FORMAT } from "@ludens/capabilities/js/types";
-import { inspectJsBodies } from "@ludens/capabilities/js/validator";
+} from "@ludensagent/capabilities/js/parser";
+import { SKILL_JS_FORMAT } from "@ludensagent/capabilities/js/types";
+import { inspectJsBodies } from "@ludensagent/capabilities/js/validator";
 import type {
   MutationOutcome,
   RegistryContext,
   SkillDefinition,
   SkillDefinitionInput,
   SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { invalidInput } from "@ludens/capabilities/registry/errors";
+} from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { invalidInput } from "@ludensagent/capabilities/registry/errors";
 import {
   deepFreeze,
   isPlainObject,
   skillRefKey,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
-import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/registry/identity";
+import { SkillValidationFailure } from "@ludensagent/capabilities/validation/diagnostics";
 
 const CONTENT_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
 

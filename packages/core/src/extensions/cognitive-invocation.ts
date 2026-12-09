@@ -10,13 +10,13 @@
 import type {
   ResourceDiagnostics,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   DEFAULT_COGNITIVE_BUDGET,
   type CognitiveAssessmentStatus,
   type CognitiveBudget,
   type CognitiveEvaluationSubject,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import type {
   CognitiveContextResult,
   CognitiveEvaluationAggregate,
@@ -24,11 +24,11 @@ import type {
   CognitiveEventAggregate,
   CognitiveReflectionAggregate,
   CognitiveRegistry,
-} from "@ludens/cognitive-resources/cognition";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/cognitive-resources/cognition";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
 import {
   mapDomainProviderError,
-} from "@ludens/core/extensions/cognitive-resource-mapping.ts";
+} from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
 export const COGNITIVE_INVOCATION_OPERATIONS = [
   "context",
   "evaluate",

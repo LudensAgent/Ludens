@@ -9,7 +9,7 @@ import {
   AUDIT_STRING_LIMIT,
   createAuditLog,
   redactAuditValue,
-} from "@ludens/control-plane/audit";
+} from "@ludensagent/control-plane/audit";
 
 function entry(n: number, params?: unknown) {
   return {

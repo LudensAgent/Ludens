@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import type {
   GameVersion,
   SkillRef,
-} from "@ludens/capabilities/contracts";
+} from "@ludensagent/capabilities/contracts";
 import type {
   SkillBehaviorProfile,
   SkillConflictAnalysis,
@@ -27,19 +27,19 @@ import type {
   ConflictRegressionScenario,
   ConflictResolutionKind,
   ConflictType,
-} from "@ludens/capabilities/evolution/types";
+} from "@ludensagent/capabilities/evolution/types";
 import {
   type SkillBehaviorReader,
   readSkillBehaviorProfiles,
-} from "@ludens/capabilities/evolution/profile";
-import { resolveEvolutionLimits } from "@ludens/capabilities/evolution/limits";
+} from "@ludensagent/capabilities/evolution/profile";
+import { resolveEvolutionLimits } from "@ludensagent/capabilities/evolution/limits";
 import {
   assertSingleNamespace,
   missingSubjectKey,
   readExactRefs,
-} from "@ludens/capabilities/evolution/subjects";
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
-import { invalidInput } from "@ludens/capabilities/registry/errors";
+} from "@ludensagent/capabilities/evolution/subjects";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
+import { invalidInput } from "@ludensagent/capabilities/registry/errors";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -49,7 +49,7 @@ import {
   readPlainObject,
   skillRefKey,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
+} from "@ludensagent/capabilities/registry/identity";
 
 const CONFLICT_SIGNALS: readonly SkillInteractionSignal[] = [
   "selection_overlap",

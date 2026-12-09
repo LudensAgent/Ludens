@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ContextArtifactAdmissionInput } from "@ludens/core/context-state/types.ts";
-import type { ContextArtifactAccess } from "@ludens/core/context-state/types.ts";
-import { buildReasoningProfiles } from "@ludens/core/reasoning/profiles.ts";
+import type { ContextArtifactAdmissionInput } from "@ludensagent/core/context-state/types.ts";
+import type { ContextArtifactAccess } from "@ludensagent/core/context-state/types.ts";
+import { buildReasoningProfiles } from "@ludensagent/core/reasoning/profiles.ts";
 import {
   createMindRuntimeInst,
   isMindRuntimeError,
-} from "@ludens/core/runtime/index.ts";
+} from "@ludensagent/core/runtime/index.ts";
 import {
   createFakeProvider,
   textResponse,

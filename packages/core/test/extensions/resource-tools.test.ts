@@ -1,33 +1,33 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
+import { encodeSkillDocumentId } from "@ludensagent/capabilities/discovery";
 import {
   createCapabilityResolver,
   resolveCapabilityAvailability,
-} from "@ludens/core/extensions/capabilities.ts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
-import { createResourceService } from "@ludens/core/extensions/resources.ts";
+} from "@ludensagent/core/extensions/capabilities.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
+import { createResourceService } from "@ludensagent/core/extensions/resources.ts";
 import {
   createResourceTools,
   WORLD_STATUS_TOOL_NAME,
-} from "@ludens/core/extensions/resource-tools.ts";
+} from "@ludensagent/core/extensions/resource-tools.ts";
 import {
   activeSkillHandlesSignal,
   createSkillUsageLedger,
   type SkillUsageLedger,
-} from "@ludens/core/extensions/skill-usage.ts";
-import { createToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
-import type { ResourceView } from "@ludens/core/extensions/resources.ts";
+} from "@ludensagent/core/extensions/skill-usage.ts";
+import { createToolHandleStore } from "@ludensagent/core/extensions/tool-projection.ts";
+import type { ResourceView } from "@ludensagent/core/extensions/resources.ts";
 import type {
   CognitiveProvider,
   ResourceProvider,
   ResourceQueryLimits,
-} from "@ludens/core/extensions/types.ts";
-import type { ContextEntry } from "@ludens/core/context/types.ts";
-import { createReferenceToolPackages } from "@ludens/core/tool-packages/index.ts";
-import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/extensions/types.ts";
+import type { ContextEntry } from "@ludensagent/core/context/types.ts";
+import { createReferenceToolPackages } from "@ludensagent/core/tool-packages/index.ts";
+import { createToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import { testContext, testTool, toolCall } from "../tools/helpers.ts";
 import {
   capabilityDescriptor,

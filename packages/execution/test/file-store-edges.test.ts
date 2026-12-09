@@ -10,8 +10,8 @@ import {
   createFileExecutionMaterialStore,
   createInMemoryExecutionMaterialStore,
   deriveMaterialRef,
-} from "@ludens/execution";
-import type { ExecutionMaterial } from "@ludens/execution";
+} from "@ludensagent/execution";
+import type { ExecutionMaterial } from "@ludensagent/execution";
 import {
   createFakeAdapter,
   environment,

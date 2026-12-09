@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
-import type { ContextSignal } from "@ludens/core/context";
-import { createSkillAuthorSubagent } from "@ludens/core/skill-management";
-import type { ModelProvider } from "@ludens/core/providers";
-import { validateGameSignal } from "@ludens/core/events";
-import { createGenericLearningDetectorRegistrations } from "@ludens/composition/learning-detectors";
+import { encodeSkillDocumentId } from "@ludensagent/capabilities/discovery";
+import type { ContextSignal } from "@ludensagent/core/context";
+import { createSkillAuthorSubagent } from "@ludensagent/core/skill-management";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import { validateGameSignal } from "@ludensagent/core/events";
+import { createGenericLearningDetectorRegistrations } from "@ludensagent/composition/learning-detectors";
 
 import {
   createInMemoryLearningOpportunityStore,
   createLearningSignalHub,
   type LearningSignal,
-} from "@ludens/composition/learning-signals";
-import type { RegisteredTool } from "@ludens/core/tools";
+} from "@ludensagent/composition/learning-signals";
+import type { RegisteredTool } from "@ludensagent/core/tools";
 import {
   createLearningEventSource,
   createLearningToolPackage,
@@ -22,7 +22,7 @@ import {
   LEARNING_EVENT_SOURCE_ID,
   LEARNING_OPPORTUNITY_TOOL_NAMES,
   learningContextSignals,
-} from "@ludens/composition/learning-tools";
+} from "@ludensagent/composition/learning-tools";
 
 const START = Date.parse("2026-11-20T00:00:00.000Z");
 const TOOL_CONTEXT = {

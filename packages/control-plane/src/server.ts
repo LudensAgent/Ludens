@@ -17,14 +17,14 @@ import {
   CONTROL_PLANE_VERSION,
   type ApiErrorBody,
   type HealthResponse,
-} from "@ludens/control-plane/api-types";
+} from "@ludensagent/control-plane/api-types";
 import {
   createAuditLog,
   type AuditEntry,
   type AuditLog,
-} from "@ludens/control-plane/audit";
-import { verifyBearerToken } from "@ludens/control-plane/auth";
-import type { ControlPlaneConfig } from "@ludens/control-plane/config";
+} from "@ludensagent/control-plane/audit";
+import { verifyBearerToken } from "@ludensagent/control-plane/auth";
+import type { ControlPlaneConfig } from "@ludensagent/control-plane/config";
 import {
   createRouteTable,
   domainErrorStatus,
@@ -37,12 +37,12 @@ import {
   type HttpMethod,
   type HttpResult,
   type RouteMatch,
-} from "@ludens/control-plane/http";
+} from "@ludensagent/control-plane/http";
 import {
   createIdempotencyStore,
   type IdempotencyStore,
-} from "@ludens/control-plane/idempotency";
-import type { StreamTicketStore } from "@ludens/control-plane/stream-tickets";
+} from "@ludensagent/control-plane/idempotency";
+import type { StreamTicketStore } from "@ludensagent/control-plane/stream-tickets";
 
 const REQUEST_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const AUDIT_FAILED_HEADER = "x-ludens-audit-failed";

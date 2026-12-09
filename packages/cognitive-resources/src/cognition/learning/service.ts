@@ -11,32 +11,32 @@
 import {
   DomainProviderError,
   isDomainProviderError,
-} from "@ludens/cognitive-resources/contracts/errors";
+} from "@ludensagent/cognitive-resources/contracts/errors";
 import type {
   EvidenceRef,
   ProvenanceKind,
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts/types";
-import type { MemoryProvider } from "@ludens/cognitive-resources/memory/contracts";
+} from "@ludensagent/cognitive-resources/contracts/types";
+import type { MemoryProvider } from "@ludensagent/cognitive-resources/memory/contracts";
 import {
   createInMemoryCognitiveAssetStore,
   type CognitiveAssetEntry,
   type CognitiveAssetSnapshot,
   type CognitiveAssetStore,
-} from "@ludens/cognitive-resources/cognition/store";
+} from "@ludensagent/cognitive-resources/cognition/store";
 import type {
   CognitiveAssetStorage,
-} from "@ludens/cognitive-resources/cognition/storage";
+} from "@ludensagent/cognitive-resources/cognition/storage";
 import {
   reviseBehavioralTrait,
   reviseStockPolicy,
-} from "@ludens/cognitive-resources/cognition/economics";
+} from "@ludensagent/cognitive-resources/cognition/economics";
 import {
   learningScopeKey,
   memoryPayloadDigest,
   sha256Digest,
-} from "@ludens/cognitive-resources/cognition/learning/canonical";
+} from "@ludensagent/cognitive-resources/cognition/learning/canonical";
 import {
   computeProposalDigest,
   evidenceAnchorKey,
@@ -46,7 +46,7 @@ import {
   parseLearningReviewRequest,
   parseMemoryWriteInput,
   type LearningReviewRequest,
-} from "@ludens/cognitive-resources/cognition/learning/validation";
+} from "@ludensagent/cognitive-resources/cognition/learning/validation";
 import type {
   LearningApplication,
   LearningEvidenceDescriptor,
@@ -59,7 +59,7 @@ import type {
   LearningReviewResult,
   LearningReviewStatus,
   LearningWriteIntent,
-} from "@ludens/cognitive-resources/cognition/learning/types";
+} from "@ludensagent/cognitive-resources/cognition/learning/types";
 
 export interface ProposeLearningInput {
   /** Candidate body; parsed strictly by the service. */

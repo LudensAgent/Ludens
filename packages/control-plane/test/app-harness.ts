@@ -2,21 +2,21 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { GameAdapterModule } from "@ludens/composition/adapter-module";
-import type { LifecycleResult } from "@ludens/composition/packages";
-import type { SessionServiceOptions } from "@ludens/composition/session-service";
-import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
-import { createAuditLog, type AuditLog } from "@ludens/control-plane/audit";
-import { loadControlPlaneConfig } from "@ludens/control-plane/config";
+import type { GameAdapterModule } from "@ludensagent/composition/adapter-module";
+import type { LifecycleResult } from "@ludensagent/composition/packages";
+import type { SessionServiceOptions } from "@ludensagent/composition/session-service";
+import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";
+import { createAuditLog, type AuditLog } from "@ludensagent/control-plane/audit";
+import { loadControlPlaneConfig } from "@ludensagent/control-plane/config";
 import {
   createControlPlaneApp,
   type ControlPlaneApp,
-} from "@ludens/control-plane/app";
-import type { OperationRecord } from "@ludens/control-plane/operations";
+} from "@ludensagent/control-plane/app";
+import type { OperationRecord } from "@ludensagent/control-plane/operations";
 import {
   createControlPlaneServer,
   type ControlPlaneServer,
-} from "@ludens/control-plane/server";
+} from "@ludensagent/control-plane/server";
 
 export const TOKEN = "t".repeat(32);
 export const AUTH = { authorization: `Bearer ${TOKEN}` };

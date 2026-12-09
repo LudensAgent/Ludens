@@ -27,7 +27,7 @@ import {
   parseTicket,
   parseWorkspace,
   parseWorld,
-} from "@ludens/console/api/validate";
+} from "@ludensagent/console/api/validate";
 
 const skillRef = { namespace: "ns", skillId: "s", version: "1" };
 
@@ -36,7 +36,7 @@ const catalogEntry = {
   packageVersion: "1.0.0",
   adapterId: "gridworld",
   gameId: "gridworld",
-  moduleId: "@ludens/gridworld-adapter",
+  moduleId: "@ludensagent/gridworld-adapter",
   runtimeVersion: "1.0.0",
   moduleDigest: "md",
   manifestDigest: "fd",
@@ -70,7 +70,7 @@ const installPlan = {
   packageVersion: "1.0.0",
   adapterId: "gridworld",
   gameId: "gridworld",
-  moduleId: "@ludens/gridworld-adapter",
+  moduleId: "@ludensagent/gridworld-adapter",
   runtimeVersion: "1.0.0",
   moduleDigest: "md",
   manifestDigest: "fd",

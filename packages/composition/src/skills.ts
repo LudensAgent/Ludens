@@ -7,52 +7,52 @@
  * Discovery fail-open, so it is required here.
  */
 
-import { isOptionalField, type ContractDefinition } from "@ludens/capabilities/validation/contracts";
-import { describeSignature } from "@ludens/capabilities/validation/schema-description";
+import { isOptionalField, type ContractDefinition } from "@ludensagent/capabilities/validation/contracts";
+import { describeSignature } from "@ludensagent/capabilities/validation/schema-description";
 import {
   createSkillValidator,
   type SkillValidationFailureStatus,
   type SkillValidator,
-} from "@ludens/capabilities/validation/validator";
-import { createSkillDiscovery } from "@ludens/capabilities/discovery";
+} from "@ludensagent/capabilities/validation/validator";
+import { createSkillDiscovery } from "@ludensagent/capabilities/discovery";
 import {
   createSkillLockedClosureValidator,
   createSkillResolver,
   type SkillValidationDiagnostic,
   type StaticBudgetGrant,
-} from "@ludens/capabilities/resolution";
-import { buildSkillClosure } from "@ludens/capabilities/resolution/dependency-graph";
-import { computeStaticBudgetRequest } from "@ludens/capabilities/resolution/fixed-description";
+} from "@ludensagent/capabilities/resolution";
+import { buildSkillClosure } from "@ludensagent/capabilities/resolution/dependency-graph";
+import { computeStaticBudgetRequest } from "@ludensagent/capabilities/resolution/fixed-description";
 import {
   RegistryError,
   type LockedClosureValidator,
   type RegistryContext,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { skillRefKey } from "@ludens/capabilities/registry/identity";
-import type { GameVersion, SkillRef } from "@ludens/capabilities/contracts";
-import { resultRefFor, type ExecutionMaterialStore } from "@ludens/execution";
+} from "@ludensagent/capabilities/registry";
+import { skillRefKey } from "@ludensagent/capabilities/registry/identity";
+import type { GameVersion, SkillRef } from "@ludensagent/capabilities/contracts";
+import { resultRefFor, type ExecutionMaterialStore } from "@ludensagent/execution";
 import type {
   SkillAuthorJobRecord,
   SkillAuthorJobStore,
   SkillAuthorSubagentHandle,
   SkillAuthorSubagentLimits,
-} from "@ludens/core/skill-management";
+} from "@ludensagent/core/skill-management";
 import {
   createSkillAuthorSubagent,
   createSkillEvidenceRecorder,
   createSkillManagementTools,
   SKILL_MANAGE_TOOL_NAME,
-} from "@ludens/core/skill-management";
-import type { ReasoningRequest } from "@ludens/core/protocol";
-import type { ModelProvider } from "@ludens/core/providers";
+} from "@ludensagent/core/skill-management";
+import type { ReasoningRequest } from "@ludensagent/core/protocol";
+import type { ModelProvider } from "@ludensagent/core/providers";
 import {
   createSkillCapabilityProvider,
   type TrustedExecutionBinding,
-} from "@ludens/core/extensions";
-import type { RegisteredTool } from "@ludens/core/tools";
-import type { ToolPackageInput } from "@ludens/core/tool-packages";
-import type { CapabilityProvider } from "@ludens/core/extensions";
+} from "@ludensagent/core/extensions";
+import type { RegisteredTool } from "@ludensagent/core/tools";
+import type { ToolPackageInput } from "@ludensagent/core/tool-packages";
+import type { CapabilityProvider } from "@ludensagent/core/extensions";
 
 export const DERIVED_SKILL_CONTRACT_REF = Object.freeze({
   id: "ludens.core/derived",

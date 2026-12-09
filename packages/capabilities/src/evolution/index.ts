@@ -12,73 +12,73 @@ export type {
   BuildSkillBehaviorProfileInput,
   ReadSkillBehaviorProfilesInput,
   SkillBehaviorReader,
-} from "@ludens/capabilities/evolution/profile";
+} from "@ludensagent/capabilities/evolution/profile";
 export type {
   SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/validation/contracts";
 export type {
   SkillValidationDiagnostic,
   SkillValidationErrorCode,
-} from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/validation/diagnostics";
 export type {
   SkillValidationAnalysis,
   SkillValidationFailureStatus,
   SkillValidationOutcome,
-} from "@ludens/capabilities/validation/validator";
+} from "@ludensagent/capabilities/validation/validator";
 export {
   buildSkillBehaviorProfile,
   readSkillBehaviorProfiles,
-} from "@ludens/capabilities/evolution/profile";
+} from "@ludensagent/capabilities/evolution/profile";
 export {
   irFactsOfDefinition,
   irLiteralOutputsOfDefinition,
   irOutputKeysOfDefinition,
-} from "@ludens/capabilities/evolution/ir-facts";
+} from "@ludensagent/capabilities/evolution/ir-facts";
 export {
   analyzeSkillConflicts,
   buildConflictRegressionScenarios,
-} from "@ludens/capabilities/evolution/conflict";
+} from "@ludensagent/capabilities/evolution/conflict";
 export {
   resolveEvolutionLimits,
-} from "@ludens/capabilities/evolution/limits";
+} from "@ludensagent/capabilities/evolution/limits";
 export type {
   ResolvedEvolutionLimits,
-} from "@ludens/capabilities/evolution/limits";
+} from "@ludensagent/capabilities/evolution/limits";
 export type {
   HistoricalDefinitionReader,
-} from "@ludens/capabilities/evolution/derivation";
+} from "@ludensagent/capabilities/evolution/derivation";
 export {
   createDerivedCandidate,
   createMergeCandidate,
   readHistoricalDefinition,
   reviseDerivedCandidate,
-} from "@ludens/capabilities/evolution/derivation";
+} from "@ludensagent/capabilities/evolution/derivation";
 export type {
   CandidateRevisionRequest,
   DerivationOutcome,
   DerivationRequest,
   HistoricalDefinition,
-} from "@ludens/capabilities/evolution/types";
+} from "@ludensagent/capabilities/evolution/types";
 export type {
   SkillValidationSeam,
   ValidateCandidateRequest,
-} from "@ludens/capabilities/evolution/evidence";
+} from "@ludensagent/capabilities/evolution/evidence";
 export {
   mapTrialEvidence,
   recordCandidateValidation,
-} from "@ludens/capabilities/evolution/evidence";
+} from "@ludensagent/capabilities/evolution/evidence";
 export {
   compareSkills,
-} from "@ludens/capabilities/evolution/comparison";
+} from "@ludensagent/capabilities/evolution/comparison";
 export {
   assessPublishFacts,
   assessSourceRetirement,
-} from "@ludens/capabilities/evolution/lifecycle";
+} from "@ludensagent/capabilities/evolution/lifecycle";
 export type {
   CompareSubjectInput,
   SkillComparisonInput,
   SkillEvidenceReader,
-} from "@ludens/capabilities/evolution/types";
+} from "@ludensagent/capabilities/evolution/types";
 export type {
   ComparisonDimension,
   ConflictConfidence,
@@ -115,8 +115,8 @@ export type {
   TrialExecutionFact,
   TrialVerification,
   ValidationEvidenceResult,
-} from "@ludens/capabilities/evolution/types";
+} from "@ludensagent/capabilities/evolution/types";
 export {
   DEFAULT_EVOLUTION_LIMITS,
   EVOLUTION_LIMIT_KEYS,
-} from "@ludens/capabilities/evolution/types";
+} from "@ludensagent/capabilities/evolution/types";

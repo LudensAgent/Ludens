@@ -12,14 +12,14 @@ import {
   validateWorkingContextLimits,
   type StoredWorkingContextRecord,
   type WorkingContextPersistence,
-} from "@ludens/core/context-state/workspace-store.ts";
-import { resolveSuspendedStages } from "@ludens/core/context-state/workspace-overview.ts";
-import { isWorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
+} from "@ludensagent/core/context-state/workspace-store.ts";
+import { resolveSuspendedStages } from "@ludensagent/core/context-state/workspace-overview.ts";
+import { isWorkingContextError } from "@ludensagent/core/context-state/workspace-errors.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   type WorkingContextStore,
-} from "@ludens/core/context-state/workspace-types.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 import { createClock } from "../session/helpers.ts";
 import {
   SESSION,

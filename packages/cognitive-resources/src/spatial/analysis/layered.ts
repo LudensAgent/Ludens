@@ -10,21 +10,21 @@
 import type {
   SpatialAnalysisInput,
   SpatialAnalysisOutput,
-} from "@ludens/cognitive-resources/spatial/analysis/types";
-import type { SpatialTopologyEdge } from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/analysis/types";
+import type { SpatialTopologyEdge } from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 import {
   GRID_2D_ALGORITHM_ID,
-} from "@ludens/cognitive-resources/spatial/analysis/grid";
+} from "@ludensagent/cognitive-resources/spatial/analysis/grid";
 import {
   VOXEL_3D_ALGORITHM_ID,
-} from "@ludens/cognitive-resources/spatial/analysis/voxel-3d";
+} from "@ludensagent/cognitive-resources/spatial/analysis/voxel-3d";
 import {
   analyzeGridCells,
-} from "@ludens/cognitive-resources/spatial/analysis/grid-kernel";
+} from "@ludensagent/cognitive-resources/spatial/analysis/grid-kernel";
 import {
   analyzeTopology,
-} from "@ludens/cognitive-resources/spatial/analysis/topology";
-import type { SpatialUnknownArea } from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/analysis/topology";
+import type { SpatialUnknownArea } from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 
 export const LAYERED_ALGORITHM_ID = "spatial-layered-analysis";
 

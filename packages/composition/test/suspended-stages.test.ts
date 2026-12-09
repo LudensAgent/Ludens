@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { archiveStaleSuspendedStages } from "@ludens/composition/suspended-stages";
+import { archiveStaleSuspendedStages } from "@ludensagent/composition/suspended-stages";
 import {
   createAgendaStore,
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
   type SetWorkingContextLifecycleInput,
   type WorkingContextStore,
-} from "@ludens/core/context-state";
+} from "@ludensagent/core/context-state";
 
 const sessionId = "session-1";
 const minute = 60_000;

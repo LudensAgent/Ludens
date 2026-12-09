@@ -5,8 +5,8 @@
  * provider surface. It does not represent a real Adapter and stores nothing.
  */
 
-import type { WorldModelProvider } from "@ludens/cognitive-resources/world";
-import { createWorldProviderIdentity } from "@ludens/cognitive-resources/world";
+import type { WorldModelProvider } from "@ludensagent/cognitive-resources/world";
+import { createWorldProviderIdentity } from "@ludensagent/cognitive-resources/world";
 
 const EMPTY_DIAGNOSTICS = {
   completeness: "complete" as const,

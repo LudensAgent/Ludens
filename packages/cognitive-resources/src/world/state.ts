@@ -13,16 +13,16 @@ import type {
   ProvenanceKind,
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   WorldApplicability,
   WorldFactOrigin,
-} from "@ludens/cognitive-resources/world/observation";
+} from "@ludensagent/cognitive-resources/world/observation";
 import type {
   WorldPropertyKey,
   WorldPropertyValue,
-} from "@ludens/cognitive-resources/world/property";
-import type { WorldSubjectRef } from "@ludens/cognitive-resources/world/identity";
+} from "@ludensagent/cognitive-resources/world/property";
+import type { WorldSubjectRef } from "@ludensagent/cognitive-resources/world/identity";
 
 export const WORLD_KNOWLEDGE_STATUSES = [
   "known",

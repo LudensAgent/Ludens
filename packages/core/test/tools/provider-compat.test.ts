@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { isProviderError } from "@ludens/core/protocol/errors.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
-import { toOpenAiChatRequest } from "@ludens/core/providers/openai-chat-mapper.ts";
-import { ToolError } from "@ludens/core/tools/errors.ts";
-import { registerExampleTools } from "@ludens/core/tools/examples/index.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+import { isProviderError } from "@ludensagent/core/protocol/errors.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
+import { toOpenAiChatRequest } from "@ludensagent/core/providers/openai-chat-mapper.ts";
+import { ToolError } from "@ludensagent/core/tools/errors.ts";
+import { registerExampleTools } from "@ludensagent/core/tools/examples/index.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 import { baseRequest } from "../helpers.ts";
 import { testTool } from "./helpers.ts";
 

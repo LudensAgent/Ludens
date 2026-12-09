@@ -8,10 +8,10 @@
  * invocation snapshot, and a trusted grant authority must allow the call.
  */
 
-import { matchGameVersion } from "@ludens/capabilities/contracts";
+import { matchGameVersion } from "@ludensagent/capabilities/contracts";
 import type {
   FixedExecutionNode,
-} from "@ludens/capabilities/resolution/fixed-description";
+} from "@ludensagent/capabilities/resolution/fixed-description";
 import type {
   AdapterEffectDeclaration,
   AdapterEnvironmentSnapshot,
@@ -20,17 +20,17 @@ import type {
   ExecutionMaterial,
   SkillAdapterPort,
   SkillGrantAuthority,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 import {
   bindingFailure,
   sameEnvironment,
   sameImplementationIdentity,
-} from "@ludens/execution/adapter";
+} from "@ludensagent/execution/adapter";
 import {
   skillRefKey,
   verifyFixedDescription,
-} from "@ludens/execution/description";
-import { executionFailure } from "@ludens/execution/errors";
+} from "@ludensagent/execution/description";
+import { executionFailure } from "@ludensagent/execution/errors";
 
 /**
  * Facts proven by a successful admission. `nodes` is total over the fixed

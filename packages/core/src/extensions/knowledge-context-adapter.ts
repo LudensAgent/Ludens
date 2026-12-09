@@ -13,8 +13,8 @@ import type {
   ContextPortSearchRequest,
   DocumentReference,
   KnowledgePort,
-} from "@ludens/core/context/types.ts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/core/context/types.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
 import {
   assertProviderResourceRef,
   contextResultFromDomain,
@@ -22,12 +22,12 @@ import {
   mapDomainProviderError,
   type AnchoredKnowledgeRef,
   type ContentKnowledgeResourceType,
-} from "@ludens/core/extensions/cognitive-resource-mapping.ts";
+} from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
 import {
   decodeResourceIdentity,
   type ResourceIdentity,
-} from "@ludens/core/extensions/validation.ts";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/core/extensions/validation.ts";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
 import {
   KNOWLEDGE_RESOURCE_TYPES,
   type KnowledgeCallContext,
@@ -37,7 +37,7 @@ import {
   type KnowledgeResourceType,
   type KnowledgeSearchItem,
   type KnowledgeSearchResult,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 
 const KNOWLEDGE_RESOURCE_TYPE_SET: ReadonlySet<string> = new Set(
   KNOWLEDGE_RESOURCE_TYPES,

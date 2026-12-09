@@ -1,20 +1,20 @@
 import { randomUUID } from "node:crypto";
 
-import { EventError, invalidEventInput } from "@ludens/core/events/errors.ts";
-import { normalizeGameSignal } from "@ludens/core/events/normalize.ts";
+import { EventError, invalidEventInput } from "@ludensagent/core/events/errors.ts";
+import { normalizeGameSignal } from "@ludensagent/core/events/normalize.ts";
 import {
   createObservationBuilder,
   type ObservationBuilder,
-} from "@ludens/core/events/observation.ts";
+} from "@ludensagent/core/events/observation.ts";
 import {
   createDefaultEventPolicy,
   type EventPolicyEngine,
-} from "@ludens/core/events/policy.ts";
+} from "@ludensagent/core/events/policy.ts";
 import {
   createInMemoryEventQueue,
   type EventQueue,
   type InMemoryEventQueueOptions,
-} from "@ludens/core/events/queue.ts";
+} from "@ludensagent/core/events/queue.ts";
 import type {
   EventDecision,
   EventProcessResult,
@@ -23,23 +23,23 @@ import type {
   MindEventContext,
   PublishResult,
   WakeupResult,
-} from "@ludens/core/events/types.ts";
-import { validateEventDecision } from "@ludens/core/events/validation.ts";
+} from "@ludensagent/core/events/types.ts";
+import { validateEventDecision } from "@ludensagent/core/events/validation.ts";
 import {
   buildWakeupRequest,
   type RunInterruptPort,
   type WakeupPort,
-} from "@ludens/core/events/wakeup.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+} from "@ludensagent/core/events/wakeup.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { MessageId } from "@ludens/core/protocol/ids.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import type { SessionId } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { MessageId } from "@ludensagent/core/protocol/ids.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { SessionId } from "@ludensagent/core/session/types.ts";
 
 export interface WakeupRateLimitOptions {
   windowMs: number;

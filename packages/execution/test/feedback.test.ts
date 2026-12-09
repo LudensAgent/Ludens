@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createSkillFeedbackConsumer } from "@ludens/execution";
+import { createSkillFeedbackConsumer } from "@ludensagent/execution";
 
 test("feedback delivers only declared types for the matching binding", async () => {
   const consumer = createSkillFeedbackConsumer();

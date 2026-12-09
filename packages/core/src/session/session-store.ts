@@ -4,11 +4,11 @@ import {
   isNonEmptyString,
   isNonNegativeInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { SessionError, invalidInput } from "@ludens/core/session/errors.ts";
-import { createJsonlCollection, jsonlFingerprint } from "@ludens/core/session/session-cache.ts";
-import type { SessionCache } from "@ludens/core/session/session-cache.ts";
-import type { SessionIo } from "@ludens/core/session/session-io.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { SessionError, invalidInput } from "@ludensagent/core/session/errors.ts";
+import { createJsonlCollection, jsonlFingerprint } from "@ludensagent/core/session/session-cache.ts";
+import type { SessionCache } from "@ludensagent/core/session/session-cache.ts";
+import type { SessionIo } from "@ludensagent/core/session/session-io.ts";
 import {
   createSessionDirectory,
   isSafePathSegment,
@@ -17,22 +17,22 @@ import {
   readdirOrEmpty,
   statOrNull,
   writeJsonAtomic,
-} from "@ludens/core/session/session-io.ts";
+} from "@ludensagent/core/session/session-io.ts";
 import {
   validateExecutionRef,
   validateFailureInfo,
   validateMindTrigger,
   validateReasoningMode,
-} from "@ludens/core/session/session-validation.ts";
-import type { SessionStore } from "@ludens/core/session/storage.ts";
-import { isActiveRunStatus } from "@ludens/core/session/storage.ts";
+} from "@ludensagent/core/session/session-validation.ts";
+import type { SessionStore } from "@ludensagent/core/session/storage.ts";
+import { isActiveRunStatus } from "@ludensagent/core/session/storage.ts";
 import {
   clone,
   requireBoundSession,
   sortExecutions,
   sortRuns,
   sortTurns,
-} from "@ludens/core/session/store-utils.ts";
+} from "@ludensagent/core/session/store-utils.ts";
 import type {
   ExecutionRef,
   FailureInfo,
@@ -40,7 +40,7 @@ import type {
   MindSession,
   MindTurn,
   SessionId,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 const SESSION_STATUSES: ReadonlySet<string> = new Set([
   "active",

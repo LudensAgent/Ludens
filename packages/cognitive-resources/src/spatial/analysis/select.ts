@@ -9,34 +9,34 @@
 
 import type {
   SpatialAnalyzer,
-} from "@ludens/cognitive-resources/spatial/analysis/types";
+} from "@ludensagent/cognitive-resources/spatial/analysis/types";
 import {
   GRID_2D_ALGORITHM_ID,
   analyzeGrid2D,
-} from "@ludens/cognitive-resources/spatial/analysis/grid";
+} from "@ludensagent/cognitive-resources/spatial/analysis/grid";
 import {
   LAYERED_ALGORITHM_ID,
   analyzeLayered,
-} from "@ludens/cognitive-resources/spatial/analysis/layered";
+} from "@ludensagent/cognitive-resources/spatial/analysis/layered";
 import {
   HEIGHTFIELD_ALGORITHM_ID,
   analyzeHeightfield,
-} from "@ludens/cognitive-resources/spatial/analysis/heightfield";
+} from "@ludensagent/cognitive-resources/spatial/analysis/heightfield";
 import {
   VOXEL_3D_ALGORITHM_ID,
   analyzeVoxel3D,
-} from "@ludens/cognitive-resources/spatial/analysis/voxel-3d";
+} from "@ludensagent/cognitive-resources/spatial/analysis/voxel-3d";
 import {
   NATIVE_GEOMETRY_ALGORITHM_ID,
   analyzeNativeGeometry,
-} from "@ludens/cognitive-resources/spatial/analysis/native-geometry";
+} from "@ludensagent/cognitive-resources/spatial/analysis/native-geometry";
 import {
   analyzeTopology,
-} from "@ludens/cognitive-resources/spatial/analysis/topology";
+} from "@ludensagent/cognitive-resources/spatial/analysis/topology";
 import type {
   SpatialReadTarget,
   SpatialRepresentationKind,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 
 export const TOPOLOGY_ALGORITHM_ID = "spatial-topology-analysis";
 

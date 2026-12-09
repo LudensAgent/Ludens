@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ContextError } from "@ludens/core/context/errors.ts";
-import { createTruncatingExtractor } from "@ludens/core/context/extractor.ts";
-import { groupMessages } from "@ludens/core/context/groups.ts";
-import { pruneEntries } from "@ludens/core/context/pruner.ts";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
+import { createTruncatingExtractor } from "@ludensagent/core/context/extractor.ts";
+import { groupMessages } from "@ludensagent/core/context/groups.ts";
+import { pruneEntries } from "@ludensagent/core/context/pruner.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
 import type {
   ContextEntry,
   PruneOptions,
-} from "@ludens/core/context/types.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
 
 const estimator = createTokenEstimator({
   asciiCharsPerToken: 4,

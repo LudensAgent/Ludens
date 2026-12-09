@@ -10,8 +10,8 @@
 import { readFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 
-import { isMissingFileError } from "@ludens/control-plane/fs-errors";
-import { isRecord } from "@ludens/control-plane/guards";
+import { isMissingFileError } from "@ludensagent/control-plane/fs-errors";
+import { isRecord } from "@ludensagent/control-plane/guards";
 
 export const DEFAULT_CONTROL_HOST = "127.0.0.1";
 export const DEFAULT_CONTROL_PORT = 7777;

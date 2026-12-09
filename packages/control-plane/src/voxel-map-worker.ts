@@ -24,12 +24,12 @@ import type {
   VoxelRegionQueryView,
   VoxelScopeSummaryView,
   VoxelVec3View,
-} from "@ludens/control-plane/api-types";
+} from "@ludensagent/control-plane/api-types";
 import {
   VOXEL_REGION_LIMITS,
   VoxelMapReaderError,
   type VoxelMapErrorCode,
-} from "@ludens/control-plane/voxel-map-reader";
+} from "@ludensagent/control-plane/voxel-map-reader";
 
 const SECTION_SIZE = 16;
 const SECTION_CELL_COUNT = SECTION_SIZE * SECTION_SIZE * SECTION_SIZE;

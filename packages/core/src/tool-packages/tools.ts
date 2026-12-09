@@ -1,14 +1,14 @@
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import type {
   RegisteredTool,
   ToolHandlerResult,
-} from "@ludens/core/tools/types.ts";
-import type { ToolDisclosureController } from "@ludens/core/tool-packages/controller.ts";
-import { isToolPackageError } from "@ludens/core/tool-packages/errors.ts";
+} from "@ludensagent/core/tools/types.ts";
+import type { ToolDisclosureController } from "@ludensagent/core/tool-packages/controller.ts";
+import { isToolPackageError } from "@ludensagent/core/tool-packages/errors.ts";
 import {
   TOOL_PACKAGE_LIMITS,
   TOOL_PACKAGE_TOOL_NAMES,
-} from "@ludens/core/tool-packages/types.ts";
+} from "@ludensagent/core/tool-packages/types.ts";
 
 export interface ToolPackageToolsOptions {
   readonly controller: ToolDisclosureController;

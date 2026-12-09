@@ -21,7 +21,7 @@ import type {
   TranscriptSearchResult,
   TranscriptSequence,
   TurnId,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 export interface SessionStore {
   insert(session: MindSession): Promise<void>;

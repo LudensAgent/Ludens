@@ -1,20 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   buildSkillBehaviorProfile,
   readSkillBehaviorProfiles,
   type DeclaredSkillBehavior,
-} from "@ludens/capabilities/evolution";
+} from "@ludensagent/capabilities/evolution";
 import {
   createSkillRegistry,
   RegistryError,
   type RegistryContext,
   type SkillDefinitionInput,
-} from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 
 const baseDefinition = {
   kind: "base",

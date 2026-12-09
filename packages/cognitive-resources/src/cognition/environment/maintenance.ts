@@ -5,8 +5,8 @@
 
 import type {
   MaintenanceCandidate,
-} from "@ludens/cognitive-resources/cognition/environment/types";
-import { parseMaintenanceCandidate } from "@ludens/cognitive-resources/cognition/environment/validation";
+} from "@ludensagent/cognitive-resources/cognition/environment/types";
+import { parseMaintenanceCandidate } from "@ludensagent/cognitive-resources/cognition/environment/validation";
 
 export function createMaintenanceCandidate(
   value: unknown,

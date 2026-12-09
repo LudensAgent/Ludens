@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import type { GameSignal } from "@ludens/core/events";
+import type { GameSignal } from "@ludensagent/core/events";
 
 import {
   REFLEX_TOOL_NAMES,
@@ -20,7 +20,7 @@ import {
   validateOrderInputs,
   type StandingOrder,
   type StandingOrderTriggerNotice,
-} from "@ludens/composition/reflex";
+} from "@ludensagent/composition/reflex";
 
 const SKILL = {
   namespace: "gridworld",

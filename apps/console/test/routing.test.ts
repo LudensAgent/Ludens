@@ -3,7 +3,7 @@ import {
   isProtectedHash,
   resolveView,
   type View,
-} from "@ludens/console/routing";
+} from "@ludensagent/console/routing";
 
 describe("resolveView", () => {
   const cases: readonly { readonly name: string; readonly hash: string; readonly view: View }[] = [

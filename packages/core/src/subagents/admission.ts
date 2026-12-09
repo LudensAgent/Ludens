@@ -4,11 +4,11 @@ import {
   isNonEmptyString,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 import {
   validateDelegationAdmissionPolicy,
   validateResearchBudget,
-} from "@ludens/core/subagents/delegation.ts";
+} from "@ludensagent/core/subagents/delegation.ts";
 import {
   SubagentError,
   type AdmissionBlocker,
@@ -21,7 +21,7 @@ import {
   type SharedAdmissionSnapshot,
   type SharedAdmissionWindow,
   type StructuralChangeResult,
-} from "@ludens/core/subagents/types.ts";
+} from "@ludensagent/core/subagents/types.ts";
 
 const DEFAULT_MAX_READ_LEASES = 1_024;
 const MAX_HISTORY = 4_096;

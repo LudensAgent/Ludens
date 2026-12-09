@@ -18,7 +18,7 @@ import {
   parseTicket,
   parseWorkspace,
   ResponseValidationError,
-} from "@ludens/console/api/validate";
+} from "@ludensagent/console/api/validate";
 import {
   affectStatusSample,
   agendaListSample,

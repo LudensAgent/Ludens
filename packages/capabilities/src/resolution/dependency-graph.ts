@@ -9,25 +9,25 @@
 
 import { createHash } from "node:crypto";
 
-import type { SkillJsDocument } from "@ludens/capabilities/js/types";
-import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
+import type { SkillJsDocument } from "@ludensagent/capabilities/js/types";
+import type { SkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
 import type {
   GameVersionRequirement,
   SkillKind,
   SkillRef,
-} from "@ludens/capabilities/contracts";
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
-import { skillRefKey } from "@ludens/capabilities/registry/identity";
-import type { SkillDefinition } from "@ludens/capabilities/registry";
-import type { ContractResolver } from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/contracts";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
+import { skillRefKey } from "@ludensagent/capabilities/registry/identity";
+import type { SkillDefinition } from "@ludensagent/capabilities/registry";
+import type { ContractResolver } from "@ludensagent/capabilities/validation/contracts";
 import {
   SkillValidationFailure,
   failure,
-} from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/validation/diagnostics";
 import type {
   SkillValidationDiagnostic,
   SkillValidationErrorCode,
-} from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/validation/diagnostics";
 import {
   createSkillValidator,
   SKILL_VALIDATION_LIMIT_KEYS,
@@ -36,7 +36,7 @@ import {
   type SkillExactReader,
   type SkillValidationAnalysis,
   type SkillValidationLimits,
-} from "@ludens/capabilities/validation/validator";
+} from "@ludensagent/capabilities/validation/validator";
 
 /**
  * Closure ordering is a local determinism contract, not a Discovery concern;

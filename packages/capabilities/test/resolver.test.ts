@@ -7,9 +7,9 @@ import {
   type SkillResolutionErrorCode,
   type SkillResolver,
   type TrustedResolveEnvironment,
-} from "@ludens/capabilities/resolution";
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/resolution";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { SkillValidationFailure } from "@ludensagent/capabilities/validation/diagnostics";
 
 import {
   agentContext,
@@ -26,7 +26,7 @@ import {
   trustedEnv,
   type ClosureFixture,
 } from "./closure-helpers.ts";
-import type { SkillDefinitionInput } from "@ludens/capabilities/registry";
+import type { SkillDefinitionInput } from "@ludensagent/capabilities/registry";
 
 function resolverFor(fixture: ClosureFixture): SkillResolver {
   return createSkillResolver({

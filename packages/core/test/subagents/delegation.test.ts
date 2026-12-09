@@ -1,26 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ResourceView } from "@ludens/core/extensions/resources.ts";
-import type { ResourceProvider } from "@ludens/core/extensions/types.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+import type { ResourceView } from "@ludensagent/core/extensions/resources.ts";
+import type { ResourceProvider } from "@ludensagent/core/extensions/types.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 import {
   createDelegatedResearchResources,
   validateDelegationAdmissionPolicy,
   validateResearchBudget,
   validateResearchGrant,
-} from "@ludens/core/subagents/delegation.ts";
-import { createSharedAdmissionWindow } from "@ludens/core/subagents/admission.ts";
+} from "@ludensagent/core/subagents/delegation.ts";
+import { createSharedAdmissionWindow } from "@ludensagent/core/subagents/admission.ts";
 import {
   isSubagentError,
   SubagentError,
   type DelegatedResourcesOptions,
   type ResearchGrant,
-} from "@ludens/core/subagents/types.ts";
+} from "@ludensagent/core/subagents/types.ts";
 import {
   capabilityProvider,
   completeResult,

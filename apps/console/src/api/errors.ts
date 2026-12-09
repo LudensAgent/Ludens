@@ -1,7 +1,7 @@
 /** Operator-facing descriptions for control-plane failures. */
 
-import { isApiError } from "@ludens/console/api/client";
-import { t, type MessageKey } from "@ludens/console/i18n";
+import { isApiError } from "@ludensagent/console/api/client";
+import { t, type MessageKey } from "@ludensagent/console/i18n";
 
 const CODE_MESSAGES: Readonly<Record<string, MessageKey>> = {
   unauthorized: "error.unauthorized",

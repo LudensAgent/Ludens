@@ -12,8 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import type { GameAdapterModule } from "@ludens/composition/adapter-module";
-import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
+import type { GameAdapterModule } from "@ludensagent/composition/adapter-module";
+import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";
 
 export const REFERENCE = createGridworldAdapterModule();
 

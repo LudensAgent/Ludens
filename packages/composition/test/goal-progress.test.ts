@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import type { WorkingContext } from "@ludens/core/context-state";
+import type { WorkingContext } from "@ludensagent/core/context-state";
 import {
   computeOnlineElapsedMs,
   createGoalProgressTracker,
   parseExplorationLedgerFile,
   type WorldLedger,
   extractObservedExecutionActions,
-} from "@ludens/composition/goal-progress";
+} from "@ludensagent/composition/goal-progress";
 
 function workspace(overrides: Partial<WorkingContext> = {}): WorkingContext {
   return {

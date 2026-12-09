@@ -6,17 +6,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
-import type { GameAdapterModule } from "@ludens/composition/adapter-module";
-import { createControlPlaneApp } from "@ludens/control-plane/app";
+import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";
+import type { GameAdapterModule } from "@ludensagent/composition/adapter-module";
+import { createControlPlaneApp } from "@ludensagent/control-plane/app";
 import {
   ControlPlaneConfigError,
   loadControlPlaneConfig,
-} from "@ludens/control-plane/config";
+} from "@ludensagent/control-plane/config";
 import {
   createSessionStateStore,
   type SessionStateRecord,
-} from "@ludens/composition/session-state";
+} from "@ludensagent/composition/session-state";
 
 async function createApp(gateTimeoutMs?: number) {
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-app-close-"));

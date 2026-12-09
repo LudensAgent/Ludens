@@ -6,8 +6,8 @@
 
 import type {
   DomainProviderIdentity,
-} from "@ludens/cognitive-resources/contracts";
-import type { MemoryProvider } from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/contracts";
+import type { MemoryProvider } from "@ludensagent/cognitive-resources/memory";
 
 export const memoryConsumerIdentity: DomainProviderIdentity<"memory"> = {
   providerId: "memory:consumer-fixture",

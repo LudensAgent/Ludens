@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createMetricsCollector } from "@ludens/core/metrics/collector.ts";
-import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
-import { createContextArtifactAccess } from "@ludens/core/context-state/artifact-access.ts";
+import { createMetricsCollector } from "@ludensagent/core/metrics/collector.ts";
+import { createMindRuntimeInst } from "@ludensagent/core/runtime/index.ts";
+import { createContextArtifactAccess } from "@ludensagent/core/context-state/artifact-access.ts";
 import {
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
-} from "@ludens/core/context-state/workspace-store.ts";
+} from "@ludensagent/core/context-state/workspace-store.ts";
 import {
   buildReasoningProfiles,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning/profiles.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
 import {
   createFakeProvider,
   textResponse,
@@ -20,9 +20,9 @@ import {
 import type {
   ToolAccessDecision,
   ToolAccessRequest,
-} from "@ludens/core/tools/dispatcher.ts";
+} from "@ludensagent/core/tools/dispatcher.ts";
 import { testTool } from "../tools/helpers.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
 import { createClock } from "../session/helpers.ts";
 import { createRuntimeHarness } from "./helpers.ts";
 

@@ -10,12 +10,12 @@
 import type {
   AdapterLease,
   GameAdapterHost,
-} from "@ludens/composition/adapter-module";
-import type { GameAdapterPort } from "@ludens/core/extensions";
+} from "@ludensagent/composition/adapter-module";
+import type { GameAdapterPort } from "@ludensagent/core/extensions";
 import type {
   ExecutionBindingRef,
   SkillAdapterPort,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 
 export interface AdapterLeaseManager {
   /** Opens one lease view. The caller must initialize it before use. */

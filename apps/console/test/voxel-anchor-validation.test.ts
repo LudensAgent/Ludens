@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   parseVoxelDatabaseSummary,
   parseVoxelRegionData,
-} from "@ludens/console/api/validate";
+} from "@ludensagent/console/api/validate";
 import { voxelRegionSample, voxelSummarySample } from "./api-samples";
 
 const anchorMarker = {

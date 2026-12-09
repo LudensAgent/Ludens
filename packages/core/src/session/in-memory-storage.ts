@@ -1,6 +1,6 @@
-import { SessionError, invalidInput } from "@ludens/core/session/errors.ts";
-import { withLock } from "@ludens/core/session/locks.ts";
-import { validateMessageBatch } from "@ludens/core/session/message-validation.ts";
+import { SessionError, invalidInput } from "@ludensagent/core/session/errors.ts";
+import { withLock } from "@ludensagent/core/session/locks.ts";
+import { validateMessageBatch } from "@ludensagent/core/session/message-validation.ts";
 import type {
   ActiveContextStore,
   CheckpointStore,
@@ -9,9 +9,9 @@ import type {
   SessionStore,
   SessionStores,
   TranscriptStore,
-} from "@ludens/core/session/storage.ts";
-import { isActiveRunStatus } from "@ludens/core/session/storage.ts";
-import { createTranscriptRecords } from "@ludens/core/session/transcript-index.ts";
+} from "@ludensagent/core/session/storage.ts";
+import { isActiveRunStatus } from "@ludensagent/core/session/storage.ts";
+import { createTranscriptRecords } from "@ludensagent/core/session/transcript-index.ts";
 import {
   clone,
   requireBoundSession,
@@ -19,14 +19,14 @@ import {
   sortRuns,
   sortTurns,
   summarizeCheckpoint,
-} from "@ludens/core/session/store-utils.ts";
+} from "@ludensagent/core/session/store-utils.ts";
 import {
   entriesInRange,
   normalizeSearchLimit,
   normalizeTranscriptRange,
   pendingAfter,
   searchTranscriptEntries,
-} from "@ludens/core/session/transcript-utils.ts";
+} from "@ludensagent/core/session/transcript-utils.ts";
 import type {
   ActiveContextSnapshot,
   CheckpointId,
@@ -42,7 +42,7 @@ import type {
   TranscriptDerivedState,
   TranscriptEntry,
   TurnId,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 interface InMemoryState {
   sessions: Map<SessionId, MindSession>;

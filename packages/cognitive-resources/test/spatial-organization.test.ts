@@ -5,8 +5,8 @@ import {
   SPATIAL_DEFAULT_LIMITS,
   type SpatialGeometryView,
   type SpatialTopologyView,
-} from "@ludens/cognitive-resources/spatial";
-import { buildOrganization } from "@ludens/cognitive-resources/spatial/organization/build";
+} from "@ludensagent/cognitive-resources/spatial";
+import { buildOrganization } from "@ludensagent/cognitive-resources/spatial/organization/build";
 import {
   makeScope,
   resourceRef,

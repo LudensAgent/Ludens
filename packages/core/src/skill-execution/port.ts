@@ -10,26 +10,26 @@ import type {
   ExecutionProgressReplayRequest,
   ExecutionSnapshot,
   ExecutionStatus,
-} from "@ludens/core/execution/types.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+} from "@ludensagent/core/execution/types.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   deriveMaterialRef,
   resultRefFor,
   type AdapterOperationProgressReplay,
   type SkillExecutionLifecycleEvent,
   type SkillExecutionStatus,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   canonicalJson,
   readSkillSequenceArguments,
   readSkillStartArguments,
-} from "@ludens/core/skill-execution/arguments.ts";
+} from "@ludensagent/core/skill-execution/arguments.ts";
 import {
   SKILL_EXECUTE_TOOL_NAME,
   SKILL_SEQUENCE_TOOL_NAME,
   type SkillExecutionPortOptions,
-} from "@ludens/core/skill-execution/types.ts";
-import { sequenceMatchesDescription } from "@ludens/capabilities/resolution";
+} from "@ludensagent/core/skill-execution/types.ts";
+import { sequenceMatchesDescription } from "@ludensagent/capabilities/resolution";
 
 function skillStatus(value: SkillExecutionStatus): ExecutionStatus {
   switch (value) {

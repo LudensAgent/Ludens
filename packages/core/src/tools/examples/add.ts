@@ -1,4 +1,4 @@
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 
 export function createAddTool(): RegisteredTool {
   return {

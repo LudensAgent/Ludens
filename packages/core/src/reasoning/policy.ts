@@ -3,21 +3,21 @@ import {
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { invalidReasoningInput } from "@ludens/core/reasoning/errors.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { invalidReasoningInput } from "@ludensagent/core/reasoning/errors.ts";
 import {
   MODE_SUGGESTION_SOURCES,
   PROGRESS_STATUSES,
-} from "@ludens/core/reasoning/types.ts";
+} from "@ludensagent/core/reasoning/types.ts";
 import type {
   ModeDecision,
   ModeDecisionSource,
   ModeEvaluationInput,
   ModeSuggestionSource,
   ProgressStatus,
-} from "@ludens/core/reasoning/types.ts";
-import { isReasoningMode } from "@ludens/core/session/types.ts";
-import type { ReasoningMode } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/reasoning/types.ts";
+import { isReasoningMode } from "@ludensagent/core/session/types.ts";
+import type { ReasoningMode } from "@ludensagent/core/session/types.ts";
 
 export interface ModePolicy {
   /**

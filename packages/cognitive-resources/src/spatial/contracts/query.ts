@@ -13,13 +13,13 @@ import type {
   ResourceDiagnostics,
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
-import type { SpatialCallContext } from "@ludens/cognitive-resources/spatial/contracts/facts";
+} from "@ludensagent/cognitive-resources/contracts";
+import type { SpatialCallContext } from "@ludensagent/cognitive-resources/spatial/contracts/facts";
 import type {
   SpatialReadTarget,
   SpatialScope,
   SpatialWorkLimits,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 import type {
   SpatialAssessment,
   SpatialAssessmentStatus,
@@ -35,7 +35,7 @@ import type {
   SpatialRelationKind,
   SpatialRelationRecord,
   SpatialView,
-} from "@ludens/cognitive-resources/spatial/contracts/projection";
+} from "@ludensagent/cognitive-resources/spatial/contracts/projection";
 
 export const SPATIAL_PROVIDER_DOMAIN = "spatial" as const;
 

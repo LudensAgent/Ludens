@@ -1,32 +1,32 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   computeFixedDescriptionFingerprint,
   type FixedExecutionDescription,
-} from "@ludens/capabilities/resolution/fixed-description";
-import { parseSkillIr } from "@ludens/capabilities/ir/parser";
+} from "@ludensagent/capabilities/resolution/fixed-description";
+import { parseSkillIr } from "@ludensagent/capabilities/ir/parser";
 import {
   computeContentHash,
   createSkillRegistry,
   type RegistryContext,
-} from "@ludens/capabilities/registry";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
-import type { SkillDataSchema } from "@ludens/capabilities/evolution";
+} from "@ludensagent/capabilities/registry";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
+import type { SkillDataSchema } from "@ludensagent/capabilities/evolution";
 import type {
   BaseImplementationIdentity,
   ExecutionMaterial,
   ExecutionReport,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   createExecutionMaterial,
   createInMemoryExecutionMaterialStore,
-} from "@ludens/execution";
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
+} from "@ludensagent/execution";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
 import {
   createSkillEvidenceRecorder,
-} from "@ludens/core/skill-management";
+} from "@ludensagent/core/skill-management";
 
 const MOVE_SCHEMA: SkillDataSchema = {
   type: "object",

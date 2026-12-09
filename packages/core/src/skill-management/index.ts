@@ -13,20 +13,20 @@ export type {
   RecordUsageResult,
   SkillEvidenceRecorder,
   SkillEvidenceRecorderOptions,
-} from "@ludens/core/skill-management/types.ts";
+} from "@ludensagent/core/skill-management/types.ts";
 export {
   createSkillEvidenceRecorder,
-} from "@ludens/core/skill-management/evidence.ts";
+} from "@ludensagent/core/skill-management/evidence.ts";
 export type {
   SkillManageOperation,
   SkillManagementContexts,
   SkillManagementToolOptions,
-} from "@ludens/core/skill-management/tools.ts";
+} from "@ludensagent/core/skill-management/tools.ts";
 export {
   createSkillManagementTools,
   SKILL_MANAGE_OPERATIONS,
   SKILL_MANAGE_TOOL_NAME,
-} from "@ludens/core/skill-management/tools.ts";
+} from "@ludensagent/core/skill-management/tools.ts";
 export type {
   SkillAuthorJobRecord,
   SkillAuthorJobStatus,
@@ -37,7 +37,7 @@ export type {
   SkillAuthorSubagentHandle,
   SkillAuthorSubagentLimits,
   SkillAuthorSubagentOptions,
-} from "@ludens/core/skill-management/author-subagent.ts";
+} from "@ludensagent/core/skill-management/author-subagent.ts";
 export {
   createMemorySkillAuthorJobStore,
   createSkillAuthorSubagent,
@@ -47,4 +47,4 @@ export {
   SKILL_AUTHOR_MODES,
   SKILL_AUTHOR_OPERATIONS,
   SKILL_AUTHOR_TOOL_NAME,
-} from "@ludens/core/skill-management/author-subagent.ts";
+} from "@ludensagent/core/skill-management/author-subagent.ts";

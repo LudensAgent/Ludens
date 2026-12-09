@@ -1,13 +1,13 @@
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import type {
   ContextEntry,
   DocumentReference,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   parseContextEntry,
   parseDocumentReference,
-} from "@ludens/core/context/validation.ts";
-import type { ExecutionBinding } from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/context/validation.ts";
+import type { ExecutionBinding } from "@ludensagent/core/execution/types.ts";
 import {
   isAbortSignal,
   isNonEmptyString,
@@ -16,15 +16,15 @@ import {
   isPositiveInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 import {
   TOOL_AVAILABILITIES,
   type ToolAvailability,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 import {
   ExtensionError,
   isExtensionError,
-} from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/core/extensions/errors.ts";
 import {
   DEFAULT_RESOURCE_QUERY_LIMITS,
   RESOURCE_DOCUMENT_SOURCES,
@@ -47,7 +47,7 @@ import {
   type ResourceReadResult,
   type ResourceRef,
   type ResourceSearchRequest,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 
 const RESOURCE_KIND_SET: ReadonlySet<string> = new Set(RESOURCE_KINDS);
 const PROVIDER_SCOPE_SET: ReadonlySet<string> = new Set([

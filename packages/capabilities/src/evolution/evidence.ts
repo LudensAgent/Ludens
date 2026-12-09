@@ -7,27 +7,27 @@
  * as passed/failed.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
 import type {
   TrialEvidence,
   TrialExecutionFact,
   TrialVerification,
   ValidationEvidenceResult,
-} from "@ludens/capabilities/evolution/types";
-import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/evolution/types";
+import type { SkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
 import {
   readContractDefinition,
   validateDataValue,
-} from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/validation/contracts";
 import type {
   RegistryContext,
   SkillRegistry,
-} from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/registry";
 import {
   RegistryError,
   invalidInput,
-} from "@ludens/capabilities/registry/errors";
+} from "@ludensagent/capabilities/registry/errors";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -36,10 +36,10 @@ import {
   readNonEmptyString,
   readPlainObject,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
-import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
-import type { SkillValidationDiagnostic } from "@ludens/capabilities/validation/diagnostics";
-import type { SkillValidationOutcome } from "@ludens/capabilities/validation/validator";
+} from "@ludensagent/capabilities/registry/identity";
+import { SkillValidationFailure } from "@ludensagent/capabilities/validation/diagnostics";
+import type { SkillValidationDiagnostic } from "@ludensagent/capabilities/validation/diagnostics";
+import type { SkillValidationOutcome } from "@ludensagent/capabilities/validation/validator";
 
 const EXECUTION_STATUSES = [
   "queued",

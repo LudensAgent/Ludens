@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createEventManager } from "@ludens/core/events/event-manager.ts";
-import { EventError } from "@ludens/core/events/errors.ts";
-import { createEventIngress } from "@ludens/core/events/ingress.ts";
+import { createEventManager } from "@ludensagent/core/events/event-manager.ts";
+import { EventError } from "@ludensagent/core/events/errors.ts";
+import { createEventIngress } from "@ludensagent/core/events/ingress.ts";
 import type {
   GameEventNormalizer,
   GameEventSource,
@@ -11,13 +11,13 @@ import type {
   MindEvent,
   PublishResult,
   WakeupResult,
-} from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/types.ts";
 import {
   createSessionWakeupPort,
   type SessionWakeupStartInput,
   type WakeupPort,
-} from "@ludens/core/events/wakeup.ts";
-import { createInMemoryEventQueue } from "@ludens/core/events/queue.ts";
+} from "@ludensagent/core/events/wakeup.ts";
+import { createInMemoryEventQueue } from "@ludensagent/core/events/queue.ts";
 import { createInMemoryHarness } from "../session/helpers.ts";
 import {
   createFakeEventSource,

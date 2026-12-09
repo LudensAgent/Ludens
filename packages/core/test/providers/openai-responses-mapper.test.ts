@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isProviderError } from "@ludens/core/protocol/errors.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
-import { createOpenAiCompatibleProvider } from "@ludens/core/providers/openai-compatible-provider.ts";
+import { isProviderError } from "@ludensagent/core/protocol/errors.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { ToolDefinition } from "@ludensagent/core/protocol/model.ts";
+import { createOpenAiCompatibleProvider } from "@ludensagent/core/providers/openai-compatible-provider.ts";
 import {
   fromOpenAiResponsesResponse,
   toOpenAiResponsesRequest,
-} from "@ludens/core/providers/openai-responses-mapper.ts";
+} from "@ludensagent/core/providers/openai-responses-mapper.ts";
 import { baseRequest, bodyOf, createFetch, jsonResponse } from "../helpers.ts";
 
 const context = {

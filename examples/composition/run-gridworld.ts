@@ -21,19 +21,19 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import type { RegistryContext } from "@ludens/capabilities/registry";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import { createLeaseManager } from "@ludens/composition/lease";
-import { createCompositionPrompts } from "@ludens/composition/prompts";
-import { createSessionRuntime } from "@ludens/composition/session-runtime";
-import { createDeploymentStores } from "@ludens/composition/stores";
-import { deriveEnvironmentBindingId } from "@ludens/composition/events";
-import { createOpenAiCompatibleProvider } from "@ludens/core/providers";
+import type { RegistryContext } from "@ludensagent/capabilities/registry";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import { createLeaseManager } from "@ludensagent/composition/lease";
+import { createCompositionPrompts } from "@ludensagent/composition/prompts";
+import { createSessionRuntime } from "@ludensagent/composition/session-runtime";
+import { createDeploymentStores } from "@ludensagent/composition/stores";
+import { deriveEnvironmentBindingId } from "@ludensagent/composition/events";
+import { createOpenAiCompatibleProvider } from "@ludensagent/core/providers";
 import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning";
+} from "@ludensagent/core/reasoning";
 import {
   createGridworldAdapterModule,
   createGridworldImplementations,
@@ -42,8 +42,8 @@ import {
   GRIDWORLD_EVENT_SOURCE_ID,
   GRIDWORLD_MANIFEST,
   gridworldBaseDefinitionFor,
-} from "@ludens/gridworld-adapter";
-import type { BaseImplementationIdentity } from "@ludens/execution";
+} from "@ludensagent/gridworld-adapter";
+import type { BaseImplementationIdentity } from "@ludensagent/execution";
 
 const WORLD = {
   worldKey: "example-world",

@@ -1,19 +1,19 @@
-import { DEFAULT_SKILL_JS_LIMITS } from "@ludens/capabilities/js/types";
-import type { FixedExecutionNode } from "@ludens/capabilities/resolution/fixed-description";
-import { validateDataValue } from "@ludens/capabilities/validation/contracts";
-import type { AdmissionResult } from "@ludens/execution/admission";
-import type { AdapterValidationResult } from "@ludens/execution/contracts";
-import { collectIrTargets, skillRefKey } from "@ludens/execution/description";
+import { DEFAULT_SKILL_JS_LIMITS } from "@ludensagent/capabilities/js/types";
+import type { FixedExecutionNode } from "@ludensagent/capabilities/resolution/fixed-description";
+import { validateDataValue } from "@ludensagent/capabilities/validation/contracts";
+import type { AdmissionResult } from "@ludensagent/execution/admission";
+import type { AdapterValidationResult } from "@ludensagent/execution/contracts";
+import { collectIrTargets, skillRefKey } from "@ludensagent/execution/description";
 import {
   interpretSkillIr,
   type InterpreterHooks,
   type CallRequest,
-} from "@ludens/execution/interpreter";
-import { isSkillExecutionError } from "@ludens/execution/errors";
+} from "@ludensagent/execution/interpreter";
+import { isSkillExecutionError } from "@ludensagent/execution/errors";
 
 import { Worker } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
-import type { NodeOutcome } from "@ludens/execution/interpreter";
+import type { NodeOutcome } from "@ludensagent/execution/interpreter";
 
 export interface JsRunnerOptions {
   readonly pokeIntervalMs?: number;

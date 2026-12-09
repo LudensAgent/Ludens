@@ -13,59 +13,59 @@ import type { Dirent } from "node:fs";
 import { access, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
-import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts";
+import { CONTRACT_VERSION } from "@ludensagent/cognitive-resources/contracts";
 import type {
   KnowledgeIngestionProvider,
   KnowledgeProvider,
-} from "@ludens/cognitive-resources/knowledge";
-import { createWorkerSqliteKnowledgeProvider } from "@ludens/cognitive-resources/knowledge-sqlite";
-import type { MemoryProvider } from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/knowledge";
+import { createWorkerSqliteKnowledgeProvider } from "@ludensagent/cognitive-resources/knowledge-sqlite";
+import type { MemoryProvider } from "@ludensagent/cognitive-resources/memory";
 import {
   createHindsightMemoryProvider,
   type HindsightRecallBudget,
-} from "@ludens/cognitive-resources/memory-hindsight";
-import { createWorkerSqliteMemoryProvider } from "@ludens/cognitive-resources/memory-sqlite";
+} from "@ludensagent/cognitive-resources/memory-hindsight";
+import { createWorkerSqliteMemoryProvider } from "@ludensagent/cognitive-resources/memory-sqlite";
 import type {
   WorldFreshnessPolicy,
   WorldModelProvider,
-} from "@ludens/cognitive-resources/world";
-import { createWorkerSqliteWorldModelProvider } from "@ludens/cognitive-resources/world-sqlite";
+} from "@ludensagent/cognitive-resources/world";
+import { createWorkerSqliteWorldModelProvider } from "@ludensagent/cognitive-resources/world-sqlite";
 import {
   createSkillRegistry,
   type LockedClosureValidator,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { createFileRegistryStore } from "@ludens/capabilities/storage/file-store";
-import { createFileExecutionJournal } from "@ludens/core/execution";
+} from "@ludensagent/capabilities/registry";
+import { createFileRegistryStore } from "@ludensagent/capabilities/storage/file-store";
+import { createFileExecutionJournal } from "@ludensagent/core/execution";
 import type {
   ExecutionControlRecord,
   ExecutionJournal,
   ListPendingInput,
-} from "@ludens/core/execution";
-import { createFileWakeupDeliveryStore } from "@ludens/core/events";
+} from "@ludensagent/core/execution";
+import { createFileWakeupDeliveryStore } from "@ludensagent/core/events";
 import type {
   WakeupDeliveryRecord,
   WakeupDeliveryStore,
-} from "@ludens/core/events";
-import { createFileSessionStorage } from "@ludens/core/session";
-import type { SessionStorage } from "@ludens/core/session";
-import type { SessionId } from "@ludens/core/protocol";
+} from "@ludensagent/core/events";
+import { createFileSessionStorage } from "@ludensagent/core/session";
+import type { SessionStorage } from "@ludensagent/core/session";
+import type { SessionId } from "@ludensagent/core/protocol";
 import {
   createFileExecutionMaterialStore,
   createSkillExecutionRuntime,
   type ExecutionMaterialStore,
   type SkillExecutionRuntime,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   assertNoCaseCollision,
   assertSafePathSegment,
   invalidPath,
-} from "@ludens/composition/path-segments";
+} from "@ludensagent/composition/path-segments";
 
 export {
   assertNoCaseCollision,
   assertSafePathSegment,
-} from "@ludens/composition/path-segments";
+} from "@ludensagent/composition/path-segments";
 
 /**
  * Resolved Memory partition. F3 maps the profile's memoryScope to one of

@@ -4,8 +4,8 @@ import test from "node:test";
 import {
   createMetricsCollector,
   type RuntimeMetricFact,
-} from "@ludens/core/metrics/index.ts";
-import { diagnoseOptimization } from "@ludens/core/metrics/advisor.ts";
+} from "@ludensagent/core/metrics/index.ts";
+import { diagnoseOptimization } from "@ludensagent/core/metrics/advisor.ts";
 
 let sequence = 0;
 

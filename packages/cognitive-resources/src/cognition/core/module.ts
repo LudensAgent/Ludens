@@ -18,7 +18,7 @@ import type {
   CognitiveModuleDescriptor,
   CognitiveReflectionRequest,
   CognitiveReflectionResult,
-} from "@ludens/cognitive-resources/cognition/contracts/types";
+} from "@ludensagent/cognitive-resources/cognition/contracts/types";
 
 export interface CognitiveModule {
   readonly descriptor: CognitiveModuleDescriptor;

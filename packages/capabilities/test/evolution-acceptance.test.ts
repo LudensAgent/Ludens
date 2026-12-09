@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   analyzeSkillConflicts,
   assessPublishFacts,
@@ -17,23 +17,23 @@ import {
   readHistoricalDefinition,
   recordCandidateValidation,
   reviseDerivedCandidate,
-} from "@ludens/capabilities/evolution";
+} from "@ludensagent/capabilities/evolution";
 import {
   createSkillRegistry,
   type RegistryContext,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { createSkillLockedClosureValidator } from "@ludens/capabilities/resolution";
-import { createFileRegistryStore } from "@ludens/capabilities/storage/file-store";
+} from "@ludensagent/capabilities/registry";
+import { createSkillLockedClosureValidator } from "@ludensagent/capabilities/resolution";
+import { createFileRegistryStore } from "@ludensagent/capabilities/storage/file-store";
 import type {
   ContractDefinition,
   ContractResolver,
   SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/validation/contracts";
 import {
   createSkillValidator,
   type SkillValidator,
-} from "@ludens/capabilities/validation/validator";
+} from "@ludensagent/capabilities/validation/validator";
 
 import { baseDefinition, baseRef } from "./evolution-helpers.ts";
 

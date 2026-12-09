@@ -9,13 +9,13 @@
 
 import type {
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   COGNITIVE_BUDGET_KEYS,
   DEFAULT_COGNITIVE_BUDGET,
   parseCognitiveBudget,
   type CognitiveBudget,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 import {
   COGNITIVE_PROJECT_SUBJECT_EXAMPLE,
   COGNITIVE_PROJECT_SUBJECT_HINT,
@@ -23,8 +23,8 @@ import {
   type CognitiveAnalysisRequest,
   type CognitiveEconomicCandidateInput,
   type CognitiveStockTargetInput,
-} from "@ludens/core/extensions/cognitive-analysis.ts";
-import { isPlainObject } from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/extensions/cognitive-analysis.ts";
+import { isPlainObject } from "@ludensagent/core/protocol/guards.ts";
 import {
   L5_TOOL_DEFAULT_MAX_RESPONSE_BYTES,
   L5_TOOL_MAX_RESPONSE_BYTES,
@@ -35,13 +35,13 @@ import {
   isRecord,
   readResourceRefArgument,
   resolveSessionBinding,
-} from "@ludens/core/extensions/l5-tool-support.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+} from "@ludensagent/core/extensions/l5-tool-support.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
   ToolHandlerResult,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 
 export const COGNITIVE_TOOL_NAMES = {
   analyze: "cognitive__analyze",

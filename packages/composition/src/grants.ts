@@ -7,13 +7,13 @@
  * Session so a child call cannot expand the parent budget.
  */
 
-import { SEQUENCE_NAMESPACE } from "@ludens/capabilities/resolution";
+import { SEQUENCE_NAMESPACE } from "@ludensagent/capabilities/resolution";
 import type {
   AdapterEffectDeclaration,
   SkillGrantAuthority,
   SkillGrantCheck,
   SkillGrantDecision,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 
 export interface SessionGrantConfig {
   /** Optional; composition binds the real Session id when it is created. */

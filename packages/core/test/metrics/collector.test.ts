@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createMetricsCollector } from "@ludens/core/metrics/collector.ts";
+import { createMetricsCollector } from "@ludensagent/core/metrics/collector.ts";
 import type {
   MetricsDiagnostic,
   RuntimeMetricFact,
-} from "@ludens/core/metrics/types.ts";
+} from "@ludensagent/core/metrics/types.ts";
 
 function fact(
   overrides: Partial<RuntimeMetricFact> = {}

@@ -4,21 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
 
-import { createToolAccessPolicy, DEFAULT_ALLOWED_TOOLS } from "@ludens/composition/access-policy";
-import { deriveEnvironmentBindingId } from "@ludens/composition/events";
-import { createLeaseManager } from "@ludens/composition/lease";
-import { createCompositionPrompts } from "@ludens/composition/prompts";
-import { createReflexStore, createReflexTools, REFLEX_TOOL_NAMES } from "@ludens/composition/reflex";
-import { createSessionRuntime, type CreateSessionRuntimeInput } from "@ludens/composition/session-runtime";
-import { createDeploymentLockedClosureValidator, DERIVED_SKILL_CONTRACT_REF } from "@ludens/composition/skills";
-import { createDeploymentStores } from "@ludens/composition/stores";
-import { createScheduleWakeupTool, createWakeupStore } from "@ludens/composition/wakeups";
-import type { ToolCall } from "@ludens/core/protocol";
+import { createToolAccessPolicy, DEFAULT_ALLOWED_TOOLS } from "@ludensagent/composition/access-policy";
+import { deriveEnvironmentBindingId } from "@ludensagent/composition/events";
+import { createLeaseManager } from "@ludensagent/composition/lease";
+import { createCompositionPrompts } from "@ludensagent/composition/prompts";
+import { createReflexStore, createReflexTools, REFLEX_TOOL_NAMES } from "@ludensagent/composition/reflex";
+import { createSessionRuntime, type CreateSessionRuntimeInput } from "@ludensagent/composition/session-runtime";
+import { createDeploymentLockedClosureValidator, DERIVED_SKILL_CONTRACT_REF } from "@ludensagent/composition/skills";
+import { createDeploymentStores } from "@ludensagent/composition/stores";
+import { createScheduleWakeupTool, createWakeupStore } from "@ludensagent/composition/wakeups";
+import type { ToolCall } from "@ludensagent/core/protocol";
 import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning";
+} from "@ludensagent/core/reasoning";
 import {
   createGridworldAdapterModule,
   createGridworldImplementations,
@@ -26,7 +26,7 @@ import {
   GRIDWORLD_CONTRACTS,
   GRIDWORLD_MANIFEST,
   gridworldBaseDefinitionFor,
-} from "@ludens/gridworld-adapter";
+} from "@ludensagent/gridworld-adapter";
 
 async function withRuntimeFixture(
   run: (input: CreateSessionRuntimeInput) => Promise<void>,

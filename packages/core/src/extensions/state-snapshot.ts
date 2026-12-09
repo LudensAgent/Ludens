@@ -4,17 +4,17 @@ import {
   type ContextSignal,
   type StateSnapshotDeclaration,
   type StateSnapshotField,
-} from "@ludens/core/context/types.ts";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+} from "@ludensagent/core/context/types.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
 import {
   parseAssetCounts,
   parseAssetDurability,
   parsePosition3D,
   type WorkspaceRuntimeFacts,
-} from "@ludens/core/context-state/workspace-overview.ts";
-import type { ResourceService } from "@ludens/core/extensions/resources.ts";
-import { worldStateEntryFromDomain } from "@ludens/core/extensions/cognitive-resource-mapping.ts";
-import type { OfflineSinceResolver } from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/context-state/workspace-overview.ts";
+import type { ResourceService } from "@ludensagent/core/extensions/resources.ts";
+import { worldStateEntryFromDomain } from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
+import type { OfflineSinceResolver } from "@ludensagent/core/extensions/types.ts";
 import {
   metadataField,
   worldObservedAt,
@@ -22,17 +22,17 @@ import {
   worldSubject,
   worldSubjectIdentity,
   worldValue,
-} from "@ludens/core/extensions/world-facts.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
-import { isRecord } from "@ludens/core/protocol/guards.ts";
-import type { ExecutionRef } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/extensions/world-facts.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
+import { isRecord } from "@ludensagent/core/protocol/guards.ts";
+import type { ExecutionRef } from "@ludensagent/core/session/types.ts";
 import {
   worldPropertyKeyText,
   worldSubjectId,
   type WorldFreshnessPolicy,
   type WorldIngestionResult,
   type WorldObservationBatch,
-} from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/world";
 
 /**
  * P2: one bounded, facts-only state snapshot for the next Model Call.

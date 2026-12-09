@@ -2,23 +2,23 @@
 import { realpath, stat } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 
-import { createDirectorySpatialBlueprintFiles } from "@ludens/composition/blueprint-directory-store";
-import { createFileBlueprintDesignJobStore } from "@ludens/composition/cognition";
-import { assertSafePathSegment, type MemoryPartitionScope } from "@ludens/composition/stores";
+import { createDirectorySpatialBlueprintFiles } from "@ludensagent/composition/blueprint-directory-store";
+import { createFileBlueprintDesignJobStore } from "@ludensagent/composition/cognition";
+import { assertSafePathSegment, type MemoryPartitionScope } from "@ludensagent/composition/stores";
 import type {
   BlueprintProgressView,
   BlueprintSummaryItemView,
   SessionBlueprintDetailView,
   SessionBlueprintsListView,
-} from "@ludens/control-plane/api-types";
-import { isMissingFileError } from "@ludens/control-plane/fs-errors";
-import { HttpError } from "@ludens/control-plane/http";
-import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
+} from "@ludensagent/control-plane/api-types";
+import { isMissingFileError } from "@ludensagent/control-plane/fs-errors";
+import { HttpError } from "@ludensagent/control-plane/http";
+import { sanitizeOperatorError } from "@ludensagent/control-plane/operator-errors";
 import type {
   BlueprintFormatCodec,
   SpatialBlueprintProgress,
   SpatialBlueprintRecord,
-} from "@ludens/core/extensions";
+} from "@ludensagent/core/extensions";
 
 interface BlueprintReaderInput {
   readonly dataDir: string;

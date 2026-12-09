@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import type { ProvenanceKind } from "@ludens/cognitive-resources/contracts";
+import type { ProvenanceKind } from "@ludensagent/cognitive-resources/contracts";
 import {
   createSqliteMemoryProvider,
-} from "@ludens/cognitive-resources/memory-sqlite";
+} from "@ludensagent/cognitive-resources/memory-sqlite";
 import type {
   MemoryClaimKind,
   MemoryExactRef,
@@ -16,7 +16,7 @@ import type {
   MemoryRecordKind,
   MemoryRecordSummary,
   MemoryWriteInput,
-} from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/memory";
 
 const SCOPE = { type: "agent", agentId: "formation-agent" } as const;
 const CONTEXT = { scope: SCOPE };

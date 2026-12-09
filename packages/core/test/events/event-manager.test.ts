@@ -4,25 +4,25 @@ import test from "node:test";
 import {
   createEventManager,
   type EventManagerOptions,
-} from "@ludens/core/events/event-manager.ts";
-import { EventError } from "@ludens/core/events/errors.ts";
-import type { EventPolicyEngine } from "@ludens/core/events/policy.ts";
-import { createInMemoryEventQueue } from "@ludens/core/events/queue.ts";
+} from "@ludensagent/core/events/event-manager.ts";
+import { EventError } from "@ludensagent/core/events/errors.ts";
+import type { EventPolicyEngine } from "@ludensagent/core/events/policy.ts";
+import { createInMemoryEventQueue } from "@ludensagent/core/events/queue.ts";
 import type {
   EventDecision,
   GameSignal,
   MindEvent,
   MindEventContext,
   WakeupResult,
-} from "@ludens/core/events/types.ts";
+} from "@ludensagent/core/events/types.ts";
 import {
   buildEventContextQuery,
   buildGameEventTrigger,
   type RunInterruptPort,
   type WakeupPort,
   type WakeupRequest,
-} from "@ludens/core/events/wakeup.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
+} from "@ludensagent/core/events/wakeup.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
 import { createInMemoryHarness } from "../session/helpers.ts";
 
 function event(overrides: Partial<MindEvent> = {}): MindEvent {

@@ -12,18 +12,18 @@ import type {
   Freshness,
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
 import type {
   MemoryApplicability,
   MemoryClaimKind,
   MemoryExactRef,
   MemoryRecordKind,
   MemoryWriteInput,
-} from "@ludens/cognitive-resources/memory/contracts";
+} from "@ludensagent/cognitive-resources/memory/contracts";
 import type {
   BehavioralTraitRevision,
   StockPolicyRevision,
-} from "@ludens/cognitive-resources/cognition/economics/types";
+} from "@ludensagent/cognitive-resources/cognition/economics/types";
 
 export const LEARNING_SOURCE_KINDS = [
   "observation",

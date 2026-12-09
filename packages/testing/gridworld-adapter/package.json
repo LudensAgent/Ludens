@@ -1,5 +1,5 @@
 {
-  "name": "@ludens/gridworld-adapter",
+  "name": "@ludensagent/gridworld-adapter",
   "version": "0.1.0",
   "description": "Minimal original grid world used to verify Ludens composition contracts.",
   "private": true,
@@ -14,11 +14,11 @@
     "test": "node --test \"test/**/*.test.ts\""
   },
   "dependencies": {
-    "@ludens/capabilities": "0.1.0",
-    "@ludens/cognitive-resources": "0.1.0",
-    "@ludens/composition": "0.1.0",
-    "@ludens/core": "0.1.0",
-    "@ludens/execution": "0.1.0"
+    "@ludensagent/capabilities": "0.1.0",
+    "@ludensagent/cognitive-resources": "0.1.0",
+    "@ludensagent/composition": "0.1.0",
+    "@ludensagent/core": "0.1.0",
+    "@ludensagent/execution": "0.1.0"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",

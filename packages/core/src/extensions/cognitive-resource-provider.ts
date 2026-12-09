@@ -10,7 +10,7 @@
 
 import type {
   ContextEntry,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import type {
   CognitiveProvider as CoreCognitiveProvider,
   ResourceCallContext,
@@ -18,24 +18,24 @@ import type {
   ResourceReadRequest,
   ResourceReadResult,
   ResourceSearchRequest,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import {
   mapDomainProviderError,
-} from "@ludens/core/extensions/cognitive-resource-mapping.ts";
+} from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
 import {
   cognitiveDocumentId,
   cognitiveSummaryEntry,
   decodeCognitiveDocumentId,
-} from "@ludens/core/extensions/cognitive-entry.ts";
+} from "@ludensagent/core/extensions/cognitive-entry.ts";
 import type {
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   CognitiveAsset,
   CognitiveAssetProvider,
   CognitiveAssetType,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 
 export interface CognitiveResourceProviderOptions {
   readonly provider: CognitiveAssetProvider;

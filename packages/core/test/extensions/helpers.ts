@@ -6,11 +6,11 @@ import type {
   ResourceAccessContext,
   ResourceProvider,
   ResourceQueryResult,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import type {
   ContextEntry,
   DocumentReference,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 export function resourceEntry(
   overrides: Partial<ContextEntry> = {}

@@ -12,7 +12,7 @@ import {
   type ResourceDiagnostics,
   type ResourceRef,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   type SpatialChangeBatch,
   type SpatialChangeListener,
@@ -33,7 +33,7 @@ import {
   type SpatialValidateRefsQuery,
   type SpatialValidateRefsResult,
   type SpatialWorldBinding,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 
 export function resourceRef(
   providerId: string,

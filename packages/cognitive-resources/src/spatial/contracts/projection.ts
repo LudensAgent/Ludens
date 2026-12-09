@@ -17,7 +17,7 @@ import type {
   Freshness,
   Provenance,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialBounds,
   SpatialCoverage,
@@ -25,7 +25,7 @@ import type {
   SpatialDependencyRef,
   SpatialRepresentationKind,
   SpatialScope,
-} from "@ludens/cognitive-resources/spatial/contracts/identity";
+} from "@ludensagent/cognitive-resources/spatial/contracts/identity";
 
 export const SPATIAL_VIEWS = [
   "geometry",

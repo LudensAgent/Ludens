@@ -7,13 +7,13 @@
  * chooses goals or strategy.
  */
 
-import type { MindTrigger, ReasoningMode } from "@ludens/core/session";
+import type { MindTrigger, ReasoningMode } from "@ludensagent/core/session";
 
 import {
   DEFAULT_MODE_DEFAULTS,
   type DriverConfig,
   type ModeDefaultTrigger,
-} from "@ludens/composition/profiles";
+} from "@ludensagent/composition/profiles";
 
 export type ModeDefaults = Readonly<Record<ModeDefaultTrigger, ReasoningMode>>;
 

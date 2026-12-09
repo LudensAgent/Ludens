@@ -4,22 +4,22 @@ import test from "node:test";
 import {
   createContextAgentRequestBuilder,
   type ContextBuildFailure,
-} from "@ludens/core/agent/context-request-builder.ts";
-import { AgentLoopError } from "@ludens/core/agent/errors.ts";
-import { createContextEngine } from "@ludens/core/context/context-engine.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
+} from "@ludensagent/core/agent/context-request-builder.ts";
+import { AgentLoopError } from "@ludensagent/core/agent/errors.ts";
+import { createContextEngine } from "@ludensagent/core/context/context-engine.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
 import type {
   CompactionRequest,
   CompactionResult,
   ContextBuildResult,
   ContextEngine,
   ContextProfile,
-} from "@ludens/core/context/types.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import { createEchoTool } from "@ludens/core/tools/examples/index.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { ToolDefinition } from "@ludensagent/core/protocol/model.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import { createEchoTool } from "@ludensagent/core/tools/examples/index.ts";
 import { userMessage } from "../session/helpers.ts";
 import {
   createAgentHarness,

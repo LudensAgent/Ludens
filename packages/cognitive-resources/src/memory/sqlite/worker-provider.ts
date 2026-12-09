@@ -1,6 +1,6 @@
-import type { MemoryProvider } from "@ludens/cognitive-resources/memory";
-import type { SqliteMemoryProviderOptions } from "@ludens/cognitive-resources/memory/sqlite/provider";
-import { invalidInput } from "@ludens/cognitive-resources/memory/sqlite/shared";
+import type { MemoryProvider } from "@ludensagent/cognitive-resources/memory";
+import type { SqliteMemoryProviderOptions } from "@ludensagent/cognitive-resources/memory/sqlite/provider";
+import { invalidInput } from "@ludensagent/cognitive-resources/memory/sqlite/shared";
 import { openSqliteWorker } from "../../sqlite/worker-client.ts";
 import type { SqliteWorkerOptions } from "../../sqlite/worker-protocol.ts";
 

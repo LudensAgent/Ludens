@@ -1,7 +1,7 @@
-import { createAddTool } from "@ludens/core/tools/examples/add.ts";
-import { createEchoTool } from "@ludens/core/tools/examples/echo.ts";
-import { createSleepTool } from "@ludens/core/tools/examples/sleep.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
+import { createAddTool } from "@ludensagent/core/tools/examples/add.ts";
+import { createEchoTool } from "@ludensagent/core/tools/examples/echo.ts";
+import { createSleepTool } from "@ludensagent/core/tools/examples/sleep.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 
 export { createAddTool, createEchoTool, createSleepTool };
 

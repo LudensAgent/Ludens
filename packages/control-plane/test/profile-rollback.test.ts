@@ -6,13 +6,13 @@ import type {
   ProfileSecret,
   ProfileStore,
   SessionSpecStore,
-} from "@ludens/composition/profiles";
-import type { SessionStateStore } from "@ludens/composition/session-state";
+} from "@ludensagent/composition/profiles";
+import type { SessionStateStore } from "@ludensagent/composition/session-state";
 import {
   createRouteTable,
   type RequestContext,
-} from "@ludens/control-plane/http";
-import { createProfileRoutes } from "@ludens/control-plane/profile-routes";
+} from "@ludensagent/control-plane/http";
+import { createProfileRoutes } from "@ludensagent/control-plane/profile-routes";
 
 const PROFILE: AgentProfile = {
   profileId: "alpha",

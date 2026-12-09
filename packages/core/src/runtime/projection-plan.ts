@@ -1,22 +1,22 @@
-import type { SessionId, TurnId } from "@ludens/core/protocol/ids.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import type { TranscriptEntry } from "@ludens/core/session/types.ts";
-import { resolveWatermarks } from "@ludens/core/context/profile.ts";
+import type { SessionId, TurnId } from "@ludensagent/core/protocol/ids.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { TranscriptEntry } from "@ludensagent/core/session/types.ts";
+import { resolveWatermarks } from "@ludensagent/core/context/profile.ts";
 import {
   historyWindowStart,
   readTail,
-} from "@ludens/core/context/tail.ts";
+} from "@ludensagent/core/context/tail.ts";
 import {
   contentHashOf,
   encodeArtifactId,
-} from "@ludens/core/context-state/artifact-access.ts";
-import { retainedConclusionIssue } from "@ludens/core/context-state/projection-conclusions.ts";
-import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
+} from "@ludensagent/core/context-state/artifact-access.ts";
+import { retainedConclusionIssue } from "@ludensagent/core/context-state/projection-conclusions.ts";
+import { CONTEXT_STATE_TOOL_NAMES } from "@ludensagent/core/context-state/types.ts";
 import type {
   WorkingContext,
   WorkingContextStore,
-} from "@ludens/core/context-state/workspace-types.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
 import {
   projectedContentIsBounded,
   renderProjectedToolContent,
@@ -26,13 +26,13 @@ import {
   MAX_PROJECTION_REFS,
   MAX_PROJECTION_RANGES,
   MAX_PROJECTION_UNCERTAINTIES,
-} from "@ludens/core/context/projection.ts";
+} from "@ludensagent/core/context/projection.ts";
 import type {
   ContextProjectedFreshness,
   ContextProjectionDecisionStore,
   ContextProjectionEntry,
   ContextProjectionPlan,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 export const DEFAULT_BOUNDARY_KEEP_RECENT_MESSAGES = 8;
 

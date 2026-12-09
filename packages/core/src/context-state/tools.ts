@@ -1,13 +1,13 @@
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 import {
   completedToolResult,
   toolFailure,
-} from "@ludens/core/context-state/tool-response.ts";
+} from "@ludensagent/core/context-state/tool-response.ts";
 import {
   CONTEXT_STATE_TOOL_NAMES,
   DEFAULT_CONTEXT_ARTIFACT_LIMITS,
   type ContextArtifactAccess,
-} from "@ludens/core/context-state/types.ts";
+} from "@ludensagent/core/context-state/types.ts";
 
 export interface ContextStateToolsOptions {
   readonly access: ContextArtifactAccess;

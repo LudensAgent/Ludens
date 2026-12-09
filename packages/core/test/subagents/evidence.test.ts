@@ -1,22 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
+import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 import {
   attachEvidence,
   createEvidenceLedger,
-} from "@ludens/core/subagents/evidence.ts";
+} from "@ludensagent/core/subagents/evidence.ts";
 import {
   createReportBatchGuard,
   createReportTool,
   REPORT_TOOL_NAME,
   type ReportToolState,
   validateReportArguments,
-} from "@ludens/core/subagents/report-tool.ts";
-import type { ResearchBudget } from "@ludens/core/subagents/types.ts";
-import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import type { ToolCall } from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/subagents/report-tool.ts";
+import type { ResearchBudget } from "@ludensagent/core/subagents/types.ts";
+import { createToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import type { ToolCall } from "@ludensagent/core/protocol/message.ts";
 
 function budget(overrides: Partial<ResearchBudget> = {}): ResearchBudget {
   return {

@@ -1,11 +1,11 @@
-import { ProviderError } from "@ludens/core/protocol/errors.ts";
+import { ProviderError } from "@ludensagent/core/protocol/errors.ts";
 import {
   isNonEmptyString,
   isReasoningEffort,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { ProviderId } from "@ludens/core/protocol/ids.ts";
-import type { MindMessage, ToolCall } from "@ludens/core/protocol/message.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { ProviderId } from "@ludensagent/core/protocol/ids.ts";
+import type { MindMessage, ToolCall } from "@ludensagent/core/protocol/message.ts";
 import type {
   ModelRequest,
   ModelResponse,
@@ -14,7 +14,7 @@ import type {
   ReasoningRequest,
   TokenUsage,
   ToolDefinition,
-} from "@ludens/core/protocol/model.ts";
+} from "@ludensagent/core/protocol/model.ts";
 import type {
   MaxTokensField,
   OpenAiCacheFields,
@@ -23,7 +23,7 @@ import type {
   OpenAiTool,
   OpenAiToolCall,
   ReasoningDialect,
-} from "@ludens/core/providers/openai-chat-types.ts";
+} from "@ludensagent/core/providers/openai-chat-types.ts";
 
 export interface OpenAiResponseContext {
   providerId: ProviderId;

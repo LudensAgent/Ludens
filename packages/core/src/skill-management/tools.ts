@@ -8,12 +8,12 @@
 
 import { randomUUID } from "node:crypto";
 
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
-import { skillRefKey } from "@ludens/capabilities/registry/identity";
-import { parseDerivedArtifact } from "@ludens/capabilities/js/parser";
-import { describeSignature } from "@ludens/capabilities/validation/schema-description";
-import type { SkillDefinition } from "@ludens/capabilities/registry";
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
+import { skillRefKey } from "@ludensagent/capabilities/registry/identity";
+import { parseDerivedArtifact } from "@ludensagent/capabilities/js/parser";
+import { describeSignature } from "@ludensagent/capabilities/validation/schema-description";
+import type { SkillDefinition } from "@ludensagent/capabilities/registry";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   analyzeSkillConflicts,
   assessPublishFacts,
@@ -34,7 +34,7 @@ import {
   type SkillEvolutionLimits,
   type SkillValidationSeam,
   type SourceRetirementInput,
-} from "@ludens/capabilities/evolution";
+} from "@ludensagent/capabilities/evolution";
 import {
   RegistryError,
   type PublishInput,
@@ -42,17 +42,17 @@ import {
   type ReleaseLifecycleInput,
   type SkillRegistry,
   type TrialRecord,
-} from "@ludens/capabilities/registry";
-import type { ContractRef } from "@ludens/capabilities/registry";
-import { resultRefFor, type ExecutionMaterialStore } from "@ludens/execution";
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
-import { createSkillEvidenceRecorder } from "@ludens/core/skill-management/evidence.ts";
-import type { RecordTrialResult } from "@ludens/core/skill-management/types.ts";
+} from "@ludensagent/capabilities/registry";
+import type { ContractRef } from "@ludensagent/capabilities/registry";
+import { resultRefFor, type ExecutionMaterialStore } from "@ludensagent/execution";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
+import { createSkillEvidenceRecorder } from "@ludensagent/core/skill-management/evidence.ts";
+import type { RecordTrialResult } from "@ludensagent/core/skill-management/types.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
   ToolHandlerResult,
-} from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/tools/types.ts";
 
 export const SKILL_MANAGE_TOOL_NAME = "skill__manage";
 

@@ -6,15 +6,15 @@
  * input validation guarantees match the SQLite provider identically.
  */
 
-import type { MemoryProvider } from "@ludens/cognitive-resources/memory/contracts";
-import { createMemoryProvider } from "@ludens/cognitive-resources/memory/sqlite/provider";
+import type { MemoryProvider } from "@ludensagent/cognitive-resources/memory/contracts";
+import { createMemoryProvider } from "@ludensagent/cognitive-resources/memory/sqlite/provider";
 import {
   DEFAULT_HINDSIGHT_PROVIDER_ID,
   createHindsightMemoryBackend,
   type HindsightMemoryBackendOptions,
-} from "@ludens/cognitive-resources/memory/hindsight/backend";
+} from "@ludensagent/cognitive-resources/memory/hindsight/backend";
 
-import { invalidInput } from "@ludens/cognitive-resources/memory/sqlite/shared";
+import { invalidInput } from "@ludensagent/cognitive-resources/memory/sqlite/shared";
 
 export type HindsightMemoryProviderOptions = HindsightMemoryBackendOptions;
 

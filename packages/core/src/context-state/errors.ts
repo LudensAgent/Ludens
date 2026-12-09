@@ -1,4 +1,4 @@
-import type { ContextArtifactErrorCode } from "@ludens/core/context-state/types.ts";
+import type { ContextArtifactErrorCode } from "@ludensagent/core/context-state/types.ts";
 
 export interface ContextArtifactErrorOptions {
   cause?: unknown;

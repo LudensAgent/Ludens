@@ -9,30 +9,30 @@
 import type {
   EvidenceRef,
   Freshness,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   canonicalJson,
   canonicalWorldPropertyValue,
   worldPropertyKeyText,
   type WorldPropertyValue,
-} from "@ludens/cognitive-resources/world/property";
+} from "@ludensagent/cognitive-resources/world/property";
 import type {
   WorldFactAddress,
   WorldProjectionRecord,
   WorldStoredObservation,
-} from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/ports";
 import {
   WORLD_BATCH_LIMITS,
   type WorldAssertionObservation,
   type WorldFactOrigin,
   type WorldObservationInput,
-} from "@ludens/cognitive-resources/world/observation";
+} from "@ludensagent/cognitive-resources/world/observation";
 import type {
   WorldChangeKind,
   WorldFactAssertionRef,
   WorldKnowledgeState,
-} from "@ludens/cognitive-resources/world/state";
-import { worldSubjectId } from "@ludens/cognitive-resources/world/identity";
+} from "@ludensagent/cognitive-resources/world/state";
+import { worldSubjectId } from "@ludensagent/cognitive-resources/world/identity";
 
 export type WorldProjectionCause =
   | "assertion"

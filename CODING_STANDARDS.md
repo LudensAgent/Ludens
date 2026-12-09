@@ -30,8 +30,8 @@ Issues in this section block merge/commit and must be fixed (or explicitly rejec
 ### 1.4 Type Safety, Validation, Imports, and Documentation
 - Validate unknown input once at the owning boundary and pass typed values inward.
 - Avoid `any`. Prefer type inference; add explicit types on exports and public boundaries.
-- In `packages/core`, import package modules through the package self-reference (`@ludens/core/<module>`), including same-directory source modules; do **not** use `./...` or `../...` for package modules. Test helpers under `packages/core/test` remain relative (`./helpers.ts` / `../helpers.ts`).
-- Valid public subpaths of `@ludens/core`: `@ludens/core`, `/protocol`, `/providers`, `/fs`, `/session`, `/tools`, `/tool-packages`, `/context`, `/context-state`, `/agent`, `/reasoning`, `/events`, `/execution`, `/extensions`, `/hooks`, `/metrics`, `/subagents`, `/runtime`, `/skill-execution`, `/skill-management`. Wildcard subpaths (e.g. `@ludens/core/session/*`) are internal seams.
+- In `packages/core`, import package modules through the package self-reference (`@ludensagent/core/<module>`), including same-directory source modules; do **not** use `./...` or `../...` for package modules. Test helpers under `packages/core/test` remain relative (`./helpers.ts` / `../helpers.ts`).
+- Valid public subpaths of `@ludensagent/core`: `@ludensagent/core`, `/protocol`, `/providers`, `/fs`, `/session`, `/tools`, `/tool-packages`, `/context`, `/context-state`, `/agent`, `/reasoning`, `/events`, `/execution`, `/extensions`, `/hooks`, `/metrics`, `/subagents`, `/runtime`, `/skill-execution`, `/skill-management`. Wildcard subpaths (e.g. `@ludensagent/core/session/*`) are internal seams.
 - In Effect generators, bind services to named variables before calling methods; avoid nested service yields.
 - Do not add dead configuration switches that lack a real end-to-end call path.
 - **All source-code comments, docstrings, and inline code documentation must be written in English.**

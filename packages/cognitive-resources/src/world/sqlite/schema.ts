@@ -9,7 +9,7 @@
 
 import type { DatabaseSync } from "node:sqlite";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 
 export const WORLD_STORE_SCHEMA_VERSION = 1;
 

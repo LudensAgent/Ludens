@@ -8,13 +8,13 @@ import type {
   KnowledgeExactRef,
   KnowledgeIngestionInput,
   KnowledgeSourceIdentity,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 import {
   createLocalKnowledgeSourceReader,
-} from "@ludens/cognitive-resources/knowledge-local-source";
+} from "@ludensagent/cognitive-resources/knowledge-local-source";
 import {
   createSqliteKnowledgeProvider,
-} from "@ludens/cognitive-resources/knowledge-sqlite";
+} from "@ludensagent/cognitive-resources/knowledge-sqlite";
 
 // The first real Knowledge source: this repository's architecture document.
 // These assertions exercise real Markdown structure, FTS, anchored exact

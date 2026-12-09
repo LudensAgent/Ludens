@@ -4,7 +4,7 @@
 
 I want you to install and verify Ludens in my local environment. Execute the steps below autonomously. Stop and ask before taking any action marked **Ask first**, and report concrete command evidence for every check.
 
-**OBJECTIVE:** Install all workspace dependencies, build the `@ludens/console` static bundle, and verify that typechecking, unit tests, native SQLite bindings, MindRuntime mechanism checks and the end-to-end Control Plane + Web Console smoke test all pass locally.
+**OBJECTIVE:** Install all workspace dependencies, build the `@ludensagent/console` static bundle, and verify that typechecking, unit tests, native SQLite bindings, MindRuntime mechanism checks and the end-to-end Control Plane + Web Console smoke test all pass locally.
 **DONE WHEN:** Every required check in Task 1 through Task 5 exits with status `0` and produces its expected evidence below.
 
 ## Guardrails
@@ -20,7 +20,7 @@ I want you to install and verify Ludens in my local environment. Execute the ste
 - [ ] Task 1: Check runtime prerequisites (`node >= 24`, `npm >= 10`, `git`)
 - [ ] Task 2: Locate or clone the repository and inspect optional local adapter tarballs
 - [ ] Task 3: Install workspace dependencies and verify native `better-sqlite3` and package resolution
-- [ ] Task 4: Build `@ludens/console` static assets
+- [ ] Task 4: Build `@ludensagent/console` static assets
 - [ ] Task 5: Run offline verification suite (`typecheck`, `test`, MindRuntime checks, `console-smoke.mjs`)
 - [ ] Task 6 (Optional — Ask first): Start the local Control Plane on Gridworld or deploy an external adapter
 - [ ] Task 7: Deliver the structured verification report
@@ -52,14 +52,14 @@ git --version
    git clone https://github.com/LudensAgent/Ludens.git
    cd Ludens
    ```
-2. Inspect `package.json` for local `file:../...` tarball entries (`@ludens/minecraft-adapter` and `curio-minecraft-3d-memory`) and check whether those sibling files exist on disk:
+2. Inspect `package.json` for any local `file:` tarball entries and check whether they exist on disk:
    ```sh
    node -e "import { existsSync, readFileSync } from 'node:fs'; import { resolve } from 'node:path'; const pkg = JSON.parse(readFileSync('package.json', 'utf8')); for (const [k, v] of Object.entries(pkg.dependencies ?? {})) { if (typeof v === 'string' && v.startsWith('file:')) { const p = resolve(v.slice(5)); console.log(k, existsSync(p) ? 'FOUND' : 'MISSING', p); } }"
    ```
-   - If every `file:` entry reports `FOUND`, continue directly to Task 3.
+   - If there are no `file:` entries or every `file:` entry reports `FOUND`, continue directly to Task 3. (`@ludensagent/console` depends on the published `@ludensagent/minecraft-3d-memory@0.11.8` package from npm; `@ludensagent/minecraft-adapter` is installed separately only when connecting a live Minecraft server.)
    - If any `file:` entry reports `MISSING` (**Ask first**): stop and ask the user whether they want to:
      1. Build/place the external sibling tarballs first (see `docs/extensions/minecraft-adapter-deployment.md`), or
-     2. Perform a standalone Gridworld-only install by removing those optional `file:` entries from `package.json` locally.
+     2. Remove those local `file:` entries from `package.json` locally.
 
 ## Task 3: Install Dependencies & Verify Native Bindings
 
@@ -82,7 +82,7 @@ git --version
 Build the React + Vite console bundle (backend packages do not require a build step):
 
 ```sh
-npm run build --workspace @ludens/console
+npm run build --workspace @ludensagent/console
 ```
 
 Verify that `apps/console/dist/index.html` exists after the build completes.
@@ -148,7 +148,7 @@ Return a concise summary using this structure:
 |---|---|---|---|
 | Native SQLite | `node -e "import('better-sqlite3')..."` | PASS / FAIL | ... |
 | Package resolution | `node scripts/verify-capabilities-package.mjs` | PASS / FAIL | ... |
-| Console build | `npm run build --workspace @ludens/console` | PASS / FAIL | `apps/console/dist/index.html` |
+| Console build | `npm run build --workspace @ludensagent/console` | PASS / FAIL | `apps/console/dist/index.html` |
 | Typecheck | `npm run typecheck` | PASS / FAIL | ... |
 | Workspace tests | `npm test` | PASS / FAIL | pass/fail counts |
 | MindRuntime checks | `examples/mind-runtime/cognition.ts` (3 modes) | PASS / FAIL | `--deny-work` denied / 0 exec |

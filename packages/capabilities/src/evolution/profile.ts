@@ -7,7 +7,7 @@
  * participates in content identity.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   type DeclaredConstraint,
   type DeclaredSkillBehavior,
@@ -15,24 +15,24 @@ import {
   type SkillBehaviorProfile,
   type SkillEvolutionLimits,
   type SkillIrSummary,
-} from "@ludens/capabilities/evolution/types";
+} from "@ludensagent/capabilities/evolution/types";
 import {
   resolveEvolutionLimits,
   type ResolvedEvolutionLimits,
-} from "@ludens/capabilities/evolution/limits";
-import { readExactRefs } from "@ludens/capabilities/evolution/subjects";
-import { irFactsOfDefinition } from "@ludens/capabilities/evolution/ir-facts";
+} from "@ludensagent/capabilities/evolution/limits";
+import { readExactRefs } from "@ludensagent/capabilities/evolution/subjects";
+import { irFactsOfDefinition } from "@ludensagent/capabilities/evolution/ir-facts";
 import {
   detectDerivedArtifactFormat,
   parseSkillJs,
-} from "@ludens/capabilities/js/parser";
-import { SKILL_JS_FORMAT } from "@ludens/capabilities/js/types";
-import type { ExactSkillView } from "@ludens/capabilities/registry";
-import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/js/parser";
+import { SKILL_JS_FORMAT } from "@ludensagent/capabilities/js/types";
+import type { ExactSkillView } from "@ludensagent/capabilities/registry";
+import type { SkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
 import {
   RegistryError,
   invalidInput,
-} from "@ludens/capabilities/registry/errors";
+} from "@ludensagent/capabilities/registry/errors";
 import {
   assertKnownKeys,
   deepFreeze,
@@ -42,7 +42,7 @@ import {
   readPlainObject,
   skillRefKey,
   validateSkillRef,
-} from "@ludens/capabilities/registry/identity";
+} from "@ludensagent/capabilities/registry/identity";
 
 const DECLARED_FIELDS = [
   "applicability",

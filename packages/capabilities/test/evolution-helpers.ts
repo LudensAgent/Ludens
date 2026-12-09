@@ -1,9 +1,9 @@
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
 import type {
   ExactSkillView,
   SkillDefinitionInput,
-} from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/registry";
 
 export const baseDefinition = {
   kind: "base",

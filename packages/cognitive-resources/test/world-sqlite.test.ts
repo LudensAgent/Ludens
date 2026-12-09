@@ -5,21 +5,21 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 import {
   createWorldModelProvider,
   worldSubjectId,
   type WorldChangeEvent,
   type WorldModelProvider,
-} from "@ludens/cognitive-resources/world";
+} from "@ludensagent/cognitive-resources/world";
 import {
   createSqliteWorldStore,
   createWorkerSqliteWorldModelProvider,
-} from "@ludens/cognitive-resources/world-sqlite";
+} from "@ludensagent/cognitive-resources/world-sqlite";
 import type {
   WorldProjectionRecord,
   WorldStore,
-} from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/ports";
 import {
   ADDRESS,
   assertion,

@@ -7,17 +7,17 @@
  * Registry facade sees one persistence contract.
  */
 
-import { RegistryError } from "@ludens/capabilities/registry/errors";
+import { RegistryError } from "@ludensagent/capabilities/registry/errors";
 import {
   assertCommitAllowed,
   createEmptyState,
   mutationKey,
-} from "@ludens/capabilities/storage/store";
+} from "@ludensagent/capabilities/storage/store";
 import type {
   MutationReceipt,
   RegistryStore,
-} from "@ludens/capabilities/storage/store";
-import { parseRegistryState } from "@ludens/capabilities/storage/validate-state";
+} from "@ludensagent/capabilities/storage/store";
+import { parseRegistryState } from "@ludensagent/capabilities/storage/validate-state";
 
 export function createMemoryRegistryStore(): RegistryStore {
   let state = createEmptyState();

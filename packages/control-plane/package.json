@@ -1,7 +1,17 @@
 {
-  "name": "@ludens/control-plane",
+  "name": "@ludensagent/control-plane",
   "version": "0.1.0",
   "description": "Local HTTP/SSE control plane for Ludens: operator API, authentication, audit log and event projection.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LudensAgent/Ludens.git",
+    "directory": "packages/control-plane"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "private": true,
   "type": "module",
   "exports": {
@@ -43,13 +53,13 @@
     "test": "node --test \"test/**/*.test.ts\""
   },
   "devDependencies": {
-    "@ludens/gridworld-adapter": "0.1.0",
+    "@ludensagent/gridworld-adapter": "0.1.0",
     "@types/node": "^24.19.2",
     "typescript": "~5.9.2"
   },
   "dependencies": {
-    "@ludens/composition": "0.1.0",
-    "@ludens/core": "0.1.0"
+    "@ludensagent/composition": "0.1.0",
+    "@ludensagent/core": "0.1.0"
   },
   "bin": {
     "ludens": "./src/cli.ts"

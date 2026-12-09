@@ -6,9 +6,9 @@
  * 2. Browser-local `.sqlite` file import via SQLite WASM + OPFS (drag-and-drop or picker).
  */
 
-import { describeApiError } from "@ludens/console/api/errors";
-import type { ApiClient } from "@ludens/console/api/client";
-import type { SessionStateView } from "@ludens/control-plane/api-types";
+import { describeApiError } from "@ludensagent/console/api/errors";
+import type { ApiClient } from "@ludensagent/console/api/client";
+import type { SessionStateView } from "@ludensagent/control-plane/api-types";
 import { createDatabaseClient } from "./data/client";
 import { createHeightSlider, type HeightRange } from "./height-slider";
 import { factIconImage, hydrateIcons } from "./icons";

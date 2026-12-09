@@ -1,15 +1,15 @@
-import { isFinishReason } from "@ludens/core/protocol/model.ts";
-import { TOOL_RESULT_STATUSES } from "@ludens/core/protocol/message.ts";
+import { isFinishReason } from "@ludensagent/core/protocol/model.ts";
+import { TOOL_RESULT_STATUSES } from "@ludensagent/core/protocol/message.ts";
 import {
   isNonNegativeInteger,
   isPlainObject,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 import {
   CONTEXT_CACHE_SEGMENT_KINDS,
   CONTEXT_HISTORY_TRIM_REASONS,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   HookError,
   isHookEventName,
@@ -21,7 +21,7 @@ import {
   type HookManager,
   type HookManagerStats,
   type HookRegistration,
-} from "@ludens/core/hooks/types.ts";
+} from "@ludensagent/core/hooks/types.ts";
 
 export interface HookManagerOptions {
   /** Maximum queued events. */

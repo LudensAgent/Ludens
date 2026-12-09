@@ -7,33 +7,33 @@ import { describe, it } from "node:test";
 import type {
   ActivationOutcome,
   OperatorRef,
-} from "@ludens/composition/packages";
+} from "@ludensagent/composition/packages";
 import {
   createAdapterCatalog,
   createPackageLifecycle,
   createPackageStateStore,
   type PackageLifecycle,
-} from "@ludens/composition/packages";
-import { createLeaseManager } from "@ludens/composition/lease";
-import { createCompositionPrompts } from "@ludens/composition/prompts";
+} from "@ludensagent/composition/packages";
+import { createLeaseManager } from "@ludensagent/composition/lease";
+import { createCompositionPrompts } from "@ludensagent/composition/prompts";
 import {
   createSessionRuntime,
   SessionPackageActivationError,
   type CreateSessionRuntimeInput,
   type PackageActivationPort,
-} from "@ludens/composition/session-runtime";
-import { createDeploymentStores } from "@ludens/composition/stores";
-import { deriveEnvironmentBindingId } from "@ludens/composition/events";
-import { withContentHash } from "@ludens/capabilities/registry/content-hash";
-import type { BaseImplementationIdentity } from "@ludens/execution";
-import { createGridworldAdapterModule, createGridworldImplementations, GRIDWORLD_BASE_SKILLS, GRIDWORLD_CONTRACTS, GRIDWORLD_MANIFEST, gridworldBaseDefinitionFor } from "@ludens/gridworld-adapter";
-import type { ModelProvider } from "@ludens/core/providers";
-import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
+} from "@ludensagent/composition/session-runtime";
+import { createDeploymentStores } from "@ludensagent/composition/stores";
+import { deriveEnvironmentBindingId } from "@ludensagent/composition/events";
+import { withContentHash } from "@ludensagent/capabilities/registry/content-hash";
+import type { BaseImplementationIdentity } from "@ludensagent/execution";
+import { createGridworldAdapterModule, createGridworldImplementations, GRIDWORLD_BASE_SKILLS, GRIDWORLD_CONTRACTS, GRIDWORLD_MANIFEST, gridworldBaseDefinitionFor } from "@ludensagent/gridworld-adapter";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { ModelRequest, ModelResponse } from "@ludensagent/core/protocol";
 import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning";
+} from "@ludensagent/core/reasoning";
 import { REFERENCE } from "./packages-fixtures.ts";
 
 const PACKAGE_ID = "ludens.gridworld";

@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import {
   DomainProviderError,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 
 const EMPTY_DIAGNOSTICS = {
   completeness: "complete" as const,
@@ -18,7 +18,7 @@ import type {
   KnowledgeProvider,
   KnowledgeReadResult,
   KnowledgeSearchItem,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 
 interface StoredDocument {
   readonly ref: KnowledgeAnchoredRef;

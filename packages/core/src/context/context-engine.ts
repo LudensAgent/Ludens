@@ -1,76 +1,76 @@
 import { randomUUID } from "node:crypto";
 
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isAbortSignal,
   isNonEmptyString,
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { ModelRequest } from "@ludens/core/protocol/model.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import { validateMindTrigger } from "@ludens/core/session/session-validation.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { ModelRequest } from "@ludensagent/core/protocol/model.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import { validateMindTrigger } from "@ludensagent/core/session/session-validation.ts";
 import type {
   ActiveContextSnapshot,
   ExecutionRef,
   MindSession,
   TranscriptEntry,
-} from "@ludens/core/session/types.ts";
-import { isCancelled } from "@ludens/core/context/abort.ts";
-import { assembleContextForBuild } from "@ludens/core/context/assembler.ts";
-import { createCacheTrace, type FingerprintMemo } from "@ludens/core/context/cache-fingerprint.ts";
+} from "@ludensagent/core/session/types.ts";
+import { isCancelled } from "@ludensagent/core/context/abort.ts";
+import { assembleContextForBuild } from "@ludensagent/core/context/assembler.ts";
+import { createCacheTrace, type FingerprintMemo } from "@ludensagent/core/context/cache-fingerprint.ts";
 import {
   createContextCompactor,
   type ContextCompactor,
-} from "@ludens/core/context/compactor.ts";
-import { ContextError, isContextError } from "@ludens/core/context/errors.ts";
+} from "@ludensagent/core/context/compactor.ts";
+import { ContextError, isContextError } from "@ludensagent/core/context/errors.ts";
 import {
   contextProfileFieldIssue,
   resolveWatermarks,
-} from "@ludens/core/context/profile.ts";
-import { createTruncatingExtractor } from "@ludens/core/context/extractor.ts";
+} from "@ludensagent/core/context/profile.ts";
+import { createTruncatingExtractor } from "@ludensagent/core/context/extractor.ts";
 import {
   estimateRuntimeMessageTokens,
   hasMalformedTextEncoding,
   MAX_RUNTIME_GUIDANCE_CHARS,
   MAX_THINKING_GUIDANCE_CHARS,
   resolveActiveThinkingGuidance,
-} from "@ludens/core/context/guidance.ts";
-import { groupMessages } from "@ludens/core/context/groups.ts";
-import { buildSlidHistoryBridge } from "@ludens/core/context/history-bridge.ts";
-import { messagesForContextSizing } from "@ludens/core/context/message-sizing.ts";
-import { pruneEntries } from "@ludens/core/context/pruner.ts";
+} from "@ludensagent/core/context/guidance.ts";
+import { groupMessages } from "@ludensagent/core/context/groups.ts";
+import { buildSlidHistoryBridge } from "@ludensagent/core/context/history-bridge.ts";
+import { messagesForContextSizing } from "@ludensagent/core/context/message-sizing.ts";
+import { pruneEntries } from "@ludensagent/core/context/pruner.ts";
 import {
   applyProjectionPlan,
   validateProjectionPlan,
   validateProjectionReceipt,
-} from "@ludens/core/context/projection.ts";
+} from "@ludensagent/core/context/projection.ts";
 import {
   createContextRetriever,
   type ContextRetriever,
-} from "@ludens/core/context/retriever.ts";
-import { selectContext } from "@ludens/core/context/selector.ts";
+} from "@ludensagent/core/context/retriever.ts";
+import { selectContext } from "@ludensagent/core/context/selector.ts";
 import {
   historyWindowStart,
   readTail,
-} from "@ludens/core/context/tail.ts";
-import { createDeterministicSummaryGenerator } from "@ludens/core/context/summary.ts";
+} from "@ludensagent/core/context/tail.ts";
+import { createDeterministicSummaryGenerator } from "@ludensagent/core/context/summary.ts";
 import {
   createRequestSizing,
   createTokenEstimator,
   estimateEntryTokens,
-} from "@ludens/core/context/token-estimator.ts";
-import { scaleTokenEstimator } from "@ludens/core/context/token-calibration.ts";
+} from "@ludensagent/core/context/token-estimator.ts";
+import { scaleTokenEstimator } from "@ludensagent/core/context/token-calibration.ts";
 import {
   applyTrackerSections,
   createContextTracker,
-} from "@ludens/core/context/tracker.ts";
-import { validateContextFocus } from "@ludens/core/context/validation.ts";
-import { createContextValidator } from "@ludens/core/context/validator.ts";
+} from "@ludensagent/core/context/tracker.ts";
+import { validateContextFocus } from "@ludensagent/core/context/validation.ts";
+import { createContextValidator } from "@ludensagent/core/context/validator.ts";
 import type {
   ContextCacheSegments,
   ContextRetrievalSourceDiagnostics,
@@ -91,7 +91,7 @@ import type {
   DocumentReference,
   RetrievalSnapshotStatus,
   SequenceCoverage,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 /**
  * Cache attribution keeps one previous request per session. The bound is

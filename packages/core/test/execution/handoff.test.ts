@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
 
-import { ExecutionError } from "@ludens/core/execution/errors.ts";
-import { createExecutionReceiptBarrier } from "@ludens/core/execution/receipt-barrier.ts";
-import { createLongRunningToolHandler } from "@ludens/core/execution/tool-handler.ts";
-import { createInMemoryExecutionJournal } from "@ludens/core/execution/journal.ts";
-import { createExecutionRuntime } from "@ludens/core/execution/runtime.ts";
+import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
+import { createExecutionReceiptBarrier } from "@ludensagent/core/execution/receipt-barrier.ts";
+import { createLongRunningToolHandler } from "@ludensagent/core/execution/tool-handler.ts";
+import { createInMemoryExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import { createExecutionRuntime } from "@ludensagent/core/execution/runtime.ts";
 import type {
   ExecutionAccessContext,
   ExecutionPort,
@@ -18,8 +18,8 @@ import type {
   ExecutionStatus,
   ExternalExecutionEvent,
   ExternalExecutionRequest,
-} from "@ludens/core/execution/types.ts";
-import type { ToolCallContext } from "@ludens/core/tools/types.ts";
+} from "@ludensagent/core/execution/types.ts";
+import type { ToolCallContext } from "@ludensagent/core/tools/types.ts";
 import {
   createAgentHarness,
   runInputOf,

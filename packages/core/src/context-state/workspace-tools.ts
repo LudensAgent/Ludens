@@ -1,9 +1,9 @@
-import type { RegisteredTool, ToolCallContext } from "@ludens/core/tools/types.ts";
-import { workspaceCarriedNeeds, type WorkspaceRuntimeFacts } from "@ludens/core/context-state/workspace-overview.ts";
+import type { RegisteredTool, ToolCallContext } from "@ludensagent/core/tools/types.ts";
+import { workspaceCarriedNeeds, type WorkspaceRuntimeFacts } from "@ludensagent/core/context-state/workspace-overview.ts";
 import {
   completedToolResult,
   toolFailure,
-} from "@ludens/core/context-state/tool-response.ts";
+} from "@ludensagent/core/context-state/tool-response.ts";
 import {
   CONTEXT_MANAGEMENT_PACKAGE_ID,
   MAX_PLAN_TEXT_CHARS,
@@ -24,11 +24,11 @@ import {
   type UpdateWorkingContextInput,
   type WorkingContextStore,
   type WorkingContextSwitchKind,
-} from "@ludens/core/context-state/workspace-types.ts";
-import { parseApproachInput, PROJECT_APPROACH_ONLY, validateWorkingContextClose } from "@ludens/core/context-state/workspace-store.ts";
-import { WorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
-import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
-import type { ToolPackageInput } from "@ludens/core/tool-packages/types.ts";
+} from "@ludensagent/core/context-state/workspace-types.ts";
+import { parseApproachInput, PROJECT_APPROACH_ONLY, validateWorkingContextClose } from "@ludensagent/core/context-state/workspace-store.ts";
+import { WorkingContextError } from "@ludensagent/core/context-state/workspace-errors.ts";
+import { CONTEXT_STATE_TOOL_NAMES } from "@ludensagent/core/context-state/types.ts";
+import type { ToolPackageInput } from "@ludensagent/core/tool-packages/types.ts";
 
 export interface WorkspaceToolsOptions {
   readonly store: WorkingContextStore;

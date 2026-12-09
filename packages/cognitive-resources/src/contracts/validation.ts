@@ -3,13 +3,13 @@
  * boundaries; TypeScript types alone are not a validation boundary.
  */
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts/errors";
 import {
   DOMAIN_OPERATION_DECLARATION_KEYS,
   OPERATION_SCHEMA_REF_KEYS,
   type DomainOperationDeclaration,
   type OperationSchemaRef,
-} from "@ludens/cognitive-resources/contracts/operations";
+} from "@ludensagent/cognitive-resources/contracts/operations";
 import {
   DOMAIN_PROVIDER_IDENTITY_KEYS,
   PROVIDER_DOMAINS,
@@ -21,7 +21,7 @@ import {
   type ProviderHealth,
   type ProviderLifecycleState,
   type ProviderLifecycleStatus,
-} from "@ludens/cognitive-resources/contracts/provider";
+} from "@ludensagent/cognitive-resources/contracts/provider";
 import {
   EVIDENCE_REF_KEYS,
   EVIDENCE_RELATIONS,
@@ -41,7 +41,7 @@ import {
   type ResourceIssue,
   type ResourceRef,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
 
 const MAX_EXCERPT_CHARS = 512;
 const MAX_ISSUE_MESSAGE_CHARS = 1_000;

@@ -1,6 +1,6 @@
-import type { ContextSignal } from "@ludens/core/context";
-import { isPositiveInteger } from "@ludens/core/protocol/guards.ts";
-import type { SkillFocusRefObservation } from "@ludens/core/skill-execution/types.ts";
+import type { ContextSignal } from "@ludensagent/core/context";
+import { isPositiveInteger } from "@ludensagent/core/protocol/guards.ts";
+import type { SkillFocusRefObservation } from "@ludensagent/core/skill-execution/types.ts";
 
 /** Omitted or invalid limits use the default positive integer for that option. */
 export interface FocusAlignmentTrackerOptions {

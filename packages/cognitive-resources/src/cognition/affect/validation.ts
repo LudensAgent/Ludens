@@ -1,11 +1,11 @@
 import {
   assertKnownKeys, invalid, readArray, readNonEmptyString, readNonNegativeInteger,
   readNonNegativeNumber, readOneOf, readRecord,
-} from "@ludens/cognitive-resources/cognition/validation-support";
-import { DEFAULT_AFFECT_VECTOR, resolveAffectConfig } from "@ludens/cognitive-resources/cognition/affect/model";
+} from "@ludensagent/cognitive-resources/cognition/validation-support";
+import { DEFAULT_AFFECT_VECTOR, resolveAffectConfig } from "@ludensagent/cognitive-resources/cognition/affect/model";
 import type {
   AffectCognitionState, AffectConfig, AffectDriver, AffectReviewClock, AffectStageHistoryEntry, AffectStageSnapshot, AffectVector,
-} from "@ludens/cognitive-resources/cognition/affect/types";
+} from "@ludensagent/cognitive-resources/cognition/affect/types";
 
 function unitInterval(value: unknown, path: string) {
   const n = readNonNegativeNumber(value, path);

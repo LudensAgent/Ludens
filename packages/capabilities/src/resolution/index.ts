@@ -11,13 +11,13 @@
 
 export {
   createSkillLockedClosureValidator,
-} from "@ludens/capabilities/resolution/locked-closure-validator";
+} from "@ludensagent/capabilities/resolution/locked-closure-validator";
 export type {
   SkillLockedClosureValidatorOptions,
-} from "@ludens/capabilities/resolution/locked-closure-validator";
+} from "@ludensagent/capabilities/resolution/locked-closure-validator";
 export type {
   SkillClosureLimits,
-} from "@ludens/capabilities/resolution/dependency-graph";
+} from "@ludensagent/capabilities/resolution/dependency-graph";
 export {
   FIXED_EXECUTION_FORMAT,
   FIXED_EXECUTION_SCHEMA_VERSION,
@@ -26,7 +26,7 @@ export {
   SEQUENCE_VALIDATOR_VERSION,
   computeFixedDescriptionFingerprint,
   sequenceMatchesDescription,
-} from "@ludens/capabilities/resolution/fixed-description";
+} from "@ludensagent/capabilities/resolution/fixed-description";
 export type {
   FixedBaseExecution,
   FixedDerivedExecution,
@@ -36,12 +36,12 @@ export type {
   SequenceStepMatchInput,
   StaticBudgetGrant,
   StaticBudgetRequest,
-} from "@ludens/capabilities/resolution/fixed-description";
+} from "@ludensagent/capabilities/resolution/fixed-description";
 export {
   createSkillResolver,
   MAX_SEQUENCE_STEPS,
   SEQUENCE_PLAN_ID_PATTERN,
-} from "@ludens/capabilities/resolution/resolver";
+} from "@ludensagent/capabilities/resolution/resolver";
 export type {
   ResolveFailure,
   ResolveResult,
@@ -54,15 +54,15 @@ export type {
   SkillResolverOptions,
   TrustedBindingView,
   TrustedResolveEnvironment,
-} from "@ludens/capabilities/resolution/resolver";
+} from "@ludensagent/capabilities/resolution/resolver";
 export type {
   SkillIrDocument,
-} from "@ludens/capabilities/ir/types";
+} from "@ludensagent/capabilities/ir/types";
 export type {
   SkillValidationDiagnostic,
-} from "@ludens/capabilities/validation/diagnostics";
+} from "@ludensagent/capabilities/validation/diagnostics";
 export type {
   ContractDefinition,
   ContractResolver,
   SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/validation/contracts";

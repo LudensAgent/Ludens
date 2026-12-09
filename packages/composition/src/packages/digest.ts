@@ -11,9 +11,9 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
-import type { GameAdapterModule } from "@ludens/composition/adapter-module";
-import { PackageValidationError } from "@ludens/composition/packages/manifest";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
+import type { GameAdapterModule } from "@ludensagent/composition/adapter-module";
+import { PackageValidationError } from "@ludensagent/composition/packages/manifest";
 
 export function sha256Digest(bytes: Uint8Array): string {
   return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;

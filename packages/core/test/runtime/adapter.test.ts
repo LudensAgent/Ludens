@@ -1,20 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { GameAdapterPort } from "@ludens/core/extensions/adapter-registry.ts";
-import type { ResourceBinding } from "@ludens/core/extensions/types.ts";
-import { createHookManager } from "@ludens/core/hooks/manager.ts";
+import type { GameAdapterPort } from "@ludensagent/core/extensions/adapter-registry.ts";
+import type { ResourceBinding } from "@ludensagent/core/extensions/types.ts";
+import { createHookManager } from "@ludensagent/core/hooks/manager.ts";
 import {
   createMindRuntimeInst,
   isMindRuntimeError,
-} from "@ludens/core/runtime/index.ts";
-import type { MindRuntimeInstOptions } from "@ludens/core/runtime/types.ts";
+} from "@ludensagent/core/runtime/index.ts";
+import type { MindRuntimeInstOptions } from "@ludensagent/core/runtime/types.ts";
 import {
   buildReasoningProfiles,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning/profiles.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import type { SessionStorage } from "@ludens/core/session/storage.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import type { SessionStorage } from "@ludensagent/core/session/storage.ts";
 import {
   createFakeProvider,
   textResponse,

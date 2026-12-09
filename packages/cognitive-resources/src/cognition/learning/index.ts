@@ -6,10 +6,10 @@
  * are not re-exported here.
  */
 
-export * from "@ludens/cognitive-resources/cognition/learning/types";
+export * from "@ludensagent/cognitive-resources/cognition/learning/types";
 export {
   createCognitiveLearningService,
   type CognitiveLearningService,
   type CognitiveLearningServiceOptions,
   type ProposeLearningInput,
-} from "@ludens/cognitive-resources/cognition/learning/service";
+} from "@ludensagent/cognitive-resources/cognition/learning/service";

@@ -11,15 +11,15 @@ import type {
   EvidenceRef,
   Provenance,
   ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   WorldIdentity,
   WorldSubjectRef,
-} from "@ludens/cognitive-resources/world/identity";
+} from "@ludensagent/cognitive-resources/world/identity";
 import type {
   WorldPropertyKey,
   WorldPropertyValue,
-} from "@ludens/cognitive-resources/world/property";
+} from "@ludensagent/cognitive-resources/world/property";
 
 export const WORLD_FACT_ORIGINS = [
   "observed",

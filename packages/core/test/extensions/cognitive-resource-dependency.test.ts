@@ -19,17 +19,17 @@ const resourcesRoot = join(workspaceRoot, "packages/cognitive-resources");
 const coreRoot = join(workspaceRoot, "packages/core");
 
 const L5_PUBLIC_SUBPATHS = new Set([
-  "@ludens/cognitive-resources/contracts",
-  "@ludens/cognitive-resources/memory",
-  "@ludens/cognitive-resources/memory-sqlite",
-  "@ludens/cognitive-resources/knowledge",
-  "@ludens/cognitive-resources/knowledge-sqlite",
-  "@ludens/cognitive-resources/knowledge-local-source",
-  "@ludens/cognitive-resources/world",
-  "@ludens/cognitive-resources/world-sqlite",
-  "@ludens/cognitive-resources/spatial",
-  "@ludens/cognitive-resources/cognition",
-  "@ludens/cognitive-resources/cognition/learning",
+  "@ludensagent/cognitive-resources/contracts",
+  "@ludensagent/cognitive-resources/memory",
+  "@ludensagent/cognitive-resources/memory-sqlite",
+  "@ludensagent/cognitive-resources/knowledge",
+  "@ludensagent/cognitive-resources/knowledge-sqlite",
+  "@ludensagent/cognitive-resources/knowledge-local-source",
+  "@ludensagent/cognitive-resources/world",
+  "@ludensagent/cognitive-resources/world-sqlite",
+  "@ludensagent/cognitive-resources/spatial",
+  "@ludensagent/cognitive-resources/cognition",
+  "@ludensagent/cognitive-resources/cognition/learning",
 ]);
 
 const L5_EXPORT_KEYS = [
@@ -115,7 +115,7 @@ test("L5 stays independent while Core depends on it one way", () => {
   const resourcesManifest = readManifest(join(resourcesRoot, "package.json"));
   const coreManifest = readManifest(join(coreRoot, "package.json"));
 
-  assert.equal(resourcesManifest.name, "@ludens/cognitive-resources");
+  assert.equal(resourcesManifest.name, "@ludensagent/cognitive-resources");
   assert.deepEqual(
     Object.keys(resourcesManifest.exports ?? {}).sort(),
     [...L5_EXPORT_KEYS].sort(),
@@ -131,8 +131,8 @@ test("L5 stays independent while Core depends on it one way", () => {
     ...resourcesManifest.devDependencies,
   };
   for (const forbidden of [
-    "@ludens/core",
-    "@ludens/capabilities",
+    "@ludensagent/core",
+    "@ludensagent/capabilities",
   ]) {
     assert.equal(
       Object.hasOwn(resourcesDependencies, forbidden),
@@ -141,7 +141,7 @@ test("L5 stays independent while Core depends on it one way", () => {
     );
   }
   assert.equal(
-    coreManifest.dependencies?.["@ludens/cognitive-resources"],
+    coreManifest.dependencies?.["@ludensagent/cognitive-resources"],
     "0.1.0",
     "Core must declare the L5 public package",
   );
@@ -153,34 +153,34 @@ test("L5 stays independent while Core depends on it one way", () => {
       const inKnowledge = path.includes(`${join("src", "knowledge")}`);
       for (const specifier of importSpecifiers(path, source)) {
         assert.equal(
-          specifier === "@ludens/core" ||
-            specifier.startsWith("@ludens/core/"),
+          specifier === "@ludensagent/core" ||
+            specifier.startsWith("@ludensagent/core/"),
           false,
           `${path} must not import Core`,
         );
         assert.equal(
-          specifier === "@ludens/capabilities" ||
-            specifier.startsWith("@ludens/capabilities/"),
+          specifier === "@ludensagent/capabilities" ||
+            specifier.startsWith("@ludensagent/capabilities/"),
           false,
           `${path} must not import capabilities`,
         );
         assert.equal(
           specifier.startsWith("node:") ||
             specifier.startsWith(".") ||
-            specifier.startsWith("@ludens/cognitive-resources"),
+            specifier.startsWith("@ludensagent/cognitive-resources"),
           true,
           `${path} must not import an external backend package: ${specifier}`,
         );
         if (inMemory) {
           assert.equal(
-            specifier.startsWith("@ludens/cognitive-resources/knowledge"),
+            specifier.startsWith("@ludensagent/cognitive-resources/knowledge"),
             false,
             `${path} must not import Knowledge`,
           );
         }
         if (inKnowledge) {
           assert.equal(
-            specifier.startsWith("@ludens/cognitive-resources/memory"),
+            specifier.startsWith("@ludensagent/cognitive-resources/memory"),
             false,
             `${path} must not import Memory`,
           );
@@ -220,7 +220,7 @@ test("L5 stays independent while Core depends on it one way", () => {
     for (const path of sourceFiles(join(coreRoot, root))) {
       const source = readFileSync(path, "utf8");
       for (const specifier of importSpecifiers(path, source)) {
-        if (specifier.startsWith("@ludens/cognitive-resources")) {
+        if (specifier.startsWith("@ludensagent/cognitive-resources")) {
           assert.equal(
             L5_PUBLIC_SUBPATHS.has(specifier),
             true,

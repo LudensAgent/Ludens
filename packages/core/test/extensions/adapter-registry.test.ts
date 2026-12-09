@@ -6,22 +6,22 @@ import {
   type ExtensionChange,
   type ExtensionLifecycleGuard,
   type GameAdapterPort,
-} from "@ludens/core/extensions/adapter-registry.ts";
+} from "@ludensagent/core/extensions/adapter-registry.ts";
 import {
   ExtensionError,
   isExtensionError,
-} from "@ludens/core/extensions/errors.ts";
-import type { ExtensionErrorCode } from "@ludens/core/extensions/errors.ts";
-import { deriveExecutionBindingKey } from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/errors.ts";
+import type { ExtensionErrorCode } from "@ludensagent/core/extensions/errors.ts";
+import { deriveExecutionBindingKey } from "@ludensagent/core/extensions/validation.ts";
 import type {
   ExecutionPort,
   ExternalExecutionEvent,
-} from "@ludens/core/execution/types.ts";
+} from "@ludensagent/core/execution/types.ts";
 import type {
   GameEventNormalizer,
   GameEventSource,
-} from "@ludens/core/events/types.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/events/types.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import { testTool } from "../tools/helpers.ts";
 import {
   capabilityDescriptor,

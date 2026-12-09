@@ -9,8 +9,8 @@ import {
   selectContext,
   UNTRUSTED_EXTERNAL_MESSAGES_HEADER,
   type ContextSignal,
-} from "@ludens/core/context";
-import { validateModelRequest } from "@ludens/core/protocol";
+} from "@ludensagent/core/context";
+import { validateModelRequest } from "@ludensagent/core/protocol";
 
 const estimator = createTokenEstimator();
 

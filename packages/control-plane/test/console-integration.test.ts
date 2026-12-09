@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import type { AgentProfileDraft } from "@ludens/composition/profiles";
+import type { AgentProfileDraft } from "@ludensagent/composition/profiles";
 import {
   AUTH,
   postJson,

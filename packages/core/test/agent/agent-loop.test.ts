@@ -4,18 +4,18 @@ import test from "node:test";
 import {
   createAgentLoop,
   createSimpleAgentRequestBuilder,
-} from "@ludens/core/agent";
-import { ProviderError } from "@ludens/core/protocol/errors.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
+} from "@ludensagent/core/agent";
+import { ProviderError } from "@ludensagent/core/protocol/errors.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
 import {
   AgentLoopError,
   isAgentLoopError,
-} from "@ludens/core/agent/errors.ts";
+} from "@ludensagent/core/agent/errors.ts";
 import {
   createAddTool,
   createEchoTool,
-} from "@ludens/core/tools/examples/index.ts";
-import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/tools/examples/index.ts";
+import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import { assistantToolCall } from "../session/helpers.ts";
 import { testTool } from "../tools/helpers.ts";
 import {

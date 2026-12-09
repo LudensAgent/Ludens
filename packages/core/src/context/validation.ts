@@ -5,8 +5,8 @@ import {
   isPositiveInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
 import type {
   ContextEntry,
   ContextEntryType,
@@ -16,7 +16,7 @@ import type {
   ContextSignal,
   ContextSourceKind,
   DocumentReference,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 const ENTRY_TYPES: ReadonlySet<string> = new Set<ContextEntryType>([
   "observation",

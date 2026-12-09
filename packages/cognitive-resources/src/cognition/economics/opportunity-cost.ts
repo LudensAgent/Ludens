@@ -3,10 +3,10 @@
  * comparisons. No candidate is selected or ranked.
  */
 
-import { resourceKey } from "@ludens/cognitive-resources/cognition/record-validation";
+import { resourceKey } from "@ludensagent/cognitive-resources/cognition/record-validation";
 import {
   parseEconomicCandidate,
-} from "@ludens/cognitive-resources/cognition/economics/validation";
+} from "@ludensagent/cognitive-resources/cognition/economics/validation";
 import type {
   AmortizationEntry,
   CandidateCostBreakdown,
@@ -15,7 +15,7 @@ import type {
   EconomicTimeCost,
   OpportunityCostEntry,
   ResourceAmount,
-} from "@ludens/cognitive-resources/cognition/economics/types";
+} from "@ludensagent/cognitive-resources/cognition/economics/types";
 
 function resourceBreakdown(
   resources: EconomicCandidate["resources"],

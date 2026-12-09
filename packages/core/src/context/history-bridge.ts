@@ -1,5 +1,5 @@
-import type { TranscriptEntry } from "@ludens/core/session/types.ts";
-import type { ContextEntry, SequenceCoverage } from "@ludens/core/context/types.ts";
+import type { TranscriptEntry } from "@ludensagent/core/session/types.ts";
+import type { ContextEntry, SequenceCoverage } from "@ludensagent/core/context/types.ts";
 
 const MAX_EXCERPT_CHARS = 900;
 const LINES_PER_ROLE = 4;

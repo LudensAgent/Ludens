@@ -24,10 +24,10 @@ import {
   type BlueprintDesignToolOptions,
   type SpatialBlueprintObservedCell,
   type SpatialBlueprintRecord,
-} from "@ludens/core/extensions";
-import { createOpenAiCompatibleProvider, type ModelProvider } from "@ludens/core/providers";
-import { ProviderError, validateModelRequest, type ModelRequest, type ModelResponse } from "@ludens/core/protocol";
-import type { RegisteredTool } from "@ludens/core/tools";
+} from "@ludensagent/core/extensions";
+import { createOpenAiCompatibleProvider, type ModelProvider } from "@ludensagent/core/providers";
+import { ProviderError, validateModelRequest, type ModelRequest, type ModelResponse } from "@ludensagent/core/protocol";
+import type { RegisteredTool } from "@ludensagent/core/tools";
 import { createFetch, jsonResponse } from "../helpers.ts";
 
 function makeContext(sessionId = "ses_design") {

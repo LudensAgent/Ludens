@@ -2,12 +2,12 @@
  * Bounded IR facts shared by evolution profile and derivation guards.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import { parseDerivedArtifact } from "@ludens/capabilities/js/parser";
-import { inspectJsBodies } from "@ludens/capabilities/js/validator";
-import type { SkillIrNode } from "@ludens/capabilities/ir/types";
-import type { SkillDefinition } from "@ludens/capabilities/registry";
-import { skillRefKey } from "@ludens/capabilities/registry/identity";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import { parseDerivedArtifact } from "@ludensagent/capabilities/js/parser";
+import { inspectJsBodies } from "@ludensagent/capabilities/js/validator";
+import type { SkillIrNode } from "@ludensagent/capabilities/ir/types";
+import type { SkillDefinition } from "@ludensagent/capabilities/registry";
+import { skillRefKey } from "@ludensagent/capabilities/registry/identity";
 
 export interface EvolutionIrFact {
   readonly format: string;

@@ -5,29 +5,29 @@ import {
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import { withLock } from "@ludens/core/session/locks.ts";
-import { isSafePathSegment } from "@ludens/core/session/session-io.ts";
-import { isReasoningMode } from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { withLock } from "@ludensagent/core/session/locks.ts";
+import { isSafePathSegment } from "@ludensagent/core/session/session-io.ts";
+import { isReasoningMode } from "@ludensagent/core/session/types.ts";
 import type {
   ReasoningMode,
   SessionId,
-} from "@ludens/core/session/types.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+} from "@ludensagent/core/session/types.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
 import {
   invalidReasoningInput,
   ReasoningError,
-} from "@ludens/core/reasoning/errors.ts";
-import { createInMemoryReasoningRequestStore } from "@ludens/core/reasoning/pending-requests.ts";
+} from "@ludensagent/core/reasoning/errors.ts";
+import { createInMemoryReasoningRequestStore } from "@ludensagent/core/reasoning/pending-requests.ts";
 import {
   createDefaultModePolicy,
   validateModeEvaluationInput,
-} from "@ludens/core/reasoning/policy.ts";
-import type { ModePolicy } from "@ludens/core/reasoning/policy.ts";
-import { validateReasoningProfiles } from "@ludens/core/reasoning/profiles.ts";
+} from "@ludensagent/core/reasoning/policy.ts";
+import type { ModePolicy } from "@ludensagent/core/reasoning/policy.ts";
+import { validateReasoningProfiles } from "@ludensagent/core/reasoning/profiles.ts";
 import {
   MODE_DECISION_SOURCES,
-} from "@ludens/core/reasoning/types.ts";
+} from "@ludensagent/core/reasoning/types.ts";
 import type {
   ModeChangeRecord,
   ModeDecision,
@@ -41,7 +41,7 @@ import type {
   ReasoningProfile,
   ReasoningProfiles,
   ReasoningRequestStore,
-} from "@ludens/core/reasoning/types.ts";
+} from "@ludensagent/core/reasoning/types.ts";
 
 export const MAX_MODE_REQUEST_REASON_LENGTH = 512;
 

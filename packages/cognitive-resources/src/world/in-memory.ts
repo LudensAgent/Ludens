@@ -10,32 +10,32 @@
 import {
   DomainProviderError,
   type ProviderHealth,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   normalizeGeneration,
   normalizeWorldFactScope,
   worldFactScopeKey,
   worldSubjectId,
   type WorldSubjectRef,
-} from "@ludens/cognitive-resources/world/identity";
+} from "@ludensagent/cognitive-resources/world/identity";
 import {
   worldPropertyKeyText,
   type WorldPropertyKey,
   type WorldPropertyValue,
-} from "@ludens/cognitive-resources/world/property";
+} from "@ludensagent/cognitive-resources/world/property";
 import {
   compareWorldObservationOrder,
   worldObservationSourceKey,
   worldProjectionOrigins,
   worldProjectionTextMatches,
-} from "@ludens/cognitive-resources/world/projection";
+} from "@ludensagent/cognitive-resources/world/projection";
 import {
   worldRevisionNumber,
   worldRevisionToken,
   type WorldChangeEvent,
   type WorldKnowledgeState,
   type WorldStateRevision,
-} from "@ludens/cognitive-resources/world/state";
+} from "@ludensagent/cognitive-resources/world/state";
 import {
   compareWorldText,
   worldFactAddressKey,
@@ -52,7 +52,7 @@ import {
   type WorldStoredObservation,
   type WorldStore,
   type WorldStoreTransaction,
-} from "@ludens/cognitive-resources/world/ports";
+} from "@ludensagent/cognitive-resources/world/ports";
 
 interface MemoryState {
   readonly observations: Map<string, WorldStoredObservation>;

@@ -1,30 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createAgentLoop } from "@ludens/core/agent/agent-loop.ts";
-import { createContextAgentRequestBuilder } from "@ludens/core/agent/context-request-builder.ts";
-import { createContextEngine } from "@ludens/core/context/context-engine.ts";
-import type { ContextRetrievalPlan } from "@ludens/core/context/types.ts";
-import { createEventManager } from "@ludens/core/events/event-manager.ts";
-import type { MindEvent } from "@ludens/core/events/types.ts";
+import { createAgentLoop } from "@ludensagent/core/agent/agent-loop.ts";
+import { createContextAgentRequestBuilder } from "@ludensagent/core/agent/context-request-builder.ts";
+import { createContextEngine } from "@ludensagent/core/context/context-engine.ts";
+import type { ContextRetrievalPlan } from "@ludensagent/core/context/types.ts";
+import { createEventManager } from "@ludensagent/core/events/event-manager.ts";
+import type { MindEvent } from "@ludensagent/core/events/types.ts";
 import {
   createSessionWakeupPort,
   type SessionWakeupStartInput,
-} from "@ludens/core/events/wakeup.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
-import { createReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
+} from "@ludensagent/core/events/wakeup.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
+import { createReasoningModeManager } from "@ludensagent/core/reasoning/mode-manager.ts";
 import type {
   ModePolicy,
-} from "@ludens/core/reasoning/policy.ts";
-import { createDefaultModePolicy } from "@ludens/core/reasoning/policy.ts";
+} from "@ludensagent/core/reasoning/policy.ts";
+import { createDefaultModePolicy } from "@ludensagent/core/reasoning/policy.ts";
 import {
   buildReasoningProfiles,
   toAgentRunBudget,
-} from "@ludens/core/reasoning/profiles.ts";
-import type { ModeEvaluationInput } from "@ludens/core/reasoning/types.ts";
-import type { SessionManager } from "@ludens/core/session/session-manager.ts";
-import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/reasoning/profiles.ts";
+import type { ModeEvaluationInput } from "@ludensagent/core/reasoning/types.ts";
+import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
+import { createToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 import {
   createFakeProvider,
   textResponse,

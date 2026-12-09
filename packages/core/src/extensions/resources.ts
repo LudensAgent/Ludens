@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 
-import { isCancelled } from "@ludens/core/context/abort.ts";
+import { isCancelled } from "@ludensagent/core/context/abort.ts";
 import type {
   ContextEntry,
   DocumentReference,
-} from "@ludens/core/context/types.ts";
-import { ExtensionError, isExtensionError } from "@ludens/core/extensions/errors.ts";
+} from "@ludensagent/core/context/types.ts";
+import { ExtensionError, isExtensionError } from "@ludensagent/core/extensions/errors.ts";
 import type {
   CapabilityDescriptor,
   CapabilityListInput,
@@ -24,7 +24,7 @@ import type {
   ResourceReadResult,
   ResourceSearchRequest,
   WorldStateSnapshotFieldQuery,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import {
   invalidExtensionInput,
   parseCapabilityListInput,
@@ -37,13 +37,13 @@ import {
   providerMatchesAccess,
   resolveResourceQueryLimits,
   sameAccess,
-} from "@ludens/core/extensions/validation.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
+} from "@ludensagent/core/extensions/validation.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 import {
   isNonEmptyString,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/protocol/guards.ts";
 
 const MAX_ISSUES = 32;
 const MAX_ISSUE_MESSAGE = 300;

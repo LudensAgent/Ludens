@@ -6,12 +6,12 @@
  * automatically when an operation outcome is unknown.
  */
 
-import type { StaticBudgetGrant } from "@ludens/capabilities/resolution/fixed-description";
+import type { StaticBudgetGrant } from "@ludensagent/capabilities/resolution/fixed-description";
 import type {
   AdapterEffectDeclaration,
   ExecutionBudgetState,
-} from "@ludens/execution/contracts";
-import { executionFailure } from "@ludens/execution/errors";
+} from "@ludensagent/execution/contracts";
+import { executionFailure } from "@ludensagent/execution/errors";
 
 export function createBudgetState(): ExecutionBudgetState {
   return {

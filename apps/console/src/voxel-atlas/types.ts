@@ -13,7 +13,7 @@ import type {
   VoxelRegionQueryView,
   VoxelScopeSummaryView,
   VoxelVec3View,
-} from "@ludens/control-plane/api-types";
+} from "@ludensagent/control-plane/api-types";
 
 export type VoxelCellEvidenceSnapshot = VoxelCellEvidenceView;
 export type Vec3 = VoxelVec3View;

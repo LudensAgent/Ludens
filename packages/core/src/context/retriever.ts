@@ -1,5 +1,5 @@
-import type { SessionId } from "@ludens/core/protocol/ids.ts";
-import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
+import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import {
   isAbortSignal,
   isMessageRole,
@@ -7,15 +7,15 @@ import {
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
-} from "@ludens/core/protocol/guards.ts";
-import type { TranscriptSearchResult } from "@ludens/core/session/types.ts";
-import { isCancelled } from "@ludens/core/context/abort.ts";
-import { ContextError, isContextError } from "@ludens/core/context/errors.ts";
-import { CONTEXT_RETRIEVAL_SOURCES } from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import type { TranscriptSearchResult } from "@ludensagent/core/session/types.ts";
+import { isCancelled } from "@ludensagent/core/context/abort.ts";
+import { ContextError, isContextError } from "@ludensagent/core/context/errors.ts";
+import { CONTEXT_RETRIEVAL_SOURCES } from "@ludensagent/core/context/types.ts";
 import {
   parseContextEntry,
   parseDocumentReference,
-} from "@ludens/core/context/validation.ts";
+} from "@ludensagent/core/context/validation.ts";
 import type {
   ContextEntry,
   ContextPortResult,
@@ -28,7 +28,7 @@ import type {
   ContextRetrievalSourceDiagnostics,
   ContextRetrievalTrace,
   DocumentReference,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 
 /**
  * Adapter seam for P1 transcript search. Implementations should honor the

@@ -12,8 +12,8 @@
  * references, never injected by default.
  */
 
-import type { DomainCallContext } from "@ludens/cognitive-resources/contracts/provider";
-import type { CognitiveDomainResults } from "@ludens/cognitive-resources/cognition/contracts/domain-results";
+import type { DomainCallContext } from "@ludensagent/cognitive-resources/contracts/provider";
+import type { CognitiveDomainResults } from "@ludensagent/cognitive-resources/cognition/contracts/domain-results";
 import type {
   Confidence,
   EvidenceRef,
@@ -22,7 +22,7 @@ import type {
   ResourceIssue,
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts/types";
+} from "@ludensagent/cognitive-resources/contracts/types";
 
 /**
  * Contract version for the L5.5 cognition surface. It stays below 1.0 until

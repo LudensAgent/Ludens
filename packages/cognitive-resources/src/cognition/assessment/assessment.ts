@@ -10,13 +10,13 @@
 import {
   parseAssessmentDraft,
   parsePlanAttempt,
-} from "@ludens/cognitive-resources/cognition/assessment/validation";
+} from "@ludensagent/cognitive-resources/cognition/assessment/validation";
 import type {
   Assessment,
   CreateAssessmentInput,
   CreatePlanAttemptInput,
   PlanAttempt,
-} from "@ludens/cognitive-resources/cognition/assessment/types";
+} from "@ludensagent/cognitive-resources/cognition/assessment/types";
 
 export function createAssessment(input: CreateAssessmentInput): Assessment {
   return parseAssessmentDraft(input);

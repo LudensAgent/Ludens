@@ -1,26 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { FixedExecutionDescription } from "@ludens/capabilities/resolution/fixed-description";
+import type { FixedExecutionDescription } from "@ludensagent/capabilities/resolution/fixed-description";
 import {
   createExecutionMaterial,
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
   deriveMaterialRef,
   serializeReport,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import type {
   ExecutionMaterial,
   ExecutionMaterialStore,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import {
   sameSkillRef,
-} from "@ludens/execution/description";
+} from "@ludensagent/execution/description";
 import {
   createBudgetState,
   reserveEffects,
   totalConsumed,
-} from "@ludens/execution/budget";
+} from "@ludensagent/execution/budget";
 import {
   BASE_REF,
   allowAllGrants,

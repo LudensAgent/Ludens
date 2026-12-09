@@ -1,9 +1,9 @@
 export {
   validateJsDocument,
   type JsDocumentValidationInput,
-} from "@ludens/capabilities/js/validator";
-export * from "@ludens/capabilities/js/types";
+} from "@ludensagent/capabilities/js/validator";
+export * from "@ludensagent/capabilities/js/types";
 export {
   detectDerivedArtifactFormat,
   parseSkillJs,
-} from "@ludens/capabilities/js/parser";
+} from "@ludensagent/capabilities/js/parser";

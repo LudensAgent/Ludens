@@ -2,8 +2,8 @@
  * Example static adapter catalog for a Minecraft deployment.
  *
  * This file is a template, not part of the default gridworld example. It
- * requires `@ludens/minecraft-adapter` to be installed in the deployment
- * (`npm install --save-exact <path-to>/ludens-minecraft-adapter-0.1.0.tgz`)
+ * requires `@ludensagent/minecraft-adapter` to be installed in the deployment
+ * (`npm install --save-exact @ludensagent/minecraft-adapter`)
  * before `ludens serve` can load it.
  *
  * Nothing here is loaded from a package manifest. The adapter runtime is a
@@ -23,7 +23,7 @@
  * `observerHost` / `observerPort`), and wire `observerBridgeFactory` below:
  *
  *   import * as curioMineflayer from "@curio-observer/mineflayer";
- *   import { createCurioObserverMineflayerBridgeFactory } from "@ludens/minecraft-adapter/observer";
+ *   import { createCurioObserverMineflayerBridgeFactory } from "@ludensagent/minecraft-adapter/observer";
  *
  *   observerBridgeFactory: createCurioObserverMineflayerBridgeFactory(curioMineflayer)
  *
@@ -32,8 +32,8 @@
  * and keeps Ludens Core completely Mineflayer-free.
  */
 
-import { defineAdapterCatalog } from "@ludens/composition/packages";
-import { createMinecraftAdapterModule } from "@ludens/minecraft-adapter/module";
+import { defineAdapterCatalog } from "@ludensagent/composition/packages";
+import { createMinecraftAdapterModule } from "@ludensagent/minecraft-adapter/module";
 
 export default defineAdapterCatalog([
   createMinecraftAdapterModule({

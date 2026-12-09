@@ -13,12 +13,12 @@ import type {
   Provenance,
   ResourceRef,
   ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
-import type { MemoryWriteInput } from "@ludens/cognitive-resources/memory/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
+import type { MemoryWriteInput } from "@ludensagent/cognitive-resources/memory/contracts";
 import type {
   CognitiveProject,
   ResourceRequirement,
-} from "@ludens/cognitive-resources/cognition/projects/types";
+} from "@ludensagent/cognitive-resources/cognition/projects/types";
 
 export const RESOURCE_AMOUNT_SOURCES = [
   "observed",

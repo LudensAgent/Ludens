@@ -4,8 +4,8 @@ import type {
   GameEventNormalizer,
   GameEventSource,
   GameSignal,
-} from "@ludens/core/events/types.ts";
-import { isRecord } from "@ludens/core/protocol/guards.ts";
+} from "@ludensagent/core/events/types.ts";
+import { isRecord } from "@ludensagent/core/protocol/guards.ts";
 
 export interface FakeEventSource {
   source: GameEventSource;

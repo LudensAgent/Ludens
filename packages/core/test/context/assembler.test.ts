@@ -4,23 +4,23 @@ import test from "node:test";
 import {
   assembleContext,
   snapshotRenderedRuntimeTail,
-} from "@ludens/core/context/assembler.ts";
-import { ContextError } from "@ludens/core/context/errors.ts";
+} from "@ludensagent/core/context/assembler.ts";
+import { ContextError } from "@ludensagent/core/context/errors.ts";
 import {
   MAX_THINKING_GUIDANCE_CHARS,
   THINKING_GUIDANCE_HEADER,
-} from "@ludens/core/context/guidance.ts";
-import { groupMessages } from "@ludens/core/context/groups.ts";
-import { selectContext } from "@ludens/core/context/selector.ts";
-import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+} from "@ludensagent/core/context/guidance.ts";
+import { groupMessages } from "@ludensagent/core/context/groups.ts";
+import { selectContext } from "@ludensagent/core/context/selector.ts";
+import { createTokenEstimator } from "@ludensagent/core/context/token-estimator.ts";
 import type {
   ContextAssemblyRequest,
   ContextEntry,
   ContextProfile,
-} from "@ludens/core/context/types.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
-import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
-import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
+} from "@ludensagent/core/context/types.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
+import type { ToolDefinition } from "@ludensagent/core/protocol/model.ts";
+import { validateModelRequest } from "@ludensagent/core/protocol/validation.ts";
 
 const estimator = createTokenEstimator({
   asciiCharsPerToken: 4,

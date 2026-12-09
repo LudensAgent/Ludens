@@ -11,17 +11,17 @@ import type {
   ContextPortResult,
   ContextPortSearchRequest,
   CognitivePort,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   mapDomainProviderError,
-} from "@ludens/core/extensions/cognitive-resource-mapping.ts";
+} from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
 import {
   cognitiveSummaryEntry,
-} from "@ludens/core/extensions/cognitive-entry.ts";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/core/extensions/cognitive-entry.ts";
+import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
 import type {
   CognitiveAssetProvider,
-} from "@ludens/cognitive-resources/cognition";
+} from "@ludensagent/cognitive-resources/cognition";
 
 export interface CognitiveContextAdapterOptions {
   /** Already-selected, authorized L5.5 provider. */

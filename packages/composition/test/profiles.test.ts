@@ -17,9 +17,9 @@ import {
   type AgentProfileDraft,
   type SessionSpec,
   type SessionSpecStore,
-} from "@ludens/composition/profiles";
-import { buildSessionReasoningProfiles } from "@ludens/composition/session-service";
-import type { MemoryPartitionScope } from "@ludens/composition/stores";
+} from "@ludensagent/composition/profiles";
+import { buildSessionReasoningProfiles } from "@ludensagent/composition/session-service";
+import type { MemoryPartitionScope } from "@ludensagent/composition/stores";
 
 const CLOCK = Date.UTC(2026, 10, 20, 0, 0, 0);
 

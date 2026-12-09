@@ -8,7 +8,7 @@ import {
   createFileResearchArtifactStore,
   createInMemoryResearchArtifactStore,
   type ResearchExecutionRecord,
-} from "@ludens/core/subagents/artifact-store.ts";
+} from "@ludensagent/core/subagents/artifact-store.ts";
 
 function record(taskId = "task_1"): ResearchExecutionRecord {
   return {

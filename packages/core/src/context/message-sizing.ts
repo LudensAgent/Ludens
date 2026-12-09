@@ -1,4 +1,4 @@
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
 
 /** Mirrors the provider's turn boundary for sizing without changing request messages. */
 export function messagesForContextSizing(

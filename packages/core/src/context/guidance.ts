@@ -1,5 +1,5 @@
-import type { TokenEstimator } from "@ludens/core/context/types.ts";
-import type { ReasoningRequest } from "@ludens/core/protocol/model.ts";
+import type { TokenEstimator } from "@ludensagent/core/context/types.ts";
+import type { ReasoningRequest } from "@ludensagent/core/protocol/model.ts";
 
 /**
  * Upper bound for caller-derived tool guidance enforced by the Context

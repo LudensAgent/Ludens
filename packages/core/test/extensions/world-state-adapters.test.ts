@@ -4,13 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { parseContextEntry } from "@ludens/core/context/validation.ts";
-import { ExtensionError } from "@ludens/core/extensions/errors.ts";
-import { createResourceService } from "@ludens/core/extensions/resources.ts";
-import { readStateSnapshotWithFacts } from "@ludens/core/extensions/state-snapshot.ts";
-import { createWorldStateContextPort } from "@ludens/core/extensions/world-state-context-adapter.ts";
-import { createWorldStateResourceProvider } from "@ludens/core/extensions/world-state-resource-provider.ts";
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+import { parseContextEntry } from "@ludensagent/core/context/validation.ts";
+import { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
+import { createResourceService } from "@ludensagent/core/extensions/resources.ts";
+import { readStateSnapshotWithFacts } from "@ludensagent/core/extensions/state-snapshot.ts";
+import { createWorldStateContextPort } from "@ludensagent/core/extensions/world-state-context-adapter.ts";
+import { createWorldStateResourceProvider } from "@ludensagent/core/extensions/world-state-resource-provider.ts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 import {
   createWorldModelProvider,
   type WorldFactAssertionRef,
@@ -23,8 +23,8 @@ import {
   type WorldStateItem,
   type WorldStateQuery,
   type WorldStateQueryResult,
-} from "@ludens/cognitive-resources/world";
-import { createSqliteWorldStore } from "@ludens/cognitive-resources/world-sqlite";
+} from "@ludensagent/cognitive-resources/world";
+import { createSqliteWorldStore } from "@ludensagent/cognitive-resources/world-sqlite";
 
 import { TEST_ACCESS } from "./helpers.ts";
 import { resourceView } from "./resource-helpers.ts";

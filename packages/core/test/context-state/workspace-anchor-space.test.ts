@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createWorkspaceTools } from "@ludens/core/context-state";
+import { createWorkspaceTools } from "@ludensagent/core/context-state";
 import {
   extractWorkspaceAnchorLocations,
   renderWorkingContextOverview,
-} from "@ludens/core/context-state/workspace-overview.ts";
-import type { WorkingContext } from "@ludens/core/context-state/workspace-types.ts";
-import { validateToolArguments, validateToolParameterSchema } from "@ludens/core/tools/validation.ts";
+} from "@ludensagent/core/context-state/workspace-overview.ts";
+import type { WorkingContext } from "@ludensagent/core/context-state/workspace-types.ts";
+import { validateToolArguments, validateToolParameterSchema } from "@ludensagent/core/tools/validation.ts";
 import { testContext } from "../tools/helpers.ts";
 import { createTestStore, SESSION, updateOf } from "./workspace-test-helpers.ts";
 

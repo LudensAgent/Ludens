@@ -1,35 +1,35 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createAgentLoop } from "@ludens/core/agent/agent-loop.ts";
-import { createSimpleAgentRequestBuilder } from "@ludens/core/agent/request-builder.ts";
-import { createEventManager } from "@ludens/core/events/event-manager.ts";
-import { createExecutionNoticeBridge } from "@ludens/core/execution/notice-bridge.ts";
-import { createExecutionReceiptBarrier } from "@ludens/core/execution/receipt-barrier.ts";
-import { createExecutionRuntime } from "@ludens/core/execution/runtime.ts";
-import { createInMemoryExecutionJournal } from "@ludens/core/execution/journal.ts";
-import type { ExecutionAccessContext } from "@ludens/core/execution/types.ts";
-import type { ModelResponse } from "@ludens/core/protocol/model.ts";
-import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+import { createAgentLoop } from "@ludensagent/core/agent/agent-loop.ts";
+import { createSimpleAgentRequestBuilder } from "@ludensagent/core/agent/request-builder.ts";
+import { createEventManager } from "@ludensagent/core/events/event-manager.ts";
+import { createExecutionNoticeBridge } from "@ludensagent/core/execution/notice-bridge.ts";
+import { createExecutionReceiptBarrier } from "@ludensagent/core/execution/receipt-barrier.ts";
+import { createExecutionRuntime } from "@ludensagent/core/execution/runtime.ts";
+import { createInMemoryExecutionJournal } from "@ludensagent/core/execution/journal.ts";
+import type { ExecutionAccessContext } from "@ludensagent/core/execution/types.ts";
+import type { ModelResponse } from "@ludensagent/core/protocol/model.ts";
+import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
 import {
   createInMemoryResearchArtifactStore,
-} from "@ludens/core/subagents/artifact-store.ts";
+} from "@ludensagent/core/subagents/artifact-store.ts";
 import {
   createSubagentExecutionPort,
   SUBAGENT_COMPUTE_BINDING,
   SUBAGENT_RESEARCH_CAPABILITY,
-} from "@ludens/core/subagents/execution-port.ts";
-import { createResearchTools } from "@ludens/core/subagents/tools.ts";
+} from "@ludensagent/core/subagents/execution-port.ts";
+import { createResearchTools } from "@ludensagent/core/subagents/tools.ts";
 import type {
   DelegatedResearchResources,
   IsolatedResearchRunner,
   ResearchRunOutcome,
-} from "@ludens/core/subagents/types.ts";
-import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/subagents/types.ts";
+import { createToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 
 type RunInput = Parameters<IsolatedResearchRunner["run"]>[0];
 

@@ -8,7 +8,7 @@
  * consistently.
  */
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts/errors";
 
 export function invalid(path: string, message: string): DomainProviderError {
   return new DomainProviderError(

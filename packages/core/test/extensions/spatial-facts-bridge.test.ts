@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import {
   DomainProviderError,
   isDomainProviderError,
-} from "@ludens/cognitive-resources/contracts";
-import { createResourceService } from "@ludens/core/extensions/resources.ts";
-import { createSpatialResourceProvider } from "@ludens/core/extensions/spatial-resource-provider.ts";
+} from "@ludensagent/cognitive-resources/contracts";
+import { createResourceService } from "@ludensagent/core/extensions/resources.ts";
+import { createSpatialResourceProvider } from "@ludensagent/core/extensions/spatial-resource-provider.ts";
 import {
   createSectionedVoxelSpatialFactsPort,
   mapL3SpatialScope,
@@ -15,17 +15,17 @@ import {
   type SectionedVoxelChange,
   type SectionedVoxelSection,
   type SectionedVoxelSource,
-} from "@ludens/core/extensions/spatial-facts-bridge.ts";
+} from "@ludensagent/core/extensions/spatial-facts-bridge.ts";
 import {
   SPATIAL_DEFAULT_LIMITS,
   createSpatialCognitionProvider,
   createSpatialFactsBridge,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 import type {
   SpatialElementFact,
   SpatialFactsContext,
   SpatialFrame,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 import { TEST_ACCESS } from "./helpers.ts";
 import { resourceView } from "./resource-helpers.ts";
 

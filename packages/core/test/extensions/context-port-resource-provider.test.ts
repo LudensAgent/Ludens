@@ -6,36 +6,36 @@ import type {
   ContextPortSearchRequest,
   KnowledgePort,
   MemoryPort,
-} from "@ludens/core/context/types.ts";
+} from "@ludensagent/core/context/types.ts";
 import {
   createKnowledgeResourceProvider,
   createMemoryResourceProvider,
-} from "@ludens/core/extensions/context-port-resource-provider.ts";
-import { createMemoryContextPort } from "@ludens/core/extensions/memory-context-adapter.ts";
-import { createResourceTools } from "@ludens/core/extensions/resource-tools.ts";
-import { createToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
+} from "@ludensagent/core/extensions/context-port-resource-provider.ts";
+import { createMemoryContextPort } from "@ludensagent/core/extensions/memory-context-adapter.ts";
+import { createResourceTools } from "@ludensagent/core/extensions/resource-tools.ts";
+import { createToolHandleStore } from "@ludensagent/core/extensions/tool-projection.ts";
 import {
   knowledgeProjectionFromDomain,
   memoryEntryFromDomain,
   type AnchoredKnowledgeRef,
-} from "@ludens/core/extensions/cognitive-resource-mapping.ts";
-import type { ExtensionError } from "@ludens/core/extensions/errors.ts";
-import { isExtensionError } from "@ludens/core/extensions/errors.ts";
-import { createResourceService } from "@ludens/core/extensions/resources.ts";
+} from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
+import type { ExtensionError } from "@ludensagent/core/extensions/errors.ts";
+import { isExtensionError } from "@ludensagent/core/extensions/errors.ts";
+import { createResourceService } from "@ludensagent/core/extensions/resources.ts";
 import type {
   ResourceCallContext,
   ResourceProvider,
-} from "@ludens/core/extensions/types.ts";
+} from "@ludensagent/core/extensions/types.ts";
 import {
   decodeResourceIdentity,
   encodeDocumentIdentity,
   encodeResourceIdentity,
-} from "@ludens/core/extensions/validation.ts";
+} from "@ludensagent/core/extensions/validation.ts";
 import {
   DomainProviderError,
   type ResourceScope,
-} from "@ludens/cognitive-resources/contracts";
-import type { MemoryExactRef } from "@ludens/cognitive-resources/memory";
+} from "@ludensagent/cognitive-resources/contracts";
+import type { MemoryExactRef } from "@ludensagent/cognitive-resources/memory";
 import { TEST_ACCESS } from "./helpers.ts";
 import { resourceView, TEST_LIMITS } from "./resource-helpers.ts";
 

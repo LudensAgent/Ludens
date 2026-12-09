@@ -1,21 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+import type { MindMessage } from "@ludensagent/core/protocol/message.ts";
 import {
   checkToolPairing,
   validateMessageBatch,
-} from "@ludens/core/session/message-validation.ts";
-import type { MessageValidationState } from "@ludens/core/session/message-validation.ts";
+} from "@ludensagent/core/session/message-validation.ts";
+import type { MessageValidationState } from "@ludensagent/core/session/message-validation.ts";
 import {
   validateExecutionRef,
   validateFailureInfo,
   validateMindTrigger,
   validateReasoningMode,
   validateRunCounterDelta,
-} from "@ludens/core/session/session-validation.ts";
-import type { SessionId } from "@ludens/core/session/types.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
+} from "@ludensagent/core/session/session-validation.ts";
+import type { SessionId } from "@ludensagent/core/session/types.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
 import {
   assistantToolCall,
   summaryMessage,

@@ -4,8 +4,8 @@ import { test } from "node:test";
 import {
   assessPublishFacts,
   assessSourceRetirement,
-} from "@ludens/capabilities/evolution";
-import { RegistryError } from "@ludens/capabilities/registry";
+} from "@ludensagent/capabilities/evolution";
+import { RegistryError } from "@ludensagent/capabilities/registry";
 
 import { baseRef, derivedDefinition, refOf } from "./evolution-helpers.ts";
 

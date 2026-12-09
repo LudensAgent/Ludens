@@ -14,7 +14,7 @@ import {
   type DomainProviderIdentity,
   type ProviderLifecycleState,
   type ResourceRef,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 
 export type FixtureSpatialShape =
   | { readonly kind: "planar"; readonly axes: "xy" | "xz" }

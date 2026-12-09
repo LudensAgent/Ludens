@@ -4,31 +4,31 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { EventProcessResult } from "@ludens/core/events/types.ts";
+import type { EventProcessResult } from "@ludensagent/core/events/types.ts";
 import {
   createFileExecutionJournal,
   type ExecutionJournal,
-} from "@ludens/core/execution/journal.ts";
-import { createExecutionNoticeBridge } from "@ludens/core/execution/notice-bridge.ts";
-import { createExecutionReceiptBarrier } from "@ludens/core/execution/receipt-barrier.ts";
-import { createExecutionRuntime } from "@ludens/core/execution/runtime.ts";
-import type { ExecutionAccessContext } from "@ludens/core/execution/types.ts";
-import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
-import { createSessionManager } from "@ludens/core/session/session-manager.ts";
+} from "@ludensagent/core/execution/journal.ts";
+import { createExecutionNoticeBridge } from "@ludensagent/core/execution/notice-bridge.ts";
+import { createExecutionReceiptBarrier } from "@ludensagent/core/execution/receipt-barrier.ts";
+import { createExecutionRuntime } from "@ludensagent/core/execution/runtime.ts";
+import type { ExecutionAccessContext } from "@ludensagent/core/execution/types.ts";
+import { createInMemorySessionStorage } from "@ludensagent/core/session/in-memory-storage.ts";
+import { createSessionManager } from "@ludensagent/core/session/session-manager.ts";
 import {
   createFileResearchArtifactStore,
   type ResearchArtifactStore,
-} from "@ludens/core/subagents/artifact-store.ts";
+} from "@ludensagent/core/subagents/artifact-store.ts";
 import {
   createSubagentExecutionPort,
   SUBAGENT_RESEARCH_CAPABILITY,
-} from "@ludens/core/subagents/execution-port.ts";
+} from "@ludensagent/core/subagents/execution-port.ts";
 import type {
   DelegatedResearchResources,
   IsolatedResearchRunner,
   ResearchRunOutcome,
-} from "@ludens/core/subagents/types.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+} from "@ludensagent/core/subagents/types.ts";
+import { createToolRegistry } from "@ludensagent/core/tools/registry.ts";
 
 function outcome(taskId: string): ResearchRunOutcome {
   return {

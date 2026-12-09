@@ -3,29 +3,29 @@ import {
   isNonNegativeInteger,
   isRecord,
   isStringArray,
-} from "@ludens/core/protocol/guards.ts";
-import { parseActiveContextSnapshot } from "@ludens/core/session/active-context-store.ts";
+} from "@ludensagent/core/protocol/guards.ts";
+import { parseActiveContextSnapshot } from "@ludensagent/core/session/active-context-store.ts";
 import {
   isCheckpointReason,
   parseCheckpointFileName,
-} from "@ludens/core/session/checkpoint-utils.ts";
-import type { CheckpointFileName } from "@ludens/core/session/checkpoint-utils.ts";
-import { SessionError } from "@ludens/core/session/errors.ts";
-import type { SessionIo } from "@ludens/core/session/session-io.ts";
+} from "@ludensagent/core/session/checkpoint-utils.ts";
+import type { CheckpointFileName } from "@ludensagent/core/session/checkpoint-utils.ts";
+import { SessionError } from "@ludensagent/core/session/errors.ts";
+import type { SessionIo } from "@ludensagent/core/session/session-io.ts";
 import {
   readJsonFile,
   readdirOrEmpty,
   statOrNull,
   writeJsonAtomic,
-} from "@ludens/core/session/session-io.ts";
-import type { CheckpointStore } from "@ludens/core/session/storage.ts";
-import { summarizeCheckpoint } from "@ludens/core/session/store-utils.ts";
+} from "@ludensagent/core/session/session-io.ts";
+import type { CheckpointStore } from "@ludensagent/core/session/storage.ts";
+import { summarizeCheckpoint } from "@ludensagent/core/session/store-utils.ts";
 import type {
   CheckpointId,
   CheckpointSummary,
   ContextCheckpoint,
   SessionId,
-} from "@ludens/core/session/types.ts";
+} from "@ludensagent/core/session/types.ts";
 
 function checkpointCorrupt(message: string, cause?: unknown): SessionError {
   return new SessionError("checkpoint_invalid", message, { cause });
