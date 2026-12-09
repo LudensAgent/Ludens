@@ -47,6 +47,7 @@ import {
 import {
   createDeploymentStores,
   type DeploymentStores,
+  type HindsightStoresConfig,
 } from "@ludensagent/composition/stores";
 import { readSupervisionHealthSummary } from "@ludensagent/control-plane/daemon";
 import { createDeploymentLockedClosureValidator } from "@ludensagent/composition/skills";
@@ -81,6 +82,8 @@ import {
 } from "@ludensagent/control-plane/providers";
 import { createSessionEventProjector } from "@ludensagent/control-plane/session-events";
 import { createSessionRoutes } from "@ludensagent/control-plane/session-routes";
+import type { PluginInstallerSeams } from "@ludensagent/control-plane/plugin-installer";
+import { createSetupRoutes } from "@ludensagent/control-plane/setup-routes";
 import { createSessionStehStore } from "@ludensagent/control-plane/steh-telemetry";
 import { sanitizeOperatorError } from "@ludensagent/control-plane/operator-errors";
 import { createRunEventProjector } from "@ludensagent/control-plane/run-events";
@@ -123,6 +126,12 @@ export interface CreateControlPlaneAppOptions {
   readonly externalSignalChannels?: ExternalSignalChannelRegistry;
   /** Test seam for deterministic Session supervision timers. */
   readonly supervisorTimer?: SupervisorTimer;
+  /** Mount `/api/v1/setup/*` routes (defaults to true). */
+  readonly enableSetup?: boolean;
+  /** Dynamic listen URL resolver reported by `/api/v1/setup/status`. */
+  readonly listenUrl?: () => string;
+  /** Test seam for setup plugin installation without live npm/network access. */
+  readonly pluginSeams?: PluginInstallerSeams;
 }
 
 export interface ControlPlaneApp {
@@ -161,24 +170,31 @@ export async function createControlPlaneApp(
   const generateId = options.generateId;
   const catalog = await createAdapterCatalog(options.modules);
   let storesRef: DeploymentStores | undefined;
-  const catalogContracts = catalog.list().flatMap((entry) => entry.contracts);
-  const catalogNamespaces = catalog.list().map((entry) => entry.manifest.skillNamespace);
-  const lockedClosureValidator = createDeploymentLockedClosureValidator({
-    registry: () => {
-      if (storesRef === undefined) {
-        throw new Error("deployment registry is not initialized yet");
-      }
-      return storesRef.registry;
+  // Resolve contracts and namespaces dynamically from the live catalog so
+  // adapters registered via `/api/v1/setup/plugins/install` work immediately.
+  const lockedClosureValidator = {
+    validate(input: Parameters<ReturnType<typeof createDeploymentLockedClosureValidator>["validate"]>[0]) {
+      return createDeploymentLockedClosureValidator({
+        registry: () => {
+          if (storesRef === undefined) {
+            throw new Error("deployment registry is not initialized yet");
+          }
+          return storesRef.registry;
+        },
+        contracts: catalog.list().flatMap((entry) => entry.contracts),
+        namespaces: catalog.list().map((entry) => entry.manifest.skillNamespace),
+      }).validate(input);
     },
-    contracts: catalogContracts,
-    namespaces: catalogNamespaces,
+  };
+  const sessionLockedClosureValidator = (sessionRegistry: DeploymentStores["registry"]) => ({
+    validate(input: Parameters<ReturnType<typeof createDeploymentLockedClosureValidator>["validate"]>[0]) {
+      return createDeploymentLockedClosureValidator({
+        registry: () => sessionRegistry,
+        contracts: catalog.list().flatMap((entry) => entry.contracts),
+        namespaces: catalog.list().map((entry) => entry.manifest.skillNamespace),
+      }).validate(input);
+    },
   });
-  const sessionLockedClosureValidator = (sessionRegistry: DeploymentStores["registry"]) =>
-    createDeploymentLockedClosureValidator({
-      registry: () => sessionRegistry,
-      contracts: catalogContracts,
-      namespaces: catalogNamespaces,
-    });
   const hindsightUrl = options.config.hindsightUrl?.trim();
   if (
     options.config.memoryBackend === "hindsight" &&
@@ -188,22 +204,21 @@ export async function createControlPlaneApp(
       'hindsightUrl is required when memoryBackend is "hindsight"'
     );
   }
+  let activeHindsightConfig: HindsightStoresConfig | undefined =
+    options.config.memoryBackend === "hindsight" && hindsightUrl !== undefined
+      ? {
+          baseUrl: hindsightUrl,
+          budget: options.config.hindsightBudget,
+          timeoutMs: options.config.hindsightTimeoutMs,
+          cacheTtlMs: options.config.hindsightCacheTtlMs,
+        }
+      : undefined;
   const stores = await createDeploymentStores({
     dataDir: options.config.dataDir,
     clock,
     lockedClosureValidator,
     sessionLockedClosureValidator,
-    ...(options.config.memoryBackend === "hindsight" &&
-    hindsightUrl !== undefined
-      ? {
-          hindsight: {
-            baseUrl: hindsightUrl,
-            budget: options.config.hindsightBudget,
-            timeoutMs: options.config.hindsightTimeoutMs,
-            cacheTtlMs: options.config.hindsightCacheTtlMs,
-          },
-        }
-      : {}),
+    hindsight: () => activeHindsightConfig,
   });
   storesRef = stores;
   try {
@@ -588,6 +603,30 @@ export async function createControlPlaneApp(
           ? {}
           : { heartbeatMs: options.streamHeartbeatMs }),
       }),
+      ...(options.enableSetup === false
+        ? []
+        : createSetupRoutes({
+            config: options.config,
+            catalog,
+            lifecycle,
+            providers,
+            profiles,
+            specs,
+            ...(options.listenUrl === undefined
+              ? {}
+              : { listenUrl: options.listenUrl }),
+            ...(options.providerFetch === undefined
+              ? {}
+              : { fetch: options.providerFetch }),
+            ...(options.pluginSeams === undefined
+              ? {}
+              : { pluginSeams: options.pluginSeams }),
+            clock,
+            onMemoryConfigChanged(next) {
+              activeHindsightConfig =
+                next.backend === "hindsight" ? next.hindsight : undefined;
+            },
+          })),
     ];
 
     let closed = false;

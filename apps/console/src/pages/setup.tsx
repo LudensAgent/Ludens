@@ -244,7 +244,7 @@ function defaultPluginsFromCatalog(): readonly SetupPluginView[] {
   return [
     {
       id: "minecraft",
-      packageId: "ludens.minecraft",
+      packageId: "ludens.minecraft.java",
       npmPackage: "@ludensagent/minecraft-adapter",
       companionPackage: "@ludensagent/minecraft-3d-memory@0.11.8",
       title: "Minecraft Java 1.20.1",

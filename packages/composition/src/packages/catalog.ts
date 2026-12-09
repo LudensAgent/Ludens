@@ -39,6 +39,12 @@ export interface AdapterCatalog {
   list(): readonly CatalogAdapterPackage[];
   get(packageId: string): CatalogAdapterPackage | undefined;
   /**
+   * Dynamically registers an operator-installed adapter module after running
+   * the full package loader validation. Returns the existing entry when an
+   * identical package + digests is already registered.
+   */
+  register?(module: GameAdapterModule): Promise<CatalogAdapterPackage>;
+  /**
    * Trusted-catalog membership check used by the package loader (L3-E §2.1
    * check 8). True only when the full allowlist identity
    * (`packageId + packageVersion + adapterId + runtimeVersion + digests`)
@@ -132,8 +138,12 @@ export async function createAdapterCatalog(
   const entries: CatalogAdapterPackage[] = [];
   const byPackage = new Map<string, CatalogAdapterPackage>();
   const byModule = new Map<string, CatalogAdapterPackage>();
+  let snapshot: readonly CatalogAdapterPackage[] = Object.freeze([]);
 
-  for (const module of modules) {
+  const addModule = async (
+    module: GameAdapterModule,
+    allowIdempotent: boolean
+  ): Promise<CatalogAdapterPackage> => {
     const outcome = await loader.plan(module);
     if (!outcome.ok) {
       throw new AdapterCatalogError(
@@ -143,7 +153,16 @@ export async function createAdapterCatalog(
       );
     }
     const { plan } = outcome;
-    if (byPackage.has(plan.packageId)) {
+    const existingPkg = byPackage.get(plan.packageId);
+    if (existingPkg !== undefined) {
+      if (
+        allowIdempotent &&
+        existingPkg.moduleId === plan.moduleId &&
+        existingPkg.moduleDigest === plan.moduleDigest &&
+        existingPkg.manifestDigest === plan.manifestDigest
+      ) {
+        return existingPkg;
+      }
       throw new AdapterCatalogError(
         plan.moduleId,
         "duplicate",
@@ -173,15 +192,23 @@ export async function createAdapterCatalog(
     entries.push(entry);
     byPackage.set(entry.packageId, entry);
     byModule.set(entry.moduleId, entry);
+    snapshot = Object.freeze([...entries]);
+    return entry;
+  };
+
+  for (const module of modules) {
+    await addModule(module, false);
   }
 
-  const frozen = Object.freeze(entries);
   return {
     list() {
-      return frozen;
+      return snapshot;
     },
     get(packageId) {
       return byPackage.get(packageId);
+    },
+    async register(module) {
+      return addModule(module, true);
     },
     isTrustedModule(facts) {
       const entry = byModule.get(facts.moduleId);

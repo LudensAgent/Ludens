@@ -48,10 +48,11 @@ import {
   createControlPlaneServer,
   type ControlPlaneServer,
 } from "@ludensagent/control-plane/server";
+import { loadStartupPlugins } from "@ludensagent/control-plane/plugin-installer";
 
 interface ServeOptions {
   readonly dataDir: string;
-  readonly catalogPath: string;
+  readonly catalogPath?: string;
   readonly host?: string;
   readonly port?: number;
   readonly allowRemote?: boolean;
@@ -354,6 +355,82 @@ export function parseServeArgs(argv: readonly string[]): ServeOptions {
   };
 }
 
+/**
+ * Parses arguments for `ludens setup`: starts the local control plane with an
+ * optional `--catalog` and local no-auth default so first-time users can
+ * install adapters and configure models visually in `#/setup`.
+ */
+export function parseSetupArgs(argv: readonly string[]): ServeOptions {
+  const values = new Map<string, string>();
+  const flags = new Set<string>();
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]!;
+    if (!arg.startsWith("--")) {
+      throw new Error(`unexpected argument: ${arg}`);
+    }
+    const [name, inline] = arg.slice(2).split("=", 2);
+    if (name === undefined || name.length === 0) {
+      throw new Error(`invalid option: ${arg}`);
+    }
+    if (
+      name === "auth" ||
+      name === "no-auth" ||
+      name === "no-recover" ||
+      name === "allow-remote" ||
+      name === "no-reclaim-lock"
+    ) {
+      if (inline !== undefined) {
+        throw new Error(`--${name} does not take a value`);
+      }
+      flags.add(name);
+      continue;
+    }
+    if (
+      !["data", "catalog", "host", "port", "static", "heartbeat-file"].includes(
+        name
+      )
+    ) {
+      throw new Error(`unknown option: --${name}`);
+    }
+    const value = inline ?? argv[index + 1];
+    if (value === undefined || value.startsWith("--")) {
+      throw new Error(`--${name} requires a value`);
+    }
+    if (inline === undefined) {
+      index += 1;
+    }
+    values.set(name!, value);
+  }
+  const dataDir = values.get("data") ?? "./data/local";
+  const catalogPath = values.get("catalog");
+  const portValue = values.get("port");
+  const port = portValue === undefined ? undefined : Number(portValue);
+  if (
+    port !== undefined &&
+    (!Number.isInteger(port) || port < 0 || port > 65_535)
+  ) {
+    throw new Error("--port must be an integer between 0 and 65535");
+  }
+  return {
+    dataDir,
+    ...(catalogPath === undefined ? {} : { catalogPath }),
+    ...(values.get("host") === undefined
+      ? {}
+      : { host: values.get("host")! }),
+    ...(port === undefined ? {} : { port }),
+    allowRemote: flags.has("allow-remote"),
+    ...(values.get("static") === undefined
+      ? {}
+      : { staticDir: values.get("static")! }),
+    requireToken: flags.has("auth") && !flags.has("no-auth"),
+    ...(values.get("heartbeat-file") === undefined
+      ? {}
+      : { heartbeatFile: values.get("heartbeat-file")! }),
+    recover: !flags.has("no-recover"),
+    reclaimStaleLock: !flags.has("no-reclaim-lock"),
+  };
+}
+
 async function loadCatalogModules(
   catalogPath: string
 ): Promise<readonly import("@ludensagent/composition/adapter-module").GameAdapterModule[]> {
@@ -420,7 +497,23 @@ export async function startControlPlane(
   if (options.reclaimStaleLock !== false) {
     await reclaimStaleRegistryLock(resolve(options.dataDir));
   }
-  const modules = await loadCatalogModules(options.catalogPath);
+  const staticModules =
+    options.catalogPath === undefined
+      ? []
+      : await loadCatalogModules(options.catalogPath);
+  const startupPlugins = await loadStartupPlugins(config.dataDir);
+  for (const warning of startupPlugins.warnings) {
+    console.warn(`[ludens] ${warning}`);
+  }
+  const seenModuleIds = new Set(
+    staticModules.map((mod) => mod.descriptor.moduleId)
+  );
+  const modules = [
+    ...staticModules,
+    ...startupPlugins.modules.filter(
+      (mod) => !seenModuleIds.has(mod.descriptor.moduleId)
+    ),
+  ];
   const token = config.requireToken
     ? await loadOrCreateConsoleToken({ tokenFile: config.tokenFile })
     : undefined;
@@ -431,11 +524,13 @@ export async function startControlPlane(
   let app: ControlPlaneApp | undefined;
   let server: ControlPlaneServer | undefined;
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  let boundUrl = `http://${config.host}:${config.port}`;
   try {
     const appInstance = await createControlPlaneApp({
       config,
       modules,
       audit,
+      listenUrl: () => boundUrl,
     });
     app = appInstance;
     if (options.recover !== false) {
@@ -461,6 +556,7 @@ export async function startControlPlane(
       health: () => appInstance.health(),
     });
     const address = await server.start();
+    boundUrl = address.url;
     if (options.heartbeatFile !== undefined) {
       const heartbeatFile = resolve(options.heartbeatFile);
       await mkdir(dirname(heartbeatFile), { recursive: true });
@@ -670,6 +766,7 @@ export function createSignalHandlers(
 
 const USAGE_TEXT = [
   "usage:",
+  "  ludens setup [--data ./data/local] [--host 127.0.0.1] [--port 7777] [--catalog <adapters.catalog.ts>] [--static <dir>] [--auth]",
   "  ludens serve --data <dir> --catalog <adapters.catalog.ts> [--host 127.0.0.1] [--port 7777] [--allow-remote] [--static <dir>] [--no-auth] [--no-recover] [--no-reclaim-lock] [--heartbeat-file <path>]",
   "  ludens supervise --data <dir> --catalog <adapters.catalog.ts> [serve options...] [--stall-seconds 30] [--shutdown-grace-seconds 90] [--max-restarts 10] [--restart-window-seconds 300] [--log-file <path>]",
   "  ludens daemon <start|stop|restart|status> --data <dir> [supervise options...]",
@@ -766,13 +863,14 @@ export async function main(argv: readonly string[]): Promise<number> {
       return 1;
     }
   }
-  if (command !== "serve") {
+  if (command !== "serve" && command !== "setup") {
     console.error(`unknown command: ${command}`);
     return 1;
   }
   let serveOptions: ServeOptions;
   try {
-    serveOptions = parseServeArgs(rest);
+    serveOptions =
+      command === "setup" ? parseSetupArgs(rest) : parseServeArgs(rest);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     sendParentIpc({

@@ -13,11 +13,13 @@
     "packages/testing/gridworld-adapter"
   ],
   "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "start": "node scripts/setup.mjs",
+    "build:console": "npm --workspace @ludensagent/console run build",
     "typecheck": "npm run typecheck --workspaces",
     "test": "npm run test --workspaces"
   },
   "dependencies": {
-    "better-sqlite3": "12.11.1",
-    "ludens-agent": "file:../../../Ludens"
+    "better-sqlite3": "12.11.1"
   }
 }

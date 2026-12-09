@@ -131,10 +131,13 @@ export interface DeploymentStoresConfig {
     scope: MemoryPartitionScope
   ) => MemoryProvider | Promise<MemoryProvider>;
   /**
-   * Optional pure Hindsight HTTP memory backend configuration. Used when
-   * `memoryProvider` is not explicitly injected.
+   * Optional pure Hindsight HTTP memory backend configuration (or a dynamic
+   * resolver updated by the setup wizard). Used when `memoryProvider` is not
+   * explicitly injected.
    */
-  readonly hindsight?: HindsightStoresConfig;
+  readonly hindsight?:
+    | HindsightStoresConfig
+    | (() => HindsightStoresConfig | undefined);
   /** Optional replacement backend. Default: <dataDir>/deployment/knowledge.sqlite. */
   readonly knowledgeProvider?: () =>
     | KnowledgeStore
@@ -910,22 +913,26 @@ export async function createDeploymentStores(
             providerIdentity(provider, "memory");
             return { provider, owned: false } as const;
           }
-          if (config.hindsight !== undefined) {
+          const hindsight =
+            typeof config.hindsight === "function"
+              ? config.hindsight()
+              : config.hindsight;
+          if (hindsight !== undefined) {
             const provider = createHindsightMemoryProvider({
-              baseUrl: config.hindsight.baseUrl,
+              baseUrl: hindsight.baseUrl,
               bankId: hindsightBankIdForScope(scope),
-              ...(config.hindsight.budget === undefined
+              ...(hindsight.budget === undefined
                 ? {}
-                : { budget: config.hindsight.budget }),
-              ...(config.hindsight.timeoutMs === undefined
+                : { budget: hindsight.budget }),
+              ...(hindsight.timeoutMs === undefined
                 ? {}
-                : { timeoutMs: config.hindsight.timeoutMs }),
-              ...(config.hindsight.cacheTtlMs === undefined
+                : { timeoutMs: hindsight.timeoutMs }),
+              ...(hindsight.cacheTtlMs === undefined
                 ? {}
-                : { cacheTtlMs: config.hindsight.cacheTtlMs }),
-              ...(config.hindsight.fetch === undefined
+                : { cacheTtlMs: hindsight.cacheTtlMs }),
+              ...(hindsight.fetch === undefined
                 ? {}
-                : { fetch: config.hindsight.fetch }),
+                : { fetch: hindsight.fetch }),
               clock,
             });
             return { provider, owned: true } as const;
