@@ -62,6 +62,7 @@ import {
 } from "@ludensagent/capabilities/validation/contracts";
 import { SkillValidationFailure } from "@ludensagent/capabilities/validation/diagnostics";
 import type { GameVersion, SkillRef } from "@ludensagent/capabilities/contracts";
+import type { SkillRegistry } from "@ludensagent/capabilities/registry";
 import type {
   BaseImplementationCatalogInput,
 } from "@ludensagent/composition/adapter-module";
@@ -335,6 +336,10 @@ export interface CreateSessionRuntimeInput {
   readonly host: GameAdapterHost;
   readonly leaseManager: AdapterLeaseManager;
   readonly stores: DeploymentStores;
+  /** Control-plane Session key used for per-Session isolated stores (world, cognitive, skills). */
+  readonly sessionKey?: string;
+  /** Optional per-Session layered Skill Registry; defaults to `stores.registry`. */
+  readonly skillRegistry?: SkillRegistry;
   readonly world: AdapterWorldIdentity;
   readonly environment: L3SpatialEnvironmentIdentity;
   /** Optional trusted values checked against the adapter-reported facts. */
@@ -1719,8 +1724,9 @@ export async function createSessionRuntime(
   const resolveInstalledSkill = (handle: string): SkillRef | undefined =>
     resolveInstalledSkillImpl(handle);
   const sessionBudget = input.resumeBudget ?? DEFAULT_RESUME_BUDGET;
+  const sessionRegistry = input.skillRegistry ?? input.stores.registry;
   const skills = createSkillLayer({
-    registry: input.stores.registry,
+    registry: sessionRegistry,
     namespaces: allowedNamespaces,
     contracts: input.contracts,
     materialStore: input.stores.materialStore,
@@ -1939,6 +1945,7 @@ export async function createSessionRuntime(
     ...(input.readAffectState && { readAffectState: input.readAffectState }),
     readObservedExpenditureBaseline: input.readObservedExpenditureBaseline,
     dataDir: input.stores.dataDir,
+    ...(input.sessionKey === undefined ? {} : { sessionKey: input.sessionKey }),
     profileId: input.profileId,
     partition: input.partition,
     stores: input.stores,
@@ -2606,7 +2613,7 @@ export async function createSessionRuntime(
   const trialHintsFor = async (executionId: string, ref: SkillRef, reportedNotOk: boolean) => {
     const evidence = recordTerminalExecution(executionId);
     // Publication or revision may have changed the exact candidate during the trial.
-    const view = await input.stores.registry.getExact(ref, skills.readerContext).catch(() => null);
+    const view = await sessionRegistry.getExact(ref, skills.readerContext).catch(() => null);
     if (!view || view.releases.length > 0 ||
       view.lifecycle.filter(entry => entry.objectType === "candidate").at(-1)?.toStatus !== "open") return [];
     await evidence;

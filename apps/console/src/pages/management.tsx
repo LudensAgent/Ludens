@@ -947,8 +947,8 @@ export function ProfilesPage({ profileId }: { profileId?: string }) {
                           {profile.profileId} · {profile.models.fast} / {profile.models.deliberate}
                         </span>
                       </span>
-                      <Badge tone={profile.memoryScope === "shared_across_worlds" ? "info" : "neutral"}>
-                        {profile.memoryScope === "per_world" ? "按世界隔离" : "跨世界共享"}
+                      <Badge tone="neutral">
+                        按会话隔离
                       </Badge>
                     </a>
                   </li>
@@ -1032,7 +1032,7 @@ function ProfileForm({
   );
   const [fast, setFast] = useState({ modelCalls: templateValue(profile, "fast", "maxModelCalls"), toolCalls: templateValue(profile, "fast", "maxToolCalls"), duration: Math.round(templateValue(profile, "fast", "maxDurationMs") / 1_000), output: templateValue(profile, "fast", "maxOutputTokens") });
   const [deep, setDeep] = useState({ modelCalls: templateValue(profile, "deliberate", "maxModelCalls"), toolCalls: templateValue(profile, "deliberate", "maxToolCalls"), duration: Math.round(templateValue(profile, "deliberate", "maxDurationMs") / 1_000), output: templateValue(profile, "deliberate", "maxOutputTokens") });
-  const [scope, setScope] = useState<"per_world" | "shared_across_worlds">(profile?.memoryScope ?? "per_world");
+  const scope = "per_session" as const;
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [comparison, setComparison] = useState<AgentProfileView | undefined>(undefined);
@@ -1144,21 +1144,12 @@ function ProfileForm({
               {providers.map((provider) => <option key={provider.providerId} value={provider.providerId}>{provider.providerId}</option>)}
             </select>
           </label>
-          <label className="field">记忆作用域
-            <select name="memoryScope" value={scope} onChange={(event) => setScope(event.currentTarget.value === "shared_across_worlds" ? "shared_across_worlds" : "per_world")}>
-              <option value="per_world">按世界隔离</option>
-              <option value="shared_across_worlds">跨世界共享</option>
-            </select>
-          </label>
           <label className={`field ${styles.full}`}>人格
             <textarea name="persona" rows={4} value={persona} onChange={(event) => setPersona(event.currentTarget.value)} />
             <small className="muted">人格描述 Agent 的身份和性格，不要写游戏路线、步骤或清单。游戏路线、步骤和资源取舍由 Agent 自行决定。</small>
           </label>
         </div>
-        <p className="muted">{scope === "per_world" ? "同一档案和世界标识共用一个记忆分区。" : "同一档案在不同世界共用一个记忆分区。"}</p>
-        {profile !== undefined && scope !== profile.memoryScope && (
-          <p className="note" aria-live="polite">新建 Session 按新作用域读取，无法读到原分区的记忆。旧记忆保留在原处，已有 Session 即使恢复或重启也沿用原分区。</p>
-        )}
+        <p className="muted">每个 Session 独立隔离记忆、派生技能、世界模型与蓝图；档案仅定义人格与模型配置。</p>
         {providersError !== undefined && <ErrorNote error={providersError} />}
         {providers.length === 0 && <p className="note">尚未配置 Provider。<a className={styles.rowLink} href="#/models">前往模型页</a></p>}
         <ErrorNote error={save.error} />
@@ -1173,7 +1164,7 @@ function ProfileForm({
             <summary>服务端当前值（revision {comparison.revision}）</summary>
             <dl className={styles.facts}>
               <div><dt>显示名称</dt><dd>{comparison.displayName}</dd></div>
-              <div><dt>记忆作用域</dt><dd>{comparison.memoryScope === "per_world" ? "按世界隔离" : "跨世界共享"}</dd></div>
+              <div><dt>状态隔离</dt><dd>按会话隔离</dd></div>
               <div><dt>快速心智模型</dt><dd className="mono">{comparison.models.fast}</dd></div>
               <div><dt>深度心智模型</dt><dd className="mono">{comparison.models.deliberate}</dd></div>
               <div className={styles.full}><dt>人格</dt><dd>{comparison.persona || "—"}</dd></div>

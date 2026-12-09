@@ -159,6 +159,12 @@ function partition(value: unknown): MemoryPartitionScope {
   if (!isRecord(value)) {
     corrupt("memoryPartition must be an object");
   }
+  if (value.kind === "session") {
+    return {
+      kind: "session",
+      sessionKey: requiredString(value, "sessionKey"),
+    };
+  }
   const profileId = requiredString(value, "profileId");
   if (value.kind === "shared") {
     return { kind: "shared", profileId };
@@ -170,7 +176,26 @@ function partition(value: unknown): MemoryPartitionScope {
       worldKey: requiredString(value, "worldKey"),
     };
   }
-  corrupt("memoryPartition.kind must be world or shared");
+  corrupt("memoryPartition.kind must be session, world or shared");
+}
+
+function sameMemoryPartition(
+  left: MemoryPartitionScope,
+  right: MemoryPartitionScope
+): boolean {
+  if (left.kind !== right.kind) {
+    return false;
+  }
+  if (left.kind === "session" && right.kind === "session") {
+    return left.sessionKey === right.sessionKey;
+  }
+  if (left.kind === "shared" && right.kind === "shared") {
+    return left.profileId === right.profileId;
+  }
+  if (left.kind === "world" && right.kind === "world") {
+    return left.profileId === right.profileId && left.worldKey === right.worldKey;
+  }
+  return false;
 }
 
 function world(value: unknown): AdapterWorldIdentity {
@@ -246,14 +271,20 @@ export function validateSessionState(
   value: unknown
 ): SessionStateRecord {
   const parsed = parseRecord(value);
-  if (parsed.memoryPartition.profileId !== parsed.profileId) {
-    corrupt("memoryPartition.profileId must match profileId");
-  }
-  if (
-    parsed.memoryPartition.kind === "world" &&
-    parsed.memoryPartition.worldKey !== parsed.worldKey
-  ) {
-    corrupt("memoryPartition.worldKey must match worldKey");
+  if (parsed.memoryPartition.kind === "session") {
+    if (parsed.memoryPartition.sessionKey !== parsed.sessionKey) {
+      corrupt("memoryPartition.sessionKey must match sessionKey");
+    }
+  } else {
+    if (parsed.memoryPartition.profileId !== parsed.profileId) {
+      corrupt("memoryPartition.profileId must match profileId");
+    }
+    if (
+      parsed.memoryPartition.kind === "world" &&
+      parsed.memoryPartition.worldKey !== parsed.worldKey
+    ) {
+      corrupt("memoryPartition.worldKey must match worldKey");
+    }
   }
   if (parsed.world.worldKey !== parsed.worldKey) {
     corrupt("world.worldKey must match worldKey");
@@ -358,12 +389,7 @@ export function createSessionStateStore(
           current.worldKey !== record.worldKey ||
           current.world.worldId !== record.world.worldId ||
           current.world.generation !== record.world.generation ||
-          current.memoryPartition.kind !== record.memoryPartition.kind ||
-          current.memoryPartition.profileId !==
-            record.memoryPartition.profileId ||
-          (current.memoryPartition.kind === "world" &&
-            record.memoryPartition.kind === "world" &&
-            current.memoryPartition.worldKey !== record.memoryPartition.worldKey)
+          !sameMemoryPartition(current.memoryPartition, record.memoryPartition)
         ) {
           invalid("persisted Session identity and partition must not change");
         }

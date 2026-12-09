@@ -303,6 +303,9 @@ function build(options: {
         };
       },
     },
+    async getSessionRegistry() {
+      return stores.registry;
+    },
   } as unknown as DeploymentStores;
   const catalog = {
     get() {

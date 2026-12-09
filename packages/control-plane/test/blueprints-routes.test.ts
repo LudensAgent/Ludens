@@ -472,3 +472,33 @@ it("reads generic geometry without a design codec and reports corrupt storage th
   }
   assert.deepEqual(await snapshotTree(harness.dataDir), before);
 });
+
+it("isolates session-partitioned blueprints under sessions/<sessionKey>/cognitive over HTTP", async (t) => {
+  const harness = await startApp();
+  t.after(() => stopApp(harness));
+  await harness.app.states.create({
+    ...stoppedSession,
+    sessionKey: "session-a",
+    memoryPartition: { kind: "session", sessionKey: "session-a" },
+  });
+  await harness.app.states.create({
+    ...stoppedSession,
+    sessionKey: "session-b",
+    memoryPartition: { kind: "session", sessionKey: "session-b" },
+  });
+  const dirA = join(harness.dataDir, "sessions", "session-a", "cognitive", "blueprints");
+  const storeA = createDirectorySpatialBlueprintStore(dirA);
+  await storeA.save({ ...arch, blueprintId: "session-a-only" });
+
+  const resA = await fetch(`${harness.url}/api/v1/sessions/session-a/blueprints`, { headers: AUTH });
+  assert.equal(resA.status, 200);
+  const bodyA = (await resA.json()) as SessionBlueprintsListView;
+  assert.equal(bodyA.partition, "session-a");
+  assert.deepEqual(bodyA.blueprints.map((item) => item.blueprintId), ["session-a-only"]);
+
+  const resB = await fetch(`${harness.url}/api/v1/sessions/session-b/blueprints`, { headers: AUTH });
+  assert.equal(resB.status, 200);
+  const bodyB = (await resB.json()) as SessionBlueprintsListView;
+  assert.equal(bodyB.partition, "session-b");
+  assert.deepEqual(bodyB.blueprints, []);
+});

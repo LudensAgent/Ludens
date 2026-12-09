@@ -143,20 +143,34 @@ const maxCachedPartitions = 8;
 async function openSessionBlueprints({
   dataDir, sessionKey, profileId, memoryPartition, codec,
 }: BlueprintReaderInput) {
-  const partition = memoryPartition.kind === "world" ? memoryPartition.worldKey : "shared";
-  requireSafeSegment(profileId, "profileId");
-  requireSafeSegment(partition, "partition");
-  const profilesPath = resolve(dataDir, "profiles");
-  const partitionPath = join(profilesPath, profileId, "cognitive", partition);
+  let rootPath: string;
+  let partitionPath: string;
+  let partition: string;
+  let rootLabel: string;
+  if (memoryPartition.kind === "session") {
+    const safeSessionKey = memoryPartition.sessionKey;
+    requireSafeSegment(safeSessionKey, "sessionKey");
+    partition = safeSessionKey;
+    rootPath = resolve(dataDir, "sessions");
+    partitionPath = join(rootPath, safeSessionKey, "cognitive");
+    rootLabel = "sessions";
+  } else {
+    partition = memoryPartition.kind === "world" ? memoryPartition.worldKey : "shared";
+    requireSafeSegment(profileId, "profileId");
+    requireSafeSegment(partition, "partition");
+    rootPath = resolve(dataDir, "profiles");
+    partitionPath = join(rootPath, profileId, "cognitive", partition);
+    rootLabel = "profiles";
+  }
   // A new partition has no canonical path yet. Existing paths can contain directory links.
-  const [profilesDir, cognitiveDir] = await Promise.all([
-    realpath(profilesPath),
+  const [canonicalRoot, cognitiveDir] = await Promise.all([
+    realpath(rootPath),
     realpath(partitionPath),
   ]).catch((error: unknown) =>
-    isMissingFileError(error) ? [profilesPath, partitionPath] : readFailed(error)
+    isMissingFileError(error) ? [rootPath, partitionPath] : readFailed(error)
   );
-  if (cognitiveDir === profilesDir || !cognitiveDir.startsWith(join(profilesDir, sep))) {
-    throw new BlueprintReaderError(400, "invalid_input", "cognitive directory must be inside profiles");
+  if (cognitiveDir === canonicalRoot || !cognitiveDir.startsWith(join(canonicalRoot, sep))) {
+    throw new BlueprintReaderError(400, "invalid_input", `cognitive directory must be inside ${rootLabel}`);
   }
   let blueprints = partitionReaders.get(cognitiveDir);
   if (blueprints === undefined || blueprints.codec !== codec) blueprints = createPartitionReader(cognitiveDir, codec);

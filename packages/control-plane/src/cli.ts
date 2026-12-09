@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import {
   link,
   mkdir,
+  readdir,
   readFile,
   rename,
   rm,
@@ -211,8 +212,7 @@ async function acquireReclaimGuard(guardPath: string): Promise<string | null> {
  * the moved file is still the inode that was inspected. Matches the storage
  * contract: never a plain read-then-delete.
  */
-async function reclaimStaleRegistryLock(dataDir: string): Promise<boolean> {
-  const lockPath = resolve(dataDir, "deployment", "registry.json.lock");
+async function reclaimStaleLockFile(lockPath: string): Promise<boolean> {
   const guardPath = `${lockPath}.reclaim`;
   const nonce = await acquireReclaimGuard(guardPath);
   if (nonce === null) {
@@ -253,6 +253,29 @@ async function reclaimStaleRegistryLock(dataDir: string): Promise<boolean> {
       // A guard this process cannot parse is left for the operator.
     }
   }
+}
+
+async function reclaimStaleRegistryLock(dataDir: string): Promise<boolean> {
+  let reclaimed = await reclaimStaleLockFile(
+    resolve(dataDir, "deployment", "registry.json.lock")
+  );
+  const sessionsDir = resolve(dataDir, "sessions");
+  const entries = await readdir(sessionsDir, { withFileTypes: true }).catch(
+    () => []
+  );
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    if (
+      await reclaimStaleLockFile(
+        resolve(sessionsDir, entry.name, "skills", "registry.json.lock")
+      )
+    ) {
+      reclaimed = true;
+    }
+  }
+  return reclaimed;
 }
 
 export function parseServeArgs(argv: readonly string[]): ServeOptions {

@@ -665,9 +665,11 @@ export function SessionPage({
   const partition =
     state === undefined
       ? "未知"
-      : state.memoryPartition.kind === "shared"
-        ? `${state.memoryPartition.profileId} / 跨世界共享`
-        : `${state.memoryPartition.profileId} / ${state.memoryPartition.worldKey}`;
+      : state.memoryPartition.kind === "session"
+        ? `按会话隔离 (${state.memoryPartition.sessionKey})`
+        : state.memoryPartition.kind === "shared"
+          ? `${state.memoryPartition.profileId} / 跨世界共享`
+          : `${state.memoryPartition.profileId} / ${state.memoryPartition.worldKey}`;
 
   const visibleRuns = useMemo(() => {
     if (runFilter === "running") return runs.filter((r) => r.status === "running");

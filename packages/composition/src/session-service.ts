@@ -718,7 +718,9 @@ export async function readSessionWorldLedgerSnapshot(
   offlineSinceMs?: number,
   options?: { readonly includeStorage?: boolean },
 ): Promise<SessionWorldLedgerSnapshot> {
-  const provider = stores.openWorldProvider(session.world.worldKey);
+  const provider = stores.openWorldProvider(session.world.worldKey, {
+    sessionKey: session.sessionKey,
+  });
   return (await readSessionWorldLedgerProjection(provider, session, environment, offlineSinceMs, options)).snapshot;
 }
 
@@ -853,7 +855,10 @@ function openSessionWorldLedger(
   let observed: Promise<void> | undefined;
   const lifetime = new AbortController();
   const { signal } = lifetime;
-  const provider = () => stores.openWorldProvider(session.world.worldKey);
+  const provider = () =>
+    stores.openWorldProvider(session.world.worldKey, {
+      sessionKey: session.sessionKey,
+    });
 
   const selectBoundary = (boundary: number | undefined) => {
     if (boundary === offlineSinceMs) return;
@@ -1747,21 +1752,27 @@ export function createSessionService(
 
   const samePartition = (
     left: SessionStateRecord["memoryPartition"],
-    right: ReturnType<typeof resolveMemoryPartition>
+    right: SessionStateRecord["memoryPartition"]
   ): boolean => {
-    if (left.kind !== right.kind || left.profileId !== right.profileId) {
+    if (left.kind !== right.kind) {
       return false;
     }
-    if (left.kind === "world" && right.kind === "world") {
-      return left.worldKey === right.worldKey;
+    if (left.kind === "session" && right.kind === "session") {
+      return left.sessionKey === right.sessionKey;
     }
-    return true;
+    if (left.kind === "shared" && right.kind === "shared") {
+      return left.profileId === right.profileId;
+    }
+    if (left.kind === "world" && right.kind === "world") {
+      return left.profileId === right.profileId && left.worldKey === right.worldKey;
+    }
+    return false;
   };
 
   /**
-   * The Profile an existing Session may adopt. The memory partition stays
-   * pinned to the one resolved at creation, so a memory-scope change still
-   * needs a new Session.
+   * The Profile an existing Session may adopt. Session-isolated partitions
+   * depend only on `sessionKey` and always allow Profile updates; legacy
+   * `world`/`shared` partitions stay pinned to the scope resolved at creation.
    */
   const profileForAdoption = async (
     record: SessionStateRecord
@@ -1773,12 +1784,14 @@ export function createSessionService(
         `profile ${record.profileId} does not exist`
       );
     }
-    const partition = resolveMemoryPartition(profile, record.worldKey);
-    if (!samePartition(record.memoryPartition, partition)) {
-      throw new SessionServiceError(
-        "invalid_configuration",
-        `profile ${record.profileId} changed memoryScope; create a new Session instead`
-      );
+    if (record.memoryPartition.kind !== "session") {
+      const partition = resolveMemoryPartition(profile, record.worldKey);
+      if (!samePartition(record.memoryPartition, partition)) {
+        throw new SessionServiceError(
+          "invalid_configuration",
+          `profile ${record.profileId} changed memoryScope; create a new Session instead`
+        );
+      }
     }
     return profile;
   };
@@ -1892,11 +1905,7 @@ export function createSessionService(
       record.profileRevision !== spec.profileRevision ||
       record.packageId !== spec.packageId ||
       record.worldKey !== spec.worldKey ||
-      record.memoryPartition.kind !== spec.memoryPartition.kind ||
-      record.memoryPartition.profileId !== spec.memoryPartition.profileId ||
-      (record.memoryPartition.kind === "world" &&
-        spec.memoryPartition.kind === "world" &&
-        record.memoryPartition.worldKey !== spec.memoryPartition.worldKey)
+      !samePartition(record.memoryPartition, spec.memoryPartition)
     ) {
       throw new SessionServiceError(
         "invalid_configuration",
@@ -2165,12 +2174,19 @@ export function createSessionService(
           ...(reflexEnabled ? ["reflex"] : []),
         ],
       });
+      const sessionRegistry = await options.stores.getSessionRegistry(
+        record.sessionKey,
+        {
+          contracts: plan.plan.contracts.map((entry) => entry.definition),
+          namespaces: spec.grants.allowedNamespaces,
+        }
+      );
       const learningNamespaces = [...spec.grants.allowedNamespaces];
       const learningReader =
         learningNamespaces.length === 0
           ? undefined
           : createSkillLifecycleReader({
-              registry: options.stores.registry,
+              registry: sessionRegistry,
               context: {
                 actorId: "composition-learning",
                 source: "composition",
@@ -2347,7 +2363,7 @@ export function createSessionService(
         }).catch(() => undefined);
 
       const ledgerFile = options.worldLedgerFileFor === undefined
-        ? join(options.stores.dataDir, "deployment", "worlds", `${record.world.worldKey}.sqlite`)
+        ? join(options.stores.dataDir, "sessions", record.sessionKey, "world.sqlite")
         : options.worldLedgerFileFor(record.world.worldKey);
       const worldLedger = openSessionWorldLedger(ledgerReader, options.stores, record, facts, spatial?.space.spaceId, clock, ledgerFile);
       closeLedger = worldLedger.close;
@@ -2448,6 +2464,8 @@ export function createSessionService(
         host,
         leaseManager: createLeaseManager(host),
         stores: sessionStores,
+        sessionKey: record.sessionKey,
+        skillRegistry: sessionRegistry,
         world: record.world,
         environment,
         ...(spatial === undefined ? {} : { spatial }),
@@ -2458,9 +2476,11 @@ export function createSessionService(
         memoryScope: record.memoryPartition,
         profileId: profile.profileId,
         partition:
-          record.memoryPartition.kind === "world"
-            ? record.memoryPartition.worldKey
-            : "shared",
+          record.memoryPartition.kind === "session"
+            ? record.memoryPartition.sessionKey
+            : record.memoryPartition.kind === "world"
+              ? record.memoryPartition.worldKey
+              : "shared",
         ...(spec.grants.allowedNamespaces.length === 0
           ? {}
           : { allowedNamespaces: spec.grants.allowedNamespaces }),
@@ -3489,7 +3509,11 @@ export function createSessionService(
           "the trusted world identity does not match worldKey"
         );
       }
-      const partition = resolveMemoryPartition(profile, rawSpec.worldKey);
+      const partition = resolveMemoryPartition(
+        profile,
+        rawSpec.worldKey,
+        rawSpec.sessionKey
+      );
       validateExternalSignalsForSpec(rawSpec.externalSignals);
       const persisted = await specStore.create(rawSpec, {
         profileId: profile.profileId,
@@ -3619,12 +3643,24 @@ export function createSessionService(
       const record = await recordFor(sessionKey);
       assertOperatorMutable(sessionKey, record, "deleting");
       const entry = options.catalog.get(record.packageId);
+      const relatedIds = new Set<string>([sessionKey]);
+      if (record.coreSessionId !== undefined) {
+        relatedIds.add(record.coreSessionId);
+      }
+      if (record.carryOverFromCoreSessionId !== undefined) {
+        relatedIds.add(record.carryOverFromCoreSessionId);
+      }
+      for (const id of relatedIds) {
+        await options.stores.releaseSession(id);
+      }
       await options.specs.remove(sessionKey);
       await states.remove(sessionKey);
-      await rm(join(options.dataDir, "sessions", sessionKey), {
-        recursive: true,
-        force: true,
-      });
+      for (const id of relatedIds) {
+        await rm(join(options.dataDir, "sessions", id), {
+          recursive: true,
+          force: true,
+        });
+      }
       if (entry !== undefined) {
         // Mirror runtime assembly so an injected Host layout is cleaned too.
         const adapterDir =

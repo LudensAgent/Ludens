@@ -270,7 +270,7 @@ export type ProviderCheckResultWire =
       readonly retryable?: boolean;
     };
 
-export type MemoryScopeView = "per_world" | "shared_across_worlds";
+export type MemoryScopeView = "per_session" | "per_world" | "shared_across_worlds";
 
 export interface ProviderConfigRefView {
   readonly providerId: string;
@@ -327,6 +327,7 @@ export interface TimeIntervalView {
 }
 
 export type MemoryPartitionView =
+  | { readonly kind: "session"; readonly sessionKey: string }
   | { readonly kind: "world"; readonly profileId: string; readonly worldKey: string }
   | { readonly kind: "shared"; readonly profileId: string };
 

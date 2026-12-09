@@ -790,6 +790,7 @@ export function parseProfile(value: unknown, path = "profile"): AgentProfileView
           }),
     },
     memoryScope: oneOf(entry["memoryScope"], `${path}.memoryScope`, [
+      "per_session",
       "per_world",
       "shared_across_worlds",
     ] as const),
@@ -811,6 +812,12 @@ function parseInterval(value: unknown, path: string): TimeIntervalView {
 
 function parsePartition(value: unknown, path: string): MemoryPartitionView {
   const entry = object(value, path);
+  if (entry["kind"] === "session") {
+    return {
+      kind: "session",
+      sessionKey: text(entry["sessionKey"], `${path}.sessionKey`),
+    };
+  }
   const profileId = text(entry["profileId"], `${path}.profileId`);
   if (entry["kind"] === "shared") {
     return { kind: "shared", profileId };
@@ -822,7 +829,7 @@ function parsePartition(value: unknown, path: string): MemoryPartitionView {
       worldKey: text(entry["worldKey"], `${path}.worldKey`),
     };
   }
-  return fail(`${path}.kind`, 'one of "world", "shared"');
+  return fail(`${path}.kind`, 'one of "session", "world", "shared"');
 }
 
 export function parseSessionState(

@@ -232,8 +232,6 @@ export function NewSessionPage() {
     if (skillNamespace !== undefined) setNamespaces(skillNamespace);
   }, [selectedPackageId, skillNamespace]);
 
-  const sharedMemory = profile?.memoryScope === "shared_across_worlds";
-
   const validationFor = (target: number): Record<string, string> => {
     const next: Record<string, string> = {};
     if (target === 0) {
@@ -586,7 +584,7 @@ export function NewSessionPage() {
                   </select>
                   {profile !== undefined && (
                     <small className="muted">
-                      {sharedMemory ? "跨世界共享记忆分区" : "按世界隔离记忆分区"}
+                      每个 Session 独立隔离记忆、派生技能、世界模型与蓝图
                     </small>
                   )}
                   <FieldError message={errors.profile} />
@@ -727,9 +725,7 @@ export function NewSessionPage() {
                 placeholder="grid-lab-01"
               />
               <small className="muted">
-                {sharedMemory
-                  ? "世界标识仍用于识别世界；同一档案的世界共用记忆分区。"
-                  : "同一档案和世界请沿用相同的标识，以延续记忆。"}
+                世界标识用于标识目标游戏世界/存档；每个 Session 的记忆与派生技能互相独立。
               </small>
               <FieldError id="world-key-error" message={errors.worldKey} />
             </label>
@@ -970,7 +966,7 @@ export function NewSessionPage() {
               <dt>适配器</dt><dd><code>{adapter.packageId}</code> · {adapter.packageVersion}</dd>
               <dt>Session 标识</dt><dd><code>{sessionKey}</code></dd>
               <dt>世界标识</dt><dd><code>{worldKey}</code></dd>
-              <dt>记忆分区预览</dt><dd>{profile.profileId} / {sharedMemory ? "跨世界共享" : worldKey}</dd>
+              <dt>记忆与状态隔离</dt><dd>独立会话（<code>{sessionKey}</code>）</dd>
               <dt>初始目标</dt><dd>{objective.trim() || "未填写"}</dd>
               <dt>备注</dt><dd>{notes.trim() || "未填写"}</dd>
               <dt>Run / token / 失败上限</dt>

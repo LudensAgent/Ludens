@@ -161,6 +161,8 @@ export async function createControlPlaneApp(
   const generateId = options.generateId;
   const catalog = await createAdapterCatalog(options.modules);
   let storesRef: DeploymentStores | undefined;
+  const catalogContracts = catalog.list().flatMap((entry) => entry.contracts);
+  const catalogNamespaces = catalog.list().map((entry) => entry.manifest.skillNamespace);
   const lockedClosureValidator = createDeploymentLockedClosureValidator({
     registry: () => {
       if (storesRef === undefined) {
@@ -168,9 +170,15 @@ export async function createControlPlaneApp(
       }
       return storesRef.registry;
     },
-    contracts: catalog.list().flatMap((entry) => entry.contracts),
-    namespaces: catalog.list().map((entry) => entry.manifest.skillNamespace),
+    contracts: catalogContracts,
+    namespaces: catalogNamespaces,
   });
+  const sessionLockedClosureValidator = (sessionRegistry: DeploymentStores["registry"]) =>
+    createDeploymentLockedClosureValidator({
+      registry: () => sessionRegistry,
+      contracts: catalogContracts,
+      namespaces: catalogNamespaces,
+    });
   const hindsightUrl = options.config.hindsightUrl?.trim();
   if (
     options.config.memoryBackend === "hindsight" &&
@@ -184,6 +192,7 @@ export async function createControlPlaneApp(
     dataDir: options.config.dataDir,
     clock,
     lockedClosureValidator,
+    sessionLockedClosureValidator,
     ...(options.config.memoryBackend === "hindsight" &&
     hindsightUrl !== undefined
       ? {

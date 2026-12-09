@@ -30,6 +30,7 @@ import type {
   WorldModelProvider,
 } from "@ludensagent/cognitive-resources/world";
 import { createWorkerSqliteWorldModelProvider } from "@ludensagent/cognitive-resources/world-sqlite";
+import type { ContractDefinition } from "@ludensagent/capabilities/validation/contracts";
 import {
   createSkillRegistry,
   type LockedClosureValidator,
@@ -53,6 +54,7 @@ import type { SessionId } from "@ludensagent/core/protocol";
 import {
   createFileExecutionMaterialStore,
   createSkillExecutionRuntime,
+  type ExecutionMaterial,
   type ExecutionMaterialStore,
   type SkillExecutionRuntime,
 } from "@ludensagent/execution";
@@ -61,6 +63,8 @@ import {
   assertSafePathSegment,
   invalidPath,
 } from "@ludensagent/composition/path-segments";
+import { createSessionSkillRegistry } from "@ludensagent/composition/session-skill-registry";
+import { createDeploymentLockedClosureValidator } from "@ludensagent/composition/skills";
 
 export {
   assertNoCaseCollision,
@@ -68,10 +72,12 @@ export {
 } from "@ludensagent/composition/path-segments";
 
 /**
- * Resolved Memory partition. F3 maps the profile's memoryScope to one of
- * these variants; the scope is never read from model arguments.
+ * Resolved Memory partition. New Sessions always use `session` isolation
+ * (`<dataDir>/sessions/<sessionKey>/memory.sqlite`); legacy `world`/`shared`
+ * variants remain readable for backward-compatible tests and snapshots.
  */
 export type MemoryPartitionScope =
+  | { readonly kind: "session"; readonly sessionKey: string }
   | { readonly kind: "world"; readonly profileId: string; readonly worldKey: string }
   | { readonly kind: "shared"; readonly profileId: string };
 
@@ -88,25 +94,38 @@ export interface HindsightStoresConfig {
 
 export function hindsightBankIdForScope(scope: MemoryPartitionScope): string {
   const tuple =
-    scope.kind === "world"
-      ? `world\u0000${scope.profileId}\u0000${scope.worldKey}`
-      : `shared\u0000${scope.profileId}`;
+    scope.kind === "session"
+      ? `session\u0000${scope.sessionKey}`
+      : scope.kind === "world"
+        ? `world\u0000${scope.profileId}\u0000${scope.worldKey}`
+        : `shared\u0000${scope.profileId}`;
   const hash = createHash("sha256").update(tuple, "utf8").digest("hex").slice(0, 12);
   const labelRaw =
-    scope.kind === "world"
-      ? `ludens-w-${scope.profileId}-${scope.worldKey}`
-      : `ludens-s-${scope.profileId}`;
+    scope.kind === "session"
+      ? `ludens-sess-${scope.sessionKey}`
+      : scope.kind === "world"
+        ? `ludens-w-${scope.profileId}-${scope.worldKey}`
+        : `ludens-s-${scope.profileId}`;
   const sanitized = labelRaw.replace(/[^A-Za-z0-9._-]/g, "_");
   const maxPrefix = 128 - hash.length - 1;
   return `${sanitized.slice(0, maxPrefix)}-${hash}`;
+}
+
+export interface SessionRegistryOpenOptions {
+  readonly contracts?: readonly ContractDefinition[];
+  readonly namespaces?: readonly string[];
+  readonly lockedClosureValidator?:
+    | LockedClosureValidator
+    | ((layeredRegistry: SkillRegistry) => LockedClosureValidator);
 }
 
 export interface DeploymentStoresConfig {
   readonly dataDir: string;
   /**
    * Optional replacement backend. Defaults:
-   *   world  -> <dataDir>/profiles/<profileId>/memory/world/<worldKey>.sqlite
-   *   shared -> <dataDir>/profiles/<profileId>/memory/shared.sqlite
+   *   session -> <dataDir>/sessions/<sessionKey>/memory.sqlite
+   *   world   -> <dataDir>/profiles/<profileId>/memory/world/<worldKey>.sqlite
+   *   shared  -> <dataDir>/profiles/<profileId>/memory/shared.sqlite
    */
   readonly memoryProvider?: (
     scope: MemoryPartitionScope
@@ -122,11 +141,16 @@ export interface DeploymentStoresConfig {
     | Promise<KnowledgeStore>;
   /** Trusted locked-closure validator supplied by the installing composition. */
   readonly lockedClosureValidator?: LockedClosureValidator;
+  /** Factory creating a locked-closure validator against one Session's layered Skill Registry. */
+  readonly sessionLockedClosureValidator?: (
+    layeredRegistry: SkillRegistry
+  ) => LockedClosureValidator;
   readonly clock?: () => number;
 }
 
 export interface DeploymentStores {
   readonly dataDir: string;
+  /** Deployment-level Base Skill Registry (managed by PackageLifecycle). */
   readonly registry: SkillRegistry;
   readonly materialStore: ExecutionMaterialStore;
   readonly l4: SkillExecutionRuntime;
@@ -134,15 +158,31 @@ export interface DeploymentStores {
   readonly sessionStorage: SessionStorage;
   readonly journal: ExecutionJournal;
   readonly wakeupDelivery: WakeupDeliveryStore;
+  /**
+   * Returns a per-Session layered Skill Registry backed by
+   * `<dataDir>/sessions/<sessionKey>/skills/registry.json` over read-only
+   * deployment Base Skills.
+   */
+  getSessionRegistry(
+    sessionKey: string,
+    options?: SessionRegistryOpenOptions
+  ): Promise<SkillRegistry>;
   getMemoryProvider(scope: MemoryPartitionScope): Promise<MemoryProvider>;
   openWorldProvider(
     worldKey: string,
     options?: {
+      readonly sessionKey?: string;
       readonly trustedSourceIds?: readonly string[];
       readonly freshnessPolicy?: WorldFreshnessPolicy;
       readonly clock?: () => number;
     }
   ): WorldModelProvider;
+  /**
+   * Closes and evicts cached per-Session store handles (memory, world,
+   * session registry, routed execution caches) so the Session directory can
+   * be safely deleted on Windows and Unix alike.
+   */
+  releaseSession(sessionKey: string): Promise<void>;
   /** Names in the order this deployment closed owned resources. */
   readonly closeOrder: readonly string[];
   close(): Promise<void>;
@@ -241,7 +281,9 @@ function sessionDirectory(root: string, sessionId: SessionId): string {
  * Execution ids are looked up by directory scan on first access, so a restart
  * does not need an in-memory index.
  */
-function createSessionRoutedJournal(root: string): ExecutionJournal {
+function createSessionRoutedJournal(
+  root: string
+): ExecutionJournal & { evictSession(sessionId: string): void } {
   const journals = new Map<string, ExecutionJournal>();
   const index = new Map<string, string>();
 
@@ -277,6 +319,14 @@ function createSessionRoutedJournal(root: string): ExecutionJournal {
   };
 
   return {
+    evictSession(sessionId) {
+      journals.delete(sessionId);
+      for (const [execId, owner] of index.entries()) {
+        if (owner === sessionId) {
+          index.delete(execId);
+        }
+      }
+    },
     async reserve(record: ExecutionControlRecord) {
       index.set(record.executionId, record.origin.sessionId);
       return journalFor(record.origin.sessionId).reserve(record);
@@ -343,7 +393,9 @@ function createSessionRoutedJournal(root: string): ExecutionJournal {
 }
 
 /** Routes one file wakeup-delivery store per Session. */
-function createSessionRoutedWakeupStore(root: string): WakeupDeliveryStore {
+function createSessionRoutedWakeupStore(
+  root: string
+): WakeupDeliveryStore & { evictSession(sessionId: string): void } {
   const stores = new Map<string, WakeupDeliveryStore>();
 
   const storeFor = (
@@ -370,6 +422,9 @@ function createSessionRoutedWakeupStore(root: string): WakeupDeliveryStore {
   };
 
   return {
+    evictSession(sessionId) {
+      stores.delete(sessionId);
+    },
     async find(deliveryKey) {
       const sessionId = sessionFromDeliveryKey(deliveryKey);
       if (sessionId !== undefined) {
@@ -395,6 +450,142 @@ function createSessionRoutedWakeupStore(root: string): WakeupDeliveryStore {
     },
     clearSession(sessionId) {
       return storeFor(sessionId).clearSession(sessionId);
+    },
+  };
+}
+
+/** Routes one file L4 material store per Session under `root/<sessionId>/materials`. */
+function createSessionRoutedMaterialStore(
+  root: string
+): ExecutionMaterialStore & { evictSession(sessionId: string): void } {
+  const stores = new Map<string, ExecutionMaterialStore>();
+  const materialIndex = new Map<string, string>();
+  const executionIndex = new Map<string, string>();
+
+  const storeFor = (sessionId: string): ExecutionMaterialStore => {
+    const existing = stores.get(sessionId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const created = createFileExecutionMaterialStore({
+      dataDir: join(sessionDirectory(root, sessionId), "materials"),
+    });
+    stores.set(sessionId, created);
+    return created;
+  };
+
+  const sessionForMaterial = async (
+    materialRef: string
+  ): Promise<string | undefined> => {
+    const known = materialIndex.get(materialRef);
+    if (known !== undefined) {
+      return known;
+    }
+    const fileName = `${encodeURIComponent(materialRef)}.json`;
+    const found = await findSessionDirectoryContaining(
+      root,
+      "materials",
+      fileName
+    );
+    if (found !== undefined) {
+      materialIndex.set(materialRef, found);
+    }
+    return found;
+  };
+
+  return {
+    evictSession(sessionId) {
+      stores.delete(sessionId);
+      for (const [ref, owner] of materialIndex.entries()) {
+        if (owner === sessionId) {
+          materialIndex.delete(ref);
+        }
+      }
+      for (const [execId, owner] of executionIndex.entries()) {
+        if (owner === sessionId) {
+          executionIndex.delete(execId);
+        }
+      }
+    },
+    async create(material: ExecutionMaterial) {
+      const outcome = await storeFor(material.sessionId).create(material);
+      materialIndex.set(material.materialRef, material.sessionId);
+      if (material.executionId !== null) {
+        executionIndex.set(material.executionId, material.sessionId);
+      }
+      return outcome;
+    },
+    async get(materialRef) {
+      const sessionId = await sessionForMaterial(materialRef);
+      if (sessionId === undefined) {
+        return null;
+      }
+      const record = await storeFor(sessionId).get(materialRef);
+      if (record !== null && record.executionId !== null) {
+        executionIndex.set(record.executionId, sessionId);
+      }
+      return record;
+    },
+    async findByExecutionId(executionId) {
+      const known = executionIndex.get(executionId);
+      if (known !== undefined) {
+        const hit = await storeFor(known).findByExecutionId(executionId);
+        if (hit !== null) {
+          materialIndex.set(hit.materialRef, known);
+          return hit;
+        }
+      }
+      for (const entry of await readDirectory(root)) {
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        try {
+          await access(join(root, entry.name, "materials"));
+        } catch {
+          continue;
+        }
+        const sessionId = decodeURIComponent(entry.name);
+        const found = await storeFor(sessionId).findByExecutionId(executionId);
+        if (found !== null) {
+          executionIndex.set(executionId, sessionId);
+          materialIndex.set(found.materialRef, sessionId);
+          return found;
+        }
+      }
+      return null;
+    },
+    update(material, expectedVersion) {
+      materialIndex.set(material.materialRef, material.sessionId);
+      if (material.executionId !== null) {
+        executionIndex.set(material.executionId, material.sessionId);
+      }
+      return storeFor(material.sessionId).update(material, expectedVersion);
+    },
+    async listPending(limit) {
+      const pending: ExecutionMaterial[] = [];
+      for (const entry of await readDirectory(root)) {
+        if (!entry.isDirectory() || pending.length >= limit) {
+          continue;
+        }
+        try {
+          await access(join(root, entry.name, "materials"));
+        } catch {
+          continue;
+        }
+        const sessionId = decodeURIComponent(entry.name);
+        const remaining = limit - pending.length;
+        const records = await storeFor(sessionId).listPending(remaining);
+        pending.push(...records);
+      }
+      return pending.slice(0, limit);
+    },
+    async delete(materialRef) {
+      const sessionId = await sessionForMaterial(materialRef);
+      if (sessionId === undefined) {
+        return;
+      }
+      await storeFor(sessionId).delete(materialRef);
+      materialIndex.delete(materialRef);
     },
   };
 }
@@ -450,9 +641,7 @@ export async function createDeploymentStores(
     await registry.open();
     created.push({ name: "registry", close: () => registry.close() });
 
-    const materialStore = createFileExecutionMaterialStore({
-      dataDir: join(deploymentDir, "materials"),
-    });
+    const materialStore = createSessionRoutedMaterialStore(sessionsDir);
     const l4 = createSkillExecutionRuntime({ store: materialStore, clock });
     created.push({
       name: "l4_runtime",
@@ -478,6 +667,13 @@ export async function createDeploymentStores(
 
     const journal = createSessionRoutedJournal(sessionsDir);
     const wakeupDelivery = createSessionRoutedWakeupStore(sessionsDir);
+    const sessionRegistries = new Map<
+      string,
+      {
+        readonly opening: Promise<SkillRegistry>;
+        closureOptions?: SessionRegistryOpenOptions;
+      }
+    >();
     const memoryProviders = new Map<
       string,
       Promise<{ readonly provider: MemoryProvider; readonly owned: boolean }>
@@ -508,6 +704,20 @@ export async function createDeploymentStores(
           close: () => sessionStorage.close(),
         },
       ];
+      for (const [key, entry] of [...sessionRegistries.entries()].sort(
+        ([left], [right]) => left.localeCompare(right)
+      )) {
+        let sessionRegistry;
+        try {
+          sessionRegistry = await entry.opening;
+        } catch {
+          continue;
+        }
+        steps.push({
+          name: `session_registry:${key}`,
+          close: () => sessionRegistry.close(),
+        });
+      }
       if (injectedKnowledge === undefined) {
         steps.push({
           name: "knowledge",
@@ -541,6 +751,13 @@ export async function createDeploymentStores(
       return steps;
     };
 
+    const forgetSessionSegment = (sessionKey: string): void => {
+      const folded = `${sessionsDir.toLowerCase()}|${sessionKey.toLowerCase()}`;
+      if (segmentOwners.get(folded) === sessionKey) {
+        segmentOwners.delete(folded);
+      }
+    };
+
     const stores: DeploymentStores = {
       dataDir,
       registry,
@@ -553,6 +770,87 @@ export async function createDeploymentStores(
       get closeOrder() {
         return closeOrder;
       },
+      async getSessionRegistry(rawSessionKey, options) {
+        if (closed) {
+          throw new Error("deployment stores are closed");
+        }
+        const sessionKey = assertSafePathSegment(rawSessionKey, "sessionKey");
+        const existing = sessionRegistries.get(sessionKey);
+        if (existing !== undefined) {
+          if (
+            options !== undefined &&
+            (options.lockedClosureValidator !== undefined ||
+              (options.contracts !== undefined &&
+                options.namespaces !== undefined &&
+                options.namespaces.length > 0))
+          ) {
+            existing.closureOptions = options;
+          }
+          return existing.opening;
+        }
+        assertNoCaseCollision(sessionsDir, sessionKey, "sessionKey");
+        rememberSegment(sessionsDir, sessionKey, "sessionKey");
+        const holder: {
+          opening: Promise<SkillRegistry>;
+          closureOptions?: SessionRegistryOpenOptions;
+        } = {
+          opening: Promise.resolve(registry),
+          ...(options === undefined ? {} : { closureOptions: options }),
+        };
+        const dynamicClosureValidator = (
+          layeredRegistry: SkillRegistry
+        ): LockedClosureValidator => ({
+          validate(input) {
+            const opts = holder.closureOptions;
+            if (opts?.lockedClosureValidator !== undefined) {
+              const validator =
+                typeof opts.lockedClosureValidator === "function"
+                  ? opts.lockedClosureValidator(layeredRegistry)
+                  : opts.lockedClosureValidator;
+              return validator.validate(input);
+            }
+            if (config.sessionLockedClosureValidator !== undefined) {
+              return config
+                .sessionLockedClosureValidator(layeredRegistry)
+                .validate(input);
+            }
+            if (
+              opts?.contracts !== undefined &&
+              opts?.namespaces !== undefined &&
+              opts.namespaces.length > 0
+            ) {
+              return createDeploymentLockedClosureValidator({
+                registry: () => layeredRegistry,
+                contracts: opts.contracts,
+                namespaces: opts.namespaces,
+              }).validate(input);
+            }
+            if (config.lockedClosureValidator !== undefined) {
+              return config.lockedClosureValidator.validate(input);
+            }
+            return {
+              status: "unavailable",
+              reason: "locked closure validator is not configured",
+            };
+          },
+        });
+        const sessionRegistry = createSessionSkillRegistry({
+          baseRegistry: registry,
+          store: createFileRegistryStore({
+            filePath: join(sessionsDir, sessionKey, "skills", "registry.json"),
+          }),
+          lockedClosureValidator: dynamicClosureValidator,
+        });
+        const opening = sessionRegistry.open().then(() => sessionRegistry);
+        holder.opening = opening;
+        sessionRegistries.set(sessionKey, holder);
+        return opening.catch((error) => {
+          if (sessionRegistries.get(sessionKey) === holder) {
+            sessionRegistries.delete(sessionKey);
+          }
+          throw error;
+        });
+      },
       async getMemoryProvider(scope) {
         if (closed) {
           throw new Error("deployment stores are closed");
@@ -560,26 +858,51 @@ export async function createDeploymentStores(
         if (
           typeof scope !== "object" ||
           scope === null ||
-          (scope.kind !== "world" && scope.kind !== "shared")
+          (scope.kind !== "session" &&
+            scope.kind !== "world" &&
+            scope.kind !== "shared")
         ) {
           throw new Error("memory partition scope is invalid");
         }
-        const profileId = assertSafePathSegment(scope.profileId, "profileId");
-        const worldKey = scope.kind === "world" ? assertSafePathSegment(scope.worldKey, "worldKey") : undefined;
-        const key = worldKey === undefined ? `shared:${profileId}` : `world:${profileId}:${worldKey}`;
-        const existing = memoryProviders.get(key);
-        if (existing !== undefined) {
-          return existing.then((entry) => entry.provider);
-        }
-        assertNoCaseCollision(profilesDir, profileId, "profileId");
-        rememberSegment("profiles", profileId, "profileId");
-        const profileDir = join(profilesDir, profileId, "memory");
-        let filePath = join(profileDir, "shared.sqlite");
-        if (worldKey !== undefined) {
-          const worldDir = join(profileDir, "world");
-          assertNoCaseCollision(worldDir, worldKey, "worldKey", ".sqlite");
-          rememberSegment(worldDir, worldKey, "worldKey");
-          filePath = join(worldDir, `${worldKey}.sqlite`);
+        let key: string;
+        let filePath: string;
+        if (scope.kind === "session") {
+          const sessionKey = assertSafePathSegment(
+            scope.sessionKey,
+            "sessionKey"
+          );
+          key = `session:${sessionKey}`;
+          const existing = memoryProviders.get(key);
+          if (existing !== undefined) {
+            return existing.then((entry) => entry.provider);
+          }
+          assertNoCaseCollision(sessionsDir, sessionKey, "sessionKey");
+          rememberSegment(sessionsDir, sessionKey, "sessionKey");
+          filePath = join(sessionsDir, sessionKey, "memory.sqlite");
+        } else {
+          const profileId = assertSafePathSegment(scope.profileId, "profileId");
+          const worldKey =
+            scope.kind === "world"
+              ? assertSafePathSegment(scope.worldKey, "worldKey")
+              : undefined;
+          key =
+            worldKey === undefined
+              ? `shared:${profileId}`
+              : `world:${profileId}:${worldKey}`;
+          const existing = memoryProviders.get(key);
+          if (existing !== undefined) {
+            return existing.then((entry) => entry.provider);
+          }
+          assertNoCaseCollision(profilesDir, profileId, "profileId");
+          rememberSegment("profiles", profileId, "profileId");
+          const profileDir = join(profilesDir, profileId, "memory");
+          filePath = join(profileDir, "shared.sqlite");
+          if (worldKey !== undefined) {
+            const worldDir = join(profileDir, "world");
+            assertNoCaseCollision(worldDir, worldKey, "worldKey", ".sqlite");
+            rememberSegment(worldDir, worldKey, "worldKey");
+            filePath = join(worldDir, `${worldKey}.sqlite`);
+          }
         }
         const opening = (async () => {
           if (config.memoryProvider !== undefined) {
@@ -626,13 +949,28 @@ export async function createDeploymentStores(
         if (closed) {
           throw new Error("deployment stores are closed");
         }
-        const key = assertSafePathSegment(worldKey, "worldKey");
+        const sessionKey =
+          options?.sessionKey === undefined
+            ? undefined
+            : assertSafePathSegment(options.sessionKey, "sessionKey");
+        const key =
+          sessionKey !== undefined
+            ? `session:${sessionKey}`
+            : assertSafePathSegment(worldKey, "worldKey");
         const existing = worldProviders.get(key);
         if (existing !== undefined && !existing.provider.hasFailed) {
           return existing.provider;
         }
-        assertNoCaseCollision(worldsDir, key, "worldKey", ".sqlite");
-        rememberSegment(worldsDir, key, "worldKey");
+        let filePath: string;
+        if (sessionKey !== undefined) {
+          assertNoCaseCollision(sessionsDir, sessionKey, "sessionKey");
+          rememberSegment(sessionsDir, sessionKey, "sessionKey");
+          filePath = join(sessionsDir, sessionKey, "world.sqlite");
+        } else {
+          assertNoCaseCollision(worldsDir, key, "worldKey", ".sqlite");
+          rememberSegment(worldsDir, key, "worldKey");
+          filePath = join(worldsDir, `${key}.sqlite`);
+        }
         if (existing !== undefined) {
           void existing.closeStep.close().then(
             () => worldCloseSteps.delete(existing.closeStep),
@@ -642,7 +980,7 @@ export async function createDeploymentStores(
           );
         }
         const provider = createWorkerSqliteWorldModelProvider({
-          filePath: join(worldsDir, `${key}.sqlite`),
+          filePath,
           clock: options?.clock ?? clock,
           ...(options?.trustedSourceIds === undefined
             ? {}
@@ -655,6 +993,60 @@ export async function createDeploymentStores(
         worldProviders.set(key, { provider, closeStep });
         worldCloseSteps.add(closeStep);
         return provider;
+      },
+      async releaseSession(rawSessionKey) {
+        const sessionKey = assertSafePathSegment(rawSessionKey, "sessionKey");
+        journal.evictSession(sessionKey);
+        wakeupDelivery.evictSession(sessionKey);
+        materialStore.evictSession(sessionKey);
+
+        const errors: unknown[] = [];
+
+        const regEntry = sessionRegistries.get(sessionKey);
+        if (regEntry !== undefined) {
+          sessionRegistries.delete(sessionKey);
+          try {
+            const opened = await regEntry.opening;
+            await opened.close();
+          } catch (error) {
+            errors.push(error);
+          }
+        }
+
+        const memKey = `session:${sessionKey}`;
+        const memEntry = memoryProviders.get(memKey);
+        if (memEntry !== undefined) {
+          memoryProviders.delete(memKey);
+          try {
+            const value = await memEntry;
+            if (value.owned) {
+              await value.provider.close?.();
+            }
+          } catch (error) {
+            errors.push(error);
+          }
+        }
+
+        const worldKey = `session:${sessionKey}`;
+        const worldEntry = worldProviders.get(worldKey);
+        if (worldEntry !== undefined) {
+          worldProviders.delete(worldKey);
+          worldCloseSteps.delete(worldEntry.closeStep);
+          try {
+            await worldEntry.closeStep.close();
+          } catch (error) {
+            errors.push(error);
+          }
+        }
+
+        forgetSessionSegment(sessionKey);
+
+        if (errors.length > 0) {
+          throw new AggregateError(
+            errors,
+            `failed to release session stores for ${sessionKey}`
+          );
+        }
       },
       async close() {
         if (closedComplete) {

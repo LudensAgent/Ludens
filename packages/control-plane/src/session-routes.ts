@@ -893,6 +893,7 @@ export function createSessionRoutes(
           );
         }
         const provider = stores.openWorldProvider(state.worldKey, {
+          sessionKey: state.sessionKey,
           trustedSourceIds: [entry.adapterId],
         });
         const result = await provider.getCurrent(
@@ -926,7 +927,8 @@ export function createSessionRoutes(
           permissions: ["registry.read", "registry.candidate.read"],
           readableNamespaces: [...namespaces],
         };
-        const summaries = await stores.registry.listAuthorized(
+        const sessionRegistry = await stores.getSessionRegistry(sessionKey);
+        const summaries = await sessionRegistry.listAuthorized(
           { namespaces: [...namespaces], includeCandidates: true },
           registryContext
         );
@@ -941,7 +943,7 @@ export function createSessionRoutes(
         }
         const viewCache = new Map<
           string,
-          Awaited<ReturnType<typeof stores.registry.getExact>> | null
+          Awaited<ReturnType<typeof sessionRegistry.getExact>> | null
         >();
         const readExactCached = async (
           summary: (typeof summaries)[number]
@@ -950,7 +952,7 @@ export function createSessionRoutes(
           if (viewCache.has(cacheKey)) {
             return viewCache.get(cacheKey)!;
           }
-          const view = await stores.registry
+          const view = await sessionRegistry
             .getExact(
               {
                 namespace: summary.namespace,

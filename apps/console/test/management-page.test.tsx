@@ -318,7 +318,7 @@ describe("profile management page", () => {
       profileId: "alpha",
       displayName: "Alpha",
       persona: "Calm.",
-      memoryScope: "per_world",
+      memoryScope: "per_session",
       models: {
         provider: { providerId: "local" },
         fast: "fast-model",

@@ -47,6 +47,7 @@
     "./reflex": "./src/reflex.ts",
     "./session-runtime": "./src/session-runtime.ts",
     "./session-service": "./src/session-service.ts",
+    "./session-skill-registry": "./src/session-skill-registry.ts",
     "./session-state": "./src/session-state.ts",
     "./session-supervisor": "./src/session-supervisor.ts",
     "./skill-author-store": "./src/skill-author-store.ts",

@@ -206,8 +206,9 @@ export const readCognitionObjectSnapshot = Symbol("readCognitionObjectSnapshot")
 export interface CognitionOptions {
   readonly readAffectState?: () => AffectCognitionState | undefined;
   readonly dataDir: string;
+  readonly sessionKey?: string;
   readonly profileId: string;
-  /** Cognitive asset partition (world/<key> or shared). */
+  /** Cognitive asset partition (world/<key>, shared, or session key). */
   readonly partition: string;
   readonly stores: DeploymentStores & {
     readonly [readCognitionObjectSnapshot]?: CognitionOptions["readObjectSnapshot"];
@@ -501,9 +502,17 @@ export async function createCognitionLayer(
   ];
   let worldProvider: WorldModelProvider | undefined;
   if (options.host.subscribeObservations !== undefined) {
+    const worldSessionKey =
+      options.sessionKey ??
+      (options.memoryScope.kind === "session"
+        ? options.memoryScope.sessionKey
+        : undefined);
     worldProvider = options.stores.openWorldProvider(
       options.world.worldKey,
       {
+        ...(worldSessionKey === undefined
+          ? {}
+          : { sessionKey: worldSessionKey }),
         trustedSourceIds: [options.environment.adapterId],
         freshnessPolicy:
           options.worldFreshnessPolicy ?? DEFAULT_WORLD_FRESHNESS_POLICY,
@@ -600,30 +609,44 @@ export async function createCognitionLayer(
     );
   }
 
-  const profileId = assertSafePathSegment(
-    options.profileId,
-    "profileId"
-  );
-  const partition = assertSafePathSegment(options.partition, "partition");
-  assertNoCaseCollision(
-    join(options.dataDir, "profiles"),
-    profileId,
-    "profileId"
-  );
-  assertNoCaseCollision(
-    join(options.dataDir, "profiles", profileId, "cognitive"),
-    partition,
-    "partition"
-  );
-  const storage = createJsonFileCognitiveAssetStorage({
-    path: join(
+  let cognitiveDir: string;
+  if (options.memoryScope.kind === "session") {
+    const sessionKey = assertSafePathSegment(
+      options.memoryScope.sessionKey,
+      "sessionKey"
+    );
+    assertNoCaseCollision(
+      join(options.dataDir, "sessions"),
+      sessionKey,
+      "sessionKey"
+    );
+    cognitiveDir = join(options.dataDir, "sessions", sessionKey, "cognitive");
+  } else {
+    const profileId = assertSafePathSegment(
+      options.profileId,
+      "profileId"
+    );
+    const partition = assertSafePathSegment(options.partition, "partition");
+    assertNoCaseCollision(
+      join(options.dataDir, "profiles"),
+      profileId,
+      "profileId"
+    );
+    assertNoCaseCollision(
+      join(options.dataDir, "profiles", profileId, "cognitive"),
+      partition,
+      "partition"
+    );
+    cognitiveDir = join(
       options.dataDir,
       "profiles",
       profileId,
       "cognitive",
-      partition,
-      "assets.json"
-    ),
+      partition
+    );
+  }
+  const storage = createJsonFileCognitiveAssetStorage({
+    path: join(cognitiveDir, "assets.json"),
     providerId: "cognitive:json",
     clock,
   });
@@ -1032,13 +1055,6 @@ export async function createCognitionLayer(
     },
     ...sessionBinding,
   });
-  const cognitiveDir = join(
-    options.dataDir,
-    "profiles",
-    profileId,
-    "cognitive",
-    partition
-  );
   const blueprintStore = createDirectorySpatialBlueprintStore(
     join(cognitiveDir, "blueprints"),
     {
@@ -1273,14 +1289,7 @@ export async function createCognitionLayer(
           return [...merged.values()];
         };
   const designJobStore = createFileBlueprintDesignJobStore(
-    join(
-      options.dataDir,
-      "profiles",
-      profileId,
-      "cognitive",
-      partition,
-      "blueprint-design-jobs.json"
-    )
+    join(cognitiveDir, "blueprint-design-jobs.json")
   );
   let activeDesignJobs: readonly BlueprintDesignJobRecord[] = [];
   let hasLiveDesignJobUpdate = false;

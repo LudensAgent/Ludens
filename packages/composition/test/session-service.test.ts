@@ -476,6 +476,7 @@ async function ingestOfflineProbe(
     gameId: "gridworld",
   };
   const provider = fx.stores.openWorldProvider("world-1", {
+    sessionKey: "session-1",
     trustedSourceIds: ["gridworld"],
   });
   const result = await provider.ingest(
@@ -859,7 +860,7 @@ describe("SessionService", () => {
     const session = { sessionKey: "sampler", world: { ...world, worldKey: "projection" } };
     const environment = { adapterId: world.adapterId, stateSnapshot: { selfSubject: { kind: "object", id: "self" },
       fields: { inventory: "pack", position: "pose", dimension: "region" } } } as const;
-    const provider = fx.stores.openWorldProvider(session.world.worldKey, { clock: () => 9_000, trustedSourceIds: ["sensor"],
+    const provider = fx.stores.openWorldProvider(session.world.worldKey, { sessionKey: session.sessionKey, clock: () => 9_000, trustedSourceIds: ["sensor"],
       freshnessPolicy: { rules: [{ property: { namespace: "fixture", name: "old.stock" }, maxAgeMs: 500 }] } });
     const context = { scope: { type: "agent", agentId: session.sessionKey } } as const;
     const observation = { kind: "assertion", world, origin: "observed", observedAt: 8_000, recordedAt: 8_000,
@@ -874,7 +875,13 @@ describe("SessionService", () => {
       ["numeric-quality", "container.contents", { stock: { count: 4, quality: 1 }, wire: { count: 2 } }, new Map([["stock", 4], ["wire", 2]])],
     ] as const) {
       const sampleSession = observationId === "plain" ? session : { ...session, sessionKey: observationId };
-      const result = await provider.ingest({ world, observations: [{ ...observation, observationId,
+      const sampleProvider = fx.stores.openWorldProvider(sampleSession.world.worldKey, {
+        sessionKey: sampleSession.sessionKey,
+        clock: () => 9_000,
+        trustedSourceIds: ["sensor"],
+        freshnessPolicy: { rules: [{ property: { namespace: "fixture", name: "old.stock" }, maxAgeMs: 500 }] },
+      });
+      const result = await sampleProvider.ingest({ world, observations: [{ ...observation, observationId,
         subject: { ...located, objectId: "box" }, property: { namespace: "fixture", name: property }, value: json(payload) }] }, { scope: { ...context.scope, agentId: sampleSession.sessionKey } });
       assert.equal(result.results[0]?.status, "accepted", observationId);
       const { worldLedger } = await readSessionWorldLedgerSnapshot(fx.stores, sampleSession, environment);
@@ -1158,11 +1165,11 @@ describe("SessionService", () => {
     t.after(() => fx.cleanup());
     const world = { worldId: "pool", generation: "one", adapterId: "sensor" };
     const session = { sessionKey: "sampler", world: { ...world, worldKey: "pool" } };
-    const provider = fx.stores.openWorldProvider("pool", { trustedSourceIds: ["sensor"] });
+    const provider = fx.stores.openWorldProvider("pool", { sessionKey: session.sessionKey, trustedSourceIds: ["sensor"] });
     assert.equal((await provider.health()).status, "healthy");
     const ledger = createSessionWorldLedger(fx.stores, session, {
       adapterId: "sensor", stateSnapshot: { selfSubject: { kind: "object", id: "self" } },
-    }, undefined, () => 1000, join(fx.dataDir, "deployment", "worlds", "pool.sqlite"));
+    }, undefined, () => 1000, join(fx.dataDir, "sessions", session.sessionKey, "world.sqlite"));
     t.after(() => ledger.close());
     const threads: Worker[] = [];
     const started = (worker: Worker) => { threads.push(worker); };
@@ -1201,7 +1208,8 @@ describe("SessionService", () => {
     const sessions = ["first", "second"];
     for (const key of sessions) {
       await fx.service.createSession(spec({ sessionKey: key, worldKey: key }));
-      assert.equal((await fx.stores.openWorldProvider(key).health()).status, "healthy");
+      assert.equal((await fx.stores.openWorldProvider(key, { sessionKey: key }).health()).status, "healthy");
+      await fx.stores.getMemoryProvider({ kind: "session", sessionKey: key });
     }
     const threads: Worker[] = [];
     const started = (worker: Worker) => { threads.push(worker); };
@@ -1304,9 +1312,9 @@ describe("SessionService", () => {
     const world = { worldId: "ledger", generation: "one", adapterId: "sensor" };
     const session = { sessionKey: "sampler", world: { ...world, worldKey: "ledger" } };
     const scope = { type: "agent", agentId: session.sessionKey } as const;
-    const provider = fx.stores.openWorldProvider(session.world.worldKey, { trustedSourceIds: ["sensor"] });
+    const provider = fx.stores.openWorldProvider(session.world.worldKey, { sessionKey: session.sessionKey, trustedSourceIds: ["sensor"] });
     const environment = { adapterId: world.adapterId, stateSnapshot: { selfSubject: { kind: "object", id: "self" } } } as const;
-    const path = join(fx.dataDir, "deployment", "worlds", "ledger.sqlite");
+    const path = join(fx.dataDir, "sessions", session.sessionKey, "world.sqlite");
     const ledger = createSessionWorldLedger(fx.stores, session, environment, undefined, () => 1000, path);
     t.after(() => ledger.close());
     const reading = { kind: "assertion", world, origin: "observed", observedAt: 1000, recordedAt: 1000,
@@ -1404,7 +1412,7 @@ describe("SessionService", () => {
     const world = { worldId: "noisy-ledger", generation: "one", adapterId: "sensor" };
     const session = { sessionKey: "sampler", world: { ...world, worldKey: "noisy-ledger" } };
     const scope = { type: "agent", agentId: session.sessionKey } as const;
-    const provider = fx.stores.openWorldProvider(session.world.worldKey, { trustedSourceIds: ["sensor"] });
+    const provider = fx.stores.openWorldProvider(session.world.worldKey, { sessionKey: session.sessionKey, trustedSourceIds: ["sensor"] });
     const environment = {
       adapterId: world.adapterId,
       stateSnapshot: {
@@ -1412,7 +1420,7 @@ describe("SessionService", () => {
         fields: { dimension: "environment.dimension" },
       },
     } as const;
-    const path = join(fx.dataDir, "deployment", "worlds", "noisy-ledger.sqlite");
+    const path = join(fx.dataDir, "sessions", session.sessionKey, "world.sqlite");
     const ledger = createSessionWorldLedger(fx.stores, session, environment, undefined, () => 2000, path);
     t.after(() => ledger.close());
     const reading = {
@@ -1538,7 +1546,7 @@ describe("SessionService", () => {
     });
     t.after(() => fx.cleanup());
     const world = { worldId: "world-1", generation: "gen-1", adapterId: "gridworld" };
-    const provider = fx.stores.openWorldProvider("world-1", { trustedSourceIds: ["gridworld"], clock: () => fx.now.value });
+    const provider = fx.stores.openWorldProvider("world-1", { sessionKey: "session-1", trustedSourceIds: ["gridworld"], clock: () => fx.now.value });
     await seedProfile(fx);
     await fx.service.createSession(spec({ driver: { shortActionWaitMs: 1_500 } }));
     await fx.service.start("session-1");
@@ -2175,9 +2183,8 @@ describe("SessionService", () => {
         const created = await fx.service.createSession(spec());
         assert.equal(created.phase, "created");
         assert.deepEqual(created.memoryPartition, {
-          kind: "world",
-          profileId: "alpha",
-          worldKey: "world-1",
+          kind: "session",
+          sessionKey: "session-1",
         });
         assert.deepEqual(created.world, {
           worldKey: "world-1",
@@ -3508,8 +3515,8 @@ describe("SessionService", () => {
         const started = await fx.service.start("session-1");
         assert.equal(started.phase, "running");
         assert.deepEqual(started.memoryPartition, {
-          kind: "shared",
-          profileId: "alpha",
+          kind: "session",
+          sessionKey: "session-1",
         });
       } finally {
         await fx.cleanup();
@@ -5686,6 +5693,7 @@ describe("SessionService", () => {
     });
     try {
       const provider = fx.stores.openWorldProvider("world-1", {
+        sessionKey: "session-1",
         trustedSourceIds: ["gridworld"],
         clock: () => fx.now.value,
         freshnessPolicy: { rules: [{ property: { namespace: "fixture", name: "contents" }, maxAgeMs: 3_000 }] },

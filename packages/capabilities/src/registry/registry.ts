@@ -83,6 +83,16 @@ export interface SkillRegistryOptions {
   readonly clock?: () => string;
   readonly idFactory?: () => string;
   readonly lockedClosureValidator?: LockedClosureValidator;
+  /**
+   * Optional read-only resolver for exact external Skill definitions (for
+   * example deployment Base Skills when this Registry stores only per-Session
+   * Derived Skills). Resolved immutable definitions are snapshotted into
+   * `state.definitions` so the persisted store stays referentially complete
+   * without duplicating base registrations or releases.
+   */
+  readonly resolveExternalDefinition?: (
+    ref: SkillRef,
+  ) => SkillDefinition | null | Promise<SkillDefinition | null>;
 }
 
 export interface SkillRegistry {
@@ -185,6 +195,7 @@ interface MutationPlan {
   readonly recordIds: readonly string[];
   readonly changes: StateChanges;
   readonly aggregateChanges?: Partial<AggregateState>;
+  readonly externalDefinitions?: Readonly<Record<string, SkillDefinition>>;
 }
 
 type MutationPlanner = (
@@ -823,6 +834,7 @@ function nextState(
   aggregateChanges: Partial<AggregateState>,
   changes: StateChanges,
   receipt: MutationReceipt,
+  extraAggregates?: Readonly<Record<string, AggregateState>>,
 ): RegistryState {
   const current = state.aggregates[identity] ?? EMPTY_AGGREGATE;
   return deepFreeze({
@@ -830,6 +842,7 @@ function nextState(
     registryRevision: state.registryRevision + 1,
     aggregates: {
       ...state.aggregates,
+      ...extraAggregates,
       [identity]: {
         ...current,
         ...aggregateChanges,
@@ -874,41 +887,69 @@ function assertNoVersionConflict(
   }
 }
 
-function assertRefsResolved(
+async function assertRefsResolved(
   state: RegistryState,
   refs: readonly SkillRef[],
   path: string,
-): void {
+  externalDefinitions: Record<string, SkillDefinition>,
+  resolveExternalDefinition?: (
+    ref: SkillRef,
+  ) => SkillDefinition | null | Promise<SkillDefinition | null>,
+): Promise<void> {
   for (const ref of refs) {
-    if (state.definitions[skillRefKey(ref)] === undefined) {
+    const key = skillRefKey(ref);
+    if (
+      state.definitions[key] !== undefined ||
+      externalDefinitions[key] !== undefined
+    ) {
+      continue;
+    }
+    const resolved =
+      resolveExternalDefinition === undefined
+        ? null
+        : await resolveExternalDefinition(ref);
+    if (
+      resolved === null ||
+      skillRefKey(definitionRef(resolved)) !== key
+    ) {
       throw new RegistryError(
         "not_found",
         `${path} references an unknown exact Skill definition`,
         {
           objectType: "definition",
-          objectId: skillRefKey(ref),
+          objectId: key,
           field: path,
         },
       );
     }
+    externalDefinitions[key] = resolved;
   }
 }
 
-function assertCandidateDefinitionResolved(
+async function assertCandidateDefinitionResolved(
   state: RegistryState,
   definition: SkillDefinition,
-): void {
+  resolveExternalDefinition?: (
+    ref: SkillRef,
+  ) => SkillDefinition | null | Promise<SkillDefinition | null>,
+): Promise<Readonly<Record<string, SkillDefinition>>> {
   assertNoVersionConflict(state, definition);
-  assertRefsResolved(
+  const externalDefinitions: Record<string, SkillDefinition> = {};
+  await assertRefsResolved(
     state,
     definition.dependencyRefs,
     "definition.dependencyRefs",
+    externalDefinitions,
+    resolveExternalDefinition,
   );
-  assertRefsResolved(
+  await assertRefsResolved(
     state,
     definition.lineage?.sources ?? [],
     "definition.lineage.sources",
+    externalDefinitions,
+    resolveExternalDefinition,
   );
+  return externalDefinitions;
 }
 
 function buildCandidateRecords(
@@ -1012,6 +1053,7 @@ export function createSkillRegistry(
   const clock = options.clock ?? (() => new Date().toISOString());
   const idFactory = options.idFactory ?? (() => randomUUID());
   const lockedClosureValidator = options.lockedClosureValidator;
+  const resolveExternalDefinition = options.resolveExternalDefinition;
   let state: RegistryState | undefined;
   let opened = false;
   let mutationQueue: Promise<void> = Promise.resolve();
@@ -1094,17 +1136,38 @@ export function createSkillRegistry(
           recordIds: plan.recordIds,
         }),
       };
+      const extraAggregates: Record<string, AggregateState> = {};
+      const expectedAggregates: Record<string, number> = {
+        [identity]: expectedRevision,
+      };
+      for (const externalDef of Object.values(plan.externalDefinitions ?? {})) {
+        const extIdentity = skillIdentityKey(
+          externalDef.namespace,
+          externalDef.skillId,
+        );
+        if (
+          extIdentity !== identity &&
+          committed.aggregates[extIdentity] === undefined &&
+          extraAggregates[extIdentity] === undefined
+        ) {
+          extraAggregates[extIdentity] = {
+            revision: 1,
+            candidateRevision: 0,
+            releaseRevision: 0,
+          };
+          expectedAggregates[extIdentity] = 0;
+        }
+      }
       const next = nextState(
         committed,
         identity,
         plan.aggregateChanges ?? {},
         plan.changes,
         receipt,
+        extraAggregates,
       );
 
-      await store.commit(next, {
-        expectedAggregates: { [identity]: expectedRevision },
-      });
+      await store.commit(next, { expectedAggregates });
       state = next;
       return outcomeFromReceipt(receipt);
     });
@@ -1679,7 +1742,7 @@ export function createSkillRegistry(
           changeSummary: input.changeSummary,
           evidenceRefs: input.evidenceRefs ?? [],
         },
-        (committed, aggregate) => {
+        async (committed, aggregate) => {
           if (aggregate.candidateRevision > 0) {
             throw new RegistryError(
               "candidate_state_conflict",
@@ -1694,7 +1757,11 @@ export function createSkillRegistry(
               },
             );
           }
-          assertCandidateDefinitionResolved(committed, definition);
+          const externalDefinitions = await assertCandidateDefinitionResolved(
+            committed,
+            definition,
+            resolveExternalDefinition,
+          );
           const candidateRevision = aggregate.candidateRevision + 1;
           const { candidate, lineage } = buildCandidateRecords(
             aggregate.revision + 1,
@@ -1728,9 +1795,11 @@ export function createSkillRegistry(
               lineage.lineageId,
             ],
             aggregateChanges: { candidateRevision },
+            externalDefinitions,
             changes: {
               definitions: {
                 ...committed.definitions,
+                ...externalDefinitions,
                 [skillRefKey(ref)]: definition,
               },
               candidates: {
@@ -1771,7 +1840,7 @@ export function createSkillRegistry(
           changeSummary: input.changeSummary,
           evidenceRefs: input.evidenceRefs ?? [],
         },
-        (committed, aggregate) => {
+        async (committed, aggregate) => {
           const previousId = candidateKey(
             input.namespace,
             input.skillId,
@@ -1792,7 +1861,11 @@ export function createSkillRegistry(
               { objectType: "candidate", objectId: previousId },
             );
           }
-          assertCandidateDefinitionResolved(committed, definition);
+          const externalDefinitions = await assertCandidateDefinitionResolved(
+            committed,
+            definition,
+            resolveExternalDefinition,
+          );
 
           const candidateRevision = aggregate.candidateRevision + 1;
           const { candidate, lineage } = buildCandidateRecords(
@@ -1841,9 +1914,11 @@ export function createSkillRegistry(
               lineage.lineageId,
             ],
             aggregateChanges: { candidateRevision },
+            externalDefinitions,
             changes: {
               definitions: {
                 ...committed.definitions,
+                ...externalDefinitions,
                 [skillRefKey(ref)]: definition,
               },
               candidates: {

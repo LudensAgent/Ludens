@@ -55,7 +55,7 @@ export const DEFAULT_SUPERVISION_MAX_BACKOFF_SECONDS = 120;
 export const DEFAULT_SUPERVISION_MAX_ATTEMPTS = 10;
 export const DEFAULT_SUPERVISION_STABLE_RESET_SECONDS = 60;
 
-export type MemoryScope = "per_world" | "shared_across_worlds";
+export type MemoryScope = "per_session" | "per_world" | "shared_across_worlds";
 
 export interface ProviderConfigRef {
   readonly providerId: string;
@@ -591,10 +591,16 @@ export function validateAgentProfileDraft(
     input.models.deliberateTemplate,
     "models.deliberateTemplate"
   );
-  const memoryScope = input.memoryScope;
-  if (memoryScope !== "per_world" && memoryScope !== "shared_across_worlds") {
-    invalid("memoryScope must be per_world or shared_across_worlds");
-  }
+  const memoryScope: MemoryScope =
+    input.memoryScope === undefined
+      ? "per_session"
+      : input.memoryScope === "per_session" ||
+          input.memoryScope === "per_world" ||
+          input.memoryScope === "shared_across_worlds"
+        ? input.memoryScope
+        : invalid(
+            "memoryScope must be per_session, per_world or shared_across_worlds"
+          );
   return {
     profileId,
     displayName,
@@ -1230,18 +1236,31 @@ export function validateSessionSpec(input: unknown): SessionSpec {
  */
 export function resolveMemoryPartition(
   profile: Pick<AgentProfile, "profileId" | "memoryScope">,
-  worldKey: string
+  worldKey: string,
+  sessionKey?: string
 ): MemoryPartitionScope {
   if (
     typeof profile !== "object" ||
     profile === null ||
-    (profile.memoryScope !== "per_world" &&
+    (profile.memoryScope !== "per_session" &&
+      profile.memoryScope !== "per_world" &&
       profile.memoryScope !== "shared_across_worlds")
   ) {
-    invalid("profile.memoryScope must be per_world or shared_across_worlds");
+    invalid(
+      "profile.memoryScope must be per_session, per_world or shared_across_worlds"
+    );
   }
   const profileId = assertIdentifier(profile.profileId, "profileId");
   const key = assertIdentifier(worldKey, "worldKey");
+  if (sessionKey !== undefined) {
+    return {
+      kind: "session",
+      sessionKey: assertIdentifier(sessionKey, "sessionKey"),
+    };
+  }
+  if (profile.memoryScope === "per_session") {
+    invalid("sessionKey is required when profile.memoryScope is per_session");
+  }
   return profile.memoryScope === "per_world"
     ? { kind: "world", profileId, worldKey: key }
     : { kind: "shared", profileId };
@@ -1294,6 +1313,13 @@ function validatePersistedPartition(
   if (!isRecord(value)) {
     invalid(`${field} must be an object`);
   }
+  if (value.kind === "session") {
+    const sessionKey = assertIdentifier(value.sessionKey, `${field}.sessionKey`);
+    if (sessionKey !== spec.sessionKey) {
+      invalid(`${field}.sessionKey must match sessionKey`);
+    }
+    return { kind: "session", sessionKey };
+  }
   const profileId = assertIdentifier(value.profileId, `${field}.profileId`);
   if (profileId !== spec.profileId) {
     invalid(`${field}.profileId must match profileId`);
@@ -1308,7 +1334,7 @@ function validatePersistedPartition(
     }
     return { kind: "world", profileId, worldKey };
   }
-  invalid(`${field}.kind must be world or shared`);
+  invalid(`${field}.kind must be session, world or shared`);
 }
 
 function parseSessionSpec(
@@ -1624,7 +1650,11 @@ export function createSessionSpecStore(
         if (profile.revision !== validated.profileRevision) {
           invalid("profileRevision must match the Profile revision");
         }
-        const partition = resolveMemoryPartition(profile, validated.worldKey);
+        const partition = resolveMemoryPartition(
+          profile,
+          validated.worldKey,
+          validated.sessionKey
+        );
         assertNoCollidingSegment(sessionsDir, validated.sessionKey, "sessionKey");
         const existing = await readState(pathFor(validated.sessionKey), `session spec ${validated.sessionKey}`);
         if (existing !== undefined) {
