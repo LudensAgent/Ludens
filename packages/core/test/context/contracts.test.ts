@@ -15,7 +15,7 @@ test("default context profiles match the documented starting budgets", () => {
       expected: {
         mode: "fast",
         maxInputTokens: 16_000,
-        maxOutputTokens: 2_000,
+        maxOutputTokens: 2_048,
         maxHistoryMessages: 20,
         historyRetainMessages: 10,
         tailBudgetRatio: 0.35,
@@ -29,7 +29,7 @@ test("default context profiles match the documented starting budgets", () => {
       expected: {
         mode: "deliberate",
         maxInputTokens: 64_000,
-        maxOutputTokens: 8_000,
+        maxOutputTokens: 4_000,
         maxHistoryMessages: 80,
         historyRetainMessages: 40,
         tailBudgetRatio: 0.35,

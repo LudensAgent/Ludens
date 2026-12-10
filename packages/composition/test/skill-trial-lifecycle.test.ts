@@ -104,7 +104,7 @@ it("keeps the latest candidate reminders through busy turns and consumes them on
       profiles: {
         ...input.profiles,
         fast: { ...input.profiles.fast, context: {
-          ...input.profiles.fast.context, maxDynamicEntries: 16, budget: { maxInputTokens: 64_000, maxOutputTokens: 2_000 },
+          ...input.profiles.fast.context, maxDynamicEntries: 16, budget: { maxInputTokens: 64_000, maxOutputTokens: 2_048 },
         } },
       },
       getActiveContinuation: () => busy ? { executionId: "exec-busy", skillLabel: "grid.observe" } : null,
@@ -391,7 +391,7 @@ it("surfaces cache-stable standing reflexes and idle-wait streak facts in runtim
             context: {
               ...input.profiles.fast.context,
               maxDynamicEntries: 16,
-              budget: { maxInputTokens: 64_000, maxOutputTokens: 2_000 },
+              budget: { maxInputTokens: 64_000, maxOutputTokens: 2_048 },
             },
           },
         },

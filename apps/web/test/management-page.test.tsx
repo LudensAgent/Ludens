@@ -328,8 +328,13 @@ describe("profile management page", () => {
           maxModelCalls: 2,
           maxToolCalls: 8,
           maxDurationMs: 30_000,
+          maxOutputTokens: 2_048,
         },
-        deliberateTemplate: { maxModelCalls: 6, maxDurationMs: 120_000 },
+        deliberateTemplate: {
+          maxModelCalls: 6,
+          maxDurationMs: 120_000,
+          maxOutputTokens: 4_000,
+        },
       },
     });
     expect(body.profile.models.deliberateTemplate.thinkingGuidance).toBe(

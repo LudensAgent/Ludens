@@ -1017,8 +1017,8 @@ export const DEFAULT_DELIBERATE_THINKING_GUIDANCE =
   'Keep internal thinking focused (~100-220 words): ground decisions in current observations, active stage/checklist state, and prior failure facts; pick one concrete plan or adjustment and commit to the next tool call or plain-text conclusion. Avoid revisiting unrelated agenda items or repeating "Wait/Actually" loops.';
 
 const MIND_DEFAULTS = {
-  fast: { reasoning: false, modelCalls: 2, toolCalls: 8, durationMs: 30_000, outputTokens: 2_000 },
-  deliberate: { reasoning: true, modelCalls: 6, toolCalls: 24, durationMs: 120_000, outputTokens: 8_000 },
+  fast: { reasoning: false, modelCalls: 2, toolCalls: 8, durationMs: 30_000, outputTokens: 2_048 },
+  deliberate: { reasoning: true, modelCalls: 6, toolCalls: 24, durationMs: 120_000, outputTokens: 4_000 },
 } as const;
 
 const MIND_LABELS = {

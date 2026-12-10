@@ -3501,7 +3501,7 @@ describe("SessionService", () => {
               maxModelCalls: 3,
               context: {
                 mode: "fast",
-                budget: { maxInputTokens: 24_000, maxOutputTokens: 2_000 },
+                budget: { maxInputTokens: 24_000, maxOutputTokens: 2_048 },
                 maxHistoryMessages: 100,
                 maxDynamicEntries: 16,
                 retrieval: "minimal",
@@ -6922,7 +6922,7 @@ describe("SessionService", () => {
       fastTemplate: {
         context: {
           mode: "fast",
-          budget: { maxInputTokens: 24_000, maxOutputTokens: 2_000 },
+          budget: { maxInputTokens: 24_000, maxOutputTokens: 2_048 },
           maxHistoryMessages: 100,
           maxDynamicEntries: 16,
           retrieval: "minimal",
@@ -6931,7 +6931,7 @@ describe("SessionService", () => {
       deliberateTemplate: {
         context: {
           mode: "deliberate",
-          budget: { maxInputTokens: 64_000, maxOutputTokens: 8_000 },
+          budget: { maxInputTokens: 64_000, maxOutputTokens: 4_000 },
           maxHistoryMessages: 160,
           historyRetainMessages: 60,
           maxDynamicEntries: 24,
@@ -6999,7 +6999,7 @@ describe("SessionService", () => {
       fastTemplate: {
         context: {
           mode: "fast",
-          budget: { maxInputTokens: 24_000, maxOutputTokens: 2_000 },
+          budget: { maxInputTokens: 24_000, maxOutputTokens: 2_048 },
           maxHistoryMessages: 0,
           maxDynamicEntries: 8,
           retrieval: "minimal",

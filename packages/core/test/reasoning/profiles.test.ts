@@ -28,7 +28,7 @@ const fastTemplate: ReasoningProfileTemplate = {
   maxModelCalls: 2,
   maxToolCalls: 8,
   maxDurationMs: 30_000,
-  maxOutputTokens: 2_000,
+  maxOutputTokens: 2_048,
   context: { ...DEFAULT_FAST_CONTEXT_PROFILE, mode: "fast" },
   retrievalPlan: { sources: ["memory"], limit: 2 },
 };
@@ -38,7 +38,7 @@ const deliberateTemplate: ReasoningProfileTemplate = {
   maxModelCalls: 6,
   maxToolCalls: 24,
   maxDurationMs: 120_000,
-  maxOutputTokens: 8_000,
+  maxOutputTokens: 4_000,
   context: { ...DEFAULT_DELIBERATE_CONTEXT_PROFILE, mode: "deliberate" },
   retrievalPlan: {
     sources: ["memory", "knowledge", "transcript"],
@@ -67,7 +67,7 @@ test("builds immutable fast and deliberate profiles from the documented defaults
   assert.equal(profiles.fast.maxModelCalls, 2);
   assert.equal(profiles.fast.maxToolCalls, 8);
   assert.equal(profiles.fast.maxDurationMs, 30_000);
-  assert.equal(profiles.fast.maxOutputTokens, 2_000);
+  assert.equal(profiles.fast.maxOutputTokens, 2_048);
   assert.equal(
     profiles.fast.maxOutputTokens,
     profiles.fast.context.budget.maxOutputTokens
@@ -84,7 +84,7 @@ test("builds immutable fast and deliberate profiles from the documented defaults
   assert.equal(profiles.deliberate.maxModelCalls, 6);
   assert.equal(profiles.deliberate.maxToolCalls, 24);
   assert.equal(profiles.deliberate.maxDurationMs, 120_000);
-  assert.equal(profiles.deliberate.maxOutputTokens, 8_000);
+  assert.equal(profiles.deliberate.maxOutputTokens, 4_000);
   assert.equal(
     profiles.deliberate.maxOutputTokens,
     profiles.deliberate.context.budget.maxOutputTokens
@@ -105,7 +105,7 @@ test("builds immutable fast and deliberate profiles from the documented defaults
     maxModelCalls: 2,
     maxToolCalls: 8,
     maxDurationMs: 30_000,
-    maxOutputTokens: 2_000,
+    maxOutputTokens: 2_048,
   });
   assert.deepEqual(
     toAgentRunBudget(profiles.fast, {
@@ -132,7 +132,7 @@ test("builds immutable fast and deliberate profiles from the documented defaults
       maxModelCalls: 6,
       maxToolCalls: 24,
       maxDurationMs: 120_000,
-      maxOutputTokens: 8_000,
+      maxOutputTokens: 4_000,
     }
   );
 });
@@ -667,7 +667,7 @@ test("default templates remain the documented fast and deliberate starting point
       modelCalls: 2,
       toolCalls: 8,
       durationMs: 30_000,
-      outputTokens: 2_000,
+      outputTokens: 2_048,
       reasoning: { enabled: false },
       sources: ["memory"],
     }
@@ -685,7 +685,7 @@ test("default templates remain the documented fast and deliberate starting point
       modelCalls: 6,
       toolCalls: 24,
       durationMs: 120_000,
-      outputTokens: 8_000,
+      outputTokens: 4_000,
       reasoning: { enabled: true },
       sources: ["memory", "cognitive"],
     }

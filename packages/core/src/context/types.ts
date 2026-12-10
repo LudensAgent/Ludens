@@ -72,7 +72,7 @@ export const DEFAULT_TAIL_BUDGET_RATIO = 0.35;
 
 export const DEFAULT_FAST_CONTEXT_PROFILE: ContextProfile = {
   mode: "fast",
-  budget: { maxInputTokens: 16_000, maxOutputTokens: 2_000 },
+  budget: { maxInputTokens: 16_000, maxOutputTokens: 2_048 },
   maxHistoryMessages: 20,
   historyRetainMessages: 10,
   maxDynamicEntries: 14,
@@ -82,7 +82,7 @@ export const DEFAULT_FAST_CONTEXT_PROFILE: ContextProfile = {
 
 export const DEFAULT_DELIBERATE_CONTEXT_PROFILE: ContextProfile = {
   mode: "deliberate",
-  budget: { maxInputTokens: 64_000, maxOutputTokens: 8_000 },
+  budget: { maxInputTokens: 64_000, maxOutputTokens: 4_000 },
   maxHistoryMessages: 80,
   historyRetainMessages: 40,
   maxDynamicEntries: 24,

@@ -408,7 +408,7 @@ describe("local access friction in model requests", () => {
             ...input.profiles,
             fast: {
               ...input.profiles.fast,
-              context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+              context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_048 } },
             },
           },
           model: {
@@ -2223,7 +2223,7 @@ describe("createSessionRuntime", () => {
           ...input.profiles,
           fast: {
             ...input.profiles.fast,
-            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_048 } },
           },
         },
         contextState: { enabled: true, workspace: { store: workspaceStore } },
@@ -2360,7 +2360,7 @@ describe("createSessionRuntime", () => {
           ...input.profiles,
           fast: {
             ...input.profiles.fast,
-            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_048 } },
           },
         },
         contextState: { enabled: true, workspace: { store: workspaceStore }, agenda: { store: agenda } },
@@ -2578,7 +2578,7 @@ describe("createSessionRuntime", () => {
           ...input.profiles,
           fast: {
             ...input.profiles.fast,
-            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_048 } },
           },
         },
         contextState: { enabled: true, workspace: { store: workspaceStore }, agenda: { store: agendaStore } },
@@ -2823,7 +2823,7 @@ describe("createSessionRuntime", () => {
           ...input.profiles,
           fast: {
             ...input.profiles.fast,
-            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_048 } },
           },
         },
         contextState: {
@@ -3079,7 +3079,7 @@ describe("createSessionRuntime", () => {
         module: { ...input.module, blueprintDesign: { domainId: "test.geometry", representation: "voxel-3d",
           designPrompt: "Beds support crops.", cultivationRules: { substrateLabels: ["bed"], crops: [{ crop: "grain", plantWith: "kernel" }] } } },
         profiles: { ...input.profiles, fast: { ...input.profiles.fast,
-          context: { ...input.profiles.fast.context, budget: { maxInputTokens, maxOutputTokens: 2_000 } } } },
+          context: { ...input.profiles.fast.context, budget: { maxInputTokens, maxOutputTokens: 2_048 } } } },
         contextState: { enabled: true, workspace: { store: workspace }, agenda: { store: agenda } },
         model: { id: "observer", async generate(request) {
           context = request.messages.filter(({ role }) => role === "user").map(({ content }) => content).join("\n");
@@ -3178,7 +3178,7 @@ describe("createSessionRuntime", () => {
         ...input, host, leaseManager: createLeaseManager(host), clock: () => now, lease: { ttlMs: 600_000 },
         profiles: {
           ...input.profiles,
-          fast: { ...input.profiles.fast, context: { ...input.profiles.fast.context, budget: { maxInputTokens: 64_000, maxOutputTokens: 2_000 } } },
+          fast: { ...input.profiles.fast, context: { ...input.profiles.fast.context, budget: { maxInputTokens: 64_000, maxOutputTokens: 2_048 } } },
         },
         contextState: { enabled: true, workspace: { store: workspaceStore }, agenda: { store: agendaStore } },
         model: {
@@ -3302,7 +3302,7 @@ describe("createSessionRuntime", () => {
         module: { ...input.module, blueprintDesign: { domainId: "test.geometry", representation: "voxel-3d",
           designPrompt: "A seedbed supports crops.", cultivationRules: { substrateLabels: ["seedbed"], crops: [] } } },
         profiles: { ...input.profiles, fast: { ...input.profiles.fast,
-          context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } } } },
+          context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_048 } } } },
         lease: { ttlMs: 600_000 }, contextState: { enabled: true, workspace: { store: workspaces }, agenda: { store: agenda } },
         model: { id: "observer", async generate(request) {
           context = request.messages.filter(({ role }) => role === "user").map(({ content }) => content).join("\n");
@@ -5467,7 +5467,7 @@ describe("createSessionRuntime", () => {
             ...input.profiles,
             fast: {
               ...input.profiles.fast,
-              context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+              context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_048 } },
             },
           },
           additionalTools: [queueTool],
@@ -5586,7 +5586,7 @@ describe("createSessionRuntime", () => {
           fast: {
             ...input.profiles.fast,
             maxModelCalls: 8,
-            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_000 } },
+            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_048 } },
           },
           // The scripted retry runs can enter deliberate mode after repeated failures.
           deliberate: { ...input.profiles.deliberate, maxModelCalls: 8 },

@@ -431,7 +431,7 @@ export const DEFAULT_FAST_REASONING_TEMPLATE: ReasoningProfileTemplate =
     maxModelCalls: 2,
     maxToolCalls: 8,
     maxDurationMs: 30_000,
-    maxOutputTokens: 2_000,
+    maxOutputTokens: 2_048,
     context: {
       ...DEFAULT_FAST_CONTEXT_PROFILE,
       budget: { ...DEFAULT_FAST_CONTEXT_PROFILE.budget },
@@ -449,7 +449,7 @@ export const DEFAULT_DELIBERATE_REASONING_TEMPLATE: ReasoningProfileTemplate =
     maxModelCalls: 6,
     maxToolCalls: 24,
     maxDurationMs: 120_000,
-    maxOutputTokens: 8_000,
+    maxOutputTokens: 4_000,
     context: {
       ...DEFAULT_DELIBERATE_CONTEXT_PROFILE,
       budget: { ...DEFAULT_DELIBERATE_CONTEXT_PROFILE.budget },

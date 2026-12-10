@@ -805,7 +805,7 @@ export function SetupPage({
           maxModelCalls: 2,
           maxToolCalls: 8,
           maxDurationMs: 30_000,
-          maxOutputTokens: isDeepSeek ? 4_000 : 2_000,
+          maxOutputTokens: 2_048,
         },
         deliberateTemplate: {
           reasoning: unifiedReasoning ?? { enabled: true },
@@ -813,7 +813,7 @@ export function SetupPage({
           maxModelCalls: 6,
           maxToolCalls: 24,
           maxDurationMs: 120_000,
-          maxOutputTokens: 8_000,
+          maxOutputTokens: 4_000,
         },
       },
       memoryScope: "per_session",
