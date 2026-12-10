@@ -54,7 +54,7 @@ node -v
 
 # 2. Install workspace dependencies & build Console UI
 npm install
-npm run build:console
+npm run build:web
 
 # 3. Start local control plane without opening a browser
 node scripts/setup.mjs --no-open --data ./data/local --port 7777

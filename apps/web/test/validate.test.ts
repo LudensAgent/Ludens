@@ -1,0 +1,371 @@
+import { describe, expect, it } from "vitest";
+import {
+  parseAffectResponse,
+  parseAffectUpdateResponse,
+  parseAgendaList,
+  parseCatalogEntry,
+  parseHealth,
+  parseLlmTraceSummary,
+  parsePackageDetail,
+  parsePaginated,
+  parseProfile,
+  parseProvider,
+  parseRun,
+  parseRunDetail,
+  parseSessionDetail,
+  parseSessionState,
+  parseSkillMetrics,
+  parseTicket,
+  parseWorkspace,
+  ResponseValidationError,
+} from "@ludensagent/web/api/validate";
+import {
+  affectStatusSample,
+  agendaListSample,
+  healthSample,
+  packageDetailSample,
+  profileSample,
+  providerSample,
+  runDetailSample,
+  runSample,
+  sessionDetailSample,
+  sessionStateSample,
+  skillMetricsSample,
+} from "./api-samples";
+
+describe("response validation", () => {
+  it("accepts the documented samples", () => {
+    expect(parseHealth(healthSample).status).toBe("ok");
+    expect(parsePackageDetail(packageDetailSample).packageId).toBe(
+      "ludens.gridworld"
+    );
+    expect(parseSessionState(sessionStateSample).sessionKey).toBe("alpha");
+    expect(parseSessionDetail(sessionDetailSample).state.phase).toBe("created");
+    expect(
+      parseSessionDetail({
+        ...sessionDetailSample,
+        spec: {
+          ...sessionDetailSample.spec,
+          actionThought: {
+            enabled: true,
+            maxChars: 100,
+            promptGuidance: "用中文表达想法",
+            emitOnTextOnlyStep: false,
+          },
+        },
+      }).spec?.actionThought
+    ).toEqual({
+      enabled: true,
+      maxChars: 100,
+      promptGuidance: "用中文表达想法",
+      emitOnTextOnlyStep: false,
+    });
+    expect(parseRun(runSample).id).toBe("run-1");
+    expect(parseSkillMetrics(skillMetricsSample).summary.failureRate).toBeCloseTo(2 / 3);
+    expect(
+      parseSessionDetail({
+        ...sessionDetailSample,
+        spec: {
+          ...sessionDetailSample.spec,
+          debug: { llmTrace: true, skillMetrics: true },
+        },
+      }).spec?.debug
+    ).toEqual({ llmTrace: true, skillMetrics: true });
+    expect(parseRunDetail(runDetailSample).run.id).toBe("run-1");
+    expect(parseProvider(providerSample).providerId).toBe("local");
+    expect(parseProfile(profileSample).profileId).toBe("alpha");
+    expect(
+      parseProfile({
+        ...profileSample,
+        models: {
+          ...profileSample.models,
+          fastTemplate: {
+            reasoning: { enabled: true, effort: "low" },
+            thinkingGuidance: "Keep internal thinking concise.",
+            maxModelCalls: 50,
+            context: { mode: "fast", budget: { maxInputTokens: 256_000, maxOutputTokens: 4_000 } },
+          },
+        },
+      }).models.fastTemplate
+    ).toEqual({
+      reasoning: { enabled: true, effort: "low" },
+      thinkingGuidance: "Keep internal thinking concise.",
+      maxModelCalls: 50,
+      context: { mode: "fast", budget: { maxInputTokens: 256_000, maxOutputTokens: 4_000 } },
+    });
+    expect(parseWorkspace({ workspace: null }).workspace).toBeNull();
+    expect(parseAgendaList(agendaListSample).items).toHaveLength(2);
+    expect(parseAffectResponse({ affect: null }).affect).toBeNull();
+    expect(
+      parseAffectUpdateResponse({ affect: affectStatusSample }).affect.vector.curiosity
+    ).toBe(0.7);
+    expect(
+      parseSessionDetail({
+        ...sessionDetailSample,
+        spec: {
+          ...sessionDetailSample.spec,
+          affect: { enabled: true, stallOnlineMinutes: 15, frustrationReviewThreshold: 0.65 },
+        },
+        affectStatus: affectStatusSample,
+      })
+    ).toMatchObject({
+      spec: { affect: { enabled: true, stallOnlineMinutes: 15, frustrationReviewThreshold: 0.65 } },
+      affectStatus: { enabled: true, labels: ["curious"] },
+    });
+    expect(
+      parseTicket({ ticket: "t", expiresAt: 1, sessions: ["alpha"] }).ticket
+    ).toBe("t");
+    expect(parsePaginated(parseRun)({ items: [runSample] }).items).toHaveLength(
+      1
+    );
+    expect(parseCatalogEntry({
+      packageId: "p",
+      packageVersion: "1",
+      adapterId: "a",
+      gameId: "g",
+      moduleId: "m",
+      runtimeVersion: "1",
+      moduleDigest: "d",
+      manifestDigest: "m",
+      state: "enabled",
+      allowlist: null,
+      upgradeAvailable: false,
+    }).state).toBe("enabled");
+  });
+
+  const malformed: readonly {
+    readonly name: string;
+    readonly parse: () => unknown;
+  }[] = [
+    { name: "health without a version", parse: () => parseHealth({ ...healthSample, version: 1 }) },
+    { name: "health with a non-ok status", parse: () => parseHealth({ ...healthSample, status: "down" }) },
+    {
+      name: "package with an unknown state",
+      parse: () =>
+        parseCatalogEntry({
+          packageId: "p",
+          packageVersion: "1",
+          adapterId: "a",
+          gameId: "g",
+          moduleId: "m",
+          runtimeVersion: "1",
+          moduleDigest: "d",
+          manifestDigest: "m",
+          state: "exploded",
+          allowlist: null,
+          upgradeAvailable: false,
+        }),
+    },
+    {
+      name: "package detail without a plan outcome",
+      parse: () => parsePackageDetail({ ...packageDetailSample, plan: { ok: "yes" } }),
+    },
+    {
+      name: "session with an unknown partition kind",
+      parse: () =>
+        parseSessionState({
+          ...sessionStateSample,
+          memoryPartition: { kind: "other", profileId: "alpha" },
+        }),
+    },
+    {
+      name: "session without a valid partition",
+      parse: () =>
+        parseSessionState({
+          ...sessionStateSample,
+          memoryPartition: { kind: "world", profileId: "alpha" },
+        }),
+    },
+    {
+      name: "session detail with an unknown mode",
+      parse: () => parseSessionDetail({ ...sessionDetailSample, mode: "turbo" }),
+    },
+    {
+      name: "run without usage",
+      parse: () => parseRun({ ...runSample, usage: undefined }),
+    },
+    {
+      name: "run detail with an unknown transcript scope",
+      parse: () =>
+        parseRunDetail({ ...runDetailSample, transcriptScope: "everything" }),
+    },
+    {
+      name: "provider with an unknown kind",
+      parse: () => parseProvider({ ...providerSample, kind: "anthropic" }),
+    },
+    {
+      name: "profile with an unknown memory scope",
+      parse: () => parseProfile({ ...profileSample, memoryScope: "global" }),
+    },
+    {
+      name: "profile template with non-string thinkingGuidance",
+      parse: () =>
+        parseProfile({
+          ...profileSample,
+          models: {
+            ...profileSample.models,
+            fastTemplate: { thinkingGuidance: 42 },
+          },
+        }),
+    },
+    {
+      name: "workspace without a revision",
+      parse: () =>
+        parseWorkspace({
+          workspace: { workspaceId: "w", sessionId: "s" },
+        }),
+    },
+    {
+      name: "ticket without sessions",
+      parse: () => parseTicket({ ticket: "t", expiresAt: 1 }),
+    },
+    {
+      name: "page without items",
+      parse: () => parsePaginated(parseRun)({ nextCursor: "x" }),
+    },
+    {
+      name: "skill metrics with invalid scope",
+      parse: () => parseSkillMetrics({ ...skillMetricsSample, scope: "bad" }),
+    },
+    {
+      name: "skill metrics with invalid invocation status",
+      parse: () =>
+        parseSkillMetrics({
+          ...skillMetricsSample,
+          failures: [{ ...skillMetricsSample.failures[0], status: "completed" }],
+        }),
+    },
+    {
+      name: "session spec with non-boolean debug.skillMetrics",
+      parse: () =>
+        parseSessionDetail({
+          ...sessionDetailSample,
+          spec: {
+            ...sessionDetailSample.spec,
+            debug: { skillMetrics: "yes" },
+          },
+        }),
+    },
+    {
+      name: "agenda item with unknown status",
+      parse: () =>
+        parseAgendaList({
+          items: [{ ...agendaListSample.items[0], status: "archived" }],
+        }),
+    },
+    {
+      name: "affect status with enabled=false",
+      parse: () =>
+        parseAffectUpdateResponse({
+          affect: { ...affectStatusSample, enabled: false },
+        }),
+    },
+    {
+      name: "affect status with non-numeric frustration",
+      parse: () =>
+        parseAffectResponse({
+          affect: {
+            ...affectStatusSample,
+            vector: { ...affectStatusSample.vector, frustration: "high" },
+          },
+        }),
+    },
+  ];
+
+  for (const testCase of malformed) {
+    it(`rejects ${testCase.name}`, () => {
+      expect(testCase.parse).toThrow(ResponseValidationError);
+    });
+  }
+
+  it("parses optional usage on llm trace summaries and rejects invalid usage fields", () => {
+    const summary = parseLlmTraceSummary({
+      callId: "mcall_1",
+      at: "2026-11-25T10:00:00.000Z",
+      atMs: 1_795_600_800_000,
+      model: "deepseek-flash",
+      messageCount: 12,
+      toolCount: 25,
+      maxOutputTokens: 2000,
+      durationMs: 900,
+      status: "success",
+      usage: {
+        inputTokens: 10_000,
+        outputTokens: 120,
+        totalTokens: 10_120,
+        cacheReadTokens: 8_960,
+        cacheMissTokens: 1_040,
+        cacheWriteTokens: 512,
+      },
+    });
+    expect(summary.usage).toEqual({
+      inputTokens: 10_000,
+      outputTokens: 120,
+      totalTokens: 10_120,
+      cacheReadTokens: 8_960,
+      cacheMissTokens: 1_040,
+      cacheWriteTokens: 512,
+    });
+    expect(() =>
+      parseLlmTraceSummary({
+        callId: "mcall_bad",
+        at: "2026-11-25T10:00:00.000Z",
+        atMs: 1,
+        model: "m",
+        messageCount: 1,
+        toolCount: 0,
+        maxOutputTokens: 100,
+        durationMs: 10,
+        status: "success",
+        usage: { inputTokens: "bad", outputTokens: 0, totalTokens: 0 },
+      })
+    ).toThrow();
+  });
+
+  it("parses optional Session-lifetime steh telemetry on session detail and rejects malformed fields", () => {
+    const parsed = parseSessionDetail({
+      ...sessionDetailSample,
+      steh: {
+        firstAtMs: 1_000,
+        latestSegmentStartAt: 121_000,
+        tailWindowStartAt: 241_000,
+        sealedWindows: [
+          {
+            endAt: 120_999,
+            actionsPerHour: 180,
+            eTokPerHour: 5_400_000,
+            eTokPerCall: 6_800,
+          },
+        ],
+        tailCalls: [{ at: 245_000, eTok: 6_400, operationId: "mcall_9" }],
+        tailActions: [{ at: 246_000, count: 1, operationId: "tb_9" }],
+      },
+    });
+    expect(parsed.steh).toEqual({
+      firstAtMs: 1_000,
+      latestSegmentStartAt: 121_000,
+      tailWindowStartAt: 241_000,
+      sealedWindows: [
+        {
+          endAt: 120_999,
+          actionsPerHour: 180,
+          eTokPerHour: 5_400_000,
+          eTokPerCall: 6_800,
+        },
+      ],
+      tailCalls: [{ at: 245_000, eTok: 6_400, operationId: "mcall_9" }],
+      tailActions: [{ at: 246_000, count: 1, operationId: "tb_9" }],
+    });
+
+    expect(() =>
+      parseSessionDetail({
+        ...sessionDetailSample,
+        steh: {
+          sealedWindows: [{ endAt: "bad", actionsPerHour: 0, eTokPerHour: 0, eTokPerCall: 0 }],
+          tailCalls: [],
+          tailActions: [],
+        },
+      })
+    ).toThrow(ResponseValidationError);
+  });
+});

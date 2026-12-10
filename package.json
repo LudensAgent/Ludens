@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "workspaces": [
-    "apps/console",
+    "apps/web",
     "packages/capabilities",
     "packages/cognitive-resources",
     "packages/composition",
@@ -15,7 +15,7 @@
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "start": "node scripts/setup.mjs",
-    "build:console": "npm --workspace @ludensagent/console run build",
+    "build:web": "npm --workspace @ludensagent/web run build",
     "typecheck": "npm run typecheck --workspaces",
     "test": "npm run test --workspaces"
   },

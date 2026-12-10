@@ -13,7 +13,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const CONSOLE_INDEX = resolve(ROOT, "apps/console/dist/index.html");
+const CONSOLE_INDEX = resolve(ROOT, "apps/web/dist/index.html");
 const CLI_ENTRY = resolve(ROOT, "packages/control-plane/src/cli.ts");
 
 function parseNodeVersion(raw) {
@@ -47,8 +47,8 @@ function ensureConsoleBuilt() {
   const result = spawnSync(
     isWin ? (process.env.ComSpec ?? "cmd.exe") : "npm",
     isWin
-      ? ["/d", "/s", "/c", "npm", "--workspace", "@ludensagent/console", "run", "build"]
-      : ["--workspace", "@ludensagent/console", "run", "build"],
+      ? ["/d", "/s", "/c", "npm", "--workspace", "@ludensagent/web", "run", "build"]
+      : ["--workspace", "@ludensagent/web", "run", "build"],
     { cwd: ROOT, stdio: "inherit" }
   );
   if (result.status !== 0) {

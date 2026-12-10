@@ -1,0 +1,55 @@
+{
+  "name": "@ludensagent/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "preview": "vite preview"
+  },
+  "exports": {
+    "./app": "./src/app.tsx",
+    "./console-context": "./src/console-context.tsx",
+    "./i18n": "./src/i18n.ts",
+    "./routing": "./src/routing.ts",
+    "./api/*": "./src/api/*.ts",
+    "./auth/*": "./src/auth/*.ts",
+    "./stream/*": "./src/stream/*.ts",
+    "./examples": "./src/examples.ts",
+    "./format": "./src/format.ts",
+    "./icons": "./src/icons.tsx",
+    "./charts": "./src/charts.tsx",
+    "./toast": "./src/toast.tsx",
+    "./command-palette": "./src/command-palette.tsx",
+    "./ui": "./src/ui.tsx",
+    "./pages/adapter-summary": "./src/pages/adapter-summary.ts",
+    "./pages/connection-schema": "./src/pages/connection-schema.ts",
+    "./pages/llm-cost": "./src/pages/llm-cost.ts",
+    "./pages/session-draft": "./src/pages/session-draft.ts",
+    "./pages/session-selectors": "./src/pages/session-selectors.ts",
+    "./pages/use-action": "./src/pages/use-action.ts",
+    "./pages/*": "./src/pages/*.tsx",
+    "./styles/*": "./src/styles/*"
+  },
+  "dependencies": {
+    "@ludensagent/minecraft-3d-memory": "0.11.8",
+    "@sqlite.org/sqlite-wasm": "^3.54.1-build1",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@ludensagent/control-plane": "0.1.0",
+    "@types/react": "18.3.28",
+    "@types/react-dom": "18.3.7",
+    "@types/three": "^0.187.0",
+    "@vitest/coverage-v8": "^5.1.1",
+    "jsdom": "^29.1.1",
+    "typescript": "5.9.3",
+    "vite": "8.3.8",
+    "vitest": "^5.1.1"
+  }
+}

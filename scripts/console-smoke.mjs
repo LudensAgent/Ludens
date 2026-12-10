@@ -4,7 +4,7 @@
  *
  * Starts a scripted OpenAI-compatible endpoint, a temporary `ludens serve`
  * process on the gridworld adapter, then drives the operator HTTP flow and
- * observes Session SSE frames. It also verifies that `apps/console/dist` is
+ * observes Session SSE frames. It also verifies that `apps/web/dist` is
  * hosted from the same origin as the API.
  *
  * This is an operator verification script, not a test harness: it never
@@ -14,7 +14,7 @@
  * goal are scripted operator verification inputs, not Agent decisions.
  *
  * Usage:
- *   npm run build --workspace @ludensagent/console
+ *   npm run build --workspace @ludensagent/web
  *   node scripts/console-smoke.mjs
  */
 
@@ -399,11 +399,11 @@ async function lifecycle(api, action, expectedState) {
 }
 
 async function main() {
-  const staticDir = join(REPO_ROOT, "apps", "console", "dist");
+  const staticDir = join(REPO_ROOT, "apps", "web", "dist");
   const staticInfo = await stat(staticDir).catch(() => null);
   assert.ok(
     staticInfo?.isDirectory(),
-    "apps/console/dist is missing; run `npm run build --workspace @ludensagent/console`"
+    "apps/web/dist is missing; run `npm run build --workspace @ludensagent/web`"
   );
 
   const tempRoot = await mkdtemp(join(REPO_ROOT, ".console-smoke-"));

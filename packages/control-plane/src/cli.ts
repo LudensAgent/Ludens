@@ -459,7 +459,7 @@ export interface RunningControlPlane {
 }
 
 export async function defaultStaticDir(
-  candidate = resolve(import.meta.dirname, "../../../apps/console/dist")
+  candidate = resolve(import.meta.dirname, "../../../apps/web/dist")
 ): Promise<string | undefined> {
   return (await stat(candidate).catch(() => null))?.isDirectory()
     ? candidate

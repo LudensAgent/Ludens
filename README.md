@@ -21,7 +21,7 @@ and adapter runtimes are linked statically through an operator-controlled catalo
 
 ## Features
 
-- **Control Plane & Web Console (`@ludensagent/control-plane`, `@ludensagent/console`)**: zero-framework `node:http` REST/SSE operator API (`serve`, `supervise`, `daemon`), bearer authentication, one-time SSE tickets, mandatory `Idempotency-Key` on mutations, `steh-telemetry`, redacted JSONL audit logging and IPC daemon supervision, paired with a React 18 + Vite 8 + Three.js console (Overview, 8-tab Session observer with Affect/Agenda/LLM Traces/Skill Metrics, 3D Voxel Atlas, Blueprint Studio, Adapters, Models, Profiles and Audit Log).
+- **Control Plane & Web Console (`@ludensagent/control-plane`, `@ludensagent/web`)**: zero-framework `node:http` REST/SSE operator API (`serve`, `supervise`, `daemon`), bearer authentication, one-time SSE tickets, mandatory `Idempotency-Key` on mutations, `steh-telemetry`, redacted JSONL audit logging and IPC daemon supervision, paired with a React 18 + Vite 8 + Three.js console (Overview, 8-tab Session observer with Affect/Agenda/LLM Traces/Skill Metrics, 3D Voxel Atlas, Blueprint Studio, Adapters, Models, Profiles and Audit Log).
 - **Application Composition Kernel (`@ludensagent/composition`)**: sole production caller of `createMindRuntimeInst`; manages the static adapter catalog, manifest package loader and install saga, ref-counted Adapter Host/Lease lifecycle, shared deployment stores, SessionService/Driver/Supervisor, AffectController, PeerChat, Reflex, learning detectors and skill lifecycle hooks.
 - **Mind Runtime (`@ludensagent/core`)**: game-agnostic cognitive core orchestrating Sessions, Runs, the Agent Loop, `fast` / `deliberate` reasoning with urgent event preemption, ADR-0030/0031 cache-ordered Context Engine with 80% history token hysteresis, F4 progressive tool-package disclosure, F5 workspace/agenda/distillation, Event/Wakeup queues (P5), Execution Journal & Notices (P6), Resource Service (P7), Hooks, Metrics, Subagents (P8) and built-in `openai-compatible` / `deepseek` providers.
 - **Capabilities (`@ludensagent/capabilities`)**: zero internal workspace dependencies; exact `SkillRef`, append-only registry for `base` and `derived` skills with publication gates, Schema-1 IR and `ludens.skill-js` AST static validation, scalar input constraints (ADR-0032), one-shot sequences (ADR-0033), discovery, resolution and evolution helpers.
@@ -37,7 +37,7 @@ and adapter runtimes are linked statically through an operator-controlled catalo
 
 | Path | Package | Layer | Role |
 |---|---|---|---|
-| [`apps/console`](apps/console) | `@ludensagent/console` | L5 · Web UI | React 18 + Vite 8 + Three.js operator console (8-tab Sessions, 3D Voxel Atlas, Blueprint Studio, management & audit). |
+| [`apps/web`](apps/web) | `@ludensagent/web` | L5 · Web UI | React 18 + Vite 8 + Three.js operator console (8-tab Sessions, 3D Voxel Atlas, Blueprint Studio, management & audit). |
 | [`packages/control-plane`](packages/control-plane) | `@ludensagent/control-plane` | L5 · Control Plane | Local HTTP/SSE operator API (`/api/v1`), `ludens` CLI (`serve`/`supervise`/`daemon`), auth, idempotency, `steh-telemetry` and audit log. |
 | [`packages/composition`](packages/composition) | `@ludensagent/composition` | L4 · Composition Kernel | Sole production `createMindRuntimeInst` assembly point, adapter catalog/host/lease, shared stores, SessionService/Driver/Supervisor and lifecycle hooks. |
 | [`packages/core`](packages/core) | `@ludensagent/core` | L3 · Mind Runtime | Game-agnostic cognitive core: Agent Loop, Context Engine, Reasoning, P5–P8 subsystems, F4/F5 disclosure & workspace, and LLM Providers. |
@@ -61,20 +61,20 @@ cd Ludens
 npm install
 ```
 
-> `@ludensagent/console` depends on the published `@ludensagent/minecraft-3d-memory@0.11.8` package for offline Voxel Atlas pathfinding preview. To connect a live Minecraft Java 1.20.1 server, also install `@ludensagent/minecraft-adapter` following the [Minecraft Adapter Deployment Manual](docs/extensions/minecraft-adapter-deployment.md).
+> `@ludensagent/web` depends on the published `@ludensagent/minecraft-3d-memory@0.11.8` package for offline Voxel Atlas pathfinding preview. To connect a live Minecraft Java 1.20.1 server, also install `@ludensagent/minecraft-adapter` following the [Minecraft Adapter Deployment Manual](docs/extensions/minecraft-adapter-deployment.md).
 
 ### Run the Control Plane and Web Console
 
 Build the console static bundle once, then launch the local Control Plane against the built-in Gridworld catalog:
 
 ```sh
-npm run build --workspace @ludensagent/console
+npm run build --workspace @ludensagent/web
 node packages/control-plane/src/cli.ts serve \
   --data ./.ludens-dev \
   --catalog ./examples/control-plane/adapters.catalog.ts
 ```
 
-The server listens on `http://127.0.0.1:7777` and serves `apps/console/dist` automatically when present.
+The server listens on `http://127.0.0.1:7777` and serves `apps/web/dist` automatically when present.
 On first start it generates a bearer token at `<data-dir>/secrets/console-token` (never printed to stdout).
 Use `--no-auth` only for local loopback debugging.
 
@@ -92,7 +92,7 @@ node packages/control-plane/src/cli.ts daemon status --data ./.ludens-dev
 node packages/control-plane/src/cli.ts daemon stop --data ./.ludens-dev
 ```
 
-During frontend development, run `npm run dev --workspace @ludensagent/console` alongside `serve`; Vite proxies `/api` requests to `http://127.0.0.1:7777`.
+During frontend development, run `npm run dev --workspace @ludensagent/web` alongside `serve`; Vite proxies `/api` requests to `http://127.0.0.1:7777`.
 
 ### Run the single-session Gridworld example
 
@@ -174,7 +174,7 @@ Safety switches (`--allow-remote`, `--no-auth`) are explicit-only and are never 
 |---|---|---|---|
 | Host | `127.0.0.1` | `LUDENS_CONTROL_HOST` | `host` |
 | Port | `7777` | `LUDENS_CONTROL_PORT` | `port` |
-| Static console dir | `apps/console/dist` (if built) | `LUDENS_CONTROL_STATIC` | `staticDir` |
+| Static console dir | `apps/web/dist` (if built) | `LUDENS_CONTROL_STATIC` | `staticDir` |
 | Max request body | `1 MiB` | `LUDENS_CONTROL_MAX_BODY_BYTES` | `maxBodyBytes` |
 | Idempotency TTL | `600000 ms` | `LUDENS_CONTROL_IDEMPOTENCY_TTL_MS` | `idempotencyTtlMs` |
 | Idempotency entries | `1000` | `LUDENS_CONTROL_IDEMPOTENCY_MAX_ENTRIES` | `idempotencyMaxEntries` |
@@ -194,7 +194,7 @@ npm test
 
 # Run tests for a single workspace
 npm run test --workspace @ludensagent/core
-npm run test --workspace @ludensagent/console
+npm run test --workspace @ludensagent/web
 
 # Node native coverage inside a backend workspace
 node --test --experimental-test-coverage "packages/core/test/**/*.test.ts"

@@ -55,7 +55,7 @@ describe("control-plane configuration", () => {
         JSON.stringify({
           host: "0.0.0.0",
           port: 9000,
-          staticDir: "apps/console/dist",
+          staticDir: "apps/web/dist",
           maxBodyBytes: 2000,
           idempotencyTtlMs: 2000,
           idempotencyMaxEntries: 5,
@@ -65,7 +65,7 @@ describe("control-plane configuration", () => {
     assert.equal(config.host, "0.0.0.0");
     assert.equal(config.port, 9000);
     assert.equal(config.allowRemote, true);
-    assert.equal(config.staticDir, join(CWD, "apps/console/dist"));
+    assert.equal(config.staticDir, join(CWD, "apps/web/dist"));
     assert.equal(config.maxBodyBytes, 2000);
     assert.equal(config.idempotencyTtlMs, 2000);
     assert.equal(config.idempotencyMaxEntries, 5);

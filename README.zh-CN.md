@@ -18,7 +18,7 @@ Ludens 将游戏无关的心智运行时、技能系统、记忆与知识资源�
 
 ## 功能
 
-- **控制面与 Web 控制台（`@ludensagent/control-plane`、`@ludensagent/console`）**：零框架 `node:http` REST/SSE 运维 API（`serve`、`supervise`、`daemon`）、Bearer 令牌鉴权、一次性 SSE 票据、写接口强制 `Idempotency-Key` 幂等、`steh-telemetry`、脱敏 JSONL 审计日志与 IPC 守护进程；配套 React 18 + Vite 8 + Three.js 控制台，提供总览看板、Session 8-Tab 观察台（心智 / 情绪与议程 / LLM 轨迹 / 技能指标）、3D 体素图集、Blueprint Studio 3D 蓝图工作台、适配器 / 模型 / 档案管理与审计日志。
+- **控制面与 Web 控制台（`@ludensagent/control-plane`、`@ludensagent/web`）**：零框架 `node:http` REST/SSE 运维 API（`serve`、`supervise`、`daemon`）、Bearer 令牌鉴权、一次性 SSE 票据、写接口强制 `Idempotency-Key` 幂等、`steh-telemetry`、脱敏 JSONL 审计日志与 IPC 守护进程；配套 React 18 + Vite 8 + Three.js 控制台，提供总览看板、Session 8-Tab 观察台（心智 / 情绪与议程 / LLM 轨迹 / 技能指标）、3D 体素图集、Blueprint Studio 3D 蓝图工作台、适配器 / 模型 / 档案管理与审计日志。
 - **应用组合内核（`@ludensagent/composition`）**：唯一允许调用 `createMindRuntimeInst` 的生产装配层；负责静态适配器目录、包加载器与安装 Saga、引用计数的 Adapter Host / Lease 生命周期、共享部署存储、SessionService / Driver / Supervisor、AffectController、PeerChat、Reflex、学习检测器与技能生命周期钩子。
 - **心智运行时（`@ludensagent/core`）**：游戏无关认知核心，围绕唯一 Agent Loop 编排 Session / Run、`fast` / `deliberate` 双推理模式与紧急事件抢占、按缓存稳定性排序且带 80% 历史 Token 迟滞的确定性 Context Engine（ADR-0030/0031）、F4 渐进式工具包披露、F5 工作区 / 议程 / 提炼投影、事件与唤醒队列（P5）、外部执行 Journal 与 Notice（P6）、受绑定资源服务（P7）、Hooks / Metrics / 子代理（P8），以及内置 `openai-compatible` 与 `deepseek` 模型提供方。
 - **能力系统（`@ludensagent/capabilities`）**：零内部工作区依赖；提供精确 `SkillRef`、`base` / `derived` 追加式技能注册表与发布闸门、Schema-1 IR 与 `ludens.skill-js` AST 静态校验、标量输入契约约束（ADR-0032）、一次性序列（ADR-0033）、按需发现、闭包解析与演化分析。
@@ -34,7 +34,7 @@ Ludens 将游戏无关的心智运行时、技能系统、记忆与知识资源�
 
 | 路径 | 包名 | 架构层级 | 核心职责 |
 |---|---|---|---|
-| [`apps/console`](apps/console) | `@ludensagent/console` | L5 · Web 控制台 | React 18 + Vite 8 + Three.js 控制台（8-Tab 会话观察台、3D 体素图集、Blueprint Studio、管理与审计）。 |
+| [`apps/web`](apps/web) | `@ludensagent/web` | L5 · Web 控制台 | React 18 + Vite 8 + Three.js 控制台（8-Tab 会话观察台、3D 体素图集、Blueprint Studio、管理与审计）。 |
 | [`packages/control-plane`](packages/control-plane) | `@ludensagent/control-plane` | L5 · 控制面与 CLI | 本地 HTTP/SSE 运维 API（`/api/v1`）、`ludens` CLI（`serve`/`supervise`/`daemon`）、鉴权、幂等、`steh-telemetry` 与审计日志。 |
 | [`packages/composition`](packages/composition) | `@ludensagent/composition` | L4 · 应用组合内核 | 唯一生产 `createMindRuntimeInst` 装配点、适配器目录与 Host/Lease、共享存储、SessionService/Driver/Supervisor 及生命周期钩子。 |
 | [`packages/core`](packages/core) | `@ludensagent/core` | L3 · 心智运行时 | 游戏无关认知核心：Agent Loop、上下文引擎、推理模式、P5–P8 子系统、F4/F5 渐进披露与工作区、模型 Provider。 |
@@ -58,20 +58,20 @@ cd Ludens
 npm install
 ```
 
-> `@ludensagent/console` 依赖公开包 `@ludensagent/minecraft-3d-memory@0.11.8` 以提供 Voxel Atlas 离线寻路预览。如需接入真实的 Minecraft Java 1.20.1 服务器，请按 [Minecraft 参考适配器部署手册](docs/extensions/minecraft-adapter-deployment.md) 额外安装 `@ludensagent/minecraft-adapter`。
+> `@ludensagent/web` 依赖公开包 `@ludensagent/minecraft-3d-memory@0.11.8` 以提供 Voxel Atlas 离线寻路预览。如需接入真实的 Minecraft Java 1.20.1 服务器，请按 [Minecraft 参考适配器部署手册](docs/extensions/minecraft-adapter-deployment.md) 额外安装 `@ludensagent/minecraft-adapter`。
 
 ### 启动控制面与 Web 控制台
 
 先构建前端静态产物，再用内置 Gridworld 适配器目录启动本地控制面：
 
 ```sh
-npm run build --workspace @ludensagent/console
+npm run build --workspace @ludensagent/web
 node packages/control-plane/src/cli.ts serve \
   --data ./.ludens-dev \
   --catalog ./examples/control-plane/adapters.catalog.ts
 ```
 
-服务默认监听 `http://127.0.0.1:7777`，检测到 `apps/console/dist` 时会自动同源托管控制台。
+服务默认监听 `http://127.0.0.1:7777`，检测到 `apps/web/dist` 时会自动同源托管控制台。
 首次启动会在 `<data-dir>/secrets/console-token` 生成 Bearer 令牌（不会打印到标准输出）。`--no-auth` 仅限本机回环调试使用。
 
 需要带卡死检测/崩溃重启的监管模式或后台守护进程时：
@@ -88,7 +88,7 @@ node packages/control-plane/src/cli.ts daemon status --data ./.ludens-dev
 node packages/control-plane/src/cli.ts daemon stop --data ./.ludens-dev
 ```
 
-前端开发阶段可在保持 `serve` 运行的同时执行 `npm run dev --workspace @ludensagent/console`，Vite 会自动将 `/api` 代理至 `http://127.0.0.1:7777`。
+前端开发阶段可在保持 `serve` 运行的同时执行 `npm run dev --workspace @ludensagent/web`，Vite 会自动将 `/api` 代理至 `http://127.0.0.1:7777`。
 
 ### 运行单会话 Gridworld 示例
 
@@ -170,7 +170,7 @@ export default defineAdapterCatalog([createGridworldAdapterModule()]);
 |---|---|---|---|
 | 监听地址 | `127.0.0.1` | `LUDENS_CONTROL_HOST` | `host` |
 | 监听端口 | `7777` | `LUDENS_CONTROL_PORT` | `port` |
-| 静态控制台目录 | `apps/console/dist`（存在时） | `LUDENS_CONTROL_STATIC` | `staticDir` |
+| 静态控制台目录 | `apps/web/dist`（存在时） | `LUDENS_CONTROL_STATIC` | `staticDir` |
 | 最大请求体 | `1 MiB` | `LUDENS_CONTROL_MAX_BODY_BYTES` | `maxBodyBytes` |
 | 幂等键 TTL | `600000 ms` | `LUDENS_CONTROL_IDEMPOTENCY_TTL_MS` | `idempotencyTtlMs` |
 | 幂等键上限 | `1000` | `LUDENS_CONTROL_IDEMPOTENCY_MAX_ENTRIES` | `idempotencyMaxEntries` |
@@ -190,7 +190,7 @@ npm test
 
 # 运行单个工作区测试
 npm run test --workspace @ludensagent/core
-npm run test --workspace @ludensagent/console
+npm run test --workspace @ludensagent/web
 
 # 使用 Node 原生覆盖率运行后端测试
 node --test --experimental-test-coverage "packages/core/test/**/*.test.ts"
