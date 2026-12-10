@@ -238,4 +238,4 @@ npm run bench:cache --workspace @ludensagent/core
 
 ## 许可证
 
-`@ludensagent/core` 在 [`packages/core/package.json`](packages/core/package.json) 中声明使用 **Apache-2.0 协议**；仓库根目录暂未添加独立的 `LICENSE` 文件。
+Ludens 采用 **Apache-2.0 协议** 开源，完整条款与归属声明见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。

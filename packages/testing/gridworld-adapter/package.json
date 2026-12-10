@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Minimal original grid world used to verify Ludens composition contracts.",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",

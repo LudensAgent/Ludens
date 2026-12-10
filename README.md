@@ -242,4 +242,4 @@ Architecture Decision Records (`0001`–`0034`) are maintained in [`docs/adr/`](
 
 ## License
 
-`@ludensagent/core` declares the **Apache License 2.0** in [`packages/core/package.json`](packages/core/package.json). A repository-root `LICENSE` file has not yet been added.
+Ludens is licensed under the **Apache License 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
