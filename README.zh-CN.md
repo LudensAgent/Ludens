@@ -28,14 +28,14 @@ Ludens 将游戏无关的心智运行时、技能系统、记忆与知识资源�
 
 ## 架构概览
 
-![Ludens L0-L5 架构全景图：控制面与 Web 控制台（L5）、应用组合内核（L4）、心智运行时（L3）、领域底座三包（L2）、游戏适配层（L1）与外部游戏世界（L0）](docs/images/architecture.zh-CN.svg)
+![Ludens L0-L5 架构全景图：控制面与 Web 控制台（L5）、应用组合内核（L4）、心智运行时（L3）、领域底座三包（L2）、游戏适配层（L1）与外部游戏世界（L0）](assets/images/architecture.zh-CN.svg)
 
 ### 仓库结构
 
 | 路径 | 包名 | 架构层级 | 核心职责 |
 |---|---|---|---|
-| [`apps/web`](apps/web) | `@ludensagent/web` | L5 · Web 控制台 | React 18 + Vite 8 + Three.js 控制台（8-Tab 会话观察台、3D 体素图集、Blueprint Studio、管理与审计）。 |
-| [`packages/control-plane`](packages/control-plane) | `@ludensagent/control-plane` | L5 · 控制面与 CLI | 本地 HTTP/SSE 运维 API（`/api/v1`）、`ludens` CLI（`serve`/`supervise`/`daemon`）、鉴权、幂等、`steh-telemetry` 与审计日志。 |
+| [`apps/web`](apps/web) | `@ludensagent/web` | L5 · Web UI | React 18 + Vite 8 + Three.js 控制台（8-Tab 会话观察台、3D Voxel Atlas、Blueprint Studio、管理与审计）。 |
+| [`packages/control-plane`](packages/control-plane) | `@ludensagent/control-plane` | L5 · 控制面与 CLI | 本地 HTTP/SSE 运维 API（`/api/v1`）、`ludens` CLI（`setup`/`serve`/`supervise`/`daemon`）、鉴权、幂等、Token 分桶统计、`steh-telemetry` 与审计日志。 |
 | [`packages/composition`](packages/composition) | `@ludensagent/composition` | L4 · 应用组合内核 | 唯一生产 `createMindRuntimeInst` 装配点、适配器目录与 Host/Lease、共享存储、SessionService/Driver/Supervisor 及生命周期钩子。 |
 | [`packages/core`](packages/core) | `@ludensagent/core` | L3 · 心智运行时 | 游戏无关认知核心：Agent Loop、上下文引擎、推理模式、P5–P8 子系统、F4/F5 渐进披露与工作区、模型 Provider。 |
 | [`packages/capabilities`](packages/capabilities) | `@ludensagent/capabilities` | L2 · 领域底座（能力） | 技能契约、追加式注册表、Schema-1 IR 与 `ludens.skill-js` AST 校验、发现、闭包解析与演化分析。 |
@@ -43,8 +43,7 @@ Ludens 将游戏无关的心智运行时、技能系统、记忆与知识资源�
 | [`packages/cognitive-resources`](packages/cognitive-resources) | `@ludensagent/cognitive-resources` | L2 · 领域底座（认知） | 记忆（SQLite/Hindsight）、知识库（FTS5）、世界模型、空间认知、五维情绪、通用认知核心与学习记录。 |
 | [`packages/testing/gridworld-adapter`](packages/testing/gridworld-adapter) | `@ludensagent/gridworld-adapter` | L1 · 游戏适配（参考） | 中性 8×8 网格世界参考适配器，用于校验组合契约并对进程内 L0 世界运行离线冒烟测试。 |
 | [`examples`](examples) | — | 示例 | `MindRuntime`、单会话 Gridworld 组合、控制面适配器目录与 P8 诊断的可运行示例。 |
-| [`scripts`](scripts) | — | 脚本 | 运维验证脚本（`console-smoke.mjs`、`supervise.mjs`、`verify-capabilities-package.mjs`）。 |
-| [`docs`](docs) | — | 文档 | 架构规范、ADR（`docs/adr/`）、LIP（`docs/lips/`）、运行时指南与操作手册。 |
+| [`scripts`](scripts) | — | 脚本 | 启动器与运维验证脚本（`setup.mjs`、`console-smoke.mjs`、`supervise.mjs`、`verify-capabilities-package.mjs`）。 |
 
 ## 快速开始
 
@@ -56,9 +55,10 @@ Ludens 将游戏无关的心智运行时、技能系统、记忆与知识资源�
 git clone https://github.com/LudensAgent/Ludens.git
 cd Ludens
 npm install
+npm start
 ```
 
-> `@ludensagent/web` 依赖公开包 `@ludensagent/minecraft-3d-memory@0.11.8` 以提供 Voxel Atlas 离线寻路预览。如需接入真实的 Minecraft Java 1.20.1 服务器，请按 [Minecraft 参考适配器部署手册](docs/extensions/minecraft-adapter-deployment.md) 额外安装 `@ludensagent/minecraft-adapter`。
+> `@ludensagent/web` 依赖公开包 `@ludensagent/minecraft-3d-memory@0.11.8` 以提供 Voxel Atlas 离线寻路预览。如需接入真实的 Minecraft Java 1.20.1 服务器，可通过内置安装向导或 [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts) 安装 `@ludensagent/minecraft-adapter`。
 
 ### 启动控制面与 Web 控制台
 
@@ -145,11 +145,9 @@ await runtime.shutdown();
 await storage.close();
 ```
 
-渐进式工具披露、ContextState 工作区、外部执行与恢复组合（A0–A4）详见 [docs/runtime/mind-runtime.md](docs/runtime/mind-runtime.md)。
-
 ## 接入游戏适配器
 
-游戏通过静态链接的 `GameAdapterModule` 模块接入，由操作者在目录文件中显式声明；数据包清单 `ludens.game.json`（规范见 [`docs/architecture/schemas/ludens-game-manifest.schema.json`](docs/architecture/schemas/ludens-game-manifest.schema.json)）仅承载数据。安装包或注册技能不会隐式授予执行权限（Grant）。
+游戏通过 `GameAdapterModule` 模块接入，可通过安装向导插件安装器加载，或在操作者目录文件中静态声明；数据包清单 `ludens.game.json` 仅承载数据。安装包或注册技能不会隐式授予执行权限（Grant）。
 
 ```ts
 import { defineAdapterCatalog } from "@ludensagent/composition/packages";
@@ -159,7 +157,7 @@ export default defineAdapterCatalog([createGridworldAdapterModule()]);
 ```
 
 - 内置参考目录：[`examples/control-plane/adapters.catalog.ts`](examples/control-plane/adapters.catalog.ts)
-- 外部 Minecraft 适配器模板与部署手册：[`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts)、[docs/extensions/minecraft-adapter-deployment.md](docs/extensions/minecraft-adapter-deployment.md)
+- 外部 Minecraft 适配器目录模板：[`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts)
 
 ## 配置
 
@@ -176,8 +174,6 @@ export default defineAdapterCatalog([createGridworldAdapterModule()]);
 | 幂等键上限 | `1000` | `LUDENS_CONTROL_IDEMPOTENCY_MAX_ENTRIES` | `idempotencyMaxEntries` |
 | 审计日志轮转大小 | `5 MiB` | `LUDENS_CONTROL_AUDIT_MAX_BYTES` | `auditMaxBytes` |
 | 世界代次 | 隐式 `default` | `LUDENS_WORLD_GENERATION` | `worldGeneration` |
-
-完整接口定义、错误码与 SSE 事件流规范见 [docs/extensions/control-plane-api.md](docs/extensions/control-plane-api.md)。
 
 ## 测试与验证
 
@@ -216,18 +212,7 @@ npm run bench:cache --workspace @ludensagent/core
 | [INSTALL.md](INSTALL.md) | 面向 AI Agent 的可执行安装与验收手册（含 `OBJECTIVE`、`DONE WHEN` 与安全护栏）。 |
 | [AGENTS.md](AGENTS.md) | 强制开发规范、Agent 自主权边界与评审流程。 |
 | [CODING_STANDARDS.md](CODING_STANDARDS.md) | 代码审查标准、`@ludensagent/core/<module>` 导入约束与测试接缝规则。 |
-| [docs/runtime/mind-runtime.md](docs/runtime/mind-runtime.md) | MindRuntime 公开 API、A0–A4 组合配置与生命周期契约。 |
-| [docs/extensions/control-plane-api.md](docs/extensions/control-plane-api.md) | 控制面 CLI、鉴权、幂等、REST 接口与 SSE 事件规范。 |
-| [docs/extensions/package-lifecycle-operation-manual.md](docs/extensions/package-lifecycle-operation-manual.md) | 适配器包的预检、安装、启用与生命周期操作手册。 |
-| [docs/extensions/provider-operation-manual.md](docs/extensions/provider-operation-manual.md) | 模型提供方配置与 Prompt 缓存验证手册。 |
-| [docs/extensions/minecraft-adapter-deployment.md](docs/extensions/minecraft-adapter-deployment.md) | 外部 `@ludensagent/minecraft-adapter` 参考适配器部署手册。 |
-| [docs/architecture/l3-game-integration-architecture.md](docs/architecture/l3-game-integration-architecture.md) | 游戏接入分层架构与边界定义。 |
-| [docs/architecture/l3-composition-and-trust-boundary.md](docs/architecture/l3-composition-and-trust-boundary.md) | 应用组合规则与可执行代码信任边界。 |
-| [docs/architecture/l5-cognitive-information-resources.md](docs/architecture/l5-cognitive-information-resources.md) | 记忆、知识库、世界模型与空间认知架构。 |
-| [docs/lips/README.md](docs/lips/README.md) | Ludens 改进提案（LIP）流程与索引。 |
 | [examples/mind-runtime/README.md](examples/mind-runtime/README.md) | MindRuntime 本地示例说明与报告解读。 |
-
-全部架构决策记录（ADR `0001`–`0034`）位于 [`docs/adr/`](docs/adr/)。
 
 ## 已知限制
 

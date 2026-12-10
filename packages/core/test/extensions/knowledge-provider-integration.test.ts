@@ -26,12 +26,12 @@ import {
 // context, tasks, or executions.
 const DOCUMENT_PATH = join(
   import.meta.dirname,
-  "../../../../docs/architecture/l5-cognitive-information-resources.md",
+  "../../../cognitive-resources/test/fixtures/knowledge-architecture-sample.md",
 );
 const SCOPE: ResourceScope = { type: "agent", agentId: "agent:knowledge-e2e" };
 const CONTEXT = { scope: SCOPE };
 const SOURCE: KnowledgeSourceIdentity = {
-  canonicalId: "repo:docs/architecture/l5-cognitive-information-resources.md",
+  canonicalId: "repo:fixtures/knowledge-architecture-sample.md",
   sourceProviderId: "repo",
   sourceRevision: "git:v3.0",
   fetchedAt: 1_000,

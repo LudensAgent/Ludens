@@ -21,7 +21,7 @@ import {
 // reads, applicability filtering, incremental update and old-ref retention.
 const DOCUMENT_PATH = join(
   import.meta.dirname,
-  "../../../docs/architecture/l5-cognitive-information-resources.md",
+  "fixtures/knowledge-architecture-sample.md",
 );
 const SCOPE = { type: "agent", agentId: "agent:real-source" } as const;
 const CONTEXT = { scope: SCOPE };
@@ -32,7 +32,7 @@ const DOMAIN = {
   sourceProviderIds: ["repo"],
 } as const;
 const SOURCE: KnowledgeSourceIdentity = {
-  canonicalId: "repo:docs/architecture/l5-cognitive-information-resources.md",
+  canonicalId: "repo:fixtures/knowledge-architecture-sample.md",
   sourceProviderId: "repo",
   fetchedAt: 1_000,
   authority: "official",

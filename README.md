@@ -31,14 +31,14 @@ and adapter runtimes are linked statically through an operator-controlled catalo
 
 ## How it works
 
-![Ludens L0-L5 architecture: Web Console and Control Plane (L5), Application Composition Kernel (L4), Mind Runtime (L3), Domain Foundation packages (L2), Game Adapters (L1), and External Game Worlds (L0)](docs/images/architecture.svg)
+![Ludens L0-L5 architecture: Web Console and Control Plane (L5), Application Composition Kernel (L4), Mind Runtime (L3), Domain Foundation packages (L2), Game Adapters (L1), and External Game Worlds (L0)](assets/images/architecture.svg)
 
 ### Repository layout
 
 | Path | Package | Layer | Role |
 |---|---|---|---|
 | [`apps/web`](apps/web) | `@ludensagent/web` | L5 · Web UI | React 18 + Vite 8 + Three.js operator console (8-tab Sessions, 3D Voxel Atlas, Blueprint Studio, management & audit). |
-| [`packages/control-plane`](packages/control-plane) | `@ludensagent/control-plane` | L5 · Control Plane | Local HTTP/SSE operator API (`/api/v1`), `ludens` CLI (`serve`/`supervise`/`daemon`), auth, idempotency, `steh-telemetry` and audit log. |
+| [`packages/control-plane`](packages/control-plane) | `@ludensagent/control-plane` | L5 · Control Plane | Local HTTP/SSE operator API (`/api/v1`), `ludens` CLI (`setup`/`serve`/`supervise`/`daemon`), auth, idempotency, token bucket stats, `steh-telemetry` and audit log. |
 | [`packages/composition`](packages/composition) | `@ludensagent/composition` | L4 · Composition Kernel | Sole production `createMindRuntimeInst` assembly point, adapter catalog/host/lease, shared stores, SessionService/Driver/Supervisor and lifecycle hooks. |
 | [`packages/core`](packages/core) | `@ludensagent/core` | L3 · Mind Runtime | Game-agnostic cognitive core: Agent Loop, Context Engine, Reasoning, P5–P8 subsystems, F4/F5 disclosure & workspace, and LLM Providers. |
 | [`packages/capabilities`](packages/capabilities) | `@ludensagent/capabilities` | L2 · Domain (Capabilities) | Skill contracts, append-only registry, Schema-1 IR & `ludens.skill-js` AST validation, discovery, resolution and evolution. |
@@ -46,8 +46,7 @@ and adapter runtimes are linked statically through an operator-controlled catalo
 | [`packages/cognitive-resources`](packages/cognitive-resources) | `@ludensagent/cognitive-resources` | L2 · Domain (Cognition) | Memory (SQLite/Hindsight), Knowledge (FTS5), World Model, Spatial Cognition, 5D Affect, General Cognitive Core and learning records. |
 | [`packages/testing/gridworld-adapter`](packages/testing/gridworld-adapter) | `@ludensagent/gridworld-adapter` | L1 · Game Adapter (Ref) | Neutral 8×8 gridworld adapter used to test composition contracts and run offline smoke checks against an in-process L0 world. |
 | [`examples`](examples) | — | Examples | Runnable `MindRuntime`, single-session Gridworld, Control Plane adapter catalog and P8 diagnostics examples. |
-| [`scripts`](scripts) | — | Scripts | Operator verification scripts (`console-smoke.mjs`, `supervise.mjs`, `verify-capabilities-package.mjs`). |
-| [`docs`](docs) | — | Docs | Architecture specs, ADRs (`docs/adr/`), LIPs (`docs/lips/`), runtime guides and operation manuals. |
+| [`scripts`](scripts) | — | Scripts | Launcher and verification scripts (`setup.mjs`, `console-smoke.mjs`, `supervise.mjs`, `verify-capabilities-package.mjs`). |
 
 ## Quick start
 
@@ -59,9 +58,10 @@ Requires **Node.js 24+** (verified on `v24.14.1`) and **npm 10+**. Backend works
 git clone https://github.com/LudensAgent/Ludens.git
 cd Ludens
 npm install
+npm start
 ```
 
-> `@ludensagent/web` depends on the published `@ludensagent/minecraft-3d-memory@0.11.8` package for offline Voxel Atlas pathfinding preview. To connect a live Minecraft Java 1.20.1 server, also install `@ludensagent/minecraft-adapter` following the [Minecraft Adapter Deployment Manual](docs/extensions/minecraft-adapter-deployment.md).
+> `@ludensagent/web` depends on the published `@ludensagent/minecraft-3d-memory@0.11.8` package for offline Voxel Atlas pathfinding preview. To connect a live Minecraft Java 1.20.1 server, install `@ludensagent/minecraft-adapter` via the built-in Setup Wizard or [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts).
 
 ### Run the Control Plane and Web Console
 
@@ -149,11 +149,9 @@ await runtime.shutdown();
 await storage.close();
 ```
 
-See [docs/runtime/mind-runtime.md](docs/runtime/mind-runtime.md) for progressive tool disclosure, ContextState workspaces, external execution and restart configurations (A0–A4).
-
 ## Integrating a game adapter
 
-Adapters are statically linked `GameAdapterModule` packages declared in an operator-owned catalog file. Package manifests (`ludens.game.json`, validated against [`docs/architecture/schemas/ludens-game-manifest.schema.json`](docs/architecture/schemas/ludens-game-manifest.schema.json)) carry data only; installing a package or registering a skill never creates an execution grant.
+Adapters are `GameAdapterModule` packages loaded via the Setup Wizard plugin installer or declared statically in an operator-owned catalog file. Package manifests (`ludens.game.json`) carry data only; installing a package or registering a skill never creates an execution grant.
 
 ```ts
 import { defineAdapterCatalog } from "@ludensagent/composition/packages";
@@ -163,7 +161,7 @@ export default defineAdapterCatalog([createGridworldAdapterModule()]);
 ```
 
 - Reference built-in catalog: [`examples/control-plane/adapters.catalog.ts`](examples/control-plane/adapters.catalog.ts)
-- External Minecraft adapter template & deployment guide: [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts) and [docs/extensions/minecraft-adapter-deployment.md](docs/extensions/minecraft-adapter-deployment.md)
+- External Minecraft adapter catalog template: [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts)
 
 ## Configuration
 
@@ -180,8 +178,6 @@ Safety switches (`--allow-remote`, `--no-auth`) are explicit-only and are never 
 | Idempotency entries | `1000` | `LUDENS_CONTROL_IDEMPOTENCY_MAX_ENTRIES` | `idempotencyMaxEntries` |
 | Audit rotation size | `5 MiB` | `LUDENS_CONTROL_AUDIT_MAX_BYTES` | `auditMaxBytes` |
 | World generation | implicit `default` | `LUDENS_WORLD_GENERATION` | `worldGeneration` |
-
-See [docs/extensions/control-plane-api.md](docs/extensions/control-plane-api.md) for the complete endpoint specification, error codes and SSE protocol.
 
 ## Testing and verification
 
@@ -220,18 +216,7 @@ Automated suites and scripted examples verify contracts, state transitions, perm
 | [INSTALL.md](INSTALL.md) | Agent-executable installation and verification runbook (`OBJECTIVE`, `DONE WHEN`, guardrails). |
 | [AGENTS.md](AGENTS.md) | Mandatory development rules, Agent autonomy boundaries and review workflow. |
 | [CODING_STANDARDS.md](CODING_STANDARDS.md) | Code review standards, `@ludensagent/core/<module>` import rules and testing seams. |
-| [docs/runtime/mind-runtime.md](docs/runtime/mind-runtime.md) | MindRuntime public API, A0–A4 configurations and lifecycle contracts. |
-| [docs/extensions/control-plane-api.md](docs/extensions/control-plane-api.md) | Control Plane CLI, auth, idempotency, REST routes and SSE events. |
-| [docs/extensions/package-lifecycle-operation-manual.md](docs/extensions/package-lifecycle-operation-manual.md) | Adapter package installation, enablement and lifecycle operations. |
-| [docs/extensions/provider-operation-manual.md](docs/extensions/provider-operation-manual.md) | Model provider setup and prompt-cache verification. |
-| [docs/extensions/minecraft-adapter-deployment.md](docs/extensions/minecraft-adapter-deployment.md) | Deploying the external `@ludensagent/minecraft-adapter` module. |
-| [docs/architecture/l3-game-integration-architecture.md](docs/architecture/l3-game-integration-architecture.md) | Game integration architecture and layer responsibilities. |
-| [docs/architecture/l3-composition-and-trust-boundary.md](docs/architecture/l3-composition-and-trust-boundary.md) | Composition kernel rules and executable-code trust boundary. |
-| [docs/architecture/l5-cognitive-information-resources.md](docs/architecture/l5-cognitive-information-resources.md) | Memory, Knowledge, World Model and Spatial Cognition architecture. |
-| [docs/lips/README.md](docs/lips/README.md) | Ludens Improvement Proposals (LIP) governance and index. |
 | [examples/mind-runtime/README.md](examples/mind-runtime/README.md) | Local MindRuntime examples and report interpretation. |
-
-Architecture Decision Records (`0001`–`0034`) are maintained in [`docs/adr/`](docs/adr/).
 
 ## Known limitations
 
