@@ -2,8 +2,11 @@ import { useEffect, useMemo, useState } from "react";
 import type {
   SessionStateView,
   SessionStehTelemetryView,
+  TokenUsageBucketMinutesView,
 } from "@ludensagent/control-plane/api-types";
+import { useResource } from "@ludensagent/web/api/use-resource";
 import { InteractiveAreaChart, InteractiveBarChart } from "@ludensagent/web/charts";
+import { useConsole } from "@ludensagent/web/console-context";
 import { shortTime } from "@ludensagent/web/format";
 import { tr, useLocale } from "@ludensagent/web/i18n";
 import {
@@ -15,6 +18,8 @@ import {
 } from "@ludensagent/web/icons";
 import {
   LLM_PRICING_PRESETS,
+  TOKEN_USAGE_GRANULARITIES,
+  buildTokenBucketChartSeries,
   calculateLlmCost,
   calculateSingleCallCost,
   clearSavedPricing,
@@ -22,10 +27,14 @@ import {
   extractSessionTokenTotals,
   formatCompactTokens,
   formatCurrency,
+  formatGranularityLabel,
   loadSavedPricing,
   savePricing,
+  tokenUsageRangeFromMs,
+  tokenUsageTotalsToSessionTotals,
   type CurrencyCode,
   type LlmPricingConfig,
+  type TokenUsageRangeKey,
 } from "@ludensagent/web/pages/llm-cost";
 import { compactRunId, stehSummary } from "@ludensagent/web/pages/session-selectors";
 import type { SessionLiveModel } from "@ludensagent/web/stream/session-model";
@@ -52,10 +61,53 @@ export function SessionUsagePanel({
   readonly onRefresh?: () => void;
 }) {
   useLocale();
-  const totals = useMemo(
+  const { api } = useConsole();
+  const [usageRange, setUsageRange] = useState<TokenUsageRangeKey>("all");
+  const [selectedGranularity, setSelectedGranularity] =
+    useState<TokenUsageBucketMinutesView | null>(null);
+
+  const tokenUsageRes = useResource(
+    (signal) => {
+      const fromMs = tokenUsageRangeFromMs(usageRange);
+      return api.getTokenUsage(
+        {
+          scope: "session",
+          sessionKey,
+          ...(fromMs === undefined ? {} : { fromMs }),
+          ...(selectedGranularity === null
+            ? {}
+            : { granularityMinutes: selectedGranularity }),
+        },
+        { signal }
+      );
+    },
+    [sessionKey, usageRange, selectedGranularity]
+  );
+
+  const serverUsage = tokenUsageRes.data ?? null;
+  const effectiveGranularity: TokenUsageBucketMinutesView =
+    selectedGranularity ?? serverUsage?.granularityMinutes ?? 60;
+  const serverEnabled = serverUsage?.enabled ?? true;
+
+  const stehTotals = useMemo(
     () => extractSessionTokenTotals(persistedSteh, live.modelCalls, modelHint),
     [persistedSteh, live.modelCalls, modelHint]
   );
+
+  const totals = useMemo(() => {
+    if (
+      serverUsage !== null &&
+      (serverUsage.totals.callCount > 0 || serverUsage.buckets.length > 0)
+    ) {
+      return tokenUsageTotalsToSessionTotals(serverUsage.totals, {
+        modelHint: serverUsage.byModel[0]?.model ?? stehTotals.modelHint,
+        recentCalls: stehTotals.recentCalls,
+        windowCount: stehTotals.windowCount,
+        totalETok: stehTotals.totalETok,
+      });
+    }
+    return stehTotals;
+  }, [serverUsage, stehTotals]);
 
   const steh = useMemo(
     () =>
@@ -72,12 +124,15 @@ export function SessionUsagePanel({
   const [pricing, setPricing] = useState<LlmPricingConfig>(() =>
     loadSavedPricing(totals.modelHint)
   );
-  const [chartTab, setChartTab] = useState<"hourly" | "breakdown" | "hitRate">("hourly");
+  const [chartTab, setChartTab] = useState<
+    "bucketTokens" | "bucketCost" | "breakdown" | "hitRate"
+  >("bucketTokens");
   const [recentPage, setRecentPage] = useState(1);
   const recentPageSize = 10;
 
   useEffect(() => {
     setRecentPage(1);
+    setSelectedGranularity(null);
   }, [sessionKey]);
 
   useEffect(() => {
@@ -126,17 +181,26 @@ export function SessionUsagePanel({
   const missPct = totalTokens > 0 ? (totals.cacheMissTokens / totalTokens) * 100 : 0;
   const outPct = totalTokens > 0 ? (totals.outputTokens / totalTokens) * 100 : 0;
 
-  const costChartRows = useMemo(
+  const bucketSeries = useMemo(
     () =>
-      steh.rows.map((row) => ({
-        ...row,
-        value: Number((row.value * pricing.cacheMissPerMillion).toFixed(4)),
-        ...(row.secondary === undefined
-          ? {}
-          : { secondary: Number((row.secondary * pricing.cacheMissPerMillion).toFixed(4)) }),
-      })),
-    [steh.rows, pricing.cacheMissPerMillion]
+      serverUsage === null
+        ? { tokenRows: [], costRows: [], hitRateRows: [] }
+        : buildTokenBucketChartSeries(serverUsage.buckets, pricing, usageRange),
+    [serverUsage, pricing, usageRange]
   );
+
+  const costChartRows = useMemo(() => {
+    if (bucketSeries.costRows.length > 0) {
+      return [...bucketSeries.costRows];
+    }
+    return steh.rows.map((row) => ({
+      ...row,
+      value: Number((row.value * pricing.cacheMissPerMillion).toFixed(4)),
+      ...(row.secondary === undefined
+        ? {}
+        : { secondary: Number((row.secondary * pricing.cacheMissPerMillion).toFixed(4)) }),
+    }));
+  }, [bucketSeries.costRows, steh.rows, pricing.cacheMissPerMillion]);
 
   const breakdownBarRows = useMemo(
     () =>
@@ -199,6 +263,9 @@ export function SessionUsagePanel({
           )}
         </span>
         <div className="toolbar">
+          <a className="button sm text" href="#/settings">
+            <span>{tr("分桶设置", "Bucket Settings")}</span>
+          </a>
           {developerMode && (
             <a
               className="button sm text"
@@ -208,14 +275,34 @@ export function SessionUsagePanel({
               <IconArrowUpRight size={13} />
             </a>
           )}
-          {onRefresh !== undefined && (
-            <button className="button sm" type="button" onClick={onRefresh}>
-              <IconRefresh size={13} />
-              <span>{tr("刷新", "Refresh")}</span>
-            </button>
-          )}
+          <button
+            className="button sm"
+            type="button"
+            onClick={() => {
+              tokenUsageRes.reload();
+              onRefresh?.();
+            }}
+          >
+            <IconRefresh size={13} />
+            <span>{tr("刷新", "Refresh")}</span>
+          </button>
         </div>
       </div>
+
+      {!serverEnabled && (
+        <div className="note" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+          <span>
+            {tr(
+              "Token 分桶统计当前已在设置中关闭（仍显示已保存的历史统计与本次实时采样）。",
+              "Token bucket statistics are currently disabled in Settings (historical data and live session telemetry still shown)."
+            )}
+          </span>
+          <a className="button sm text" href="#/settings">
+            <span>{tr("前往设置开启", "Enable in Settings")}</span>
+            <IconArrowUpRight size={13} />
+          </a>
+        </div>
+      )}
 
       {/* 4-Metric KPI Strip */}
       <section className="kpi-strip" aria-label={tr("LLM 费用摘要", "LLM Cost Summary")}>
@@ -571,55 +658,126 @@ export function SessionUsagePanel({
         </section>
       </div>
 
-      {/* Multi-view Cost & Cache Charts */}
-      <section className="panel stack-sm" aria-label="LLM 费用与缓存图表">
+      {/* Multi-view Time-Bucketed Token, Cost & Cache Charts */}
+      <section className="panel stack-sm" aria-label={tr("LLM 分桶趋势与缓存图表", "LLM Bucketed Usage & Cache Charts")}>
         <div className={styles.sectionHead}>
           <div className={styles.traceRow}>
             <h2>
-              {chartTab === "hourly"
-                ? "每小时参考费用趋势"
-                : chartTab === "breakdown"
-                  ? "分项费用构成对比"
-                  : "近期单次调用缓存命中率"}
+              {chartTab === "bucketTokens"
+                ? tr(
+                    `Token 分桶消耗趋势（${formatGranularityLabel(effectiveGranularity)}）`,
+                    `Bucketed Token Usage (${formatGranularityLabel(effectiveGranularity)})`
+                  )
+                : chartTab === "bucketCost"
+                  ? tr(
+                      `参考费用分桶趋势（${formatGranularityLabel(effectiveGranularity)}）`,
+                      `Bucketed Cost Trend (${formatGranularityLabel(effectiveGranularity)})`
+                    )
+                  : chartTab === "breakdown"
+                    ? tr("分项费用构成对比", "Cost Breakdown")
+                    : tr("缓存命中率趋势", "Cache Hit Rate Trend")}
             </h2>
-            {chartTab === "hourly" && steh.available && (
-              <Badge tone={steh.confidence === "standard" ? "positive" : "info"}>
-                {steh.activeWindows} 个活跃窗
+            {bucketSeries.tokenRows.length > 0 && (
+              <Badge tone="info">
+                {tr(
+                  `${bucketSeries.tokenRows.length} 个时间桶`,
+                  `${bucketSeries.tokenRows.length} buckets`
+                )}
               </Badge>
             )}
           </div>
-          <div className="segmented" role="group" aria-label="费用图表切换">
+          <div className="segmented" role="group" aria-label={tr("费用图表切换", "Chart View")}>
             <button
               type="button"
-              aria-pressed={chartTab === "hourly"}
-              onClick={() => setChartTab("hourly")}
+              aria-pressed={chartTab === "bucketTokens"}
+              onClick={() => setChartTab("bucketTokens")}
             >
-              每小时费用
+              {tr("Token 趋势", "Tokens")}
+            </button>
+            <button
+              type="button"
+              aria-pressed={chartTab === "bucketCost"}
+              onClick={() => setChartTab("bucketCost")}
+            >
+              {tr("费用趋势", "Cost")}
             </button>
             <button
               type="button"
               aria-pressed={chartTab === "breakdown"}
               onClick={() => setChartTab("breakdown")}
             >
-              费用构成
+              {tr("费用构成", "Breakdown")}
             </button>
             <button
               type="button"
               aria-pressed={chartTab === "hitRate"}
               onClick={() => setChartTab("hitRate")}
             >
-              缓存命中率
+              {tr("缓存命中率", "Hit Rate")}
             </button>
           </div>
         </div>
-        {chartTab === "hourly" ? (
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "8px 12px" }}>
+          <div className="segmented" role="group" aria-label={tr("时间范围", "Time Range")}>
+            {(["1h", "24h", "7d", "30d", "all"] as const).map((rangeKey) => (
+              <button
+                key={rangeKey}
+                type="button"
+                aria-pressed={usageRange === rangeKey}
+                onClick={() => setUsageRange(rangeKey)}
+              >
+                {rangeKey === "all" ? tr("全部", "All") : rangeKey}
+              </button>
+            ))}
+          </div>
+          <div className="segmented" role="group" aria-label={tr("图表展示粒度", "Display Granularity")}>
+            {TOKEN_USAGE_GRANULARITIES.map((minutes) => (
+              <button
+                key={minutes}
+                type="button"
+                aria-pressed={effectiveGranularity === minutes}
+                onClick={() => setSelectedGranularity(minutes)}
+              >
+                {formatGranularityLabel(minutes)}
+              </button>
+            ))}
+          </div>
+        </div>
+        {chartTab === "bucketTokens" ? (
           <InteractiveAreaChart
-            unit={`${currencySymbol}/h`}
-            legend={["瞬时每小时费用", "平均每小时费用"]}
-            secondaryLabel="平均每小时费用"
+            unit="tokens"
+            legend={[
+              tr(
+                `总 Token (${formatGranularityLabel(effectiveGranularity)}桶)`,
+                `Total (${formatGranularityLabel(effectiveGranularity)})`
+              ),
+              tr("缓存命中", "Cache Hit"),
+            ]}
+            rows={[...bucketSeries.tokenRows]}
+            dataLabel={tr("Token 分桶消耗", "Bucketed Token Usage")}
+            empty={tr(
+              "当前时间范围内暂无分桶 Token 数据，模型调用完成后将在后台线程异步写入。",
+              "No bucketed token data in this range yet. Recorded asynchronously after model calls."
+            )}
+            accent="sky"
+          />
+        ) : chartTab === "bucketCost" ? (
+          <InteractiveAreaChart
+            unit={bucketSeries.costRows.length > 0 ? currencySymbol : `${currencySymbol}/h`}
+            legend={
+              bucketSeries.costRows.length > 0
+                ? [
+                    tr(
+                      `参考费用 (${formatGranularityLabel(effectiveGranularity)}桶)`,
+                      `Est. Cost (${formatGranularityLabel(effectiveGranularity)})`
+                    ),
+                  ]
+                : [tr("瞬时每小时费用", "Instant /h"), tr("平均每小时费用", "Avg /h")]
+            }
+            secondaryLabel={bucketSeries.costRows.length > 0 ? undefined : tr("平均每小时费用", "Avg /h")}
             rows={costChartRows}
-            dataLabel="LLM 每小时参考费用"
-            empty="等待模型调用以生成每小时费用趋势。"
+            dataLabel={tr("LLM 参考费用趋势", "LLM Estimated Cost Trend")}
+            empty={tr("等待模型调用以生成费用趋势。", "Waiting for model calls to chart cost trend.")}
             accent="sky"
           />
         ) : chartTab === "breakdown" ? (
@@ -627,17 +785,28 @@ export function SessionUsagePanel({
             unit={currencySymbol}
             legend={[]}
             rows={breakdownBarRows}
-            dataLabel="分项预估费用"
-            empty="暂无分项费用数据。"
+            dataLabel={tr("分项预估费用", "Cost Breakdown")}
+            empty={tr("暂无分项费用数据。", "No breakdown data yet.")}
             accent="lavender"
           />
         ) : (
           <InteractiveAreaChart
             unit="%"
-            legend={["单次输入缓存命中率"]}
-            rows={recentHitRateRows}
-            dataLabel="单次调用缓存命中率"
-            empty="等待新的模型调用以展示近期缓存命中率波动。"
+            legend={[
+              bucketSeries.hitRateRows.length > 0
+                ? tr("时间桶缓存命中率", "Bucket Cache Hit Rate")
+                : tr("单次输入缓存命中率", "Per-Call Cache Hit Rate"),
+            ]}
+            rows={
+              bucketSeries.hitRateRows.length > 0
+                ? [...bucketSeries.hitRateRows]
+                : recentHitRateRows
+            }
+            dataLabel={tr("缓存命中率", "Cache Hit Rate")}
+            empty={tr(
+              "等待新的模型调用以展示缓存命中率波动。",
+              "Waiting for model calls to show cache hit rate."
+            )}
             accent="sky"
           />
         )}

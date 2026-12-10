@@ -85,6 +85,11 @@ import { createSessionRoutes } from "@ludensagent/control-plane/session-routes";
 import type { PluginInstallerSeams } from "@ludensagent/control-plane/plugin-installer";
 import { createSetupRoutes } from "@ludensagent/control-plane/setup-routes";
 import { createSessionStehStore } from "@ludensagent/control-plane/steh-telemetry";
+import {
+  createTokenUsageStore,
+  type TokenUsageStore,
+} from "@ludensagent/control-plane/token-usage";
+import { createTokenUsageRoutes } from "@ludensagent/control-plane/token-usage-routes";
 import { sanitizeOperatorError } from "@ludensagent/control-plane/operator-errors";
 import { createRunEventProjector } from "@ludensagent/control-plane/run-events";
 import { createStreamRoutes } from "@ludensagent/control-plane/stream-routes";
@@ -151,6 +156,7 @@ export interface ControlPlaneApp {
   readonly events: EventHub;
   readonly streamTickets: StreamTicketStore;
   readonly externalSignalChannels: ExternalSignalChannelRegistry;
+  readonly tokenUsage: TokenUsageStore;
   /** Restores Sessions whose last phase was running/paused/degraded. */
   recoverSessions(): Promise<
     readonly {
@@ -221,6 +227,7 @@ export async function createControlPlaneApp(
     hindsight: () => activeHindsightConfig,
   });
   storesRef = stores;
+  let tokenUsageRef: TokenUsageStore | undefined;
   try {
     const stateStore = createPackageStateStore({
       path: join(options.config.dataDir, "deployment", "packages.json"),
@@ -405,9 +412,20 @@ export async function createControlPlaneApp(
       clock,
     });
     const steh = createSessionStehStore({ dataDir: options.config.dataDir });
+    const tokenUsage = createTokenUsageStore({
+      dataDir: options.config.dataDir,
+      ...(options.config.tokenUsage === undefined
+        ? {}
+        : {
+            enabled: options.config.tokenUsage.enabled,
+            bucketMinutes: options.config.tokenUsage.bucketMinutes,
+          }),
+    });
+    tokenUsageRef = tokenUsage;
     const projector = createSessionEventProjector({
       hub: events,
       steh,
+      tokenUsage,
       adapterHealth: (sessionKey) => sessions.adapterHealth(sessionKey),
     });
     const attachSession = async (sessionKey: string): Promise<void> => {
@@ -603,6 +621,10 @@ export async function createControlPlaneApp(
           ? {}
           : { heartbeatMs: options.streamHeartbeatMs }),
       }),
+      ...createTokenUsageRoutes({
+        dataDir: options.config.dataDir,
+        tokenUsage,
+      }),
       ...(options.enableSetup === false
         ? []
         : createSetupRoutes({
@@ -647,6 +669,7 @@ export async function createControlPlaneApp(
       events,
       streamTickets,
       externalSignalChannels,
+      tokenUsage,
       async recoverSessions() {
         const report: Array<{
           sessionKey: string;
@@ -784,10 +807,12 @@ export async function createControlPlaneApp(
           await closeOnce();
         } finally {
           operations.close();
+          await tokenUsage.close().catch(() => undefined);
         }
       },
     };
   } catch (error) {
+    await tokenUsageRef?.close().catch(() => undefined);
     await stores.close().catch(() => undefined);
     throw error;
   }

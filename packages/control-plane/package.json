@@ -47,6 +47,9 @@
     "./steh-telemetry": "./src/steh-telemetry.ts",
     "./stream-routes": "./src/stream-routes.ts",
     "./stream-tickets": "./src/stream-tickets.ts",
+    "./token-usage": "./src/token-usage.ts",
+    "./token-usage-routes": "./src/token-usage-routes.ts",
+    "./token-usage-worker": "./src/token-usage-worker.ts",
     "./voxel-map-reader": "./src/voxel-map-reader.ts",
     "./voxel-workspace-anchors": "./src/voxel-workspace-anchors.ts"
   },

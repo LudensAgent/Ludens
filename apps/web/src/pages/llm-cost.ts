@@ -6,7 +6,12 @@
  * frames), without requiring full `debug.llmTrace` request/response logs.
  */
 
-import type { SessionStehTelemetryView } from "@ludensagent/control-plane/api-types";
+import type {
+  SessionStehTelemetryView,
+  TokenUsageBucketMinutesView,
+  TokenUsageBucketView,
+  TokenUsageTotalsView,
+} from "@ludensagent/control-plane/api-types";
 import type { LiveModelCall } from "@ludensagent/web/stream/session-model";
 
 export type CurrencyCode = "CNY" | "USD";
@@ -504,4 +509,151 @@ export function formatCompactTokens(tokens: number): string {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
   if (tokens >= 10_000) return `${(tokens / 1_000).toFixed(1)}K`;
   return Math.round(tokens).toLocaleString("zh-CN");
+}
+
+export const TOKEN_USAGE_GRANULARITIES: readonly TokenUsageBucketMinutesView[] = [
+  1, 5, 15, 30, 60,
+];
+
+export type TokenUsageRangeKey = "1h" | "24h" | "7d" | "30d" | "all";
+
+const RANGE_DURATION_MS: Readonly<Record<Exclude<TokenUsageRangeKey, "all">, number>> = {
+  "1h": 60 * 60 * 1_000,
+  "24h": 24 * 60 * 60 * 1_000,
+  "7d": 7 * 24 * 60 * 60 * 1_000,
+  "30d": 30 * 24 * 60 * 60 * 1_000,
+};
+
+export function tokenUsageRangeFromMs(
+  range: TokenUsageRangeKey,
+  nowMs = Date.now()
+): number | undefined {
+  if (range === "all") return undefined;
+  return Math.max(0, nowMs - RANGE_DURATION_MS[range]);
+}
+
+export function formatGranularityLabel(minutes: TokenUsageBucketMinutesView): string {
+  return minutes === 60 ? "1h" : `${minutes}min`;
+}
+
+export function formatBucketLabel(
+  bucketStartMs: number,
+  range: TokenUsageRangeKey
+): string {
+  const date = new Date(bucketStartMs);
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  if (range === "1h" || range === "24h") {
+    return `${hh}:${mm}`;
+  }
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${month}-${day} ${hh}:${mm}`;
+}
+
+export function calculateTokenTotalsCost(
+  totals: Pick<
+    TokenUsageTotalsView,
+    "inputTokens" | "cacheHitTokens" | "cacheMissTokens" | "outputTokens"
+  >,
+  pricing: LlmPricingConfig
+): Omit<LlmCostBreakdown, "hourlyCost"> {
+  const M = 1_000_000;
+  const hitCost = (totals.cacheHitTokens / M) * pricing.cacheHitPerMillion;
+  const missCost = (totals.cacheMissTokens / M) * pricing.cacheMissPerMillion;
+  const outputCost = (totals.outputTokens / M) * pricing.outputPerMillion;
+  const totalCost = hitCost + missCost + outputCost;
+  const uncachedCost =
+    (totals.inputTokens / M) * pricing.cacheMissPerMillion + outputCost;
+  const savedByCache = Math.max(0, uncachedCost - totalCost);
+  return {
+    currency: pricing.currency,
+    totalCost,
+    hitCost,
+    missCost,
+    outputCost,
+    uncachedCost,
+    savedByCache,
+  };
+}
+
+export function tokenUsageTotalsToSessionTotals(
+  totals: TokenUsageTotalsView,
+  options?: {
+    readonly modelHint?: string;
+    readonly recentCalls?: readonly RecentTokenCall[];
+    readonly windowCount?: number;
+    readonly totalETok?: number;
+  }
+): SessionTokenTotals {
+  const hasCalls =
+    totals.callCount > 0 || totals.inputTokens > 0 || totals.outputTokens > 0;
+  const hitRate =
+    totals.inputTokens > 0 ? totals.cacheHitTokens / totals.inputTokens : undefined;
+  return {
+    callCount: totals.callCount,
+    inputTokens: totals.inputTokens,
+    cacheHitTokens: totals.cacheHitTokens,
+    cacheMissTokens: totals.cacheMissTokens,
+    outputTokens: totals.outputTokens,
+    totalETok: options?.totalETok ?? 0,
+    hitRate,
+    cacheKnown: totals.inputTokens > 0,
+    windowCount: options?.windowCount ?? 0,
+    modelHint: options?.modelHint,
+    source: hasCalls ? "persisted_exact" : "empty",
+    recentCalls: options?.recentCalls ?? [],
+  };
+}
+
+export interface TokenBucketChartRow {
+  readonly id: string;
+  readonly label: string;
+  readonly value: number;
+  readonly hit?: number;
+  readonly miss?: number;
+}
+
+export interface TokenBucketChartSeries {
+  readonly tokenRows: readonly TokenBucketChartRow[];
+  readonly costRows: readonly TokenBucketChartRow[];
+  readonly hitRateRows: readonly TokenBucketChartRow[];
+}
+
+export function buildTokenBucketChartSeries(
+  buckets: readonly TokenUsageBucketView[],
+  pricing: LlmPricingConfig,
+  range: TokenUsageRangeKey
+): TokenBucketChartSeries {
+  const tokenRows: TokenBucketChartRow[] = [];
+  const costRows: TokenBucketChartRow[] = [];
+  const hitRateRows: TokenBucketChartRow[] = [];
+
+  for (const bucket of buckets) {
+    const id = String(bucket.bucketStartMs);
+    const label = formatBucketLabel(bucket.bucketStartMs, range);
+    const cost = calculateTokenTotalsCost(bucket, pricing);
+    const totalTokens = bucket.inputTokens + bucket.outputTokens;
+    tokenRows.push({
+      id,
+      label,
+      value: totalTokens,
+      hit: bucket.cacheHitTokens,
+      miss: bucket.cacheMissTokens,
+    });
+    costRows.push({
+      id,
+      label,
+      value: Number(cost.totalCost.toFixed(4)),
+    });
+    if (bucket.inputTokens > 0) {
+      hitRateRows.push({
+        id,
+        label,
+        value: Number(((bucket.cacheHitTokens / bucket.inputTokens) * 100).toFixed(1)),
+      });
+    }
+  }
+
+  return { tokenRows, costRows, hitRateRows };
 }

@@ -61,6 +61,13 @@ import type {
   StandingOrderView,
   StreamTicketResponse,
   TimeIntervalView,
+  TokenUsageBucketMinutesView,
+  TokenUsageBucketView,
+  TokenUsageModelBreakdownView,
+  TokenUsageQueryResponse,
+  TokenUsageSessionBreakdownView,
+  TokenUsageSettingsView,
+  TokenUsageTotalsView,
   TranscriptEntryView,
   VoxelBoundsView,
   VoxelCellEvidenceView,
@@ -2923,5 +2930,150 @@ export function parseVoxelRegionData(value: unknown): VoxelRegionDataView {
         number
       ),
     },
+  };
+}
+
+const TOKEN_USAGE_GRANULARITIES = [1, 5, 15, 30, 60] as const;
+
+function parseTokenUsageBucketMinutes(
+  value: unknown,
+  path: string
+): TokenUsageBucketMinutesView {
+  const num = number(value, path);
+  if ((TOKEN_USAGE_GRANULARITIES as readonly number[]).includes(num)) {
+    return num as TokenUsageBucketMinutesView;
+  }
+  return fail(path, "one of 1, 5, 15, 30, 60");
+}
+
+function parseTokenUsageTotals(
+  value: unknown,
+  path: string
+): TokenUsageTotalsView {
+  const entry = object(value, path);
+  return {
+    callCount: number(entry["callCount"], `${path}.callCount`),
+    errorCount: number(entry["errorCount"], `${path}.errorCount`),
+    inputTokens: number(entry["inputTokens"], `${path}.inputTokens`),
+    cacheHitTokens: number(entry["cacheHitTokens"], `${path}.cacheHitTokens`),
+    cacheMissTokens: number(
+      entry["cacheMissTokens"],
+      `${path}.cacheMissTokens`
+    ),
+    outputTokens: number(entry["outputTokens"], `${path}.outputTokens`),
+    reasoningTokens: number(entry["reasoningTokens"], `${path}.reasoningTokens`),
+    totalDurationMs: number(
+      entry["totalDurationMs"],
+      `${path}.totalDurationMs`
+    ),
+  };
+}
+
+function parseTokenUsageBucket(
+  value: unknown,
+  path: string
+): TokenUsageBucketView {
+  const entry = object(value, path);
+  return {
+    bucketStartMs: number(entry["bucketStartMs"], `${path}.bucketStartMs`),
+    bucketMinutes: number(entry["bucketMinutes"], `${path}.bucketMinutes`),
+    ...parseTokenUsageTotals(entry, path),
+  };
+}
+
+function parseTokenUsageSessionBreakdown(
+  value: unknown,
+  path: string
+): TokenUsageSessionBreakdownView {
+  const entry = object(value, path);
+  return {
+    sessionKey: text(entry["sessionKey"], `${path}.sessionKey`),
+    lastActiveAt: number(entry["lastActiveAt"], `${path}.lastActiveAt`),
+    ...parseTokenUsageTotals(entry, path),
+  };
+}
+
+function parseTokenUsageModelBreakdown(
+  value: unknown,
+  path: string
+): TokenUsageModelBreakdownView {
+  const entry = object(value, path);
+  return {
+    model: text(entry["model"], `${path}.model`),
+    providerId: text(entry["providerId"], `${path}.providerId`),
+    ...parseTokenUsageTotals(entry, path),
+  };
+}
+
+export function parseTokenUsageSettings(
+  value: unknown
+): TokenUsageSettingsView {
+  const entry = object(value, "tokenUsageSettings");
+  return {
+    enabled: boolean(entry["enabled"], "tokenUsageSettings.enabled"),
+    bucketMinutes: parseTokenUsageBucketMinutes(
+      entry["bucketMinutes"],
+      "tokenUsageSettings.bucketMinutes"
+    ),
+  };
+}
+
+export function parseTokenUsageQuery(value: unknown): TokenUsageQueryResponse {
+  const entry = object(value, "tokenUsage");
+  return {
+    enabled: boolean(entry["enabled"], "tokenUsage.enabled"),
+    bucketMinutes: parseTokenUsageBucketMinutes(
+      entry["bucketMinutes"],
+      "tokenUsage.bucketMinutes"
+    ),
+    granularityMinutes: parseTokenUsageBucketMinutes(
+      entry["granularityMinutes"],
+      "tokenUsage.granularityMinutes"
+    ),
+    scope: oneOf(entry["scope"], "tokenUsage.scope", ["all", "session"] as const),
+    ...(entry["sessionKey"] === undefined
+      ? {}
+      : { sessionKey: text(entry["sessionKey"], "tokenUsage.sessionKey") }),
+    ...(entry["fromMs"] === undefined
+      ? {}
+      : { fromMs: number(entry["fromMs"], "tokenUsage.fromMs") }),
+    ...(entry["toMs"] === undefined
+      ? {}
+      : { toMs: number(entry["toMs"], "tokenUsage.toMs") }),
+    totals: parseTokenUsageTotals(entry["totals"], "tokenUsage.totals"),
+    buckets: parseArray(
+      entry["buckets"],
+      "tokenUsage.buckets",
+      parseTokenUsageBucket
+    ),
+    bySession: parseArray(
+      entry["bySession"],
+      "tokenUsage.bySession",
+      parseTokenUsageSessionBreakdown
+    ),
+    byModel: parseArray(
+      entry["byModel"],
+      "tokenUsage.byModel",
+      parseTokenUsageModelBreakdown
+    ),
+  };
+}
+
+export function parseTokenUsageClear(value: unknown): {
+  readonly cleared: true;
+  readonly deleted: number;
+  readonly sessionKey?: string;
+} {
+  const entry = object(value, "tokenUsageClear");
+  const cleared = boolean(entry["cleared"], "tokenUsageClear.cleared");
+  if (!cleared) {
+    fail("tokenUsageClear.cleared", "true");
+  }
+  return {
+    cleared: true,
+    deleted: number(entry["deleted"], "tokenUsageClear.deleted"),
+    ...(entry["sessionKey"] === undefined
+      ? {}
+      : { sessionKey: text(entry["sessionKey"], "tokenUsageClear.sessionKey") }),
   };
 }

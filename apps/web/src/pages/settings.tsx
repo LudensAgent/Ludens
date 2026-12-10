@@ -1,7 +1,11 @@
 import { useState } from "react";
+import type { TokenUsageBucketMinutesView } from "@ludensagent/control-plane/api-types";
 import { describeApiError } from "@ludensagent/web/api/errors";
+import { useResource } from "@ludensagent/web/api/use-resource";
+import { useConsole } from "@ludensagent/web/console-context";
 import { setLocale, tr, useLocale } from "@ludensagent/web/i18n";
 import {
+  IconActivity,
   IconAlert,
   IconArrowUpRight,
   IconBlueprint,
@@ -13,6 +17,10 @@ import {
   IconSparkles,
   IconSun,
 } from "@ludensagent/web/icons";
+import {
+  TOKEN_USAGE_GRANULARITIES,
+  formatGranularityLabel,
+} from "@ludensagent/web/pages/llm-cost";
 import { useToast } from "@ludensagent/web/toast";
 import { Badge, PageHeader } from "@ludensagent/web/ui";
 import styles from "./settings.module.css";
@@ -37,8 +45,83 @@ export function SettingsPage({
   readonly onResetMockSetup?: () => Promise<void>;
 }) {
   const locale = useLocale();
+  const { api } = useConsole();
   const toast = useToast();
   const [resetting, setResetting] = useState(false);
+
+  const tokenUsageSettings = useResource(
+    (signal) => api.getTokenUsageSettings({ signal }),
+    []
+  );
+  const [savingTokenUsage, setSavingTokenUsage] = useState(false);
+  const [confirmClearUsage, setConfirmClearUsage] = useState(false);
+  const [clearingUsage, setClearingUsage] = useState(false);
+
+  const tokenEnabled = tokenUsageSettings.data?.enabled ?? true;
+  const tokenBucketMinutes: TokenUsageBucketMinutesView =
+    tokenUsageSettings.data?.bucketMinutes ?? 60;
+
+  const updateTokenUsage = async (patch: {
+    readonly enabled?: boolean;
+    readonly bucketMinutes?: TokenUsageBucketMinutesView;
+  }) => {
+    setSavingTokenUsage(true);
+    try {
+      const updated = await api.updateTokenUsageSettings(patch);
+      tokenUsageSettings.reload();
+      if (patch.enabled !== undefined) {
+        toast.push(
+          updated.enabled
+            ? tr(
+                "已开启 Token 分桶统计（后台异步记录）",
+                "Token bucket statistics enabled (async off-thread)"
+              )
+            : tr(
+                "已关闭 Token 分桶统计（历史记录已保留）",
+                "Token bucket statistics disabled (history preserved)"
+              ),
+          "info"
+        );
+      } else if (patch.bucketMinutes !== undefined) {
+        toast.push(
+          tr(
+            `已切换分桶粒度为 ${formatGranularityLabel(updated.bucketMinutes)}`,
+            `Bucket granularity set to ${formatGranularityLabel(updated.bucketMinutes)}`
+          ),
+          "positive"
+        );
+      }
+    } catch (error) {
+      toast.push(
+        `${tr("更新 Token 统计配置失败", "Failed to update token usage settings")}: ${describeApiError(error)}`,
+        "critical"
+      );
+    } finally {
+      setSavingTokenUsage(false);
+    }
+  };
+
+  const handleClearTokenUsage = async () => {
+    setClearingUsage(true);
+    try {
+      const result = await api.clearTokenUsage();
+      setConfirmClearUsage(false);
+      toast.push(
+        tr(
+          `已清空历史 Token 统计（删除 ${result.deleted} 条时间桶记录）`,
+          `Cleared historical token usage (${result.deleted} bucket rows deleted)`
+        ),
+        "positive"
+      );
+    } catch (error) {
+      toast.push(
+        `${tr("清空统计失败", "Failed to clear token usage")}: ${describeApiError(error)}`,
+        "critical"
+      );
+    } finally {
+      setClearingUsage(false);
+    }
+  };
 
   const toggleDeveloperMode = () => {
     const next = !developerMode;
@@ -62,10 +145,133 @@ export function SettingsPage({
       <PageHeader
         title={tr("设置", "Settings")}
         description={tr(
-          "管理本机控制台语言、主题偏好与高级调试工具开关。设置仅保存在当前浏览器。",
-          "Manage language, appearance, and developer diagnostic switches. Stored locally in this browser."
+          "管理语言、外观主题、Token 分桶统计策略与开发者调试工具开关。",
+          "Manage language, appearance, token bucket statistics, and developer diagnostic switches."
         )}
       />
+
+      <section
+        className={`panel ${styles.section}`}
+        aria-label={tr("Token 分桶统计", "Token Bucket Statistics")}
+      >
+        <div className={styles.settingRow}>
+          <div className={styles.settingCopy}>
+            <div className={styles.settingTitleRow}>
+              <IconActivity size={16} />
+              <h2>{tr("Token 分桶统计", "Token Bucket Statistics")}</h2>
+              <Badge tone={tokenEnabled ? "positive" : "neutral"} dot>
+                {tokenEnabled ? tr("已开启", "Enabled") : tr("已关闭", "Disabled")}
+              </Badge>
+            </div>
+            <p className="muted" style={{ fontSize: "0.9rem" }}>
+              {tr(
+                "在独立后台线程异步按时间桶统计各 Session 的 Token 消耗与缓存命中并存入独立 SQLite，不影响 Session 主线程运行，也不记录提示词原文。",
+                "Collects per-session token usage and cache hits asynchronously in a dedicated worker thread to local SQLite without blocking sessions or logging prompts."
+              )}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={tokenEnabled}
+            aria-label={tr("启用 Token 分桶统计", "Enable Token Bucket Statistics")}
+            className={styles.switch}
+            disabled={savingTokenUsage || tokenUsageSettings.loading}
+            onClick={() => void updateTokenUsage({ enabled: !tokenEnabled })}
+          >
+            <span className={styles.switchThumb} aria-hidden="true" />
+          </button>
+        </div>
+
+        {tokenUsageSettings.error !== undefined && (
+          <p className="note" role="alert">
+            {tr("无法读取服务端统计配置：", "Could not load token usage settings: ")}
+            {describeApiError(tokenUsageSettings.error)}
+          </p>
+        )}
+
+        <hr className={styles.divider} />
+
+        <div className={styles.settingRow}>
+          <div className={styles.settingCopy}>
+            <h2>{tr("统计分桶粒度", "Bucket Granularity")}</h2>
+            <p className="muted" style={{ fontSize: "0.9rem" }}>
+              {tr(
+                "最小粒度 1 分钟，默认 1 小时。变更即时生效并持久化；更细的历史桶可在图表中无损向上聚合。",
+                "Minimum 1 min, default 1h. Takes effect immediately; finer buckets roll up losslessly in charts."
+              )}
+            </p>
+          </div>
+          <div
+            className="segmented"
+            role="group"
+            aria-label={tr("Token 统计分桶粒度", "Token Bucket Granularity")}
+          >
+            {TOKEN_USAGE_GRANULARITIES.map((minutes) => (
+              <button
+                key={minutes}
+                type="button"
+                aria-pressed={tokenBucketMinutes === minutes}
+                disabled={savingTokenUsage || tokenUsageSettings.loading}
+                onClick={() => {
+                  if (tokenBucketMinutes !== minutes) {
+                    void updateTokenUsage({ bucketMinutes: minutes });
+                  }
+                }}
+              >
+                {formatGranularityLabel(minutes)}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <hr className={styles.divider} />
+
+        <div className={styles.settingRow}>
+          <div className={styles.settingCopy}>
+            <h2>{tr("历史统计数据", "Historical Usage Data")}</h2>
+            <p className="muted" style={{ fontSize: "0.9rem" }}>
+              {tr(
+                "删除 Session 时默认保留其历史开销以保证总览数据完整；如需重新开始统计，可在此手动清空。",
+                "Historical totals are preserved when sessions are deleted so Overview stays accurate. Clear manually to reset."
+              )}
+            </p>
+          </div>
+          <div className={styles.clearAction}>
+            {confirmClearUsage ? (
+              <>
+                <button
+                  type="button"
+                  className="button danger sm"
+                  disabled={clearingUsage}
+                  onClick={() => void handleClearTokenUsage()}
+                >
+                  {clearingUsage
+                    ? tr("清空中…", "Clearing…")
+                    : tr("确认清空全部", "Confirm Clear All")}
+                </button>
+                <button
+                  type="button"
+                  className="button sm"
+                  disabled={clearingUsage}
+                  onClick={() => setConfirmClearUsage(false)}
+                >
+                  {tr("取消", "Cancel")}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="button sm"
+                disabled={clearingUsage}
+                onClick={() => setConfirmClearUsage(true)}
+              >
+                {tr("清空历史统计", "Clear History")}
+              </button>
+            )}
+          </div>
+        </div>
+      </section>
 
       <section className={`panel ${styles.section}`} aria-label={tr("开发者模式", "Developer Mode")}>
         <div className={styles.settingRow}>

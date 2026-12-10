@@ -274,7 +274,54 @@ describe("control-plane configuration", () => {
       name: "hindsightCacheTtlMs above maximum",
       input: { ...DATA, hindsightCacheTtlMs: 900_000 },
     },
+    {
+      name: "tokenUsage non-object",
+      input: { ...DATA, tokenUsage: "invalid" as unknown as { enabled?: boolean } },
+    },
+    {
+      name: "tokenUsage invalid enabled",
+      input: { ...DATA, tokenUsage: { enabled: "yes" as unknown as boolean } },
+    },
+    {
+      name: "tokenUsage unsupported bucketMinutes",
+      input: { ...DATA, tokenUsage: { bucketMinutes: 7 as unknown as 60 } },
+    },
   ];
+
+  it("loads tokenUsage defaults, file values, and explicit overrides", async () => {
+    const defaults = await loadControlPlaneConfig({ ...DATA, env: {} });
+    assert.deepEqual(defaults.config.tokenUsage, {
+      enabled: true,
+      bucketMinutes: 60,
+    });
+
+    const fromFile = await loadControlPlaneConfig({
+      ...DATA,
+      env: {},
+      readFile: async () =>
+        JSON.stringify({
+          tokenUsage: { enabled: false, bucketMinutes: 5 },
+        }),
+    });
+    assert.deepEqual(fromFile.config.tokenUsage, {
+      enabled: false,
+      bucketMinutes: 5,
+    });
+
+    const overridden = await loadControlPlaneConfig({
+      ...DATA,
+      env: {},
+      tokenUsage: { enabled: true, bucketMinutes: 15 },
+      readFile: async () =>
+        JSON.stringify({
+          tokenUsage: { enabled: false, bucketMinutes: 5 },
+        }),
+    });
+    assert.deepEqual(overridden.config.tokenUsage, {
+      enabled: true,
+      bucketMinutes: 15,
+    });
+  });
 
   it("loads pure Hindsight memory configuration from file, env, and explicit overrides with precedence", async () => {
     const defaults = await loadControlPlaneConfig({ ...DATA, env: {} });

@@ -2,15 +2,22 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   LLM_PRICING_PRESETS,
+  TOKEN_USAGE_GRANULARITIES,
+  buildTokenBucketChartSeries,
   calculateLlmCost,
   calculateSingleCallCost,
+  calculateTokenTotalsCost,
   clearSavedPricing,
   defaultPricingForModel,
   extractSessionTokenTotals,
+  formatBucketLabel,
   formatCompactTokens,
   formatCurrency,
+  formatGranularityLabel,
   loadSavedPricing,
   savePricing,
+  tokenUsageRangeFromMs,
+  tokenUsageTotalsToSessionTotals,
 } from "@ludensagent/web/pages/llm-cost";
 import type { LiveModelCall } from "@ludensagent/web/stream/session-model";
 
@@ -230,5 +237,90 @@ describe("llm-cost helpers", () => {
     expect(formatCompactTokens(15_400)).toBe("15.4K");
     expect(formatCompactTokens(212_871_889)).toBe("212.87M");
     expect(formatCompactTokens(1_500_000_000)).toBe("1.50B");
+  });
+
+  it("builds bucketed token, cost, and cache hit-rate series and range/granularity helpers", () => {
+    expect(TOKEN_USAGE_GRANULARITIES).toEqual([1, 5, 15, 30, 60]);
+    expect(formatGranularityLabel(1)).toBe("1min");
+    expect(formatGranularityLabel(15)).toBe("15min");
+    expect(formatGranularityLabel(60)).toBe("1h");
+
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0);
+    expect(tokenUsageRangeFromMs("1h", now)).toBe(now - 3_600_000);
+    expect(tokenUsageRangeFromMs("24h", now)).toBe(now - 86_400_000);
+    expect(tokenUsageRangeFromMs("7d", now)).toBe(now - 7 * 86_400_000);
+    expect(tokenUsageRangeFromMs("30d", now)).toBe(now - 30 * 86_400_000);
+    expect(tokenUsageRangeFromMs("all", now)).toBeUndefined();
+
+    expect(formatBucketLabel(now, "1h")).toMatch(/^\d{2}:\d{2}$/);
+    expect(formatBucketLabel(now, "7d")).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}$/);
+
+    const pricing = defaultPricingForModel("deepseek-flash");
+    const totals = {
+      callCount: 4,
+      errorCount: 1,
+      inputTokens: 100_000,
+      cacheHitTokens: 80_000,
+      cacheMissTokens: 20_000,
+      outputTokens: 5_000,
+      reasoningTokens: 1_000,
+      totalDurationMs: 2_000,
+    };
+    const cost = calculateTokenTotalsCost(totals, pricing);
+    expect(cost.hitCost).toBeCloseTo(0.0016, 8);
+    expect(cost.missCost).toBeCloseTo(0.02, 8);
+    expect(cost.outputCost).toBeCloseTo(0.02, 8);
+    expect(cost.totalCost).toBeCloseTo(0.0416, 8);
+    expect(cost.savedByCache).toBeCloseTo(0.0784, 8);
+
+    const sessionTotals = tokenUsageTotalsToSessionTotals(totals, {
+      modelHint: "deepseek-flash",
+    });
+    expect(sessionTotals.source).toBe("persisted_exact");
+    expect(sessionTotals.hitRate).toBeCloseTo(0.8, 6);
+
+    const emptyTotals = tokenUsageTotalsToSessionTotals({
+      callCount: 0,
+      errorCount: 0,
+      inputTokens: 0,
+      cacheHitTokens: 0,
+      cacheMissTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      totalDurationMs: 0,
+    });
+    expect(emptyTotals.source).toBe("empty");
+    expect(emptyTotals.hitRate).toBeUndefined();
+
+    const series = buildTokenBucketChartSeries(
+      [
+        {
+          bucketStartMs: now - 3_600_000,
+          bucketMinutes: 60,
+          ...totals,
+        },
+        {
+          bucketStartMs: now,
+          bucketMinutes: 60,
+          callCount: 1,
+          errorCount: 1,
+          inputTokens: 0,
+          cacheHitTokens: 0,
+          cacheMissTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          totalDurationMs: 50,
+        },
+      ],
+      pricing,
+      "24h"
+    );
+
+    expect(series.tokenRows).toHaveLength(2);
+    expect(series.tokenRows[0]?.value).toBe(105_000);
+    expect(series.tokenRows[0]?.hit).toBe(80_000);
+    expect(series.costRows[0]?.value).toBeCloseTo(0.0416, 4);
+    expect(series.hitRateRows).toHaveLength(1);
+    expect(series.hitRateRows[0]?.value).toBe(80);
   });
 });

@@ -271,6 +271,29 @@
   background: var(--accent);
 }
 
+.usageControls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding-top: 4px;
+}
+
+.usageDisabledBanner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
 .editor {
   display: flex;
   align-items: end;

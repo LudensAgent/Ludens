@@ -1495,3 +1495,50 @@ export interface SessionBlueprintDetailView {
     readonly progress?: BlueprintProgressView;
   };
 }
+
+export type TokenUsageBucketMinutesView = 1 | 5 | 15 | 30 | 60;
+
+export interface TokenUsageSettingsView {
+  readonly enabled: boolean;
+  readonly bucketMinutes: TokenUsageBucketMinutesView;
+}
+
+export interface TokenUsageTotalsView {
+  readonly callCount: number;
+  readonly errorCount: number;
+  readonly inputTokens: number;
+  readonly cacheHitTokens: number;
+  readonly cacheMissTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly totalDurationMs: number;
+}
+
+export interface TokenUsageBucketView extends TokenUsageTotalsView {
+  readonly bucketStartMs: number;
+  readonly bucketMinutes: number;
+}
+
+export interface TokenUsageSessionBreakdownView extends TokenUsageTotalsView {
+  readonly sessionKey: string;
+  readonly lastActiveAt: number;
+}
+
+export interface TokenUsageModelBreakdownView extends TokenUsageTotalsView {
+  readonly providerId: string;
+  readonly model: string;
+}
+
+export interface TokenUsageQueryResponse {
+  readonly enabled: boolean;
+  readonly bucketMinutes: TokenUsageBucketMinutesView;
+  readonly granularityMinutes: TokenUsageBucketMinutesView;
+  readonly scope: "all" | "session";
+  readonly sessionKey?: string;
+  readonly fromMs?: number;
+  readonly toMs?: number;
+  readonly totals: TokenUsageTotalsView;
+  readonly buckets: readonly TokenUsageBucketView[];
+  readonly bySession: readonly TokenUsageSessionBreakdownView[];
+  readonly byModel: readonly TokenUsageModelBreakdownView[];
+}

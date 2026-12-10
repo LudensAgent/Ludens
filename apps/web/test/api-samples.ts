@@ -8,6 +8,31 @@ export const healthSample = {
   sessions: [],
 };
 
+export const tokenUsageSettingsSample = {
+  enabled: true,
+  bucketMinutes: 60 as const,
+};
+
+export const tokenUsageQuerySample = {
+  enabled: true,
+  bucketMinutes: 60 as const,
+  granularityMinutes: 60 as const,
+  scope: "all" as const,
+  totals: {
+    callCount: 0,
+    errorCount: 0,
+    inputTokens: 0,
+    cacheHitTokens: 0,
+    cacheMissTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    totalDurationMs: 0,
+  },
+  buckets: [],
+  bySession: [],
+  byModel: [],
+};
+
 export const operationSample = { operationId: "op-1", status: "running" };
 
 export const providerSample = {
@@ -536,6 +561,12 @@ export function sampleBodyFor(url: string, method: string): unknown {
   if (path.endsWith("/agenda")) return agendaListSample;
   if (path.endsWith("/affect")) return { affect: method === "PUT" ? affectStatusSample : null };
   if (path.endsWith("/audit")) return { items: [] };
+  if (path.endsWith("/settings/token-usage")) return tokenUsageSettingsSample;
+  if (path.endsWith("/token-usage")) {
+    return method === "DELETE"
+      ? { cleared: true, deleted: 0 }
+      : tokenUsageQuerySample;
+  }
   if (/\/runs\/[^/]+$/.test(path)) return runDetailSample;
   if (path.endsWith("/runs")) return { items: [] };
   if (path.endsWith("/executions")) return { items: [] };

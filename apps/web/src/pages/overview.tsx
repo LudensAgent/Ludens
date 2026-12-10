@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type {
   PackageLifecycleEventView,
-  SessionDetailView,
   SessionStateView,
 } from "@ludensagent/control-plane/api-types";
 import { describeApiError } from "@ludensagent/web/api/errors";
@@ -22,11 +21,17 @@ import {
   IconSparkles,
 } from "@ludensagent/web/icons";
 import {
+  buildTokenBucketChartSeries,
   calculateLlmCost,
+  calculateTokenTotalsCost,
   extractSessionTokenTotals,
   formatCompactTokens,
   formatCurrency,
+  formatGranularityLabel,
   loadSavedPricing,
+  tokenUsageRangeFromMs,
+  tokenUsageTotalsToSessionTotals,
+  type TokenUsageRangeKey,
 } from "@ludensagent/web/pages/llm-cost";
 import {
   MODE_LABELS,
@@ -175,30 +180,35 @@ export function OverviewPage() {
     (signal) => activeKey === undefined ? Promise.resolve(null) : api.listExecutions(activeKey, { limit: 200 }, { signal }),
     [activeKey]
   );
-  const otherSessionKeysKey = items
-    .map((session) => session.sessionKey)
-    .filter((key) => key !== activeKey)
-    .slice(0, 24)
-    .join("\n");
-  const otherSessionDetails = useResource(
-    async (signal) => {
-      const keys = otherSessionKeysKey === "" ? [] : otherSessionKeysKey.split("\n");
-      if (keys.length === 0) return [] as readonly SessionDetailView[];
-      const settled = await Promise.allSettled(
-        keys.map((key) => api.getSession(key, { signal }))
-      );
-      return settled.flatMap((entry) =>
-        entry.status === "fulfilled" ? [entry.value] : []
+  const [usageMode, setUsageMode] = useState<"trend" | "cost" | "costTrend" | "steh" | "tokens">("trend");
+  const [costScope, setCostScope] = useState<"all" | "current">("all");
+  const [usageRange, setUsageRange] = useState<TokenUsageRangeKey>("all");
+
+  const tokenUsageRes = useResource(
+    (signal) => {
+      if (costScope === "current" && activeKey === undefined) {
+        return Promise.resolve(null);
+      }
+      const fromMs = tokenUsageRangeFromMs(usageRange);
+      return api.getTokenUsage(
+        {
+          scope: costScope === "all" ? "all" : "session",
+          ...(costScope === "current" && activeKey !== undefined
+            ? { sessionKey: activeKey }
+            : {}),
+          ...(fromMs === undefined ? {} : { fromMs }),
+        },
+        { signal }
       );
     },
-    [otherSessionKeysKey]
+    [costScope, activeKey, usageRange]
   );
   useGapReload(stream, () => {
     detail.reload();
     runsRes.reload();
     tracesRes.reload();
     execsRes.reload();
-    otherSessionDetails.reload();
+    tokenUsageRes.reload();
   });
 
   const runs = mergeRuns(runsRes.data?.items ?? [], live.runs);
@@ -206,8 +216,6 @@ export function OverviewPage() {
   const finished = runDurations(runs);
   const chronologicalFinished = useMemo(() => [...finished].reverse(), [finished]);
   const latestFinished = finished[0];
-  const [usageMode, setUsageMode] = useState<"cost" | "steh" | "tokens">("cost");
-  const [costScope, setCostScope] = useState<"all" | "current">("all");
   const tokens = tokenSummary(live.modelCalls);
   const cacheSplitKnown =
     tokens.cacheKnown &&
@@ -295,30 +303,40 @@ export function OverviewPage() {
   const limits = detail.data?.limits ?? null;
 
   const costSummary = useMemo(() => {
-    const allDetails = new Map<string, SessionDetailView>();
-    if (detail.data !== undefined && detail.data !== null) {
-      allDetails.set(detail.data.state.sessionKey, detail.data);
-    }
-    for (const item of otherSessionDetails.data ?? []) {
-      if (!allDetails.has(item.state.sessionKey)) {
-        allDetails.set(item.state.sessionKey, item);
-      }
-    }
-
-    const activeTotals = extractSessionTokenTotals(
+    const serverUsage = tokenUsageRes.data ?? null;
+    const serverModelHint = serverUsage?.byModel[0]?.model;
+    const fallbackTotals = extractSessionTokenTotals(
       persistedSteh,
-      live.modelCalls
+      live.modelCalls,
+      serverModelHint
     );
-    const pricing = loadSavedPricing(activeTotals.modelHint);
-    const activeCost = calculateLlmCost(
-      activeTotals,
+    const pricing = loadSavedPricing(serverModelHint ?? fallbackTotals.modelHint);
+
+    const useServerTotals =
+      serverUsage !== null &&
+      (serverUsage.totals.callCount > 0 ||
+        serverUsage.buckets.length > 0 ||
+        fallbackTotals.source === "empty");
+
+    const effectiveTotals = useServerTotals
+      ? tokenUsageTotalsToSessionTotals(serverUsage.totals, {
+          modelHint: serverModelHint ?? fallbackTotals.modelHint,
+          windowCount: fallbackTotals.windowCount,
+          totalETok: fallbackTotals.totalETok,
+        })
+      : fallbackTotals;
+
+    const effectiveCost = calculateLlmCost(
+      effectiveTotals,
       pricing,
-      steh.averageMegaETokPerHour
+      costScope === "current" ? steh.averageMegaETokPerHour : undefined
     );
+
+    const activeSessionKeys = new Set(items.map((session) => session.sessionKey));
 
     const perSession: {
       readonly sessionKey: string;
-      readonly phase: string;
+      readonly active: boolean;
       readonly inputTokens: number;
       readonly cacheHitTokens: number;
       readonly cacheMissTokens: number;
@@ -329,69 +347,65 @@ export function OverviewPage() {
       readonly savedByCache: number;
     }[] = [];
 
-    let totalInput = 0;
-    let totalHit = 0;
-    let totalMiss = 0;
-    let totalOutput = 0;
-    let totalCalls = 0;
-    let totalCost = 0;
-    let totalSaved = 0;
-
-    let sampledSessions = 0;
-
-    for (const session of items) {
-      const entryDetail = allDetails.get(session.sessionKey);
-      const isActive = session.sessionKey === activeKey;
-      if (!isActive && entryDetail === undefined) {
-        continue;
+    if (serverUsage !== null && serverUsage.bySession.length > 0) {
+      for (const row of serverUsage.bySession) {
+        const rowCost = calculateTokenTotalsCost(row, pricing);
+        perSession.push({
+          sessionKey: row.sessionKey,
+          active: activeSessionKeys.has(row.sessionKey),
+          inputTokens: row.inputTokens,
+          cacheHitTokens: row.cacheHitTokens,
+          cacheMissTokens: row.cacheMissTokens,
+          outputTokens: row.outputTokens,
+          callCount: row.callCount,
+          hitRate: row.inputTokens > 0 ? row.cacheHitTokens / row.inputTokens : undefined,
+          totalCost: rowCost.totalCost,
+          savedByCache: rowCost.savedByCache,
+        });
       }
-      sampledSessions += 1;
-      const totals = isActive
-        ? activeTotals
-        : extractSessionTokenTotals(entryDetail?.steh, []);
-      const cost = isActive
-        ? activeCost
-        : calculateLlmCost(totals, pricing);
-      totalInput += totals.inputTokens;
-      totalHit += totals.cacheHitTokens;
-      totalMiss += totals.cacheMissTokens;
-      totalOutput += totals.outputTokens;
-      totalCalls += totals.callCount;
-      totalCost += cost.totalCost;
-      totalSaved += cost.savedByCache;
+    } else if (activeKey !== undefined && fallbackTotals.source !== "empty") {
+      const activeCost = calculateLlmCost(fallbackTotals, pricing);
       perSession.push({
-        sessionKey: session.sessionKey,
-        phase: session.phase,
-        inputTokens: totals.inputTokens,
-        cacheHitTokens: totals.cacheHitTokens,
-        cacheMissTokens: totals.cacheMissTokens,
-        outputTokens: totals.outputTokens,
-        callCount: totals.callCount,
-        hitRate: totals.hitRate,
-        totalCost: cost.totalCost,
-        savedByCache: cost.savedByCache,
+        sessionKey: activeKey,
+        active: true,
+        inputTokens: fallbackTotals.inputTokens,
+        cacheHitTokens: fallbackTotals.cacheHitTokens,
+        cacheMissTokens: fallbackTotals.cacheMissTokens,
+        outputTokens: fallbackTotals.outputTokens,
+        callCount: fallbackTotals.callCount,
+        hitRate: fallbackTotals.hitRate,
+        totalCost: activeCost.totalCost,
+        savedByCache: activeCost.savedByCache,
       });
     }
 
-    perSession.sort((a, b) => b.totalCost - a.totalCost || b.inputTokens - a.inputTokens);
-    const overallHitRate = totalInput > 0 ? totalHit / totalInput : undefined;
+    perSession.sort(
+      (a, b) => b.totalCost - a.totalCost || b.inputTokens - a.inputTokens
+    );
+
+    const bucketSeries =
+      serverUsage === null
+        ? { tokenRows: [], costRows: [], hitRateRows: [] }
+        : buildTokenBucketChartSeries(serverUsage.buckets, pricing, usageRange);
 
     return {
       pricing,
-      activeTotals,
-      activeCost,
-      totalInput,
-      totalHit,
-      totalMiss,
-      totalOutput,
-      totalCalls,
-      totalCost,
-      totalSaved,
-      overallHitRate,
+      serverUsage,
+      effectiveTotals,
+      effectiveCost,
       perSession,
-      sampledSessions,
+      bucketSeries,
     };
-  }, [items, activeKey, detail.data, otherSessionDetails.data, persistedSteh, live.modelCalls, steh.averageMegaETokPerHour]);
+  }, [
+    tokenUsageRes.data,
+    items,
+    activeKey,
+    persistedSteh,
+    live.modelCalls,
+    steh.averageMegaETokPerHour,
+    costScope,
+    usageRange,
+  ]);
 
   const phase = sessionPhase(state?.phase ?? "unknown");
   const adapterEntries = adapters.data?.items ?? [];
@@ -566,36 +580,55 @@ export function OverviewPage() {
     ),
     usage: (() => {
       const showingAll = costScope === "all";
-      const displayCost = showingAll ? costSummary.totalCost : costSummary.activeCost.totalCost;
-      const displaySaved = showingAll ? costSummary.totalSaved : costSummary.activeCost.savedByCache;
-      const displayInput = showingAll ? costSummary.totalInput : costSummary.activeTotals.inputTokens;
-      const displayOutput = showingAll ? costSummary.totalOutput : costSummary.activeTotals.outputTokens;
-      const displayCalls = showingAll ? costSummary.totalCalls : costSummary.activeTotals.callCount;
-      const displayHitRate = showingAll ? costSummary.overallHitRate : costSummary.activeTotals.hitRate;
-      const activeUsageMode = !developerMode && usageMode === "steh" ? "cost" : usageMode;
+      const displayCost = costSummary.effectiveCost.totalCost;
+      const displaySaved = costSummary.effectiveCost.savedByCache;
+      const displayInput = costSummary.effectiveTotals.inputTokens;
+      const displayOutput = costSummary.effectiveTotals.outputTokens;
+      const displayCalls = costSummary.effectiveTotals.callCount;
+      const displayHitRate = costSummary.effectiveTotals.hitRate;
+      const currencySymbol = costSummary.pricing.currency === "USD" ? "$" : "¥";
+      const serverEnabled = costSummary.serverUsage?.enabled ?? true;
+      const bucketMinutes = costSummary.serverUsage?.granularityMinutes ?? 60;
+      const activeUsageMode = !developerMode && usageMode === "steh" ? "trend" : usageMode;
+      const sessionCountForSummary =
+        costSummary.perSession.length > 0 ? costSummary.perSession.length : items.length;
       const currentBreakdownRows = [
         {
           key: "hit",
           label: tr("输入 · 缓存命中", "Input · Cache Hit"),
-          tokens: costSummary.activeTotals.cacheHitTokens,
-          cost: costSummary.activeCost.hitCost,
+          tokens: costSummary.effectiveTotals.cacheHitTokens,
+          cost: costSummary.effectiveCost.hitCost,
         },
         {
           key: "miss",
           label: tr("输入 · 缓存未命中", "Input · Cache Miss"),
-          tokens: costSummary.activeTotals.cacheMissTokens,
-          cost: costSummary.activeCost.missCost,
+          tokens: costSummary.effectiveTotals.cacheMissTokens,
+          cost: costSummary.effectiveCost.missCost,
         },
         {
           key: "out",
           label: tr("模型输出", "Model Output"),
-          tokens: costSummary.activeTotals.outputTokens,
-          cost: costSummary.activeCost.outputCost,
+          tokens: costSummary.effectiveTotals.outputTokens,
+          cost: costSummary.effectiveCost.outputCost,
         },
       ];
 
       return (
       <>
+        {!serverEnabled && (
+          <div className={styles.usageDisabledBanner}>
+            <span>
+              {tr(
+                "Token 分桶统计当前已在设置中关闭（仍显示已保存的历史数据）。",
+                "Token bucket statistics are currently disabled in Settings (historical data shown)."
+              )}
+            </span>
+            <a className="button sm text" href="#/settings">
+              <span>{tr("前往设置开启", "Enable in Settings")}</span>
+              <IconArrowUpRight size={13} />
+            </a>
+          </div>
+        )}
         <div className={styles.metrics}>
           <div className={styles.metricBlock}>
             <div className={styles.metricInline}>
@@ -610,15 +643,10 @@ export function OverviewPage() {
             </div>
             <span className="muted">
               {showingAll
-                ? costSummary.sampledSessions < items.length
-                  ? tr(
-                      `已汇总 ${costSummary.sampledSessions} / ${items.length} 个 Session 开销（参考预估）`,
-                      `Aggregated ${costSummary.sampledSessions} / ${items.length} sessions (est.)`
-                    )
-                  : tr(
-                      `全部 ${items.length} 个 Session 总开销（参考预估）`,
-                      `Total across ${items.length} sessions (est.)`
-                    )
+                ? tr(
+                    `全部 ${sessionCountForSummary} 个 Session 累计开销（参考预估）`,
+                    `All ${sessionCountForSummary} sessions total (est.)`
+                  )
                 : tr(
                     `当前 Session (${activeKey ?? "未选择"}) 开销`,
                     `Session (${activeKey ?? "none"}) cost`
@@ -645,36 +673,40 @@ export function OverviewPage() {
             <span style={{ width: `${Math.min(100, Math.max(0, displayHitRate * 100))}%` }} />
           </div>
         )}
-        <div className={styles.cardFoot} style={{ marginTop: 2, marginBottom: 4 }}>
-          <span className="muted" style={{ fontSize: 12 }}>
-            {showingAll ? (
-              <>
-                {tr("当前焦点", "Focused")}{" "}
-                <strong className="mono">
-                  {formatCurrency(costSummary.activeCost.totalCost, costSummary.pricing.currency)}
-                </strong>
-                {costSummary.activeCost.hourlyCost !== undefined
-                  ? ` · ${tr("约", "~")} ${formatCurrency(costSummary.activeCost.hourlyCost, costSummary.pricing.currency)}/${tr("时", "h")}`
-                  : ""}
-              </>
-            ) : (
-              <>
-                {costSummary.activeCost.hourlyCost !== undefined
-                  ? `${tr("约", "~")} ${formatCurrency(costSummary.activeCost.hourlyCost, costSummary.pricing.currency)}/${tr("时", "h")}`
-                  : tr("按当前 Session 统计", "Current session totals")}
-                {limits?.maxTokensPerHour !== null && limits !== null
-                  ? ` · ${tr("上限", "Limit")} ${limits.maxTokensPerHour}`
-                  : ""}
-              </>
-            )}
-          </span>
+        <div className={styles.usageControls}>
+          <div className="segmented" role="group" aria-label={tr("时间范围", "Time Range")}>
+            {(["1h", "24h", "7d", "30d", "all"] as const).map((rangeKey) => (
+              <button
+                key={rangeKey}
+                type="button"
+                aria-pressed={usageRange === rangeKey}
+                onClick={() => setUsageRange(rangeKey)}
+              >
+                {rangeKey === "all" ? tr("全部", "All") : rangeKey}
+              </button>
+            ))}
+          </div>
           <div className="segmented" role="group" aria-label={tr("LLM 开销维度", "LLM Cost View")}>
+            <button
+              type="button"
+              aria-pressed={activeUsageMode === "trend"}
+              onClick={() => setUsageMode("trend")}
+            >
+              {tr("Token 趋势", "Tokens")}
+            </button>
+            <button
+              type="button"
+              aria-pressed={activeUsageMode === "costTrend"}
+              onClick={() => setUsageMode("costTrend")}
+            >
+              {tr("费用趋势", "Cost")}
+            </button>
             <button
               type="button"
               aria-pressed={activeUsageMode === "cost"}
               onClick={() => setUsageMode("cost")}
             >
-              {showingAll ? tr("各 Session 开销", "By Session") : tr("分项构成", "Breakdown")}
+              {showingAll ? tr("各 Session", "By Session") : tr("分项构成", "Breakdown")}
             </button>
             {developerMode && (
               <button
@@ -682,7 +714,7 @@ export function OverviewPage() {
                 aria-pressed={usageMode === "steh"}
                 onClick={() => setUsageMode("steh")}
               >
-                {tr("STEH 速率", "STEH Rate")}
+                {tr("STEH", "STEH")}
               </button>
             )}
             <button
@@ -690,45 +722,95 @@ export function OverviewPage() {
               aria-pressed={usageMode === "tokens"}
               onClick={() => setUsageMode("tokens")}
             >
-              {tr("单次输入", "Per-Call Input")}
+              {tr("实时单次", "Live Calls")}
             </button>
           </div>
         </div>
-        {activeUsageMode === "cost" ? (
+        {activeUsageMode === "trend" ? (
+          <InteractiveAreaChart
+            unit="tokens"
+            legend={[
+              tr(`总 Token (${formatGranularityLabel(bucketMinutes)}桶)`, `Total (${formatGranularityLabel(bucketMinutes)})`),
+              tr("缓存命中", "Cache Hit"),
+            ]}
+            rows={[...costSummary.bucketSeries.tokenRows]}
+            dataLabel={tr("Token 分桶消耗", "Bucketed Token Usage")}
+            empty={tr(
+              "当前时间范围内暂无分桶 Token 数据，启动 Session 执行决策后将异步记录。",
+              "No bucketed token data in this time range yet. Data is recorded asynchronously off the main thread."
+            )}
+            accent="sky"
+          />
+        ) : activeUsageMode === "costTrend" ? (
+          <InteractiveAreaChart
+            unit={currencySymbol}
+            legend={[
+              tr(
+                `参考费用 (${formatGranularityLabel(bucketMinutes)}桶)`,
+                `Est. Cost (${formatGranularityLabel(bucketMinutes)})`
+              ),
+            ]}
+            rows={[...costSummary.bucketSeries.costRows]}
+            dataLabel={tr("分桶预估费用", "Bucketed Est. Cost")}
+            empty={tr(
+              "当前时间范围内暂无分桶费用数据。",
+              "No bucketed cost data in this time range yet."
+            )}
+            accent="sky"
+          />
+        ) : activeUsageMode === "cost" ? (
           showingAll ? (
             costSummary.perSession.length === 0 ? (
               <EmptyState
                 icon={<IconSparkles size={18} />}
-                title="暂无 Session 开销数据"
-                description="创建并启动 Session 后，这里会自动汇总所有 Session 的 Token 用量与参考费用。"
+                title={tr("暂无 Session 开销数据", "No Session Usage Yet")}
+                description={tr(
+                  "创建并启动 Session 后，这里会自动汇总所有 Session 的 Token 用量与参考费用。",
+                  "Create and run sessions to see aggregated token usage and estimated costs here."
+                )}
               />
             ) : (
-              <ul className={styles.costSessionList} aria-label="各 Session LLM 开销汇总">
-                {costSummary.perSession.slice(0, 6).map((row) => {
+              <ul className={styles.costSessionList} aria-label={tr("各 Session LLM 开销汇总", "Per-Session LLM Cost Breakdown")}>
+                {costSummary.perSession.slice(0, 8).map((row) => {
                   const share =
-                    costSummary.totalCost > 0
-                      ? Math.min(100, Math.max(4, (row.totalCost / costSummary.totalCost) * 100))
+                    displayCost > 0
+                      ? Math.min(100, Math.max(4, (row.totalCost / displayCost) * 100))
                       : 0;
                   return (
                     <li key={row.sessionKey} className={styles.costSessionRow}>
                       <div className={styles.costSessionHead}>
-                        <a
-                          className="mono"
-                          href={`${sessionUrl(row.sessionKey)}?tab=usage`}
-                        >
-                          <strong>{row.sessionKey}</strong>
-                        </a>
+                        <span className={styles.rowPrimary}>
+                          {row.active ? (
+                            <a
+                              className="mono"
+                              href={`${sessionUrl(row.sessionKey)}?tab=usage`}
+                            >
+                              <strong>{row.sessionKey}</strong>
+                            </a>
+                          ) : (
+                            <strong className="mono">{row.sessionKey}</strong>
+                          )}
+                          {!row.active && (
+                            <Badge tone="neutral">{tr("已删除", "Archived")}</Badge>
+                          )}
+                        </span>
                         <strong className="mono">
                           {formatCurrency(row.totalCost, costSummary.pricing.currency)}
                         </strong>
                       </div>
                       <div className={styles.costSessionMeta}>
                         <span className="mono">
-                          输入 {formatCompactTokens(row.inputTokens)}
-                          {row.hitRate !== undefined ? `（命中 ${(row.hitRate * 100).toFixed(1)}%）` : ""}
+                          {tr("输入", "In")} {formatCompactTokens(row.inputTokens)}
+                          {row.hitRate !== undefined
+                            ? tr(`（命中 ${(row.hitRate * 100).toFixed(1)}%）`, ` (hit ${(row.hitRate * 100).toFixed(1)}%)`)
+                            : ""}
                         </span>
-                        <span className="mono">输出 {formatCompactTokens(row.outputTokens)}</span>
-                        <span className="mono">{count.format(row.callCount)} 次调用</span>
+                        <span className="mono">
+                          {tr("输出", "Out")} {formatCompactTokens(row.outputTokens)}
+                        </span>
+                        <span className="mono">
+                          {count.format(row.callCount)} {tr("次调用", "calls")}
+                        </span>
                       </div>
                       {share > 0 && (
                         <div className={styles.costShareTrack} aria-hidden="true">
@@ -740,18 +822,21 @@ export function OverviewPage() {
                 })}
               </ul>
             )
-          ) : costSummary.activeTotals.source === "empty" ? (
+          ) : costSummary.effectiveTotals.source === "empty" ? (
             <EmptyState
               icon={<IconSparkles size={18} />}
-              title="当前 Session 暂无消耗数据"
-              description="启动该 Session 并完成模型决策后，这里会展示输入命中、未命中与输出的费用构成。"
+              title={tr("当前 Session 暂无消耗数据", "No Usage for This Session")}
+              description={tr(
+                "启动该 Session 并完成模型决策后，这里会展示输入命中、未命中与输出的费用构成。",
+                "Start this session to see input hit/miss and output cost breakdown."
+              )}
             />
           ) : (
-            <ul className={styles.costSessionList} aria-label="当前 Session 费用构成">
+            <ul className={styles.costSessionList} aria-label={tr("当前 Session 费用构成", "Current Session Cost Breakdown")}>
               {currentBreakdownRows.map((row) => {
                 const share =
-                  costSummary.activeCost.totalCost > 0
-                    ? Math.min(100, Math.max(3, (row.cost / costSummary.activeCost.totalCost) * 100))
+                  displayCost > 0
+                    ? Math.min(100, Math.max(3, (row.cost / displayCost) * 100))
                     : 0;
                 return (
                   <li key={row.key} className={styles.costSessionRow}>
@@ -763,9 +848,9 @@ export function OverviewPage() {
                     </div>
                     <div className={styles.costSessionMeta}>
                       <span className="mono">{formatCompactTokens(row.tokens)} tokens</span>
-                      {costSummary.activeCost.totalCost > 0 && (
+                      {displayCost > 0 && (
                         <span className="mono">
-                          占比 {((row.cost / costSummary.activeCost.totalCost) * 100).toFixed(1)}%
+                          {tr("占比", "Share")} {((row.cost / displayCost) * 100).toFixed(1)}%
                         </span>
                       )}
                     </div>
@@ -782,17 +867,17 @@ export function OverviewPage() {
         ) : usageMode === "steh" ? (
           <InteractiveAreaChart
             unit="M ETok/h"
-            legend={["瞬时预估", "平均 STEH"]}
-            secondaryLabel="平均 STEH"
+            legend={[tr("瞬时预估", "Instant"), tr("平均 STEH", "Average STEH")]}
+            secondaryLabel={tr("平均 STEH", "Average STEH")}
             rows={steh.rows}
-            dataLabel="STEH 速率"
-            empty="本次观察尚无模型调用。"
+            dataLabel={tr("STEH 速率", "STEH Rate")}
+            empty={tr("本次观察尚无模型调用。", "No model calls observed yet.")}
             accent="sky"
           />
         ) : (
           <InteractiveAreaChart
-            unit="输入 token"
-            legend={cacheSplitKnown ? ["输入 token", "缓存命中"] : []}
+            unit={tr("输入 token", "input tokens")}
+            legend={cacheSplitKnown ? [tr("输入 token", "Input"), tr("缓存命中", "Cache Hit")] : []}
             rows={tokens.samples.flatMap((sample) =>
               sample.input === undefined
                 ? []
@@ -809,24 +894,28 @@ export function OverviewPage() {
                     },
                   ]
             )}
-            dataLabel="用量数据"
-            empty="本次观察尚无模型调用。"
+            dataLabel={tr("用量数据", "Usage Data")}
+            empty={tr("本次观察尚无模型调用。", "No model calls observed yet.")}
             accent="sky"
           />
         )}
         <div className={styles.cardFoot}>
           <span className="muted">
+            {tr(
+              `异步分桶统计（${formatGranularityLabel(bucketMinutes)}） · 不记录对话原文`,
+              `Async buckets (${formatGranularityLabel(bucketMinutes)}) · No prompt logging`
+            )}
+            {limits?.maxTokensPerHour !== null && limits !== null && !showingAll
+              ? ` · ${tr("上限", "Limit")} ${limits.maxTokensPerHour}`
+              : ""}
             {developerMode && steh.averageMegaETokPerHour !== undefined
-              ? tr(
-                  `仅统计 Token 与费用 · STEH 平均 ${steh.averageMegaETokPerHour.toFixed(2)} M/h`,
-                  `Token & cost totals only · STEH avg ${steh.averageMegaETokPerHour.toFixed(2)} M/h`
-                )
-              : tr(
-                  "仅统计 Token 与费用，不记录完整 LLM 对话日志",
-                  "Tracks token & cost totals only; full LLM prompts are not logged"
-                )}
+              ? ` · STEH ${tr("平均", "avg")} ${steh.averageMegaETokPerHour.toFixed(2)} M/h`
+              : ""}
           </span>
           <div className="toolbar">
+            <a className="button sm text" href="#/settings">
+              <span>{tr("粒度设置", "Granularity")}</span>
+            </a>
             {activeKey !== undefined && (
               <a className="button sm text" href={`${sessionUrl(activeKey)}?tab=usage`}>
                 <span>{tr("LLM 费用明细", "Cost Details")}</span>

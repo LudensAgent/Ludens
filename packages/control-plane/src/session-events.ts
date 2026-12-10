@@ -8,6 +8,7 @@
 import type { EventHub } from "@ludensagent/control-plane/event-hub";
 import { sanitizeOperatorError } from "@ludensagent/control-plane/operator-errors";
 import type { SessionStehStore } from "@ludensagent/control-plane/steh-telemetry";
+import type { TokenUsageStore } from "@ludensagent/control-plane/token-usage";
 import type { SessionObserver } from "@ludensagent/composition/session-runtime";
 import type { SessionObserverEvent } from "@ludensagent/composition/session-runtime";
 
@@ -19,6 +20,7 @@ export interface SessionStateFact {
 export interface SessionEventProjectorOptions {
   readonly hub: EventHub;
   readonly steh?: SessionStehStore;
+  readonly tokenUsage?: TokenUsageStore;
   readonly adapterHealth?: (
     sessionKey: string
   ) =>
@@ -91,6 +93,11 @@ export function createSessionEventProjector(
     coreSessionId?: string
   ): void => {
     options.steh?.recordObserverEvent({
+      sessionKey,
+      ...(coreSessionId === undefined ? {} : { coreSessionId }),
+      event,
+    });
+    options.tokenUsage?.recordObserverEvent({
       sessionKey,
       ...(coreSessionId === undefined ? {} : { coreSessionId }),
       event,

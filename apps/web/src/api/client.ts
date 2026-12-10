@@ -42,6 +42,9 @@ import type {
   SkillSummaryView,
   StandingOrderView,
   StreamTicketResponse,
+  TokenUsageBucketMinutesView,
+  TokenUsageQueryResponse,
+  TokenUsageSettingsView,
   VoxelDatabaseSummaryView,
   VoxelRegionDataView,
   VoxelRegionQueryView,
@@ -82,6 +85,9 @@ import {
   parseSkillActivity,
   parseSkillMetrics,
   parseTicket,
+  parseTokenUsageClear,
+  parseTokenUsageQuery,
+  parseTokenUsageSettings,
   parseVoxelDatabaseSummary,
   parseVoxelRegionData,
   parseWorkspace,
@@ -127,6 +133,14 @@ export interface SkillMetricsQuery {
 export interface AgendaListQuery {
   readonly status?: "all" | "open" | "active" | "done" | "dropped";
   readonly limit?: number;
+}
+
+export interface TokenUsageQueryOptions {
+  readonly scope?: "all" | "session";
+  readonly sessionKey?: string;
+  readonly fromMs?: number;
+  readonly toMs?: number;
+  readonly granularityMinutes?: TokenUsageBucketMinutesView;
 }
 
 export interface RequestOptions {
@@ -419,6 +433,22 @@ export interface ApiClient {
     page?: PageOptions,
     options?: RequestOptions
   ): Promise<AuditPageResponse>;
+
+  getTokenUsageSettings(
+    options?: RequestOptions
+  ): Promise<TokenUsageSettingsView>;
+  updateTokenUsageSettings(
+    patch: Partial<TokenUsageSettingsView>,
+    options?: WriteOptions
+  ): Promise<TokenUsageSettingsView>;
+  getTokenUsage(
+    query?: TokenUsageQueryOptions,
+    options?: RequestOptions
+  ): Promise<TokenUsageQueryResponse>;
+  clearTokenUsage(
+    sessionKey?: string,
+    options?: WriteOptions
+  ): Promise<{ readonly cleared: true; readonly deleted: number; readonly sessionKey?: string }>;
 
   issueStreamTicket(
     sessions: readonly string[],
@@ -1091,6 +1121,51 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         `${API_PREFIX}/audit`,
         parseAuditPage,
         { ...readOptions(options), query: pageQuery(page) }
+      );
+    },
+
+    getTokenUsageSettings(options) {
+      return request<TokenUsageSettingsView>(
+        "GET",
+        `${API_PREFIX}/settings/token-usage`,
+        parseTokenUsageSettings,
+        readOptions(options)
+      );
+    },
+    updateTokenUsageSettings(patch, options) {
+      return request<TokenUsageSettingsView>(
+        "PUT",
+        `${API_PREFIX}/settings/token-usage`,
+        parseTokenUsageSettings,
+        { ...writeOptions(options), body: patch }
+      );
+    },
+    getTokenUsage(query, options) {
+      return request<TokenUsageQueryResponse>(
+        "GET",
+        `${API_PREFIX}/token-usage`,
+        parseTokenUsageQuery,
+        {
+          ...readOptions(options),
+          query: queryString({
+            scope: query?.scope,
+            sessionKey: query?.sessionKey,
+            from: query?.fromMs,
+            to: query?.toMs,
+            granularity: query?.granularityMinutes,
+          }),
+        }
+      );
+    },
+    clearTokenUsage(sessionKey, options) {
+      return request<{ readonly cleared: true; readonly deleted: number; readonly sessionKey?: string }>(
+        "DELETE",
+        `${API_PREFIX}/token-usage`,
+        parseTokenUsageClear,
+        {
+          ...writeOptions(options),
+          query: queryString({ sessionKey }),
+        }
       );
     },
 

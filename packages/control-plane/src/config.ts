@@ -29,6 +29,15 @@ export const DEFAULT_MEMORY_BACKEND = "sqlite" as const;
 export const DEFAULT_HINDSIGHT_BUDGET = "low" as const;
 export const DEFAULT_HINDSIGHT_TIMEOUT_MS = 15_000;
 export const DEFAULT_HINDSIGHT_CACHE_TTL_MS = 90_000;
+export const TOKEN_USAGE_BUCKET_MINUTES = [1, 5, 15, 30, 60] as const;
+export type TokenUsageBucketMinutes = (typeof TOKEN_USAGE_BUCKET_MINUTES)[number];
+export const DEFAULT_TOKEN_USAGE_ENABLED = true;
+export const DEFAULT_TOKEN_USAGE_BUCKET_MINUTES: TokenUsageBucketMinutes = 60;
+
+export interface TokenUsageConfig {
+  readonly enabled: boolean;
+  readonly bucketMinutes: TokenUsageBucketMinutes;
+}
 
 export type MemoryBackendKind = "sqlite" | "hindsight";
 export type HindsightBudgetSetting = "low" | "mid" | "high";
@@ -80,6 +89,8 @@ export interface ControlPlaneConfig {
   readonly hindsightTimeoutMs: number;
   /** Short-TTL recall cache window (ms) for Hindsight (`0` disables cache). */
   readonly hindsightCacheTtlMs: number;
+  /** Asynchronous token bucket statistics configuration. */
+  readonly tokenUsage?: TokenUsageConfig;
 }
 
 interface FileConfig {
@@ -96,6 +107,7 @@ interface FileConfig {
   readonly hindsightBudget?: string;
   readonly hindsightTimeoutMs?: number;
   readonly hindsightCacheTtlMs?: number;
+  readonly tokenUsage?: unknown;
 }
 
 const FILE_KEYS: ReadonlySet<string> = new Set([
@@ -112,6 +124,7 @@ const FILE_KEYS: ReadonlySet<string> = new Set([
   "hindsightBudget",
   "hindsightTimeoutMs",
   "hindsightCacheTtlMs",
+  "tokenUsage",
 ]);
 
 export interface LoadControlPlaneConfigInput {
@@ -134,6 +147,7 @@ export interface LoadControlPlaneConfigInput {
   readonly hindsightBudget?: string;
   readonly hindsightTimeoutMs?: number | string;
   readonly hindsightCacheTtlMs?: number | string;
+  readonly tokenUsage?: Partial<TokenUsageConfig>;
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Overrides the default `<dataDir>/config.json`. */
   readonly filePath?: string;
@@ -397,6 +411,38 @@ export async function loadControlPlaneConfig(
     0,
     600_000
   );
+  let tokenUsageEnabled = DEFAULT_TOKEN_USAGE_ENABLED;
+  let tokenUsageBucketMinutes: TokenUsageBucketMinutes =
+    DEFAULT_TOKEN_USAGE_BUCKET_MINUTES;
+  const applyTokenUsage = (raw: unknown): void => {
+    if (raw === undefined) return;
+    if (!isRecord(raw)) {
+      fail("tokenUsage must be an object");
+    }
+    const rawEnabled = raw["enabled"];
+    if (rawEnabled !== undefined) {
+      if (typeof rawEnabled !== "boolean") {
+        fail("tokenUsage.enabled must be a boolean");
+      }
+      tokenUsageEnabled = rawEnabled;
+    }
+    const rawMinutes = raw["bucketMinutes"];
+    if (rawMinutes !== undefined) {
+      if (
+        typeof rawMinutes !== "number" ||
+        !(TOKEN_USAGE_BUCKET_MINUTES as readonly number[]).includes(rawMinutes)
+      ) {
+        fail("tokenUsage.bucketMinutes must be one of 1, 5, 15, 30, 60");
+      }
+      tokenUsageBucketMinutes = rawMinutes as TokenUsageBucketMinutes;
+    }
+  };
+  applyTokenUsage(file.tokenUsage);
+  applyTokenUsage(input.tokenUsage);
+  const tokenUsage: TokenUsageConfig = {
+    enabled: tokenUsageEnabled,
+    bucketMinutes: tokenUsageBucketMinutes,
+  };
   if (!LOOPBACK_HOSTS.has(host) && !allowRemote) {
     fail(
       `host ${host} is not a loopback address; pass --allow-remote to bind it`
@@ -440,6 +486,7 @@ export async function loadControlPlaneConfig(
       hindsightBudget,
       hindsightTimeoutMs,
       hindsightCacheTtlMs,
+      tokenUsage,
     },
     warnings,
   };
