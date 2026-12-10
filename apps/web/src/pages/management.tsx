@@ -73,7 +73,7 @@ function Loading({ label }: { label: string }) {
   );
 }
 
-type AdapterDialog = "plan" | "enable" | "disable" | "uninstall";
+type AdapterDialog = "plan" | "enable" | "disable" | "uninstall" | "retry";
 
 function LifecycleResult({
   event,
@@ -508,8 +508,8 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
                 <button className="button" type="button" onClick={() => setDialog("disable")}>停用…</button>
               )}
               {(selectedEntry.state === "install_failed" || selectedEntry.state === "uninstall_failed") && (
-                <button className="button primary" type="button" onClick={() => void startLifecycle("retry")} disabled={lifecycle.busy}>
-                  重试{selectedEntry.state === "install_failed" ? "安装" : "卸载"}
+                <button className="button primary" type="button" onClick={() => setDialog("retry")} disabled={lifecycle.busy}>
+                  重试{selectedEntry.state === "install_failed" ? "安装" : "卸载"}…
                 </button>
               )}
               {active !== null && <span className="muted mono">{active.kind} · {active.operationId}</span>}
@@ -610,6 +610,29 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
             ))}。服务端会以 <code>sessions_active</code> 拒绝卸载。</p>
           )}
           <p className="note">卸载要求包已停用，且没有未关闭的 Session 引用它。派生 skill 仍保留，但其依赖可能不可用。</p>
+        </Modal>
+      )}
+      {dialog === "retry" && selectedEntry !== undefined && (
+        <Modal
+          title={`确认重试${selectedEntry.state === "install_failed" ? "安装" : "卸载"} ${selectedEntry.gameId}？`}
+          closeLabel="关闭"
+          onClose={() => setDialog(null)}
+          footer={
+            <button
+              className="button primary"
+              type="button"
+              disabled={lifecycle.busy}
+              onClick={() => void startLifecycle("retry")}
+            >
+              确认重试{selectedEntry.state === "install_failed" ? "安装" : "卸载"}
+            </button>
+          }
+        >
+          <p>
+            将重新执行 <code>{selectedEntry.packageId}</code> 的
+            {selectedEntry.state === "install_failed" ? "安装" : "卸载"}流水线。
+          </p>
+          <p className="note">操作期间部署闸门会排空活动 Run，请确认当前无需要保持连续执行的会话。</p>
         </Modal>
       )}
     </div>

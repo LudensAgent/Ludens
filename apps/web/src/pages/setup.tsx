@@ -347,6 +347,7 @@ export function SetupPage({
   const profileAction = useAction();
 
   const resetAction = useAction();
+  const [confirmResetMock, setConfirmResetMock] = useState(false);
   const pollTimerRef = useRef<number | null>(null);
 
   const loadSetupStatus = useCallback(async () => {
@@ -736,6 +737,7 @@ export function SetupPage({
       adaptersRes.reload();
       providersRes.reload();
       profilesRes.reload();
+      setConfirmResetMock(false);
       toast.push("已重置演示环境状态，可重新体验全流程", "info");
     }
   };
@@ -797,15 +799,41 @@ export function SetupPage({
         actions={
           <>
             {setupStatus?.mockMode === true && (
-              <button
-                type="button"
-                className="button sm"
-                disabled={resetAction.busy}
-                onClick={() => void handleResetMock()}
-              >
-                <IconRefresh size={13} />
-                <span>{tr("重置演示状态", "Reset Demo")}</span>
-              </button>
+              confirmResetMock ? (
+                <>
+                  <button
+                    type="button"
+                    className="button danger sm"
+                    disabled={resetAction.busy}
+                    onClick={() => void handleResetMock()}
+                  >
+                    <IconRefresh size={13} />
+                    <span>
+                      {resetAction.busy
+                        ? tr("重置中…", "Resetting…")
+                        : tr("确认重置", "Confirm Reset")}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="button sm"
+                    disabled={resetAction.busy}
+                    onClick={() => setConfirmResetMock(false)}
+                  >
+                    {tr("取消", "Cancel")}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="button sm"
+                  disabled={resetAction.busy}
+                  onClick={() => setConfirmResetMock(true)}
+                >
+                  <IconRefresh size={13} />
+                  <span>{tr("重置演示状态", "Reset Demo")}</span>
+                </button>
+              )
             )}
             <button
               type="button"

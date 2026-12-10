@@ -48,6 +48,7 @@ export function SettingsPage({
   const { api } = useConsole();
   const toast = useToast();
   const [resetting, setResetting] = useState(false);
+  const [confirmResetSetup, setConfirmResetSetup] = useState(false);
 
   const tokenUsageSettings = useResource(
     (signal) => api.getTokenUsageSettings({ signal }),
@@ -502,35 +503,63 @@ export function SettingsPage({
                   )}
                 </p>
               </div>
-              <button
-                type="button"
-                className="button sm"
-                disabled={resetting}
-                onClick={() => {
-                  setResetting(true);
-                  void onResetMockSetup()
-                    .then(() =>
-                      toast.push(
-                        tr("已重置演示环境，返回安装向导", "Demo state reset; returning to Setup Wizard"),
-                        "info"
-                      )
-                    )
-                    .catch((err) =>
-                      toast.push(
-                        `${tr("重置失败", "Reset failed")}: ${describeApiError(err)}`,
-                        "critical"
-                      )
-                    )
-                    .finally(() => setResetting(false));
-                }}
-              >
-                <IconRefresh size={13} />
-                <span>
-                  {resetting
-                    ? tr("重置中…", "Resetting…")
-                    : tr("重置演示并重走安装", "Reset Demo & Replay Setup")}
-                </span>
-              </button>
+              <div className={styles.clearAction}>
+                {confirmResetSetup ? (
+                  <>
+                    <button
+                      type="button"
+                      className="button danger sm"
+                      disabled={resetting}
+                      onClick={() => {
+                        setResetting(true);
+                        void onResetMockSetup()
+                          .then(() => {
+                            setConfirmResetSetup(false);
+                            toast.push(
+                              tr(
+                                "已重置演示环境，返回安装向导",
+                                "Demo state reset; returning to Setup Wizard"
+                              ),
+                              "info"
+                            );
+                          })
+                          .catch((err) =>
+                            toast.push(
+                              `${tr("重置失败", "Reset failed")}: ${describeApiError(err)}`,
+                              "critical"
+                            )
+                          )
+                          .finally(() => setResetting(false));
+                      }}
+                    >
+                      <IconRefresh size={13} />
+                      <span>
+                        {resetting
+                          ? tr("重置中…", "Resetting…")
+                          : tr("确认重置并重走安装", "Confirm Reset & Replay")}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="button sm"
+                      disabled={resetting}
+                      onClick={() => setConfirmResetSetup(false)}
+                    >
+                      {tr("取消", "Cancel")}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="button sm"
+                    disabled={resetting}
+                    onClick={() => setConfirmResetSetup(true)}
+                  >
+                    <IconRefresh size={13} />
+                    <span>{tr("重置演示并重走安装", "Reset Demo & Replay Setup")}</span>
+                  </button>
+                )}
+              </div>
             </div>
           </>
         )}

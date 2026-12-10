@@ -281,6 +281,62 @@ describe("SettingsPage token usage controls", () => {
 
     expect(calls.some((c) => c.method === "DELETE" && c.url.includes("/token-usage"))).toBe(true);
   });
+
+  it("requires explicit confirmation before resetting demo setup to replay installation", async () => {
+    const { fakeFetch } = makeFakeFetch();
+    const onReset = vi.fn(async () => undefined);
+
+    await renderWithConsole(
+      <SettingsPage
+        developerMode={false}
+        onSetDeveloperMode={() => undefined}
+        theme="system"
+        onSetTheme={() => undefined}
+        setupConfigured
+        setupMockMode
+        onResetMockSetup={onReset}
+      />,
+      fakeFetch
+    );
+
+    const resetBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("重置演示并重走安装")
+    );
+    expect(resetBtn).toBeDefined();
+
+    await act(async () => {
+      resetBtn!.click();
+    });
+    expect(onReset).not.toHaveBeenCalled();
+
+    // Canceling closes confirmation without resetting
+    const cancelBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "取消"
+    );
+    expect(cancelBtn).toBeDefined();
+    await act(async () => {
+      cancelBtn!.click();
+    });
+    expect(onReset).not.toHaveBeenCalled();
+
+    // Clicking again and confirming triggers reset once
+    const resetBtnAgain = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("重置演示并重走安装")
+    );
+    await act(async () => {
+      resetBtnAgain!.click();
+    });
+    const confirmBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("确认重置并重走安装")
+    );
+    expect(confirmBtn).toBeDefined();
+    await act(async () => {
+      confirmBtn!.click();
+    });
+    await flush();
+
+    expect(onReset).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("OverviewPage and SessionUsagePanel token bucket integration", () => {
