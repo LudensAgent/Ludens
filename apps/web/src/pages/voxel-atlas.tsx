@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useResource } from "@ludensagent/web/api/use-resource";
 import { useConsole } from "@ludensagent/web/console-context";
+import { tr, useLocale } from "@ludensagent/web/i18n";
 import {
   mountVoxelAtlas,
   type VoxelAtlasController,
@@ -19,6 +20,7 @@ export function VoxelAtlasPage({
 }: {
   readonly sessionKey?: string;
 }) {
+  const locale = useLocale();
   const { api, setStreamSession } = useConsole();
   const hostRef = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<VoxelAtlasController | null>(null);
@@ -55,20 +57,20 @@ export function VoxelAtlasPage({
         controllerRef.current = null;
       }
     };
-  }, [api]);
+  }, [api, locale]);
 
   useEffect(() => {
     controllerRef.current?.setSessions(sessions.data?.items ?? []);
-  }, [sessions.data]);
+  }, [sessions.data, locale]);
 
   useEffect(() => {
     controllerRef.current?.loadSession(sessionKey ?? null);
-  }, [sessionKey]);
+  }, [sessionKey, locale]);
 
   return (
     <section
       ref={hostRef}
-      aria-label="体素地图工具"
+      aria-label="Voxel Atlas"
       style={{ width: "100%", height: "100%" }}
     />
   );

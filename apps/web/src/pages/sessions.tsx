@@ -15,7 +15,7 @@ import type {
 import { isApiError } from "@ludensagent/web/api/client";
 import { useResource } from "@ludensagent/web/api/use-resource";
 import { useConsole } from "@ludensagent/web/console-context";
-import { tr, useLocale } from "@ludensagent/web/i18n";
+import { getLocale, tr, useLocale } from "@ludensagent/web/i18n";
 import { formatTime, shortTime } from "@ludensagent/web/format";
 import {
   IconActivity,
@@ -115,7 +115,7 @@ const tabs: readonly {
 }[] = [
   { id: "overview", label: "观察台", enLabel: "Overview", Icon: IconActivity },
   { id: "workspace", label: "工作区与 Driver", enLabel: "Workspace & Driver", Icon: IconLayers },
-  { id: "mind", label: "情绪与议程", enLabel: "Mind & Agenda", Icon: IconBrain },
+  { id: "mind", label: "情绪与议程", enLabel: "Affect & Agenda", Icon: IconBrain },
   { id: "usage", label: "LLM 费用", enLabel: "LLM Cost", Icon: IconSparkles },
   { id: "llm", label: "LLM 追踪", enLabel: "LLM Trace", Icon: IconTerminal, devOnly: true },
   { id: "skills", label: "技能", enLabel: "Skills", Icon: IconWrench },
@@ -227,23 +227,23 @@ export function SessionsPage() {
       />
       <ErrorNote error={sessions.error} />
 
-      <section className="panel stack" aria-label="Session 列表">
+      <section className="panel stack" aria-label={tr("Session 列表", "Sessions List")}>
         <div className={styles.listToolbar}>
           <input
             type="search"
-            aria-label="搜索 Session"
-            placeholder="搜索 Session / 档案 / 适配器 / 世界…"
+            aria-label={tr("搜索 Session", "Search sessions")}
+            placeholder={tr("搜索 Session / 档案 / 适配器 / 世界…", "Search sessions / profiles / adapters / worlds…")}
             value={query}
             onChange={(event) => setQuery(event.currentTarget.value)}
             className={styles.searchInput}
           />
-          <div className="filter-pills" role="group" aria-label="按状态筛选 Session">
+          <div className="filter-pills" role="group" aria-label={tr("按状态筛选 Session", "Filter sessions by status")}>
             {(
               [
-                ["all", `全部 (${counts.total})`],
-                ["active", `活动 (${counts.active})`],
-                ["stopped", "未运行"],
-                ["failed", `异常 (${counts.failed})`],
+                ["all", tr(`全部 (${counts.total})`, `All (${counts.total})`)],
+                ["active", tr(`活动 (${counts.active})`, `Active (${counts.active})`)],
+                ["stopped", tr("未运行", "Stopped")],
+                ["failed", tr(`异常 (${counts.failed})`, `Error (${counts.failed})`)],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -260,22 +260,25 @@ export function SessionsPage() {
         </div>
 
         {sessions.loading && sessions.data === undefined ? (
-          <p className="muted" role="status">正在读取 Session…</p>
+          <p className="muted" role="status">{tr("正在读取 Session…", "Loading sessions…")}</p>
         ) : items.length === 0 ? (
           <EmptyState
             icon={<IconActivity size={18} />}
-            title="尚未创建 Session"
-            description="选择一个 Agent 档案和已启用的游戏适配器即可创建新的自主 Session。"
+            title={tr("尚未创建 Session", "No sessions yet")}
+            description={tr(
+              "选择一个 Agent 档案和已启用的游戏适配器即可创建新的自主 Session。",
+              "Choose an Agent Profile and an enabled Game Adapter to create a new autonomous session."
+            )}
             action={
               <a className="button primary sm" href="#/sessions/new">
                 <IconPlus size={14} />
-                <span>新建 Session</span>
+                <span>{tr("新建 Session", "New Session")}</span>
               </a>
             }
           />
         ) : filtered.length === 0 ? (
           <EmptyState
-            title="没有匹配的 Session"
+            title={tr("没有匹配的 Session", "No matching sessions")}
             action={
               <button
                 className="button sm"
@@ -285,7 +288,7 @@ export function SessionsPage() {
                   setPhaseFilter("all");
                 }}
               >
-                重置筛选
+                {tr("重置筛选", "Reset filters")}
               </button>
             }
           />
@@ -295,12 +298,12 @@ export function SessionsPage() {
               <thead>
                 <tr>
                   <th scope="col">Session</th>
-                  <th scope="col">档案</th>
-                  <th scope="col">适配器</th>
-                  <th scope="col">世界标识</th>
-                  <th scope="col">状态</th>
-                  <th scope="col">更新时间</th>
-                  <th scope="col">快捷入口</th>
+                  <th scope="col">{tr("档案", "Profile")}</th>
+                  <th scope="col">{tr("适配器", "Adapter")}</th>
+                  <th scope="col">{tr("世界标识", "World Key")}</th>
+                  <th scope="col">{tr("状态", "Status")}</th>
+                  <th scope="col">{tr("更新时间", "Updated")}</th>
+                  <th scope="col">{tr("快捷入口", "Quick Actions")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -338,27 +341,27 @@ export function SessionsPage() {
                       <td>
                         <div className="toolbar">
                           <a className="button sm" href={url}>
-                            观察台
+                            {tr("观察台", "Overview")}
                           </a>
                           <a className="button sm text" href={`${url}?tab=usage`}>
-                            LLM 费用
+                            {tr("LLM 费用", "LLM Cost")}
                           </a>
                           {developerMode && (
                             <>
                               <a className="button sm text" href={`${url}?tab=llm`}>
-                                LLM 追踪
+                                {tr("LLM 追踪", "LLM Trace")}
                               </a>
                               <a
                                 className="button sm text"
                                 href={`#/voxel-atlas?session=${encodeURIComponent(session.sessionKey)}`}
                               >
-                                体素地图
+                                Voxel Atlas
                               </a>
                               <a
                                 className="button sm text"
                                 href={`#/blueprints?session=${encodeURIComponent(session.sessionKey)}`}
                               >
-                                空间蓝图
+                                {tr("空间蓝图", "Spatial Blueprints")}
                               </a>
                             </>
                           )}
@@ -385,6 +388,7 @@ export function SessionPage({
   tab?: string;
   runId?: string;
 }) {
+  useLocale();
   const {
     api,
     stream,
@@ -704,11 +708,17 @@ export function SessionPage({
   const world = worldRes.data;
   const partition =
     state === undefined
-      ? "未知"
+      ? tr("未知", "Unknown")
       : state.memoryPartition.kind === "session"
-        ? `按会话隔离 (${state.memoryPartition.sessionKey})`
+        ? tr(
+            `按会话隔离 (${state.memoryPartition.sessionKey})`,
+            `Session-isolated (${state.memoryPartition.sessionKey})`
+          )
         : state.memoryPartition.kind === "shared"
-          ? `${state.memoryPartition.profileId} / 跨世界共享`
+          ? tr(
+              `${state.memoryPartition.profileId} / 跨世界共享`,
+              `${state.memoryPartition.profileId} / Shared across worlds`
+            )
           : `${state.memoryPartition.profileId} / ${state.memoryPartition.worldKey}`;
 
   const visibleRuns = useMemo(() => {
@@ -772,7 +782,10 @@ export function SessionPage({
       api.setNextMode(sessionKey, nextMode, "operator_override")
     );
     if (result !== undefined) {
-      const feedback = `下一次 Run 的心智覆盖已设置为 ${MODE_LABELS[nextMode]}（一次性）。`;
+      const feedback = tr(
+        `下一次 Run 的心智覆盖已设置为 ${MODE_LABELS[nextMode]}（一次性）。`,
+        `Next Run mind override set to ${MODE_LABELS[nextMode]} (one-time).`
+      );
       setNotice(feedback);
       toast.push(feedback, "info");
     }
@@ -799,14 +812,17 @@ export function SessionPage({
         eyebrow={
           <a className={styles.back} href="#/sessions">
             <IconArrowLeft size={13} />
-            <span>Session 列表</span>
+            <span>{tr("Session 列表", "Sessions")}</span>
           </a>
         }
         title={`${sessionKey} @ ${state?.packageId ?? "unknown"}`}
         description={
           state === undefined
-            ? "正在读取 Session…"
-            : `世界 ${state.worldKey} · 更新于 ${formatTime(state.updatedAt)}`
+            ? tr("正在读取 Session…", "Loading session…")
+            : tr(
+                `世界 ${state.worldKey} · 更新于 ${formatTime(state.updatedAt)}`,
+                `World ${state.worldKey} · Updated ${formatTime(state.updatedAt)}`
+              )
         }
         actions={
           <>
@@ -818,12 +834,12 @@ export function SessionPage({
                 onClick={() =>
                   void runAction(
                     () => api.startSession(sessionKey),
-                    "启动请求已被接受。"
+                    tr("启动请求已被接受。", "Start request accepted.")
                   )
                 }
               >
                 <IconPlay size={13} />
-                <span>启动</span>
+                <span>{tr("启动", "Start")}</span>
               </button>
             )}
             {(phaseValue === "running" || phaseValue === "degraded") && (
@@ -834,12 +850,12 @@ export function SessionPage({
                 onClick={() =>
                   void runAction(
                     () => api.pauseSession(sessionKey, false),
-                    "暂停请求已被接受。"
+                    tr("暂停请求已被接受。", "Pause request accepted.")
                   )
                 }
               >
                 <IconPause size={13} />
-                <span>暂停</span>
+                <span>{tr("暂停", "Pause")}</span>
               </button>
             )}
             {phaseValue === "paused" && (
@@ -850,12 +866,12 @@ export function SessionPage({
                 onClick={() =>
                   void runAction(
                     () => api.resumeSession(sessionKey),
-                    "恢复请求已被接受。"
+                    tr("恢复请求已被接受。", "Resume request accepted.")
                   )
                 }
               >
                 <IconPlay size={13} />
-                <span>恢复</span>
+                <span>{tr("恢复", "Resume")}</span>
               </button>
             )}
             {activeRunId !== undefined && (
@@ -866,7 +882,7 @@ export function SessionPage({
                 onClick={() => setConfirmation("interrupt")}
               >
                 <IconZap size={13} />
-                <span>中断 Run</span>
+                <span>{tr("中断 Run", "Interrupt Run")}</span>
               </button>
             )}
             <button
@@ -876,7 +892,7 @@ export function SessionPage({
               onClick={() => setConfirmation("stop")}
             >
               <IconSquare size={12} />
-              <span>停止</span>
+              <span>{tr("停止", "Stop")}</span>
             </button>
             {detail.data !== undefined && (
               <button
@@ -885,7 +901,11 @@ export function SessionPage({
                 onClick={() => setSettingsOpen(true)}
               >
                 <IconSliders size={13} />
-                <span>{settingsEditable ? "Session 设置" : "查看配置"}</span>
+                <span>
+                  {settingsEditable
+                    ? tr("Session 设置", "Session Settings")
+                    : tr("查看配置", "View Config")}
+                </span>
               </button>
             )}
             {developerMode && (
@@ -895,11 +915,11 @@ export function SessionPage({
                   href={`#/voxel-atlas?session=${encodeURIComponent(sessionKey)}`}
                 >
                   <IconCube size={13} />
-                  <span>体素地图</span>
+                  <span>Voxel Atlas</span>
                 </a>
                 <a className="button sm" href={`#/blueprints?session=${encodeURIComponent(sessionKey)}`}>
                   <IconBlueprint size={13} />
-                  <span>空间蓝图</span>
+                  <span>{tr("空间蓝图", "Spatial Blueprints")}</span>
                 </a>
               </>
             )}
@@ -910,7 +930,7 @@ export function SessionPage({
               disabled={detail.loading}
             >
               <IconRefresh size={13} />
-              <span>刷新</span>
+              <span>{tr("刷新", "Refresh")}</span>
             </button>
             {settingsEditable && (
               <button
@@ -920,7 +940,7 @@ export function SessionPage({
                 onClick={() => setConfirmation("delete")}
               >
                 <IconTrash size={13} />
-                <span>删除</span>
+                <span>{tr("删除", "Delete")}</span>
               </button>
             )}
           </>
@@ -942,20 +962,20 @@ export function SessionPage({
         )}
         {modeSource !== null && (
           <span className="muted">
-            来源 {SOURCE_LABELS[modeSource] ?? modeSource} <code>{modeSource}</code>
+            {tr("来源", "Source")} {SOURCE_LABELS[modeSource] ?? modeSource} <code>{modeSource}</code>
           </span>
         )}
         <span className="muted">
-          记忆分区 <code>{partition}</code>
+          {tr("记忆分区", "Memory Partition")} <code>{partition}</code>
         </span>
         {detail.data?.spec?.debug?.llmTrace === true && (
-          <Badge tone="positive">LLM 调试已开</Badge>
+          <Badge tone="positive">{tr("LLM 调试已开", "LLM Trace On")}</Badge>
         )}
         {detail.data?.spec?.debug?.skillMetrics === true && (
-          <Badge tone="positive">Skill 指标已开</Badge>
+          <Badge tone="positive">{tr("Skill 指标已开", "Skill Metrics On")}</Badge>
         )}
         {affectEnabled && (
-          <Badge tone="info">情绪认知已开</Badge>
+          <Badge tone="info">{tr("情绪认知已开", "Affect Enabled")}</Badge>
         )}
         {(() => {
           const sup = live.supervision ?? detail.data?.supervision ?? null;
@@ -963,8 +983,10 @@ export function SessionPage({
           if (sup.state === "monitoring") {
             return (
               <Badge tone="positive" dot>
-                自动守护中
-                {sup.totalRecoveries > 0 ? `（已恢复 ${sup.totalRecoveries} 次）` : ""}
+                {tr("自动守护中", "Supervising")}
+                {sup.totalRecoveries > 0
+                  ? tr(`（已恢复 ${sup.totalRecoveries} 次）`, ` (${sup.totalRecoveries} recoveries)`)
+                  : ""}
               </Badge>
             );
           }
@@ -972,36 +994,47 @@ export function SessionPage({
             const limitLabel = sup.maxAttempts === 0 ? "∞" : String(sup.maxAttempts);
             return (
               <Badge tone="warning" dot>
-                自动重连退避中（{sup.attempt}/{limitLabel}）
+                {tr(
+                  `自动重连退避中（${sup.attempt}/${limitLabel}）`,
+                  `Reconnect backoff (${sup.attempt}/${limitLabel})`
+                )}
               </Badge>
             );
           }
           if (sup.state === "recovering") {
             return (
               <Badge tone="info" dot live>
-                自动重连/重启中…
+                {tr("自动重连/重启中…", "Auto-reconnecting/restarting…")}
               </Badge>
             );
           }
           if (sup.state === "exhausted") {
             return (
               <Badge tone="critical" dot>
-                自动守护已停止{sup.nonRetryable ? "（不可重试错误）" : "（达到重试上限）"}
+                {tr("自动守护已停止", "Supervision stopped")}
+                {sup.nonRetryable
+                  ? tr("（不可重试错误）", " (non-retryable error)")
+                  : tr("（达到重试上限）", " (retry limit reached)")}
               </Badge>
             );
           }
-          return <Badge tone="neutral">已开启自动守护</Badge>;
+          return <Badge tone="neutral">{tr("已开启自动守护", "Supervision enabled")}</Badge>;
         })()}
         {live.adapterHealth !== undefined && (
           <Badge
             tone={live.adapterHealth.state === "ready" ? "positive" : "warning"}
             dot
           >
-            适配器 {live.adapterHealth.state}
+            {tr("适配器", "Adapter")} {live.adapterHealth.state}
           </Badge>
         )}
         {live.malformedEvents > 0 && (
-          <Badge tone="warning">忽略 {live.malformedEvents} 个格式不符事件</Badge>
+          <Badge tone="warning">
+            {tr(
+              `忽略 ${live.malformedEvents} 个格式不符事件`,
+              `Ignored ${live.malformedEvents} malformed event(s)`
+            )}
+          </Badge>
         )}
       </div>
 
@@ -1013,7 +1046,7 @@ export function SessionPage({
             type="button"
             onClick={() => setNotice("")}
           >
-            关闭
+            {tr("关闭", "Dismiss")}
           </button>
         </div>
       )}
@@ -1052,7 +1085,7 @@ export function SessionPage({
               {hasDriverIssue && (
                 <>
                   <span className={styles.tabAlertDot} aria-hidden="true" />
-                  <span className={styles.srOnly}>（Driver 异常）</span>
+                  <span className={styles.srOnly}>{tr("（Driver 异常）", " (Driver error)")}</span>
                 </>
               )}
             </a>
@@ -1064,13 +1097,13 @@ export function SessionPage({
       {activeTab === "overview" ? (
         <div className="stack view-enter">
           {/* Unified 4-Metric KPI Strip */}
-          <section className="kpi-strip" aria-label="Session 关键指标">
+          <section className="kpi-strip" aria-label={tr("Session 关键指标", "Session Key Metrics")}>
             <div className="kpi-cell">
               {developerMode ? (
                 <>
                   <div className="kpi-cell-head">
                     <IconSparkles size={14} />
-                    <span>平均 / 瞬时 STEH</span>
+                    <span>{tr("平均 / 瞬时 STEH", "Avg / Instant STEH")}</span>
                   </div>
                   <div className="kpi-cell-val">
                     <strong className="mono">
@@ -1083,25 +1116,37 @@ export function SessionPage({
                         className="delta-pill"
                         data-tone={steh.confidence === "standard" ? "positive" : "info"}
                       >
-                        瞬时 {steh.instantaneousMegaETokPerHour.toFixed(2)} M/h
+                        {tr(
+                          `瞬时 ${steh.instantaneousMegaETokPerHour.toFixed(2)} M/h`,
+                          `Instant ${steh.instantaneousMegaETokPerHour.toFixed(2)} M/h`
+                        )}
                       </span>
                     )}
                   </div>
                   <small className="kpi-cell-sub">
                     {steh.available
-                      ? `创建至今 ${steh.activeWindows} 活跃窗 (${steh.confidence === "standard" ? "正式" : "收敛中"})`
-                      : `本次观察输入 ${tokens.observedInput.toLocaleString("zh-CN")}`}
+                      ? tr(
+                          `创建至今 ${steh.activeWindows} 活跃窗 (${steh.confidence === "standard" ? "正式" : "收敛中"})`,
+                          `${steh.activeWindows} active windows since creation (${steh.confidence === "standard" ? "standard" : "provisional"})`
+                        )
+                      : tr(
+                          `本次观察输入 ${tokens.observedInput.toLocaleString(getLocale())}`,
+                          `Observed input ${tokens.observedInput.toLocaleString(getLocale())}`
+                        )}
                     {tokens.cacheKnown && tokens.hitRate !== undefined
-                      ? ` · 命中 ${(tokens.hitRate * 100).toFixed(1)}%`
+                      ? tr(
+                          ` · 命中 ${(tokens.hitRate * 100).toFixed(1)}%`,
+                          ` · Hit ${(tokens.hitRate * 100).toFixed(1)}%`
+                        )
                       : ""}
                     {" · "}
                     <a className={styles.inline} href={tabHref("usage")}>
-                      <span>LLM 费用</span>
+                      <span>{tr("LLM 费用", "LLM Cost")}</span>
                       <IconArrowUpRight size={11} />
                     </a>
                     {" · "}
                     <a className={styles.inline} href={tabHref("llm")}>
-                      <span>LLM 追踪</span>
+                      <span>{tr("LLM 追踪", "LLM Trace")}</span>
                       <IconArrowUpRight size={11} />
                     </a>
                   </small>
@@ -1110,7 +1155,7 @@ export function SessionPage({
                 <>
                   <div className="kpi-cell-head">
                     <IconSparkles size={14} />
-                    <span>LLM 参考费用</span>
+                    <span>{tr("LLM 参考费用", "Est. LLM Cost")}</span>
                   </div>
                   <div className="kpi-cell-val">
                     <strong className="mono">
@@ -1121,16 +1166,19 @@ export function SessionPage({
                     </strong>
                     {sessionCostSummary.totals.hitRate !== undefined && (
                       <span className="delta-pill" data-tone="positive">
-                        命中 {(sessionCostSummary.totals.hitRate * 100).toFixed(1)}%
+                        {tr(
+                          `命中 ${(sessionCostSummary.totals.hitRate * 100).toFixed(1)}%`,
+                          `Hit ${(sessionCostSummary.totals.hitRate * 100).toFixed(1)}%`
+                        )}
                       </span>
                     )}
                   </div>
                   <small className="kpi-cell-sub">
-                    输入 {formatCompactTokens(sessionCostSummary.totals.inputTokens)} · 输出{" "}
+                    {tr("输入", "In")} {formatCompactTokens(sessionCostSummary.totals.inputTokens)} · {tr("输出", "Out")}{" "}
                     {formatCompactTokens(sessionCostSummary.totals.outputTokens)}
                     {" · "}
                     <a className={styles.inline} href={tabHref("usage")}>
-                      <span>LLM 费用</span>
+                      <span>{tr("LLM 费用", "LLM Cost")}</span>
                       <IconArrowUpRight size={11} />
                     </a>
                   </small>
@@ -1140,7 +1188,7 @@ export function SessionPage({
             <div className="kpi-cell">
               <div className="kpi-cell-head">
                 <IconActivity size={14} />
-                <span>窗口 Run / 未处理执行</span>
+                <span>{tr("窗口 Run / 未处理执行", "Window Runs / Open Executions")}</span>
               </div>
               <div className="kpi-cell-val">
                 <strong className="mono">
@@ -1151,14 +1199,16 @@ export function SessionPage({
                 </span>
               </div>
               <small className="kpi-cell-sub">
-                未处理执行 {detail.data?.counters.openExecutions ?? "—"} · 心跳{" "}
-                {live.heartbeats.length} 次
+                {tr(
+                  `未处理执行 ${detail.data?.counters.openExecutions ?? "—"} · 心跳 ${live.heartbeats.length} 次`,
+                  `Open executions ${detail.data?.counters.openExecutions ?? "—"} · ${live.heartbeats.length} heartbeats`
+                )}
               </small>
             </div>
             <div className="kpi-cell">
               <div className="kpi-cell-head">
                 <IconGlobe size={14} />
-                <span>世界模型状态</span>
+                <span>{tr("世界模型状态", "World Model State")}</span>
               </div>
               <div className="kpi-cell-val">
                 <strong className="mono">
@@ -1167,27 +1217,32 @@ export function SessionPage({
               </div>
               <small className="kpi-cell-sub">
                 {world === undefined
-                  ? "尚未加载"
-                  : `${world.items.length} 条目 · ${world.diagnostics?.completeness ?? "完整性未知"}`}
+                  ? tr("尚未加载", "Not loaded")
+                  : tr(
+                      `${world.items.length} 条目 · ${world.diagnostics?.completeness ?? "完整性未知"}`,
+                      `${world.items.length} items · ${world.diagnostics?.completeness ?? "completeness unknown"}`
+                    )}
               </small>
             </div>
             <div className="kpi-cell">
               <div className="kpi-cell-head">
                 <IconLayers size={14} />
-                <span>工作区与目标</span>
+                <span>{tr("工作区与目标", "Workspace & Goal")}</span>
               </div>
               <div className="kpi-cell-val">
                 <strong>
-                  {workspace === null ? "无活动工作区" : workspace.lifecycle ?? "活动中"}
+                  {workspace === null
+                    ? tr("无活动工作区", "No active workspace")
+                    : workspace.lifecycle ?? tr("活动中", "Active")}
                 </strong>
               </div>
               <small className="kpi-cell-sub">
                 {detail.data?.spec?.brief?.goal?.description !== undefined
                   ? detail.data.spec.brief.goal.description.slice(0, 32)
-                  : workspace?.summary?.slice(0, 32) ?? "点击工作区查看详情"}
+                  : workspace?.summary?.slice(0, 32) ?? tr("点击工作区查看详情", "Open Workspace for details")}
                 {" · "}
                 <a className={styles.inline} href={tabHref("workspace")}>
-                  <span>工作区</span>
+                  <span>{tr("工作区", "Workspace")}</span>
                   <IconArrowUpRight size={11} />
                 </a>
               </small>
@@ -1195,19 +1250,19 @@ export function SessionPage({
           </section>
 
           {/* Widescreen Focused Flow: Top Horizontal Compact Run Switcher Strip */}
-          <nav className={`panel ${styles.runStripBar}`} aria-label="Run 时间线">
+          <nav className={`panel ${styles.runStripBar}`} aria-label={tr("Run 时间线", "Run Timeline")}>
             <div className={styles.runStripTop}>
               <div className={styles.traceRow}>
                 <IconActivity size={15} className={styles.accentIcon} />
-                <h2>Run 时间线</h2>
-                <Badge>{runs.length} 条</Badge>
+                <h2>{tr("Run 时间线", "Run Timeline")}</h2>
+                <Badge>{tr(`${runs.length} 条`, `${runs.length}`)}</Badge>
               </div>
-              <div className="filter-pills" role="group" aria-label="筛选 Run">
+              <div className="filter-pills" role="group" aria-label={tr("筛选 Run", "Filter Runs")}>
                 {(
                   [
-                    ["all", "全部"],
-                    ["running", "运行中"],
-                    ["failed", "异常"],
+                    ["all", tr("全部", "All")],
+                    ["running", tr("运行中", "Running")],
+                    ["failed", tr("异常", "Error")],
                   ] as const
                 ).map(([key, label]) => (
                   <button
@@ -1225,7 +1280,9 @@ export function SessionPage({
 
             {visibleRuns.length === 0 ? (
               <p className="muted" style={{ fontSize: 12.5 }}>
-                {runs.length === 0 ? "尚无 Run 记录。" : "没有符合筛选条件的 Run。"}
+                {runs.length === 0
+                  ? tr("尚无 Run 记录。", "No Runs recorded yet.")
+                  : tr("没有符合筛选条件的 Run。", "No Runs match the current filter.")}
               </p>
             ) : (
               <div className={styles.runStripTrack}>
@@ -1254,13 +1311,13 @@ export function SessionPage({
                     <span className={styles.runPillMeta}>
                       <span>
                         {run.reasoningMode === "deliberate"
-                          ? "深度"
+                          ? tr("深度", "Deliberate")
                           : run.reasoningMode === "fast"
-                            ? "快速"
-                            : "心智未知"}
+                            ? tr("快速", "Fast")
+                            : tr("心智未知", "Unknown mind")}
                       </span>
                       {run.toolCallCount !== undefined && run.toolCallCount > 0 && (
-                        <span>· {run.toolCallCount} 工具</span>
+                        <span>· {tr(`${run.toolCallCount} 工具`, `${run.toolCallCount} tools`)}</span>
                       )}
                       {run.durationMs !== undefined && run.durationMs !== null && (
                         <span className="mono">· {formatDuration(run.durationMs)}</span>
@@ -1345,10 +1402,10 @@ export function SessionPage({
                     )}
               </small>
               <details className={styles.inlineDetails}>
-                <summary>高级 · 下一次 Run 心智覆盖</summary>
+                <summary>{tr("高级 · 下一次 Run 心智覆盖", "Advanced · Next Run Mind Override")}</summary>
                 <form className={styles.compose} onSubmit={submitMode}>
                   <label className="field">
-                    <span>心智覆盖</span>
+                    <span>{tr("心智覆盖", "Mind Override")}</span>
                     <select
                       value={nextMode}
                       onChange={(event) =>
@@ -1360,8 +1417,8 @@ export function SessionPage({
                       }
                       disabled={phaseValue !== "running"}
                     >
-                      <option value="fast">快速</option>
-                      <option value="deliberate">深度</option>
+                      <option value="fast">{tr("快速", "Fast")}</option>
+                      <option value="deliberate">{tr("深度", "Deliberate")}</option>
                     </select>
                   </label>
                   <button
@@ -1369,11 +1426,13 @@ export function SessionPage({
                     type="submit"
                     disabled={phaseValue !== "running" || modeAction.busy}
                   >
-                    设置一次
+                    {tr("设置一次", "Set Once")}
                   </button>
                 </form>
                 <small className="muted">
-                  仅影响下一次 Run，来源标为 <code>manual</code>。
+                  {tr("仅影响下一次 Run，来源标为 ", "Applies to the next Run only; source marked as ")}
+                  <code>manual</code>
+                  {tr("。", ".")}
                 </small>
                 <ErrorNote error={modeAction.error} />
               </details>
@@ -1382,7 +1441,7 @@ export function SessionPage({
           </section>
 
           {/* Full-Width World & Execution Context Deck */}
-          <section className={`panel ${styles.contextDeck}`} aria-label="最新世界观测与执行">
+          <section className={`panel ${styles.contextDeck}`} aria-label={tr("最新世界观测与执行", "Latest World Observations & Executions")}>
             <div className={styles.deckHead}>
               <div className={styles.traceRow}>
                 {dockTab === "world" ? (
@@ -1390,22 +1449,26 @@ export function SessionPage({
                 ) : (
                   <IconTerminal size={15} className={styles.accentIcon} />
                 )}
-                <h2>{dockTab === "world" ? "最新世界观测" : "执行记录"}</h2>
+                <h2>
+                  {dockTab === "world"
+                    ? tr("最新世界观测", "Latest World Observations")
+                    : tr("执行记录", "Executions")}
+                </h2>
               </div>
-              <div className="segmented" role="group" aria-label="世界与执行面板切换">
+              <div className="segmented" role="group" aria-label={tr("世界与执行面板切换", "Switch World & Execution Panel")}>
                 <button
                   type="button"
                   aria-pressed={dockTab === "world"}
                   onClick={() => setDockTab("world")}
                 >
-                  世界 / 自身 ({world?.items.length ?? 0})
+                  {tr(`世界 / 自身 (${world?.items.length ?? 0})`, `World / Self (${world?.items.length ?? 0})`)}
                 </button>
                 <button
                   type="button"
                   aria-pressed={dockTab === "executions"}
                   onClick={() => setDockTab("executions")}
                 >
-                  执行记录 ({executions.length})
+                  {tr(`执行记录 (${executions.length})`, `Executions (${executions.length})`)}
                 </button>
               </div>
             </div>
@@ -1495,8 +1558,11 @@ export function SessionPage({
           <section className="panel">
             <EmptyState
               icon={<IconAlert size={18} />}
-              title="Skill 异常统计属于开发者模式"
-              description="开启开发者模式后，可查看 Skill 调用失败率统计并在 Session 设置中配置采集开关。"
+              title={tr("Skill 异常统计属于开发者模式", "Skill Metrics require Developer Mode")}
+              description={tr(
+                "开启开发者模式后，可查看 Skill 调用失败率统计并在 Session 设置中配置采集开关。",
+                "Enable Developer Mode to inspect skill failure rate statistics and configure collection in Session Settings."
+              )}
               action={
                 <div className="toolbar">
                   {setDeveloperMode !== undefined && (
@@ -1505,11 +1571,11 @@ export function SessionPage({
                       className="button primary sm"
                       onClick={() => setDeveloperMode(true)}
                     >
-                      开启开发者模式
+                      {tr("开启开发者模式", "Enable Developer Mode")}
                     </button>
                   )}
                   <a className="button sm" href="#/settings">
-                    前往设置
+                    {tr("前往设置", "Go to Settings")}
                   </a>
                 </div>
               }
@@ -1533,12 +1599,15 @@ export function SessionPage({
           <section className="panel">
             <EmptyState
               icon={<IconTerminal size={18} />}
-              title="LLM 完整请求追踪属于开发者模式"
-              description="如果只需查看 Token 消耗与参考费用，可直接使用「LLM 费用」页；如需查看完整提示词与模型回复，请先开启开发者模式。"
+              title={tr("LLM 完整请求追踪属于开发者模式", "Full LLM Trace requires Developer Mode")}
+              description={tr(
+                "如果只需查看 Token 消耗与参考费用，可直接使用「LLM 费用」页；如需查看完整提示词与模型回复，请先开启开发者模式。",
+                "Use the LLM Cost tab for token usage and estimated costs; enable Developer Mode to inspect full prompts and model responses."
+              )}
               action={
                 <div className="toolbar">
                   <a className="button primary sm" href={tabHref("usage")}>
-                    查看 LLM 费用
+                    {tr("查看 LLM 费用", "View LLM Cost")}
                   </a>
                   {setDeveloperMode !== undefined && (
                     <button
@@ -1546,7 +1615,7 @@ export function SessionPage({
                       className="button sm"
                       onClick={() => setDeveloperMode(true)}
                     >
-                      开启开发者模式
+                      {tr("开启开发者模式", "Enable Developer Mode")}
                     </button>
                   )}
                 </div>
@@ -1574,13 +1643,13 @@ export function SessionPage({
         <Modal
           title={
             confirmation === "stop"
-              ? `停止 ${sessionKey}？`
+              ? tr(`停止 ${sessionKey}？`, `Stop ${sessionKey}?`)
               : confirmation === "delete"
-                ? `删除 ${sessionKey}？`
-                : "中断当前 Run？"
+                ? tr(`删除 ${sessionKey}？`, `Delete ${sessionKey}?`)
+                : tr("中断当前 Run？", "Interrupt current Run?")
           }
           size="sm"
-          closeLabel="取消"
+          closeLabel={tr("取消", "Cancel")}
           onClose={() => setConfirmation(null)}
           footer={
             <button
@@ -1592,7 +1661,7 @@ export function SessionPage({
                 if (action === "stop") {
                   void runAction(
                     () => api.stopSession(sessionKey),
-                    "停止请求已被接受。"
+                    tr("停止请求已被接受。", "Stop request accepted.")
                   );
                 } else if (action === "delete") {
                   void (async () => {
@@ -1600,7 +1669,10 @@ export function SessionPage({
                       api.deleteSession(sessionKey)
                     );
                     if (result?.removed) {
-                      toast.push(`已删除 Session ${sessionKey}`, "info");
+                      toast.push(
+                        tr(`已删除 Session ${sessionKey}`, `Deleted session ${sessionKey}`),
+                        "info"
+                      );
                       window.location.hash = "#/sessions";
                       return;
                     }
@@ -1610,25 +1682,34 @@ export function SessionPage({
                   void runAction(
                     () =>
                       api.interruptSession(sessionKey, "operator_interrupt"),
-                    "中断请求已被接受。"
+                    tr("中断请求已被接受。", "Interrupt request accepted.")
                   );
                 }
               }}
             >
               {confirmation === "stop"
-                ? "确认停止"
+                ? tr("确认停止", "Confirm Stop")
                 : confirmation === "delete"
-                  ? "确认删除"
-                  : "确认中断"}
+                  ? tr("确认删除", "Confirm Delete")
+                  : tr("确认中断", "Confirm Interrupt")}
             </button>
           }
         >
           <p>
             {confirmation === "stop"
-              ? "停止会关闭 Session 的当前运行时；已创建的 Session 记录保留。"
+              ? tr(
+                  "停止会关闭 Session 的当前运行时；已创建的 Session 记录保留。",
+                  "Stopping shuts down the session's active runtime while preserving the session record."
+                )
               : confirmation === "delete"
-                ? "删除会移除 Session 状态、配置、工作区与适配器私有数据；审计与长期记忆保留。此操作不可撤销。"
-                : "中断只作用于当前 Run；已在执行的 skill 继续按自身状态报告。"}
+                ? tr(
+                    "删除会移除 Session 状态、配置、工作区与适配器私有数据；审计与长期记忆保留。此操作不可撤销。",
+                    "Deleting removes session state, configuration, workspace, and adapter-private data; audit logs and long-term memory are preserved. This cannot be undone."
+                  )
+                : tr(
+                    "中断只作用于当前 Run；已在执行的 skill 继续按自身状态报告。",
+                    "Interrupting only affects the current Run; already-running skills continue reporting their own status."
+                  )}
           </p>
         </Modal>
       )}
@@ -1663,27 +1744,29 @@ function WorldPanel({
     <section className="stack-sm">
       <div className={styles.sectionHead}>
         <div className={styles.meta}>
-          <h3>世界 / 自身</h3>
+          <h3>{tr("世界 / 自身", "World / Self")}</h3>
           {world !== undefined && (
             <>
               <Badge>rev {world.revision}</Badge>
-              <Badge>{world.items.length} 条目</Badge>
-              <Badge>{world.diagnostics?.completeness ?? "完整性未知"}</Badge>
+              <Badge>{tr(`${world.items.length} 条目`, `${world.items.length} items`)}</Badge>
+              <Badge>
+                {world.diagnostics?.completeness ?? tr("完整性未知", "Completeness unknown")}
+              </Badge>
             </>
           )}
         </div>
         <div className="toolbar">
           <Badge tone={lastIngestAt === undefined ? "neutral" : "positive"} dot>
             {lastIngestAt === undefined
-              ? "本次观察未收到"
-              : `观测 ${shortTime(lastIngestAt)}`}
+              ? tr("本次观察未收到", "Not received this session")
+              : tr(`观测 ${shortTime(lastIngestAt)}`, `Observed ${shortTime(lastIngestAt)}`)}
           </Badge>
           {rows.length > 4 && (
             <input
               type="search"
               className={styles.worldSearch}
-              aria-label="筛选世界对象"
-              placeholder="筛选对象 / 属性 / 值…"
+              aria-label={tr("筛选世界对象", "Filter world objects")}
+              placeholder={tr("筛选对象 / 属性 / 值…", "Filter subject / property / value…")}
               value={query}
               onChange={(event) => setQuery(event.currentTarget.value)}
             />
@@ -1692,21 +1775,21 @@ function WorldPanel({
       </div>
 
       {world === undefined ? (
-        <p className="muted">世界视图尚未加载或不可用。</p>
+        <p className="muted">{tr("世界视图尚未加载或不可用。", "World view not loaded or unavailable.")}</p>
       ) : (
         <>
-          <p className="muted">{world.summary || "世界摘要为空。"}</p>
+          <p className="muted">{world.summary || tr("世界摘要为空。", "World summary is empty.")}</p>
           {displayed.length > 0 && (
-            <ul className={styles.worldGrid} aria-label="世界对象">
+            <ul className={styles.worldGrid} aria-label={tr("世界对象", "World objects")}>
               {displayed.map((row) => (
                 <li key={row.key} className={styles.worldItem}>
                   <div className={styles.worldItemHead}>
                     <code>
-                      <span className={styles.srOnly}>对象 </span>
+                      <span className={styles.srOnly}>{tr("对象 ", "Subject ")}</span>
                       {row.subject}
                     </code>
                     <span className={styles.worldStatus}>
-                      <span className={styles.srOnly}>状态 </span>
+                      <span className={styles.srOnly}>{tr("状态 ", "Status ")}</span>
                       <Badge tone={row.status === "unknown" ? "neutral" : "info"}>
                         {row.status}
                       </Badge>
@@ -1714,11 +1797,11 @@ function WorldPanel({
                   </div>
                   <div className={styles.worldKV}>
                     <span className={styles.worldProperty}>
-                      <span className={styles.srOnly}>属性 </span>
+                      <span className={styles.srOnly}>{tr("属性 ", "Property ")}</span>
                       {row.property}
                     </span>
                     <span className={styles.worldValue}>
-                      <span className={styles.srOnly}>值 </span>
+                      <span className={styles.srOnly}>{tr("值 ", "Value ")}</span>
                       {row.value === "" ? "—" : row.value}
                     </span>
                   </div>
@@ -1733,12 +1816,17 @@ function WorldPanel({
                 type="button"
                 onClick={() => setShowAll((current) => !current)}
               >
-                {showAll ? "收起列表" : `显示全部 ${filtered.length} 条`}
+                {showAll
+                  ? tr("收起列表", "Collapse list")
+                  : tr(`显示全部 ${filtered.length} 条`, `Show all ${filtered.length}`)}
               </button>
             </div>
           )}
           <small className="muted">
-            新鲜度只按已收到的观察事件标注；断流或离线期间的变化未知。
+            {tr(
+              "新鲜度只按已收到的观察事件标注；断流或离线期间的变化未知。",
+              "Freshness reflects received observation events only; changes during disconnects or offline periods are unknown."
+            )}
           </small>
         </>
       )}
@@ -1759,11 +1847,11 @@ function ExecutionPanel({
   return (
     <section className="stack-sm">
       <div className={styles.sectionHead}>
-        <h3>执行记录</h3>
-        <Badge>{executions.length} 条</Badge>
+        <h3>{tr("执行记录", "Executions")}</h3>
+        <Badge>{tr(`${executions.length} 条`, `${executions.length}`)}</Badge>
       </div>
       {executions.length === 0 ? (
-        <p className="muted">尚无执行记录。</p>
+        <p className="muted">{tr("尚无执行记录。", "No executions recorded yet.")}</p>
       ) : (
         <div className={styles.execGrid}>
           {displayed.map((execution) => {
@@ -1782,7 +1870,7 @@ function ExecutionPanel({
                         dot
                         live={execution.status === "running"}
                       >
-                        {execution.status ?? "未知"}
+                        {execution.status ?? tr("未知", "Unknown")}
                       </Badge>
                       <code>{execution.capability ?? execution.executionId}</code>
                     </div>
@@ -1806,7 +1894,12 @@ function ExecutionPanel({
                         title={execution.runId}
                         href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(execution.runId)}`}
                       >
-                        <span>查看 Run {compactRunId(execution.runId)}</span>
+                        <span>
+                          {tr(
+                            `查看 Run ${compactRunId(execution.runId)}`,
+                            `View Run ${compactRunId(execution.runId)}`
+                          )}
+                        </span>
                         <IconArrowUpRight size={11} />
                       </a>
                     )}
@@ -1831,12 +1924,17 @@ function ExecutionPanel({
             type="button"
             onClick={() => setShowAll((current) => !current)}
           >
-            {showAll ? "收起执行列表" : `显示全部 ${executions.length} 条`}
+            {showAll
+              ? tr("收起执行列表", "Collapse executions")
+              : tr(`显示全部 ${executions.length} 条`, `Show all ${executions.length}`)}
           </button>
         </div>
       )}
       <small className="muted">
-        实时执行事件不带 Run 关联；只有持久化执行记录能附着到 Run。
+        {tr(
+          "实时执行事件不带 Run 关联；只有持久化执行记录能附着到 Run。",
+          "Live execution events do not carry Run links; only persisted execution records attach to a Run."
+        )}
       </small>
     </section>
   );
@@ -1871,43 +1969,48 @@ function WorkspaceTab({
 }) {
   return (
     <div className={`${styles.bottomGrid} view-enter`}>
-      <section className="panel stack" aria-label="Agent 工作区">
+      <section className="panel stack" aria-label={tr("Agent 工作区", "Agent Workspace")}>
         <div className={styles.sectionHead}>
-          <h2>Agent 工作区</h2>
-          <Badge>只读</Badge>
+          <h2>{tr("Agent 工作区", "Agent Workspace")}</h2>
+          <Badge>{tr("只读", "Read-only")}</Badge>
         </div>
         <ErrorNote error={error} />
         {brief?.goal !== undefined && (
           <p className="note">
-            初始目标建议（来源 <code>operator_suggested</code>）：
+            {tr("初始目标建议（来源 ", "Initial goal suggestion (source ")}
+            <code>operator_suggested</code>
+            {tr("）：", "): ")}
             {brief.goal.description}
           </p>
         )}
         {brief?.note !== undefined && (
-          <p className="muted">操作员备注：{brief.note}</p>
+          <p className="muted">{tr("操作员备注：", "Operator note: ")}{brief.note}</p>
         )}
         {workspace === null ? (
           <EmptyState
             icon={<IconLayers size={18} />}
-            title="没有活动的 Agent 工作区"
-            description="Agent 创建或更新工作区后，其摘要、发现、约束与冲突将在此只读展示。"
+            title={tr("没有活动的 Agent 工作区", "No active Agent Workspace")}
+            description={tr(
+              "Agent 创建或更新工作区后，其摘要、发现、约束与冲突将在此只读展示。",
+              "Once the Agent creates or updates a workspace, its summary, findings, constraints, and conflicts appear here read-only."
+            )}
           />
         ) : (
           <>
-            <p>{workspace.summary ?? "工作区暂无摘要。"}</p>
+            <p>{workspace.summary ?? tr("工作区暂无摘要。", "Workspace has no summary yet.")}</p>
             <dl className={styles.facts}>
               <dt>Workspace</dt>
               <dd className="mono">{workspace.workspaceId}</dd>
               <dt>Revision</dt>
               <dd className="mono">{workspace.revision}</dd>
-              <dt>生命周期</dt>
-              <dd>{workspace.lifecycle ?? "未知"}</dd>
-              <dt>任务引用</dt>
+              <dt>{tr("生命周期", "Lifecycle")}</dt>
+              <dd>{workspace.lifecycle ?? tr("未知", "Unknown")}</dd>
+              <dt>{tr("任务引用", "Task Ref")}</dt>
               <dd className="mono">{workspace.taskRef ?? "—"}</dd>
             </dl>
             {workspace.findings !== undefined && workspace.findings.length > 0 && (
               <details className={styles.disclosure} open>
-                <summary>发现 ({workspace.findings.length})</summary>
+                <summary>{tr(`发现 (${workspace.findings.length})`, `Findings (${workspace.findings.length})`)}</summary>
                 <ul className={styles.recordList}>
                   {workspace.findings.map((finding, index) => (
                     <li key={index}>
@@ -1921,7 +2024,7 @@ function WorkspaceTab({
             {workspace.constraints !== undefined &&
               workspace.constraints.length > 0 && (
                 <details className={styles.disclosure} open>
-                  <summary>约束 ({workspace.constraints.length})</summary>
+                  <summary>{tr(`约束 (${workspace.constraints.length})`, `Constraints (${workspace.constraints.length})`)}</summary>
                   <ul className={styles.recordList}>
                     {workspace.constraints.map((constraint, index) => (
                       <li key={index}>{constraint.text}</li>
@@ -1932,7 +2035,7 @@ function WorkspaceTab({
             {workspace.uncertainties !== undefined &&
               workspace.uncertainties.length > 0 && (
                 <details className={styles.disclosure}>
-                  <summary>不确定项 ({workspace.uncertainties.length})</summary>
+                  <summary>{tr(`不确定项 (${workspace.uncertainties.length})`, `Uncertainties (${workspace.uncertainties.length})`)}</summary>
                   <ul className={styles.recordList}>
                     {workspace.uncertainties.map((item) => (
                       <li key={item}>{item}</li>
@@ -1943,7 +2046,7 @@ function WorkspaceTab({
             {workspace.conflicts !== undefined &&
               workspace.conflicts.length > 0 && (
                 <details className={styles.disclosure}>
-                  <summary>冲突 ({workspace.conflicts.length})</summary>
+                  <summary>{tr(`冲突 (${workspace.conflicts.length})`, `Conflicts (${workspace.conflicts.length})`)}</summary>
                   <ul className={styles.recordList}>
                     {workspace.conflicts.map((item) => (
                       <li key={item}>{item}</li>
@@ -1955,46 +2058,53 @@ function WorkspaceTab({
         )}
       </section>
 
-      <section className="panel stack" aria-label="Driver 与常备响应">
+      <section className="panel stack" aria-label={tr("Driver 与常备响应", "Driver & Reflexes")}>
         <div className={styles.sectionHead}>
-          <h2>Driver 与常备响应</h2>
+          <h2>{tr("Driver 与常备响应", "Driver & Reflexes")}</h2>
           <Badge dot tone={driver?.limited ? "warning" : driver?.active ? "positive" : "neutral"}>
-            {driver?.limited ? "限速中" : driver?.active ? "运行中" : "空闲"}
+            {driver?.limited
+              ? tr("限速中", "Rate-limited")
+              : driver?.active
+                ? tr("运行中", "Running")
+                : tr("空闲", "Idle")}
           </Badge>
         </div>
         {driver?.lastError !== null && driver?.lastError !== undefined && (
           <p className="note" role="alert">
-            Driver 最近错误：{driver.lastError}
+            {tr("Driver 最近错误：", "Latest Driver error: ")}{driver.lastError}
           </p>
         )}
         <dl className={styles.facts}>
-          <dt>本次观察心跳</dt>
-          <dd>{heartbeats.length} 次</dd>
-          <dt>最近心跳</dt>
+          <dt>{tr("本次观察心跳", "Observed Heartbeats")}</dt>
+          <dd>{tr(`${heartbeats.length} 次`, `${heartbeats.length}`)}</dd>
+          <dt>{tr("最近心跳", "Last Heartbeat")}</dt>
           <dd className="mono">{shortTime(heartbeats.at(-1)?.at)}</dd>
-          <dt>最近限额窗口 Run</dt>
+          <dt>{tr("最近限额窗口 Run", "Window Runs")}</dt>
           <dd className="mono">{counters?.runsThisWindow ?? "—"}</dd>
-          <dt>未处理执行</dt>
+          <dt>{tr("未处理执行", "Open Executions")}</dt>
           <dd className="mono">{counters?.openExecutions ?? "—"}</dd>
-          <dt>待处理唤醒</dt>
+          <dt>{tr("待处理唤醒", "Pending Wakeups")}</dt>
           <dd className="mono">{driver?.pendingMissedWakeups ?? "—"}</dd>
-          <dt>限速状态</dt>
-          <dd>{driver?.limited === true ? "是" : "否"}</dd>
+          <dt>{tr("限速状态", "Rate Limited")}</dt>
+          <dd>{driver?.limited === true ? tr("是", "Yes") : tr("否", "No")}</dd>
         </dl>
         <div className="stack-sm">
-          <h3>常备响应（Reflex）</h3>
+          <h3>{tr("常备响应（Reflex）", "Standing Orders (Reflex)")}</h3>
           {reflexes.length === 0 ? (
-            <p className="muted">当前无已登记的常备响应。</p>
+            <p className="muted">{tr("当前无已登记的常备响应。", "No standing orders registered.")}</p>
           ) : (
             <ul className={styles.recordList}>
               {reflexes.map((order) => (
                 <li key={order.id}>
                   <div>
                     <code>{order.id}</code>
-                    <div className="muted">事件 {order.eventType}</div>
+                    <div className="muted">{tr("事件", "Event")} {order.eventType}</div>
                   </div>
                   <Badge>
-                    触发 {order.triggerCount}/{order.maxTriggers}
+                    {tr(
+                      `触发 ${order.triggerCount}/${order.maxTriggers}`,
+                      `Triggered ${order.triggerCount}/${order.maxTriggers}`
+                    )}
                   </Badge>
                 </li>
               ))}
@@ -2002,7 +2112,10 @@ function WorkspaceTab({
           )}
         </div>
         <small className="muted">
-          心跳计数仅统计本次观察实际收到的事件；断流缺口不补造。常备响应由 Agent 登记、系统代为执行；默认关闭。
+          {tr(
+            "心跳计数仅统计本次观察实际收到的事件；断流缺口不补造。常备响应由 Agent 登记、系统代为执行；默认关闭。",
+            "Heartbeat count reflects events actually received in this observation; stream gaps are not backfilled. Standing orders are registered by the Agent and executed by the runtime; disabled by default."
+          )}
         </small>
       </section>
     </div>
@@ -2019,60 +2132,133 @@ function skillRefLabel(ref: unknown): string | null {
   return `${ns.length > 0 ? `${ns}.` : ""}${id}${ver.length > 0 ? `@${ver}` : ""}`;
 }
 
-const AUTHOR_MODE_META: Readonly<
-  Record<string, { readonly label: string; readonly verb: string }>
-> = {
-  derive: { label: "新学技能", verb: "编写并封装一项新技能" },
-  revise: { label: "优化修复", verb: "针对已有技能进行问题修复与改进" },
-  merge: { label: "合并整理", verb: "将多个相近技能合并精简" },
-  retire: { label: "淘汰停用", verb: "评估并停用不再适用的技能" },
-};
+function authorModeMeta(
+  mode: string
+): { readonly label: string; readonly verb: string } | undefined {
+  switch (mode) {
+    case "derive":
+      return {
+        label: tr("新学技能", "New Skill"),
+        verb: tr("编写并封装一项新技能", "author and package a new skill"),
+      };
+    case "revise":
+      return {
+        label: tr("优化修复", "Revise & Fix"),
+        verb: tr("针对已有技能进行问题修复与改进", "fix and improve an existing skill"),
+      };
+    case "merge":
+      return {
+        label: tr("合并整理", "Merge"),
+        verb: tr("将多个相近技能合并精简", "merge similar skills"),
+      };
+    case "retire":
+      return {
+        label: tr("淘汰停用", "Retire"),
+        verb: tr("评估并停用不再适用的技能", "evaluate and retire an obsolete skill"),
+      };
+    default:
+      return undefined;
+  }
+}
 
-const AUTHOR_STATUS_LABEL: Readonly<Record<string, string>> = {
-  completed: "已完成",
-  running: "后台编写中",
-  queued: "排队等待",
-  failed: "执行失败",
-  cancelled: "已取消",
-  timed_out: "已超时",
-};
+function authorStatusLabel(status: string): string {
+  switch (status) {
+    case "completed":
+      return tr("已完成", "Completed");
+    case "running":
+      return tr("后台编写中", "Authoring");
+    case "queued":
+      return tr("排队等待", "Queued");
+    case "failed":
+      return tr("执行失败", "Failed");
+    case "cancelled":
+      return tr("已取消", "Cancelled");
+    case "timed_out":
+      return tr("已超时", "Timed Out");
+    default:
+      return status;
+  }
+}
 
-const AUTHOR_STAGE_LABEL: Readonly<Record<string, string>> = {
-  queued: "等待启动",
-  starting: "正在启动",
-  researching: "调研与分析",
-  authoring: "编写技能代码",
-  validating: "自动校验测试",
-  registering: "写入技能库",
-  completed: "流程结束",
-  failed: "中途受阻",
-};
+function authorStageLabel(stage: string): string {
+  switch (stage) {
+    case "queued":
+      return tr("等待启动", "Queued");
+    case "starting":
+      return tr("正在启动", "Starting");
+    case "researching":
+      return tr("调研与分析", "Researching");
+    case "authoring":
+      return tr("编写技能代码", "Authoring code");
+    case "validating":
+      return tr("自动校验测试", "Validating");
+    case "registering":
+      return tr("写入技能库", "Registering");
+    case "completed":
+      return tr("流程结束", "Completed");
+    case "failed":
+      return tr("中途受阻", "Blocked");
+    default:
+      return stage;
+  }
+}
 
-const VALIDATION_LABEL: Readonly<Record<string, { readonly label: string; readonly tone: "positive" | "critical" | "warning" | "neutral" }>> = {
-  passed: { label: "校验通过", tone: "positive" },
-  failed: { label: "校验未通过", tone: "critical" },
-  pending: { label: "待校验", tone: "warning" },
-  skipped: { label: "未执行校验", tone: "neutral" },
-};
+function validationLabel(
+  status: string
+): { readonly label: string; readonly tone: "positive" | "critical" | "warning" | "neutral" } | undefined {
+  switch (status) {
+    case "passed":
+      return { label: tr("校验通过", "Validation passed"), tone: "positive" };
+    case "failed":
+      return { label: tr("校验未通过", "Validation failed"), tone: "critical" };
+    case "pending":
+      return { label: tr("待校验", "Pending validation"), tone: "warning" };
+    case "skipped":
+      return { label: tr("未执行校验", "Validation skipped"), tone: "neutral" };
+    default:
+      return undefined;
+  }
+}
 
-const TRIGGER_EVENT_LABEL: Readonly<Record<string, string>> = {
-  "ludens.learning.opportunity": "检测到可学习机会",
-  "ludens.skill.recurring_failure": "技能反复失败触发改进",
-  "ludens.skill.author.completed": "后台技能编写完成",
-  "ludens.skill.author.failed": "后台技能编写失败",
-};
+function triggerEventLabel(event: string): string {
+  switch (event) {
+    case "ludens.learning.opportunity":
+      return tr("检测到可学习机会", "Learning opportunity detected");
+    case "ludens.skill.recurring_failure":
+      return tr("技能反复失败触发改进", "Recurring skill failure triggered revision");
+    case "ludens.skill.author.completed":
+      return tr("后台技能编写完成", "Background skill authoring completed");
+    case "ludens.skill.author.failed":
+      return tr("后台技能编写失败", "Background skill authoring failed");
+    default:
+      return event;
+  }
+}
 
-const MANAGE_OP_LABEL: Readonly<Record<string, string>> = {
-  register: "注册技能",
-  deprecate: "标记弃用",
-  disable: "禁用技能",
-  enable: "重新启用",
-  promote: "转正发布",
-  revoke: "撤销候选",
-  inspect: "查看详情",
-  list: "查询目录",
-  author: "委托后台编写",
-};
+function manageOpLabel(op: string): string {
+  switch (op) {
+    case "register":
+      return tr("注册技能", "Register skill");
+    case "deprecate":
+      return tr("标记弃用", "Deprecate");
+    case "disable":
+      return tr("禁用技能", "Disable skill");
+    case "enable":
+      return tr("重新启用", "Re-enable");
+    case "promote":
+      return tr("转正发布", "Promote");
+    case "revoke":
+      return tr("撤销候选", "Revoke candidate");
+    case "inspect":
+      return tr("查看详情", "Inspect");
+    case "list":
+      return tr("查询目录", "List catalog");
+    case "author":
+      return tr("委托后台编写", "Delegate authoring");
+    default:
+      return op;
+  }
+}
 
 function friendlySkillName(raw: string): string {
   const cleaned = raw.replace(/^[^./]+\./u, "").replace(/@.+$/u, "");
@@ -2083,9 +2269,9 @@ function summarizeAuthorJobInChinese(job: SkillAuthorJobView): {
   readonly headline: string;
   readonly plainSummary: string;
 } {
-  const modeMeta = AUTHOR_MODE_META[job.mode] ?? {
+  const modeMeta = authorModeMeta(job.mode) ?? {
     label: job.mode,
-    verb: "处理技能任务",
+    verb: tr("处理技能任务", "process a skill job"),
   };
   const targetName =
     job.candidateRef !== undefined
@@ -2094,44 +2280,73 @@ function summarizeAuthorJobInChinese(job: SkillAuthorJobView): {
         ? job.desiredSkillId
         : job.targetSkills.length > 0
           ? job.targetSkills.map(friendlySkillName).join(" / ")
-          : "未命名技能";
+          : tr("未命名技能", "Unnamed skill");
 
   const headline = `${modeMeta.label} · ${targetName}`;
 
   const parts: string[] = [];
   if (job.targetSkills.length > 0) {
-    const names = job.targetSkills.slice(0, 3).map((s) => `「${friendlySkillName(s)}」`).join("、");
-    parts.push(`Agent 在后台尝试针对 ${names} ${modeMeta.verb}`);
+    const names = job.targetSkills
+      .slice(0, 3)
+      .map((s) => tr(`「${friendlySkillName(s)}」`, `"${friendlySkillName(s)}"`))
+      .join(tr("、", ", "));
+    parts.push(
+      tr(
+        `Agent 在后台尝试针对 ${names} ${modeMeta.verb}`,
+        `Agent attempted in the background to ${modeMeta.verb} for ${names}`
+      )
+    );
   } else if (job.desiredSkillId) {
-    parts.push(`Agent 在后台尝试${modeMeta.verb}「${job.desiredSkillId}」`);
+    parts.push(
+      tr(
+        `Agent 在后台尝试${modeMeta.verb}「${job.desiredSkillId}」`,
+        `Agent attempted in the background to ${modeMeta.verb} "${job.desiredSkillId}"`
+      )
+    );
   } else {
-    parts.push(`Agent 在后台尝试${modeMeta.verb}`);
+    parts.push(
+      tr(
+        `Agent 在后台尝试${modeMeta.verb}`,
+        `Agent attempted in the background to ${modeMeta.verb}`
+      )
+    );
   }
 
   if (job.status === "completed") {
     if (job.candidateRef !== undefined) {
       parts.push(
-        `已产出候选版本 ${job.candidateRef.skillId}@${job.candidateRef.version}`
+        tr(
+          `已产出候选版本 ${job.candidateRef.skillId}@${job.candidateRef.version}`,
+          `produced candidate ${job.candidateRef.skillId}@${job.candidateRef.version}`
+        )
       );
     } else {
-      parts.push("任务已完成");
+      parts.push(tr("任务已完成", "job completed"));
     }
     if (job.validationStatus === "passed") {
-      parts.push("并通过自动校验，可进入试用或调用");
+      parts.push(tr("并通过自动校验，可进入试用或调用", "passed automated validation and is ready for trial or use"));
     } else if (job.validationStatus === "failed") {
-      parts.push("但自动校验未通过，尚未生效");
+      parts.push(tr("但自动校验未通过，尚未生效", "failed automated validation and is not active"));
     }
   } else if (job.status === "running" || job.status === "queued") {
-    const stageText = AUTHOR_STAGE_LABEL[job.stage] ?? job.stage;
-    parts.push(`目前处于「${stageText}」阶段，不阻塞主游戏进程`);
+    const stageText = authorStageLabel(job.stage);
+    parts.push(
+      tr(
+        `目前处于「${stageText}」阶段，不阻塞主游戏进程`,
+        `currently in "${stageText}" stage without blocking main gameplay`
+      )
+    );
   } else if (job.status === "failed" || job.status === "timed_out") {
     parts.push(
       job.errorCode !== undefined
-        ? `未能成功完成（原因代码：${job.errorCode}）`
-        : "执行过程中遇到问题未能完成"
+        ? tr(
+            `未能成功完成（原因代码：${job.errorCode}）`,
+            `did not complete (code: ${job.errorCode})`
+          )
+        : tr("执行过程中遇到问题未能完成", "encountered an issue and did not complete")
     );
   } else if (job.status === "cancelled") {
-    parts.push("任务已被取消");
+    parts.push(tr("任务已被取消", "job was cancelled"));
   }
 
   // Extract a concise topic hint from intent if it contains Chinese characters or recognizable keywords.
@@ -2142,8 +2357,11 @@ function summarizeAuthorJobInChinese(job: SkillAuthorJobView): {
 
   const plainSummary =
     intentHint !== undefined
-      ? `${parts.join("，")}。任务诉求：${intentHint}${job.intent.length > 80 ? "…" : ""}`
-      : `${parts.join("，")}。`;
+      ? tr(
+          `${parts.join("，")}。任务诉求：${intentHint}${job.intent.length > 80 ? "…" : ""}`,
+          `${parts.join("; ")}. Intent: ${intentHint}${job.intent.length > 80 ? "…" : ""}`
+        )
+      : tr(`${parts.join("，")}。`, `${parts.join("; ")}.`);
 
   return { headline, plainSummary };
 }
@@ -2154,7 +2372,7 @@ function PaginationBar({
   pageSize,
   onPageChange,
   onPageSizeChange,
-  unit = "条",
+  unit,
 }: {
   readonly total: number;
   readonly page: number;
@@ -2163,6 +2381,7 @@ function PaginationBar({
   readonly onPageSizeChange: (nextSize: number) => void;
   readonly unit?: string;
 }) {
+  const resolvedUnit = unit ?? tr("条", "items");
   if (total <= 10 && pageSize === 10) return null;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
@@ -2170,15 +2389,19 @@ function PaginationBar({
   const end = Math.min(total, safePage * pageSize);
 
   return (
-    <div className={styles.paginationBar} role="navigation" aria-label="列表分页">
+    <div className={styles.paginationBar} role="navigation" aria-label={tr("列表分页", "Pagination")}>
       <span className={styles.paginationInfo}>
-        显示第 <strong className="mono">{start}–{end}</strong> {unit}，共{" "}
-        <strong className="mono">{total}</strong> {unit}（第{" "}
-        <span className="mono">{safePage} / {totalPages}</span> 页）
+        {tr("显示第 ", "Showing ")}
+        <strong className="mono">{start}–{end}</strong> {resolvedUnit}
+        {tr("，共 ", " of ")}
+        <strong className="mono">{total}</strong> {resolvedUnit}
+        {tr("（第 ", " (Page ")}
+        <span className="mono">{safePage} / {totalPages}</span>
+        {tr(" 页）", ")")}
       </span>
       <div className={styles.paginationControls}>
         <label className={styles.pageSizeLabel}>
-          <span>每页</span>
+          <span>{tr("每页", "Per page")}</span>
           <select
             className={styles.pageSizeSelect}
             value={pageSize}
@@ -2189,7 +2412,7 @@ function PaginationBar({
           >
             {[10, 20, 50].map((size) => (
               <option key={size} value={size}>
-                {size} {unit}
+                {size} {resolvedUnit}
               </option>
             ))}
           </select>
@@ -2201,7 +2424,7 @@ function PaginationBar({
             disabled={safePage <= 1}
             onClick={() => onPageChange(safePage - 1)}
           >
-            上一页
+            {tr("上一页", "Previous")}
           </button>
           <button
             type="button"
@@ -2209,7 +2432,7 @@ function PaginationBar({
             disabled={safePage >= totalPages}
             onClick={() => onPageChange(safePage + 1)}
           >
-            下一页
+            {tr("下一页", "Next")}
           </button>
         </div>
       </div>
@@ -2345,23 +2568,26 @@ function SkillsTab({
   return (
     <div className="stack view-enter">
       {/* Async Skill Authoring Subagent Jobs */}
-      <section className="panel stack" aria-label="后台技能学习与编写任务">
+      <section className="panel stack" aria-label={tr("后台技能学习与编写任务", "Background Skill Authoring Jobs")}>
         <div className={styles.sectionHead}>
           <div className={styles.traceRow}>
-            <h2>后台技能学习与编写任务（skill__author）</h2>
+            <h2>{tr("后台技能学习与编写任务（skill__author）", "Background Skill Authoring Jobs (skill__author)")}</h2>
             <Badge tone={authorJobs.some((j) => j.status === "running") ? "info" : "neutral"}>
-              {authorJobs.filter((j) => j.status === "running").length} 运行中 / 共 {authorJobs.length} 条
+              {tr(
+                `${authorJobs.filter((j) => j.status === "running").length} 运行中 / 共 ${authorJobs.length} 条`,
+                `${authorJobs.filter((j) => j.status === "running").length} running / ${authorJobs.length} total`
+              )}
             </Badge>
           </div>
           <div className="toolbar">
             {authorJobs.length > 0 && (
-              <div className="filter-pills" role="group" aria-label="筛选技能编写任务">
+              <div className="filter-pills" role="group" aria-label={tr("筛选技能编写任务", "Filter skill authoring jobs")}>
                 {(
                   [
-                    ["all", "全部"],
-                    ["running", "进行中"],
-                    ["completed", "已完成"],
-                    ["failed", "未成功"],
+                    ["all", tr("全部", "All")],
+                    ["running", tr("进行中", "In Progress")],
+                    ["completed", tr("已完成", "Completed")],
+                    ["failed", tr("未成功", "Failed")],
                   ] as const
                 ).map(([key, label]) => (
                   <button
@@ -2378,7 +2604,7 @@ function SkillsTab({
             )}
             <button className="button sm" type="button" onClick={onRefresh}>
               <IconRefresh size={13} />
-              <span>刷新</span>
+              <span>{tr("刷新", "Refresh")}</span>
             </button>
           </div>
         </div>
@@ -2386,24 +2612,30 @@ function SkillsTab({
         {authorJobs.length === 0 ? (
           <EmptyState
             icon={<IconWrench size={18} />}
-            title="尚无后台技能编写任务"
-            description="当 Agent 在游戏中发现可以沉淀为新技能的流程，或需要修复反复出错的旧技能时，会在后台异步编写并自动验证，不会打断当前游戏操作。"
+            title={tr("尚无后台技能编写任务", "No background skill authoring jobs yet")}
+            description={tr(
+              "当 Agent 在游戏中发现可以沉淀为新技能的流程，或需要修复反复出错的旧技能时，会在后台异步编写并自动验证，不会打断当前游戏操作。",
+              "When the Agent identifies a reusable workflow or needs to fix a repeatedly failing skill, it authors and validates the skill asynchronously without interrupting gameplay."
+            )}
           />
         ) : filteredAuthorJobs.length === 0 ? (
           <EmptyState
-            title="当前筛选条件下没有技能任务"
-            description="可切换到「全部」查看该 Session 的所有后台技能学习记录。"
+            title={tr("当前筛选条件下没有技能任务", "No skill jobs match the current filter")}
+            description={tr(
+              "可切换到「全部」查看该 Session 的所有后台技能学习记录。",
+              "Switch to All to view all background skill authoring records for this session."
+            )}
           />
         ) : (
           <>
             <div className={styles.authorJobList}>
               {pagedAuthorJobs.map((job) => {
               const { headline, plainSummary } = summarizeAuthorJobInChinese(job);
-              const modeMeta = AUTHOR_MODE_META[job.mode];
+              const modeMeta = authorModeMeta(job.mode);
               const validation =
                 job.validationStatus === undefined
                   ? undefined
-                  : VALIDATION_LABEL[job.validationStatus];
+                  : validationLabel(job.validationStatus);
               const durationMs =
                 job.completedAt !== undefined && job.completedAt >= job.createdAt
                   ? job.completedAt - job.createdAt
@@ -2430,7 +2662,7 @@ function SkillsTab({
                         dot={job.status === "running"}
                         live={job.status === "running"}
                       >
-                        {AUTHOR_STATUS_LABEL[job.status] ?? job.status}
+                        {authorStatusLabel(job.status)}
                       </Badge>
                       <Badge tone="info">{modeMeta?.label ?? job.mode}</Badge>
                       <strong>{headline}</strong>
@@ -2438,10 +2670,15 @@ function SkillsTab({
                     <div className={styles.authorJobMeta}>
                       <span className="mono">{shortTime(job.updatedAt)}</span>
                       {durationMs !== undefined && durationMs > 0 && (
-                        <span className="mono">耗时 {formatDuration(durationMs)}</span>
+                        <span className="mono">
+                          {tr(`耗时 ${formatDuration(durationMs)}`, `Duration ${formatDuration(durationMs)}`)}
+                        </span>
                       )}
                       <span className="mono">
-                        思考 {job.modelCalls} 次 · 工具 {job.toolCalls} 次
+                        {tr(
+                          `思考 ${job.modelCalls} 次 · 工具 ${job.toolCalls} 次`,
+                          `${job.modelCalls} model calls · ${job.toolCalls} tool calls`
+                        )}
                       </span>
                     </div>
                   </header>
@@ -2450,62 +2687,66 @@ function SkillsTab({
 
                   <div className={styles.authorJobSkills}>
                     <Badge tone="neutral">
-                      阶段：{AUTHOR_STAGE_LABEL[job.stage] ?? job.stage}
+                      {tr("阶段：", "Stage: ")}{authorStageLabel(job.stage)}
                     </Badge>
                     {validation !== undefined && (
                       <Badge tone={validation.tone}>{validation.label}</Badge>
                     )}
                     {job.candidateRef !== undefined && (
                       <Badge tone="positive">
-                        产出：<code>{job.candidateRef.skillId}@{job.candidateRef.version}</code>
+                        {tr("产出：", "Output: ")}<code>{job.candidateRef.skillId}@{job.candidateRef.version}</code>
                       </Badge>
                     )}
                     {job.targetSkills.map((skill) => (
                       <Badge key={skill} tone="neutral">
-                        涉及 <code>{friendlySkillName(skill)}</code>
+                        {tr("涉及 ", "Target ")}<code>{friendlySkillName(skill)}</code>
                       </Badge>
                     ))}
                   </div>
 
                   {job.errorMessage !== undefined && (
                     <p className="note" role="status">
-                      失败说明（{job.errorCode ?? "error"}）：{job.errorMessage}
+                      {tr(`失败说明（${job.errorCode ?? "error"}）：`, `Failure (${job.errorCode ?? "error"}): `)}
+                      {job.errorMessage}
                     </p>
                   )}
 
                   <details className={styles.authorJobDetails}>
-                    <summary>查看原始任务说明与技术详情</summary>
+                    <summary>{tr("查看原始任务说明与技术详情", "View raw intent & technical details")}</summary>
                     <div className={styles.authorJobRawGrid}>
                       <div className={styles.authorJobRawBlock}>
-                        <strong>原始意图（Intent）</strong>
+                        <strong>{tr("原始意图（Intent）", "Original Intent")}</strong>
                         <p>{job.intent}</p>
                       </div>
                       {job.summary !== undefined && job.summary.length > 0 && (
                         <div className={styles.authorJobRawBlock}>
-                          <strong>编写结果摘要（Summary）</strong>
+                          <strong>{tr("编写结果摘要（Summary）", "Authoring Summary")}</strong>
                           <p>{job.summary}</p>
                         </div>
                       )}
                       {job.inputHint !== undefined && job.inputHint.length > 0 && (
                         <div className={styles.authorJobRawBlock}>
-                          <strong>调用参数提示</strong>
+                          <strong>{tr("调用参数提示", "Input Hint")}</strong>
                           <pre className="mono">{job.inputHint}</pre>
                         </div>
                       )}
                       {job.trialSuggestion !== undefined && job.trialSuggestion.length > 0 && (
                         <div className={styles.authorJobRawBlock}>
-                          <strong>试用建议</strong>
+                          <strong>{tr("试用建议", "Trial Suggestion")}</strong>
                           <p>{job.trialSuggestion}</p>
                         </div>
                       )}
                       <div className={styles.authorJobMeta}>
-                        <span className="mono">任务 ID：{job.jobId}</span>
+                        <span className="mono">{tr("任务 ID：", "Job ID: ")}{job.jobId}</span>
                         {job.sourceRunId !== undefined && (
                           <a
                             href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(job.sourceRunId)}`}
                             className="mono"
                           >
-                            来源 Run {compactRunId(job.sourceRunId)}
+                            {tr(
+                              `来源 Run ${compactRunId(job.sourceRunId)}`,
+                              `Source Run ${compactRunId(job.sourceRunId)}`
+                            )}
                           </a>
                         )}
                       </div>
@@ -2521,7 +2762,7 @@ function SkillsTab({
               pageSize={jobPageSize}
               onPageChange={setJobPage}
               onPageSizeChange={setJobPageSize}
-              unit="条任务"
+              unit={tr("条任务", "jobs")}
             />
           </>
         )}
@@ -2530,19 +2771,22 @@ function SkillsTab({
       {/* Persisted Skill Management Calls & Learning Triggers */}
       <section className="panel stack">
         <div className={styles.sectionHead}>
-          <h2>技能管理调用与学习触发记录</h2>
+          <h2>{tr("技能管理调用与学习触发记录", "Skill Management & Learning Triggers")}</h2>
           <div className="toolbar">
-            <Badge>{manageCalls.length} 次管理调用</Badge>
-            <Badge>{learningTriggers.length} 次学习触发</Badge>
+            <Badge>{tr(`${manageCalls.length} 次管理调用`, `${manageCalls.length} manage calls`)}</Badge>
+            <Badge>{tr(`${learningTriggers.length} 次学习触发`, `${learningTriggers.length} triggers`)}</Badge>
             {liveManageEvents.length > 0 && (
-              <Badge tone="info">{liveManageEvents.length} 实时变更</Badge>
+              <Badge tone="info">{tr(`${liveManageEvents.length} 实时变更`, `${liveManageEvents.length} live changes`)}</Badge>
             )}
           </div>
         </div>
         {manageCalls.length === 0 && learningTriggers.length === 0 && liveManageEvents.length === 0 ? (
           <EmptyState
-            title="暂无技能管理或学习触发记录"
-            description="当 Agent 主动管理技能目录，或系统在反复受阻后提醒 Agent 总结新技能时，会记录在此。"
+            title={tr("暂无技能管理或学习触发记录", "No skill management or learning trigger records")}
+            description={tr(
+              "当 Agent 主动管理技能目录，或系统在反复受阻后提醒 Agent 总结新技能时，会记录在此。",
+              "Recorded when the Agent manages the skill catalog or the system notifies the Agent of a learning opportunity."
+            )}
           />
         ) : (
           <div className="stack">
@@ -2551,11 +2795,11 @@ function SkillsTab({
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th scope="col">时间</th>
-                      <th scope="col">操作</th>
-                      <th scope="col">目标技能</th>
-                      <th scope="col">结果</th>
-                      <th scope="col">关联 Run / 说明</th>
+                      <th scope="col">{tr("时间", "Time")}</th>
+                      <th scope="col">{tr("操作", "Operation")}</th>
+                      <th scope="col">{tr("目标技能", "Target Skill")}</th>
+                      <th scope="col">{tr("结果", "Result")}</th>
+                      <th scope="col">{tr("关联 Run / 说明", "Run / Summary")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2564,14 +2808,14 @@ function SkillsTab({
                         <td className="mono">{shortTime(call.at)}</td>
                         <td>
                           <Badge tone="info">
-                            {MANAGE_OP_LABEL[call.operation] ?? call.operation}
+                            {manageOpLabel(call.operation)}
                           </Badge>{" "}
                           <code className="muted">{call.toolName}</code>
                         </td>
                         <td className="mono">{call.targetSkill ?? "—"}</td>
                         <td>
                           <Badge tone={statusTone(call.status)}>
-                            {AUTHOR_STATUS_LABEL[call.status] ?? call.status}
+                            {authorStatusLabel(call.status)}
                           </Badge>
                         </td>
                         <td>
@@ -2595,7 +2839,7 @@ function SkillsTab({
                   pageSize={managePageSize}
                   onPageChange={setManagePage}
                   onPageSizeChange={setManagePageSize}
-                  unit="条调用"
+                  unit={tr("条调用", "calls")}
                 />
               </div>
             )}
@@ -2605,11 +2849,11 @@ function SkillsTab({
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th scope="col">触发时间</th>
-                      <th scope="col">触发原因</th>
-                      <th scope="col">心智模式</th>
-                      <th scope="col">执行结果</th>
-                      <th scope="col">关联 Run / 说明</th>
+                      <th scope="col">{tr("触发时间", "Triggered At")}</th>
+                      <th scope="col">{tr("触发原因", "Trigger Reason")}</th>
+                      <th scope="col">{tr("心智模式", "Mind Mode")}</th>
+                      <th scope="col">{tr("执行结果", "Result")}</th>
+                      <th scope="col">{tr("关联 Run / 说明", "Run / Summary")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2618,7 +2862,7 @@ function SkillsTab({
                         <td className="mono">{shortTime(item.at)}</td>
                         <td>
                           <Badge tone="info">
-                            {TRIGGER_EVENT_LABEL[item.event] ?? item.event}
+                            {triggerEventLabel(item.event)}
                           </Badge>
                         </td>
                         <td>
@@ -2628,7 +2872,7 @@ function SkillsTab({
                         </td>
                         <td>
                           <Badge tone={statusTone(item.status)}>
-                            {AUTHOR_STATUS_LABEL[item.status] ?? item.status}
+                            {authorStatusLabel(item.status)}
                           </Badge>
                         </td>
                         <td>
@@ -2650,7 +2894,7 @@ function SkillsTab({
                   pageSize={triggerPageSize}
                   onPageChange={setTriggerPage}
                   onPageSizeChange={setTriggerPageSize}
-                  unit="条触发"
+                  unit={tr("条触发", "triggers")}
                 />
               </div>
             )}
@@ -2662,8 +2906,8 @@ function SkillsTab({
                     <span>
                       <strong>
                         {ev.operation === undefined
-                          ? "技能状态更新"
-                          : MANAGE_OP_LABEL[ev.operation] ?? ev.operation}
+                          ? tr("技能状态更新", "Skill status updated")
+                          : manageOpLabel(ev.operation)}
                       </strong>
                       {skillRefLabel(ev.ref) !== null && (
                         <> · <code>{skillRefLabel(ev.ref)}</code></>
@@ -2672,8 +2916,8 @@ function SkillsTab({
                     <div className={styles.traceRow}>
                       <Badge tone={statusTone(ev.status ?? "unknown")}>
                         {ev.status === undefined
-                          ? "未知"
-                          : AUTHOR_STATUS_LABEL[ev.status] ?? ev.status}
+                          ? tr("未知", "Unknown")
+                          : authorStatusLabel(ev.status)}
                       </Badge>
                       <span className="muted mono">{formatTime(ev.recordedAt)}</span>
                     </div>
@@ -2688,23 +2932,23 @@ function SkillsTab({
       {/* Skill Registry Catalog */}
       <section className="panel stack">
         <div className={styles.sectionHead}>
-          <h2>可见 Skill 目录</h2>
+          <h2>{tr("可见 Skill 目录", "Visible Skill Catalog")}</h2>
           <div className="toolbar">
             <Badge tone={counts.derived > 0 ? "positive" : "neutral"}>
-              自学习 {counts.derived}
+              {tr(`自学习 ${counts.derived}`, `Derived ${counts.derived}`)}
             </Badge>
-            <Badge>{counts.total} 个</Badge>
+            <Badge>{tr(`${counts.total} 个`, `${counts.total}`)}</Badge>
           </div>
         </div>
         <ErrorNote error={error} />
         <div className={styles.listToolbar}>
-          <div className="filter-pills" role="group" aria-label="按技能类型筛选">
+          <div className="filter-pills" role="group" aria-label={tr("按技能类型筛选", "Filter skills by kind")}>
             {(
               [
-                ["all", `全部 (${counts.total})`],
-                ["derived", `自学习 Derived (${counts.derived})`],
-                ["candidate", `候选 (${counts.candidate})`],
-                ["base", `基础 Base (${counts.base})`],
+                ["all", tr(`全部 (${counts.total})`, `All (${counts.total})`)],
+                ["derived", tr(`自学习 Derived (${counts.derived})`, `Derived Skill (${counts.derived})`)],
+                ["candidate", tr(`候选 (${counts.candidate})`, `Candidate (${counts.candidate})`)],
+                ["base", tr(`基础 Base (${counts.base})`, `Base Skill (${counts.base})`)],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -2721,8 +2965,8 @@ function SkillsTab({
           {skills.length > 0 && (
             <input
               type="search"
-              aria-label="筛选技能"
-              placeholder="搜索命名空间 / 技能名称 / 类型…"
+              aria-label={tr("筛选技能", "Filter skills")}
+              placeholder={tr("搜索命名空间 / 技能名称 / 类型…", "Search namespace / skill name / kind…")}
               value={query}
               onChange={(event) => setQuery(event.currentTarget.value)}
               className={styles.searchInput}
@@ -2732,20 +2976,23 @@ function SkillsTab({
         {skills.length === 0 ? (
           <EmptyState
             icon={<IconWrench size={18} />}
-            title="没有可见的 Skill"
-            description="请检查该 Session 的命名空间授权或对应适配器包状态。"
+            title={tr("没有可见的 Skill", "No visible skills")}
+            description={tr(
+              "请检查该 Session 的命名空间授权或对应适配器包状态。",
+              "Check this session's namespace permissions or the corresponding Game Adapter package status."
+            )}
           />
         ) : filtered.length === 0 ? (
-          <p className="muted">没有匹配当前筛选条件的技能。</p>
+          <p className="muted">{tr("没有匹配当前筛选条件的技能。", "No skills match the current filter.")}</p>
         ) : (
           <div className="table-scroll">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th scope="col">技能</th>
-                  <th scope="col">来源</th>
-                  <th scope="col">状态</th>
-                  <th scope="col">发布历史</th>
+                  <th scope="col">{tr("技能", "Skill")}</th>
+                  <th scope="col">{tr("来源", "Kind")}</th>
+                  <th scope="col">{tr("状态", "Status")}</th>
+                  <th scope="col">{tr("发布历史", "Releases")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -2766,15 +3013,15 @@ function SkillsTab({
                         tone={skill.candidateRevision === undefined ? "positive" : "warning"}
                       >
                         {skill.candidateRevision === undefined
-                          ? "已发布"
-                          : `候选 rev ${skill.candidateRevision}`}
+                          ? tr("已发布", "Published")
+                          : tr(`候选 rev ${skill.candidateRevision}`, `Candidate rev ${skill.candidateRevision}`)}
                       </Badge>
                     </td>
                     <td>
                       {skill.releases === null ? (
-                        "未知"
+                        tr("未知", "Unknown")
                       ) : skill.releases.length === 0 ? (
-                        "无"
+                        tr("无", "None")
                       ) : (
                         <div className={styles.traceRow}>
                           {skill.releases.map((release) => (
@@ -2793,12 +3040,15 @@ function SkillsTab({
               pageSize={skillPageSize}
               onPageChange={setSkillPage}
               onPageSizeChange={setSkillPageSize}
-              unit="个技能"
+              unit={tr("个技能", "skills")}
             />
           </div>
         )}
         <small className="muted">
-          自学习（derived）技能优先置顶展示；验证、试验与发布历史按控制面只读字段展示。
+          {tr(
+            "自学习（derived）技能优先置顶展示；验证、试验与发布历史按控制面只读字段展示。",
+            "Derived skills are pinned to the top; validation, trial, and release history reflect read-only control plane fields."
+          )}
         </small>
       </section>
     </div>
@@ -2819,15 +3069,15 @@ function EventsTab({ live }: { readonly live: SessionLiveModel }) {
   return (
     <div className="stack view-enter">
       <div className={styles.listToolbar}>
-        <div className="filter-pills" role="group" aria-label="按事件类别筛选">
+        <div className="filter-pills" role="group" aria-label={tr("按事件类别筛选", "Filter by event category")}>
           {(
             [
-              ["all", "全部类别"],
-              ["decision", `事件决定 (${decisions.length})`],
-              ["world", `世界摄入 (${ingests.length})`],
-              ["tool", `工具批次 (${toolBatches.length})`],
-              ["context", `上下文构建 (${contextBuilds.length})`],
-              ["skill", `技能 (${skills.length})`],
+              ["all", tr("全部类别", "All Categories")],
+              ["decision", tr(`事件决定 (${decisions.length})`, `Event Decisions (${decisions.length})`)],
+              ["world", tr(`世界摄入 (${ingests.length})`, `World Ingests (${ingests.length})`)],
+              ["tool", tr(`工具批次 (${toolBatches.length})`, `Tool Batches (${toolBatches.length})`)],
+              ["context", tr(`上下文构建 (${contextBuilds.length})`, `Context Builds (${contextBuilds.length})`)],
+              ["skill", tr(`技能 (${skills.length})`, `Skills (${skills.length})`)],
             ] as const
           ).map(([key, label]) => (
             <button
@@ -2841,37 +3091,42 @@ function EventsTab({ live }: { readonly live: SessionLiveModel }) {
             </button>
           ))}
         </div>
-        <small className="muted">按最新时间倒序展示；原始游戏事件不进入控制台投影。</small>
+        <small className="muted">
+          {tr(
+            "按最新时间倒序展示；原始游戏事件不进入界面投影。",
+            "Ordered newest first; raw game events are not projected to the Web UI."
+          )}
+        </small>
       </div>
 
       {(category === "all" || category === "tool") && (
         <section className="panel stack">
           <div className={styles.sectionHead}>
-            <h2>工具执行批次</h2>
+            <h2>{tr("工具执行批次", "Tool Execution Batches")}</h2>
             <Badge>{toolBatches.length}</Badge>
           </div>
           {toolBatches.length === 0 ? (
-            <p className="muted">本次观察未收到工具批次事件。</p>
+            <p className="muted">{tr("本次观察未收到工具批次事件。", "No tool batch events received in this observation.")}</p>
           ) : (
             <div className="table-scroll">
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th scope="col">时间</th>
+                    <th scope="col">{tr("时间", "Time")}</th>
                     <th scope="col">Run</th>
-                    <th scope="col">工具</th>
-                    <th scope="col">耗时</th>
-                    <th scope="col">状态统计</th>
+                    <th scope="col">{tr("工具", "Tools")}</th>
+                    <th scope="col">{tr("耗时", "Duration")}</th>
+                    <th scope="col">{tr("状态统计", "Status Counts")}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {toolBatches.map((batch) => (
                     <tr key={batch.id}>
                       <td className="mono">{shortTime(batch.at)}</td>
-                      <td className="mono">{batch.runId ?? "未知"}</td>
+                      <td className="mono">{batch.runId ?? tr("未知", "Unknown")}</td>
                       <td>
                         {batch.toolNames.length === 0
-                          ? `${batch.callCount ?? "?"} 个调用`
+                          ? tr(`${batch.callCount ?? "?"} 个调用`, `${batch.callCount ?? "?"} calls`)
                           : batch.toolNames.map((name, i) => (
                               <code key={`${name}-${i}`} style={{ marginInlineEnd: 4 }}>
                                 {name}
@@ -2882,7 +3137,7 @@ function EventsTab({ live }: { readonly live: SessionLiveModel }) {
                       <td>
                         {batch.statusCounts === undefined ? (
                           <Badge tone={batch.paired ? "neutral" : "info"}>
-                            {batch.paired ? "已完成" : "执行中"}
+                            {batch.paired ? tr("已完成", "Completed") : tr("执行中", "Running")}
                           </Badge>
                         ) : (
                           <div className={styles.traceRow}>
@@ -2909,21 +3164,21 @@ function EventsTab({ live }: { readonly live: SessionLiveModel }) {
       {(category === "all" || category === "decision") && (
         <section className="panel stack">
           <div className={styles.sectionHead}>
-            <h2>游戏事件处理决定</h2>
+            <h2>{tr("游戏事件处理决定", "Game Event Decisions")}</h2>
             <Badge>{decisions.length}</Badge>
           </div>
           {decisions.length === 0 ? (
-            <p className="muted">本次观察未收到事件处理决定。</p>
+            <p className="muted">{tr("本次观察未收到事件处理决定。", "No event decisions received in this observation.")}</p>
           ) : (
             <div className="table-scroll">
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th scope="col">时间</th>
-                    <th scope="col">事件数</th>
-                    <th scope="col">处理</th>
-                    <th scope="col">唤醒</th>
-                    <th scope="col">延迟</th>
+                    <th scope="col">{tr("时间", "Time")}</th>
+                    <th scope="col">{tr("事件数", "Events")}</th>
+                    <th scope="col">{tr("处理", "Handling")}</th>
+                    <th scope="col">{tr("唤醒", "Wakeup")}</th>
+                    <th scope="col">{tr("延迟", "Deferred")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2932,21 +3187,21 @@ function EventsTab({ live }: { readonly live: SessionLiveModel }) {
                       <td className="mono">{shortTime(decision.at)}</td>
                       <td>{decision.eventCount}</td>
                       <td>
-                        <code>{decision.handling}</code> · {decision.urgency ?? "未知"}
+                        <code>{decision.handling}</code> · {decision.urgency ?? tr("未知", "Unknown")}
                       </td>
                       <td>
                         {decision.wakeup === undefined
-                          ? "未知"
+                          ? tr("未知", "Unknown")
                           : decision.wakeup
-                            ? "是"
-                            : "否"}
+                            ? tr("是", "Yes")
+                            : tr("否", "No")}
                       </td>
                       <td>
                         {decision.deferred === undefined
-                          ? "未知"
+                          ? tr("未知", "Unknown")
                           : decision.deferred
-                            ? "是"
-                            : "否"}
+                            ? tr("是", "Yes")
+                            : tr("否", "No")}
                       </td>
                     </tr>
                   ))}
@@ -2960,30 +3215,30 @@ function EventsTab({ live }: { readonly live: SessionLiveModel }) {
       {(category === "all" || category === "world") && (
         <section className="panel stack">
           <div className={styles.sectionHead}>
-            <h2>世界观察摄入</h2>
+            <h2>{tr("世界观察摄入", "World Observation Ingests")}</h2>
             <Badge>{ingests.length}</Badge>
           </div>
           {ingests.length === 0 ? (
-            <p className="muted">本次观察未收到世界观察。</p>
+            <p className="muted">{tr("本次观察未收到世界观察。", "No world observations received in this observation.")}</p>
           ) : (
             <div className="table-scroll">
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th scope="col">时间</th>
-                    <th scope="col">接受</th>
-                    <th scope="col">拒绝</th>
-                    <th scope="col">冲突</th>
-                    <th scope="col">问题</th>
+                    <th scope="col">{tr("时间", "Time")}</th>
+                    <th scope="col">{tr("接受", "Accepted")}</th>
+                    <th scope="col">{tr("拒绝", "Rejected")}</th>
+                    <th scope="col">{tr("冲突", "Conflicts")}</th>
+                    <th scope="col">{tr("问题", "Issues")}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {ingests.map((ingest) => (
                     <tr key={ingest.id}>
                       <td className="mono">{shortTime(ingest.at)}</td>
-                      <td>{ingest.accepted ?? "未知"}</td>
-                      <td>{ingest.rejected ?? "未知"}</td>
-                      <td>{ingest.conflicts ?? "未知"}</td>
+                      <td>{ingest.accepted ?? tr("未知", "Unknown")}</td>
+                      <td>{ingest.rejected ?? tr("未知", "Unknown")}</td>
+                      <td>{ingest.conflicts ?? tr("未知", "Unknown")}</td>
                       <td className="mono">{ingest.issueCodes.join(", ") || "—"}</td>
                     </tr>
                   ))}
@@ -2997,43 +3252,43 @@ function EventsTab({ live }: { readonly live: SessionLiveModel }) {
       {(category === "all" || category === "context") && (
         <section className="panel stack">
           <div className={styles.sectionHead}>
-            <h2>上下文构建</h2>
+            <h2>{tr("上下文构建", "Context Builds")}</h2>
             <Badge>{contextBuilds.length}</Badge>
           </div>
           {contextBuilds.length === 0 ? (
-            <p className="muted">本次观察未收到上下文构建事件。</p>
+            <p className="muted">{tr("本次观察未收到上下文构建事件。", "No context build events received in this observation.")}</p>
           ) : (
             <div className="table-scroll">
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th scope="col">时间</th>
+                    <th scope="col">{tr("时间", "Time")}</th>
                     <th scope="col">Run</th>
-                    <th scope="col">条目 / 文档</th>
-                    <th scope="col">估算 Token</th>
-                    <th scope="col">耗时</th>
-                    <th scope="col">截断</th>
+                    <th scope="col">{tr("条目 / 文档", "Entries / Docs")}</th>
+                    <th scope="col">{tr("估算 Token", "Est. Tokens")}</th>
+                    <th scope="col">{tr("耗时", "Duration")}</th>
+                    <th scope="col">{tr("截断", "Truncated")}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {contextBuilds.map((item) => (
                     <tr key={item.id}>
                       <td className="mono">{shortTime(item.at)}</td>
-                      <td className="mono">{item.runId ?? "未知"}</td>
+                      <td className="mono">{item.runId ?? tr("未知", "Unknown")}</td>
                       <td className="mono">
                         {item.selectedEntryCount ?? "—"} / {item.documentRefCount ?? "—"}
                       </td>
                       <td className="mono">
                         {item.estimatedInputTokens === undefined
                           ? "—"
-                          : item.estimatedInputTokens.toLocaleString("zh-CN")}
+                          : item.estimatedInputTokens.toLocaleString(getLocale())}
                       </td>
                       <td className="mono">{formatDuration(item.durationMs)}</td>
                       <td>
                         {item.truncated === true ? (
-                          <Badge tone="warning">已截断</Badge>
+                          <Badge tone="warning">{tr("已截断", "Truncated")}</Badge>
                         ) : item.truncated === false ? (
-                          "否"
+                          tr("否", "No")
                         ) : (
                           "—"
                         )}
@@ -3050,11 +3305,11 @@ function EventsTab({ live }: { readonly live: SessionLiveModel }) {
       {(category === "all" || category === "skill") && (
         <section className="panel stack">
           <div className={styles.sectionHead}>
-            <h2>技能生命周期</h2>
+            <h2>{tr("技能生命周期", "Skill Lifecycle")}</h2>
             <Badge>{skills.length}</Badge>
           </div>
           {skills.length === 0 ? (
-            <p className="muted">本次观察未收到技能生命周期事件。</p>
+            <p className="muted">{tr("本次观察未收到技能生命周期事件。", "No skill lifecycle events received in this observation.")}</p>
           ) : (
             <ul className={styles.recordList}>
               {skills.map((skill, index) => (
@@ -3062,7 +3317,7 @@ function EventsTab({ live }: { readonly live: SessionLiveModel }) {
                   key={`${skill.observationId ?? skill.executionId ?? "skill"}-${skill.recordedAt ?? 0}-${index}`}
                 >
                   <span>
-                    {skill.operation ?? "更新"}
+                    {skill.operation ?? tr("更新", "Updated")}
                     {skillRefLabel(skill.ref) !== null && (
                       <> · <code>{skillRefLabel(skill.ref)}</code></>
                     )}
@@ -3087,20 +3342,23 @@ function TimelineTab({ state }: { readonly state: SessionStateView | undefined }
   return (
     <section className="panel stack view-enter">
       <div className={styles.sectionHead}>
-        <h2>在线与中断时间线</h2>
-        <Badge>服务端记录</Badge>
+        <h2>{tr("在线与中断时间线", "Online & Interruption Timeline")}</h2>
+        <Badge>{tr("服务端记录", "Server-recorded")}</Badge>
       </div>
       <dl className={styles.facts}>
-        <dt>创建时间</dt>
+        <dt>{tr("创建时间", "Created At")}</dt>
         <dd className="mono">{formatTime(timeline.createdAt)}</dd>
-        <dt>最近观察</dt>
+        <dt>{tr("最近观察", "Last Observed")}</dt>
         <dd className="mono">{formatTime(timeline.lastObservedAt)}</dd>
       </dl>
       {timeline.intervals.length === 0 ? (
         <EmptyState
           icon={<IconClock size={18} />}
-          title="没有记录的暂停或离线区间"
-          description="在线区间没有单独的服务端记录；这里只展示已记录的暂停与离线事实，不补造在线时间。"
+          title={tr("没有记录的暂停或离线区间", "No paused or offline intervals recorded")}
+          description={tr(
+            "在线区间没有单独的服务端记录；这里只展示已记录的暂停与离线事实，不补造在线时间。",
+            "Online intervals are not separately recorded by the server; only recorded pause and offline facts are shown here."
+          )}
         />
       ) : (
         <ol className={styles.timelineList}>
@@ -3127,7 +3385,10 @@ function TimelineTab({ state }: { readonly state: SessionStateView | undefined }
         </ol>
       )}
       <small className="muted">
-        在线区间没有单独的服务端记录；这里只展示已记录的暂停与离线事实，不补造在线时间。
+        {tr(
+          "在线区间没有单独的服务端记录；这里只展示已记录的暂停与离线事实，不补造在线时间。",
+          "Online intervals are not separately recorded by the server; only recorded pause and offline facts are shown here."
+        )}
       </small>
     </section>
   );

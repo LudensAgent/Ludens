@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import type { BlueprintBoundsView, BlueprintCellCoordView, BlueprintPhaseView, VoxelCellView } from "@ludensagent/control-plane/api-types";
+import { tr } from "@ludensagent/web/i18n";
 import { isDarkTheme, observeTheme } from "../voxel-atlas/theme";
 import { materialColor, type ColorMode, type VisibleBlueprintCell } from "./scene";
 
@@ -14,7 +15,7 @@ export function mountBlueprintViewport(host: HTMLElement, framing: HTMLElement, 
   }
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   const canvas = renderer.domElement;
-  canvas.setAttribute("aria-label", "蓝图三维视图");
+  canvas.setAttribute("aria-label", tr("蓝图三维视图", "Blueprint 3D viewport"));
   const label = document.createElement("span");
   label.className = "bp-vantage-label";
   label.hidden = true;
@@ -193,7 +194,7 @@ export function mountBlueprintViewport(host: HTMLElement, framing: HTMLElement, 
       label.hidden = !coord;
       if (coord) {
         marker.position.set(coord.x - min.x + 0.5, coord.y - min.y + 0.05, coord.z - min.z + 0.5);
-        label.textContent = `${phase.title} · 建议观察点`;
+        label.textContent = tr(`${phase.title} · 建议观察点`, `${phase.title} · Suggested Vantage`);
       }
       redraw();
     },

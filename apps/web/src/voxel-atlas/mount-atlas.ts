@@ -9,6 +9,7 @@
 import { describeApiError } from "@ludensagent/web/api/errors";
 import type { ApiClient } from "@ludensagent/web/api/client";
 import type { SessionStateView } from "@ludensagent/control-plane/api-types";
+import { getLocale, tr } from "@ludensagent/web/i18n";
 import { createDatabaseClient } from "./data/client";
 import { createHeightSlider, type HeightRange } from "./height-slider";
 import { factIconImage, hydrateIcons } from "./icons";
@@ -47,28 +48,33 @@ type ActiveSource =
   | { readonly kind: "session"; readonly sessionKey: string }
   | { readonly kind: "file" };
 
-const DIMENSIONS: Readonly<Record<string, string>> = {
-  overworld: "主世界",
-  the_nether: "下界",
-  the_end: "末地",
-};
+function dimensionLabel(dimension: string): string {
+  switch (dimension) {
+    case "overworld": return tr("主世界", "Overworld");
+    case "the_nether": return tr("下界", "The Nether");
+    case "the_end": return tr("末地", "The End");
+    default: return dimension;
+  }
+}
 
-const FACT_NAMES: Readonly<Record<FactMarker["type"], string>> = {
-  resource: "资源点",
-  container: "容器",
-  portal: "传送门",
-  place: "记录点",
-  anchor: "工作区锚点",
-};
+function factName(type: FactMarker["type"]): string {
+  switch (type) {
+    case "resource": return tr("资源点", "Resource");
+    case "container": return tr("容器", "Container");
+    case "portal": return tr("传送门", "Portal");
+    case "place": return tr("记录点", "Place");
+    case "anchor": return tr("工作区锚点", "Workspace Anchor");
+  }
+}
 
-const num = (value: number) => value.toLocaleString("zh-CN");
+const num = (value: number) => value.toLocaleString(getLocale());
 const timestamp = (value: number) =>
   Number.isFinite(value)
-    ? new Date(value).toLocaleString("zh-CN", {
+    ? new Date(value).toLocaleString(getLocale(), {
         timeZone: "Asia/Shanghai",
         hour12: false,
       })
-    : "未记录";
+    : tr("未记录", "Not recorded");
 const boundsLabel = (bounds: Bounds) =>
   `X ${bounds.minX}…${bounds.maxX} · Z ${bounds.minZ}…${bounds.maxZ} · Y ${bounds.minY}…${bounds.maxY}`;
 
@@ -82,98 +88,98 @@ export function mountVoxelAtlas(
       <header class="va-masthead">
         <div class="va-brand" aria-label="Ludens Voxel Atlas">
           <span class="va-brand-mark" aria-hidden="true">▧</span>
-          <span>LUDENS <span class="va-brand-divider">/</span> <strong>VOXEL ATLAS</strong><small>空间体素地图观察台</small></span>
+          <span>LUDENS <span class="va-brand-divider">/</span> <strong>VOXEL ATLAS</strong><small>${tr("三维空间体素视图", "3D Spatial Voxel View")}</small></span>
         </div>
         <div class="va-file-toolbar">
-          <select data-role="session-select" class="va-session-select" aria-label="选择 Session">
-            <option value="">选择 Session 体素地图…</option>
+          <select data-role="session-select" class="va-session-select" aria-label="${tr("选择 Session", "Select Session")}">
+            <option value="">${tr("选择 Session 的 Voxel Atlas…", "Select Session Voxel Atlas…")}</option>
           </select>
-          <button type="button" data-role="reload-session" class="va-button va-quiet" disabled title="重新加载当前 Session 的体素地图">刷新</button>
-          <span class="va-file-name" data-role="file-name">未加载数据源</span>
-          <button type="button" data-role="clear-file" class="va-button va-quiet" disabled>清除</button>
-          <button type="button" data-role="import-file" class="va-button va-primary">导入本地 SQLite <span aria-hidden="true">↗</span></button>
+          <button type="button" data-role="reload-session" class="va-button va-quiet" disabled title="${tr("重新加载当前 Session 的 Voxel Atlas", "Reload current session's Voxel Atlas")}">${tr("刷新", "Refresh")}</button>
+          <span class="va-file-name" data-role="file-name">${tr("未加载数据源", "No data source loaded")}</span>
+          <button type="button" data-role="clear-file" class="va-button va-quiet" disabled>${tr("清除", "Clear")}</button>
+          <button type="button" data-role="import-file" class="va-button va-primary">${tr("导入本地 SQLite", "Import Local SQLite")} <span aria-hidden="true">↗</span></button>
           <input data-role="file-input" type="file" accept=".sqlite,.sqlite3,.db,application/vnd.sqlite3" hidden />
         </div>
       </header>
-      <div class="va-workspace" aria-label="体素地图">
+      <div class="va-workspace" aria-label="Voxel Atlas">
         <div class="va-viewport-wrap">
-          <div data-role="scene" class="va-scene" aria-label="三维体素视图"></div>
+          <div data-role="scene" class="va-scene" aria-label="${tr("三维体素视图", "3D Voxel View")}"></div>
           <div data-role="empty-view" class="va-empty-view">
-            <h1 data-role="empty-title">查看 Session 体素地图</h1>
-            <p data-role="empty-message">在上方选择一个 Session 自动加载其空间记忆体素地图，或拖入 / 导入本地 SQLite 文件。</p>
+            <h1 data-role="empty-title">${tr("查看 Session 的 Voxel Atlas", "View Session Voxel Atlas")}</h1>
+            <p data-role="empty-message">${tr("在上方选择一个 Session 自动加载其空间体素记忆，或拖入 / 导入本地 SQLite 文件。", "Select a session above to load its spatial voxel memory, or drag and drop / import a local SQLite file.")}</p>
             <div class="va-empty-actions">
-              <button type="button" class="va-button va-light" data-role="empty-action">打开本地 SQLite</button>
+              <button type="button" class="va-button va-light" data-role="empty-action">${tr("打开本地 SQLite", "Open Local SQLite")}</button>
             </div>
           </div>
-          <div data-role="region-busy" class="va-region-busy" hidden><span class="va-spinner" aria-hidden="true"></span><span>正在读取所选区域…</span></div>
+          <div data-role="region-busy" class="va-region-busy" hidden><span class="va-spinner" aria-hidden="true"></span><span>${tr("正在读取所选区域…", "Loading selected region…")}</span></div>
         </div>
-        <aside class="va-atlas-tools" aria-label="地图工具">
+        <aside class="va-atlas-tools" aria-label="${tr("地图工具", "Map Tools")}">
           <div class="va-atlas-tool-buttons">
-            <button type="button" class="va-float-toggle" data-role="directory-toggle" aria-expanded="false">选区</button>
-            <button type="button" class="va-float-toggle" data-role="facts-toggle" aria-expanded="false">记录与图层</button>
+            <button type="button" class="va-float-toggle" data-role="directory-toggle" aria-expanded="false">${tr("选区", "Region")}</button>
+            <button type="button" class="va-float-toggle" data-role="facts-toggle" aria-expanded="false">${tr("记录与图层", "Facts & Layers")}</button>
           </div>
           <section data-role="directory-panel" class="va-float-panel va-directory-panel" hidden>
-            <label class="va-field">世界 / 维度<select data-role="scope-select" disabled><option>等待加载数据源</option></select></label>
-            <div class="va-directory-meta" data-role="directory-meta">支持直接读取 Session 空间记忆库或本地 SQLite 文件。</div>
-            <canvas data-role="region-map" class="va-region-map" aria-label="区块分布：左键框选区域，滚轮缩放，右键或 Shift 拖动平移"></canvas>
-            <div class="va-map-key"><span><i class="va-density-key"></i> 已保存区块</span><span><i class="va-selection-key"></i> 选区</span></div>
-            <p class="va-map-help">左键框选 · 滚轮缩放 · 右键平移</p>
+            <label class="va-field">${tr("世界 / 维度", "World / Dimension")}<select data-role="scope-select" disabled><option>${tr("等待加载数据源", "Waiting for data source")}</option></select></label>
+            <div class="va-directory-meta" data-role="directory-meta">${tr("支持直接读取 Session 空间记忆库或本地 SQLite 文件。", "Supports reading a Session's spatial memory directly or importing a local SQLite file.")}</div>
+            <canvas data-role="region-map" class="va-region-map" aria-label="${tr("区块分布：左键框选区域，滚轮缩放，右键或 Shift 拖动平移", "Chunk map: left-drag to select region, scroll to zoom, right-drag or Shift-drag to pan")}"></canvas>
+            <div class="va-map-key"><span><i class="va-density-key"></i> ${tr("已保存区块", "Saved Chunks")}</span><span><i class="va-selection-key"></i> ${tr("选区", "Selection")}</span></div>
+            <p class="va-map-help">${tr("左键框选 · 滚轮缩放 · 右键平移", "Left-drag select · Scroll zoom · Right-drag pan")}</p>
             <form data-role="region-form">
-              <label class="va-field">加载上限<select data-role="region-limit-preset"><option value="expanded">较高</option><option value="standard">标准</option></select></label>
+              <label class="va-field">${tr("加载上限", "Load Limit")}<select data-role="region-limit-preset"><option value="expanded">${tr("较高", "Higher")}</option><option value="standard">${tr("标准", "Standard")}</option></select></label>
               <p class="va-map-help" data-role="region-limit-info"></p>
               <div class="va-coordinate-fields">
-                <label class="va-field">中心 X<input data-role="center-x" type="number" step="1" value="0" required /></label>
-                <label class="va-field">中心 Z<input data-role="center-z" type="number" step="1" value="0" required /></label>
-                <label class="va-field">半径 / 格<input data-role="radius" type="number" min="8" step="1" value="24" required /></label>
+                <label class="va-field">${tr("中心 X", "Center X")}<input data-role="center-x" type="number" step="1" value="0" required /></label>
+                <label class="va-field">${tr("中心 Z", "Center Z")}<input data-role="center-z" type="number" step="1" value="0" required /></label>
+                <label class="va-field">${tr("半径 / 格", "Radius (blks)")}<input data-role="radius" type="number" min="8" step="1" value="24" required /></label>
               </div>
               <div class="va-height-fields">
-                <label class="va-field">最低 Y<input data-role="min-y" type="number" step="1" value="48" required /></label>
+                <label class="va-field">${tr("最低 Y", "Min Y")}<input data-role="min-y" type="number" step="1" value="48" required /></label>
                 <span aria-hidden="true">—</span>
-                <label class="va-field">最高 Y<input data-role="max-y" type="number" step="1" value="80" required /></label>
+                <label class="va-field">${tr("最高 Y", "Max Y")}<input data-role="max-y" type="number" step="1" value="80" required /></label>
               </div>
-              <div data-role="selection-bounds" class="va-selection-bounds">尚未选择区域</div>
-              <button type="submit" data-role="load-region" class="va-button va-primary va-full" disabled>加载选区 <span aria-hidden="true">→</span></button>
+              <div data-role="selection-bounds" class="va-selection-bounds">${tr("尚未选择区域", "No region selected")}</div>
+              <button type="submit" data-role="load-region" class="va-button va-primary va-full" disabled>${tr("加载选区", "Load Region")} <span aria-hidden="true">→</span></button>
             </form>
-            <details class="va-read-notes"><summary>数据读取说明</summary><p>Session 模式下由控制面只读直连该 Session 的 <code>spatial.sqlite</code>（支持实时 WAL 一致性快照，不修改原库）。本地导入模式则在浏览器 OPFS 中建立只读副本按选区解码。</p></details>
+            <details class="va-read-notes"><summary>${tr("数据读取说明", "Data Reading Notes")}</summary><p>${tr("Session 模式下由控制面只读直连该 Session 的 <code>spatial.sqlite</code>（支持实时 WAL 一致性快照，不修改原库）。本地导入模式则在浏览器 OPFS 中建立只读副本按选区解码。", "In Session mode, the control plane reads the session's <code>spatial.sqlite</code> in read-only mode (with live WAL snapshots, never modifying the source DB). Local import creates a read-only copy in browser OPFS and decodes by selected region.")}</p></details>
           </section>
           <section data-role="facts-panel" class="va-float-panel va-facts-panel" hidden>
-            <div class="va-layers" aria-label="可见图层">
-              <label><input type="checkbox" data-role="layer-resources" checked /><i class="va-fact-icon" data-icon="resource" aria-hidden="true"></i>资源点</label>
-              <label><input type="checkbox" data-role="layer-containers" checked /><i class="va-fact-icon" data-icon="container" aria-hidden="true"></i>容器</label>
-              <label><input type="checkbox" data-role="layer-portals" checked /><i class="va-fact-icon" data-icon="portal" aria-hidden="true"></i>传送门</label>
-              <label><input type="checkbox" data-role="layer-places" checked /><i class="va-fact-icon" data-icon="place" aria-hidden="true"></i>记录点</label>
-              <label><input type="checkbox" data-role="layer-anchors" checked /><i class="va-fact-icon" data-icon="anchor" aria-hidden="true"></i>工作区锚点</label>
-              <label><input type="checkbox" data-role="layer-air" /><i class="va-fact-icon" data-icon="air" aria-hidden="true"></i>已观测空气</label>
-              <label><input type="checkbox" data-role="layer-gone" /><i class="va-fact-icon" data-icon="gone" aria-hidden="true"></i>已消失 / 撤销</label>
+            <div class="va-layers" aria-label="${tr("可见图层", "Visible Layers")}">
+              <label><input type="checkbox" data-role="layer-resources" checked /><i class="va-fact-icon" data-icon="resource" aria-hidden="true"></i>${tr("资源点", "Resources")}</label>
+              <label><input type="checkbox" data-role="layer-containers" checked /><i class="va-fact-icon" data-icon="container" aria-hidden="true"></i>${tr("容器", "Containers")}</label>
+              <label><input type="checkbox" data-role="layer-portals" checked /><i class="va-fact-icon" data-icon="portal" aria-hidden="true"></i>${tr("传送门", "Portals")}</label>
+              <label><input type="checkbox" data-role="layer-places" checked /><i class="va-fact-icon" data-icon="place" aria-hidden="true"></i>${tr("记录点", "Places")}</label>
+              <label><input type="checkbox" data-role="layer-anchors" checked /><i class="va-fact-icon" data-icon="anchor" aria-hidden="true"></i>${tr("工作区锚点", "Workspace Anchors")}</label>
+              <label><input type="checkbox" data-role="layer-air" /><i class="va-fact-icon" data-icon="air" aria-hidden="true"></i>${tr("已观测空气", "Observed Air")}</label>
+              <label><input type="checkbox" data-role="layer-gone" /><i class="va-fact-icon" data-icon="gone" aria-hidden="true"></i>${tr("已消失 / 撤销", "Gone / Revoked")}</label>
             </div>
-            <div class="va-section-heading"><h2>本区记录</h2><span data-role="facts-count" class="va-mono">0</span></div>
-            <div data-role="facts-list" class="va-facts-list"><p class="va-muted">加载区域后显示资源、容器和地点。</p></div>
+            <div class="va-section-heading"><h2>${tr("本区记录", "Region Fact Markers")}</h2><span data-role="facts-count" class="va-mono">0</span></div>
+            <div data-role="facts-list" class="va-facts-list"><p class="va-muted">${tr("加载区域后显示资源、容器和地点。", "Load a region to view resources, containers, and places.")}</p></div>
           </section>
         </aside>
         <div class="va-navigation-float">
-          <button type="button" data-role="navigation-toggle" class="va-float-toggle" aria-expanded="false"><i class="va-fact-icon" data-icon="redstone" aria-hidden="true"></i><span data-toggle-label>红石寻路</span></button>
+          <button type="button" data-role="navigation-toggle" class="va-float-toggle" aria-expanded="false"><i class="va-fact-icon" data-icon="redstone" aria-hidden="true"></i><span data-toggle-label>${tr("红石寻路", "Pathfinding Simulation")}</span></button>
           <section class="va-float-panel va-navigation-panel" data-role="navigation-panel" hidden></section>
         </div>
-        <aside class="va-height-slider-float" data-role="height-slider" aria-label="渲染高度范围控制"></aside>
+        <aside class="va-height-slider-float" data-role="height-slider" aria-label="${tr("渲染高度范围控制", "Render Y-Layer slice control")}"></aside>
         <div class="va-observation-float">
-          <button type="button" data-role="observation-toggle" class="va-float-toggle" aria-expanded="false">观测详情</button>
+          <button type="button" data-role="observation-toggle" class="va-float-toggle" aria-expanded="false">${tr("观测详情", "Observation Details")}</button>
           <section data-role="observation-panel" class="va-float-panel va-observation-panel" hidden>
-            <div data-role="loaded-bounds" class="va-loaded-bounds">未加载区域</div>
-            <div data-role="file-meta" class="va-file-meta">原始数据库只读</div>
-            <div class="va-region-stats" data-role="region-stats"><span><b>—</b> 体素格</span><span><b>—</b> 非空气</span><span><b>—</b> 记录点</span></div>
+            <div data-role="loaded-bounds" class="va-loaded-bounds">${tr("未加载区域", "No region loaded")}</div>
+            <div data-role="file-meta" class="va-file-meta">${tr("原始数据库只读", "Source database read-only")}</div>
+            <div class="va-region-stats" data-role="region-stats"><span><b>—</b> ${tr("体素格", "Voxels")}</span><span><b>—</b> ${tr("非空气", "Solid")}</span><span><b>—</b> ${tr("记录点", "Markers")}</span></div>
             <div class="va-inspector">
-              <div class="va-inspector-heading"><h2 data-role="inspector-title">体素与记录详情</h2></div>
-              <div data-role="inspector-content" class="va-inspector-content"><p class="va-muted">点击体素或记录可查看位置、观测时间和来源。</p></div>
+              <div class="va-inspector-heading"><h2 data-role="inspector-title">${tr("体素与记录详情", "Voxel & Fact Marker Details")}</h2></div>
+              <div data-role="inspector-content" class="va-inspector-content"><p class="va-muted">${tr("点击体素或记录可查看位置、观测时间和来源。", "Click a voxel or fact marker to view position, observation time, and source.")}</p></div>
             </div>
           </section>
         </div>
         <div class="va-view-actions">
-          <button type="button" data-role="fit-view" class="va-button va-dark" disabled>居中</button>
-          <button type="button" data-role="top-view" class="va-button va-dark" disabled>俯视</button>
+          <button type="button" data-role="fit-view" class="va-button va-dark" disabled>${tr("居中", "Center")}</button>
+          <button type="button" data-role="top-view" class="va-button va-dark" disabled>${tr("俯视", "Top View")}</button>
         </div>
       </div>
-      <footer class="va-status-bar"><span data-role="status" role="status" aria-live="polite">选择 Session 或导入本地 SQLite 开始浏览</span></footer>
-      <div data-role="drop-overlay" class="va-drop-overlay" hidden><div><strong>松开以导入本地 SQLite</strong></div></div>
+      <footer class="va-status-bar"><span data-role="status" role="status" aria-live="polite">${tr("选择 Session 或导入本地 SQLite 开始浏览", "Select a session or import a local SQLite file to begin")}</span></footer>
+      <div data-role="drop-overlay" class="va-drop-overlay" hidden><div><strong>${tr("松开以导入本地 SQLite", "Drop to import local SQLite")}</strong></div></div>
       <div data-role="error" class="va-error-message" role="alert" hidden></div>
     </div>
   `;
@@ -263,7 +269,7 @@ export function mountVoxelAtlas(
   const showError = (error: unknown) => {
     errorBox.textContent = describeApiError(error);
     errorBox.hidden = false;
-    statusEl.textContent = "操作未完成，请查看提示";
+    statusEl.textContent = tr("操作未完成，请查看提示", "Action incomplete; see notice");
   };
   const clearError = () => {
     errorBox.hidden = true;
@@ -333,7 +339,7 @@ export function mountVoxelAtlas(
 
   function updateLoadedBoundsLabel() {
     if (!loaded) {
-      loadedBoundsLabel.textContent = "未加载区域";
+      loadedBoundsLabel.textContent = tr("未加载区域", "No region loaded");
       return;
     }
     const isSliced =
@@ -341,7 +347,10 @@ export function mountVoxelAtlas(
       (renderHeightRange.minY > loaded.bounds.minY ||
         renderHeightRange.maxY < loaded.bounds.maxY);
     loadedBoundsLabel.textContent = isSliced
-      ? `${boundsLabel(loaded.bounds)} · 渲染 Y ${renderHeightRange!.minY}..${renderHeightRange!.maxY}`
+      ? tr(
+          `${boundsLabel(loaded.bounds)} · 渲染 Y ${renderHeightRange!.minY}..${renderHeightRange!.maxY}`,
+          `${boundsLabel(loaded.bounds)} · Render Y ${renderHeightRange!.minY}..${renderHeightRange!.maxY}`,
+        )
       : boundsLabel(loaded.bounds);
   }
 
@@ -380,16 +389,22 @@ export function mountVoxelAtlas(
     clearButton.disabled = fileBusy || (source.kind === "none" && !summary);
     const hasScopes = Boolean(summary?.scopes.length);
     emptyTitle.textContent = hasScopes
-      ? "选择要查看的区域"
+      ? tr("选择要查看的区域", "Select a Region to View")
       : source.kind === "session"
-        ? `Session「${source.sessionKey}」暂无体素区域`
-        : "查看 Session 体素地图";
+        ? tr(`Session「${source.sessionKey}」暂无体素区域`, `No voxel regions in Session "${source.sessionKey}"`)
+        : tr("查看 Session 的 Voxel Atlas", "View Session Voxel Atlas");
     emptyMessage.textContent = hasScopes
-      ? "打开选区，在地图上框选，或填写坐标和高度。"
+      ? tr("打开选区，在地图上框选，或填写坐标和高度。", "Open Region to drag-select on the map or enter coordinates and Y-Layer bounds.")
       : source.kind === "session"
-        ? "该 Session 尚未生成空间体素数据，或当前没有已保存区块。可稍后点击“刷新”，也可切换其他 Session 或导入本地 SQLite。"
-        : "在上方选择一个 Session 自动加载其空间记忆体素地图，或拖入 / 导入本地 SQLite 文件。";
-    emptyAction.textContent = hasScopes ? "打开选区" : "导入本地 SQLite";
+        ? tr(
+            "该 Session 尚未生成空间体素数据，或当前没有已保存区块。可稍后点击“刷新”，也可切换其他 Session 或导入本地 SQLite。",
+            "This session has no spatial voxel data or saved chunks yet. Click \"Refresh\" later, switch sessions, or import a local SQLite file.",
+          )
+        : tr(
+            "在上方选择一个 Session 自动加载其 Voxel Atlas，或拖入 / 导入本地 SQLite 文件。",
+            "Select a session above to load its Voxel Atlas, or drag and drop / import a local SQLite file.",
+          );
+    emptyAction.textContent = hasScopes ? tr("打开选区", "Open Region") : tr("导入本地 SQLite", "Import Local SQLite");
     scopeSelect.disabled = fileBusy || !summary?.scopes.length;
     loadButton.disabled = fileBusy || !scope;
     limitSelect.disabled = fileBusy || regionBusy;
@@ -399,7 +414,7 @@ export function mountVoxelAtlas(
     fitButton.disabled = !loaded;
     topButton.disabled = !loaded;
     busyOverlay.hidden = !regionBusy;
-    loadButton.textContent = regionBusy ? "重新加载选区 →" : "加载选区 →";
+    loadButton.textContent = regionBusy ? tr("重新加载选区 →", "Reload Region →") : tr("加载选区 →", "Load Region →");
   }
 
   function emptyRegion(currentScope: ScopeSummary): RegionData {
@@ -435,8 +450,7 @@ export function mountVoxelAtlas(
     regionBusy = false;
     emptyView.hidden = false;
     updateLoadedBoundsLabel();
-    regionStatsEl.innerHTML =
-      '<span><b>—</b> 体素格</span><span><b>—</b> 非空气</span><span><b>—</b> 记录点</span><span class="va-stat-note">未知位置不会补成空气或方块</span>';
+    regionStatsEl.innerHTML = `<span><b>—</b> ${tr("体素格", "Voxels")}</span><span><b>—</b> ${tr("非空气", "Solid")}</span><span><b>—</b> ${tr("记录点", "Markers")}</span><span class="va-stat-note">${tr("未知位置不会补成空气或方块", "Unknown positions are never filled as air or blocks")}</span>`;
     showSelection(null);
     renderFacts();
     updateAvailability();
@@ -454,7 +468,7 @@ export function mountVoxelAtlas(
     }
     selectionBoundsLabel.textContent = pendingBounds
       ? boundsLabel(pendingBounds)
-      : "尚未选择区域";
+      : tr("尚未选择区域", "No region selected");
     map.setSelection(pendingBounds);
   }
 
@@ -482,10 +496,13 @@ export function mountVoxelAtlas(
         minY: scope.bounds.minY,
         maxY: scope.bounds.maxY,
       };
-      directoryMetaLabel.textContent = `${num(scope.chunks.length)} 个区块位置 · ${num(scope.sections)} 个 Section · ${num(scope.observedCells)} 格记录 · 最新定位 (${Math.floor(p.x)}, ${Math.floor(p.y)}, ${Math.floor(p.z)})`;
+      directoryMetaLabel.textContent = tr(
+        `${num(scope.chunks.length)} 个区块位置 · ${num(scope.sections)} 个 Section · ${num(scope.observedCells)} 格记录 · 最新定位 (${Math.floor(p.x)}, ${Math.floor(p.y)}, ${Math.floor(p.z)})`,
+        `${num(scope.chunks.length)} chunks · ${num(scope.sections)} sections · ${num(scope.observedCells)} cells · Latest (${Math.floor(p.x)}, ${Math.floor(p.y)}, ${Math.floor(p.z)})`,
+      );
       statusEl.textContent = autoLoadRegion
-        ? "目录已就绪 · 正在加载最新定位区域…"
-        : "目录已就绪 · 框选区域或点击“加载选区”";
+        ? tr("目录已就绪 · 正在加载最新定位区域…", "Directory ready · loading latest region…")
+        : tr("目录已就绪 · 框选区域或点击“加载选区”", "Directory ready · select a region or click \"Load Region\"");
     }
     updateBounds();
     updateAvailability();
@@ -496,7 +513,7 @@ export function mountVoxelAtlas(
 
   function renderSessionOptions() {
     const selected = source.kind === "session" ? source.sessionKey : "";
-    const opts: HTMLOptionElement[] = [new Option("选择 Session 体素地图…", "")];
+    const opts: HTMLOptionElement[] = [new Option(tr("选择 Session 的 Voxel Atlas…", "Select Session Voxel Atlas…"), "")];
     const seen = new Set<string>();
     for (const session of knownSessions) {
       seen.add(session.sessionKey);
@@ -535,11 +552,11 @@ export function mountVoxelAtlas(
     map.setScope(null);
     updateAvailability();
     updateBounds();
-    scopeSelect.replaceChildren(new Option("正在读取 Session 体素目录…", ""));
+    scopeSelect.replaceChildren(new Option(tr("正在读取 Session 体素目录…", "Loading session voxel directory…"), ""));
     fileNameLabel.textContent = `Session · ${sessionKey}`;
-    fileMetaLabel.textContent = "正在通过控制面只读查询…";
-    directoryMetaLabel.textContent = "正在读取区块目录…";
-    statusEl.textContent = `正在加载 Session「${sessionKey}」的体素地图…`;
+    fileMetaLabel.textContent = tr("正在通过控制面只读查询…", "Querying control plane (read-only)…");
+    directoryMetaLabel.textContent = tr("正在读取区块目录…", "Reading chunk directory…");
+    statusEl.textContent = tr(`正在加载 Session「${sessionKey}」的 Voxel Atlas…`, `Loading Voxel Atlas for Session "${sessionKey}"…`);
     try {
       const next: DatabaseSummary = await api.getSessionVoxelSummary(sessionKey, {
         signal: controller.signal,
@@ -547,20 +564,23 @@ export function mountVoxelAtlas(
       if (disposed || request !== generation) return;
       summary = next;
       fileNameLabel.textContent = next.fileName;
-      fileMetaLabel.textContent = `${(next.fileBytes / 1024 / 1024).toFixed(1)} MiB · schema ${next.schemaVersion} · 控制面只读快照`;
+      fileMetaLabel.textContent = tr(
+        `${(next.fileBytes / 1024 / 1024).toFixed(1)} MiB · schema ${next.schemaVersion} · 控制面只读快照`,
+        `${(next.fileBytes / 1024 / 1024).toFixed(1)} MiB · schema ${next.schemaVersion} · Control plane read-only snapshot`,
+      );
       scopeSelect.replaceChildren(
         ...next.scopes.map(
           (item, index) =>
             new Option(
-              `${DIMENSIONS[item.dimension] ?? item.dimension} · ${item.worldId}`,
+              `${dimensionLabel(item.dimension)} · ${item.worldId}`,
               String(index)
             )
         )
       );
       if (!next.scopes.length) {
-        scopeSelect.add(new Option("没有可显示的空间记录", ""));
-        directoryMetaLabel.textContent = "数据库存在，但尚无已保存的体素区块。";
-        statusEl.textContent = "Session 数据库已打开，但没有可显示的世界或维度。";
+        scopeSelect.add(new Option(tr("没有可显示的空间记录", "No spatial records to display"), ""));
+        directoryMetaLabel.textContent = tr("数据库存在，但尚无已保存的体素区块。", "Database exists, but no voxel chunks have been saved yet.");
+        statusEl.textContent = tr("Session 数据库已打开，但没有可显示的世界或维度。", "Session database opened, but no worlds or dimensions are available.");
       } else {
         // Auto-load the suggested region immediately for seamless Session navigation.
         fileBusy = false;
@@ -569,8 +589,8 @@ export function mountVoxelAtlas(
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       if (disposed || request !== generation) return;
-      scopeSelect.replaceChildren(new Option("未能加载 Session 体素地图", ""));
-      directoryMetaLabel.textContent = "未能读取该 Session 的体素数据库。";
+      scopeSelect.replaceChildren(new Option(tr("未能加载 Session 的 Voxel Atlas", "Failed to load Session Voxel Atlas"), ""));
+      directoryMetaLabel.textContent = tr("未能读取该 Session 的体素数据库。", "Unable to read this session's voxel database.");
       showError(error);
     } finally {
       if (!disposed && request === generation) {
@@ -596,35 +616,38 @@ export function mountVoxelAtlas(
     map.setScope(null);
     updateAvailability();
     updateBounds();
-    scopeSelect.replaceChildren(new Option("正在读取文件…", ""));
+    scopeSelect.replaceChildren(new Option(tr("正在读取文件…", "Reading file…"), ""));
     fileNameLabel.textContent = file.name;
-    fileMetaLabel.textContent = "正在读取本地文件…";
-    directoryMetaLabel.textContent = "正在读取区块目录…";
-    statusEl.textContent = "正在导入本地数据库…";
+    fileMetaLabel.textContent = tr("正在读取本地文件…", "Reading local file…");
+    directoryMetaLabel.textContent = tr("正在读取区块目录…", "Reading chunk directory…");
+    statusEl.textContent = tr("正在导入本地数据库…", "Importing local database…");
     try {
       const next = await localClient.open(file);
       if (disposed || request !== generation) return;
       summary = next;
       fileNameLabel.textContent = next.fileName;
-      fileMetaLabel.textContent = `${(next.fileBytes / 1024 / 1024).toFixed(1)} MiB · schema ${next.schemaVersion} · 本地只读副本`;
+      fileMetaLabel.textContent = tr(
+        `${(next.fileBytes / 1024 / 1024).toFixed(1)} MiB · schema ${next.schemaVersion} · 本地只读副本`,
+        `${(next.fileBytes / 1024 / 1024).toFixed(1)} MiB · schema ${next.schemaVersion} · Local read-only copy`,
+      );
       scopeSelect.replaceChildren(
         ...next.scopes.map(
           (item, index) =>
             new Option(
-              `${DIMENSIONS[item.dimension] ?? item.dimension} · ${item.worldId}`,
+              `${dimensionLabel(item.dimension)} · ${item.worldId}`,
               String(index)
             )
         )
       );
       if (!next.scopes.length) {
-        scopeSelect.add(new Option("没有可显示的空间记录", ""));
-        statusEl.textContent = "数据库已导入，但没有可显示的世界或维度。";
+        scopeSelect.add(new Option(tr("没有可显示的空间记录", "No spatial records to display"), ""));
+        statusEl.textContent = tr("数据库已导入，但没有可显示的世界或维度。", "Database imported, but no worlds or dimensions are available.");
       } else {
         chooseScope(0, false);
       }
     } catch (error) {
       if (!disposed && request === generation) {
-        scopeSelect.replaceChildren(new Option("导入失败，请重试", ""));
+        scopeSelect.replaceChildren(new Option(tr("导入失败，请重试", "Import failed; please retry"), ""));
         showError(error);
       }
     } finally {
@@ -648,7 +671,7 @@ export function mountVoxelAtlas(
     };
     clearError();
     regionBusy = true;
-    statusEl.textContent = `读取选区 · ${boundsLabel(query.bounds)}`;
+    statusEl.textContent = tr(`读取选区 · ${boundsLabel(query.bounds)}`, `Loading region · ${boundsLabel(query.bounds)}`);
     updateAvailability();
     try {
       let result: RegionData;
@@ -675,10 +698,10 @@ export function mountVoxelAtlas(
       updateLoadedBoundsLabel();
       regionStatsEl.replaceChildren();
       const values: [number, string][] = [
-        [result.stats.observedCells, "体素格"],
-        [result.stats.solidCells, "非空气"],
-        [result.stats.airCells, "空气"],
-        [result.markers.length, "记录点"],
+        [result.stats.observedCells, tr("体素格", "Voxels")],
+        [result.stats.solidCells, tr("非空气", "Solid")],
+        [result.stats.airCells, tr("空气", "Air")],
+        [result.markers.length, tr("记录点", "Markers")],
       ];
       for (const [value, label] of values) {
         const item = document.createElement("span");
@@ -689,15 +712,18 @@ export function mountVoxelAtlas(
       }
       const note = document.createElement("span");
       note.className = "va-stat-note";
-      note.textContent = `${num(result.stats.sections)} 个 Section · ${num(result.stats.staleCells)} 格已标过期`;
+      note.textContent = tr(
+        `${num(result.stats.sections)} 个 Section · ${num(result.stats.staleCells)} 格已标过期`,
+        `${num(result.stats.sections)} sections · ${num(result.stats.staleCells)} stale cells`,
+      );
       regionStatsEl.append(note);
       renderFacts();
       showSelection(null);
       setPanel("directory", false);
       statusEl.textContent =
         result.stats.observedCells || result.markers.length
-          ? "已加载选区 · 点击体素或标记查看原始观测"
-          : "该选区没有已保存的体素或事实记录，请选择其他区域。";
+          ? tr("已加载选区 · 点击体素或标记查看原始观测", "Region loaded · click a voxel or marker to inspect raw observation")
+          : tr("该选区没有已保存的体素或事实记录，请选择其他区域。", "No saved voxels or fact markers in this region; select another area.");
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       if (!disposed && request === generation) {
@@ -737,8 +763,8 @@ export function mountVoxelAtlas(
       const hint = document.createElement("p");
       hint.className = "va-muted";
       hint.textContent = loaded
-        ? "当前选区和图层下没有记录。"
-        : "加载区域后显示资源、容器和地点。";
+        ? tr("当前选区和图层下没有记录。", "No fact markers in the current region and layers.")
+        : tr("加载区域后显示资源、容器和地点。", "Load a region to view resources, containers, and places.");
       factsListEl.append(hint);
       return;
     }
@@ -748,7 +774,7 @@ export function mountVoxelAtlas(
       button.className = `va-fact-row ${fact.type}${fact.gone ? " va-gone" : ""}`;
       const marker = factIconImage(fact);
       const name = document.createElement("span");
-      name.textContent = fact.label || FACT_NAMES[fact.type];
+      name.textContent = fact.label || factName(fact.type);
       const pos = document.createElement("small");
       pos.textContent = `${fact.pos.x}, ${fact.pos.y}, ${fact.pos.z}`;
       button.append(marker, name, pos);
@@ -763,7 +789,10 @@ export function mountVoxelAtlas(
     if (facts.length > 200) {
       const note = document.createElement("p");
       note.className = "va-muted";
-      note.textContent = `显示前 200 条，共 ${num(facts.length)} 条。缩小选区可继续查看。`;
+      note.textContent = tr(
+        `显示前 200 条，共 ${num(facts.length)} 条。缩小选区可继续查看。`,
+        `Showing first 200 of ${num(facts.length)}. Narrow the selection to see more.`,
+      );
       factsListEl.append(note);
     }
   }
@@ -771,10 +800,10 @@ export function mountVoxelAtlas(
   function showSelection(selection: ViewerSelection) {
     inspectorContentEl.replaceChildren();
     if (!selection) {
-      inspectorTitleEl.textContent = "查看一条观测";
+      inspectorTitleEl.textContent = tr("查看一条观测", "Inspect Observation");
       const p = document.createElement("p");
       p.className = "va-muted";
-      p.textContent = "点击体素、标记或左侧记录，查看坐标、观测时间和来源。";
+      p.textContent = tr("点击体素、标记或左侧记录，查看坐标、观测时间和来源。", "Click a voxel, marker, or list item to view coordinates, observation time, and source.");
       inspectorContentEl.append(p);
       return;
     }
@@ -793,41 +822,41 @@ export function mountVoxelAtlas(
     if (selection.type === "cell") {
       const cell = selection.cell;
       inspectorTitleEl.textContent = cell.state;
-      row("坐标 X / Y / Z", `${cell.x} / ${cell.y} / ${cell.z}`);
-      row("最后观测", timestamp(cell.observedAt));
-      row("来源", cell.source);
-      row("证据类型", cell.evidence);
-      row("记录状态", cell.freshness);
-      row("状态属性", cell.stateComplete ? "完整" : "不完整");
-      row("会话", cell.sessionId);
-      row("过期原因", cell.staleReason);
+      row(tr("坐标 X / Y / Z", "Coords X / Y / Z"), `${cell.x} / ${cell.y} / ${cell.z}`);
+      row(tr("最后观测", "Last Observed"), timestamp(cell.observedAt));
+      row(tr("来源", "Source"), cell.source);
+      row(tr("证据类型", "Evidence"), cell.evidence);
+      row(tr("记录状态", "Freshness"), cell.freshness);
+      row(tr("状态属性", "Block State"), cell.stateComplete ? tr("完整", "Complete") : tr("不完整", "Incomplete"));
+      row(tr("会话", "Session"), cell.sessionId);
+      row(tr("过期原因", "Stale Reason"), cell.staleReason);
       row(
-        "历史标记",
+        tr("历史标记", "History Flags"),
         [
-          cell.traversed && "曾经过",
-          cell.modified && "曾修改",
-          cell.risk && "风险记录",
+          cell.traversed && tr("曾经过", "Traversed"),
+          cell.modified && tr("曾修改", "Modified"),
+          cell.risk && tr("风险记录", "Risk"),
         ]
           .filter(Boolean)
-          .join(" · ") || "无"
+          .join(" · ") || tr("无", "None")
       );
       inspectorContentEl.append(data);
       const note = document.createElement("p");
       note.className = "va-detail-note";
-      note.textContent = "显示最后保存的观测，不等于当前世界状态或已验证可通行。";
+      note.textContent = tr("显示最后保存的观测，不等于当前世界状态或已验证可通行。", "Shows the last saved observation; does not guarantee current world state or verified passability.");
       inspectorContentEl.append(note);
     } else {
       const fact = selection.fact;
-      inspectorTitleEl.textContent = fact.label || FACT_NAMES[fact.type];
-      row("类型", `${FACT_NAMES[fact.type]} · ${fact.kind}`);
+      inspectorTitleEl.textContent = fact.label || factName(fact.type);
+      row(tr("类型", "Type"), `${factName(fact.type)} · ${fact.kind}`);
       row(
-        fact.locationKind === "area" ? "区域中心" : "精确坐标",
+        fact.locationKind === "area" ? tr("区域中心", "Area Center") : tr("精确坐标", "Exact Coords"),
         `${fact.pos.x} / ${fact.pos.y} / ${fact.pos.z}`
       );
       if (fact.locationKind === "area") {
         row(
-          "区域半径",
-          fact.radius === undefined ? "未记录" : `${fact.radius} 格`
+          tr("区域半径", "Area Radius"),
+          fact.radius === undefined ? tr("未记录", "Not recorded") : tr(`${fact.radius} 格`, `${fact.radius} blocks`)
         );
       }
       const hostData = fact.data.hostData;
@@ -841,52 +870,52 @@ export function mountVoxelAtlas(
         Number.isFinite(hostData.count) &&
         hostData.count >= 1
       ) {
-        row("观测格数", `${hostData.count} 格`);
+        row(tr("观测格数", "Observed Cells"), tr(`${hostData.count} 格`, `${hostData.count} cells`));
       }
-      row("最后观测", timestamp(fact.observedAt));
-      row("来源", fact.source);
+      row(tr("最后观测", "Last Observed"), timestamp(fact.observedAt));
+      row(tr("来源", "Source"), fact.source);
       row(
-        "状态",
+        tr("状态", "Status"),
         fact.gone
           ? fact.type === "resource"
-            ? "已撤销"
-            : "已消失"
-          : "保留的历史记录"
+            ? tr("已撤销", "Revoked")
+            : tr("已消失", "Gone")
+          : tr("保留的历史记录", "Retained historical record")
       );
-      row("世界 / 维度", `${fact.worldId} / ${fact.dimension}`);
+      row(tr("世界 / 维度", "World / Dimension"), `${fact.worldId} / ${fact.dimension}`);
       row("ID", fact.id);
       if (fact.type === "anchor") {
         row(
-          "锚点位置",
+          tr("锚点位置", "Anchor Location"),
           typeof fact.data.location === "string"
             ? fact.data.location
-            : "未记录"
+            : tr("未记录", "Not recorded")
         );
         row(
-          "声明空间",
-          typeof fact.data.space === "string" ? fact.data.space : "未声明"
+          tr("声明空间", "Declared Space"),
+          typeof fact.data.space === "string" ? fact.data.space : tr("未声明", "Undeclared")
         );
         row(
-          "工作区",
+          tr("工作区", "Workspace"),
           typeof fact.data.workspaceId === "string"
             ? fact.data.workspaceId
-            : "未记录"
+            : tr("未记录", "Not recorded")
         );
         row(
-          "备注",
-          typeof fact.data.note === "string" ? fact.data.note : "无"
+          tr("备注", "Note"),
+          typeof fact.data.note === "string" ? fact.data.note : tr("无", "None")
         );
       }
       if (fact.type === "container") {
         row(
-          "容器身份",
+          tr("容器身份", "Container Ref"),
           typeof fact.data.externalRef === "string"
             ? fact.data.externalRef
-            : "未记录"
+            : tr("未记录", "Not recorded")
         );
         row(
-          "账本引用",
-          typeof fact.data.ledgerRef === "string" ? fact.data.ledgerRef : "未记录"
+          tr("账本引用", "Ledger Ref"),
+          typeof fact.data.ledgerRef === "string" ? fact.data.ledgerRef : tr("未记录", "Not recorded")
         );
       }
       inspectorContentEl.append(data);
@@ -894,19 +923,19 @@ export function mountVoxelAtlas(
       note.className = "va-detail-note";
       note.textContent =
         fact.type === "container"
-          ? "此处为容器位置与身份锚点，物品库存由宿主账本保存。"
+          ? tr("此处为容器位置与身份锚点，物品库存由宿主账本保存。", "Container position and identity anchor; item inventory is stored in the host ledger.")
           : fact.type === "portal"
-            ? "仅表示保存的传送门端点，不推断连接、目的地或返程有效性。"
+            ? tr("仅表示保存的传送门端点，不推断连接、目的地或返程有效性。", "Saved portal endpoint only; does not infer link, destination, or return validity.")
             : fact.type === "anchor"
-              ? "此标记来自 Agent 记录的工作区锚点，坐标可以是尚未探索或仅估算的位置，不代表当前可达或已验证。"
+              ? tr("此标记来自 Agent 记录的工作区锚点，坐标可以是尚未探索或仅估算的位置，不代表当前可达或已验证。", "Workspace anchor recorded by the Agent; coordinates may be unexplored or estimated and are not guaranteed reachable or verified.")
               : fact.locationKind === "area"
-                ? "区域中心用于定位，不能视为精确交互位置。"
-                : "事实点保留原始观测时间，不证明当前仍存在或可到达。";
+                ? tr("区域中心用于定位，不能视为精确交互位置。", "Area center is for orientation and should not be treated as an exact interaction point.")
+                : tr("事实点保留原始观测时间，不证明当前仍存在或可到达。", "Fact marker retains its original observation time and does not prove current existence or reachability.");
       inspectorContentEl.append(note);
       const raw = document.createElement("details");
       const title = document.createElement("summary");
       const pre = document.createElement("pre");
-      title.textContent = "原始事实记录";
+      title.textContent = tr("原始事实记录", "Raw Fact Record");
       pre.textContent = JSON.stringify(fact.data, null, 2);
       raw.append(title, pre);
       inspectorContentEl.append(raw);
@@ -945,7 +974,10 @@ export function mountVoxelAtlas(
   function updateLimitDisplay() {
     const limits = REGION_LIMITS[limitPreset];
     radiusInput.max = String(limits.maxRadius);
-    limitInfo.textContent = `手动半径 ≤ ${limits.maxRadius} 格 · ${limits.maxSections} 个 Section · ${limits.maxPayloadBytes / (1024 * 1024)} MiB · ${num(limits.maxObservedCells)} 个已观测格`;
+    limitInfo.textContent = tr(
+      `手动半径 ≤ ${limits.maxRadius} 格 · ${limits.maxSections} 个 Section · ${limits.maxPayloadBytes / (1024 * 1024)} MiB · ${num(limits.maxObservedCells)} 个已观测格`,
+      `Manual radius ≤ ${limits.maxRadius} blks · ${limits.maxSections} sections · ${limits.maxPayloadBytes / (1024 * 1024)} MiB · ${num(limits.maxObservedCells)} observed cells`,
+    );
   }
 
   async function clearAll() {
@@ -960,7 +992,7 @@ export function mountVoxelAtlas(
     renderSessionOptions();
     onSelectSession?.(null);
     updateAvailability();
-    statusEl.textContent = wasFile ? "正在清除本地导入副本…" : "正在清除视图…";
+    statusEl.textContent = wasFile ? tr("正在清除本地导入副本…", "Clearing local imported copy…") : tr("正在清除视图…", "Clearing view…");
     try {
       if (wasFile) {
         await localClient.clear();
@@ -970,11 +1002,11 @@ export function mountVoxelAtlas(
       pendingBounds = null;
       map.setScope(null);
       updateBounds();
-      scopeSelect.replaceChildren(new Option("等待加载数据源", ""));
-      fileNameLabel.textContent = "未加载数据源";
-      fileMetaLabel.textContent = "原始数据库只读";
-      directoryMetaLabel.textContent = "选择 Session 或导入本地 SQLite 文件。";
-      statusEl.textContent = "已清除当前数据源";
+      scopeSelect.replaceChildren(new Option(tr("等待加载数据源", "Waiting for data source"), ""));
+      fileNameLabel.textContent = tr("未加载数据源", "No data source loaded");
+      fileMetaLabel.textContent = tr("原始数据库只读", "Source database read-only");
+      directoryMetaLabel.textContent = tr("选择 Session 或导入本地 SQLite 文件。", "Select a session or import a local SQLite file.");
+      statusEl.textContent = tr("已清除当前数据源", "Current data source cleared");
     } catch (error) {
       showError(error);
     } finally {
@@ -990,7 +1022,7 @@ export function mountVoxelAtlas(
     if (boxSelected) updateBounds();
     else inputBounds();
     clearError();
-    if (scope) statusEl.textContent = "加载上限已更新，点击“加载选区”应用。";
+    if (scope) statusEl.textContent = tr("加载上限已更新，点击“加载选区”应用。", "Load limit updated; click \"Load Region\" to apply.");
   });
   for (const input of [xInput, zInput, radiusInput, minYInput, maxYInput]) {
     input.addEventListener("input", inputBounds);
@@ -998,7 +1030,7 @@ export function mountVoxelAtlas(
   regionForm.addEventListener("submit", (event) => {
     event.preventDefault();
     if (!pendingBounds) {
-      showError(new Error(`请填写有效坐标、8–${radiusInput.max} 格半径及高度范围。`));
+      showError(new Error(tr(`请填写有效坐标、8–${radiusInput.max} 格半径及高度范围。`, `Enter valid coordinates, a radius of 8–${radiusInput.max} blocks, and a Y-Layer range.`)));
       return;
     }
     void loadRegion();

@@ -8,6 +8,7 @@
 
 import { ApiError } from "@ludensagent/web/api/client";
 import { API_PREFIX } from "@ludensagent/web/api/contract";
+import { tr } from "@ludensagent/web/i18n";
 
 export type SetupPluginStatus =
   | "not_installed"
@@ -159,7 +160,7 @@ async function setupFetch<T>(
     try {
       parsed = JSON.parse(text);
     } catch {
-      throw new ApiError(response.status, "invalid_response", "向导接口返回了无效 JSON");
+      throw new ApiError(response.status, "invalid_response", tr("向导接口返回了无效 JSON", "Setup API returned invalid JSON"));
     }
   }
 
@@ -175,13 +176,13 @@ async function setupFetch<T>(
       throw new ApiError(
         response.status,
         typeof err.code === "string" ? err.code : "setup_error",
-        typeof err.message === "string" ? err.message : `请求失败 (${response.status})`
+        typeof err.message === "string" ? err.message : tr(`请求失败 (${response.status})`, `Request failed (${response.status})`)
       );
     }
     throw new ApiError(
       response.status,
       response.status === 404 ? "setup_unavailable" : "setup_error",
-      `请求失败 (${response.status})`
+      tr(`请求失败 (${response.status})`, `Request failed (${response.status})`)
     );
   }
 

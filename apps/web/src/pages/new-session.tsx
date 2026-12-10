@@ -15,7 +15,7 @@ import {
 } from "@ludensagent/web/pages/connection-schema";
 import {
   buildSessionSpec,
-  DEFAULT_ACTION_THOUGHT_GUIDANCE,
+  getDefaultActionThoughtGuidance,
   DEFAULT_SUPERVISION_HEALTH_CHECK_SECONDS,
   DEFAULT_SUPERVISION_INITIAL_BACKOFF_SECONDS,
   DEFAULT_SUPERVISION_MAX_ATTEMPTS,
@@ -38,7 +38,7 @@ import { useToast } from "@ludensagent/web/toast";
 import { Badge, PageHeader } from "@ludensagent/web/ui";
 import styles from "./sessions.module.css";
 
-const steps = ["档案与适配器", "连接与世界", "建议与上限", "确认"];
+const STEP_KEYS = ["profile-adapter", "connection-world", "goals-limits", "review"] as const;
 
 const RANDOM_ADJECTIVES = [
   "swift", "calm", "bright", "amber", "clear", "keen", "vivid", "wild", "crisp", "quiet",
@@ -112,7 +112,7 @@ export function NewSessionPage() {
     String(DEFAULT_UI_ACTION_THOUGHT_MAX_CHARS)
   );
   const [actionThoughtGuidance, setActionThoughtGuidance] = useState(
-    DEFAULT_ACTION_THOUGHT_GUIDANCE
+    () => getDefaultActionThoughtGuidance()
   );
   const [actionThoughtEmitTextOnly, setActionThoughtEmitTextOnly] = useState(false);
   const [supervisionEnabled, setSupervisionEnabled] = useState(false);
@@ -264,8 +264,8 @@ export function NewSessionPage() {
   const validationFor = (target: number): Record<string, string> => {
     const next: Record<string, string> = {};
     if (target === 0) {
-      if (profile === undefined) next.profile = "请选择 Agent 档案。";
-      if (adapter === undefined) next.package = "请选择已启用的适配器。";
+      if (profile === undefined) next.profile = tr("请选择 Agent 档案。", "Please select an Agent Profile.");
+      if (adapter === undefined) next.package = tr("请选择已启用的适配器。", "Please select an enabled adapter.");
       const keyError = sessionKeyError(sessionKey);
       if (keyError !== undefined) next.sessionKey = keyError;
     }
@@ -273,10 +273,14 @@ export function NewSessionPage() {
       const worldError = worldKeyError(worldKey);
       if (worldError !== undefined) next.worldKey = worldError;
       if (schema === undefined) {
-        next.schema = "连接参数尚未加载或无法解析。";
+        next.schema = tr("连接参数尚未加载或无法解析。", "Connection parameters have not loaded or could not be parsed.");
       } else {
         if (schema.unsupported.length > 0) {
-          next.schema = `连接参数包含暂不支持的字段：${schema.unsupported.map((field) => field.key).join(", ")}。`;
+          const unsupportedList = schema.unsupported.map((field) => field.key).join(", ");
+          next.schema = tr(
+            `连接参数包含暂不支持的字段：${unsupportedList}。`,
+            `Connection parameters contain unsupported fields: ${unsupportedList}.`
+          );
         }
         const result = validateConnection(schema, connectionValues);
         for (const [key, message] of Object.entries(result.errors)) {
@@ -285,20 +289,20 @@ export function NewSessionPage() {
       }
     }
     if (target === 2) {
-      const runs = parseIntegerInput(maxRuns, { label: "每小时 Run 上限", minimum: 1 });
+      const runs = parseIntegerInput(maxRuns, { label: tr("每小时 Run 上限", "Max Runs per Hour"), minimum: 1 });
       if (runs.error !== undefined) next.maxRuns = runs.error;
       if (maxTokens.trim().length > 0) {
-        const tokens = parseIntegerInput(maxTokens, { label: "每小时 token 上限", minimum: 1 });
+        const tokens = parseIntegerInput(maxTokens, { label: tr("每小时 token 上限", "Max Tokens per Hour"), minimum: 1 });
         if (tokens.error !== undefined) next.maxTokens = tokens.error;
       }
       if (maxFailures.trim().length > 0) {
-        const failures = parseIntegerInput(maxFailures, { label: "连续失败上限", minimum: 1 });
+        const failures = parseIntegerInput(maxFailures, { label: tr("连续失败上限", "Max Consecutive Failures"), minimum: 1 });
         if (failures.error !== undefined) next.maxFailures = failures.error;
       }
-      const beat = parseIntegerInput(heartbeat, { label: "空闲心跳间隔", minimum: 0 });
+      const beat = parseIntegerInput(heartbeat, { label: tr("空闲心跳间隔", "Idle Heartbeat Interval"), minimum: 0 });
       if (beat.error !== undefined) next.heartbeat = beat.error;
       if (splitNamespaces(namespaces).length === 0) {
-        next.namespaces = "请至少填写一个 skill 命名空间。";
+        next.namespaces = tr("请至少填写一个 skill 命名空间。", "Please enter at least one skill namespace.");
       }
       const thoughtCheck = validateActionThoughtDraft({
         enabled: actionThoughtEnabled,
@@ -400,7 +404,7 @@ export function NewSessionPage() {
     try {
       await api.startSession(key);
       setStarted(true);
-      toast.push(`Session ${key} 已启动`, "positive");
+      toast.push(tr(`Session ${key} 已启动`, `Session ${key} started`), "positive");
     } catch (error) {
       // The start request may have been accepted before the response was
       // lost. Re-read the committed state before reporting a failure.
@@ -444,7 +448,7 @@ export function NewSessionPage() {
     setCreated(state);
     setStarted(false);
     setStartError(undefined);
-    toast.push(`Session ${state.sessionKey} 已创建`, "positive");
+    toast.push(tr(`Session ${state.sessionKey} 已创建`, `Session ${state.sessionKey} created`), "positive");
     window.history.replaceState(
       null,
       "",
@@ -458,12 +462,12 @@ export function NewSessionPage() {
       <div className="stack">
         <a className={styles.back} href="#/sessions">
           <IconArrowLeft size={13} />
-          <span>Session 列表</span>
+          <span>{tr("Session 列表", "Sessions")}</span>
         </a>
-        <PageHeader title="正在恢复 Session" description={restoredKey} />
-        <section className={`panel stack ${styles.wizard}`} aria-label="恢复结果">
+        <PageHeader title={tr("正在恢复 Session", "Restoring Session")} description={restoredKey} />
+        <section className={`panel stack ${styles.wizard}`} aria-label={tr("恢复结果", "Restore Result")}>
           {restoreError === undefined ? (
-            <p className="muted" role="status">正在读取已创建的 Session…</p>
+            <p className="muted" role="status">{tr("正在读取已创建的 Session…", "Loading created Session…")}</p>
           ) : (
             <>
               <p className="note" role="alert">{restoreError}</p>
@@ -476,7 +480,7 @@ export function NewSessionPage() {
                   setRestoreError(undefined);
                 }}
               >
-                返回新建向导
+                {tr("返回新建向导", "Back to New Session Wizard")}
               </button>
             </>
           )}
@@ -490,24 +494,28 @@ export function NewSessionPage() {
       <div className="stack">
         <a className={styles.back} href="#/sessions">
           <IconArrowLeft size={13} />
-          <span>Session 列表</span>
+          <span>{tr("Session 列表", "Sessions")}</span>
         </a>
-        <PageHeader title="Session 已创建" description={created.sessionKey} />
-        <section className={`panel stack ${styles.wizard}`} aria-label="创建结果">
+        <PageHeader title={tr("Session 已创建", "Session Created")} description={created.sessionKey} />
+        <section className={`panel stack ${styles.wizard}`} aria-label={tr("创建结果", "Creation Result")}>
           <div className={styles.sectionHead}>
             <h2>{created.sessionKey}</h2>
             <Badge
               tone={started ? "positive" : startError === undefined ? "info" : "warning"}
               dot
             >
-              {started ? "运行中" : startError === undefined ? created.phase : "启动失败"}
+              {started ? tr("运行中", "Running") : startError === undefined ? created.phase : tr("启动失败", "Start Failed")}
             </Badge>
           </div>
-          <p className="muted">适配器 <code>{created.packageId}</code> · 世界 <code>{created.worldKey}</code></p>
+          <p className="muted">
+            {tr("适配器", "Adapter")} <code>{created.packageId}</code> · {tr("世界", "World")} <code>{created.worldKey}</code>
+          </p>
           {!started && (
             <p className="note">
-              创建成功不代表已经运行。
-              {startError === undefined ? "" : "启动失败不会重复创建 Session，可重试启动。"}
+              {tr("创建成功不代表已经运行。", "Creation does not automatically start the Session.")}
+              {startError === undefined
+                ? ""
+                : tr("启动失败不会重复创建 Session，可重试启动。", "A failed start will not duplicate the Session; you can retry starting it.")}
             </p>
           )}
           {startError !== undefined && (
@@ -524,16 +532,27 @@ export function NewSessionPage() {
                 disabled={starting}
                 onClick={() => void start(created.sessionKey)}
               >
-                {starting ? "启动中…" : startError === undefined ? "启动 Session" : "重试启动"}
+                {starting
+                  ? tr("启动中…", "Starting…")
+                  : startError === undefined
+                    ? tr("启动 Session", "Start Session")
+                    : tr("重试启动", "Retry Start")}
               </button>
             )}
             {!started &&
             created.phase !== "created" &&
             created.phase !== "failed" &&
             created.phase !== "stopped" && (
-              <span className="muted">当前状态为 {created.phase}，请在 Session 页面处理。</span>
+              <span className="muted">
+                {tr(
+                  `当前状态为 ${created.phase}，请在 Session 页面处理。`,
+                  `Current phase is ${created.phase}; manage it on the Session page.`
+                )}
+              </span>
             )}
-            <a className="button" href={`#/sessions/${encodeURIComponent(created.sessionKey)}`}>查看 Session</a>
+            <a className="button" href={`#/sessions/${encodeURIComponent(created.sessionKey)}`}>
+              {tr("查看 Session", "View Session")}
+            </a>
           </div>
         </section>
       </div>
@@ -555,7 +574,7 @@ export function NewSessionPage() {
       <ol className={styles.steps} aria-label={tr("新建进度", "Creation Progress")}>
         {stepLabels.map((label, index) => (
           <li
-            key={steps[index]}
+            key={STEP_KEYS[index]}
             aria-current={index === step ? "step" : undefined}
             data-done={index < step ? "true" : undefined}
           >
@@ -586,16 +605,19 @@ export function NewSessionPage() {
             {profiles.error !== undefined && <p className="note" role="alert">{describeApiError(profiles.error)}</p>}
             {adapters.error !== undefined && <p className="note" role="alert">{describeApiError(adapters.error)}</p>}
             {profiles.loading && profiles.data === undefined ? (
-              <p className="muted" role="status">正在读取档案…</p>
+              <p className="muted" role="status">{tr("正在读取档案…", "Loading profiles…")}</p>
             ) : profileList.length === 0 ? (
               <div className="stack">
-                <p className="note">尚未创建档案。<a href="#/profiles/new">新建档案</a></p>
+                <p className="note">
+                  {tr("尚未创建档案。", "No profiles created yet.")}
+                  <a href="#/profiles/new">{tr("新建档案", "New Profile")}</a>
+                </p>
                 <FieldError message={errors.profile} />
                 <FieldError message={errors.package} />
               </div>
             ) : (
               <div className={styles.threeColGrid}>
-                <label className="field">Agent 档案
+                <label className="field">{tr("Agent 档案", "Agent Profile")}
                   <select
                     name="profile"
                     value={selectedProfileId}
@@ -613,18 +635,21 @@ export function NewSessionPage() {
                   </select>
                   {profile !== undefined && (
                     <small className="muted">
-                      每个 Session 独立隔离记忆、派生技能、世界模型与蓝图
+                      {tr(
+                        "每个 Session 独立隔离记忆、派生技能、世界模型与蓝图",
+                        "Each Session isolates its memory, learned skills, world model, and blueprints"
+                      )}
                     </small>
                   )}
                   <FieldError message={errors.profile} />
                 </label>
-                <label className="field">适配器
+                <label className="field">{tr("适配器", "Adapter")}
                   <select
                     name="package"
                     value={selectedPackageId}
                     onChange={(event) => setPackageId(event.currentTarget.value)}
                   >
-                    {enabled.length === 0 && <option value="">没有已启用的适配器</option>}
+                    {enabled.length === 0 && <option value="">{tr("没有已启用的适配器", "No enabled adapters")}</option>}
                     {allAdapters.map((entry) => (
                       <option
                         key={entry.packageId}
@@ -632,18 +657,20 @@ export function NewSessionPage() {
                         disabled={entry.state !== "enabled"}
                       >
                         {entry.gameId} · {entry.packageId} · {entry.packageVersion}
-                        {entry.state === "enabled" ? "" : `（${entry.state}）`}
+                        {entry.state === "enabled" ? "" : tr(`（${entry.state}）`, ` (${entry.state})`)}
                       </option>
                     ))}
                   </select>
                   {enabled.length === 0 && (
                     <small className="muted">
-                      请先<a href="#/adapters">在适配器页安装并启用一个游戏包</a>。
+                      {tr("请先", "Please ")}
+                      <a href="#/adapters">{tr("在适配器页安装并启用一个游戏包", "install and enable a game package on the Adapters page")}</a>
+                      {tr("。", " first.")}
                     </small>
                   )}
                   <FieldError message={errors.package} />
                 </label>
-                <label className="field">Session 标识
+                <label className="field">{tr("Session 标识", "Session ID")}
                   <div className={styles.inputWithAction}>
                     <input
                       name="sessionKey"
@@ -657,7 +684,7 @@ export function NewSessionPage() {
                     <button
                       type="button"
                       className="button sm"
-                      aria-label="随机生成 Session 名称"
+                      aria-label={tr("随机生成 Session 名称", "Randomize Session ID")}
                       onClick={() => {
                         setSessionKey(randomSessionKey());
                         setErrors((prev) => {
@@ -668,10 +695,15 @@ export function NewSessionPage() {
                       }}
                     >
                       <IconRefresh size={13} />
-                      <span>随机</span>
+                      <span>{tr("随机", "Randomize")}</span>
                     </button>
                   </div>
-                  <small className="muted">唯一标识；可手动输入或点击「随机」生成。</small>
+                  <small className="muted">
+                    {tr(
+                      "唯一标识；可手动输入或点击「随机」生成。",
+                      "Unique identifier; enter manually or click Randomize."
+                    )}
+                  </small>
                   <FieldError id="session-key-error" message={errors.sessionKey} />
                 </label>
               </div>
@@ -704,7 +736,7 @@ export function NewSessionPage() {
                       [field.key]: event.currentTarget.value,
                     })}
                   >
-                    {!field.required && <option value="">未设置</option>}
+                    {!field.required && <option value="">{tr("未设置", "Not set")}</option>}
                     {(field.enumValues ?? []).map((value) => (
                       <option key={String(value)} value={String(value)}>{String(value)}</option>
                     ))}
@@ -735,27 +767,29 @@ export function NewSessionPage() {
           return (
           <div className="stack">
             <div className={styles.connectionColumns}>
-              <section className={styles.subCard} aria-label="适配器连接参数">
+              <section className={styles.subCard} aria-label={tr("适配器连接参数", "Adapter Connection Parameters")}>
                 <div className={styles.subCardTitle}>
-                  <h3>适配器连接参数</h3>
+                  <h3>{tr("适配器连接参数", "Adapter Connection Parameters")}</h3>
                   {requiredInputs.length > 0 && (
-                    <Badge tone="info">必填 {requiredInputs.length} 项</Badge>
+                    <Badge tone="info">
+                      {tr(`必填 ${requiredInputs.length} 项`, `${requiredInputs.length} required`)}
+                    </Badge>
                   )}
                 </div>
                 {connectionSchema.loading ? (
-                  <p className="muted" role="status">正在读取连接参数…</p>
+                  <p className="muted" role="status">{tr("正在读取连接参数…", "Loading connection parameters…")}</p>
                 ) : connectionSchema.error !== undefined ? (
                   <>
                     <p className="note" role="alert">{describeApiError(connectionSchema.error)}</p>
-                    <button className="button sm" type="button" onClick={connectionSchema.reload}>重试</button>
+                    <button className="button sm" type="button" onClick={connectionSchema.reload}>{tr("重试", "Retry")}</button>
                   </>
                 ) : schemaError !== undefined ? (
                   <>
                     <p className="note" role="alert">{describeApiError(schemaError)}</p>
-                    <button className="button sm" type="button" onClick={connectionSchema.reload}>重试</button>
+                    <button className="button sm" type="button" onClick={connectionSchema.reload}>{tr("重试", "Retry")}</button>
                   </>
                 ) : schema === undefined || primaryInputs.length === 0 ? (
-                  <p className="muted">该适配器没有声明必填连接参数。</p>
+                  <p className="muted">{tr("该适配器没有声明必填连接参数。", "This adapter declares no required connection parameters.")}</p>
                 ) : (
                   <div className="form-grid">
                     {primaryInputs.map(renderInputField)}
@@ -763,21 +797,25 @@ export function NewSessionPage() {
                 )}
                 {schema !== undefined && schema.unsupported.length > 0 && (
                   <p className="note" role="alert">
-                    以下连接字段类型暂不支持：
-                    {schema.unsupported.map((field) => `${field.key} (${field.type})`).join(", ")}。
+                    {tr("以下连接字段类型暂不支持：", "Unsupported connection field types: ")}
+                    {schema.unsupported.map((field) => `${field.key} (${field.type})`).join(", ")}
+                    {tr("。", ".")}
                   </p>
                 )}
               </section>
 
-              <section className={styles.subCard} aria-label="世界标识与附加选项">
+              <section className={styles.subCard} aria-label={tr("世界标识与附加选项", "World ID & Additional Options")}>
                 <div className={styles.subCardTitle}>
-                  <h3>世界标识与附加选项</h3>
-                  <Badge>独立记忆分区</Badge>
+                  <h3>{tr("世界标识与附加选项", "World ID & Additional Options")}</h3>
+                  <Badge>{tr("独立记忆分区", "Isolated Memory Partition")}</Badge>
                 </div>
                 <label className="field">
-                  <span>世界标识</span>
+                  <span>{tr("世界标识", "World ID")}</span>
                   <small className="muted">
-                    用于区分不同的游戏世界或存档（仅支持字母、数字、点、下划线和短横线），可直接点「随机」生成。当前暂不支持跨存档、跨游戏共用同一世界标识，请为每个存档使用独立标识，切勿混用。
+                    {tr(
+                      "用于区分不同的游戏世界或存档（仅支持字母、数字、点、下划线和短横线），可直接点「随机」生成。当前暂不支持跨存档、跨游戏共用同一世界标识，请为每个存档使用独立标识，切勿混用。",
+                      "Distinguishes different game worlds or saves (letters, digits, dots, underscores, and hyphens only). Click Randomize to generate one. Use a unique World ID per save; sharing one across saves or games is not supported."
+                    )}
                   </small>
                   <div className={styles.inputWithAction}>
                     <input
@@ -792,7 +830,7 @@ export function NewSessionPage() {
                     <button
                       type="button"
                       className="button sm"
-                      aria-label="随机生成世界标识"
+                      aria-label={tr("随机生成世界标识", "Randomize World ID")}
                       onClick={() => {
                         setWorldKey(randomWorldKey());
                         setErrors((prev) => {
@@ -803,7 +841,7 @@ export function NewSessionPage() {
                       }}
                     >
                       <IconRefresh size={13} />
-                      <span>随机</span>
+                      <span>{tr("随机", "Randomize")}</span>
                     </button>
                   </div>
                   <FieldError id="world-key-error" message={errors.worldKey} />
@@ -846,16 +884,21 @@ export function NewSessionPage() {
         {step === 2 && (
           <div className="stack">
             <div className="form-grid">
-              <label className="field">初始目标（可选）
+              <label className="field">{tr("初始目标（可选）", "Initial Goal (Optional)")}
                 <textarea
                   name="objective"
                   rows={2}
                   value={objective}
                   onChange={(event) => setObjective(event.currentTarget.value)}
                 />
-                <small className="muted">这是给 Agent 的建议，它可以采纳、修改或放弃。</small>
+                <small className="muted">
+                  {tr(
+                    "这是给 Agent 的建议，它可以采纳、修改或放弃。",
+                    "A suggestion for the Agent — it may adopt, modify, or abandon it."
+                  )}
+                </small>
               </label>
-              <label className="field">备注（可选）
+              <label className="field">{tr("备注（可选）", "Notes (Optional)")}
                 <textarea
                   name="notes"
                   rows={2}
@@ -865,45 +908,54 @@ export function NewSessionPage() {
               </label>
             </div>
             <div className={styles.autoFormGrid}>
-              <label className="field">每小时 Run 上限
+              <label className="field">{tr("每小时 Run 上限", "Max Runs per Hour")}
                 <input name="maxRuns" type="number" min={1} step={1} required value={maxRuns} onChange={(event) => setMaxRuns(event.currentTarget.value)} />
                 <FieldError message={errors.maxRuns} />
               </label>
-              <label className="field">每小时 token 上限（可选）
+              <label className="field">{tr("每小时 token 上限（可选）", "Max Tokens per Hour (Optional)")}
                 <input name="maxTokens" type="number" min={1} step={1} value={maxTokens} onChange={(event) => setMaxTokens(event.currentTarget.value)} />
-                <small className="muted">留空表示不设部署级上限。</small>
+                <small className="muted">{tr("留空表示不设部署级上限。", "Leave empty for no deployment-level limit.")}</small>
                 <FieldError message={errors.maxTokens} />
               </label>
-              <label className="field">连续失败上限（可选）
+              <label className="field">{tr("连续失败上限（可选）", "Max Consecutive Failures (Optional)")}
                 <input name="maxFailures" type="number" min={1} step={1} value={maxFailures} onChange={(event) => setMaxFailures(event.currentTarget.value)} />
                 <FieldError message={errors.maxFailures} />
               </label>
-              <label className="field">空闲心跳间隔（秒）
+              <label className="field">{tr("空闲心跳间隔（秒）", "Idle Heartbeat Interval (s)")}
                 <input name="heartbeat" type="number" min={0} step={1} required value={heartbeat} onChange={(event) => setHeartbeat(event.currentTarget.value)} />
-                <small className="muted">0 表示关闭心跳。</small>
+                <small className="muted">{tr("0 表示关闭心跳。", "0 disables idle heartbeat.")}</small>
                 <FieldError message={errors.heartbeat} />
               </label>
-              <label className="field">skill 命名空间授权
+              <label className="field">{tr("skill 命名空间授权", "Skill Namespace Grants")}
                 <input name="namespaces" required value={namespaces} onChange={(event) => setNamespaces(event.currentTarget.value)} placeholder="gridworld" />
-                <small className="muted">逗号分隔；默认为所选包的 skill namespace。</small>
+                <small className="muted">{tr("逗号分隔；默认为所选包的 skill namespace。", "Comma-separated; defaults to the selected package's skill namespace.")}</small>
                 {selectedDetail !== undefined && skillNamespace === undefined && (
-                  <small className="muted">无法从包 manifest 读取默认命名空间，请手动填写。</small>
+                  <small className="muted">
+                    {tr("无法从包 manifest 读取默认命名空间，请手动填写。", "Could not read default namespace from package manifest; enter manually.")}
+                  </small>
                 )}
                 <FieldError message={errors.namespaces} />
               </label>
             </div>
             <label className={styles.check}>
               <input type="checkbox" checked={reflex} onChange={(event) => setReflex(event.currentTarget.checked)} />
-              允许 Agent 登记常备响应（默认关闭）
+              {tr("允许 Agent 登记常备响应（默认关闭）", "Allow Agent to register standing reflexes (off by default)")}
             </label>
             {developerMode ? (
               <>
                 <label className={styles.check}>
                   <input type="checkbox" checked={llmTrace} onChange={(event) => setLlmTrace(event.currentTarget.checked)} />
-                  记录 LLM 输入/输出调试文件（开发者模式，默认关闭；仅操作员本地可读）
+                  {tr(
+                    "记录 LLM 输入/输出调试文件（开发者模式，默认关闭；仅操作员本地可读）",
+                    "Record LLM input/output debug files (Developer Mode, off by default; local operator only)"
+                  )}
                 </label>
                 <p className={styles.diskWarnNote} role="note">
-                  <strong>磁盘空间提示：</strong>开启 LLM 调用记录会保存每次完整的请求提示词与模型回复，长期运行会占用较多的磁盘空间；如果仅需查看 Token 消耗与费用，无需开启此项。
+                  <strong>{tr("磁盘空间提示：", "Disk Space Notice: ")}</strong>
+                  {tr(
+                    "开启 LLM 调用记录会保存每次完整的请求提示词与模型回复，长期运行会占用较多的磁盘空间；如果仅需查看 Token 消耗与费用，无需开启此项。",
+                    "Enabling LLM tracing saves full prompts and responses for every call, which can use significant disk space over long runs. You do not need this to track token usage or cost."
+                  )}
                 </p>
                 <label className={styles.check}>
                   <input
@@ -912,12 +964,18 @@ export function NewSessionPage() {
                     checked={skillMetrics}
                     onChange={(event) => setSkillMetrics(event.currentTarget.checked)}
                   />
-                  采集 Skill 调用与失败率统计指标（开发者模式，默认关闭；仅操作员本地可读）
+                  {tr(
+                    "采集 Skill 调用与失败率统计指标（开发者模式，默认关闭；仅操作员本地可读）",
+                    "Collect Skill invocation & failure-rate metrics (Developer Mode, off by default; local operator only)"
+                  )}
                 </label>
               </>
             ) : (
               <small className="muted">
-                LLM 调用调试记录与 Skill 异常统计属于开发者模式配置；普通运行默认自动统计 Token 与费用（不占磁盘空间），如需深入调试可在「设置 → 开发者模式」开启。
+                {tr(
+                  "LLM 调用调试记录与 Skill 异常统计属于开发者模式配置；普通运行默认自动统计 Token 与费用（不占磁盘空间），如需深入调试可在「设置 → 开发者模式」开启。",
+                  "LLM debug tracing and Skill failure metrics are Developer Mode options. Normal runs track tokens and cost automatically without extra disk usage. Enable in Settings → Developer Mode if needed."
+                )}
               </small>
             )}
             <label className={styles.check}>
@@ -927,7 +985,10 @@ export function NewSessionPage() {
                 checked={affectEnabled}
                 onChange={(event) => setAffectEnabled(event.currentTarget.checked)}
               />
-              启用情绪认知模块（Affect，默认关闭；关闭时不计算、不影响目标切换）
+              {tr(
+                "启用情绪认知模块（Affect，默认关闭；关闭时不计算、不影响目标切换）",
+                "Enable Affect cognition module (off by default; no computation or goal impact when off)"
+              )}
             </label>
             <label className={styles.check}>
               <input
@@ -936,11 +997,13 @@ export function NewSessionPage() {
                 checked={actionThoughtEnabled}
                 onChange={(event) => setActionThoughtEnabled(event.currentTarget.checked)}
               />
-              启用动作前内心想法（独立 <code>thought</code> 字段，默认关闭）
+              {tr("启用动作前内心想法（独立 ", "Enable pre-action inner thoughts (dedicated ")}
+              <code>thought</code>
+              {tr(" 字段，默认关闭）", " field, off by default)")}
             </label>
             {actionThoughtEnabled && (
               <div className="form-grid">
-                <label className="field">内心想法最大字符数
+                <label className="field">{tr("内心想法最大字符数", "Max Action Thought Characters")}
                   <input
                     name="actionThoughtMaxChars"
                     type="number"
@@ -952,11 +1015,18 @@ export function NewSessionPage() {
                     onChange={(event) => setActionThoughtMaxChars(event.currentTarget.value)}
                   />
                   <small className="muted">
-                    范围 {MIN_ACTION_THOUGHT_MAX_CHARS}–{MAX_ACTION_THOUGHT_MAX_CHARS}，推荐 100（中文一句完整独白）。
+                    {tr(
+                      `范围 ${MIN_ACTION_THOUGHT_MAX_CHARS}–${MAX_ACTION_THOUGHT_MAX_CHARS}，推荐 100（中文一句完整独白）。`,
+                      `Range ${MIN_ACTION_THOUGHT_MAX_CHARS}–${MAX_ACTION_THOUGHT_MAX_CHARS}; 100 recommended (one concise thought).`
+                    )}
                   </small>
                   <FieldError message={errors.actionThoughtMaxChars} />
                 </label>
-                <label className="field">中文 / 风格引导词（可选，最多 {MAX_ACTION_THOUGHT_PROMPT_CHARS} 字）
+                <label className="field">
+                  {tr(
+                    `中文 / 风格引导词（可选，最多 ${MAX_ACTION_THOUGHT_PROMPT_CHARS} 字）`,
+                    `Style Guidance (Optional, max ${MAX_ACTION_THOUGHT_PROMPT_CHARS} chars)`
+                  )}
                   <textarea
                     name="actionThoughtGuidance"
                     rows={2}
@@ -964,7 +1034,12 @@ export function NewSessionPage() {
                     value={actionThoughtGuidance}
                     onChange={(event) => setActionThoughtGuidance(event.currentTarget.value)}
                   />
-                  <small className="muted">追加到稳定系统提示中，不破坏前缀缓存；留空仅使用默认规则。</small>
+                  <small className="muted">
+                    {tr(
+                      "追加到稳定系统提示中，不破坏前缀缓存；留空仅使用默认规则。",
+                      "Appended to the stable system prompt without breaking prefix cache; leave empty for default rules."
+                    )}
+                  </small>
                   <FieldError message={errors.actionThoughtGuidance} />
                 </label>
                 <label className={styles.check}>
@@ -974,7 +1049,10 @@ export function NewSessionPage() {
                     checked={actionThoughtEmitTextOnly}
                     onChange={(event) => setActionThoughtEmitTextOnly(event.currentTarget.checked)}
                   />
-                  纯文本回复步也推送内心想法（关闭则仅推送独立 thought 字段）
+                  {tr(
+                    "纯文本回复步也推送内心想法（关闭则仅推送独立 thought 字段）",
+                    "Also emit thoughts on text-only steps (when off, only emit dedicated thought field)"
+                  )}
                 </label>
               </div>
             )}
@@ -987,11 +1065,14 @@ export function NewSessionPage() {
                   setSupervisionEnabled(event.currentTarget.checked)
                 }
               />
-              启用 Session 守护：因连接断开或运行错误退出时自动重连与重启（默认关闭）
+              {tr(
+                "启用 Session 守护：因连接断开或运行错误退出时自动重连与重启（默认关闭）",
+                "Enable Session supervision: auto-reconnect and restart on disconnect or runtime error (off by default)"
+              )}
             </label>
             {supervisionEnabled && (
               <div className="form-grid">
-                <label className="field">健康巡检间隔（秒）
+                <label className="field">{tr("健康巡检间隔（秒）", "Health Check Interval (s)")}
                   <input
                     name="supervisionHealthInterval"
                     type="number"
@@ -1006,7 +1087,7 @@ export function NewSessionPage() {
                   />
                   <FieldError message={errors["supervision.healthCheckIntervalSeconds"]} />
                 </label>
-                <label className="field">初始退避时长（秒）
+                <label className="field">{tr("初始退避时长（秒）", "Initial Backoff (s)")}
                   <input
                     name="supervisionInitialBackoff"
                     type="number"
@@ -1021,7 +1102,7 @@ export function NewSessionPage() {
                   />
                   <FieldError message={errors["supervision.initialBackoffSeconds"]} />
                 </label>
-                <label className="field">最大退避时长（秒）
+                <label className="field">{tr("最大退避时长（秒）", "Max Backoff (s)")}
                   <input
                     name="supervisionMaxBackoff"
                     type="number"
@@ -1036,7 +1117,7 @@ export function NewSessionPage() {
                   />
                   <FieldError message={errors["supervision.maxBackoffSeconds"]} />
                 </label>
-                <label className="field">最大连续重试次数（0 为不限）
+                <label className="field">{tr("最大连续重试次数（0 为不限）", "Max Consecutive Retries (0 = unlimited)")}
                   <input
                     name="supervisionMaxAttempts"
                     type="number"
@@ -1051,7 +1132,7 @@ export function NewSessionPage() {
                   />
                   <FieldError message={errors["supervision.maxAttempts"]} />
                 </label>
-                <label className="field">稳定运行重置时长（秒）
+                <label className="field">{tr("稳定运行重置时长（秒）", "Stable Reset Duration (s)")}
                   <input
                     name="supervisionStableReset"
                     type="number"
@@ -1077,7 +1158,10 @@ export function NewSessionPage() {
                       )
                     }
                   />
-                  Driver 连续失败达到上限时也触发自动重启（默认关闭）
+                  {tr(
+                    "Driver 连续失败达到上限时也触发自动重启（默认关闭）",
+                    "Also auto-restart when Driver hits consecutive failure limit (off by default)"
+                  )}
                 </label>
               </div>
             )}
@@ -1086,59 +1170,75 @@ export function NewSessionPage() {
         {step === 3 && profile !== undefined && adapter !== undefined && (
           <>
             <dl className={styles.facts}>
-              <dt>档案</dt><dd><code>{profile.profileId}</code> · revision {profile.revision}</dd>
-              <dt>适配器</dt><dd><code>{adapter.packageId}</code> · {adapter.packageVersion}</dd>
-              <dt>Session 标识</dt><dd><code>{sessionKey}</code></dd>
-              <dt>世界标识</dt><dd><code>{worldKey}</code></dd>
-              <dt>记忆与状态隔离</dt><dd>独立会话（<code>{sessionKey}</code>）</dd>
-              <dt>初始目标</dt><dd>{objective.trim() || "未填写"}</dd>
-              <dt>备注</dt><dd>{notes.trim() || "未填写"}</dd>
-              <dt>Run / token / 失败上限</dt>
-              <dd className="mono">{maxRuns} / {maxTokens.trim() || "不设"} / {maxFailures.trim() || "不设"}</dd>
-              <dt>空闲心跳</dt><dd className="mono">{heartbeat} 秒{heartbeat === "0" ? "（关闭）" : ""}</dd>
-              <dt>常备响应</dt><dd>{reflex ? "允许登记" : "关闭"}</dd>
+              <dt>{tr("档案", "Profile")}</dt><dd><code>{profile.profileId}</code> · revision {profile.revision}</dd>
+              <dt>{tr("适配器", "Adapter")}</dt><dd><code>{adapter.packageId}</code> · {adapter.packageVersion}</dd>
+              <dt>{tr("Session 标识", "Session ID")}</dt><dd><code>{sessionKey}</code></dd>
+              <dt>{tr("世界标识", "World ID")}</dt><dd><code>{worldKey}</code></dd>
+              <dt>{tr("记忆与状态隔离", "Memory & State Isolation")}</dt>
+              <dd>{tr("独立会话（", "Isolated Session (")}<code>{sessionKey}</code>{tr("）", ")")}</dd>
+              <dt>{tr("初始目标", "Initial Goal")}</dt><dd>{objective.trim() || tr("未填写", "Not set")}</dd>
+              <dt>{tr("备注", "Notes")}</dt><dd>{notes.trim() || tr("未填写", "Not set")}</dd>
+              <dt>{tr("Run / token / 失败上限", "Run / Token / Failure Limits")}</dt>
+              <dd className="mono">{maxRuns} / {maxTokens.trim() || tr("不设", "None")} / {maxFailures.trim() || tr("不设", "None")}</dd>
+              <dt>{tr("空闲心跳", "Idle Heartbeat")}</dt>
+              <dd className="mono">
+                {tr(`${heartbeat} 秒`, `${heartbeat}s`)}
+                {heartbeat === "0" ? tr("（关闭）", " (off)") : ""}
+              </dd>
+              <dt>{tr("常备响应", "Standing Reflexes")}</dt><dd>{reflex ? tr("允许登记", "Allowed") : tr("关闭", "Off")}</dd>
               {(developerMode || llmTrace) && (
                 <>
-                  <dt>LLM 调试记录</dt>
-                  <dd>{llmTrace ? "开启（将占用较多磁盘空间）" : "关闭"}</dd>
+                  <dt>{tr("LLM 调试记录", "LLM Debug Trace")}</dt>
+                  <dd>{llmTrace ? tr("开启（将占用较多磁盘空间）", "On (uses significant disk space)") : tr("关闭", "Off")}</dd>
                 </>
               )}
               {(developerMode || skillMetrics) && (
                 <>
-                  <dt>Skill 失败率指标</dt>
-                  <dd>{skillMetrics ? "开启" : "关闭"}</dd>
+                  <dt>{tr("Skill 失败率指标", "Skill Failure Metrics")}</dt>
+                  <dd>{skillMetrics ? tr("开启", "On") : tr("关闭", "Off")}</dd>
                 </>
               )}
-              <dt>情绪认知模块（Affect）</dt><dd>{affectEnabled ? "开启" : "关闭"}</dd>
-              <dt>动作前内心想法</dt>
+              <dt>{tr("情绪认知模块（Affect）", "Affect Cognition Module")}</dt><dd>{affectEnabled ? tr("开启", "On") : tr("关闭", "Off")}</dd>
+              <dt>{tr("动作前内心想法", "Pre-Action Inner Thoughts")}</dt>
               <dd>
                 {actionThoughtEnabled
-                  ? `开启（≤ ${actionThoughtMaxChars} 字${actionThoughtEmitTextOnly ? " · 含纯文本步" : " · 仅独立 thought 字段"}）`
-                  : "关闭"}
+                  ? tr(
+                      `开启（≤ ${actionThoughtMaxChars} 字${actionThoughtEmitTextOnly ? " · 含纯文本步" : " · 仅独立 thought 字段"}）`,
+                      `On (≤ ${actionThoughtMaxChars} chars${actionThoughtEmitTextOnly ? " · incl. text-only steps" : " · thought field only"})`
+                    )
+                  : tr("关闭", "Off")}
               </dd>
-              <dt>异常自动重连/重启</dt>
+              <dt>{tr("异常自动重连/重启", "Auto-Reconnect / Restart")}</dt>
               <dd>
                 {supervisionEnabled
-                  ? `开启（巡检 ${supervisionHealthInterval}s · 退避 ${supervisionInitialBackoff}–${supervisionMaxBackoff}s · 上限 ${supervisionMaxAttempts === "0" ? "不限" : `${supervisionMaxAttempts} 次`}）`
-                  : "关闭"}
+                  ? tr(
+                      `开启（巡检 ${supervisionHealthInterval}s · 退避 ${supervisionInitialBackoff}–${supervisionMaxBackoff}s · 上限 ${supervisionMaxAttempts === "0" ? "不限" : `${supervisionMaxAttempts} 次`}）`,
+                      `On (check ${supervisionHealthInterval}s · backoff ${supervisionInitialBackoff}–${supervisionMaxBackoff}s · limit ${supervisionMaxAttempts === "0" ? "unlimited" : `${supervisionMaxAttempts} retries`})`
+                    )
+                  : tr("关闭", "Off")}
               </dd>
-              <dt>skill 授权</dt><dd>{splitNamespaces(namespaces).join(" · ") || "—"}</dd>
-              <dt>连接参数</dt>
+              <dt>{tr("skill 授权", "Skill Grants")}</dt><dd>{splitNamespaces(namespaces).join(" · ") || "—"}</dd>
+              <dt>{tr("连接参数", "Connection Parameters")}</dt>
               <dd>
                 {schema?.fields.map((field) =>
-                  `${field.label}：${
+                  `${field.label}${tr("：", ": ")}${
                     field.secret
                       ? String(connectionValues[field.key] ?? "").length > 0
-                        ? "已填写"
-                        : "未填写"
+                        ? tr("已填写", "Set")
+                        : tr("未填写", "Not set")
                       : field.type === "boolean"
-                        ? connectionValues[field.key] === true ? "是" : "否"
-                        : String(connectionValues[field.key] ?? "") || "未设置"
+                        ? connectionValues[field.key] === true ? tr("是", "Yes") : tr("否", "No")
+                        : String(connectionValues[field.key] ?? "") || tr("未设置", "Not set")
                   }`
-                ).join(" · ") || "无"}
+                ).join(" · ") || tr("无", "None")}
               </dd>
             </dl>
-            <p className="note">创建 Session 与启动是两个独立请求；创建成功但启动失败时可以重试启动，不会重复创建。</p>
+            <p className="note">
+              {tr(
+                "创建 Session 与启动是两个独立请求；创建成功但启动失败时可以重试启动，不会重复创建。",
+                "Creating and starting a Session are separate requests; if starting fails, you can retry without creating a duplicate."
+              )}
+            </p>
             <FieldError message={errors.sessionKey} />
             {create.error !== undefined && (
               <p className="note" role="alert">{describeApiError(create.error)}</p>
@@ -1148,19 +1248,19 @@ export function NewSessionPage() {
         <div className="toolbar">
           {step > 0 && (
             <button className="button" type="button" onClick={() => { setStep(step - 1); setErrors({}); }}>
-              上一步
+              {tr("上一步", "Back")}
             </button>
           )}
-          {step < steps.length - 1 ? (
-            <button className="button primary" type="submit">下一步</button>
+          {step < STEP_KEYS.length - 1 ? (
+            <button className="button primary" type="submit">{tr("下一步", "Next")}</button>
           ) : (
             <>
               <button className="button" type="button" disabled={create.busy} onClick={() => void submit(false)}>
-                {create.busy ? "创建中…" : "仅创建"}
+                {create.busy ? tr("创建中…", "Creating…") : tr("仅创建", "Create Only")}
               </button>
               <button className="button primary" type="button" disabled={create.busy} onClick={() => void submit(true)}>
                 <IconPlay size={13} />
-                <span>{create.busy ? "创建中…" : "创建并启动"}</span>
+                <span>{create.busy ? tr("创建中…", "Creating…") : tr("创建并启动", "Create & Start")}</span>
               </button>
             </>
           )}

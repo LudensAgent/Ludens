@@ -13,6 +13,7 @@ import type {
   TokenUsageTotalsView,
 } from "@ludensagent/control-plane/api-types";
 import type { LiveModelCall } from "@ludensagent/web/stream/session-model";
+import { getLocale, tr } from "@ludensagent/web/i18n";
 
 export type CurrencyCode = "CNY" | "USD";
 
@@ -36,8 +37,15 @@ export interface LlmPricingPreset extends LlmPricingConfig {
 export const LLM_PRICING_PRESETS: readonly LlmPricingPreset[] = [
   {
     presetId: "deepseek-flash-offpeak",
-    label: "DeepSeek Flash · 空闲时段（官方）",
-    note: "¥0.02 命中 / ¥1.00 未命中 / ¥4.00 输出（每百万 Token）",
+    get label() {
+      return tr("DeepSeek Flash · 空闲时段（官方）", "DeepSeek Flash · Off-peak (Official)");
+    },
+    get note() {
+      return tr(
+        "¥0.02 命中 / ¥1.00 未命中 / ¥4.00 输出（每百万 Token）",
+        "¥0.02 hit / ¥1.00 miss / ¥4.00 output (per 1M tokens)"
+      );
+    },
     currency: "CNY",
     cacheHitPerMillion: 0.02,
     cacheMissPerMillion: 1.0,
@@ -46,8 +54,15 @@ export const LLM_PRICING_PRESETS: readonly LlmPricingPreset[] = [
   },
   {
     presetId: "deepseek-flash-peak",
-    label: "DeepSeek Flash · 高峰时段（官方）",
-    note: "¥0.04 命中 / ¥2.00 未命中 / ¥8.00 输出（每百万 Token）",
+    get label() {
+      return tr("DeepSeek Flash · 高峰时段（官方）", "DeepSeek Flash · Peak (Official)");
+    },
+    get note() {
+      return tr(
+        "¥0.04 命中 / ¥2.00 未命中 / ¥8.00 输出（每百万 Token）",
+        "¥0.04 hit / ¥2.00 miss / ¥8.00 output (per 1M tokens)"
+      );
+    },
     currency: "CNY",
     cacheHitPerMillion: 0.04,
     cacheMissPerMillion: 2.0,
@@ -56,8 +71,15 @@ export const LLM_PRICING_PRESETS: readonly LlmPricingPreset[] = [
   },
   {
     presetId: "deepseek-v4-pro-offpeak",
-    label: "DeepSeek V4 Pro · 空闲时段（参考）",
-    note: "¥0.16 命中 / ¥4.80 未命中 / ¥14.40 输出（每百万 Token）",
+    get label() {
+      return tr("DeepSeek V4 Pro · 空闲时段（参考）", "DeepSeek V4 Pro · Off-peak (Reference)");
+    },
+    get note() {
+      return tr(
+        "¥0.16 命中 / ¥4.80 未命中 / ¥14.40 输出（每百万 Token）",
+        "¥0.16 hit / ¥4.80 miss / ¥14.40 output (per 1M tokens)"
+      );
+    },
     currency: "CNY",
     cacheHitPerMillion: 0.16,
     cacheMissPerMillion: 4.8,
@@ -66,8 +88,15 @@ export const LLM_PRICING_PRESETS: readonly LlmPricingPreset[] = [
   },
   {
     presetId: "gpt-6.2-sol",
-    label: "OpenAI GPT-6.2 Sol（参考）",
-    note: "$0.25 命中 / $2.50 未命中 / $10.00 输出（每百万 Token）",
+    get label() {
+      return tr("OpenAI GPT-6.2 Sol（参考）", "OpenAI GPT-6.2 Sol (Reference)");
+    },
+    get note() {
+      return tr(
+        "$0.25 命中 / $2.50 未命中 / $10.00 输出（每百万 Token）",
+        "$0.25 hit / $2.50 miss / $10.00 output (per 1M tokens)"
+      );
+    },
     currency: "USD",
     cacheHitPerMillion: 0.25,
     cacheMissPerMillion: 2.5,
@@ -76,8 +105,15 @@ export const LLM_PRICING_PRESETS: readonly LlmPricingPreset[] = [
   },
   {
     presetId: "claude-sonnet-5.5",
-    label: "Anthropic Claude Sonnet 5.5（参考）",
-    note: "$0.30 命中 / $3.00 未命中 / $15.00 输出（每百万 Token）",
+    get label() {
+      return tr("Anthropic Claude Sonnet 5.5（参考）", "Anthropic Claude Sonnet 5.5 (Reference)");
+    },
+    get note() {
+      return tr(
+        "$0.30 命中 / $3.00 未命中 / $15.00 输出（每百万 Token）",
+        "$0.30 hit / $3.00 miss / $15.00 output (per 1M tokens)"
+      );
+    },
     currency: "USD",
     cacheHitPerMillion: 0.3,
     cacheMissPerMillion: 3.0,
@@ -86,8 +122,15 @@ export const LLM_PRICING_PRESETS: readonly LlmPricingPreset[] = [
   },
   {
     presetId: "gemini-4-neon",
-    label: "Google Gemini 4 Neon（参考）",
-    note: "$0.15 命中 / $1.25 未命中 / $5.00 输出（每百万 Token）",
+    get label() {
+      return tr("Google Gemini 4 Neon（参考）", "Google Gemini 4 Neon (Reference)");
+    },
+    get note() {
+      return tr(
+        "$0.15 命中 / $1.25 未命中 / $5.00 输出（每百万 Token）",
+        "$0.15 hit / $1.25 miss / $5.00 output (per 1M tokens)"
+      );
+    },
     currency: "USD",
     cacheHitPerMillion: 0.15,
     cacheMissPerMillion: 1.25,
@@ -96,8 +139,12 @@ export const LLM_PRICING_PRESETS: readonly LlmPricingPreset[] = [
   },
   {
     presetId: "local-free",
-    label: "本地模型（Ollama · 免费）",
-    note: "本地推理不产生 API 费用",
+    get label() {
+      return tr("本地模型（Ollama · 免费）", "Local Model (Ollama · Free)");
+    },
+    get note() {
+      return tr("本地推理不产生 API 费用", "Local inference incurs no API cost");
+    },
     currency: "CNY",
     cacheHitPerMillion: 0,
     cacheMissPerMillion: 0,
@@ -500,7 +547,7 @@ export function formatCurrency(amount: number, currency: CurrencyCode): string {
   if (!Number.isFinite(amount) || amount <= 0) return `${symbol}0.00`;
   if (amount < 0.01) return `${symbol}${amount.toFixed(4)}`;
   if (amount < 100) return `${symbol}${amount.toFixed(2)}`;
-  return `${symbol}${amount.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `${symbol}${amount.toLocaleString(getLocale(), { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
 export function formatCompactTokens(tokens: number): string {
@@ -508,7 +555,7 @@ export function formatCompactTokens(tokens: number): string {
   if (tokens >= 1_000_000_000) return `${(tokens / 1_000_000_000).toFixed(2)}B`;
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
   if (tokens >= 10_000) return `${(tokens / 1_000).toFixed(1)}K`;
-  return Math.round(tokens).toLocaleString("zh-CN");
+  return Math.round(tokens).toLocaleString(getLocale());
 }
 
 export const TOKEN_USAGE_GRANULARITIES: readonly TokenUsageBucketMinutesView[] = [

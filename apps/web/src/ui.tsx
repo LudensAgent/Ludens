@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "rea
 import { describeApiError } from "@ludensagent/web/api/errors";
 import { formatJsonSafe } from "@ludensagent/web/format";
 import { IconCheck, IconClose, IconCopy, IconLayers } from "@ludensagent/web/icons";
+import { tr, useLocale } from "@ludensagent/web/i18n";
 
 export type BadgeTone = "neutral" | "info" | "positive" | "warning" | "critical";
 
@@ -50,6 +51,7 @@ export function Badge({
 }
 
 export function ErrorNote({ error }: { error: unknown }) {
+  useLocale();
   return error === undefined ? null : (
     <p className="note" role="alert">
       {describeApiError(error)}
@@ -98,11 +100,13 @@ export function EmptyState({
 
 export function CopyButton({
   text,
-  label = "复制",
+  label,
 }: {
   text: string;
   label?: string;
 }) {
+  useLocale();
+  const resolvedLabel = label ?? tr("复制", "Copy");
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
@@ -125,10 +129,10 @@ export function CopyButton({
       className="button sm text"
       type="button"
       onClick={copy}
-      aria-label={copied ? "已复制" : label}
+      aria-label={copied ? tr("已复制", "Copied") : resolvedLabel}
     >
       {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
-      <span>{copied ? "已复制" : label}</span>
+      <span>{copied ? tr("已复制", "Copied") : resolvedLabel}</span>
     </button>
   );
 }
@@ -180,6 +184,7 @@ export function JsonBlock({
   label?: string;
   maxHeight?: string;
 }) {
+  useLocale();
   const formatted = useMemo(() => formatJsonSafe(value), [value]);
   const lineCount = useMemo(
     () => (formatted.text.length === 0 ? 0 : formatted.text.split("\n").length),
@@ -197,8 +202,8 @@ export function JsonBlock({
     <div className="json-block">
       <div className="json-block-head">
         <span className="json-block-title">
-          <span>{label ?? (formatted.isJson ? "JSON" : "文本")}</span>
-          {lineCount > 1 && <span className="mono muted">{lineCount} 行</span>}
+          <span>{label ?? (formatted.isJson ? "JSON" : tr("文本", "Text"))}</span>
+          {lineCount > 1 && <span className="mono muted">{tr(`${lineCount} 行`, `${lineCount} lines`)}</span>}
         </span>
         <CopyButton text={formatted.text} />
       </div>
@@ -235,6 +240,7 @@ export function Modal({
   footer?: ReactNode;
   onClose: () => void;
 }) {
+  useLocale();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
@@ -294,7 +300,7 @@ export function Modal({
         <button
           className="button sm text icon-only"
           type="button"
-          aria-label="关闭窗口"
+          aria-label={tr("关闭窗口", "Close dialog")}
           onClick={onClose}
         >
           <IconClose size={15} />

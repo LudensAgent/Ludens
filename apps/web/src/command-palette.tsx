@@ -144,7 +144,7 @@ function CommandPaletteDialog({
             {
               id: "nav-voxel-atlas",
               group: groupPage,
-              title: tr("体素地图", "Voxel Atlas"),
+              title: "Voxel Atlas",
               subtitle: tr("查看 Session 的三维空间体素记忆、事实标记与寻路模拟", "Inspect 3D voxel spatial memory, pins & pathfinding"),
               keywords: "voxel atlas map 3d spatial tools 体素 地图 空间 工具",
               icon: <IconCube size={15} />,
@@ -214,7 +214,7 @@ function CommandPaletteDialog({
         id: "nav-settings",
         group: groupPage,
         title: tr("设置", "Settings"),
-        subtitle: tr("开发者模式开关与控制台偏好", "Developer mode and console preferences"),
+        subtitle: tr("开发者模式开关与界面偏好", "Developer mode and workspace preferences"),
         keywords: "settings developer mode 设置 开发者 模式",
         icon: <IconSliders size={15} />,
         run: () => navigate("#/settings"),
@@ -282,8 +282,8 @@ function CommandPaletteDialog({
                 ? tr("关闭开发者模式", "Disable Developer Mode")
                 : tr("开启开发者模式", "Enable Developer Mode"),
               subtitle: developerMode
-                ? tr("隐藏体素地图、空间蓝图与高级调试工具", "Hide Voxel Atlas, Blueprints & debug tools")
-                : tr("显示体素地图、空间蓝图、LLM 追踪与 Skill 统计", "Show Voxel Atlas, Blueprints, LLM Trace & Skill Metrics"),
+                ? tr("隐藏 Voxel Atlas、空间蓝图与高级调试工具", "Hide Voxel Atlas, Blueprints & debug tools")
+                : tr("显示 Voxel Atlas、空间蓝图、LLM 追踪与 Skill 统计", "Show Voxel Atlas, Blueprints, LLM Trace & Skill Metrics"),
               keywords: "developer mode dev tools 开发者 模式 体素 蓝图",
               icon: <IconSliders size={15} />,
               run: () => {
@@ -324,7 +324,7 @@ function CommandPaletteDialog({
     <dialog
       ref={dialogRef}
       className={`modal-dialog ${styles.dialog}`}
-      aria-label="命令面板"
+      aria-label={tr("命令面板", "Command Palette")}
       onClose={() => {
         if (!unmounting.current && !dialogRef.current?.open) {
           onClose();
@@ -375,7 +375,7 @@ function CommandPaletteDialog({
         />
         <kbd>ESC</kbd>
       </div>
-      <div id={listboxId} className={styles.list} role="listbox" aria-label="快捷结果">
+      <div id={listboxId} className={styles.list} role="listbox" aria-label={tr("快捷结果", "Command results")}>
         {filtered.length === 0 ? (
           <p className={`${styles.empty} muted`}>
             {tr("没有匹配的页面、Session 或操作。", "No matching pages, sessions, or actions.")}
@@ -422,7 +422,7 @@ function CommandPaletteDialog({
       </div>
       <footer className={`${styles.foot} muted`}>
         <span>
-          <kbd>↑</kbd> <kbd>↓</kbd> 选择 · <kbd>↵</kbd> 执行
+          <kbd>↑</kbd> <kbd>↓</kbd> {tr("选择", "Select")} · <kbd>↵</kbd> {tr("执行", "Run")}
         </span>
         <span>Ludens Command Palette</span>
       </footer>

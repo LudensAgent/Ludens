@@ -194,8 +194,9 @@ function ConnectionStatus() {
 }
 
 function Brand() {
+  useLocale();
   return (
-    <a className={styles.brand} href="#/overview" aria-label="Ludens Agent 总览">
+    <a className={styles.brand} href="#/overview" aria-label={tr("Ludens Agent 总览", "Ludens Agent Overview")}>
       <img className={styles.logo} src={logoUrl} width={28} height={28} alt="" />
       <span className={`${styles.brandCopy} ${styles.railText}`}>
         <span className={styles.wordmark}>Ludens Agent</span>
@@ -206,14 +207,15 @@ function Brand() {
 }
 
 function WorkspaceFooter() {
+  useLocale();
   return (
-    <footer className={styles.workspaceFooter} aria-label="版权声明与外部链接">
+    <footer className={styles.workspaceFooter} aria-label={tr("版权声明与外部链接", "Copyright and external links")}>
       <span>© {new Date().getFullYear()} Ludens Agent</span>
       <a
         href="https://www.ludensagent.com"
         target="_blank"
         rel="noopener noreferrer"
-        aria-label="访问 Ludens Agent 官网"
+        aria-label={tr("访问 Ludens Agent 官网", "Visit Ludens Agent website")}
       >
         <IconGlobe size={14} />
         <span>ludensagent.com</span>
@@ -222,7 +224,7 @@ function WorkspaceFooter() {
         href="https://github.com/LudensAgent"
         target="_blank"
         rel="noopener noreferrer"
-        aria-label="访问 Ludens Agent GitHub"
+        aria-label={tr("访问 Ludens Agent GitHub", "Visit Ludens Agent on GitHub")}
       >
         <IconGitHub size={14} />
         <span>GitHub</span>
@@ -302,14 +304,14 @@ function DeveloperToolGate({
       <PageHeader
         title={title}
         description={tr(
-          "该页面属于开发者调试工具，默认隐藏以保持控制台简洁。",
-          "This view is a developer diagnostic tool, hidden by default to keep the console focused."
+          "该页面属于开发者调试工具，默认隐藏以保持界面简洁。",
+          "This view is a developer diagnostic tool, hidden by default to keep the workspace focused."
         )}
       />
       <section className="panel stack" aria-label={tr("开发者模式提示", "Developer Mode Notice")}>
         <p className="muted">
           {tr(
-            "请在「设置」中开启开发者模式后查看体素地图与空间蓝图工作台。",
+            "请在「设置」中开启开发者模式后查看 Voxel Atlas 与空间蓝图。",
             "Enable Developer Mode in Settings to access Voxel Atlas and Spatial Blueprints."
           )}
         </p>
@@ -738,7 +740,7 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
                   href="#/overview"
                   onClick={() => setSetupSkipped(true)}
                 >
-                  <span>{tr("进入控制台", "Open Console")}</span>
+                  <span>{tr("进入总览", "Open Overview")}</span>
                 </a>
               </div>
             </header>

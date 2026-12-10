@@ -7,7 +7,7 @@ import { describeApiError } from "@ludensagent/web/api/errors";
 import { useResource } from "@ludensagent/web/api/use-resource";
 import { InteractiveAreaChart, InteractiveBarChart } from "@ludensagent/web/charts";
 import { useConsole } from "@ludensagent/web/console-context";
-import { tr, useLocale } from "@ludensagent/web/i18n";
+import { getLocale, tr, useLocale } from "@ludensagent/web/i18n";
 import {
   IconActivity,
   IconArrowUpRight,
@@ -49,15 +49,7 @@ import { useToast } from "@ludensagent/web/toast";
 import { Badge, EmptyState, PageHeader } from "@ludensagent/web/ui";
 import styles from "./overview.module.css";
 
-const titles = {
-  session: "当前 Session",
-  adapters: "适配器",
-  usage: "LLM 开销与 Token",
-  latency: "Run 耗时",
-  activity: "最近活动",
-};
-
-type CardId = keyof typeof titles;
+type CardId = "session" | "adapters" | "usage" | "latency" | "activity";
 type Layout = { id: CardId; span: number }[];
 
 const defaultLayout: Layout = [
@@ -71,7 +63,9 @@ const layoutKey = "ludens.console.overview";
 const dragType = "application/x-ludens-overview-card";
 const minSpan = 4;
 const maxSpan = 12;
-const count = new Intl.NumberFormat("zh-CN");
+function formatCount(value: number): string {
+  return new Intl.NumberFormat(getLocale()).format(value);
+}
 
 const SOURCE_TONES: Readonly<Record<string, "info" | "positive" | "warning" | "neutral">> = {
   run: "info",
@@ -430,7 +424,7 @@ export function OverviewPage() {
     next.splice(to, 0, card);
     setDraft(next);
     setSelectedCardId(card.id);
-    setFeedback(`${titles[card.id]}移到第 ${to + 1} 位。`);
+    setFeedback(tr(`${cardTitles[card.id]}移到第 ${to + 1} 位。`, `Moved ${cardTitles[card.id]} to position ${to + 1}.`));
   }
 
   function resizeCard(change: number) {
@@ -440,7 +434,7 @@ export function OverviewPage() {
     const span = target.span + change;
     if (span < minSpan || span > maxSpan) return;
     setDraft(draft.map((card) => card.id === selectedCardId ? { ...card, span } : card));
-    setFeedback(`${titles[selectedCardId]}宽度为 ${span} 列。`);
+    setFeedback(tr(`${cardTitles[selectedCardId]}宽度为 ${span} 列。`, `Resized ${cardTitles[selectedCardId]} to ${span} columns.`));
   }
 
   const cardIcons: Record<CardId, JSX.Element> = {
@@ -508,7 +502,7 @@ export function OverviewPage() {
         </div>
         <div className={`toolbar ${styles.cardFoot}`}>
           <a className="button primary sm" href={sessionUrl(selected.sessionKey)}>
-            <span>{tr("打开观察台", "Open Console")}</span>
+            <span>{tr("打开观察台", "Open Session")}</span>
             <IconArrowUpRight size={13} />
           </a>
           <a className="button sm text" href={`${sessionUrl(selected.sessionKey)}?tab=usage`}>
@@ -663,7 +657,7 @@ export function OverviewPage() {
               )}
             </div>
             <span className="muted">
-              {tr("输入 · 输出", "In · Out")} {formatCompactTokens(displayOutput)} · {count.format(displayCalls)}{" "}
+              {tr("输入 · 输出", "In · Out")} {formatCompactTokens(displayOutput)} · {formatCount(displayCalls)}{" "}
               {tr("次", "calls")}
             </span>
           </div>
@@ -809,7 +803,7 @@ export function OverviewPage() {
                           {tr("输出", "Out")} {formatCompactTokens(row.outputTokens)}
                         </span>
                         <span className="mono">
-                          {count.format(row.callCount)} {tr("次调用", "calls")}
+                          {formatCount(row.callCount)} {tr("次调用", "calls")}
                         </span>
                       </div>
                       {share > 0 && (
@@ -997,7 +991,7 @@ export function OverviewPage() {
                   <span>{item.text}</span>
                 </span>
                 <time className="muted mono" style={{ fontSize: 12 }}>
-                  {new Date(item.at).toLocaleTimeString("zh-CN")}
+                  {new Date(item.at).toLocaleTimeString(getLocale())}
                 </time>
               </li>
             ))}
@@ -1111,7 +1105,7 @@ export function OverviewPage() {
       />
 
       {/* Unified Horizontal 3-Metric KPI Strip */}
-      <section className="kpi-strip" data-cols="3" aria-label={tr("控制台核心摘要", "Console Summary")}>
+      <section className="kpi-strip" data-cols="3" aria-label={tr("核心摘要", "Workspace Summary")}>
         <div className="kpi-cell">
           <div className="kpi-cell-head">
             <IconActivity size={14} />
@@ -1176,9 +1170,9 @@ export function OverviewPage() {
       )}
 
       {edit && (
-        <section className={`panel ${styles.editor}`} aria-label="布局编辑">
+        <section className={`panel ${styles.editor}`} aria-label={tr("布局编辑", "Layout editor")}>
           <label className="field">
-            <span>卡片</span>
+            <span>{tr("卡片", "Card")}</span>
             <select
               ref={cardSelect}
               value={selectedCardId}
@@ -1188,11 +1182,11 @@ export function OverviewPage() {
               }}
             >
               {layout.map((card) => (
-                <option key={card.id} value={card.id}>{titles[card.id]}</option>
+                <option key={card.id} value={card.id}>{cardTitles[card.id]}</option>
               ))}
             </select>
           </label>
-          <div className="toolbar" role="group" aria-label="调整卡片顺序">
+          <div className="toolbar" role="group" aria-label={tr("调整卡片顺序", "Reorder card")}>
             <button
               type="button"
               className="button sm"
@@ -1204,7 +1198,7 @@ export function OverviewPage() {
                 )
               }
             >
-              前移
+              {tr("前移", "Move Earlier")}
             </button>
             <button
               type="button"
@@ -1217,17 +1211,17 @@ export function OverviewPage() {
                 )
               }
             >
-              后移
+              {tr("后移", "Move Later")}
             </button>
           </div>
-          <div className={`toolbar ${styles.resizeControls}`} role="group" aria-label="调整卡片宽度">
+          <div className={`toolbar ${styles.resizeControls}`} role="group" aria-label={tr("调整卡片宽度", "Resize card")}>
             <button
               type="button"
               className="button sm"
               aria-disabled={(layout.find((card) => card.id === selectedCardId)?.span ?? minSpan) === minSpan}
               onClick={() => resizeCard(-1)}
             >
-              缩窄
+              {tr("缩窄", "Narrower")}
             </button>
             <button
               type="button"
@@ -1235,9 +1229,14 @@ export function OverviewPage() {
               aria-disabled={(layout.find((card) => card.id === selectedCardId)?.span ?? maxSpan) === maxSpan}
               onClick={() => resizeCard(1)}
             >
-              加宽
+              {tr("加宽", "Wider")}
             </button>
-            <Badge>{layout.find((card) => card.id === selectedCardId)?.span ?? 0} / 12 列</Badge>
+            <Badge>
+              {tr(
+                `${layout.find((card) => card.id === selectedCardId)?.span ?? 0} / 12 列`,
+                `${layout.find((card) => card.id === selectedCardId)?.span ?? 0} / 12 cols`
+              )}
+            </Badge>
           </div>
         </section>
       )}
@@ -1294,7 +1293,7 @@ export function OverviewPage() {
                   className={styles.grip}
                   aria-hidden="true"
                   draggable
-                  title="拖动调整顺序"
+                  title={tr("拖动调整顺序", "Drag to reorder")}
                   onDragStart={(event) => {
                     event.dataTransfer.effectAllowed = "move";
                     event.dataTransfer.setData(dragType, id);
@@ -1314,5 +1313,5 @@ export function OverviewPage() {
 }
 
 function shortId(at: number): string {
-  return new Date(at).toLocaleTimeString("zh-CN", { minute: "2-digit", second: "2-digit" });
+  return new Date(at).toLocaleTimeString(getLocale(), { minute: "2-digit", second: "2-digit" });
 }

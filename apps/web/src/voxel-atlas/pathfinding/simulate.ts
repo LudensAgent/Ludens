@@ -15,19 +15,21 @@ export function simulateRoute(
   region: RegionData,
   options: SimulationOptions
 ): SimulationResult {
+  const locale = (options as SimulationOptions & { readonly locale?: "zh-CN" | "en" }).locale;
+  const wtr = (zh: string, en: string) => (locale === "en" ? en : zh);
   const startedAt = performance.now();
   if (region.cells.length > 300_000) {
-    throw new Error("寻路区域超过 300,000 个已观察格，请缩小加载区域。");
+    throw new Error(wtr("寻路区域超过 300,000 个已观察格，请缩小加载区域。", "Pathfinding region exceeds 300,000 observed cells. Narrow the loaded region."));
   }
   if (!Number.isFinite(options.maxDrop) || options.maxDrop < 0 || options.maxDrop > 4) {
-    throw new Error("最大下落距离必须在 0–4 格内。");
+    throw new Error(wtr("最大下落距离必须在 0–4 格内。", "Maximum drop height must be between 0 and 4 blocks."));
   }
   if (options.evidenceMode !== "strict" && options.evidenceMode !== "remembered") {
-    throw new Error("未知证据模式。");
+    throw new Error(wtr("未知证据模式。", "Unknown evidence mode."));
   }
   for (const point of [options.from, options.to]) {
     if (![point.x, point.y, point.z].every(Number.isFinite)) {
-      throw new Error("起终点必须是有效坐标。");
+      throw new Error(wtr("起终点必须是有效坐标。", "Start and destination must be valid coordinates."));
     }
     const { minX, maxX, minY, maxY, minZ, maxZ } = region.bounds;
     if (
@@ -38,7 +40,7 @@ export function simulateRoute(
       point.z < minZ ||
       point.z > maxZ
     ) {
-      throw new Error("起点和终点必须位于当前已加载区域内。");
+      throw new Error(wtr("起点和终点必须位于当前已加载区域内。", "Start and destination must be inside the currently loaded region."));
     }
   }
   const grouped = new Map<
@@ -58,7 +60,7 @@ export function simulateRoute(
     else grouped.set(key, { coords, cells: [cell] });
   }
   if (grouped.size > 1200) {
-    throw new Error("寻路区域超过 1,200 个 Section，请缩小区域。");
+    throw new Error(wtr("寻路区域超过 1,200 个 Section，请缩小区域。", "Pathfinding region exceeds 1,200 sections. Narrow the region."));
   }
   const sections: VoxelSectionSnapshot[] = [...grouped.values()].map(
     ({ coords, cells: group }) => {
@@ -144,7 +146,7 @@ export function simulateRoute(
       version: "voxel-atlas-dry-land-v1",
       evaluate(edge) {
         return edge.hazards.some((hazard) => hazard.kind !== "fall")
-          ? { allow: false, reason: "此模拟仅支持陆地移动，液体移动需要独立规则。" }
+          ? { allow: false, reason: wtr("此模拟仅支持陆地移动，液体移动需要独立规则。", "This simulation supports dry-land movement only; liquid movement requires separate rules.") }
           : { allow: true };
       },
     },

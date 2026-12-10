@@ -1,3 +1,4 @@
+import { getLocale, tr } from "@ludensagent/web/i18n";
 import type { RegionData } from "../types";
 import type {
   SimulationOptions,
@@ -12,7 +13,7 @@ export function createPathfindingClient() {
   const cancel = () => {
     if (!active) return;
     active.worker.terminate();
-    const error = new Error("寻路已取消。");
+    const error = new Error(tr("寻路已取消。", "Pathfinding cancelled."));
     error.name = "AbortError";
     active.reject(error);
     active = null;
@@ -36,9 +37,10 @@ export function createPathfindingClient() {
           if (active?.worker !== worker) return;
           worker.terminate();
           active = null;
-          reject(new Error(event.message || "寻路 Worker 运行失败。"));
+          reject(new Error(event.message || tr("寻路 Worker 运行失败。", "Pathfinding worker failed.")));
         };
-        worker.postMessage({ region, options } satisfies SimulationRequest);
+        const localizedOptions = { ...options, locale: getLocale() } as SimulationOptions;
+        worker.postMessage({ region, options: localizedOptions } satisfies SimulationRequest);
       });
     },
     cancel,

@@ -107,21 +107,21 @@ describe("Voxel Atlas integration in Ludens Console", () => {
     });
     await flush();
 
-    // Sidebar has the "工具" group with the "体素地图" link.
+    // Sidebar has the "工具" group with the "Voxel Atlas" link.
     const sidebar = container.querySelector("#console-sidebar")!;
     expect(sidebar.textContent).toContain("工具");
     const toolLink = sidebar.querySelector<HTMLAnchorElement>(
       'a[href="#/voxel-atlas"]'
     );
     expect(toolLink).not.toBeNull();
-    expect(toolLink!.textContent).toContain("体素地图");
+    expect(toolLink!.textContent).toContain("Voxel Atlas");
 
     // Sessions list row has a direct link to the session's voxel map.
     const rowLink = container.querySelector<HTMLAnchorElement>(
       'a[href="#/voxel-atlas?session=alpha"]'
     );
     expect(rowLink).not.toBeNull();
-    expect(rowLink!.textContent).toContain("体素地图");
+    expect(rowLink!.textContent).toContain("Voxel Atlas");
 
     // Session detail page header also has a direct link to the session's voxel map.
     await act(async () => {
@@ -161,7 +161,7 @@ describe("Voxel Atlas integration in Ludens Console", () => {
       requestedUrls.some((url) => url.includes("/api/v1/sessions/alpha/voxel-map/region?"))
     ).toBe(true);
     expect(container.textContent).toContain("工具");
-    expect(container.textContent).toContain("体素地图");
+    expect(container.textContent).toContain("Voxel Atlas");
     expect(container.textContent).toContain("alpha · spatial.sqlite");
     expect(container.textContent).toContain("iron_ore");
   });

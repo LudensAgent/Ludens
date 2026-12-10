@@ -130,7 +130,7 @@ export function SettingsPage({
     toast.push(
       next
         ? tr(
-            "已开启开发者模式：已解锁体素地图、空间蓝图、LLM 追踪与 Skill 调试",
+            "已开启开发者模式：已解锁 Voxel Atlas、空间蓝图、LLM 追踪与 Skill 调试",
             "Developer Mode enabled: unlocked Voxel Atlas, Blueprints, LLM Trace & Skill Metrics"
           )
         : tr(
@@ -285,7 +285,7 @@ export function SettingsPage({
             </div>
             <p className="muted" style={{ fontSize: "0.9rem" }}>
               {tr(
-                "开启后将解锁体素地图、空间蓝图、LLM 追踪调试记录、STEH 指标以及 Skill 异常统计等高级排障功能与配置开关。",
+                "开启后将解锁 Voxel Atlas、空间蓝图、LLM 追踪调试记录、STEH 指标以及 Skill 异常统计等高级排障功能与配置开关。",
                 "Unlocks Voxel Atlas, Spatial Blueprints, LLM Trace logs, STEH telemetry, and Skill failure metrics."
               )}
             </p>
@@ -306,7 +306,7 @@ export function SettingsPage({
           <div className={styles.featureItem}>
             <div className={styles.featureHead}>
               <IconCube size={16} />
-              <span>{tr("体素地图（Voxel Atlas）", "Voxel Atlas")}</span>
+              <span>Voxel Atlas</span>
             </div>
             <p className={styles.featureDesc}>
               {tr(
@@ -317,7 +317,7 @@ export function SettingsPage({
             {developerMode && (
               <div className={styles.featureAction}>
                 <a className="button sm text" href="#/voxel-atlas">
-                  <span>{tr("打开体素地图", "Open Voxel Atlas")}</span>
+                  <span>{tr("打开 Voxel Atlas", "Open Voxel Atlas")}</span>
                   <IconArrowUpRight size={13} />
                 </a>
               </div>
@@ -327,7 +327,7 @@ export function SettingsPage({
           <div className={styles.featureItem}>
             <div className={styles.featureHead}>
               <IconBlueprint size={16} />
-              <span>{tr("空间蓝图（Spatial Blueprints）", "Spatial Blueprints")}</span>
+              <span>{tr("空间蓝图", "Spatial Blueprints")}</span>
             </div>
             <p className={styles.featureDesc}>
               {tr(
@@ -428,8 +428,8 @@ export function SettingsPage({
             <h2>{tr("外观主题", "Appearance")}</h2>
             <p className="muted" style={{ fontSize: "0.9rem" }}>
               {tr(
-                "选择控制台配色方案，或跟随操作系统深浅色自动切换。",
-                "Choose the console color scheme or follow your OS preference."
+                "选择界面配色方案，或跟随操作系统深浅色自动切换。",
+                "Choose the workspace color scheme or follow your OS preference."
               )}
             </p>
           </div>

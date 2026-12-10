@@ -1,3 +1,4 @@
+import { tr } from "@ludensagent/web/i18n";
 import { isDarkTheme, observeTheme } from "./theme";
 import type { Bounds, ScopeSummary } from "./types";
 
@@ -88,7 +89,7 @@ export function createRegionMap(
       ctx.fillStyle = axisText;
       ctx.font = '12px "Inter", "Microsoft YaHei UI", sans-serif';
       ctx.textAlign = "center";
-      ctx.fillText("加载 Session 或导入文件后显示已保存区块", width / 2, height / 2);
+      ctx.fillText(tr("加载 Session 或导入文件后显示已保存区块", "Load a session or import a file to view saved chunks"), width / 2, height / 2);
       return;
     }
     const maxDensity = scope.chunks.reduce(

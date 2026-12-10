@@ -6,6 +6,8 @@
  * adjustments and a one-click reset back to the full loaded height bounds.
  */
 
+import { tr } from "@ludensagent/web/i18n";
+
 export interface HeightRange {
   readonly minY: number;
   readonly maxY: number;
@@ -27,7 +29,7 @@ export function createHeightSlider(
   container.innerHTML = `
     <div class="va-height-slider-card" data-disabled="true">
       <div class="va-height-slider-head">
-        <span class="va-height-slider-title">高度 Y</span>
+        <span class="va-height-slider-title">${tr("高度 Y", "Y-Layer")}</span>
         <span class="va-height-slider-val va-mono" data-role="hs-max">—</span>
       </div>
       <div class="va-height-slider-track-wrap" data-role="hs-track-wrap">
@@ -35,14 +37,14 @@ export function createHeightSlider(
           <div
             class="va-height-slider-fill"
             data-role="hs-fill"
-            title="拖动中间区域可整体上下平移切片范围"
+            title="${tr("拖动中间区域可整体上下平移切片范围", "Drag the highlighted bar to pan the vertical slice range")}"
           ></div>
           <button
             type="button"
             class="va-height-slider-thumb"
             data-role="hs-thumb-max"
             role="slider"
-            aria-label="最大渲染高度 Y"
+            aria-label="${tr("最大渲染高度 Y", "Maximum render Y-Layer")}"
             aria-orientation="vertical"
             disabled
           ></button>
@@ -51,7 +53,7 @@ export function createHeightSlider(
             class="va-height-slider-thumb"
             data-role="hs-thumb-min"
             role="slider"
-            aria-label="最小渲染高度 Y"
+            aria-label="${tr("最小渲染高度 Y", "Minimum render Y-Layer")}"
             aria-orientation="vertical"
             disabled
           ></button>
@@ -63,9 +65,9 @@ export function createHeightSlider(
           type="button"
           class="va-height-slider-reset"
           data-role="hs-reset"
-          title="重置为当前区域完整高度范围"
+          title="${tr("重置为当前区域完整高度范围", "Reset to full height bounds of the current region")}"
           disabled
-        >重置</button>
+        >${tr("重置", "Reset")}</button>
       </div>
     </div>
   `;

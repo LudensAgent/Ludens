@@ -80,15 +80,16 @@ function LifecycleResult({
 }: {
   readonly event: PackageLifecycleEventView | undefined;
 }) {
+  useLocale();
   if (event === undefined) return null;
   return (
     <p className="note" role="status">
-      操作 {event.kind} · {event.status}
+      {tr("操作", "Operation")} {event.kind} · {event.status}
       {event.result?.code !== null && event.result?.code !== undefined
         ? ` · ${String(event.result.code)}`
         : ""}
       {event.result?.step !== null && event.result?.step !== undefined
-        ? ` · 步骤 ${String(event.result.step)}`
+        ? tr(` · 步骤 ${String(event.result.step)}`, ` · step ${String(event.result.step)}`)
         : ""}
       {event.error === null ? "" : ` · ${event.error}`}
     </p>
@@ -277,7 +278,13 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
           packageId: selectedId,
         });
       }
-      toast.push(`已提交 ${lifecycleOperationLabel(kind)} 请求`, "info");
+      toast.push(
+        tr(
+          `已提交 ${lifecycleOperationLabel(kind)} 请求`,
+          `Submitted ${lifecycleOperationLabel(kind)} request`
+        ),
+        "info"
+      );
     }
   };
 
@@ -318,52 +325,58 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
       {(gateBlocked || operationRunning) && (
         <p className="note" role="status">
           {gateBlocked
-            ? `部署闸门：${gateState} · 活动 Run ${gateActiveRuns}`
-            : "正在变更游戏包，所有 Session 暂停推进。"}
+            ? tr(
+                `部署闸门：${gateState} · 活动 Run ${gateActiveRuns}`,
+                `Deployment gate: ${gateState} · Active runs: ${gateActiveRuns}`
+              )
+            : tr(
+                "正在变更游戏包，所有 Session 暂停推进。",
+                "Updating adapter package; all sessions are paused."
+              )}
         </p>
       )}
       {catalog.error !== undefined && <ErrorNote error={catalog.error} />}
       <div className={styles.split}>
-        <section className={`panel ${styles.section}`} aria-label="游戏包目录">
+        <section className={`panel ${styles.section}`} aria-label={tr("游戏包目录", "Adapter Package Catalog")}>
           <header className={styles.panelHeader}>
             <div className={styles.panelTitle}>
               <IconPuzzle size={15} className={styles.panelIcon} />
-              <h2>游戏包目录</h2>
+              <h2>{tr("游戏包目录", "Adapter Package Catalog")}</h2>
             </div>
-            <Badge>{entries.length} 个</Badge>
+            <Badge>{tr(`${entries.length} 个`, `${entries.length}`)}</Badge>
           </header>
           {entries.length > 3 && (
             <input
               type="search"
-              aria-label="筛选游戏包"
-              placeholder="搜索游戏 / 包 ID / 状态…"
+              aria-label={tr("筛选游戏包", "Filter adapter packages")}
+              placeholder={tr("搜索游戏 / 包 ID / 状态…", "Search game / package ID / state…")}
               value={query}
               onChange={(event) => setQuery(event.currentTarget.value)}
             />
           )}
           {catalog.loading && catalog.data === undefined ? (
-            <Loading label="正在读取目录…" />
+            <Loading label={tr("正在读取目录…", "Loading catalog…")} />
           ) : entries.length === 0 ? (
             <EmptyState
               icon={<IconPuzzle size={18} />}
-              title="目录中暂无游戏包"
-              description="当前部署未提供可用的游戏包目录。"
+              title={tr("目录中暂无游戏包", "No adapter packages in catalog")}
+              description={tr("当前部署未提供可用的游戏包目录。", "No adapter package catalog is available in this deployment.")}
             />
           ) : filteredEntries.length === 0 ? (
             <EmptyState
               icon={<IconPuzzle size={18} />}
-              title="没有匹配的游戏包"
-              description="没有匹配当前搜索的游戏包。"
+              title={tr("没有匹配的游戏包", "No matching adapter packages")}
+              description={tr("没有匹配当前搜索的游戏包。", "No adapter packages match the current search.")}
               action={
                 <button className="button sm" type="button" onClick={() => setQuery("")}>
-                  清除筛选
+                  {tr("清除筛选", "Clear filter")}
                 </button>
               }
             />
           ) : (
             <div className="table-scroll">
               <table className="data-table">
-                <thead><tr><th scope="col">游戏包</th><th scope="col">版本</th><th scope="col">状态</th></tr></thead>
+                <thead><tr><th scope="col">{tr("游戏包", "Adapter Package")}</th><th scope="col">{tr("版本", "Version")}</th><th scope="col">{tr("状态", "State")}</th></tr></thead>
                 <tbody>
                   {filteredEntries.map((item) => {
                     const presentation = adapterState(item.state);
@@ -377,7 +390,7 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
                         </th>
                         <td>
                           <span className="mono">{item.packageVersion}</span>
-                          {item.upgradeAvailable && <div className={styles.secondary}><Badge tone="warning">有新版本（只读提示）</Badge></div>}
+                          {item.upgradeAvailable && <div className={styles.secondary}><Badge tone="warning">{tr("有新版本（只读提示）", "Update available (read-only)")}</Badge></div>}
                         </td>
                         <td><Badge dot tone={presentation.tone}>{presentation.label}</Badge></td>
                       </tr>
@@ -394,20 +407,23 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
             {packageId !== undefined ? (
               <EmptyState
                 icon={<IconPuzzle size={18} />}
-                title="找不到该游戏包"
-                description="请从目录选择一个已链接的包。"
-                action={<a className="button sm" href="#/adapters">返回目录</a>}
+                title={tr("找不到该游戏包", "Adapter package not found")}
+                description={tr("请从目录选择一个已链接的包。", "Select a linked package from the catalog.")}
+                action={<a className="button sm" href="#/adapters">{tr("返回目录", "Back to catalog")}</a>}
               />
             ) : (
               <EmptyState
                 icon={<IconPuzzle size={18} />}
-                title="选择或安装游戏适配器"
-                description="安装并启用游戏包后，可在此查看知识资产、契约、基础技能与预检结果。"
+                title={tr("选择或安装游戏适配器", "Select or install a game adapter")}
+                description={tr(
+                  "安装并启用游戏包后，可在此查看知识资产、契约、基础技能与预检结果。",
+                  "Install and enable an adapter package to inspect knowledge assets, contracts, base skills, and pre-check results."
+                )}
               />
             )}
           </section>
         ) : (
-          <section className={`panel ${styles.section}`} aria-label={`${selectedEntry.gameId} 包详情`}>
+          <section className={`panel ${styles.section}`} aria-label={tr(`${selectedEntry.gameId} 包详情`, `${selectedEntry.gameId} package details`)}>
             <header className={styles.panelHeader}>
               <div>
                 <h2>{selectedEntry.gameId}</h2>
@@ -420,18 +436,18 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
             </header>
             {detail.error !== undefined && <ErrorNote error={detail.error} />}
             {detailView === null && detail.loading ? (
-              <Loading label="正在读取包详情…" />
+              <Loading label={tr("正在读取包详情…", "Loading package details…")} />
             ) : detailView === null ? null : (
               <>
                 <dl className={styles.facts}>
-                  <div><dt>适配器</dt><dd className="mono">{selectedEntry.adapterId}</dd></div>
-                  <div><dt>运行时版本</dt><dd className="mono">{selectedEntry.runtimeVersion}</dd></div>
-                  <div><dt>游戏 ID</dt><dd className="mono">{selectedEntry.gameId}</dd></div>
-                  <div><dt>模块</dt><dd className="mono">{selectedEntry.moduleId}</dd></div>
-                  <div className={styles.full}><dt>模块摘要</dt><dd className="mono">{selectedEntry.moduleDigest}</dd></div>
-                  <div className={styles.full}><dt>Manifest 摘要</dt><dd className="mono">{selectedEntry.manifestDigest}</dd></div>
-                  <div><dt>知识域</dt><dd>{detailView.record?.knowledgeDomains.join(" · ") || "—"}</dd></div>
-                  <div><dt>受影响的派生 skill</dt><dd>{detailView.affectedDerivedSkills === null ? "未知（Registry 读取失败）" : detailView.affectedDerivedSkills}</dd></div>
+                  <div><dt>{tr("适配器", "Adapter")}</dt><dd className="mono">{selectedEntry.adapterId}</dd></div>
+                  <div><dt>{tr("运行时版本", "Runtime Version")}</dt><dd className="mono">{selectedEntry.runtimeVersion}</dd></div>
+                  <div><dt>{tr("游戏 ID", "Game ID")}</dt><dd className="mono">{selectedEntry.gameId}</dd></div>
+                  <div><dt>{tr("模块", "Module")}</dt><dd className="mono">{selectedEntry.moduleId}</dd></div>
+                  <div className={styles.full}><dt>{tr("模块摘要", "Module Digest")}</dt><dd className="mono">{selectedEntry.moduleDigest}</dd></div>
+                  <div className={styles.full}><dt>{tr("Manifest 摘要", "Manifest Digest")}</dt><dd className="mono">{selectedEntry.manifestDigest}</dd></div>
+                  <div><dt>{tr("知识域", "Knowledge Domains")}</dt><dd>{detailView.record?.knowledgeDomains.join(" · ") || "—"}</dd></div>
+                  <div><dt>{tr("受影响的派生 skill", "Affected Derived Skills")}</dt><dd>{detailView.affectedDerivedSkills === null ? tr("未知（Registry 读取失败）", "Unknown (failed to read registry)") : detailView.affectedDerivedSkills}</dd></div>
                 </dl>
                 <PlanFacts detail={detailView} />
                 {persistedSteps.length > 0 && (
@@ -440,15 +456,18 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
                       className={styles.progress}
                       value={persistedSteps.filter((step) => step.status !== "failed").length}
                       max={persistedSteps.length}
-                      aria-label="生命周期步骤进度"
+                      aria-label={tr("生命周期步骤进度", "Lifecycle step progress")}
                     />
                     <span className="muted">
-                      {persistedSteps.filter((step) => step.status !== "failed").length}/{persistedSteps.length} 步已记录
+                      {tr(
+                        `${persistedSteps.filter((step) => step.status !== "failed").length}/${persistedSteps.length} 步已记录`,
+                        `${persistedSteps.filter((step) => step.status !== "failed").length}/${persistedSteps.length} steps recorded`
+                      )}
                     </span>
                   </div>
                 )}
                 <details className={styles.details}>
-                  <summary>生命周期步骤与历史</summary>
+                  <summary>{tr("生命周期步骤与历史", "Lifecycle Steps & History")}</summary>
                   <ol className={styles.recordList}>
                     {persistedSteps.map((step, index) => (
                       <li key={`${step.step}-${index}`}>
@@ -457,7 +476,7 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
                         {step.error !== undefined && <span className="muted">{step.error}</span>}
                       </li>
                     ))}
-                    {persistedSteps.length === 0 && <li className="muted">尚无步骤记录。</li>}
+                    {persistedSteps.length === 0 && <li className="muted">{tr("尚无步骤记录。", "No steps recorded yet.")}</li>}
                   </ol>
                   <ul className={styles.recordList}>
                     {(detailView.record?.history ?? []).map((item, index) => (
@@ -469,9 +488,9 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
                   </ul>
                 </details>
                 <details className={styles.details}>
-                  <summary>基础 skill 注册</summary>
+                  <summary>{tr("基础 skill 注册", "Base Skill Registrations")}</summary>
                   {detailView.registrations.length === 0 ? (
-                    <p className="muted">该包尚无注册记录。</p>
+                    <p className="muted">{tr("该包尚无注册记录。", "No registrations for this package yet.")}</p>
                   ) : (
                     <ul className={styles.recordList}>
                       {detailView.registrations.map((registration) => (
@@ -486,39 +505,42 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
               </>
             )}
             <p className="muted">
-              部署闸门：{gateState ?? "未知"}
-              {gateActiveRuns > 0 ? ` · 活动 Run ${gateActiveRuns}` : ""}
+              {tr("部署闸门：", "Deployment gate: ")}{gateState ?? tr("未知", "Unknown")}
+              {gateActiveRuns > 0 ? tr(` · 活动 Run ${gateActiveRuns}`, ` · Active runs: ${gateActiveRuns}`) : ""}
             </p>
             <div className="toolbar">
               <button className="button" type="button" onClick={() => void runPlan()} disabled={planning.busy}>
-                预检
+                {tr("预检", "Pre-check")}
               </button>
               {selectedEntry.state === "available" && (
                 <button className="button primary" type="button" onClick={() => void runPlan()} disabled={planning.busy}>
-                  安装…
+                  {tr("安装…", "Install…")}
                 </button>
               )}
               {selectedEntry.state === "installed" && (
                 <>
-                  <button className="button primary" type="button" onClick={() => setDialog("enable")}>启用…</button>
-                  <button className="button danger" type="button" disabled={detailView === null} onClick={() => setDialog("uninstall")}>卸载…</button>
+                  <button className="button primary" type="button" onClick={() => setDialog("enable")}>{tr("启用…", "Enable…")}</button>
+                  <button className="button danger" type="button" disabled={detailView === null} onClick={() => setDialog("uninstall")}>{tr("卸载…", "Uninstall…")}</button>
                 </>
               )}
               {selectedEntry.state === "enabled" && (
-                <button className="button" type="button" onClick={() => setDialog("disable")}>停用…</button>
+                <button className="button" type="button" onClick={() => setDialog("disable")}>{tr("停用…", "Disable…")}</button>
               )}
               {(selectedEntry.state === "install_failed" || selectedEntry.state === "uninstall_failed") && (
                 <button className="button primary" type="button" onClick={() => setDialog("retry")} disabled={lifecycle.busy}>
-                  重试{selectedEntry.state === "install_failed" ? "安装" : "卸载"}…
+                  {selectedEntry.state === "install_failed" ? tr("重试安装…", "Retry Install…") : tr("重试卸载…", "Retry Uninstall…")}
                 </button>
               )}
               {active !== null && <span className="muted mono">{active.kind} · {active.operationId}</span>}
             </div>
             {operationRunning && (
               <div className="stack">
-                <progress className={styles.progress} aria-label="生命周期操作进行中" />
+                <progress className={styles.progress} aria-label={tr("生命周期操作进行中", "Lifecycle operation in progress")} />
                 <span className="muted" role="status">
-                  正在执行 {lifecycleOperationLabel(active?.kind)}；步骤记录将在操作结束后更新。
+                  {tr(
+                    `正在执行 ${lifecycleOperationLabel(active?.kind)}；步骤记录将在操作结束后更新。`,
+                    `Executing ${lifecycleOperationLabel(active?.kind)}; step records will update after completion.`
+                  )}
                 </span>
               </div>
             )}
@@ -531,42 +553,47 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
 
       {dialog === "plan" && selectedEntry !== undefined && (
         <Modal
-          title={`${selectedEntry.gameId} 安装预检`}
-          closeLabel="关闭"
+          title={tr(`${selectedEntry.gameId} 安装预检`, `${selectedEntry.gameId} Install Pre-check`)}
+          closeLabel={tr("关闭", "Close")}
           onClose={() => setDialog(null)}
           footer={
             <button className="button primary" type="button" disabled={plan === undefined || !plan.ok || selectedEntry.state !== "available" || lifecycle.busy} onClick={() => void startLifecycle("install")}>
-              开始安装
+              {tr("开始安装", "Start Install")}
             </button>
           }
         >
-          {plan === undefined ? <p className="muted">正在计算安装计划…</p> : plan.ok ? (
+          {plan === undefined ? <p className="muted">{tr("正在计算安装计划…", "Computing install plan…")}</p> : plan.ok ? (
             <>
               <p className="muted">
-                预计导入 {plan.plan.knowledge.length} 篇知识，注册 {plan.plan.baseSkills.length} 个基础 skill；
-                完整性校验 {plan.plan.integrity.verified}/{plan.plan.integrity.files}。
+                {tr(
+                  `预计导入 ${plan.plan.knowledge.length} 篇知识，注册 ${plan.plan.baseSkills.length} 个基础 skill；完整性校验 ${plan.plan.integrity.verified}/${plan.plan.integrity.files}。`,
+                  `Will import ${plan.plan.knowledge.length} knowledge doc(s) and register ${plan.plan.baseSkills.length} base skill(s); integrity check ${plan.plan.integrity.verified}/${plan.plan.integrity.files}.`
+                )}
               </p>
               <dl className={styles.facts}>
-                <div><dt>运行时可信</dt><dd>{plan.plan.allowlist.runtimeTrusted ? "是（catalog）" : "否"}</dd></div>
-                <div><dt>允许列表已批准</dt><dd>{plan.plan.allowlist.approved ? "是" : "否"}</dd></div>
+                <div><dt>{tr("运行时可信", "Runtime Trusted")}</dt><dd>{plan.plan.allowlist.runtimeTrusted ? tr("是（catalog）", "Yes (catalog)") : tr("否", "No")}</dd></div>
+                <div><dt>{tr("允许列表已批准", "Allowlist Approved")}</dt><dd>{plan.plan.allowlist.approved ? tr("是", "Yes") : tr("否", "No")}</dd></div>
               </dl>
-              <p className="note">预检不写入任何存储；安装期间部署闸门会排空活动 Run。</p>
+              <p className="note">{tr("预检不写入任何存储；安装期间部署闸门会排空活动 Run。", "Pre-check does not write to storage; the deployment gate will drain active runs during installation.")}</p>
             </>
           ) : (
             <p className="note" role="alert">
-              预检失败：{plan.code} · 步骤 {plan.step} · {plan.reason}
+              {tr(
+                `预检失败：${plan.code} · 步骤 ${plan.step} · ${plan.reason}`,
+                `Pre-check failed: ${plan.code} · step ${plan.step} · ${plan.reason}`
+              )}
             </p>
           )}
         </Modal>
       )}
       {dialog === "enable" && selectedEntry !== undefined && (
         <Modal
-          title={`启用 ${selectedEntry.gameId}？`}
-          closeLabel="关闭"
+          title={tr(`启用 ${selectedEntry.gameId}？`, `Enable ${selectedEntry.gameId}?`)}
+          closeLabel={tr("关闭", "Close")}
           onClose={() => setDialog(null)}
-          footer={<button className="button primary" type="button" disabled={lifecycle.busy} onClick={() => void startLifecycle("enable")}>确认启用</button>}
+          footer={<button className="button primary" type="button" disabled={lifecycle.busy} onClick={() => void startLifecycle("enable")}>{tr("确认启用", "Confirm Enable")}</button>}
         >
-          <p className="muted">启用会写入允许列表。已启用包对新建 Session 可用；运行中的 Session 保留当前 discovery。</p>
+          <p className="muted">{tr("启用会写入允许列表。已启用包对新建 Session 可用；运行中的 Session 保留当前 discovery。", "Enabling adds this package to the allowlist. Enabled packages are available to new sessions; running sessions keep their current discovery.")}</p>
           <dl className={styles.facts}>
             {enableConfirmation(selectedEntry).map((row) => (
               <div key={row.label}><dt>{row.label}</dt><dd className="mono">{row.value}</dd></div>
@@ -576,46 +603,50 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
       )}
       {dialog === "disable" && selectedEntry !== undefined && (
         <Modal
-          title={`停用 ${selectedEntry.gameId}？`}
-          closeLabel="关闭"
+          title={tr(`停用 ${selectedEntry.gameId}？`, `Disable ${selectedEntry.gameId}?`)}
+          closeLabel={tr("关闭", "Close")}
           onClose={() => setDialog(null)}
-          footer={<button className="button danger" type="button" disabled={lifecycle.busy} onClick={() => void startLifecycle("disable")}>确认停用</button>}
+          footer={<button className="button danger" type="button" disabled={lifecycle.busy} onClick={() => void startLifecycle("disable")}>{tr("确认停用", "Confirm Disable")}</button>}
         >
           {inUse.length > 0 ? (
-            <p>以下 Session 正在使用该包：{inUse.map((key) => (
+            <p>{tr("以下 Session 正在使用该包：", "The following sessions are using this package: ")}{inUse.map((key) => (
               <a key={key} className={styles.rowLink} href={`#/sessions/${encodeURIComponent(key)}`}>{key}</a>
-            ))}。服务端可能以 <code>sessions_active</code> 拒绝停用。</p>
+            ))}{tr("。服务端可能以 ", ". The server may reject disabling with ")}<code>sessions_active</code>{tr(" 拒绝停用。", ".")}</p>
           ) : (
-            <p>当前没有引用该包的未关闭 Session。</p>
+            <p>{tr("当前没有引用该包的未关闭 Session。", "No active sessions currently reference this package.")}</p>
           )}
-          <p className="muted">停用只影响新建 Session；知识、注册与运行中的 Session 不受影响。</p>
+          <p className="muted">{tr("停用只影响新建 Session；知识、注册与运行中的 Session 不受影响。", "Disabling only affects new sessions; knowledge, registrations, and running sessions are unaffected.")}</p>
         </Modal>
       )}
       {dialog === "uninstall" && selectedEntry !== undefined && summary !== null && (
         <Modal
-          title={`卸载 ${selectedEntry.gameId} ${selectedEntry.packageVersion}？`}
-          closeLabel="关闭"
+          title={tr(`卸载 ${selectedEntry.gameId} ${selectedEntry.packageVersion}？`, `Uninstall ${selectedEntry.gameId} ${selectedEntry.packageVersion}?`)}
+          closeLabel={tr("关闭", "Close")}
           onClose={() => setDialog(null)}
-          footer={<button className="button danger" type="button" disabled={lifecycle.busy} onClick={() => void startLifecycle("uninstall")}>确认卸载</button>}
+          footer={<button className="button danger" type="button" disabled={lifecycle.busy} onClick={() => void startLifecycle("uninstall")}>{tr("确认卸载", "Confirm Uninstall")}</button>}
         >
-          <p>数据保留，不物理删除。</p>
+          <p>{tr("数据保留，不物理删除。", "Data is retained and not physically deleted.")}</p>
           <ul className={styles.recordList}>
             {summary.retained.map((line) => <li key={line}>{line}</li>)}
-            <li>受影响的派生 skill：{summary.affectedDerivedSkills === null ? "未知" : summary.affectedDerivedSkills} 个</li>
-            <li>知识域：{summary.knowledgeDomains.join(" · ") || "—"}</li>
+            <li>{tr("受影响的派生 skill：", "Affected derived skills: ")}{summary.affectedDerivedSkills === null ? tr("未知", "Unknown") : summary.affectedDerivedSkills}{tr(" 个", "")}</li>
+            <li>{tr("知识域：", "Knowledge domains: ")}{summary.knowledgeDomains.join(" · ") || "—"}</li>
           </ul>
           {inUse.length > 0 && (
-            <p>以下 Session 仍引用该包：{inUse.map((key) => (
+            <p>{tr("以下 Session 仍引用该包：", "The following sessions still reference this package: ")}{inUse.map((key) => (
               <a key={key} className={styles.rowLink} href={`#/sessions/${encodeURIComponent(key)}`}>{key}</a>
-            ))}。服务端会以 <code>sessions_active</code> 拒绝卸载。</p>
+            ))}{tr("。服务端会以 ", ". The server will reject uninstalling with ")}<code>sessions_active</code>{tr(" 拒绝卸载。", ".")}</p>
           )}
-          <p className="note">卸载要求包已停用，且没有未关闭的 Session 引用它。派生 skill 仍保留，但其依赖可能不可用。</p>
+          <p className="note">{tr("卸载要求包已停用，且没有未关闭的 Session 引用它。派生 skill 仍保留，但其依赖可能不可用。", "Uninstalling requires the package to be disabled with no active sessions referencing it. Derived skills are retained, but their dependencies may become unavailable.")}</p>
         </Modal>
       )}
       {dialog === "retry" && selectedEntry !== undefined && (
         <Modal
-          title={`确认重试${selectedEntry.state === "install_failed" ? "安装" : "卸载"} ${selectedEntry.gameId}？`}
-          closeLabel="关闭"
+          title={
+            selectedEntry.state === "install_failed"
+              ? tr(`确认重试安装 ${selectedEntry.gameId}？`, `Retry installing ${selectedEntry.gameId}?`)
+              : tr(`确认重试卸载 ${selectedEntry.gameId}？`, `Retry uninstalling ${selectedEntry.gameId}?`)
+          }
+          closeLabel={tr("关闭", "Close")}
           onClose={() => setDialog(null)}
           footer={
             <button
@@ -624,15 +655,19 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
               disabled={lifecycle.busy}
               onClick={() => void startLifecycle("retry")}
             >
-              确认重试{selectedEntry.state === "install_failed" ? "安装" : "卸载"}
+              {selectedEntry.state === "install_failed"
+                ? tr("确认重试安装", "Confirm Retry Install")
+                : tr("确认重试卸载", "Confirm Retry Uninstall")}
             </button>
           }
         >
           <p>
-            将重新执行 <code>{selectedEntry.packageId}</code> 的
-            {selectedEntry.state === "install_failed" ? "安装" : "卸载"}流水线。
+            {tr("将重新执行 ", "This will re-run the ")}<code>{selectedEntry.packageId}</code>
+            {selectedEntry.state === "install_failed"
+              ? tr(" 的安装流水线。", " install pipeline.")
+              : tr(" 的卸载流水线。", " uninstall pipeline.")}
           </p>
-          <p className="note">操作期间部署闸门会排空活动 Run，请确认当前无需要保持连续执行的会话。</p>
+          <p className="note">{tr("操作期间部署闸门会排空活动 Run，请确认当前无需要保持连续执行的会话。", "The deployment gate will drain active runs during this operation. Make sure no sessions require uninterrupted execution.")}</p>
         </Modal>
       )}
     </div>
@@ -640,23 +675,27 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
 }
 
 function PlanFacts({ detail }: { detail: PackageDetailView }) {
+  useLocale();
   if (detail.plan.ok) {
     const plan = detail.plan.plan;
     return (
       <dl className={styles.facts}>
-        <div><dt>知识资产</dt><dd>{plan.knowledge.length} 篇</dd></div>
-        <div><dt>契约</dt><dd>{plan.contracts.length} 份</dd></div>
-        <div><dt>基础 skill</dt><dd>{plan.baseSkills.length} 个</dd></div>
-        <div><dt>完整性</dt><dd>{plan.integrity.verified}/{plan.integrity.files} 通过</dd></div>
-        <div><dt>观测 / 事件契约</dt><dd>{plan.observationContracts.length} / {plan.eventContracts.length}</dd></div>
-        <div><dt>知识域</dt><dd>{plan.knowledgeDomains.map((domain) => domain.domainId).join(" · ") || "—"}</dd></div>
-        <div className={styles.full}><dt>来源</dt><dd className="muted">{plan.manifest.provenance?.publisher ?? "—"} · {plan.manifest.provenance?.source ?? "—"} · {plan.manifest.provenance?.builtAt ?? "—"}</dd></div>
+        <div><dt>{tr("知识资产", "Knowledge Assets")}</dt><dd>{tr(`${plan.knowledge.length} 篇`, `${plan.knowledge.length}`)}</dd></div>
+        <div><dt>{tr("契约", "Contracts")}</dt><dd>{tr(`${plan.contracts.length} 份`, `${plan.contracts.length}`)}</dd></div>
+        <div><dt>{tr("基础 skill", "Base Skills")}</dt><dd>{tr(`${plan.baseSkills.length} 个`, `${plan.baseSkills.length}`)}</dd></div>
+        <div><dt>{tr("完整性", "Integrity")}</dt><dd>{tr(`${plan.integrity.verified}/${plan.integrity.files} 通过`, `${plan.integrity.verified}/${plan.integrity.files} verified`)}</dd></div>
+        <div><dt>{tr("观测 / 事件契约", "Observation / Event Contracts")}</dt><dd>{plan.observationContracts.length} / {plan.eventContracts.length}</dd></div>
+        <div><dt>{tr("知识域", "Knowledge Domains")}</dt><dd>{plan.knowledgeDomains.map((domain) => domain.domainId).join(" · ") || "—"}</dd></div>
+        <div className={styles.full}><dt>{tr("来源", "Provenance")}</dt><dd className="muted">{plan.manifest.provenance?.publisher ?? "—"} · {plan.manifest.provenance?.source ?? "—"} · {plan.manifest.provenance?.builtAt ?? "—"}</dd></div>
       </dl>
     );
   }
   return (
     <p className="note" role="status">
-      预检未通过：{detail.plan.code} · {detail.plan.step} · {detail.plan.reason}
+      {tr(
+        `预检未通过：${detail.plan.code} · ${detail.plan.step} · ${detail.plan.reason}`,
+        `Pre-check failed: ${detail.plan.code} · ${detail.plan.step} · ${detail.plan.reason}`
+      )}
     </p>
   );
 }
@@ -687,21 +726,24 @@ export function ModelsPage() {
       />
       {providers.error !== undefined && <ErrorNote error={providers.error} />}
       <div className={styles.split}>
-        <section className={`panel ${styles.section}`} aria-label="Provider 列表">
+        <section className={`panel ${styles.section}`} aria-label={tr("Provider 列表", "Provider List")}>
           <header className={styles.panelHeader}>
             <div className={styles.panelTitle}>
               <IconCpu size={15} className={styles.panelIcon} />
               <h2>Provider</h2>
             </div>
-            <Badge>{list.length} 个</Badge>
+            <Badge>{tr(`${list.length} 个`, `${list.length}`)}</Badge>
           </header>
           {providers.loading && providers.data === undefined ? (
-            <Loading label="正在读取 Provider…" />
+            <Loading label={tr("正在读取 Provider…", "Loading providers…")} />
           ) : list.length === 0 ? (
             <EmptyState
               icon={<IconCpu size={18} />}
-              title="尚未配置 Provider"
-              description="添加一个大模型接口后，Agent 档案即可绑定并进行连通性测试。"
+              title={tr("尚未配置 Provider", "No providers configured")}
+              description={tr(
+                "添加一个大模型接口后，Agent 档案即可绑定并进行连通性测试。",
+                "Add a model provider so agent profiles can bind to it and run connectivity checks."
+              )}
               action={
                 <button
                   className="button primary sm"
@@ -709,7 +751,7 @@ export function ModelsPage() {
                   onClick={() => { setCreating(true); setSelectedId(undefined); }}
                 >
                   <IconPlus size={14} />
-                  <span>添加 Provider</span>
+                  <span>{tr("添加 Provider", "Add Provider")}</span>
                 </button>
               }
             />
@@ -728,7 +770,7 @@ export function ModelsPage() {
                     <strong className="mono">{provider.providerId}</strong>
                     <span className={`muted ${styles.secondary}`}>{provider.kind} · {provider.baseUrl}</span>
                   </span>
-                  <Badge>{provider.apiKeyMask ?? (provider.hasApiKey ? "已配置密钥" : "无密钥")}</Badge>
+                  <Badge>{provider.apiKeyMask ?? (provider.hasApiKey ? tr("已配置密钥", "Key configured") : tr("无密钥", "No key"))}</Badge>
                 </button>
               ))}
             </div>
@@ -746,8 +788,11 @@ export function ModelsPage() {
           <section className={`panel ${styles.section}`}>
             <EmptyState
               icon={<IconCpu size={18} />}
-              title="选择或添加模型 Provider"
-              description="在左侧选择已有 Provider 查看接口配置并测试连通性，或点击右上角添加新的模型接口。"
+              title={tr("选择或添加模型 Provider", "Select or add a Model Provider")}
+              description={tr(
+                "在左侧选择已有 Provider 查看接口配置并测试连通性，或点击右上角添加新的模型接口。",
+                "Select an existing provider on the left to inspect its configuration and test connectivity, or add a new model provider."
+              )}
               action={
                 <button
                   className="button sm"
@@ -755,7 +800,7 @@ export function ModelsPage() {
                   onClick={() => { setCreating(true); setSelectedId(undefined); }}
                 >
                   <IconPlus size={14} />
-                  <span>添加 Provider</span>
+                  <span>{tr("添加 Provider", "Add Provider")}</span>
                 </button>
               }
             />
@@ -773,7 +818,12 @@ function parseHeaders(text: string): Record<string, string> {
     if (trimmed.length === 0) continue;
     const separator = trimmed.indexOf(":");
     if (separator <= 0) {
-      throw new Error("额外请求头每行必须使用 Name: value 格式。");
+      throw new Error(
+        tr(
+          "额外请求头每行必须使用 Name: value 格式。",
+          "Each extra header line must use the Name: value format."
+        )
+      );
     }
     headers[trimmed.slice(0, separator).trim()] = trimmed.slice(separator + 1).trim();
   }
@@ -791,6 +841,7 @@ function ProviderForm({
   readonly onDeleted: () => void;
   readonly onReload: () => void;
 }) {
+  useLocale();
   const { api } = useConsole();
   const toast = useToast();
   const creating = provider === undefined;
@@ -844,15 +895,15 @@ function ProviderForm({
     );
     if (saved !== undefined) {
       setApiKey("");
-      setNotice("已保存。");
-      toast.push(`Provider ${saved.providerId} 已保存`, "positive");
+      setNotice(tr("已保存。", "Saved."));
+      toast.push(tr(`Provider ${saved.providerId} 已保存`, `Provider ${saved.providerId} saved`), "positive");
       onSaved(saved);
     }
   };
 
   const runCheck = async () => {
     if (provider === undefined || model.trim().length === 0) {
-      setNotice("请填写用于检查的模型 ID。");
+      setNotice(tr("请填写用于检查的模型 ID。", "Enter a model ID to check."));
       return;
     }
     setCheck(undefined);
@@ -865,7 +916,7 @@ function ProviderForm({
     const result = await remove.run(() => api.deleteProvider(provider.providerId, provider.revision));
     if (result !== undefined) {
       setConfirmDelete(false);
-      toast.push(`已删除 Provider ${provider.providerId}`, "info");
+      toast.push(tr(`已删除 Provider ${provider.providerId}`, `Deleted provider ${provider.providerId}`), "info");
       onDeleted();
     }
   };
@@ -873,70 +924,70 @@ function ProviderForm({
   return (
     <form className={`panel ${styles.section}`} autoComplete="off" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
       <header className={styles.panelHeader}>
-        <h2>{creating ? "添加 Provider" : provider.providerId}</h2>
+        <h2>{creating ? tr("添加 Provider", "Add Provider") : provider.providerId}</h2>
         {!creating && <Badge>revision {provider.revision}</Badge>}
       </header>
       <div className="form-grid">
         <label className="field">Provider ID
           <input required name="providerId" placeholder="provider-name" value={providerId} disabled={!creating} onChange={(event) => setProviderId(event.currentTarget.value)} />
         </label>
-        <label className="field">接口类型
+        <label className="field">{tr("接口类型", "API Type")}
           <select name="kind" value={kind} onChange={(event) => setKind(event.currentTarget.value === "deepseek" ? "deepseek" : "openai-compatible")}>
-            <option value="openai-compatible">OpenAI 兼容</option>
+            <option value="openai-compatible">{tr("OpenAI 兼容", "OpenAI-Compatible")}</option>
             <option value="deepseek">DeepSeek</option>
           </select>
         </label>
         <label className="field">Base URL
           <input required name="baseUrl" type="url" placeholder="https://example.com/v1" value={baseUrl} onChange={(event) => setBaseUrl(event.currentTarget.value)} />
         </label>
-        <label className="field">reasoning effort（可选）
+        <label className="field">{tr("reasoning effort（可选）", "Reasoning Effort (optional)")}
           <select name="reasoningEffort" value={reasoningEffort} onChange={(event) => setReasoningEffort(event.currentTarget.value as typeof reasoningEffort)}>
-            <option value="">未设置</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="max">max</option>
+            <option value="">{tr("未设置", "Unset")}</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="max">max</option>
           </select>
         </label>
         <label className="field">API Key
-          <input name="apiKey" type="password" autoComplete="new-password" value={apiKey} onChange={(event) => setApiKey(event.currentTarget.value)} placeholder={provider?.apiKeyMask ?? "输入凭据"} />
-          <small className="muted">留空表示沿用现有密钥。密钥不会回读。</small>
+          <input name="apiKey" type="password" autoComplete="new-password" value={apiKey} onChange={(event) => setApiKey(event.currentTarget.value)} placeholder={provider?.apiKeyMask ?? tr("输入凭据", "Enter credential")} />
+          <small className="muted">{tr("留空表示沿用现有密钥。密钥不会回读。", "Leave blank to keep the existing key. Keys are never read back.")}</small>
         </label>
-        <label className={`field ${styles.full}`}>额外请求头（可选）
+        <label className={`field ${styles.full}`}>{tr("额外请求头（可选）", "Extra Headers (optional)")}
           <textarea name="headers" rows={2} value={headers} onChange={(event) => setHeaders(event.currentTarget.value)} placeholder="Header-Name: value" />
         </label>
       </div>
       <div className="toolbar">
-        <button className="button primary" type="submit" disabled={save.busy}>{save.busy ? "保存中…" : "保存"}</button>
+        <button className="button primary" type="submit" disabled={save.busy}>{save.busy ? tr("保存中…", "Saving…") : tr("保存", "Save")}</button>
         {!creating && (
           <button className="button danger" type="button" onClick={() => setConfirmDelete(true)}>
             <IconTrash size={13} />
-            <span>删除</span>
+            <span>{tr("删除", "Delete")}</span>
           </button>
         )}
       </div>
       <ErrorNote error={save.error} />
       {isApiError(save.error) && save.error.code === "revision_conflict" && (
-        <button className="button" type="button" onClick={onReload}>重新加载 Provider</button>
+        <button className="button" type="button" onClick={onReload}>{tr("重新加载 Provider", "Reload Provider")}</button>
       )}
       <ErrorNote error={remove.error} />
       {notice !== null && <p className="note" role="status">{notice}</p>}
       {!creating && (
-        <div className="panel stack" aria-label="连接检查">
+        <div className="panel stack" aria-label={tr("连接检查", "Connectivity Check")}>
           <div className="form-grid">
-            <label className="field">检查模型 ID
+            <label className="field">{tr("检查模型 ID", "Model ID to Check")}
               <input name="checkModel" value={model} onChange={(event) => setModel(event.currentTarget.value)} placeholder="fast-model" />
             </label>
             <div className="toolbar" style={{ alignSelf: "end" }}>
-              <button className="button" type="button" disabled={checking.busy} onClick={() => void runCheck()}>检查连接</button>
+              <button className="button" type="button" disabled={checking.busy} onClick={() => void runCheck()}>{tr("检查连接", "Check Connection")}</button>
             </div>
           </div>
           <ErrorNote error={checking.error} />
           {check !== undefined && (
             check.ok ? (
               <p className="note" role="status">
-                通过 · {check.latencyMs} ms · 结束原因 <code>{check.finishReason}</code> ·
-                {" "}{JSON.stringify(check.usage ?? "未返回 usage")}
+                {tr("通过", "Passed")} · {check.latencyMs} ms · {tr("结束原因", "Finish reason")} <code>{check.finishReason}</code> ·
+                {" "}{JSON.stringify(check.usage ?? tr("未返回 usage", "no usage returned"))}
               </p>
             ) : (
               <p className="note" role="alert">
-                检查失败 · {check.code}：{check.message}{check.retryable === true ? "（可重试）" : ""}
+                {tr("检查失败", "Check failed")} · {check.code}{tr("：", ": ")}{check.message}{check.retryable === true ? tr("（可重试）", " (retryable)") : ""}
               </p>
             )
           )}
@@ -944,13 +995,13 @@ function ProviderForm({
       )}
       {!creating && confirmDelete && (
         <Modal
-          title={`删除 ${provider.providerId}？`}
+          title={tr(`删除 ${provider.providerId}？`, `Delete ${provider.providerId}?`)}
           size="sm"
-          closeLabel="关闭"
+          closeLabel={tr("关闭", "Close")}
           onClose={() => setConfirmDelete(false)}
-          footer={<button className="button danger" type="button" disabled={remove.busy} onClick={() => void runDelete()}>确认删除</button>}
+          footer={<button className="button danger" type="button" disabled={remove.busy} onClick={() => void runDelete()}>{tr("确认删除", "Confirm Delete")}</button>}
         >
-          <p>依赖该 Provider 的档案将无法再调用模型。服务端在 Provider 仍被引用时会拒绝删除。</p>
+          <p>{tr("依赖该 Provider 的档案将无法再调用模型。服务端在 Provider 仍被引用时会拒绝删除。", "Profiles relying on this provider will no longer be able to call models. The server rejects deletion while the provider is still referenced.")}</p>
         </Modal>
       )}
     </form>
@@ -970,7 +1021,10 @@ const MIND_DEFAULTS = {
   deliberate: { reasoning: true, modelCalls: 6, toolCalls: 24, durationMs: 120_000, outputTokens: 8_000 },
 } as const;
 
-const MIND_LABELS = { fast: "快速心智", deliberate: "深度心智" } as const;
+const MIND_LABELS = {
+  fast: { zh: "快速心智", en: "Fast Mind" },
+  deliberate: { zh: "深度心智", en: "Deliberate Mind" },
+} as const;
 
 const DEFAULT_FIELDS = {
   maxModelCalls: "modelCalls",
@@ -1076,21 +1130,24 @@ export function ProfilesPage({ profileId }: { profileId?: string }) {
       />
       {profiles.error !== undefined && <ErrorNote error={profiles.error} />}
       <div className={styles.split}>
-        <section className={`panel ${styles.section}`} aria-label="Agent 档案列表">
+        <section className={`panel ${styles.section}`} aria-label={tr("Agent 档案列表", "Agent Profiles List")}>
           <header className={styles.panelHeader}>
             <div className={styles.panelTitle}>
               <IconUserCog size={15} className={styles.panelIcon} />
-              <h2>档案列表</h2>
+              <h2>{tr("档案列表", "Profiles")}</h2>
             </div>
-            <Badge>{list.length} 个</Badge>
+            <Badge>{tr(`${list.length} 个`, `${list.length}`)}</Badge>
           </header>
           {profiles.loading && profiles.data === undefined ? (
-            <Loading label="正在读取档案…" />
+            <Loading label={tr("正在读取档案…", "Loading profiles…")} />
           ) : list.length === 0 ? (
             <EmptyState
-              title="尚未创建档案"
-              description="创建一个 Agent 档案以配置人格、记忆作用域及快速/深度双心智模型。"
-              action={<a className="button primary sm" href="#/profiles/new">新建档案</a>}
+              title={tr("尚未创建档案", "No profiles created")}
+              description={tr(
+                "创建一个 Agent 档案以配置人格、记忆作用域及快速/深度双心智模型。",
+                "Create an agent profile to configure persona, memory isolation, and fast/deliberate mind models."
+              )}
+              action={<a className="button primary sm" href="#/profiles/new">{tr("新建档案", "New Profile")}</a>}
             />
           ) : (
             <ul className={styles.profileList}>
@@ -1110,7 +1167,7 @@ export function ProfilesPage({ profileId }: { profileId?: string }) {
                         </span>
                       </span>
                       <Badge tone="neutral">
-                        按会话隔离
+                        {tr("按会话隔离", "Per-session")}
                       </Badge>
                     </a>
                   </li>
@@ -1123,10 +1180,10 @@ export function ProfilesPage({ profileId }: { profileId?: string }) {
         <div className="stack">
           {profileId !== undefined && !creating && selected === undefined && profiles.data !== undefined ? (
             <section className={`panel ${styles.section}`}>
-              <h2>找不到该档案</h2>
-              <p className="muted">请从左侧列表选择已有档案，或新建一个档案。</p>
+              <h2>{tr("找不到该档案", "Profile not found")}</h2>
+              <p className="muted">{tr("请从左侧列表选择已有档案，或新建一个档案。", "Select an existing profile from the list on the left, or create a new one.")}</p>
               <div>
-                <a className="button" href="#/profiles">返回档案</a>
+                <a className="button" href="#/profiles">{tr("返回档案", "Back to Profiles")}</a>
               </div>
             </section>
           ) : creating || selected !== undefined ? (
@@ -1145,8 +1202,8 @@ export function ProfilesPage({ profileId }: { profileId?: string }) {
           ) : (
             <section className={`panel ${styles.section}`}>
               <EmptyState
-                title="选择或新建 Agent 档案"
-                description="点击左侧档案查看和编辑其人格与心智预算。"
+                title={tr("选择或新建 Agent 档案", "Select or create an Agent Profile")}
+                description={tr("点击左侧档案查看和编辑其人格与心智预算。", "Select a profile on the left to view and edit its persona and mind budgets.")}
               />
             </section>
           )}
@@ -1171,6 +1228,7 @@ function ProfileForm({
   readonly onSaved: () => void;
   readonly onDeleted: () => void;
 }) {
+  useLocale();
   const { api } = useConsole();
   const toast = useToast();
   const creating = profile === undefined;
@@ -1219,14 +1277,19 @@ function ProfileForm({
 
   const submit = async () => {
     if (providerId === "") {
-      setNotice("请先在模型页配置一个 Provider。");
+      setNotice(tr("请先在模型页配置一个 Provider。", "Configure a provider on the Models page first."));
       return;
     }
     if (
       fastThinkingGuidance.trim().length > MAX_THINKING_GUIDANCE_CHARS ||
       deepThinkingGuidance.trim().length > MAX_THINKING_GUIDANCE_CHARS
     ) {
-      setNotice(`思考引导词最多 ${MAX_THINKING_GUIDANCE_CHARS} 字符。`);
+      setNotice(
+        tr(
+          `思考引导词最多 ${MAX_THINKING_GUIDANCE_CHARS} 字符。`,
+          `Thinking guidance must be at most ${MAX_THINKING_GUIDANCE_CHARS} characters.`
+        )
+      );
       return;
     }
     const draft: AgentProfileDraftView = {
@@ -1265,8 +1328,8 @@ function ProfileForm({
         : api.updateProfile(profile.profileId, profile.revision, draft)
     );
     if (saved !== undefined) {
-      setNotice("已保存。修改人格在新建或重启 Session 后生效。");
-      toast.push(`档案 ${saved.displayName} 已保存`, "positive");
+      setNotice(tr("已保存。修改人格在新建或重启 Session 后生效。", "Saved. Persona changes take effect in new or restarted sessions."));
+      toast.push(tr(`档案 ${saved.displayName} 已保存`, `Profile ${saved.displayName} saved`), "positive");
       onSaved();
       if (creating) window.location.hash = `#/profiles/${encodeURIComponent(saved.profileId)}`;
     }
@@ -1277,7 +1340,7 @@ function ProfileForm({
     const result = await remove.run(() => api.deleteProfile(profile.profileId, profile.revision));
     if (result !== undefined) {
       setConfirmDelete(false);
-      toast.push(`已删除档案 ${profile.displayName}`, "info");
+      toast.push(tr(`已删除档案 ${profile.displayName}`, `Deleted profile ${profile.displayName}`), "info");
       onDeleted();
     }
   };
@@ -1286,60 +1349,60 @@ function ProfileForm({
     <form className="stack" autoComplete="off" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
       <section className={`panel ${styles.section}`}>
         <header className={styles.panelHeader}>
-          <h2>{profile === undefined ? "新建档案" : profile.displayName}</h2>
+          <h2>{profile === undefined ? tr("新建档案", "New Profile") : profile.displayName}</h2>
           <div className="toolbar">
             {profile !== undefined && <Badge>revision {profile.revision}</Badge>}
-            {profile !== undefined && <button className="button danger" type="button" onClick={() => setConfirmDelete(true)}>删除</button>}
-            <button className="button primary" type="submit" disabled={save.busy}>{save.busy ? "保存中…" : "保存"}</button>
+            {profile !== undefined && <button className="button danger" type="button" onClick={() => setConfirmDelete(true)}>{tr("删除", "Delete")}</button>}
+            <button className="button primary" type="submit" disabled={save.busy}>{save.busy ? tr("保存中…", "Saving…") : tr("保存", "Save")}</button>
           </div>
         </header>
         <div className="form-grid">
-          <label className="field">档案 ID
+          <label className="field">{tr("档案 ID", "Profile ID")}
             <input required name="profileId" value={profileId} disabled={!creating} onChange={(event) => setProfileId(event.currentTarget.value)} placeholder="profile-id" />
           </label>
-          <label className="field">显示名称
+          <label className="field">{tr("显示名称", "Display Name")}
             <input required name="displayName" value={displayName} onChange={(event) => setDisplayName(event.currentTarget.value)} />
           </label>
-          <label className="field">模型 Provider
+          <label className="field">{tr("模型 Provider", "Model Provider")}
             <select name="profileProvider" value={providerId} onChange={(event) => setProviderId(event.currentTarget.value)}>
-              {providers.length === 0 && <option value="">尚未配置</option>}
+              {providers.length === 0 && <option value="">{tr("尚未配置", "Not configured")}</option>}
               {providers.map((provider) => <option key={provider.providerId} value={provider.providerId}>{provider.providerId}</option>)}
             </select>
           </label>
-          <label className={`field ${styles.full}`}>人格
+          <label className={`field ${styles.full}`}>{tr("人格", "Persona")}
             <textarea name="persona" rows={4} value={persona} onChange={(event) => setPersona(event.currentTarget.value)} />
-            <small className="muted">人格描述 Agent 的身份和性格，不要写游戏路线、步骤或清单。游戏路线、步骤和资源取舍由 Agent 自行决定。</small>
+            <small className="muted">{tr("人格描述 Agent 的身份和性格，不要写游戏路线、步骤或清单。游戏路线、步骤和资源取舍由 Agent 自行决定。", "Persona describes the agent's identity and traits—do not include gameplay routes, walkthroughs, or checklists. The agent decides its own goals, steps, and resource trade-offs.")}</small>
           </label>
         </div>
-        <p className="muted">每个 Session 独立隔离记忆、派生技能、世界模型与蓝图；档案仅定义人格与模型配置。</p>
+        <p className="muted">{tr("每个 Session 独立隔离记忆、派生技能、世界模型与蓝图；档案仅定义人格与模型配置。", "Each session isolates memory, derived skills, world models, and blueprints; profiles only define persona and model settings.")}</p>
         {providersError !== undefined && <ErrorNote error={providersError} />}
-        {providers.length === 0 && <p className="note">尚未配置 Provider。<a className={styles.rowLink} href="#/models">前往模型页</a></p>}
+        {providers.length === 0 && <p className="note">{tr("尚未配置 Provider。", "No provider configured yet.")}<a className={styles.rowLink} href="#/models">{tr("前往模型页", "Go to Models")}</a></p>}
         <ErrorNote error={save.error} />
         {isApiError(save.error) && save.error.code === "revision_conflict" && (
           <div className="stack">
-            <button className="button" type="button" onClick={onReload}>重新加载档案</button>
-            <p className="muted">草稿保留在下方表单中；重新加载后对照服务端当前值，再次保存会使用最新 revision。</p>
+            <button className="button" type="button" onClick={onReload}>{tr("重新加载档案", "Reload Profile")}</button>
+            <p className="muted">{tr("草稿保留在下方表单中；重新加载后对照服务端当前值，再次保存会使用最新 revision。", "Your draft is preserved below; reload to compare with the current server values, then save again with the latest revision.")}</p>
           </div>
         )}
         {comparison !== undefined && (
           <details className={styles.details} open>
-            <summary>服务端当前值（revision {comparison.revision}）</summary>
+            <summary>{tr(`服务端当前值（revision ${comparison.revision}）`, `Current server values (revision ${comparison.revision})`)}</summary>
             <dl className={styles.facts}>
-              <div><dt>显示名称</dt><dd>{comparison.displayName}</dd></div>
-              <div><dt>状态隔离</dt><dd>按会话隔离</dd></div>
-              <div><dt>快速心智模型</dt><dd className="mono">{comparison.models.fast}</dd></div>
-              <div><dt>深度心智模型</dt><dd className="mono">{comparison.models.deliberate}</dd></div>
-              <div className={styles.full}><dt>人格</dt><dd>{comparison.persona || "—"}</dd></div>
-              <div className={styles.full}><dt>快速心智思考引导词</dt><dd>{comparison.models.fastTemplate?.thinkingGuidance || "—"}</dd></div>
-              <div className={styles.full}><dt>深度心智思考引导词</dt><dd>{comparison.models.deliberateTemplate?.thinkingGuidance || "—"}</dd></div>
+              <div><dt>{tr("显示名称", "Display Name")}</dt><dd>{comparison.displayName}</dd></div>
+              <div><dt>{tr("状态隔离", "State Isolation")}</dt><dd>{tr("按会话隔离", "Per-session")}</dd></div>
+              <div><dt>{tr("快速心智模型", "Fast Mind Model")}</dt><dd className="mono">{comparison.models.fast}</dd></div>
+              <div><dt>{tr("深度心智模型", "Deliberate Mind Model")}</dt><dd className="mono">{comparison.models.deliberate}</dd></div>
+              <div className={styles.full}><dt>{tr("人格", "Persona")}</dt><dd>{comparison.persona || "—"}</dd></div>
+              <div className={styles.full}><dt>{tr("快速心智思考引导词", "Fast Mind Thinking Guidance")}</dt><dd>{comparison.models.fastTemplate?.thinkingGuidance || "—"}</dd></div>
+              <div className={styles.full}><dt>{tr("深度心智思考引导词", "Deliberate Mind Thinking Guidance")}</dt><dd>{comparison.models.deliberateTemplate?.thinkingGuidance || "—"}</dd></div>
             </dl>
           </details>
         )}
         {notice !== null && <p className="note" role="status">{notice}</p>}
       </section>
-      <section className={styles.minds} aria-label="心智配置">
+      <section className={styles.minds} aria-label={tr("心智配置", "Mind Configuration")}>
         {(["fast", "deliberate"] as const).map((mind) => {
-          const label = MIND_LABELS[mind];
+          const label = tr(MIND_LABELS[mind].zh, MIND_LABELS[mind].en);
           const reasoning = mind === "fast" ? fastReasoning : deepReasoning;
           const setReasoning = mind === "fast" ? setFastReasoning : setDeepReasoning;
           const thinkingGuidance =
@@ -1359,46 +1422,50 @@ function ProfileForm({
                 <span>{label}</span>
                 <span className="mono muted">{mind}</span>
               </legend>
-              <label className="field">模型 ID
+              <label className="field">{tr("模型 ID", "Model ID")}
                 <input required name={`model-${mind}`} value={model} onChange={(event) => setModel(event.currentTarget.value)} placeholder="model-id" />
               </label>
               <label className={styles.checkbox}>
                 <input type="checkbox" name={`${mind}-reasoning`} checked={reasoning} onChange={(event) => setReasoning(event.currentTarget.checked)} />
-                启用 reasoning
+                {tr("启用 reasoning", "Enable reasoning")}
               </label>
-              <label className="field">思考引导词（thinkingGuidance，可选）
+              <label className="field">{tr("思考引导词（thinkingGuidance，可选）", "Thinking Guidance (thinkingGuidance, optional)")}
                 <textarea
                   name={`${mind}-thinkingGuidance`}
                   rows={3}
                   maxLength={MAX_THINKING_GUIDANCE_CHARS}
                   value={thinkingGuidance}
                   onChange={(event) => setThinkingGuidance(event.currentTarget.value)}
-                  placeholder="留空则不额外约束思考篇幅"
+                  placeholder={tr("留空则不额外约束思考篇幅", "Leave blank to apply no extra length guidance")}
                 />
                 <small className="muted">
-                  <strong>默认优化（限制 LLM 过度思考）：</strong>仅在启用 reasoning 且内容非空时追加至末尾动态上下文，不影响历史 KV 缓存前缀（最多 {MAX_THINKING_GUIDANCE_CHARS} 字符）。
+                  <strong>{tr("默认优化（限制 LLM 过度思考）：", "Default optimization (limit overthinking): ")}</strong>
+                  {tr(
+                    `仅在启用 reasoning 且内容非空时追加至末尾动态上下文，不影响历史 KV 缓存前缀（最多 ${MAX_THINKING_GUIDANCE_CHARS} 字符）。`,
+                    `Appended to trailing dynamic context only when reasoning is enabled and non-empty, preserving historical KV cache prefixes (max ${MAX_THINKING_GUIDANCE_CHARS} chars).`
+                  )}
                 </small>
               </label>
               <div className="form-grid">
-                <label className="field">模型调用次数<input required name={`${mind}-modelCalls`} type="number" min={1} step={1} value={values.modelCalls} onChange={(event) => setValues({ ...values, modelCalls: Number(event.currentTarget.value) })} /></label>
-                <label className="field">工具调用次数<input required name={`${mind}-toolCalls`} type="number" min={0} step={1} value={values.toolCalls} onChange={(event) => setValues({ ...values, toolCalls: Number(event.currentTarget.value) })} /></label>
-                <label className="field">时长（秒）<input required name={`${mind}-duration`} type="number" min={1} step={1} value={values.duration} onChange={(event) => setValues({ ...values, duration: Number(event.currentTarget.value) })} /></label>
-                <label className="field">输出 token<input required name={`${mind}-output`} type="number" min={1} step={1} value={values.output} onChange={(event) => setValues({ ...values, output: Number(event.currentTarget.value) })} /></label>
+                <label className="field">{tr("模型调用次数", "Max Model Calls")}<input required name={`${mind}-modelCalls`} type="number" min={1} step={1} value={values.modelCalls} onChange={(event) => setValues({ ...values, modelCalls: Number(event.currentTarget.value) })} /></label>
+                <label className="field">{tr("工具调用次数", "Max Tool Calls")}<input required name={`${mind}-toolCalls`} type="number" min={0} step={1} value={values.toolCalls} onChange={(event) => setValues({ ...values, toolCalls: Number(event.currentTarget.value) })} /></label>
+                <label className="field">{tr("时长（秒）", "Duration (s)")}<input required name={`${mind}-duration`} type="number" min={1} step={1} value={values.duration} onChange={(event) => setValues({ ...values, duration: Number(event.currentTarget.value) })} /></label>
+                <label className="field">{tr("输出 token", "Max Output Tokens")}<input required name={`${mind}-output`} type="number" min={1} step={1} value={values.output} onChange={(event) => setValues({ ...values, output: Number(event.currentTarget.value) })} /></label>
               </div>
             </fieldset>
           );
         })}
       </section>
-      <p className="note">以上预算默认值与核心快速 / 深度模板一致（控制面当前未提供单独的默认值读取端点）。Agent 会根据需要自行请求切换；操作员只配置两套心智，不决定何时使用。</p>
+      <p className="note">{tr("以上预算默认值与核心快速 / 深度模板一致（控制面当前未提供单独的默认值读取端点）。Agent 会根据需要自行请求切换；操作员只配置两套心智，不决定何时使用。", "Default budgets match the core fast/deliberate templates (the control plane does not expose a separate defaults endpoint). The agent requests mind switches as needed; operators configure both minds without dictating when each is used.")}</p>
       {!creating && confirmDelete && (
         <Modal
-          title={`删除 ${profile.displayName}？`}
+          title={tr(`删除 ${profile.displayName}？`, `Delete ${profile.displayName}?`)}
           size="sm"
-          closeLabel="关闭"
+          closeLabel={tr("关闭", "Close")}
           onClose={() => setConfirmDelete(false)}
-          footer={<button className="button danger" type="button" disabled={remove.busy} onClick={() => void runDelete()}>确认删除</button>}
+          footer={<button className="button danger" type="button" disabled={remove.busy} onClick={() => void runDelete()}>{tr("确认删除", "Confirm Delete")}</button>}
         >
-          <p>被 Session 或 Session 配置引用的档案无法删除。删除后记忆分区不会自动迁移。</p>
+          <p>{tr("被 Session 或 Session 配置引用的档案无法删除。删除后记忆分区不会自动迁移。", "Profiles referenced by sessions or session configs cannot be deleted. Memory partitions are not automatically migrated after deletion.")}</p>
           <ErrorNote error={remove.error} />
         </Modal>
       )}
@@ -1475,30 +1542,30 @@ export function AuditPage() {
           </button>
         }
       />
-      <section className={`panel ${styles.section}`} aria-label="审计记录">
+      <section className={`panel ${styles.section}`} aria-label={tr("审计记录", "Audit Records")}>
         <header className={styles.panelHeader}>
           <div className={styles.panelTitle}>
             <IconShield size={15} className={styles.panelIcon} />
-            <h2>操作记录</h2>
+            <h2>{tr("操作记录", "Action Log")}</h2>
           </div>
-          <Badge>{ordered.length} 条</Badge>
+          <Badge>{tr(`${ordered.length} 条`, `${ordered.length}`)}</Badge>
         </header>
         {ordered.length > 0 && (
           <div className={styles.auditFilters}>
             <input
               type="search"
-              aria-label="筛选审计记录"
-              placeholder="搜索操作 / 目标 / 操作员 / 错误码…"
+              aria-label={tr("筛选审计记录", "Filter audit records")}
+              placeholder={tr("搜索操作 / 目标 / 操作员 / 错误码…", "Search action / target / actor / error code…")}
               value={query}
               onChange={(event) => setQuery(event.currentTarget.value)}
               className={styles.searchInput}
             />
-            <div className="filter-pills" role="group" aria-label="按结果筛选审计">
+            <div className="filter-pills" role="group" aria-label={tr("按结果筛选审计", "Filter audit by result")}>
               {(
                 [
-                  ["all", "全部"],
-                  ["ok", "成功"],
-                  ["fail", "失败"],
+                  ["all", tr("全部", "All")],
+                  ["ok", tr("成功", "Succeeded")],
+                  ["fail", tr("失败", "Failed")],
                 ] as const
               ).map(([key, label]) => (
                 <button
@@ -1517,25 +1584,28 @@ export function AuditPage() {
         {first.error !== undefined && <ErrorNote error={first.error} />}
         {skipped > 0 && (
           <p className="note" role="status">
-            审计文件中有 {skipped} 行无法解析，已跳过。
+            {tr(
+              `审计文件中有 ${skipped} 行无法解析，已跳过。`,
+              `${skipped} unparseable line(s) in the audit file were skipped.`
+            )}
           </p>
         )}
         {first.loading && first.data === undefined ? (
-          <Loading label="正在读取审计记录…" />
+          <Loading label={tr("正在读取审计记录…", "Loading audit records…")} />
         ) : ordered.length === 0 ? (
-          <EmptyState title="该范围暂无审计记录" />
+          <EmptyState title={tr("该范围暂无审计记录", "No audit records in this range")} />
         ) : filtered.length === 0 ? (
           <EmptyState
             icon={<IconShield size={18} />}
-            title="没有匹配的审计记录"
-            description="没有匹配当前筛选条件的审计记录。"
+            title={tr("没有匹配的审计记录", "No matching audit records")}
+            description={tr("没有匹配当前筛选条件的审计记录。", "No audit records match the current filter criteria.")}
             action={
               <button
                 className="button sm"
                 type="button"
                 onClick={() => { setQuery(""); setResultFilter("all"); }}
               >
-                重置筛选
+                {tr("重置筛选", "Reset filters")}
               </button>
             }
           />
@@ -1544,12 +1614,12 @@ export function AuditPage() {
             <table className="data-table">
               <thead>
                 <tr>
-                  <th scope="col">时间</th>
-                  <th scope="col">操作员</th>
-                  <th scope="col">操作</th>
-                  <th scope="col">目标</th>
-                  <th scope="col">脱敏参数</th>
-                  <th scope="col">结果</th>
+                  <th scope="col">{tr("时间", "Time")}</th>
+                  <th scope="col">{tr("操作员", "Actor")}</th>
+                  <th scope="col">{tr("操作", "Action")}</th>
+                  <th scope="col">{tr("目标", "Target")}</th>
+                  <th scope="col">{tr("脱敏参数", "Redacted Args")}</th>
+                  <th scope="col">{tr("结果", "Result")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -1567,7 +1637,7 @@ export function AuditPage() {
                         {expandable ? (
                           <details className={styles.paramDetails}>
                             <summary>{summary.slice(0, 60)}…</summary>
-                            <JsonBlock value={entry.params} label="脱敏参数" maxHeight="12rem" />
+                            <JsonBlock value={entry.params} label={tr("脱敏参数", "Redacted Args")} maxHeight="12rem" />
                           </details>
                         ) : (
                           summary
@@ -1575,7 +1645,7 @@ export function AuditPage() {
                       </td>
                       <td>
                         <Badge tone={entry.result.ok ? "positive" : "critical"}>
-                          {entry.result.ok ? "成功" : entry.result.code ?? "失败"}
+                          {entry.result.ok ? tr("成功", "OK") : entry.result.code ?? tr("失败", "Failed")}
                         </Badge>
                       </td>
                     </tr>
@@ -1587,11 +1657,13 @@ export function AuditPage() {
         )}
         <div className={`toolbar ${styles.auditFooter}`}>
           <span className="muted" role="status">
-            {cursor === undefined ? "已显示全部记录" : `已加载 ${ordered.length} 条`}
+            {cursor === undefined
+              ? tr("已显示全部记录", "All records shown")
+              : tr(`已加载 ${ordered.length} 条`, `Loaded ${ordered.length}`)}
           </span>
           {cursor !== undefined && (
             <button className="button" type="button" disabled={more.busy} onClick={() => void loadMore()}>
-              {more.busy ? "加载中…" : "加载更多"}
+              {more.busy ? tr("加载中…", "Loading…") : tr("加载更多", "Load More")}
             </button>
           )}
         </div>

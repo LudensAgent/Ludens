@@ -60,7 +60,7 @@ export function SessionUsagePanel({
   readonly developerMode?: boolean;
   readonly onRefresh?: () => void;
 }) {
-  useLocale();
+  const locale = useLocale();
   const { api } = useConsole();
   const [usageRange, setUsageRange] = useState<TokenUsageRangeKey>("all");
   const [selectedGranularity, setSelectedGranularity] =
@@ -209,21 +209,21 @@ export function SessionUsagePanel({
         : [
             {
               id: "hit",
-              label: "输入 · 缓存命中",
+              label: tr("输入 · 缓存命中", "Input · Cache Hit"),
               value: Number(cost.hitCost.toFixed(4)),
             },
             {
               id: "miss",
-              label: "输入 · 缓存未命中",
+              label: tr("输入 · 缓存未命中", "Input · Cache Miss"),
               value: Number(cost.missCost.toFixed(4)),
             },
             {
               id: "out",
-              label: "模型输出",
+              label: tr("模型输出", "Output"),
               value: Number(cost.outputCost.toFixed(4)),
             },
           ],
-    [totals.source, cost.hitCost, cost.missCost, cost.outputCost]
+    [locale, totals.source, cost.hitCost, cost.missCost, cost.outputCost]
   );
 
   const recentHitRateRows = useMemo(
@@ -247,7 +247,7 @@ export function SessionUsagePanel({
   const currencySymbol = pricing.currency === "USD" ? "$" : "¥";
 
   return (
-    <div className="stack view-enter" aria-label="LLM 费用与 Token 统计">
+    <div className="stack view-enter" aria-label={tr("LLM 费用与 Token 统计", "LLM Cost & Token Usage")}>
       {/* Light-weight telemetry notice */}
       <div className="note" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
         <span>
@@ -425,61 +425,66 @@ export function SessionUsagePanel({
 
       {/* Equal-Height Breakdown + Pricing Config */}
       <div className={styles.bottomGrid}>
-        <section className="panel stack" aria-label="Token 构成与费用明细">
+        <section className="panel stack" aria-label={tr("Token 构成与费用明细", "Token Mix & Cost Breakdown")}>
           <div className={styles.sectionHead}>
-            <h2>Token 构成与费用明细</h2>
+            <h2>{tr("Token 构成与费用明细", "Token Mix & Cost Breakdown")}</h2>
             <Badge tone={totals.source === "empty" ? "neutral" : "info"}>
               {totals.source === "persisted_exact"
-                ? "全量历史汇总"
+                ? tr("全量历史汇总", "Full History")
                 : totals.source === "live_only"
-                  ? "本次观测汇总"
+                  ? tr("本次观测汇总", "Live Session")
                   : totals.source === "etok_only"
-                    ? developerMode ? "等效 Token 估算" : "轻量统计估算"
-                    : "暂无消耗"}
+                    ? developerMode
+                      ? tr("等效 Token 估算", "ETok Estimate")
+                      : tr("轻量统计估算", "Lightweight Estimate")
+                    : tr("暂无消耗", "No Usage")}
             </Badge>
           </div>
 
           {totals.source === "empty" ? (
             <EmptyState
               icon={<IconSparkles size={18} />}
-              title="暂无模型消耗记录"
-              description="Session 启动并执行模型决策后，这里会自动统计 Token 用量与参考费用，无需开启 LLM 调试日志。"
+              title={tr("暂无模型消耗记录", "No model usage recorded")}
+              description={tr(
+                "Session 启动并执行模型决策后，这里会自动统计 Token 用量与参考费用，无需开启 LLM 调试日志。",
+                "Token usage and estimated cost will appear here automatically once the session starts making model calls, without needing LLM debug logs."
+              )}
             />
           ) : (
             <>
-              <div className={styles.usageMixBar} aria-label="Token 构成比例">
+              <div className={styles.usageMixBar} aria-label={tr("Token 构成比例", "Token Mix Ratio")}>
                 {hitPct > 0 && (
                   <span
                     className={styles.usageSegHit}
                     style={{ width: `${hitPct}%` }}
-                    title={`缓存命中 ${hitPct.toFixed(1)}%`}
+                    title={tr(`缓存命中 ${hitPct.toFixed(1)}%`, `Cache Hit ${hitPct.toFixed(1)}%`)}
                   />
                 )}
                 {missPct > 0 && (
                   <span
                     className={styles.usageSegMiss}
                     style={{ width: `${missPct}%` }}
-                    title={`缓存未命中 ${missPct.toFixed(1)}%`}
+                    title={tr(`缓存未命中 ${missPct.toFixed(1)}%`, `Cache Miss ${missPct.toFixed(1)}%`)}
                   />
                 )}
                 {outPct > 0 && (
                   <span
                     className={styles.usageSegOut}
                     style={{ width: `${outPct}%` }}
-                    title={`模型输出 ${outPct.toFixed(1)}%`}
+                    title={tr(`模型输出 ${outPct.toFixed(1)}%`, `Output ${outPct.toFixed(1)}%`)}
                   />
                 )}
               </div>
 
               <div className={styles.usageLegend}>
                 <span>
-                  <i className={styles.usageDotHit} /> 缓存命中 ({hitPct.toFixed(1)}%)
+                  <i className={styles.usageDotHit} /> {tr(`缓存命中 (${hitPct.toFixed(1)}%)`, `Cache Hit (${hitPct.toFixed(1)}%)`)}
                 </span>
                 <span>
-                  <i className={styles.usageDotMiss} /> 缓存未命中 ({missPct.toFixed(1)}%)
+                  <i className={styles.usageDotMiss} /> {tr(`缓存未命中 (${missPct.toFixed(1)}%)`, `Cache Miss (${missPct.toFixed(1)}%)`)}
                 </span>
                 <span>
-                  <i className={styles.usageDotOut} /> 输出 ({outPct.toFixed(1)}%)
+                  <i className={styles.usageDotOut} /> {tr(`输出 (${outPct.toFixed(1)}%)`, `Output (${outPct.toFixed(1)}%)`)}
                 </span>
               </div>
 
@@ -487,15 +492,15 @@ export function SessionUsagePanel({
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th scope="col">计费项</th>
-                      <th scope="col">Token 数量</th>
-                      <th scope="col">参考单价 (/1M)</th>
-                      <th scope="col">预估小计</th>
+                      <th scope="col">{tr("计费项", "Line Item")}</th>
+                      <th scope="col">{tr("Token 数量", "Tokens")}</th>
+                      <th scope="col">{tr("参考单价 (/1M)", "Unit Price (/1M)")}</th>
+                      <th scope="col">{tr("预估小计", "Est. Subtotal")}</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr>
-                      <td>输入 · 缓存命中</td>
+                      <td>{tr("输入 · 缓存命中", "Input · Cache Hit")}</td>
                       <td className="mono">{INT_FMT.format(totals.cacheHitTokens)}</td>
                       <td className="mono">
                         {currencySymbol}
@@ -504,7 +509,7 @@ export function SessionUsagePanel({
                       <td className="mono">{formatCurrency(cost.hitCost, cost.currency)}</td>
                     </tr>
                     <tr>
-                      <td>输入 · 缓存未命中</td>
+                      <td>{tr("输入 · 缓存未命中", "Input · Cache Miss")}</td>
                       <td className="mono">{INT_FMT.format(totals.cacheMissTokens)}</td>
                       <td className="mono">
                         {currencySymbol}
@@ -513,7 +518,7 @@ export function SessionUsagePanel({
                       <td className="mono">{formatCurrency(cost.missCost, cost.currency)}</td>
                     </tr>
                     <tr>
-                      <td>模型输出</td>
+                      <td>{tr("模型输出", "Output")}</td>
                       <td className="mono">{INT_FMT.format(totals.outputTokens)}</td>
                       <td className="mono">
                         {currencySymbol}
@@ -522,7 +527,7 @@ export function SessionUsagePanel({
                       <td className="mono">{formatCurrency(cost.outputCost, cost.currency)}</td>
                     </tr>
                     <tr>
-                      <td><strong>合计</strong></td>
+                      <td><strong>{tr("合计", "Total")}</strong></td>
                       <td className="mono"><strong>{INT_FMT.format(totalTokens)}</strong></td>
                       <td className="muted">—</td>
                       <td className="mono">
@@ -535,46 +540,47 @@ export function SessionUsagePanel({
 
               {cost.savedByCache > 0.005 && (
                 <p className="note" style={{ marginTop: "auto" }}>
-                  若无前缀缓存，同等输入量预计需{" "}
+                  {tr("若无前缀缓存，同等输入量预计需 ", "Without prefix caching, the same input would cost ~")}
                   <strong className="mono">
                     {formatCurrency(cost.uncachedCost, cost.currency)}
                   </strong>
-                  ；当前缓存命中为您节省约{" "}
+                  {tr("；当前缓存命中为您节省约 ", "; cache hits saved ~")}
                   <strong className="mono">
                     {formatCurrency(cost.savedByCache, cost.currency)}
                   </strong>
-                  {savedPct !== undefined && `（省 ${savedPct.toFixed(1)}%）`}。
+                  {savedPct !== undefined && tr(`（省 ${savedPct.toFixed(1)}%）`, ` (${savedPct.toFixed(1)}% saved)`)}
+                  {tr("。", ".")}
                 </p>
               )}
             </>
           )}
         </section>
 
-        <section className="panel stack" aria-label="参考计费单价配置">
+        <section className="panel stack" aria-label={tr("参考计费单价配置", "Reference Pricing Configuration")}>
           <div className={styles.sectionHead}>
-            <h2>参考计费单价（每百万 Token）</h2>
-            <div className="segmented" role="group" aria-label="货币单位">
+            <h2>{tr("参考计费单价（每百万 Token）", "Reference Pricing (per 1M Tokens)")}</h2>
+            <div className="segmented" role="group" aria-label={tr("货币单位", "Currency")}>
               <button
                 type="button"
                 aria-pressed={pricing.currency === "CNY"}
                 onClick={() => updateCurrency("CNY")}
               >
-                人民币 ¥
+                {tr("人民币 ¥", "CNY ¥")}
               </button>
               <button
                 type="button"
                 aria-pressed={pricing.currency === "USD"}
                 onClick={() => updateCurrency("USD")}
               >
-                美元 $
+                {tr("美元 $", "USD $")}
               </button>
             </div>
           </div>
 
           <label className="field">
-            <span>价格预设</span>
+            <span>{tr("价格预设", "Pricing Preset")}</span>
             <select
-              aria-label="计费价格预设"
+              aria-label={tr("计费价格预设", "Pricing Preset")}
               value={
                 LLM_PRICING_PRESETS.some((p) => p.presetId === pricing.presetId)
                   ? pricing.presetId
@@ -592,18 +598,21 @@ export function SessionUsagePanel({
                 </option>
               ))}
               {pricing.presetId === "custom" && (
-                <option value="custom">自定义单价</option>
+                <option value="custom">{tr("自定义单价", "Custom Pricing")}</option>
               )}
             </select>
             <small className="muted">
               {LLM_PRICING_PRESETS.find((p) => p.presetId === pricing.presetId)?.note ??
-                "已使用自定义单价；该配置保存在浏览器本地，并同步用于总览页汇总。"}
+                tr(
+                  "已使用自定义单价；该配置保存在浏览器本地，并同步用于总览页汇总。",
+                  "Using custom pricing; saved locally in your browser and shared with the Overview summary."
+                )}
             </small>
           </label>
 
           <div className={styles.pricingInputs}>
             <label className="field">
-              <span>缓存命中 ({currencySymbol}/M)</span>
+              <span>{tr(`缓存命中 (${currencySymbol}/M)`, `Cache Hit (${currencySymbol}/M)`)}</span>
               <input
                 type="number"
                 min={0}
@@ -615,7 +624,7 @@ export function SessionUsagePanel({
               />
             </label>
             <label className="field">
-              <span>缓存未命中 ({currencySymbol}/M)</span>
+              <span>{tr(`缓存未命中 (${currencySymbol}/M)`, `Cache Miss (${currencySymbol}/M)`)}</span>
               <input
                 type="number"
                 min={0}
@@ -627,7 +636,7 @@ export function SessionUsagePanel({
               />
             </label>
             <label className="field">
-              <span>模型输出 ({currencySymbol}/M)</span>
+              <span>{tr(`模型输出 (${currencySymbol}/M)`, `Output (${currencySymbol}/M)`)}</span>
               <input
                 type="number"
                 min={0}
@@ -649,11 +658,14 @@ export function SessionUsagePanel({
                 setPricing(defaultPricingForModel(totals.modelHint));
               }}
             >
-              恢复模型默认单价
+              {tr("恢复模型默认单价", "Reset to Model Defaults")}
             </button>
           </div>
           <small className="muted">
-            费用按服务商公开单价与本地统计 Token 估算，实际扣费以 API 账单（含峰谷时段折扣）为准。
+            {tr(
+              "费用按服务商公开单价与本地统计 Token 估算，实际扣费以 API 账单（含峰谷时段折扣）为准。",
+              "Estimated from public provider rates and local token counts; actual charges follow your API bill (including off-peak discounts)."
+            )}
           </small>
         </section>
       </div>
@@ -813,28 +825,31 @@ export function SessionUsagePanel({
       </section>
 
       {/* Lightweight Recent Token Summary (No prompt / response content) */}
-      <section className="panel stack-sm" aria-label="近期调用 Token 摘要">
+      <section className="panel stack-sm" aria-label={tr("近期调用 Token 摘要", "Recent Calls Token Summary")}>
         <div className={styles.sectionHead}>
-          <h2>近期调用 Token 摘要</h2>
-          <Badge>{totals.recentCalls.length} 条最新采样</Badge>
+          <h2>{tr("近期调用 Token 摘要", "Recent Calls Token Summary")}</h2>
+          <Badge>{tr(`${totals.recentCalls.length} 条最新采样`, `${totals.recentCalls.length} recent calls`)}</Badge>
         </div>
         {totals.recentCalls.length === 0 ? (
           <EmptyState
             icon={<IconSparkles size={18} />}
-            title="暂无近期调用 Token 采样"
-            description="新的模型调用完成后，这里只展示时间、Token 数与单次预估费用，不保存对话原文。"
+            title={tr("暂无近期调用 Token 采样", "No recent call telemetry")}
+            description={tr(
+              "新的模型调用完成后，这里只展示时间、Token 数与单次预估费用，不保存对话原文。",
+              "Shows timestamp, token counts, and per-call estimated cost after new model calls without storing conversation text."
+            )}
           />
         ) : (
           <div className="table-scroll">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th scope="col">时间</th>
-                  <th scope="col">所属 Run</th>
-                  <th scope="col">输入 Token</th>
-                  <th scope="col">缓存命中</th>
-                  <th scope="col">输出 Token</th>
-                  <th scope="col">单次预估</th>
+                  <th scope="col">{tr("时间", "Time")}</th>
+                  <th scope="col">{tr("所属 Run", "Run")}</th>
+                  <th scope="col">{tr("输入 Token", "Input Tokens")}</th>
+                  <th scope="col">{tr("缓存命中", "Cache Hit")}</th>
+                  <th scope="col">{tr("输出 Token", "Output Tokens")}</th>
+                  <th scope="col">{tr("单次预估", "Est. Cost")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -879,10 +894,13 @@ export function SessionUsagePanel({
               const totalPages = Math.max(1, Math.ceil(totals.recentCalls.length / recentPageSize));
               const safePage = Math.min(Math.max(1, recentPage), totalPages);
               return (
-                <div className={styles.paginationBar} role="navigation" aria-label="近期调用分页">
+                <div className={styles.paginationBar} role="navigation" aria-label={tr("近期调用分页", "Recent calls pagination")}>
                   <span className={styles.paginationInfo}>
-                    第 <span className="mono">{safePage} / {totalPages}</span> 页 · 共{" "}
-                    <strong className="mono">{totals.recentCalls.length}</strong> 条
+                    {tr("第 ", "Page ")}
+                    <span className="mono">{safePage} / {totalPages}</span>
+                    {tr(" 页 · 共 ", " · Total ")}
+                    <strong className="mono">{totals.recentCalls.length}</strong>
+                    {tr(" 条", " calls")}
                   </span>
                   <div className={styles.paginationButtons}>
                     <button
@@ -891,7 +909,7 @@ export function SessionUsagePanel({
                       disabled={safePage <= 1}
                       onClick={() => setRecentPage(safePage - 1)}
                     >
-                      上一页
+                      {tr("上一页", "Previous")}
                     </button>
                     <button
                       type="button"
@@ -899,7 +917,7 @@ export function SessionUsagePanel({
                       disabled={safePage >= totalPages}
                       onClick={() => setRecentPage(safePage + 1)}
                     >
-                      下一页
+                      {tr("下一页", "Next")}
                     </button>
                   </div>
                 </div>

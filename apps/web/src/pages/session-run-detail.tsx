@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { RunDetailView } from "@ludensagent/control-plane/api-types";
 import { formatJsonSafe, shortTime } from "@ludensagent/web/format";
+import { tr, useLocale } from "@ludensagent/web/i18n";
 import {
   IconActivity,
   IconAlert,
@@ -37,15 +38,9 @@ import type { SessionLiveModel } from "@ludensagent/web/stream/session-model";
 import { Badge, CopyButton, EmptyState, ErrorNote, JsonBlock } from "@ludensagent/web/ui";
 import styles from "./sessions.module.css";
 
-const TOOL_STATUS_LABELS: Readonly<Record<ToolCallExecutionRecord["status"], string>> = {
-  completed: "completed",
-  returned: "已返回",
-  failed: "failed",
-  running: "running",
-  cancelled: "cancelled",
-  pending: "pending",
-  unknown: "unknown",
-};
+function toolStatusLabel(status: ToolCallExecutionRecord["status"]): string {
+  return status === "returned" ? tr("已返回", "returned") : status;
+}
 
 /**
  * Shared execution progress, issue, snapshot (`lastKnown`), `progressHistory`,
@@ -58,6 +53,7 @@ export function ExecutionJournalView({
   readonly execution: ExecutionSummary;
   readonly showEmptyNote?: boolean;
 }) {
+  useLocale();
   const summaryText = extractExecutionSummary(execution);
   const hasProgressHistory =
     execution.progressHistory !== undefined &&
@@ -82,7 +78,10 @@ export function ExecutionJournalView({
             className={styles.progress}
             value={execution.fraction}
             max={1}
-            aria-label={`${execution.executionId} 执行进度`}
+            aria-label={tr(
+              `${execution.executionId} 执行进度`,
+              `${execution.executionId} execution progress`
+            )}
           />
           <small className="muted">
             {Math.round(execution.fraction * 100)}%
@@ -92,20 +91,22 @@ export function ExecutionJournalView({
       )}
       {execution.lastIssue !== undefined && (
         <p className="note" role="alert">
-          执行异常 · <code>{execution.lastIssue.code}</code>：{execution.lastIssue.message}
+          {tr("执行异常", "Execution issue")} · <code>{execution.lastIssue.code}</code>
+          {tr("：", ": ")}
+          {execution.lastIssue.message}
         </p>
       )}
       {execution.lastKnown !== undefined && (
         <JsonBlock
           value={execution.lastKnown}
-          label="执行日志快照 (lastKnown)"
+          label={tr("执行日志快照 (lastKnown)", "Execution snapshot (lastKnown)")}
           maxHeight="14rem"
         />
       )}
       {hasProgressHistory && (
         <details className={styles.disclosure}>
           <summary>
-            执行进度历史
+            {tr("执行进度历史", "Progress history")}
             {Array.isArray(execution.progressHistory)
               ? ` (${execution.progressHistory.length})`
               : ""}
@@ -119,22 +120,25 @@ export function ExecutionJournalView({
       )}
       {hasRefs && (
         <div className={styles.traceRow}>
-          <span className="muted">结果引用：</span>
+          <span className="muted">{tr("结果引用：", "Result refs:")}</span>
           {execution.resultRefs!.map((ref) => (
             <code key={ref}>{ref}</code>
           ))}
         </div>
       )}
       {showEmptyNote && !hasContent && (
-        <small className="muted">控制面未附带详细执行日志。</small>
+        <small className="muted">
+          {tr("控制面未附带详细执行日志。", "No detailed execution journal provided by the control plane.")}
+        </small>
       )}
     </>
   );
 }
 
 function EvidenceList({ rows }: { readonly rows: readonly EvidenceRow[] }) {
+  useLocale();
   return (
-    <ol className={styles.evidence} aria-label="执行证据">
+    <ol className={styles.evidence} aria-label={tr("执行证据", "Execution evidence")}>
       {rows.map((row) => (
         <li
           key={row.key}
@@ -154,7 +158,9 @@ function EvidenceList({ rows }: { readonly rows: readonly EvidenceRow[] }) {
             <strong>{row.label}</strong>
             <small>{row.detail}</small>
             <small className="mono">
-              {row.source === "execution" ? "执行运行时" : "世界模型"}
+              {row.source === "execution"
+                ? tr("执行运行时", "Execution runtime")
+                : tr("世界模型", "World model")}
               {row.at === undefined ? "" : ` · ${shortTime(row.at)}`}
             </small>
           </div>
@@ -200,6 +206,7 @@ function ToolWorkbench({
   readonly toolRecords: readonly ToolCallExecutionRecord[];
   readonly unmatchedExecutions: readonly ExecutionSummary[];
 }) {
+  const locale = useLocale();
   const [filter, setFilter] = useState<"all" | "failed" | "ok">("all");
   const [selectedKey, setSelectedKey] = useState<string | undefined>(undefined);
   const detailRef = useRef<HTMLDivElement>(null);
@@ -213,7 +220,7 @@ function ToolWorkbench({
           key: `tool:${record.id}`,
           index: index + 1,
           status: record.status,
-          statusLabel: TOOL_STATUS_LABELS[record.status],
+          statusLabel: toolStatusLabel(record.status),
           title: record.name,
           ...(preview.argHint === undefined ? {} : { hint: preview.argHint }),
           ...(preview.outcomePreview === undefined
@@ -232,7 +239,7 @@ function ToolWorkbench({
           key: `exec:${execution.executionId}`,
           index: toolRecords.length + index + 1,
           status: execution.status ?? "unknown",
-          statusLabel: execution.status ?? "未知",
+          statusLabel: execution.status ?? tr("未知", "Unknown"),
           title: execution.capability ?? execution.executionId,
           ...(summary === undefined ? {} : { preview: summary }),
           ...(at === undefined ? {} : { at }),
@@ -240,7 +247,7 @@ function ToolWorkbench({
         };
       }),
     ],
-    [toolRecords, unmatchedExecutions]
+    [toolRecords, unmatchedExecutions, locale]
   );
 
   const failedCount = useMemo(
@@ -275,7 +282,7 @@ function ToolWorkbench({
   }, [activeItem?.key]);
 
   if (items.length === 0) {
-    return <p className="muted">本次 Run 没有工具调用记录。</p>;
+    return <p className="muted">{tr("本次 Run 没有工具调用记录。", "No tool calls recorded for this Run.")}</p>;
   }
 
   return (
@@ -283,17 +290,17 @@ function ToolWorkbench({
       <div className={styles.sectionHead}>
         <div className={styles.traceRow}>
           <IconWrench size={14} className={styles.accentIcon} />
-          <h3>工具调用与执行工作台</h3>
+          <h3>{tr("工具调用与执行工作台", "Tool Calls & Execution Workbench")}</h3>
         </div>
         {(items.length > 3 || failedCount > 0) && (
-          <div className="filter-pills" role="group" aria-label="筛选工具调用">
+          <div className="filter-pills" role="group" aria-label={tr("筛选工具调用", "Filter tool calls")}>
             <button
               type="button"
               className="filter-pill"
               aria-pressed={filter === "all"}
               onClick={() => setFilter("all")}
             >
-              全部 ({items.length})
+              {tr(`全部 (${items.length})`, `All (${items.length})`)}
             </button>
             {failedCount > 0 && (
               <button
@@ -302,7 +309,7 @@ function ToolWorkbench({
                 aria-pressed={filter === "failed"}
                 onClick={() => setFilter("failed")}
               >
-                异常 ({failedCount})
+                {tr(`异常 (${failedCount})`, `Failed (${failedCount})`)}
               </button>
             )}
             <button
@@ -311,17 +318,17 @@ function ToolWorkbench({
               aria-pressed={filter === "ok"}
               onClick={() => setFilter("ok")}
             >
-              完成 / 已返回 ({okCount})
+              {tr(`完成 / 已返回 (${okCount})`, `Completed / Returned (${okCount})`)}
             </button>
           </div>
         )}
       </div>
 
       <div className={styles.toolWorkbench}>
-        <ol className={styles.toolList} aria-label="工具调用列表">
+        <ol className={styles.toolList} aria-label={tr("工具调用列表", "Tool call list")}>
           {filtered.length === 0 ? (
             <li className={styles.railEmpty}>
-              <p className="muted">该筛选下没有工具调用。</p>
+              <p className="muted">{tr("该筛选下没有工具调用。", "No tool calls match this filter.")}</p>
             </li>
           ) : (
             filtered.map((item) => {
@@ -366,10 +373,15 @@ function ToolWorkbench({
         <div
           ref={detailRef}
           className={styles.toolInspector}
-          aria-label="工具调用详情"
+          aria-label={tr("工具调用详情", "Tool call details")}
         >
           {activeItem === undefined ? (
-            <p className="muted">选择左侧一条工具调用以查看参数、结果与执行日志。</p>
+            <p className="muted">
+              {tr(
+                "选择左侧一条工具调用以查看参数、结果与执行日志。",
+                "Select a tool call on the left to inspect its arguments, result, and execution journal."
+              )}
+            </p>
           ) : activeItem.kind === "execution" ? (
             <div className="stack-sm">
               <div className={styles.sectionHead}>
@@ -379,13 +391,13 @@ function ToolWorkbench({
                     dot
                     live={activeItem.execution.status === "running"}
                   >
-                    {activeItem.execution.status ?? "未知"}
+                    {activeItem.execution.status ?? tr("未知", "Unknown")}
                   </Badge>
                   <code>{activeItem.title}</code>
                 </div>
                 <div className={styles.traceRow}>
                   <span className="mono muted">{activeItem.execution.executionId}</span>
-                  <CopyButton text={activeItem.execution.executionId} label="复制 ID" />
+                  <CopyButton text={activeItem.execution.executionId} label={tr("复制 ID", "Copy ID")} />
                 </div>
               </div>
               <ExecutionJournalView execution={activeItem.execution} showEmptyNote />
@@ -399,23 +411,23 @@ function ToolWorkbench({
                     dot
                     live={activeItem.record.status === "running"}
                   >
-                    {TOOL_STATUS_LABELS[activeItem.record.status]}
+                    {toolStatusLabel(activeItem.record.status)}
                   </Badge>
                   <code>{activeItem.record.name}</code>
                   {activeItem.record.source === "live" && (
-                    <Badge tone="info">实时</Badge>
+                    <Badge tone="info">{tr("实时", "Live")}</Badge>
                   )}
                 </div>
                 <div className={styles.traceRow}>
                   <span className="mono muted">{activeItem.record.id}</span>
-                  <CopyButton text={activeItem.record.id} label="复制 ID" />
+                  <CopyButton text={activeItem.record.id} label={tr("复制 ID", "Copy ID")} />
                 </div>
               </div>
 
               {activeItem.record.resultContent !== undefined && (
                 <JsonBlock
                   value={activeItem.record.resultContent}
-                  label="工具返回结果"
+                  label={tr("工具返回结果", "Tool Result")}
                   maxHeight="15rem"
                 />
               )}
@@ -424,10 +436,10 @@ function ToolWorkbench({
                 <div className={styles.execInline}>
                   <div className={styles.sectionHead}>
                     <span className="mono">
-                      关联执行 <code>{activeItem.record.execution.executionId}</code>
+                      {tr("关联执行", "Linked execution")} <code>{activeItem.record.execution.executionId}</code>
                     </span>
                     <Badge tone={statusTone(activeItem.record.execution.status)}>
-                      {activeItem.record.execution.status ?? "未知"}
+                      {activeItem.record.execution.status ?? tr("未知", "Unknown")}
                     </Badge>
                   </div>
                   <ExecutionJournalView execution={activeItem.record.execution} />
@@ -437,12 +449,15 @@ function ToolWorkbench({
               {activeItem.record.arguments !== undefined ? (
                 <JsonBlock
                   value={activeItem.record.arguments}
-                  label="调用参数"
+                  label={tr("调用参数", "Arguments")}
                   maxHeight="13rem"
                 />
               ) : (
                 <p className="muted">
-                  工具参数未由控制面投影；控制台不显示未经脱敏的参数。
+                  {tr(
+                    "工具参数未由控制面投影；界面不显示未经脱敏的参数。",
+                    "Tool arguments were not projected by the control plane; unredacted arguments are not shown in the Web UI."
+                  )}
                 </p>
               )}
             </div>
@@ -460,21 +475,27 @@ function TranscriptFlow({
   readonly detail: RunDetailView | undefined;
   readonly loading: boolean;
 }) {
+  useLocale();
   if (detail === undefined) {
     return (
       <p className="muted" role={loading ? "status" : undefined}>
-        {loading ? "正在读取 Run 对话流…" : "Run 对话流尚未持久化。"}
+        {loading
+          ? tr("正在读取 Run 对话流…", "Loading Run transcript…")
+          : tr("Run 对话流尚未持久化。", "Run transcript has not been persisted yet.")}
       </p>
     );
   }
   if (detail.transcript.length === 0) {
-    return <p className="muted">本次 Run 没有记录对话条目。</p>;
+    return <p className="muted">{tr("本次 Run 没有记录对话条目。", "No transcript entries recorded for this Run.")}</p>;
   }
   return (
     <div className={`stack-sm ${styles.transcriptScroll}`}>
       {detail.transcriptScope === "session_recent" && (
         <p className="note">
-          控制面未按本次 Run 精确关联 transcript，以下为该 Session 最近的对话条目。
+          {tr(
+            "控制面未按本次 Run 精确关联 transcript，以下为该 Session 最近的对话条目。",
+            "The control plane did not link an exact transcript to this Run; showing recent Session entries instead."
+          )}
         </p>
       )}
       <ol className={styles.transcriptList}>
@@ -515,7 +536,7 @@ function TranscriptFlow({
               </div>
               {formatted !== undefined && (
                 formatted.isJson ? (
-                  <JsonBlock value={formatted.text} label="内容" maxHeight="16rem" />
+                  <JsonBlock value={formatted.text} label={tr("内容", "Content")} maxHeight="16rem" />
                 ) : (
                   <pre className={styles.traceBody}>{formatted.text}</pre>
                 )
@@ -523,12 +544,12 @@ function TranscriptFlow({
               {(msg.toolCalls ?? []).map((call) => (
                 <div key={call.id} className={styles.traceNested}>
                   <div className={styles.traceRow}>
-                    <Badge tone="positive">调用</Badge>
+                    <Badge tone="positive">{tr("调用", "Call")}</Badge>
                     <code>{call.name}</code>
                     <span className="mono muted">{call.id}</span>
                   </div>
                   {call.arguments !== undefined && (
-                    <JsonBlock value={call.arguments} label="参数" maxHeight="10rem" />
+                    <JsonBlock value={call.arguments} label={tr("参数", "Arguments")} maxHeight="10rem" />
                   )}
                 </div>
               ))}
@@ -566,6 +587,7 @@ export const SessionRunDetail = memo(function SessionRunDetail({
   readonly executions: readonly ExecutionSummary[];
   readonly developerMode?: boolean;
 }) {
+  useLocale();
   const [view, setView] = useState<"summary" | "transcript">("summary");
   const [selectedExecIndex, setSelectedExecIndex] = useState(0);
   const [showAllExecutions, setShowAllExecutions] = useState(false);
@@ -649,8 +671,11 @@ export const SessionRunDetail = memo(function SessionRunDetail({
       <article className="panel stack" aria-label="Run">
         <EmptyState
           icon={<IconActivity size={18} />}
-          title="尚未选择 Run"
-          description="启动 Session 后，Agent 的每次认知周期都会在此展示输出、工具调用结果与执行证据。"
+          title={tr("尚未选择 Run", "No Run selected")}
+          description={tr(
+            "启动 Session 后，Agent 的每次认知周期都会在此展示输出、工具调用结果与执行证据。",
+            "Once the Session starts, each cognitive cycle displays its output, tool call results, and execution evidence here."
+          )}
         />
       </article>
     );
@@ -671,10 +696,10 @@ export const SessionRunDetail = memo(function SessionRunDetail({
         <div className="stack-sm">
           <div className={styles.traceRow}>
             <h2>
-              {activeRunId === runId ? "当前 Run" : "历史 Run"}{" "}
+              {activeRunId === runId ? tr("当前 Run", "Current Run") : tr("历史 Run", "Historical Run")}{" "}
               <code title={runId}>#{compactRunId(runId)}</code>
             </h2>
-            <CopyButton text={runId} label="复制 ID" />
+            <CopyButton text={runId} label={tr("复制 ID", "Copy ID")} />
             <Badge
               tone={statusTone(resolvedRun.status)}
               dot
@@ -691,24 +716,36 @@ export const SessionRunDetail = memo(function SessionRunDetail({
           </div>
           <div className={`${styles.meta} muted`}>
             <span>
-              触发 <code>{triggerText(resolvedRun)}</code>
+              {tr("触发", "Trigger")} <code>{triggerText(resolvedRun)}</code>
             </span>
             {resolvedRun.modeDecisionSource !== null &&
               resolvedRun.modeDecisionSource !== undefined && (
                 <span>
-                  · 来源{" "}
+                  · {tr("来源", "Source")}{" "}
                   {SOURCE_LABELS[resolvedRun.modeDecisionSource] ??
                     resolvedRun.modeDecisionSource}
                 </span>
               )}
             {resolvedRun.durationMs !== undefined && resolvedRun.durationMs !== null && (
-              <span className="mono">· 耗时 {formatDuration(resolvedRun.durationMs)}</span>
+              <span className="mono">
+                · {tr("耗时", "Duration")} {formatDuration(resolvedRun.durationMs)}
+              </span>
             )}
             {resolvedRun.modelCallCount !== undefined && (
-              <span className="mono">· {resolvedRun.modelCallCount} 次模型</span>
+              <span className="mono">
+                {tr(
+                  `· ${resolvedRun.modelCallCount} 次模型`,
+                  `· ${resolvedRun.modelCallCount} model ${resolvedRun.modelCallCount === 1 ? "call" : "calls"}`
+                )}
+              </span>
             )}
             {resolvedRun.toolCallCount !== undefined && (
-              <span className="mono">· {resolvedRun.toolCallCount} 次工具</span>
+              <span className="mono">
+                {tr(
+                  `· ${resolvedRun.toolCallCount} 次工具`,
+                  `· ${resolvedRun.toolCallCount} tool ${resolvedRun.toolCallCount === 1 ? "call" : "calls"}`
+                )}
+              </span>
             )}
           </div>
         </div>
@@ -718,7 +755,7 @@ export const SessionRunDetail = memo(function SessionRunDetail({
               className="button sm"
               href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview`}
             >
-              <span>回到当前 Run</span>
+              <span>{tr("回到当前 Run", "Back to Current Run")}</span>
               <IconArrowUpRight size={13} />
             </a>
           )}
@@ -727,7 +764,7 @@ export const SessionRunDetail = memo(function SessionRunDetail({
             href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=usage`}
           >
             <IconSparkles size={13} />
-            <span>LLM 费用</span>
+            <span>{tr("LLM 费用", "LLM Usage")}</span>
             <IconArrowUpRight size={13} />
           </a>
           {developerMode && (
@@ -737,7 +774,7 @@ export const SessionRunDetail = memo(function SessionRunDetail({
                 href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=llm&run=${encodeURIComponent(runId)}`}
               >
                 <IconSparkles size={13} />
-                <span>LLM 追踪</span>
+                <span>{tr("LLM 追踪", "LLM Trace")}</span>
                 <IconArrowUpRight size={13} />
               </a>
               <a
@@ -745,7 +782,7 @@ export const SessionRunDetail = memo(function SessionRunDetail({
                 href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=skill-metrics&run=${encodeURIComponent(runId)}`}
               >
                 <IconAlert size={13} />
-                <span>Skill 统计</span>
+                <span>{tr("Skill 统计", "Skill Metrics")}</span>
                 <IconArrowUpRight size={13} />
               </a>
             </>
@@ -756,31 +793,45 @@ export const SessionRunDetail = memo(function SessionRunDetail({
       {/* Run Failure Alert */}
       {resolvedRun.failure !== null && resolvedRun.failure !== undefined && (
         <p className="note" role="alert">
-          Run 失败
+          {tr("Run 失败", "Run failed")}
           {resolvedRun.failure.code === undefined ? "" : ` · ${resolvedRun.failure.code}`}
           {resolvedRun.failure.message === undefined
             ? ""
-            : `：${resolvedRun.failure.message}`}
+            : `${tr("：", ": ")}${resolvedRun.failure.message}`}
         </p>
       )}
 
       {/* Compact Context + Aggregated Batch Telemetry Strip */}
-      <div className={styles.meta} aria-label="上下文追踪">
+      <div className={styles.meta} aria-label={tr("上下文追踪", "Context trace")}>
         {context === null ? (
-          <Badge>上下文快照不可用</Badge>
+          <Badge>{tr("上下文快照不可用", "Context Snapshot unavailable")}</Badge>
         ) : (
           <>
             {context.itemCount !== undefined && (
-              <Badge tone="positive">条目 {context.itemCount}</Badge>
+              <Badge tone="positive">
+                {tr(`条目 ${context.itemCount}`, `${context.itemCount} items`)}
+              </Badge>
             )}
             {context.documentCount !== undefined && (
-              <Badge>文档 {context.documentCount}</Badge>
+              <Badge>
+                {tr(`文档 ${context.documentCount}`, `${context.documentCount} docs`)}
+              </Badge>
             )}
             {context.tokenCount !== undefined && (
-              <Badge>输入约 {context.tokenCount.toLocaleString("zh-CN")} t</Badge>
+              <Badge>
+                {tr(
+                  `输入约 ${context.tokenCount.toLocaleString("zh-CN")} t`,
+                  `Input ~${context.tokenCount.toLocaleString("en")} t`
+                )}
+              </Badge>
             )}
             {context.budgetTokens !== undefined && (
-              <Badge>预算 {context.budgetTokens.toLocaleString("zh-CN")} t</Badge>
+              <Badge>
+                {tr(
+                  `预算 ${context.budgetTokens.toLocaleString("zh-CN")} t`,
+                  `Budget ${context.budgetTokens.toLocaleString("en")} t`
+                )}
+              </Badge>
             )}
           </>
         )}
@@ -788,17 +839,23 @@ export const SessionRunDetail = memo(function SessionRunDetail({
           <>
             {latestContextBuild.durationMs !== undefined && (
               <Badge tone="info">
-                上下文构建 {formatDuration(latestContextBuild.durationMs)}
+                {tr(
+                  `上下文构建 ${formatDuration(latestContextBuild.durationMs)}`,
+                  `Context build ${formatDuration(latestContextBuild.durationMs)}`
+                )}
               </Badge>
             )}
             {latestContextBuild.truncated === true && (
-              <Badge tone="warning">上下文已截断</Badge>
+              <Badge tone="warning">{tr("上下文已截断", "Context truncated")}</Badge>
             )}
           </>
         )}
         {batchRollup !== null && (
           <Badge tone={batchRollup.tone}>
-            {batchRollup.batchCount} 批次 · {batchRollup.totalCalls} 工具
+            {tr(
+              `${batchRollup.batchCount} 批次 · ${batchRollup.totalCalls} 工具`,
+              `${batchRollup.batchCount} ${batchRollup.batchCount === 1 ? "batch" : "batches"} · ${batchRollup.totalCalls} ${batchRollup.totalCalls === 1 ? "tool" : "tools"}`
+            )}
             {batchRollup.hasDuration
               ? ` · ${formatDuration(batchRollup.totalDurationMs)}`
               : ""}
@@ -810,35 +867,51 @@ export const SessionRunDetail = memo(function SessionRunDetail({
           </Badge>
         )}
         {runDetail?.contextTrace.available === false && (
-          <span className="muted">来源 trace：{runDetail.contextTrace.reason}</span>
+          <span className="muted">
+            {tr(
+              `来源 trace：${runDetail.contextTrace.reason}`,
+              `Source trace: ${runDetail.contextTrace.reason}`
+            )}
+          </span>
         )}
         {runDetail === undefined && (
           <span className="muted">
-            {runDetailLoading ? "正在读取 Run 详情…" : "Run 详情尚未持久化。"}
+            {runDetailLoading
+              ? tr("正在读取 Run 详情…", "Loading Run details…")
+              : tr("Run 详情尚未持久化。", "Run details have not been persisted yet.")}
           </span>
         )}
       </div>
 
       {/* Inner View Switcher */}
       <div className={styles.sectionHead}>
-        <div className="segmented" role="group" aria-label="Run 视图">
+        <div className="segmented" role="group" aria-label={tr("Run 视图", "Run view")}>
           <button
             type="button"
             aria-pressed={view === "summary"}
             onClick={() => setView("summary")}
           >
-            输出与工具 ({toolRecords.length + unmatchedExecutions.length})
+            {tr(
+              `输出与工具 (${toolRecords.length + unmatchedExecutions.length})`,
+              `Output & Tools (${toolRecords.length + unmatchedExecutions.length})`
+            )}
           </button>
           <button
             type="button"
             aria-pressed={view === "transcript"}
             onClick={() => setView("transcript")}
           >
-            完整对话流 ({runDetail?.transcript.length ?? 0})
+            {tr(
+              `完整对话流 (${runDetail?.transcript.length ?? 0})`,
+              `Full Transcript (${runDetail?.transcript.length ?? 0})`
+            )}
           </button>
         </div>
         <Badge tone={toolRecords.length + unmatchedExecutions.length > 0 ? "info" : "neutral"}>
-          {toolRecords.length} 个调用 · {runExecutions.length} 个执行
+          {tr(
+            `${toolRecords.length} 个调用 · ${runExecutions.length} 个执行`,
+            `${toolRecords.length} ${toolRecords.length === 1 ? "call" : "calls"} · ${runExecutions.length} ${runExecutions.length === 1 ? "execution" : "executions"}`
+          )}
         </Badge>
       </div>
 
@@ -847,44 +920,51 @@ export const SessionRunDetail = memo(function SessionRunDetail({
       ) : (
         <div className="stack">
           {/* Agent Output Card */}
-          <section className={styles.outputCard} aria-label="模型输出">
+          <section className={styles.outputCard} aria-label={tr("模型输出", "Model output")}>
             <div className={styles.sectionHead}>
               <div className={styles.traceRow}>
                 <IconSparkles size={14} className={styles.accentIcon} />
-                <h3>Agent 输出</h3>
+                <h3>{tr("Agent 输出", "Agent Output")}</h3>
               </div>
               <div className="toolbar">
                 {assistantOutput !== undefined && <CopyButton text={assistantOutput} />}
               </div>
             </div>
             <p className={styles.outputText}>
-              {assistantOutput ?? "尚未提供输出"}
+              {assistantOutput ?? tr("尚未提供输出", "No output provided yet")}
             </p>
             <details className={styles.disclosure}>
-              <summary>模型输入摘要与推理说明</summary>
+              <summary>{tr("模型输入摘要与推理说明", "Model Input Summary & Reasoning Notes")}</summary>
               <p className="muted">
-                输入摘要 · {inputSummary ?? "控制面未提供模型输入摘要"}
+                {tr("输入摘要", "Input summary")} ·{" "}
+                {inputSummary ?? tr("控制面未提供模型输入摘要", "No model input summary provided by the control plane")}
               </p>
               <p className="muted">
                 {developerMode ? (
                   <>
-                    推理摘要 · 控制面未提供结构化 reasoning 摘要；完整思考过程见{" "}
+                    {tr(
+                      "推理摘要 · 控制面未提供结构化 reasoning 摘要；完整思考过程见 ",
+                      "Reasoning summary · No structured reasoning summary provided; view full reasoning in "
+                    )}
                     <a
                       href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=llm&run=${encodeURIComponent(runId)}`}
                     >
-                      LLM 追踪
+                      {tr("LLM 追踪", "LLM Trace")}
                     </a>
-                    。
+                    {tr("。", ".")}
                   </>
                 ) : (
-                  "推理摘要 · 控制面未提供结构化 reasoning 摘要（开启开发者模式后可在 LLM 追踪查看完整思考过程）。"
+                  tr(
+                    "推理摘要 · 控制面未提供结构化 reasoning 摘要（开启开发者模式后可在 LLM 追踪查看完整思考过程）。",
+                    "Reasoning summary · No structured reasoning summary provided (enable Developer Mode to inspect full reasoning in LLM Trace)."
+                  )
                 )}
               </p>
             </details>
           </section>
 
           {/* Full-Width Master-Detail Tool & Execution Workbench */}
-          <section className="stack-sm" aria-label="工具调用与结果">
+          <section className="stack-sm" aria-label={tr("工具调用与结果", "Tool calls and results")}>
             <ToolWorkbench
               key={runId}
               toolRecords={toolRecords}
@@ -893,9 +973,9 @@ export const SessionRunDetail = memo(function SessionRunDetail({
           </section>
 
           {/* Horizontal Execution Evidence Stepper */}
-          <section className="stack-sm" aria-label="执行证据">
+          <section className="stack-sm" aria-label={tr("执行证据", "Execution evidence")}>
             <div className={styles.sectionHead}>
-              <h3>执行证据</h3>
+              <h3>{tr("执行证据", "Execution Evidence")}</h3>
               {runExecutions.length > 1 ? (
                 <div className="filter-pills">
                   {(showAllExecutions ? runExecutions : runExecutions.slice(0, 6)).map(
@@ -919,15 +999,15 @@ export const SessionRunDetail = memo(function SessionRunDetail({
                       onClick={() => setShowAllExecutions((current) => !current)}
                     >
                       {showAllExecutions
-                        ? "收起"
-                        : `+${runExecutions.length - 6} 更多`}
+                        ? tr("收起", "Collapse")
+                        : tr(`+${runExecutions.length - 6} 更多`, `+${runExecutions.length - 6} more`)}
                     </button>
                   )}
                 </div>
               ) : (
                 <Badge>
                   {evidenceExecution === undefined
-                    ? "无关联执行"
+                    ? tr("无关联执行", "No linked execution")
                     : evidenceExecution.executionId}
                 </Badge>
               )}
@@ -944,7 +1024,10 @@ export const SessionRunDetail = memo(function SessionRunDetail({
             {evidenceExecution === undefined &&
               Object.keys(live.executions).length > 0 && (
                 <p className="note">
-                  已收到执行事件，但事件未携带 Run 关联；无法把实时执行附着到本次 Run。
+                  {tr(
+                    "已收到执行事件，但事件未携带 Run 关联；无法把实时执行附着到本次 Run。",
+                    "Execution events were received without a Run link and cannot be attached to this Run."
+                  )}
                 </p>
               )}
           </section>

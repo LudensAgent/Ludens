@@ -18,7 +18,10 @@ import type {
 } from "../types";
 import { ReaderError } from "./errors";
 import type { WorkerRequest, WorkerResponse } from "./protocol";
-import { decodeSectionPayload, maxObservedAtInPayload } from "./section-payload";
+import { decodeSectionPayload, maxObservedAtInPayload, setSectionPayloadLocale } from "./section-payload";
+
+let currentWorkerLocale: "zh-CN" | "en" = "zh-CN";
+const wtr = (zh: string, en: string) => (currentWorkerLocale === "en" ? en : zh);
 
 const SECTION_SIZE = 16;
 const SECTION_CELL_COUNT = SECTION_SIZE * SECTION_SIZE * SECTION_SIZE;
@@ -41,7 +44,11 @@ let currentFilePath: string | null = null;
 let operationQueue: Promise<void> = Promise.resolve();
 
 workerScope.onmessage = (event) => {
-  const request = event.data;
+  const request = event.data as WorkerRequest & { readonly locale?: "zh-CN" | "en" };
+  if (request.locale === "zh-CN" || request.locale === "en") {
+    currentWorkerLocale = request.locale;
+    setSectionPayloadLocale(currentWorkerLocale);
+  }
   if (request.type === "dispose") {
     operationQueue = operationQueue
       .then(() => closeAndRemoveCurrent())
@@ -92,7 +99,7 @@ function emitError(id: number, error: unknown): void {
 
 function asReaderError(error: unknown): ReaderError {
   if (error instanceof ReaderError) return error;
-  return new ReaderError("read_failed", `读取数据库失败：${errorMessage(error)}`);
+  return new ReaderError("read_failed", wtr(`读取数据库失败：${errorMessage(error)}`, `Failed to read database: ${errorMessage(error)}`));
 }
 
 function errorMessage(error: unknown): string {
@@ -110,8 +117,10 @@ async function initializeSqlite(): Promise<Sqlite3> {
   if (typeof crossOriginIsolated !== "boolean" || !crossOriginIsolated) {
     throw new ReaderError(
       "read_failed",
-      "当前页面未启用跨源隔离，无法使用浏览器 OPFS 只读数据库。请通过 HTTPS 或 localhost 打开，并让响应头包含 " +
-        "Cross-Origin-Opener-Policy: same-origin 与 Cross-Origin-Embedder-Policy: require-corp。"
+      wtr(
+        "当前页面未启用跨源隔离，无法使用浏览器 OPFS 只读数据库。请通过 HTTPS 或 localhost 打开，并让响应头包含 Cross-Origin-Opener-Policy: same-origin 与 Cross-Origin-Embedder-Policy: require-corp。",
+        "Cross-origin isolation is not enabled on this page, so browser OPFS read-only databases cannot be used. Open via HTTPS or localhost with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp headers.",
+      )
     );
   }
   let sqlite3: Sqlite3;
@@ -120,22 +129,28 @@ async function initializeSqlite(): Promise<Sqlite3> {
   } catch (error) {
     throw new ReaderError(
       "read_failed",
-      "SQLite WASM 初始化失败。请确认浏览器支持 WASM 与 OPFS，并检查跨源隔离响应头。" +
-        `详细信息：${errorMessage(error)}`
+      wtr(
+        `SQLite WASM 初始化失败。请确认浏览器支持 WASM 与 OPFS，并检查跨源隔离响应头。详细信息：${errorMessage(error)}`,
+        `Failed to initialize SQLite WASM. Ensure your browser supports WASM and OPFS and check cross-origin isolation headers. Details: ${errorMessage(error)}`,
+      )
     );
   }
   if (sqlite3.oo1.OpfsDb === undefined) {
     throw new ReaderError(
       "read_failed",
-      "当前浏览器环境不提供 SQLite OPFS 支持。请使用支持 OPFS 的 Chromium、Firefox 或 Safari 新版本，" +
-        "并确保页面处于跨源隔离状态（COOP: same-origin、COEP: require-corp）。"
+      wtr(
+        "当前浏览器环境不提供 SQLite OPFS 支持。请使用支持 OPFS 的 Chromium、Firefox 或 Safari 新版本，并确保页面处于跨源隔离状态（COOP: same-origin、COEP: require-corp）。",
+        "SQLite OPFS is not available in this browser environment. Use a recent Chromium, Firefox, or Safari with OPFS support and cross-origin isolation (COOP: same-origin, COEP: require-corp).",
+      )
     );
   }
   if (navigator.storage?.getDirectory === undefined) {
     throw new ReaderError(
       "read_failed",
-      "当前浏览器不支持 OPFS 文件系统，无法在不整库读入内存的情况下读取数据库。" +
-        "请使用支持 OPFS 的浏览器并启用跨源隔离。"
+      wtr(
+        "当前浏览器不支持 OPFS 文件系统，无法在不整库读入内存的情况下读取数据库。请使用支持 OPFS 的浏览器并启用跨源隔离。",
+        "This browser does not support the OPFS file system, so databases cannot be read without loading the entire file into memory. Use an OPFS-capable browser with cross-origin isolation.",
+      )
     );
   }
   return sqlite3;
@@ -148,16 +163,16 @@ async function handleOpen(id: number, file: File): Promise<void> {
 
   let importedPath: string | null = null;
   try {
-    emitProgress(id, "导入数据库到浏览器 OPFS", 0);
+    emitProgress(id, wtr("导入数据库到浏览器 OPFS", "Importing database to browser OPFS"), 0);
     importedPath = await importFileToOpfs(sqlite3, file, id);
 
-    emitProgress(id, "打开只读副本");
+    emitProgress(id, wtr("打开只读副本", "Opening read-only copy"));
     const db = new sqlite3.oo1.OpfsDb(importedPath, "r");
     currentDb = db;
     currentFilePath = importedPath;
     db.exec("PRAGMA query_only=ON");
 
-    emitProgress(id, "校验数据库结构");
+    emitProgress(id, wtr("校验数据库结构", "Validating database schema"));
     const schemaVersion = inspectSchema(db);
     const summary = await readSummary(db, schemaVersion, file.name, file.size);
 
@@ -175,10 +190,10 @@ async function handleOpen(id: number, file: File): Promise<void> {
 
 async function handleLoadRegion(id: number, rawQuery: RegionQuery): Promise<void> {
   if (currentDb === null) {
-    throw new ReaderError("read_failed", "数据库尚未打开完成或已经关闭，无法加载区域。");
+    throw new ReaderError("read_failed", wtr("数据库尚未打开完成或已经关闭，无法加载区域。", "Database is not open or has been closed; cannot load region."));
   }
   const query = validateRegionQuery(rawQuery);
-  emitProgress(id, "读取区域");
+  emitProgress(id, wtr("读取区域", "Reading region"));
   const data = await readRegion(currentDb, query);
   const message: WorkerResponse = { type: "region", id, data };
   workerScope.postMessage(message);
@@ -192,22 +207,25 @@ async function handleClear(id: number): Promise<void> {
 
 async function validateSourceFile(file: File): Promise<void> {
   if (file.size === 0) {
-    throw new ReaderError("invalid_file", "所选文件为空，不是有效的 SQLite 数据库。");
+    throw new ReaderError("invalid_file", wtr("所选文件为空，不是有效的 SQLite 数据库。", "Selected file is empty and not a valid SQLite database."));
   }
   let header: Uint8Array;
   try {
     header = new Uint8Array(await file.slice(0, SQLITE_HEADER.length).arrayBuffer());
   } catch (error) {
-    throw new ReaderError("invalid_file", `无法读取所选文件的开头：${errorMessage(error)}`);
+    throw new ReaderError("invalid_file", wtr(`无法读取所选文件的开头：${errorMessage(error)}`, `Unable to read file header: ${errorMessage(error)}`));
   }
   if (header.length !== SQLITE_HEADER.length) {
-    throw new ReaderError("invalid_file", "所选文件不是 SQLite 数据库：文件头不完整。");
+    throw new ReaderError("invalid_file", wtr("所选文件不是 SQLite 数据库：文件头不完整。", "Selected file is not a SQLite database: incomplete file header."));
   }
   for (let index = 0; index < SQLITE_HEADER.length; index += 1) {
     if (header[index] !== SQLITE_HEADER.charCodeAt(index)) {
       throw new ReaderError(
         "invalid_file",
-        "所选文件不是有效的 SQLite 数据库（缺少 SQLite format 3 文件头）。请选择空间记忆库导出的 .sqlite 文件。"
+        wtr(
+          "所选文件不是有效的 SQLite 数据库（缺少 SQLite format 3 文件头）。请选择空间记忆库导出的 .sqlite 文件。",
+          "Selected file is not a valid SQLite database (missing SQLite format 3 header). Choose a .sqlite file exported from spatial memory.",
+        )
       );
     }
   }
@@ -230,20 +248,22 @@ async function importFileToOpfs(
       bytesRead += chunk.value.byteLength;
       emitProgress(
         id,
-        "导入数据库到浏览器 OPFS",
+        wtr("导入数据库到浏览器 OPFS", "Importing database to browser OPFS"),
         file.size > 0 ? bytesRead / file.size : undefined
       );
       return chunk.value;
     });
-    emitProgress(id, "导入数据库到浏览器 OPFS", 1);
+    emitProgress(id, wtr("导入数据库到浏览器 OPFS", "Importing database to browser OPFS"), 1);
     return path;
   } catch (error) {
     await removeOpfsFile(path).catch(() => undefined);
     if (error instanceof ReaderError) throw error;
     throw new ReaderError(
       "read_failed",
-      "将数据库写入浏览器 OPFS 临时副本失败，可能原因是浏览器存储空间不足或权限被拒绝。" +
-        `原始文件不会被修改。详细信息：${errorMessage(error)}`
+      wtr(
+        `将数据库写入浏览器 OPFS 临时副本失败，可能原因是浏览器存储空间不足或权限被拒绝。原始文件不会被修改。详细信息：${errorMessage(error)}`,
+        `Failed to write temporary database copy to browser OPFS (possibly due to low storage or denied permissions). The original file was not modified. Details: ${errorMessage(error)}`,
+      )
     );
   } finally {
     reader.releaseLock();
@@ -254,7 +274,10 @@ async function getOpfsDirectory(create: boolean): Promise<FileSystemDirectoryHan
   if (navigator.storage?.getDirectory === undefined) {
     throw new ReaderError(
       "read_failed",
-      "当前浏览器不支持 OPFS，无法在浏览器中打开只读数据库。请使用支持 OPFS 的浏览器并启用跨源隔离。"
+      wtr(
+        "当前浏览器不支持 OPFS，无法在浏览器中打开只读数据库。请使用支持 OPFS 的浏览器并启用跨源隔离。",
+        "This browser does not support OPFS, so read-only databases cannot be opened locally. Use an OPFS-capable browser with cross-origin isolation.",
+      )
     );
   }
   const root = await navigator.storage.getDirectory();
@@ -268,7 +291,7 @@ async function removeOpfsFile(path: string): Promise<void> {
     directory = await getOpfsDirectory(false);
   } catch (error) {
     if (isNotFoundError(error)) return;
-    throw new ReaderError("read_failed", `清理 OPFS 临时副本失败：${errorMessage(error)}`);
+    throw new ReaderError("read_failed", wtr(`清理 OPFS 临时副本失败：${errorMessage(error)}`, `Failed to clean up OPFS temporary copy: ${errorMessage(error)}`));
   }
   try {
     await directory.removeEntry(fileName);
@@ -276,7 +299,7 @@ async function removeOpfsFile(path: string): Promise<void> {
     if (isNotFoundError(error)) return;
     throw new ReaderError(
       "read_failed",
-      `清理 OPFS 临时副本 ${fileName} 失败：${errorMessage(error)}`
+      wtr(`清理 OPFS 临时副本 ${fileName} 失败：${errorMessage(error)}`, `Failed to clean up OPFS temporary copy ${fileName}: ${errorMessage(error)}`)
     );
   }
 }
@@ -313,7 +336,7 @@ function inspectSchema(db: OpfsDatabase): number {
   if (!tables.has("spatial_sections")) {
     throw new ReaderError(
       "unsupported_schema",
-      "数据库中缺少 spatial_sections 表。请选择由空间记忆库导出的数据库文件。"
+      wtr("数据库中缺少 spatial_sections 表。请选择由空间记忆库导出的数据库文件。", "Database is missing the spatial_sections table. Choose a database exported from spatial memory.")
     );
   }
   assertColumns(db, "spatial_sections", SPATIAL_REQUIRED_COLUMNS);
@@ -382,7 +405,10 @@ function assertColumns(
   if (missing.length > 0) {
     throw new ReaderError(
       "unsupported_schema",
-      `数据库表 ${table} 缺少必需列：${missing.join("、")}。该数据库结构不受此查看器支持。`
+      wtr(
+        `数据库表 ${table} 缺少必需列：${missing.join("、")}。该数据库结构不受此查看器支持。`,
+        `Table ${table} is missing required columns: ${missing.join(", ")}. This database schema is not supported by the viewer.`,
+      )
     );
   }
 }
@@ -396,7 +422,7 @@ function readSchemaVersion(value: unknown): number {
   }
   throw new ReaderError(
     "unsupported_schema",
-    `schema_meta 中的 schema_version 不是可识别的整数：${String(value)}。`
+    wtr(`schema_meta 中的 schema_version 不是可识别的整数：${String(value)}。`, `schema_version in schema_meta is not a valid integer: ${String(value)}.`)
   );
 }
 
@@ -545,7 +571,7 @@ async function readSummary(
       if (centerRow === undefined) {
         throw new ReaderError(
           "read_failed",
-          `无法为 ${worldId}/${dimension} 确定建议中心：该范围没有任何区块记录。`
+          wtr(`无法为 ${worldId}/${dimension} 确定建议中心：该范围没有任何区块记录。`, `Unable to determine suggested center for ${worldId}/${dimension}: no chunk records found.`)
         );
       }
       centerCx = readDbInteger(centerRow.cx, "spatial_sections.cx");
@@ -585,15 +611,15 @@ async function readSummary(
 
 function validateRegionQuery(candidate: unknown): Required<RegionQuery> {
   if (!isRecord(candidate)) {
-    throw new ReaderError("invalid_region", "区域查询必须是对象。");
+    throw new ReaderError("invalid_region", wtr("区域查询必须是对象。", "Region query must be an object."));
   }
   const rawWorldId = candidate.worldId;
   const rawDimension = candidate.dimension;
   if (typeof rawWorldId !== "string" || rawWorldId.trim().length === 0) {
-    throw new ReaderError("invalid_region", "区域查询的 worldId 不能为空。");
+    throw new ReaderError("invalid_region", wtr("区域查询的 worldId 不能为空。", "Region query worldId cannot be empty."));
   }
   if (typeof rawDimension !== "string" || rawDimension.trim().length === 0) {
-    throw new ReaderError("invalid_region", "区域查询的 dimension 不能为空。");
+    throw new ReaderError("invalid_region", wtr("区域查询的 dimension 不能为空。", "Region query dimension cannot be empty."));
   }
   const limitPreset =
     candidate.limitPreset === undefined
@@ -602,12 +628,12 @@ function validateRegionQuery(candidate: unknown): Required<RegionQuery> {
   if (limitPreset !== "standard" && limitPreset !== "expanded") {
     throw new ReaderError(
       "invalid_region",
-      "区域查询的 limitPreset 必须是 standard（标准档）或 expanded（扩展档）。"
+      wtr("区域查询的 limitPreset 必须是 standard（标准档）或 expanded（扩展档）。", "Region query limitPreset must be standard or expanded.")
     );
   }
   const rawBounds = candidate.bounds;
   if (!isRecord(rawBounds)) {
-    throw new ReaderError("invalid_region", "区域查询缺少有效的 bounds 对象。");
+    throw new ReaderError("invalid_region", wtr("区域查询缺少有效的 bounds 对象。", "Region query is missing a valid bounds object."));
   }
   const bounds: Bounds = {
     minX: readQueryInteger(rawBounds.minX, "minX"),
@@ -618,14 +644,14 @@ function validateRegionQuery(candidate: unknown): Required<RegionQuery> {
     maxZ: readQueryInteger(rawBounds.maxZ, "maxZ"),
   };
   if (bounds.minX > bounds.maxX || bounds.minY > bounds.maxY || bounds.minZ > bounds.maxZ) {
-    throw new ReaderError("invalid_region", "区域查询无效：每个轴的 min 必须小于或等于 max。");
+    throw new ReaderError("invalid_region", wtr("区域查询无效：每个轴的 min 必须小于或等于 max。", "Invalid region query: min must be less than or equal to max on every axis."));
   }
   return { worldId: rawWorldId, dimension: rawDimension, bounds, limitPreset };
 }
 
 function readQueryInteger(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value)) {
-    throw new ReaderError("invalid_region", `区域查询的 bounds.${field} 必须是有限整数。`);
+    throw new ReaderError("invalid_region", wtr(`区域查询的 bounds.${field} 必须是有限整数。`, `Region query bounds.${field} must be a finite integer.`));
   }
   return value;
 }
@@ -647,8 +673,8 @@ interface RegionAccumulator {
 
 function capacityHint(preset: RegionLimitPreset, fitsExpanded: boolean): string {
   return preset === "standard" && fitsExpanded
-    ? "可在“选区 → 加载上限”选择“较高”，或缩小选区范围。"
-    : "请缩小 XZ 选区或 Y 高度范围后重试。";
+    ? wtr("可在“选区 → 加载上限”选择“较高”，或缩小选区范围。", "Select \"Higher\" under Region -> Load Limit, or narrow the selection.")
+    : wtr("请缩小 XZ 选区或 Y 高度范围后重试。", "Narrow the XZ selection or Y-Layer range and try again.");
 }
 
 async function readRegion(db: OpfsDatabase, query: Required<RegionQuery>): Promise<RegionData> {
@@ -681,22 +707,26 @@ async function readRegion(db: OpfsDatabase, query: Required<RegionQuery>): Promi
     bind
   ) as unknown as { sections: unknown; payload_bytes: unknown } | undefined;
   if (preflightRow === undefined) {
-    throw new ReaderError("read_failed", "无法预检区域大小：数据库未返回统计行。");
+    throw new ReaderError("read_failed", wtr("无法预检区域大小：数据库未返回统计行。", "Unable to preflight region size: database returned no summary row."));
   }
-  const sectionCount = readDbCount(preflightRow.sections, "区域区块段（Section）数");
-  const payloadBytes = readDbCount(preflightRow.payload_bytes, "区域 payload 字节数");
+  const sectionCount = readDbCount(preflightRow.sections, wtr("区域区块段（Section）数", "region section count"));
+  const payloadBytes = readDbCount(preflightRow.payload_bytes, wtr("区域 payload 字节数", "region payload bytes"));
   if (sectionCount > limits.maxSections) {
     throw new ReaderError(
       "capacity",
-      `所选区域包含 ${sectionCount} 个区块段（Section），超过当前档位上限 ${limits.maxSections}。` +
-        capacityHint(query.limitPreset, sectionCount <= REGION_LIMITS.expanded.maxSections)
+      wtr(
+        `所选区域包含 ${sectionCount} 个区块段（Section），超过当前档位上限 ${limits.maxSections}。`,
+        `Selected region contains ${sectionCount} sections, exceeding the current limit of ${limits.maxSections}. `,
+      ) + capacityHint(query.limitPreset, sectionCount <= REGION_LIMITS.expanded.maxSections)
     );
   }
   if (payloadBytes > limits.maxPayloadBytes) {
     throw new ReaderError(
       "capacity",
-      `所选区域的序列化数据约 ${formatBytes(payloadBytes)}，超过当前档位上限 ${formatBytes(limits.maxPayloadBytes)}。` +
-        capacityHint(query.limitPreset, payloadBytes <= REGION_LIMITS.expanded.maxPayloadBytes)
+      wtr(
+        `所选区域的序列化数据约 ${formatBytes(payloadBytes)}，超过当前档位上限 ${formatBytes(limits.maxPayloadBytes)}。`,
+        `Selected region serialized payload is ~${formatBytes(payloadBytes)}, exceeding the current limit of ${formatBytes(limits.maxPayloadBytes)}. `,
+      ) + capacityHint(query.limitPreset, payloadBytes <= REGION_LIMITS.expanded.maxPayloadBytes)
     );
   }
 
@@ -747,7 +777,7 @@ async function appendSectionCells(
   const cx = readDbInteger(row.cx, "spatial_sections.cx");
   const cz = readDbInteger(row.cz, "spatial_sections.cz");
   const sy = readDbInteger(row.sy, "spatial_sections.sy");
-  const where = `${query.worldId}/${query.dimension} 区块段（Section）(${cx}, ${sy}, ${cz})`;
+  const where = wtr(`${query.worldId}/${query.dimension} 区块段（Section）(${cx}, ${sy}, ${cz})`, `${query.worldId}/${query.dimension} section (${cx}, ${sy}, ${cz})`);
   const section = await decodeSection(row.payload, where, cx, cz, sy, query.dimension);
   const { maxObservedCells } = REGION_LIMITS[query.limitPreset];
 
@@ -756,7 +786,7 @@ async function appendSectionCells(
     if (!Number.isInteger(index) || index < 0 || index >= SECTION_CELL_COUNT) {
       throw new ReaderError(
         "read_failed",
-        `${where} 的观测格索引 ${String(index)} 超出 0-4095 范围。`
+        wtr(`${where} 的观测格索引 ${String(index)} 超出 0-4095 范围。`, `Observed cell index ${String(index)} in ${where} is out of range 0-4095.`)
       );
     }
     const paletteIndex = readCell(section.cells, section.bits, index);
@@ -764,7 +794,7 @@ async function appendSectionCells(
     if (typeof state !== "string" || state.length === 0) {
       throw new ReaderError(
         "read_failed",
-        `${where} 的格 ${index} 引用了不存在的调色板条目 ${paletteIndex}，无法确定方块状态。`
+        wtr(`${where} 的格 ${index} 引用了不存在的调色板条目 ${paletteIndex}，无法确定方块状态。`, `Cell ${index} in ${where} references missing palette entry ${paletteIndex}; block state cannot be determined.`)
       );
     }
 
@@ -784,7 +814,10 @@ async function appendSectionCells(
     if (accumulator.cells.length >= maxObservedCells) {
       throw new ReaderError(
         "capacity",
-        `所选区域的已观测格超过当前档位上限 ${maxObservedCells}。` +
+        wtr(
+          `所选区域的已观测格超过当前档位上限 ${maxObservedCells}。`,
+          `Observed cells in selected region exceed the current limit of ${maxObservedCells}. `,
+        ) +
           capacityHint(
             query.limitPreset,
             accumulator.cells.length + 1 <= REGION_LIMITS.expanded.maxObservedCells
@@ -831,7 +864,7 @@ async function decodeSection(
   dimension: string
 ) {
   if (typeof payload !== "string" || payload.length === 0) {
-    throw new ReaderError("read_failed", `${where} 的 payload 为空，无法读取区块。`);
+    throw new ReaderError("read_failed", wtr(`${where} 的 payload 为空，无法读取区块。`, `Empty payload for ${where}; cannot read chunk.`));
   }
   let raw: unknown;
   try {
@@ -839,7 +872,7 @@ async function decodeSection(
   } catch (error) {
     throw new ReaderError(
       "read_failed",
-      `${where} 的 payload 不是有效 JSON：${errorMessage(error)}`
+      wtr(`${where} 的 payload 不是有效 JSON：${errorMessage(error)}`, `Payload for ${where} is not valid JSON: ${errorMessage(error)}`)
     );
   }
   let section;
@@ -848,7 +881,7 @@ async function decodeSection(
   } catch (error) {
     throw new ReaderError(
       "read_failed",
-      `${where} 的 payload 无法解码：${errorMessage(error)}。未知格不会被当作空气。`
+      wtr(`${where} 的 payload 无法解码：${errorMessage(error)}。未知格不会被当作空气。`, `Unable to decode payload for ${where}: ${errorMessage(error)}. Unknown cells will not be treated as air.`)
     );
   }
   if (
@@ -859,8 +892,10 @@ async function decodeSection(
   ) {
     throw new ReaderError(
       "read_failed",
-      `${where} 的表列坐标/维度与 payload 内的 ` +
-        `(${section.dim}, ${section.cx}, ${section.sy}, ${section.cz}) 不一致。`
+      wtr(
+        `${where} 的表列坐标/维度与 payload 内的 (${section.dim}, ${section.cx}, ${section.sy}, ${section.cz}) 不一致。`,
+        `Table coordinates/dimension for ${where} do not match payload (${section.dim}, ${section.cx}, ${section.sy}, ${section.cz}).`,
+      )
     );
   }
   return section;
@@ -900,7 +935,7 @@ function readFacts(db: OpfsDatabase, query: RegionQuery): FactMarker[] {
           bounds.maxZ,
         ]
       ) as unknown,
-      "fact_resources 候选行数"
+      wtr("fact_resources 候选行数", "fact_resources candidate row count")
     );
   }
   if (hasContainers) {
@@ -919,7 +954,7 @@ function readFacts(db: OpfsDatabase, query: RegionQuery): FactMarker[] {
           bounds.maxZ,
         ]
       ) as unknown,
-      "fact_containers 候选行数"
+      wtr("fact_containers 候选行数", "fact_containers candidate row count")
     );
   }
   if (hasPlaces) {
@@ -928,14 +963,16 @@ function readFacts(db: OpfsDatabase, query: RegionQuery): FactMarker[] {
         "SELECT COUNT(*) FROM fact_places WHERE world_id = ? AND dim = ?",
         [query.worldId, query.dimension]
       ) as unknown,
-      "fact_places 候选行数"
+      wtr("fact_places 候选行数", "fact_places candidate row count")
     );
   }
   if (candidateRows > MAX_FACT_CANDIDATES) {
     throw new ReaderError(
       "capacity",
-      `所选世界/维度内的语义事实候选行共 ${candidateRows} 行，超过上限 ${MAX_FACT_CANDIDATES}。` +
-        "请缩小区域；place 类型只能按世界/维度预检，可能需要减小该世界/维度的数据量。"
+      wtr(
+        `所选世界/维度内的语义事实候选行共 ${candidateRows} 行，超过上限 ${MAX_FACT_CANDIDATES}。请缩小区域；place 类型只能按世界/维度预检，可能需要减小该世界/维度的数据量。`,
+        `Semantic fact candidates in the selected world/dimension total ${candidateRows} rows, exceeding the limit of ${MAX_FACT_CANDIDATES}. Narrow the region; place facts can only be preflighted per world/dimension.`,
+      )
     );
   }
 
@@ -1018,7 +1055,7 @@ function markerFromResource(row: Record<string, unknown>): FactMarker {
   const z = readDbInteger(row.source_z, "fact_resources.source_z");
   const payload = parseFactPayload(row.payload, `fact_resources (${x}, ${y}, ${z})`);
   const id = requireFactString(payload.id, "fact_resources.payload.id");
-  const label = requireFactString(payload.label, `fact_resources ${id} 的 payload.label`);
+  const label = requireFactString(payload.label, wtr(`fact_resources ${id} 的 payload.label`, `fact_resources ${id} payload.label`));
   const resourceType =
     typeof payload.resourceType === "string" && payload.resourceType.length > 0
       ? payload.resourceType
@@ -1066,7 +1103,7 @@ function markerFromContainer(row: Record<string, unknown>): FactMarker {
   if (label === undefined) {
     throw new ReaderError(
       "read_failed",
-      `fact_containers ${id} 缺少可用的 hostData.label 或 externalRef，无法生成标签。`
+      wtr(`fact_containers ${id} 缺少可用的 hostData.label 或 externalRef，无法生成标签。`, `fact_containers ${id} is missing a usable hostData.label or externalRef to build a label.`)
     );
   }
   return {
@@ -1091,10 +1128,10 @@ function markerFromPlaceRow(row: Record<string, unknown>): FactMarker {
   const dimension = readDbString(row.dim, "fact_places.dim");
   const payload = parseFactPayload(row.payload, `fact_places (${worldId}/${dimension})`);
   const id = requireFactString(payload.id, "fact_places.payload.id");
-  const label = requireFactString(payload.label, `fact_places ${id} 的 payload.label`);
+  const label = requireFactString(payload.label, wtr(`fact_places ${id} 的 payload.label`, `fact_places ${id} payload.label`));
   const location = payload.location;
   if (!isRecord(location)) {
-    throw new ReaderError("read_failed", `fact_places ${id} 缺少有效的 location 对象。`);
+    throw new ReaderError("read_failed", wtr(`fact_places ${id} 缺少有效的 location 对象。`, `fact_places ${id} is missing a valid location object.`));
   }
   let pos: Vec3;
   let locationKind: "exact" | "area";
@@ -1106,11 +1143,11 @@ function markerFromPlaceRow(row: Record<string, unknown>): FactMarker {
     pos = readPoint(location.center, `fact_places ${id}.location.center`);
     radius = readFiniteNumber(location.radius, `fact_places ${id}.location.radius`);
     if (radius < 0) {
-      throw new ReaderError("read_failed", `fact_places ${id} 的 location.radius 不能为负数。`);
+      throw new ReaderError("read_failed", wtr(`fact_places ${id} 的 location.radius 不能为负数。`, `fact_places ${id} location.radius cannot be negative.`));
     }
     locationKind = "area";
   } else {
-    throw new ReaderError("read_failed", `fact_places ${id} 的 location.kind 不是 exact 或 area。`);
+    throw new ReaderError("read_failed", wtr(`fact_places ${id} 的 location.kind 不是 exact 或 area。`, `fact_places ${id} location.kind must be exact or area.`));
   }
 
   const placeKind =
@@ -1167,7 +1204,7 @@ function readScopePlaceMarkers(
 
 function readPoint(value: unknown, label: string): Vec3 {
   if (!isRecord(value)) {
-    throw new ReaderError("read_failed", `${label} 必须是包含 x/y/z 的对象。`);
+    throw new ReaderError("read_failed", wtr(`${label} 必须是包含 x/y/z 的对象。`, `${label} must be an object containing x/y/z.`));
   }
   return {
     x: readFiniteNumber(value.x, `${label}.x`),
@@ -1178,7 +1215,7 @@ function readPoint(value: unknown, label: string): Vec3 {
 
 function parseFactPayload(value: unknown, context: string): Record<string, unknown> {
   if (typeof value !== "string") {
-    throw new ReaderError("read_failed", `${context} 的 payload 不是文本。`);
+    throw new ReaderError("read_failed", wtr(`${context} 的 payload 不是文本。`, `Payload for ${context} is not text.`));
   }
   let parsed: unknown;
   try {
@@ -1186,11 +1223,11 @@ function parseFactPayload(value: unknown, context: string): Record<string, unkno
   } catch (error) {
     throw new ReaderError(
       "read_failed",
-      `${context} 的 payload 不是有效 JSON：${errorMessage(error)}`
+      wtr(`${context} 的 payload 不是有效 JSON：${errorMessage(error)}`, `Payload for ${context} is not valid JSON: ${errorMessage(error)}`)
     );
   }
   if (!isRecord(parsed)) {
-    throw new ReaderError("read_failed", `${context} 的 payload 必须是 JSON 对象。`);
+    throw new ReaderError("read_failed", wtr(`${context} 的 payload 必须是 JSON 对象。`, `Payload for ${context} must be a JSON object.`));
   }
   return parsed;
 }
@@ -1204,21 +1241,21 @@ function readFactSource(payload: Record<string, unknown>): string {
 
 function requireFactString(value: unknown, label: string): string {
   if (typeof value !== "string" || value.length === 0) {
-    throw new ReaderError("read_failed", `${label} 缺失或不是非空字符串。`);
+    throw new ReaderError("read_failed", wtr(`${label} 缺失或不是非空字符串。`, `${label} is missing or not a non-empty string.`));
   }
   return value;
 }
 
 function readDbString(value: unknown, label: string): string {
   if (typeof value !== "string" || value.length === 0) {
-    throw new ReaderError("read_failed", `数据库字段 ${label} 不是非空字符串，无法安全读取。`);
+    throw new ReaderError("read_failed", wtr(`数据库字段 ${label} 不是非空字符串，无法安全读取。`, `Database column ${label} is not a non-empty string.`));
   }
   return value;
 }
 
 function readDbInteger(value: unknown, label: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value)) {
-    throw new ReaderError("read_failed", `数据库字段 ${label} 不是安全整数，无法安全读取。`);
+    throw new ReaderError("read_failed", wtr(`数据库字段 ${label} 不是安全整数，无法安全读取。`, `Database column ${label} is not a safe integer.`));
   }
   return value;
 }
@@ -1226,18 +1263,18 @@ function readDbInteger(value: unknown, label: string): number {
 function readDbCount(value: unknown, label: string): number {
   const count = readDbInteger(value, label);
   if (count < 0) {
-    throw new ReaderError("read_failed", `数据库字段 ${label} 为负数。`);
+    throw new ReaderError("read_failed", wtr(`数据库字段 ${label} 为负数。`, `Database column ${label} is negative.`));
   }
   return count;
 }
 
 function readDbFiniteNumber(value: unknown, label: string): number {
-  return readFiniteNumber(value, `数据库字段 ${label}`);
+  return readFiniteNumber(value, wtr(`数据库字段 ${label}`, `Database column ${label}`));
 }
 
 function readFiniteNumber(value: unknown, label: string): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new ReaderError("read_failed", `${label} 不是有限数字。`);
+    throw new ReaderError("read_failed", wtr(`${label} 不是有限数字。`, `${label} is not a finite number.`));
   }
   return value;
 }
@@ -1245,7 +1282,7 @@ function readFiniteNumber(value: unknown, label: string): number {
 function readDbFlag(value: unknown, label: string): boolean {
   if (value === 0) return false;
   if (value === 1) return true;
-  throw new ReaderError("read_failed", `数据库字段 ${label} 必须是 0 或 1。`);
+  throw new ReaderError("read_failed", wtr(`数据库字段 ${label} 必须是 0 或 1。`, `Database column ${label} must be 0 or 1.`));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1255,5 +1292,5 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${bytes} 字节`;
+  return wtr(`${bytes} 字节`, `${bytes} B`);
 }

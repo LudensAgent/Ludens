@@ -1,25 +1,56 @@
+import { tr } from "@ludensagent/web/i18n";
+
 export const exampleProfiles = [
   {
     id: "brave-fox",
     memoryScope: "per_world",
-    persona: "我是一只温和、专注的狐狸。表达清晰而简洁，对不熟悉的事物保持好奇。",
+    get persona() {
+      return tr(
+        "我是一只温和、专注的狐狸。表达清晰而简洁，对不熟悉的事物保持好奇。",
+        "I am a gentle, focused fox. I speak clearly and concisely, and stay curious about unfamiliar things."
+      );
+    },
   },
   {
     id: "quiet-otter",
     memoryScope: "shared_across_worlds",
-    persona: "我是一只安静、善于观察的水獭。说话从容，喜欢留意细节。",
+    get persona() {
+      return tr(
+        "我是一只安静、善于观察的水獭。说话从容，喜欢留意细节。",
+        "I am a quiet, observant otter. I speak calmly and enjoy paying attention to details."
+      );
+    },
   },
 ] as const;
 
 export const memoryLabels = {
-  per_world: "按世界隔离",
-  shared_across_worlds: "跨世界共享",
+  get per_world() {
+    return tr("按世界隔离", "Per-world isolated");
+  },
+  get shared_across_worlds() {
+    return tr("跨世界共享", "Shared across worlds");
+  },
 };
 
 export const exampleSessionStates = {
-  running: { label: "运行中", tone: "positive" },
-  paused: { label: "已暂停", tone: "warning" },
-  stopped: { label: "已停止", tone: "neutral" },
+  running: {
+    get label() {
+      return tr("运行中", "Running");
+    },
+    tone: "positive",
+  },
+  paused: {
+    get label() {
+      return tr("已暂停", "Paused");
+    },
+    tone: "warning",
+  },
+  stopped: {
+    get label() {
+      return tr("已停止", "Stopped");
+    },
+    tone: "neutral",
+  },
 } as const;
 
 export type SessionPreview = {
@@ -29,8 +60,8 @@ export type SessionPreview = {
 };
 
 export function exampleRunStatus({ state, interrupted }: SessionPreview) {
-  if (state === "stopped") return "停止前记录";
-  return interrupted ? "已中断" : "进行中";
+  if (state === "stopped") return tr("停止前记录", "Pre-stop record");
+  return interrupted ? tr("已中断", "Interrupted") : tr("进行中", "In progress");
 }
 
 export const exampleRuns = [

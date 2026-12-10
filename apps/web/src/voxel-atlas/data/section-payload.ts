@@ -1,6 +1,14 @@
 import { bitsRequired, getBit, readCell } from "../palette-bits";
 import type { VoxelCellEvidenceSnapshot } from "../types";
 
+let currentPayloadLocale: "zh-CN" | "en" = "zh-CN";
+
+export function setSectionPayloadLocale(locale: "zh-CN" | "en"): void {
+  currentPayloadLocale = locale;
+}
+
+const wtr = (zh: string, en: string) => (currentPayloadLocale === "en" ? en : zh);
+
 const CELL_COUNT = 4096;
 const BITMAP_BYTES = CELL_COUNT / 8;
 const V3_COLUMN = {
@@ -34,35 +42,35 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function readString(value: unknown, label: string): string {
   if (typeof value !== "string" || value.length === 0) {
-    throw new Error(`${label} 必须为非空字符串`);
+    throw new Error(wtr(`${label} 必须为非空字符串`, `${label} must be a non-empty string`));
   }
   return value;
 }
 
 function readInteger(value: unknown, label: string): number {
   if (typeof value !== "number" || !Number.isInteger(value)) {
-    throw new Error(`${label} 必须为整数`);
+    throw new Error(wtr(`${label} 必须为整数`, `${label} must be an integer`));
   }
   return value;
 }
 
 function readNumber(value: unknown, label: string): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new Error(`${label} 必须为有限数值`);
+    throw new Error(wtr(`${label} 必须为有限数值`, `${label} must be a finite number`));
   }
   return value;
 }
 
 function readChoice<T extends string>(value: unknown, label: string, choices: readonly T[]): T {
   const choice = choices.find((entry) => entry === value);
-  if (choice === undefined) throw new Error(`${label} 必须为 ${choices.join("、")} 之一`);
+  if (choice === undefined) throw new Error(wtr(`${label} 必须为 ${choices.join("、")} 之一`, `${label} must be one of: ${choices.join(", ")}`));
   return choice;
 }
 
 function decodeBase64(value: unknown, label: string): Uint8Array<ArrayBuffer> {
   const encoded = readString(value, label);
   if (encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
-    throw new Error(`${label} 不是有效的 Base64`);
+    throw new Error(wtr(`${label} 不是有效的 Base64`, `${label} is not valid Base64`));
   }
   return Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0));
 }
@@ -70,14 +78,14 @@ function decodeBase64(value: unknown, label: string): Uint8Array<ArrayBuffer> {
 function decodeBitmap(value: unknown, label: string): Uint8Array {
   const bytes = decodeBase64(value, label);
   if (bytes.length !== BITMAP_BYTES) {
-    throw new Error(`${label} 位图长度为 ${bytes.length} 字节，应为 ${BITMAP_BYTES} 字节`);
+    throw new Error(wtr(`${label} 位图长度为 ${bytes.length} 字节，应为 ${BITMAP_BYTES} 字节`, `${label} bitmap length is ${bytes.length} bytes, expected ${BITMAP_BYTES} bytes`));
   }
   return bytes;
 }
 
 async function inflateV3Evidence(raw: unknown) {
   if (!isRecord(raw) || !Array.isArray(raw.strings)) {
-    throw new Error("v3 evidence 必须包含字符串表及压缩列");
+    throw new Error(wtr("v3 evidence 必须包含字符串表及压缩列", "v3 evidence must contain a string table and compressed columns"));
   }
   const encoded = decodeBase64(raw.columns, "evidence.columns");
   const reader = new Blob([encoded]).stream()
@@ -91,13 +99,13 @@ async function inflateV3Evidence(raw: unknown) {
     size += value.byteLength;
     if (size > CELL_COUNT * EVIDENCE_BYTES_PER_CELL) {
       await reader.cancel();
-      throw new Error("v3 evidence 解压后超过区块段的最大长度");
+      throw new Error(wtr("v3 evidence 解压后超过区块段的最大长度", "Decompressed v3 evidence exceeds maximum section size"));
     }
     chunks.push(value);
   }
   const count = size / EVIDENCE_BYTES_PER_CELL;
   if (!Number.isInteger(count) || raw.strings.length > count * EVIDENCE_STRING_COLUMNS) {
-    throw new Error("v3 evidence 列长度或字符串表大小无效");
+    throw new Error(wtr("v3 evidence 列长度或字符串表大小无效", "Invalid v3 evidence column length or string table size"));
   }
   const strings = raw.strings.map((value) => readString(value, "evidence.strings"));
   const data = new Uint8Array(size);
@@ -111,7 +119,7 @@ async function inflateV3Evidence(raw: unknown) {
 
 function decodeCompactCell(raw: unknown): { index: number; evidence: VoxelCellEvidenceSnapshot } {
   if (!isRecord(raw) || typeof raw.sc !== "boolean") {
-    throw new Error("单格 evidence 必须为对象，且 sc 必须为布尔值");
+    throw new Error(wtr("单格 evidence 必须为对象，且 sc 必须为布尔值", "Cell evidence must be an object with a boolean sc field"));
   }
   return {
     index: readInteger(raw.i, "i"),
@@ -140,12 +148,12 @@ async function decodeV3Evidence(raw: unknown) {
     const index = view.getInt16(column * count + row * 2, true);
     if (optional && index === -1) return undefined;
     const value = strings[index];
-    if (value === undefined) throw new Error(`v3 evidence 字符串索引 ${index} 超出范围`);
+    if (value === undefined) throw new Error(wtr(`v3 evidence 字符串索引 ${index} 超出范围`, `v3 evidence string index ${index} out of range`));
     return value;
   };
   return Array.from({ length: count }, (_, row) => {
     const stateComplete = view.getUint8(V3_COLUMN.stateComplete * count + row);
-    if (stateComplete > 1) throw new Error("v3 stateComplete 必须为 0 或 1");
+    if (stateComplete > 1) throw new Error(wtr("v3 stateComplete 必须为 0 或 1", "v3 stateComplete must be 0 or 1"));
     const numberAt = (column: number) => view.getFloat64(column * count + row * 8, true);
     const worldTick = numberAt(V3_COLUMN.worldTick);
     const observationId = numberAt(V3_COLUMN.observationId);
@@ -173,14 +181,14 @@ function decodeLegacyCell(
   section: { cells: Uint8Array; bits: number; palette: string[] },
   requireState: boolean
 ) {
-  if (!isRecord(raw) || !isRecord(raw.e)) throw new Error("旧版单格 evidence 必须为对象");
+  if (!isRecord(raw) || !isRecord(raw.e)) throw new Error(wtr("旧版单格 evidence 必须为对象", "Legacy cell evidence must be an object"));
   const stored = raw.e;
   const observation = stored.observation;
   if (observation === undefined && !("stateComplete" in stored || "observedAt" in stored)) {
     return decodeCompactCell({ ...stored, i: raw.i });
   }
   if (observation !== undefined && !isRecord(observation)) {
-    throw new Error("旧版 observation 必须为对象");
+    throw new Error(wtr("旧版 observation 必须为对象", "Legacy observation must be an object"));
   }
   const observed = observation ?? stored;
   const cell = decodeCompactCell({
@@ -201,7 +209,7 @@ function decodeLegacyCell(
   });
   const state = observation?.state;
   if (state === undefined) {
-    if (observation !== undefined && requireState) throw new Error("v1 observation 缺少方块状态");
+    if (observation !== undefined && requireState) throw new Error(wtr("v1 observation 缺少方块状态", "v1 observation is missing block state"));
     return cell;
   }
   let serialized: string;
@@ -217,25 +225,25 @@ function decodeLegacyCell(
     serialized = readString(state, "state");
   }
   if (section.palette[readCell(section.cells, section.bits, cell.index)] !== serialized) {
-    throw new Error(`格 ${cell.index} 的观测方块状态与调色板不一致`);
+    throw new Error(wtr(`格 ${cell.index} 的观测方块状态与调色板不一致`, `Observed block state for cell ${cell.index} does not match palette`));
   }
   return cell;
 }
 
 export async function decodeSectionPayload(raw: unknown) {
-  if (!isRecord(raw)) throw new Error("区块段 payload 必须为对象");
+  if (!isRecord(raw)) throw new Error(wtr("区块段 payload 必须为对象", "Section payload must be an object"));
   const { v: version } = raw;
   if (version !== 1 && version !== 2 && version !== 3) {
-    throw new Error(`不支持的区块段 payload 版本 ${String(version)}`);
+    throw new Error(wtr(`不支持的区块段 payload 版本 ${String(version)}`, `Unsupported section payload version ${String(version)}`));
   }
   if (!Array.isArray(raw.palette) || raw.palette.length === 0) {
-    throw new Error("palette 必须为非空数组");
+    throw new Error(wtr("palette 必须为非空数组", "palette must be a non-empty array"));
   }
   const palette = raw.palette.map((state) => readString(state, "palette"));
   const bits = readInteger(raw.bits, "bits");
   const cells = decodeBase64(raw.cells, "cells");
   if (bits !== bitsRequired(palette.length) || cells.length !== Math.ceil((CELL_COUNT * bits) / 8)) {
-    throw new Error("调色板大小、位宽或单格数据长度不一致");
+    throw new Error(wtr("调色板大小、位宽或单格数据长度不一致", "Palette size, bit width, or cell data length mismatch"));
   }
   readInteger(raw.revision, "revision");
   const section = {
@@ -252,7 +260,7 @@ export async function decodeSectionPayload(raw: unknown) {
   if (version === 3) {
     evidence = await decodeV3Evidence(raw.evidence);
   } else {
-    if (!Array.isArray(raw.evidence)) throw new Error("evidence 必须为数组");
+    if (!Array.isArray(raw.evidence)) throw new Error(wtr("evidence 必须为数组", "evidence must be an array"));
     evidence = raw.evidence.map((cell) => modern
       ? decodeCompactCell(cell)
       : decodeLegacyCell(cell, section, version === 1)
@@ -270,9 +278,9 @@ export async function decodeSectionPayload(raw: unknown) {
   const modified = decodeBitmap(raw.modified, "modified");
   const seen = new Set<number>();
   for (const { index } of evidence) {
-    if (index < 0 || index >= CELL_COUNT) throw new Error(`evidence 索引 ${index} 超出 0-4095 范围`);
-    if (seen.has(index)) throw new Error(`evidence 包含重复格 ${index}`);
-    if (!getBit(explored, index)) throw new Error(`explored 位图未标记 evidence 格 ${index}`);
+    if (index < 0 || index >= CELL_COUNT) throw new Error(wtr(`evidence 索引 ${index} 超出 0-4095 范围`, `evidence index ${index} out of range 0-4095`));
+    if (seen.has(index)) throw new Error(wtr(`evidence 包含重复格 ${index}`, `evidence contains duplicate cell ${index}`));
+    if (!getBit(explored, index)) throw new Error(wtr(`explored 位图未标记 evidence 格 ${index}`, `explored bitmap does not mark evidence cell ${index}`));
     seen.add(index);
   }
   let exploredCount = 0;
@@ -280,7 +288,7 @@ export async function decodeSectionPayload(raw: unknown) {
     if (getBit(explored, index)) exploredCount += 1;
   }
   if (exploredCount !== seen.size) {
-    throw new Error(`explored 位图有 ${exploredCount} 格，evidence 有 ${seen.size} 格`);
+    throw new Error(wtr(`explored 位图有 ${exploredCount} 格，evidence 有 ${seen.size} 格`, `explored bitmap has ${exploredCount} cells, but evidence has ${seen.size} cells`));
   }
   return { ...section, evidence, traversed, risk, modified };
 }

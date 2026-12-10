@@ -1,6 +1,7 @@
 import type {
   BlueprintBoundsView, BlueprintPhaseProgressView, BlueprintProgressView, SessionBlueprintDetailView,
 } from "@ludensagent/control-plane/api-types";
+import { tr } from "@ludensagent/web/i18n";
 
 type SessionPlan = SessionBlueprintDetailView["blueprint"];
 
@@ -15,5 +16,13 @@ export type StudioBlueprint = Pick<SessionPlan, "blueprintId" | "title" | "bound
     };
   };
 
-export const lifecycleLabels = { planned: "已规划", in_progress: "施工中", paused: "已暂停", completed: "已完成", abandoned: "已放弃" };
+export function lifecycleLabel(status: "planned" | "in_progress" | "paused" | "completed" | "abandoned"): string {
+  switch (status) {
+    case "planned": return tr("已规划", "Planned");
+    case "in_progress": return tr("施工中", "In Progress");
+    case "paused": return tr("已暂停", "Paused");
+    case "completed": return tr("已完成", "Completed");
+    case "abandoned": return tr("已放弃", "Abandoned");
+  }
+}
 export const dimensions = ({ min, max }: BlueprintBoundsView) => `${max.x - min.x + 1}×${max.y - min.y + 1}×${max.z - min.z + 1}`;

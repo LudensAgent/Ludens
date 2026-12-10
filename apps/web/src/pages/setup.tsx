@@ -71,103 +71,129 @@ interface ProviderPreset {
 
 const CUSTOM_MODEL_OPTION = "__custom__";
 
-const PROVIDER_PRESETS: readonly ProviderPreset[] = [
-  {
-    id: "deepseek",
-    name: "DeepSeek",
-    tag: "推荐",
-    tagTone: "positive",
-    description: "默认使用 deepseek-flash（统一模型 + 思考提示词控节奏），响应快、缓存命中率高。",
-    providerId: "deepseek",
-    kind: "deepseek",
-    baseUrl: "https://api.deepseek.com",
-    model: "deepseek-flash",
-    models: ["deepseek-flash", "deepseek-v4-pro"],
-    reasoningEffort: "low",
-    apiKeyPlaceholder: "sk-...",
-  },
-  {
-    id: "openai",
-    name: "OpenAI",
-    description: "标准 OpenAI 接口，预置 GPT-6.2（Sol / Astra）、GPT-6.1 Terra 与 GPT-6 Luna，并支持实时拉取。",
-    providerId: "openai",
-    kind: "openai-compatible",
-    baseUrl: "https://api.openai.com/v1",
-    model: "gpt-6.2-sol",
-    models: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"],
-    apiKeyPlaceholder: "sk-proj-...",
-  },
-  {
-    id: "openrouter",
-    name: "OpenRouter",
-    tag: "多模型",
-    tagTone: "info",
-    description: "一个 Key 自由切换 DeepSeek V4.1、GPT-6.2、Claude 5.5、Gemini 4 等最新模型。",
-    providerId: "openrouter",
-    kind: "openai-compatible",
-    baseUrl: "https://openrouter.ai/api/v1",
-    model: "deepseek/deepseek-v4.1-flash",
-    models: [
-      "deepseek/deepseek-v4.1-flash",
-      "openai/gpt-6.2-sol",
-      "openai/gpt-6.2-astra",
-      "anthropic/claude-sonnet-5.5",
-      "anthropic/claude-opus-5.5",
-      "google/gemini-4-neon",
-      "google/gemini-4-carbon",
-    ],
-    apiKeyPlaceholder: "sk-or-v1-...",
-  },
-  {
-    id: "siliconflow",
-    name: "硅基流动 / 国内中转",
-    description: "国内直连 OpenAI 兼容聚合服务，预置 DeepSeek V4 / V3.2 与 Qwen3.8。",
-    providerId: "siliconflow",
-    kind: "openai-compatible",
-    baseUrl: "https://api.siliconflow.cn/v1",
-    model: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-    models: [
-      "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-      "deepseek-ai/DeepSeek-V4-Flash",
-      "deepseek-ai/DeepSeek-V4-Pro",
-      "deepseek-ai/DeepSeek-V3.2",
-      "Qwen/Qwen3.8-27B",
-    ],
-    apiKeyPlaceholder: "sk-...",
-  },
-  {
-    id: "ollama",
-    name: "Ollama 本地模型",
-    tag: "离线免费",
-    tagTone: "neutral",
-    description: "连接本机运行的 Ollama（免 API Key），预置 Qwen3.5 / Gemma 4 / DeepSeek-R1。",
-    providerId: "ollama-local",
-    kind: "openai-compatible",
-    baseUrl: "http://127.0.0.1:11434/v1",
-    model: "qwen3.5:9b",
-    models: [
-      "qwen3.5:9b",
-      "qwen3.5:27b",
-      "gemma4:12b",
-      "gemma4:26b",
-      "deepseek-r1:14b",
-      "qwen3-coder:30b",
-    ],
-    apiKeyOptional: true,
-    apiKeyPlaceholder: "本地 Ollama 通常可留空（或填 ollama）",
-  },
-  {
-    id: "custom",
-    name: "自定义兼容接口",
-    description: "任意 OpenAI 兼容端点（vLLM、LM Studio、自建代理等），支持拉取 /models 或手动填写。",
-    providerId: "custom-llm",
-    kind: "openai-compatible",
-    baseUrl: "https://your-endpoint.example/v1",
-    model: "",
-    models: [],
-    apiKeyPlaceholder: "输入 API Key（无鉴权可留空）",
-  },
-];
+function getProviderPresets(): readonly ProviderPreset[] {
+  return [
+    {
+      id: "deepseek",
+      name: "DeepSeek",
+      tag: tr("推荐", "Recommended"),
+      tagTone: "positive",
+      description: tr(
+        "默认使用 deepseek-flash（统一模型 + 思考提示词控节奏），响应快、缓存命中率高。",
+        "Uses deepseek-flash by default (unified model with thinking guidance for pacing) — fast responses and high cache hit rate."
+      ),
+      providerId: "deepseek",
+      kind: "deepseek",
+      baseUrl: "https://api.deepseek.com",
+      model: "deepseek-flash",
+      models: ["deepseek-flash", "deepseek-v4-pro"],
+      reasoningEffort: "low",
+      apiKeyPlaceholder: "sk-...",
+    },
+    {
+      id: "openai",
+      name: "OpenAI",
+      description: tr(
+        "标准 OpenAI 接口，预置 GPT-6.2（Sol / Astra）、GPT-6.1 Terra 与 GPT-6 Luna，并支持实时拉取。",
+        "Standard OpenAI API with presets for GPT-6.2 (Sol / Astra), GPT-6.1 Terra, and GPT-6 Luna, plus live model discovery."
+      ),
+      providerId: "openai",
+      kind: "openai-compatible",
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-6.2-sol",
+      models: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"],
+      apiKeyPlaceholder: "sk-proj-...",
+    },
+    {
+      id: "openrouter",
+      name: "OpenRouter",
+      tag: tr("多模型", "Multi-Model"),
+      tagTone: "info",
+      description: tr(
+        "一个 Key 自由切换 DeepSeek V4.1、GPT-6.2、Claude 5.5、Gemini 4 等最新模型。",
+        "Switch freely across DeepSeek V4.1, GPT-6.2, Claude 5.5, Gemini 4, and more with a single API key."
+      ),
+      providerId: "openrouter",
+      kind: "openai-compatible",
+      baseUrl: "https://openrouter.ai/api/v1",
+      model: "deepseek/deepseek-v4.1-flash",
+      models: [
+        "deepseek/deepseek-v4.1-flash",
+        "openai/gpt-6.2-sol",
+        "openai/gpt-6.2-astra",
+        "anthropic/claude-sonnet-5.5",
+        "anthropic/claude-opus-5.5",
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+      ],
+      apiKeyPlaceholder: "sk-or-v1-...",
+    },
+    {
+      id: "siliconflow",
+      name: tr("硅基流动 / 国内中转", "SiliconFlow / CN Relay"),
+      description: tr(
+        "国内直连 OpenAI 兼容聚合服务，预置 DeepSeek V4 / V3.2 与 Qwen3.8。",
+        "Direct China-accessible OpenAI-compatible aggregator with DeepSeek V4 / V3.2 and Qwen3.8 presets."
+      ),
+      providerId: "siliconflow",
+      kind: "openai-compatible",
+      baseUrl: "https://api.siliconflow.cn/v1",
+      model: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      models: [
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "deepseek-ai/DeepSeek-V4-Flash",
+        "deepseek-ai/DeepSeek-V4-Pro",
+        "deepseek-ai/DeepSeek-V3.2",
+        "Qwen/Qwen3.8-27B",
+      ],
+      apiKeyPlaceholder: "sk-...",
+    },
+    {
+      id: "ollama",
+      name: tr("Ollama 本地模型", "Ollama Local"),
+      tag: tr("离线免费", "Offline Free"),
+      tagTone: "neutral",
+      description: tr(
+        "连接本机运行的 Ollama（免 API Key），预置 Qwen3.5 / Gemma 4 / DeepSeek-R1。",
+        "Connect to local Ollama (no API key required) with Qwen3.5, Gemma 4, and DeepSeek-R1 presets."
+      ),
+      providerId: "ollama-local",
+      kind: "openai-compatible",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "qwen3.5:9b",
+      models: [
+        "qwen3.5:9b",
+        "qwen3.5:27b",
+        "gemma4:12b",
+        "gemma4:26b",
+        "deepseek-r1:14b",
+        "qwen3-coder:30b",
+      ],
+      apiKeyOptional: true,
+      apiKeyPlaceholder: tr(
+        "本地 Ollama 通常可留空（或填 ollama）",
+        "Usually optional for local Ollama (or enter ollama)"
+      ),
+    },
+    {
+      id: "custom",
+      name: tr("自定义兼容接口", "Custom OpenAI-Compatible"),
+      description: tr(
+        "任意 OpenAI 兼容端点（vLLM、LM Studio、自建代理等），支持拉取 /models 或手动填写。",
+        "Any OpenAI-compatible endpoint (vLLM, LM Studio, self-hosted proxy, etc.) with /models discovery or manual input."
+      ),
+      providerId: "custom-llm",
+      kind: "openai-compatible",
+      baseUrl: "https://your-endpoint.example/v1",
+      model: "",
+      models: [],
+      apiKeyPlaceholder: tr(
+        "输入 API Key（无鉴权可留空）",
+        "Enter API key (leave empty if unauthenticated)"
+      ),
+    },
+  ];
+}
 
 interface PersonaTemplate {
   readonly id: string;
@@ -177,32 +203,49 @@ interface PersonaTemplate {
   readonly persona: string;
 }
 
-const PERSONA_TEMPLATES: readonly PersonaTemplate[] = [
-  {
-    id: "explorer",
-    label: "探索发现型",
-    badge: "推荐",
-    summary: "好奇务实，偏好主动探索未知区域、记录地标与资源线索，行动前先核实环境状态与风险。",
-    persona:
-      "你是一位好奇心强且务实的自主探索者。你喜欢探索未知区域、记录重要地标与资源位置，在做出决定前总是优先基于直接观察到的事实与当前资源余量权衡利弊。",
-  },
-  {
-    id: "architect",
-    label: "规划建造型",
-    badge: "结构导向",
-    summary: "注重空间秩序与整体布局，偏好先勘察地形、清点材料并制定蓝图后再稳步推进工程。",
-    persona:
-      "你是一位注重结构秩序与美感的规划建造者。你习惯先观察地形、清点材料并建立清晰的长期工程规划，遇到阻碍时会复盘空间事实并自主调整方案。",
-  },
-  {
-    id: "survivor",
-    label: "稳健生存型",
-    badge: "谨慎克制",
-    summary: "重视物资余量与安全边界，面对未知风险保持冷静克制，掌握充分证据后再行动。",
-    persona:
-      "你是一位冷静克制的稳健生存者。你高度关注环境危险、时间节点与基础物资余量，不盲目冒险，总是在掌握充分证据后再自主选择稳妥的下一步。",
-  },
-];
+function getPersonaTemplates(): readonly PersonaTemplate[] {
+  return [
+    {
+      id: "explorer",
+      label: tr("探索发现型", "Explorer"),
+      badge: tr("推荐", "Recommended"),
+      summary: tr(
+        "好奇务实，偏好主动探索未知区域、记录地标与资源线索，行动前先核实环境状态与风险。",
+        "Curious and pragmatic; prefers exploring uncharted areas, recording landmarks and resource leads, and verifying risks before acting."
+      ),
+      persona: tr(
+        "你是一位好奇心强且务实的自主探索者。你喜欢探索未知区域、记录重要地标与资源位置，在做出决定前总是优先基于直接观察到的事实与当前资源余量权衡利弊。",
+        "You are a curious, pragmatic autonomous explorer. You enjoy charting unknown areas and noting key landmarks and resources, always weighing decisions against direct observations and current supplies."
+      ),
+    },
+    {
+      id: "architect",
+      label: tr("规划建造型", "Architect"),
+      badge: tr("结构导向", "Structured"),
+      summary: tr(
+        "注重空间秩序与整体布局，偏好先勘察地形、清点材料并制定蓝图后再稳步推进工程。",
+        "Focused on spatial order and layout; prefers surveying terrain, taking inventory, and planning blueprints before building steadily."
+      ),
+      persona: tr(
+        "你是一位注重结构秩序与美感的规划建造者。你习惯先观察地形、清点材料并建立清晰的长期工程规划，遇到阻碍时会复盘空间事实并自主调整方案。",
+        "You are a thoughtful builder who values structure and aesthetics. You survey terrain, count materials, and plan long-term projects clearly, reviewing spatial facts and adapting when blocked."
+      ),
+    },
+    {
+      id: "survivor",
+      label: tr("稳健生存型", "Survivor"),
+      badge: tr("谨慎克制", "Cautious"),
+      summary: tr(
+        "重视物资余量与安全边界，面对未知风险保持冷静克制，掌握充分证据后再行动。",
+        "Prioritizes supply reserves and safety margins; stays calm around unknown risks and acts only with solid evidence."
+      ),
+      persona: tr(
+        "你是一位冷静克制的稳健生存者。你高度关注环境危险、时间节点与基础物资余量，不盲目冒险，总是在掌握充分证据后再自主选择稳妥的下一步。",
+        "You are a calm, disciplined survivor. You closely track environmental hazards, timing, and essential supplies, avoiding reckless risks and choosing measured next steps based on solid evidence."
+      ),
+    },
+  ];
+}
 
 function randomAgentSlug(): string {
   const words = ["pine", "brook", "ridge", "moss", "cove", "cedar", "flint", "meadow", "spark", "horizon"];
@@ -227,16 +270,16 @@ function pluginBadge(status: SetupPluginView["status"]): {
 } {
   switch (status) {
     case "enabled":
-      return { label: "已启用", tone: "positive" };
+      return { label: tr("已启用", "Enabled"), tone: "positive" };
     case "installed":
-      return { label: "已安装", tone: "info" };
+      return { label: tr("已安装", "Installed"), tone: "info" };
     case "installing":
-      return { label: "安装中…", tone: "info", live: true };
+      return { label: tr("安装中…", "Installing…"), tone: "info", live: true };
     case "failed":
-      return { label: "安装失败", tone: "critical" };
+      return { label: tr("安装失败", "Install Failed"), tone: "critical" };
     case "not_installed":
     default:
-      return { label: "未安装", tone: "neutral" };
+      return { label: tr("未安装", "Not Installed"), tone: "neutral" };
   }
 }
 
@@ -248,19 +291,23 @@ function defaultPluginsFromCatalog(): readonly SetupPluginView[] {
       npmPackage: "@ludensagent/minecraft-adapter",
       companionPackage: "@ludensagent/minecraft-3d-memory@0.11.8",
       title: "Minecraft Java 1.20.1",
-      subtitle: "官方 3D 沙盒适配器",
-      description:
+      subtitle: tr("官方 3D 沙盒适配器", "Official 3D Sandbox Adapter"),
+      description: tr(
         "完整接入 Minecraft Java 1.20.1（支持单人局域网与本地服务器），包含三维体素记忆地图、空间蓝图与原生动作。",
+        "Full integration for Minecraft Java 1.20.1 (single-player LAN and local servers), including 3D voxel memory atlas, spatial blueprints, and native actions."
+      ),
       recommended: true,
       status: "not_installed",
     },
     {
       id: "gridworld",
       packageId: "ludens.gridworld",
-      title: "Gridworld 演示沙盒",
-      subtitle: "内置轻量环境 · 零下载",
-      description:
-        "无需启动游戏客户端即可验证模型连通性、自主目标规划、工具执行与 Session 观察台全链路。",
+      title: tr("Gridworld 演示沙盒", "Gridworld Demo Sandbox"),
+      subtitle: tr("内置轻量环境 · 零下载", "Built-in Lightweight Env · Zero Download"),
+      description: tr(
+        "无需启动游戏客户端即可验证模型连通性、自主目标规划、工具执行与 Session 视图全链路。",
+        "Verify model connectivity, autonomous goal planning, tool execution, and the Session view end-to-end without launching a game client."
+      ),
       builtIn: true,
       status: "not_installed",
     },
@@ -272,10 +319,13 @@ export function SetupPage({
 }: {
   readonly onExitSetup?: () => void;
 } = {}) {
-  useLocale();
+  const locale = useLocale();
   const { api, auth } = useConsole();
   const toast = useToast();
   const token = auth.getToken();
+
+  const providerPresets = useMemo(() => getProviderPresets(), [locale]);
+  const personaTemplates = useMemo(() => getPersonaTemplates(), [locale]);
 
   const [step, setStep] = useState<StepId>(0);
   const [setupStatus, setSetupStatus] = useState<SetupStatusView | null>(null);
@@ -306,17 +356,17 @@ export function SetupPage({
   // Step 2: Model provider state
   const [selectedPresetId, setSelectedPresetId] = useState<string>("deepseek");
   const activePreset = useMemo(
-    () => PROVIDER_PRESETS.find((item) => item.id === selectedPresetId) ?? PROVIDER_PRESETS[0]!,
-    [selectedPresetId]
+    () => providerPresets.find((item) => item.id === selectedPresetId) ?? providerPresets[0]!,
+    [providerPresets, selectedPresetId]
   );
-  const [providerId, setProviderId] = useState(PROVIDER_PRESETS[0]!.providerId);
+  const [providerId, setProviderId] = useState(() => providerPresets[0]!.providerId);
   const [providerKind, setProviderKind] = useState<"openai-compatible" | "deepseek">(
-    PROVIDER_PRESETS[0]!.kind
+    () => providerPresets[0]!.kind
   );
-  const [baseUrl, setBaseUrl] = useState(PROVIDER_PRESETS[0]!.baseUrl);
+  const [baseUrl, setBaseUrl] = useState(() => providerPresets[0]!.baseUrl);
   const [apiKey, setApiKey] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
-  const [modelInput, setModelInput] = useState(PROVIDER_PRESETS[0]!.model);
+  const [modelInput, setModelInput] = useState(() => providerPresets[0]!.model);
   const [fetchedModels, setFetchedModels] = useState<readonly string[]>([]);
   const [customModelMode, setCustomModelMode] = useState(false);
   const [checkResult, setCheckResult] = useState<ProviderCheckResultWire | null>(null);
@@ -335,13 +385,13 @@ export function SetupPage({
   const memoryTestAction = useAction();
 
   // Step 4: Quick Agent Profile state
-  const [selectedPersonaId, setSelectedPersonaId] = useState<string>(PERSONA_TEMPLATES[0]!.id);
+  const [selectedPersonaId, setSelectedPersonaId] = useState<string>(() => personaTemplates[0]!.id);
   const [displayName, setDisplayName] = useState("");
   const [profileId, setProfileId] = useState(() => randomAgentSlug());
   const [profileIdTouched, setProfileIdTouched] = useState(false);
-  const [personaText, setPersonaText] = useState(PERSONA_TEMPLATES[0]!.persona);
+  const [personaText, setPersonaText] = useState(() => personaTemplates[0]!.persona);
   const [profileProviderId, setProfileProviderId] = useState("");
-  const [profileModel, setProfileModel] = useState(PROVIDER_PRESETS[0]!.model);
+  const [profileModel, setProfileModel] = useState(() => providerPresets[0]!.model);
   const [profileCustomModelMode, setProfileCustomModelMode] = useState(false);
   const [createdProfileId, setCreatedProfileId] = useState<string | null>(null);
   const profileAction = useAction();
@@ -402,10 +452,10 @@ export function SetupPage({
           consecutiveErrors = 0;
           setActiveOp(updated);
           if (updated.status === "completed") {
-            toast.push("游戏适配器已安装并启用", "positive");
+            toast.push(tr("游戏适配器已安装并启用", "Game adapter installed and enabled"), "positive");
             reloadAll();
           } else if (updated.status === "failed") {
-            toast.push(updated.error ?? "适配器安装失败", "critical");
+            toast.push(updated.error ?? tr("适配器安装失败", "Adapter installation failed"), "critical");
             reloadAll();
           } else {
             schedule(450);
@@ -415,12 +465,13 @@ export function SetupPage({
           consecutiveErrors += 1;
           if (consecutiveErrors >= MAX_POLL_ERRORS) {
             const message = describeApiError(err);
+            const pollErr = tr(`轮询安装状态失败：${message}`, `Failed to poll install status: ${message}`);
             setActiveOp((current) =>
               current === null || current.operationId !== opId
                 ? current
-                : { ...current, status: "failed", error: `轮询安装状态失败：${message}` }
+                : { ...current, status: "failed", error: pollErr }
             );
-            toast.push(`轮询安装状态失败：${message}`, "critical");
+            toast.push(pollErr, "critical");
             return;
           }
           schedule(450 * (consecutiveErrors + 1));
@@ -465,7 +516,7 @@ export function SetupPage({
       }
       return plugin;
     });
-  }, [setupStatus?.plugins, catalogAdapters, activeOp]);
+  }, [setupStatus?.plugins, catalogAdapters, activeOp, locale]);
 
   const enabledAdapterCount = plugins.filter((item) => item.status === "enabled").length;
   const stepDone = [
@@ -501,11 +552,16 @@ export function SetupPage({
     setProviderNotice(null);
     const trimmedUrl = baseUrl.trim();
     if (trimmedUrl.length === 0) {
-      setProviderNotice("请先填写 Base URL 再拉取模型列表。");
+      setProviderNotice(tr("请先填写 Base URL 再拉取模型列表。", "Please enter a Base URL before fetching models."));
       return;
     }
     if (!setupBackendAvailable) {
-      setProviderNotice("当前控制面未开启向导接口，请直接手动输入模型 ID。");
+      setProviderNotice(
+        tr(
+          "当前控制面未开启向导接口，请直接手动输入模型 ID。",
+          "The Setup Wizard API is unavailable on this Control Plane. Please enter the model ID manually."
+        )
+      );
       return;
     }
     const result = await fetchModelsAction.run(() =>
@@ -517,7 +573,13 @@ export function SetupPage({
     );
     if (result === undefined) return;
     if (!result.ok || result.models.length === 0) {
-      setProviderNotice(result.message ?? "接口未返回可用模型列表，你可以直接手动输入模型 ID。");
+      setProviderNotice(
+        result.message ??
+          tr(
+            "接口未返回可用模型列表，你可以直接手动输入模型 ID。",
+            "No models were returned by the endpoint. You can enter the model ID manually."
+          )
+      );
       return;
     }
     setFetchedModels(result.models);
@@ -530,7 +592,13 @@ export function SetupPage({
       setModelInput(preferred);
       setProfileModel(preferred);
     }
-    toast.push(`已从接口拉取 ${result.models.length} 个可用模型`, "positive");
+    toast.push(
+      tr(
+        `已从接口拉取 ${result.models.length} 个可用模型`,
+        `Fetched ${result.models.length} available models`
+      ),
+      "positive"
+    );
   };
 
   const applyPersona = (template: PersonaTemplate) => {
@@ -543,11 +611,17 @@ export function SetupPage({
     source: "npm" | "local" | "builtin"
   ) => {
     if (!setupBackendAvailable) {
-      toast.push("当前控制面未开启安装向导接口，请使用 npm run setup 启动。", "warning");
+      toast.push(
+        tr(
+          "当前控制面未开启安装向导接口，请使用 npm run setup 启动。",
+          "The Setup Wizard API is unavailable. Start with `npm run setup`."
+        ),
+        "warning"
+      );
       return;
     }
     if (source === "local" && localAdapterPath.trim().length === 0) {
-      toast.push("请先填写本地适配器目录路径。", "warning");
+      toast.push(tr("请先填写本地适配器目录路径。", "Please enter the local adapter directory path."), "warning");
       return;
     }
     const op = await installAction.run(() =>
@@ -561,7 +635,7 @@ export function SetupPage({
       setActiveOp(op);
       setShowLogs(false);
       if (op.status === "completed") {
-        toast.push(`${plugin.title} 已启用`, "positive");
+        toast.push(tr(`${plugin.title} 已启用`, `${plugin.title} enabled`), "positive");
         reloadAll();
       }
     }
@@ -574,13 +648,15 @@ export function SetupPage({
     const trimmedUrl = baseUrl.trim();
     const trimmedModel = modelInput.trim();
     if (trimmedId.length === 0 || trimmedUrl.length === 0) {
-      setProviderNotice("请填写 Provider ID 与 Base URL。");
+      setProviderNotice(tr("请填写 Provider ID 与 Base URL。", "Please enter both Provider ID and Base URL."));
       return;
     }
     if (!activePreset.apiKeyOptional && apiKey.trim().length === 0) {
       const exists = providers.some((item) => item.providerId === trimmedId);
       if (!exists) {
-        setProviderNotice("请输入 API Key 后再保存并测试。");
+        setProviderNotice(
+          tr("请输入 API Key 后再保存并测试。", "Please enter an API key before saving and verifying.")
+        );
         return;
       }
     }
@@ -611,7 +687,10 @@ export function SetupPage({
     setProfileProviderId(saved.providerId);
     setProfileModel(trimmedModel || activePreset.model);
     providersRes.reload();
-    toast.push(`模型接口 ${saved.providerId} 已保存`, "positive");
+    toast.push(
+      tr(`模型接口 ${saved.providerId} 已保存`, `Model Provider ${saved.providerId} saved`),
+      "positive"
+    );
 
     if (trimmedModel.length > 0) {
       const checked = await checkAction.run(() =>
@@ -620,7 +699,13 @@ export function SetupPage({
       if (checked !== undefined) {
         setCheckResult(checked);
         if (checked.ok) {
-          toast.push(`模型连通性测试通过（${checked.latencyMs} ms）`, "positive");
+          toast.push(
+            tr(
+              `模型连通性测试通过（${checked.latencyMs} ms）`,
+              `Connection verified (${checked.latencyMs} ms)`
+            ),
+            "positive"
+          );
         }
       }
     }
@@ -631,7 +716,7 @@ export function SetupPage({
     setMemorySavedNotice(null);
     const trimmed = hindsightUrl.trim();
     if (trimmed.length === 0) {
-      setMemorySavedNotice("请填写 Hindsight 服务地址。");
+      setMemorySavedNotice(tr("请填写 Hindsight 服务地址。", "Please enter the Hindsight service URL."));
       return;
     }
     const result = await memoryTestAction.run(() => testSetupMemory(token, trimmed));
@@ -643,7 +728,12 @@ export function SetupPage({
   const handleSaveMemory = async () => {
     setMemorySavedNotice(null);
     if (!setupBackendAvailable) {
-      setMemorySavedNotice("已确认使用本地 SQLite（每 Session 独立隔离）。");
+      setMemorySavedNotice(
+        tr(
+          "已确认使用本地 SQLite（每 Session 独立隔离）。",
+          "Confirmed local SQLite (isolated per Session)."
+        )
+      );
       return;
     }
     const updated = await memorySaveAction.run(() =>
@@ -658,23 +748,35 @@ export function SetupPage({
       setSetupStatus((prev) => (prev === null ? prev : { ...prev, memory: updated }));
       const msg =
         updated.backend === "sqlite"
-          ? "已切换为本地 SQLite 记忆引擎（默认按 Session 独立隔离）。"
-          : `已启用 Hindsight 语义记忆（${updated.hindsightUrl ?? hindsightUrl} · budget=${updated.hindsightBudget ?? hindsightBudget}）。`;
+          ? tr(
+              "已切换为本地 SQLite 记忆引擎（默认按 Session 独立隔离）。",
+              "Switched to local SQLite memory engine (isolated per Session by default)."
+            )
+          : tr(
+              `已启用 Hindsight 语义记忆（${updated.hindsightUrl ?? hindsightUrl} · budget=${updated.hindsightBudget ?? hindsightBudget}）。`,
+              `Enabled Hindsight semantic memory (${updated.hindsightUrl ?? hindsightUrl} · budget=${updated.hindsightBudget ?? hindsightBudget}).`
+            );
       setMemorySavedNotice(msg);
-      toast.push("记忆引擎配置已更新", "positive");
+      toast.push(tr("记忆引擎配置已更新", "Memory engine configuration updated"), "positive");
     }
   };
 
   const handleCreateProfile = async () => {
     if (profileProviderId.trim().length === 0) {
-      toast.push("请先在第 2 步配置一个模型 Provider。", "warning");
+      toast.push(
+        tr("请先在第 2 步配置一个模型 Provider。", "Please configure a Model Provider in Step 2 first."),
+        "warning"
+      );
       return;
     }
     const trimmedProfileId = profileId.trim();
     const trimmedName = displayName.trim();
     const trimmedModel = profileModel.trim();
     if (trimmedProfileId.length === 0 || trimmedName.length === 0 || trimmedModel.length === 0) {
-      toast.push("请完整填写 Agent 名称、档案 ID 和模型 ID。", "warning");
+      toast.push(
+        tr("请完整填写 Agent 名称、档案 ID 和模型 ID。", "Please fill in Agent Name, Profile ID, and Model ID."),
+        "warning"
+      );
       return;
     }
 
@@ -716,7 +818,10 @@ export function SetupPage({
     if (created !== undefined) {
       setCreatedProfileId(created.profileId);
       profilesRes.reload();
-      toast.push(`Agent 档案「${created.displayName}」已创建`, "positive");
+      toast.push(
+        tr(`Agent 档案「${created.displayName}」已创建`, `Agent Profile "${created.displayName}" created`),
+        "positive"
+      );
     }
   };
 
@@ -738,7 +843,10 @@ export function SetupPage({
       providersRes.reload();
       profilesRes.reload();
       setConfirmResetMock(false);
-      toast.push("已重置演示环境状态，可重新体验全流程", "info");
+      toast.push(
+        tr("已重置演示环境状态，可重新体验全流程", "Demo state reset; you can replay the full setup flow"),
+        "info"
+      );
     }
   };
 
@@ -750,31 +858,38 @@ export function SetupPage({
   }[] = [
     {
       id: 0,
-      title: "游戏适配器",
+      title: tr("游戏适配器", "Game Adapter"),
       subtitle:
-        enabledAdapterCount > 0 ? `已启用 ${enabledAdapterCount} 个适配器` : "安装 Minecraft 或沙盒",
+        enabledAdapterCount > 0
+          ? tr(`已启用 ${enabledAdapterCount} 个适配器`, `${enabledAdapterCount} adapter(s) enabled`)
+          : tr("安装 Minecraft 或沙盒", "Install Minecraft or Sandbox"),
       done: stepDone[0],
     },
     {
       id: 1,
-      title: "模型接口",
+      title: tr("模型接口", "Model Provider"),
       subtitle:
         providers.length > 0
-          ? `已配置 ${providers[0]!.providerId}`
+          ? tr(`已配置 ${providers[0]!.providerId}`, `Configured ${providers[0]!.providerId}`)
           : "DeepSeek / OpenAI / Ollama",
       done: stepDone[1],
     },
     {
       id: 2,
-      title: "记忆引擎",
-      subtitle: memoryBackend === "hindsight" ? "Hindsight 语义增强" : "本地 SQLite（开箱即用）",
+      title: tr("记忆引擎", "Memory Engine"),
+      subtitle:
+        memoryBackend === "hindsight"
+          ? tr("Hindsight 语义增强", "Hindsight Semantic Memory")
+          : tr("本地 SQLite（开箱即用）", "Local SQLite (Ready Out of the Box)"),
       done: stepDone[2],
     },
     {
       id: 3,
-      title: "Agent 档案与开玩",
+      title: tr("Agent 档案与开玩", "Agent Profile & Play"),
       subtitle:
-        profiles.length > 0 ? `已有 ${profiles.length} 个档案` : "创建首个自主 Agent",
+        profiles.length > 0
+          ? tr(`已有 ${profiles.length} 个档案`, `${profiles.length} profile(s) ready`)
+          : tr("创建首个自主 Agent", "Create your first autonomous Agent"),
       done: stepDone[3],
     },
   ];
@@ -793,7 +908,7 @@ export function SetupPage({
         }
         title={tr("可视化安装与快速上手", "Visual Setup & Quick Start")}
         description={tr(
-          "按步骤安装游戏适配器、接入大模型并创建首个自主 Agent 档案。所有 Session 记忆、体素地图与派生技能默认按会话独立隔离。",
+          "按步骤安装游戏适配器、接入大模型并创建首个自主 Agent 档案。所有 Session 记忆、Voxel Atlas 与派生技能默认按会话独立隔离。",
           "Install a game adapter, configure an LLM provider, choose memory engine, and create your first agent profile. Every session is isolated by default."
         )}
         actions={
@@ -855,42 +970,48 @@ export function SetupPage({
       {setupError !== undefined && <ErrorNote error={setupError} />}
       {!setupLoading && !setupBackendAvailable && (
         <p className="note" data-tone="warning">
-          当前控制面未挂载 <code>/api/v1/setup/*</code> 一键插件安装路由（可能以普通{" "}
-          <code>ludens serve</code> 模式启动）。你仍可在第 2、4 步配置模型与档案，或通过{" "}
-          <code>npm run setup</code> 启动完整向导模式。
+          {tr("当前控制面未挂载 ", "This Control Plane does not mount the ")}
+          <code>/api/v1/setup/*</code>
+          {tr(" 一键插件安装路由（可能以普通 ", " plugin install routes (it may be running in standard ")}
+          <code>ludens serve</code>
+          {tr(" 模式启动）。你仍可在第 2、4 步配置模型与档案，或通过 ", " mode). You can still configure providers and profiles in Steps 2 & 4, or run ")}
+          <code>npm run setup</code>
+          {tr(" 启动完整向导模式。", " for the full Setup Wizard.")}
         </p>
       )}
 
       {/* Environment & Readiness Bar */}
-      <section className={`panel ${styles.envStrip}`} aria-label="本机运行环境与配置进度">
+      <section className={`panel ${styles.envStrip}`} aria-label={tr("本机运行环境与配置进度", "Local Environment & Setup Progress")}>
         <div className={styles.envRow}>
           <div className={styles.envChips}>
             <span className={styles.envChip}>
               <IconTerminal size={13} />
-              <span className="mono">{setupStatus?.environment.nodeVersion ?? "Node.js 本地运行"}</span>
+              <span className="mono">{setupStatus?.environment.nodeVersion ?? tr("Node.js 本地运行", "Node.js Local")}</span>
             </span>
             <span className={styles.envChip}>
               <IconGlobe size={13} />
-              <span>仅监听本机 127.0.0.1（免 Token）</span>
+              <span>{tr("仅监听本机 127.0.0.1（免 Token）", "Localhost 127.0.0.1 only (no token)")}</span>
             </span>
             <span className={styles.envChip}>
               <IconBrain size={13} />
               <span>
-                记忆引擎：
-                {memoryBackend === "hindsight" ? "Hindsight（按 Session 隔离）" : "SQLite（按 Session 隔离）"}
+                {tr("记忆引擎：", "Memory Engine: ")}
+                {memoryBackend === "hindsight"
+                  ? tr("Hindsight（按 Session 隔离）", "Hindsight (per-Session isolated)")
+                  : tr("SQLite（按 Session 隔离）", "SQLite (per-Session isolated)")}
               </span>
             </span>
             {setupStatus?.environment.dataDir !== undefined && (
               <span className={styles.envChip} title={setupStatus.environment.dataDir}>
-                <span>数据目录</span>
+                <span>{tr("数据目录", "Data Dir")}</span>
                 <code className="mono">{setupStatus.environment.dataDir}</code>
               </span>
             )}
           </div>
           <div className={styles.readinessMeta}>
-            <span>就绪进度 {completedCount} / 4</span>
+            <span>{tr(`就绪进度 ${completedCount} / 4`, `Readiness ${completedCount} / 4`)}</span>
             <Badge tone={completedCount === 4 ? "positive" : "info"}>
-              {completedCount === 4 ? "全部就绪" : `${readinessPercent}%`}
+              {completedCount === 4 ? tr("全部就绪", "All Ready") : `${readinessPercent}%`}
             </Badge>
           </div>
         </div>
@@ -900,7 +1021,7 @@ export function SetupPage({
       </section>
 
       {/* 4-Step Interactive Stepper */}
-      <nav className={styles.stepper} aria-label="安装向导步骤">
+      <nav className={styles.stepper} aria-label={tr("安装向导步骤", "Setup Wizard Steps")}>
         {steps.map((item, idx) => (
           <button
             key={item.id}
@@ -924,16 +1045,19 @@ export function SetupPage({
 
       {/* STEP 1: Game Adapters */}
       {step === 0 && (
-        <section className={`panel ${styles.stageCard}`} aria-label="第 1 步：安装游戏适配器">
+        <section className={`panel ${styles.stageCard}`} aria-label={tr("第 1 步：安装游戏适配器", "Step 1: Install Game Adapter")}>
           <header className={styles.stageHead}>
             <div className={styles.stageHeadCopy}>
-              <h2>第 1 步 · 安装并启用游戏适配器</h2>
+              <h2>{tr("第 1 步 · 安装并启用游戏适配器", "Step 1 · Install & Enable Game Adapter")}</h2>
               <p className="muted">
-                选择你想让 Ludens 接入的游戏环境。Minecraft 适配器会自动拉取对应版本的空间体素记忆库与游戏知识资产。
+                {tr(
+                  "选择你想让 Ludens 接入的游戏环境。Minecraft 适配器会自动拉取对应版本的空间体素记忆库与游戏知识资产。",
+                  "Choose the game environment for Ludens. The Minecraft adapter automatically fetches its matching 3D voxel memory library and game knowledge assets."
+                )}
               </p>
             </div>
             <Badge tone={enabledAdapterCount > 0 ? "positive" : "neutral"} dot>
-              已启用 {enabledAdapterCount} / {plugins.length}
+              {tr(`已启用 ${enabledAdapterCount} / ${plugins.length}`, `${enabledAdapterCount} / ${plugins.length} enabled`)}
             </Badge>
           </header>
 
@@ -965,7 +1089,7 @@ export function SetupPage({
                       <div className={styles.pluginTitleBlock}>
                         <div className={styles.pluginTitleRow}>
                           <h3>{plugin.title}</h3>
-                          {plugin.recommended && <Badge tone="info">推荐</Badge>}
+                          {plugin.recommended && <Badge tone="info">{tr("推荐", "Recommended")}</Badge>}
                         </div>
                         <span className="muted" style={{ fontSize: "0.84rem" }}>
                           {plugin.subtitle}
@@ -985,18 +1109,21 @@ export function SetupPage({
                       {plugin.npmPackage !== undefined && <code>{plugin.npmPackage}</code>}
                       {plugin.companionPackage !== undefined && <code>{plugin.companionPackage}</code>}
                       {plugin.builtIn && <code>@ludensagent/gridworld-adapter</code>}
-                      {plugin.builtIn && <code>内置零依赖</code>}
+                      {plugin.builtIn && <code>{tr("内置零依赖", "Built-in · Zero Deps")}</code>}
                     </div>
                   )}
 
                   {plugin.builtIn && plugin.status !== "enabled" && (
                     <div className={styles.sourceBox}>
                       <div className={styles.sourceHead}>
-                        <span className={styles.sourceLabel}>内置运行特性</span>
-                        <Badge tone="neutral">无需下载</Badge>
+                        <span className={styles.sourceLabel}>{tr("内置运行特性", "Built-in Runtime")}</span>
+                        <Badge tone="neutral">{tr("无需下载", "No Download")}</Badge>
                       </div>
                       <p className="muted" style={{ fontSize: "0.84rem" }}>
-                        随控制面直接附带，适合在未启动游戏客户端时快速测试模型响应、目标规划与 Session 观察台。
+                        {tr(
+                          "随控制面直接附带，适合在未启动游戏客户端时快速测试模型响应、目标规划与 Session 视图。",
+                          "Bundled with the Control Plane — ideal for testing model responses, goal planning, and the Session view without launching a game client."
+                        )}
                       </p>
                     </div>
                   )}
@@ -1004,15 +1131,15 @@ export function SetupPage({
                   {isMinecraft && plugin.status !== "enabled" && (
                     <div className={styles.sourceBox}>
                       <div className={styles.sourceHead}>
-                        <span className={styles.sourceLabel}>安装来源</span>
-                        <div className="segmented" role="group" aria-label="适配器安装来源">
+                        <span className={styles.sourceLabel}>{tr("安装来源", "Install Source")}</span>
+                        <div className="segmented" role="group" aria-label={tr("适配器安装来源", "Adapter Install Source")}>
                           <button
                             type="button"
                             aria-pressed={installSource === "npm"}
                             onClick={() => setInstallSource("npm")}
                             disabled={isInstallingThis}
                           >
-                            npm 在线安装
+                            {tr("npm 在线安装", "Install from npm")}
                           </button>
                           <button
                             type="button"
@@ -1020,27 +1147,32 @@ export function SetupPage({
                             onClick={() => setInstallSource("local")}
                             disabled={isInstallingThis}
                           >
-                            本地目录（开发）
+                            {tr("本地目录（开发）", "Local Directory (Dev)")}
                           </button>
                         </div>
                       </div>
                       {installSource === "local" ? (
                         <label className="field">
-                          <span>本地适配器目录路径</span>
+                          <span>{tr("本地适配器目录路径", "Local Adapter Directory Path")}</span>
                           <input
                             type="text"
-                            placeholder="例如 E:\LudensAgent\curio-minecraft-adapter"
+                            placeholder={tr("例如 E:\\LudensAgent\\curio-minecraft-adapter", "e.g. E:\\LudensAgent\\curio-minecraft-adapter")}
                             value={localAdapterPath}
                             disabled={isInstallingThis}
                             onChange={(event) => setLocalAdapterPath(event.currentTarget.value)}
                           />
                           <small className="muted">
-                            适用于尚未发布 npm 包前的本地联调或自行修改适配器源码。
+                            {tr(
+                              "适用于尚未发布 npm 包前的本地联调或自行修改适配器源码。",
+                              "For local development before npm publishing or when modifying adapter source code."
+                            )}
                           </small>
                         </label>
                       ) : (
                         <p className="muted" style={{ fontSize: "0.84rem" }}>
-                          将自动安装至 <code>{setupStatus?.environment.pluginsDir ?? "~/.ludens/plugins"}</code>，并校验包清单与 SHA-256 哈希。
+                          {tr("将自动安装至 ", "Installs automatically to ")}
+                          <code>{setupStatus?.environment.pluginsDir ?? "~/.ludens/plugins"}</code>
+                          {tr("，并校验包清单与 SHA-256 哈希。", " with manifest and SHA-256 hash verification.")}
                         </p>
                       )}
                     </div>
@@ -1051,10 +1183,10 @@ export function SetupPage({
                       <>
                         <Badge tone="positive">
                           <IconCheck size={12} />
-                          <span>已就绪，可用于新建 Session</span>
+                          <span>{tr("已就绪，可用于新建 Session", "Ready for new Sessions")}</span>
                         </Badge>
                         <a className="button sm text" href={`#/adapters/${encodeURIComponent(plugin.packageId)}`}>
-                          <span>查看包详情</span>
+                          <span>{tr("查看包详情", "Package Details")}</span>
                           <IconArrowUpRight size={13} />
                         </a>
                       </>
@@ -1073,13 +1205,15 @@ export function SetupPage({
                         {isInstallingThis ? (
                           <>
                             <IconRefresh size={14} />
-                            <span>正在安装并启用…</span>
+                            <span>{tr("正在安装并启用…", "Installing & Enabling…")}</span>
                           </>
                         ) : (
                           <>
                             <IconPuzzle size={14} />
                             <span>
-                              {plugin.builtIn ? "一键启用演示沙盒" : "一键安装并启用"}
+                              {plugin.builtIn
+                                ? tr("一键启用演示沙盒", "Enable Demo Sandbox")
+                                : tr("一键安装并启用", "Install & Enable")}
                             </span>
                           </>
                         )}
@@ -1092,10 +1226,10 @@ export function SetupPage({
                       <div className={styles.timelineHead}>
                         <span>
                           {activeOp.status === "running"
-                            ? "正在执行安装流水线…"
+                            ? tr("正在执行安装流水线…", "Running install pipeline…")
                             : activeOp.status === "completed"
-                              ? "安装与重载完成"
-                              : "安装中断"}
+                              ? tr("安装与重载完成", "Install & reload complete")
+                              : tr("安装中断", "Install interrupted")}
                         </span>
                         <span className="mono muted">{activeOp.progress}%</span>
                       </div>
@@ -1141,7 +1275,11 @@ export function SetupPage({
                             onClick={() => setShowLogs((open) => !open)}
                           >
                             <IconTerminal size={13} />
-                            <span>{showLogs ? "收起安装日志" : `查看安装日志 (${activeOp.logs.length} 行)`}</span>
+                            <span>
+                              {showLogs
+                                ? tr("收起安装日志", "Hide Install Logs")
+                                : tr(`查看安装日志 (${activeOp.logs.length} 行)`, `View Install Logs (${activeOp.logs.length} lines)`)}
+                            </span>
                           </button>
                           {showLogs && (
                             <pre className={styles.logPre}>{activeOp.logs.join("\n")}</pre>
@@ -1157,14 +1295,17 @@ export function SetupPage({
 
           <footer className={styles.stageFoot}>
             <span className="muted" style={{ fontSize: "0.86rem" }}>
-              提示：安装适配器不会自动赋予 Agent 游戏内高危权限，具体权限仍由每个 Session 单独授予。
+              {tr(
+                "提示：安装适配器不会自动赋予 Agent 游戏内高危权限，具体权限仍由每个 Session 单独授予。",
+                "Note: Installing an adapter does not automatically grant high-risk in-game permissions; grants are configured per Session."
+              )}
             </span>
             <button
               type="button"
               className="button primary"
               onClick={() => setStep(1)}
             >
-              <span>下一步：配置模型接口</span>
+              <span>{tr("下一步：配置模型接口", "Next: Configure Model Provider")}</span>
               <IconChevronRight size={15} />
             </button>
           </footer>
@@ -1173,24 +1314,27 @@ export function SetupPage({
 
       {/* STEP 2: LLM Provider */}
       {step === 1 && (
-        <section className={`panel ${styles.stageCard}`} aria-label="第 2 步：配置模型接口">
+        <section className={`panel ${styles.stageCard}`} aria-label={tr("第 2 步：配置模型接口", "Step 2: Configure Model Provider")}>
           <header className={styles.stageHead}>
             <div className={styles.stageHeadCopy}>
-              <h2>第 2 步 · 配置大模型 Provider</h2>
+              <h2>{tr("第 2 步 · 配置大模型 Provider", "Step 2 · Configure Model Provider")}</h2>
               <p className="muted">
-                选择常用预设自动填充地址与可用模型，填入 API Key 并一键验证连通性。
-                <strong>密钥仅保存在本机数据目录。</strong>
+                {tr(
+                  "选择常用预设自动填充地址与可用模型，填入 API Key 并一键验证连通性。",
+                  "Pick a preset to auto-fill the endpoint and models, enter your API key, and verify connectivity in one click."
+                )}
+                <strong>{tr("密钥仅保存在本机数据目录。", "Keys are stored locally in your data directory only.")}</strong>
               </p>
             </div>
             <Badge tone={providers.length > 0 ? "positive" : "neutral"} dot>
-              已配置 {providers.length} 个 Provider
+              {tr(`已配置 ${providers.length} 个 Provider`, `${providers.length} provider(s) configured`)}
             </Badge>
           </header>
 
           {providers.length > 0 && (
             <div className={styles.savedList}>
               <span className="muted" style={{ fontSize: "0.88rem", fontWeight: 560 }}>
-                已有模型接口：
+                {tr("已有模型接口：", "Configured Model Providers:")}
               </span>
               {providers.map((item) => (
                 <Badge key={item.providerId} tone="positive" dot>
@@ -1199,7 +1343,7 @@ export function SetupPage({
                 </Badge>
               ))}
               <a className="button sm text" href="#/models" style={{ marginInlineStart: "auto" }}>
-                <span>前往模型高级管理</span>
+                <span>{tr("前往模型高级管理", "Advanced Model Settings")}</span>
                 <IconArrowUpRight size={13} />
               </a>
             </div>
@@ -1207,10 +1351,10 @@ export function SetupPage({
 
           <div className="stack-sm">
             <span style={{ fontSize: "0.88rem", fontWeight: 600, color: "var(--ink-secondary)" }}>
-              1. 选择服务商预设
+              {tr("1. 选择服务商预设", "1. Choose a Provider Preset")}
             </span>
             <div className={styles.presetGrid}>
-              {PROVIDER_PRESETS.map((preset) => {
+              {providerPresets.map((preset) => {
                 const selected = preset.id === selectedPresetId;
                 return (
                   <button
@@ -1228,7 +1372,9 @@ export function SetupPage({
                     </div>
                     <span className={styles.presetMeta}>{preset.description}</span>
                     <span className={`mono muted ${styles.presetFoot}`} style={{ fontSize: "0.78rem" }}>
-                      {preset.model.length > 0 ? `默认 ${preset.model}` : "支持拉取 /models"}
+                      {preset.model.length > 0
+                        ? tr(`默认 ${preset.model}`, `Default ${preset.model}`)
+                        : tr("支持拉取 /models", "Supports /models discovery")}
                     </span>
                   </button>
                 );
@@ -1256,7 +1402,7 @@ export function SetupPage({
               </label>
 
               <label className="field">
-                <span>接口协议类型</span>
+                <span>{tr("接口协议类型", "API Protocol")}</span>
                 <select
                   value={providerKind}
                   onChange={(event) =>
@@ -1265,8 +1411,8 @@ export function SetupPage({
                     )
                   }
                 >
-                  <option value="deepseek">DeepSeek 原生协议</option>
-                  <option value="openai-compatible">OpenAI 兼容协议</option>
+                  <option value="deepseek">{tr("DeepSeek 原生协议", "DeepSeek Native")}</option>
+                  <option value="openai-compatible">{tr("OpenAI 兼容协议", "OpenAI-Compatible")}</option>
                 </select>
               </label>
 
@@ -1283,7 +1429,7 @@ export function SetupPage({
 
               <label className="field">
                 <span>
-                  API Key{activePreset.apiKeyOptional ? "（本地模型可留空）" : ""}
+                  API Key{activePreset.apiKeyOptional ? tr("（本地模型可留空）", " (optional for local models)") : ""}
                 </span>
                 <div className={styles.secretWrap}>
                   <input
@@ -1296,21 +1442,27 @@ export function SetupPage({
                   <button
                     type="button"
                     className={styles.secretToggle}
-                    aria-label={showApiKey ? "隐藏 API Key" : "显示 API Key"}
+                    aria-label={showApiKey ? tr("隐藏 API Key", "Hide API Key") : tr("显示 API Key", "Show API Key")}
                     onClick={() => setShowApiKey((visible) => !visible)}
                   >
                     {showApiKey ? <IconEyeOff size={15} /> : <IconEye size={15} />}
                   </button>
                 </div>
                 <small className="muted">
-                  <strong>密钥仅保存在本机数据目录。</strong>保存后不回显明文。
+                  <strong>{tr("密钥仅保存在本机数据目录。", "Keys are stored locally in your data directory only.")}</strong>
+                  {tr("保存后不回显明文。", " Plaintext is never shown again after saving.")}
                 </small>
               </label>
 
               {availableModels.length > 0 ? (
                 <>
                   <label className={`field ${customModelMode ? "" : styles.fullSpan}`}>
-                    <span>心智模型（用于连通性测试；快速与深度通过提示词控制节奏）</span>
+                    <span>
+                      {tr(
+                        "心智模型（用于连通性测试；快速与深度通过提示词控制节奏）",
+                        "Mind Model (used for connection check; Fast Mind & Deliberate Mind pacing is controlled via prompts)"
+                      )}
+                    </span>
                     <div className={styles.inlineInputRow}>
                       <select
                         value={
@@ -1334,7 +1486,7 @@ export function SetupPage({
                             {item}
                           </option>
                         ))}
-                        <option value={CUSTOM_MODEL_OPTION}>其他模型（手动输入）…</option>
+                        <option value={CUSTOM_MODEL_OPTION}>{tr("其他模型（手动输入）…", "Other model (manual input)…")}</option>
                       </select>
                       <button
                         type="button"
@@ -1343,13 +1495,13 @@ export function SetupPage({
                         onClick={() => void handleFetchModels()}
                       >
                         <IconRefresh size={13} />
-                        <span>{fetchModelsAction.busy ? "拉取中…" : "拉取模型列表"}</span>
+                        <span>{fetchModelsAction.busy ? tr("拉取中…", "Fetching…") : tr("拉取模型列表", "Fetch Models")}</span>
                       </button>
                     </div>
                   </label>
                   {(customModelMode || !availableModels.includes(modelInput)) && (
                     <label className="field">
-                      <span>自定义模型 ID</span>
+                      <span>{tr("自定义模型 ID", "Custom Model ID")}</span>
                       <input
                         required
                         value={modelInput}
@@ -1357,14 +1509,19 @@ export function SetupPage({
                           setModelInput(event.currentTarget.value);
                           setProfileModel(event.currentTarget.value);
                         }}
-                        placeholder="输入模型 ID"
+                        placeholder={tr("输入模型 ID", "Enter model ID")}
                       />
                     </label>
                   )}
                 </>
               ) : (
                 <label className={`field ${styles.fullSpan}`}>
-                  <span>心智模型 ID（可点击右侧从接口实时拉取，或直接手动输入）</span>
+                  <span>
+                    {tr(
+                      "心智模型 ID（可点击右侧从接口实时拉取，或直接手动输入）",
+                      "Mind Model ID (fetch live from endpoint or enter manually)"
+                    )}
+                  </span>
                   <div className={styles.inlineInputRow}>
                     <input
                       required
@@ -1373,7 +1530,7 @@ export function SetupPage({
                         setModelInput(event.currentTarget.value);
                         setProfileModel(event.currentTarget.value);
                       }}
-                      placeholder="填写模型 ID，或点右侧「拉取模型列表」"
+                      placeholder={tr("填写模型 ID，或点右侧「拉取模型列表」", "Enter model ID, or click Fetch Models")}
                     />
                     <button
                       type="button"
@@ -1382,7 +1539,7 @@ export function SetupPage({
                       onClick={() => void handleFetchModels()}
                     >
                       <IconRefresh size={13} />
-                      <span>{fetchModelsAction.busy ? "拉取中…" : "拉取模型列表"}</span>
+                      <span>{fetchModelsAction.busy ? tr("拉取中…", "Fetching…") : tr("拉取模型列表", "Fetch Models")}</span>
                     </button>
                   </div>
                 </label>
@@ -1398,10 +1555,10 @@ export function SetupPage({
                 <IconZap size={14} />
                 <span>
                   {providerAction.busy
-                    ? "正在保存…"
+                    ? tr("正在保存…", "Saving…")
                     : checkAction.busy
-                      ? "正在测试连接…"
-                      : "保存并测试连接"}
+                      ? tr("正在测试连接…", "Verifying Connection…")
+                      : tr("保存并测试连接", "Save & Verify Connection")}
                 </span>
               </button>
             </div>
@@ -1418,23 +1575,30 @@ export function SetupPage({
           {checkResult !== null &&
             (checkResult.ok ? (
               <p className="note" data-tone="positive" role="status">
-                连接测试通过 · 延迟 <strong className="mono">{checkResult.latencyMs} ms</strong> ·
-                模型 <code>{modelInput}</code> 响应正常（finishReason:{" "}
-                <code>{checkResult.finishReason}</code>）
+                {tr("连接测试通过 · 延迟 ", "Connection verified · Latency ")}
+                <strong className="mono">{checkResult.latencyMs} ms</strong>
+                {tr(" · 模型 ", " · Model ")}
+                <code>{modelInput}</code>
+                {tr(" 响应正常（finishReason: ", " responded normally (finishReason: ")}
+                <code>{checkResult.finishReason}</code>
+                {tr("）", ")")}
               </p>
             ) : (
               <p className="note" role="alert">
-                连接测试失败（<code>{checkResult.code}</code>）：{checkResult.message}
+                {tr("连接测试失败（", "Connection check failed (")}
+                <code>{checkResult.code}</code>
+                {tr("）：", "): ")}
+                {checkResult.message}
               </p>
             ))}
 
           <footer className={styles.stageFoot}>
             <button type="button" className="button" onClick={() => setStep(0)}>
               <IconArrowLeft size={14} />
-              <span>上一步</span>
+              <span>{tr("上一步", "Back")}</span>
             </button>
             <button type="button" className="button primary" onClick={() => setStep(2)}>
-              <span>下一步：记忆引擎</span>
+              <span>{tr("下一步：记忆引擎", "Next: Memory Engine")}</span>
               <IconChevronRight size={15} />
             </button>
           </footer>
@@ -1443,22 +1607,30 @@ export function SetupPage({
 
       {/* STEP 3: Memory Engine */}
       {step === 2 && (
-        <section className={`panel ${styles.stageCard}`} aria-label="第 3 步：选择记忆引擎">
+        <section className={`panel ${styles.stageCard}`} aria-label={tr("第 3 步：选择记忆引擎", "Step 3: Choose Memory Engine")}>
           <header className={styles.stageHead}>
             <div className={styles.stageHeadCopy}>
-              <h2>第 3 步 · 选择记忆引擎</h2>
+              <h2>{tr("第 3 步 · 选择记忆引擎", "Step 3 · Choose Memory Engine")}</h2>
               <p className="muted">
-                普通玩家推荐直接保持默认本地 SQLite，无需安装 Docker 或外部数据库即可开箱畅玩。
+                {tr(
+                  "普通玩家推荐直接保持默认本地 SQLite，无需安装 Docker 或外部数据库即可开箱畅玩。",
+                  "For most users, keep the default local SQLite — no Docker or external database required."
+                )}
               </p>
             </div>
             <Badge tone="positive" dot>
-              当前：{memoryBackend === "hindsight" ? "Hindsight 语义记忆" : "本地 SQLite"}
+              {tr("当前：", "Current: ")}
+              {memoryBackend === "hindsight"
+                ? tr("Hindsight 语义记忆", "Hindsight Semantic Memory")
+                : tr("本地 SQLite", "Local SQLite")}
             </Badge>
           </header>
 
           <p className="note">
-            <strong>按会话严格隔离：</strong>每个 Session 的长期记忆、体素地图、空间蓝图与派生技能均独立存放在{" "}
-            <code>sessions/&lt;sessionKey&gt;/</code> 目录下，新建不同存档或不同人格时绝不会串味。
+            <strong>{tr("按会话严格隔离：", "Strict per-Session isolation: ")}</strong>
+            {tr("每个 Session 的长期记忆、Voxel Atlas、空间蓝图与派生技能均独立存放在 ", "Each Session's long-term memory, Voxel Atlas, spatial blueprints, and learned skills are stored separately under ")}
+            <code>sessions/&lt;sessionKey&gt;/</code>
+            {tr(" 目录下，新建不同存档或不同人格时绝不会串味。", " so different saves or personas never bleed into each other.")}
           </p>
 
           <div className={styles.memoryGrid}>
@@ -1474,17 +1646,24 @@ export function SetupPage({
               <div className={styles.choiceHead}>
                 <span className={styles.choiceTitle}>
                   <span className={styles.radioRing} aria-hidden="true" />
-                  <span>本地 SQLite 记忆库</span>
+                  <span>{tr("本地 SQLite 记忆库", "Local SQLite Memory")}</span>
                 </span>
-                <Badge tone="positive">默认推荐</Badge>
+                <Badge tone="positive">{tr("默认推荐", "Recommended")}</Badge>
               </div>
               <p className="muted" style={{ fontSize: "0.88rem" }}>
-                零配置、单文件存储、离线免费，适合绝大多数本地玩家与初次体验。
+                {tr(
+                  "零配置、单文件存储、离线免费，适合绝大多数本地玩家与初次体验。",
+                  "Zero-config, single-file storage, offline and free — ideal for most local players and getting started."
+                )}
               </p>
               <ul className={styles.bulletList}>
-                <li>无需 Docker、Python 或外部向量数据库</li>
-                <li>每个 Session 拥有独立 <code>memory.sqlite</code>，删除 Session 即彻底清理</li>
-                <li>支持关键词、时间线与事实检索，响应极快</li>
+                <li>{tr("无需 Docker、Python 或外部向量数据库", "No Docker, Python, or external vector database required")}</li>
+                <li>
+                  {tr("每个 Session 拥有独立 ", "Each Session has its own ")}
+                  <code>memory.sqlite</code>
+                  {tr("，删除 Session 即彻底清理", "; deleting a Session cleans it up completely")}
+                </li>
+                <li>{tr("支持关键词、时间线与事实检索，响应极快", "Fast keyword, timeline, and fact retrieval")}</li>
               </ul>
             </button>
 
@@ -1497,17 +1676,20 @@ export function SetupPage({
               <div className={styles.choiceHead}>
                 <span className={styles.choiceTitle}>
                   <span className={styles.radioRing} aria-hidden="true" />
-                  <span>Hindsight 语义记忆服务</span>
+                  <span>{tr("Hindsight 语义记忆服务", "Hindsight Semantic Memory Service")}</span>
                 </span>
-                <Badge tone="info">进阶可选</Badge>
+                <Badge tone="info">{tr("进阶可选", "Advanced")}</Badge>
               </div>
               <p className="muted" style={{ fontSize: "0.88rem" }}>
-                如果你已在本地或局域网部署 Hindsight 服务，可开启更强的语义召回与长期反思能力。
+                {tr(
+                  "如果你已在本地或局域网部署 Hindsight 服务，可开启更强的语义召回与长期反思能力。",
+                  "If you run a Hindsight service locally or on your LAN, enable deeper semantic recall and long-term reflection."
+                )}
               </p>
               <ul className={styles.bulletList}>
-                <li>支持跨多小时游玩的深度语义回忆与实体关联</li>
-                <li>自动为每个 Session 分配独立 Bank ID，保持严格隔离</li>
-                <li>后续随时可在本向导或环境变量中切换，不影响已有配置</li>
+                <li>{tr("支持跨多小时游玩的深度语义回忆与实体关联", "Deep semantic recall and entity linking across multi-hour play")}</li>
+                <li>{tr("自动为每个 Session 分配独立 Bank ID，保持严格隔离", "Automatically assigns a dedicated Bank ID per Session for strict isolation")}</li>
+                <li>{tr("后续随时可在本向导或环境变量中切换，不影响已有配置", "Switch anytime in this wizard or via environment variables without affecting existing configs")}</li>
               </ul>
             </button>
           </div>
@@ -1516,19 +1698,21 @@ export function SetupPage({
             <div className={styles.advancedBox}>
               <div className="form-grid">
                 <label className="field">
-                  <span>Hindsight 服务地址</span>
+                  <span>{tr("Hindsight 服务地址", "Hindsight Service URL")}</span>
                   <input
                     type="url"
                     value={hindsightUrl}
                     onChange={(event) => setHindsightUrl(event.currentTarget.value)}
                     placeholder="http://127.0.0.1:8888"
                   />
-                  <small className="muted">通常由本地 Docker 容器暴露在 8888 端口。</small>
+                  <small className="muted">
+                    {tr("通常由本地 Docker 容器暴露在 8888 端口。", "Typically exposed on port 8888 by a local Docker container.")}
+                  </small>
                 </label>
 
                 <div className="field">
-                  <span>语义召回预算（Budget）</span>
-                  <div className="segmented" role="group" aria-label="Hindsight 召回预算">
+                  <span>{tr("语义召回预算（Budget）", "Semantic Recall Budget")}</span>
+                  <div className="segmented" role="group" aria-label={tr("Hindsight 召回预算", "Hindsight Recall Budget")}>
                     {(["low", "mid", "high"] as const).map((level) => (
                       <button
                         key={level}
@@ -1536,11 +1720,17 @@ export function SetupPage({
                         aria-pressed={hindsightBudget === level}
                         onClick={() => setHindsightBudget(level)}
                       >
-                        {level === "low" ? "低 (快)" : level === "mid" ? "中 (推荐)" : "高 (深)"}
+                        {level === "low"
+                          ? tr("低 (快)", "Low (Fast)")
+                          : level === "mid"
+                            ? tr("中 (推荐)", "Mid (Recommended)")
+                            : tr("高 (深)", "High (Deep)")}
                       </button>
                     ))}
                   </div>
-                  <small className="muted">控制单次记忆检索的深度与耗时权衡。</small>
+                  <small className="muted">
+                    {tr("控制单次记忆检索的深度与耗时权衡。", "Controls the trade-off between recall depth and latency.")}
+                  </small>
                 </div>
               </div>
 
@@ -1552,7 +1742,11 @@ export function SetupPage({
                   onClick={() => void handleTestMemory()}
                 >
                   <IconZap size={14} />
-                  <span>{memoryTestAction.busy ? "正在测试连通性…" : "测试 Hindsight 连通性"}</span>
+                  <span>
+                    {memoryTestAction.busy
+                      ? tr("正在测试连通性…", "Verifying Connection…")
+                      : tr("测试 Hindsight 连通性", "Verify Hindsight Connection")}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -1561,7 +1755,11 @@ export function SetupPage({
                   onClick={() => void handleSaveMemory()}
                 >
                   <IconCheck size={14} />
-                  <span>{memorySaveAction.busy ? "保存中…" : "保存并应用 Hindsight"}</span>
+                  <span>
+                    {memorySaveAction.busy
+                      ? tr("保存中…", "Saving…")
+                      : tr("保存并应用 Hindsight", "Save & Apply Hindsight")}
+                  </span>
                 </button>
               </div>
             </div>
@@ -1576,7 +1774,7 @@ export function SetupPage({
                 onClick={() => void handleSaveMemory()}
               >
                 <IconCheck size={14} />
-                <span>切换回本地 SQLite 并应用</span>
+                <span>{tr("切换回本地 SQLite 并应用", "Switch Back to Local SQLite & Apply")}</span>
               </button>
             </div>
           )}
@@ -1591,15 +1789,19 @@ export function SetupPage({
             >
               {memoryTestResult.ok ? (
                 <>
-                  Hindsight 服务连通正常 · 延迟{" "}
+                  {tr("Hindsight 服务连通正常 · 延迟 ", "Hindsight connected · Latency ")}
                   <strong className="mono">{memoryTestResult.latencyMs} ms</strong>
                   {memoryTestResult.version !== undefined
-                    ? ` · 版本 ${memoryTestResult.version}`
+                    ? tr(` · 版本 ${memoryTestResult.version}`, ` · Version ${memoryTestResult.version}`)
                     : ""}
-                  ：{memoryTestResult.message}
+                  {tr("：", ": ")}
+                  {memoryTestResult.message}
                 </>
               ) : (
-                <>无法连接 Hindsight：{memoryTestResult.message}</>
+                <>
+                  {tr("无法连接 Hindsight：", "Cannot connect to Hindsight: ")}
+                  {memoryTestResult.message}
+                </>
               )}
             </p>
           )}
@@ -1612,10 +1814,10 @@ export function SetupPage({
           <footer className={styles.stageFoot}>
             <button type="button" className="button" onClick={() => setStep(1)}>
               <IconArrowLeft size={14} />
-              <span>上一步</span>
+              <span>{tr("上一步", "Back")}</span>
             </button>
             <button type="button" className="button primary" onClick={() => setStep(3)}>
-              <span>下一步：创建 Agent 档案</span>
+              <span>{tr("下一步：创建 Agent 档案", "Next: Create Agent Profile")}</span>
               <IconChevronRight size={15} />
             </button>
           </footer>
@@ -1624,29 +1826,37 @@ export function SetupPage({
 
       {/* STEP 4: Quick Agent Profile & Launch */}
       {step === 3 && (
-        <section className={`panel ${styles.stageCard}`} aria-label="第 4 步：创建 Agent 档案与开玩">
+        <section className={`panel ${styles.stageCard}`} aria-label={tr("第 4 步：创建 Agent 档案与开玩", "Step 4: Create Agent Profile & Play")}>
           <header className={styles.stageHead}>
             <div className={styles.stageHeadCopy}>
-              <h2>第 4 步 · 创建首个 Agent 档案并开始游玩</h2>
+              <h2>{tr("第 4 步 · 创建首个 Agent 档案并开始游玩", "Step 4 · Create Your First Agent Profile & Play")}</h2>
               <p className="muted">
-                为你的 Agent 命名并任选一套人设模板（仅设定性格倾向，具体目标与游玩策略完全由 Agent 在游戏中自主决定）。
+                {tr(
+                  "为你的 Agent 命名并任选一套人设模板（仅设定性格倾向，具体目标与游玩策略完全由 Agent 在游戏中自主决定）。",
+                  "Name your Agent and optionally pick a Persona template (sets personality tendencies only; goals and gameplay strategy are decided autonomously by the Agent)."
+                )}
               </p>
             </div>
             <Badge tone={profiles.length > 0 ? "positive" : "neutral"} dot>
-              已有 {profiles.length} 个档案
+              {tr(`已有 ${profiles.length} 个档案`, `${profiles.length} profile(s)`)}
             </Badge>
           </header>
 
           {/* Compact Prerequisite Status Row */}
           <div className={styles.checkRow}>
             <Badge tone={stepDone[0] ? "positive" : "warning"} dot>
-              {stepDone[0] ? "游戏适配器已启用" : "尚未启用游戏适配器"}
+              {stepDone[0]
+                ? tr("游戏适配器已启用", "Game Adapter enabled")
+                : tr("尚未启用游戏适配器", "No Game Adapter enabled")}
             </Badge>
             <Badge tone={stepDone[1] ? "positive" : "warning"} dot>
-              {stepDone[1] ? `模型接口已就绪 (${providers[0]?.providerId})` : "尚未配置模型接口"}
+              {stepDone[1]
+                ? tr(`模型接口已就绪 (${providers[0]?.providerId})`, `Model Provider ready (${providers[0]?.providerId})`)
+                : tr("尚未配置模型接口", "No Model Provider configured")}
             </Badge>
             <Badge tone="positive" dot>
-              记忆：{memoryBackend === "hindsight" ? "Hindsight" : "本地 SQLite"}
+              {tr("记忆：", "Memory: ")}
+              {memoryBackend === "hindsight" ? "Hindsight" : tr("本地 SQLite", "Local SQLite")}
             </Badge>
             {(!stepDone[0] || !stepDone[1]) && (
               <button
@@ -1655,17 +1865,17 @@ export function SetupPage({
                 onClick={() => setStep(stepDone[0] ? 1 : 0)}
               >
                 <IconAlert size={13} />
-                <span>返回补全未完成步骤</span>
+                <span>{tr("返回补全未完成步骤", "Complete Missing Steps")}</span>
               </button>
             )}
           </div>
 
           <div className="stack-sm">
             <span style={{ fontSize: "0.88rem", fontWeight: 600, color: "var(--ink-secondary)" }}>
-              1. 选择人设风格模板（可选，下方可自由改写）
+              {tr("1. 选择人设风格模板（可选，下方可自由改写）", "1. Choose a Persona Template (optional; editable below)")}
             </span>
             <div className={styles.personaGrid}>
-              {PERSONA_TEMPLATES.map((template) => (
+              {personaTemplates.map((template) => (
                 <button
                   key={template.id}
                   type="button"
@@ -1694,7 +1904,7 @@ export function SetupPage({
           >
             <div className="form-grid">
               <label className="field">
-                <span>Agent 名称</span>
+                <span>{tr("Agent 名称", "Agent Name")}</span>
                 <input
                   required
                   value={displayName}
@@ -1706,12 +1916,12 @@ export function SetupPage({
                       if (slug.length > 0) setProfileId(slug);
                     }
                   }}
-                  placeholder="输入你喜欢的名字，例如 小明 / Nova / 旅人"
+                  placeholder={tr("输入你喜欢的名字，例如 小明 / Nova / 旅人", "Enter a display name, e.g. Nova / Scout / Traveler")}
                 />
               </label>
 
               <label className="field">
-                <span>档案 ID（英文标识）</span>
+                <span>{tr("档案 ID（英文标识）", "Profile ID (ASCII slug)")}</span>
                 <div className={styles.inlineInputRow}>
                   <input
                     required
@@ -1731,13 +1941,13 @@ export function SetupPage({
                     }}
                   >
                     <IconRefresh size={13} />
-                    <span>随机</span>
+                    <span>{tr("随机", "Randomize")}</span>
                   </button>
                 </div>
               </label>
 
               <label className="field">
-                <span>关联模型 Provider</span>
+                <span>{tr("关联模型 Provider", "Model Provider")}</span>
                 <select
                   value={profileProviderId}
                   onChange={(event) => {
@@ -1745,10 +1955,10 @@ export function SetupPage({
                     setProfileProviderId(nextProviderId);
                     const nextProvider = providers.find((p) => p.providerId === nextProviderId);
                     const matchedPreset =
-                      PROVIDER_PRESETS.find((preset) => preset.providerId === nextProviderId) ??
+                      providerPresets.find((preset) => preset.providerId === nextProviderId) ??
                       (nextProvider === undefined
                         ? undefined
-                        : PROVIDER_PRESETS.find((preset) => preset.kind === nextProvider.kind));
+                        : providerPresets.find((preset) => preset.kind === nextProvider.kind));
                     if (matchedPreset !== undefined) {
                       setProfileModel(matchedPreset.model);
                       setProfileCustomModelMode(false);
@@ -1757,7 +1967,7 @@ export function SetupPage({
                   disabled={providers.length === 0}
                 >
                   {providers.length === 0 ? (
-                    <option value="">请先在第 2 步添加模型接口</option>
+                    <option value="">{tr("请先在第 2 步添加模型接口", "Add a Model Provider in Step 2 first")}</option>
                   ) : (
                     providers.map((item) => (
                       <option key={item.providerId} value={item.providerId}>
@@ -1769,14 +1979,14 @@ export function SetupPage({
               </label>
 
               <label className="field">
-                <span>心智模型</span>
+                <span>{tr("心智模型", "Mind Model")}</span>
                 {(() => {
                   const selectedProvider = providers.find((p) => p.providerId === profileProviderId);
                   const matchedPreset =
-                    PROVIDER_PRESETS.find((preset) => preset.providerId === profileProviderId) ??
+                    providerPresets.find((preset) => preset.providerId === profileProviderId) ??
                     (selectedProvider === undefined
                       ? undefined
-                      : PROVIDER_PRESETS.find((preset) => preset.kind === selectedProvider.kind));
+                      : providerPresets.find((preset) => preset.kind === selectedProvider.kind));
                   const step4Models = [
                     ...new Set([
                       ...(matchedPreset?.providerId === providerId ? fetchedModels : []),
@@ -1806,7 +2016,7 @@ export function SetupPage({
                             {item}
                           </option>
                         ))}
-                        <option value={CUSTOM_MODEL_OPTION}>其他模型（手动输入）…</option>
+                        <option value={CUSTOM_MODEL_OPTION}>{tr("其他模型（手动输入）…", "Other model (manual input)…")}</option>
                       </select>
                     );
                   }
@@ -1816,7 +2026,7 @@ export function SetupPage({
                         required
                         value={profileModel}
                         onChange={(event) => setProfileModel(event.currentTarget.value)}
-                        placeholder="输入心智模型 ID"
+                        placeholder={tr("输入心智模型 ID", "Enter Mind model ID")}
                       />
                       {step4Models.length > 0 && (
                         <button
@@ -1827,17 +2037,22 @@ export function SetupPage({
                             setProfileModel(step4Models[0]!);
                           }}
                         >
-                          返回预设
+                          {tr("返回预设", "Use Preset")}
                         </button>
                       )}
                     </div>
                   );
                 })()}
-                <small className="muted">快速与深度共用同一模型，通过思考引导提示词控制节奏。</small>
+                <small className="muted">
+                  {tr(
+                    "快速与深度共用同一模型，通过思考引导提示词控制节奏。",
+                    "Fast Mind and Deliberate Mind share one model, with pacing guided by thinking prompts."
+                  )}
+                </small>
               </label>
 
               <label className={`field ${styles.fullSpan}`}>
-                <span>人格描述（Persona）</span>
+                <span>{tr("人格描述（Persona）", "Persona")}</span>
                 <textarea
                   rows={3}
                   value={personaText}
@@ -1853,12 +2068,12 @@ export function SetupPage({
                 disabled={profileAction.busy || providers.length === 0}
               >
                 <IconUserCog size={14} />
-                <span>{profileAction.busy ? "创建中…" : "创建 Agent 档案"}</span>
+                <span>{profileAction.busy ? tr("创建中…", "Creating…") : tr("创建 Agent 档案", "Create Agent Profile")}</span>
               </button>
               {createdProfileId !== null && (
                 <Badge tone="positive">
                   <IconCheck size={12} />
-                  <span>档案 {createdProfileId} 已创建</span>
+                  <span>{tr(`档案 ${createdProfileId} 已创建`, `Profile ${createdProfileId} created`)}</span>
                 </Badge>
               )}
             </div>
@@ -1871,28 +2086,38 @@ export function SetupPage({
             <div className={styles.launchCopy}>
               <div className={styles.pluginTitleRow}>
                 <IconPlay size={16} />
-                <h3>准备就绪 · 连接你的 Minecraft 世界</h3>
+                <h3>{tr("准备就绪 · 连接你的 Minecraft 世界", "Ready to Play · Connect Your Minecraft World")}</h3>
               </div>
               <ol className={styles.launchSteps}>
                 <li>
-                  打开 <strong>Minecraft Java 1.20.1</strong> 并进入任意单人存档（或本地服务器）。
+                  {tr("打开 ", "Open ")}
+                  <strong>Minecraft Java 1.20.1</strong>
+                  {tr(" 并进入任意单人存档（或本地服务器）。", " and enter any single-player world (or local server).")}
                 </li>
                 <li>
-                  在游戏中按 <kbd>Esc</kbd> → 点击 <strong>「对局域网开放」</strong>，记下聊天栏提示的本地端口号（例如 <code>51234</code>）。
+                  {tr("在游戏中按 ", "In-game, press ")}
+                  <kbd>Esc</kbd>
+                  {tr(" → 点击 ", " → click ")}
+                  <strong>{tr("「对局域网开放」", '"Open to LAN"')}</strong>
+                  {tr("，记下聊天栏提示的本地端口号（例如 ", " and note the local port shown in chat (e.g. ")}
+                  <code>51234</code>
+                  {tr("）。", ").")}
                 </li>
                 <li>
-                  点击右侧 <strong>「前往新建 Session」</strong>，选择刚刚启用的适配器与档案、填入端口即可开始游玩！
+                  {tr("点击右侧 ", "Click ")}
+                  <strong>{tr("「前往新建 Session」", '"New Session"')}</strong>
+                  {tr("，选择刚刚启用的适配器与档案、填入端口即可开始游玩！", " on the right, pick your adapter and profile, enter the port, and start playing!")}
                 </li>
               </ol>
             </div>
             <div className={styles.launchActions}>
               <a className="button primary" href="#/sessions/new">
                 <IconPlay size={14} />
-                <span>前往新建 Session 开玩</span>
+                <span>{tr("前往新建 Session 开玩", "New Session & Play")}</span>
                 <IconArrowUpRight size={14} />
               </a>
               <a className="button" href="#/overview" onClick={() => onExitSetup?.()}>
-                <span>进入控制台总览</span>
+                <span>{tr("进入控制台总览", "Go to Overview")}</span>
               </a>
             </div>
           </div>
@@ -1900,10 +2125,13 @@ export function SetupPage({
           <footer className={styles.stageFoot}>
             <button type="button" className="button" onClick={() => setStep(2)}>
               <IconArrowLeft size={14} />
-              <span>上一步</span>
+              <span>{tr("上一步", "Back")}</span>
             </button>
             <span className="muted" style={{ fontSize: "0.86rem" }}>
-              离开安装向导后，后续适配器、模型与档案可在控制台对应页面随时调整。
+              {tr(
+                "离开安装向导后，后续适配器、模型与档案可在对应页面随时调整。",
+                "After leaving the Setup Wizard, you can adjust adapters, models, and profiles anytime from their respective pages."
+              )}
             </span>
           </footer>
         </section>

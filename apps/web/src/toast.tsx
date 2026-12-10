@@ -18,6 +18,7 @@ import {
   type ReactNode,
 } from "react";
 import { IconAlert, IconCheck, IconClose, IconSparkles } from "@ludensagent/web/icons";
+import { tr, useLocale } from "@ludensagent/web/i18n";
 
 export type ToastTone = "info" | "positive" | "warning" | "critical";
 
@@ -44,6 +45,7 @@ export function useToast(): ToastApi {
 }
 
 export function ToastProvider({ children }: { readonly children: ReactNode }) {
+  useLocale();
   const [items, setItems] = useState<readonly ToastItem[]>([]);
   const nextId = useRef(1);
   const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
@@ -99,7 +101,7 @@ export function ToastProvider({ children }: { readonly children: ReactNode }) {
       <div
         className="toast-viewport"
         aria-live="polite"
-        aria-label="系统提示"
+        aria-label={tr("系统提示", "Notifications")}
         data-empty={items.length === 0 ? "true" : undefined}
       >
         {items.map((item) => (
@@ -117,7 +119,7 @@ export function ToastProvider({ children }: { readonly children: ReactNode }) {
             <button
               type="button"
               className="toast-close"
-              aria-label="关闭提示"
+              aria-label={tr("关闭提示", "Dismiss notification")}
               onClick={() => dismiss(item.id)}
             >
               <IconClose size={13} />

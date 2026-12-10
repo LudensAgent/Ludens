@@ -1,3 +1,4 @@
+import { getLocale, tr } from "@ludensagent/web/i18n";
 import type { DatabaseSummary, RegionData, RegionQuery } from "../types";
 import { ReaderError } from "./errors";
 import type { WorkerRequest, WorkerResponse } from "./protocol";
@@ -37,10 +38,16 @@ type Pending =
       reject: (error: Error) => void;
     };
 
-const STALE_REQUEST_MESSAGE = "数据库已切换或关闭，旧请求已取消。";
-const WORKER_FAILURE_MESSAGE =
-  "数据库 Worker 启动或运行失败。请刷新页面，并确认浏览器支持模块 Worker、WASM 与 OPFS，" +
-  "且页面响应头包含 Cross-Origin-Opener-Policy: same-origin 与 Cross-Origin-Embedder-Policy: require-corp。";
+function staleRequestMessage(): string {
+  return tr("数据库已切换或关闭，旧请求已取消。", "Database switched or closed; previous request cancelled.");
+}
+
+function workerFailureMessage(): string {
+  return tr(
+    "数据库 Worker 启动或运行失败。请刷新页面，并确认浏览器支持模块 Worker、WASM 与 OPFS，且页面响应头包含 Cross-Origin-Opener-Policy: same-origin 与 Cross-Origin-Embedder-Policy: require-corp。",
+    "Database worker failed to start or run. Refresh the page and ensure your browser supports module workers, WASM, and OPFS with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp headers.",
+  );
+}
 
 export function createDatabaseClient(
   onProgress?: (progress: DatabaseProgress) => void
@@ -93,7 +100,7 @@ export function createDatabaseClient(
     if (entry === undefined) return;
     if (entry.worker !== currentWorker || entry.generation !== generation) {
       pending.delete(response.id);
-      entry.reject(new ReaderError("read_failed", STALE_REQUEST_MESSAGE));
+      entry.reject(new ReaderError("read_failed", staleRequestMessage()));
       return;
     }
     pending.delete(response.id);
@@ -104,7 +111,7 @@ export function createDatabaseClient(
     }
     if (response.type === "opened") {
       if (entry.kind !== "open") {
-        entry.reject(new ReaderError("read_failed", "Worker 返回了不匹配的打开结果。"));
+        entry.reject(new ReaderError("read_failed", tr("Worker 返回了不匹配的打开结果。", "Worker returned a mismatched open result.")));
         return;
       }
       opened = true;
@@ -113,14 +120,14 @@ export function createDatabaseClient(
     }
     if (response.type === "region") {
       if (entry.kind !== "region") {
-        entry.reject(new ReaderError("read_failed", "Worker 返回了不匹配的区域结果。"));
+        entry.reject(new ReaderError("read_failed", tr("Worker 返回了不匹配的区域结果。", "Worker returned a mismatched region result.")));
         return;
       }
       entry.resolve(response.data);
       return;
     }
     if (entry.kind !== "clear") {
-      entry.reject(new ReaderError("read_failed", "Worker 返回了不匹配的清理结果。"));
+      entry.reject(new ReaderError("read_failed", tr("Worker 返回了不匹配的清理结果。", "Worker returned a mismatched clear result.")));
       return;
     }
     opened = false;
@@ -133,11 +140,11 @@ export function createDatabaseClient(
     });
     worker.addEventListener("message", handleMessage);
     worker.addEventListener("messageerror", () => {
-      failWorker(worker, `${WORKER_FAILURE_MESSAGE} 无法解析 Worker 消息。`);
+      failWorker(worker, tr(`${workerFailureMessage()} 无法解析 Worker 消息。`, `${workerFailureMessage()} Unable to parse worker message.`));
     });
     worker.addEventListener("error", (event) => {
-      const detail = event.message.length > 0 ? `详细信息：${event.message}` : "";
-      failWorker(worker, `${WORKER_FAILURE_MESSAGE}${detail}`);
+      const detail = event.message.length > 0 ? tr(`详细信息：${event.message}`, ` Details: ${event.message}`) : "";
+      failWorker(worker, `${workerFailureMessage()}${detail}`);
     });
     return worker;
   }
@@ -146,7 +153,7 @@ export function createDatabaseClient(
     generation += 1;
     const requestGeneration = generation;
     opened = false;
-    rejectPending(new ReaderError("read_failed", STALE_REQUEST_MESSAGE));
+    rejectPending(new ReaderError("read_failed", staleRequestMessage()));
 
     let worker = currentWorker;
     if (worker === null) {
@@ -155,7 +162,7 @@ export function createDatabaseClient(
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         return Promise.reject(
-          new ReaderError("read_failed", `${WORKER_FAILURE_MESSAGE}${message}`)
+          new ReaderError("read_failed", `${workerFailureMessage()}${message}`)
         );
       }
     }
@@ -171,13 +178,13 @@ export function createDatabaseClient(
         resolve,
         reject,
       });
-      const request: WorkerRequest = { type: "open", id, file };
+      const request = { type: "open", id, file, locale: getLocale() } as WorkerRequest;
       try {
         worker.postMessage(request);
       } catch (error) {
         pending.delete(id);
         const message = error instanceof Error ? error.message : String(error);
-        reject(new ReaderError("read_failed", `无法把文件交给数据库 Worker：${message}`));
+        reject(new ReaderError("read_failed", tr(`无法把文件交给数据库 Worker：${message}`, `Failed to pass file to database worker: ${message}`)));
       }
     });
   }
@@ -186,7 +193,7 @@ export function createDatabaseClient(
     const worker = currentWorker;
     if (worker === null || !opened) {
       return Promise.reject(
-        new ReaderError("read_failed", "数据库尚未打开完成，无法加载区域。请先等待打开完成。")
+        new ReaderError("read_failed", tr("数据库尚未打开完成，无法加载区域。请先等待打开完成。", "Database is not open yet. Wait for it to finish opening before loading a region."))
       );
     }
     const id = nextRequestId;
@@ -199,13 +206,13 @@ export function createDatabaseClient(
         resolve,
         reject,
       });
-      const request: WorkerRequest = { type: "loadRegion", id, query };
+      const request = { type: "loadRegion", id, query, locale: getLocale() } as WorkerRequest;
       try {
         worker.postMessage(request);
       } catch (error) {
         pending.delete(id);
         const message = error instanceof Error ? error.message : String(error);
-        reject(new ReaderError("read_failed", `无法把区域查询交给数据库 Worker：${message}`));
+        reject(new ReaderError("read_failed", tr(`无法把区域查询交给数据库 Worker：${message}`, `Failed to send region query to database worker: ${message}`)));
       }
     });
   }
@@ -213,7 +220,7 @@ export function createDatabaseClient(
   function clear(): Promise<void> {
     generation += 1;
     opened = false;
-    rejectPending(new ReaderError("read_failed", STALE_REQUEST_MESSAGE));
+    rejectPending(new ReaderError("read_failed", staleRequestMessage()));
     const worker = currentWorker;
     if (worker === null) return Promise.resolve();
 
@@ -228,13 +235,13 @@ export function createDatabaseClient(
         resolve,
         reject,
       });
-      const request: WorkerRequest = { type: "clear", id };
+      const request = { type: "clear", id, locale: getLocale() } as WorkerRequest;
       try {
         worker.postMessage(request);
       } catch (error) {
         pending.delete(id);
         const message = error instanceof Error ? error.message : String(error);
-        reject(new ReaderError("read_failed", `无法请求清理数据库临时副本：${message}`));
+        reject(new ReaderError("read_failed", tr(`无法请求清理数据库临时副本：${message}`, `Failed to request temporary database cleanup: ${message}`)));
       }
     });
   }
@@ -242,7 +249,7 @@ export function createDatabaseClient(
   function dispose(): void {
     generation += 1;
     opened = false;
-    rejectPending(new ReaderError("read_failed", "数据库查看器已关闭。"));
+    rejectPending(new ReaderError("read_failed", tr("数据库查看器已关闭。", "Database viewer closed.")));
     const worker = currentWorker;
     currentWorker = null;
     if (worker === null) return;

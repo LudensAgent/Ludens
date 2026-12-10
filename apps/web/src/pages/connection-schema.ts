@@ -11,6 +11,8 @@
  * connection schema.
  */
 
+import { tr } from "@ludensagent/web/i18n";
+
 export type ConnectionFieldType = "string" | "number" | "integer" | "boolean" | "enum";
 export type ConnectionEnumValue = string | number | boolean;
 
@@ -241,18 +243,24 @@ export function validateConnection(
     }
     if (isEmpty(raw)) {
       if (field.required) {
-        errors[field.key] = "此项为必填。";
+        errors[field.key] = tr("此项为必填。", "This field is required.");
       }
       continue;
     }
     if (field.type === "string") {
       const text = String(raw);
       if (field.minLength !== undefined && text.length < field.minLength) {
-        errors[field.key] = `至少需要 ${field.minLength} 个字符。`;
+        errors[field.key] = tr(
+          `至少需要 ${field.minLength} 个字符。`,
+          `Must be at least ${field.minLength} characters.`
+        );
         continue;
       }
       if (field.maxLength !== undefined && text.length > field.maxLength) {
-        errors[field.key] = `最多允许 ${field.maxLength} 个字符。`;
+        errors[field.key] = tr(
+          `最多允许 ${field.maxLength} 个字符。`,
+          `Must be at most ${field.maxLength} characters.`
+        );
         continue;
       }
       if (field.pattern !== undefined) {
@@ -260,11 +268,14 @@ export function validateConnection(
         try {
           expression = new RegExp(field.pattern, "u");
         } catch {
-          errors[field.key] = "连接 schema 的 pattern 无效。";
+          errors[field.key] = tr(
+            "连接 schema 的 pattern 无效。",
+            "Invalid pattern in connection schema."
+          );
           continue;
         }
         if (!expression.test(text)) {
-          errors[field.key] = "格式不符合要求。";
+          errors[field.key] = tr("格式不符合要求。", "Invalid format.");
           continue;
         }
       }
@@ -276,7 +287,7 @@ export function validateConnection(
         (candidate) => String(candidate) === String(raw)
       );
       if (matched === undefined) {
-        errors[field.key] = "请选择允许的取值。";
+        errors[field.key] = tr("请选择允许的取值。", "Please select an allowed value.");
       } else {
         value[field.key] = matched;
       }
@@ -284,25 +295,34 @@ export function validateConnection(
     }
     const parsed = Number(raw);
     if (!Number.isFinite(parsed)) {
-      errors[field.key] = "请输入有效数字。";
+      errors[field.key] = tr("请输入有效数字。", "Please enter a valid number.");
       continue;
     }
     if (field.type === "integer" && !Number.isSafeInteger(parsed)) {
-      errors[field.key] = "请输入整数。";
+      errors[field.key] = tr("请输入整数。", "Please enter an integer.");
       continue;
     }
     if (field.minimum !== undefined && parsed < field.minimum) {
-      errors[field.key] = `不得小于 ${field.minimum}。`;
+      errors[field.key] = tr(
+        `不得小于 ${field.minimum}。`,
+        `Must be at least ${field.minimum}.`
+      );
       continue;
     }
     if (field.maximum !== undefined && parsed > field.maximum) {
-      errors[field.key] = `不得大于 ${field.maximum}。`;
+      errors[field.key] = tr(
+        `不得大于 ${field.maximum}。`,
+        `Must be at most ${field.maximum}.`
+      );
       continue;
     }
     if (field.multipleOf !== undefined) {
       const ratio = parsed / field.multipleOf;
       if (Math.abs(ratio - Math.round(ratio)) > 1e-9) {
-        errors[field.key] = `必须是 ${field.multipleOf} 的倍数。`;
+        errors[field.key] = tr(
+          `必须是 ${field.multipleOf} 的倍数。`,
+          `Must be a multiple of ${field.multipleOf}.`
+        );
         continue;
       }
     }

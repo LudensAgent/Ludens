@@ -18,41 +18,88 @@ type AffectDimensionKey = keyof AffectVectorView;
 
 const AFFECT_DIMENSIONS: readonly {
   readonly key: AffectDimensionKey;
-  readonly label: string;
-  readonly description: string;
+  readonly label: { readonly zh: string; readonly en: string };
+  readonly description: { readonly zh: string; readonly en: string };
   readonly tone: "positive" | "warning" | "critical" | "info";
 }[] = [
-  { key: "energy", label: "精力 (energy)", description: "专注耐力：停滞、高频失败或重大受挫时消耗，平稳推进、休整或切出卡关阶段时恢复", tone: "positive" },
-  { key: "boredom", label: "无聊 (boredom)", description: "重复动作、等待或长期无进展时上升，切换新方向或完成阶段时回落", tone: "warning" },
-  { key: "frustration", label: "烦躁 (frustration)", description: "连续失败、受挫或停滞时累积，推进进展或切换阶段后逐步释放", tone: "critical" },
-  { key: "satisfaction", label: "满足 (satisfaction)", description: "完成检查项、实质阶段或里程碑时提升，并维持一段正向余温", tone: "positive" },
-  { key: "curiosity", label: "好奇 (curiosity)", description: "遇到新发现或新里程碑时提升（带冷却防刷屏），随后自然回归基线", tone: "info" },
+  {
+    key: "energy",
+    label: { zh: "精力 (energy)", en: "Energy" },
+    description: {
+      zh: "专注耐力：停滞、高频失败或重大受挫时消耗，平稳推进、休整或切出卡关阶段时恢复",
+      en: "Focus stamina: drains on stalls, repeated failures, or setbacks; recovers on steady progress, rest, or switching out of a blocked stage.",
+    },
+    tone: "positive",
+  },
+  {
+    key: "boredom",
+    label: { zh: "无聊 (boredom)", en: "Boredom" },
+    description: {
+      zh: "重复动作、等待或长期无进展时上升，切换新方向或完成阶段时回落",
+      en: "Rises during repetitive actions, waiting, or prolonged lack of progress; drops when switching direction or completing a stage.",
+    },
+    tone: "warning",
+  },
+  {
+    key: "frustration",
+    label: { zh: "烦躁 (frustration)", en: "Frustration" },
+    description: {
+      zh: "连续失败、受挫或停滞时累积，推进进展或切换阶段后逐步释放",
+      en: "Builds up from consecutive failures, setbacks, or stalls; gradually releases after making progress or switching stages.",
+    },
+    tone: "critical",
+  },
+  {
+    key: "satisfaction",
+    label: { zh: "满足 (satisfaction)", en: "Satisfaction" },
+    description: {
+      zh: "完成检查项、实质阶段或里程碑时提升，并维持一段正向余温",
+      en: "Increases upon completing checklist items, substantive stages, or milestones, with a lingering positive afterglow.",
+    },
+    tone: "positive",
+  },
+  {
+    key: "curiosity",
+    label: { zh: "好奇 (curiosity)", en: "Curiosity" },
+    description: {
+      zh: "遇到新发现或新里程碑时提升（带冷却防刷屏），随后自然回归基线",
+      en: "Spikes on new discoveries or milestones (with a cooldown to prevent spam), then naturally returns to baseline.",
+    },
+    tone: "info",
+  },
 ];
 
 const AFFECT_LABEL_META: Readonly<
-  Record<string, { readonly label: string; readonly tone: "positive" | "info" | "warning" | "critical" }>
+  Record<
+    string,
+    {
+      readonly label: { readonly zh: string; readonly en: string };
+      readonly tone: "positive" | "info" | "warning" | "critical";
+    }
+  >
 > = {
-  steady: { label: "平稳", tone: "positive" },
-  focused: { label: "专注", tone: "positive" },
-  energetic: { label: "精力充沛", tone: "positive" },
-  satisfied: { label: "满足", tone: "positive" },
-  curious: { label: "好奇", tone: "info" },
-  engaged: { label: "投入", tone: "info" },
-  tired: { label: "疲惫", tone: "warning" },
-  fatigued: { label: "倦怠", tone: "warning" },
-  bored: { label: "无聊", tone: "warning" },
-  restless: { label: "躁动", tone: "warning" },
-  discouraged: { label: "受挫", tone: "critical" },
-  frustrated: { label: "烦躁", tone: "critical" },
-  stuck: { label: "卡壳", tone: "critical" },
+  steady: { label: { zh: "平稳", en: "Steady" }, tone: "positive" },
+  focused: { label: { zh: "专注", en: "Focused" }, tone: "positive" },
+  energetic: { label: { zh: "精力充沛", en: "Energetic" }, tone: "positive" },
+  satisfied: { label: { zh: "满足", en: "Satisfied" }, tone: "positive" },
+  curious: { label: { zh: "好奇", en: "Curious" }, tone: "info" },
+  engaged: { label: { zh: "投入", en: "Engaged" }, tone: "info" },
+  tired: { label: { zh: "疲惫", en: "Tired" }, tone: "warning" },
+  fatigued: { label: { zh: "倦怠", en: "Fatigued" }, tone: "warning" },
+  bored: { label: { zh: "无聊", en: "Bored" }, tone: "warning" },
+  restless: { label: { zh: "躁动", en: "Restless" }, tone: "warning" },
+  discouraged: { label: { zh: "受挫", en: "Discouraged" }, tone: "critical" },
+  frustrated: { label: { zh: "烦躁", en: "Frustrated" }, tone: "critical" },
+  stuck: { label: { zh: "卡壳", en: "Stuck" }, tone: "critical" },
 };
 
 function formatMinutes(value: number): string {
   if (!Number.isFinite(value)) return "—";
-  if (value === 0) return "0 分钟";
-  if (value < 1) return `${value.toFixed(1)} 分钟`;
+  if (value === 0) return tr("0 分钟", "0 min");
+  if (value < 1) return tr(`${value.toFixed(1)} 分钟`, `${value.toFixed(1)} min`);
   const rounded = Math.round(value * 10) / 10;
-  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} 分钟`;
+  const formatted = Number.isInteger(rounded) ? rounded : rounded.toFixed(1);
+  return tr(`${formatted} 分钟`, `${formatted} min`);
 }
 
 const DEFAULT_AFFECT_VALUES: AffectVectorView = {
@@ -66,24 +113,31 @@ const DEFAULT_AFFECT_VALUES: AffectVectorView = {
 const AGENDA_STATUS_META: Readonly<
   Record<
     AgendaItemView["status"],
-    { readonly label: string; readonly tone: "info" | "positive" | "neutral" | "warning" }
+    {
+      readonly label: { readonly zh: string; readonly en: string };
+      readonly tone: "info" | "positive" | "neutral" | "warning";
+    }
   >
 > = {
-  active: { label: "进行中", tone: "info" },
-  open: { label: "待选", tone: "neutral" },
-  done: { label: "已完成", tone: "positive" },
-  dropped: { label: "已放弃", tone: "warning" },
+  active: { label: { zh: "进行中", en: "Active" }, tone: "info" },
+  open: { label: { zh: "待选", en: "Open" }, tone: "neutral" },
+  done: { label: { zh: "已完成", en: "Done" }, tone: "positive" },
+  dropped: { label: { zh: "已放弃", en: "Dropped" }, tone: "warning" },
 };
 
-const AGENDA_KIND_LABEL: Readonly<Record<AgendaItemView["kind"], string>> = {
-  goal: "目标",
-  idea: "点子",
-  question: "疑问",
+const AGENDA_KIND_LABEL: Readonly<
+  Record<AgendaItemView["kind"], { readonly zh: string; readonly en: string }>
+> = {
+  goal: { zh: "目标", en: "Goal" },
+  idea: { zh: "点子", en: "Idea" },
+  question: { zh: "疑问", en: "Question" },
 };
 
-const AGENDA_HORIZON_LABEL: Readonly<Record<AgendaItemView["horizon"], string>> = {
-  soon: "近期",
-  later: "以后",
+const AGENDA_HORIZON_LABEL: Readonly<
+  Record<AgendaItemView["horizon"], { readonly zh: string; readonly en: string }>
+> = {
+  soon: { zh: "近期", en: "Soon" },
+  later: { zh: "以后", en: "Later" },
 };
 
 function vectorToDraft(vector: AffectVectorView): Record<AffectDimensionKey, string> {
@@ -101,13 +155,24 @@ function parseDraftVector(
 ): { readonly vector?: AffectVectorView; readonly error?: string } {
   const result: Record<string, number> = {};
   for (const dim of AFFECT_DIMENSIONS) {
+    const dimLabel = tr(dim.label.zh, dim.label.en);
     const raw = draft[dim.key].trim();
     if (raw.length === 0) {
-      return { error: `请填写「${dim.label}」数值（0.00–1.00）。` };
+      return {
+        error: tr(
+          `请填写「${dim.label.zh}」数值（0.00–1.00）。`,
+          `Please enter a value for "${dimLabel}" (0.00–1.00).`
+        ),
+      };
     }
     const parsed = Number(raw);
     if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
-      return { error: `「${dim.label}」必须是 0 到 1 之间的有限数字。` };
+      return {
+        error: tr(
+          `「${dim.label.zh}」必须是 0 到 1 之间的有限数字。`,
+          `"${dimLabel}" must be a finite number between 0 and 1.`
+        ),
+      };
     }
     result[dim.key] = Math.round(parsed * 1000) / 1000;
   }
@@ -198,7 +263,7 @@ export function SessionMindPanel({
     setValidationError("");
     const parsed = parseDraftVector(draft);
     if (parsed.error !== undefined || parsed.vector === undefined) {
-      setValidationError(parsed.error ?? "情绪数值无效。");
+      setValidationError(parsed.error ?? tr("情绪数值无效。", "Invalid affect values."));
       return;
     }
     const response = await saveAction.run(() =>
@@ -208,13 +273,13 @@ export function SessionMindPanel({
       setDraft(vectorToDraft(response.affect.vector));
       setDirty(false);
       onAffectUpdated(response.affect);
-      toast.push("情绪数值已更新。", "positive");
+      toast.push(tr("情绪数值已更新。", "Affect values updated."), "positive");
     }
   };
 
   const affectAndAgenda = (
     <div className={styles.bottomGrid}>
-      <section className="panel stack" aria-label="情绪状态与调节">
+      <section className="panel stack" aria-label={tr("情绪状态与调节", "Affect State & Controls")}>
         <div className={styles.sectionHead}>
           <div className={styles.traceRow}>
             <IconBrain size={15} className={styles.accentIcon} />
@@ -240,8 +305,11 @@ export function SessionMindPanel({
           <div className={styles.affectSkeletonWrap}>
             <EmptyState
               icon={<IconBrain size={18} />}
-              title="当前 Session 未启用情绪认知模块"
-              description="未启用时系统不计算情绪、不写入 affect-state.json，也不影响 Agent 的目标切换。可在停止 Session 后前往 Session 设置开启。"
+              title={tr("当前 Session 未启用情绪认知模块", "Affect module is disabled for this session")}
+              description={tr(
+                "未启用时系统不计算情绪、不写入 affect-state.json，也不影响 Agent 的目标切换。可在停止 Session 后前往 Session 设置开启。",
+                "When disabled, affect is not computed, affect-state.json is not written, and agent goal switching is unaffected. Stop the session to enable it in Session Settings."
+              )}
               action={
                 onOpenSettings === undefined ? undefined : (
                   <button
@@ -250,7 +318,7 @@ export function SessionMindPanel({
                     onClick={onOpenSettings}
                   >
                     <IconSliders size={13} />
-                    <span>查看 / 修改设置</span>
+                    <span>{tr("查看 / 修改设置", "View / Edit Settings")}</span>
                   </button>
                 )
               }
@@ -274,7 +342,9 @@ export function SessionMindPanel({
           </div>
         ) : affect === null ? (
           <p className="muted" role="status">
-            {affectLoading ? "正在读取情绪状态…" : "情绪状态尚未初始化。"}
+            {affectLoading
+              ? tr("正在读取情绪状态…", "Loading affect state…")
+              : tr("情绪状态尚未初始化。", "Affect state not initialized yet.")}
           </p>
         ) : (
           <>
@@ -286,40 +356,42 @@ export function SessionMindPanel({
                     key={label}
                     tone={translated?.tone ?? (label === "steady" ? "positive" : "info")}
                   >
-                    {translated === undefined ? label : `${translated.label} (${label})`}
+                    {translated === undefined
+                      ? label
+                      : tr(`${translated.label.zh} (${label})`, translated.label.en)}
                   </Badge>
                 );
               })}
-              {affect.stalled && <Badge tone="warning">已停滞</Badge>}
-              {affect.reviewDue && <Badge tone="info">待阶段复盘</Badge>}
+              {affect.stalled && <Badge tone="warning">{tr("已停滞", "Stalled")}</Badge>}
+              {affect.reviewDue && <Badge tone="info">{tr("待阶段复盘", "Review Due")}</Badge>}
             </div>
 
             <p className="note">{affect.summary}</p>
 
-            <div className={styles.affectKpiGrid} aria-label="情绪运行时指标">
+            <div className={styles.affectKpiGrid} aria-label={tr("情绪运行时指标", "Affect Runtime Metrics")}>
               <div className={styles.affectKpiTile}>
-                <span className={styles.affectKpiLabel}>当前阶段在线</span>
+                <span className={styles.affectKpiLabel}>{tr("当前阶段在线", "Stage Online")}</span>
                 <strong className={`${styles.affectKpiVal} mono`}>
                   {formatMinutes(affect.stageOnlineMinutes)}
                 </strong>
               </div>
               <div className={styles.affectKpiTile}>
-                <span className={styles.affectKpiLabel}>停滞在线时长</span>
+                <span className={styles.affectKpiLabel}>{tr("停滞在线时长", "Stalled Online")}</span>
                 <strong className={`${styles.affectKpiVal} mono`}>
                   {formatMinutes(affect.stalledOnlineMinutes)}
                 </strong>
               </div>
               <div className={styles.affectKpiTile}>
-                <span className={styles.affectKpiLabel}>无进展 Run 数</span>
+                <span className={styles.affectKpiLabel}>{tr("无进展 Run 数", "Runs Without Progress")}</span>
                 <strong className={`${styles.affectKpiVal} mono`}>
                   {affect.runsSinceLastProgress}
                 </strong>
               </div>
               <div className={styles.affectKpiTile}>
-                <span className={styles.affectKpiLabel}>上次复盘</span>
+                <span className={styles.affectKpiLabel}>{tr("上次复盘", "Last Review")}</span>
                 <strong className={`${styles.affectKpiVal} mono`}>
                   {affect.lastReviewAt === undefined
-                    ? "尚无"
+                    ? tr("尚无", "None")
                     : shortTime(affect.lastReviewAt)}
                 </strong>
               </div>
@@ -327,17 +399,19 @@ export function SessionMindPanel({
 
             <form
               className="stack-sm"
-              aria-label="控制台情绪数值调节"
+              aria-label={tr("控制台情绪数值调节", "Affect Adjustment Controls")}
               onSubmit={(event) => void submitAffect(event)}
               noValidate
             >
               <div className={styles.sectionHead}>
-                <h3>手动调节情绪数值（0.00 – 1.00）</h3>
-                {dirty && <Badge tone="warning">未保存</Badge>}
+                <h3>{tr("手动调节情绪数值（0.00 – 1.00）", "Manual Affect Adjustment (0.00 – 1.00)")}</h3>
+                {dirty && <Badge tone="warning">{tr("未保存", "Unsaved")}</Badge>}
               </div>
 
               <div className={styles.affectList}>
                 {AFFECT_DIMENSIONS.map((dim) => {
+                  const dimLabel = tr(dim.label.zh, dim.label.en);
+                  const dimDesc = tr(dim.description.zh, dim.description.en);
                   const raw = draft[dim.key];
                   const numeric = Number(raw);
                   const sliderValue = Number.isFinite(numeric)
@@ -348,11 +422,11 @@ export function SessionMindPanel({
                     <div key={dim.key} className={styles.affectRow}>
                       <div className={styles.affectRowHead}>
                         <label htmlFor={`affect-num-${dim.key}`}>
-                          <strong>{dim.label}</strong>
+                          <strong>{dimLabel}</strong>
                         </label>
                         <span className={styles.affectPct}>{pct}%</span>
                       </div>
-                      <small className="muted">{dim.description}</small>
+                      <small className="muted">{dimDesc}</small>
                       <div className={styles.affectMeterTrack} aria-hidden="true">
                         <div
                           className={styles.affectMeterFill}
@@ -367,7 +441,7 @@ export function SessionMindPanel({
                           min={0}
                           max={1}
                           step={0.01}
-                          aria-label={`${dim.label}滑块`}
+                          aria-label={tr(`${dim.label.zh}滑块`, `${dimLabel} slider`)}
                           value={sliderValue}
                           onChange={(event) =>
                             updateDimension(
@@ -384,7 +458,7 @@ export function SessionMindPanel({
                           min={0}
                           max={1}
                           step={0.01}
-                          aria-label={dim.label}
+                          aria-label={dimLabel}
                           value={raw}
                           onChange={(event) =>
                             updateDimension(dim.key, event.currentTarget.value)
@@ -409,7 +483,9 @@ export function SessionMindPanel({
                   type="submit"
                   disabled={saveAction.busy}
                 >
-                  {saveAction.busy ? "保存中…" : "保存情绪数值"}
+                  {saveAction.busy
+                    ? tr("保存中…", "Saving…")
+                    : tr("保存情绪数值", "Save Affect Values")}
                 </button>
                 <button
                   className="button sm"
@@ -421,7 +497,7 @@ export function SessionMindPanel({
                     setValidationError("");
                   }}
                 >
-                  撤销改动
+                  {tr("撤销改动", "Discard Changes")}
                 </button>
                 <button
                   className="button sm text"
@@ -433,11 +509,14 @@ export function SessionMindPanel({
                     setValidationError("");
                   }}
                 >
-                  填入默认值
+                  {tr("填入默认值", "Reset to Defaults")}
                 </button>
               </div>
               <small className="muted">
-                保存后会立即写入该 Session 的情绪状态（运行中与已停止 Session 均生效），仅更新客观状态，不强制切换 Agent 目标。
+                {tr(
+                  "保存后会立即写入该 Session 的情绪状态（运行中与已停止 Session 均生效），仅更新客观状态，不强制切换 Agent 目标。",
+                  "Changes are written immediately to the session's affect state (works for both running and stopped sessions). Updates objective state only without forcing an agent goal switch."
+                )}
               </small>
             </form>
           </>
@@ -461,12 +540,18 @@ export function SessionMindPanel({
 
         <ErrorNote error={agendaError} />
 
-        <div className="filter-pills" role="group" aria-label="按状态筛选议程">
+        <div className="filter-pills" role="group" aria-label={tr("按状态筛选议程", "Filter agenda by status")}>
           {(
             [
-              ["all", `全部 (${agendaCounts.total})`],
-              ["pending", `进行中与待选 (${agendaCounts.active + agendaCounts.open})`],
-              ["closed", `已完成/放弃 (${agendaCounts.closed})`],
+              ["all", tr(`全部 (${agendaCounts.total})`, `All (${agendaCounts.total})`)],
+              [
+                "pending",
+                tr(
+                  `进行中与待选 (${agendaCounts.active + agendaCounts.open})`,
+                  `Active & Open (${agendaCounts.active + agendaCounts.open})`
+                ),
+              ],
+              ["closed", tr(`已完成/放弃 (${agendaCounts.closed})`, `Done / Dropped (${agendaCounts.closed})`)],
             ] as const
           ).map(([key, label]) => (
             <button
@@ -483,23 +568,31 @@ export function SessionMindPanel({
 
         {agendaLoading && agenda.length === 0 ? (
           <p className="muted" role="status">
-            正在读取议程队列…
+            {tr("正在读取议程队列…", "Loading agenda queue…")}
           </p>
         ) : agenda.length === 0 ? (
           <EmptyState
-            title="暂无议程条目"
-            description="Agent 使用 context__agenda 记录后续目标、点子或待查疑问后，会按状态显示在此处。"
+            title={tr("暂无议程条目", "No agenda items")}
+            description={tr(
+              "Agent 使用 context__agenda 记录后续目标、点子或待查疑问后，会按状态显示在此处。",
+              "Goals, ideas, and open questions recorded by the agent via context__agenda will appear here by status."
+            )}
           />
         ) : filteredAgenda.length === 0 ? (
           <EmptyState
-            title="当前筛选条件下没有议程条目"
-            description="可切换到「全部」查看历史已完成或已放弃的议程记录。"
+            title={tr("当前筛选条件下没有议程条目", "No agenda items match this filter")}
+            description={tr(
+              "可切换到「全部」查看历史已完成或已放弃的议程记录。",
+              "Switch to \"All\" to view completed or dropped agenda items."
+            )}
           />
         ) : (
           <div className={styles.agendaScrollHost}>
-            <ul className={styles.agendaList} aria-label="议程列表">
+            <ul className={styles.agendaList} aria-label={tr("议程列表", "Agenda list")}>
               {filteredAgenda.map((item) => {
                 const statusMeta = AGENDA_STATUS_META[item.status];
+                const kindLabel = AGENDA_KIND_LABEL[item.kind];
+                const horizonLabel = AGENDA_HORIZON_LABEL[item.horizon];
                 return (
                   <li
                     key={item.id}
@@ -509,22 +602,28 @@ export function SessionMindPanel({
                     <div className={styles.agendaItemHead}>
                       <div className={styles.traceRow}>
                         <Badge tone={statusMeta.tone} dot={item.status === "active"}>
-                          {statusMeta.label}
+                          {tr(statusMeta.label.zh, statusMeta.label.en)}
                         </Badge>
-                        <Badge>{AGENDA_KIND_LABEL[item.kind]}</Badge>
-                        <Badge>{AGENDA_HORIZON_LABEL[item.horizon]}</Badge>
+                        <Badge>{tr(kindLabel.zh, kindLabel.en)}</Badge>
+                        <Badge>{tr(horizonLabel.zh, horizonLabel.en)}</Badge>
                       </div>
                       <span className="mono muted">{shortTime(item.updatedAt)}</span>
                     </div>
                     <div className={styles.agendaText}>{item.text}</div>
                     {item.note !== undefined && item.note.length > 0 && (
-                      <div className={styles.agendaNote}>备注：{item.note}</div>
+                      <div className={styles.agendaNote}>
+                        {tr(`备注：${item.note}`, `Note: ${item.note}`)}
+                      </div>
                     )}
                     <div className={styles.agendaMeta}>
                       <span className="mono">{item.id}</span>
-                      <span>尝试 {item.attempts} 次</span>
+                      <span>
+                        {tr(`尝试 ${item.attempts} 次`, `${item.attempts} attempts`)}
+                      </span>
                       {item.workspaceId !== undefined && (
-                        <span className="mono">工作区 {item.workspaceId}</span>
+                        <span className="mono">
+                          {tr(`工作区 ${item.workspaceId}`, `Workspace ${item.workspaceId}`)}
+                        </span>
                       )}
                     </div>
                   </li>
@@ -558,23 +657,37 @@ interface WorkspacePanelProps {
 }
 
 const WORKSPACE_STATUS = {
-  current: { label: "当前活跃", tone: "info" },
-  open: { label: "进行中", tone: "positive" },
-  suspended: { label: "已挂起", tone: "warning" },
-  closed: { label: "已关闭", tone: "neutral" },
-  unknown: { label: "状态未知", tone: "neutral" },
+  current: { label: { zh: "当前活跃", en: "Active Now" }, tone: "info" },
+  open: { label: { zh: "进行中", en: "Open" }, tone: "positive" },
+  suspended: { label: { zh: "已挂起", en: "Suspended" }, tone: "warning" },
+  closed: { label: { zh: "已关闭", en: "Closed" }, tone: "neutral" },
+  unknown: { label: { zh: "状态未知", en: "Unknown" }, tone: "neutral" },
 } as const;
 
 const PROGRESS_STATUS = {
-  pending: "待开始", active: "进行中", done: "已完成",
-  deferred: "已延后", blocked: "受阻", dropped: "已放弃",
-};
+  pending: { zh: "待开始", en: "Pending" },
+  active: { zh: "进行中", en: "Active" },
+  done: { zh: "已完成", en: "Done" },
+  deferred: { zh: "已延后", en: "Deferred" },
+  blocked: { zh: "受阻", en: "Blocked" },
+  dropped: { zh: "已放弃", en: "Dropped" },
+} as const;
 
-const HORIZON_LABEL = { project: "长期项目", stage: "阶段目标" };
-const FINDING_KIND_LABEL = new Map([["extracted", "摘录（extracted）"], ["inferred", "推断（inferred）"]]);
-const SWITCH_KIND_LABEL = new Map([
-  ["blocked", "受阻（blocked）"], ["prerequisite", "前置条件（prerequisite）"],
-  ["reprioritize", "调整优先级（reprioritize）"], ["survival_urgent", "生存应急（survival_urgent）"],
+const HORIZON_LABEL = {
+  project: { zh: "长期项目", en: "Project" },
+  stage: { zh: "阶段目标", en: "Stage Goal" },
+} as const;
+
+const FINDING_KIND_LABEL = new Map<string, { readonly zh: string; readonly en: string }>([
+  ["extracted", { zh: "摘录（extracted）", en: "Extracted" }],
+  ["inferred", { zh: "推断（inferred）", en: "Inferred" }],
+]);
+
+const SWITCH_KIND_LABEL = new Map<string, { readonly zh: string; readonly en: string }>([
+  ["blocked", { zh: "受阻（blocked）", en: "Blocked" }],
+  ["prerequisite", { zh: "前置条件（prerequisite）", en: "Prerequisite" }],
+  ["reprioritize", { zh: "调整优先级（reprioritize）", en: "Reprioritized" }],
+  ["survival_urgent", { zh: "生存应急（survival_urgent）", en: "Survival Urgent" }],
 ]);
 
 function WorkspacePanel({ activeWorkspaceId, workspaces, workspaceLoading, workspaceError }: WorkspacePanelProps) {
@@ -605,7 +718,7 @@ function WorkspacePanel({ activeWorkspaceId, workspaces, workspaceLoading, works
   const hasResult = workspaces.length > 0 || (!workspaceLoading && workspaceError === undefined);
 
   return (
-    <section className="panel stack" aria-label="Agent 目标与工作区记录">
+    <section className="panel stack" aria-label={tr("Agent 目标与工作区记录", "Agent Goals & Workspaces")}>
       <div className={styles.sectionHead}>
         <h2>{tr("目标与工作区记录（Goals & Workspaces）", "Goals & Workspaces")}</h2>
         {hasResult && <div className="toolbar" role="group" aria-label={tr("工作区统计", "Workspace Stats")}>
@@ -616,30 +729,45 @@ function WorkspacePanel({ activeWorkspaceId, workspaces, workspaceLoading, works
         </div>}
       </div>
       <ErrorNote error={workspaceError} />
-      {workspaceLoading && workspaces.length === 0 && <p className="muted" role="status">正在读取工作区记录…</p>}
+      {workspaceLoading && workspaces.length === 0 && (
+        <p className="muted" role="status">{tr("正在读取工作区记录…", "Loading workspace records…")}</p>
+      )}
       {hasResult && <>
-        <div className="filter-pills" role="group" aria-label="按状态筛选工作区">
-          {([["current", "活跃与挂起"], ["suspended", "已挂起"], ["all", "全部"]] as const).map(([key, label]) => (
+        <div className="filter-pills" role="group" aria-label={tr("按状态筛选工作区", "Filter workspaces by status")}>
+          {(
+            [
+              ["current", tr("活跃与挂起", "Active & Suspended")],
+              ["suspended", tr("已挂起", "Suspended")],
+              ["all", tr("全部", "All")],
+            ] as const
+          ).map(([key, label]) => (
             <button key={key} type="button" className="filter-pill" aria-pressed={filter === key} onClick={() => setFilter(key)}>
               {label}
             </button>
           ))}
         </div>
         {workspaces.length === 0 ? (
-          <EmptyState title="暂无目标与工作区记录" description="Agent 记录项目或阶段目标后，会显示在这里。" />
+          <EmptyState
+            title={tr("暂无目标与工作区记录", "No goals or workspaces yet")}
+            description={tr("Agent 记录项目或阶段目标后，会显示在这里。", "Projects and stage goals recorded by the agent will appear here.")}
+          />
         ) : visible.length === 0 ? (
-          <p className="muted">当前筛选条件下没有工作区。</p>
+          <p className="muted">{tr("当前筛选条件下没有工作区。", "No workspaces match this filter.")}</p>
         ) : (
           <div className="stack">
             {pagedVisible.map(({ workspace, status }) => (
               <WorkspaceCard key={workspace.workspaceId} workspace={workspace} status={status} />
             ))}
             {visible.length > pageSize && (
-              <div className={styles.paginationBar} role="navigation" aria-label="工作区分页">
+              <div className={styles.paginationBar} role="navigation" aria-label={tr("工作区分页", "Workspace pagination")}>
                 <span className={styles.paginationInfo}>
-                  显示第 <strong className="mono">{(safePage - 1) * pageSize + 1}–{Math.min(visible.length, safePage * pageSize)}</strong> 条，共{" "}
-                  <strong className="mono">{visible.length}</strong> 条（第{" "}
-                  <span className="mono">{safePage} / {totalPages}</span> 页）
+                  {tr("显示第 ", "Showing ")}
+                  <strong className="mono">{(safePage - 1) * pageSize + 1}–{Math.min(visible.length, safePage * pageSize)}</strong>
+                  {tr(" 条，共 ", " of ")}
+                  <strong className="mono">{visible.length}</strong>
+                  {tr(" 条（第 ", " (Page ")}
+                  <span className="mono">{safePage} / {totalPages}</span>
+                  {tr(" 页）", ")")}
                 </span>
                 <div className={styles.paginationButtons}>
                   <button
@@ -648,7 +776,7 @@ function WorkspacePanel({ activeWorkspaceId, workspaces, workspaceLoading, works
                     disabled={safePage <= 1}
                     onClick={() => setPage(safePage - 1)}
                   >
-                    上一页
+                    {tr("上一页", "Previous")}
                   </button>
                   <button
                     type="button"
@@ -656,7 +784,7 @@ function WorkspacePanel({ activeWorkspaceId, workspaces, workspaceLoading, works
                     disabled={safePage >= totalPages}
                     onClick={() => setPage(safePage + 1)}
                   >
-                    下一页
+                    {tr("下一页", "Next")}
                   </button>
                 </div>
               </div>
@@ -672,32 +800,40 @@ function WorkspaceCard({ workspace, status }: { workspace: WorkingContextView; s
   const project = workspace.horizon === "project";
   const meta = WORKSPACE_STATUS[status];
   const progress = project ? workspace.milestones : workspace.checklist;
-  const switchKind = workspace.switchKind && (SWITCH_KIND_LABEL.get(workspace.switchKind) ?? workspace.switchKind);
+  const switchKindEntry = workspace.switchKind ? SWITCH_KIND_LABEL.get(workspace.switchKind) : undefined;
+  const switchKind = switchKindEntry
+    ? tr(switchKindEntry.zh, switchKindEntry.en)
+    : workspace.switchKind;
   const details = [
-    ["完成条件", workspace.exitCriterion],
-    ["当前方法", workspace.currentMethod],
-    ["切换类型", switchKind],
-    ["切换原因", workspace.switchReason],
-    ["临时绕行", workspace.detour?.reason],
-    ["返回锚点", workspace.detour?.resumeAnchorId],
-    ["绕行备注", workspace.detour?.note],
-    ["所属工作区", workspace.parentWorkspaceId],
-    ["所属里程碑", workspace.parentMilestoneId],
+    [tr("完成条件", "Exit Criterion"), workspace.exitCriterion],
+    [tr("当前方法", "Current Method"), workspace.currentMethod],
+    [tr("切换类型", "Switch Kind"), switchKind],
+    [tr("切换原因", "Switch Reason"), workspace.switchReason],
+    [tr("临时绕行", "Detour"), workspace.detour?.reason],
+    [tr("返回锚点", "Resume Anchor"), workspace.detour?.resumeAnchorId],
+    [tr("绕行备注", "Detour Note"), workspace.detour?.note],
+    [tr("所属工作区", "Parent Workspace"), workspace.parentWorkspaceId],
+    [tr("所属里程碑", "Parent Milestone"), workspace.parentMilestoneId],
   ].filter(([, value]) => value);
+
+  const horizonEntry = workspace.horizon ? HORIZON_LABEL[workspace.horizon] : undefined;
+  const statusLabel = tr(meta.label.zh, meta.label.en);
 
   return (
     <article className={`${styles.agendaItem} ${styles.workspaceCard}`}>
       <header className={styles.agendaItemHead}>
         <div className={styles.traceRow}>
-          <Badge>{workspace.horizon ? HORIZON_LABEL[workspace.horizon] : "工作区"}</Badge>
+          <Badge>{horizonEntry ? tr(horizonEntry.zh, horizonEntry.en) : tr("工作区", "Workspace")}</Badge>
           <Badge tone={meta.tone} dot={status === "current"}>
-            {status === "unknown" ? workspace.lifecycle ?? meta.label : meta.label}
+            {status === "unknown" ? workspace.lifecycle ?? statusLabel : statusLabel}
           </Badge>
           <span className="mono muted">{workspace.workspaceId}</span>
         </div>
-        <small className="muted">更新于 {formatTime(workspace.updatedAt)}</small>
+        <small className="muted">
+          {tr(`更新于 ${formatTime(workspace.updatedAt)}`, `Updated ${formatTime(workspace.updatedAt)}`)}
+        </small>
       </header>
-      <h3>{workspace.goal || workspace.summary || "未记录目标"}</h3>
+      <h3>{workspace.goal || workspace.summary || tr("未记录目标", "No goal recorded")}</h3>
       {workspace.goal && workspace.summary && workspace.goal !== workspace.summary && <p>{workspace.summary}</p>}
       {details.length > 0 && <dl className={styles.facts}>
         {details.map(([label, value]) => (
@@ -708,55 +844,71 @@ function WorkspaceCard({ workspace, status }: { workspace: WorkingContextView; s
         ))}
       </dl>}
       <div className={styles.workspaceRecords}>
-        <WorkspaceRecords title={project ? "里程碑" : "阶段清单"}>
-          {progress?.map(item => <li key={item.id}>
-            <div className={styles.traceRow}>
-              <Badge>{PROGRESS_STATUS[item.status]}</Badge>
-              <strong>{"title" in item ? item.title : item.text}</strong>
-            </div>
-            {"successCriterion" in item && item.successCriterion && <small>达成条件：{item.successCriterion}</small>}
-            {item.evidence && <small>证据：{item.evidence}</small>}
-            {item.note && <small>备注：{item.note}</small>}
-          </li>)}
+        <WorkspaceRecords title={project ? tr("里程碑", "Milestones") : tr("阶段清单", "Stage Checklist")}>
+          {progress?.map(item => {
+            const progressMeta = PROGRESS_STATUS[item.status];
+            return (
+              <li key={item.id}>
+                <div className={styles.traceRow}>
+                  <Badge>{tr(progressMeta.zh, progressMeta.en)}</Badge>
+                  <strong>{"title" in item ? item.title : item.text}</strong>
+                </div>
+                {"successCriterion" in item && item.successCriterion && (
+                  <small>{tr(`达成条件：${item.successCriterion}`, `Success criterion: ${item.successCriterion}`)}</small>
+                )}
+                {item.evidence && <small>{tr(`证据：${item.evidence}`, `Evidence: ${item.evidence}`)}</small>}
+                {item.note && <small>{tr(`备注：${item.note}`, `Note: ${item.note}`)}</small>}
+              </li>
+            );
+          })}
         </WorkspaceRecords>
-        <WorkspaceRecords title="约束（Constraints）">
+        <WorkspaceRecords title={tr("约束（Constraints）", "Constraints")}>
           {workspace.constraints?.map((item, index) => <li key={item.id ?? index}>
             <div className={styles.traceRow}>
               <strong>{item.text}</strong>
               {item.id && <code>{item.id}</code>}
             </div>
-            {item.appliesWhen && <small>适用条件：{item.appliesWhen}</small>}
-            {item.revisitWhen ? <small>重评条件：{item.revisitWhen}</small> : project && <Badge tone="warning">无重评条件</Badge>}
+            {item.appliesWhen && <small>{tr(`适用条件：${item.appliesWhen}`, `Applies when: ${item.appliesWhen}`)}</small>}
+            {item.revisitWhen ? (
+              <small>{tr(`重评条件：${item.revisitWhen}`, `Revisit when: ${item.revisitWhen}`)}</small>
+            ) : (
+              project && <Badge tone="warning">{tr("无重评条件", "No revisit condition")}</Badge>
+            )}
           </li>)}
         </WorkspaceRecords>
-        <WorkspaceRecords title="锚点（Anchors）">
+        <WorkspaceRecords title={tr("锚点（Anchors）", "Anchors")}>
           {workspace.anchors?.map(item => <li key={item.id}>
             <div className={styles.traceRow}>
               <strong>{item.label}</strong>
               <code>{item.id}</code>
             </div>
             <span>{item.location}</span>
-            {item.note && <small>备注：{item.note}</small>}
+            {item.note && <small>{tr(`备注：${item.note}`, `Note: ${item.note}`)}</small>}
           </li>)}
         </WorkspaceRecords>
-        <WorkspaceRecords title="发现（Findings）">
-          {workspace.findings?.map((item, index) => <li key={index}>
-            <div className={styles.traceRow}>
-              {item.kind && <Badge>{FINDING_KIND_LABEL.get(item.kind) ?? item.kind}</Badge>}
-              <span>{item.statement}</span>
-            </div>
-          </li>)}
+        <WorkspaceRecords title={tr("发现（Findings）", "Findings")}>
+          {workspace.findings?.map((item, index) => {
+            const findingMeta = item.kind ? FINDING_KIND_LABEL.get(item.kind) : undefined;
+            return (
+              <li key={index}>
+                <div className={styles.traceRow}>
+                  {item.kind && <Badge>{findingMeta ? tr(findingMeta.zh, findingMeta.en) : item.kind}</Badge>}
+                  <span>{item.statement}</span>
+                </div>
+              </li>
+            );
+          })}
         </WorkspaceRecords>
-        <WorkspaceRecords title="不确定性（Uncertainties）">
+        <WorkspaceRecords title={tr("不确定性（Uncertainties）", "Uncertainties")}>
           {workspace.uncertainties?.map((item, index) => <li key={index}>{item}</li>)}
         </WorkspaceRecords>
-        <WorkspaceRecords title="冲突（Conflicts）">
+        <WorkspaceRecords title={tr("冲突（Conflicts）", "Conflicts")}>
           {workspace.conflicts?.map((item, index) => <li key={index}>{item}</li>)}
         </WorkspaceRecords>
-        <WorkspaceRecords title="资源需求">
+        <WorkspaceRecords title={tr("资源需求", "Resource Needs")}>
           {workspace.needs?.map((item, index) => <li key={index}>
             <span>{item.resource} × {item.quantity}</span>
-            {item.note && <small>备注：{item.note}</small>}
+            {item.note && <small>{tr(`备注：${item.note}`, `Note: ${item.note}`)}</small>}
           </li>)}
         </WorkspaceRecords>
       </div>

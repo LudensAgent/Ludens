@@ -19,25 +19,42 @@ import type {
   SessionLiveModel,
 } from "@ludensagent/web/stream/session-model";
 import { shortTime } from "@ludensagent/web/format";
+import { tr } from "@ludensagent/web/i18n";
 
 export { formatJsonSafe, type FormattedJson } from "@ludensagent/web/format";
 
 export const MODE_LABELS: Readonly<Record<string, string>> = {
-  fast: "快速心智",
-  deliberate: "深度心智",
+  get fast() {
+    return tr("快速心智", "Fast Mind");
+  },
+  get deliberate() {
+    return tr("深度心智", "Deliberate Mind");
+  },
 };
 
 export const SOURCE_LABELS: Readonly<Record<string, string>> = {
-  agent_request: "Agent 请求",
-  event_suggestion: "事件建议",
-  runtime: "运行时",
-  manual: "操作员覆盖",
-  policy: "策略",
+  get agent_request() {
+    return tr("Agent 请求", "Agent Request");
+  },
+  get event_suggestion() {
+    return tr("事件建议", "Event Suggestion");
+  },
+  get runtime() {
+    return tr("运行时", "Runtime");
+  },
+  get manual() {
+    return tr("操作员覆盖", "Operator Override");
+  },
+  get policy() {
+    return tr("策略", "Policy");
+  },
 };
 
 export function triggerText(run: { readonly trigger?: RunTriggerView | null }): string {
   const trigger = run.trigger;
-  if (trigger === null || trigger === undefined) return "trigger 未记录";
+  if (trigger === null || trigger === undefined) {
+    return tr("trigger 未记录", "Trigger not recorded");
+  }
   const extra =
     trigger.reason ??
     trigger.annotation ??
@@ -212,14 +229,16 @@ export function executionEvidence(
   return [
     {
       key: "accepted",
-      label: "请求已接受",
+      label: tr("请求已接受", "Request accepted"),
       status: accepted ? "done" : "unknown",
-      detail: accepted ? "执行记录已创建" : "没有执行记录",
+      detail: accepted
+        ? tr("执行记录已创建", "Execution record created")
+        : tr("没有执行记录", "No execution record"),
       source: "execution",
     },
     {
       key: "started",
-      label: "执行开始",
+      label: tr("执行开始", "Execution started"),
       status:
         status === "unknown"
           ? "unknown"
@@ -228,7 +247,9 @@ export function executionEvidence(
             : accepted
               ? "pending"
               : "unknown",
-      detail: started ? "执行运行时报告已开始" : "尚未报告开始",
+      detail: started
+        ? tr("执行运行时报告已开始", "Execution runtime reported start")
+        : tr("尚未报告开始", "Start not yet reported"),
       source: "execution",
       ...(started && (occurredAt !== undefined || startedAt !== undefined)
         ? { at: occurredAt ?? startedAt }
@@ -236,24 +257,30 @@ export function executionEvidence(
     },
     {
       key: "completed",
-      label: "执行完成",
+      label: tr("执行完成", "Execution completed"),
       status: terminal ? "done" : started ? "pending" : "unknown",
       detail: terminal
-        ? `适配器报告 ${status}`
+        ? tr(`适配器报告 ${status}`, `Adapter reported ${status}`)
         : started
-          ? "等待适配器报告完成"
-          : "没有完成报告",
+          ? tr("等待适配器报告完成", "Waiting for adapter completion report")
+          : tr("没有完成报告", "No completion report"),
       source: "execution",
       ...(terminal && terminalAt !== undefined ? { at: terminalAt } : {}),
     },
     {
       key: "observed",
-      label: "观察到变化",
+      label: tr("观察到变化", "Change observed"),
       status: "unknown",
       detail:
         lastWorldIngestAt === undefined
-          ? "没有可用于关联的世界观察证据"
-          : "已收到世界观察事实，但控制面未提供与本次执行的关联",
+          ? tr(
+              "没有可用于关联的世界观察证据",
+              "No world observation evidence available to correlate"
+            )
+          : tr(
+              "已收到世界观察事实，但控制面未提供与本次执行的关联",
+              "World observation facts received, but the control plane does not correlate them with this execution"
+            ),
       source: "world",
       ...(lastWorldIngestAt === undefined ? {} : { at: lastWorldIngestAt }),
     },
@@ -1078,7 +1105,7 @@ export function liveActivity(model: SessionLiveModel): readonly ActivityItem[] {
       key: `run-start-${run.id}`,
       at: run.startedAt ?? 0,
       kind: "run",
-      text: `Run ${run.id} 开始`,
+      text: tr(`Run ${run.id} 开始`, `Run ${run.id} started`),
       source: "run",
     });
     if (run.finishedAt !== undefined && run.finishedAt !== null) {
@@ -1097,7 +1124,10 @@ export function liveActivity(model: SessionLiveModel): readonly ActivityItem[] {
       key: `execution-${execution.executionId}`,
       at: execution.occurredAt,
       kind: "execution",
-      text: `执行 ${execution.executionId} ${execution.status ?? "更新"}`,
+      text: tr(
+        `执行 ${execution.executionId} ${execution.status ?? "更新"}`,
+        `Execution ${execution.executionId} ${execution.status ?? "updated"}`
+      ),
       source: "execution",
     });
   }
@@ -1107,7 +1137,10 @@ export function liveActivity(model: SessionLiveModel): readonly ActivityItem[] {
       at: ingest.at,
       kind: "world",
       text:
-        `世界观察 accepted ${ingest.accepted ?? "?"}` +
+        tr(
+          `世界观察 accepted ${ingest.accepted ?? "?"}`,
+          `World observation accepted ${ingest.accepted ?? "?"}`
+        ) +
         (ingest.rejected === undefined ? "" : ` · rejected ${ingest.rejected}`),
       source: "world",
     });
@@ -1117,7 +1150,10 @@ export function liveActivity(model: SessionLiveModel): readonly ActivityItem[] {
       key: `decision-${index}-${decision.at}`,
       at: decision.at,
       kind: "event",
-      text: `事件决定 ${decision.handling} · ${decision.eventCount} 个事件`,
+      text: tr(
+        `事件决定 ${decision.handling} · ${decision.eventCount} 个事件`,
+        `Event decision ${decision.handling} · ${decision.eventCount} event(s)`
+      ),
       source: "event",
     });
   });
@@ -1126,7 +1162,10 @@ export function liveActivity(model: SessionLiveModel): readonly ActivityItem[] {
       key: `skill-${index}`,
       at: skill.recordedAt ?? 0,
       kind: "skill",
-      text: `技能 ${skill.operation ?? "更新"} · ${skill.status ?? ""}`.trim(),
+      text: tr(
+        `技能 ${skill.operation ?? "更新"} · ${skill.status ?? ""}`,
+        `Skill ${skill.operation ?? "updated"} · ${skill.status ?? ""}`
+      ).trim(),
       source: "skill",
     });
   });
@@ -1135,7 +1174,10 @@ export function liveActivity(model: SessionLiveModel): readonly ActivityItem[] {
       key: `heartbeat-${heartbeat.id}`,
       at: heartbeat.at,
       kind: "driver",
-      text: `Driver 唤醒${heartbeat.reason === undefined ? "" : ` · ${heartbeat.reason}`}`,
+      text: tr(
+        `Driver 唤醒${heartbeat.reason === undefined ? "" : ` · ${heartbeat.reason}`}`,
+        `Driver wake${heartbeat.reason === undefined ? "" : ` · ${heartbeat.reason}`}`
+      ),
       source: "driver",
     });
   }
@@ -1224,15 +1266,15 @@ export function mergeExecutions(
 }
 
 export const SESSION_PHASE_PRESENTATION = {
-  created: { label: "已创建", tone: "neutral" },
-  starting: { label: "启动中", tone: "info" },
-  running: { label: "运行中", tone: "positive" },
-  paused: { label: "已暂停", tone: "warning" },
-  degraded: { label: "连接异常", tone: "warning" },
-  stopping: { label: "停止中", tone: "info" },
-  stopped: { label: "已停止", tone: "neutral" },
-  failed: { label: "失败", tone: "critical" },
-  recovering: { label: "恢复中", tone: "info" },
+  created: { get label() { return tr("已创建", "Created"); }, tone: "neutral" },
+  starting: { get label() { return tr("启动中", "Starting"); }, tone: "info" },
+  running: { get label() { return tr("运行中", "Running"); }, tone: "positive" },
+  paused: { get label() { return tr("已暂停", "Paused"); }, tone: "warning" },
+  degraded: { get label() { return tr("连接异常", "Degraded"); }, tone: "warning" },
+  stopping: { get label() { return tr("停止中", "Stopping"); }, tone: "info" },
+  stopped: { get label() { return tr("已停止", "Stopped"); }, tone: "neutral" },
+  failed: { get label() { return tr("失败", "Failed"); }, tone: "critical" },
+  recovering: { get label() { return tr("恢复中", "Recovering"); }, tone: "info" },
 } as const;
 
 export function sessionPhase(phase: string): {
@@ -1272,15 +1314,21 @@ export function sessionTimeline(state: SessionStateView | undefined): {
         kind: "paused" as const,
         from: interval.from,
         ...(interval.to === undefined ? {} : { to: interval.to }),
-        label: "暂停",
-        note: "暂停期间世界可能变化；恢复时以事实 signal 告知 Agent。",
+        label: tr("暂停", "Paused"),
+        note: tr(
+          "暂停期间世界可能变化；恢复时以事实 signal 告知 Agent。",
+          "The world may change while paused; factual signals inform the Agent upon resume."
+        ),
       })),
       ...state.offlineIntervals.map((interval) => ({
         kind: "offline" as const,
         from: interval.from,
         ...(interval.to === undefined ? {} : { to: interval.to }),
-        label: "离线 · 未知",
-        note: "离线期间 Agent 未观察；变化未知。",
+        label: tr("离线 · 未知", "Offline · Unknown"),
+        note: tr(
+          "离线期间 Agent 未观察；变化未知。",
+          "The Agent was not observing while offline; changes are unknown."
+        ),
       })),
     ].sort((left, right) => left.from - right.from),
   };
@@ -1464,17 +1512,23 @@ export function transcriptToolExecutions(
 
 /** Human-readable elapsed duration between two epoch timestamps. */
 export function formatIntervalDuration(from: number, to: number | undefined): string {
-  if (to === undefined) return "进行中 / 结束未知";
+  if (to === undefined) return tr("进行中 / 结束未知", "Ongoing / end unknown");
   const ms = Math.max(0, to - from);
   if (ms < 1_000) return `${ms} ms`;
   const seconds = Math.floor(ms / 1_000);
-  if (seconds < 60) return `${seconds} 秒`;
+  if (seconds < 60) return tr(`${seconds} 秒`, `${seconds}s`);
   const minutes = Math.floor(seconds / 60);
   const remSeconds = seconds % 60;
-  if (minutes < 60) return remSeconds === 0 ? `${minutes} 分钟` : `${minutes} 分 ${remSeconds} 秒`;
+  if (minutes < 60) {
+    return remSeconds === 0
+      ? tr(`${minutes} 分钟`, `${minutes}m`)
+      : tr(`${minutes} 分 ${remSeconds} 秒`, `${minutes}m ${remSeconds}s`);
+  }
   const hours = Math.floor(minutes / 60);
   const remMinutes = minutes % 60;
-  return remMinutes === 0 ? `${hours} 小时` : `${hours} 小时 ${remMinutes} 分`;
+  return remMinutes === 0
+    ? tr(`${hours} 小时`, `${hours}h`)
+    : tr(`${hours} 小时 ${remMinutes} 分`, `${hours}h ${remMinutes}m`);
 }
 
 export interface ToolBatchRollup {

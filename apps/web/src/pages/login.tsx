@@ -1,12 +1,13 @@
 import { useState, type FormEvent } from "react";
 import { useConsole } from "@ludensagent/web/console-context";
 import { describeApiError } from "@ludensagent/web/api/errors";
-import { t } from "@ludensagent/web/i18n";
+import { t, tr, useLocale } from "@ludensagent/web/i18n";
 import { IconEye, IconEyeOff, IconShield } from "@ludensagent/web/icons";
 import logoUrl from "../assets/logo.svg";
 import styles from "./login.module.css";
 
 export function LoginPage({ returnTo }: { returnTo?: string }) {
+  useLocale();
   const { api, auth } = useConsole();
   const [token, setToken] = useState("");
   const [showToken, setShowToken] = useState(false);
@@ -44,7 +45,7 @@ export function LoginPage({ returnTo }: { returnTo?: string }) {
             <img className={styles.logo} src={logoUrl} width={34} height={34} alt="" />
             <div>
               <p className={styles.eyebrow}>{t("login.eyebrow")}</p>
-              <span className="muted" style={{ fontSize: 11.5 }}>Ludens Agent Console</span>
+              <span className="muted" style={{ fontSize: 11.5 }}>Ludens Agent Web</span>
             </div>
           </div>
           <h1>{t("login.title")}</h1>
@@ -61,7 +62,7 @@ export function LoginPage({ returnTo }: { returnTo?: string }) {
               type={showToken ? "text" : "password"}
               autoFocus
               autoComplete="current-password"
-              placeholder="输入控制台 Bearer Token…"
+              placeholder={tr("输入 Bearer Token…", "Enter Bearer token…")}
               value={token}
               disabled={busy}
               aria-invalid={error !== null}
@@ -77,7 +78,7 @@ export function LoginPage({ returnTo }: { returnTo?: string }) {
               onClick={() => setShowToken((visible) => !visible)}
             >
               {showToken ? <IconEyeOff size={14} /> : <IconEye size={14} />}
-              {showToken ? "隐藏" : "显示"}
+              {showToken ? tr("隐藏", "Hide") : tr("显示", "Show")}
             </button>
           </div>
         </label>

@@ -9,6 +9,7 @@ import type {
 import { useResource } from "@ludensagent/web/api/use-resource";
 import { useConsole } from "@ludensagent/web/console-context";
 import { formatTime, shortTime } from "@ludensagent/web/format";
+import { tr, useLocale } from "@ludensagent/web/i18n";
 import {
   IconActivity,
   IconArrowUpRight,
@@ -35,19 +36,24 @@ export interface SessionSkillMetricsPanelProps {
   readonly onOpenSettings?: (() => void) | undefined;
 }
 
-const INVOCATION_SOURCE_LABELS: Readonly<Record<SkillMetricSourceView, string>> = {
-  execute: "直接调用",
-  sequence: "序列调用",
-  queued: "队列续接",
-  standing_order: "常备响应",
+const INVOCATION_SOURCE_LABELS: Readonly<
+  Record<SkillMetricSourceView, { readonly zh: string; readonly en: string }>
+> = {
+  execute: { zh: "直接调用", en: "Direct" },
+  sequence: { zh: "序列调用", en: "Sequence" },
+  queued: { zh: "队列续接", en: "Queued" },
+  standing_order: { zh: "常备响应", en: "Standing Order" },
 };
 
 const INVOCATION_STATUS_LABELS: Readonly<
-  Record<SkillFailedInvocationView["status"], string>
+  Record<
+    SkillFailedInvocationView["status"],
+    { readonly zh: string; readonly en: string }
+  >
 > = {
-  failed: "失败",
-  rejected: "拒绝",
-  unknown: "结果未知",
+  failed: { zh: "失败", en: "Failed" },
+  rejected: { zh: "拒绝", en: "Rejected" },
+  unknown: { zh: "结果未知", en: "Unknown" },
 };
 
 function formatFailureRate(rate: number | null): string {
@@ -100,17 +106,17 @@ function TablePagination({
   const startItem = (page - 1) * pageSize + 1;
   const endItem = Math.min(totalItems, page * pageSize);
   const navButtons = [
-    { action: "first", text: "首页", target: 1, disabled: page <= 1 },
-    { action: "prev", text: "上一页", target: page - 1, disabled: page <= 1 },
+    { action: "first", text: tr("首页", "First"), target: 1, disabled: page <= 1 },
+    { action: "prev", text: tr("上一页", "Prev"), target: page - 1, disabled: page <= 1 },
     {
       action: "next",
-      text: "下一页",
+      text: tr("下一页", "Next"),
       target: page + 1,
       disabled: page >= totalPages,
     },
     {
       action: "last",
-      text: "末页",
+      text: tr("末页", "Last"),
       target: totalPages,
       disabled: page >= totalPages,
     },
@@ -119,18 +125,20 @@ function TablePagination({
   return (
     <nav className={styles.paginationBar} aria-label={label}>
       <span className={styles.paginationInfo}>
-        共 <strong className="mono">{totalItems}</strong> 项 · 显示{" "}
+        {tr("共 ", "Total ")}
+        <strong className="mono">{totalItems}</strong>
+        {tr(" 项 · 显示 ", " items · Showing ")}
         <span className="mono">
           {startItem}–{endItem}
-        </span>{" "}
-        · 第 {page} / {totalPages} 页
+        </span>
+        {tr(` · 第 ${page} / ${totalPages} 页`, ` · Page ${page} / ${totalPages}`)}
       </span>
 
       <div className={styles.paginationControls}>
         <label className={styles.pageSizeLabel}>
-          <span>每页</span>
+          <span>{tr("每页", "Per page")}</span>
           <select
-            aria-label={`${label}每页条数`}
+            aria-label={tr(`${label}每页条数`, `${label} items per page`)}
             className={styles.pageSizeSelect}
             value={String(pageSize)}
             onChange={(event) => {
@@ -142,7 +150,7 @@ function TablePagination({
           >
             {PAGE_SIZE_OPTIONS.map((option) => (
               <option key={option} value={String(option)}>
-                {option} 项 / 页
+                {tr(`${option} 项 / 页`, `${option} / page`)}
               </option>
             ))}
           </select>
@@ -173,6 +181,7 @@ export function SessionSkillMetricsPanel({
   reloadToken = 0,
   onOpenSettings,
 }: SessionSkillMetricsPanelProps) {
+  useLocale();
   const { api } = useConsole();
   const [scope, setScope] = useState<"all" | "current">("all");
   const [selectedRunId, setSelectedRunId] = useState<string | null>(
@@ -330,38 +339,38 @@ export function SessionSkillMetricsPanel({
     <div className="stack">
       <section
         className="panel stack"
-        aria-label="Skill 执行失败率与异常统计"
+        aria-label={tr("Skill 执行失败率与异常统计", "Skill Failure Rate & Error Metrics")}
       >
         <div className={styles.sectionHead}>
           <div className={styles.traceRow}>
             <IconWrench size={15} className={styles.accentIcon} />
-            <h2>Skill 执行失败率与异常统计</h2>
+            <h2>{tr("Skill 执行失败率与异常统计", "Skill Failure Rate & Error Metrics")}</h2>
             {metrics !== undefined && (
               <Badge
                 tone={metrics.enabled ? "positive" : "neutral"}
                 dot={metrics.enabled}
               >
-                {metrics.enabled ? "采集中" : "未开启采集"}
+                {metrics.enabled ? tr("采集中", "Collecting") : tr("未开启采集", "Collection Off")}
               </Badge>
             )}
             {selectedRunId !== null && (
               <>
                 <Badge tone="info">
-                  筛选 Run #{compactRunId(selectedRunId)}
+                  {tr(`筛选 Run #${compactRunId(selectedRunId)}`, `Run #${compactRunId(selectedRunId)}`)}
                 </Badge>
                 <button
                   className="button sm text"
                   type="button"
                   onClick={() => selectRun(null)}
                 >
-                  查看全部 Run
+                  {tr("查看全部 Run", "View All Runs")}
                 </button>
               </>
             )}
           </div>
 
           <div className="toolbar">
-            <div className="segmented" role="group" aria-label="统计范围">
+            <div className="segmented" role="group" aria-label={tr("统计范围", "Metrics Scope")}>
               <button
                 type="button"
                 aria-pressed={scope === "all"}
@@ -371,7 +380,7 @@ export function SessionSkillMetricsPanel({
                   setFailurePage(1);
                 }}
               >
-                累计记录
+                {tr("累计记录", "All Recorded")}
               </button>
               <button
                 type="button"
@@ -382,7 +391,7 @@ export function SessionSkillMetricsPanel({
                   setFailurePage(1);
                 }}
               >
-                当前运行实例
+                {tr("当前运行实例", "Current Runtime")}
               </button>
             </div>
             <button
@@ -392,7 +401,7 @@ export function SessionSkillMetricsPanel({
               disabled={metricsRes.loading}
             >
               <IconRefresh size={13} />
-              <span>刷新指标</span>
+              <span>{tr("刷新指标", "Refresh Metrics")}</span>
             </button>
           </div>
         </div>
@@ -402,11 +411,21 @@ export function SessionSkillMetricsPanel({
         {metrics !== undefined && !metrics.enabled && (
           <div className={styles.noticeBanner} role="note">
             <span>
-              当前 Session 未开启 <code>debug.skillMetrics</code> 调试采集，运行期不会写入任何
-              Skill 指标文件（对在线 Session 零额外开销）。
+              {tr("当前 Session 未开启 ", "Debug collection (")}
+              <code>debug.skillMetrics</code>
+              {tr(
+                " 调试采集，运行期不会写入任何 Skill 指标文件（对在线 Session 零额外开销）。",
+                ") is disabled for this session. No skill metrics files are written at runtime (zero overhead)."
+              )}
               {metrics.totalRecorded > 0
-                ? `下方只读展示此前已保存的 ${metrics.totalRecorded} 条历史采样。`
-                : "可在 Session 停止状态下开启采集，以便按 Run 统计失败率并定位失败的 Skill 调用。"}
+                ? tr(
+                    `下方只读展示此前已保存的 ${metrics.totalRecorded} 条历史采样。`,
+                    ` Showing ${metrics.totalRecorded} previously recorded samples read-only below.`
+                  )
+                : tr(
+                    "可在 Session 停止状态下开启采集，以便按 Run 统计失败率并定位失败的 Skill 调用。",
+                    " Enable collection while the session is stopped to track per-run failure rates and inspect failed skill calls."
+                  )}
             </span>
             {onOpenSettings !== undefined && (
               <button
@@ -415,7 +434,7 @@ export function SessionSkillMetricsPanel({
                 onClick={onOpenSettings}
               >
                 <IconSliders size={13} />
-                <span>前往开启采集</span>
+                <span>{tr("前往开启采集", "Enable Collection")}</span>
               </button>
             )}
           </div>
@@ -423,15 +442,15 @@ export function SessionSkillMetricsPanel({
 
         {metrics === undefined && metricsRes.loading ? (
           <p className="muted" role="status">
-            正在读取 Skill 失败率统计…
+            {tr("正在读取 Skill 失败率统计…", "Loading skill failure rate metrics…")}
           </p>
         ) : summary !== undefined && metrics !== undefined ? (
           <>
-            <div className="kpi-strip" aria-label="Skill 失败率关键指标">
+            <div className="kpi-strip" aria-label={tr("Skill 失败率关键指标", "Skill Failure Rate KPIs")}>
               <div className="kpi-cell">
                 <div className="kpi-cell-head">
                   <IconZap size={14} />
-                  <span>确认失败率</span>
+                  <span>{tr("确认失败率", "Confirmed Failure Rate")}</span>
                 </div>
                 <div className="kpi-cell-val">
                   <strong className="mono">
@@ -441,82 +460,96 @@ export function SessionSkillMetricsPanel({
                     className="delta-pill"
                     data-tone={rateTone(summary.failureRate, summary.unknown)}
                   >
-                    {summary.failureCount} / {summary.decided} 已判定
+                    {tr(
+                      `${summary.failureCount} / ${summary.decided} 已判定`,
+                      `${summary.failureCount} / ${summary.decided} decided`
+                    )}
                   </span>
                 </div>
                 <small className="kpi-cell-sub">
-                  仅统计失败与拒绝，不将结果未知折算为成功
+                  {tr(
+                    "仅统计失败与拒绝，不将结果未知折算为成功",
+                    "Counts failed and rejected only; unknown outcomes are not treated as success"
+                  )}
                 </small>
               </div>
 
               <div className="kpi-cell">
                 <div className="kpi-cell-head">
                   <IconActivity size={14} />
-                  <span>调用结果分布</span>
+                  <span>{tr("调用结果分布", "Outcome Breakdown")}</span>
                 </div>
                 <div className="kpi-cell-val">
                   <strong className="mono">{summary.total}</strong>
                   <span className="delta-pill" data-tone="neutral">
-                    总调用
+                    {tr("总调用", "Total")}
                   </span>
                 </div>
                 <small className="kpi-cell-sub">
-                  成功 {summary.completed} · 失败 {summary.failed} · 拒绝{" "}
-                  {summary.rejected}
+                  {tr(
+                    `成功 ${summary.completed} · 失败 ${summary.failed} · 拒绝 ${summary.rejected}`,
+                    `OK ${summary.completed} · Failed ${summary.failed} · Rejected ${summary.rejected}`
+                  )}
                 </small>
               </div>
 
               <div className="kpi-cell">
                 <div className="kpi-cell-head">
                   <IconClock size={14} />
-                  <span>结果未知 / 已取消</span>
+                  <span>{tr("结果未知 / 已取消", "Unknown / Cancelled")}</span>
                 </div>
                 <div className="kpi-cell-val">
                   <strong className="mono">{summary.unknown}</strong>
                   {summary.unknown > 0 && (
                     <span className="delta-pill" data-tone="warning">
-                      证据未确认
+                      {tr("证据未确认", "Unverified")}
                     </span>
                   )}
                 </div>
                 <small className="kpi-cell-sub">
-                  已取消 {summary.cancelled} · 与确认失败分开展示
+                  {tr(
+                    `已取消 ${summary.cancelled} · 与确认失败分开展示`,
+                    `Cancelled ${summary.cancelled} · Shown separately from confirmed failures`
+                  )}
                 </small>
               </div>
 
               <div className="kpi-cell">
                 <div className="kpi-cell-head">
                   <IconLayers size={14} />
-                  <span>Run 覆盖范围</span>
+                  <span>{tr("Run 覆盖范围", "Run Coverage")}</span>
                 </div>
                 <div className="kpi-cell-val">
                   <strong className="mono">
                     {selectedRunId === null
-                      ? `${metrics.runs.length} 个 Run`
+                      ? tr(`${metrics.runs.length} 个 Run`, `${metrics.runs.length} runs`)
                       : `#${compactRunId(selectedRunId)}`}
                   </strong>
                 </div>
                 <small className="kpi-cell-sub">
-                  当前范围采样 {metrics.totalRecorded} 条调用记录
+                  {tr(
+                    `当前范围采样 ${metrics.totalRecorded} 条调用记录`,
+                    `${metrics.totalRecorded} recorded invocations in scope`
+                  )}
                 </small>
               </div>
             </div>
 
             <div
               className="stack-sm"
-              aria-label="按 Run 拆分查看 Skill 指标"
+              aria-label={tr("按 Run 拆分查看 Skill 指标", "Skill Metrics by Run")}
             >
               <div className={styles.sectionHead}>
                 <div className={styles.traceRow}>
-                  <h3>按 Run 拆分查看</h3>
-                  <Badge>{metrics.runs.length} 个 Run</Badge>
+                  <h3>{tr("按 Run 拆分查看", "Breakdown by Run")}</h3>
+                  <Badge>{tr(`${metrics.runs.length} 个 Run`, `${metrics.runs.length} runs`)}</Badge>
                 </div>
                 {selectedRunId !== null && (
                   <a
                     className="button sm text"
                     href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(selectedRunId)}`}
                   >
-                    <span>在观察台查看该 Run</span>
+                    <span>{tr("在观察台查看该 Run", "View Run in Overview")}</span>
                     <IconArrowUpRight size={12} />
                   </a>
                 )}
@@ -524,7 +557,10 @@ export function SessionSkillMetricsPanel({
 
               {metrics.runs.length === 0 ? (
                 <p className="muted">
-                  当前范围内尚无关联到具体 Run 的 Skill 调用记录。
+                  {tr(
+                    "当前范围内尚无关联到具体 Run 的 Skill 调用记录。",
+                    "No skill invocations linked to a specific run in this scope."
+                  )}
                 </p>
               ) : (
                 <div className={styles.runStripTrack}>
@@ -541,14 +577,14 @@ export function SessionSkillMetricsPanel({
                         data-tone="info"
                         aria-hidden="true"
                       />
-                      <strong className={styles.runPickId}>全部 Run</strong>
+                      <strong className={styles.runPickId}>{tr("全部 Run", "All Runs")}</strong>
                     </span>
                     <span className={styles.runPillMeta}>
-                      <span>{metrics.runs.length} 个 Run</span>
-                      <span>· {metrics.totalRecorded} 条采样</span>
+                      <span>{tr(`${metrics.runs.length} 个 Run`, `${metrics.runs.length} runs`)}</span>
+                      <span>{tr(`· ${metrics.totalRecorded} 条采样`, `· ${metrics.totalRecorded} samples`)}</span>
                     </span>
                     <span className="muted" style={{ fontSize: 11 }}>
-                      汇总查看所有认知周期
+                      {tr("汇总查看所有认知周期", "Aggregate across all runs")}
                     </span>
                   </button>
 
@@ -579,11 +615,11 @@ export function SessionSkillMetricsPanel({
                           </Badge>
                         </span>
                         <span className={styles.runPillMeta}>
-                          <span>成 {run.completed}</span>
-                          <span>· 败 {run.failed}</span>
-                          <span>· 拒 {run.rejected}</span>
-                          {run.unknown > 0 && <span>· 未知 {run.unknown}</span>}
-                          {run.cancelled > 0 && <span>· 消 {run.cancelled}</span>}
+                          <span>{tr(`成 ${run.completed}`, `OK ${run.completed}`)}</span>
+                          <span>{tr(`· 败 ${run.failed}`, `· Fail ${run.failed}`)}</span>
+                          <span>{tr(`· 拒 ${run.rejected}`, `· Rej ${run.rejected}`)}</span>
+                          {run.unknown > 0 && <span>{tr(`· 未知 ${run.unknown}`, `· Unk ${run.unknown}`)}</span>}
+                          {run.cancelled > 0 && <span>{tr(`· 消 ${run.cancelled}`, `· Can ${run.cancelled}`)}</span>}
                         </span>
                         <code className={styles.runTrigger}>
                           {run.failedSkills.length > 0
@@ -604,17 +640,23 @@ export function SessionSkillMetricsPanel({
         <>
           <section
             className="panel stack"
-            aria-label="按 Skill 统计失败率"
+            aria-label={tr("按 Skill 统计失败率", "Failure Rate by Skill")}
           >
             <div className={styles.sectionHead}>
               <div className={styles.traceRow}>
-                <h3>按 Skill 统计失败率</h3>
+                <h3>{tr("按 Skill 统计失败率", "Failure Rate by Skill")}</h3>
                 <Badge>
-                  {filteredSkills.length} / {metrics.skills.length} 个技能
+                  {tr(
+                    `${filteredSkills.length} / ${metrics.skills.length} 个技能`,
+                    `${filteredSkills.length} / ${metrics.skills.length} skills`
+                  )}
                 </Badge>
               </div>
               <small className="muted">
-                点击技能名称可在下方筛选该技能的具体失败调用
+                {tr(
+                  "点击技能名称可在下方筛选该技能的具体失败调用",
+                  "Click a skill name to filter its failed invocations below"
+                )}
               </small>
             </div>
 
@@ -623,7 +665,7 @@ export function SessionSkillMetricsPanel({
                 <div
                   className="filter-pills"
                   role="group"
-                  aria-label="筛选统计技能"
+                  aria-label={tr("筛选统计技能", "Filter skills")}
                 >
                   <button
                     type="button"
@@ -634,7 +676,7 @@ export function SessionSkillMetricsPanel({
                       setSkillPage(1);
                     }}
                   >
-                    全部 ({metrics.skills.length})
+                    {tr(`全部 (${metrics.skills.length})`, `All (${metrics.skills.length})`)}
                   </button>
                   <button
                     type="button"
@@ -645,12 +687,12 @@ export function SessionSkillMetricsPanel({
                       setSkillPage(1);
                     }}
                   >
-                    仅看有异常 ({problemSkillCount})
+                    {tr(`仅看有异常 (${problemSkillCount})`, `Issues Only (${problemSkillCount})`)}
                   </button>
                 </div>
 
                 <select
-                  aria-label="技能统计排序"
+                  aria-label={tr("技能统计排序", "Sort skills")}
                   value={skillSort}
                   onChange={(e) => {
                     setSkillSort(
@@ -663,18 +705,18 @@ export function SessionSkillMetricsPanel({
                     setSkillPage(1);
                   }}
                 >
-                  <option value="failures">按失败数排序</option>
-                  <option value="rate">按失败率排序</option>
-                  <option value="total">按总调用数排序</option>
-                  <option value="name">按技能名称排序</option>
+                  <option value="failures">{tr("按失败数排序", "Sort by Failures")}</option>
+                  <option value="rate">{tr("按失败率排序", "Sort by Failure Rate")}</option>
+                  <option value="total">{tr("按总调用数排序", "Sort by Total Calls")}</option>
+                  <option value="name">{tr("按技能名称排序", "Sort by Skill Name")}</option>
                 </select>
               </div>
 
               {metrics.skills.length > 0 && (
                 <input
                   type="search"
-                  aria-label="搜索统计技能"
-                  placeholder="搜索技能名称或错误码…"
+                  aria-label={tr("搜索统计技能", "Search skills")}
+                  placeholder={tr("搜索技能名称或错误码…", "Search skill name or error code…")}
                   value={skillSearch}
                   onChange={(e) => {
                     setSkillSearch(e.currentTarget.value);
@@ -686,22 +728,26 @@ export function SessionSkillMetricsPanel({
             </div>
 
             {metrics.skills.length === 0 ? (
-              <p className="muted">当前筛选范围内尚无 Skill 调用记录。</p>
+              <p className="muted">
+                {tr("当前筛选范围内尚无 Skill 调用记录。", "No skill invocations recorded in this scope.")}
+              </p>
             ) : filteredSkills.length === 0 ? (
-              <p className="muted">没有匹配当前筛选条件的技能统计项。</p>
+              <p className="muted">
+                {tr("没有匹配当前筛选条件的技能统计项。", "No skills match the current filter.")}
+              </p>
             ) : (
               <>
                 <div className="table-scroll">
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th scope="col">技能</th>
-                        <th scope="col">类型</th>
-                        <th scope="col">确认失败率</th>
-                        <th scope="col">成功 / 失败 / 拒绝 / 未知 / 取消</th>
-                        <th scope="col">总调用</th>
-                        <th scope="col">主要错误码</th>
-                        <th scope="col">最近异常 / 调用</th>
+                        <th scope="col">{tr("技能", "Skill")}</th>
+                        <th scope="col">{tr("类型", "Kind")}</th>
+                        <th scope="col">{tr("确认失败率", "Confirmed Failure Rate")}</th>
+                        <th scope="col">{tr("成功 / 失败 / 拒绝 / 未知 / 取消", "OK / Fail / Rej / Unk / Can")}</th>
+                        <th scope="col">{tr("总调用", "Total")}</th>
+                        <th scope="col">{tr("主要错误码", "Top Errors")}</th>
+                        <th scope="col">{tr("最近异常 / 调用", "Last Error / Call")}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -793,7 +839,7 @@ export function SessionSkillMetricsPanel({
                 </div>
 
                 <TablePagination
-                  label="按 Skill 统计分页"
+                  label={tr("按 Skill 统计分页", "Skill metrics pagination")}
                   totalItems={filteredSkills.length}
                   page={safeSkillPage}
                   totalPages={skillTotalPages}
@@ -810,20 +856,22 @@ export function SessionSkillMetricsPanel({
 
           <section
             className="panel stack"
-            aria-label="具体失败与异常调用明细"
+            aria-label={tr("具体失败与异常调用明细", "Failed & Abnormal Invocations")}
           >
             <div className={styles.sectionHead}>
               <div className={styles.traceRow}>
-                <h3>具体失败与异常调用明细</h3>
+                <h3>{tr("具体失败与异常调用明细", "Failed & Abnormal Invocations")}</h3>
                 <Badge
                   tone={filteredFailures.length > 0 ? "warning" : "positive"}
                 >
-                  {filteredFailures.length} 条记录
+                  {tr(`${filteredFailures.length} 条记录`, `${filteredFailures.length} records`)}
                 </Badge>
               </div>
               {selectedSkillKey !== null && (
                 <div className={styles.traceRow}>
-                  <Badge tone="info">筛选技能: {selectedSkillKey}</Badge>
+                  <Badge tone="info">
+                    {tr(`筛选技能: ${selectedSkillKey}`, `Skill: ${selectedSkillKey}`)}
+                  </Badge>
                   <button
                     className="button sm text"
                     type="button"
@@ -832,7 +880,7 @@ export function SessionSkillMetricsPanel({
                       setFailurePage(1);
                     }}
                   >
-                    清除技能筛选
+                    {tr("清除技能筛选", "Clear Skill Filter")}
                   </button>
                 </div>
               )}
@@ -842,14 +890,14 @@ export function SessionSkillMetricsPanel({
               <div
                 className="filter-pills"
                 role="group"
-                aria-label="按异常状态筛选调用明细"
+                aria-label={tr("按异常状态筛选调用明细", "Filter invocations by error status")}
               >
                 {(
                   [
-                    ["all", `全部异常 (${invocationCounts.total})`],
-                    ["failed", `失败 (${invocationCounts.failed})`],
-                    ["rejected", `拒绝 (${invocationCounts.rejected})`],
-                    ["unknown", `结果未知 (${invocationCounts.unknown})`],
+                    ["all", tr(`全部异常 (${invocationCounts.total})`, `All Issues (${invocationCounts.total})`)],
+                    ["failed", tr(`失败 (${invocationCounts.failed})`, `Failed (${invocationCounts.failed})`)],
+                    ["rejected", tr(`拒绝 (${invocationCounts.rejected})`, `Rejected (${invocationCounts.rejected})`)],
+                    ["unknown", tr(`结果未知 (${invocationCounts.unknown})`, `Unknown (${invocationCounts.unknown})`)],
                   ] as const
                 ).map(([key, label]) => (
                   <button
@@ -867,13 +915,19 @@ export function SessionSkillMetricsPanel({
                 ))}
               </div>
               <small className="muted">
-                按最新发生时间倒序展示具体哪一次 Skill 调用失败、拒绝或结果未确认
+                {tr(
+                  "按最新发生时间倒序展示具体哪一次 Skill 调用失败、拒绝或结果未确认",
+                  "Most recent first: failed, rejected, or unverified skill invocations"
+                )}
               </small>
             </div>
 
             {filteredFailures.length === 0 ? (
               <p className="muted">
-                当前筛选条件下没有失败、拒绝或结果未知的 Skill 调用记录。
+                {tr(
+                  "当前筛选条件下没有失败、拒绝或结果未知的 Skill 调用记录。",
+                  "No failed, rejected, or unknown skill invocations match this filter."
+                )}
               </p>
             ) : (
               <>
@@ -881,104 +935,108 @@ export function SessionSkillMetricsPanel({
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th scope="col">时间</th>
+                        <th scope="col">{tr("时间", "Time")}</th>
                         <th scope="col">Run</th>
-                        <th scope="col">失败技能与步骤</th>
-                        <th scope="col">状态 / 错误码</th>
-                        <th scope="col">耗时</th>
-                        <th scope="col">失败原因与追踪标识</th>
+                        <th scope="col">{tr("失败技能与步骤", "Skill & Step")}</th>
+                        <th scope="col">{tr("状态 / 错误码", "Status / Error Code")}</th>
+                        <th scope="col">{tr("耗时", "Duration")}</th>
+                        <th scope="col">{tr("失败原因与追踪标识", "Reason & Trace IDs")}</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {pagedFailures.map((item) => (
-                        <tr key={item.id}>
-                          <td className="mono" title={formatTime(item.atMs)}>
-                            {shortTime(item.atMs)}
-                          </td>
-                          <td>
-                            {item.runId === undefined ? (
-                              <span className="muted">—</span>
-                            ) : (
+                      {pagedFailures.map((item) => {
+                        const sourceLabel = INVOCATION_SOURCE_LABELS[item.source];
+                        const statusLabel = INVOCATION_STATUS_LABELS[item.status];
+                        return (
+                          <tr key={item.id}>
+                            <td className="mono" title={formatTime(item.atMs)}>
+                              {shortTime(item.atMs)}
+                            </td>
+                            <td>
+                              {item.runId === undefined ? (
+                                <span className="muted">—</span>
+                              ) : (
+                                <div className={styles.traceRow}>
+                                  <button
+                                    type="button"
+                                    className={styles.skillSelectBtn}
+                                    title={tr(`仅筛选 Run ${item.runId}`, `Filter to Run ${item.runId}`)}
+                                    onClick={() => selectRun(item.runId!)}
+                                  >
+                                    <code className="mono">
+                                      #{compactRunId(item.runId)}
+                                    </code>
+                                  </button>
+                                  <a
+                                    className={styles.inline}
+                                    href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(item.runId)}`}
+                                    title={tr("在观察台打开该 Run", "Open this Run in Overview")}
+                                  >
+                                    <span>{tr("观察台", "Overview")}</span>
+                                    <IconArrowUpRight size={11} />
+                                  </a>
+                                </div>
+                              )}
+                            </td>
+                            <td>
                               <div className={styles.traceRow}>
-                                <button
-                                  type="button"
-                                  className={styles.skillSelectBtn}
-                                  title={`仅筛选 Run ${item.runId}`}
-                                  onClick={() => selectRun(item.runId!)}
-                                >
-                                  <code className="mono">
-                                    #{compactRunId(item.runId)}
-                                  </code>
-                                </button>
-                                <a
-                                  className={styles.inline}
-                                  href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(item.runId)}`}
-                                  title="在观察台打开该 Run"
-                                >
-                                  <span>观察台</span>
-                                  <IconArrowUpRight size={11} />
-                                </a>
-                              </div>
-                            )}
-                          </td>
-                          <td>
-                            <div className={styles.traceRow}>
-                              <code>{skillKeyOf(item)}</code>
-                              {item.stepCallId !== undefined && (
-                                <Badge tone="neutral">
-                                  step <code>{item.stepCallId}</code>
+                                <code>{skillKeyOf(item)}</code>
+                                {item.stepCallId !== undefined && (
+                                  <Badge tone="neutral">
+                                    step <code>{item.stepCallId}</code>
+                                  </Badge>
+                                )}
+                                <Badge>
+                                  {tr(sourceLabel.zh, sourceLabel.en)}
                                 </Badge>
-                              )}
-                              <Badge>
-                                {INVOCATION_SOURCE_LABELS[item.source]}
-                              </Badge>
-                            </div>
-                          </td>
-                          <td>
-                            <div className={styles.traceRow}>
-                              <Badge tone={invocationStatusTone(item.status)} dot>
-                                {INVOCATION_STATUS_LABELS[item.status]}
-                              </Badge>
-                              {item.errorCode !== undefined && (
-                                <code>{item.errorCode}</code>
-                              )}
-                            </div>
-                          </td>
-                          <td className="mono">
-                            {formatDuration(item.durationMs)}
-                          </td>
-                          <td>
-                            <div>
-                              {item.errorMessage ??
-                                item.summary ??
-                                "未附带错误详情"}
-                            </div>
-                            <div className={styles.invocationMeta}>
-                              {item.executionId !== undefined && (
-                                <span className="mono">
-                                  exec <code>{item.executionId}</code>
-                                </span>
-                              )}
-                              {item.toolCallId !== undefined && (
-                                <span className="mono">
-                                  tool <code>{item.toolCallId}</code>
-                                </span>
-                              )}
-                              {item.turnId !== undefined && (
-                                <span className="mono">
-                                  turn <code>{item.turnId}</code>
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                              </div>
+                            </td>
+                            <td>
+                              <div className={styles.traceRow}>
+                                <Badge tone={invocationStatusTone(item.status)} dot>
+                                  {tr(statusLabel.zh, statusLabel.en)}
+                                </Badge>
+                                {item.errorCode !== undefined && (
+                                  <code>{item.errorCode}</code>
+                                )}
+                              </div>
+                            </td>
+                            <td className="mono">
+                              {formatDuration(item.durationMs)}
+                            </td>
+                            <td>
+                              <div>
+                                {item.errorMessage ??
+                                  item.summary ??
+                                  tr("未附带错误详情", "No error details")}
+                              </div>
+                              <div className={styles.invocationMeta}>
+                                {item.executionId !== undefined && (
+                                  <span className="mono">
+                                    exec <code>{item.executionId}</code>
+                                  </span>
+                                )}
+                                {item.toolCallId !== undefined && (
+                                  <span className="mono">
+                                    tool <code>{item.toolCallId}</code>
+                                  </span>
+                                )}
+                                {item.turnId !== undefined && (
+                                  <span className="mono">
+                                    turn <code>{item.turnId}</code>
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
 
                 <TablePagination
-                  label="异常调用明细分页"
+                  label={tr("异常调用明细分页", "Failed invocations pagination")}
                   totalItems={filteredFailures.length}
                   page={safeFailurePage}
                   totalPages={failureTotalPages}

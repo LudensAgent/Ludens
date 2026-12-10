@@ -11,6 +11,7 @@ import type {
   SessionSpecView,
   SessionSupervisionConfigView,
 } from "@ludensagent/control-plane/api-types";
+import { tr } from "@ludensagent/web/i18n";
 
 export const DEFAULT_SUPERVISION_HEALTH_CHECK_SECONDS = 5;
 export const DEFAULT_SUPERVISION_INITIAL_BACKOFF_SECONDS = 5;
@@ -22,34 +23,46 @@ export const MIN_ACTION_THOUGHT_MAX_CHARS = 10;
 export const MAX_ACTION_THOUGHT_MAX_CHARS = 200;
 export const DEFAULT_UI_ACTION_THOUGHT_MAX_CHARS = 100;
 export const MAX_ACTION_THOUGHT_PROMPT_CHARS = 500;
-export const DEFAULT_ACTION_THOUGHT_GUIDANCE =
-  "用第一人称中文写一句完整、自然的100字以内内心独白给观众看，贴合当前动作与处境，不要出现工具名、ID或原始坐标。";
+export function getDefaultActionThoughtGuidance(): string {
+  return tr(
+    "用第一人称中文写一句完整、自然的100字以内内心独白给观众看，贴合当前动作与处境，不要出现工具名、ID或原始坐标。",
+    "Write a natural, first-person inner thought under 100 characters for viewers, matching the current action and situation without mentioning tool names, IDs, or raw coordinates."
+  );
+}
+
+export const DEFAULT_ACTION_THOUGHT_GUIDANCE = getDefaultActionThoughtGuidance();
 
 const RESERVED_NAME =
   /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/iu;
 
 function pathSegmentError(value: string, label: string): string | undefined {
   if (value.trim().length === 0) {
-    return `请填写「${label}」。`;
+    return tr(`请填写「${label}」。`, `Please enter ${label}.`);
   }
   if (value.length > 128) {
-    return `「${label}」最多 128 字符。`;
+    return tr(`「${label}」最多 128 字符。`, `${label} must be at most 128 characters.`);
   }
   if (/[/\\:\u0000-\u001f]/u.test(value) || /[. ]$/u.test(value)) {
-    return `「${label}」不能包含路径分隔符、控制字符，或末尾的句点 / 空格。`;
+    return tr(
+      `「${label}」不能包含路径分隔符、控制字符，或末尾的句点 / 空格。`,
+      `${label} cannot contain path separators, control characters, or trailing dots/spaces.`
+    );
   }
   if (RESERVED_NAME.test(value)) {
-    return `「${label}」不能使用系统保留名称。`;
+    return tr(
+      `「${label}」不能使用系统保留名称。`,
+      `${label} cannot use a system-reserved name.`
+    );
   }
   return undefined;
 }
 
 export function sessionKeyError(value: string): string | undefined {
-  return pathSegmentError(value, "Session 标识");
+  return pathSegmentError(value, tr("Session 标识", "Session ID"));
 }
 
 export function worldKeyError(value: string): string | undefined {
-  return pathSegmentError(value, "世界标识");
+  return pathSegmentError(value, tr("世界标识", "World ID"));
 }
 
 export interface IntegerInput {
@@ -66,17 +79,27 @@ export function parseIntegerInput(
   }
 ): IntegerInput {
   if (raw.trim().length === 0) {
-    return { error: `请填写「${options.label}」。` };
+    return { error: tr(`请填写「${options.label}」。`, `Please enter ${options.label}.`) };
   }
   const value = Number(raw);
   if (!Number.isSafeInteger(value)) {
-    return { error: `「${options.label}」必须是整数。` };
+    return { error: tr(`「${options.label}」必须是整数。`, `${options.label} must be an integer.`) };
   }
   if (value < options.minimum) {
-    return { error: `「${options.label}」不得小于 ${options.minimum}。` };
+    return {
+      error: tr(
+        `「${options.label}」不得小于 ${options.minimum}。`,
+        `${options.label} must be at least ${options.minimum}.`
+      ),
+    };
   }
   if (options.maximum !== undefined && value > options.maximum) {
-    return { error: `「${options.label}」不得大于 ${options.maximum}。` };
+    return {
+      error: tr(
+        `「${options.label}」不得大于 ${options.maximum}。`,
+        `${options.label} must be at most ${options.maximum}.`
+      ),
+    };
   }
   return { value };
 }
@@ -107,7 +130,7 @@ export function validateActionThoughtDraft(
   }
   const errors: { maxChars?: string; promptGuidance?: string } = {};
   const maxCharsParsed = parseIntegerInput(draft.maxChars, {
-    label: "内心想法最大字符数",
+    label: tr("内心想法最大字符数", "Max Action Thought Characters"),
     minimum: MIN_ACTION_THOUGHT_MAX_CHARS,
     maximum: MAX_ACTION_THOUGHT_MAX_CHARS,
   });
@@ -116,7 +139,10 @@ export function validateActionThoughtDraft(
   }
   const guidance = draft.promptGuidance.trim();
   if (guidance.length > MAX_ACTION_THOUGHT_PROMPT_CHARS) {
-    errors.promptGuidance = `「内心想法引导词」最多 ${MAX_ACTION_THOUGHT_PROMPT_CHARS} 字符。`;
+    errors.promptGuidance = tr(
+      `「内心想法引导词」最多 ${MAX_ACTION_THOUGHT_PROMPT_CHARS} 字符。`,
+      `Action thought guidance must be at most ${MAX_ACTION_THOUGHT_PROMPT_CHARS} characters.`
+    );
   }
   if (errors.maxChars !== undefined || errors.promptGuidance !== undefined) {
     return { errors };
@@ -167,7 +193,7 @@ export function validateSupervisionDraft(
     stableResetSeconds?: string;
   } = {};
   const health = parseIntegerInput(draft.healthCheckIntervalSeconds, {
-    label: "健康巡检间隔",
+    label: tr("健康巡检间隔", "Health Check Interval"),
     minimum: 2,
     maximum: 300,
   });
@@ -175,7 +201,7 @@ export function validateSupervisionDraft(
     errors.healthCheckIntervalSeconds = health.error;
   }
   const initialBackoff = parseIntegerInput(draft.initialBackoffSeconds, {
-    label: "初始退避时长",
+    label: tr("初始退避时长", "Initial Backoff"),
     minimum: 1,
     maximum: 300,
   });
@@ -183,7 +209,7 @@ export function validateSupervisionDraft(
     errors.initialBackoffSeconds = initialBackoff.error;
   }
   const maxBackoff = parseIntegerInput(draft.maxBackoffSeconds, {
-    label: "最大退避时长",
+    label: tr("最大退避时长", "Max Backoff"),
     minimum: 5,
     maximum: 3_600,
   });
@@ -195,10 +221,13 @@ export function validateSupervisionDraft(
     maxBackoff.value !== undefined &&
     initialBackoff.value > maxBackoff.value
   ) {
-    errors.initialBackoffSeconds = "「初始退避时长」不得大于「最大退避时长」。";
+    errors.initialBackoffSeconds = tr(
+      "「初始退避时长」不得大于「最大退避时长」。",
+      "Initial Backoff cannot exceed Max Backoff."
+    );
   }
   const maxAttempts = parseIntegerInput(draft.maxAttempts, {
-    label: "最大连续重试次数",
+    label: tr("最大连续重试次数", "Max Consecutive Retries"),
     minimum: 0,
     maximum: 100,
   });
@@ -206,7 +235,7 @@ export function validateSupervisionDraft(
     errors.maxAttempts = maxAttempts.error;
   }
   const stableReset = parseIntegerInput(draft.stableResetSeconds, {
-    label: "稳定运行重置时长",
+    label: tr("稳定运行重置时长", "Stable Reset Duration"),
     minimum: 10,
     maximum: 3_600,
   });

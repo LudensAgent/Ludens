@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { tr } from "@ludensagent/web/i18n";
 import type { HeightRange } from "./height-slider";
 import { factVisual } from "./icons";
 import { blockColor, blockName, isAir, isWater } from "./material";
@@ -138,7 +139,7 @@ export function createVoxelScene(
     "display:block;width:100%;height:100%;touch-action:none";
   renderer.domElement.setAttribute(
     "aria-label",
-    "体素三维视图，可拖动旋转、右键平移、滚轮缩放、点击选择"
+    tr("体素三维视图，可拖动旋转、右键平移、滚轮缩放、点击选择", "3D voxel view: drag to orbit, right-click to pan, scroll to zoom, click to select")
   );
   container.append(renderer.domElement);
 

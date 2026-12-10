@@ -2,11 +2,12 @@ import type { BlueprintCellView } from "@ludensagent/control-plane/api-types";
 import {
   parseBlueprintAnnotations, parseBlueprintBlock, parseBlueprintCell, parseBlueprintMetadata,
 } from "@ludensagent/web/api/validate";
+import { getLocale, tr } from "@ludensagent/web/i18n";
 import { REGION_LIMITS } from "../voxel-atlas/region-limits";
 import type { StudioBlueprint } from "./model";
 
 function invalid(field: string): never {
-  throw new Error(`蓝图文件中的 ${field} 无效。`);
+  throw new Error(tr(`蓝图文件中的 ${field} 无效。`, `Invalid ${field} in blueprint file.`));
 }
 
 function record(value: unknown, field: string): Record<string, unknown> {
@@ -26,7 +27,12 @@ function integers(value: unknown, length: number, field: string): readonly numbe
 
 function checkCapacity(explicitCells: number) {
   const maximum = REGION_LIMITS.expanded.maxObservedCells;
-  if (explicitCells > maximum) throw new Error(`蓝图超过本地显示上限（${maximum.toLocaleString("zh-CN")} 个显式格）。`);
+  if (explicitCells > maximum) {
+    throw new Error(tr(
+      `蓝图超过本地显示上限（${maximum.toLocaleString("zh-CN")} 个显式格）。`,
+      `Blueprint exceeds local display limit (${maximum.toLocaleString(getLocale())} explicit cells).`,
+    ));
+  }
 }
 
 /** The generic codec uses one-based palette indexes. Minecraft stores its sentinel in the palette. */
@@ -90,7 +96,7 @@ export function decodeLocalBlueprint(source: string): StudioBlueprint {
   const { min, max } = meta.bounds;
   const counts = new Map<string, number>();
   for (const cell of cells) {
-    if (cell.x < min.x || cell.x > max.x || cell.y < min.y || cell.y > max.y || cell.z < min.z || cell.z > max.z) invalid("cells 坐标");
+    if (cell.x < min.x || cell.x > max.x || cell.y < min.y || cell.y > max.y || cell.z < min.z || cell.z > max.z) invalid(tr("cells 坐标", "cell coordinates"));
     counts.set(cell.expect, (counts.get(cell.expect) ?? 0) + 1);
   }
   return {

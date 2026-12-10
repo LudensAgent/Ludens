@@ -10,8 +10,11 @@
  */
 
 import { useEffect, useId, useState } from "react";
+import { getLocale, tr, useLocale } from "@ludensagent/web/i18n";
 
-const fmt = new Intl.NumberFormat("zh-CN");
+function formatNumber(value: number): string {
+  return new Intl.NumberFormat(getLocale()).format(value);
+}
 const DEFAULT_CHART_SIZE = { width: 520, height: 210 } as const;
 const MIN_CHART_WIDTH = 160;
 const MIN_CHART_HEIGHT = 160;
@@ -40,12 +43,12 @@ const AREA_COLORS: Readonly<Record<AreaAccent, string>> = {
 function formatCompact(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 10_000) return `${(value / 1_000).toFixed(1)}k`;
-  if (Number.isInteger(value)) return fmt.format(value);
+  if (Number.isInteger(value)) return formatNumber(value);
   return value.toFixed(1);
 }
 
 function formatFull(value: number): string {
-  return Number.isInteger(value) ? fmt.format(value) : value.toFixed(2);
+  return Number.isInteger(value) ? formatNumber(value) : value.toFixed(2);
 }
 
 /**
@@ -137,6 +140,7 @@ function ChartTooltip({
   readonly width: number;
   readonly secondaryLabel?: string;
 }) {
+  useLocale();
   const ratio = anchorX / width;
   const side: "left" | "right" = ratio > 0.52 ? "left" : "right";
   const style =
@@ -165,7 +169,7 @@ function ChartTooltip({
         row.hit !== undefined &&
         row.value > 0 && (
           <span className="chart-tooltip-accent">
-            命中 {Math.round((row.hit / row.value) * 100)}%
+            {tr("命中", "Hit")} {Math.round((row.hit / row.value) * 100)}%
           </span>
         )
       )}
@@ -257,22 +261,23 @@ function ChartDataTable({
   readonly rows: readonly ChartRow[];
   readonly secondaryLabel?: string;
 }) {
+  useLocale();
   return (
     <details className="chart-details">
-      <summary>查看{dataLabel}</summary>
+      <summary>{tr(`查看${dataLabel}`, `View ${dataLabel}`)}</summary>
       <div className="table-scroll">
         <table className="data-table" aria-label={dataLabel}>
           <thead>
             <tr>
-              <th scope="col">样本</th>
+              <th scope="col">{tr("样本", "Sample")}</th>
               <th scope="col">{unit}</th>
               {legend.length > 0 && (
                 secondaryLabel !== undefined ? (
                   <th scope="col">{secondaryLabel}</th>
                 ) : (
                   <>
-                    <th scope="col">命中</th>
-                    <th scope="col">未命中</th>
+                    <th scope="col">{tr("命中", "Hit")}</th>
+                    <th scope="col">{tr("未命中", "Miss")}</th>
                   </>
                 )
               )}
@@ -289,16 +294,16 @@ function ChartDataTable({
                   secondaryLabel !== undefined ? (
                     <td className="mono">
                       {(row.secondary ?? row.hit) === undefined
-                        ? "未知"
+                        ? tr("未知", "Unknown")
                         : formatFull((row.secondary ?? row.hit)!)}
                     </td>
                   ) : (
                     <>
                       <td className="mono">
-                        {row.hit === undefined ? "未知" : fmt.format(row.hit)}
+                        {row.hit === undefined ? tr("未知", "Unknown") : formatNumber(row.hit)}
                       </td>
                       <td className="mono">
-                        {row.miss === undefined ? "未知" : fmt.format(row.miss)}
+                        {row.miss === undefined ? tr("未知", "Unknown") : formatNumber(row.miss)}
                       </td>
                     </>
                   )
@@ -827,7 +832,7 @@ export function InteractiveBarChart({
 export function AreaSparkline({
   samples,
   unit = "token",
-  label = "输入 token 趋势",
+  label,
   width = 148,
   height = 34,
 }: {
@@ -837,11 +842,13 @@ export function AreaSparkline({
   readonly width?: number;
   readonly height?: number;
 }) {
+  useLocale();
+  const resolvedLabel = label ?? tr("输入 token 趋势", "Input token trend");
   const gradId = useId();
   const [active, setActive] = useState<number | null>(null);
 
   if (samples.length === 0) {
-    return <span className="muted" style={{ fontSize: 12 }}>暂无样本</span>;
+    return <span className="muted" style={{ fontSize: 12 }}>{tr("暂无样本", "No samples")}</span>;
   }
   const safeActive = active !== null && active < samples.length ? active : null;
   const max = Math.max(...samples, 1);
@@ -874,7 +881,7 @@ export function AreaSparkline({
         width={width}
         height={height}
         role="img"
-        aria-label={`${label}（${samples.length} 个样本）`}
+        aria-label={tr(`${resolvedLabel}（${samples.length} 个样本）`, `${resolvedLabel} (${samples.length} samples)`)}
       >
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
@@ -905,7 +912,7 @@ export function AreaSparkline({
               onFocus={() => setActive(index)}
               onBlur={() => setActive(null)}
             >
-              <title>{`#${index + 1}: ${fmt.format(val)} ${unit}`}</title>
+              <title>{`#${index + 1}: ${formatNumber(val)} ${unit}`}</title>
               <circle cx={x} cy={y} r="7" fill="transparent" />
               {isCurrent && (
                 <circle cx={x} cy={y} r="5.5" fill="var(--emerald-bright)" opacity="0.22" />
@@ -925,7 +932,7 @@ export function AreaSparkline({
       </svg>
       {activePoint !== undefined && (
         <span className="sparkline-tip mono" role="status">
-          #{safeActive! + 1} · {fmt.format(activePoint[2])} {unit}
+          #{safeActive! + 1} · {formatNumber(activePoint[2])} {unit}
         </span>
       )}
     </div>

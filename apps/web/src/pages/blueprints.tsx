@@ -3,9 +3,10 @@ import { isApiError } from "@ludensagent/web/api/client";
 import { describeApiError } from "@ludensagent/web/api/errors";
 import { useResource } from "@ludensagent/web/api/use-resource";
 import { useConsole } from "@ludensagent/web/console-context";
+import { tr, useLocale } from "@ludensagent/web/i18n";
 import { IconBlueprint, IconPlus, IconRefresh } from "@ludensagent/web/icons";
 import { decodeLocalBlueprint } from "../blueprint-studio/local-import";
-import { dimensions, lifecycleLabels, type StudioBlueprint } from "../blueprint-studio/model";
+import { dimensions, lifecycleLabel, type StudioBlueprint } from "../blueprint-studio/model";
 import { BlueprintWorkbench } from "../blueprint-studio/workbench";
 import "../voxel-atlas/atlas-styles.css";
 import styles from "../blueprint-studio/studio.module.css";
@@ -16,6 +17,7 @@ function studioHash(session?: string, id?: string) {
 }
 
 export function BlueprintsPage({ sessionKey, blueprintId }: { readonly sessionKey?: string; readonly blueprintId?: string }) {
+  useLocale();
   const { api } = useConsole();
   const [refresh, setRefresh] = useState(0);
   const [local, setLocal] = useState<StudioBlueprint>();
@@ -51,19 +53,19 @@ export function BlueprintsPage({ sessionKey, blueprintId }: { readonly sessionKe
     reader.current?.abort();
     setFileError("");
     if (!/\.json$/i.test(file.name)) {
-      setFileError("请选择 .json、.mcschem.json 或 .blueprint.json 文件。");
+      setFileError(tr("请选择 .json、.mcschem.json 或 .blueprint.json 文件。", "Please select a .json, .mcschem.json, or .blueprint.json file."));
       return;
     }
     const next = new FileReader();
     reader.current = next;
-    next.onerror = () => setFileError(`无法读取 ${file.name}。`);
+    next.onerror = () => setFileError(tr(`无法读取 ${file.name}。`, `Unable to read ${file.name}.`));
     next.onload = () => {
       try {
         const doc = decodeLocalBlueprint(String(next.result));
         setLocal(doc);
         window.location.hash = studioHash();
       } catch (error) {
-        setFileError(`无法导入 ${file.name}。${describeApiError(error)}`);
+        setFileError(tr(`无法导入 ${file.name}。${describeApiError(error)}`, `Unable to import ${file.name}. ${describeApiError(error)}`));
       }
     };
     next.readAsText(file);
@@ -73,42 +75,42 @@ export function BlueprintsPage({ sessionKey, blueprintId }: { readonly sessionKe
   const problem = fileError || (readError ? describeApiError(readError) : "");
   const pending = !!sessionKey && !plan && (index.loading || detail.loading);
   return (
-    <section aria-label="空间蓝图工具" className={`voxel-atlas-root ${styles.studio}`}
+    <section aria-label={tr("空间蓝图工具", "Spatial Blueprints Tool")} className={`voxel-atlas-root ${styles.studio}`}
       data-dragging={dragging || undefined}
       onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) { event.preventDefault(); setDragging(true); } }}
       onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }}
       onDrop={(event) => { event.preventDefault(); setDragging(false); importFile(event.dataTransfer.files[0]); }}>
       <header className={styles.masthead}>
         <div className={styles.brand}><span className={styles.brandMark}><IconBlueprint size={23} /></span>
-          <div><span className={styles.wordmark}>LUDENS / BLUEPRINT STUDIO</span><h1>空间蓝图观察台</h1></div>
+          <div><span className={styles.wordmark}>LUDENS / BLUEPRINT STUDIO</span><h1>{tr("空间蓝图观察台", "Blueprint Studio")}</h1></div>
         </div>
         <div className={styles.sources}>
           <label><span>Session</span>
-            <select aria-label="选择 Session" data-role="session-select" value={sessionKey ?? ""}
+            <select aria-label={tr("选择 Session", "Select Session")} data-role="session-select" value={sessionKey ?? ""}
               onChange={(e) => { window.location.hash = studioHash(e.target.value); }}>
-              <option value="">{local ? "本地文件" : "选择 Session"}</option>
+              <option value="">{local ? tr("本地文件", "Local file") : tr("选择 Session", "Select Session")}</option>
               {sessionKey && !items.some((s) => s.sessionKey === sessionKey) && <option value={sessionKey}>{sessionKey}</option>}
               {items.map((s) => <option key={s.sessionKey} value={s.sessionKey}>{s.sessionKey}</option>)}
             </select>
           </label>
-          <label><span>蓝图</span>
-            <select aria-label="选择蓝图" data-role="blueprint-select" value={sessionKey ? activeId ?? "" : local?.blueprintId ?? ""}
+          <label><span>{tr("蓝图", "Blueprint")}</span>
+            <select aria-label={tr("选择蓝图", "Select Blueprint")} data-role="blueprint-select" value={sessionKey ? activeId ?? "" : local?.blueprintId ?? ""}
               disabled={!list?.blueprints.length} onChange={(e) => { window.location.hash = studioHash(sessionKey, e.target.value); }}>
               {!sessionKey && local ? <option value={local.blueprintId}>
-                {local.title} · {local.status ? lifecycleLabels[local.status] : "本地文件"} · {dimensions(local.bounds)} · {local.progress?.matchedCells ?? 0}/{local.cells.length}
+                {local.title} · {local.status ? lifecycleLabel(local.status) : tr("本地文件", "Local file")} · {dimensions(local.bounds)} · {local.progress?.matchedCells ?? 0}/{local.cells.length}
               </option>
-                : !activeId && <option value="">{pending ? "读取中…" : "暂无蓝图"}</option>}
+                : !activeId && <option value="">{pending ? tr("读取中…", "Loading…") : tr("暂无蓝图", "No blueprints")}</option>}
               {sessionKey && activeId && !list?.blueprints.some((b) => b.blueprintId === activeId) && <option value={activeId}>{activeId}</option>}
               {list?.blueprints.map((b) => <option key={b.blueprintId} value={b.blueprintId}>
-                {`${b.title} · ${lifecycleLabels[b.status]} · ${dimensions(b.bounds)} · ${b.matchedCells}/${b.totalCells}`}
+                {`${b.title} · ${lifecycleLabel(b.status)} · ${dimensions(b.bounds)} · ${b.matchedCells}/${b.totalCells}`}
               </option>)}
             </select>
           </label>
         </div>
         <div className={styles.fileActions}>
-          <button type="button" className="button sm" onClick={() => setRefresh((n) => n + 1)}><IconRefresh size={14} />刷新</button>
-          <button type="button" className="button sm primary" onClick={() => input.current?.click()}><IconPlus size={15} />导入本地蓝图</button>
-          <input type="file" hidden ref={input} aria-label="本地蓝图文件" accept=".json,.mcschem.json,.blueprint.json"
+          <button type="button" className="button sm" onClick={() => setRefresh((n) => n + 1)}><IconRefresh size={14} />{tr("刷新", "Refresh")}</button>
+          <button type="button" className="button sm primary" onClick={() => input.current?.click()}><IconPlus size={15} />{tr("导入本地蓝图", "Import Local Blueprint")}</button>
+          <input type="file" hidden ref={input} aria-label={tr("本地蓝图文件", "Local blueprint file")} accept=".json,.mcschem.json,.blueprint.json"
             onChange={(e) => { importFile(e.target.files?.[0]); e.target.value = ""; }} />
         </div>
       </header>
@@ -116,8 +118,8 @@ export function BlueprintsPage({ sessionKey, blueprintId }: { readonly sessionKe
       <BlueprintWorkbench key={JSON.stringify([sessionKey, plan?.blueprintId, plan?.revision, plan?.bounds])}
         plan={plan} jobs={list?.designJobs ?? []} sessionKey={sessionKey}
         worldId={items.find((s) => s.sessionKey === sessionKey)?.world?.worldId} refresh={refresh}
-        emptyMessage={pending ? "正在读取空间蓝图…" : sessionKey ? "此 Session 暂无可显示的蓝图" : "选择 Session 或导入本地蓝图"} />
-      {dragging && <div className={styles.dropHint}>松开以导入本地蓝图</div>}
+        emptyMessage={pending ? tr("正在读取空间蓝图…", "Loading spatial blueprint…") : sessionKey ? tr("此 Session 暂无可显示的蓝图", "No blueprints available for this session") : tr("选择 Session 或导入本地蓝图", "Select a session or import a local blueprint")} />
+      {dragging && <div className={styles.dropHint}>{tr("松开以导入本地蓝图", "Drop to import local blueprint")}</div>}
     </section>
   );
 }

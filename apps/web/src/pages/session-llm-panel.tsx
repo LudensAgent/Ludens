@@ -8,6 +8,7 @@ import { useResource } from "@ludensagent/web/api/use-resource";
 import { AreaSparkline, InteractiveAreaChart } from "@ludensagent/web/charts";
 import { useConsole } from "@ludensagent/web/console-context";
 import { formatJsonSafe, formatTime, shortTime } from "@ludensagent/web/format";
+import { tr, useLocale } from "@ludensagent/web/i18n";
 import { IconArrowUpRight, IconRefresh, IconSparkles } from "@ludensagent/web/icons";
 import {
   formatDuration,
@@ -57,16 +58,17 @@ function roleTone(role: string): "info" | "positive" | "warning" | "neutral" {
 }
 
 function TraceMessages({ input }: { readonly input: unknown }) {
+  useLocale();
   const entry = recordOf(input);
   const messages = Array.isArray(entry?.["messages"]) ? entry["messages"] : [];
   const tools = Array.isArray(entry?.["tools"]) ? entry["tools"] : [];
   return (
     <div className={styles.tracePane}>
       <div className={styles.tracePaneHead}>
-        <h3>输入消息</h3>
-        <Badge>{messages.length} 条</Badge>
+        <h3>{tr("输入消息", "Input Messages")}</h3>
+        <Badge>{tr(`${messages.length} 条`, `${messages.length} messages`)}</Badge>
       </div>
-      {messages.length === 0 && <p className="muted">请求中没有消息。</p>}
+      {messages.length === 0 && <p className="muted">{tr("请求中没有消息。", "No messages in this request.")}</p>}
       {messages.map((message, index) => {
         const record = recordOf(message);
         const role = textOf(record?.["role"]) ?? "unknown";
@@ -80,13 +82,13 @@ function TraceMessages({ input }: { readonly input: unknown }) {
           <>
             {reasoning !== undefined && (
               <div className={styles.reasoningBox}>
-                <span className={styles.boxLabel}>推理</span>
+                <span className={styles.boxLabel}>{tr("推理", "Reasoning")}</span>
                 <pre className={styles.traceBody}>{reasoning}</pre>
               </div>
             )}
             {formattedContent !== undefined && (
               formattedContent.isJson ? (
-                <JsonBlock value={formattedContent.text} label="消息内容" maxHeight="22rem" />
+                <JsonBlock value={formattedContent.text} label={tr("消息内容", "Message content")} maxHeight="22rem" />
               ) : (
                 <pre className={styles.traceBody}>{formattedContent.text}</pre>
               )
@@ -94,14 +96,14 @@ function TraceMessages({ input }: { readonly input: unknown }) {
             {calls.map((call, callIndex) => (
               <details key={`${call.name}-${callIndex}`} className={styles.traceNested}>
                 <summary>
-                  工具调用 <code>{call.name}</code>
+                  {tr("工具调用", "Tool Call")} <code>{call.name}</code>
                   {call.id !== undefined && <span className="mono muted"> · {call.id}</span>}
                 </summary>
-                <JsonBlock value={call.args ?? "—"} label="参数" maxHeight="16rem" />
+                <JsonBlock value={call.args ?? "—"} label={tr("参数", "Arguments")} maxHeight="16rem" />
               </details>
             ))}
             {content === undefined && reasoning === undefined && calls.length === 0 && (
-              <p className="muted">该消息没有文本或工具调用。</p>
+              <p className="muted">{tr("该消息没有文本或工具调用。", "This message has no text or tool calls.")}</p>
             )}
           </>
         );
@@ -111,7 +113,7 @@ function TraceMessages({ input }: { readonly input: unknown }) {
             key={`${index}-${role}`}
             className={styles.traceMessage}
             data-role={role}
-            aria-label={`输入消息 ${index + 1} ${role}`}
+            aria-label={tr(`输入消息 ${index + 1} ${role}`, `Input message ${index + 1} ${role}`)}
           >
             <div className={styles.traceMessageHead}>
               <div className={styles.traceRow}>
@@ -126,7 +128,10 @@ function TraceMessages({ input }: { readonly input: unknown }) {
             {isSystem && content !== undefined && content.length > 260 ? (
               <details className={styles.systemCollapse}>
                 <summary className="muted">
-                  展开系统提示（{content.length.toLocaleString("zh-CN")} 字符）
+                  {tr(
+                    `展开系统提示（${content.length.toLocaleString("zh-CN")} 字符）`,
+                    `Expand system prompt (${content.length.toLocaleString("en")} chars)`
+                  )}
                 </summary>
                 {body}
               </details>
@@ -138,7 +143,7 @@ function TraceMessages({ input }: { readonly input: unknown }) {
       })}
       {tools.length > 0 && (
         <details className={styles.disclosure}>
-          <summary>工具 Schema（{tools.length} 个）</summary>
+          <summary>{tr(`工具 Schema（${tools.length} 个）`, `Tool Schemas (${tools.length})`)}</summary>
           <JsonBlock value={tools} label="tools" maxHeight="22rem" />
         </details>
       )}
@@ -147,6 +152,7 @@ function TraceMessages({ input }: { readonly input: unknown }) {
 }
 
 function TraceOutput({ output }: { readonly output: unknown }) {
+  useLocale();
   const entry = recordOf(output);
   const content = textOf(entry?.["content"]);
   const reasoning = textOf(entry?.["reasoningContent"]);
@@ -162,24 +168,44 @@ function TraceOutput({ output }: { readonly output: unknown }) {
   return (
     <div className={styles.tracePane}>
       <div className={styles.tracePaneHead}>
-        <h3>模型输出</h3>
+        <h3>{tr("模型输出", "Model Output")}</h3>
         <div className="toolbar">
           {finish !== undefined && <Badge tone="info">{finish}</Badge>}
-          {calls.length > 0 && <Badge tone="positive">{calls.length} 个工具调用</Badge>}
+          {calls.length > 0 && (
+            <Badge tone="positive">
+              {tr(
+                `${calls.length} 个工具调用`,
+                `${calls.length} tool ${calls.length === 1 ? "call" : "calls"}`
+              )}
+            </Badge>
+          )}
         </div>
       </div>
 
       {usage !== undefined && (
         <div className={styles.usageChips}>
           {inputTokens !== undefined && (
-            <Badge>输入 {inputTokens.toLocaleString("zh-CN")}</Badge>
+            <Badge>
+              {tr(
+                `输入 ${inputTokens.toLocaleString("zh-CN")}`,
+                `Input ${inputTokens.toLocaleString("en")}`
+              )}
+            </Badge>
           )}
           {outputTokens !== undefined && (
-            <Badge>输出 {outputTokens.toLocaleString("zh-CN")}</Badge>
+            <Badge>
+              {tr(
+                `输出 ${outputTokens.toLocaleString("zh-CN")}`,
+                `Output ${outputTokens.toLocaleString("en")}`
+              )}
+            </Badge>
           )}
           {cacheRead !== undefined && (
             <Badge tone="positive">
-              缓存命中 {cacheRead.toLocaleString("zh-CN")}
+              {tr(
+                `缓存命中 ${cacheRead.toLocaleString("zh-CN")}`,
+                `Cache hit ${cacheRead.toLocaleString("en")}`
+              )}
               {inputTokens !== undefined && inputTokens > 0
                 ? ` (${((cacheRead / inputTokens) * 100).toFixed(0)}%)`
                 : ""}
@@ -197,7 +223,7 @@ function TraceOutput({ output }: { readonly output: unknown }) {
       {reasoning !== undefined && (
         <article className={styles.traceMessage} data-role="reasoning">
           <div className={styles.traceMessageHead}>
-            <Badge tone="warning">想法 / reasoning</Badge>
+            <Badge tone="warning">{tr("想法 / reasoning", "Reasoning")}</Badge>
             <CopyButton text={reasoning} />
           </div>
           <pre className={styles.traceBody}>{reasoning}</pre>
@@ -231,7 +257,9 @@ function TraceOutput({ output }: { readonly output: unknown }) {
         reasoning === undefined &&
         content === undefined &&
         calls.length === 0 && (
-          <p className="muted">该响应没有文本、推理或工具调用。</p>
+          <p className="muted">
+            {tr("该响应没有文本、推理或工具调用。", "This response has no text, reasoning, or tool calls.")}
+          </p>
         )}
     </div>
   );
@@ -244,13 +272,17 @@ function LiveCallsTable({
   readonly live: SessionLiveModel;
   readonly sessionKey: string;
 }) {
+  const locale = useLocale();
   const tokens = tokenSummary(live.modelCalls);
   if (tokens.samples.length === 0) {
     return (
       <EmptyState
         icon={<IconSparkles size={18} />}
-        title="本次观察尚无模型调用"
-        description="有 Run / 调用 ID 的调用按投影展示；缺少关联时显示未知，不按时间推断。"
+        title={tr("本次观察尚无模型调用", "No model calls observed yet")}
+        description={tr(
+          "有 Run / 调用 ID 的调用按投影展示；缺少关联时显示未知，不按时间推断。",
+          "Calls with a Run / call ID are shown as projected; unlinked calls appear as Unknown rather than inferred by timestamp."
+        )}
       />
     );
   }
@@ -259,21 +291,24 @@ function LiveCallsTable({
   return (
     <div className="stack-sm">
       <p className="muted">
-        有 Run / 调用 ID 的调用按投影展示；缺少关联时显示未知，不按时间推断。
+        {tr(
+          "有 Run / 调用 ID 的调用按投影展示；缺少关联时显示未知，不按时间推断。",
+          "Calls with a Run / call ID are shown as projected; unlinked calls appear as Unknown rather than inferred by timestamp."
+        )}
       </p>
       <div className="table-scroll">
         <table className="data-table">
           <thead>
             <tr>
-              <th scope="col">时间</th>
-              <th scope="col">Run / 调用 ID</th>
-              <th scope="col">模型</th>
-              <th scope="col">输入</th>
-              <th scope="col">缓存命中</th>
-              <th scope="col">输出</th>
-              <th scope="col">耗时</th>
-              <th scope="col">结果</th>
-              <th scope="col">结束原因</th>
+              <th scope="col">{tr("时间", "Time")}</th>
+              <th scope="col">{tr("Run / 调用 ID", "Run / Call ID")}</th>
+              <th scope="col">{tr("模型", "Model")}</th>
+              <th scope="col">{tr("输入", "Input")}</th>
+              <th scope="col">{tr("缓存命中", "Cache Hit")}</th>
+              <th scope="col">{tr("输出", "Output")}</th>
+              <th scope="col">{tr("耗时", "Duration")}</th>
+              <th scope="col">{tr("结果", "Outcome")}</th>
+              <th scope="col">{tr("结束原因", "Finish Reason")}</th>
             </tr>
           </thead>
           <tbody>
@@ -284,11 +319,11 @@ function LiveCallsTable({
                   <td className="mono">{shortTime(sample.at)}</td>
                   <td className="mono">
                     {sample.runId === undefined && sample.operationId === undefined ? (
-                      "未知"
+                      tr("未知", "Unknown")
                     ) : (
                       <>
                         {sample.runId === undefined ? (
-                          "未知 Run"
+                          tr("未知 Run", "Unknown Run")
                         ) : (
                           <a
                             href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(sample.runId)}`}
@@ -302,24 +337,28 @@ function LiveCallsTable({
                   </td>
                   <td className="mono">{sample.model ?? "—"}</td>
                   <td className="mono">
-                    {sample.input === undefined ? "未知" : sample.input.toLocaleString("zh-CN")}
+                    {sample.input === undefined
+                      ? tr("未知", "Unknown")
+                      : sample.input.toLocaleString(locale)}
                   </td>
                   <td className="mono">
                     {sample.cacheRead === undefined
-                      ? "未知"
-                      : `${sample.cacheRead.toLocaleString("zh-CN")}${
+                      ? tr("未知", "Unknown")
+                      : `${sample.cacheRead.toLocaleString(locale)}${
                           sample.hitRate === undefined
                             ? ""
                             : ` (${(sample.hitRate * 100).toFixed(0)}%)`
                         }`}
                   </td>
                   <td className="mono">
-                    {sample.output === undefined ? "未知" : sample.output.toLocaleString("zh-CN")}
+                    {sample.output === undefined
+                      ? tr("未知", "Unknown")
+                      : sample.output.toLocaleString(locale)}
                   </td>
                   <td className="mono">{formatDuration(raw?.durationMs)}</td>
                   <td>
                     {raw?.outcome === undefined ? (
-                      <Badge>进行中</Badge>
+                      <Badge>{tr("进行中", "In progress")}</Badge>
                     ) : (
                       <Badge tone={statusTone(raw.outcome)}>
                         {raw.outcome}
@@ -358,6 +397,7 @@ export function SessionLlmPanel({
   readonly state?: SessionStateView;
   readonly persistedSteh?: SessionStehTelemetryView;
 }) {
+  const locale = useLocale();
   const { api } = useConsole();
   const [subView, setSubView] = useState<"traces" | "live">("traces");
   const [statusFilter, setStatusFilter] = useState<"all" | "success" | "error" | "cancelled">("all");
@@ -436,31 +476,31 @@ export function SessionLlmPanel({
   return (
     <div className="stack view-enter">
       {/* Compact Telemetry & Mode Header */}
-      <section className={`panel ${styles.llmHeader}`} aria-label="LLM 用量与视图切换">
+      <section className={`panel ${styles.llmHeader}`} aria-label={tr("LLM 用量与视图切换", "LLM usage and view switcher")}>
         <div className={styles.llmStats}>
           <div className={styles.kpiItem}>
-            <span className="muted">本次观察输入 token</span>
+            <span className="muted">{tr("本次观察输入 token", "Observed Input Tokens")}</span>
             <strong className="mono">
-              {tokens.observedInput.toLocaleString("zh-CN")}
+              {tokens.observedInput.toLocaleString(locale)}
               {maxTokensPerHour !== null && maxTokensPerHour !== undefined && (
-                <small className="muted"> / {maxTokensPerHour.toLocaleString("zh-CN")}</small>
+                <small className="muted"> / {maxTokensPerHour.toLocaleString(locale)}</small>
               )}
             </strong>
           </div>
           <div className={styles.kpiItem}>
-            <span className="muted">输出 token</span>
-            <strong className="mono">{tokens.observedOutput.toLocaleString("zh-CN")}</strong>
+            <span className="muted">{tr("输出 token", "Output Tokens")}</span>
+            <strong className="mono">{tokens.observedOutput.toLocaleString(locale)}</strong>
           </div>
           <div className={styles.kpiItem}>
-            <span className="muted">缓存命中率</span>
+            <span className="muted">{tr("缓存命中率", "Cache Hit Rate")}</span>
             <strong className="mono">
               {tokens.cacheKnown && tokens.hitRate !== undefined
                 ? `${(tokens.hitRate * 100).toFixed(1)}%`
-                : "未知"}
+                : tr("未知", "Unknown")}
             </strong>
           </div>
           <div className={styles.kpiItem}>
-            <span className="muted">瞬时 STEH 预估</span>
+            <span className="muted">{tr("瞬时 STEH 预估", "Instantaneous STEH")}</span>
             <strong className="mono">
               {steh.instantaneousMegaETokPerHour === undefined
                 ? "—"
@@ -468,7 +508,7 @@ export function SessionLlmPanel({
             </strong>
           </div>
           <div className={styles.kpiItem}>
-            <span className="muted">创建至今平均 STEH</span>
+            <span className="muted">{tr("创建至今平均 STEH", "Session Average STEH")}</span>
             <strong className="mono">
               {steh.averageMegaETokPerHour === undefined
                 ? "—"
@@ -476,7 +516,7 @@ export function SessionLlmPanel({
             </strong>
           </div>
           <div className={styles.kpiSpark}>
-            <span className="muted">输入趋势</span>
+            <span className="muted">{tr("输入趋势", "Input Trend")}</span>
             <AreaSparkline
               samples={tokens.samples.flatMap((sample) =>
                 sample.input === undefined ? [] : [sample.input]
@@ -485,20 +525,20 @@ export function SessionLlmPanel({
           </div>
         </div>
         <div className="toolbar">
-          <div className="segmented" role="group" aria-label="LLM 追踪视图">
+          <div className="segmented" role="group" aria-label={tr("LLM 追踪视图", "LLM Trace view")}>
             <button
               type="button"
               aria-pressed={subView === "traces"}
               onClick={() => setSubView("traces")}
             >
-              调试记录 ({items.length})
+              {tr(`调试记录 (${items.length})`, `Trace Logs (${items.length})`)}
             </button>
             <button
               type="button"
               aria-pressed={subView === "live"}
               onClick={() => setSubView("live")}
             >
-              实时调用流 ({tokens.samples.length})
+              {tr(`实时调用流 (${tokens.samples.length})`, `Live Calls (${tokens.samples.length})`)}
             </button>
           </div>
           {subView === "traces" && (
@@ -509,35 +549,48 @@ export function SessionLlmPanel({
               disabled={traces.loading}
             >
               <IconRefresh size={13} />
-              <span>刷新</span>
+              <span>{tr("刷新", "Refresh")}</span>
             </button>
           )}
         </div>
       </section>
 
-      <section className="panel stack-sm" aria-label="STEH 标准工况等效消耗实时曲线">
+      <section className="panel stack-sm" aria-label={tr("STEH 标准工况等效消耗实时曲线", "Real-time STEH equivalent consumption chart")}>
         <div className={styles.sectionHead}>
           <div className={styles.traceRow}>
-            <h2>STEH 实时等效消耗曲线</h2>
+            <h2>{tr("STEH 实时等效消耗曲线", "Real-Time STEH Equivalent Consumption")}</h2>
             {steh.available && (
               <Badge tone={steh.confidence === "standard" ? "positive" : "info"}>
-                {steh.confidence === "standard" ? "正式置信" : "预估收敛中"} · {steh.activeWindows} 活跃窗
+                {steh.confidence === "standard"
+                  ? tr("正式置信", "Standard confidence")
+                  : tr("预估收敛中", "Converging estimate")}{" "}
+                ·{" "}
+                {tr(
+                  `${steh.activeWindows} 活跃窗`,
+                  `${steh.activeWindows} active ${steh.activeWindows === 1 ? "window" : "windows"}`
+                )}
               </Badge>
             )}
           </div>
           {steh.eTokPerCallIqm !== undefined && steh.eTokPerCallIqm > 0 && (
             <span className="mono muted" style={{ fontSize: 12 }}>
-              单步 IQM {steh.eTokPerCallIqm.toLocaleString("zh-CN")} ETok
+              {tr(
+                `单步 IQM ${steh.eTokPerCallIqm.toLocaleString("zh-CN")} ETok`,
+                `Per-call IQM ${steh.eTokPerCallIqm.toLocaleString("en")} ETok`
+              )}
             </span>
           )}
         </div>
         <InteractiveAreaChart
           unit="M ETok/h"
-          legend={["瞬时预估", "平均 STEH"]}
-          secondaryLabel="平均 STEH"
+          legend={[tr("瞬时预估", "Instantaneous"), tr("平均 STEH", "Average STEH")]}
+          secondaryLabel={tr("平均 STEH", "Average STEH")}
           rows={steh.rows}
-          dataLabel="STEH 实时消耗"
-          empty="等待模型调用以计算瞬时与平均 STEH 曲线。"
+          dataLabel={tr("STEH 实时消耗", "Real-time STEH")}
+          empty={tr(
+            "等待模型调用以计算瞬时与平均 STEH 曲线。",
+            "Waiting for model calls to compute instantaneous and average STEH curves."
+          )}
           accent="sky"
         />
       </section>
@@ -545,32 +598,42 @@ export function SessionLlmPanel({
       {subView === "live" ? (
         <section className="panel stack">
           <div className={styles.sectionHead}>
-            <h2>实时模型调用流</h2>
-            <Badge>本次观察 · {tokens.samples.length} 次</Badge>
+            <h2>{tr("实时模型调用流", "Live Model Call Stream")}</h2>
+            <Badge>
+              {tr(
+                `本次观察 · ${tokens.samples.length} 次`,
+                `Observed · ${tokens.samples.length} ${tokens.samples.length === 1 ? "call" : "calls"}`
+              )}
+            </Badge>
           </div>
           {tokens.inputUnknown > 0 && (
-            <p className="muted">{tokens.inputUnknown} 次调用未上报输入 token。</p>
+            <p className="muted">
+              {tr(
+                `${tokens.inputUnknown} 次调用未上报输入 token。`,
+                `${tokens.inputUnknown} ${tokens.inputUnknown === 1 ? "call" : "calls"} did not report input tokens.`
+              )}
+            </p>
           )}
           <LiveCallsTable live={live} sessionKey={sessionKey} />
         </section>
       ) : (
-        <section className={`panel ${styles.llmWorkspace}`} aria-label="调试记录（LLM 输入/输出）">
-          <aside className={styles.llmRail} aria-label="LLM 调用列表">
+        <section className={`panel ${styles.llmWorkspace}`} aria-label={tr("调试记录（LLM 输入/输出）", "Trace logs (LLM input/output)")}>
+          <aside className={styles.llmRail} aria-label={tr("LLM 调用列表", "LLM call list")}>
             <div className={styles.llmRailControls}>
               <input
                 type="search"
-                aria-label="筛选 LLM 调用"
-                placeholder="筛选模型 / Run ID / Call ID…"
+                aria-label={tr("筛选 LLM 调用", "Filter LLM calls")}
+                placeholder={tr("筛选模型 / Run ID / Call ID…", "Filter by model / Run ID / Call ID…")}
                 value={query}
                 onChange={(event) => setQuery(event.currentTarget.value)}
               />
-              <div className="filter-pills" role="group" aria-label="按状态筛选">
+              <div className="filter-pills" role="group" aria-label={tr("按状态筛选", "Filter by status")}>
                 {(
                   [
-                    ["all", "全部"],
-                    ["success", "成功"],
-                    ["error", "失败"],
-                    ["cancelled", "取消"],
+                    ["all", tr("全部", "All")],
+                    ["success", tr("成功", "Success")],
+                    ["error", tr("失败", "Error")],
+                    ["cancelled", tr("取消", "Cancelled")],
                   ] as const
                 ).map(([key, label]) => (
                   <button
@@ -589,13 +652,16 @@ export function SessionLlmPanel({
             <div className={styles.llmRailBody}>
               <ErrorNote error={traces.error} />
               {traces.loading && items.length === 0 ? (
-                <p className="muted" role="status">正在读取调试记录…</p>
+                <p className="muted" role="status">{tr("正在读取调试记录…", "Loading trace logs…")}</p>
               ) : filtered.length === 0 ? (
                 <div className={styles.railEmpty}>
                   <p className="muted">
                     {items.length === 0
-                      ? "没有调试记录。仅在 Session 开启 debug.llmTrace 时记录。"
-                      : "没有匹配当前筛选条件的调用。"}
+                      ? tr(
+                          "没有调试记录。仅在 Session 开启 debug.llmTrace 时记录。",
+                          "No trace logs. Recorded only when debug.llmTrace is enabled for the Session."
+                        )
+                      : tr("没有匹配当前筛选条件的调用。", "No calls match the current filter.")}
                   </p>
                   {(query !== "" || statusFilter !== "all") && (
                     <button
@@ -606,7 +672,7 @@ export function SessionLlmPanel({
                         setStatusFilter("all");
                       }}
                     >
-                      清除筛选
+                      {tr("清除筛选", "Clear Filters")}
                     </button>
                   )}
                 </div>
@@ -633,7 +699,10 @@ export function SessionLlmPanel({
                             <span className="mono">{formatDuration(item.durationMs)}</span>
                             <span>·</span>
                             <span>
-                              {item.messageCount} 消息 / {item.toolCount} 工具
+                              {tr(
+                                `${item.messageCount} 消息 / ${item.toolCount} 工具`,
+                                `${item.messageCount} msgs / ${item.toolCount} tools`
+                              )}
                             </span>
                           </div>
                           <div className={`mono muted ${styles.traceCardSub}`}>
@@ -651,13 +720,16 @@ export function SessionLlmPanel({
             </div>
           </aside>
 
-          <div className={styles.llmDetail} aria-label="LLM 调用详情">
+          <div className={styles.llmDetail} aria-label={tr("LLM 调用详情", "LLM call details")}>
             {activeCallId === undefined ? (
               <div style={{ padding: 24 }}>
                 <EmptyState
                   icon={<IconSparkles size={18} />}
-                  title="选择一条 LLM 调用查看详情"
-                  description="开启 debug.llmTrace 后，所有模型输入消息、工具参数与推理输出将在此实时分栏展示。"
+                  title={tr("选择一条 LLM 调用查看详情", "Select an LLM call to inspect")}
+                  description={tr(
+                    "开启 debug.llmTrace 后，所有模型输入消息、工具参数与推理输出将在此实时分栏展示。",
+                    "With debug.llmTrace enabled, all model input messages, tool arguments, and reasoning outputs appear here in a split view."
+                  )}
                 />
               </div>
             ) : (
@@ -680,39 +752,39 @@ export function SessionLlmPanel({
                     </div>
                     <div className={styles.traceRow}>
                       <code className="mono">{activeCallId}</code>
-                      <CopyButton text={activeCallId} label="复制 ID" />
+                      <CopyButton text={activeCallId} label={tr("复制 ID", "Copy ID")} />
                       {activeSummary?.runId !== undefined && (
                         <a
                           className="button sm text"
                           href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(activeSummary.runId)}`}
                         >
-                          <span>查看 Run #{activeSummary.runId}</span>
+                          <span>{tr(`查看 Run #${activeSummary.runId}`, `View Run #${activeSummary.runId}`)}</span>
                           <IconArrowUpRight size={13} />
                         </a>
                       )}
                     </div>
                   </div>
-                  <div className="segmented" role="group" aria-label="详情展示方式">
+                  <div className="segmented" role="group" aria-label={tr("详情展示方式", "Detail layout mode")}>
                     <button
                       type="button"
                       aria-pressed={paneMode === "split"}
                       onClick={() => setPaneMode("split")}
                     >
-                      并排对比
+                      {tr("并排对比", "Split View")}
                     </button>
                     <button
                       type="button"
                       aria-pressed={paneMode === "input"}
                       onClick={() => setPaneMode("input")}
                     >
-                      仅输入
+                      {tr("仅输入", "Input Only")}
                     </button>
                     <button
                       type="button"
                       aria-pressed={paneMode === "output"}
                       onClick={() => setPaneMode("output")}
                     >
-                      仅输出
+                      {tr("仅输出", "Output Only")}
                     </button>
                   </div>
                 </header>
@@ -720,7 +792,7 @@ export function SessionLlmPanel({
                 <div ref={detailBodyRef} className={styles.llmDetailBody}>
                   <ErrorNote error={detail.error} />
                   {detail.loading && detail.data?.summary.callId !== activeCallId ? (
-                    <p className="muted" role="status">正在读取调用详情…</p>
+                    <p className="muted" role="status">{tr("正在读取调用详情…", "Loading call details…")}</p>
                   ) : detail.data !== undefined &&
                     detail.data.summary.callId === activeCallId ? (
                     <div
