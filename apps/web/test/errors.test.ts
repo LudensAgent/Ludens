@@ -1,9 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@ludensagent/web/api/client";
 import { describeApiError } from "@ludensagent/web/api/errors";
+import { startSetupPluginInstall, updateSetupMemory } from "@ludensagent/web/api/setup";
+import { setLocale } from "@ludensagent/web/i18n";
+
+afterEach(() => {
+  setLocale("zh-CN");
+  vi.unstubAllGlobals();
+});
 
 describe("describeApiError", () => {
-  it("maps known codes to stable operator descriptions", () => {
+  it("maps known codes to stable operator descriptions in both zh-CN and en", () => {
     const cases: readonly {
       readonly name: string;
       readonly error: unknown;
@@ -30,6 +37,11 @@ describe("describeApiError", () => {
         contains: ["尚未启用", "package_not_enabled"],
       },
       {
+        name: "idempotency key required",
+        error: new ApiError(400, "idempotency_key_required", "missing header"),
+        contains: ["Idempotency-Key", "idempotency_key_required"],
+      },
+      {
         name: "unknown code keeps diagnostics",
         error: new ApiError(400, "custom_code", "details"),
         contains: ["custom_code", "details"],
@@ -52,5 +64,45 @@ describe("describeApiError", () => {
         expect(message, testCase.name).toContain(fragment);
       }
     }
+
+    setLocale("en");
+    const enMsg = describeApiError(
+      new ApiError(400, "idempotency_key_required", "missing header")
+    );
+    expect(enMsg).toContain("Idempotency-Key");
+    expect(enMsg).toContain("(idempotency_key_required)");
+    expect(enMsg).not.toMatch(/[\u4e00-\u9fff（）]/);
+  });
+});
+
+describe("setup POST requests", () => {
+  it("attaches Idempotency-Key header to state-changing setup requests", async () => {
+    const capturedHeaders: Record<string, string>[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      capturedHeaders.push((init?.headers ?? {}) as Record<string, string>);
+      return new Response(
+        JSON.stringify({
+          operationId: "op-1",
+          pluginId: "gridworld",
+          status: "completed",
+          progress: 100,
+          steps: [],
+          logs: [],
+          backend: "sqlite",
+          sqliteNote: "ok",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    });
+
+    await startSetupPluginInstall(null, { pluginId: "gridworld", source: "builtin" });
+    await updateSetupMemory(null, { backend: "sqlite" });
+
+    expect(capturedHeaders).toHaveLength(2);
+    expect(capturedHeaders[0]?.["Idempotency-Key"]).toBeTruthy();
+    expect(capturedHeaders[1]?.["Idempotency-Key"]).toBeTruthy();
+    expect(capturedHeaders[0]?.["Idempotency-Key"]).not.toBe(
+      capturedHeaders[1]?.["Idempotency-Key"]
+    );
   });
 });

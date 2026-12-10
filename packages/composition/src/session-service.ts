@@ -1224,6 +1224,19 @@ function mergeTemplate(
       },
     };
   }
+  if (overrides.context === undefined && overrides.maxOutputTokens !== undefined) {
+    return {
+      ...base,
+      ...overrides,
+      context: {
+        ...base.context,
+        budget: {
+          ...base.context.budget,
+          maxOutputTokens: overrides.maxOutputTokens,
+        },
+      },
+    };
+  }
   return { ...base, ...overrides };
 }
 

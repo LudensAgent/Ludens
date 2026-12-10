@@ -371,6 +371,8 @@ export function SetupPage({
   const [customModelMode, setCustomModelMode] = useState(false);
   const [checkResult, setCheckResult] = useState<ProviderCheckResultWire | null>(null);
   const [providerNotice, setProviderNotice] = useState<string | null>(null);
+  const [providerDirty, setProviderDirty] = useState(false);
+  const [providerSavedInStep, setProviderSavedInStep] = useState(false);
   const providerAction = useAction();
   const checkAction = useAction();
   const fetchModelsAction = useAction();
@@ -546,6 +548,7 @@ export function SetupPage({
     setProfileModel(preset.model);
     setCheckResult(null);
     setProviderNotice(null);
+    setProviderDirty(true);
   };
 
   const handleFetchModels = async () => {
@@ -684,6 +687,8 @@ export function SetupPage({
     }
 
     setApiKey("");
+    setProviderDirty(false);
+    setProviderSavedInStep(true);
     setProfileProviderId(saved.providerId);
     setProfileModel(trimmedModel || activePreset.model);
     providersRes.reload();
@@ -831,6 +836,8 @@ export function SetupPage({
       setSetupStatus(next);
       setActiveOp(null);
       setCheckResult(null);
+      setProviderDirty(false);
+      setProviderSavedInStep(false);
       setMemoryTestResult(null);
       setMemorySavedNotice(null);
       setCreatedProfileId(null);
@@ -1383,6 +1390,7 @@ export function SetupPage({
           </div>
 
           <form
+            id="setup-provider-form"
             className="stack"
             autoComplete="off"
             onSubmit={(event) => {
@@ -1396,7 +1404,10 @@ export function SetupPage({
                 <input
                   required
                   value={providerId}
-                  onChange={(event) => setProviderId(event.currentTarget.value)}
+                  onChange={(event) => {
+                    setProviderId(event.currentTarget.value);
+                    setProviderDirty(true);
+                  }}
                   placeholder="deepseek"
                 />
               </label>
@@ -1405,11 +1416,12 @@ export function SetupPage({
                 <span>{tr("接口协议类型", "API Protocol")}</span>
                 <select
                   value={providerKind}
-                  onChange={(event) =>
+                  onChange={(event) => {
                     setProviderKind(
                       event.currentTarget.value === "deepseek" ? "deepseek" : "openai-compatible"
-                    )
-                  }
+                    );
+                    setProviderDirty(true);
+                  }}
                 >
                   <option value="deepseek">{tr("DeepSeek 原生协议", "DeepSeek Native")}</option>
                   <option value="openai-compatible">{tr("OpenAI 兼容协议", "OpenAI-Compatible")}</option>
@@ -1422,7 +1434,10 @@ export function SetupPage({
                   required
                   type="url"
                   value={baseUrl}
-                  onChange={(event) => setBaseUrl(event.currentTarget.value)}
+                  onChange={(event) => {
+                    setBaseUrl(event.currentTarget.value);
+                    setProviderDirty(true);
+                  }}
                   placeholder="https://api.deepseek.com"
                 />
               </label>
@@ -1436,7 +1451,10 @@ export function SetupPage({
                     type={showApiKey ? "text" : "password"}
                     autoComplete="new-password"
                     value={apiKey}
-                    onChange={(event) => setApiKey(event.currentTarget.value)}
+                    onChange={(event) => {
+                      setApiKey(event.currentTarget.value);
+                      setProviderDirty(true);
+                    }}
                     placeholder={activePreset.apiKeyPlaceholder}
                   />
                   <button
@@ -1545,23 +1563,6 @@ export function SetupPage({
                 </label>
               )}
             </div>
-
-            <div className="toolbar">
-              <button
-                type="submit"
-                className="button primary"
-                disabled={providerAction.busy || checkAction.busy}
-              >
-                <IconZap size={14} />
-                <span>
-                  {providerAction.busy
-                    ? tr("正在保存…", "Saving…")
-                    : checkAction.busy
-                      ? tr("正在测试连接…", "Verifying Connection…")
-                      : tr("保存并测试连接", "Save & Verify Connection")}
-                </span>
-              </button>
-            </div>
           </form>
 
           <ErrorNote error={providerAction.error} />
@@ -1597,10 +1598,63 @@ export function SetupPage({
               <IconArrowLeft size={14} />
               <span>{tr("上一步", "Back")}</span>
             </button>
-            <button type="button" className="button primary" onClick={() => setStep(2)}>
-              <span>{tr("下一步：记忆引擎", "Next: Memory Engine")}</span>
-              <IconChevronRight size={15} />
-            </button>
+            <div className="toolbar">
+              {(providers.length > 0 || providerSavedInStep) && !providerDirty ? (
+                <>
+                  <button
+                    type="submit"
+                    form="setup-provider-form"
+                    className="button"
+                    disabled={providerAction.busy || checkAction.busy}
+                  >
+                    <IconZap size={14} />
+                    <span>
+                      {checkAction.busy
+                        ? tr("正在测试连接…", "Verifying…")
+                        : tr("重新测试连接", "Re-verify")}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="button primary"
+                    disabled={providerAction.busy || checkAction.busy}
+                    onClick={() => setStep(2)}
+                  >
+                    <span>{tr("下一步：记忆引擎", "Next: Memory Engine")}</span>
+                    <IconChevronRight size={15} />
+                  </button>
+                </>
+              ) : (
+                <>
+                  {providers.length > 0 && (
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={providerAction.busy || checkAction.busy}
+                      onClick={() => setStep(2)}
+                    >
+                      <span>{tr("不修改，下一步", "Skip & Next")}</span>
+                      <IconChevronRight size={15} />
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    form="setup-provider-form"
+                    className="button primary"
+                    disabled={providerAction.busy || checkAction.busy}
+                  >
+                    <IconZap size={14} />
+                    <span>
+                      {providerAction.busy
+                        ? tr("正在保存…", "Saving…")
+                        : checkAction.busy
+                          ? tr("正在测试连接…", "Verifying Connection…")
+                          : tr("保存并测试连接", "Save & Verify Connection")}
+                    </span>
+                  </button>
+                </>
+              )}
+            </div>
           </footer>
         </section>
       )}
@@ -2062,14 +2116,33 @@ export function SetupPage({
             </div>
 
             <div className="toolbar">
-              <button
-                type="submit"
-                className="button primary"
-                disabled={profileAction.busy || providers.length === 0}
-              >
-                <IconUserCog size={14} />
-                <span>{profileAction.busy ? tr("创建中…", "Creating…") : tr("创建 Agent 档案", "Create Agent Profile")}</span>
-              </button>
+              {providers.length === 0 ? (
+                <>
+                  <button
+                    type="button"
+                    className="button primary"
+                    onClick={() => setStep(1)}
+                  >
+                    <IconArrowLeft size={14} />
+                    <span>{tr("前往第 2 步配置模型接口", "Go to Step 2: Configure Model Provider")}</span>
+                  </button>
+                  <span className="muted" style={{ fontSize: "0.86rem" }}>
+                    {tr(
+                      "创建 Agent 档案前，需要先完成至少一个模型接口配置。",
+                      "Configure at least one Model Provider before creating an Agent Profile."
+                    )}
+                  </span>
+                </>
+              ) : (
+                <button
+                  type="submit"
+                  className="button primary"
+                  disabled={profileAction.busy}
+                >
+                  <IconUserCog size={14} />
+                  <span>{profileAction.busy ? tr("创建中…", "Creating…") : tr("创建 Agent 档案", "Create Agent Profile")}</span>
+                </button>
+              )}
               {createdProfileId !== null && (
                 <Badge tone="positive">
                   <IconCheck size={12} />

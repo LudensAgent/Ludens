@@ -115,13 +115,27 @@ export interface SetupProviderModelsResult {
   readonly message?: string;
 }
 
-function authHeaders(token: string | null, hasBody: boolean): Record<string, string> {
+function defaultSetupIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `setup-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function authHeaders(
+  method: "GET" | "POST",
+  token: string | null,
+  hasBody: boolean
+): Record<string, string> {
   const headers: Record<string, string> = { accept: "application/json" };
   if (token !== null && token.length > 0) {
     headers.authorization = `Bearer ${token}`;
   }
   if (hasBody) {
     headers["content-type"] = "application/json";
+  }
+  if (method === "POST") {
+    headers["Idempotency-Key"] = defaultSetupIdempotencyKey();
   }
   return headers;
 }
@@ -139,7 +153,7 @@ async function setupFetch<T>(
   try {
     response = await fetch(`${API_PREFIX}${path}`, {
       method,
-      headers: authHeaders(options.token, options.body !== undefined),
+      headers: authHeaders(method, options.token, options.body !== undefined),
       ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });

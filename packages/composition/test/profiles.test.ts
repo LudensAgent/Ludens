@@ -1057,4 +1057,35 @@ describe("Session Spec store", () => {
       }
     });
   });
+
+  it("propagates template maxOutputTokens into default context.budget when context is omitted, while rejecting explicit mismatches", () => {
+    const built = buildSessionReasoningProfiles({
+      provider: { providerId: "deepseek" },
+      fast: "deepseek-flash",
+      deliberate: "deepseek-flash",
+      fastTemplate: { maxOutputTokens: 4_000 },
+      deliberateTemplate: { maxOutputTokens: 12_000 },
+    });
+    assert.equal(built.fast.maxOutputTokens, 4_000);
+    assert.equal(built.fast.context.budget.maxOutputTokens, 4_000);
+    assert.equal(built.deliberate.maxOutputTokens, 12_000);
+    assert.equal(built.deliberate.context.budget.maxOutputTokens, 12_000);
+
+    assert.throws(
+      () =>
+        buildSessionReasoningProfiles({
+          provider: { providerId: "deepseek" },
+          fast: "deepseek-flash",
+          deliberate: "deepseek-flash",
+          fastTemplate: {
+            maxOutputTokens: 4_000,
+            context: {
+              ...built.fast.context,
+              budget: { ...built.fast.context.budget, maxOutputTokens: 2_000 },
+            },
+          },
+        }),
+      /maxOutputTokens must match context\.budget\.maxOutputTokens/
+    );
+  });
 });
