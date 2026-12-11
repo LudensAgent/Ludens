@@ -14,6 +14,7 @@ import {
 } from "@ludensagent/control-plane/cli";
 import { loadControlPlaneConfig } from "@ludensagent/control-plane/config";
 import {
+  CURATED_PLUGINS,
   loadPluginModule,
   loadStartupPlugins,
 } from "@ludensagent/control-plane/plugin-installer";
@@ -752,6 +753,59 @@ describe("setup routes & plugin installer", () => {
       assert.equal(installed.module.descriptor.moduleId, "ludens.test.external");
       assert.match(installed.module.descriptor.runtimeVersion, /^1\.2\.3-.+/);
       assert.equal(installed.installedVersion, "1.2.3");
+
+      // 7. Curated Minecraft npm install includes companion spatial memory & better-sqlite3 runtime dependency
+      const mcPlugin = CURATED_PLUGINS.find((p) => p.id === "minecraft");
+      assert.ok(mcPlugin, "minecraft curated plugin must exist");
+      const capturedPackages: string[][] = [];
+      const npmTestDataDir = join(tempRoot, "mc-npm-data");
+      await loadPluginModule(
+        {
+          dataDir: npmTestDataDir,
+          plugin: mcPlugin,
+          source: "npm",
+        },
+        {
+          runNpmInstall: async (req) => {
+            capturedPackages.push([...req.packages]);
+            const fakePkgDir = join(
+              req.pluginsDir,
+              "node_modules",
+              "@ludensagent",
+              "minecraft-adapter"
+            );
+            await mkdir(join(fakePkgDir, "dist"), { recursive: true });
+            await writeFile(
+              join(fakePkgDir, "package.json"),
+              JSON.stringify({
+                name: "@ludensagent/minecraft-adapter",
+                version: "0.1.0",
+                type: "module",
+                exports: { "./module": "./dist/module.mjs" },
+              }),
+              "utf8"
+            );
+            await writeFile(
+              join(fakePkgDir, "dist", "module.mjs"),
+              [
+                "export const adapterModule = {",
+                '  descriptor: { moduleId: "ludens.minecraft.java", adapterId: "minecraft", gameId: "minecraft", runtimeVersion: "0.1.0" },',
+                '  packageRoot: new URL("../", import.meta.url),',
+                "  createHost() { throw new Error('not called'); },",
+                "};",
+              ].join("\n"),
+              "utf8"
+            );
+          },
+        }
+      );
+      assert.deepEqual(capturedPackages, [
+        [
+          "@ludensagent/minecraft-adapter",
+          "@ludensagent/minecraft-3d-memory@0.11.8",
+          "better-sqlite3@12.11.1",
+        ],
+      ]);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

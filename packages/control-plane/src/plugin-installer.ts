@@ -67,6 +67,7 @@ export interface CuratedPluginDefinition {
   readonly packageId: string;
   readonly npmPackage?: string;
   readonly companionPackage?: string;
+  readonly companionPackages?: readonly string[];
   readonly builtinSpecifier?: string;
   readonly title: string;
   readonly subtitle: string;
@@ -110,6 +111,7 @@ export const CURATED_PLUGINS: readonly CuratedPluginDefinition[] = Object.freeze
     packageId: "ludens.minecraft.java",
     npmPackage: "@ludensagent/minecraft-adapter",
     companionPackage: "@ludensagent/minecraft-3d-memory@0.11.8",
+    companionPackages: ["better-sqlite3@12.11.1"],
     title: "Minecraft Java 1.20.1",
     subtitle: "@ludensagent/minecraft-adapter + 3D 体素记忆 0.11.8",
     description:
@@ -506,10 +508,13 @@ export async function loadPluginModule(
   const pluginsDir = pluginsDirFor(input.dataDir);
   if (input.installDependencies !== false) {
     const packages = [
-      npmPackage,
-      ...(input.plugin.companionPackage === undefined
-        ? []
-        : [input.plugin.companionPackage]),
+      ...new Set([
+        npmPackage,
+        ...(input.plugin.companionPackage === undefined
+          ? []
+          : [input.plugin.companionPackage]),
+        ...(input.plugin.companionPackages ?? []),
+      ]),
     ];
     const runNpm = seams.runNpmInstall ?? defaultRunNpmInstall;
     await runNpm({
