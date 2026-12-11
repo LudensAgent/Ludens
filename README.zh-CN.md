@@ -1,20 +1,129 @@
-# Ludens
+<div align="center">
+  <a href="https://ludensagent.com">
+    <img src="assets/images/logo.png" alt="Ludens Logo" width="116" />
+  </a>
 
-<p>
-  <img src="https://img.shields.io/badge/node-%3E%3D24-339933.svg" alt="Node.js 24+">
-  <img src="https://img.shields.io/badge/typescript-5.9-3178C6.svg" alt="TypeScript 5.9">
-  <img src="https://img.shields.io/badge/workspaces-8-4B5563.svg" alt="npm Workspaces">
-</p>
+  <h1>Ludens</h1>
 
-[English](README.md) | 简体中文
+  <p>
+    <strong>面向自主游戏 Agent 的通用框架</strong>
+  </p>
 
-面向自主游戏 Agent 的通用框架，采用 TypeScript Monorepo 分层实现。
-Ludens 将游戏无关的心智运行时、技能系统、记忆与知识资源、技能执行引擎同具体游戏适配器解耦，
+  <p>
+    <a href="README.md">English</a> · 简体中文
+  </p>
+
+  <p>
+    <!-- 论文发布后取消注释并替换为正式链接：
+    <a href="https://arxiv.org/abs/XXXX.XXXXX"><img src="https://img.shields.io/badge/arXiv-XXXX.XXXXX-b31b1b?style=flat-square" alt="arXiv"></a>
+    -->
+    <a href="https://ludensagent.com"><img src="https://img.shields.io/badge/website-ludensagent.com-427be9?style=flat-square" alt="官网"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square" alt="Apache-2.0 协议"></a>
+    <img src="https://img.shields.io/badge/node-%3E%3D24-339933?style=flat-square" alt="Node.js 24+">
+    <img src="https://img.shields.io/badge/typescript-5.9-3178C6?style=flat-square" alt="TypeScript 5.9">
+    <img src="https://img.shields.io/badge/workspaces-8-4B5563?style=flat-square" alt="npm Workspaces">
+  </p>
+
+  <p>
+    <a href="#快速开始">快速开始</a> ·
+    <a href="#架构概览">架构概览</a> ·
+    <a href="#论文">论文</a> ·
+    <a href="#文档索引">文档索引</a> ·
+    <a href="https://github.com/LudensAgent/Ludens/issues">反馈问题</a>
+  </p>
+</div>
+
+<details>
+  <summary><strong>目录</strong></summary>
+
+- [关于 Ludens](#关于-ludens)
+  - [架构概览](#架构概览)
+  - [仓库结构](#仓库结构)
+- [论文](#论文)
+- [快速开始](#快速开始)
+  - [方式一：通过 npm 直接安装（推荐）](#方式一通过-npm-直接安装推荐)
+  - [方式二：通过 Git 源码安装](#方式二通过-git-源码安装)
+- [核心特性](#核心特性)
+- [进阶用法](#进阶用法)
+  - [启动控制面与 Web 控制台](#启动控制面与-web-控制台)
+  - [运行单会话 Gridworld 示例](#运行单会话-gridworld-示例)
+  - [直接嵌入 MindRuntime](#直接嵌入-mindruntime)
+- [接入游戏适配器](#接入游戏适配器)
+- [配置](#配置)
+- [测试与验证](#测试与验证)
+- [文档索引](#文档索引)
+- [已知限制](#已知限制)
+- [引用](#引用)
+- [许可证](#许可证)
+
+</details>
+
+## 关于 Ludens
+
+Ludens 是面向自主游戏 Agent 的通用框架，采用 TypeScript Monorepo 分层实现。
+它将游戏无关的心智运行时、技能系统、记忆与知识资源、技能执行引擎同具体游戏适配器解耦，
 并通过应用组合层、本地 HTTP/SSE 控制面和 Web 控制台统一装配与观测。
 
 框架只提供可靠、可组合的能力、事实、约束和反馈；目标选择、策略权衡与学习方向始终由 Agent 自己决定。
 核心层不硬编码玩法循环、攻略或自动救援策略，严格区分请求受理、执行完成、状态观测变化与目标达成，
 并要求所有适配器运行时通过操作者可控的静态目录接入，不从 manifest 动态加载代码。
+
+### 架构概览
+
+![Ludens L0-L5 架构全景图：控制面与 Web 控制台（L5）、应用组合内核（L4）、心智运行时（L3）、领域底座三包（L2）、游戏适配层（L1）与外部游戏世界（L0）](assets/images/architecture.zh-CN.svg)
+
+### 仓库结构
+
+| 路径 | 包名 | 架构层级 | 核心职责 |
+|---|---|---|---|
+| [`apps/web`](apps/web) | `@ludensagent/web` | L5 · Web UI | React 18 + Vite 8 + Three.js 控制台（8-Tab 会话观察台、3D Voxel Atlas、Blueprint Studio、管理与审计）。 |
+| [`packages/control-plane`](packages/control-plane) | `@ludensagent/control-plane` | L5 · 控制面与 CLI | 本地 HTTP/SSE 运维 API（`/api/v1`）、`ludens` CLI（`setup`/`serve`/`supervise`/`daemon`）、鉴权、幂等、Token 分桶统计、`steh-telemetry` 与审计日志。 |
+| [`packages/composition`](packages/composition) | `@ludensagent/composition` | L4 · 应用组合内核 | 唯一生产 `createMindRuntimeInst` 装配点、适配器目录与 Host/Lease、共享存储、SessionService/Driver/Supervisor 及生命周期钩子。 |
+| [`packages/core`](packages/core) | `@ludensagent/core` | L3 · 心智运行时 | 游戏无关认知核心：Agent Loop、上下文引擎、推理模式、P5–P8 子系统、F4/F5 渐进披露与工作区、模型 Provider。 |
+| [`packages/capabilities`](packages/capabilities) | `@ludensagent/capabilities` | L2 · 领域底座（能力） | 技能契约、追加式注册表、Schema-1 IR 与 `ludens.skill-js` AST 校验、发现、闭包解析与演化分析。 |
+| [`packages/execution`](packages/execution) | `@ludensagent/execution` | L2 · 领域底座（执行） | `SkillAdapterPort`、准入与 Grant 复核、预算与副作用台账、IR 解释器、隔离 Worker `js-runner`、检查点、材料库与进度回放。 |
+| [`packages/cognitive-resources`](packages/cognitive-resources) | `@ludensagent/cognitive-resources` | L2 · 领域底座（认知） | 记忆（SQLite/Hindsight）、知识库（FTS5）、世界模型、空间认知、五维情绪、通用认知核心与学习记录。 |
+| [`packages/testing/gridworld-adapter`](packages/testing/gridworld-adapter) | `@ludensagent/gridworld-adapter` | L1 · 游戏适配（参考） | 中性 8×8 网格世界参考适配器，用于校验组合契约并对进程内 L0 世界运行离线冒烟测试。 |
+| [`examples`](examples) | — | 示例 | `MindRuntime`、单会话 Gridworld 组合、控制面适配器目录与 P8 诊断的可运行示例。 |
+| [`scripts`](scripts) | — | 脚本 | 启动器与运维验证脚本（`setup.mjs`、`console-smoke.mjs`、`supervise.mjs`、`verify-capabilities-package.mjs`）。 |
+
+## 论文
+
+> [!NOTE]
+> **Ludens 技术报告与论文** 正在整理发布中。上线后将在此补充 arXiv 链接、PDF 入口、首页预览卡片与论文章节—代码对照表。
+
+<!-- 论文发布后取消注释并填入正式信息：
+<table>
+  <tr>
+    <td width="190" valign="top">
+      <a href="https://arxiv.org/abs/XXXX.XXXXX">
+        <img src="assets/images/paper-preview.png" alt="Ludens 论文首页预览" width="190" />
+      </a>
+    </td>
+    <td valign="top">
+      <strong>Ludens: 论文完整标题</strong><br />
+      <sub>作者列表</sub><br /><br />
+      用 2–3 句话凝练概括研究动机、核心架构与关键实验结论。<br /><br />
+      <a href="https://arxiv.org/abs/XXXX.XXXXX">arXiv</a> ·
+      <a href="https://arxiv.org/pdf/XXXX.XXXXX.pdf">PDF</a> ·
+      <a href="https://ludensagent.com">项目主页</a> ·
+      <a href="#引用">BibTeX</a>
+    </td>
+  </tr>
+</table>
+
+<details>
+  <summary>论文章节与代码实现对照表</summary>
+
+| 论文章节 | 核心概念 | 代码位置 |
+|---|---|---|
+| §3.1 | 自主权边界与技能契约 | [`packages/capabilities`](packages/capabilities) |
+| §3.2 | 缓存稳定上下文引擎与双速推理 | [`packages/core`](packages/core) |
+| §3.3 | 准入式技能执行、预算与副作用台账 | [`packages/execution`](packages/execution) |
+| §3.4 | 记忆、知识库与空间认知 | [`packages/cognitive-resources`](packages/cognitive-resources) |
+
+</details>
+-->
 
 ## 快速开始
 
@@ -50,7 +159,7 @@ npm start
 
 > `@ludensagent/web` 依赖公开包 `@ludensagent/minecraft-3d-memory@0.11.8` 以提供 Voxel Atlas 离线寻路预览。如需接入真实的 Minecraft Java 1.20.1 服务器，可通过内置安装向导或 [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts) 安装 `@ludensagent/minecraft-adapter`。
 
-## 功能
+## 核心特性
 
 - **控制面与 Web 控制台（`@ludensagent/control-plane`、`@ludensagent/web`）**：零框架 `node:http` REST/SSE 运维 API（`serve`、`supervise`、`daemon`）、Bearer 令牌鉴权、一次性 SSE 票据、写接口强制 `Idempotency-Key` 幂等、`steh-telemetry`、脱敏 JSONL 审计日志与 IPC 守护进程；配套 React 18 + Vite 8 + Three.js 控制台，提供总览看板、Session 8-Tab 观察台（心智 / 情绪与议程 / LLM 轨迹 / 技能指标）、3D 体素图集、Blueprint Studio 3D 蓝图工作台、适配器 / 模型 / 档案管理与审计日志。
 - **应用组合内核（`@ludensagent/composition`）**：唯一允许调用 `createMindRuntimeInst` 的生产装配层；负责静态适配器目录、包加载器与安装 Saga、引用计数的 Adapter Host / Lease 生命周期、共享部署存储、SessionService / Driver / Supervisor、AffectController、PeerChat、Reflex、学习检测器与技能生命周期钩子。
@@ -59,25 +168,6 @@ npm start
 - **技能执行引擎（`@ludensagent/execution`）**：仅依赖 `@ludensagent/capabilities`；围绕窄契约 `SkillAdapterPort` 实现五元组准入、逐操作 Grant 复核、预算与副作用预留/结算台账、Schema-1 IR 解释器与隔离 Worker `js-runner`、两阶段检查点、执行材料存储及孤儿围栏/进度回放。
 - **认知与信息资源（`@ludensagent/cognitive-resources`）**：零内部工作区依赖；涵盖 SQLite + Hindsight HTTP 记忆、SQLite FTS5 / Markdown 知识库、保留冲突的世界模型、6 种空间表征认知（`SpatialFactsPort`）、五维情绪模型（Affect）、通用认知核心（项目、规划、设计、蓝图、施工、评估、经济、环境）与学习控制记录。
 - **内置参考适配器（`@ludensagent/gridworld-adapter`）**：自包含 8×8 网格世界适配器（3 个基础技能、故障注入、进度回放、空间体素与完整 `ludens.game.json` 清单），无需外部游戏服务器即可验证组合契约与端到端冒烟流程。
-
-## 架构概览
-
-![Ludens L0-L5 架构全景图：控制面与 Web 控制台（L5）、应用组合内核（L4）、心智运行时（L3）、领域底座三包（L2）、游戏适配层（L1）与外部游戏世界（L0）](assets/images/architecture.zh-CN.svg)
-
-### 仓库结构
-
-| 路径 | 包名 | 架构层级 | 核心职责 |
-|---|---|---|---|
-| [`apps/web`](apps/web) | `@ludensagent/web` | L5 · Web UI | React 18 + Vite 8 + Three.js 控制台（8-Tab 会话观察台、3D Voxel Atlas、Blueprint Studio、管理与审计）。 |
-| [`packages/control-plane`](packages/control-plane) | `@ludensagent/control-plane` | L5 · 控制面与 CLI | 本地 HTTP/SSE 运维 API（`/api/v1`）、`ludens` CLI（`setup`/`serve`/`supervise`/`daemon`）、鉴权、幂等、Token 分桶统计、`steh-telemetry` 与审计日志。 |
-| [`packages/composition`](packages/composition) | `@ludensagent/composition` | L4 · 应用组合内核 | 唯一生产 `createMindRuntimeInst` 装配点、适配器目录与 Host/Lease、共享存储、SessionService/Driver/Supervisor 及生命周期钩子。 |
-| [`packages/core`](packages/core) | `@ludensagent/core` | L3 · 心智运行时 | 游戏无关认知核心：Agent Loop、上下文引擎、推理模式、P5–P8 子系统、F4/F5 渐进披露与工作区、模型 Provider。 |
-| [`packages/capabilities`](packages/capabilities) | `@ludensagent/capabilities` | L2 · 领域底座（能力） | 技能契约、追加式注册表、Schema-1 IR 与 `ludens.skill-js` AST 校验、发现、闭包解析与演化分析。 |
-| [`packages/execution`](packages/execution) | `@ludensagent/execution` | L2 · 领域底座（执行） | `SkillAdapterPort`、准入与 Grant 复核、预算与副作用台账、IR 解释器、隔离 Worker `js-runner`、检查点、材料库与进度回放。 |
-| [`packages/cognitive-resources`](packages/cognitive-resources) | `@ludensagent/cognitive-resources` | L2 · 领域底座（认知） | 记忆（SQLite/Hindsight）、知识库（FTS5）、世界模型、空间认知、五维情绪、通用认知核心与学习记录。 |
-| [`packages/testing/gridworld-adapter`](packages/testing/gridworld-adapter) | `@ludensagent/gridworld-adapter` | L1 · 游戏适配（参考） | 中性 8×8 网格世界参考适配器，用于校验组合契约并对进程内 L0 世界运行离线冒烟测试。 |
-| [`examples`](examples) | — | 示例 | `MindRuntime`、单会话 Gridworld 组合、控制面适配器目录与 P8 诊断的可运行示例。 |
-| [`scripts`](scripts) | — | 脚本 | 启动器与运维验证脚本（`setup.mjs`、`console-smoke.mjs`、`supervise.mjs`、`verify-capabilities-package.mjs`）。 |
 
 ## 进阶用法
 
@@ -241,6 +331,19 @@ npm run bench:cache --workspace @ludensagent/core
 - 适配器运行时采用静态链接信任模型，新增或升级适配器需要修改目录依赖并重启控制面，manifest 不会在运行时加载可执行代码。
 - 控制面默认仅面向本机回环（`127.0.0.1`）使用，远程 TLS 终止与反向代理鉴权不在 v1 范围内。
 - 离线单元测试与脚本示例仅验证框架机制，不替代真实模型自主性、真实游戏环境与实际缓存收益的在线评估。
+
+## 引用
+
+如果你的研究或工程项目使用了 Ludens，欢迎引用本仓库（也可通过仓库右侧由 [`CITATION.cff`](CITATION.cff) 生成的 **Cite this repository** 按钮一键复制）：
+
+```bibtex
+@software{ludens2026,
+  title  = {Ludens: A Game-Agnostic Autonomous Game Agent Framework},
+  author = {{Ludens Agent Contributors}},
+  year   = {2026},
+  url    = {https://github.com/LudensAgent/Ludens}
+}
+```
 
 ## 许可证
 

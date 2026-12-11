@@ -1,15 +1,67 @@
-# Ludens
+<div align="center">
+  <a href="https://ludensagent.com">
+    <img src="assets/images/logo.png" alt="Ludens Logo" width="116" />
+  </a>
 
-<p>
-  <img src="https://img.shields.io/badge/node-%3E%3D24-339933.svg" alt="Node.js 24+">
-  <img src="https://img.shields.io/badge/typescript-5.9-3178C6.svg" alt="TypeScript 5.9">
-  <img src="https://img.shields.io/badge/workspaces-8-4B5563.svg" alt="npm Workspaces">
-</p>
+  <h1>Ludens</h1>
 
-English | [简体中文](README.zh-CN.md)
+  <p>
+    <strong>A game-agnostic autonomous game Agent framework</strong>
+  </p>
 
-A game-agnostic autonomous game Agent framework built as a TypeScript monorepo.
-Ludens separates a reusable cognitive runtime, skill system, memory/knowledge resources and execution engine
+  <p>
+    English · <a href="README.zh-CN.md">简体中文</a>
+  </p>
+
+  <p>
+    <!-- Uncomment when the paper is published:
+    <a href="https://arxiv.org/abs/XXXX.XXXXX"><img src="https://img.shields.io/badge/arXiv-XXXX.XXXXX-b31b1b?style=flat-square" alt="arXiv"></a>
+    -->
+    <a href="https://ludensagent.com"><img src="https://img.shields.io/badge/website-ludensagent.com-427be9?style=flat-square" alt="Website"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square" alt="License: Apache-2.0"></a>
+    <img src="https://img.shields.io/badge/node-%3E%3D24-339933?style=flat-square" alt="Node.js 24+">
+    <img src="https://img.shields.io/badge/typescript-5.9-3178C6?style=flat-square" alt="TypeScript 5.9">
+    <img src="https://img.shields.io/badge/workspaces-8-4B5563?style=flat-square" alt="npm Workspaces">
+  </p>
+
+  <p>
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#architecture">Architecture</a> ·
+    <a href="#paper">Paper</a> ·
+    <a href="#documentation">Documentation</a> ·
+    <a href="https://github.com/LudensAgent/Ludens/issues">Report Bug</a>
+  </p>
+</div>
+
+<details>
+  <summary><strong>Table of Contents</strong></summary>
+
+- [About Ludens](#about-ludens)
+  - [Architecture](#architecture)
+  - [Repository layout](#repository-layout)
+- [Paper](#paper)
+- [Quick start](#quick-start)
+  - [Option 1: Install via npm (Recommended)](#option-1-install-via-npm-recommended)
+  - [Option 2: Install from Git source](#option-2-install-from-git-source)
+- [Features](#features)
+- [Advanced usage](#advanced-usage)
+  - [Run the Control Plane and Web Console](#run-the-control-plane-and-web-console)
+  - [Run the single-session Gridworld example](#run-the-single-session-gridworld-example)
+  - [Embed MindRuntime directly](#embed-mindruntime-directly)
+- [Integrating a game adapter](#integrating-a-game-adapter)
+- [Configuration](#configuration)
+- [Testing and verification](#testing-and-verification)
+- [Documentation](#documentation)
+- [Known limitations](#known-limitations)
+- [Citation](#citation)
+- [License](#license)
+
+</details>
+
+## About Ludens
+
+Ludens is a game-agnostic autonomous game Agent framework built as a TypeScript monorepo.
+It separates a reusable cognitive runtime, skill system, memory/knowledge resources and execution engine
 from game-specific adapters, assembled behind an application composition layer, a local HTTP/SSE control plane
 and a Web Console.
 
@@ -18,6 +70,63 @@ the Agent chooses its own goals, strategies, trade-offs and learning direction.
 Gameplay loops, walkthroughs and rescue strategies are never hardcoded into the core.
 Execution results separate request acceptance, execution completion, observed state change and goal completion,
 and adapter runtimes are linked statically through an operator-controlled catalog rather than loaded from manifests.
+
+### Architecture
+
+![Ludens L0-L5 architecture: Web Console and Control Plane (L5), Application Composition Kernel (L4), Mind Runtime (L3), Domain Foundation packages (L2), Game Adapters (L1), and External Game Worlds (L0)](assets/images/architecture.svg)
+
+### Repository layout
+
+| Path | Package | Layer | Role |
+|---|---|---|---|
+| [`apps/web`](apps/web) | `@ludensagent/web` | L5 · Web UI | React 18 + Vite 8 + Three.js operator console (8-tab Sessions, 3D Voxel Atlas, Blueprint Studio, management & audit). |
+| [`packages/control-plane`](packages/control-plane) | `@ludensagent/control-plane` | L5 · Control Plane | Local HTTP/SSE operator API (`/api/v1`), `ludens` CLI (`setup`/`serve`/`supervise`/`daemon`), auth, idempotency, token bucket stats, `steh-telemetry` and audit log. |
+| [`packages/composition`](packages/composition) | `@ludensagent/composition` | L4 · Composition Kernel | Sole production `createMindRuntimeInst` assembly point, adapter catalog/host/lease, shared stores, SessionService/Driver/Supervisor and lifecycle hooks. |
+| [`packages/core`](packages/core) | `@ludensagent/core` | L3 · Mind Runtime | Game-agnostic cognitive core: Agent Loop, Context Engine, Reasoning, P5–P8 subsystems, F4/F5 disclosure & workspace, and LLM Providers. |
+| [`packages/capabilities`](packages/capabilities) | `@ludensagent/capabilities` | L2 · Domain (Capabilities) | Skill contracts, append-only registry, Schema-1 IR & `ludens.skill-js` AST validation, discovery, resolution and evolution. |
+| [`packages/execution`](packages/execution) | `@ludensagent/execution` | L2 · Domain (Execution) | `SkillAdapterPort`, admission/grants, budgets, effect ledger, IR interpreter, isolated Worker `js-runner`, checkpoints, material store and replay. |
+| [`packages/cognitive-resources`](packages/cognitive-resources) | `@ludensagent/cognitive-resources` | L2 · Domain (Cognition) | Memory (SQLite/Hindsight), Knowledge (FTS5), World Model, Spatial Cognition, 5D Affect, General Cognitive Core and learning records. |
+| [`packages/testing/gridworld-adapter`](packages/testing/gridworld-adapter) | `@ludensagent/gridworld-adapter` | L1 · Game Adapter (Ref) | Neutral 8×8 gridworld adapter used to test composition contracts and run offline smoke checks against an in-process L0 world. |
+| [`examples`](examples) | — | Examples | Runnable `MindRuntime`, single-session Gridworld, Control Plane adapter catalog and P8 diagnostics examples. |
+| [`scripts`](scripts) | — | Scripts | Launcher and verification scripts (`setup.mjs`, `console-smoke.mjs`, `supervise.mjs`, `verify-capabilities-package.mjs`). |
+
+## Paper
+
+> [!NOTE]
+> The **Ludens technical report / paper** is currently in preparation. Once released, the arXiv link, PDF, first-page preview and section-to-code index will be linked here.
+
+<!-- Paper card template — uncomment and fill in once the paper is published:
+<table>
+  <tr>
+    <td width="190" valign="top">
+      <a href="https://arxiv.org/abs/XXXX.XXXXX">
+        <img src="assets/images/paper-preview.png" alt="Ludens Paper Preview" width="190" />
+      </a>
+    </td>
+    <td valign="top">
+      <strong>Ludens: Full Paper Title</strong><br />
+      <sub>Author 1, Author 2, ...</sub><br /><br />
+      Concise 2–3 sentence abstract summarizing the motivation, architecture and key empirical findings.<br /><br />
+      <a href="https://arxiv.org/abs/XXXX.XXXXX">arXiv</a> ·
+      <a href="https://arxiv.org/pdf/XXXX.XXXXX.pdf">PDF</a> ·
+      <a href="https://ludensagent.com">Project Page</a> ·
+      <a href="#citation">BibTeX</a>
+    </td>
+  </tr>
+</table>
+
+<details>
+  <summary>Paper-to-Code map</summary>
+
+| Paper Section | Concept | Implementation |
+|---|---|---|
+| §3.1 | Autonomy Boundary & Skill Contracts | [`packages/capabilities`](packages/capabilities) |
+| §3.2 | Cache-Ordered Context Engine & Dual-Speed Reasoning | [`packages/core`](packages/core) |
+| §3.3 | Admitted Execution, Budgets & Effect Ledger | [`packages/execution`](packages/execution) |
+| §3.4 | Memory, Knowledge & Spatial Cognition | [`packages/cognitive-resources`](packages/cognitive-resources) |
+
+</details>
+-->
 
 ## Quick start
 
@@ -62,25 +171,6 @@ On first interactive launch, Ludens prompts once for a data directory (default `
 - **Skill Execution Engine (`@ludensagent/execution`)**: depends only on `@ludensagent/capabilities`; built around `SkillAdapterPort` with 5-tuple admission, per-operation Grant re-checks, budgets, effect reservation/settlement ledgers, Schema-1 IR interpreter, isolated Worker `js-runner`, two-phase checkpoints, material stores and orphan fencing/progress replay.
 - **Cognitive & Information Resources (`@ludensagent/cognitive-resources`)**: zero internal workspace dependencies; on-demand SQLite + Hindsight HTTP Memory, SQLite FTS5 / Markdown Knowledge, conflict-preserving World Model, 6-representation Spatial Cognition (`SpatialFactsPort`), 5D Affect model, General Cognitive Core (projects, planning, design, blueprints, construction, assessment, economics, environment) and learning control records.
 - **Built-in Reference Adapter (`@ludensagent/gridworld-adapter`)**: self-contained 8×8 gridworld adapter (3 base skills, fault injection, progress replay, spatial voxels and `ludens.game.json` manifest) for verifying composition contracts and end-to-end smoke runs without an external game server.
-
-## How it works
-
-![Ludens L0-L5 architecture: Web Console and Control Plane (L5), Application Composition Kernel (L4), Mind Runtime (L3), Domain Foundation packages (L2), Game Adapters (L1), and External Game Worlds (L0)](assets/images/architecture.svg)
-
-### Repository layout
-
-| Path | Package | Layer | Role |
-|---|---|---|---|
-| [`apps/web`](apps/web) | `@ludensagent/web` | L5 · Web UI | React 18 + Vite 8 + Three.js operator console (8-tab Sessions, 3D Voxel Atlas, Blueprint Studio, management & audit). |
-| [`packages/control-plane`](packages/control-plane) | `@ludensagent/control-plane` | L5 · Control Plane | Local HTTP/SSE operator API (`/api/v1`), `ludens` CLI (`setup`/`serve`/`supervise`/`daemon`), auth, idempotency, token bucket stats, `steh-telemetry` and audit log. |
-| [`packages/composition`](packages/composition) | `@ludensagent/composition` | L4 · Composition Kernel | Sole production `createMindRuntimeInst` assembly point, adapter catalog/host/lease, shared stores, SessionService/Driver/Supervisor and lifecycle hooks. |
-| [`packages/core`](packages/core) | `@ludensagent/core` | L3 · Mind Runtime | Game-agnostic cognitive core: Agent Loop, Context Engine, Reasoning, P5–P8 subsystems, F4/F5 disclosure & workspace, and LLM Providers. |
-| [`packages/capabilities`](packages/capabilities) | `@ludensagent/capabilities` | L2 · Domain (Capabilities) | Skill contracts, append-only registry, Schema-1 IR & `ludens.skill-js` AST validation, discovery, resolution and evolution. |
-| [`packages/execution`](packages/execution) | `@ludensagent/execution` | L2 · Domain (Execution) | `SkillAdapterPort`, admission/grants, budgets, effect ledger, IR interpreter, isolated Worker `js-runner`, checkpoints, material store and replay. |
-| [`packages/cognitive-resources`](packages/cognitive-resources) | `@ludensagent/cognitive-resources` | L2 · Domain (Cognition) | Memory (SQLite/Hindsight), Knowledge (FTS5), World Model, Spatial Cognition, 5D Affect, General Cognitive Core and learning records. |
-| [`packages/testing/gridworld-adapter`](packages/testing/gridworld-adapter) | `@ludensagent/gridworld-adapter` | L1 · Game Adapter (Ref) | Neutral 8×8 gridworld adapter used to test composition contracts and run offline smoke checks against an in-process L0 world. |
-| [`examples`](examples) | — | Examples | Runnable `MindRuntime`, single-session Gridworld, Control Plane adapter catalog and P8 diagnostics examples. |
-| [`scripts`](scripts) | — | Scripts | Launcher and verification scripts (`setup.mjs`, `console-smoke.mjs`, `supervise.mjs`, `verify-capabilities-package.mjs`). |
 
 ## Advanced usage
 
@@ -245,6 +335,19 @@ Automated suites and scripted examples verify contracts, state transitions, perm
 - Adapter runtimes must be statically linked into the operator catalog and require a control-plane restart to add or upgrade; manifests cannot load executable code at runtime.
 - The local Control Plane targets loopback deployments (`127.0.0.1`); remote TLS termination and reverse-proxy authentication are out of scope for v1.
 - Offline unit tests and scripted examples validate framework mechanisms only; real-model autonomy, live game behavior and provider cache savings require separate live evaluations.
+
+## Citation
+
+If you use Ludens in your research or engineering work, please cite this repository (or use GitHub's **Cite this repository** button via [`CITATION.cff`](CITATION.cff)):
+
+```bibtex
+@software{ludens2026,
+  title  = {Ludens: A Game-Agnostic Autonomous Game Agent Framework},
+  author = {{Ludens Agent Contributors}},
+  year   = {2026},
+  url    = {https://github.com/LudensAgent/Ludens}
+}
+```
 
 ## License
 

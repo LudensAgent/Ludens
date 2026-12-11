@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+title: "Ludens: A Game-Agnostic Autonomous Game Agent Framework"
+message: "If you use Ludens in your research or engineering work, please cite this repository."
+type: software
+authors:
+  - name: "Ludens Agent Contributors"
+repository-code: "https://github.com/LudensAgent/Ludens"
+url: "https://ludensagent.com"
+license: Apache-2.0
+keywords:
+  - autonomous-agent
+  - game-agent
+  - cognitive-architecture
+  - llm-agent
+  - typescript
