@@ -10,7 +10,8 @@ export type WorkerSqliteMemoryProviderOptions = SqliteMemoryProviderOptions & Sq
 export async function createWorkerSqliteMemoryProvider(options: WorkerSqliteMemoryProviderOptions) {
   const clock = options?.clock ?? Date.now;
   if (typeof clock !== "function") throw invalidInput("clock", "must be a function");
-  const client = await openSqliteWorker<MemoryProvider>(new URL("./worker.ts", import.meta.url), "memory", {
+  const workerExt = import.meta.url.endsWith(".ts") ? ".ts" : ".js";
+  const client = await openSqliteWorker<MemoryProvider>(new URL(`./worker${workerExt}`, import.meta.url), "memory", {
     filePath: options?.filePath,
     providerId: options?.providerId,
     checkpointIntervalMs: options?.checkpointIntervalMs,

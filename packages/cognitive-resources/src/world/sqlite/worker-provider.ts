@@ -65,7 +65,8 @@ export function createWorkerSqliteWorldModelProvider(
     options.providerId ?? DEFAULT_SQLITE_WORLD_PROVIDER_ID,
     options.implementationVersion ?? "1",
   );
-  const worker = new Worker(new URL("./worker.ts", import.meta.url), {
+  const workerExt = import.meta.url.endsWith(".ts") ? ".ts" : ".js";
+  const worker = new Worker(new URL(`./worker${workerExt}`, import.meta.url), {
     workerData: {
       options: workerOptions,
       clock: clockChannel === undefined

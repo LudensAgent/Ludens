@@ -743,7 +743,8 @@ function createWorldLedgerReader() {
   };
 
   function start() {
-    const worker = new Worker(new URL("./world-ledger-worker.ts", import.meta.url));
+    const workerExt = import.meta.url.endsWith(".ts") ? ".ts" : ".js";
+    const worker = new Worker(new URL(`./world-ledger-worker${workerExt}`, import.meta.url));
     const stopped = new AbortController();
     const fail = (error: unknown) => {
       stopped.abort(error);

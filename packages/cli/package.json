@@ -1,0 +1,44 @@
+{
+  "name": "@ludensagent/ludens",
+  "version": "0.1.0",
+  "description": "Game-agnostic autonomous game Agent framework — CLI launcher, local Control Plane, and Web Console.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "ludens": "./bin/ludens.mjs"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "keywords": [
+    "ludens",
+    "ai-agent",
+    "autonomous-agent",
+    "game-agent",
+    "minecraft",
+    "llm"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LudensAgent/Ludens.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/LudensAgent/Ludens#readme",
+  "bugs": {
+    "url": "https://github.com/LudensAgent/Ludens/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "dependencies": {
+    "typescript": "5.9.3"
+  }
+}

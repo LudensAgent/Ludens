@@ -11,7 +11,8 @@ export type WorkerSqliteKnowledgeProviderOptions = SqliteKnowledgeProviderOption
 /** Opens a dedicated SQLite/FTS worker. An explicitly supplied parser runs on the caller thread. */
 export async function createWorkerSqliteKnowledgeProvider(options: WorkerSqliteKnowledgeProviderOptions) {
   const parser = options?.parser ?? undefined;
-  const client = await openSqliteWorker<KnowledgeWorkerProvider>(new URL("./worker.ts", import.meta.url), "knowledge", {
+  const workerExt = import.meta.url.endsWith(".ts") ? ".ts" : ".js";
+  const client = await openSqliteWorker<KnowledgeWorkerProvider>(new URL(`./worker${workerExt}`, import.meta.url), "knowledge", {
     filePath: options?.filePath,
     providerId: options?.providerId,
     checkpointIntervalMs: options?.checkpointIntervalMs,

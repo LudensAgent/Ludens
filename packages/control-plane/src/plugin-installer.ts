@@ -10,6 +10,7 @@
 
 import { spawn } from "node:child_process";
 import { mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -18,6 +19,46 @@ import { renameWithRetry } from "@ludensagent/core/fs";
 import { rename } from "node:fs/promises";
 import { isMissingFileError } from "@ludensagent/control-plane/fs-errors";
 import { isRecord } from "@ludensagent/control-plane/guards";
+
+const HOST_PACKAGE_PREFIXES = [
+  "@ludensagent/capabilities",
+  "@ludensagent/cognitive-resources",
+  "@ludensagent/composition",
+  "@ludensagent/control-plane",
+  "@ludensagent/core",
+  "@ludensagent/execution",
+  "@ludensagent/gridworld-adapter",
+] as const;
+
+let hostHooksRegistered = false;
+
+function isHostPackageSpecifier(specifier: string): boolean {
+  return HOST_PACKAGE_PREFIXES.some(
+    (pkg) => specifier === pkg || specifier.startsWith(`${pkg}/`)
+  );
+}
+
+function ensureHostPackageResolution(): void {
+  const globalFlags = globalThis as {
+    __LUDENS_HOST_HOOKS_REGISTERED__?: boolean;
+  };
+  if (hostHooksRegistered || globalFlags.__LUDENS_HOST_HOOKS_REGISTERED__ === true) {
+    return;
+  }
+  hostHooksRegistered = true;
+  if (typeof registerHooks !== "function") {
+    return;
+  }
+  const hostParentUrl = import.meta.url;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (isHostPackageSpecifier(specifier)) {
+        return nextResolve(specifier, { ...context, parentURL: hostParentUrl });
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+}
 
 export type SetupPluginSource = "npm" | "local" | "builtin";
 
@@ -446,6 +487,7 @@ export async function loadPluginModule(
       throw new Error("localPath must point to an existing directory");
     }
     log("Inspecting local adapter package…");
+    ensureHostPackageResolution();
     const { entryFile, version } = await resolvePackageModuleEntry(targetDir);
     const url = pathToFileURL(entryFile).href;
     const ns = await importFn(url);
@@ -480,6 +522,7 @@ export async function loadPluginModule(
   }
 
   const packageDir = join(pluginsDir, "node_modules", ...npmPackage.split("/"));
+  ensureHostPackageResolution();
   const { entryFile, version } = await resolvePackageModuleEntry(packageDir);
   const url = pathToFileURL(entryFile).href;
   const ns = await importFn(url);

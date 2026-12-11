@@ -149,7 +149,8 @@ function startReader() {
         args[index - 1] !== "--input-type"
       )
     : undefined;
-  const worker = new Worker(new URL("./voxel-map-worker.ts", import.meta.url), { execArgv });
+  const workerExt = import.meta.url.endsWith(".ts") ? ".ts" : ".js";
+  const worker = new Worker(new URL(`./voxel-map-worker${workerExt}`, import.meta.url), { execArgv });
   const pending = new Map<number, {
     resolve: (result: VoxelDatabaseSummaryView | VoxelRegionDataView) => void;
     reject: (error: unknown) => void;

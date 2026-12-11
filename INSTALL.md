@@ -8,7 +8,7 @@ Ludens Agent ships with a **local visual setup wizard** (`#/setup`). Ordinary pl
 
 ## Prerequisites
 
-- **Node.js `>= 22.12.0`** (Node.js 22 LTS or 24 LTS recommended; download from <https://nodejs.org/>)
+- **Node.js `>= 22.15.0`** (Node.js 24 LTS recommended; download from <https://nodejs.org/>)
 - **npm** (bundled with Node.js)
 - **Minecraft Java Edition `1.20.1`** (if you want to play Minecraft; optional if you only want to try the built-in Gridworld sandbox)
 - An API key for an OpenAI-compatible LLM provider (e.g., **DeepSeek**, **OpenAI**, **SiliconFlow**, **OpenRouter**, or local **Ollama**)
@@ -17,26 +17,27 @@ Ludens Agent ships with a **local visual setup wizard** (`#/setup`). Ordinary pl
 
 ## Option 1: Quick Start for Players (Recommended)
 
-### Windows
-1. Clone or download this repository.
-2. Double-click **`start.bat`** (or run in a terminal):
-   ```powershell
+### Install via npm (No Git Required)
+```bash
+npm install -g @ludensagent/ludens
+ludens
+```
+Or run directly with `npx @ludensagent/ludens`.
+
+### Install from Git Source (Windows / macOS / Linux)
+1. Clone this repository.
+2. On Windows, double-click **`start.bat`** (or on macOS double-click **`start.command`**, on Linux run `./start.sh`), or run in a terminal:
+   ```bash
    npm install
-   npm run setup
+   npm start
    ```
-3. Your browser will open `http://127.0.0.1:7777/` automatically and enter the 4-step **Visual Setup Wizard**:
-   - **Step 1 — Game Adapter:** Click **Install** on **Minecraft Java 1.20.1** (installs `@ludensagent/minecraft-adapter` + `@ludensagent/minecraft-3d-memory@0.11.8` automatically into `data/local/plugins/`), or enable the built-in **Gridworld** sandbox.
-   - **Step 2 — LLM Provider:** Pick a provider preset (DeepSeek defaults to `deepseek-flash`), enter your API key (stored locally in `data/local/secrets/`), optionally click **Fetch Models** or **Test Connection**.
+3. On first interactive launch, confirm or customize your data directory (defaults to `~/.ludens`, decoupled from the install path; override anytime with `--data <dir>` or `LUDENS_DATA_DIR`).
+4. Your browser will open `http://127.0.0.1:7777/` automatically and enter the 4-step **Visual Setup Wizard**:
+   - **Step 1 — Game Adapter:** Click **Install** on **Minecraft Java 1.20.1** (installs `@ludensagent/minecraft-adapter` + `@ludensagent/minecraft-3d-memory@0.11.8` automatically into `<dataDir>/plugins/`), or enable the built-in **Gridworld** sandbox.
+   - **Step 2 — LLM Provider:** Pick a provider preset (DeepSeek defaults to `deepseek-flash`), enter your API key (stored locally in `<dataDir>/secrets/`), optionally click **Fetch Models** or **Test Connection**.
    - **Step 3 — Memory Backend:** Keep the default **Local SQLite** (zero setup, isolated per Session), or point to an optional Hindsight server.
    - **Step 4 — Agent Profile:** Pick a starter persona template, enter your Agent's name, and finish setup.
-4. Once configured, future launches open straight to the **Overview** dashboard.
-
-### macOS / Linux
-```bash
-npm install
-npm run setup
-```
-Or double-click **`start.command`** on macOS (`chmod +x start.command` if needed), or run `./start.sh` on Linux.
+5. Once configured, future launches open straight to the **Overview** dashboard.
 
 ### Connecting to Minecraft Java 1.20.1
 1. Open Minecraft Java Edition **1.20.1**, load a single-player world, press `Esc` → **Open to LAN** (`对局域网开放`), and note the port number shown in chat (e.g., `54321`).
@@ -57,14 +58,15 @@ npm install
 npm run build:web
 
 # 3. Start local control plane without opening a browser
-node scripts/setup.mjs --no-open --data ./data/local --port 7777
+node scripts/setup.mjs --no-open --no-prompt --port 7777
 ```
 
-### Useful CLI Options (`scripts/setup.mjs` / `ludens setup`)
-- `--data <dir>`: Data directory (default `./data/local`). All providers, secrets, sessions, plugins, and SQLite memories are stored inside this directory.
+### Useful CLI Options (`ludens setup` / `scripts/setup.mjs`)
+- `--data <dir>`: Data directory (default `~/.ludens`, overridable via `LUDENS_DATA_DIR`). All providers, secrets, sessions, plugins, and SQLite memories are stored inside this directory.
 - `--port <port>`: HTTP port (default `7777`).
 - `--host <host>`: Bind address (default `127.0.0.1`).
 - `--no-open`: Do not launch the system browser.
+- `--no-prompt` / `-y`: Skip the first-run interactive data directory prompt and use the default.
 - `--catalog <path>`: Optional static adapter catalog module in addition to dynamically installed plugins.
 - `--auth`: Re-enable bearer token authentication.
 

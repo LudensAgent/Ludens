@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
@@ -9,10 +9,14 @@ import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";
 import { createControlPlaneApp } from "@ludensagent/control-plane/app";
 import {
   defaultSetupDataDir,
+  defaultStaticDir,
   parseSetupArgs,
 } from "@ludensagent/control-plane/cli";
 import { loadControlPlaneConfig } from "@ludensagent/control-plane/config";
-import { loadStartupPlugins } from "@ludensagent/control-plane/plugin-installer";
+import {
+  loadPluginModule,
+  loadStartupPlugins,
+} from "@ludensagent/control-plane/plugin-installer";
 import { createControlPlaneServer } from "@ludensagent/control-plane/server";
 
 async function postJson(
@@ -498,6 +502,258 @@ describe("setup routes & plugin installer", () => {
       await server.close();
       await app.close();
       await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates standalone CLI bin options, Node floor, host export resolution, static dir, and external plugin host resolution", async () => {
+    const repoRoot = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../.."
+    );
+    const registerHostUrl = pathToFileURL(
+      resolve(repoRoot, "packages/cli/bin/register-host.mjs")
+    ).href;
+    const ludensBinUrl = pathToFileURL(
+      resolve(repoRoot, "packages/cli/bin/ludens.mjs")
+    ).href;
+
+    const registerHost = (await import(registerHostUrl)) as {
+      resolveHostPackageSpecifier: (
+        specifier: string,
+        runtimeRoot?: string
+      ) => string | undefined;
+    };
+    const ludensBin = (await import(ludensBinUrl)) as {
+      assertNodeVersion: (version?: string) => void;
+      parseSetupLauncherArgs: (
+        argv: readonly string[],
+        env?: NodeJS.ProcessEnv
+      ) => {
+        openBrowser: boolean;
+        noPrompt: boolean;
+        explicitDataDir: string | undefined;
+        url: string;
+        forward: string[];
+      };
+      resolveLauncherDataDir: (options: {
+        explicitDataDir?: string;
+        noPrompt?: boolean;
+        env?: NodeJS.ProcessEnv;
+        homeDir: string;
+        isInteractive: boolean;
+        promptUser?: (defaultDir: string) => Promise<string>;
+      }) => Promise<string>;
+    };
+
+    // 1. Node version floor (>=22.15.0 for module.registerHooks)
+    assert.doesNotThrow(() => ludensBin.assertNodeVersion("v22.15.0"));
+    assert.doesNotThrow(() => ludensBin.assertNodeVersion("v24.14.1"));
+    assert.throws(() => ludensBin.assertNodeVersion("v22.14.0"), /22\.15\.0/);
+    assert.throws(() => ludensBin.assertNodeVersion("v20.18.0"), /22\.15\.0/);
+
+    // 2. Standalone CLI arg validation (valid & invalid boundaries)
+    const okArgs = ludensBin.parseSetupLauncherArgs(
+      ["--host", "::1", "--port", "8899", "--no-open", "--no-prompt"],
+      {}
+    );
+    assert.equal(okArgs.url, "http://[::1]:8899/");
+    assert.equal(okArgs.openBrowser, false);
+    assert.equal(okArgs.noPrompt, true);
+
+    const invalidArgCases: ReadonlyArray<{
+      readonly name: string;
+      readonly argv: readonly string[];
+      readonly pattern: RegExp;
+    }> = [
+      { name: "NaN port", argv: ["--port", "abc"], pattern: /integer/ },
+      { name: "out-of-range port", argv: ["--port=99999"], pattern: /integer/ },
+      { name: "negative port", argv: ["--port", "-1"], pattern: /integer/ },
+      { name: "missing port value", argv: ["--port"], pattern: /requires a value/ },
+      { name: "missing host value", argv: ["--host"], pattern: /requires a value/ },
+      { name: "invalid host chars", argv: ["--host", "bad host/path"], pattern: /valid hostname/ },
+      { name: "missing data value", argv: ["--data"], pattern: /requires a value/ },
+      { name: "blank inline data", argv: ["--data="], pattern: /non-empty/ },
+    ];
+    for (const tc of invalidArgCases) {
+      assert.throws(
+        () => ludensBin.parseSetupLauncherArgs(tc.argv, {}),
+        tc.pattern,
+        tc.name
+      );
+    }
+
+    // 3. register-host.mjs exact, conditional object, wildcard (.ts -> .js & index.js), and external skip
+    const tempRoot = await mkdtemp(join(tmpdir(), "ludens-cli-seam-"));
+    try {
+      const fakeCoreDir = join(tempRoot, "runtime", "@ludensagent", "core");
+      await mkdir(join(fakeCoreDir, "dist", "reasoning"), { recursive: true });
+      await mkdir(join(fakeCoreDir, "dist", "nested"), { recursive: true });
+      await writeFile(join(fakeCoreDir, "dist", "index.js"), "export {};\n", "utf8");
+      await writeFile(join(fakeCoreDir, "dist", "cond.js"), "export {};\n", "utf8");
+      await writeFile(join(fakeCoreDir, "dist", "reasoning", "types.js"), "export {};\n", "utf8");
+      await writeFile(join(fakeCoreDir, "dist", "nested", "index.js"), "export {};\n", "utf8");
+      await writeFile(
+        join(fakeCoreDir, "package.json"),
+        JSON.stringify({
+          name: "@ludensagent/core",
+          type: "module",
+          exports: {
+            ".": "./dist/index.js",
+            "./cond": { import: "./dist/cond.js", default: "./dist/cond.js" },
+            "./reasoning/*": "./dist/reasoning/*",
+            "./wild/*": { default: "./dist/*" },
+          },
+        }),
+        "utf8"
+      );
+
+      const runtimeRoot = join(tempRoot, "runtime");
+      const resolveCases: ReadonlyArray<{
+        readonly name: string;
+        readonly specifier: string;
+        readonly expectedFile: string | undefined;
+      }> = [
+        {
+          name: "exact string export",
+          specifier: "@ludensagent/core",
+          expectedFile: join(fakeCoreDir, "dist", "index.js"),
+        },
+        {
+          name: "conditional object export",
+          specifier: "@ludensagent/core/cond",
+          expectedFile: join(fakeCoreDir, "dist", "cond.js"),
+        },
+        {
+          name: "wildcard .ts rewritten to .js",
+          specifier: "@ludensagent/core/reasoning/types.ts",
+          expectedFile: join(fakeCoreDir, "dist", "reasoning", "types.js"),
+        },
+        {
+          name: "wildcard extensionless directory index.js",
+          specifier: "@ludensagent/core/wild/nested",
+          expectedFile: join(fakeCoreDir, "dist", "nested", "index.js"),
+        },
+        {
+          name: "missing subpath returns undefined",
+          specifier: "@ludensagent/core/reasoning/missing.ts",
+          expectedFile: undefined,
+        },
+        {
+          name: "external adapter package is never hijacked",
+          specifier: "@ludensagent/minecraft-adapter",
+          expectedFile: undefined,
+        },
+        {
+          name: "third-party package is ignored",
+          specifier: "typescript",
+          expectedFile: undefined,
+        },
+      ];
+      for (const tc of resolveCases) {
+        const resolved = registerHost.resolveHostPackageSpecifier(
+          tc.specifier,
+          runtimeRoot
+        );
+        assert.equal(
+          resolved,
+          tc.expectedFile === undefined
+            ? undefined
+            : pathToFileURL(tc.expectedFile).href,
+          tc.name
+        );
+      }
+
+      // 4. ludens.mjs resolveLauncherDataDir skips prompt on noPrompt and CI=true
+      let promptCalls = 0;
+      const fakeHome = join(tempRoot, "home");
+      assert.equal(
+        await ludensBin.resolveLauncherDataDir({
+          homeDir: fakeHome,
+          noPrompt: true,
+          env: {},
+          isInteractive: true,
+          promptUser: async () => {
+            promptCalls += 1;
+            return "unused";
+          },
+        }),
+        join(fakeHome, ".ludens")
+      );
+      assert.equal(
+        await ludensBin.resolveLauncherDataDir({
+          homeDir: fakeHome,
+          noPrompt: false,
+          env: { CI: "true" },
+          isInteractive: true,
+          promptUser: async () => {
+            promptCalls += 1;
+            return "unused";
+          },
+        }),
+        join(fakeHome, ".ludens")
+      );
+      assert.equal(promptCalls, 0);
+
+      // 5. defaultStaticDir honors LUDENS_STATIC_DIR env override and missing dir returns undefined
+      const staticDir = join(tempRoot, "bundled-web");
+      await mkdir(staticDir, { recursive: true });
+      const prevStatic = process.env.LUDENS_STATIC_DIR;
+      try {
+        process.env.LUDENS_STATIC_DIR = staticDir;
+        assert.equal(await defaultStaticDir(), staticDir);
+        assert.equal(await defaultStaticDir(join(tempRoot, "missing-web")), undefined);
+      } finally {
+        if (prevStatic === undefined) delete process.env.LUDENS_STATIC_DIR;
+        else process.env.LUDENS_STATIC_DIR = prevStatic;
+      }
+
+      // 6. External plugin located outside repo resolves host @ludensagent/* imports via ensureHostPackageResolution
+      const extPluginDir = join(tempRoot, "external-plugin");
+      await mkdir(join(extPluginDir, "dist"), { recursive: true });
+      await writeFile(
+        join(extPluginDir, "package.json"),
+        JSON.stringify({
+          name: "ludens-test-external-adapter",
+          version: "1.2.3",
+          type: "module",
+          exports: { "./module": "./dist/module.mjs" },
+        }),
+        "utf8"
+      );
+      await writeFile(
+        join(extPluginDir, "dist", "module.mjs"),
+        [
+          'import { CANONICALIZATION_VERSION } from "@ludensagent/capabilities/registry/types";',
+          "export const adapterModule = {",
+          "  descriptor: {",
+          '    moduleId: "ludens.test.external",',
+          '    adapterId: "external-test",',
+          '    gameId: "external-game",',
+          "    runtimeVersion: `1.2.3-${CANONICALIZATION_VERSION}`,",
+          "  },",
+          '  packageRoot: new URL("../", import.meta.url),',
+          "  createHost() { throw new Error('not called'); },",
+          "};",
+        ].join("\n"),
+        "utf8"
+      );
+      const installed = await loadPluginModule({
+        dataDir: join(tempRoot, "plugin-data"),
+        plugin: {
+          id: "external-test",
+          packageId: "ludens.test.external",
+          title: "External Test",
+          subtitle: "External Test",
+          description: "External Test",
+        },
+        source: "local",
+        localPath: extPluginDir,
+      });
+      assert.equal(installed.module.descriptor.moduleId, "ludens.test.external");
+      assert.match(installed.module.descriptor.runtimeVersion, /^1\.2\.3-.+/);
+      assert.equal(installed.installedVersion, "1.2.3");
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
     }
   });
 });

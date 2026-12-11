@@ -164,7 +164,8 @@ export function createTokenUsageStore(
     if (worker !== undefined) {
       return worker;
     }
-    const workerUrl = new URL("./token-usage-worker.ts", import.meta.url);
+    const workerExt = import.meta.url.endsWith(".ts") ? ".ts" : ".js";
+    const workerUrl = new URL(`./token-usage-worker${workerExt}`, import.meta.url);
     const created = new Worker(workerUrl, {
       workerData: { dbPath },
     });

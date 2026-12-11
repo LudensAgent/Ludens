@@ -19,6 +19,40 @@ Gameplay loops, walkthroughs and rescue strategies are never hardcoded into the 
 Execution results separate request acceptance, execution completion, observed state change and goal completion,
 and adapter runtimes are linked statically through an operator-controlled catalog rather than loaded from manifests.
 
+## Quick start
+
+Requires **Node.js 24+** (`>=22.15.0`, verified on `v24.14.1`) and **npm 10+**.
+
+> Using an AI coding agent to install and verify Ludens? Point it to [`INSTALL.md`](INSTALL.md).
+
+### Option 1: Install via npm (Recommended)
+
+```sh
+npm install -g @ludensagent/ludens
+ludens
+```
+
+Or run directly without a global install:
+
+```sh
+npx @ludensagent/ludens
+```
+
+### Option 2: Install from Git source
+
+Backend workspaces run `.ts` source directly via Node 24 native type stripping without a build step:
+
+```sh
+git clone https://github.com/LudensAgent/Ludens.git
+cd Ludens
+npm install
+npm start
+```
+
+On first interactive launch, Ludens prompts once for a data directory (default `~/.ludens`, decoupled from the install folder) and remembers your choice; override anytime with `--data <dir>` or `LUDENS_DATA_DIR`.
+
+> `@ludensagent/web` depends on the published `@ludensagent/minecraft-3d-memory@0.11.8` package for offline Voxel Atlas pathfinding preview. To connect a live Minecraft Java 1.20.1 server, install `@ludensagent/minecraft-adapter` via the built-in Setup Wizard or [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts).
+
 ## Features
 
 - **Control Plane & Web Console (`@ludensagent/control-plane`, `@ludensagent/web`)**: zero-framework `node:http` REST/SSE operator API (`serve`, `supervise`, `daemon`), bearer authentication, one-time SSE tickets, mandatory `Idempotency-Key` on mutations, `steh-telemetry`, redacted JSONL audit logging and IPC daemon supervision, paired with a React 18 + Vite 8 + Three.js console (Overview, 8-tab Session observer with Affect/Agenda/LLM Traces/Skill Metrics, 3D Voxel Atlas, Blueprint Studio, Adapters, Models, Profiles and Audit Log).
@@ -48,22 +82,7 @@ and adapter runtimes are linked statically through an operator-controlled catalo
 | [`examples`](examples) | — | Examples | Runnable `MindRuntime`, single-session Gridworld, Control Plane adapter catalog and P8 diagnostics examples. |
 | [`scripts`](scripts) | — | Scripts | Launcher and verification scripts (`setup.mjs`, `console-smoke.mjs`, `supervise.mjs`, `verify-capabilities-package.mjs`). |
 
-## Quick start
-
-Requires **Node.js 24+** (verified on `v24.14.1`) and **npm 10+**. Backend workspaces run `.ts` source directly via Node 24 native type stripping without a build step.
-
-> Using an AI coding agent to install and verify Ludens? Point it to [`INSTALL.md`](INSTALL.md).
-
-```sh
-git clone https://github.com/LudensAgent/Ludens.git
-cd Ludens
-npm install
-npm start
-```
-
-On first interactive launch, `npm start` prompts once for a data directory (default `~/.ludens`, decoupled from the install folder) and remembers your choice; override anytime with `--data <dir>` or `LUDENS_DATA_DIR`.
-
-> `@ludensagent/web` depends on the published `@ludensagent/minecraft-3d-memory@0.11.8` package for offline Voxel Atlas pathfinding preview. To connect a live Minecraft Java 1.20.1 server, install `@ludensagent/minecraft-adapter` via the built-in Setup Wizard or [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts).
+## Advanced usage
 
 ### Run the Control Plane and Web Console
 

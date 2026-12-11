@@ -890,7 +890,10 @@ function waitForChildExit(
 }
 
 function defaultCliEntryPath(): string {
-  return resolve(import.meta.dirname, "cli.ts");
+  return resolve(
+    import.meta.dirname,
+    import.meta.url.endsWith(".ts") ? "cli.ts" : "cli.js"
+  );
 }
 
 function isChildIpcMessage(value: unknown): value is ChildIpcMessage {

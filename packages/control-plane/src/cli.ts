@@ -488,11 +488,22 @@ export interface RunningControlPlane {
 }
 
 export async function defaultStaticDir(
-  candidate = resolve(import.meta.dirname, "../../../apps/web/dist")
+  candidate?: string
 ): Promise<string | undefined> {
-  return (await stat(candidate).catch(() => null))?.isDirectory()
-    ? candidate
-    : undefined;
+  const candidates =
+    candidate !== undefined
+      ? [candidate]
+      : [
+          ...(process.env.LUDENS_STATIC_DIR ? [process.env.LUDENS_STATIC_DIR] : []),
+          resolve(import.meta.dirname, "../../../../web"),
+          resolve(import.meta.dirname, "../../../apps/web/dist"),
+        ];
+  for (const dir of candidates) {
+    if ((await stat(dir).catch(() => null))?.isDirectory()) {
+      return dir;
+    }
+  }
+  return undefined;
 }
 
 function isLockConflict(error: unknown): boolean {
