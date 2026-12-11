@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createGridworldAdapterModule } from "@ludensagent/gridworld-adapter";
 import { createControlPlaneApp } from "@ludensagent/control-plane/app";
-import { parseSetupArgs } from "@ludensagent/control-plane/cli";
+import {
+  defaultSetupDataDir,
+  parseSetupArgs,
+} from "@ludensagent/control-plane/cli";
 import { loadControlPlaneConfig } from "@ludensagent/control-plane/config";
 import { loadStartupPlugins } from "@ludensagent/control-plane/plugin-installer";
 import { createControlPlaneServer } from "@ludensagent/control-plane/server";
@@ -45,26 +49,197 @@ async function waitForOperation(
 }
 
 describe("setup routes & plugin installer", () => {
-  it("parses setup CLI defaults without requiring --catalog", () => {
-    const defaults = parseSetupArgs([]);
-    assert.equal(defaults.dataDir, "./data/local");
-    assert.equal(defaults.catalogPath, undefined);
-    assert.equal(defaults.requireToken, false);
+  it("parses setup CLI defaults decoupled from install directory and cwd", () => {
+    const fakeHome = join(tmpdir(), "ludens-fake-home");
 
-    const custom = parseSetupArgs([
-      "--data",
-      "data/custom",
-      "--port=8888",
-      "--host",
-      "127.0.0.1",
-      "--auth",
-    ]);
-    assert.equal(custom.dataDir, "data/custom");
-    assert.equal(custom.port, 8888);
-    assert.equal(custom.requireToken, true);
+    const cases: ReadonlyArray<{
+      readonly name: string;
+      readonly argv: readonly string[];
+      readonly env: NodeJS.ProcessEnv;
+      readonly expectedDataDir: string;
+      readonly expectedPort?: number;
+      readonly expectedRequireToken: boolean;
+    }> = [
+      {
+        name: "defaults to ~/.ludens when no --data or env is set",
+        argv: [],
+        env: {},
+        expectedDataDir: join(fakeHome, ".ludens"),
+        expectedRequireToken: false,
+      },
+      {
+        name: "ignores blank LUDENS_DATA_DIR and falls back to ~/.ludens",
+        argv: [],
+        env: { LUDENS_DATA_DIR: "   " },
+        expectedDataDir: join(fakeHome, ".ludens"),
+        expectedRequireToken: false,
+      },
+      {
+        name: "uses LUDENS_DATA_DIR when set and expands leading tilde",
+        argv: [],
+        env: { LUDENS_DATA_DIR: "~/custom-ludens-data" },
+        expectedDataDir: join(fakeHome, "custom-ludens-data"),
+        expectedRequireToken: false,
+      },
+      {
+        name: "explicit --data overrides LUDENS_DATA_DIR and defaults",
+        argv: [
+          "--data",
+          "data/custom",
+          "--port=8888",
+          "--host",
+          "127.0.0.1",
+          "--auth",
+        ],
+        env: { LUDENS_DATA_DIR: "~/ignored-dir" },
+        expectedDataDir: "data/custom",
+        expectedPort: 8888,
+        expectedRequireToken: true,
+      },
+    ];
 
+    for (const tc of cases) {
+      const parsed = parseSetupArgs(tc.argv, { env: tc.env, homeDir: fakeHome });
+      assert.equal(parsed.dataDir, tc.expectedDataDir, tc.name);
+      assert.equal(parsed.catalogPath, undefined, tc.name);
+      assert.equal(parsed.requireToken, tc.expectedRequireToken, tc.name);
+      if (tc.expectedPort !== undefined) {
+        assert.equal(parsed.port, tc.expectedPort, tc.name);
+      }
+    }
+
+    assert.equal(
+      defaultSetupDataDir({ LUDENS_DATA_DIR: "~" }, fakeHome),
+      fakeHome
+    );
     assert.throws(() => parseSetupArgs(["--port", "99999"]), /integer/);
     assert.throws(() => parseSetupArgs(["--unknown", "1"]), /unknown option/);
+  });
+
+  it("resolves launcher dataDir independently of install path and remembers first-run choice", async () => {
+    const repoRoot = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../.."
+    );
+    const launcherUrl = pathToFileURL(resolve(repoRoot, "scripts/setup.mjs")).href;
+    const launcher = (await import(launcherUrl)) as {
+      parseLauncherArgs: (
+        argv: readonly string[],
+        env?: NodeJS.ProcessEnv
+      ) => {
+        openBrowser: boolean;
+        noPrompt: boolean;
+        explicitDataDir: string | undefined;
+        url: string;
+        forward: string[];
+      };
+      resolveLauncherDataDir: (options: {
+        explicitDataDir?: string;
+        noPrompt?: boolean;
+        env?: NodeJS.ProcessEnv;
+        homeDir: string;
+        isInteractive: boolean;
+        promptUser?: (defaultDir: string) => Promise<string>;
+      }) => Promise<string>;
+    };
+
+    const fakeHome = await mkdtemp(join(tmpdir(), "ludens-launcher-home-"));
+    try {
+      const defaultDir = join(fakeHome, ".ludens");
+
+      // 1. Non-interactive default falls back to ~/.ludens without prompting
+      let promptCalls = 0;
+      const nonInteractive = await launcher.resolveLauncherDataDir({
+        homeDir: fakeHome,
+        env: {},
+        isInteractive: false,
+        promptUser: async () => {
+          promptCalls += 1;
+          return "";
+        },
+      });
+      assert.equal(nonInteractive, defaultDir);
+      assert.equal(promptCalls, 0);
+
+      // 2. First interactive run prompts once and persists custom path under ~/.ludens/launcher.json
+      const customChoice = join(fakeHome, "custom-store");
+      const firstChoice = await launcher.resolveLauncherDataDir({
+        homeDir: fakeHome,
+        env: {},
+        isInteractive: true,
+        promptUser: async (shownDefault) => {
+          promptCalls += 1;
+          assert.equal(shownDefault, defaultDir);
+          return customChoice;
+        },
+      });
+      assert.equal(firstChoice, customChoice);
+      assert.equal(promptCalls, 1);
+
+      // 3. Subsequent interactive run reuses saved preference without prompting again
+      const secondRun = await launcher.resolveLauncherDataDir({
+        homeDir: fakeHome,
+        env: {},
+        isInteractive: true,
+        promptUser: async () => {
+          promptCalls += 1;
+          return "should-not-be-called";
+        },
+      });
+      assert.equal(secondRun, customChoice);
+      assert.equal(promptCalls, 1);
+
+      // 4. LUDENS_DATA_DIR overrides saved preference without prompting
+      const envDir = join(fakeHome, "env-store");
+      const fromEnv = await launcher.resolveLauncherDataDir({
+        homeDir: fakeHome,
+        env: { LUDENS_DATA_DIR: envDir },
+        isInteractive: true,
+        promptUser: async () => {
+          promptCalls += 1;
+          return "should-not-be-called";
+        },
+      });
+      assert.equal(fromEnv, envDir);
+      assert.equal(promptCalls, 1);
+
+      // 5. Explicit --data overrides both LUDENS_DATA_DIR and saved preference
+      const cliArgs = launcher.parseLauncherArgs(
+        ["--no-open", "--no-prompt", "--data", "~/cli-store"],
+        {}
+      );
+      assert.equal(cliArgs.openBrowser, false);
+      assert.equal(cliArgs.noPrompt, true);
+      assert.equal(cliArgs.explicitDataDir, "~/cli-store");
+      const fromCli = await launcher.resolveLauncherDataDir({
+        explicitDataDir: cliArgs.explicitDataDir,
+        noPrompt: cliArgs.noPrompt,
+        homeDir: fakeHome,
+        env: { LUDENS_DATA_DIR: envDir },
+        isInteractive: true,
+      });
+      assert.equal(fromCli, join(fakeHome, "cli-store"));
+
+      // 6. Corrupted launcher.json falls back cleanly and blank Enter saves default ~/.ludens
+      await writeFile(join(defaultDir, "launcher.json"), "{broken-json", "utf8");
+      const recovered = await launcher.resolveLauncherDataDir({
+        homeDir: fakeHome,
+        env: {},
+        isInteractive: true,
+        promptUser: async () => {
+          promptCalls += 1;
+          return "   ";
+        },
+      });
+      assert.equal(recovered, defaultDir);
+      assert.equal(promptCalls, 2);
+      const persisted = JSON.parse(
+        await readFile(join(defaultDir, "launcher.json"), "utf8")
+      ) as { dataDir?: string };
+      assert.equal(persisted.dataDir, defaultDir);
+    } finally {
+      await rm(fakeHome, { recursive: true, force: true });
+    }
   });
 
   it("boots with empty catalog, installs built-in adapter live, persists plugin, and serves setup endpoints", async () => {

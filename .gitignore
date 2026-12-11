@@ -2,6 +2,7 @@
 .claude
 .agents
 .ludens-data/
+data/
 dev/
 ops/
 node_modules/

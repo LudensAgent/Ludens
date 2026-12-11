@@ -58,6 +58,8 @@ npm install
 npm start
 ```
 
+首次交互式启动 `npm start` 时会提示确认一次数据存储目录（默认 `~/.ludens`，与代码安装目录解耦）并自动记住选择；后续可随时通过 `--data <目录>` 或环境变量 `LUDENS_DATA_DIR` 覆盖。
+
 > `@ludensagent/web` 依赖公开包 `@ludensagent/minecraft-3d-memory@0.11.8` 以提供 Voxel Atlas 离线寻路预览。如需接入真实的 Minecraft Java 1.20.1 服务器，可通过内置安装向导或 [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts) 安装 `@ludensagent/minecraft-adapter`。
 
 ### 启动控制面与 Web 控制台

@@ -17,7 +17,8 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { createAuditLog } from "@ludensagent/control-plane/audit";
@@ -356,11 +357,37 @@ export function parseServeArgs(argv: readonly string[]): ServeOptions {
 }
 
 /**
+ * Resolves the default `ludens setup` data directory, decoupled from both the
+ * installation directory and current working directory:
+ *   1. `LUDENS_DATA_DIR` environment variable (supports leading `~`)
+ *   2. `<homeDir>/.ludens`
+ */
+export function defaultSetupDataDir(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = homedir()
+): string {
+  const fromEnv = env.LUDENS_DATA_DIR?.trim();
+  if (fromEnv !== undefined && fromEnv.length > 0) {
+    if (fromEnv === "~") {
+      return homeDir;
+    }
+    if (fromEnv.startsWith("~/") || fromEnv.startsWith("~\\")) {
+      return join(homeDir, fromEnv.slice(2));
+    }
+    return fromEnv;
+  }
+  return join(homeDir, ".ludens");
+}
+
+/**
  * Parses arguments for `ludens setup`: starts the local control plane with an
  * optional `--catalog` and local no-auth default so first-time users can
  * install adapters and configure models visually in `#/setup`.
  */
-export function parseSetupArgs(argv: readonly string[]): ServeOptions {
+export function parseSetupArgs(
+  argv: readonly string[],
+  options?: { readonly env?: NodeJS.ProcessEnv; readonly homeDir?: string }
+): ServeOptions {
   const values = new Map<string, string>();
   const flags = new Set<string>();
   for (let index = 0; index < argv.length; index += 1) {
@@ -401,7 +428,9 @@ export function parseSetupArgs(argv: readonly string[]): ServeOptions {
     }
     values.set(name!, value);
   }
-  const dataDir = values.get("data") ?? "./data/local";
+  const dataDir =
+    values.get("data") ??
+    defaultSetupDataDir(options?.env, options?.homeDir);
   const catalogPath = values.get("catalog");
   const portValue = values.get("port");
   const port = portValue === undefined ? undefined : Number(portValue);
@@ -766,7 +795,7 @@ export function createSignalHandlers(
 
 const USAGE_TEXT = [
   "usage:",
-  "  ludens setup [--data ./data/local] [--host 127.0.0.1] [--port 7777] [--catalog <adapters.catalog.ts>] [--static <dir>] [--auth]",
+  "  ludens setup [--data ~/.ludens] [--host 127.0.0.1] [--port 7777] [--catalog <adapters.catalog.ts>] [--static <dir>] [--auth]",
   "  ludens serve --data <dir> --catalog <adapters.catalog.ts> [--host 127.0.0.1] [--port 7777] [--allow-remote] [--static <dir>] [--no-auth] [--no-recover] [--no-reclaim-lock] [--heartbeat-file <path>]",
   "  ludens supervise --data <dir> --catalog <adapters.catalog.ts> [serve options...] [--stall-seconds 30] [--shutdown-grace-seconds 90] [--max-restarts 10] [--restart-window-seconds 300] [--log-file <path>]",
   "  ludens daemon <start|stop|restart|status> --data <dir> [supervise options...]",

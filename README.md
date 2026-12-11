@@ -61,6 +61,8 @@ npm install
 npm start
 ```
 
+On first interactive launch, `npm start` prompts once for a data directory (default `~/.ludens`, decoupled from the install folder) and remembers your choice; override anytime with `--data <dir>` or `LUDENS_DATA_DIR`.
+
 > `@ludensagent/web` depends on the published `@ludensagent/minecraft-3d-memory@0.11.8` package for offline Voxel Atlas pathfinding preview. To connect a live Minecraft Java 1.20.1 server, install `@ludensagent/minecraft-adapter` via the built-in Setup Wizard or [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts).
 
 ### Run the Control Plane and Web Console
