@@ -12,6 +12,7 @@ import { OverviewPage } from "@ludensagent/web/pages/overview";
 import { SessionMindPanel } from "@ludensagent/web/pages/session-mind-panel";
 import { SessionUsagePanel } from "@ludensagent/web/pages/session-usage-panel";
 import { SettingsPage } from "@ludensagent/web/pages/settings";
+import { SetupPage } from "@ludensagent/web/pages/setup";
 import { reduceSessionEvents } from "@ludensagent/web/stream/session-model";
 import { createStreamStore } from "@ludensagent/web/stream/store";
 import { ToastProvider } from "@ludensagent/web/toast";
@@ -168,5 +169,48 @@ describe("English locale rendering coverage", () => {
       setLocale("en");
     });
     assertNoLeakedChinese(container.textContent ?? "", "SessionMindPanel after toggle");
+  });
+
+  it("renders the deployment security warning in SetupPage in both English and Simplified Chinese", async () => {
+    const setupFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          available: true,
+          environment: {
+            nodeVersion: "v24.0.0",
+            platform: "win32",
+            dataDir: "~/.ludens",
+            pluginsDir: "~/.ludens/plugins",
+            listenUrl: "http://127.0.0.1:7777",
+          },
+          plugins: [],
+          memory: { backend: "sqlite", sqliteNote: "Local SQLite" },
+          summary: {
+            enabledAdapterCount: 0,
+            providerCount: 0,
+            profileCount: 0,
+            sessionCount: 0,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    vi.stubGlobal("fetch", setupFetch);
+
+    await renderInEnglish(<SetupPage />);
+    const enBanner = container.querySelector('[aria-label="Deployment security warning"]');
+    expect(enBanner).not.toBeNull();
+    expect(enBanner?.textContent).toContain("Security Warning: Local Use Only");
+    expect(enBanner?.textContent).toContain("built-in authentication component");
+    expect(enBanner?.textContent).toContain("public internet");
+    assertNoLeakedChinese(container.textContent ?? "", "SetupPage");
+
+    act(() => {
+      setLocale("zh-CN");
+    });
+    const zhBanner = container.querySelector('[aria-label="部署安全警告"]');
+    expect(zhBanner).not.toBeNull();
+    expect(zhBanner?.textContent).toContain("安全警告：仅限本机使用，严禁公网部署");
+    expect(zhBanner?.textContent).toContain("未内置身份鉴权组件");
+    expect(zhBanner?.textContent).toContain("公网");
   });
 });

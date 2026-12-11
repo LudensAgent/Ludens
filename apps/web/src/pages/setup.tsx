@@ -975,6 +975,28 @@ export function SetupPage({
       />
 
       {setupError !== undefined && <ErrorNote error={setupError} />}
+      <aside
+        className={styles.securityBanner}
+        aria-label={tr("部署安全警告", "Deployment security warning")}
+      >
+        <span className={styles.securityBannerIcon} aria-hidden="true">
+          <IconAlert size={18} />
+        </span>
+        <div className={styles.securityBannerCopy}>
+          <strong className={styles.securityBannerTitle}>
+            {tr(
+              "安全警告：仅限本机使用，严禁公网部署",
+              "Security Warning: Local Use Only — Do Not Deploy Publicly"
+            )}
+          </strong>
+          <p className={styles.securityBannerText}>
+            {tr(
+              "当前版本未内置身份鉴权组件，任何可访问此页面的客户端均可直接修改配置、安装插件并操作 Agent。请务必仅在本机回环地址（127.0.0.1）运行，切勿直接部署或端口映射到公网。",
+              "This version does not include a built-in authentication component. Anyone who can reach this interface can modify settings, install plugins, and control Agents. Keep it bound to localhost (127.0.0.1) and never deploy or expose it directly to the public internet."
+            )}
+          </p>
+        </div>
+      </aside>
       {!setupLoading && !setupBackendAvailable && (
         <p className="note" data-tone="warning">
           {tr("当前控制面未挂载 ", "This Control Plane does not mount the ")}

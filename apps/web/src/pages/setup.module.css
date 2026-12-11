@@ -6,6 +6,46 @@
   width: 100%;
 }
 
+/* Deployment Security Warning Banner */
+.securityBanner {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.78rem;
+  padding: clamp(12px, 1.3vw, 16px) clamp(14px, 1.8vw, 20px);
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--warning-dot) 42%, var(--line));
+  border-inline-start: 4px solid var(--warning-dot);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.securityBannerIcon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--warning);
+}
+
+.securityBannerCopy {
+  display: grid;
+  gap: 0.22rem;
+  min-width: 0;
+}
+
+.securityBannerTitle {
+  font-size: 0.94rem;
+  font-weight: 660;
+  line-height: 1.35;
+}
+
+.securityBannerText {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
 /* Environment & Readiness Strip */
 .envStrip {
   display: grid;
