@@ -36,13 +36,13 @@
 <details>
   <summary><strong>Table of Contents</strong></summary>
 
+- [Quick start](#quick-start)
+  - [Option 1: Install via npm (Recommended)](#option-1-install-via-npm-recommended)
+  - [Option 2: Install from Git source](#option-2-install-from-git-source)
 - [About Ludens](#about-ludens)
   - [Architecture](#architecture)
   - [Repository layout](#repository-layout)
 - [Paper](#paper)
-- [Quick start](#quick-start)
-  - [Option 1: Install via npm (Recommended)](#option-1-install-via-npm-recommended)
-  - [Option 2: Install from Git source](#option-2-install-from-git-source)
 - [Features](#features)
 - [Advanced usage](#advanced-usage)
   - [Run the Control Plane and Web Console](#run-the-control-plane-and-web-console)
@@ -57,6 +57,40 @@
 - [License](#license)
 
 </details>
+
+## Quick start
+
+Requires **Node.js 24+** (`>=22.15.0`, verified on `v24.14.1`) and **npm 10+**.
+
+> Using an AI coding agent to install and verify Ludens? Point it to [`INSTALL.md`](INSTALL.md).
+
+### Option 1: Install via npm (Recommended)
+
+```sh
+npm install -g @ludensagent/ludens
+ludens
+```
+
+Or run directly without a global install:
+
+```sh
+npx @ludensagent/ludens
+```
+
+### Option 2: Install from Git source
+
+Backend workspaces run `.ts` source directly via Node 24 native type stripping without a build step:
+
+```sh
+git clone https://github.com/LudensAgent/Ludens.git
+cd Ludens
+npm install
+npm start
+```
+
+On first interactive launch, Ludens prompts once for a data directory (default `~/.ludens`, decoupled from the install folder) and remembers your choice; override anytime with `--data <dir>` or `LUDENS_DATA_DIR`.
+
+> `@ludensagent/web` depends on the published `@ludensagent/minecraft-3d-memory@0.11.8` package for offline Voxel Atlas pathfinding preview. To connect a live Minecraft Java 1.20.1 server, install `@ludensagent/minecraft-adapter` via the built-in Setup Wizard or [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts).
 
 ## About Ludens
 
@@ -127,40 +161,6 @@ and adapter runtimes are linked statically through an operator-controlled catalo
 
 </details>
 -->
-
-## Quick start
-
-Requires **Node.js 24+** (`>=22.15.0`, verified on `v24.14.1`) and **npm 10+**.
-
-> Using an AI coding agent to install and verify Ludens? Point it to [`INSTALL.md`](INSTALL.md).
-
-### Option 1: Install via npm (Recommended)
-
-```sh
-npm install -g @ludensagent/ludens
-ludens
-```
-
-Or run directly without a global install:
-
-```sh
-npx @ludensagent/ludens
-```
-
-### Option 2: Install from Git source
-
-Backend workspaces run `.ts` source directly via Node 24 native type stripping without a build step:
-
-```sh
-git clone https://github.com/LudensAgent/Ludens.git
-cd Ludens
-npm install
-npm start
-```
-
-On first interactive launch, Ludens prompts once for a data directory (default `~/.ludens`, decoupled from the install folder) and remembers your choice; override anytime with `--data <dir>` or `LUDENS_DATA_DIR`.
-
-> `@ludensagent/web` depends on the published `@ludensagent/minecraft-3d-memory@0.11.8` package for offline Voxel Atlas pathfinding preview. To connect a live Minecraft Java 1.20.1 server, install `@ludensagent/minecraft-adapter` via the built-in Setup Wizard or [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts).
 
 ## Features
 

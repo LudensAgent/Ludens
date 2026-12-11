@@ -36,13 +36,13 @@
 <details>
   <summary><strong>目录</strong></summary>
 
+- [快速开始](#快速开始)
+  - [方式一：通过 npm 直接安装（推荐）](#方式一通过-npm-直接安装推荐)
+  - [方式二：通过 Git 源码安装](#方式二通过-git-源码安装)
 - [关于 Ludens](#关于-ludens)
   - [架构概览](#架构概览)
   - [仓库结构](#仓库结构)
 - [论文](#论文)
-- [快速开始](#快速开始)
-  - [方式一：通过 npm 直接安装（推荐）](#方式一通过-npm-直接安装推荐)
-  - [方式二：通过 Git 源码安装](#方式二通过-git-源码安装)
 - [核心特性](#核心特性)
 - [进阶用法](#进阶用法)
   - [启动控制面与 Web 控制台](#启动控制面与-web-控制台)
@@ -57,6 +57,40 @@
 - [许可证](#许可证)
 
 </details>
+
+## 快速开始
+
+需要 **Node.js 24+**（`>=22.15.0`，已验证版本 `v24.14.1`）与 **npm 10+**。
+
+> 使用 AI Agent 自动安装与体检？直接让你的 Agent 读取并执行 [`INSTALL.md`](INSTALL.md)。
+
+### 方式一：通过 npm 直接安装（推荐）
+
+```sh
+npm install -g @ludensagent/ludens
+ludens
+```
+
+也可以免全局安装直接启动：
+
+```sh
+npx @ludensagent/ludens
+```
+
+### 方式二：通过 Git 源码安装
+
+后端工作区利用 Node 24 原生 TypeScript 类型擦除直接运行 `.ts` 源码，无需额外编译：
+
+```sh
+git clone https://github.com/LudensAgent/Ludens.git
+cd Ludens
+npm install
+npm start
+```
+
+首次交互式启动时会提示确认一次数据存储目录（默认 `~/.ludens`，与安装目录解耦）并自动记住选择；后续可随时通过 `--data <目录>` 或环境变量 `LUDENS_DATA_DIR` 覆盖。
+
+> `@ludensagent/web` 依赖公开包 `@ludensagent/minecraft-3d-memory@0.11.8` 以提供 Voxel Atlas 离线寻路预览。如需接入真实的 Minecraft Java 1.20.1 服务器，可通过内置安装向导或 [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts) 安装 `@ludensagent/minecraft-adapter`。
 
 ## 关于 Ludens
 
@@ -124,40 +158,6 @@ Ludens 是面向自主游戏 Agent 的通用框架，采用 TypeScript Monorepo 
 
 </details>
 -->
-
-## 快速开始
-
-需要 **Node.js 24+**（`>=22.15.0`，已验证版本 `v24.14.1`）与 **npm 10+**。
-
-> 使用 AI Agent 自动安装与体检？直接让你的 Agent 读取并执行 [`INSTALL.md`](INSTALL.md)。
-
-### 方式一：通过 npm 直接安装（推荐）
-
-```sh
-npm install -g @ludensagent/ludens
-ludens
-```
-
-也可以免全局安装直接启动：
-
-```sh
-npx @ludensagent/ludens
-```
-
-### 方式二：通过 Git 源码安装
-
-后端工作区利用 Node 24 原生 TypeScript 类型擦除直接运行 `.ts` 源码，无需额外编译：
-
-```sh
-git clone https://github.com/LudensAgent/Ludens.git
-cd Ludens
-npm install
-npm start
-```
-
-首次交互式启动时会提示确认一次数据存储目录（默认 `~/.ludens`，与安装目录解耦）并自动记住选择；后续可随时通过 `--data <目录>` 或环境变量 `LUDENS_DATA_DIR` 覆盖。
-
-> `@ludensagent/web` 依赖公开包 `@ludensagent/minecraft-3d-memory@0.11.8` 以提供 Voxel Atlas 离线寻路预览。如需接入真实的 Minecraft Java 1.20.1 服务器，可通过内置安装向导或 [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts) 安装 `@ludensagent/minecraft-adapter`。
 
 ## 核心特性
 
