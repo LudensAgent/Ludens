@@ -235,6 +235,118 @@ test("slid history contributes a bounded excerpt of attributed transcript eviden
     const rendered = result.request.messages.find((message) => message.content?.includes(`[${bridgeId}]`))?.content;
     assert.match(rendered ?? "", /Tool result: "Found a matching record"/);
   });
+
+  await t.test("large block stride captures high-urgency non-chatty events, wakeup notes, and stripped execution errors", async (t) => {
+    const deathNotice: MindMessage = {
+      id: "msg_evt_death",
+      role: "user",
+      createdAt: 1000,
+      metadata: { synthetic: true, source: "event" },
+      content:
+        "[Event observation]\nsource: minecraft-mineflayer | category: player | type: player.death | urgency: high\nsummary: player died [at (92,82,46); last_hurt_by=zombie] | payload={\"type\":\"player.death\"}",
+    };
+    const hurtChatter: MindMessage = {
+      id: "msg_evt_hurt",
+      role: "user",
+      createdAt: 1001,
+      metadata: { synthetic: true, source: "event" },
+      content:
+        "[Event observation]\nsource: minecraft-mineflayer | category: player | type: player.hurt | urgency: high\nsummary: player was hurt by zombie | payload={}",
+    };
+    const criticalOpportunity: MindMessage = {
+      id: "msg_evt_crit",
+      role: "user",
+      createdAt: 1002,
+      metadata: { synthetic: true, source: "event" },
+      content:
+        "[Event observation]\nsource: ludens.learning | category: learning | type: ludens.learning.opportunity | urgency: critical\nsummary: setback:player.death",
+    };
+    const wakeupCall: MindMessage = {
+      id: "msg_wakeup_call",
+      role: "assistant",
+      createdAt: 1003,
+      content: "Waiting in dirt shelter until dawn.",
+      toolCalls: [
+        {
+          id: "call_wakeup",
+          name: "session__schedule_wakeup",
+          arguments: { afterSeconds: 60, note: "Dawn plan: craft stone gear then recover drops at (92,82,46)." },
+        },
+      ],
+    };
+    const wakeupResult = toolResultMessage("msg_wakeup_res", "call_wakeup", undefined, {
+      content: "{\"scheduled\":{\"afterSeconds\":60}}",
+      metadata: { toolName: "session__schedule_wakeup", toolResultStatus: "completed" },
+    });
+    const execCall = assistantToolCall("msg_exec_call", "call_exec");
+    const execFail = toolResultMessage("msg_exec_res", "call_exec", undefined, {
+      content: "Execution exec_258fdfba-9142-4472-902e-22c2d4c60e57 failed. headroom_blocked: mine block above first.",
+      metadata: { toolName: "skill__sequence", toolResultStatus: "failed" },
+    });
+    const duplicateDeathNotice: MindMessage = {
+      ...deathNotice,
+      id: "msg_evt_death_older",
+      createdAt: 999,
+    };
+    const lowUrgencyNotice: MindMessage = {
+      id: "msg_evt_low",
+      role: "user",
+      createdAt: 998,
+      metadata: { synthetic: true, source: "event" },
+      content:
+        "[Event observation]\nsource: minecraft-mineflayer | category: player | type: player.respawned | urgency: low\nsummary: server respawned player in overworld",
+    };
+    const dupNoteCall: MindMessage = {
+      id: "msg_dup_note_call",
+      role: "assistant",
+      createdAt: 1004,
+      content: "Same note as statement.",
+      toolCalls: [
+        { id: "call_dup_note", name: "skill__queue_next", arguments: { note: "Same note as statement." } },
+        { id: "call_empty_note", name: "bad name!", arguments: { note: "   " } },
+        { id: "call_fallback_label", name: "bad name!", arguments: { note: "Older fallback note." } },
+      ],
+    };
+    const dupNoteRes = [
+      toolResultMessage("msg_dup_note_res", "call_dup_note", undefined, { content: "OK." }),
+      toolResultMessage("msg_empty_note_res", "call_empty_note", undefined, { content: "OK." }),
+      toolResultMessage("msg_fb_note_res", "call_fallback_label", undefined, { content: "OK." }),
+    ];
+    // Place death + wakeup ~50 messages before the end of an 83-message slid block (116 > 115 => unread seq 1..83).
+    const largeSkipped = [
+      ...Array.from({ length: 25 }, (_, index) => user(`msg_early_${index}`)),
+      lowUrgencyNotice,
+      duplicateDeathNotice,
+      deathNotice,
+      hurtChatter,
+      criticalOpportunity,
+      dupNoteCall,
+      ...dupNoteRes,
+      wakeupCall,
+      wakeupResult,
+      ...Array.from({ length: 45 }, (_, index) => user(`msg_mid_${index}`)),
+      execCall,
+      execFail,
+    ];
+    const largeRetained = Array.from({ length: 33 }, (_, index) => user(`msg_keep_${index}`));
+    const harness = await createHarness({ messages: [...largeSkipped, ...largeRetained] });
+    t.after(harness.cleanup);
+    const result = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        profile: { ...profile({ maxDynamicEntries: 14 }), maxHistoryMessages: 115, historyRetainMessages: 32 },
+        trigger: { type: "scheduled", reason: "tick" },
+      })
+    );
+    const rendered = result.request.messages.find((message) => message.content?.includes(`[${bridgeId}]`))?.content ?? "";
+    const excerpt = rendered.split(`[${bridgeId}] (signal, historical, extracted)\n`)[1]?.split("\nNote:")[0] ?? "";
+    assert.ok(excerpt.length > 0 && excerpt.length <= 900);
+    assert.match(excerpt, /Event \(ludens\.learning\.opportunity\): "setback:player\.death"/);
+    assert.match(excerpt, /Event \(player\.death\): "player died \[at \(92,82,46\); last_hurt_by=zombie\]"/);
+    assert.doesNotMatch(excerpt, /player\.hurt/);
+    assert.match(excerpt, /Planned note \(session__schedule_wakeup\): "Dawn plan: craft stone gear then recover drops/);
+    assert.match(excerpt, /Tool result \(skill__sequence, failed\): "headroom_blocked: mine block above first\."/);
+    assert.doesNotMatch(excerpt, /exec_258fdfba/);
+  });
 });
 
 test("engine reports errors and cancellation while reading slid history", async (t) => {

@@ -12,6 +12,7 @@ import {
   MAX_THINKING_GUIDANCE_CHARS,
   THINKING_GUIDANCE_HEADER,
 } from "@ludensagent/core/context/guidance.ts";
+import { SLID_HISTORY_BRIDGE_ENTRY_ID } from "@ludensagent/core/context/history-bridge.ts";
 import { contextProfileFieldIssue } from "@ludensagent/core/context/profile.ts";
 import { DEFAULT_TAIL_BUDGET_RATIO } from "@ludensagent/core/context/types.ts";
 import type {
@@ -630,6 +631,8 @@ function sortRetrieved(entries: ContextEntry[]): ContextEntry[] {
   return [...entries].sort(
     (a, b) =>
       (b.importance ?? 1) - (a.importance ?? 1) ||
+      Number(b.id === SLID_HISTORY_BRIDGE_ENTRY_ID) -
+        Number(a.id === SLID_HISTORY_BRIDGE_ENTRY_ID) ||
       FRESHNESS_RANK[b.freshness] - FRESHNESS_RANK[a.freshness] ||
       b.createdAt - a.createdAt ||
       compareIds(a.id, b.id)
@@ -794,6 +797,23 @@ export function selectContext(
   }> = [];
   const selectedSignals: ContextEntry[] = [];
   const seenDynamicIds = new Set(requiredDynamic.map((entry) => entry.id));
+  const seenRetrievedIds = new Set(seenDynamicIds);
+  const candidateRetrievedCount = retrievedEntries.filter((entry) => {
+    if (seenRetrievedIds.has(entry.id)) return false;
+    seenRetrievedIds.add(entry.id);
+    return true;
+  }).length;
+  // Reserve a small Continuity/Memory floor against ambient observation/external
+  // signals when capacity allows so 14+ live observations cannot starve
+  // slid-history-bridge or recalled memories to zero; unused slots backfill below.
+  const reservedRetrievedSlots =
+    candidateRetrievedCount === 0 || optionalSignalCap < 4
+      ? 0
+      : Math.min(
+          candidateRetrievedCount,
+          optionalSignalCap >= 12 ? 3 : optionalSignalCap >= 8 ? 2 : 1
+        );
+  const ambientSignalCap = optionalSignalCap - reservedRetrievedSlots;
   let signalTokens = 0;
   const orderedSignals = sortSignals(signals);
   const terminalExecutionIds = new Set(orderedSignals
@@ -813,50 +833,70 @@ export function selectContext(
       references: [...(pose.references ?? []), ...(assets.references ?? [])],
     }),
   } : undefined;
-  for (const signal of orderedSignals) {
-    const startedExecutionId = /^continuation:started:(.+):[^:]+$/.exec(signal.id)?.[1];
-    if (startedExecutionId !== undefined && terminalExecutionIds.has(startedExecutionId)) continue;
-    if (snapshot && signal === assets) continue;
-    const entry = snapshot && signal === pose ? snapshot.combined : signalEntry(signal);
-    if (seenDynamicIds.has(entry.id)) {
-      droppedEntries.push({ entry, reason: "duplicate" });
-      continue;
+  const dropSignalForCap = (entry: ContextEntry): void => {
+    if (snapshot && entry === snapshot.combined) {
+      droppedEntries.push(
+        { entry: snapshot.pose, reason: "max_dynamic_entries" },
+        { entry: snapshot.assets, reason: "max_dynamic_entries" }
+      );
+    } else {
+      droppedEntries.push({ entry, reason: "max_dynamic_entries" });
     }
+  };
+  const tryAdmitSignalWithinTokenLimit = (
+    entry: ContextEntry,
+    tokenLimit: number
+  ): void => {
     const tokens = estimateEntryTokens(entry, estimator);
-    if (selectedSignals.length >= optionalSignalCap) {
-      if (snapshot && entry === snapshot.combined) {
-        droppedEntries.push(
-          { entry: snapshot.pose, reason: "max_dynamic_entries" },
-          { entry: snapshot.assets, reason: "max_dynamic_entries" }
-        );
-      } else {
-        droppedEntries.push({ entry, reason: "max_dynamic_entries" });
-      }
-      continue;
-    }
-    if (signalTokens + tokens > optionalTailLimit) {
+    if (signalTokens + tokens > tokenLimit) {
       if (snapshot && entry === snapshot.combined) {
         const poseTokens = estimateEntryTokens(snapshot.pose, estimator);
-        if (signalTokens + poseTokens <= optionalTailLimit) {
+        if (signalTokens + poseTokens <= tokenLimit) {
           selectedSignals.push(snapshot.pose);
           seenDynamicIds.add(snapshot.pose.id);
           signalTokens += poseTokens;
           droppedEntries.push({ entry: snapshot.assets, reason: "over_limit" });
-        } else {
-          droppedEntries.push(
-            { entry: snapshot.pose, reason: "over_limit" },
-            { entry: snapshot.assets, reason: "over_limit" }
-          );
+          return;
         }
+        droppedEntries.push(
+          { entry: snapshot.pose, reason: "over_limit" },
+          { entry: snapshot.assets, reason: "over_limit" }
+        );
       } else {
         droppedEntries.push({ entry, reason: "over_limit" });
       }
-      continue;
+      return;
     }
     selectedSignals.push(entry);
     if (snapshot && entry === snapshot.combined) seenDynamicIds.add(snapshot.assets.id);
     seenDynamicIds.add(entry.id);
     signalTokens += tokens;
+  };
+  const deferredSignals: ContextEntry[] = [];
+  const deferredIds = new Set<string>();
+  for (const signal of orderedSignals) {
+    const startedExecutionId = /^continuation:started:(.+):[^:]+$/.exec(signal.id)?.[1];
+    if (startedExecutionId !== undefined && terminalExecutionIds.has(startedExecutionId)) continue;
+    if (snapshot && signal === assets) continue;
+    const entry = snapshot && signal === pose ? snapshot.combined : signalEntry(signal);
+    if (seenDynamicIds.has(entry.id) || deferredIds.has(entry.id)) {
+      droppedEntries.push({ entry, reason: "duplicate" });
+      continue;
+    }
+    if (selectedSignals.length >= optionalSignalCap) {
+      dropSignalForCap(entry);
+      continue;
+    }
+    if (
+      (signal.kind === "observation" || signal.kind === "external") &&
+      selectedSignals.length >= ambientSignalCap
+    ) {
+      deferredSignals.push(entry);
+      deferredIds.add(entry.id);
+      if (snapshot && entry === snapshot.combined) deferredIds.add(snapshot.assets.id);
+      continue;
+    }
+    tryAdmitSignalWithinTokenLimit(entry, optionalTailLimit);
   }
 
   // Retrieval fits the remaining tail share; it is never allowed to evict
@@ -884,6 +924,22 @@ export function selectContext(
     seenDynamicIds.add(entry.id);
     retrievedTokens += tokens;
     retrievedCount += 1;
+  }
+
+  if (deferredSignals.length > 0) {
+    const totalSignalCap = Math.max(0, optionalSignalCap - retrievedCount);
+    const remainingSignalTokenLimit = Math.max(0, optionalTailLimit - retrievedTokens);
+    for (const entry of deferredSignals) {
+      if (seenDynamicIds.has(entry.id)) {
+        droppedEntries.push({ entry, reason: "duplicate" });
+        continue;
+      }
+      if (selectedSignals.length >= totalSignalCap) {
+        dropSignalForCap(entry);
+        continue;
+      }
+      tryAdmitSignalWithinTokenLimit(entry, remainingSignalTokenLimit);
+    }
   }
 
   if (snapshot) {
