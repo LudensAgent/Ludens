@@ -4,7 +4,10 @@ import { testContext } from "../tools/helpers.ts";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAgendaStore, createAgendaTools, createFileAgendaPersistence, createInMemoryAgendaPersistence, type AgendaItem } from "@ludensagent/core/context-state";
+import {
+  createAgendaStore, createAgendaTools, createFileAgendaPersistence, createInMemoryAgendaPersistence,
+  type AgendaItem, type AgendaItemHorizon, type AgendaItemStatus, type AgendaLimits, type AgendaRecord,
+} from "@ludensagent/core/context-state";
 
 test("agenda deduplicates matching open and active items across languages", async () => {
   for (const [original, similar] of [
@@ -218,4 +221,117 @@ test("agenda list projects human-readable createdAge and updatedAge from the inj
   };
   assert.equal(zeroItem.createdAge, undefined);
   assert.equal(zeroItem.updatedAge, undefined);
+});
+
+test("later reserve protects long-horizon items from open-item eviction", async () => {
+  const cases: Array<{
+    label: string;
+    limits?: Partial<AgendaLimits>;
+    steps: Array<{ text: string; horizon?: AgendaItemHorizon; activate?: boolean }>;
+    expected: Array<[string, AgendaItemStatus]>;
+    liveCount: number;
+  }> = [
+    {
+      label: "default reserve keeps every later item while the oldest soon item is shed",
+      steps: [
+        { text: "later alpha" }, { text: "later beta" }, { text: "later gamma" },
+        ...Array.from({ length: 10 }, (_, i) => ({ text: "soon " + (i + 1), horizon: "soon" as const })),
+      ],
+      expected: [
+        ["later alpha", "open"], ["later beta", "open"], ["later gamma", "open"],
+        ["soon 1", "dropped"], ["soon 2", "open"], ["soon 10", "open"],
+      ],
+      liveCount: 12,
+    },
+    {
+      label: "later overflow above the reserve sheds only the excess later item, then soon items",
+      limits: { maxOpenItems: 6, minLaterReserve: 4 },
+      steps: [
+        { text: "later 1" }, { text: "later 2" }, { text: "later 3" }, { text: "later 4" }, { text: "later 5" },
+        { text: "soon 1", horizon: "soon" }, { text: "soon 2", horizon: "soon" }, { text: "soon 3", horizon: "soon" },
+      ],
+      expected: [
+        ["later 1", "dropped"], ["later 2", "open"], ["later 3", "open"], ["later 4", "open"], ["later 5", "open"],
+        ["soon 1", "dropped"], ["soon 2", "open"], ["soon 3", "open"],
+      ],
+      liveCount: 6,
+    },
+    {
+      label: "zero reserve reproduces later-first eviction",
+      limits: { maxOpenItems: 3, minLaterReserve: 0 },
+      steps: [
+        { text: "later 1" }, { text: "later 2" },
+        { text: "soon 1", horizon: "soon" }, { text: "soon 2", horizon: "soon" },
+      ],
+      expected: [
+        ["later 1", "dropped"], ["later 2", "open"], ["soon 1", "open"], ["soon 2", "open"],
+      ],
+      liveCount: 3,
+    },
+    {
+      label: "no open soon items fall back to dropping the oldest open later item without touching active items",
+      limits: { maxOpenItems: 2, minLaterReserve: 2 },
+      steps: [
+        { text: "soon anchor", horizon: "soon", activate: true }, { text: "later 1" }, { text: "later 2" },
+      ],
+      expected: [["soon anchor", "active"], ["later 1", "dropped"], ["later 2", "open"]],
+      liveCount: 2,
+    },
+  ];
+
+  for (const { label, limits, steps, expected, liveCount } of cases) {
+    let now = 0;
+    const store = createAgendaStore({ clock: () => ++now, ...(limits === undefined ? {} : { limits }) });
+    for (const step of steps) {
+      const [item] = await store.add([{
+        text: step.text, ...(step.horizon === undefined ? {} : { horizon: step.horizon }),
+      }]);
+      assert.equal(item.deduplicated, false, `${label}: ${step.text} should be a new item`);
+      if (step.activate) await store.activateForWorkspace(item.id, "ws_" + item.id);
+    }
+    const items = await store.list({ status: "all" });
+    const byText = new Map(items.map(item => [item.text, item]));
+    for (const [text, status] of expected) {
+      assert.equal(byText.get(text)?.status, status, `${label}: ${text}`);
+    }
+    const live = items.filter(item => item.status === "open" || item.status === "active");
+    assert.equal(live.length, liveCount, `${label}: live item count`);
+  }
+
+  // Persisted state can hold several active items; an over-capacity write must stop instead of evicting them.
+  const persisted: AgendaRecord = {
+    lastId: 3,
+    items: [1, 2, 3].map(index => ({
+      id: "ag_" + index, text: "active " + index, kind: "goal", horizon: "later", status: "active",
+      attempts: 1, createdAt: index, updatedAt: index, workspaceId: "ws_" + index,
+    })),
+  };
+  const store = createAgendaStore({
+    persistence: {
+      async load() { return structuredClone(persisted); },
+      async save(record) { Object.assign(persisted, structuredClone(record)); },
+    },
+    limits: { maxOpenItems: 2, minLaterReserve: 2 },
+  });
+  const [overflowing] = await store.add([{ text: "new open item" }]);
+  assert.equal(overflowing.deduplicated, false);
+  assert.equal(overflowing.status, "dropped");
+  for (const id of ["ag_1", "ag_2", "ag_3"]) {
+    assert.equal((await store.get(id))?.status, "active", `${id} stays active`);
+  }
+});
+
+test("minLaterReserve validation rejects invalid limits and derives a fitting default", () => {
+  const invalid: Array<[string, Partial<AgendaLimits> & Record<string, unknown>, RegExp]> = [
+    ["negative reserve", { minLaterReserve: -1 }, /minLaterReserve must be a non-negative integer within maxOpenItems/],
+    ["fractional reserve", { minLaterReserve: 1.5 }, /minLaterReserve must be a non-negative integer within maxOpenItems/],
+    ["reserve above maxOpenItems", { maxOpenItems: 3, minLaterReserve: 4 }, /minLaterReserve must be a non-negative integer within maxOpenItems/],
+    ["unknown limit key", { unknownLimit: 1 }, /unknownLimit must be a positive integer agenda limit/],
+  ];
+  for (const [label, limits, pattern] of invalid) {
+    assert.throws(() => createAgendaStore({ limits }), pattern, label);
+  }
+  // A custom maxOpenItems below the default reserve derives a fitting reserve instead of throwing.
+  assert.doesNotThrow(() => createAgendaStore({ limits: { maxOpenItems: 3 } }));
+  assert.doesNotThrow(() => createAgendaStore({ limits: { maxOpenItems: 2, minLaterReserve: 0 } }));
 });

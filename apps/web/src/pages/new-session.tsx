@@ -103,7 +103,7 @@ export function NewSessionPage() {
   const [maxTokens, setMaxTokens] = useState("");
   const [maxFailures, setMaxFailures] = useState("5");
   const [heartbeat, setHeartbeat] = useState("120");
-  const [reflex, setReflex] = useState(false);
+  const [reflex, setReflex] = useState(true);
   const [llmTrace, setLlmTrace] = useState(false);
   const [skillMetrics, setSkillMetrics] = useState(false);
   const [affectEnabled, setAffectEnabled] = useState(false);

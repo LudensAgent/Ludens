@@ -21,7 +21,7 @@ export function createReferenceToolPackages(): ToolPackageInput[] {
         tags: ["resource", "knowledge", "memory", "capability"],
         toolNames: ["resource__query", "resource__read"],
         quickGuide:
-          "resource__query takes a source (memory, knowledge, cognitive, worldState, spatial, capability), query, and optional providerIds, limit, cursor. Use source \"spatial\" for observed spatial facts when a spatial provider is available in this Session. resource__read takes ref (\"doc_N\") or providerId+documentId plus optional version, section, contentHash, mode, cursor. Follow nextCursor (\"cur_N\") for more pages. Discovery does not authorize execution.",
+          "resource__query takes a source (memory, knowledge, cognitive, worldState, spatial, capability), query, and optional providerIds, limit, cursor. Use source \"knowledge\" to verify exact-version game mechanics, occurrence/distribution conditions, numeric rules, and manuals before planning around version-sensitive assumptions (can run in parallel with other read-only lookups). Use source \"spatial\" for observed spatial facts when a spatial provider is available in this Session. resource__read takes ref (\"doc_N\") or providerId+documentId plus optional version, section, contentHash, mode, cursor. Follow nextCursor (\"cur_N\") for more pages. Discovery does not authorize execution.",
         documents: [
           { id: "query", title: "Querying resources" },
           { id: "read", title: "Reading a reference" },

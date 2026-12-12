@@ -886,7 +886,12 @@ export function selectContext(
     retrievedCount += 1;
   }
 
-  if (snapshot && selectedSignals.length + retrievedCount < optionalSignalCap) {
+  if (snapshot) {
+    // The combined snapshot was admitted as one logical observation, so
+    // splitting it admits no new signal and displaces no other signal or
+    // retrieved fact. Split whenever the token budget allows, even when the
+    // entry cap is already full: merging inventory back into the volatile
+    // state snapshot would otherwise force it to re-enter the volatile tail.
     const index = selectedSignals.indexOf(snapshot.combined);
     if (index >= 0) {
       const extra = estimateEntryTokens(snapshot.pose, estimator) + estimateEntryTokens(snapshot.assets, estimator)

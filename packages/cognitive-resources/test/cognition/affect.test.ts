@@ -12,22 +12,22 @@ function expectVector(actual: affect.AffectVector, expected: readonly number[], 
 
 test("online relaxation follows the supplied activity and progress facts", () => {
   for (const [name, mode, energy, opts, expected] of [
-    ["healthy work recovers low energy", "working", 0.5, undefined, [0.509, 0.5, 0.48425, 0.49325, 0.4964]],
-    ["healthy work slowly drains high energy", "working", 0.9, {}, [0.8975, 0.5, 0.48425, 0.49325, 0.4964]],
-    ["healthy work floors energy at baseline", "working", 0.751, {}, [0.75, 0.5, 0.48425, 0.49325, 0.4964]],
-    ["stalled work", "working", 0.5, { stalled: true }, [0.495, 0.51125, 0.5225, 0.49325, 0.4964]],
-    ["all-blocked stalled work", "working", 0.5, { stalled: true, allBlocked: true }, [0.495, 0.51125, 0.545, 0.49325, 0.4964]],
-    ["frequent failures", "working", 0.5, { highFailureRate: true }, [0.49625, 0.5, 0.48425, 0.49325, 0.4964]],
+    ["healthy work recovers low energy", "working", 0.5, undefined, [0.509, 0.5, 0.4775, 0.49325, 0.4964]],
+    ["healthy work slowly drains high energy", "working", 0.9, {}, [0.8975, 0.5, 0.4775, 0.49325, 0.4964]],
+    ["healthy work floors energy at baseline", "working", 0.751, {}, [0.75, 0.5, 0.4775, 0.49325, 0.4964]],
+    ["stalled work", "working", 0.5, { stalled: true }, [0.495, 0.51125, 0.49325, 0.49325, 0.4964]],
+    ["all-blocked stalled work", "working", 0.5, { stalled: true, allBlocked: true }, [0.495, 0.51125, 0.5, 0.49325, 0.4964]],
+    ["frequent failures", "working", 0.5, { highFailureRate: true }, [0.49625, 0.5, 0.4775, 0.49325, 0.4964]],
     ["stall takes precedence over frequent failures", "working", 0.5, { stalled: true, highFailureRate: true },
-      [0.495, 0.51125, 0.5225, 0.49325, 0.4964]],
-    ["waiting", "waiting", 0.5, {}, [0.53, 0.545, 0.48425, 0.49325, 0.4964]],
-    ["idle", "idle", 0.5, {}, [0.53, 0.455, 0.48425, 0.49325, 0.4964]],
+      [0.495, 0.51125, 0.49325, 0.49325, 0.4964]],
+    ["waiting", "waiting", 0.5, {}, [0.53, 0.545, 0.4775, 0.49325, 0.4964]],
+    ["idle", "idle", 0.5, {}, [0.53, 0.455, 0.4775, 0.49325, 0.4964]],
   ] as const) expectVector(affect.relaxAffect({ ...middle, energy }, 54, mode, opts), expected, name);
   for (const dt of [0, -1, NaN, Infinity]) {
     expectVector(affect.relaxAffect({ ...middle, energy: Infinity, boredom: -1, curiosity: 2 }, dt, "working"),
       [0, 0, 0.5, 0.5, 1], String(dt));
   }
-  expectVector(affect.relaxAffect({ ...middle, curiosity: 1 }, 10800, "working"), [0.6, 0.5, 0.325, 0.425, 0.56], "long online interval");
+  expectVector(affect.relaxAffect({ ...middle, curiosity: 1 }, 10800, "working"), [0.6, 0.5, 0.25, 0.425, 0.56], "long online interval");
 });
 
 test("events change only their specified dimensions", () => {
@@ -36,19 +36,19 @@ test("events change only their specified dimensions", () => {
     [{ type: "execution_completed", sameActionStreak: 4 }, undefined, [0.5, 0.49, 0.48, 0.5, 0.5]],
     [{ type: "execution_completed", sameActionStreak: 4 }, { stalled: true }, [0.5, 0.5, 0.5, 0.5, 0.5]],
     [{ type: "execution_completed", sameActionStreak: 5 }, undefined, [0.5, 0.515, 0.48, 0.5, 0.5]],
-    [{ type: "execution_completed", sameActionStreak: 5 }, { stalled: true }, [0.5, 0.53, 0.52, 0.5, 0.5]],
+    [{ type: "execution_completed", sameActionStreak: 5 }, { stalled: true }, [0.5, 0.53, 0.51, 0.5, 0.5]],
     [{ type: "execution_completed", sameActionStreak: 4 }, { milestoneStalled: true }, [0.5, 0.5, 0.48, 0.5, 0.5]],
     [{ type: "execution_completed", sameActionStreak: 6 }, { milestoneStalled: true }, [0.5, 0.515, 0.48, 0.5, 0.5]],
-    [{ type: "execution_failed" }, undefined, [0.5, 0.5, 0.525, 0.495, 0.5]],
+    [{ type: "execution_failed" }, undefined, [0.5, 0.5, 0.512, 0.495, 0.5]],
     [{ type: "repetition_detected" }, undefined, [0.5, 0.515, 0.52, 0.5, 0.5]],
-    [{ type: "severe_setback" }, undefined, [0.42, 0.5, 0.68, 0.38, 0.5]],
-    [{ type: "minor_setback" }, undefined, [0.5, 0.5, 0.54, 0.5, 0.5]],
-    [{ type: "novelty" }, undefined, [0.5, 0.44, 0.5, 0.53, 0.58]],
-    [{ type: "novelty", strength: 0.5 }, undefined, [0.5, 0.47, 0.5, 0.515, 0.54]],
+    [{ type: "severe_setback" }, undefined, [0.45, 0.5, 0.60, 0.42, 0.5]],
+    [{ type: "minor_setback" }, undefined, [0.5, 0.5, 0.515, 0.5, 0.5]],
+    [{ type: "novelty" }, undefined, [0.5, 0.44, 0.46, 0.53, 0.58]],
+    [{ type: "novelty", strength: 0.5 }, undefined, [0.5, 0.47, 0.48, 0.515, 0.54]],
     [{ type: "novelty", strength: -1 }, undefined, [0.5, 0.5, 0.5, 0.5, 0.5]],
-    [{ type: "novelty", strength: 2 }, undefined, [0.5, 0.44, 0.5, 0.53, 0.58]],
-    [{ type: "stagnant_run" }, { stalled: true }, [0.5, 0.515, 0.515, 0.5, 0.5]],
-    [{ type: "stagnant_run", allBlocked: true }, { stalled: true }, [0.5, 0.515, 0.54, 0.5, 0.5]],
+    [{ type: "novelty", strength: 2 }, undefined, [0.5, 0.44, 0.46, 0.53, 0.58]],
+    [{ type: "stagnant_run" }, { stalled: true }, [0.5, 0.515, 0.508, 0.5, 0.5]],
+    [{ type: "stagnant_run", allBlocked: true }, { stalled: true }, [0.5, 0.515, 0.52, 0.5, 0.5]],
     [{ type: "checklist_progress" }, undefined, [0.55, 0.38, 0.32, 0.65, 0.5]],
     [{ type: "checklist_progress", microStageChurn: true }, undefined, [0.5, 0.5, 0.47, 0.5, 0.5]],
     [{ type: "stage_completed" }, undefined, [0.62, 0.30, 0.25, 0.72, 0.5]],
@@ -57,6 +57,8 @@ test("events change only their specified dimensions", () => {
     [{ type: "stage_switched" }, { stalled: true }, [0.5, 0.45, 0.325, 0.5, 0.5]],
     [{ type: "stage_switched", fromStruggle: false }, undefined, [0.5, 0.45, 0.325, 0.5, 0.5]],
     [{ type: "stage_switched", fromStruggle: true }, undefined, [0.6, 0.35, 0.325, 0.5, 0.5]],
+    [{ type: "stage_switched", prematureAbandon: true }, undefined, [0.5, 0.5, 0.45, 0.5, 0.5]],
+    [{ type: "stage_switched", prematureAbandon: true, fromStruggle: true }, undefined, [0.6, 0.35, 0.325, 0.5, 0.5]],
   ];
   for (const [event, opts, expected] of cases) {
     expectVector(affect.applyAffectEvent(middle, event, opts), expected, JSON.stringify({ event, opts }));

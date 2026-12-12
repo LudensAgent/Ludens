@@ -30,8 +30,12 @@ import {
 } from "@ludensagent/composition/profiles";
 import {
   buildSessionReasoningProfiles,
+  buildSessionRetrospectiveProfile,
   createLearningAwareModePolicy,
+  createSessionHazardTracker,
   createSessionService,
+  DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS,
+  extractDisposalObservation,
   createSessionWorldLedger,
   readSessionWorldLedgerSnapshot,
   DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD,
@@ -1602,7 +1606,7 @@ describe("SessionService", () => {
     assert.match(tails.at(-1) ?? "", /3 movement executions/);
     assert.match(tails.at(-1) ?? "", /Gathering burn-rate fact: charge -3 over ~3sec online.*9 carried/);
     assert.match(tails.at(-1) ?? "", /upper \(0,0,0\) \[space: upper\]/);
-    assert.match(tails.at(-1) ?? "", /bench \(0,0,0\) \[~48m, dy=0\]/);
+    assert.match(tails.at(-1) ?? "", /bench \(0,0,0\) \[~48m -X, dx=-48, dy=0, dz=0\]/);
     assert.match(tails.at(-1) ?? "", /corridor \(0,0,0\) \[space: corridor\]/);
     await store.update({ sessionId: port.sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision,
       goalKind: "exploration", operationId: "survey-route" });
@@ -1696,7 +1700,7 @@ describe("SessionService", () => {
     // Prove intra-run execution facts update the exploration ledger before recordRunFinished!
     await port.runtime.run({ trigger: { type: "user_input", content: "Advance two steps in one run." } });
     assert.match(tails.at(-1) ?? "", /overworld \(100,70,-268\) \[space: overworld\]/);
-    assert.match(tails.at(-1) ?? "", /the_nether \(15,64,-32\) \[~32m, dy=0\]/);
+    assert.match(tails.at(-1) ?? "", /the_nether \(15,64,-32\) \[~32m \+Z, dx=0, dy=0, dz=\+32\]/);
     assert.match(tails.at(-1) ?? "",
       /Exploration route fact: ~32m net new-territory span @\(15,64,-64\) \(~32m in 3 new 16m sectors, ~32m net from stage start\)\./);
     await fx.service.recordRunFinished("session-1");
@@ -5179,7 +5183,7 @@ describe("SessionService", () => {
     });
   });
 
-  it("creates a standing order through Agent tools and executes it on a game event", async () => {
+  it("executes an IR standing order on a game event with reflexEnabled defaulting to true", async () => {
     const triggered: string[] = [];
     const skill = GRIDWORLD_BASE_SKILLS.find(
       (entry) => entry.skillId === "grid.move_step"
@@ -5195,35 +5199,6 @@ describe("SessionService", () => {
       contentHash: definition.contentHash,
     };
     const responses: ModelResponse[] = [
-      {
-        finishReason: "tool_calls",
-        toolCalls: [
-          {
-            id: "load-reflex",
-            name: "system_tools__load",
-            arguments: { packageId: "reflex" },
-          },
-        ],
-        metadata: { providerId: "fake", model: "fast-model" },
-      },
-      {
-        finishReason: "tool_calls",
-        toolCalls: [
-          {
-            id: "set-reflex",
-            name: "reflex__set",
-            arguments: {
-              eventType: "entity_entered",
-              conditions: [],
-              skill: skillRef,
-              inputs: { target: "east" },
-              maxTriggers: 1,
-              cooldownSeconds: 0,
-            },
-          },
-        ],
-        metadata: { providerId: "fake", model: "fast-model" },
-      },
       {
         finishReason: "tool_calls",
         toolCalls: [
@@ -5257,10 +5232,55 @@ describe("SessionService", () => {
     }).then(async (fx) => {
       try {
         await seedProfile(fx);
-        await fx.service.createSession(
-          spec({ driver: { reflexEnabled: true } })
-        );
+        // Omit driver.reflexEnabled to verify it defaults to true.
+        await fx.service.createSession(spec({ driver: {} }));
         await fx.service.start("session-1");
+        const reflexStore = (
+          await import("@ludensagent/composition/reflex")
+        ).createReflexStore({ dataDir: fx.dataDir });
+        await reflexStore.create(
+          "session-1",
+          {
+            id: "order-ir-e2e",
+            eventType: "entity_entered",
+            conditions: [],
+            program: {
+              format: "ludens.skill-ir",
+              schemaVersion: 1,
+              root: {
+                type: "call",
+                callId: "step_east",
+                target: skillRef,
+                inputs: {
+                  target: { type: "literal", value: "east" },
+                },
+              },
+              outputs: {
+                ok: { type: "literal", value: true },
+              },
+            },
+            eventInputSchema: {
+              type: "object",
+              fields: {
+                type: { type: "string" },
+                source: { type: "string" },
+                category: { type: "string" },
+                urgency: { type: "string" },
+                summary: { type: "string" },
+                timestamp: { type: "number" },
+                payload: { type: "object", fields: {}, optional: [], additional: true },
+              },
+              optional: ["source", "category", "urgency", "summary", "timestamp", "payload"],
+            },
+            summarySkills: ["grid.move_step"],
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 3_600_000,
+            maxTriggers: 1,
+            triggerCount: 0,
+            cooldownSeconds: 0,
+          },
+          "agent_tool"
+        );
         assert.equal(
           typeof fx.service.subscribeReflexTriggers("missing", () => {}),
           "function"
@@ -5272,12 +5292,9 @@ describe("SessionService", () => {
         const port = await fx.service.driverPort("session-1");
         assert.ok(port);
         const run = await port.runtime.run({
-          trigger: { type: "user_input", content: "register and move" },
+          trigger: { type: "user_input", content: "move and trigger ir reflex" },
         });
         assert.equal(run.status, "completed");
-        const reflexStore = (
-          await import("@ludensagent/composition/reflex")
-        ).createReflexStore({ dataDir: fx.dataDir });
         const deadline = Date.now() + 3_000;
         let orders = await reflexStore.list("session-1");
         while (orders[0]?.triggerCount !== 1 && Date.now() < deadline) {
@@ -5291,9 +5308,6 @@ describe("SessionService", () => {
         const hasBoth = (): boolean =>
           notices.some((signal) =>
             String(signal.summary).includes("standing_order_started")
-          ) &&
-          notices.some((signal) =>
-            String(signal.summary).includes("standing_order_finished")
           ) &&
           notices.some((signal) =>
             String(signal.summary).includes("standing_order_finished")
@@ -5329,29 +5343,23 @@ describe("SessionService", () => {
     });
   });
 
-  it("preloads reflex tools when reflexEnabled is true and resolves readable skillId without system_tools__load", async () => {
+  it("preloads reflex__design, reflex__list, reflex__clear without reflex__set and blocks unauthorized interruptActive escalation", async () => {
+    let seenTools: readonly string[] = [];
     const responses: ModelResponse[] = [
       {
         finishReason: "tool_calls",
         toolCalls: [
           {
-            id: "set-reflex-direct",
-            name: "reflex__set",
-            arguments: {
-              eventType: "entity_entered",
-              conditions: [{ field: "type", op: "eq", value: "entity_entered" }],
-              skill: "grid.move_step",
-              inputs: { target: "east" },
-              maxTriggers: 1,
-              cooldownSeconds: 0,
-            },
+            id: "list-reflex-direct",
+            name: "reflex__list",
+            arguments: {},
           },
         ],
         metadata: { providerId: "fake", model: "fast-model" },
       },
       {
         finishReason: "stop",
-        content: "registered directly",
+        content: "listed directly",
         metadata: { providerId: "fake", model: "fast-model" },
       },
     ];
@@ -5359,7 +5367,8 @@ describe("SessionService", () => {
       modelFor: () =>
         ({
           id: "fake",
-          async generate(): Promise<ModelResponse> {
+          async generate(request): Promise<ModelResponse> {
+            seenTools = request.tools.map((tool) => tool.name);
             return (
               responses.shift() ?? {
                 finishReason: "stop",
@@ -5372,30 +5381,60 @@ describe("SessionService", () => {
     }).then(async (fx) => {
       try {
         await seedProfile(fx);
-        await fx.service.createSession(
-          spec({ driver: { reflexEnabled: true } })
-        );
+        await fx.service.createSession(spec({ driver: {} }));
         await fx.service.start("session-1");
         const port = await fx.service.driverPort("session-1");
         assert.ok(port);
         const run = await port.runtime.run({
-          trigger: { type: "user_input", content: "register reflex directly" },
+          trigger: { type: "user_input", content: "list reflexes directly" },
         });
         assert.equal(run.status, "completed");
+        assert.equal(seenTools.includes("reflex__design"), true);
+        assert.equal(seenTools.includes("reflex__list"), true);
+        assert.equal(seenTools.includes("reflex__clear"), true);
+        assert.equal(seenTools.includes("reflex__set"), false);
+
+        const skill = GRIDWORLD_BASE_SKILLS.find(
+          (entry) => entry.skillId === "grid.move_step"
+        );
+        assert.ok(skill);
+        const definition = withContentHash(
+          gridworldBaseDefinitionFor(skill.skillId)
+        );
+        const skillRef = {
+          namespace: definition.namespace,
+          skillId: definition.skillId,
+          version: definition.version,
+          contentHash: definition.contentHash,
+        };
         const reflexStore = (
           await import("@ludensagent/composition/reflex")
         ).createReflexStore({ dataDir: fx.dataDir });
+        await reflexStore.create(
+          "session-1",
+          {
+            id: "order-no-preempt",
+            eventType: "entity_entered",
+            conditions: [],
+            skill: skillRef,
+            inputs: { target: "east" },
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 3_600_000,
+            maxTriggers: 1,
+            triggerCount: 0,
+            cooldownSeconds: 0,
+          },
+          "agent_tool"
+        );
         const orders = await reflexStore.list("session-1");
         assert.equal(orders.length, 1);
-        assert.equal(orders[0].skill.skillId, "grid.move_step");
-        assert.equal(orders[0].skill.namespace, "gridworld");
         const executor = fx.service.standingOrderExecutor("session-1");
         assert.ok(executor);
         const escalated = await executor({
           orderId: orders[0].id,
           triggerIndex: 1,
-          skill: orders[0].skill,
-          inputs: orders[0].inputs,
+          skill: skillRef,
+          inputs: { target: "east" },
           interruptActive: true,
         });
         assert.equal(escalated.ok, false);
@@ -6887,6 +6926,277 @@ describe("SessionService", () => {
     );
   });
 
+  it("createLearningAwareModePolicy consumes runtime escalations only on non-urgent completion triggers", () => {
+    const cases = [
+      {
+        name: "game_event execution_completed escalates and consumes once",
+        currentMode: "fast" as const,
+        trigger: {
+          type: "game_event" as const,
+          event: "execution_completed",
+          payload: {},
+        },
+        suggestedMode: "fast" as const,
+        suggestionSource: "event" as const,
+        consumeResult: true,
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 1,
+      },
+      {
+        name: "execution_completed trigger escalates and consumes once",
+        currentMode: "fast" as const,
+        trigger: {
+          type: "execution_completed" as const,
+          externalExecutionId: "exec_1",
+          result: {},
+        },
+        suggestedMode: "fast" as const,
+        suggestionSource: "event" as const,
+        consumeResult: true,
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 1,
+      },
+      {
+        name: "scheduled continuation_result without an agent mode escalates and consumes once",
+        currentMode: "fast" as const,
+        trigger: { type: "scheduled" as const, reason: "continuation_result" },
+        suggestedMode: "fast" as const,
+        suggestionSource: "runtime" as const,
+        consumeResult: true,
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 1,
+      },
+      {
+        name: "scheduled continuation_result with an agent mode does not consume",
+        currentMode: "fast" as const,
+        trigger: {
+          type: "scheduled" as const,
+          reason: "continuation_result",
+          mode: "fast" as const,
+        },
+        suggestedMode: "fast" as const,
+        suggestionSource: "runtime" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "urgent player.hurt event does not consume",
+        currentMode: "fast" as const,
+        trigger: {
+          type: "game_event" as const,
+          event: "player.hurt",
+          payload: {},
+        },
+        suggestedMode: "fast" as const,
+        suggestionSource: "event" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "entity.approached event does not consume",
+        currentMode: "fast" as const,
+        trigger: {
+          type: "game_event" as const,
+          event: "entity.approached",
+          payload: {},
+        },
+        suggestedMode: "fast" as const,
+        suggestionSource: "event" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "entity.fuse event does not consume",
+        currentMode: "fast" as const,
+        trigger: {
+          type: "game_event" as const,
+          event: "entity.fuse",
+          payload: {},
+        },
+        suggestedMode: "fast" as const,
+        suggestionSource: "event" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "world.explosion event does not consume",
+        currentMode: "fast" as const,
+        trigger: {
+          type: "game_event" as const,
+          event: "world.explosion",
+          payload: {},
+        },
+        suggestedMode: "fast" as const,
+        suggestionSource: "event" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "game_event execution_failed does not consume",
+        currentMode: "fast" as const,
+        trigger: {
+          type: "game_event" as const,
+          event: "execution_failed",
+          payload: {},
+        },
+        suggestedMode: "fast" as const,
+        suggestionSource: "event" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "execution_failed trigger does not consume",
+        currentMode: "fast" as const,
+        trigger: {
+          type: "execution_failed" as const,
+          externalExecutionId: "exec_2",
+          error: {},
+        },
+        suggestedMode: "fast" as const,
+        suggestionSource: "event" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "scheduled pre_plan does not consume",
+        currentMode: "fast" as const,
+        trigger: { type: "scheduled" as const, reason: "pre_plan" },
+        suggestedMode: "fast" as const,
+        suggestionSource: "runtime" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "scheduled reflex_result does not consume",
+        currentMode: "fast" as const,
+        trigger: { type: "scheduled" as const, reason: "reflex_result" },
+        suggestedMode: "fast" as const,
+        suggestionSource: "runtime" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "scheduled peer_chat does not consume",
+        currentMode: "fast" as const,
+        trigger: { type: "scheduled" as const, reason: "peer_chat" },
+        suggestedMode: "fast" as const,
+        suggestionSource: "runtime" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "scheduled agent_wakeup does not consume",
+        currentMode: "fast" as const,
+        trigger: { type: "scheduled" as const, reason: "agent_wakeup" },
+        suggestedMode: "fast" as const,
+        suggestionSource: "runtime" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "scheduled idle_heartbeat does not consume",
+        currentMode: "fast" as const,
+        trigger: { type: "scheduled" as const, reason: "idle_heartbeat" },
+        suggestedMode: "fast" as const,
+        suggestionSource: "runtime" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "user_input does not consume",
+        currentMode: "fast" as const,
+        trigger: { type: "user_input" as const, content: "hi" },
+        suggestedMode: "fast" as const,
+        suggestionSource: "event" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "missing trigger does not consume",
+        currentMode: "fast" as const,
+        trigger: undefined,
+        suggestedMode: "fast" as const,
+        suggestionSource: "event" as const,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "second-pass evaluation without a suggestion does not consume",
+        currentMode: "fast" as const,
+        trigger: {
+          type: "execution_completed" as const,
+          externalExecutionId: "exec_3",
+          result: {},
+        },
+        suggestedMode: undefined,
+        suggestionSource: undefined,
+        consumeResult: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "already-deliberate decision does not consume",
+        currentMode: "deliberate" as const,
+        trigger: {
+          type: "game_event" as const,
+          event: "execution_completed",
+          payload: {},
+        },
+        suggestedMode: "deliberate" as const,
+        suggestionSource: "event" as const,
+        consumeResult: true,
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "eligible completion without a pending escalation stays fast and consumes once",
+        currentMode: "fast" as const,
+        trigger: {
+          type: "game_event" as const,
+          event: "execution_completed",
+          payload: {},
+        },
+        suggestedMode: "fast" as const,
+        suggestionSource: "event" as const,
+        consumeResult: false,
+        expectedMode: "fast" as const,
+        expectedConsumed: 1,
+      },
+    ];
+
+    for (const c of cases) {
+      let consumed = 0;
+      const policy = createLearningAwareModePolicy(new Set(), {
+        consumeEscalation: () => {
+          consumed += 1;
+          return c.consumeResult;
+        },
+      });
+      const decision = policy.evaluate({
+        currentMode: c.currentMode,
+        trigger: c.trigger,
+        suggestedMode: c.suggestedMode,
+        suggestionSource: c.suggestionSource,
+      });
+      assert.equal(decision.mode, c.expectedMode, c.name);
+      assert.equal(consumed, c.expectedConsumed, `${c.name} (consume calls)`);
+    }
+  });
+
   it("buildSessionReasoningProfiles applies 0.30 history retain defaults and honors explicit or zero watermarks", () => {
     const baseModels = {
       provider: { providerId: "fake" },
@@ -7640,4 +7950,803 @@ describe("SessionService", () => {
     }
   });
 
+});
+
+describe("Disposal observation", () => {
+  const cases: ReadonlyArray<{
+    readonly name: string;
+    readonly namespace?: string;
+    readonly inputs: unknown;
+    readonly actions: readonly string[];
+    readonly status?: "completed" | "failed" | "cancelled";
+    readonly expected: ReturnType<typeof extractDisposalObservation>;
+  }> = [
+    {
+      name: "single item and count",
+      inputs: { item: "stone", count: 3 },
+      actions: ["gridworld.move.drop"],
+      expected: { disposedCounts: new Map([["stone", 3]]) },
+    },
+    {
+      name: "items array with counts",
+      inputs: { items: [{ item: "stone", count: 2 }, { resource: "fiber", amount: 1 }] },
+      actions: ["toss"],
+      expected: { disposedCounts: new Map([["stone", 2], ["fiber", 1]]) },
+    },
+    {
+      name: "drop-all without count",
+      inputs: { item: "stone" },
+      actions: ["drop_all"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "empty items array",
+      inputs: { items: [] },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "items entry without a valid count",
+      inputs: { items: [{ item: "stone" }, { item: "fiber", count: 1 }] },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "items entry without an item key",
+      inputs: { items: [{ count: 1 }] },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "items entry that is not a record",
+      inputs: { items: ["stone"] },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "count without an item key",
+      inputs: { count: 2 },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "zero count",
+      inputs: { item: "stone", count: 0 },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "pure-disposal sequence",
+      namespace: "ludens.sequence",
+      inputs: { items: [{ item: "stone", count: 1 }] },
+      actions: ["drop"],
+      expected: { suppressCountLosses: true },
+    },
+    {
+      name: "mixed sequence",
+      inputs: { item: "stone", count: 1 },
+      actions: ["drop", "gridworld.move.step"],
+      expected: {},
+    },
+    {
+      name: "non-disposal action",
+      inputs: { item: "stone", count: 1 },
+      actions: ["gridworld.move.step"],
+      expected: {},
+    },
+    {
+      name: "failed disposal",
+      inputs: { item: "stone", count: 1 },
+      actions: ["drop"],
+      status: "failed",
+      expected: {},
+    },
+    {
+      name: "cancelled disposal",
+      inputs: { item: "stone", count: 1 },
+      actions: ["drop"],
+      status: "cancelled",
+      expected: {},
+    },
+  ];
+
+  for (const testCase of cases) {
+    it(testCase.name, () => {
+      const observation = extractDisposalObservation(
+        {
+          root: { namespace: testCase.namespace ?? "gridworld.move" },
+          inputs: testCase.inputs,
+        },
+        testCase.actions,
+        testCase.status ?? "completed"
+      );
+      assert.deepEqual(observation, testCase.expected, testCase.name);
+    });
+  }
+});
+
+describe("Retrospective run profile", () => {
+  function requestText(request: ModelRequest): string {
+    return request.messages.map((message) => message.content ?? "").join("\n");
+  }
+
+  async function startRecordingSession(
+    t: { after: (fn: () => Promise<void>) => void },
+    models: Parameters<ProfileStore["create"]>[0]["models"],
+    requests: ModelRequest[]
+  ): Promise<Fixture> {
+    const fx = await fixture({
+      modelFor: () => ({
+        id: "probe",
+        async generate(request: ModelRequest) {
+          requests.push(request);
+          return stopResponse();
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    await fx.profiles.create({
+      profileId: "alpha",
+      displayName: "Alpha",
+      persona: "I am careful.",
+      models,
+      memoryScope: "per_world",
+    });
+    await fx.service.createSession(spec());
+    await fx.service.start("session-1");
+    return fx;
+  }
+
+  it("applies retrospectiveTemplate only to macro_retrospective runs", async (t) => {
+    const requests: ModelRequest[] = [];
+    const fx = await startRecordingSession(
+      t,
+      {
+        provider: { providerId: "fake" },
+        fast: "same-model",
+        deliberate: "same-model",
+        deliberateTemplate: {
+          reasoning: { enabled: true, effort: "low" },
+          thinkingGuidance: "DELIBERATE_GUIDANCE",
+        },
+        retrospectiveTemplate: {
+          reasoning: { enabled: true, effort: "high" },
+          thinkingGuidance: "RETRO_ONLY_GUIDANCE",
+        },
+      },
+      requests
+    );
+    assert.equal(requests.length, 0, "starting does not run a turn");
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+
+    await port.runtime.run({
+      trigger: { type: "scheduled", reason: "macro_retrospective" },
+    });
+    await port.runtime.run({
+      trigger: { type: "user_input", content: "Continue." },
+    });
+
+    assert.equal(requests.length, 2);
+    const [macro, normal] = requests;
+    assert.deepEqual(macro.reasoning, { enabled: true, effort: "high" });
+    assert.match(requestText(macro), /RETRO_ONLY_GUIDANCE/);
+    assert.doesNotMatch(requestText(macro), /DELIBERATE_GUIDANCE/);
+    assert.deepEqual(normal.reasoning, { enabled: true, effort: "low" });
+    assert.match(requestText(normal), /DELIBERATE_GUIDANCE/);
+    assert.doesNotMatch(requestText(normal), /RETRO_ONLY_GUIDANCE/);
+  });
+
+  it("falls back to the deliberate profile when retrospectiveTemplate is omitted", async (t) => {
+    const requests: ModelRequest[] = [];
+    const models = {
+      provider: { providerId: "fake" },
+      fast: "same-model",
+      deliberate: "same-model",
+      deliberateTemplate: {
+        reasoning: { enabled: true, effort: "low" as const },
+        thinkingGuidance: "DELIBERATE_GUIDANCE",
+      },
+    };
+    const fx = await startRecordingSession(t, models, requests);
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+
+    await port.runtime.run({
+      trigger: { type: "scheduled", reason: "macro_retrospective" },
+    });
+    await port.runtime.run({
+      trigger: { type: "user_input", content: "Continue." },
+    });
+
+    assert.equal(requests.length, 2);
+    const deliberate = buildSessionReasoningProfiles(models).deliberate;
+    const deliberateSystemPrompt = requests[0].messages
+      .filter((message) => message.role === "system")
+      .map((message) => message.content)
+      .join("\n");
+    for (const [index, request] of requests.entries()) {
+      const systemPrompt = request.messages
+        .filter((message) => message.role === "system")
+        .map((message) => message.content)
+        .join("\n");
+      assert.equal(systemPrompt, deliberateSystemPrompt, `request ${index} system prompt`);
+      assert.deepEqual(request.reasoning, deliberate.reasoning, `request ${index} reasoning`);
+      assert.match(requestText(request), /DELIBERATE_GUIDANCE/);
+    }
+    assert.deepEqual(deliberate.reasoning, { enabled: true, effort: "low" });
+  });
+
+  it("caps retrospective maxModelCalls by default unless explicitly overridden", () => {
+    const models = {
+      provider: { providerId: "fake" },
+      fast: "same-model",
+      deliberate: "same-model",
+      deliberateTemplate: { maxModelCalls: 12 },
+      retrospectiveTemplate: { reasoning: { enabled: true, effort: "max" as const } },
+    };
+    const defaultCapped = buildSessionRetrospectiveProfile(models);
+    assert.equal(defaultCapped?.maxModelCalls, DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS);
+
+    const explicit = buildSessionRetrospectiveProfile({
+      ...models,
+      retrospectiveTemplate: {
+        reasoning: { enabled: true, effort: "max" as const },
+        maxModelCalls: 6,
+      },
+    });
+    assert.equal(explicit?.maxModelCalls, 6);
+  });
+
+  it("tracks acute hazard and recovery windows and keeps emergency game events in fast mode", () => {
+    const tracker = createSessionHazardTracker({
+      hazardQuietMs: 20_000,
+      recoverySettleMs: 5_000,
+      recoveryFallbackMs: 120_000,
+    });
+    const baseSignal = {
+      id: "sig-1",
+      sessionId: "ses-1",
+      gameId: "test-game",
+      source: "adapter",
+      category: "player" as const,
+      summary: "event",
+      timestamp: 1_000,
+      payload: {},
+    };
+    assert.equal(tracker.isSafeForReview(1_000), true);
+
+    // Minor setback triggers quiet window.
+    tracker.observeSignal({ ...baseSignal, type: "player.hurt", urgency: "high" }, 1_000);
+    assert.equal(tracker.isSafeForReview(10_000), false);
+    assert.equal(tracker.isSafeForReview(21_000), true);
+
+    // Severe setback blocks until recovery + settle window (or fallback ceiling).
+    tracker.observeSignal({ ...baseSignal, type: "player.death", urgency: "high" }, 30_000);
+    assert.equal(tracker.isSafeForReview(60_000), false, "still awaiting recovery past quiet window");
+    tracker.observeSignal({ ...baseSignal, type: "player.respawned", urgency: "normal" }, 65_000);
+    assert.equal(tracker.isSafeForReview(69_999), false, "within recovery settle window");
+    assert.equal(tracker.isSafeForReview(70_000), true, "safe after recovery settle window");
+
+    // Non-game learning critical signal must not trigger hazard deferral.
+    tracker.observeSignal(
+      { ...baseSignal, category: "learning", type: "ludens.learning.opportunity", urgency: "critical" },
+      80_000
+    );
+    assert.equal(tracker.isSafeForReview(80_001), true);
+
+    // Mode policy keeps acute game_event in fast mode while preserving explicit agent/runtime escalations.
+    let emergency = true;
+    const policy = createLearningAwareModePolicy(new Set(["learning:opp_1:"]), {
+      isEmergencyActive: () => emergency,
+    });
+    for (const [label, input, expectedMode] of [
+      [
+        "emergency game_event with failure streak stays fast",
+        {
+          currentMode: "fast" as const,
+          recentFailures: 10,
+          trigger: { type: "game_event" as const, event: "player.hurt", payload: {} },
+        },
+        "fast",
+      ],
+      [
+        "emergency game_event with learning deliberate ticket stays fast",
+        {
+          currentMode: "fast" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "event" as const,
+          trigger: {
+            type: "game_event" as const,
+            event: "player.death",
+            payload: { eventIds: ["learning:opp_1:1"] },
+          },
+        },
+        "fast",
+      ],
+      [
+        "explicit agent request still escalates during emergency",
+        {
+          currentMode: "fast" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "agent" as const,
+          trigger: { type: "game_event" as const, event: "player.hurt", payload: {} },
+        },
+        "deliberate",
+      ],
+      [
+        "scheduled macro_retrospective still escalates",
+        {
+          currentMode: "fast" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "runtime" as const,
+          trigger: { type: "scheduled" as const, reason: "macro_retrospective" },
+        },
+        "deliberate",
+      ],
+    ] as const) {
+      assert.equal(policy.evaluate(input).mode, expectedMode, label);
+    }
+
+    // Once emergency clears, failure streak escalates normally.
+    emergency = false;
+    assert.equal(
+      policy.evaluate({
+        currentMode: "fast",
+        recentFailures: 10,
+        trigger: { type: "game_event", event: "execution_failed", payload: {} },
+      }).mode,
+      "deliberate"
+    );
+  });
+});
+
+describe("Stage-boundary planning escalation", () => {
+  function requestText(request: ModelRequest): string {
+    return request.messages.map((message) => message.content ?? "").join("\n");
+  }
+
+  it("escalates execution_completed and continuation_result once while other triggers stay fast", async (t) => {
+    const requests: ModelRequest[] = [];
+    const fx = await fixture({
+      modelFor: () => ({
+        id: "probe",
+        async generate(request: ModelRequest) {
+          requests.push(request);
+          return stopResponse();
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    await fx.profiles.create({
+      profileId: "alpha",
+      displayName: "Alpha",
+      persona: "I am careful.",
+      models: {
+        provider: { providerId: "fake" },
+        fast: "same-model",
+        deliberate: "same-model",
+        fastTemplate: {
+          reasoning: { enabled: true, effort: "low" },
+          thinkingGuidance: "FAST_GUIDANCE",
+        },
+        deliberateTemplate: {
+          reasoning: { enabled: true, effort: "high" },
+          thinkingGuidance: "DELIBERATE_GUIDANCE",
+        },
+      },
+      memoryScope: "per_world",
+    });
+    await fx.service.createSession(spec());
+    const { coreSessionId: sessionId } = await fx.service.start("session-1");
+    assert.ok(sessionId);
+    const store = createWorkingContextStore({
+      clock: () => fx.now.value,
+      persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", "session-1", "workspace"),
+      }),
+    });
+    const armPlanningEscalation = async (name: string): Promise<void> => {
+      fx.now.value += 1_000;
+      const stage = await store.create({
+        sessionId,
+        horizon: "stage",
+        goal: `Plan ${name}`,
+      });
+      fx.now.value += 1_000;
+      await fx.service.recordRunFinished("session-1");
+      fx.now.value += 1_000;
+      await store.setLifecycle({
+        sessionId,
+        workspaceId: stage.workspaceId,
+        expectedRevision: stage.revision,
+        lifecycle: "closed",
+        operationId: `close-${name}`,
+      });
+      fx.now.value += 1_000;
+      await fx.service.recordRunFinished("session-1");
+    };
+    await armPlanningEscalation("first");
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+
+    const run = async (
+      trigger: Parameters<typeof port.runtime.run>[0]["trigger"],
+      expectedEffort: "low" | "high",
+      label: string
+    ): Promise<void> => {
+      requests.length = 0;
+      fx.now.value += 1_000;
+      await port.runtime.run({ trigger });
+      assert.equal(requests.length, 1, label);
+      assert.deepEqual(requests[0].reasoning, {
+        enabled: true,
+        effort: expectedEffort,
+      }, label);
+      if (expectedEffort === "high") {
+        assert.match(requestText(requests[0]), /DELIBERATE_GUIDANCE/, label);
+        assert.doesNotMatch(requestText(requests[0]), /FAST_GUIDANCE/, label);
+      } else {
+        assert.match(requestText(requests[0]), /FAST_GUIDANCE/, label);
+        assert.doesNotMatch(requestText(requests[0]), /DELIBERATE_GUIDANCE/, label);
+      }
+    };
+
+    await run({ type: "scheduled", reason: "pre_plan" }, "low", "pre_plan");
+    await run({ type: "scheduled", reason: "reflex_result" }, "low", "reflex_result");
+    await run({ type: "scheduled", reason: "peer_chat" }, "low", "peer_chat");
+    await run(
+      { type: "execution_completed", externalExecutionId: "exec-1", result: {} },
+      "high",
+      "execution_completed escalates once"
+    );
+    await run(
+      { type: "execution_completed", externalExecutionId: "exec-2", result: {} },
+      "low",
+      "second execution_completed stays fast"
+    );
+
+    await armPlanningEscalation("second");
+    await run(
+      { type: "scheduled", reason: "continuation_result" },
+      "high",
+      "continuation_result escalates once"
+    );
+    await run(
+      { type: "scheduled", reason: "continuation_result" },
+      "low",
+      "second continuation_result stays fast"
+    );
+  });
+});
+
+describe("Unified non-urgent completion escalation", () => {
+  function requestText(request: ModelRequest): string {
+    return request.messages.map((message) => message.content ?? "").join("\n");
+  }
+
+  it("escalates a game_event:execution_completed wakeup once, then stays fast", async (t) => {
+    const requests: ModelRequest[] = [];
+    const fx = await fixture({
+      modelFor: () => ({
+        id: "probe",
+        async generate(request: ModelRequest) {
+          requests.push(request);
+          return stopResponse();
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    await fx.profiles.create({
+      profileId: "alpha",
+      displayName: "Alpha",
+      persona: "I am careful.",
+      models: {
+        provider: { providerId: "fake" },
+        fast: "same-model",
+        deliberate: "same-model",
+        fastTemplate: {
+          reasoning: { enabled: true, effort: "low" },
+          thinkingGuidance: "FAST_GUIDANCE",
+        },
+        deliberateTemplate: {
+          reasoning: { enabled: true, effort: "high" },
+          thinkingGuidance: "DELIBERATE_GUIDANCE",
+        },
+      },
+      memoryScope: "per_world",
+    });
+    await fx.service.createSession(spec());
+    const { coreSessionId: sessionId } = await fx.service.start("session-1");
+    assert.ok(sessionId);
+    const store = createWorkingContextStore({
+      clock: () => fx.now.value,
+      persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", "session-1", "workspace"),
+      }),
+    });
+    // Arm exactly one pending stage-boundary planning escalation.
+    fx.now.value += 1_000;
+    const stage = await store.create({
+      sessionId,
+      horizon: "stage",
+      goal: "Plan the next stage",
+    });
+    fx.now.value += 1_000;
+    await fx.service.recordRunFinished("session-1");
+    fx.now.value += 1_000;
+    await store.setLifecycle({
+      sessionId,
+      workspaceId: stage.workspaceId,
+      expectedRevision: stage.revision,
+      lifecycle: "closed",
+      operationId: "close-stage",
+    });
+    fx.now.value += 1_000;
+    await fx.service.recordRunFinished("session-1");
+
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+
+    const waitForWakeupRun = (): Promise<void> =>
+      new Promise((resolve, reject) => {
+        let unsubscribe: () => void = () => undefined;
+        const timer = setTimeout(() => {
+          unsubscribe();
+          reject(new Error("timed out waiting for the wakeup run to finish"));
+        }, 5_000);
+        unsubscribe = port.observer.subscribe((event) => {
+          if (event.kind !== "wakeup_run_finished") return;
+          clearTimeout(timer);
+          unsubscribe();
+          resolve();
+        });
+      });
+
+    let signalSequence = 0;
+    const wake = async (
+      expectedEffort: "low" | "high",
+      label: string
+    ): Promise<void> => {
+      requests.length = 0;
+      const finished = waitForWakeupRun();
+      fx.now.value += 1_000;
+      signalSequence += 1;
+      const published = await port.runtime.publishEvent({
+        signal: {
+          id: `execution-completed:${signalSequence}`,
+          sessionId: port.sessionId,
+          gameId: "gridworld",
+          source: "gridworld-events",
+          category: "world",
+          type: "execution_completed",
+          urgency: "high",
+          handlingHint: "fast_wakeup",
+          summary: "An execution completed.",
+          timestamp: fx.now.value,
+          payload: {},
+          evidence: { source: "game_event" },
+        },
+      });
+      assert.equal(published.wakeup?.started, true, label);
+      await finished;
+      const first = requests[0];
+      assert.ok(first, label);
+      assert.deepEqual(
+        first.reasoning,
+        { enabled: true, effort: expectedEffort },
+        label
+      );
+      if (expectedEffort === "high") {
+        assert.match(requestText(first), /DELIBERATE_GUIDANCE/, label);
+        assert.doesNotMatch(requestText(first), /FAST_GUIDANCE/, label);
+      } else {
+        assert.match(requestText(first), /FAST_GUIDANCE/, label);
+        assert.doesNotMatch(requestText(first), /DELIBERATE_GUIDANCE/, label);
+      }
+    };
+
+    await wake("high", "game_event execution_completed escalates once");
+    await wake("low", "second game_event execution_completed stays fast");
+  });
+
+  it("clears carried-over position when space changes without a co-located position update", async (t) => {
+    const world = { worldId: "world-1", generation: "gen-1", adapterId: "gridworld" } as const;
+    const subject = { kind: "object", objectId: "observer", worldId: world.worldId } as const;
+    let listener: ((batch: WorldObservationBatch) => void) | undefined;
+    const fx = await fixture({
+      modelFor: () => alternatingWorldStatusModel({ calls: 0 }),
+      async hostFactory({ module, host }) {
+        const adapter = await module.createHost(host as AdapterHostInput);
+        const read = adapter.readEnvironmentIdentity.bind(adapter);
+        t.mock.method(adapter, "readEnvironmentIdentity", async () => ({
+          ...await read(),
+          stateSnapshot: {
+            selfSubject: { kind: "object", id: subject.objectId },
+            fields: { dimension: "environment.dimension", position: "position" },
+          },
+        }));
+        adapter.subscribeObservations = emit => {
+          listener = emit;
+          return () => { listener = undefined; };
+        };
+        return adapter;
+      },
+    });
+    t.after(() => fx.cleanup());
+
+    await createAndStart(fx);
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+    assert.ok(listener);
+
+    const waitIngested = () => new Promise<void>((resolve) => {
+      const stop = port.observer.subscribe(event => {
+        if (event.kind === "observation_ingested") {
+          stop();
+          resolve();
+        }
+      });
+    });
+
+    const emitBatch = async (observations: WorldAssertionObservation[]) => {
+      const done = waitIngested();
+      listener!({ world, observations });
+      await done;
+    };
+
+    const obsBase = (at: number) => ({
+      kind: "assertion",
+      world,
+      subject,
+      origin: "observed",
+      evidenceRefs: [],
+      source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: at },
+      observedAt: at,
+      recordedAt: at,
+    }) as const;
+
+    // 1. Overworld position (136, -20, 200).
+    fx.now.value = 1_500;
+    await emitBatch([
+      { ...obsBase(1_500), observationId: "dim-ow", property: { namespace: "fixture", name: "environment.dimension" }, value: { type: "string", value: "overworld" } },
+      { ...obsBase(1_500), observationId: "pos-ow", property: { namespace: "fixture", name: "position" }, value: { type: "string", value: "(136,-20,200)" } },
+    ]);
+    await port.runtime.run({ trigger: { type: "user_input", content: "record overworld" } });
+    await fx.service.recordRunFinished("session-1");
+
+    // 2. Portal transition emits new dimension "the_nether" WITHOUT a new position in the same batch.
+    fx.now.value = 2_000;
+    await emitBatch([
+      { ...obsBase(2_000), observationId: "dim-nether", property: { namespace: "fixture", name: "environment.dimension" }, value: { type: "string", value: "the_nether" } },
+    ]);
+    await port.runtime.run({ trigger: { type: "user_input", content: "portal transition" } });
+    await fx.service.recordRunFinished("session-1");
+
+    // 3. Subsequent Nether position arrives cleanly.
+    fx.now.value = 2_500;
+    await emitBatch([
+      { ...obsBase(2_500), observationId: "pos-nether", property: { namespace: "fixture", name: "position" }, value: { type: "string", value: "(14,41,11)" } },
+    ]);
+    await port.runtime.run({ trigger: { type: "user_input", content: "record nether" } });
+    await fx.service.recordRunFinished("session-1");
+    await fx.service.stop("session-1");
+
+    const visitedPath = join(fx.dataDir, "sessions", "session-1", "visited-sectors.json");
+    const ledger = JSON.parse(await readFile(visitedPath, "utf8")) as {
+      visitedPositions?: Record<string, Array<[number, number, number]>>;
+    };
+    const netherPositions = ledger.visitedPositions?.the_nether ?? [];
+    assert.ok(
+      netherPositions.some(([x, y, z]) => x === 14 && y === 41 && z === 11),
+      `expected Nether position (14,41,11) recorded, got ${JSON.stringify(netherPositions)}`
+    );
+    assert.ok(
+      !netherPositions.some(([x, y, z]) => x === 136 && y === -20 && z === 200),
+      `stale Overworld position (136,-20,200) must never leak into the_nether, got ${JSON.stringify(netherPositions)}`
+    );
+  });
+
+  it("resubscribes observations on live resume so steady facts like dimension refresh past the offline boundary", async (t) => {
+    const world = { worldId: "world-1", generation: "gen-1", adapterId: "gridworld" } as const;
+    const subject = { kind: "object", objectId: "observer", worldId: world.worldId } as const;
+    let subscribeCalls = 0;
+    let unsubscribeCalls = 0;
+    let observationSeq = 0;
+    const fx = await fixture({
+      modelFor: () => alternatingWorldStatusModel({ calls: 0 }),
+      async hostFactory({ module, host }) {
+        const adapter = await module.createHost(host as AdapterHostInput);
+        const read = adapter.readEnvironmentIdentity.bind(adapter);
+        t.mock.method(adapter, "readEnvironmentIdentity", async () => ({
+          ...await read(),
+          stateSnapshot: {
+            selfSubject: { kind: "object", id: subject.objectId },
+            fields: { dimension: "environment.dimension", position: "position" },
+          },
+        }));
+        adapter.subscribeObservations = emit => {
+          subscribeCalls += 1;
+          const at = fx.now.value;
+          const seq = ++observationSeq;
+          // Mimic a delta-caching adapter: emit baseline steady facts immediately on each subscribe.
+          emit({
+            world,
+            observations: [
+              {
+                kind: "assertion",
+                observationId: `dim-${seq}`,
+                world,
+                subject,
+                property: { namespace: "fixture", name: "environment.dimension" },
+                value: { type: "string", value: "overworld" },
+                origin: "reported",
+                evidenceRefs: [],
+                source: { kind: "adapter_report", sourceId: "gridworld", recordedAt: at },
+                observedAt: at,
+                recordedAt: at,
+              },
+              {
+                kind: "assertion",
+                observationId: `pos-${seq}`,
+                world,
+                subject,
+                property: { namespace: "fixture", name: "position" },
+                value: { type: "string", value: "(10,64,20)" },
+                origin: "observed",
+                evidenceRefs: [],
+                source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: at },
+                observedAt: at,
+                recordedAt: at,
+              },
+            ],
+          });
+          return () => {
+            unsubscribeCalls += 1;
+          };
+        };
+        return adapter;
+      },
+    });
+    t.after(() => fx.cleanup());
+
+    fx.now.value = 1_000;
+    await createAndStart(fx);
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+    assert.equal(subscribeCalls, 1);
+
+    fx.now.value = 2_000;
+    await fx.service.pause("session-1");
+
+    const postResumeIngested = new Promise<void>((resolve) => {
+      const stop = port.observer.subscribe((event) => {
+        if (event.kind === "observation_ingested") {
+          stop();
+          resolve();
+        }
+      });
+    });
+
+    fx.now.value = 5_000;
+    await fx.service.resume("session-1");
+    await postResumeIngested;
+    assert.equal(unsubscribeCalls, 1, "previous observation subscription must be released before re-subscribing");
+    assert.equal(subscribeCalls, 2, "live resume must re-subscribe to re-emit post-resume steady facts");
+
+    // Verify the post-resume dimension is fresh (observedAt=5_000 >= offlineBoundary=5_000) so space stays resolved.
+    await port.runtime.run({ trigger: { type: "user_input", content: "check space after resume" } });
+    await fx.service.recordRunFinished("session-1");
+    await fx.service.stop("session-1");
+
+    const visitedPath = join(fx.dataDir, "sessions", "session-1", "visited-sectors.json");
+    const ledger = JSON.parse(await readFile(visitedPath, "utf8")) as {
+      visitedPositions?: Record<string, Array<[number, number, number]>>;
+    };
+    const overworldPositions = ledger.visitedPositions?.overworld ?? [];
+    assert.ok(
+      overworldPositions.some(([x, y, z]) => x === 10 && y === 64 && z === 20),
+      `expected fresh overworld position (10,64,20) recorded after resume, got ${JSON.stringify(ledger.visitedPositions)}`
+    );
+  });
 });

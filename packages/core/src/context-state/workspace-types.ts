@@ -191,6 +191,9 @@ export interface WorkingContextConstraint extends WorkingContextConstraintInput 
 
   /** Structured provenance (ranges/freshness) preserved from the commit. */
   evidence?: DistillationEvidenceRef[];
+
+  /** Optional creation timestamp (ms) used for age reporting and review audits. */
+  createdAt?: number;
 }
 
 /**
@@ -354,6 +357,7 @@ export interface UpdateWorkingContextInput {
   removeAnchorIds?: string[];
   setNeeds?: WorkingContextNeedInput[];
   addFindings?: WorkingContextFindingInput[];
+  removeFindingIds?: readonly string[];
   addConstraints?: WorkingContextConstraintInput[];
   removeConstraintIds?: readonly string[];
   addUncertainties?: string[];

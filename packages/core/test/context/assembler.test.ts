@@ -476,51 +476,45 @@ test("one-shot runtime signals leave the volatile tail without clearing the Epoc
   }
 });
 
-test("a legacy inventory anchor is replaced once and subsequent inventory readings stay in the live tail", () => {
+test("an inventory snapshot is anchored and unchanged readings leave the volatile tail", () => {
   const workspace = entry("state:workspace-body", { origin: "runtime", content: "Survey the route." });
   const inventory = entry("signal:session.state-inventory", { origin: "signal", content: "Carried count: 8" });
+  const snapshot = entry("signal:session.state-snapshot", { origin: "signal", content: "Position: 2,64,0" });
   const input = assemblyRequest({
     splitVolatileTail: true,
-    dynamicEntries: [workspace, inventory],
+    dynamicEntries: [workspace, inventory, snapshot],
     profile: { ...profile(), maxHistoryMessages: 40 },
   });
-  const legacy = snapshotRenderedRuntimeTail([workspace, inventory]);
-  const uncaptured = assembleContext({
-    ...input, runAnchor: { ...legacy, splitHistoryAt: 1, captureSnapshotOnFallback: false },
-  });
-  assert.equal(uncaptured.tailSnapshot, undefined, "an explicit mid-Run fallback opt-out is honored");
-  const replacement = assembleContext({
-    ...input,
-    runAnchor: { ...legacy, splitHistoryAt: 1, captureSnapshotOnFallback: true },
-  });
-  const anchor = replacement.tailSnapshot;
-  assert.ok(anchor, "replace the legacy anchor even when its inventory is still current");
-  assert.deepEqual([...anchor.entriesById.keys()], [workspace.id]);
-  assert.doesNotMatch(anchor.content, /signal:session\.state-inventory/);
-  assert.ok(replacement.request.messages.at(-1)?.content?.includes(inventory.content));
 
-  const history = [...input.history];
-  let previousDelta = replacement.reusedAnchorDeltaById;
-  for (const [call, count] of [7, 6, 5, 5].entries()) {
-    const content = `Carried count: ${count}`;
-    const label = `call ${call + 1}, ${content}`;
-    history.push(user(`ask_${call}`), assistant(`reply_${call}`));
-    const result = assembleContext({
-      ...input,
-      history,
-      dynamicEntries: [workspace, { ...inventory, content }],
-      runAnchor: {
-        ...anchor, splitHistoryAt: input.history.length, maxDeltaRatio: 0.65,
-        previousDeltaRenderedById: previousDelta, captureSnapshotOnFallback: true,
-      },
-    });
-    assert.equal(result.tailSnapshot, undefined, label);
-    assert.equal(result.layout.runAnchor, replacement.layout.runAnchor, label);
-    assert.equal(result.request.messages[result.layout.runAnchor!]?.content, anchor.content, label);
-    assert.equal(result.reusedAnchorDeltaById?.size, 0, label);
-    assert.ok(result.request.messages.at(-1)?.content?.includes(content), label);
-    previousDelta = result.reusedAnchorDeltaById;
-  }
+  // The opening split keeps the inventory inside the anchor, not in the
+  // volatile tail alongside the live pose snapshot.
+  const opening = assembleContext(input);
+  assert.ok(opening.tailSnapshot?.entriesById.has(inventory.id), "the inventory is anchorable");
+  assert.ok(opening.layout.runAnchor !== undefined && opening.layout.tail !== undefined);
+  const anchor = opening.request.messages[opening.layout.runAnchor]!.content!;
+  assert.match(anchor, /Carried count: 8/);
+  assert.doesNotMatch(opening.request.messages[opening.layout.tail]!.content!, /Carried count: 8/);
+
+  // An unchanged inventory reading is not re-sent in the volatile tail.
+  const runAnchor = { ...opening.tailSnapshot!, splitHistoryAt: 1 };
+  const unchanged = assembleContext({ ...input, runAnchor });
+  assert.equal(unchanged.layout.runAnchor, 3);
+  assert.equal(unchanged.request.messages[3]?.content, anchor);
+  assert.doesNotMatch(unchanged.request.messages.at(-1)!.content!, /Carried count: 8/);
+  assert.match(unchanged.request.messages.at(-1)!.content!, /Position: 2,64,0/);
+
+  // A changed inventory reading appears as a delta that supersedes the anchor.
+  const changed = assembleContext({
+    ...input,
+    dynamicEntries: [workspace, { ...inventory, content: "Carried count: 7" }, snapshot],
+    runAnchor: { ...runAnchor, previousDeltaRenderedById: unchanged.reusedAnchorDeltaById },
+  });
+  assert.equal(changed.layout.runAnchor, 3);
+  assert.equal(changed.request.messages[3]?.content, anchor);
+  const delta = changed.request.messages.at(-1)!.content!;
+  assert.match(delta, /Updated runtime context/);
+  assert.match(delta, /Carried count: 7/);
+  assert.doesNotMatch(delta, /Carried count: 8/);
 });
 
 test("an entry changing sections cannot keep its old classification in a pinned anchor", () => {
@@ -1419,6 +1413,29 @@ test("assembly validates previous delta evidence at the request boundary", () =>
   }
 });
 
+test("assembly validates overlay pins at the request boundary", () => {
+  const snapshot = snapshotRenderedRuntimeTail([entry("status")]);
+  const valid = { splitHistoryAt: 2, content: "pin" };
+  const cases = [
+    ["plain object", {}],
+    ["too many pins", Array.from({ length: 17 }, () => valid)],
+    ["non-record pin", [null]],
+    ["negative split", [{ ...valid, splitHistoryAt: -1 }]],
+    ["empty content", [{ ...valid, content: "" }]],
+    ["not after the anchor", [{ ...valid, splitHistoryAt: 1 }]],
+    ["beyond history", [{ ...valid, splitHistoryAt: 3 }]],
+  ] as const;
+  for (const [label, invalid] of cases) {
+    expectContextError(() => assembleContext(assemblyRequest({
+      runAnchor: {
+        ...snapshot,
+        splitHistoryAt: 1,
+        overlayPins: invalid as unknown as readonly { splitHistoryAt: number; content: string }[],
+      },
+    })), "invalid_request", label);
+  }
+});
+
 test("persistent delta pricing counts identical renderings up to eight calls or history trim", () => {
   const stable = entry("catalog", { content: "a".repeat(4_000) });
   const old = entry("reading", { content: "old reading" });
@@ -1445,29 +1462,281 @@ test("persistent delta pricing counts identical renderings up to eight calls or 
     runAnchor: { ...anchor, maxDeltaRatio: 0.65, previousDeltaRenderedById: evidence },
   });
   assert.equal(churn.layout.runAnchor, 3, "a persistent tombstone does not extend pricing for a changing reading");
-  for (const [label, calls, historyTokens, maxDeltaRatio, pinned] of [
+  const fullOverlayPins = Array.from({ length: 16 }, (_, index) => ({
+    splitHistoryAt: index + 2,
+    content: `pin ${index + 1}`,
+  }));
+  const breakEvenAtSaturated = 20 * deltaTokens - newAnchorTokens;
+  for (const [label, calls, historyTokens, maxDeltaRatio, pinned, exhaustedPins = false] of [
     ["no runway", 0, 1, 0.65, true],
     ["one call never triggers under-ratio rotation", 1, 1, 0.65, true],
     ["new anchor alone covers two deltas", 2, 1, 0.65, true],
     ["seven calls break even before trim", 7, 7 * deltaTokens - newAnchorTokens, 0.65, true],
-    ["seven calls exceed cost by one before trim", 7, 7 * deltaTokens - newAnchorTokens - 1, 0.65, false],
+    ["seven calls prefer overlay pin over rotation when slot available", 7, 7 * deltaTokens - newAnchorTokens - 1, 0.65, true],
+    ["seven calls exceed cost by one before trim when overlay pins exhausted", 7, 7 * deltaTokens - newAnchorTokens - 1, 0.65, false, true],
     ["eight calls break even", 8, breakEvenAtCap, 0.65, true],
-    ["eight calls exceed cost by one", 8, breakEvenAtCap - 1, 0.65, false],
+    ["eight calls prefer overlay pin over rotation when slot available", 8, breakEvenAtCap - 1, 0.65, true],
+    ["eight calls exceed cost by one when overlay pins exhausted", 8, breakEvenAtCap - 1, 0.65, false, true],
     ["eight-call cap", 30, breakEvenAtCap, 0.65, true],
+    ["saturated pins extend amortization to twenty calls and rotate when bleeding exceeds history", 20, breakEvenAtSaturated - 1, 0.65, false, true],
+    ["saturated pins retain anchor when twenty-call break-even is met", 20, breakEvenAtSaturated, 0.65, true, true],
     ["over-ratio persistent cost breaks even", 30, breakEvenAtCap, 0.01, true],
-    ["over-ratio persistent cost exceeds by one", 30, breakEvenAtCap - 1, 0.01, false],
+    ["over-ratio persistent cost prefers overlay pin when slot available", 30, breakEvenAtCap - 1, 0.01, true],
+    ["over-ratio persistent cost exceeds by one when overlay pins exhausted", 30, breakEvenAtCap - 1, 0.01, false, true],
     ["same Run leaves persistent entries pinned", 30, 1, undefined, true],
   ] as const) {
+    const history = exhaustedPins
+      ? [
+          user(),
+          ...Array.from({ length: 16 }, (_, index) =>
+            index % 2 === 0 ? assistant(`p${index + 1}`, "1") : user(`p${index + 1}`, "1")
+          ),
+          assistant("after", "3".repeat(Math.max(1, historyTokens - 16))),
+        ]
+      : [user(), assistant("after", "3".repeat(historyTokens))];
     const result = assembleContext({
       ...request,
-      history: [user(), assistant("after", "3".repeat(historyTokens))],
-      profile: { ...profile(20_000), maxHistoryMessages: 2 + 2 * calls },
-      runAnchor: { ...anchor, maxDeltaRatio, previousDeltaRenderedById: evidence },
+      history,
+      profile: { ...profile(20_000), maxHistoryMessages: history.length + 2 * calls },
+      runAnchor: {
+        ...anchor,
+        maxDeltaRatio,
+        previousDeltaRenderedById: evidence,
+        ...(exhaustedPins ? { overlayPins: fullOverlayPins } : {}),
+      },
     });
     assert.equal(result.layout.runAnchor, pinned ? 3 : undefined, label);
-    assert.deepEqual(result.reusedAnchorDeltaById, pinned ? evidence : undefined, label);
-    assert.ok(result.request.messages.at(-1)?.content?.includes(updated.content), label);
+    if (!pinned) {
+      assert.equal(result.reusedAnchorDeltaById, undefined, label);
+      continue;
+    }
+    // With the split layout active, three or more remaining calls let the
+    // repeated delta become an append-only overlay pin instead of a per-call
+    // tail. A plain same-Run anchor without split layout keeps the delta.
+    if (calls >= 3 && maxDeltaRatio !== undefined && !exhaustedPins) {
+      const pin = result.appendedOverlayPin;
+      assert.ok(pin !== undefined, label);
+      assert.equal(result.reusedAnchorDeltaById?.size, 0, label);
+      assert.ok(pin.content.includes(updated.content), label);
+      assert.match(pin.content, /\[transient\] \(cleared/, label);
+      assert.ok(
+        result.request.messages.some((message) => message.content === pin.content),
+        label
+      );
+    } else {
+      assert.deepEqual(result.reusedAnchorDeltaById, evidence, label);
+      assert.ok(result.request.messages.at(-1)?.content?.includes(updated.content), label);
+    }
   }
+});
+
+test("a persistent mid-Epoch entry becomes an append-only overlay pin", () => {
+  const catalog = entry("catalog", { origin: "signal", content: "c".repeat(4_000) });
+  const handlesV1 = entry("signal:session.active-skill-handles", { origin: "signal", content: "v1 skills" });
+  const handlesV2 = { ...handlesV1, content: `v2 ${"h".repeat(900)}` };
+  const live = entry("signal:session.state-snapshot", { origin: "signal", content: "live pose" });
+  const history = [user(), assistant("done", "3".repeat(2_000))];
+  const testProfile = { ...profile(), maxHistoryMessages: 80 };
+  const opening = assembleContext(assemblyRequest({
+    splitVolatileTail: true, history, profile: testProfile,
+    dynamicEntries: [catalog, handlesV1, live],
+  }));
+  assert.ok(opening.tailSnapshot);
+  const anchor = { ...opening.tailSnapshot, splitHistoryAt: 1 };
+
+  // Call 2 changes the handles once: the new rendering stays in the delta.
+  const call2 = assembleContext(assemblyRequest({
+    splitVolatileTail: true, history, profile: testProfile,
+    dynamicEntries: [catalog, handlesV2, live], runAnchor: anchor,
+  }));
+  assert.equal(call2.appendedOverlayPin, undefined);
+  assert.match(call2.request.messages.at(-1)!.content!, /v2 /);
+  const previousDelta = call2.reusedAnchorDeltaById;
+  assert.ok(previousDelta?.has(handlesV1.id));
+
+  // Call 3 renders the same bytes: freeze them immediately before the new
+  // history message so the primary anchor and its history stay untouched.
+  const call3 = assembleContext(assemblyRequest({
+    splitVolatileTail: true, history, profile: testProfile,
+    dynamicEntries: [catalog, handlesV2, live],
+    runAnchor: { ...anchor, previousDeltaRenderedById: previousDelta },
+  }));
+  const pin = call3.appendedOverlayPin;
+  assert.ok(pin, "the repeated delta is pinned");
+  assert.equal(pin.splitHistoryAt, history.length);
+  assert.match(pin.content, /^<runtime_context>\nUpdated runtime context/);
+  assert.match(pin.content, /v2 /);
+  assert.deepEqual([...pin.pinnedEntriesById.keys()], [handlesV1.id]);
+  assert.equal(call3.layout.runAnchor, 3);
+  const pinIndex = call3.request.messages.findIndex((message) => message.content === pin.content);
+  assert.equal(pinIndex, call3.layout.historyEnd! - 1);
+  assert.equal(call3.layout.tail, call3.layout.historyEnd);
+  assert.equal(call3.reusedAnchorDeltaById?.size, 0);
+  assert.doesNotMatch(call3.request.messages.at(-1)!.content!, /active-skill-handles/);
+
+  // Call 4 keeps the frozen pin at the same wire index and only appends history.
+  const pinnedAnchor = {
+    ...anchor,
+    entriesById: new Map([...anchor.entriesById, ...pin.pinnedEntriesById]),
+    overlayPins: [{ splitHistoryAt: pin.splitHistoryAt, content: pin.content }],
+    previousDeltaRenderedById: call3.reusedAnchorDeltaById,
+  };
+  const call4 = assembleContext(assemblyRequest({
+    splitVolatileTail: true, history, profile: testProfile,
+    dynamicEntries: [catalog, handlesV2, live], runAnchor: pinnedAnchor,
+  }));
+  assert.equal(call4.appendedOverlayPin, undefined);
+  assert.equal(call4.layout.runAnchor, 3);
+  assert.equal(
+    call4.request.messages.findIndex((message) => message.content === pin.content),
+    pinIndex
+  );
+  assert.doesNotMatch(call4.request.messages.at(-1)!.content!, /active-skill-handles/);
+
+  // A later change escapes the pin as a normal delta.
+  const call5 = assembleContext(assemblyRequest({
+    splitVolatileTail: true, history, profile: testProfile,
+    dynamicEntries: [catalog, { ...handlesV1, content: "v3 changed" }, live],
+    runAnchor: pinnedAnchor,
+  }));
+  assert.match(call5.request.messages.at(-1)!.content!, /v3 changed/);
+});
+
+test("an overlay pin that does not fit the budget stays in the volatile tail", () => {
+  const catalog = entry("catalog", { origin: "signal", content: "c".repeat(4_000) });
+  const handlesV1 = entry("signal:session.active-skill-handles", { origin: "signal", content: "v1 skills" });
+  const handlesV2 = { ...handlesV1, content: `v2 ${"h".repeat(900)}` };
+  const live = entry("signal:session.state-snapshot", { origin: "signal", content: "live pose" });
+  const opening = snapshotRenderedRuntimeTail([catalog, handlesV1]);
+  const previousDelta = new Map([
+    [handlesV1.id, snapshotRenderedRuntimeTail([handlesV2]).entriesById.get(handlesV1.id)!.rendered],
+  ]);
+  const input = assemblyRequest({
+    splitVolatileTail: true,
+    history: [user(), assistant("done", "3".repeat(2_000))],
+    dynamicEntries: [catalog, handlesV2, live],
+    runAnchor: { ...opening, splitHistoryAt: 1, previousDeltaRenderedById: previousDelta },
+  });
+  const loose = assembleContext(input);
+  assert.ok(loose.appendedOverlayPin, "the pin fits a roomy budget");
+  const tight = assembleContext({ ...input, profile: profile(loose.breakdown.total - 1) });
+  assert.equal(tight.appendedOverlayPin, undefined);
+  assert.equal(tight.layout.runAnchor, 3);
+  assert.ok(tight.reusedAnchorDeltaById?.has(handlesV1.id));
+  assert.match(tight.request.messages.at(-1)!.content!, /v2 /);
+  assert.ok(tight.breakdown.total <= tight.breakdown.budget);
+});
+
+test("an overlay pin records cleared tombstones and respects the per-Epoch cap", () => {
+  const catalog = entry("catalog", { origin: "signal", content: "c".repeat(4_000) });
+  const retired = entry("signal:retired", { origin: "signal" });
+  const handlesOld = entry("signal:session.active-skill-handles", { origin: "signal", content: "v1 skills" });
+  const handlesNew = { ...handlesOld, content: `v2 ${"h".repeat(900)}` };
+  const renderedOf = (sample: ContextEntry) =>
+    snapshotRenderedRuntimeTail([sample]).entriesById.get(sample.id)!.rendered;
+  const opening = snapshotRenderedRuntimeTail([catalog, handlesOld, retired]);
+  const previousDelta = new Map([
+    [handlesOld.id, renderedOf(handlesNew)],
+    [retired.id, "[signal:retired] (cleared — no longer active in this Model Call)"],
+  ]);
+  const input = assemblyRequest({
+    splitVolatileTail: true,
+    history: [user(), assistant("done", "3".repeat(2_000))],
+    dynamicEntries: [catalog, handlesNew],
+  });
+
+  // A repeated tombstone alongside a large repeated delta is pinned and the
+  // retired id is removed from the Epoch's entry snapshot.
+  const pinned = assembleContext({
+    ...input,
+    runAnchor: {
+      ...opening, splitHistoryAt: 1, previousDeltaRenderedById: previousDelta,
+    },
+  });
+  const pin = pinned.appendedOverlayPin;
+  assert.ok(pin);
+  assert.deepEqual(pin.clearedIds, [retired.id]);
+  assert.deepEqual([...pin.pinnedEntriesById.keys()], [handlesOld.id]);
+  assert.match(pin.content, /\[signal:retired\] \(cleared/);
+  assert.match(pin.content, /v2 /);
+
+  // Eight existing pins still leave room up to the sixteen-pin Epoch cap, while
+  // sixteen existing pins prevent a seventeenth pin so the delta stays in the tail.
+  const fullHistory = [
+    user("u0"),
+    assistant("a1", "3".repeat(2_000)),
+    ...Array.from({ length: 16 }, (_, index) =>
+      index % 2 === 0 ? user(`u${index + 2}`) : assistant(`a${index + 2}`)
+    ),
+  ];
+  const ninthAllowed = assembleContext({
+    ...input,
+    profile: { ...profile(), maxHistoryMessages: 60 },
+    history: fullHistory,
+    runAnchor: {
+      ...opening,
+      splitHistoryAt: 1,
+      previousDeltaRenderedById: previousDelta,
+      overlayPins: Array.from({ length: 8 }, (_, index) => ({
+        splitHistoryAt: index + 2,
+        content: `pin ${index + 2}`,
+      })),
+    },
+  });
+  assert.ok(ninthAllowed.appendedOverlayPin, "ninth pin fits under the sixteen-pin cap");
+
+  const capped = assembleContext({
+    ...input,
+    // Keep runway short enough that retaining the 16-pin Epoch beats rotating.
+    profile: { ...profile(), maxHistoryMessages: fullHistory.length + 6 },
+    history: fullHistory,
+    runAnchor: {
+      ...opening,
+      splitHistoryAt: 1,
+      previousDeltaRenderedById: previousDelta,
+      overlayPins: Array.from({ length: 16 }, (_, index) => ({
+        splitHistoryAt: index + 2,
+        content: `pin ${index + 2}`,
+      })),
+    },
+  });
+  assert.equal(capped.appendedOverlayPin, undefined);
+  assert.equal(
+    capped.request.messages.filter((message) => message.content?.startsWith("pin ")).length,
+    16
+  );
+  assert.ok(capped.reusedAnchorDeltaById?.has(handlesOld.id));
+  assert.match(capped.request.messages.at(-1)!.content!, /v2 /);
+});
+
+test("a rotated Epoch discards its frozen overlay pins", () => {
+  const catalog = entry("catalog", { origin: "signal", content: "c".repeat(4_000) });
+  const huge = entry("reading", { origin: "signal", content: "r".repeat(400) });
+  const live = entry("signal:session.state-snapshot", { origin: "signal", content: "live pose" });
+  const opening = snapshotRenderedRuntimeTail([catalog, entry("reading", { origin: "signal", content: "old" })]);
+  const previousDelta = new Map([
+    ["reading", snapshotRenderedRuntimeTail([huge]).entriesById.get("reading")!.rendered],
+  ]);
+  const result = assembleContext(assemblyRequest({
+    splitVolatileTail: true,
+    dynamicEntries: [catalog, huge, live],
+    runAnchor: {
+      ...opening,
+      splitHistoryAt: 1,
+      maxDeltaRatio: 0.05,
+      captureSnapshotOnFallback: true,
+      previousDeltaRenderedById: previousDelta,
+      overlayPins: [{ splitHistoryAt: 2, content: "stale overlay pin" }],
+    },
+  }));
+  assert.equal(result.appendedOverlayPin, undefined);
+  assert.ok(result.tailSnapshot);
+  assert.equal(
+    result.request.messages.some((message) => message.content?.includes("stale overlay pin")),
+    false
+  );
+  assert.ok(result.tailSnapshot.entriesById.has(huge.id));
+  assert.match(result.tailSnapshot.content, /r{400}/);
 });
 
 test("a persistent delta pays only for the content it adds to the live tail", () => {

@@ -215,7 +215,9 @@ export async function readSessionWorldLedgerProjection(
   const verifiedContainers = new Map<string, VerifiedContainer>();
   const rememberedContainerKeys = new Set<string>();
   let currentPosition: GoalProgressRunObservation["currentPosition"];
+  let positionVerifiedAt: number | undefined;
   let selfSpace: string | undefined;
+  let selfSpaceVerifiedAt: number | undefined;
   let worldSpace: LedgerSpace | undefined;
   let verified: Map<string, number> | undefined;
   let remembered: Map<string, number> | undefined;
@@ -255,8 +257,13 @@ export async function readSessionWorldLedgerProjection(
             if (state.origin === "reported" || state.origin === "observed") carried = ledgerCarried(payload, state.origin);
           } else if (property.name === (fields?.position ?? "position")) {
             currentPosition = parsePosition3D(typeof payload === "string" ? payload : JSON.stringify(payload) ?? "");
+            positionVerifiedAt = currentPosition ? verifiedAt : undefined;
           } else if (matchesDeclaredDimension(property) || (!declaredDimension && (property.name === "dimension" || property.name === "space"))) {
-            selfSpace = ledgerSpace(payload, item, verifiedAt)?.space ?? selfSpace;
+            const candidate = ledgerSpace(payload, item, verifiedAt);
+            if (candidate) {
+              selfSpace = candidate.space;
+              selfSpaceVerifiedAt = candidate.verifiedAt;
+            }
           }
           continue;
         }
@@ -332,7 +339,7 @@ export async function readSessionWorldLedgerProjection(
     ...(carried?.partialCarriedDurability?.size ? { partialCarriedDurability: carried.partialCarriedDurability } : {}),
     ...(storageComplete && { verifiedContainers: verifiedContainers.size ? verifiedContainers : undefined, rememberedContainerKeys, verifiedStorageCounts: verified, rememberedStorageCounts: remembered, verifiedStorageDurability: storedDurability }),
   } };
-  return { snapshot, objects, rememberedContainers, selfSpace, worldSpace };
+  return { snapshot, objects, rememberedContainers, selfSpace, selfSpaceVerifiedAt, worldSpace, positionVerifiedAt };
 }
 
 export async function readSessionWorldLedgerFromSqlite(request: WorldLedgerWorkerRequest) {

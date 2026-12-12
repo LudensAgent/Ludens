@@ -346,9 +346,9 @@ test("removes only the requested constraint IDs and replays the removal once", a
       const workspace = await store.create({
         sessionId: SESSION, horizon,
         constraints: [
-          { text: "Limit transfers", revisitWhen: "Quota increases" },
-          { text: "Keep the gate clear", revisitWhen: "Gate closes" },
-          { text: "Use one channel", revisitWhen: "Second channel opens" },
+          { text: "Limit transfers", appliesWhen: "Quota is low", revisitWhen: "Quota increases" },
+          { text: "Keep the gate clear", appliesWhen: "Gate is open", revisitWhen: "Gate closes" },
+          { text: "Use one channel", appliesWhen: "Single channel available", revisitWhen: "Second channel opens" },
         ],
       });
       const [first, kept, last] = workspace.constraints;
@@ -372,32 +372,44 @@ test("removes only the requested constraint IDs and replays the removal once", a
   }
 });
 
-test("project writes require a revisit condition for every new constraint", async (t) => {
-  const constraints = [
-    { text: "Limit transfers", revisitWhen: "Quota increases" },
-    { text: "Keep the gate clear" },
-  ];
+test("project and stage writes require both appliesWhen and revisitWhen for every new constraint", async (t) => {
+  const invalidSets = [
+    ["missing revisitWhen", [
+      { text: "Limit transfers", appliesWhen: "Quota is low", revisitWhen: "Quota increases" },
+      { text: "Keep the gate clear", appliesWhen: "Gate is open" },
+    ]],
+    ["missing appliesWhen", [
+      { text: "Limit transfers", revisitWhen: "Quota increases" },
+    ]],
+    ["missing both", [
+      { text: "Keep the gate clear" },
+    ]],
+  ] as const;
   for (const horizon of ["project", "stage"] as const) {
     await t.test(horizon, async () => {
       const { store } = createTestStore();
       const initial = await store.create({ sessionId: SESSION, horizon });
-      for (const [operation, write] of [
-        ["create", () => store.create({ sessionId: SESSION, horizon, constraints, select: false })],
-        ["update", () => store.update(updateOf(1, "add", { addConstraints: constraints }))],
-      ] as const) {
-        if (horizon === "project") {
+      for (const [caseLabel, constraints] of invalidSets) {
+        for (const [operation, write] of [
+          ["create", () => store.create({ sessionId: SESSION, horizon, constraints: [...constraints], select: false })],
+          ["update", () => store.update(updateOf(1, `add_${caseLabel}`, { addConstraints: [...constraints] }))],
+        ] as const) {
           await assert.rejects(write, {
             code: "invalid_request",
-            message: "project constraints require revisitWhen describing what observable change warrants reconsidering them",
-          }, operation);
-          assert.equal((await store.list(SESSION)).length, 1, operation);
-          assert.deepEqual(await store.getActive(SESSION), initial, operation);
-        } else {
-          const result = await write();
-          assert.deepEqual(result.constraints.map(({ text, revisitWhen }) => [text, revisitWhen]),
-            [["Limit transfers", "Quota increases"], ["Keep the gate clear", undefined]], operation);
+            message: `${horizon} constraints require both appliesWhen (specific hazard, site, or condition) and revisitWhen (observable change warranting reconsideration)`,
+          }, `${horizon} ${operation} ${caseLabel}`);
+          assert.equal((await store.list(SESSION)).length, 1, `${horizon} ${operation} ${caseLabel}`);
+          assert.deepEqual(await store.getActive(SESSION), initial, `${horizon} ${operation} ${caseLabel}`);
         }
       }
+      const valid = await store.update(updateOf(1, "add_valid", {
+        addConstraints: [{ text: "Limit transfers", appliesWhen: "Quota is low", revisitWhen: "Quota increases" }],
+      }));
+      assert.deepEqual(
+        valid.constraints.map(({ text, appliesWhen, revisitWhen }) => [text, appliesWhen, revisitWhen]),
+        [["Limit transfers", "Quota is low", "Quota increases"]],
+      );
+      assert.equal(typeof valid.constraints[0]?.createdAt, "number");
     });
   }
 });
@@ -640,9 +652,9 @@ test("persists records and selection through a file backend", async (t) => {
   assert.equal(active?.workspaceId, "ws_1");
   assert.equal(active?.revision, 2);
   assert.deepEqual(active?.constraints, [
-    { id: "wc_1", text: "Defer transfer", appliesWhen: "quota is exhausted", evidenceRefs: ["reading:1"], evidence: [{ ref: "reading:1" }] },
-    { id: "wc_2", text: "Defer transfer", revisitWhen: "quota increases", evidenceRefs: [], evidence: [] },
-    { id: "wc_3", text: "Persisted constraint", evidenceRefs: [], evidence: [] },
+    { id: "wc_1", text: "Defer transfer", appliesWhen: "quota is exhausted", evidenceRefs: ["reading:1"], evidence: [{ ref: "reading:1" }], createdAt: 1001 },
+    { id: "wc_2", text: "Defer transfer", revisitWhen: "quota increases", evidenceRefs: [], evidence: [], createdAt: 1002 },
+    { id: "wc_3", text: "Persisted constraint", evidenceRefs: [], evidence: [], createdAt: 1002 },
   ]);
   assert.equal((await second.store.list(SESSION)).length, 2);
 
@@ -2273,7 +2285,7 @@ test("carryOverSession copies open and suspended workspaces, clears session-loca
     expectedRevision: suspendedStage.revision,
     operationId: "op_setup_suspended",
     setDetour: { reason: "resupply", note: "fetch torches" },
-    addConstraints: [{ text: "keep exit clear" }],
+    addConstraints: [{ text: "keep exit clear", appliesWhen: "inside cavern", revisitWhen: "cavern mapped" }],
   });
   // Close both closedStage and closedParent so suspendedStage holds dangling refs to closed workspaces.
   const closedStageCurrent = await store.get(SESSION, closedStage.workspaceId);

@@ -9,6 +9,7 @@
  * three identity declarations before activation and fails closed.
  */
 
+import type { SkillDataSchema } from "@ludensagent/capabilities/validation/contracts";
 import type { StateSnapshotDeclaration } from "@ludensagent/core/context";
 import type { ResourceMetricCatalog } from "@ludensagent/core/context-state";
 import type { SessionId } from "@ludensagent/core/protocol";
@@ -284,6 +285,25 @@ export interface AdapterSpatialOptions {
   readonly sourceProviderId: string;
 }
 
+/** Authoritative event payload schema exported by an adapter for Reflex IR design. */
+export interface ReflexEventSchemaDeclaration {
+  readonly eventType: string;
+  readonly description: string;
+  readonly payloadSchema: Extract<SkillDataSchema, { readonly type: "object" }>;
+}
+
+/**
+ * Optional game-specific factual specification injected into the isolated
+ * `reflex__design` IR compiler subagent while keeping Composition game-agnostic.
+ */
+export interface ReflexDesignDomainSpec {
+  readonly eventSchemas: readonly ReflexEventSchemaDeclaration[];
+  /** Optional concise domain mechanics notes (factual only; no gameplay walkthroughs). */
+  readonly domainNotes?: string;
+  /** Optional read-only projection of live carried/equipped inventory facts. */
+  readonly readEquipmentSummary?: (host: GameAdapterHost) => string | undefined;
+}
+
 export interface GameAdapterModule {
   readonly descriptor: {
     /** npm package name, for example "@ludensagent/gridworld-adapter". */
@@ -326,6 +346,11 @@ export interface GameAdapterModule {
    * keeping Ludens Core and Composition 100% game-agnostic.
    */
   readonly blueprintDesign?: BlueprintDesignDomainSpec;
+  /**
+   * Optional factual event schemas and read-only equipment projection injected
+   * into the isolated `reflex__design` IR compiler subagent.
+   */
+  readonly reflexDomain?: ReflexDesignDomainSpec;
 }
 
 /**

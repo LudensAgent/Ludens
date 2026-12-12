@@ -392,8 +392,9 @@ describe("createCompositionPrompts", () => {
     );
     const [evidence, output] = fast.split("\n\nOutput rules:\n");
     assert.match(evidence, /stale or prior-session observations.*unverified estimates until re-observed.*weigh verification cost/);
-    assert.match(output, /scarce or low-durability gear.*weigh consumption, replacement scarcity, and available lower-cost alternatives.*consult cognitive analysis tools when visible/);
-    assert.match(output, /standing-response \(reflex\) tools are visible, you may register bounded event-triggered standing orders.*cannot wait for a model turn; whether to set or clear reflexes is always your choice/);
+    assert.match(output, /scarce or high-tier gear.*weigh consumption, replacement scarcity, and available lower-cost alternatives.*consult cognitive analysis tools when visible/);
+    assert.match(output, /cheap, easily replaceable tools near zero durability.*finish using, repair-combine, or discard/i);
+    assert.match(output, /standing-response \(reflex\) tools are visible.*reflex__design.*compiles an IR standing order.*whether to design, renew, or clear reflexes is always your choice/);
     assert.ok(fast.endsWith(autonomyClosing));
   });
 });

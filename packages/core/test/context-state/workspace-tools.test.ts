@@ -195,7 +195,6 @@ test("runs create, read, select, update, suspend, close, and list", async () => 
           evidenceRefs: ["world:site"],
         },
       ],
-      addConstraints: [{ text: "Stay inside the marked area" }],
       addUncertainties: ["Water unknown"],
     },
     contextOf("call_update")
@@ -207,7 +206,7 @@ test("runs create, read, select, update, suspend, close, and list", async () => 
   assert.equal(updatedReceipt.revision, 2);
   assert.deepEqual(updatedReceipt.counts, {
     findings: 1,
-    constraints: 1,
+    constraints: 0,
     uncertainties: 1,
   });
   assert.equal(updatedReceipt.findings, undefined, "write receipt stays compact");
@@ -591,65 +590,53 @@ test("create focuses the first stage step by default and respects explicit activ
   assert.deepEqual(await store.list(SESSION), []);
 });
 
-test("advertises conditional constraints on create and preserves them through update and parent promotion", async () => {
-  const { tool } = toolOf();
-  const fields = tool.parameters.properties as Record<string, {
-    items: { properties: Record<string, { type: string; maxLength: number; description: string }>; required: string[] };
-  }>;
-  for (const name of ["constraints", "addConstraints"]) {
-    const items = fields[name]?.items;
-    assert.ok(items, name);
-    assert.deepEqual(items.required, ["text"], name);
-    for (const [key, meaning] of [["appliesWhen", /condition/i], ["revisitWhen", /change/i]] as const) {
-      assert.equal(items.properties[key]?.type, "string", key);
-      assert.equal(items.properties[key].maxLength, 240, key);
-      assert.match(items.properties[key].description, meaning, key);
-    }
+test("omits Agent-authored constraints from tool schema and rejects constraints/addConstraints while allowing removeConstraintIds", async () => {
+  const { store, tool } = toolOf();
+  const fields = tool.parameters.properties as Record<string, unknown>;
+  assert.equal("constraints" in fields, false, "constraints must not be advertised to Agent");
+  assert.equal("addConstraints" in fields, false, "addConstraints must not be advertised to Agent");
+  assert.equal("removeConstraintIds" in fields, true, "removeConstraintIds remains available for retiring legacy constraints");
+
+  const project = await store.create({
+    sessionId: SESSION,
+    horizon: "project",
+    constraints: [{ text: "Legacy constraint", appliesWhen: "old hazard", revisitWhen: "cleared" }],
+  });
+  const stage = await store.create({
+    sessionId: SESSION,
+    horizon: "stage",
+    parentWorkspaceId: project.workspaceId,
+  });
+
+  for (const [label, args] of [
+    ["create constraints", { operation: "create", horizon: "stage", constraints: [{ text: "Ban dig", appliesWhen: "cave", revisitWhen: "done" }] }],
+    ["update addConstraints", { operation: "update", workspaceId: stage.workspaceId, expectedRevision: 1, addConstraints: [{ text: "Ban dig", appliesWhen: "cave", revisitWhen: "done" }] }],
+    ["close addConstraints", { operation: "close", workspaceId: stage.workspaceId, expectedRevision: 1, promoteToParent: true, addConstraints: [{ text: "Ban dig", appliesWhen: "cave", revisitWhen: "done" }] }],
+  ] as const) {
+    const res = await tool.handler(args, contextOf(label));
+    assert.equal(res.status, "failed", label);
+    assert.equal(res.metadata?.errorCode, "invalid_request", label);
+    assert.match(res.content, /Agent-authored workspace constraints are disabled.*addFindings/i, label);
   }
-  const project = await tool.handler({ operation: "create", horizon: "project", constraints: [
-    { text: "Limit requests", appliesWhen: "quota is low", revisitWhen: "quota resets" },
-  ] }, contextOf("project"));
-  assert.equal(project.status, "completed", project.content);
-  const parentWorkspaceId = parsed(project).workspaceId;
-  const misplaced = await tool.handler({
-    operation: "update", workspaceId: parentWorkspaceId, expectedRevision: 1, summary: "New reading",
-    constraints: [{ text: "Hold transfer", appliesWhen: "offline" }],
-  }, contextOf("misplaced"));
-  assert.equal(misplaced.metadata?.errorCode, "invalid_request", misplaced.content);
-  assert.match(misplaced.content, /addConstraints/);
-  const initial = [{ text: "Delay transfer", revisitWhen: "capacity increases" }];
-  const update = { operation: "update", workspaceId: parentWorkspaceId, expectedRevision: 1, addConstraints: initial };
-  const updated = await tool.handler(update, contextOf("update"));
-  assert.equal(updated.status, "completed", updated.content);
-  const replay = await tool.handler(update, contextOf("update"));
-  assert.equal(replay.status, "completed", replay.content);
-  const stage = await tool.handler({ operation: "create", horizon: "stage", parentWorkspaceId }, contextOf("stage"));
-  assert.equal(stage.status, "completed", stage.content);
-  const close = { operation: "close", workspaceId: parsed(stage).workspaceId, expectedRevision: 1, promoteToParent: true };
-  const invalid = await tool.handler({
-    ...close, addConstraints: [{ text: "Limit requests", appliesWhen: "   ", revisitWhen: "quota resets" }],
-  }, contextOf("invalid_close"));
-  assert.equal(invalid.metadata?.errorCode, "invalid_request", invalid.content);
-  const closed = await tool.handler({
-    ...close,
-    addConstraints: [{ text: "Limit requests", appliesWhen: "offline", revisitWhen: "connection restored" }],
-  }, contextOf("close"));
-  assert.equal(closed.status, "completed", closed.content);
-  const read = await tool.handler({ operation: "read", workspaceId: parentWorkspaceId }, contextOf("read"));
-  assert.equal(read.status, "completed", read.content);
-  const { constraints } = JSON.parse(read.content) as WorkingContext;
-  assert.deepEqual(constraints.map(({ id, ...constraint }) => constraint), [
-    { text: "Limit requests", appliesWhen: "quota is low", revisitWhen: "quota resets", evidence: [], evidenceRefs: [] },
-    { text: "Delay transfer", revisitWhen: "capacity increases", evidence: [], evidenceRefs: [] },
-    { text: "Limit requests", appliesWhen: "offline", revisitWhen: "connection restored", evidence: [], evidenceRefs: [] },
-  ]);
+  assert.equal((await store.get(SESSION, stage.workspaceId))?.constraints.length, 0);
+  assert.equal((await store.get(SESSION, project.workspaceId))?.constraints.length, 1);
+
+  const retired = await tool.handler({
+    operation: "close",
+    workspaceId: stage.workspaceId,
+    expectedRevision: 1,
+    promoteToParent: true,
+    removeConstraintIds: [project.constraints[0]!.id],
+  }, contextOf("retire"));
+  assert.equal(retired.status, "completed", retired.content);
+  assert.deepEqual((await store.get(SESSION, project.workspaceId))?.constraints, []);
 });
 
 test("workspace update accepts constraint removal as its only change", async () => {
   const { store, tool } = toolOf();
   const workspace = await store.create({
     sessionId: SESSION, horizon: "project",
-    constraints: [{ text: "Hold transfer", revisitWhen: "Connection restored" }],
+    constraints: [{ text: "Hold transfer", appliesWhen: "Link unstable", revisitWhen: "Connection restored" }],
   });
   const update = { operation: "update", workspaceId: workspace.workspaceId, expectedRevision: 1 };
   for (const [label, value] of [["empty list", []], ["empty ID", [""]], ["not an array", "id"]] as const) {
@@ -676,7 +663,6 @@ test("the tool schema accepts a representative update", () => {
         evidenceRefs: ["world:site"],
       },
     ],
-    addConstraints: [{ text: "stay inside", evidenceRefs: [] }],
     addUncertainties: ["water unknown"],
     addArtifactRefs: ["ctx-artifact:one"],
   });
@@ -772,4 +758,62 @@ test("workspace tools declare session side effects and no permissions", () => {
   assert.equal(tool.sideEffect, "session");
   assert.deepEqual(tool.permissions, []);
   assert.equal(tool.availability, "available");
+});
+
+test("omitted expectedRevision reports currentRevision for existing workspaces without mutating state", async () => {
+  const { tool, store } = toolOf();
+  const created = await store.create({
+    sessionId: SESSION,
+    horizon: "stage",
+    goal: "Track ore",
+    checklist: ["Inspect site"],
+  });
+  const bumped = await store.update({
+    sessionId: SESSION,
+    workspaceId: created.workspaceId,
+    expectedRevision: 1,
+    operationId: "bump_rev",
+    summary: "Survey started",
+  });
+  assert.equal(bumped.revision, 2);
+
+  for (const [label, args, expectedMessage, expectedDetails] of [
+    [
+      "update existing workspace",
+      { operation: "update", workspaceId: created.workspaceId, summary: "No rev" },
+      `expectedRevision is required (current revision for ${created.workspaceId} is 2)`,
+      { workspaceId: created.workspaceId, currentRevision: 2 },
+    ],
+    [
+      "suspend existing workspace",
+      { operation: "suspend", workspaceId: created.workspaceId, switchKind: "blocked", switchReason: "Wait" },
+      `expectedRevision is required (current revision for ${created.workspaceId} is 2)`,
+      { workspaceId: created.workspaceId, currentRevision: 2 },
+    ],
+    [
+      "close existing workspace",
+      { operation: "close", workspaceId: created.workspaceId },
+      `expectedRevision is required (current revision for ${created.workspaceId} is 2)`,
+      { workspaceId: created.workspaceId, currentRevision: 2 },
+    ],
+    [
+      "update unknown workspace does not fabricate a revision",
+      { operation: "update", workspaceId: "ws_missing", summary: "No rev" },
+      "expectedRevision is required",
+      undefined,
+    ],
+  ] as const) {
+    const result = await tool.handler(args, contextOf(label));
+    assert.equal(result.status, "failed", label);
+    assert.equal(result.metadata?.errorCode, "invalid_request", label);
+    assert.deepEqual(result.metadata?.details, expectedDetails, label);
+    const body = parsed(result);
+    assert.equal(body.message, expectedMessage, label);
+    assert.deepEqual(body.details, expectedDetails, label);
+  }
+
+  const unchanged = await store.get(SESSION, created.workspaceId);
+  assert.equal(unchanged?.revision, 2);
+  assert.equal(unchanged?.lifecycle, "open");
+  assert.equal(unchanged?.summary, "Survey started");
 });

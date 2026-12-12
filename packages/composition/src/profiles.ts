@@ -72,6 +72,11 @@ export interface AgentProfileModels {
   readonly fastTemplate?: Partial<ReasoningProfileTemplate>;
   /** Optional overrides of DEFAULT_DELIBERATE_REASONING_TEMPLATE. */
   readonly deliberateTemplate?: Partial<ReasoningProfileTemplate>;
+  /**
+   * Optional overrides applied only to `macro_retrospective` Runs, layered on
+   * top of the resolved deliberate template. Other Runs are unaffected.
+   */
+  readonly retrospectiveTemplate?: Partial<ReasoningProfileTemplate>;
 }
 
 export interface AgentProfile {
@@ -151,11 +156,17 @@ export interface DriverConfig {
    * 0 disables the wait. Defaults to 1500 ms; the profile caps it at 20 s, below the tool timeout.
    */
   readonly shortActionWaitMs?: number;
+  /**
+   * Quiet runtime required before one non-blocking `pre_plan` lookahead Run
+   * while an execution is in flight. 0 disables `pre_plan`. Defaults to
+   * 45000 ms; validated between 0 and 600000 ms.
+   */
+  readonly prePlanDelayMs?: number;
   /** Fact-derived default mode per trigger. Game events come from the adapter. */
   readonly modeDefaults?: Readonly<
     Partial<Record<ModeDefaultTrigger, ReasoningMode>>
   >;
-  /** D9 standing responses; default off per Session. */
+  /** D9 standing responses; default on per Session. */
   readonly reflexEnabled?: boolean;
   /** Minimum delay between two standing-order triggers. Defaults to 5. */
   readonly reflexCooldownSeconds?: number;
@@ -302,6 +313,13 @@ export const DEFAULT_SESSION_LIMITS = Object.freeze({
  */
 export const DEFAULT_IDLE_HEARTBEAT_SECONDS = 10;
 export const DEFAULT_SHORT_ACTION_WAIT_MS = 6_000;
+/**
+ * Quiet runtime before one non-blocking `pre_plan` lookahead Run while an
+ * execution is in flight. Production telemetry showed the former 20 s value
+ * firing `pre_plan` on many executions that finished on their own shortly
+ * after, so the default is raised to 45 s.
+ */
+export const DEFAULT_PRE_PLAN_DELAY_MS = 45_000;
 export const DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS = 1_800;
 export const DEFAULT_REFLEX_COOLDOWN_SECONDS = 5;
 
@@ -591,6 +609,10 @@ export function validateAgentProfileDraft(
     input.models.deliberateTemplate,
     "models.deliberateTemplate"
   );
+  const retrospectiveTemplate = validateTemplate(
+    input.models.retrospectiveTemplate,
+    "models.retrospectiveTemplate"
+  );
   const memoryScope: MemoryScope =
     input.memoryScope === undefined
       ? "per_session"
@@ -612,6 +634,7 @@ export function validateAgentProfileDraft(
       deliberate,
       ...(fastTemplate === undefined ? {} : { fastTemplate }),
       ...(deliberateTemplate === undefined ? {} : { deliberateTemplate }),
+      ...(retrospectiveTemplate === undefined ? {} : { retrospectiveTemplate }),
     },
     memoryScope,
   };
@@ -795,6 +818,23 @@ function validateDriverConfig(value: unknown): DriverConfig {
     }
     return raw;
   })();
+  const prePlanDelayMs = (() => {
+    const raw = value.prePlanDelayMs;
+    if (raw === undefined) {
+      return undefined;
+    }
+    if (
+      typeof raw !== "number" ||
+      !Number.isSafeInteger(raw) ||
+      raw < 0 ||
+      raw > 600_000
+    ) {
+      invalid(
+        "driver.prePlanDelayMs must be an integer between 0 and 600000"
+      );
+    }
+    return raw;
+  })();
   if (
     idleHeartbeatSeconds !== undefined &&
     maxIdleHeartbeatSeconds !== undefined &&
@@ -839,6 +879,7 @@ function validateDriverConfig(value: unknown): DriverConfig {
       ? {}
       : { maxIdleHeartbeatSeconds }),
     ...(shortActionWaitMs === undefined ? {} : { shortActionWaitMs }),
+    ...(prePlanDelayMs === undefined ? {} : { prePlanDelayMs }),
     ...(modeDefaults === undefined ? {} : { modeDefaults }),
     ...(reflexEnabled === undefined ? {} : { reflexEnabled }),
     ...(reflexCooldownSeconds === undefined

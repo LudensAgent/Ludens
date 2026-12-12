@@ -16,6 +16,7 @@ import {
   DEFAULT_VOLATILE_MEMORY_WINDOW_MS,
   MEMORY_TOOL_NAMES,
 } from "@ludensagent/core/extensions/memory-tools.ts";
+import { createMemoryContextPort } from "@ludensagent/core/extensions/memory-context-adapter.ts";
 import { createToolHandleStore } from "@ludensagent/core/extensions/tool-projection.ts";
 import type { ToolCallContext } from "@ludensagent/core/tools/types.ts";
 import {
@@ -635,5 +636,123 @@ describe("createMemoryTools (memory__record)", () => {
     );
     assert.equal(cancelledRetire.status, "cancelled");
     assert.equal(cancelledRetire.metadata?.errorCode, "cancelled");
+  });
+
+  it("attaches resolvable doc_... handles to auto-recalled memory entries for direct memory__retire and supersedes", async () => {
+    const retiredRefs: Array<{ resourceId: string; reason: string }> = [];
+    const writes: MemoryWriteInput[] = [];
+    const memRef = {
+      providerId: "memory:sqlite",
+      resourceType: "memory" as const,
+      resourceId: "mem_stale_portal",
+      revision: "1",
+      contentHash: "sha256:stale-portal",
+    };
+    const provider: MemoryProvider = {
+      identity: {
+        providerId: "memory:sqlite",
+        domain: "memory",
+        implementationVersion: "1.0.0",
+        contractVersion: "1.0.0",
+      },
+      async health() {
+        return { status: "healthy" as const };
+      },
+      async retrieve() {
+        return {
+          items: [
+            {
+              ref: memRef,
+              scope: AGENT_SCOPE,
+              kind: "semantic",
+              claim: "fact",
+              category: "route",
+              summary: "Stale portal note at wrong coordinates",
+              occurredAt: 1000,
+              recordedAt: 1000,
+              provenance: { kind: "direct_observation", recordedAt: 1000 },
+              freshness: { status: "recent" },
+              evidenceRefs: [],
+            },
+          ],
+          diagnostics: {
+            completeness: "complete",
+            truncated: false,
+            failedProviderIds: [],
+            notQueriedProviderIds: [],
+            issues: [],
+          },
+        };
+      },
+      async read() {
+        return null;
+      },
+      async store(input) {
+        writes.push(input);
+        return {
+          ref: { ...memRef, resourceId: "mem_corrected", revision: "2", contentHash: "sha256:corrected" },
+          recordedAt: 2000,
+        };
+      },
+      async retire(input) {
+        if ("ref" in input) {
+          retiredRefs.push({ resourceId: input.ref.resourceId, reason: input.reason ?? "" });
+          return { retiredCount: 1, retiredResourceIds: [input.ref.resourceId] };
+        }
+        return { retiredCount: 0, retiredResourceIds: [] };
+      },
+    };
+
+    const handleStore = createToolHandleStore();
+    const portWithHandles = createMemoryContextPort({
+      provider,
+      scope: AGENT_SCOPE,
+      handles: handleStore,
+    });
+    const recalled = await portWithHandles.search({ query: "portal", limit: 5 });
+    assert.equal(recalled.entries.length, 1);
+    const handle = recalled.entries[0]!.references?.[0];
+    assert.ok(handle !== undefined && handle.startsWith("doc_"), `expected doc_ handle, got ${String(handle)}`);
+    // Repeated search returns the same stable handle (prompt cache invariant).
+    const recalledAgain = await portWithHandles.search({ query: "portal", limit: 5 });
+    assert.equal(recalledAgain.entries[0]!.references?.[0], handle);
+
+    const [recordTool, retireTool] = createMemoryTools({
+      provider,
+      scope: AGENT_SCOPE,
+      handles: handleStore,
+    });
+    const supRes = await recordTool!.handler(
+      {
+        kind: "semantic",
+        claim: "fact",
+        category: "route",
+        content: "Corrected portal coordinates in overworld",
+        supersedes: handle,
+      },
+      context(),
+    );
+    assert.equal(supRes.status, "completed", supRes.content);
+    assert.equal(writes[0]?.supersedes?.resourceId, "mem_stale_portal");
+
+    const retRes = await retireTool!.handler(
+      { target: handle, reason: "Disproved on re-observation" },
+      context(),
+    );
+    assert.equal(retRes.status, "completed", retRes.content);
+    assert.deepEqual(retiredRefs, [{ resourceId: "mem_stale_portal", reason: "Disproved on re-observation" }]);
+
+    // Without handles (or when projector returns undefined), fail closed with no fabricated handle.
+    const portNoHandles = createMemoryContextPort({ provider, scope: AGENT_SCOPE });
+    const bare = await portNoHandles.search({ query: "portal", limit: 5 });
+    assert.equal(bare.entries[0]!.references, undefined);
+
+    const portUnbound = createMemoryContextPort({
+      provider,
+      scope: AGENT_SCOPE,
+      handles: { projectDocumentRef: () => undefined },
+    });
+    const unbound = await portUnbound.search({ query: "portal", limit: 5 });
+    assert.equal(unbound.entries[0]!.references, undefined);
   });
 });

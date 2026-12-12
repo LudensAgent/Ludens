@@ -485,3 +485,157 @@ test("resolver enforces inline inputSchema on derived steps in resolveSequence",
     assert.equal(badInlineRes.inputSignature, "seq-inline(label: string)");
   }
 });
+
+test("resolveIrProgram binds an event-typed IR tree with inputs, branches and bounds", async (t) => {
+  const fixture = await createClosureFixture();
+  t.after(() => fixture.registry.close());
+  const resolver = resolverFor(fixture);
+  const inputSchema = {
+    type: "object" as const,
+    fields: {
+      payload: {
+        type: "object" as const,
+        fields: {
+          target: { type: "string" as const },
+          urgent: { type: "boolean" as const },
+        },
+      },
+    },
+  };
+  const validDoc = {
+    format: "ludens.skill-ir" as const,
+    schemaVersion: 1 as const,
+    root: {
+      type: "if" as const,
+      condition: {
+        op: "compare" as const,
+        cmp: "eq" as const,
+        left: { type: "ref" as const, source: "input" as const, path: ["payload", "urgent"] },
+        right: { type: "literal" as const, value: true },
+      },
+      then: {
+        type: "call" as const,
+        callId: "c_then",
+        target: fixture.refs.base,
+        inputs: {
+          target: { type: "ref" as const, source: "input" as const, path: ["payload", "target"] },
+        },
+      },
+      else: {
+        type: "call" as const,
+        callId: "c_else",
+        target: fixture.refs.dep,
+        inputs: {
+          target: { type: "literal" as const, value: "fallback" },
+        },
+      },
+    },
+    outputs: {},
+  };
+
+  const result = await resolver.resolveIrProgram(
+    {
+      planId: "reflex-ord-1",
+      document: validDoc,
+      inputSchema,
+      inputs: { payload: { target: "creeper", urgent: true } },
+    },
+    trustedEnv(),
+  );
+  assertResolved(result, "valid IR program");
+  assert.equal(result.description.root.namespace, "ludens.sequence");
+  assert.equal(result.description.root.skillId, "reflex-ord-1");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(result.description.inputs)),
+    { payload: { target: "creeper", urgent: true } },
+  );
+
+  const failureCases: ReadonlyArray<{
+    readonly label: string;
+    readonly plan: unknown;
+    readonly env?: ReturnType<typeof trustedEnv>;
+    readonly status: "invalid" | "denied" | "unknown";
+    readonly code: string;
+  }> = [
+    {
+      label: "invalid planId",
+      plan: { planId: "bad id!", document: validDoc, inputSchema, inputs: { payload: { target: "x", urgent: true } } },
+      status: "invalid",
+      code: "invalid_input",
+    },
+    {
+      label: "non-object inputSchema",
+      plan: { planId: "p1", document: validDoc, inputSchema: { type: "string" }, inputs: {} },
+      status: "invalid",
+      code: "invalid_input",
+    },
+    {
+      label: "runtime input fails inputSchema",
+      plan: { planId: "p2", document: validDoc, inputSchema, inputs: { payload: { target: 99, urgent: true } } },
+      status: "invalid",
+      code: "contract_mismatch",
+    },
+    {
+      label: "IR dataflow references missing event path",
+      plan: {
+        planId: "p3",
+        document: {
+          format: "ludens.skill-ir",
+          schemaVersion: 1,
+          root: {
+            type: "call",
+            callId: "c1",
+            target: fixture.refs.base,
+            inputs: { target: { type: "ref", source: "input", path: ["payload", "missing"] } },
+          },
+          outputs: {},
+        },
+        inputSchema,
+        inputs: { payload: { target: "x", urgent: true } },
+      },
+      status: "invalid",
+      code: "dataflow_invalid",
+    },
+    {
+      label: "namespace denied",
+      plan: { planId: "p4", document: validDoc, inputSchema, inputs: { payload: { target: "x", urgent: true } } },
+      env: trustedEnv({ allowedNamespaces: [] }),
+      status: "denied",
+      code: "namespace_denied",
+    },
+    {
+      label: "budget exceeded",
+      plan: { planId: "p5", document: validDoc, inputSchema, inputs: { payload: { target: "x", urgent: true } } },
+      env: trustedEnv({ budget: trustedBudget({ maxCalls: 1 }) }),
+      status: "denied",
+      code: "budget_exceeded",
+    },
+    {
+      label: "missing actualGameVersion",
+      plan: { planId: "p6", document: validDoc, inputSchema, inputs: { payload: { target: "x", urgent: true } } },
+      env: trustedEnv({ actualGameVersion: undefined }),
+      status: "unknown",
+      code: "version_unknown",
+    },
+    {
+      label: "plan.limits.maxNodes rejects oversized IR program",
+      plan: {
+        planId: "p7",
+        document: validDoc,
+        inputSchema,
+        inputs: { payload: { target: "x", urgent: true } },
+        limits: { maxNodes: 1 },
+      },
+      status: "invalid",
+      code: "resolver_limit_exceeded",
+    },
+  ];
+  for (const row of failureCases) {
+    expectFailure(
+      await resolver.resolveIrProgram(row.plan as never, row.env ?? trustedEnv()),
+      row.status,
+      row.code as never,
+      row.label,
+    );
+  }
+});

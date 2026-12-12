@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import {
   DEFAULT_AFFECT_VECTOR,
+  MINOR_SETBACK_FRUSTRATION_DELTA,
   applyAffectEvent,
   computeNextReviewCooldownMs,
   evaluateAffectReview,
@@ -17,14 +18,23 @@ import {
   type AffectVector,
 } from "@ludensagent/cognitive-resources/cognition/affect";
 import type { ContextSignal } from "@ludensagent/core/context";
-import type { AgendaItemSummary, WorkingContext, WorkingContextSummary } from "@ludensagent/core/context-state";
+import {
+  STALE_SUMMARY_REVISION_LAG,
+  type AgendaItemSummary,
+  type WorkingContext,
+  type WorkingContextAnchor,
+  type WorkingContextConstraint,
+  type WorkingContextFinding,
+  type WorkingContextSummary,
+} from "@ludensagent/core/context-state";
 import type { GameSignal } from "@ludensagent/core/events";
 import { computeOnlineElapsedMs, type OfflineTimeInterval } from "@ludensagent/composition/goal-progress";
 import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
 import { CompositionStoreError, type SessionAffectConfig } from "@ludensagent/composition/profiles";
 
 const REPETITION_AFFECT_COOLDOWN_MS = 90_000;
-const MINOR_SETBACK_COOLDOWN_MS = 15_000;
+const MINOR_SETBACK_COOLDOWN_MS = 30_000;
+const FATAL_HIT_DEDUPE_WINDOW_MS = 5_000;
 const NOVELTY_COOLDOWN_MS = 120_000;
 const DIMENSION_NOVELTY_COOLDOWN_MS = 600_000;
 
@@ -33,6 +43,105 @@ interface Observation {
   at: number;
   offlineIntervals: Intervals;
   pausedIntervals: Intervals;
+}
+
+export interface ConstraintAuditItem {
+  readonly id: string;
+  readonly text: string;
+  readonly appliesWhen?: string;
+  readonly missingAppliesWhen?: true;
+  readonly revisitWhen?: string;
+  readonly missingRevisitWhen?: true;
+  readonly ageMinutes?: number;
+}
+
+export interface AnchorAuditItem {
+  readonly id: string;
+  readonly label: string;
+  readonly location: string;
+  readonly space?: string;
+  readonly note?: string;
+  readonly ageMinutes?: number;
+}
+
+export interface FindingAuditItem {
+  readonly id: string;
+  readonly kind: WorkingContextFinding["kind"];
+  readonly statement: string;
+  readonly ageMinutes?: number;
+}
+
+export interface StageMethodAuditItem {
+  readonly workspaceId: string;
+  readonly currentMethod: string;
+  readonly methodRevision: number;
+  readonly workspaceRevision: number;
+  readonly stale: boolean;
+}
+
+export function summarizeCurrentMethodForAudit(
+  ws: WorkingContext | null | undefined,
+): StageMethodAuditItem | undefined {
+  if (!ws || ws.lifecycle !== "open" || ws.horizon === "project") return undefined;
+  const text = ws.currentMethod?.trim();
+  if (!text) return undefined;
+  const methodRevision = ws.currentMethodRevision ?? 1;
+  const summaryRevision = ws.summaryRevision ?? 1;
+  const methodLag = Math.max(0, ws.revision - methodRevision);
+  const stale =
+    (ws.summary.length > 0 && summaryRevision > methodRevision) ||
+    methodLag >= STALE_SUMMARY_REVISION_LAG;
+  return {
+    workspaceId: ws.workspaceId,
+    currentMethod: text.slice(0, 160),
+    methodRevision,
+    workspaceRevision: ws.revision,
+    stale,
+  };
+}
+
+export function summarizeAnchorsForAudit(
+  anchors: readonly WorkingContextAnchor[],
+  now: number,
+  limit = 12,
+): readonly AnchorAuditItem[] {
+  return anchors.slice(-limit).map(({ id, label, location, space, note, createdAt }) => ({
+    id,
+    label: label.slice(0, 80),
+    location: location.slice(0, 120),
+    ...(space !== undefined ? { space } : {}),
+    ...(note !== undefined ? { note: note.slice(0, 140) } : {}),
+    ...(now >= createdAt ? { ageMinutes: Math.round((now - createdAt) / 60_000) } : {}),
+  }));
+}
+
+export function summarizeFindingsForAudit(
+  findings: readonly WorkingContextFinding[],
+  now: number,
+  limit = 8,
+): readonly FindingAuditItem[] {
+  return findings.slice(-limit).map(({ id, kind, statement, createdAt }) => ({
+    id,
+    kind,
+    statement: statement.slice(0, 160),
+    ...(now >= createdAt ? { ageMinutes: Math.round((now - createdAt) / 60_000) } : {}),
+  }));
+}
+
+export function summarizeConstraintsForAudit(
+  constraints: readonly WorkingContextConstraint[],
+  now: number,
+  limit = 6,
+): readonly ConstraintAuditItem[] {
+  return constraints.slice(0, limit).map(({ id, text, appliesWhen, revisitWhen, createdAt }) => ({
+    id,
+    text: text.slice(0, 160),
+    ...(appliesWhen ? { appliesWhen } : { missingAppliesWhen: true as const }),
+    ...(revisitWhen ? { revisitWhen } : { missingRevisitWhen: true as const }),
+    ...(createdAt !== undefined && now >= createdAt
+      ? { ageMinutes: Math.round((now - createdAt) / 60_000) }
+      : {}),
+  }));
 }
 
 export function classifySignalForAffect(signal: GameSignal) {
@@ -74,13 +183,14 @@ export class AffectSessionController {
   private stage: AffectStageSnapshot | undefined;
   private recentStages: readonly AffectStageHistoryEntry[] = [];
   private recentDrivers: readonly AffectDriver[] = [];
-  private executions: { ok: boolean; skillId: string }[] = [];
+  private executions: { ok: boolean; skillId: string; frontierExpanded?: true }[] = [];
   private stageStartedAt = 0;
   private lastProgressAt = 0;
   private milestoneDone = 0;
   private milestoneWorkspaceId?: string;
   private stagesCompletedSinceMilestoneProgress = 0;
   private lastMilestoneReviewStages = 0;
+  private lastFrontierNoveltyTier = 0;
   private reviewClock: AffectReviewClock = {
     lastReviewOnlineMs: 0,
     lastReviewTotalRuns: 0,
@@ -89,6 +199,7 @@ export class AffectSessionController {
     totalRuns: 0,
   };
   private lastMinorSetbackAt: number | undefined;
+  private pendingMinorSetbackAt: number | undefined;
   private lastNoveltyAt: number | undefined;
   private lastDimensionNoveltyAt: number | undefined;
   private lastRepetitionAffectAt: number | undefined;
@@ -129,7 +240,10 @@ export class AffectSessionController {
         typeof sample.skillId !== "string"
       )
         throw new Error("Invalid affect-state execution");
-      return { ok: sample.ok, skillId: sample.skillId };
+      const frontierExpanded = "frontierExpanded" in sample ? sample.frontierExpanded : undefined;
+      if (frontierExpanded !== undefined && typeof frontierExpanded !== "boolean")
+        throw new Error("Invalid affect-state execution");
+      return { ok: sample.ok, skillId: sample.skillId, ...(frontierExpanded ? { frontierExpanded: true } : {}) };
     });
     this.vector = state.vector;
     this.updatedAt = Math.max(state.now, observingSince ?? state.now);
@@ -147,6 +261,8 @@ export class AffectSessionController {
     this.stagesCompletedSinceMilestoneProgress = row.stagesCompletedSinceMilestoneProgress === undefined
       ? 0 : counter(row.stagesCompletedSinceMilestoneProgress, "stagesCompletedSinceMilestoneProgress");
     this.lastMilestoneReviewStages = state.lastMilestoneReviewStages ?? 0;
+    this.lastFrontierNoveltyTier = row.lastFrontierNoveltyTier === undefined
+      ? 0 : counter(row.lastFrontierNoveltyTier, "lastFrontierNoveltyTier");
     this.sequence = counter(row.sequence, "sequence");
     this.lastReviewAt =
       row.lastReviewAt === undefined ? undefined : counter(row.lastReviewAt, "lastReviewAt");
@@ -164,7 +280,13 @@ export class AffectSessionController {
         : counter(row.lastRepetitionAffectAt, "lastRepetitionAffectAt");
   }
 
-  private project(now: number, offline: Intervals, paused: Intervals, mode: AffectMode) {
+  private project(
+    now: number,
+    offline: Intervals,
+    paused: Intervals,
+    mode: AffectMode,
+    expandingFrontier = false,
+  ) {
     const delta = computeOnlineElapsedMs(this.updatedAt, now, [...offline, ...paused]);
     const stage = this.stage && {
       ...this.stage,
@@ -184,18 +306,27 @@ export class AffectSessionController {
       now,
     };
     const { stalled } = evaluateAffectReview(state);
+    const allBlocked = !!stage && stage.blockedCount > 0 && !stage.pendingCount;
+    const relaxStalled = stalled && !(expandingFrontier && !allBlocked);
     const highFailureRate = this.executions.length >= 4 &&
       this.executions.filter((sample) => !sample.ok).length * 2 >= this.executions.length;
     const vector = relaxAffect(this.vector, delta / 1000, mode, {
-      stalled,
-      allBlocked: !!stage && stage.blockedCount > 0 && !stage.pendingCount,
+      stalled: relaxStalled,
+      allBlocked,
       highFailureRate,
     });
     return { state: { ...state, vector }, stage, reviewClock, stalled };
   }
 
-  private advance(at: number, offline: Intervals, paused: Intervals, mode: AffectMode, patch?: Partial<AffectVector>) {
-    const projected = this.project(at, offline, paused, mode);
+  private advance(
+    at: number,
+    offline: Intervals,
+    paused: Intervals,
+    mode: AffectMode,
+    patch?: Partial<AffectVector>,
+    expandingFrontier = false,
+  ) {
+    const projected = this.project(at, offline, paused, mode, expandingFrontier);
     this.vector = patch === undefined
       ? projected.state.vector
       : parseAffectVector({ ...projected.state.vector, ...patch }, "vector");
@@ -222,6 +353,7 @@ export class AffectSessionController {
       milestoneDone: this.milestoneDone,
       milestoneWorkspaceId: this.milestoneWorkspaceId,
       stagesCompletedSinceMilestoneProgress: this.stagesCompletedSinceMilestoneProgress,
+      lastFrontierNoveltyTier: this.lastFrontierNoveltyTier,
       sequence: this.sequence,
       lastReviewAt: this.lastReviewAt,
       lastMinorSetbackAt: this.lastMinorSetbackAt,
@@ -252,12 +384,23 @@ export class AffectSessionController {
     const classified = classifySignalForAffect(signal);
     if (!classified) return;
     const at = signal.timestamp;
+    let refundFatalHitFrustration = false;
     if (classified.driverKind === "minor_setback") {
       if (
         this.lastMinorSetbackAt !== undefined &&
         computeOnlineElapsedMs(this.lastMinorSetbackAt, at, [...offline, ...paused]) < MINOR_SETBACK_COOLDOWN_MS
       )
         return;
+      this.lastMinorSetbackAt = at;
+      this.pendingMinorSetbackAt = at;
+    } else if (classified.driverKind === "severe_setback") {
+      if (
+        this.pendingMinorSetbackAt !== undefined &&
+        computeOnlineElapsedMs(this.pendingMinorSetbackAt, at, [...offline, ...paused]) <= FATAL_HIT_DEDUPE_WINDOW_MS
+      ) {
+        refundFatalHitFrustration = true;
+      }
+      this.pendingMinorSetbackAt = undefined;
       this.lastMinorSetbackAt = at;
     } else if (classified.driverKind === "novelty") {
       const dimension = classified.noveltyScope === "dimension";
@@ -269,12 +412,22 @@ export class AffectSessionController {
       else this.lastNoveltyAt = at;
     }
     this.advance(at, offline, paused, this.lastMode);
-    this.vector = applyAffectEvent(this.vector, classified.event);
+    const baseVector = refundFatalHitFrustration
+      ? { ...this.vector, frustration: Math.max(0, this.vector.frustration - MINOR_SETBACK_FRUSTRATION_DELTA) }
+      : this.vector;
+    this.vector = applyAffectEvent(baseVector, classified.event);
     this.driver(classified.driverKind, classified.detail, at);
     return this.save();
   }
 
-  recordExecution(input: Observation & { skillId: string; status: string; repetitionDetected: boolean }) {
+  recordExecution(
+    input: Observation & {
+      skillId: string;
+      status: string;
+      repetitionDetected: boolean;
+      frontierExpanded?: boolean;
+    },
+  ) {
     const definitive = input.status === "completed" || input.status === "failed";
     const shouldApplyRepetition =
       input.repetitionDetected &&
@@ -287,20 +440,32 @@ export class AffectSessionController {
         ) >= REPETITION_AFFECT_COOLDOWN_MS);
     if (!definitive && !shouldApplyRepetition) return;
     this.lastMode = "working";
-    const stalled = this.advance(input.at, input.offlineIntervals, input.pausedIntervals, this.lastMode);
+    const ok = input.status === "completed";
+    const frontierExpanded = definitive && ok && input.frontierExpanded === true;
+    const stalled = this.advance(
+      input.at,
+      input.offlineIntervals,
+      input.pausedIntervals,
+      this.lastMode,
+      undefined,
+      frontierExpanded,
+    );
+    const allBlocked = !!this.stage && this.stage.blockedCount > 0 && !this.stage.pendingCount;
     if (definitive) {
-      const ok = input.status === "completed";
-      this.executions = [...this.executions, { ok, skillId: input.skillId }].slice(
-        -this.config.recentFailureWindow,
-      );
-      const sameActionStreak = this.executions.reduce(
-        (count, sample) => (sample.skillId === input.skillId ? count + 1 : 0),
-        0,
-      );
+      const entry: { ok: boolean; skillId: string; frontierExpanded?: true } = frontierExpanded
+        ? { ok, skillId: input.skillId, frontierExpanded: true }
+        : { ok, skillId: input.skillId };
+      this.executions = [...this.executions, entry].slice(-this.config.recentFailureWindow);
+      const sameActionStreak = frontierExpanded
+        ? 0
+        : this.executions.reduce(
+            (count, sample) => (sample.skillId === input.skillId && !sample.frontierExpanded ? count + 1 : 0),
+            0,
+          );
       this.vector = applyAffectEvent(
         this.vector,
         ok ? { type: "execution_completed", sameActionStreak } : { type: "execution_failed" },
-        { stalled },
+        { stalled: stalled && !(frontierExpanded && !allBlocked) },
       );
       if (!ok) this.driver("execution_failed", input.skillId, input.at);
     }
@@ -327,12 +492,22 @@ export class AffectSessionController {
       suspendedStages: readonly WorkingContextSummary[];
       previousWorkspace?: WorkingContext | null;
       parentProject?: WorkingContext | null;
+      activelyExpandingFrontier?: boolean;
+      unvisitedHorizontalSectors?: number;
+      recentUnfinishedSwitches?: number;
     },
   ): Promise<ContextSignal | undefined> {
     const { at, hasToolCalls, offlineIntervals, pausedIntervals } = input;
     const mode: AffectMode = input.isWaiting ? "waiting" : hasToolCalls ? "working" : "idle";
     this.lastMode = mode;
-    const previousStalled = this.advance(at, offlineIntervals, pausedIntervals, mode);
+    const previousStalled = this.advance(
+      at,
+      offlineIntervals,
+      pausedIntervals,
+      mode,
+      undefined,
+      input.activelyExpandingFrontier === true,
+    );
     this.reviewClock = { ...this.reviewClock, totalRuns: this.reviewClock.totalRuns + Number(hasToolCalls) };
     const ws = input.workspace?.lifecycle === "open" ? input.workspace : null;
     const previous = this.stage;
@@ -400,12 +575,22 @@ export class AffectSessionController {
         if (countStage) this.stagesCompletedSinceMilestoneProgress += 1;
       } else {
         const fromStruggle = previousStalled || this.vector.energy < 0.45 || this.vector.frustration >= 0.5;
+        const unfinishedSwitches = input.recentUnfinishedSwitches ?? 0;
+        const prematureAbandon =
+          !fromStruggle &&
+          (unfinishedSwitches >= 2 ||
+            (unfinishedSwitches >= 1 &&
+              previous.checklistDone === 0 &&
+              previous.stageOnlineMs < 15 * 60_000));
         this.vector = applyAffectEvent(this.vector, {
-          type: "stage_switched", ...(fromStruggle ? { fromStruggle: true } : {}),
+          type: "stage_switched",
+          ...(fromStruggle ? { fromStruggle: true } : {}),
+          ...(prematureAbandon ? { prematureAbandon: true } : {}),
         });
       }
       this.stage = undefined;
       this.executions = [];
+      this.lastFrontierNoveltyTier = 0;
     }
     if (ws) {
       const checklist = (ws.checklist ?? []).filter((item) => item.status !== "dropped");
@@ -442,14 +627,29 @@ export class AffectSessionController {
         recentExecutionsCount: this.executions.length,
         recentFailuresCount: this.executions.filter((sample) => !sample.ok).length,
       };
+      const frontierSectors = input.unvisitedHorizontalSectors ?? 0;
+      const frontierTier = Math.floor(frontierSectors / 4);
+      if (input.activelyExpandingFrontier === true && frontierTier > this.lastFrontierNoveltyTier) {
+        this.lastFrontierNoveltyTier = frontierTier;
+        if (
+          this.lastNoveltyAt === undefined ||
+          computeOnlineElapsedMs(this.lastNoveltyAt, at, [...offlineIntervals, ...pausedIntervals]) >= NOVELTY_COOLDOWN_MS
+        ) {
+          this.lastNoveltyAt = at;
+          this.vector = applyAffectEvent(this.vector, { type: "novelty", strength: 0.35 });
+          this.driver("novelty", `frontier_expansion:${frontierSectors}`, at);
+        }
+      }
+      const allBlocked = blockedCount > 0 && !pendingCount;
       if (
         !progress &&
         hasToolCalls &&
+        !(input.activelyExpandingFrontier === true && !allBlocked) &&
         evaluateAffectReview(this.readCognitionState(at, offlineIntervals, pausedIntervals)).stalled
       ) {
         this.vector = applyAffectEvent(this.vector, {
           type: "stagnant_run",
-          allBlocked: blockedCount > 0 && !pendingCount,
+          allBlocked,
         });
       }
     }
@@ -487,6 +687,32 @@ export class AffectSessionController {
               ...(evidence ? { evidence: evidence.slice(0, 120) } : {}),
             }))
         : [];
+      const stageCurrentMethod = summarizeCurrentMethodForAudit(ws);
+      const stageConstraints = ws && ws.horizon !== "project" && ws.constraints.length
+        ? summarizeConstraintsForAudit(ws.constraints, at)
+        : undefined;
+      const projectConstraints = input.parentProject?.constraints.length
+        ? summarizeConstraintsForAudit(input.parentProject.constraints, at)
+        : undefined;
+      const projectAnchors = input.parentProject?.anchors?.length
+        ? summarizeAnchorsForAudit(input.parentProject.anchors, at)
+        : undefined;
+      const projectFindings = input.parentProject?.findings.length
+        ? summarizeFindingsForAudit(input.parentProject.findings, at)
+        : undefined;
+      const auditParts: string[] = [];
+      if (stageCurrentMethod?.stale) {
+        auditParts.push("verify or replace stale stageCurrentMethod via context__workspace");
+      }
+      if (stageConstraints || projectConstraints) {
+        auditParts.push("retire or narrow over-broad/unreachable stageConstraints/projectConstraints via removeConstraintIds");
+      }
+      if (projectAnchors || projectFindings) {
+        auditParts.push("retire disproven or wrongly-located projectAnchors/projectFindings via removeAnchorIds/removeFindingIds (including via close promoteToParent:true)");
+      }
+      const auditHint = auditParts.length > 0
+        ? ` Audit stored state: ${auditParts.join("; ")}.`
+        : "";
       signal = {
         id: `session:${this.options.sessionKey}:stage-review:${++this.sequence}`,
         kind: "event",
@@ -501,21 +727,17 @@ export class AffectSessionController {
           currentStage: this.stage,
           ...(pendingMilestones.length > 0 ? { parentMilestones: pendingMilestones } : {}),
           ...(completedParentMilestones.length > 0 ? { completedParentMilestones } : {}),
-          ...(input.parentProject?.constraints.length
-            ? {
-                projectConstraints: input.parentProject.constraints.slice(0, 6).map(({ id, text, appliesWhen, revisitWhen }) => ({
-                  id, text: text.slice(0, 160),
-                  ...(appliesWhen ? { appliesWhen } : {}),
-                  ...(revisitWhen ? { revisitWhen } : { missingRevisitWhen: true }),
-                })),
-              }
-            : {}),
+          ...(stageCurrentMethod ? { stageCurrentMethod } : {}),
+          ...(stageConstraints ? { stageConstraints } : {}),
+          ...(projectConstraints ? { projectConstraints } : {}),
+          ...(projectAnchors ? { projectAnchors } : {}),
+          ...(projectFindings ? { projectFindings } : {}),
           recentStages: this.recentStages.slice(-5),
           candidateAgendas: input.openAgendas.slice(0, 6),
           suspendedStages: input.suspendedStages.slice(0, 3),
-          note: isMilestoneStalled
-            ? "Factual stage review (milestone_stalled): consecutive stages closed without advancing any parent project milestone. You decide whether to mark an achieved milestone done, defer a blocked milestone and add/activate an intermediate prerequisite milestone via milestoneOps when current capabilities or reserves prove insufficient, retire outdated projectConstraints via removeConstraintIds, pursue a different activity/milestone, or scope a fuller stage with a concrete outcome instead of repeating brief micro-stages."
-            : "Factual stage review only; you decide whether to adjust your method, suspend this stage and switch to another agenda/stage, or keep going.",
+          note: (isMilestoneStalled
+            ? "Factual stage review (milestone_stalled): consecutive stages closed without advancing any parent project milestone. You decide whether to mark an achieved milestone done, defer a blocked milestone and add/activate an intermediate prerequisite milestone via milestoneOps when current capabilities or reserves prove insufficient, retire outdated projectConstraints/projectAnchors/projectFindings via removeConstraintIds/removeAnchorIds/removeFindingIds, record scoped negative findings for already-searched empty areas before shifting to unsearched areas or alternative methods, pursue a different activity/milestone, or scope a fuller stage with a concrete outcome instead of repeating brief micro-stages."
+            : "Factual stage review only; you decide whether to adjust your method, record scoped negative findings for already-searched empty areas before shifting to unsearched areas or alternative methods, suspend this stage and switch to another agenda/stage, or keep going.") + auditHint,
         }),
       };
     }

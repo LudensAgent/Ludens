@@ -3,6 +3,8 @@ import type {
   AffectConfig, AffectMode, AffectVector,
 } from "@ludensagent/cognitive-resources/cognition/affect/types";
 
+export const MINOR_SETBACK_FRUSTRATION_DELTA = 0.015;
+
 export const DEFAULT_AFFECT_VECTOR = Object.freeze({
   energy: 0.9, boredom: 0.2, frustration: 0, satisfaction: 0.4, curiosity: 0.6,
 });
@@ -68,8 +70,10 @@ export function relaxAffect(
     energy,
     boredom,
     frustration: opts?.stalled
-      ? vector.frustration + onlineSeconds / (opts.allBlocked ? 1200 : 2400)
-      : vector.frustration * (1 - k * 0.35),
+      ? opts.allBlocked
+        ? vector.frustration
+        : vector.frustration * (1 - k * 0.15)
+      : vector.frustration * (1 - k * 0.50),
     satisfaction: vector.satisfaction + (0.35 - vector.satisfaction) * k * 0.5,
     curiosity: vector.curiosity + (0.45 - vector.curiosity) * k * 0.8,
   });
@@ -86,13 +90,13 @@ export function applyAffectEvent(
       if (!opts?.stalled) frustration -= 0.02;
       if ((event.sameActionStreak ?? 0) >= 5) {
         boredom += opts?.stalled ? 0.03 : 0.015;
-        if (opts?.stalled) frustration += 0.02;
+        if (opts?.stalled) frustration += 0.01;
       } else if (!opts?.stalled && !opts?.milestoneStalled) {
         boredom -= 0.01;
       }
       break;
     case "execution_failed":
-      frustration += 0.025;
+      frustration += 0.012;
       satisfaction -= 0.005;
       break;
     case "repetition_detected":
@@ -100,22 +104,23 @@ export function applyAffectEvent(
       boredom += 0.015;
       break;
     case "severe_setback":
-      frustration += 0.18;
-      satisfaction -= 0.12;
-      energy -= 0.08;
+      frustration += 0.10;
+      satisfaction -= 0.08;
+      energy -= 0.05;
       break;
     case "minor_setback":
-      frustration += 0.04;
+      frustration += MINOR_SETBACK_FRUSTRATION_DELTA;
       break;
     case "novelty": {
       const strength = clamp01(event.strength ?? 1);
       curiosity += 0.08 * strength;
       boredom -= 0.06 * strength;
       satisfaction += 0.03 * strength;
+      frustration -= 0.04 * strength;
       break;
     }
     case "stagnant_run":
-      frustration += event.allBlocked ? 0.04 : 0.015;
+      frustration += event.allBlocked ? 0.02 : 0.008;
       boredom += 0.015;
       break;
     case "checklist_progress":
@@ -146,11 +151,14 @@ export function applyAffectEvent(
       curiosity += 0.10;
       break;
     case "stage_switched":
-      frustration *= 0.65;
       if (event.fromStruggle) {
+        frustration *= 0.65;
         energy += 0.10;
         boredom -= 0.15;
+      } else if (event.prematureAbandon) {
+        frustration *= 0.90;
       } else {
+        frustration *= 0.65;
         boredom -= 0.05;
       }
       break;

@@ -137,6 +137,24 @@ export function createRegionMap(
         ctx.fillRect(x! - 3, y! - 3, 6, 6);
       }
     }
+    if (scope.markers && scope.markers.length > 0) {
+      const entityFill = dark ? "#34d399" : "#059669";
+      const entityStroke = dark ? "#064e3b" : "#ecfdf5";
+      for (const marker of scope.markers) {
+        if (marker.type !== "entity" || marker.gone) continue;
+        const p = pointAt(marker.pos.x + 0.5, marker.pos.z + 0.5);
+        if (p.x < pad || p.x > width - pad || p.y < pad || p.y > height - pad) {
+          continue;
+        }
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = entityFill;
+        ctx.fill();
+        ctx.strokeStyle = entityStroke;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+    }
     const focus = pointAt(scope.suggestedCenter.x + 0.5, scope.suggestedCenter.z + 0.5);
     ctx.strokeStyle = dark ? "#fbbf24" : "#d97706";
     ctx.lineWidth = 1.5;

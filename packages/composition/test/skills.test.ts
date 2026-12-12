@@ -25,6 +25,8 @@ import {
   DEFAULT_RESOURCE_QUERY_LIMITS,
 } from "@ludensagent/core/extensions";
 import { SKILL_MANAGE_TOOL_NAME } from "@ludensagent/core/skill-management/tools.ts";
+import { DEFAULT_AUTHOR_THINKING_GUIDANCE } from "@ludensagent/core/skill-management";
+import type { ModelRequest } from "@ludensagent/core/protocol";
 
 const CONTRACTS: readonly ContractDefinition[] = [
   {
@@ -1106,12 +1108,12 @@ describe("createSkillLayer", () => {
     }
   });
 
-  it("wires deduplicated open candidate heads and authoritative signature into skill__author", async () => {
+  it("conversationally authors a revision from deduplicated open candidate heads and authoritative contracts", async () => {
     const { registry } = await createLayer();
     const materialStore = createInMemoryExecutionMaterialStore();
     try {
       const seenUserPrompts: string[] = [];
-      let authorCall = 0;
+      const seenRequests: ModelRequest[] = [];
       const layer = createSkillLayer({
         registry,
         namespaces: ["test"],
@@ -1122,27 +1124,27 @@ describe("createSkillLayer", () => {
           model: {
             id: "fake-author",
             async generate(request) {
-              authorCall += 1;
-              if (authorCall === 1) {
-                const usr = request.messages.find((m) => m.role === "user");
-                seenUserPrompts.push(String(usr?.content ?? ""));
-              }
-              if (authorCall === 1) return {
-                finishReason: "tool_calls",
-                toolCalls: [{ id: "validate", name: "skill__manage", arguments: {
-                  op: "validate", payload: { ref: "work_revised" },
-                } }],
-                metadata: { providerId: "fake-author", model: request.model },
-              };
+              seenRequests.push(request);
+              const usr = request.messages.find((m) => m.role === "user");
+              seenUserPrompts.push(String(usr?.content ?? ""));
               return {
-                finishReason: "tool_calls",
-                toolCalls: [
-                  {
-                    id: `fin_${authorCall}`,
-                    name: "author__finish",
-                    arguments: { status: "completed", summary: "Validated the selected revision" },
+                finishReason: "stop",
+                content: JSON.stringify({
+                  skillId: "work_revised",
+                  description: "Compose work for the revised candidate.",
+                  changeSummary: "Compose work for the revised candidate",
+                  inputSchema: {
+                    type: "object",
+                    fields: { label: { type: "string" }, note: { type: "string" } },
+                    optional: ["note"],
                   },
-                ],
+                  outputSchema: {
+                    type: "object",
+                    fields: { skill: { type: "string" } },
+                  },
+                  dependencies: { work: "work" },
+                  code: "await api.call('work', {value:inputs.label}); return {skill:'work_revised'};",
+                }),
                 metadata: { providerId: "fake-author", model: request.model },
               };
             },
@@ -1212,7 +1214,12 @@ describe("createSkillLayer", () => {
       assert.equal(v2.status, "completed", v2.content);
 
       const startRes = await authorTool.handler(
-        { mode: "derive", intent: "Check open candidate deduplication" },
+        {
+          mode: "revise",
+          intent: "Compose work into the existing work_revised candidate",
+          targetSkills: ["work", "work_revised"],
+          desiredSkillId: "work_revised",
+        },
         toolCtx
       );
       assert.equal(startRes.status, "completed", startRes.content);
@@ -1224,13 +1231,285 @@ describe("createSkillLayer", () => {
       }
       const completed = layer.skillAuthor!.readJobs(toolCtx.sessionId).find((j) => j.jobId === jobId);
       assert.equal(completed?.status, "completed", completed?.errorMessage);
-      assert.equal(completed.inputHint, "work_revised(label: string, note?: string)");
-      assert.deepEqual(completed.requiredInputKeys, ["label"]);
+      assert.equal(completed?.validationStatus, "passed");
+      assert.equal(completed?.candidateRef?.version, "1.0.2");
+      assert.equal(completed?.inputHint, "work_revised(label: string, note?: string)");
+      assert.deepEqual(completed?.requiredInputKeys, ["label"]);
+      assert.match(
+        completed?.trialSuggestion ?? "",
+        /^skill__execute\(\{ skill: "test\/work_revised@1\.0\.2#sha256:[0-9a-f]+", inputs: trialInputs \}\) → skill__manage\(\{ op: "promote_after_trial", payload: \{ executionId \} \}\) Supply trialInputs/
+      );
       await layer.skillAuthor!.dispose();
+
+      // Conversational mode: one flat JSON answer, no tool schema.
+      assert.equal(seenRequests.length, 1, "a passing first draft needs exactly one model call");
+      assert.deepEqual(seenRequests[0]?.tools, []);
+      assert.deepEqual(
+        seenRequests[0]?.messages.map((message) => message.role),
+        ["system", "user"]
+      );
       const prompt = seenUserPrompts[0] ?? "";
-      assert.match(prompt, /test\/work_revised@1\.0\.1 \(rev 2, validation=passed, inputs: label: string, note\?: string\)/);
+      assert.ok(prompt.includes(DEFAULT_AUTHOR_THINKING_GUIDANCE));
+      // Pre-fetched authoritative contracts for the active base Skill.
+      assert.match(prompt, /test\/work@1\.0\.0 \(readOnly: false\)/);
+      assert.match(prompt, /inputContractRef: test\.input@1/);
+      assert.match(prompt, /outputContractRef: test\.output@1/);
+      assert.match(
+        prompt,
+        /inputSchema: \{"type":"object","fields":\{"value":\{"type":"string"\}\}\}/
+      );
+      assert.match(
+        prompt,
+        /outputSchema: \{"type":"object","fields":\{"value":\{"type":"string"\}\}\}/
+      );
+      // The open candidate head is pre-fetched with its existing derived code.
+      assert.match(prompt, /test\/work_revised@1\.0\.1 \(readOnly: false\)/);
+      assert.match(prompt, /existingCode \(line-numbered\):/);
+      assert.match(prompt, /api\.call\('work', \{value:inputs\.label\}\)/);
+      // The deduplicated open-candidate list keeps only the current head.
+      assert.match(
+        prompt,
+        /test\/work_revised@1\.0\.1 \(rev 2, validation=passed, inputs: label: string, note\?: string\)/
+      );
       assert.doesNotMatch(prompt, /work_revised@1\.0\.0/, "superseded rev 1 must be excluded from prompt");
-      assert.doesNotMatch(prompt, /test\/work@/, "active base skill must not appear as open candidate");
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("conversationally derives from pre-fetched contracts, catalog read-only facts, and a clean refusal", async () => {
+    const { registry } = await createLayer();
+    const materialStore = createInMemoryExecutionMaterialStore();
+    try {
+      const observeDefinition = {
+        ...definition(),
+        skillId: "observe",
+        description: "Observe the current test world.",
+      };
+      await registry.registerBase(
+        {
+          definition: observeDefinition,
+          providerRegistrationRevision: "1",
+          contract: { id: "test.exec", version: "1" },
+          implementation: {
+            implementationId: "test.observe.impl",
+            implementationVersion: "1",
+            bindingKey: "test/base/observe",
+          },
+          mutationId: "m-observe",
+          expectedRevision: 0,
+        },
+        PROVIDER
+      );
+      const seenRequests: ModelRequest[] = [];
+      let refusal = false;
+      const layer = createSkillLayer({
+        registry,
+        namespaces: ["test"],
+        contracts: CONTRACTS,
+        materialStore,
+        gameVersion: { scheme: "test.semver", value: "1.0.0" },
+        executionBindings: [
+          {
+            implementationId: "test.work.impl",
+            implementationVersion: "1",
+            bindingKey: "test/base/work",
+            readOnly: false,
+          },
+          {
+            implementationId: "test.observe.impl",
+            implementationVersion: "1",
+            bindingKey: "test/base/observe",
+            readOnly: true,
+          },
+        ],
+        authoringSubagent: {
+          model: {
+            id: "fake-author",
+            async generate(request) {
+              seenRequests.push(request);
+              return {
+                finishReason: "stop",
+                content: JSON.stringify(
+                  refusal
+                    ? {
+                        status: "cannot_complete",
+                        summary: "A thin wrapper adds no reliability.",
+                        limitations: "Single-base wrapper only.",
+                      }
+                    : {
+                        skillId: "composed_observe",
+                        description: "Compose work into one reusable step.",
+                        changeSummary: "Compose work",
+                        inputSchema: {
+                          type: "object",
+                          fields: { value: { type: "string" } },
+                        },
+                        outputSchema: {
+                          type: "object",
+                          fields: { skill: { type: "string" } },
+                        },
+                        dependencies: { work: "work" },
+                        code: "await api.call('work', {value:inputs.value}); return {skill:'composed_observe'};",
+                      }
+                ),
+                metadata: { providerId: "fake-author", model: request.model },
+              };
+            },
+          },
+          modelName: "fake-author",
+          principalKey: "agent-1",
+        },
+      });
+      const authorTool = layer.skillAuthor!.tool;
+      const toolCtx = {
+        sessionId: "ses_author_fresh",
+        turnId: "turn_1",
+        runId: "run_1",
+        toolCallId: "tc_1",
+        signal: new AbortController().signal,
+      };
+      const runJob = async (args: Record<string, unknown>) => {
+        const startRes = await authorTool.handler(args, toolCtx);
+        assert.equal(startRes.status, "completed", startRes.content);
+        const { jobId } = JSON.parse(startRes.content) as { jobId: string };
+        for (let i = 0; i < 40; i += 1) {
+          const job = layer.skillAuthor!.readJobs(toolCtx.sessionId).find((j) => j.jobId === jobId);
+          if (job !== undefined && job.status !== "running") return job;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return layer.skillAuthor!.readJobs(toolCtx.sessionId).find((j) => j.jobId === jobId);
+      };
+
+      const derived = await runJob({
+        mode: "derive",
+        intent: "Compose work into one reusable step",
+        targetSkills: ["work"],
+        desiredSkillId: "composed_observe",
+      });
+      assert.equal(derived?.status, "completed", derived?.errorMessage);
+      assert.equal(derived?.validationStatus, "passed");
+      assert.equal(derived?.candidateRef?.version, "1.0.0");
+      assert.equal(derived?.inputHint, "composed_observe(value: string)");
+
+      assert.equal(seenRequests.length, 1);
+      assert.deepEqual(seenRequests[0]?.tools, []);
+      const prompt = String(
+        seenRequests[0]?.messages.find((message) => message.role === "user")?.content ?? ""
+      );
+      // Authoritative base contract schemas from CONTRACTS, not model text.
+      assert.match(prompt, /inputContractRef: test\.input@1/);
+      assert.match(prompt, /outputContractRef: test\.output@1/);
+      assert.match(
+        prompt,
+        /inputSchema: \{"type":"object","fields":\{"value":\{"type":"string"\}\}\}/
+      );
+      assert.match(
+        prompt,
+        /outputSchema: \{"type":"object","fields":\{"value":\{"type":"string"\}\}\}/
+      );
+      // Catalog summary carries the adapter-declared read-only fact.
+      assert.match(prompt, /- observe \(read-only\): Observe the current test world\./);
+
+      refusal = true;
+      const refused = await runJob({
+        mode: "derive",
+        intent: "Author a thin single-base wrapper",
+        targetSkills: ["work"],
+        desiredSkillId: "thin_wrapper",
+      });
+      assert.equal(refused?.status, "failed");
+      assert.equal(refused?.errorCode, "cannot_complete");
+      assert.equal(refused?.errorMessage, "Single-base wrapper only.");
+      assert.equal(refused?.candidateRef, undefined);
+      assert.deepEqual(seenRequests[1]?.tools, []);
+      await layer.skillAuthor!.dispose();
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("honors conversational thinking and repair guidance overrides", async () => {
+    const { registry } = await createLayer();
+    const materialStore = createInMemoryExecutionMaterialStore();
+    try {
+      const seenRequests: ModelRequest[] = [];
+      const layer = createSkillLayer({
+        registry,
+        namespaces: ["test"],
+        contracts: CONTRACTS,
+        materialStore,
+        gameVersion: { scheme: "test.semver", value: "1.0.0" },
+        authoringSubagent: {
+          model: {
+            id: "fake-author",
+            async generate(request) {
+              seenRequests.push(request);
+              const valid = {
+                skillId: "composed_after_repair",
+                description: "Compose work after a repaired draft.",
+                changeSummary: "Compose work after repair",
+                inputSchema: {
+                  type: "object",
+                  fields: { value: { type: "string" } },
+                },
+                outputSchema: {
+                  type: "object",
+                  fields: { skill: { type: "string" } },
+                },
+                dependencies: { work: "work" },
+                code: "await api.call('work', {value:inputs.value}); return {skill:'composed_after_repair'};",
+              };
+              return {
+                finishReason: "stop",
+                content: seenRequests.length === 1 ? "not json" : JSON.stringify(valid),
+                metadata: { providerId: "fake-author", model: request.model },
+              };
+            },
+          },
+          modelName: "fake-author",
+          principalKey: "agent-1",
+          thinkingGuidance: "",
+          repairThinkingGuidance: "CUSTOM REPAIR THINKING",
+          maxConversationalAttempts: 2,
+        },
+      });
+      const toolCtx = {
+        sessionId: "ses_author_guidance",
+        turnId: "turn_1",
+        runId: "run_1",
+        toolCallId: "tc_1",
+        signal: new AbortController().signal,
+      };
+      const startRes = await layer.skillAuthor!.tool.handler(
+        {
+          mode: "derive",
+          intent: "Compose work into a repaired step",
+          targetSkills: ["work"],
+          desiredSkillId: "composed_after_repair",
+        },
+        toolCtx
+      );
+      assert.equal(startRes.status, "completed", startRes.content);
+      const { jobId } = JSON.parse(startRes.content) as { jobId: string };
+      for (let i = 0; i < 40; i += 1) {
+        const job = layer.skillAuthor!.readJobs(toolCtx.sessionId).find((j) => j.jobId === jobId);
+        if (job !== undefined && job.status !== "running") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const completed = layer.skillAuthor!.readJobs(toolCtx.sessionId).find((j) => j.jobId === jobId);
+      assert.equal(completed?.status, "completed", completed?.errorMessage);
+      assert.equal(seenRequests.length, 2);
+      const brief = String(
+        seenRequests[0]?.messages.find((message) => message.role === "user")?.content ?? ""
+      );
+      assert.ok(!brief.includes(DEFAULT_AUTHOR_THINKING_GUIDANCE));
+      assert.ok(!brief.includes("Thinking budget"));
+      const repair = seenRequests[1]?.messages
+        .filter((message) => message.role === "user")
+        .at(-1);
+      assert.match(String(repair?.content ?? ""), /CUSTOM REPAIR THINKING/);
+      await layer.skillAuthor!.dispose();
     } finally {
       await registry.close();
     }

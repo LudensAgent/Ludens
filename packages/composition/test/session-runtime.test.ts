@@ -27,6 +27,7 @@ import {
   createSpatialDwellTracker,
   formatBaseSkillCatalog,
   formatCompactInputParams,
+  hasActiveSpatialBlueprintWork,
   normalizeRunObservationIds,
   type CreateSessionRuntimeInput,
   type SessionObserverEvent,
@@ -913,10 +914,10 @@ describe("createSessionRuntime", () => {
   });
 
   for (const [label, reasoning, expectedEffort] of [
-    ["deliberate reasoning is disabled", { enabled: false }, "low"],
-    ["deliberate reasoning uses medium effort", { enabled: true, effort: "medium" }, "medium"],
-    ["deliberate reasoning has no explicit effort", { enabled: true }, "low"],
-    ["deliberate reasoning is unspecified", undefined, "low"],
+    ["deliberate reasoning is disabled", { enabled: false }, "high"],
+    ["deliberate reasoning uses medium effort", { enabled: true, effort: "medium" }, "high"],
+    ["deliberate reasoning has no explicit effort", { enabled: true }, "high"],
+    ["deliberate reasoning is unspecified", undefined, "high"],
   ] as const) {
     it(`skill__author requests ${expectedEffort} reasoning when ${label}`, async () => {
       await withRuntime(async (input) => {
@@ -1013,7 +1014,7 @@ describe("createSessionRuntime", () => {
             );
             assert.doesNotMatch(context, /preempted=[07]|extra->inspect/);
           } else if (expectReflexes) {
-            assert.match(context, /Standing reflexes: none active \(use reflex__set to register short- or long-lived event-triggered reactions when needed\)\./);
+            assert.match(context, /Standing reflexes: none active \(use reflex__design to describe event-triggered reactive routines when needed\)\./);
           }
         } finally {
           await handle.close();
@@ -1069,6 +1070,78 @@ describe("createSessionRuntime", () => {
         }
         assert.match(tails[0]!, /session\.in-flight-execution[^]*queued-47[^]*sample\/observe@1[^]*Mutating skill__execute and skill__sequence calls are busy until completion\. Read-only Skills remain available\./);
         assert.doesNotMatch(tails[1]!, /session\.in-flight-execution/);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
+  it("forwards L4 unknown execution events to queuedExecutionResults and standingOrderResults", async () => {
+    await withRuntime(async (input) => {
+      let l4Listener: ((event: {
+        type: string;
+        executionId: string;
+        status: string;
+        summary: string;
+        occurredAt: number;
+        revision: number;
+      }) => void) | undefined;
+      const baseSubscribe = input.stores.l4.subscribe.bind(input.stores.l4);
+      const handle = await createSessionRuntime({
+        ...input,
+        stores: {
+          ...input.stores,
+          l4: {
+            ...input.stores.l4,
+            subscribe(listener) {
+              const unsubscribe = baseSubscribe(listener);
+              l4Listener = listener as typeof l4Listener;
+              return unsubscribe;
+            },
+          },
+        },
+      });
+      try {
+        const queuedEvents: Array<{ executionId: string; status: string }> = [];
+        const standingEvents: Array<{ executionId: string; status: string }> = [];
+        handle.queuedExecutionResults?.subscribe((event) => {
+          queuedEvents.push({ executionId: event.executionId, status: event.status });
+        });
+        handle.standingOrderResults?.subscribe((event) => {
+          standingEvents.push({ executionId: event.executionId, status: event.status });
+        });
+        assert.ok(l4Listener, "expected L4 subscriber to be registered");
+        // In-flight important_event milestones must not clear or finish continuations.
+        l4Listener({
+          type: "important_event",
+          executionId: `queued_${handle.sessionId}_next_unknown_1`,
+          status: "running",
+          summary: "still running milestone",
+          occurredAt: 1_900,
+          revision: 1,
+        });
+        l4Listener({
+          type: "important_event",
+          executionId: `queued_${handle.sessionId}_next_unknown_1`,
+          status: "unknown",
+          summary: "target_no_longer_observed",
+          occurredAt: 2_000,
+          revision: 2,
+        });
+        l4Listener({
+          type: "important_event",
+          executionId: `standing_${handle.sessionId}_reflex_unknown_1`,
+          status: "unknown",
+          summary: "unconfirmed",
+          occurredAt: 2_100,
+          revision: 3,
+        });
+        assert.deepEqual(queuedEvents, [
+          { executionId: `queued_${handle.sessionId}_next_unknown_1`, status: "unknown" },
+        ]);
+        assert.deepEqual(standingEvents, [
+          { executionId: `standing_${handle.sessionId}_reflex_unknown_1`, status: "unknown" },
+        ]);
       } finally {
         await handle.close();
       }
@@ -3742,6 +3815,8 @@ describe("createSessionRuntime", () => {
         assert.match(planning, /deferring a blocked milestone and adding an intermediate prerequisite milestone when capabilities or reserves prove insufficient/);
         assert.match(planning, /workspace\.needs.*carried.*remembered.*unverified/i);
         assert.match(planning, /anchors.*(?:route.*junction|junction.*route)/i);
+        assert.match(memory, /memory__retire/);
+        assert.ok(seenByCall[0]!.includes("memory__retire"), "memory__retire should be visible in preloaded memory-access tools");
         assert.match(memory, /<runtime_context>.*remembered.*unverified/i);
         for (const guide of [planning, memory]) {
           assert.match(guide, /optional goalKind.*exploration.*gathering.*construction.*production.*combat.*general/i);
@@ -3751,6 +3826,7 @@ describe("createSessionRuntime", () => {
         }
         assert.match(blueprint, /^\[spatial-blueprint@[^\]]+\] blueprint__design\b/);
         assert.match(blueprint, /access stairs, ramps, bridges, portal\/anchor landing pads/);
+        assert.match(blueprint, /Also fits compact temporary shelters, multi-layer walls\/roofs, and half-built sites.*already-placed cells reconcile as matched.*body-overlap.*support-face visibility.*roof-vantage limits/);
         assert.match(blueprint, /existing portal\/frame\/support blocks in siteBounds.*reconcile as matched.*structure and subgrade.*future damage patrol/);
         assert.match(blueprint, /background without blocking ongoing actions.*notif\w*.*automatically.*completion/i);
         assert.match(blueprint, /observed site terrain.*game rules/i);
@@ -4492,6 +4568,189 @@ describe("createSessionRuntime", () => {
     });
   });
 
+  it("classifies movement executions with >=16m observed displacement as partial_progress instead of hard failures", async () => {
+    await withRuntime(async (input) => {
+      const moveSkill = await registerMoveStep(input.stores);
+      const base = GRIDWORLD_BASE_SKILLS[0];
+      const baseDef = gridworldBaseDefinitionFor(base.skillId);
+      const { ref: nonMoveSkill } = await input.stores.registry.registerBase(
+        {
+          definition: { ...baseDef, skillId: "item.craft" },
+          providerRegistrationRevision: "r1",
+          contract: baseDef.execution.contract,
+          implementation: {
+            bindingKey: base.bindingKey,
+            implementationId: base.implementationId,
+            implementationVersion: base.implementationVersion,
+          },
+          mutationId: "m-item-craft-partial-test",
+          expectedRevision: 0,
+        },
+        {
+          actorId: "installer",
+          source: "test",
+          providerId: "gridworld-package",
+          permissions: ["registry.read", "registry.base.register"],
+          readableNamespaces: ["gridworld"],
+        }
+      );
+      const outcomes: Array<{ skillId: string; status: string; repetitionDetected: boolean; displacementM?: number }> = [];
+      let now = 10_000;
+      let space = "overworld";
+      let receive: ((batch: WorldObservationBatch) => void) | undefined;
+      let moveEndPos: { x: number; y: number; z: number; spaceId: string } | undefined;
+
+      const host: GameAdapterHost = Object.create(input.host);
+      host.readEnvironmentIdentity = async () => ({
+        ...(await input.host.readEnvironmentIdentity()),
+        dimension: space,
+        stateSnapshot: { selfSubject: { kind: "entity", id: "agent" }, fields: { position: "gridworld:position" } },
+      });
+      host.subscribeObservations = (listener) => {
+        receive = listener;
+        return () => {
+          receive = undefined;
+        };
+      };
+      const feed = new EventEmitter();
+      let ingestPosition: ((x: number, y: number, z: number, nextSpace: string) => Promise<void>) | undefined;
+
+      const handle = await createSessionRuntime({
+        ...input,
+        host,
+        leaseManager: createLeaseManager(host),
+        clock: () => now,
+        stores: {
+          ...input.stores,
+          l4: {
+            ...input.stores.l4,
+            async start({ executionId }) {
+              if (moveEndPos && ingestPosition) {
+                now += 5_000;
+                await ingestPosition(moveEndPos.x, moveEndPos.y, moveEndPos.z, moveEndPos.spaceId);
+              }
+              return { kind: "accepted", executionId, status: "failed", summary: "open_water_ahead: stopped at coast" };
+            },
+          },
+        },
+        onExecutionOutcome: (outcome) => outcomes.push(outcome),
+        model: {
+          id: "fake",
+          async generate(request) {
+            return {
+              finishReason: "stop",
+              content: "observed",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      const unsubscribe = handle.observer.subscribe((event) => {
+        if (["observation_ingested", "observation_ingest_failed", "observation_rejected"].includes(event.kind)) {
+          feed.emit("ingested", event);
+        }
+      });
+      ingestPosition = async (x, y, z, nextSpace) => {
+        space = nextSpace;
+        const address = { worldId: WORLD.worldId, generation: WORLD.generation };
+        const world = { ...address, adapterId: "gridworld", gameId: "gridworld" };
+        const ingested = once(feed, "ingested", { signal: AbortSignal.timeout(5_000) });
+        assert.ok(receive);
+        receive({
+          world,
+          observations: [
+            {
+              observationId: `dim-${now}`,
+              kind: "assertion",
+              world,
+              origin: "observed",
+              observedAt: now,
+              recordedAt: now,
+              source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: now },
+              evidenceRefs: [],
+              subject: { ...address, kind: "entity", entityId: "agent" },
+              property: { namespace: "gridworld", name: "dimension" },
+              value: { type: "string", value: nextSpace },
+            },
+            {
+              observationId: `pos-${now}`,
+              kind: "assertion",
+              world,
+              origin: "observed",
+              observedAt: now,
+              recordedAt: now,
+              source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: now },
+              evidenceRefs: [],
+              subject: { ...address, kind: "entity", entityId: "agent" },
+              property: { namespace: "gridworld", name: "position" },
+              value: { type: "json", schemaId: "position-v1", value: { x, y, z } },
+            },
+          ],
+        });
+        const [event] = (await ingested) as [SessionObserverEvent];
+        assert.equal(event.kind, "observation_ingested", JSON.stringify(event.payload));
+      };
+      try {
+        const dispatch = handle.dispatchQueuedSkill;
+        assert.ok(dispatch);
+        const cases: ReadonlyArray<{
+          readonly label: string;
+          readonly skill: typeof moveSkill;
+          readonly start: readonly [number, number, number, string];
+          readonly end: readonly [number, number, number, string];
+          readonly expectedStatus: string;
+          readonly expectedDisplacement?: number;
+        }> = [
+          {
+            label: "movement advancing 48m reports partial_progress",
+            skill: moveSkill,
+            start: [0, 64, 0, "overworld"],
+            end: [48, 64, 0, "overworld"],
+            expectedStatus: "partial_progress",
+            expectedDisplacement: 48,
+          },
+          {
+            label: "movement stuck at 6m stays hard failed",
+            skill: moveSkill,
+            start: [48, 64, 0, "overworld"],
+            end: [54, 64, 0, "overworld"],
+            expectedStatus: "failed",
+            expectedDisplacement: 6,
+          },
+          {
+            label: "non-movement skill stays failed even after 40m drift",
+            skill: nonMoveSkill,
+            start: [54, 64, 0, "overworld"],
+            end: [94, 64, 0, "overworld"],
+            expectedStatus: "failed",
+            expectedDisplacement: 40,
+          },
+          {
+            label: "cross-space movement jump ignores coordinates and stays failed",
+            skill: moveSkill,
+            start: [94, 64, 0, "overworld"],
+            end: [200, 64, 0, "the_nether"],
+            expectedStatus: "failed",
+            expectedDisplacement: undefined,
+          },
+        ];
+
+        for (const [idx, tc] of cases.entries()) {
+          now += 1_000;
+          await ingestPosition(tc.start[0], tc.start[1], tc.start[2], tc.start[3]);
+          moveEndPos = { x: tc.end[0], y: tc.end[1], z: tc.end[2], spaceId: tc.end[3] };
+          await dispatch({ id: `partial-${idx}`, skill: tc.skill, inputs: { target: `t-${idx}` } });
+          const outcome = outcomes.pop();
+          assert.equal(outcome?.status, tc.expectedStatus, tc.label);
+          assert.equal(outcome?.displacementM, tc.expectedDisplacement, tc.label);
+        }
+      } finally {
+        unsubscribe();
+        await handle.close();
+      }
+    });
+  });
+
   it("createExecutionRepetitionTracker stays silent on healthy progress and emits factual signal on failure bursts or target oscillation", () => {
     const cases: ReadonlyArray<{
       readonly label: string;
@@ -4618,6 +4877,148 @@ describe("createSessionRuntime", () => {
           assert.match(sig!.summary, tc.expectPattern, tc.label);
         }
       }
+    }
+  });
+
+  it("createExecutionRepetitionTracker surfaces an optional blueprint note only for injected placement-geometry failure bursts", () => {
+    const placementReasons = new Set([
+      "support_face_not_visible",
+      "body_in_target",
+      "support_not_solid",
+      "target_occupied",
+    ]);
+    const placementSamples = [
+      { skillId: "placement.apply", targetKey: "(1,64,1)", status: "failed", reason: "body_in_target", at: 1 },
+      { skillId: "placement.apply", targetKey: "(2,64,1)", status: "failed", reason: "support_face_not_visible", at: 2 },
+      { skillId: "placement.apply", targetKey: "(3,64,1)", status: "failed", reason: "support_not_solid", at: 3 },
+    ];
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly placementGeometryFailureReasons?: ReadonlySet<string>;
+      readonly samples: ReadonlyArray<{
+        readonly skillId: string;
+        readonly targetKey?: string;
+        readonly status: string;
+        readonly reason?: string;
+        readonly at: number;
+      }>;
+      readonly options?: {
+        readonly blueprintToolsAvailable?: boolean;
+        readonly hasActiveBlueprint?: boolean;
+      };
+      readonly expectSignal: boolean;
+      readonly expectBlueprintNote: boolean;
+    }> = [
+      {
+        label: "three injected placement geometry failures below the sample floor emit a signal with the optional blueprint note when design is available and no blueprint is active",
+        placementGeometryFailureReasons: placementReasons,
+        samples: placementSamples,
+        options: { blueprintToolsAvailable: true, hasActiveBlueprint: false },
+        expectSignal: true,
+        expectBlueprintNote: true,
+      },
+      {
+        label: "an active blueprint suppresses the optional blueprint note",
+        placementGeometryFailureReasons: placementReasons,
+        samples: placementSamples,
+        options: { blueprintToolsAvailable: true, hasActiveBlueprint: true },
+        expectSignal: true,
+        expectBlueprintNote: false,
+      },
+      {
+        label: "unknown active-blueprint state (undefined) suppresses the optional blueprint note",
+        placementGeometryFailureReasons: placementReasons,
+        samples: placementSamples,
+        options: { blueprintToolsAvailable: true },
+        expectSignal: true,
+        expectBlueprintNote: false,
+      },
+      {
+        label: "a missing design tool suppresses the optional blueprint note",
+        placementGeometryFailureReasons: placementReasons,
+        samples: placementSamples,
+        options: { blueprintToolsAvailable: false, hasActiveBlueprint: false },
+        expectSignal: true,
+        expectBlueprintNote: false,
+      },
+      {
+        label: "omitted signal options emit the factual signal without the blueprint note",
+        placementGeometryFailureReasons: placementReasons,
+        samples: placementSamples,
+        expectSignal: true,
+        expectBlueprintNote: false,
+      },
+      {
+        label: "omitted adapter placement-geometry reasons keep the tracker silent below the sample floor",
+        samples: placementSamples,
+        options: { blueprintToolsAvailable: true, hasActiveBlueprint: false },
+        expectSignal: false,
+        expectBlueprintNote: false,
+      },
+      {
+        label: "non-injected reasons such as target_occluded below the sample floor stay silent",
+        placementGeometryFailureReasons: placementReasons,
+        samples: [
+          { skillId: "gather.one", targetKey: "(1,64,1)", status: "failed", reason: "target_occluded", at: 1 },
+          { skillId: "gather.two", targetKey: "(2,64,1)", status: "failed", reason: "target_occluded", at: 2 },
+          { skillId: "survey.region", targetKey: "(3,64,1)", status: "failed", reason: "target_occluded", at: 3 },
+        ],
+        options: { blueprintToolsAvailable: true, hasActiveBlueprint: false },
+        expectSignal: false,
+        expectBlueprintNote: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      const tracker = createExecutionRepetitionTracker(
+        12,
+        tc.placementGeometryFailureReasons === undefined
+          ? undefined
+          : { placementGeometryFailureReasons: tc.placementGeometryFailureReasons }
+      );
+      for (const sample of tc.samples) {
+        tracker.record(sample);
+      }
+      const sig = tracker.signal(10_000, tc.options);
+      if (!tc.expectSignal) {
+        assert.equal(sig, undefined, tc.label);
+        continue;
+      }
+      assert.notEqual(sig, undefined, tc.label);
+      assert.equal(sig?.id, "session.repetition-facts", tc.label);
+      if (tc.expectBlueprintNote) {
+        assert.match(sig!.summary, /Repeated placement geometry failures observed with no active spatial blueprint/, tc.label);
+        assert.match(sig!.summary, /for any multi-cell layout \(structure, plot, enclosure, stair, or grading\), lightweight blueprint__design \(runs in background, reconciles existing cells in siteBounds\) \+ blueprint__plan\(operation:"next_batch"\) computes reachable steps, visible \{support, face\}, and vantages/, tc.label);
+      } else {
+        assert.doesNotMatch(sig!.summary, /blueprint__design/, tc.label);
+      }
+    }
+  });
+
+  it("hasActiveSpatialBlueprintWork treats legacy undefined, planned, in_progress, paused blueprints and running design jobs as active", () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly blueprints: ReadonlyArray<{ readonly status?: string }>;
+      readonly designJobs: ReadonlyArray<{ readonly status: string }>;
+      readonly expected: boolean;
+    }> = [
+      { label: "empty blueprints and jobs", blueprints: [], designJobs: [], expected: false },
+      { label: "completed blueprint only", blueprints: [{ status: "completed" }], designJobs: [], expected: false },
+      { label: "abandoned blueprint only", blueprints: [{ status: "abandoned" }], designJobs: [], expected: false },
+      { label: "terminal design jobs only", blueprints: [], designJobs: [{ status: "completed" }, { status: "failed" }, { status: "disconnected" }], expected: false },
+      { label: "planned blueprint", blueprints: [{ status: "planned" }], designJobs: [], expected: true },
+      { label: "in_progress blueprint", blueprints: [{ status: "in_progress" }], designJobs: [], expected: true },
+      { label: "paused blueprint", blueprints: [{ status: "paused" }], designJobs: [], expected: true },
+      { label: "legacy blueprint with undefined status defaults to planned", blueprints: [{}], designJobs: [], expected: true },
+      { label: "running design job with no active blueprints", blueprints: [{ status: "completed" }], designJobs: [{ status: "running" }], expected: true },
+    ];
+
+    for (const tc of cases) {
+      assert.equal(
+        hasActiveSpatialBlueprintWork(tc.blueprints, tc.designJobs),
+        tc.expected,
+        tc.label
+      );
     }
   });
 
@@ -5426,6 +5827,86 @@ describe("createSessionRuntime", () => {
     });
   });
 
+  it("emits session.last-run-handoff on Step 1 only and restores it on the next Run's Step 1", async () => {
+    await withRuntime(async (input) => {
+      const seenRequests: ModelRequest[] = [];
+      let call = 0;
+      const model: ModelProvider = {
+        id: "handoff-step-model",
+        async generate(request) {
+          seenRequests.push(request);
+          call += 1;
+          if (call === 2) {
+            // Run 2 Step 1: a read-only tool result adds a second step.
+            return {
+              finishReason: "tool_calls",
+              toolCalls: [
+                {
+                  id: "tc-run2-step1",
+                  name: "capability__list",
+                  arguments: {},
+                },
+              ],
+              metadata: { providerId: "fake", model: request.model },
+            };
+          }
+          return {
+            finishReason: "stop",
+            content: `done ${call}`,
+            metadata: { providerId: "fake", model: request.model },
+          };
+        },
+      };
+
+      const handle = await createSessionRuntime({
+        ...input,
+        model,
+      });
+      try {
+        // Run 1 establishes the prior-Run handoff with a single step.
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "first run" },
+        });
+        // Run 2 is multi-step, so it can show Step 1 vs Step 2 behavior.
+        await handle.runtime.run({
+          trigger: { type: "scheduled", reason: "wakeup" },
+        });
+        // Run 3 has a single step and must see the handoff again on Step 1.
+        await handle.runtime.run({
+          trigger: { type: "scheduled", reason: "wakeup" },
+        });
+
+        const text = (index: number): string =>
+          seenRequests[index]?.messages
+            .map((message) => message.content ?? "")
+            .join("\n") ?? "";
+        assert.equal(seenRequests.length, 4);
+        assert.doesNotMatch(
+          text(0),
+          /session\.last-run-handoff/,
+          "Run 1 Step 1 must not fabricate a prior-Run handoff"
+        );
+        assert.match(
+          text(1),
+          /\[signal:session\.last-run-handoff\]/,
+          "Run 2 Step 1 must surface the prior-Run handoff"
+        );
+        assert.doesNotMatch(
+          text(2),
+          /session\.last-run-handoff/,
+          "Run 2 Step 2 must omit the handoff already seen on Step 1"
+        );
+        assert.match(
+          text(3),
+          /\[signal:session\.last-run-handoff\]/,
+          "Run 3 Step 1 must surface the latest prior-Run handoff again"
+        );
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
   it("carries late skill outcomes and visible notes across an empty scheduled run", async (t) => {
     for (const [status, summary, expectedAction, queueThought, expectedNote] of [
       ["failed", "blocked: cannot step into wall", "grid.move_step@east->failed:blocked", undefined, "Go east, then check the relay."],
@@ -5561,7 +6042,7 @@ describe("createSessionRuntime", () => {
     }
   });
 
-  it("compacts repeated action facts and sequence IDs in a stable handoff across model calls", async () => {
+  it("compacts repeated action facts and sequence IDs in the Step 1 handoff", async () => {
     await withRuntime(async (input) => {
       const skill = await registerMoveStep(input.stores);
       const contexts: string[] = [];
@@ -5626,7 +6107,11 @@ describe("createSessionRuntime", () => {
         await handle.runtime.run({ trigger: { type: "scheduled", reason: "recheck" } });
         const handoff = readRenderedHandoff(contexts[4]);
         assert.ok(handoff);
-        assert.equal(readRenderedHandoff(contexts[5]), handoff);
+        assert.doesNotMatch(
+          contexts[5] ?? "",
+          /session\.last-run-handoff/,
+          "Step 2 of the same Run must not re-send the handoff seen on Step 1"
+        );
         assert.match(handoff, /trigger=user_input; outcome=completed; skillActions=seq-[a-f0-9]{8}->failed:blocked, grid\.move_step@east->failed:blocked x2; note="East route blocked\."/, `${handoff.length} chars: ${handoff}`);
 
         failureCode = "route_geometry_invalid_at_selected_point";
@@ -6295,7 +6780,7 @@ describe("createSessionRuntime", () => {
           },
           optional: ["timeoutMs", "sprint", "empty"],
         },
-        expected: "item:str, slot:obj, flags:arr, timeoutMs?:num, sprint?:bool, empty?:null",
+        expected: "item:str, slot:obj, flags:arr[str], timeoutMs?:num, sprint?:bool, empty?:null",
       },
       {
         label: "shows integer and finite numeric constraints, including zero bounds",
@@ -6324,20 +6809,20 @@ describe("createSessionRuntime", () => {
         expected: 'mode:str{"b"|"a"|"c"|"d"|"e"|"f"}, level:int[1..3]{1|3}, active:bool{false}',
       },
       {
-        label: "omits empty and oversize enums and keeps the 42-character boundary",
+        label: "renders up to ten enum values and keeps the 76-character tag boundary",
         schema: {
           type: "object",
           fields: {
             level: { type: "number", minimum: 1, maximum: 7, enum: [1, 2, 3, 4, 5, 6, 7] },
-            long: { type: "string", enum: ["012345678901234567890123456789012345678"] },
-            fits: { type: "string", enum: ["01234567890123456789012345678901234567"] },
+            long: { type: "string", enum: ["0".repeat(73)] },
+            fits: { type: "string", enum: ["0".repeat(72)] },
             empty: { type: "string", enum: [] },
           },
         },
-        expected: 'level:num[1..7], long:str, fits:str{"01234567890123456789012345678901234567"}, empty:str',
+        expected: `level:num[1..7]{1|2|3|4|5|6|7}, long:str, fits:str{"${"0".repeat(72)}"}, empty:str`,
       },
       {
-        label: "shows finite array limits and omits nonfinite limits",
+        label: "shows finite array limits and renders array item tags",
         schema: {
           type: "object",
           fields: {
@@ -6346,10 +6831,10 @@ describe("createSessionRuntime", () => {
             unlimited: { type: "array", items: { type: "boolean" }, maxItems: Infinity },
           },
         },
-        expected: "values:arr<=4, empty:arr<=0, unlimited:arr",
+        expected: "values:arr<=4[num], empty:arr<=0[str], unlimited:arr[bool]",
       },
       {
-        label: "summarizes four object fields in required-first order at one level",
+        label: "recursively renders nested objects two levels deep in required-first order",
         schema: {
           type: "object",
           fields: {
@@ -6365,10 +6850,133 @@ describe("createSessionRuntime", () => {
             },
           },
         },
-        expected: "options:{child:obj,tags:arr<=3,rest:arr,n?:int}",
+        expected: "options:{child:{value:str},tags:arr<=3[str],rest:arr[num],n?:int}",
       },
       {
-        label: "falls back for wide objects and caps the rendered suffix at 48 characters",
+        label: "renders depth-2 nested objects with nested enum and primitive fields",
+        schema: {
+          type: "object",
+          fields: {
+            target: {
+              type: "object",
+              fields: {
+                kind: { type: "string", enum: ["feet", "cell"] },
+                position: {
+                  type: "object",
+                  fields: {
+                    x: { type: "number" },
+                    y: { type: "number" },
+                    z: { type: "number" },
+                  },
+                },
+                expectedBlock: { type: "string" },
+              },
+              optional: ["expectedBlock"],
+            },
+            tool: { type: "string" },
+          },
+          optional: ["tool"],
+        },
+        expected:
+          'target:{kind:str{"feet"|"cell"},position:{x:num,y:num,z:num},expectedBlock?:str}, tool?:str',
+      },
+      {
+        label: "renders arrays of enums and arrays of objects with compact item tags",
+        schema: {
+          type: "object",
+          fields: {
+            allowedModes: {
+              type: "array",
+              items: { type: "string", enum: ["a", "b", "c", "d"] },
+              maxItems: 4,
+            },
+            materials: {
+              type: "array",
+              maxItems: 16,
+              items: {
+                type: "object",
+                fields: {
+                  name: { type: "string" },
+                  count: { type: "number", integer: true },
+                },
+              },
+            },
+          },
+          optional: ["allowedModes", "materials"],
+        },
+        expected:
+          'allowedModes?:arr<=4[str{"a"|"b"|"c"|"d"}], materials?:arr<=16[{name:str,count:int}]',
+      },
+      {
+        label: "renders eight and ten enum values inline and falls back beyond ten",
+        schema: {
+          type: "object",
+          fields: {
+            bearing: {
+              type: "string",
+              enum: ["N", "NE", "E", "SE", "S", "SW", "W", "NW"],
+            },
+            tier: {
+              type: "number",
+              integer: true,
+              enum: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            },
+            mode: {
+              type: "string",
+              enum: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"],
+            },
+          },
+        },
+        expected:
+          'bearing:str{"N"|"NE"|"E"|"SE"|"S"|"SW"|"W"|"NW"}, tier:int{1|2|3|4|5|6|7|8|9|10}, mode:str',
+      },
+      {
+        label: "caps nesting at two levels and degrades deeper objects and arrays cleanly",
+        schema: {
+          type: "object",
+          fields: {
+            a: {
+              type: "object",
+              fields: {
+                b: {
+                  type: "object",
+                  fields: {
+                    c: { type: "object", fields: { d: { type: "string" } } },
+                    list: { type: "array", items: { type: "number" } },
+                  },
+                },
+              },
+            },
+          },
+        },
+        expected: "a:{b:{c:obj,list:arr}}",
+      },
+      {
+        label: "omits array item tags when the item summary exceeds the per-array cap",
+        schema: {
+          type: "object",
+          fields: {
+            entries: {
+              type: "array",
+              maxItems: 8,
+              items: {
+                type: "object",
+                fields: {
+                  alphaBravo: { type: "string" },
+                  bravoBravo: { type: "string" },
+                  gammaBravo: { type: "string" },
+                  deltaBravo: { type: "string" },
+                  epochBravo: { type: "string" },
+                  zetaBravo: { type: "string" },
+                },
+              },
+            },
+          },
+        },
+        expected: "entries:arr<=8",
+      },
+      {
+        label: "keeps the first six object fields and marks omitted fields with an ellipsis",
         schema: {
           type: "object",
           fields: {
@@ -6380,19 +6988,45 @@ describe("createSessionRuntime", () => {
                 c: { type: "null" },
                 d: { type: "null" },
                 e: { type: "null" },
+                f: { type: "null" },
+                g: { type: "null" },
+                h: { type: "null" },
               },
-            },
-            long: {
-              type: "object",
-              fields: { abcdefghijklmnopqrstuvwxyzabcdefghijklmnop: { type: "string" } },
-            },
-            fits: {
-              type: "object",
-              fields: { abcdefghijklmnopqrstuvwxyzabcdefghijklmno: { type: "string" } },
+              optional: ["h"],
             },
           },
         },
-        expected: "wide:obj, long:obj, fits:{abcdefghijklmnopqrstuvwxyzabcdefghijklmno:str}",
+        expected: "wide:{a:null,b:null,c:null,d:null,e:null,f:null,...}",
+      },
+      {
+        label: "truncates an object once the next field would exceed 112 characters",
+        schema: {
+          type: "object",
+          fields: {
+            bounded: {
+              type: "object",
+              fields: {
+                first: { type: "string", enum: ["0123456789".repeat(5)] },
+                second: { type: "string", enum: ["0123456789".repeat(5)] },
+                third: { type: "string" },
+              },
+            },
+          },
+        },
+        expected: `bounded:{first:str{"${"0123456789".repeat(5)}"},...}`,
+      },
+      {
+        label: "falls back to :obj when no object field fits the summary budget",
+        schema: {
+          type: "object",
+          fields: {
+            big: {
+              type: "object",
+              fields: { ["x".repeat(110)]: { type: "string" } },
+            },
+          },
+        },
+        expected: "big:obj",
       },
       {
         label: "omits type suffix when a field schema has an unrecognized type",
@@ -6440,7 +7074,8 @@ describe("createSessionRuntime", () => {
           },
           optional: ["item", "emptyHand", "slot"],
         },
-        expected: "target:obj, item:str|emptyHand=true, slot?:int[0..45]",
+        expected:
+          "target:{kind:str,a:str,b:str,c:str,d:str}, item:str|emptyHand=true, slot?:int[0..45]",
       },
       {
         label: "does not pair optional field when description only states mutual exclusion or default",

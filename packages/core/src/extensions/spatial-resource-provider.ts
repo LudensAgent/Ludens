@@ -1909,8 +1909,10 @@ export function createSpatialResourceProvider(
               if (fallbackResult.truncated) {
                 factsTruncated = true;
               }
+              const fallbackPriority = (anchor: SpatialAnchorSearchResult["anchors"][number]) =>
+                anchor.origin === "self_placed" ? 2 : anchor.category === "resource" ? 0 : 1;
               const prioritized = [...fallbackResult.anchors].sort(
-                (a, b) => Number(b.origin === "self_placed") - Number(a.origin === "self_placed"),
+                (a, b) => fallbackPriority(b) - fallbackPriority(a),
               );
               anchorSummary = summarizeSpatialAnchors({ ...fallbackResult, anchors: prioritized }, anchorCenter, anchorQuery, 10);
               if (anchorSummary && fallbackResult.anchors.length > 6) {
@@ -1949,7 +1951,7 @@ export function createSpatialResourceProvider(
         const entryContent = entry.content;
         const anchorPrefixLength = () => [entryContent, ...beforeAnchors, anchorSummary]
           .filter(section => section !== undefined).join("\n").length;
-        if (matchedQueryAnchors && anchorSummary !== undefined && anchorPrefixLength() > factsMaxChars) {
+        if (anchorSummary !== undefined && anchorPrefixLength() > factsMaxChars) {
           for (const [index, minimumLines] of [[1, 2], [2, 2], [3, 3]] as const) {
             const lines = beforeAnchors[index]?.split("\n");
             if (lines === undefined) continue;
@@ -1958,13 +1960,13 @@ export function createSpatialResourceProvider(
               beforeAnchors[index] = lines.join("\n");
               factsTruncated = true;
             }
-            if (anchorPrefixLength() > factsMaxChars) {
+            if (matchedQueryAnchors && anchorPrefixLength() > factsMaxChars) {
               beforeAnchors[index] = undefined;
               factsTruncated = true;
             }
             if (anchorPrefixLength() <= factsMaxChars) break;
           }
-          if (anchorPrefixLength() > factsMaxChars && openSpaceSummary !== undefined) {
+          if (matchedQueryAnchors && anchorPrefixLength() > factsMaxChars && openSpaceSummary !== undefined) {
             const [firstLine, ...details] = openSpaceSummary.split("\n");
             const frontiers = details.filter(line =>
               line.startsWith("open frontiers ") || line.startsWith("walkable frontiers "));

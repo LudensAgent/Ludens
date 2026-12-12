@@ -400,12 +400,19 @@ function parseConstraints(
     ) {
       throw corrupt(workspaceId);
     }
+    if (
+      candidate.createdAt !== undefined &&
+      (typeof candidate.createdAt !== "number" || !Number.isFinite(candidate.createdAt))
+    ) {
+      throw corrupt(workspaceId);
+    }
     return {
       id: candidate.id,
       text: candidate.text,
       ...constraintConditions(candidate, workspaceId),
       evidenceRefs: [...evidenceRefs],
       ...(evidence === undefined ? {} : { evidence }),
+      ...(candidate.createdAt === undefined ? {} : { createdAt: candidate.createdAt }),
     };
   });
 }
@@ -1289,6 +1296,7 @@ function mergeDraft(
       id: nextConstraintId(),
       evidenceRefs: evidenceRefs.map((ref) => ref.ref),
       evidence: structuredClone(evidenceRefs),
+      createdAt: now,
     });
   }
 workspace.uncertainties = appendUniqueStrings(
@@ -1747,14 +1755,19 @@ function normalizeNeedsInput(
 function normalizeConstraint(
   input: WorkingContextConstraintInput,
   id: string,
-  horizon: WorkingContextHorizon | undefined
+  horizon: WorkingContextHorizon | undefined,
+  createdAt: number
 ): WorkingContextConstraint {
   if (!isRecord(input) || !isNonEmptyString(input.text)) {
     throw invalidRequest("constraint input is invalid");
   }
-  if (horizon === "project" && input.revisitWhen === undefined) {
+  const conditions = constraintConditions(input);
+  if (
+    (horizon === "stage" || horizon === "project") &&
+    (conditions.appliesWhen === undefined || conditions.revisitWhen === undefined)
+  ) {
     throw invalidRequest(
-      "project constraints require revisitWhen describing what observable change warrants reconsidering them"
+      `${horizon} constraints require both appliesWhen (specific hazard, site, or condition) and revisitWhen (observable change warranting reconsideration)`
     );
   }
   if (
@@ -1766,9 +1779,10 @@ function normalizeConstraint(
   return {
     id,
     text: input.text,
-    ...constraintConditions(input),
+    ...conditions,
     evidenceRefs: [...(input.evidenceRefs ?? [])],
     evidence: (input.evidenceRefs ?? []).map((ref) => ({ ref })),
+    createdAt,
   };
 }
 
@@ -2494,7 +2508,7 @@ export function createWorkingContextStore(
       ...(initialNeeds === undefined ? {} : { needs: initialNeeds }),
       findings: [],
       constraints: (input.constraints ?? []).map(constraint =>
-        normalizeConstraint(constraint, generateId("wc"), input.horizon)
+        normalizeConstraint(constraint, generateId("wc"), input.horizon, now)
       ),
       uncertainties: [],
       conflicts: [],
@@ -3174,13 +3188,25 @@ export function createWorkingContextStore(
           )
         );
       }
+      const { removeFindingIds } = input;
+      if (removeFindingIds !== undefined) {
+        if (
+          !Array.isArray(removeFindingIds) ||
+          removeFindingIds.length === 0 ||
+          !removeFindingIds.every(isNonEmptyString)
+        ) {
+          throw invalidRequest("removeFindingIds must be a non-empty array of non-empty strings");
+        }
+        const removeSet = new Set(removeFindingIds);
+        workspace.findings = workspace.findings.filter(({ id }) => !removeSet.has(id));
+      }
       if (input.addConstraints !== undefined) {
         if (!Array.isArray(input.addConstraints)) {
           throw invalidRequest("addConstraints must be an array");
         }
         workspace.constraints.push(
           ...input.addConstraints.map((constraint) =>
-            normalizeConstraint(constraint, generateId("wc"), workspace.horizon)
+            normalizeConstraint(constraint, generateId("wc"), workspace.horizon, now)
           )
         );
       }

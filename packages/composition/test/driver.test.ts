@@ -298,6 +298,21 @@ function occurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
+async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+  label: string,
+  timeoutMs = 5_000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail(`timed out waiting for ${label}`);
+}
+
 function messageText(message: {
   readonly content: unknown;
 }): string {
@@ -421,13 +436,39 @@ function signalDriverFixture(firstRunError?: Error, overrides: Partial<DriverSer
   return { driver, now, executionIds, arrivals, runs, service, delays, wakeups };
 }
 
-function queueRetrospective(service: DriverServicePort) {
+function queueRetrospective(
+  service: DriverServicePort,
+  byGoalKind: Record<
+    string,
+    { stages: number; onlineMs: number; knownCommuteM?: number }
+  > = {},
+  extraLedger: {
+    readonly projectWorkspaceId?: string;
+    readonly expectedStages?: number;
+    readonly closedStagesWithoutMilestone?: number;
+    readonly reaffirmsWithoutMilestone?: number;
+    readonly recentStages?: ReadonlyArray<{
+      readonly workspaceId: string;
+      readonly goalKind: "gathering" | "production" | "exploration" | "construction" | "combat" | "general";
+      readonly goal?: string;
+      readonly onlineMs: number;
+      readonly closed: boolean;
+    }>;
+    readonly projectSinceLastMilestone?: {
+      readonly onlineMs: number;
+      readonly approachSwitches: number;
+      readonly setbacks: number;
+      readonly stagesInterruptedBySetback: number;
+    };
+  } = {}
+) {
   const state = { pending: true, restored: 0 };
   const review = {
     triggerReasons: ["high_rework_ratio"],
     approachLedger: { projectWorkspaceId: "survey", closedStagesWithoutMilestone: 3, stagesSinceLastRetrospective: 3,
       totalOnlineMs: 2_276_000, reworkAndUpkeepOnlineMs: 1_330_000, totalMovementOnlineMs: 0,
-      totalKnownCommuteM: 1450.4, detourCount: 0, setbackCount: 0, byGoalKind: {},
+      totalKnownCommuteM: 1450.4, detourCount: 0, setbackCount: 0, byGoalKind: byGoalKind as never,
+      ...extraLedger,
       topLosses: [{ kind: "count" as const, resource: "sample", totalConsumed: 9, meanPerStage: 3 }] },
   };
   service.peekMacroRetrospective = () => state.pending ? review : undefined;
@@ -484,6 +525,79 @@ describe("Session Driver", () => {
       events = 0;
       await driver.tick(key);
       assert.deepEqual(runs.map(run => run.trigger), [{ type: "scheduled", reason: "macro_retrospective" }]);
+    });
+  }
+
+  it("runs a macro retrospective before a retained non-urgent event and drains the event afterwards", async (t) => {
+    const { driver, service, runs } = signalDriverFixture(undefined, {
+      continuationState: () => ({ inFlight: null, queued: null }),
+    });
+    const key = "session-1";
+    const pending = queueRetrospective(service);
+    const port = await service.driverPort(key);
+    assert.ok(port);
+    service.driverPort = async () => port;
+    let pendingEvents = 1;
+    let drains = 0;
+    port.runtime.getPendingEventCount = async () => pendingEvents;
+    port.runtime.hasUrgentPendingEvents = async () => false;
+    port.runtime.processPendingEvents = async (sessionId) => {
+      drains += 1;
+      if (drains >= 2) {
+        pendingEvents = 0;
+        return {
+          sessionId, events: [], decision: null, observations: [],
+          consumed: true, deferred: false,
+          wakeup: { sessionId, started: true },
+        };
+      }
+      return {
+        sessionId, events: [], decision: null, observations: [],
+        consumed: false, deferred: true,
+      };
+    };
+    t.after(() => driver.stop(key));
+    await driver.start(key);
+    assert.deepEqual(runs.map((run) => run.trigger), [
+      { type: "scheduled", reason: "macro_retrospective" },
+    ], "the scheduled turn is not starved by a normal event");
+    assert.equal(pending.pending, false, "the review ran");
+    assert.equal(drains, 1, "the retained event was rechecked before the review");
+    // A tick is queued while events remain; the second drain delivers the event.
+    await driver.tick(key);
+    assert.equal(drains, 2);
+    assert.equal(pendingEvents, 0, "the deferred event was drained, not lost");
+    assert.equal(runs.length, 1, "the drained event does not start a duplicate review");
+  });
+
+  for (const mode of ["drain wakes urgent", "urgent retained"] as const) {
+    it(`delivers an urgent event before a pending macro retrospective (${mode})`, async (t) => {
+      const { driver, service, runs } = signalDriverFixture(undefined, {
+        continuationState: () => ({ inFlight: null, queued: null }),
+      });
+      const key = "session-1";
+      const pending = queueRetrospective(service);
+      const port = await service.driverPort(key);
+      assert.ok(port);
+      service.driverPort = async () => port;
+      port.runtime.getPendingEventCount = async () => 1;
+      port.runtime.hasUrgentPendingEvents = async () => mode === "urgent retained";
+      port.runtime.processPendingEvents = async (sessionId) =>
+        mode === "drain wakes urgent"
+          ? {
+              sessionId, events: [], decision: null, observations: [],
+              consumed: true, deferred: false,
+              wakeup: { sessionId, started: true },
+            }
+          : {
+              sessionId, events: [], decision: null, observations: [],
+              consumed: false, deferred: true,
+            };
+      t.after(() => driver.stop(key));
+      await driver.start(key);
+      assert.equal(runs.length, 0, "the urgent event keeps priority");
+      assert.equal(pending.pending, true, "the review stays armed");
+      assert.equal(driver.status(key)?.lastError, null);
     });
   }
 
@@ -567,6 +681,262 @@ describe("Session Driver", () => {
       });
     });
   }
+
+  it("adds per-goal-kind expenditure and the prerequisite-milestone note to the macro retrospective signal", async (t) => {
+    const { driver, service, runs } = signalDriverFixture(undefined, {
+      continuationState: () => ({ inFlight: null, queued: null }),
+    });
+    const key = "session-1";
+    queueRetrospective(
+      service,
+      {
+        production: { stages: 2, onlineMs: 600_000, knownCommuteM: 300 },
+        gathering: { stages: 3, onlineMs: 900_000 },
+        exploration: { stages: 0, onlineMs: 0 },
+      },
+      {
+        reaffirmsWithoutMilestone: 2,
+        recentStages: [
+          { workspaceId: "ws_1", goalKind: "gathering", goal: "Collect base stock", onlineMs: 1_800_000, closed: true },
+          { workspaceId: "ws_2", goalKind: "exploration", onlineMs: 600_000, closed: false },
+        ],
+      }
+    );
+    t.after(() => driver.stop(key));
+    await driver.start(key);
+    await driver.tick(key);
+    assert.equal(runs.length, 1);
+    const summary = JSON.parse(runs[0].signals![0].summary) as {
+      readonly approachLedger: {
+        readonly byGoalKind: unknown;
+        readonly reaffirmsWithoutMilestone?: number;
+        readonly recentStages?: unknown;
+      };
+      readonly note: string;
+    };
+    assert.equal(summary.approachLedger.reaffirmsWithoutMilestone, 2);
+    assert.deepEqual(summary.approachLedger.recentStages, [
+      { goalKind: "gathering", goal: "Collect base stock", onlineMinutes: 30, closed: true },
+      { goalKind: "exploration", onlineMinutes: 10, closed: false },
+    ]);
+    assert.deepEqual(summary.approachLedger.byGoalKind, {
+      production: {
+        stages: 2,
+        avgOnlineMinutes: 5,
+        avgKnownCommuteMeters: 150,
+      },
+      gathering: {
+        stages: 3,
+        avgOnlineMinutes: 5,
+        avgKnownCommuteMeters: 0,
+      },
+    });
+    assert.match(
+      summary.note,
+      /Review cumulative stage expenditure, recentStages, and reaffirmsWithoutMilestone vs milestone progress/
+    );
+    assert.match(
+      summary.note,
+      /you may make read-only queries \(resource__query for knowledge\/spatial, cognitive__analyze\)/
+    );
+    assert.match(
+      summary.note,
+      /you may also use skill__author to distill it into a reusable multi-step derived Skill or use reflex__design to mount an event-triggered standing response; creating a Skill or reflex is optional\./
+    );
+    assert.doesNotMatch(summary.note, /you must use skill__author/);
+    assert.doesNotMatch(
+      summary.note,
+      /Explicit prerequisite milestones \(linked via parentMilestoneId\) count as milestone progress rather than rework\./
+    );
+    assert.match(
+      summary.note,
+      /Explicitly audit persisted state:.*removeConstraintIds.*removeAnchorIds.*removeFindingIds.*context__agenda drop\/done.*memory__retire/
+    );
+    assert.match(
+      summary.note,
+      /stop calling tools and reply with a brief text summary to end this review turn so action tools resume immediately on the next turn\.$/
+    );
+    assert.doesNotMatch(summary.note, /blueprint/i);
+  });
+
+  it("labels standalone-stage retrospectives with scope instead of a synthetic projectWorkspaceId", async (t) => {
+    const { driver, service, runs } = signalDriverFixture(undefined, {
+      continuationState: () => ({ inFlight: null, queued: null }),
+    });
+    const key = "session-1";
+    queueRetrospective(
+      service,
+      { gathering: { stages: 1, onlineMs: 2_276_000 } },
+      { projectWorkspaceId: "__standalone__" },
+    );
+    t.after(() => driver.stop(key));
+    await driver.start(key);
+    await driver.tick(key);
+    assert.equal(runs.length, 1);
+    const summary = JSON.parse(runs[0].signals![0].summary) as {
+      readonly approachLedger: Record<string, unknown>;
+      readonly note: string;
+    };
+    assert.equal(summary.approachLedger["scope"], "standalone_stages");
+    assert.equal("projectWorkspaceId" in summary.approachLedger, false);
+    assert.match(summary.note, /no parent horizon:"project" workspace is currently open/);
+  });
+
+  it("defers macro retrospective during acute hazard and surfaces project continuity, dropped alternatives, and learning opportunities once safe", async (t) => {
+    let safe = false;
+    const { driver, service, runs } = signalDriverFixture(undefined, {
+      continuationState: () => ({ inFlight: null, queued: null }),
+      isRetrospectiveSafeToRun: () => safe,
+      retrospectiveContext: async () => ({
+        droppedAgendaAlternatives: [
+          { id: "ag_4", text: "Craft wool from spider string", note: "Fallback if no sheep" },
+        ],
+        openLearningOpportunities: [
+          { key: "setback:player.death", kind: "setback", severity: "severe", occurrences: 43 },
+        ],
+        activeReflexCount: 0,
+        exploredEnvelope: {
+          space: "overworld",
+          origin: [0, 64, 0] as const,
+          totalHorizontalSectors: 14,
+          maxRadiusM: 197,
+          bearings: [{ octant: "-Z", maxRadiusM: 197, furthestPosition: [31, 68, -197] as const }],
+        },
+        stageCurrentMethod: {
+          workspaceId: "ws_stage",
+          currentMethod: "Search barren ridge for passive mobs",
+          methodRevision: 6,
+          workspaceRevision: 8,
+          stale: true,
+        },
+        stageConstraints: {
+          workspaceId: "ws_stage",
+          constraints: [
+            { id: "wc_stage_1", text: "Avoid narrow ridge", appliesWhen: "crossing ridge", revisitWhen: "ridge cleared", ageMinutes: 35 },
+          ],
+        },
+        projectConstraints: {
+          workspaceId: "ws_project",
+          constraints: [
+            { id: "wc_proj_1", text: "Carry protective gear", appliesWhen: "entering hazard zone", revisitWhen: "route verified safe", ageMinutes: 90 },
+          ],
+        },
+        projectAnchors: {
+          workspaceId: "ws_project",
+          anchors: [
+            { id: "anc_11", label: "Unverified obsidian", location: "(120,56,141)", space: "overworld", note: "Check if portal", ageMinutes: 40 },
+          ],
+        },
+        projectFindings: {
+          workspaceId: "ws_project",
+          findings: [
+            { id: "wf_2", kind: "inferred", statement: "Old gate at wrong coords", ageMinutes: 50 },
+          ],
+        },
+        openAgendaItems: [
+          { id: "ag_10", kind: "goal", horizon: "soon", text: "Return via old gate", note: "Wrong dim coords" },
+        ],
+      }),
+    });
+    const key = "session-1";
+    queueRetrospective(service, undefined, {
+      expectedStages: 3,
+      closedStagesWithoutMilestone: 8,
+      projectSinceLastMilestone: {
+        onlineMs: 3_600_000,
+        approachSwitches: 3,
+        setbacks: 12,
+        stagesInterruptedBySetback: 4,
+      },
+    });
+    t.after(() => driver.stop(key));
+    await driver.start(key);
+    await driver.tick(key);
+    assert.equal(runs.length, 0, "must not launch action-paused retrospective while unsafe");
+    assert.ok(service.peekMacroRetrospective?.(key), "pending retrospective stays intact while deferred");
+
+    safe = true;
+    await driver.tick(key);
+    assert.equal(runs.length, 1);
+    const parsed = JSON.parse(runs[0].signals![0].summary) as {
+      readonly approachLedger: {
+        readonly expectedStages?: number;
+        readonly stageBudgetOverrunRatio?: number;
+        readonly projectSinceLastMilestone?: unknown;
+      };
+      readonly exploredEnvelope?: unknown;
+      readonly droppedAgendaAlternatives?: unknown;
+      readonly openLearningOpportunities?: unknown;
+      readonly activeReflexCount?: number;
+      readonly stageCurrentMethod?: unknown;
+      readonly stageConstraints?: unknown;
+      readonly projectConstraints?: unknown;
+      readonly projectAnchors?: unknown;
+      readonly projectFindings?: unknown;
+      readonly openAgendaItems?: unknown;
+      readonly note?: string;
+    };
+    assert.equal(parsed.approachLedger.expectedStages, 3);
+    assert.equal(parsed.approachLedger.stageBudgetOverrunRatio, 2.7);
+    assert.deepEqual(parsed.exploredEnvelope, {
+      space: "overworld",
+      origin: [0, 64, 0],
+      totalHorizontalSectors: 14,
+      maxRadiusM: 197,
+      bearings: [{ octant: "-Z", maxRadiusM: 197, furthestPosition: [31, 68, -197] }],
+    });
+    assert.deepEqual(parsed.approachLedger.projectSinceLastMilestone, {
+      onlineMinutes: 60,
+      approachSwitches: 3,
+      setbacks: 12,
+      stagesInterruptedBySetback: 4,
+    });
+    assert.deepEqual(parsed.droppedAgendaAlternatives, [
+      { id: "ag_4", text: "Craft wool from spider string", note: "Fallback if no sheep" },
+    ]);
+    assert.deepEqual(parsed.openLearningOpportunities, [
+      { key: "setback:player.death", kind: "setback", severity: "severe", occurrences: 43 },
+    ]);
+    assert.equal(parsed.activeReflexCount, 0);
+    assert.deepEqual(parsed.stageCurrentMethod, {
+      workspaceId: "ws_stage",
+      currentMethod: "Search barren ridge for passive mobs",
+      methodRevision: 6,
+      workspaceRevision: 8,
+      stale: true,
+    });
+    assert.deepEqual(parsed.stageConstraints, {
+      workspaceId: "ws_stage",
+      constraints: [
+        { id: "wc_stage_1", text: "Avoid narrow ridge", appliesWhen: "crossing ridge", revisitWhen: "ridge cleared", ageMinutes: 35 },
+      ],
+    });
+    assert.deepEqual(parsed.projectConstraints, {
+      workspaceId: "ws_project",
+      constraints: [
+        { id: "wc_proj_1", text: "Carry protective gear", appliesWhen: "entering hazard zone", revisitWhen: "route verified safe", ageMinutes: 90 },
+      ],
+    });
+    assert.deepEqual(parsed.projectAnchors, {
+      workspaceId: "ws_project",
+      anchors: [
+        { id: "anc_11", label: "Unverified obsidian", location: "(120,56,141)", space: "overworld", note: "Check if portal", ageMinutes: 40 },
+      ],
+    });
+    assert.deepEqual(parsed.projectFindings, {
+      workspaceId: "ws_project",
+      findings: [
+        { id: "wf_2", kind: "inferred", statement: "Old gate at wrong coords", ageMinutes: 50 },
+      ],
+    });
+    assert.deepEqual(parsed.openAgendaItems, [
+      { id: "ag_10", kind: "goal", horizon: "soon", text: "Return via old gate", note: "Wrong dim coords" },
+    ]);
+    assert.match(parsed.note ?? "", /Explicitly audit persisted state:.*stageCurrentMethod.*removeConstraintIds.*removeAnchorIds.*removeFindingIds.*memory__retire/);
+    assert.match(parsed.note ?? "", /empty or zero yield.*scoped negative finding/);
+    assert.match(parsed.note ?? "", /dedicated bounded prerequisite stage/);
+    assert.match(parsed.note ?? "", /setbacksBySpace.*isolated recent tool friction/);
+  });
 
   for (const failed of [false, true]) {
     it(`schedules a pending retrospective independently of idle heartbeats (failure limit reached=${failed})`, async (t) => {
@@ -652,11 +1022,17 @@ describe("Session Driver", () => {
       assert.match(tail, /<runtime_context>/);
       const summary = tail.match(/from macro_retrospective \(event[^\n]*\n([^\n]+)/)?.[1];
       assert.ok(summary);
-      assert.partialDeepStrictEqual(JSON.parse(summary), {
+      const parsedSummary = JSON.parse(summary) as { readonly note?: string };
+      assert.partialDeepStrictEqual(parsedSummary, {
         fact: "macro_retrospective", actionDispatchPausedForThisTurn: true, triggerReasons: ["expected_stages_exceeded"],
         approachLedger: { projectWorkspaceId: parent.workspaceId, approachId: "app_1", targetMilestoneId: "ms_1",
           closedStagesWithoutMilestone: 3, totalOnlineMinutes: 0, reworkAndUpkeepMinutes: 0, knownCommuteMeters: 0, topLosses: [] },
       });
+      assert.match(
+        parsedSummary.note ?? "",
+        /Explicitly audit persisted state:.*removeConstraintIds.*removeAnchorIds.*removeFindingIds.*context__agenda drop\/done.*memory__retire.*promoteToParent:true/,
+      );
+      assert.doesNotMatch(parsedSummary.note ?? "", /blueprint/i);
       const system = (request: ModelRequest) => request.messages.filter(m => m.role === "system").map(m => m.content);
       assert.ok(system(normal)[0]);
       assert.equal(JSON.stringify(system(review)), JSON.stringify(system(normal)), "system prompt bytes");
@@ -706,6 +1082,79 @@ describe("Session Driver", () => {
     t.after(() => driver.stop(key));
     await driver.start(key);
     assert.equal(fx.skillCalls.count, 1);
+  });
+
+  it("runs the macro retrospective before a deferred execution notice and delivers the notice afterwards", async (t) => {
+    const key = "session-1";
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    await started(fx, spec({ driver: { idleHeartbeatSeconds: 60, shortActionWaitMs: 2_000 } }));
+    await fx.service.markOpeningDelivered(key);
+    const port = await fx.service.driverPort(key);
+    assert.ok(port);
+    const sessionId = port.sessionId;
+    // The Driver is already active, so its deferral predicate is registered
+    // before the scheduled turn becomes ready.
+    await fx.driver.start(key);
+
+    const store = createWorkingContextStore({ clock: () => fx.now.value, persistence: createFileWorkingContextPersistence({
+      dataDir: join(fx.dataDir, "sessions", key, "workspace"),
+    }) });
+    const project = await store.create({ sessionId, horizon: "project", goal: "Survey the area", milestones: ["Verify the survey"],
+      approach: { summary: "Take measurements", targetMilestoneId: "ms_1", expectedStages: 1 } });
+    const openStage = () => store.create({ sessionId, parentWorkspaceId: project.workspaceId,
+      horizon: "stage", goalKind: "exploration", summary: "Measure one area", checklist: ["Record the measurement"] });
+    const finishStage = async (stage: Awaited<ReturnType<typeof openStage>>) => {
+      await fx.service.recordRunFinished(key);
+      fx.now.value += 1_000;
+      await store.update({ sessionId, workspaceId: stage.workspaceId, expectedRevision: stage.revision,
+        lifecycle: "closed", checklistOps: [{ op: "mark_done", id: stage.checklist![0].id }], operationId: "close-" + stage.workspaceId });
+      await fx.service.recordRunFinished(key);
+    };
+    for (let n = 0; n < 3; n++) await finishStage(await openStage());
+    await openStage();
+    await fx.service.recordRunFinished(key);
+    assert.notEqual(fx.service.peekMacroRetrospective?.(key), undefined, "the retrospective is armed");
+
+    const deferred = await port.runtime.publishEvent({
+      signal: {
+        id: "evt_execution_completed",
+        sessionId,
+        gameId: "game_1",
+        source: "execution",
+        category: "execution",
+        type: "execution_completed",
+        urgency: "normal",
+        handlingHint: "fast_wakeup",
+        summary: "Execution exec_1 completed.",
+        timestamp: fx.now.value,
+        payload: { executionId: "exec_1" },
+        evidence: { source: "direct_observation" },
+      },
+    });
+    assert.equal(deferred.decision?.deferred, true, "the non-urgent notice defers for the scheduled turn");
+    assert.equal(deferred.wakeup, undefined);
+
+    await waitFor(() => fx.requests.length >= 1, "macro retrospective request");
+    assert.equal(fx.requests[0]?.model, "deliberate-model");
+    assert.ok(
+      fx.requests[0]?.messages.some(
+        (message) =>
+          message.role === "user" &&
+          typeof message.content === "string" &&
+          message.content.includes("from macro_retrospective (event")
+      ),
+      "the scheduled review runs before the deferred notice"
+    );
+
+    await waitFor(() => fx.requests.length >= 2, "deferred notice wakeup request");
+    assert.ok(
+      fx.requests.slice(1).some((request) =>
+        JSON.stringify(request).includes("Execution exec_1 completed.")
+      ),
+      "the deferred notice is delivered after the review"
+    );
+    assert.equal(await port.runtime.getPendingEventCount(sessionId), 0);
   });
 
   for (const busy of [false, true]) {
@@ -976,7 +1425,7 @@ describe("Session Driver", () => {
     for (const id of ["execution-1", "execution-2"]) {
       executionIds[0] = id;
       await driver.tick("session-1");
-      now.value += 20_000;
+      now.value += 45_000;
       await driver.tick("session-1");
     }
 
@@ -984,8 +1433,8 @@ describe("Session Driver", () => {
     assert.deepEqual(ticks.map(({ id, createdAt }) => [id, createdAt]), [
       ["session:session-1:idle_heartbeat", 2_000],
       ["session:session-1:idle_heartbeat", 4_000],
-      ["session:session-1:pre_plan", 24_000],
-      ["session:session-1:pre_plan", 44_000],
+      ["session:session-1:pre_plan", 49_000],
+      ["session:session-1:pre_plan", 94_000],
     ]);
   });
 
@@ -3581,27 +4030,27 @@ describe("Session Driver", () => {
       readonly expectPrePlan: boolean;
     }[] = [
       {
-        label: "fires after 20s of quiet runtime following lastRunEndedAt",
+        label: "fires after 45s of quiet runtime following lastRunEndedAt",
         execStartedAt: 10_000,
         lastRunEndedAt: 12_000,
         activeWakeupAt: null,
-        advanceToMs: 32_000,
+        advanceToMs: 57_000,
         expectPrePlan: true,
       },
       {
-        label: "waits when execution started 22s ago but previous Run only ended 5s ago",
+        label: "waits when execution started 50s ago but previous Run only ended 5s ago",
         execStartedAt: 10_000,
-        lastRunEndedAt: 27_000,
+        lastRunEndedAt: 52_000,
         activeWakeupAt: null,
-        advanceToMs: 32_000,
+        advanceToMs: 57_000,
         expectPrePlan: false,
       },
       {
         label: "suppresses pre_plan when Agent already scheduled an active future wakeup",
         execStartedAt: 10_000,
         lastRunEndedAt: 11_000,
-        activeWakeupAt: 60_000,
-        advanceToMs: 35_000,
+        activeWakeupAt: 100_000,
+        advanceToMs: 60_000,
         expectPrePlan: false,
       },
     ];
@@ -3688,6 +4137,143 @@ describe("Session Driver", () => {
         );
       } finally {
         await driver.stop("s-preplan");
+      }
+    }
+  });
+
+  it("honors driver.prePlanDelayMs for pre_plan firing and timer scheduling", async () => {
+    const baseline = 10_000;
+    const cases: readonly {
+      readonly label: string;
+      readonly prePlanDelayMs?: number;
+      readonly advanceMs: number;
+      readonly expectPrePlan: boolean;
+    }[] = [
+      {
+        label: "default 45000ms does not fire at 25000ms",
+        advanceMs: 25_000,
+        expectPrePlan: false,
+      },
+      {
+        label: "default 45000ms fires at 45000ms",
+        advanceMs: 45_000,
+        expectPrePlan: true,
+      },
+      {
+        label: "custom 15000ms does not fire at 14000ms",
+        prePlanDelayMs: 15_000,
+        advanceMs: 14_000,
+        expectPrePlan: false,
+      },
+      {
+        label: "custom 15000ms fires at 15000ms",
+        prePlanDelayMs: 15_000,
+        advanceMs: 15_000,
+        expectPrePlan: true,
+      },
+      {
+        label: "prePlanDelayMs 0 suppresses pre_plan after 120000ms",
+        prePlanDelayMs: 0,
+        advanceMs: 120_000,
+        expectPrePlan: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      let now = baseline;
+      const triggers: unknown[] = [];
+      const delays: number[] = [];
+      const driver = createSessionDriver({
+        service: {
+          get: async () => ({
+            sessionKey: "s-preplan-delay",
+            phase: "running",
+            briefDelivered: true,
+            lastRunEndedAt: baseline,
+            offlineIntervals: [],
+          }),
+          spec: async () => ({
+            limits: { maxRunsPerHour: 100 },
+            driver: {
+              idleHeartbeatSeconds: 60,
+              maxIdleHeartbeatSeconds: 120,
+              ...(tc.prePlanDelayMs === undefined
+                ? {}
+                : { prePlanDelayMs: tc.prePlanDelayMs }),
+            },
+          }),
+          continuationState: () => ({
+            inFlight: {
+              executionId: "exec_long_1",
+              skillId: "move.goto",
+              startedAt: baseline,
+            },
+            queued: null,
+          }),
+          openingRunInput: async () => null,
+          markOpeningDelivered: async () => undefined,
+          recordRunFinished: async () => undefined,
+          subscribeReflexTriggers: () => () => undefined,
+          adapterHealth: () => ({ state: "ready", observedAt: now }),
+          flushLearning: async () => undefined,
+          driverPort: async () => ({
+            sessionId: "ses_preplan_delay",
+            observer: { subscribe: () => () => undefined, history: () => [] },
+            runtime: {
+              getSessionStatus: async () => ({
+                openExecutionIds: ["exec_long_1"],
+                runningExecutionIds: ["exec_long_1"],
+              }),
+              run: async (input: { readonly trigger: unknown }) => {
+                triggers.push(input.trigger);
+                return {
+                  runId: `run_${triggers.length}`,
+                  status: "completed",
+                  endReason: "final_response",
+                };
+              },
+            },
+            drainSignals: () => [],
+          }),
+        } as never,
+        wakeups: {
+          read: async () => null,
+          clear: async () => undefined,
+          schedule: async () => undefined,
+          subscribe: () => () => undefined,
+        } as never,
+        clock: () => now,
+        timer: {
+          schedule(delayMs: number) {
+            delays.push(delayMs);
+            return () => undefined;
+          },
+        },
+      });
+      try {
+        await driver.start("s-preplan-delay");
+        delays.length = 0;
+        now = baseline + tc.advanceMs;
+        await driver.tick("s-preplan-delay");
+        assert.equal(
+          triggers.some(
+            (t) =>
+              typeof t === "object" &&
+              t !== null &&
+              (t as { reason?: string }).reason === "pre_plan"
+          ),
+          tc.expectPrePlan,
+          tc.label
+        );
+        if (tc.prePlanDelayMs === 0) {
+          assert.equal(
+            delays.includes(200),
+            false,
+            `${tc.label}: a disabled pre_plan must not schedule an imminent timer`
+          );
+        }
+      } finally {
+        await driver.stop("s-preplan-delay");
       }
     }
   });

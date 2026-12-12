@@ -456,6 +456,27 @@ export function createDefaultEventPolicy(
       });
     }
 
+    // A higher-priority scheduled strategic turn (such as a pending macro
+    // retrospective) owns the next idle thinking opportunity. Non-urgent
+    // wakeups stay queued here without being consumed or counted as a retry;
+    // high and critical urgency batches still wake immediately.
+    if (
+      !activeRun &&
+      !interruptAuthorized &&
+      validatedContext.deferNonUrgentWakeup === true &&
+      handling !== "passive" &&
+      urgency !== "high" &&
+      urgency !== "critical"
+    ) {
+      return passiveDecision({
+        urgency,
+        deferred: true,
+        contextRequirements,
+        eventIds,
+        reason: "deferred for pending scheduled turn",
+      });
+    }
+
     if (interruptAuthorized) {
       return makeDecision({
         wakeup: true,

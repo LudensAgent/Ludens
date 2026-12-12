@@ -187,6 +187,7 @@ import { createReasoningModeManager } from "@ludensagent/core/reasoning/mode-man
 import type { ReasoningModeManager } from "@ludensagent/core/reasoning/mode-manager.ts";
 import {
   toAgentRunBudget,
+  validateReasoningProfile,
   validateReasoningProfiles,
 } from "@ludensagent/core/reasoning/profiles.ts";
 import { createReasoningModeRequestTool } from "@ludensagent/core/reasoning/request-tool.ts";
@@ -1531,6 +1532,7 @@ function validateOptions(input: unknown): MindRuntimeInstOptions {
       "onWakeupRunAccepted",
       "onWakeupRunFinished",
       "getRunningExecutionIds",
+      "shouldDeferNonUrgentWakeup",
     ] as const) {
       const value = events[callback];
       if (value !== undefined && typeof value !== "function") {
@@ -1685,6 +1687,12 @@ function validateOptions(input: unknown): MindRuntimeInstOptions {
     }
     if (reasoning.modeDefaults !== undefined) {
       assertFunction(reasoning.modeDefaults, "reasoning.modeDefaults");
+    }
+    if (reasoning.resolveRunProfile !== undefined) {
+      assertFunction(
+        reasoning.resolveRunProfile,
+        "reasoning.resolveRunProfile"
+      );
     }
     if (reasoning.onModeChange !== undefined) {
       assertFunction(reasoning.onModeChange, "reasoning.onModeChange");
@@ -4064,6 +4072,15 @@ export function createMindRuntimeInst(
         runningSet.add(id);
       }
     }
+    // Only an idle Session can hand the next thinking opportunity to a
+    // scheduled strategic turn. While a Run or execution is in flight the
+    // usual active-run / in-flight execution rules keep deciding.
+    const deferNonUrgentWakeup =
+      activeRun === null &&
+      runningSet.size === 0 &&
+      options.events?.shouldDeferNonUrgentWakeup !== undefined
+        ? (await options.events.shouldDeferNonUrgentWakeup(sessionId)) === true
+        : false;
     return {
       sessionId,
       now,
@@ -4078,6 +4095,7 @@ export function createMindRuntimeInst(
       ...(runningSet.size === 0
         ? {}
         : { runningExecutionIds: [...runningSet] }),
+      ...(deferNonUrgentWakeup ? { deferNonUrgentWakeup: true } : {}),
       currentMode: mode,
     };
   };
@@ -6045,7 +6063,16 @@ export function createMindRuntimeInst(
           }
         }
 
-        const profile = modes.getProfileFor(mode);
+        const baseProfile = modes.getProfileFor(mode);
+        const runProfileOverride = options.reasoning?.resolveRunProfile?.({
+          trigger: input.trigger,
+          mode,
+          profile: baseProfile,
+        });
+        const profile =
+          runProfileOverride === undefined
+            ? baseProfile
+            : validateReasoningProfile(runProfileOverride, mode);
         const budget = toAgentRunBudget(profile);
         const retrievalPlan = mergeRetrievalPlans(
           profile.retrievalPlan,
@@ -6689,6 +6716,25 @@ export function createMindRuntimeInst(
         throw sessionNotFound(sessionId);
       }
       return events.pendingCount(sessionId);
+    });
+
+  const hasUrgentPendingEvents = (
+    rawSessionId: SessionId
+  ): Promise<boolean> =>
+    withSessionErrors(async () => {
+      const sessionId = assertSessionId(rawSessionId);
+      const session = await sessions.get(sessionId);
+      if (session === null) {
+        throw sessionNotFound(sessionId);
+      }
+      const count = await events.pendingCount(sessionId);
+      if (count <= 0) {
+        return false;
+      }
+      const pending = await events.peekPending(sessionId, count);
+      return pending.some(
+        (event) => event.urgency === "high" || event.urgency === "critical"
+      );
     });
 
   const interruptRun = (
@@ -7518,6 +7564,7 @@ export function createMindRuntimeInst(
     publishEvent,
     processPendingEvents,
     getPendingEventCount,
+    hasUrgentPendingEvents,
     interruptRun,
     setNextRunMode,
     deliverPendingNotices,

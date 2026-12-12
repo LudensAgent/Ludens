@@ -914,7 +914,7 @@ test("JS runtime sets completeness complete on clean deterministic failures and 
     while (adapter.invocations.length === 0) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    await runtime.cancel("exec");
+    await runtime.cancel("exec", { requestId: "stop", reason: "requested" });
     await waitForStatus(runtime, "exec", "cancelled");
     const report = (await store.get(material.materialRef))!.report;
     assert.equal(report.status, "cancelled");

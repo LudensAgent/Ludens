@@ -123,6 +123,7 @@ import {
   type BlueprintDesignDomainSpec,
   type BlueprintDesignJobRecord,
   type BlueprintDesignJobStore,
+  type BlueprintToolsOptions,
   type CognitiveEconomicCandidateInput,
   type FacilityApronMaterialCell,
   type FacilityApronPitPatch,
@@ -223,6 +224,8 @@ export interface CognitionOptions {
   readonly spatial?: CognitionSpatialOptions;
   /** Live space identity for hosts that expose region reads without a spatial provider. */
   readonly resolveSpaceId?: NonNullable<CognitionSpatialOptions["resolveSpaceId"]>;
+  /** Live actor position and eye height used by blueprint planning when callers omit pose arguments. */
+  readonly resolveActorPose?: BlueprintToolsOptions["resolveActorPose"];
   /** Trusted module states supplied by the caller; never inferred here. */
   readonly cognitiveStates?: ReadonlyMap<string, unknown>;
   /** Current Agent-declared requirements, read for economics when no stock targets override them. */
@@ -256,8 +259,10 @@ export interface CognitionOptions {
   };
   /** Optional finite page cap override for live object-projection scans. */
   readonly maxLiveWorldPages?: number;
-  /** Optional Session handle resolver shared with `resource__query` for `memory__record` `supersedes`. */
-  readonly handles?: Pick<ToolHandleStore, "resolveDocumentRef">;
+  /** Optional Session handle bridge shared with `resource__query` for `memory__record`/`memory__retire` and auto-recalled memory handles. */
+  readonly handles?: Pick<ToolHandleStore, "resolveDocumentRef"> & {
+    projectDocumentRef?(ref: Parameters<ToolHandleStore["projectDocumentRef"]>[0]): string | undefined;
+  };
   readonly resolveActiveStageId?: () => Promise<string | undefined> | string | undefined;
   readonly clock?: () => number;
 }
@@ -476,6 +481,7 @@ export async function createCognitionLayer(
   const memoryPort = createMemoryContextPort({
     provider: memory,
     scope: options.scope,
+    ...(options.handles === undefined ? {} : { handles: options.handles }),
   });
   const knowledgePort = createKnowledgeContextPort({
     provider: knowledge,
@@ -1583,6 +1589,7 @@ export async function createCognitionLayer(
       clock,
       onChanged: onBlueprintChanged,
       ...(resolveSpaceId === undefined ? {} : { resolveSpaceId }),
+      ...(options.resolveActorPose === undefined ? {} : { resolveActorPose: options.resolveActorPose }),
       ...(readObservedRegion === undefined ? {} : { readObservedRegion }),
       ...(domainSpec?.nonSupportingLabels === undefined
         ? {}

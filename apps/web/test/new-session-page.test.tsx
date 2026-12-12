@@ -359,7 +359,7 @@ describe("new session wizard", () => {
       connection: { seed: 1, secure: true },
       limits: { maxRunsPerHour: 120, maxConsecutiveFailedRuns: 5 },
       grants: { allowedNamespaces: ["gridworld"] },
-      driver: { idleHeartbeatSeconds: 120, reflexEnabled: false },
+      driver: { idleHeartbeatSeconds: 120, reflexEnabled: true },
       debug: { skillMetrics: true },
     });
 

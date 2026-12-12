@@ -28,6 +28,8 @@ export {
   SKILL_MANAGE_TOOL_NAME,
 } from "@ludensagent/core/skill-management/tools.ts";
 export type {
+  SkillAuthorCatalogSummaryEntry,
+  SkillAuthorContractDetail,
   SkillAuthorJobRecord,
   SkillAuthorJobStatus,
   SkillAuthorJobStore,
@@ -41,6 +43,8 @@ export type {
 export {
   createMemorySkillAuthorJobStore,
   createSkillAuthorSubagent,
+  DEFAULT_AUTHOR_REPAIR_THINKING_GUIDANCE,
+  DEFAULT_AUTHOR_THINKING_GUIDANCE,
   formatSkillAuthorJobsTail,
   SKILL_AUTHOR_ALLOWED_MANAGE_OPS,
   SKILL_AUTHOR_JOB_STATUSES,

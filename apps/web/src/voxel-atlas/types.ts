@@ -9,6 +9,7 @@ import type {
   VoxelChunkTileView,
   VoxelDatabaseSummaryView,
   VoxelFactMarkerView,
+  VoxelPathHeatCellView,
   VoxelRegionDataView,
   VoxelRegionQueryView,
   VoxelScopeSummaryView,
@@ -20,6 +21,7 @@ export type Vec3 = VoxelVec3View;
 export type Bounds = VoxelBoundsView;
 export type ViewerCell = VoxelCellView;
 export type FactMarker = VoxelFactMarkerView;
+export type PathHeatCell = VoxelPathHeatCellView;
 export type ChunkTile = VoxelChunkTileView;
 export type ScopeSummary = VoxelScopeSummaryView;
 export type DatabaseSummary = VoxelDatabaseSummaryView;
@@ -29,4 +31,5 @@ export type RegionData = VoxelRegionDataView;
 export type ViewerSelection =
   | { readonly type: "cell"; readonly cell: ViewerCell }
   | { readonly type: "fact"; readonly fact: FactMarker }
+  | { readonly type: "heat"; readonly cell: PathHeatCell }
   | null;
