@@ -3486,7 +3486,11 @@ export function createSessionService(
             } finally {
               releaseStanding(pendingId);
             }
-            if (result.ok && result.executionId !== undefined) {
+            if (
+              result.ok &&
+              result.status === "running" &&
+              result.executionId !== undefined
+            ) {
               trackStanding(result.executionId);
             }
             const preempted =
@@ -5441,7 +5445,11 @@ export function createSessionService(
         try {
           const result = await executor(request);
           releaseStandingExecution(executions, pendingId);
-          if (result.ok && result.executionId !== undefined) {
+          if (
+            result.ok &&
+            result.status === "running" &&
+            result.executionId !== undefined
+          ) {
             trackStandingExecution(executions, result.executionId, clock());
           }
           return result;
