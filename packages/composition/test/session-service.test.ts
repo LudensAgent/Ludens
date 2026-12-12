@@ -237,6 +237,9 @@ async function fixture(
     }) => string;
     readonly lifecycle?: (real: PackageLifecycle) => PackageLifecycle;
     readonly lockedClosureValidator?: boolean;
+    readonly wrapL4?: (
+      l4: Awaited<ReturnType<typeof createDeploymentStores>>["l4"]
+    ) => Awaited<ReturnType<typeof createDeploymentStores>>["l4"];
   } = {}
 ): Promise<Fixture> {
   const dir = await mkdtemp(join(tmpdir(), "ludens-service-"));
@@ -244,7 +247,7 @@ async function fixture(
   const validatorHolder: {
     validator?: ReturnType<typeof createDeploymentLockedClosureValidator>;
   } = {};
-  const stores = await createDeploymentStores({
+  const rawStores = await createDeploymentStores({
     dataDir,
     ...(options.memoryProvider === undefined
       ? {}
@@ -260,6 +263,10 @@ async function fixture(
         }
       : {}),
   });
+  const stores =
+    options.wrapL4 === undefined
+      ? rawStores
+      : { ...rawStores, l4: options.wrapL4(rawStores.l4) };
   if (options.lockedClosureValidator === true) {
     validatorHolder.validator = createDeploymentLockedClosureValidator({
       registry: () => stores.registry,
@@ -5337,6 +5344,125 @@ describe("SessionService", () => {
         });
         assert.equal(unauthorized.ok, false);
         assert.equal(unauthorized.code, "not_authorized");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("does not lock standingInFlight when L4 returns an already-terminal status on start", async () => {
+    const skill = GRIDWORLD_BASE_SKILLS.find(
+      (entry) => entry.skillId === "grid.move_step"
+    );
+    assert.ok(skill);
+    const definition = withContentHash(gridworldBaseDefinitionFor(skill.skillId));
+    const skillRef = {
+      namespace: definition.namespace,
+      skillId: definition.skillId,
+      version: definition.version,
+      contentHash: definition.contentHash,
+    };
+    let emit: Parameters<AdapterEventSource["source"]["subscribe"]>[0] | undefined;
+    let l4StartCalls = 0;
+    await fixture({
+      eventSource: {
+        source: {
+          id: "reflex-test-source",
+          async subscribe(listener) {
+            emit = listener;
+            return () => {
+              emit = undefined;
+            };
+          },
+        },
+        createNormalizer: (sessionId) => ({
+          normalize: (raw) => {
+            const event = raw as { id: string; type: string; summary: string };
+            return {
+              id: event.id,
+              type: event.type,
+              sessionId,
+              gameId: "gridworld",
+              category: "world",
+              source: "reflex-test-source",
+              timestamp: 1_000,
+              summary: event.summary,
+              urgency: "high",
+              handlingHint: "fast_wakeup",
+              payload: {},
+            };
+          },
+        }),
+      },
+      wrapL4: (realL4) => ({
+        ...realL4,
+        async start(startInput, signal) {
+          l4StartCalls += 1;
+          if (l4StartCalls <= 2) {
+            return {
+              kind: "accepted",
+              executionId: startInput.executionId,
+              status: l4StartCalls === 1 ? "unknown" : "completed",
+              summary: "already terminal at start",
+            };
+          }
+          return realL4.start(startInput, signal);
+        },
+      }),
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec({ driver: { reflexEnabled: true } }));
+        await fx.service.start("session-1");
+        const reflexStore = (
+          await import("@ludensagent/composition/reflex")
+        ).createReflexStore({ dataDir: fx.dataDir });
+        await reflexStore.create(
+          "session-1",
+          {
+            id: "order-terminal-start",
+            eventType: "entity_entered",
+            conditions: [],
+            skill: skillRef,
+            inputs: { target: "east" },
+            createdAt: 0,
+            expiresAt: 100_000,
+            maxTriggers: 5,
+            triggerCount: 0,
+            cooldownSeconds: 0,
+          },
+          "agent_tool"
+        );
+
+        // 1) Direct standingOrderExecutor returning status="unknown" must not stick standingInFlight.
+        const directExecutor = fx.service.standingOrderExecutor("session-1");
+        assert.ok(directExecutor);
+        const directRes = await directExecutor({
+          orderId: "order-terminal-start",
+          triggerIndex: 1,
+          skill: skillRef,
+          inputs: { target: "east" },
+        });
+        assert.equal(directRes.ok, true);
+        assert.equal(directRes.status, "unknown");
+
+        // 2) Event-driven trigger returning status="completed" must execute immediately (not blocked by #1)
+        //    and also must not stick standingInFlight for the subsequent event.
+        assert.ok(emit);
+        await emit({ id: "evt-term-1", type: "entity_entered", summary: "e1" });
+        const deadline1 = Date.now() + 2_000;
+        while (l4StartCalls < 2 && Date.now() < deadline1) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.equal(l4StartCalls, 2, "direct terminal start must not block event-driven reflex");
+
+        // 3) Next event-driven trigger executes immediately through real L4 (status="running").
+        await emit({ id: "evt-term-2", type: "entity_entered", summary: "e2" });
+        const deadline2 = Date.now() + 2_000;
+        while (l4StartCalls < 3 && Date.now() < deadline2) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.equal(l4StartCalls, 3, "event-driven terminal start must not block subsequent reflex");
       } finally {
         await fx.cleanup();
       }

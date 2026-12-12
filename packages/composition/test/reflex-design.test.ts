@@ -1406,4 +1406,45 @@ describe("reflex__design IR compiler subagent", () => {
       await retiredSkillSubagent.dispose();
     });
   });
+
+  it("includes game-agnostic compiler guidance for multi-event phase coverage, optional volatile slot omission, and barrier/status schema filters", async () => {
+    await withTempDir(async (dataDir) => {
+      const store = createReflexStore({ dataDir });
+      const captured: ModelRequest[] = [];
+      const completed: ReflexDesignJobRecord[] = [];
+      const subagent = createReflexDesignSubagent({
+        model: modelFromResponses(
+          [
+            JSON.stringify({
+              status: "cannot_fulfill",
+              summary: "missing test prerequisite",
+              missingFacts: ["no gear"],
+            }),
+          ],
+          captured
+        ),
+        modelName: "m",
+        store,
+        sessionKey: "sess-prompt",
+        domain: TEST_DOMAIN,
+        listSkillContracts: () => TEST_SKILLS,
+        maxAttempts: 1,
+        onJobCompleted: (job) => completed.push(job),
+      });
+
+      await subagent.tool.handler(
+        { intent: "react to multi-phase approach and hazard triggers" },
+        toolContext("sess-prompt")
+      );
+      await waitForCompletion(completed, 1);
+      await subagent.dispose();
+
+      const systemPrompt = String(captured[0]?.messages[0]?.content ?? "");
+      assert.match(systemPrompt, /complementary orders/i);
+      assert.match(systemPrompt, /volatile slot\/index/i);
+      assert.match(systemPrompt, /obstacle\/barrier\/status/i);
+      // Core prompt must remain strictly game-agnostic (no Minecraft leakage).
+      assert.doesNotMatch(systemPrompt, /creeper|inventorySlot|entity\.fuse|iron_sword|cobblestone/i);
+    });
+  });
 });

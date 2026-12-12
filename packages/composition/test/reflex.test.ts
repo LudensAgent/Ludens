@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import type { SkillIrDocument } from "@ludensagent/capabilities/ir/types";
+import { validateDataValue } from "@ludensagent/capabilities/validation/contracts";
 import type { GameSignal } from "@ludensagent/core/events";
 
 import {
@@ -1076,5 +1077,102 @@ describe("reflex tools and engine", () => {
       assert.equal(notices.length - beforeActive, 0, "active order for eventType suppresses coverage notice");
       assert.equal(executions, 0);
     });
+  });
+
+  it("normalizes IEEE-754 -0 numbers to +0 in signalToIrInputs and resolveOrderInputs for strict L6.3 contract validation", () => {
+    const negZeroSignal = signal({
+      id: "evt-neg-zero",
+      timestamp: -0,
+      payload: {
+        incomingVerticalDelta: -0,
+        sourceDistance: 3.5,
+        nested: { dy: -0, ok: -1 },
+        items: [-0, 1, -1],
+        omitted: null,
+      },
+    });
+    const irInputs = signalToIrInputs(negZeroSignal);
+    assert.equal(Object.is(irInputs.timestamp, 0), true, "timestamp -0 normalized");
+    const payload = irInputs.payload as {
+      incomingVerticalDelta: number;
+      sourceDistance: number;
+      nested: { dy: number; ok: number };
+      items: number[];
+      omitted?: unknown;
+    };
+    assert.equal(Object.is(payload.incomingVerticalDelta, 0), true, "top payload -0 normalized");
+    assert.equal(payload.sourceDistance, 3.5);
+    assert.equal(Object.is(payload.nested.dy, 0), true, "nested object -0 normalized");
+    assert.equal(payload.nested.ok, -1);
+    assert.equal(Object.is(payload.items[0], 0), true, "array element -0 normalized");
+    assert.deepEqual(payload.items.slice(1), [1, -1]);
+    assert.equal("omitted" in payload, false);
+
+    // Must pass strict L6.3 contract validation without throwing "must not be -0".
+    assert.doesNotThrow(() =>
+      validateDataValue(
+        {
+          type: "object",
+          fields: {
+            timestamp: { type: "number" },
+            payload: {
+              type: "object",
+              fields: {
+                incomingVerticalDelta: { type: "number" },
+                sourceDistance: { type: "number" },
+                nested: {
+                  type: "object",
+                  fields: { dy: { type: "number" }, ok: { type: "number" } },
+                  optional: [],
+                },
+                items: { type: "array", items: { type: "number" } },
+              },
+              optional: [],
+              additional: true,
+            },
+          },
+          optional: [],
+          additional: true,
+        },
+        irInputs,
+        "inputs"
+      )
+    );
+
+    // Legacy $event input resolution also normalizes -0 values.
+    const resolved = resolveOrderInputs(
+      {
+        dy: { $event: "payload.incomingVerticalDelta" },
+        nested: { $event: "payload.nested" },
+        literalZero: -0,
+      },
+      negZeroSignal
+    );
+    assert.equal(resolved.ok, true);
+    if (resolved.ok) {
+      assert.equal(Object.is(resolved.inputs.dy, 0), true, "bound scalar -0 normalized");
+      assert.equal(Object.is(resolved.inputs.literalZero, 0), true, "literal -0 normalized");
+      const boundNested = resolved.inputs.nested as { dy: number; ok: number };
+      assert.equal(Object.is(boundNested.dy, 0), true, "bound nested object -0 normalized");
+      assert.doesNotThrow(() =>
+        validateDataValue(
+          {
+            type: "object",
+            fields: {
+              dy: { type: "number" },
+              literalZero: { type: "number" },
+              nested: {
+                type: "object",
+                fields: { dy: { type: "number" }, ok: { type: "number" } },
+                optional: [],
+              },
+            },
+            optional: [],
+          },
+          resolved.inputs,
+          "inputs"
+        )
+      );
+    }
   });
 });

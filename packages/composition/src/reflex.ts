@@ -268,22 +268,29 @@ function signalField(signal: GameSignal, field: ReflexField): unknown {
   return current;
 }
 
-function stripNullish(value: unknown, depth = 0): unknown {
+function sanitizeInputValue(
+  value: unknown,
+  stripNulls: boolean,
+  depth = 0,
+): unknown {
+  if (typeof value === "number") {
+    return Object.is(value, -0) ? 0 : value;
+  }
   if (depth > MAX_INPUT_DEPTH) {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((entry) => stripNullish(entry, depth + 1));
+    return value.map((entry) => sanitizeInputValue(entry, stripNulls, depth + 1));
   }
   if (!isRecord(value)) {
     return value;
   }
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value)) {
-    if (v === undefined || v === null) {
+    if (stripNulls && (v === undefined || v === null)) {
       continue;
     }
-    out[k] = stripNullish(v, depth + 1);
+    out[k] = sanitizeInputValue(v, stripNulls, depth + 1);
   }
   return out;
 }
@@ -291,19 +298,22 @@ function stripNullish(value: unknown, depth = 0): unknown {
 /**
  * Projects a GameSignal into the bounded root `inputs` record expected by
  * IR-backed standing orders. Optional null/undefined payload properties are
- * omitted so strict `validateDataValue` matches `optional` schema fields.
+ * omitted so strict `validateDataValue` matches `optional` schema fields, and
+ * IEEE-754 `-0` values are normalized to `+0`.
  */
 export function signalToIrInputs(
   signal: GameSignal,
 ): Readonly<Record<string, unknown>> {
-  const payload = isRecord(signal.payload) ? stripNullish(signal.payload) : {};
+  const payload = isRecord(signal.payload)
+    ? sanitizeInputValue(signal.payload, true)
+    : {};
   return {
     type: signal.type,
     source: signal.source,
     category: signal.category,
     urgency: signal.urgency,
     summary: signal.summary,
-    timestamp: signal.timestamp,
+    timestamp: Object.is(signal.timestamp, -0) ? 0 : signal.timestamp,
     ...(signal.coalesceKey === undefined ? {} : { coalesceKey: signal.coalesceKey }),
     payload,
   };
@@ -334,7 +344,7 @@ function resolveInputNode(
     if (resolved === undefined || resolved === null) {
       return { ok: false, missingPath: value.$event };
     }
-    return { ok: true, value: resolved };
+    return { ok: true, value: sanitizeInputValue(resolved, false, depth) };
   }
   if (Array.isArray(value)) {
     const out: unknown[] = [];
@@ -348,7 +358,7 @@ function resolveInputNode(
     return { ok: true, value: out };
   }
   if (!isRecord(value)) {
-    return { ok: true, value };
+    return { ok: true, value: sanitizeInputValue(value, false, depth) };
   }
   const out: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
