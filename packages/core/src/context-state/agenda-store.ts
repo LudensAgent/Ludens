@@ -5,8 +5,9 @@ import { isNonNegativeInteger, isPositiveInteger, isRecord } from "@ludensagent/
 import { WorkingContextError } from "@ludensagent/core/context-state/workspace-errors.ts";
 import {
   AGENDA_HORIZONS, AGENDA_KINDS, AGENDA_STATUSES, DEFAULT_AGENDA_LIMITS,
-  type AgendaAddInput, type AgendaItem, type AgendaLimits, type AgendaPersistence,
-  type AgendaRecord, type AgendaStore,
+  type AgendaAddInput, type AgendaBatchOp, type AgendaBatchResult, type AgendaItem,
+  type AgendaLimits, type AgendaPersistence, type AgendaRecord, type AgendaStore,
+  type AgendaUpdateInput,
 } from "@ludensagent/core/context-state/agenda-types.ts";
 
 function invalid(message: string) {
@@ -188,63 +189,99 @@ export function createAgendaStore(options: {
       Number(b.horizon === "soon") - Number(a.horizon === "soon") || b.updatedAt - a.updatedAt).slice(0, limit);
   };
 
+  function addOne(record: AgendaRecord, input: AgendaAddInput, now: number): { item: AgendaItem; deduplicated: boolean } {
+    assertAgendaFields(input, limits);
+    if (input.text === undefined) throw invalid("text is required");
+    const text = normalize(input.text);
+    const tokens = keywords(text);
+    const existing = record.items.find(item => {
+      if (!isLive(item)) return false;
+      const other = normalize(item.text);
+      if (other === text) return true;
+      const otherTokens = keywords(other);
+      const shared = [...tokens].filter(word => otherTokens.has(word)).length;
+      return shared >= Math.max(3, Math.ceil(Math.min(tokens.size, otherTokens.size) * 0.8));
+    });
+    if (existing) {
+      existing.updatedAt = now;
+      if (existing.note === undefined && input.note !== undefined) existing.note = input.note;
+      return { item: existing, deduplicated: true };
+    }
+    const item: AgendaItem = {
+      id: "ag_" + ++record.lastId, text: input.text, kind: input.kind ?? "goal",
+      horizon: input.horizon ?? "later", status: "open", attempts: 0, createdAt: now, updatedAt: now,
+      ...(input.note === undefined ? {} : { note: input.note }),
+    };
+    record.items.push(item);
+    return { item, deduplicated: false };
+  }
+
+  function updateOne(items: AgendaItem[], input: AgendaUpdateInput, now: number): AgendaItem {
+    assertAgendaFields(input, limits);
+    const item = findItem(items, input.id);
+    const { text, note, kind, horizon } = input;
+    if (text === undefined && note === undefined && kind === undefined && horizon === undefined) throw invalid("update requires a change");
+    if (text !== undefined) item.text = text;
+    if (note !== undefined) item.note = note;
+    if (kind !== undefined) item.kind = kind;
+    if (horizon !== undefined) item.horizon = horizon;
+    item.updatedAt = now;
+    return item;
+  }
+
+  function setStatusOne(
+    items: AgendaItem[],
+    id: string,
+    status: AgendaItem["status"],
+    opts: { note?: string },
+    now: number,
+  ): AgendaItem {
+    if (!AGENDA_STATUSES.includes(status)) throw invalid("invalid agenda status");
+    assertAgendaFields(opts, limits);
+    const item = findItem(items, id);
+    applyStatus(item, status, items, now);
+    if (opts.note !== undefined) item.note = opts.note;
+    return item;
+  }
+
   return {
     async add(inputs) {
       if (!Array.isArray(inputs) || !inputs.length || inputs.length > limits.maxBatchAdd) throw invalid("invalid agenda batch size");
       const receipts = await write((record, now) => {
         record.lastId = Math.max(record.lastId, ...record.items.map(item => Number(item.id.slice(3))));
-        return inputs.map(input => {
-          assertAgendaFields(input, limits);
-          if (input.text === undefined) throw invalid("text is required");
-          const text = normalize(input.text);
-          const tokens = keywords(text);
-          const existing = record.items.find(item => {
-            if (!isLive(item)) return false;
-            const other = normalize(item.text);
-            if (other === text) return true;
-            const otherTokens = keywords(other);
-            const shared = [...tokens].filter(word => otherTokens.has(word)).length;
-            return shared >= Math.max(3, Math.ceil(Math.min(tokens.size, otherTokens.size) * 0.8));
-          });
-          if (existing) {
-            existing.updatedAt = now;
-            if (existing.note === undefined && input.note !== undefined) existing.note = input.note;
-            return { item: existing, deduplicated: true };
-          }
-          const item: AgendaItem = {
-            id: "ag_" + ++record.lastId, text: input.text, kind: input.kind ?? "goal",
-            horizon: input.horizon ?? "later", status: "open", attempts: 0, createdAt: now, updatedAt: now,
-            ...(input.note === undefined ? {} : { note: input.note }),
-          };
-          record.items.push(item);
-          return { item, deduplicated: false };
-        });
+        return inputs.map(input => addOne(record, input, now));
       });
       return receipts.map(({ item, deduplicated }) => ({ ...item, deduplicated }));
     },
     update(input) {
-      return write(({ items }, now) => {
-        assertAgendaFields(input, limits);
-        const item = findItem(items, input.id);
-        const { text, note, kind, horizon } = input;
-        if (text === undefined && note === undefined && kind === undefined && horizon === undefined) throw invalid("update requires a change");
-        if (text !== undefined) item.text = text;
-        if (note !== undefined) item.note = note;
-        if (kind !== undefined) item.kind = kind;
-        if (horizon !== undefined) item.horizon = horizon;
-        item.updatedAt = now;
-        return item;
-      });
+      return write(({ items }, now) => updateOne(items, input, now));
     },
     setStatus(id, status, opts = {}) {
-      return write(({ items }, now) => {
-        if (!AGENDA_STATUSES.includes(status)) throw invalid("invalid agenda status");
-        assertAgendaFields(opts, limits);
-        const item = findItem(items, id);
-        applyStatus(item, status, items, now);
-        if (opts.note !== undefined) item.note = opts.note;
-        return item;
+      return write(({ items }, now) => setStatusOne(items, id, status, opts, now));
+    },
+    async batch(ops: readonly AgendaBatchOp[]): Promise<AgendaBatchResult[]> {
+      if (!Array.isArray(ops) || !ops.length || ops.length > limits.maxBatchAdd) throw invalid("invalid agenda batch size");
+      const receipts = await write((record, now) => {
+        record.lastId = Math.max(record.lastId, ...record.items.map(item => Number(item.id.slice(3))));
+        return ops.map((entry): { item: AgendaItem; deduplicated?: boolean } => {
+          if (entry.op === "add") return addOne(record, entry, now);
+          if (entry.op === "update") return { item: updateOne(record.items, entry, now) };
+          if (entry.op === "done" || entry.op === "drop") {
+            return {
+              item: setStatusOne(
+                record.items,
+                entry.id,
+                entry.op === "done" ? "done" : "dropped",
+                entry.note === undefined ? {} : { note: entry.note },
+                now,
+              ),
+            };
+          }
+          throw invalid("unknown agenda batch op");
+        });
       });
+      return receipts.map(({ item, deduplicated }) =>
+        deduplicated === undefined ? { ...item } : { ...item, deduplicated });
     },
     activateForWorkspace(id, workspaceId) {
       return write(({ items }, now) => {

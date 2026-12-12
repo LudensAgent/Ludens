@@ -1,10 +1,55 @@
 import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
-import { isPositiveInteger } from "@ludensagent/core/protocol/guards.ts";
-import { AGENDA_HORIZONS, AGENDA_KINDS, type AgendaLimits, type AgendaStore } from "@ludensagent/core/context-state/agenda-types.ts";
+import { isPositiveInteger, isRecord } from "@ludensagent/core/protocol/guards.ts";
+import {
+  AGENDA_HORIZONS, AGENDA_KINDS,
+  type AgendaBatchOp, type AgendaBatchResult, type AgendaLimits, type AgendaStore,
+} from "@ludensagent/core/context-state/agenda-types.ts";
 import { assertAgendaFields, resolveAgendaLimits } from "@ludensagent/core/context-state/agenda-store.ts";
 import { WorkingContextError } from "@ludensagent/core/context-state/workspace-errors.ts";
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludensagent/core/context-state/types.ts";
 import { completedToolResult, toolFailure } from "@ludensagent/core/context-state/tool-response.ts";
+
+async function runAgendaBatch(store: AgendaStore, ops: readonly AgendaBatchOp[]): Promise<AgendaBatchResult[]> {
+  if (store.batch !== undefined) return store.batch(ops);
+  const results: AgendaBatchResult[] = [];
+  for (const entry of ops) {
+    if (entry.op === "add") {
+      const [added] = await store.add([entry]);
+      results.push(added);
+    } else if (entry.op === "update") {
+      results.push(await store.update(entry));
+    } else {
+      results.push(await store.setStatus(
+        entry.id,
+        entry.op === "done" ? "done" : "dropped",
+        entry.note === undefined ? {} : { note: entry.note },
+      ));
+    }
+  }
+  return results;
+}
+
+function parseAgendaBatchOp(value: unknown, limits: AgendaLimits): AgendaBatchOp {
+  if (!isRecord(value)) throw new WorkingContextError("invalid_request", "agenda batch op must be an object");
+  const { op, id } = value;
+  assertAgendaFields(value, limits);
+  const { text, kind, horizon, note } = value;
+  if (op === "add") {
+    if (text === undefined) throw new WorkingContextError("invalid_request", "text is required for add op");
+    return { op, text, ...(kind && { kind }), ...(horizon && { horizon }), ...(note && { note }) };
+  }
+  if (op === "update" || op === "done" || op === "drop") {
+    if (typeof id !== "string" || !id.trim()) throw new WorkingContextError("invalid_request", "id is required");
+    if (op === "update") {
+      if (text === undefined && note === undefined && kind === undefined && horizon === undefined) {
+        throw new WorkingContextError("invalid_request", "update requires a change");
+      }
+      return { op, id, ...(text && { text }), ...(kind && { kind }), ...(horizon && { horizon }), ...(note && { note }) };
+    }
+    return { op, id, ...(note && { note }) };
+  }
+  throw new WorkingContextError("invalid_request", "unknown agenda batch op");
+}
 
 function formatAgendaRelativeAge(now: number, timestamp: number): string | undefined {
   if (!Number.isFinite(now) || !Number.isFinite(timestamp) || timestamp <= 0) {
@@ -36,16 +81,29 @@ export function createAgendaTools(options: { store: AgendaStore; limits?: Partia
   const name = CONTEXT_STATE_TOOL_NAMES.agenda;
   return [{
     name,
-    description: "Record future stage goals, ideas, and open questions. Observed facts, hazards, and blockers belong in workspace findings or memory. Add a single text or batch of items. Use done or drop for explicit decisions.",
+    description: "Record future stage goals, ideas, and open questions. Observed facts, hazards, and blockers belong in workspace findings or memory. Use add (single text or items), update, done/drop (id or ids), batch (mixed ops), or list.",
     category: "memory", executionMode: "immediate", sideEffect: "session", metadata: { contextState: "agenda" },
     permissions: [], version: "1.0.0", availability: "available",
     parameters: {
       type: "object", required: ["operation"], additionalProperties: false,
       properties: {
-        operation: { type: "string", enum: ["add", "update", "done", "drop", "list"] },
+        operation: { type: "string", enum: ["add", "update", "done", "drop", "batch", "list"] },
         ...fields,
         items: { type: "array", minItems: 1, maxItems: limits.maxBatchAdd,
           items: { type: "object", properties: fields, required: ["text"], additionalProperties: false } },
+        ids: { type: "array", minItems: 1, maxItems: limits.maxBatchAdd,
+          items: { type: "string", minLength: 1 } },
+        ops: { type: "array", minItems: 1, maxItems: limits.maxBatchAdd,
+          items: {
+            type: "object",
+            required: ["op"],
+            additionalProperties: false,
+            properties: {
+              op: { type: "string", enum: ["add", "update", "done", "drop"] },
+              id: { type: "string" },
+              ...fields,
+            },
+          } },
         id: { type: "string" }, status: { type: "string", enum: ["open", "active", "all"] },
         limit: { type: "integer", minimum: 1 },
       },
@@ -61,11 +119,26 @@ export function createAgendaTools(options: { store: AgendaStore; limits?: Partia
           }
           const items = inputs.map((value: unknown) => {
             assertAgendaFields(value, limits);
-            if (value.text === undefined) throw new WorkingContextError("invalid_request", "text is required");
+            if (value.text === undefined) {
+              const hasEditHint = isRecord(value) && ("op" in value || "id" in value);
+              throw new WorkingContextError(
+                "invalid_request",
+                hasEditHint
+                  ? 'text is required for add; use operation:"batch" with ops or operation:"done"|"drop" with id/ids to update existing items'
+                  : "text is required",
+              );
+            }
             const { text, kind, horizon, note } = value;
             return { text, ...(kind && { kind }), ...(horizon && { horizon }), ...(note && { note }) };
           });
           return completedToolResult(name, { items: await store.add(items) }, { operation });
+        }
+        if (operation === "batch") {
+          if (!Array.isArray(args.ops) || !args.ops.length || args.ops.length > limits.maxBatchAdd) {
+            throw new WorkingContextError("invalid_request", "invalid agenda batch size");
+          }
+          const parsedOps = args.ops.map((entry: unknown) => parseAgendaBatchOp(entry, limits));
+          return completedToolResult(name, { items: await runAgendaBatch(store, parsedOps) }, { operation });
         }
         if (operation === "list") {
           const { status = "open", limit } = args;
@@ -82,6 +155,21 @@ export function createAgendaTools(options: { store: AgendaStore; limits?: Partia
             };
           });
           return completedToolResult(name, { items }, { operation });
+        }
+        if ((operation === "done" || operation === "drop") && args.ids !== undefined) {
+          if (id !== undefined) throw new WorkingContextError("invalid_request", "provide either id or ids, not both");
+          if (!Array.isArray(args.ids) || !args.ids.length || args.ids.length > limits.maxBatchAdd) {
+            throw new WorkingContextError("invalid_request", "invalid agenda batch size");
+          }
+          const ids = args.ids.map((entry: unknown) => {
+            if (typeof entry !== "string" || !entry.trim()) throw new WorkingContextError("invalid_request", "id is required");
+            return entry;
+          });
+          if (new Set(ids).size !== ids.length) throw new WorkingContextError("invalid_request", "duplicate agenda id in ids");
+          assertAgendaFields(args, limits);
+          const { note } = args;
+          const batchOps: AgendaBatchOp[] = ids.map(itemId => ({ op: operation, id: itemId, ...(note && { note }) }));
+          return completedToolResult(name, { items: await runAgendaBatch(store, batchOps) }, { operation });
         }
         if (typeof id !== "string" || !id.trim()) throw new WorkingContextError("invalid_request", "id is required");
         assertAgendaFields(args, limits);

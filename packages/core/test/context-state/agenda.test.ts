@@ -335,3 +335,133 @@ test("minLaterReserve validation rejects invalid limits and derives a fitting de
   assert.doesNotThrow(() => createAgendaStore({ limits: { maxOpenItems: 3 } }));
   assert.doesNotThrow(() => createAgendaStore({ limits: { maxOpenItems: 2, minLaterReserve: 0 } }));
 });
+
+test("agenda tool supports atomic batch status updates, mixed batch ops, and actionable add guidance", async () => {
+  let now = 1_000;
+  const store = createAgendaStore({
+    clock: () => ++now,
+    limits: { maxOpenItems: 4, minLaterReserve: 1, maxBatchAdd: 4 },
+  });
+  const [tool] = createAgendaTools({ store, limits: { maxOpenItems: 4, minLaterReserve: 1, maxBatchAdd: 4 }, clock: () => now });
+  const call = (args: Record<string, unknown>) => tool.handler(args, { ...testContext(), toolCallId: "call_batch" });
+
+  // Seed 4 open items (at full maxOpenItems capacity).
+  const seeded = await call({
+    operation: "add",
+    items: [
+      { text: "Light base perimeter", horizon: "soon" },
+      { text: "Craft iron shield", horizon: "soon" },
+      { text: "Hunt spiders for bed wool", horizon: "soon" },
+      { text: "Locate stronghold", horizon: "later" },
+    ],
+  });
+  assert.equal(seeded.status, "completed");
+
+  // Batch done via ids updates multiple items atomically with shared note.
+  const doneBatch = await call({ operation: "done", ids: ["ag_1", "ag_2"], note: "verified complete" });
+  assert.equal(doneBatch.status, "completed", doneBatch.content);
+  const doneItems = JSON.parse(doneBatch.content).items as AgendaItem[];
+  assert.deepEqual(doneItems.map((item) => [item.id, item.status, item.note]), [
+    ["ag_1", "done", "verified complete"],
+    ["ag_2", "done", "verified complete"],
+  ]);
+
+  // Refill to capacity (ag_3, ag_4, ag_5, ag_6 = 4 open).
+  assert.equal((await call({
+    operation: "add",
+    items: [
+      { text: "Mine iron at y=16", horizon: "soon" },
+      { text: "Expand wheat farm", horizon: "soon" },
+    ],
+  })).status, "completed");
+
+  // Mixed batch closes 2 items, updates 1, and adds 1 at capacity without evicting remaining open items.
+  const mixed = await call({
+    operation: "batch",
+    ops: [
+      { op: "drop", id: "ag_3", note: "bed already placed" },
+      { op: "done", id: "ag_5", note: "smelted iron" },
+      { op: "update", id: "ag_6", text: "Expand irrigated wheat farm", horizon: "soon", note: "8 plots" },
+      { op: "add", text: "Enter Nether for blaze rods", kind: "goal", horizon: "soon" },
+    ],
+  });
+  assert.equal(mixed.status, "completed", mixed.content);
+  const mixedItems = JSON.parse(mixed.content).items as Array<AgendaItem & { deduplicated?: boolean }>;
+  assert.deepEqual(mixedItems.map((item) => [item.id, item.status]), [
+    ["ag_3", "dropped"],
+    ["ag_5", "done"],
+    ["ag_6", "open"],
+    ["ag_7", "open"],
+  ]);
+  assert.equal(mixedItems[2]?.text, "Expand irrigated wheat farm");
+  assert.equal(mixedItems[3]?.deduplicated, false);
+  // ag_4 (later) must survive because ag_3 and ag_5 were closed inside the same atomic write.
+  assert.equal((await store.get("ag_4"))?.status, "open");
+
+  // Batch drop via ids works too.
+  const dropBatch = await call({ operation: "drop", ids: ["ag_6", "ag_7"], note: "superseded" });
+  assert.equal(dropBatch.status, "completed", dropBatch.content);
+  assert.equal((await store.get("ag_6"))?.status, "dropped");
+  assert.equal((await store.get("ag_7"))?.status, "dropped");
+
+  // Atomicity: a failing later op must leave earlier ops untouched.
+  const atomicFail = await call({
+    operation: "batch",
+    ops: [
+      { op: "done", id: "ag_4", note: "should roll back" },
+      { op: "drop", id: "ag_999" },
+    ],
+  });
+  assert.equal(atomicFail.metadata?.errorCode, "invalid_request");
+  assert.equal((await store.get("ag_4"))?.status, "open", "atomic rollback must keep ag_4 open");
+
+  // Actionable error message when caller mistakes add items for batch done/drop ops.
+  const mistakenAdd = await call({
+    operation: "add",
+    items: [{ id: "ag_4", op: "done", note: "finished" }],
+  });
+  assert.equal(mistakenAdd.metadata?.errorCode, "invalid_request");
+  assert.match(mistakenAdd.content, /batch|done|drop/i);
+
+  // Validation matrix for malformed batch / ids requests.
+  const invalidCases: ReadonlyArray<Record<string, unknown>> = [
+    { operation: "done", id: "ag_4", ids: ["ag_4"] },
+    { operation: "done", ids: [] },
+    { operation: "done", ids: ["ag_4", "ag_4"] },
+    { operation: "done", ids: [" "] },
+    { operation: "done", ids: ["ag_1", "ag_2", "ag_3", "ag_4", "ag_5"] },
+    { operation: "batch" },
+    { operation: "batch", ops: [] },
+    { operation: "batch", ops: [{ op: "add" }] },
+    { operation: "batch", ops: [{ op: "done" }] },
+    { operation: "batch", ops: [{ op: "update", id: "ag_4" }] },
+    { operation: "batch", ops: [{ op: "unknown", id: "ag_4" }] },
+    { operation: "batch", ops: [null] },
+  ];
+  for (const args of invalidCases) {
+    const res = await call(args);
+    assert.equal(res.metadata?.errorCode, "invalid_request", JSON.stringify(args));
+  }
+  assert.equal((await store.get("ag_4"))?.status, "open", "invalid requests must leave ag_4 open");
+
+  // Fallback path: a custom AgendaStore without optional batch() still supports done ids and mixed batch ops.
+  const fallbackBase = createAgendaStore();
+  await fallbackBase.add([{ text: "alpha" }, { text: "beta" }]);
+  const { batch: _omitBatch, ...legacyStore } = fallbackBase;
+  const [legacyTool] = createAgendaTools({ store: legacyStore });
+  const legacyRes = await legacyTool.handler(
+    {
+      operation: "batch",
+      ops: [
+        { op: "done", id: "ag_1", note: "done via fallback" },
+        { op: "update", id: "ag_2", note: "updated via fallback" },
+        { op: "add", text: "gamma" },
+      ],
+    },
+    { ...testContext(), toolCallId: "call_legacy" }
+  );
+  assert.equal(legacyRes.status, "completed", legacyRes.content);
+  assert.equal((await fallbackBase.get("ag_1"))?.status, "done");
+  assert.equal((await fallbackBase.get("ag_2"))?.note, "updated via fallback");
+  assert.equal((await fallbackBase.get("ag_3"))?.text, "gamma");
+});
