@@ -173,7 +173,7 @@ function hasActiveRun(context: MindEventContext): boolean {
 /**
  * An idle Session that still has another in-flight game execution cannot admit
  * a new `skill__execute` call yet. Terminal notices from an earlier execution
- * (or async `skill__author` completions ready for trial) defer in the queue
+ * (or async `skill__author` / `reflex__design` completions) defer in the queue
  * until the active execution finishes, so their observations are appended and
  * handled together in a single wakeup Run instead of spinning mid-execution or
  * being dropped without observation.
@@ -198,10 +198,18 @@ function defersWhileOtherExecutionRunning(event: MindEvent): boolean {
   if (terminalExecutionIdOf(event) !== undefined) {
     return true;
   }
-  return (
+  if (
     event.category === "learning" &&
     (event.type === "ludens.skill_author.completed" ||
       event.type === "ludens.skill_author.failed")
+  ) {
+    return true;
+  }
+  return (
+    event.category === "cognition" &&
+    (event.type === "ludens.reflex_design.completed" ||
+      event.type === "ludens.reflex_design.cannot_fulfill" ||
+      event.type === "ludens.reflex_design.failed")
   );
 }
 
