@@ -1434,6 +1434,8 @@ export interface GoalProgressSnapshot extends ProjectMilestoneFacts {
   readonly workspaceId: string;
   readonly runsSinceLastProgress: number;
   readonly methodRevisionsSinceProgress?: number;
+  readonly setbacksSinceProgress?: number;
+  readonly lastSetbackSummary?: string;
   readonly recentActionCounts?: ReadonlyArray<{
     readonly action: string;
     readonly count: number;
@@ -1638,6 +1640,9 @@ export function createGoalProgressTracker(
   let runsSinceLastProgress = 0;
   let lastMethodRevision: number | undefined;
   let methodRevisionsSinceProgress = 0;
+  let setbackWorkspaceId: string | null = null;
+  let setbacksSinceProgress = 0;
+  let lastSetbackSummarySinceProgress: string | undefined;
   const actionCountsSinceProgress = new Map<string, number>();
   let stageStartedAt = 0;
   let stageMovementExecutions = 0;
@@ -1708,6 +1713,7 @@ export function createGoalProgressTracker(
   let lastEscalationAtRuns = -Infinity;
   let pendingEscalation = false;
   let pendingPlanningEscalation = false;
+  let pendingSetbackEscalation = false;
   let hasSeenOpenWorkspace = false;
   let escalatedEmptyWorkspace = false;
   let escalatedProjectWorkspaceId: string | null = null;
@@ -1782,6 +1788,9 @@ export function createGoalProgressTracker(
     runsSinceLastProgress = 0;
     lastMethodRevision = undefined;
     methodRevisionsSinceProgress = 0;
+    setbackWorkspaceId = null;
+    setbacksSinceProgress = 0;
+    lastSetbackSummarySinceProgress = undefined;
     actionCountsSinceProgress.clear();
     trackedDetourStartedAt = undefined;
     trackedDetourReason = undefined;
@@ -1985,6 +1994,7 @@ export function createGoalProgressTracker(
     lastThrashingSignalAtRun = -Infinity;
     lastThrashingEscalationAtRun = -Infinity;
     pendingPlanningEscalation = false;
+    pendingSetbackEscalation = false;
     hasSeenOpenWorkspace = false;
     escalatedEmptyWorkspace = false;
     escalatedProjectWorkspaceId = null;
@@ -2780,6 +2790,15 @@ export function createGoalProgressTracker(
           (switchedWorkspace || checklistStateChanged) && !checklistComplete && !progressed && observation.hasToolCalls ? 1 : 0;
         lastMethodRevision = ws.currentMethodRevision;
         methodRevisionsSinceProgress = 0;
+        if (
+          switchedWorkspace
+            ? setbackWorkspaceId !== ws.workspaceId || checklistComplete
+            : progressed || checklistStateChanged
+        ) {
+          setbackWorkspaceId = ws.horizon === "project" ? null : ws.workspaceId;
+          setbacksSinceProgress = 0;
+          lastSetbackSummarySinceProgress = undefined;
+        }
         actionCountsSinceProgress.clear();
         lastSignalAtRuns = -Infinity;
         lastEscalationAtRuns = -Infinity;
@@ -2901,11 +2920,19 @@ export function createGoalProgressTracker(
               .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
               .slice(0, 3)
               .map(([action, count]) => ({ action, count }));
+      const hasStageSetbacks =
+        trackedHorizon !== "project" &&
+        setbackWorkspaceId === trackedWorkspaceId &&
+        setbacksSinceProgress > 0;
       return {
         workspaceId: trackedWorkspaceId,
         runsSinceLastProgress,
         ...(methodRevisionsSinceProgress > 0
           ? { methodRevisionsSinceProgress }
+          : {}),
+        ...(hasStageSetbacks ? { setbacksSinceProgress } : {}),
+        ...(hasStageSetbacks && lastSetbackSummarySinceProgress !== undefined
+          ? { lastSetbackSummary: lastSetbackSummarySinceProgress }
           : {}),
         ...(recentActionCounts === undefined ? {} : { recentActionCounts }),
         ...(onlineMsSinceLastProgress === undefined
@@ -2968,13 +2995,35 @@ export function createGoalProgressTracker(
     recordSetback(detail) {
       setbackSinceLastExpansion = true;
       setbackSinceLastRetrospective = true;
+      pendingSetbackEscalation = true;
+      const rawSpace = detail?.space?.trim() || latestSpace || sessionSpace;
+      const space = rawSpace && rawSpace.toLowerCase() !== "unknown"
+        ? rawSpace.toLowerCase().slice(0, 32)
+        : undefined;
+      const summary = detail?.summary?.replace(/\s+/g, " ").trim();
+      const entry = summary
+        ? (space !== undefined ? `[${space}] ${summary}` : summary).slice(0, 120)
+        : undefined;
+      const targetWsId =
+        visitWorkspaceId !== null && visitHorizon !== "project"
+          ? visitWorkspaceId
+          : trackedWorkspaceId !== null && trackedHorizon !== "project"
+            ? trackedWorkspaceId
+            : null;
+      if (targetWsId !== null) {
+        if (setbackWorkspaceId !== targetWsId) {
+          setbackWorkspaceId = targetWsId;
+          setbacksSinceProgress = 0;
+          lastSetbackSummarySinceProgress = undefined;
+        }
+        setbacksSinceProgress += 1;
+        if (entry !== undefined) {
+          lastSetbackSummarySinceProgress = entry;
+        }
+      }
       if (approach) {
         approach.setbackCount++;
         approach.projectSetbackCount = (approach.projectSetbackCount ?? approach.setbackCount - 1) + 1;
-        const rawSpace = detail?.space?.trim() || latestSpace || sessionSpace;
-        const space = rawSpace && rawSpace.toLowerCase() !== "unknown"
-          ? rawSpace.toLowerCase().slice(0, 32)
-          : undefined;
         if (space !== undefined) {
           const bySpace = { ...(approach.setbacksBySpace ?? {}) };
           if (bySpace[space] !== undefined || Object.keys(bySpace).length < 8) {
@@ -2982,9 +3031,7 @@ export function createGoalProgressTracker(
             approach.setbacksBySpace = bySpace;
           }
         }
-        const summary = detail?.summary?.replace(/\s+/g, " ").trim();
-        if (summary) {
-          const entry = (space !== undefined ? `[${space}] ${summary}` : summary).slice(0, 120);
+        if (entry !== undefined) {
           approach.recentSetbacks = [...(approach.recentSetbacks ?? []), entry].slice(-5);
         }
         const stageId = activeWorkspace && activeWorkspace.horizon !== "project"
@@ -3196,6 +3243,10 @@ export function createGoalProgressTracker(
         undefined, options.resourceMetrics);
       const inferredGoalKind = effectiveHorizon !== "project" && activeWorkspace?.goalKind === undefined
         ? inferGoalKind() : undefined;
+      const hasStageSetbacks =
+        effectiveHorizon !== "project" &&
+        setbackWorkspaceId === effectiveStageWorkspaceId &&
+        setbacksSinceProgress > 0;
       return {
         ...sessionFacts,
         ...historyFacts,
@@ -3211,6 +3262,10 @@ export function createGoalProgressTracker(
         runsSinceLastProgress: hasMidRunStageVisit ? 0 : snap!.runsSinceLastProgress,
         ...(!hasMidRunStageVisit && snap?.methodRevisionsSinceProgress !== undefined
           ? { methodRevisionsSinceProgress: snap.methodRevisionsSinceProgress }
+          : {}),
+        ...(hasStageSetbacks ? { setbacksSinceProgress } : {}),
+        ...(hasStageSetbacks && lastSetbackSummarySinceProgress !== undefined
+          ? { lastSetbackSummary: lastSetbackSummarySinceProgress }
           : {}),
         ...(!hasMidRunStageVisit && snap?.recentActionCounts !== undefined
           ? { recentActionCounts: snap.recentActionCounts }
@@ -3323,11 +3378,17 @@ export function createGoalProgressTracker(
       if (pendingEscalation) {
         pendingEscalation = false;
         pendingPlanningEscalation = false;
+        pendingSetbackEscalation = false;
         lastEscalationAtRuns = runsSinceLastProgress;
         return true;
       }
       if (pendingPlanningEscalation) {
         pendingPlanningEscalation = false;
+        pendingSetbackEscalation = false;
+        return true;
+      }
+      if (pendingSetbackEscalation) {
+        pendingSetbackEscalation = false;
         return true;
       }
       return false;

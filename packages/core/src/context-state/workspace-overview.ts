@@ -337,6 +337,10 @@ export interface WorkspaceRuntimeFacts {
   readonly runsSinceLastProgress?: number;
   /** Number of `currentMethod` revisions recorded since last checklist or milestone completion. */
   readonly methodRevisionsSinceProgress?: number;
+  /** Severe setbacks observed in this workspace since last checklist or milestone completion. */
+  readonly setbacksSinceProgress?: number;
+  /** Most recent severe setback summary observed since last checklist or milestone completion. */
+  readonly lastSetbackSummary?: string;
   /** Top repeated action labels observed since last checklist or milestone completion. */
   readonly recentActionCounts?: ReadonlyArray<{
     readonly action: string;
@@ -2014,6 +2018,7 @@ function workingContextLines(
   }
   let planStabilityLine: (typeof lines)[number] | undefined;
   let progressFactLine: (typeof lines)[number] | undefined;
+  let setbackFactLine: (typeof lines)[number] | undefined;
   let recentFindingsFocusLine: (typeof lines)[number] | undefined;
   const hasBlockedChecklistItem = (workspace.checklist ?? []).some(
     (item) => item.status === "blocked"
@@ -2085,6 +2090,22 @@ function workingContextLines(
       `Progress fact: ${stageFacts.runsSinceLastProgress} run(s)${elapsedSuffix} since last checklist/milestone completion${blockedSuffix}${methodSuffix}${actionsSuffix}.`
     );
     progressFactLine = lines.at(-1);
+  }
+  const stageSetbacks = stageFacts?.setbacksSinceProgress ?? 0;
+  if (
+    !checklistComplete &&
+    workspace.lifecycle === "open" &&
+    workspace.horizon !== "project" &&
+    stageSetbacks >= 1
+  ) {
+    const latestSummary = stageFacts?.lastSetbackSummary?.replace(/\s+/g, " ").trim();
+    const latestSuffix = latestSummary
+      ? ` (latest: ${truncateOverviewText(latestSummary, 100)})`
+      : "";
+    focus(
+      `Setback fact: ${stageSetbacks} severe setback(s) since last checklist/milestone completion${latestSuffix}.`
+    );
+    setbackFactLine = lines.at(-1);
   }
   if (
     workspace.lifecycle === "open" &&
@@ -2237,11 +2258,12 @@ function workingContextLines(
       const candidates = protectContinuityFacts
         ? [
             currentMethodLine,
+            setbackFactLine,
             planStabilityLine,
             progressFactLine,
             recentFindingsFocusLine,
           ]
-        : [currentMethodLine];
+        : [currentMethodLine, setbackFactLine];
       let protectedBudget = 0;
       for (const candidate of candidates) {
         if (candidate === undefined) continue;

@@ -438,7 +438,7 @@ function renderTailFromSnapshots(
   if (focusRendered.length > 0) {
     sections.push(
       [
-        "Active focus (authoritative goal, stage, and checklist for this Model Call)",
+        "Active focus (authoritative goal, stage, and current checklist; tactics and methods remain revisable on new evidence)",
         ...focusRendered,
       ].join("\n\n")
     );
