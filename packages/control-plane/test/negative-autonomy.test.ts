@@ -164,6 +164,7 @@ describe("negative autonomy", { timeout: 30_000 }, () => {
         "/api/v1/sessions/s1/skills",
         "/api/v1/sessions/s1/workspace",
         "/api/v1/sessions/s1/reflexes",
+        "/api/v1/sessions/s1/reflex-activity",
       ];
       for (const path of reads) {
         const response = await fetch(`${harness.url}${path}`, {

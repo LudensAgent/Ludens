@@ -1524,6 +1524,136 @@
   border-inline-start-color: var(--critical-dot);
 }
 
+.authorJobCard[data-status="warning"] {
+  border-inline-start-color: var(--warning-dot);
+}
+
+/* Standing Order (Reflex) & Human-Readable IR Cards */
+.driverStripGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 10px 14px;
+}
+
+.driverStripTile {
+  display: grid;
+  gap: 2px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+}
+
+.driverStripTile > span {
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.driverStripTile > strong {
+  font-size: 0.94rem;
+  color: var(--ink);
+}
+
+.reflexCard {
+  display: grid;
+  gap: 12px;
+  padding: 16px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--positive-dot);
+  background: var(--fill-subtle);
+}
+
+.reflexCard[data-state="inactive"] {
+  border-inline-start-color: var(--line-strong);
+  opacity: 0.88;
+}
+
+.reflexBlock {
+  display: grid;
+  gap: 7px;
+  padding: 11px 13px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.reflexBlockTitle {
+  font-size: 0.78rem;
+  font-weight: 640;
+  color: var(--muted);
+  letter-spacing: 0.01em;
+}
+
+.reflexConditionList {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.reflexConditionPill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--fill-subtle);
+  font-size: 0.82rem;
+  color: var(--ink);
+}
+
+.reflexIrSteps {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.reflexIrStep {
+  display: grid;
+  gap: 6px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+}
+
+.reflexIrStepHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.88rem;
+  color: var(--ink);
+}
+
+.reflexParamList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.reflexParamChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 0.79rem;
+  color: var(--ink-secondary);
+}
+
+.reflexParamChip code {
+  color: var(--accent-ink);
+}
+
 .authorJobHead {
   display: flex;
   flex-wrap: wrap;

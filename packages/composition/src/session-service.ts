@@ -175,6 +175,7 @@ import {
 import {
   createFileReflexDesignJobStore,
   createReflexDesignSubagent,
+  type ReflexDesignJobRecord,
   type ReflexDesignSubagentHandle,
 } from "@ludensagent/composition/reflex-design";
 import type { ToolPackageInput } from "@ludensagent/core/tool-packages";
@@ -546,6 +547,8 @@ export interface SessionService {
   workspaces(sessionKey: string): Promise<readonly WorkingContext[]>;
   /** Persisted asynchronous `skill__author` subagent jobs for a Session, read-only. */
   skillAuthorJobs?(sessionKey: string): Promise<readonly SkillAuthorJobRecord[]>;
+  /** Persisted and live asynchronous `reflex__design` subagent jobs for a Session, read-only. */
+  reflexDesignJobs?(sessionKey: string): Promise<readonly ReflexDesignJobRecord[]>;
   /** Controlled seam for the Driver; the Session phase still gates Runs. */
   driverPort(sessionKey: string): Promise<SessionDriverPort | null>;
   /** Executes one Agent-authored standing order through L4 (reflex). */
@@ -5307,6 +5310,28 @@ export function createSessionService(
 
     async skillAuthorJobs(sessionKey) {
       return readPersistedSkillAuthorJobs(options.dataDir, sessionKey);
+    },
+
+    async reflexDesignJobs(sessionKey) {
+      const persisted = await createFileReflexDesignJobStore({
+        dataDir: options.dataDir,
+      }).list(sessionKey);
+      const record = await states.get(sessionKey);
+      const liveJobs =
+        record?.coreSessionId === undefined
+          ? []
+          : (live.get(sessionKey)?.reflexDesignSubagent?.readJobs(
+              record.coreSessionId
+            ) ?? []);
+      if (liveJobs.length === 0) return persisted;
+      const merged = new Map(persisted.map((job) => [job.jobId, job]));
+      for (const job of liveJobs) {
+        const existing = merged.get(job.jobId);
+        if (existing === undefined || job.updatedAt >= existing.updatedAt) {
+          merged.set(job.jobId, job);
+        }
+      }
+      return [...merged.values()];
     },
 
     affectStatus(sessionKey) {

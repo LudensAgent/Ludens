@@ -690,23 +690,109 @@ const SWITCH_KIND_LABEL = new Map<string, { readonly zh: string; readonly en: st
   ["survival_urgent", { zh: "生存应急（survival_urgent）", en: "Survival Urgent" }],
 ]);
 
-function WorkspacePanel({ activeWorkspaceId, workspaces, workspaceLoading, workspaceError }: WorkspacePanelProps) {
-  const [filter, setFilter] = useState<"current" | "suspended" | "all">("current");
-  const [page, setPage] = useState(1);
-  const pageSize = 10;
+export function PaginationBar({
+  total,
+  page,
+  pageSize,
+  onPageChange,
+  onPageSizeChange,
+  unit,
+}: {
+  readonly total: number;
+  readonly page: number;
+  readonly pageSize: number;
+  readonly onPageChange: (nextPage: number) => void;
+  readonly onPageSizeChange: (nextSize: number) => void;
+  readonly unit?: string;
+}) {
+  const resolvedUnit = unit ?? tr("条", "items");
+  if (total <= 10 && pageSize === 10) return null;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const start = total === 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const end = Math.min(total, safePage * pageSize);
 
-  useEffect(() => {
-    setPage(1);
-  }, [filter]);
+  return (
+    <div className={styles.paginationBar} role="navigation" aria-label={tr("列表分页", "Pagination")}>
+      <span className={styles.paginationInfo}>
+        {tr("显示第 ", "Showing ")}
+        <strong className="mono">{start}–{end}</strong> {resolvedUnit}
+        {tr("，共 ", " of ")}
+        <strong className="mono">{total}</strong> {resolvedUnit}
+        {tr("（第 ", " (Page ")}
+        <span className="mono">{safePage} / {totalPages}</span>
+        {tr(" 页）", ")")}
+      </span>
+      <div className={styles.paginationControls}>
+        <label className={styles.pageSizeLabel}>
+          <span>{tr("每页", "Per page")}</span>
+          <select
+            className={styles.pageSizeSelect}
+            value={pageSize}
+            onChange={(event) => {
+              onPageSizeChange(Number(event.currentTarget.value));
+              onPageChange(1);
+            }}
+          >
+            {[10, 20, 50].map((size) => (
+              <option key={size} value={size}>
+                {size} {resolvedUnit}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className={styles.paginationButtons}>
+          <button
+            type="button"
+            className="button sm"
+            disabled={safePage <= 1}
+            onClick={() => onPageChange(safePage - 1)}
+          >
+            {tr("上一页", "Previous")}
+          </button>
+          <button
+            type="button"
+            className="button sm"
+            disabled={safePage >= totalPages}
+            onClick={() => onPageChange(safePage + 1)}
+          >
+            {tr("下一页", "Next")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
-  const entries = workspaces.map(workspace => {
+export type WorkspaceLifecycleStatus = keyof typeof WORKSPACE_STATUS;
+
+export function classifyWorkspaceEntries(
+  workspaces: readonly WorkingContextView[],
+  activeWorkspaceId?: string
+): readonly {
+  readonly workspace: WorkingContextView;
+  readonly status: WorkspaceLifecycleStatus;
+}[] {
+  return workspaces.map((workspace) => {
     const { lifecycle, workspaceId } = workspace;
-    let status: keyof typeof WORKSPACE_STATUS = "unknown";
+    let status: WorkspaceLifecycleStatus = "unknown";
     if (lifecycle === "suspended" || lifecycle === "closed") status = lifecycle;
     else if (workspaceId === activeWorkspaceId) status = "current";
     else if (lifecycle === "open") status = "open";
     return { workspace, status };
   });
+}
+
+function WorkspacePanel({ activeWorkspaceId, workspaces, workspaceLoading, workspaceError }: WorkspacePanelProps) {
+  const [filter, setFilter] = useState<"current" | "suspended" | "all">("current");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+
+  useEffect(() => {
+    setPage(1);
+  }, [filter]);
+
+  const entries = classifyWorkspaceEntries(workspaces, activeWorkspaceId);
   const visible = entries.filter(({ status }) => {
     if (filter === "all") return true;
     if (filter === "suspended") return status === "suspended";
@@ -758,37 +844,14 @@ function WorkspacePanel({ activeWorkspaceId, workspaces, workspaceLoading, works
             {pagedVisible.map(({ workspace, status }) => (
               <WorkspaceCard key={workspace.workspaceId} workspace={workspace} status={status} />
             ))}
-            {visible.length > pageSize && (
-              <div className={styles.paginationBar} role="navigation" aria-label={tr("工作区分页", "Workspace pagination")}>
-                <span className={styles.paginationInfo}>
-                  {tr("显示第 ", "Showing ")}
-                  <strong className="mono">{(safePage - 1) * pageSize + 1}–{Math.min(visible.length, safePage * pageSize)}</strong>
-                  {tr(" 条，共 ", " of ")}
-                  <strong className="mono">{visible.length}</strong>
-                  {tr(" 条（第 ", " (Page ")}
-                  <span className="mono">{safePage} / {totalPages}</span>
-                  {tr(" 页）", ")")}
-                </span>
-                <div className={styles.paginationButtons}>
-                  <button
-                    type="button"
-                    className="button sm"
-                    disabled={safePage <= 1}
-                    onClick={() => setPage(safePage - 1)}
-                  >
-                    {tr("上一页", "Previous")}
-                  </button>
-                  <button
-                    type="button"
-                    className="button sm"
-                    disabled={safePage >= totalPages}
-                    onClick={() => setPage(safePage + 1)}
-                  >
-                    {tr("下一页", "Next")}
-                  </button>
-                </div>
-              </div>
-            )}
+            <PaginationBar
+              total={visible.length}
+              page={safePage}
+              pageSize={pageSize}
+              onPageChange={setPage}
+              onPageSizeChange={setPageSize}
+              unit={tr("个工作区", "workspaces")}
+            />
           </div>
         )}
       </>}
@@ -796,7 +859,7 @@ function WorkspacePanel({ activeWorkspaceId, workspaces, workspaceLoading, works
   );
 }
 
-function WorkspaceCard({ workspace, status }: { workspace: WorkingContextView; status: keyof typeof WORKSPACE_STATUS }) {
+export function WorkspaceCard({ workspace, status }: { workspace: WorkingContextView; status: WorkspaceLifecycleStatus }) {
   const project = workspace.horizon === "project";
   const meta = WORKSPACE_STATUS[status];
   const progress = project ? workspace.milestones : workspace.checklist;
@@ -917,14 +980,26 @@ function WorkspaceCard({ workspace, status }: { workspace: WorkingContextView; s
 }
 
 function WorkspaceRecords({ title, children }: { title: string; children: readonly ReactNode[] | undefined }) {
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
   if (!children?.length) return null;
+  const totalPages = Math.max(1, Math.ceil(children.length / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const visible = children.slice((safePage - 1) * pageSize, safePage * pageSize);
   return (
     <section className={styles.workspaceRecordGroup}>
       <h4>
         <span>{title}</span>
         <Badge>{children.length}</Badge>
       </h4>
-      <ul>{children}</ul>
+      <ul>{visible}</ul>
+      <PaginationBar
+        total={children.length}
+        page={safePage}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={setPageSize}
+      />
     </section>
   );
 }

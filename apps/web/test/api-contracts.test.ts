@@ -38,6 +38,7 @@ describe("api client endpoint contracts", () => {
       { name: "agenda filtered", call: () => api.getAgenda("alpha", { status: "open", limit: 10 }), method: "GET", url: "/api/v1/sessions/alpha/agenda?status=open&limit=10" },
       { name: "affect", call: () => api.getAffect("alpha"), method: "GET", url: "/api/v1/sessions/alpha/affect" },
       { name: "reflexes", call: () => api.listReflexes("alpha"), method: "GET", url: "/api/v1/sessions/alpha/reflexes" },
+      { name: "reflex activity", call: () => api.getReflexActivity("alpha"), method: "GET", url: "/api/v1/sessions/alpha/reflex-activity" },
       { name: "audit", call: () => api.listAudit(), method: "GET", url: "/api/v1/audit" },
     ];
 

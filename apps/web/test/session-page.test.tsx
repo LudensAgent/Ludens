@@ -109,6 +109,7 @@ function createServices(options: {
       const body = options.respond === undefined
         ? sampleBodyFor(path, method)
         : options.respond(path, method);
+      if (body instanceof Response) return body;
       return new Response(JSON.stringify(body), {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -1892,5 +1893,257 @@ describe("overview", () => {
       { content: "先回基地补充食物", interrupt: true },
     ]);
     expect(container.textContent).toContain("已中断 Run #");
+  });
+
+  it("places Workspace above Reflexes on the workspace tab, renders human-readable IR and reflex__design jobs, and paginates multi-item lists at 10 per page", async () => {
+    const workspaces = Array.from({ length: 12 }, (_, idx) => ({
+      workspaceId: `ws_${idx + 1}`,
+      sessionId: "ses_1",
+      revision: 1,
+      horizon: idx === 0 ? ("project" as const) : ("stage" as const),
+      lifecycle: "open",
+      goal: `Workspace Goal #${idx + 1}`,
+      ...(idx === 0
+        ? {
+            findings: Array.from({ length: 12 }, (__, fIdx) => ({
+              statement: `Finding Entry #${fIdx + 1}`,
+              kind: "extracted",
+            })),
+          }
+        : {}),
+    }));
+
+    const orders = Array.from({ length: 12 }, (_, idx) => ({
+      id: `ord_${idx + 1}`,
+      eventType: idx === 0 ? "player.hurt" : "entity.approached",
+      conditions:
+        idx === 0
+          ? [
+              { field: "payload.health", op: "lt", value: 16 },
+              { field: "payload.sourceEntityId", op: "exists", value: true },
+            ]
+          : [],
+      program: {
+        format: "ludens.skill-ir",
+        schemaVersion: 1,
+        root: {
+          type: "sequence",
+          steps: [
+            {
+              type: "call",
+              callId: `equip_${idx + 1}`,
+              target: {
+                namespace: "game.ns",
+                skillId: "item.equip",
+                version: "1.0.1",
+              },
+              inputs: {
+                item: { type: "literal", value: "stone_sword" },
+              },
+            },
+            {
+              type: "call",
+              callId: `retreat_${idx + 1}`,
+              target: {
+                namespace: "game.ns",
+                skillId: "move.retreat",
+                version: "1.0.1",
+              },
+              inputs: {
+                fromEntityId: {
+                  type: "ref",
+                  source: "input",
+                  path: ["payload", "sourceEntityId"],
+                },
+                maxDurationMs: { type: "literal", value: 6000 },
+              },
+            },
+          ],
+        },
+      },
+      summarySkills: ["item.equip", "move.retreat"],
+      interruptActive: idx === 0,
+      note: `Reflex Note #${idx + 1}`,
+      createdAt: 1_000,
+      expiresAt: Date.now() + 3_600_000,
+      maxTriggers: 30,
+      cooldownSeconds: 8,
+      triggerCount: idx === 0 ? 5 : 0,
+      preemptedCount: idx === 0 ? 1 : 0,
+      rejectedCount: idx === 0 ? 2 : 0,
+    }));
+
+    const designJobs = Array.from({ length: 11 }, (_, idx) => ({
+      jobId: `rflxdes_${idx + 1}`,
+      sessionId: "ses_1",
+      intent: `Design Intent #${idx + 1}`,
+      status: idx === 1 ? "cannot_fulfill" : "completed",
+      attempts: 2,
+      createdAt: 1_000 + idx * 10,
+      updatedAt: 2_000 + idx * 10,
+      completedAt: 2_000 + idx * 10,
+      summary: `Compiler Summary #${idx + 1}`,
+      ...(idx === 1
+        ? { missingFacts: ["missing shield"] }
+        : { mountedOrderIds: [`ord_${idx + 1}`] }),
+    }));
+
+    const { services } = createServices({
+      respond: (path, method) => {
+        if (path.endsWith("/workspace")) {
+          return { workspace: workspaces[0], workspaces };
+        }
+        if (path.endsWith("/reflexes")) {
+          return { items: orders };
+        }
+        if (path.endsWith("/reflex-activity")) {
+          return { designJobs };
+        }
+        return sampleBodyFor(path, method);
+      },
+    });
+
+    await render(<SessionPage sessionKey="alpha" tab="workspace" />, services);
+
+    const workspaceSection = container.querySelector(
+      'section[aria-label="Agent 工作区"]'
+    )!;
+    const driverSection = container.querySelector(
+      'section[aria-label="Driver 运行状态"]'
+    )!;
+    const reflexSection = container.querySelector(
+      'section[aria-label="常备响应（Reflex）"]'
+    )!;
+    const designJobsSection = container.querySelector(
+      'section[aria-label="后台反射编译任务"]'
+    )!;
+
+    expect(workspaceSection).not.toBeNull();
+    expect(driverSection).not.toBeNull();
+    expect(reflexSection).not.toBeNull();
+    expect(designJobsSection).not.toBeNull();
+
+    // Layout order: Workspace on top -> Driver -> Reflexes -> Reflex Design Jobs below
+    expect(
+      workspaceSection.compareDocumentPosition(driverSection) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(
+      driverSection.compareDocumentPosition(reflexSection) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(
+      reflexSection.compareDocumentPosition(designJobsSection) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+
+    // Workspace outer list pagination (10 per page) AND inner findings list pagination (10 per page)
+    expect(workspaceSection.textContent).toContain("Workspace Goal #1");
+    expect(workspaceSection.textContent).toContain("Workspace Goal #10");
+    expect(workspaceSection.textContent).not.toContain("Workspace Goal #11");
+    expect(workspaceSection.textContent).toContain("Finding Entry #10");
+    expect(workspaceSection.textContent).not.toContain("Finding Entry #11");
+
+    const wsNavs = Array.from(
+      workspaceSection.querySelectorAll('[role="navigation"]')
+    );
+    const innerFindingsNext = Array.from(
+      wsNavs[0]!.querySelectorAll("button")
+    ).find((b) => b.textContent === "下一页")!;
+    act(() => innerFindingsNext.click());
+    expect(workspaceSection.textContent).toContain("Finding Entry #11");
+    expect(workspaceSection.textContent).toContain("Finding Entry #12");
+    expect(workspaceSection.textContent).not.toContain("Finding Entry #10");
+
+    const outerWsNext = Array.from(
+      wsNavs[1]!.querySelectorAll("button")
+    ).find((b) => b.textContent === "下一页")!;
+    act(() => outerWsNext.click());
+    expect(workspaceSection.textContent).toContain("Workspace Goal #11");
+    expect(workspaceSection.textContent).toContain("Workspace Goal #12");
+    expect(workspaceSection.textContent).not.toContain("Workspace Goal #2");
+
+    // Human-readable IR & trigger conditions in Reflex section
+    for (const phrase of [
+      "Reflex Note #1",
+      "事件数据 health 小于 16",
+      "事件数据 sourceEntityId 存在",
+      "步骤 1 · 调用技能",
+      "执行技能 item.equip（步骤标识：equip_1）",
+      "步骤 2 · 调用技能",
+      "执行技能 move.retreat（步骤标识：retreat_1）",
+      "触发事件的 sourceEntityId",
+      "6000（6 秒）",
+      "可打断当前动作",
+      "触发 5/30",
+    ]) {
+      expect(reflexSection.textContent, phrase).toContain(phrase);
+    }
+
+    // Reflex list pagination (10 items per page)
+    expect(reflexSection.textContent).toContain("Reflex Note #10");
+    expect(reflexSection.textContent).not.toContain("Reflex Note #11");
+    const reflexNext = Array.from(
+      reflexSection.querySelectorAll<HTMLButtonElement>('[role="navigation"] button')
+    ).find((b) => b.textContent === "下一页")!;
+    act(() => reflexNext.click());
+    expect(reflexSection.textContent).toContain("Reflex Note #11");
+    expect(reflexSection.textContent).toContain("Reflex Note #12");
+    expect(reflexSection.textContent).not.toContain("Reflex Note #2");
+
+    // reflex__design jobs section + 10-per-page pagination
+    expect(designJobsSection.textContent).toContain("Design Intent #1");
+    expect(designJobsSection.textContent).toContain("前置条件不足");
+    expect(designJobsSection.textContent).toContain("missing shield");
+    expect(designJobsSection.textContent).toContain("Design Intent #10");
+    expect(designJobsSection.textContent).not.toContain("Design Intent #11");
+    const jobNext = Array.from(
+      designJobsSection.querySelectorAll<HTMLButtonElement>('[role="navigation"] button')
+    ).find((b) => b.textContent === "下一页")!;
+    act(() => jobNext.click());
+    expect(designJobsSection.textContent).toContain("Design Intent #11");
+    expect(designJobsSection.textContent).not.toContain("Design Intent #2");
+  });
+
+  it("degrades gracefully when /reflex-activity returns 404 on an un-restarted backend", async () => {
+    const { services } = createServices({
+      respond: (path, method) => {
+        if (path.endsWith("/reflexes")) {
+          return {
+            items: [
+              {
+                id: "ord_live",
+                eventType: "player.hurt",
+                note: "Live retreat reflex",
+                createdAt: 1,
+                expiresAt: Date.now() + 60_000,
+                maxTriggers: 10,
+                cooldownSeconds: 5,
+                triggerCount: 1,
+              },
+            ],
+          };
+        }
+        if (path.endsWith("/reflex-activity")) {
+          return new Response(
+            JSON.stringify({
+              error: { code: "not_found", message: "route not found" },
+            }),
+            { status: 404, headers: { "content-type": "application/json" } }
+          );
+        }
+        return sampleBodyFor(path, method);
+      },
+    });
+
+    await render(<SessionPage sessionKey="alpha" tab="workspace" />, services);
+    const reflexSection = container.querySelector(
+      'section[aria-label="常备响应（Reflex）"]'
+    )!;
+    const designJobsSection = container.querySelector(
+      'section[aria-label="后台反射编译任务"]'
+    )!;
+    expect(reflexSection.textContent).toContain("Live retreat reflex");
+    expect(designJobsSection.querySelector('[role="alert"]')).toBeNull();
   });
 });

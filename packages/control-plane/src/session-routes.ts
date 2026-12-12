@@ -17,6 +17,7 @@ import type { ProfileStore, SessionSpec } from "@ludensagent/composition/profile
 import type { SessionUpdate } from "@ludensagent/composition/session-service";
 import type { SessionDriver } from "@ludensagent/composition/driver";
 import { createReflexStore } from "@ludensagent/composition/reflex";
+import { createFileReflexDesignJobStore } from "@ludensagent/composition/reflex-design";
 import type { SessionService } from "@ludensagent/composition/session-service";
 import { createLlmTraceRecorder } from "@ludensagent/composition/llm-trace";
 import { createSkillMetricsRecorder } from "@ludensagent/composition/skill-metrics";
@@ -1734,6 +1735,53 @@ export function createSessionRoutes(
             await store.list(sessionKey),
             pageInput(context.url)
           ),
+        };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/reflex-activity`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        await requireSession(sessionKey);
+        const rawJobs =
+          service.reflexDesignJobs !== undefined
+            ? await service.reflexDesignJobs(sessionKey)
+            : await createFileReflexDesignJobStore({ dataDir }).list(sessionKey);
+        const designJobs = [...rawJobs]
+          .sort((left, right) => right.updatedAt - left.updatedAt)
+          .map((job) => {
+            const safeError = sanitizeOperatorError(job.errorMessage);
+            return {
+              jobId: job.jobId,
+              sessionId: job.sessionId,
+              intent: job.intent,
+              status: job.status,
+              attempts: job.attempts,
+              createdAt: job.createdAt,
+              updatedAt: job.updatedAt,
+              ...(job.completedAt === undefined
+                ? {}
+                : { completedAt: job.completedAt }),
+              ...(job.summary === undefined ? {} : { summary: job.summary }),
+              ...(job.mountedOrderIds === undefined
+                ? {}
+                : { mountedOrderIds: [...job.mountedOrderIds] }),
+              ...(job.reusedOrderIds === undefined
+                ? {}
+                : { reusedOrderIds: [...job.reusedOrderIds] }),
+              ...(job.replacedOrderIds === undefined
+                ? {}
+                : { replacedOrderIds: [...job.replacedOrderIds] }),
+              ...(job.missingFacts === undefined
+                ? {}
+                : { missingFacts: [...job.missingFacts] }),
+              ...(safeError === undefined ? {} : { errorMessage: safeError }),
+            };
+          });
+        return {
+          status: 200,
+          body: { designJobs },
         };
       },
     },
