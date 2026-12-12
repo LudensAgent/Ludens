@@ -1842,3 +1842,115 @@ test("inventory splits from the pose snapshot even when the entry cap is full", 
   assert.match(pose!.content, /position: gate/);
   assert.match(assets!.content, /inventory: cord x4/);
 });
+
+test("ambient observation signals reserve continuity and memory slots with work-conserving backfill", () => {
+  const bridge: ContextEntry = {
+    id: "signal:session.slid-history-bridge",
+    type: "signal",
+    source: "session",
+    content: "Slid-out history excerpt: death at (92,82,46)",
+    importance: 2,
+    createdAt: 50,
+    provenance: "extracted",
+    freshness: "historical",
+    references: ["transcript:msg_1"],
+    synthetic: true,
+  };
+  const memoryEntry = (id: string, content = "lesson", createdAt = 60): ContextEntry => ({
+    id,
+    type: "memory",
+    source: "memory",
+    content,
+    importance: 2,
+    createdAt,
+    provenance: "source",
+    freshness: "recent",
+  });
+  const ambient = Array.from({ length: 15 }, (_, index) => ({
+    id: `obs_${index}`,
+    kind: "observation" as const,
+    summary: `obs ${index}`,
+    createdAt: index + 1,
+  }));
+
+  for (const [label, maxDynamicEntries, signals, retrievedEntries, maxInputTokens, expectedRetrieved, expectedSignalCount] of [
+    [
+      "14 cap with 15 ambient observations preserves bridge + 2 memories",
+      14,
+      ambient,
+      [memoryEntry("mem_1", "lesson 1", 70), memoryEntry("mem_2", "lesson 2", 80), memoryEntry("mem_3", "lesson 3", 90), bridge],
+      10_000,
+      ["signal:session.slid-history-bridge", "mem_3", "mem_2"],
+      11,
+    ],
+    [
+      "8 cap reserves 2 slots against ambient observations",
+      8,
+      ambient.slice(0, 10),
+      [memoryEntry("mem_1"), bridge],
+      10_000,
+      ["signal:session.slid-history-bridge", "mem_1"],
+      6,
+    ],
+    [
+      "event signals are never displaced by retrieval reservation",
+      6,
+      Array.from({ length: 6 }, (_, index) => ({
+        id: `evt_${index}`,
+        kind: "event" as const,
+        summary: `evt ${index}`,
+        createdAt: index + 1,
+      })),
+      [bridge, memoryEntry("mem_1")],
+      10_000,
+      [],
+      6,
+    ],
+    [
+      "oversized retrieved entries backfill deferred ambient observations without wasting slots",
+      6,
+      ambient.slice(0, 6),
+      [memoryEntry("mem_huge", "x".repeat(4_000))],
+      200,
+      [],
+      6,
+    ],
+    [
+      "combined pose+inventory deferred observation reports both parts when dropped at cap",
+      4,
+      [
+        ...ambient.slice(3, 6),
+        { id: "session.state-snapshot", kind: "observation" as const, source: "world", summary: "- position: (0,0,0)", createdAt: 1 },
+        { id: "session.state-inventory", kind: "observation" as const, source: "world", summary: "- inventory: dirt x1", createdAt: 1 },
+      ],
+      [bridge],
+      10_000,
+      ["signal:session.slid-history-bridge"],
+      3,
+    ],
+  ] as const) {
+    const result = selectContext(
+      request({
+        profile: { ...profile({ maxDynamicEntries, maxInputTokens }), tailBudgetRatio: 1 },
+        signals: [...signals],
+        retrievedEntries: [...retrievedEntries],
+      })
+    );
+    const gotRetrieved = result.dynamicEntries
+      .filter((entry) => entry.origin === "retrieval")
+      .map((entry) => entry.id);
+    const gotSignals = result.dynamicEntries.filter((entry) => entry.origin === "signal");
+    assert.deepEqual(gotRetrieved, expectedRetrieved, label);
+    assert.equal(gotSignals.length, expectedSignalCount, label);
+    if (label.startsWith("combined pose+inventory")) {
+      assert.deepEqual(
+        result.droppedEntries.map((item) => [item.entry.id, item.reason]),
+        [
+          ["signal:session.state-snapshot", "max_dynamic_entries"],
+          ["signal:session.state-inventory", "max_dynamic_entries"],
+        ],
+        label
+      );
+    }
+  }
+});

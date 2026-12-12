@@ -104,6 +104,7 @@ const MAX_TRACKED_EPOCH_ANCHORS = 64;
 const MAX_TRACKED_HISTORY_STARTS = 64;
 const MAX_EPOCH_DELTA_RATIO = 0.65;
 const SLID_HISTORY_BRIDGE_READ_LIMIT = 24;
+const MAX_SLID_HISTORY_BRIDGE_READ_LIMIT = 96;
 
 /** Inserts or promotes an entry in a bounded least-recently-used map. */
 function rememberBounded<K, V>(
@@ -481,10 +482,15 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           throw new ContextError("cancelled", "context build was cancelled");
         }
         if (unreadHistory !== undefined) {
+          const blockStride = Math.max(0, watermarks.high - watermarks.low);
+          const bridgeReadLimit = Math.max(
+            SLID_HISTORY_BRIDGE_READ_LIMIT,
+            Math.min(MAX_SLID_HISTORY_BRIDGE_READ_LIMIT, blockStride - 10)
+          );
           const skipped = await deps.sessions.getTranscriptEntries(sessionId, {
             fromSequence: Math.max(
               unreadHistory.fromSequence,
-              unreadHistory.toSequence - SLID_HISTORY_BRIDGE_READ_LIMIT + 1
+              unreadHistory.toSequence - bridgeReadLimit + 1
             ),
             toSequence: unreadHistory.toSequence,
           });
