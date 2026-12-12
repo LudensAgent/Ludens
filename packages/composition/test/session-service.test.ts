@@ -5599,6 +5599,101 @@ describe("SessionService", () => {
     });
   });
 
+  it("delivers reflex__design terminal results via durable P5 event observation instead of transient reflex_result wakeups", async () => {
+    const reflexTriggered: string[] = [];
+    const responses: ModelResponse[] = [
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "start-reflex-design",
+            name: "reflex__design",
+            arguments: { intent: "guard when hostile approaches" },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "stop",
+        content: "started background reflex design",
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "stop",
+        content: "acknowledged reflex design result",
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+    ];
+    await fixture({
+      onReflexTriggered: (key) => reflexTriggered.push(key),
+      modelFor: () =>
+        ({
+          id: "fake",
+          async generate(): Promise<ModelResponse> {
+            return (
+              responses.shift() ?? {
+                finishReason: "stop",
+                content: "done",
+                metadata: { providerId: "fake", model: "fast-model" },
+              }
+            );
+          },
+        }) as ModelProvider,
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec({ driver: {} }));
+        await fx.service.start("session-1");
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+
+        const run = await port.runtime.run({
+          trigger: { type: "user_input", content: "design a standing reflex" },
+        });
+        assert.equal(run.status, "completed");
+
+        // Wait briefly for the async reflex__design worker to settle and emit its P5 event.
+        const deadline = Date.now() + 3_000;
+        while (Date.now() < deadline) {
+          const jobs = await fx.service.reflexDesignJobs?.("session-1");
+          if (jobs !== undefined && jobs.some((job) => job.status !== "running")) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+
+        // Must NOT use transient onReflexTriggered / ephemeral signals queue.
+        assert.deepEqual(reflexTriggered, []);
+        const drained = fx.service.drainSignals("session-1");
+        assert.equal(
+          drained.some((signal) => signal.id.startsWith("reflex:design:")),
+          false,
+          "reflex__design completion must not enqueue ephemeral reflex:design signals",
+        );
+
+        // Flush P5 queue if event arrived while the first run was still closing.
+        await port.runtime.processPendingEvents(port.sessionId);
+
+        const transcript = await fx.stores.sessionStorage.read((stores) =>
+          stores.transcript.read(port.sessionId),
+        );
+        const reflexObs = transcript.find(
+          ({ message }) =>
+            message.role === "user" &&
+            typeof message.content === "string" &&
+            message.content.includes("type: ludens.reflex_design.cannot_fulfill"),
+        )?.message;
+        assert.ok(
+          reflexObs !== undefined,
+          "expected durable [Event observation] for ludens.reflex_design.cannot_fulfill in transcript",
+        );
+        assert.match(reflexObs.content ?? "", /source: composition:reflex_design/);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
   it("counts accepted standing-order preemptions and publishes their evidence to the learning hub", async () => {
     const skill = GRIDWORLD_BASE_SKILLS.find(
       (entry) => entry.skillId === "grid.move_step"

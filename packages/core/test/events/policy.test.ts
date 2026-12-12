@@ -789,6 +789,60 @@ test("default policy decisions follow urgency, evidence, and runtime facts", asy
       },
     },
     {
+      name: "reflex_design terminal results defer in queue while game execution is running so they are not wasted mid-execution",
+      events: [
+        event({
+          id: "evt_reflex_design_ok",
+          source: "composition:reflex_design",
+          category: "cognition",
+          type: "ludens.reflex_design.completed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+        }),
+        event({
+          id: "evt_reflex_design_cf",
+          source: "composition:reflex_design",
+          category: "cognition",
+          type: "ludens.reflex_design.cannot_fulfill",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+        }),
+        event({
+          id: "evt_reflex_design_err",
+          source: "composition:reflex_design",
+          category: "cognition",
+          type: "ludens.reflex_design.failed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+        }),
+      ],
+      context: { runningExecutionIds: ["exec_active"] },
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: true,
+        reason: "deferred while another game execution is running",
+      },
+    },
+    {
+      name: "reflex_design failure wakes fast when no game execution is running",
+      events: [
+        event({
+          source: "composition:reflex_design",
+          category: "cognition",
+          type: "ludens.reflex_design.failed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+        }),
+      ],
+      context: { runningExecutionIds: [] },
+      expected: {
+        wakeup: true,
+        handling: "fast_wakeup",
+        deferred: false,
+      },
+    },
+    {
       name: "urgent world event in batch with superseded execution notice still wakes",
       events: [
         event({

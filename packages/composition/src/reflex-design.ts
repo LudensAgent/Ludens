@@ -37,6 +37,11 @@ import {
   validateIrDocument,
   type SkillCallContract,
 } from "@ludensagent/capabilities/validation/validator";
+import type {
+  GameEventNormalizer,
+  GameEventSource,
+  GameSignal,
+} from "@ludensagent/core/events";
 import {
   errorMessage,
   type MindMessage,
@@ -64,6 +69,8 @@ import {
 } from "@ludensagent/composition/reflex";
 
 export const REFLEX_DESIGN_TOOL_NAME = REFLEX_TOOL_NAMES.design;
+export const REFLEX_DESIGN_EVENT_SOURCE_ID = "composition:reflex_design";
+const REFLEX_DESIGN_EVENT_SOURCE_EPOCH = "1";
 export const REFLEX_DESIGN_OPERATIONS = ["start", "status", "list", "cancel"] as const;
 export type ReflexDesignOperation = (typeof REFLEX_DESIGN_OPERATIONS)[number];
 
@@ -262,18 +269,49 @@ function stripTrailingJsonCommas(text: string): string {
   return out;
 }
 
+class JsonSyntaxDiagnosticError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "JsonSyntaxDiagnosticError";
+  }
+}
+
+function lineAndColumnAt(text: string, index: number): { readonly line: number; readonly column: number } {
+  const clamped = Math.max(0, Math.min(text.length, index));
+  let line = 1;
+  let lastNewline = -1;
+  for (let i = 0; i < clamped; i += 1) {
+    if (text[i] === "\n") {
+      line += 1;
+      lastNewline = i;
+    }
+  }
+  return { line, column: clamped - lastNewline };
+}
+
+function formatJsonErrorSnippet(text: string, index: number, radius = 60): string {
+  const clamped = Math.max(0, Math.min(text.length, index));
+  const start = Math.max(0, clamped - radius);
+  const end = Math.min(text.length, clamped + radius);
+  const before = text.slice(start, clamped).replace(/\r?\n/g, "\\n");
+  const after = text.slice(clamped, end).replace(/\r?\n/g, "\\n");
+  const leftEllipsis = start > 0 ? "..." : "";
+  const rightEllipsis = end < text.length ? "..." : "";
+  return `${leftEllipsis}${before} <<< HERE >>> ${after}${rightEllipsis}`;
+}
+
 function extractSingleJsonObject(raw: string): unknown {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
-    throw new Error("model returned empty content");
+    throw new JsonSyntaxDiagnosticError("model returned empty content");
   }
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
   const candidate = fenced !== null ? fenced[1]!.trim() : trimmed;
   const first = candidate.indexOf("{");
   if (first < 0) {
-    throw new Error("model output did not contain a JSON object");
+    throw new JsonSyntaxDiagnosticError("model output did not contain a JSON object");
   }
-  let depth = 0;
+  const stack: ("{" | "[")[] = [];
   let inString = false;
   let escaped = false;
   let end = -1;
@@ -293,28 +331,73 @@ function extractSingleJsonObject(raw: string): unknown {
       inString = true;
       continue;
     }
-    if (ch === "{") {
-      depth += 1;
+    if (ch === "{" || ch === "[") {
+      stack.push(ch);
       continue;
     }
     if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) {
-        end = i;
-        break;
+      const top = stack.at(-1);
+      if (top === "{") {
+        stack.pop();
+        if (stack.length === 0) {
+          end = i;
+          break;
+        }
+        continue;
       }
+      const { line, column } = lineAndColumnAt(candidate, i);
+      const snippet = formatJsonErrorSnippet(candidate, i);
+      throw new JsonSyntaxDiagnosticError(
+        `Unexpected '}' at line ${line} column ${column} while inside an open '[' array — you have an extra '}' (remove the extra '}' before ']'). Context: ${snippet}`,
+      );
+    }
+    if (ch === "]") {
+      const top = stack.at(-1);
+      if (top === "[") {
+        stack.pop();
+        continue;
+      }
+      const { line, column } = lineAndColumnAt(candidate, i);
+      const snippet = formatJsonErrorSnippet(candidate, i);
+      throw new JsonSyntaxDiagnosticError(
+        `Unexpected ']' at line ${line} column ${column} while inside an open '{' object — missing '}' before ']' (or extra ']'). Context: ${snippet}`,
+      );
     }
   }
   if (end < first) {
-    throw new Error("model output contained an incomplete JSON object");
+    const { line, column } = lineAndColumnAt(candidate, candidate.length);
+    const missingClosers = [...stack]
+      .reverse()
+      .map((opener) => (opener === "{" ? "}" : "]"))
+      .join("");
+    const snippet = formatJsonErrorSnippet(candidate, candidate.length);
+    throw new JsonSyntaxDiagnosticError(
+      `Incomplete JSON object at EOF (line ${line} column ${column}): ${stack.length} unclosed delimiter(s), expected "${missingClosers}". Context: ${snippet}`,
+    );
   }
   const slice = candidate.slice(first, end + 1);
   try {
     return JSON.parse(slice);
   } catch (error) {
     const cleaned = stripTrailingJsonCommas(slice);
-    if (cleaned === slice) throw error;
-    return JSON.parse(cleaned);
+    if (cleaned !== slice) {
+      try {
+        return JSON.parse(cleaned);
+      } catch {
+        // Fall through to diagnose the original parse error position cleanly.
+      }
+    }
+    const rawMsg = errorMessage(error);
+    const posMatch = /position\s+(\d+)/i.exec(rawMsg);
+    if (posMatch !== null) {
+      const pos = Number(posMatch[1]);
+      const { line, column } = lineAndColumnAt(slice, pos);
+      const snippet = formatJsonErrorSnippet(slice, pos);
+      throw new JsonSyntaxDiagnosticError(
+        `${rawMsg} (line ${line} column ${column}). Context: ${snippet}`,
+      );
+    }
+    throw new JsonSyntaxDiagnosticError(rawMsg);
   }
 }
 
@@ -1226,7 +1309,7 @@ function buildStaticSystemPrompt(
   return [
     "You are an isolated Reflex IR Compiler Subagent for Ludens.",
     "The Main Agent sends a natural-language tactical reaction intent. You compile it into 1..4 static, bounded, type-checked Event + L6.3 IR Standing Orders (or return status:\"cannot_fulfill\" when prerequisites or events are genuinely absent).",
-    "Return ONLY one valid JSON object. No prose before or after. No markdown fences.",
+    "Return ONLY one valid JSON object (prefer 2-space multi-line indentation for nested programs so braces stay balanced). No prose before or after. No markdown fences.",
     "",
     "Allowed JSON shapes:",
     '1. Success: {"status":"ok","summary":"concise summary","replacesOrderIds":["..."],"reuse":[{"sourceId":"ord_...","expiresInSeconds":3600,"maxTriggers":25,"cooldownSeconds":3,"note":"optional label"}],"orders":[{"eventType":"...","conditions":[{"field":"payload.xxx","op":"eq|ne|lt|gt|in|exists","value":...}],"interruptActive":true,"expiresInSeconds":3600,"maxTriggers":25,"cooldownSeconds":3,"note":"concise intent label","program":<Node>}]} (omit empty `reuse` or `orders`; total across both must be 1..4)',
@@ -1586,10 +1669,14 @@ export function createReflexDesignSubagent(
         } catch (error) {
           lastError = errorMessage(error);
           if (attempt < maxAttempts) {
+            const retryContent =
+              error instanceof JsonSyntaxDiagnosticError
+                ? `JSON syntax error (your output could not be parsed as valid JSON; fix the JSON punctuation/bracing error, not schema fields):\n${lastError}\nReturn the complete repaired JSON object formatted with 2-space multi-line indentation so every opening and closing brace aligns clearly.`
+                : `Static validation failed:\n${lastError}\nFix ONLY the exact invalid field or type and return the complete repaired JSON object.`;
             messages.push({
               id: `u${attempt}`,
               role: "user",
-              content: `Static validation failed:\n${lastError}\nFix ONLY the exact invalid field or type and return the complete repaired JSON object.`,
+              content: retryContent,
               createdAt: clock(),
             });
           }
@@ -1913,6 +2000,170 @@ export function createReflexDesignSubagent(
         activeWorker.controller.abort();
         await pending.catch(() => undefined);
       }
+    },
+  };
+}
+
+export interface ReflexDesignEventSourceOptions {
+  readonly gameId: string;
+  readonly clock?: () => number;
+}
+
+export interface ReflexDesignEventSource {
+  readonly source: GameEventSource;
+  normalizerFor(sessionId: SessionId): GameEventNormalizer;
+  /** Emits one terminal `reflex__design` job result to subscribed P5 ingress. */
+  emitResult(record: ReflexDesignJobRecord): boolean;
+}
+
+/**
+ * Composition-owned P5 event source for terminal asynchronous `reflex__design`
+ * subagent outcomes (`completed`, `cannot_fulfill`, `failed`). Delivering them
+ * through P5 ensures durable `[Event observation]` persistence in the session
+ * transcript and clean deferral while another game execution is in flight.
+ */
+export function createReflexDesignEventSource(
+  options: ReflexDesignEventSourceOptions,
+): ReflexDesignEventSource {
+  const clock = options.clock ?? Date.now;
+  const listeners = new Set<(raw: unknown) => void>();
+  let sequence = 0;
+
+  const source: GameEventSource = {
+    id: REFLEX_DESIGN_EVENT_SOURCE_ID,
+    capabilities: {
+      sourceEpoch: REFLEX_DESIGN_EVENT_SOURCE_EPOCH,
+      supportsReplay: false,
+    },
+    async subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+
+  const buildSignal = (
+    sessionId: SessionId,
+    raw: unknown,
+  ): GameSignal | null => {
+    if (!isRecord(raw) || !isRecord(raw.reflexDesignResult)) {
+      return null;
+    }
+    const job = raw.reflexDesignResult as unknown as ReflexDesignJobRecord;
+    if (
+      typeof job.jobId !== "string" ||
+      (job.status !== "completed" &&
+        job.status !== "cannot_fulfill" &&
+        job.status !== "failed")
+    ) {
+      return null;
+    }
+    const sequenceValue =
+      typeof raw.sequence === "number" ? raw.sequence : 0;
+    const eventType = `ludens.reflex_design.${job.status}`;
+    const jobId = boundedText(job.jobId, 60);
+
+    let summary: string;
+    if (job.status === "completed") {
+      const mounted =
+        job.mountedOrderIds !== undefined && job.mountedOrderIds.length > 0
+          ? ` mounted=[${job.mountedOrderIds.join(",")}]`
+          : "";
+      const reused =
+        job.reusedOrderIds !== undefined && job.reusedOrderIds.length > 0
+          ? ` reused=[${job.reusedOrderIds.join(",")}]`
+          : "";
+      const replaced =
+        job.replacedOrderIds !== undefined && job.replacedOrderIds.length > 0
+          ? ` replaced=[${job.replacedOrderIds.join(",")}]`
+          : "";
+      const detail =
+        job.summary !== undefined && job.summary.length > 0
+          ? ` — ${boundedText(job.summary, 240)}`
+          : "";
+      summary = `reflex__design ${jobId} completed:${mounted}${reused}${replaced}${detail}.`;
+    } else if (job.status === "cannot_fulfill") {
+      const reason = boundedText(
+        job.summary ?? "prerequisites or event schemas unavailable",
+        220,
+      );
+      const missing =
+        job.missingFacts !== undefined && job.missingFacts.length > 0
+          ? ` (missing: ${boundedText(job.missingFacts.join("; "), 180)})`
+          : "";
+      summary = `reflex__design ${jobId} cannot_fulfill: ${reason}${missing}. No standing orders were mounted.`;
+    } else {
+      const err = boundedText(job.errorMessage ?? "compilation failed", 240);
+      summary = `reflex__design ${jobId} failed (attempts=${job.attempts}): ${err}. No standing orders were mounted; inspect via reflex__design({ operation: "status", jobId: "${jobId}" }) or retry with reflex__design if needed.`;
+    }
+
+    const payload: Record<string, unknown> = {
+      jobId: job.jobId,
+      status: job.status,
+      attempts: job.attempts,
+      ...(job.mountedOrderIds === undefined
+        ? {}
+        : { mountedOrderIds: job.mountedOrderIds }),
+      ...(job.reusedOrderIds === undefined
+        ? {}
+        : { reusedOrderIds: job.reusedOrderIds }),
+      ...(job.replacedOrderIds === undefined
+        ? {}
+        : { replacedOrderIds: job.replacedOrderIds }),
+      ...(job.summary === undefined
+        ? {}
+        : { summary: boundedText(job.summary, 320) }),
+      ...(job.missingFacts === undefined
+        ? {}
+        : { missingFacts: job.missingFacts.slice(0, 8).map((item) => boundedText(item, 160)) }),
+      ...(job.errorMessage === undefined
+        ? {}
+        : { errorMessage: boundedText(job.errorMessage, 320) }),
+    };
+
+    return {
+      id: `reflex_design:${job.jobId}:${sequenceValue}`,
+      sessionId,
+      gameId: options.gameId,
+      source: REFLEX_DESIGN_EVENT_SOURCE_ID,
+      category: "cognition",
+      type: eventType,
+      urgency: "normal",
+      summary: boundedText(summary, 600),
+      timestamp: clock(),
+      payload,
+      sourceEpoch: REFLEX_DESIGN_EVENT_SOURCE_EPOCH,
+      sourceEventId: String(sequenceValue),
+      sequence: sequenceValue,
+      handlingHint: "fast_wakeup",
+    };
+  };
+
+  return {
+    source,
+    normalizerFor(sessionId) {
+      return {
+        normalize(raw) {
+          return buildSignal(sessionId, raw);
+        },
+      };
+    },
+    emitResult(record) {
+      if (
+        listeners.size === 0 ||
+        (record.status !== "completed" &&
+          record.status !== "cannot_fulfill" &&
+          record.status !== "failed")
+      ) {
+        return false;
+      }
+      sequence += 1;
+      const raw = { reflexDesignResult: record, sequence };
+      for (const listener of listeners) {
+        listener(raw);
+      }
+      return true;
     },
   };
 }

@@ -6328,6 +6328,15 @@ describe("createSessionRuntime", () => {
         };
         const handle = await createSessionRuntime({
           ...input,
+          // Mirror production createPackageBaseImplementations placeholders,
+          // which carry identity only and omit readOnly until resolved from the
+          // live adapter implementation via lease.skillAdapterPort.
+          baseImplementations: {
+            entries: input.baseImplementations.entries.map((entry) => ({
+              identity: entry.identity,
+              invoke: entry.invoke,
+            })),
+          },
           leaseManager: wrappedLeaseManager,
           model: {
             id: "fake",
@@ -6341,6 +6350,16 @@ describe("createSessionRuntime", () => {
           },
         });
         try {
+          const reflexContracts = await handle.listReflexSkillContracts?.();
+          const moveContract = reflexContracts?.find(
+            (contract) => contract.ref.skillId === "grid.move_step",
+          );
+          assert.ok(moveContract !== undefined, `${label}: reflex contract missing`);
+          assert.equal(
+            moveContract.readOnly,
+            implState === true,
+            `${label}: listReflexSkillContracts must reflect live adapter readOnly`,
+          );
           const checked = await handle.validateQueuedSkill?.(
             jsCandidate.ref,
             {},

@@ -18,8 +18,10 @@ import type {
 import type { ReflexDesignDomainSpec } from "@ludensagent/composition/adapter-module";
 import { createReflexStore, type StandingOrder } from "@ludensagent/composition/reflex";
 import {
+  REFLEX_DESIGN_EVENT_SOURCE_ID,
   REFLEX_DESIGN_TOOL_NAME,
   createFileReflexDesignJobStore,
+  createReflexDesignEventSource,
   createReflexDesignSubagent,
   formatReflexDesignJobsTail,
   type ReflexDesignJobRecord,
@@ -1443,8 +1445,231 @@ describe("reflex__design IR compiler subagent", () => {
       assert.match(systemPrompt, /complementary orders/i);
       assert.match(systemPrompt, /volatile slot\/index/i);
       assert.match(systemPrompt, /obstacle\/barrier\/status/i);
+      assert.match(systemPrompt, /2-space multi-line indentation/i);
       // Core prompt must remain strictly game-agnostic (no Minecraft leakage).
       assert.doesNotMatch(systemPrompt, /creeper|inventorySlot|entity\.fuse|iron_sword|cobblestone/i);
     });
+  });
+
+  it("diagnoses JSON syntax/bracing errors with exact snippets and bracket direction instead of misleading field-error wording", async () => {
+    const validPrettyJson = JSON.stringify(
+      {
+        status: "ok",
+        summary: "repaired multi-line guard",
+        orders: [
+          {
+            eventType: "entity.approached",
+            conditions: [{ field: "payload.entityType", op: "eq", value: "hostile" }],
+            program: {
+              type: "sequence",
+              steps: [
+                {
+                  type: "call",
+                  id: "guard",
+                  skill: "combat.guard",
+                  inputs: { durationMs: 1_500 },
+                },
+              ],
+            },
+          },
+        ],
+      },
+      null,
+      2,
+    );
+
+    const syntaxCases: readonly {
+      readonly label: string;
+      readonly badJson: string;
+      readonly expectedPatterns: readonly RegExp[];
+    }[] = [
+      {
+        label: "extra closing brace inside nested steps array (rflxdes_01c97c07 regression)",
+        badJson:
+          '{"status":"ok","summary":"extra brace","orders":[{"eventType":"entity.approached","conditions":[],"program":{"type":"sequence","steps":[{"type":"call","id":"g1","skill":"combat.guard","inputs":{"durationMs":1000}}}}]}}]}',
+        expectedPatterns: [
+          /JSON syntax error/i,
+          /extra '\}'/i,
+          /<<< HERE/,
+          /2-space multi-line indentation/i,
+        ],
+      },
+      {
+        label: "missing closing brace before array close",
+        badJson:
+          '{"status":"ok","summary":"missing brace","orders":[{"eventType":"entity.approached","conditions":[],"program":{"type":"sequence","steps":[{"type":"call","id":"g1","skill":"combat.guard","inputs":{"durationMs":1000}]}}]}',
+        expectedPatterns: [
+          /JSON syntax error/i,
+          /missing '\}'|unexpected '\]'/i,
+          /<<< HERE/,
+        ],
+      },
+      {
+        label: "unclosed trailing object at EOF",
+        badJson:
+          '{"status":"ok","summary":"truncated","orders":[{"eventType":"entity.approached","conditions":[],"program":{"type":"call","id":"g1","skill":"combat.guard","inputs":{"durationMs":1000}}',
+        expectedPatterns: [
+          /JSON syntax error/i,
+          /unclosed/i,
+        ],
+      },
+      {
+        label: "missing comma between properties on multi-line JSON",
+        badJson: '{\n  "status": "ok"\n  "summary": "no comma",\n  "orders": []\n}',
+        expectedPatterns: [
+          /JSON syntax error/i,
+          /line 3 column 3/i,
+          /<<< HERE/,
+        ],
+      },
+    ];
+
+    for (const tc of syntaxCases) {
+      await withTempDir(async (dataDir) => {
+        const store = createReflexStore({ dataDir });
+        const captured: ModelRequest[] = [];
+        const completed: ReflexDesignJobRecord[] = [];
+        const subagent = createReflexDesignSubagent({
+          model: modelFromResponses([tc.badJson, validPrettyJson], captured),
+          modelName: "m",
+          store,
+          sessionKey: "sess-syntax",
+          domain: TEST_DOMAIN,
+          listSkillContracts: () => TEST_SKILLS,
+          maxAttempts: 2,
+          onJobCompleted: (job) => completed.push(job),
+        });
+
+        await subagent.tool.handler(
+          { intent: `syntax repair: ${tc.label}` },
+          toolContext("sess-syntax"),
+        );
+        const job = await waitForCompletion(completed, 1);
+        await subagent.dispose();
+
+        assert.equal(job.status, "completed", `${tc.label}: should recover on attempt 2`);
+        assert.equal(job.attempts, 2, `${tc.label}: should take 2 attempts`);
+        const retryMsg = String(captured[1]?.messages.at(-1)?.content ?? "");
+        assert.doesNotMatch(
+          retryMsg,
+          /Fix ONLY the exact invalid field or type/i,
+          `${tc.label}: JSON syntax retry must not mislead model into field/type error hunting`,
+        );
+        for (const pattern of tc.expectedPatterns) {
+          assert.match(retryMsg, pattern, `${tc.label}: retry message missing ${pattern}`);
+        }
+      });
+    }
+  });
+
+  it("emits durable P5 GameSignals via createReflexDesignEventSource for terminal job states only", async () => {
+    let now = 1_700_000_000_000;
+    const source = createReflexDesignEventSource({
+      gameId: "demo-game",
+      clock: () => now,
+    });
+    assert.equal(source.source.id, REFLEX_DESIGN_EVENT_SOURCE_ID);
+
+    // No subscriber -> returns false.
+    const baseJob: ReflexDesignJobRecord = {
+      jobId: "rflxdes_abc123",
+      sessionId: "ses-1",
+      intent: "guard on hostile",
+      status: "failed",
+      attempts: 3,
+      createdAt: now - 5_000,
+      updatedAt: now,
+      completedAt: now,
+      errorMessage: "JSON syntax mismatch",
+    };
+    assert.equal(source.emitResult(baseJob), false);
+
+    const rawEvents: unknown[] = [];
+    const unsubscribe = await source.source.subscribe((raw) => {
+      rawEvents.push(raw);
+    });
+    const normalizer = source.normalizerFor("ses-1" as SessionId);
+
+    const cases: readonly {
+      readonly label: string;
+      readonly job: ReflexDesignJobRecord;
+      readonly expectEmitted: boolean;
+      readonly expectedType?: string;
+      readonly expectedSummaryPattern?: RegExp;
+    }[] = [
+      {
+        label: "running job is ignored",
+        job: { ...baseJob, status: "running", errorMessage: undefined, completedAt: undefined },
+        expectEmitted: false,
+      },
+      {
+        label: "cancelled job is ignored",
+        job: { ...baseJob, status: "cancelled", errorMessage: "cancelled" },
+        expectEmitted: false,
+      },
+      {
+        label: "completed job emits ludens.reflex_design.completed",
+        job: {
+          ...baseJob,
+          status: "completed",
+          attempts: 1,
+          errorMessage: undefined,
+          summary: "Mounted hostile guard",
+          mountedOrderIds: ["ord_new1"],
+          reusedOrderIds: ["ord_old0"],
+          replacedOrderIds: ["ord_prev"],
+        },
+        expectEmitted: true,
+        expectedType: "ludens.reflex_design.completed",
+        expectedSummaryPattern: /rflxdes_abc123 completed.*mounted=\[ord_new1\].*reused=\[ord_old0\].*replaced=\[ord_prev\]/,
+      },
+      {
+        label: "cannot_fulfill job emits ludens.reflex_design.cannot_fulfill",
+        job: {
+          ...baseJob,
+          status: "cannot_fulfill",
+          attempts: 1,
+          errorMessage: undefined,
+          summary: "No shield in inventory",
+          missingFacts: ["shield missing"],
+        },
+        expectEmitted: true,
+        expectedType: "ludens.reflex_design.cannot_fulfill",
+        expectedSummaryPattern: /rflxdes_abc123 cannot_fulfill.*No shield in inventory.*shield missing.*No standing orders were mounted/,
+      },
+      {
+        label: "failed job emits ludens.reflex_design.failed",
+        job: baseJob,
+        expectEmitted: true,
+        expectedType: "ludens.reflex_design.failed",
+        expectedSummaryPattern: /rflxdes_abc123 failed \(attempts=3\): JSON syntax mismatch.*No standing orders were mounted/,
+      },
+    ];
+
+    for (const tc of cases) {
+      now += 1_000;
+      const before = rawEvents.length;
+      const emitted = source.emitResult(tc.job);
+      assert.equal(emitted, tc.expectEmitted, tc.label);
+      if (!tc.expectEmitted) {
+        assert.equal(rawEvents.length, before, tc.label);
+        continue;
+      }
+      const signal = normalizer.normalize(rawEvents.at(-1));
+      assert.ok(signal !== null && !Array.isArray(signal), tc.label);
+      assert.equal(signal.category, "cognition", tc.label);
+      assert.equal(signal.source, REFLEX_DESIGN_EVENT_SOURCE_ID, tc.label);
+      assert.equal(signal.type, tc.expectedType, tc.label);
+      assert.equal(signal.handlingHint, "fast_wakeup", tc.label);
+      assert.equal(signal.urgency, "normal", tc.label);
+      assert.match(signal.summary, tc.expectedSummaryPattern!, tc.label);
+    }
+
+    assert.equal(normalizer.normalize({ invalid: true }), null);
+    assert.equal(
+      normalizer.normalize({ reflexDesignResult: { jobId: "r1", status: "running" } }),
+      null,
+    );
+    await unsubscribe();
   });
 });

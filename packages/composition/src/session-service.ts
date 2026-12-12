@@ -174,6 +174,7 @@ import {
 } from "@ludensagent/composition/reflex";
 import {
   createFileReflexDesignJobStore,
+  createReflexDesignEventSource,
   createReflexDesignSubagent,
   type ReflexDesignJobRecord,
   type ReflexDesignSubagentHandle,
@@ -2896,6 +2897,13 @@ export function createSessionService(
       const hazardTracker = createSessionHazardTracker();
       let reflexEngine: ReflexEngine | undefined;
       const profiles = buildModels(profile);
+      const reflexDesignEventSource =
+        reflexEnabled && reflexStore !== undefined
+          ? createReflexDesignEventSource({
+              gameId: moduleEntry.gameId,
+              clock,
+            })
+          : undefined;
       reflexDesignSubagent =
         reflexEnabled && reflexStore !== undefined
           ? createReflexDesignSubagent({
@@ -2935,39 +2943,7 @@ export function createSessionService(
                 if (job.status === "cancelled") {
                   return;
                 }
-                signals.push({
-                  id: `reflex:design:${job.jobId}:${job.updatedAt}`,
-                  kind: "event",
-                  source: "reflex_design_subagent",
-                  summary: JSON.stringify({
-                    fact: "reflex_design_finished",
-                    jobId: job.jobId,
-                    status: job.status,
-                    ...(job.mountedOrderIds === undefined
-                      ? {}
-                      : { mountedOrderIds: job.mountedOrderIds }),
-                    ...(job.reusedOrderIds === undefined
-                      ? {}
-                      : { reusedOrderIds: job.reusedOrderIds }),
-                    ...(job.replacedOrderIds === undefined
-                      ? {}
-                      : { replacedOrderIds: job.replacedOrderIds }),
-                    ...(job.summary === undefined
-                      ? {}
-                      : { summary: job.summary }),
-                    ...(job.missingFacts === undefined
-                      ? {}
-                      : { missingFacts: job.missingFacts }),
-                    ...(job.errorMessage === undefined
-                      ? {}
-                      : { errorMessage: job.errorMessage }),
-                  }),
-                  createdAt: job.updatedAt,
-                });
-                options.onReflexTriggered?.(record.sessionKey);
-                for (const listener of reflexTriggerListeners) {
-                  listener(record.sessionKey);
-                }
+                reflexDesignEventSource?.emitResult(job);
               },
               clock,
               ...(options.generateId === undefined
@@ -3214,6 +3190,16 @@ export function createSessionService(
             source: learning.eventSource.source,
             normalizer: learning.eventSource.normalizerFor(context.sessionId),
           },
+          ...(reflexDesignEventSource === undefined
+            ? []
+            : [
+                {
+                  source: reflexDesignEventSource.source,
+                  normalizer: reflexDesignEventSource.normalizerFor(
+                    context.sessionId
+                  ),
+                },
+              ]),
         ],
         readExternalSignals: () =>
           [externalSignals?.consumeForContext(), peerChat.consumeForContext()]

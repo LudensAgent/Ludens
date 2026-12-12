@@ -1773,10 +1773,25 @@ export async function createSessionRuntime(
           scheme: input.gameVersionScheme,
           value: environmentFacts.gameVersion,
         };
-  const executionBindings = input.baseImplementations.entries.map(
-    (entry) => ({
-      ...entry.identity,
-      ...(entry.readOnly === true ? { readOnly: true as const } : {}),
+  const executionBindings = await Promise.all(
+    input.baseImplementations.entries.map(async (entry) => {
+      let readOnly = entry.readOnly === true;
+      if (!readOnly) {
+        try {
+          const liveImpl = await lease.skillAdapterPort.getBaseImplementation(
+            entry.identity
+          );
+          if (liveImpl?.readOnly === true) {
+            readOnly = true;
+          }
+        } catch {
+          // Unavailable implementations stay non-readOnly here and fail loudly on resolve.
+        }
+      }
+      return {
+        ...entry.identity,
+        ...(readOnly ? { readOnly: true as const } : {}),
+      };
     })
   );
 
