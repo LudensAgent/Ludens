@@ -3608,4 +3608,101 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     assert.equal(afterRecovery?.find((e) => e.resource === "cobblestone" && e.kind === "count")?.consumed, 25);
     assert.equal(afterRecovery?.find((e) => e.resource === "stone_pickaxe" && e.kind === "durability")?.consumed, 95);
   });
+
+  it("arms one-shot post-setback deliberate escalation without disturbing stagnation cooldown and tracks stage setbacks until progress or switch", () => {
+    const tracker = createGoalProgressTracker({
+      sessionKey: "setback-escalation",
+      stagnationRunsThreshold: 3,
+      escalationCooldownRuns: 10,
+    });
+    const project = workspace({
+      workspaceId: "ws_proj",
+      horizon: "project",
+      goal: "Long-term expedition",
+      checklist: undefined,
+      milestones: [{ id: "m1", title: "Secure route", status: "pending", updatedAt: 0 }],
+    });
+    const stage1 = workspace({
+      workspaceId: "ws_stage_1",
+      horizon: "stage",
+      parentWorkspaceId: "ws_proj",
+      parentMilestoneId: "m1",
+      goalKind: "exploration",
+      checklist: [{ id: "c1", text: "Scout dark chamber", status: "active", updatedAt: 10 }],
+    });
+    const stage2 = workspace({
+      workspaceId: "ws_stage_2",
+      horizon: "stage",
+      parentWorkspaceId: "ws_proj",
+      parentMilestoneId: "m1",
+      goalKind: "exploration",
+      checklist: [{ id: "c2", text: "Prepare torches", status: "active", updatedAt: 20 }],
+    });
+
+    // Initial run on stage 1 has no setbacks and no pending escalation.
+    tracker.recordRun({ at: 1_000, workspace: stage1, parentProject: project, currentSpace: "overworld", hasToolCalls: true });
+    assert.equal(tracker.consumeEscalation(), false, "no escalation before setback");
+    assert.equal(tracker.snapshot(1_000)?.setbacksSinceProgress, undefined);
+
+    // Severe setback arms one-shot escalation and exposes stage setback fact.
+    tracker.recordSetback({ summary: "slain at (12,41,-8) light=0/15 (block=0, sky=0)" });
+    assert.equal(tracker.snapshot(1_500)?.setbacksSinceProgress, 1);
+    assert.equal(
+      tracker.snapshot(1_500)?.lastSetbackSummary,
+      "[overworld] slain at (12,41,-8) light=0/15 (block=0, sky=0)"
+    );
+    assert.equal(tracker.runtimeFacts(1_500)?.setbacksSinceProgress, 1);
+    assert.equal(
+      tracker.runtimeFacts(1_500)?.lastSetbackSummary,
+      "[overworld] slain at (12,41,-8) light=0/15 (block=0, sky=0)"
+    );
+
+    // Recovery turn (e.g. respawn) with no checklist progress keeps escalation armed.
+    tracker.recordRun({ at: 2_000, workspace: stage1, parentProject: project, currentSpace: "overworld", hasToolCalls: true });
+    assert.equal(tracker.consumeEscalation(), true, "consumes post-setback escalation once");
+    assert.equal(tracker.consumeEscalation(), false, "one-shot escalation clears immediately");
+
+    // Consuming setback escalation must NOT reset stagnation cooldown (run 3 hits stagnationThreshold=3).
+    tracker.recordRun({ at: 3_000, workspace: stage1, parentProject: project, currentSpace: "overworld", hasToolCalls: true });
+    assert.equal(tracker.consumeEscalation(), true, "stagnation escalation still fires on schedule");
+
+    // Second setback without summary increments count and preserves prior non-empty summary.
+    tracker.recordSetback({ summary: "   " });
+    assert.equal(tracker.snapshot(3_500)?.setbacksSinceProgress, 2);
+    assert.equal(
+      tracker.snapshot(3_500)?.lastSetbackSummary,
+      "[overworld] slain at (12,41,-8) light=0/15 (block=0, sky=0)"
+    );
+    assert.equal(tracker.consumeEscalation(), true, "second setback re-arms escalation");
+
+    // Checklist progress clears stage setback count and summary.
+    const progressedStage1: WorkingContext = {
+      ...stage1,
+      revision: 2,
+      lastProgressAt: 4_000,
+      checklist: [{ id: "c1", text: "Scout dark chamber", status: "done", updatedAt: 4_000 }],
+    };
+    tracker.recordRun({ at: 4_000, workspace: progressedStage1, parentProject: project, currentSpace: "overworld", hasToolCalls: true });
+    assert.equal(tracker.snapshot(4_000)?.setbacksSinceProgress, undefined);
+    assert.equal(tracker.runtimeFacts(4_000)?.setbacksSinceProgress, undefined);
+
+    // Mid-run stage visit setback survives that stage's first recordRun, then clears on stage switch.
+    tracker.observeWorld({ at: 5_000, workspace: stage2, parentProject: project, currentSpace: "overworld" });
+    tracker.recordSetback({ space: "the_nether", summary: "ambush at tunnel" });
+    assert.equal(tracker.runtimeFacts(5_000)?.setbacksSinceProgress, 1);
+    assert.equal(tracker.runtimeFacts(5_000)?.lastSetbackSummary, "[the_nether] ambush at tunnel");
+    tracker.recordRun({ at: 5_500, workspace: stage2, parentProject: project, currentSpace: "the_nether", hasToolCalls: true });
+    assert.equal(tracker.snapshot(5_500)?.setbacksSinceProgress, 1, "preserved across first recordRun of observed stage");
+    tracker.recordRun({ at: 6_000, workspace: stage1, parentProject: project, currentSpace: "overworld", hasToolCalls: true });
+    assert.equal(tracker.snapshot(6_000)?.setbacksSinceProgress, undefined, "cleared after switching to a different stage");
+
+    // Setback on project workspace still arms escalation without polluting stage setback counters; reset clears it.
+    assert.equal(tracker.consumeEscalation(), true);
+    tracker.recordRun({ at: 7_000, workspace: project, currentSpace: "overworld", hasToolCalls: false });
+    assert.equal(tracker.consumeEscalation(), true, "project workspace planning escalation");
+    tracker.recordSetback({ summary: "fatal drop while planning" });
+    assert.equal(tracker.runtimeFacts(7_000)?.setbacksSinceProgress, undefined);
+    tracker.reset();
+    assert.equal(tracker.consumeEscalation(), false, "reset clears pending setback escalation");
+  });
 });

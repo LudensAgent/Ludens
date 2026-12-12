@@ -21,6 +21,7 @@ import type { MemoryPartitionScope } from "@ludensagent/composition/stores";
 import { createDeploymentStores } from "@ludensagent/composition/stores";
 import { createFileLearningOpportunityStore } from "@ludensagent/composition/learning-signals";
 import { createWakeupStore } from "@ludensagent/composition/wakeups";
+import { createGoalProgressTracker } from "@ludensagent/composition/goal-progress";
 import {
   createProfileStore,
   createSessionSpecStore,
@@ -8451,6 +8452,56 @@ describe("Retrospective run profile", () => {
       }).mode,
       "deliberate"
     );
+
+    // Post-setback escalation keeps acute death game_event in fast mode,
+    // then escalates the next non-urgent recovery execution_completed turn once to deliberate.
+    const progress = createGoalProgressTracker({ sessionKey: "setback-policy-test" });
+    let acuteEmergency = true;
+    const setbackPolicy = createLearningAwareModePolicy(new Set(), {
+      isEmergencyActive: () => acuteEmergency,
+      consumeEscalation: () => progress.consumeEscalation(),
+    });
+    progress.recordSetback({ space: "overworld", summary: "player died in dark cave" });
+    for (const [label, input, expectedMode] of [
+      [
+        "acute death event stays fast without consuming setback escalation",
+        {
+          currentMode: "fast" as const,
+          suggestedMode: "fast" as const,
+          trigger: { type: "game_event" as const, event: "player.death", payload: {} },
+        },
+        "fast",
+      ],
+      [
+        "post-respawn execution_completed escalates once to deliberate",
+        {
+          currentMode: "fast" as const,
+          suggestedMode: "fast" as const,
+          trigger: {
+            type: "execution_completed" as const,
+            externalExecutionId: "exec_respawn",
+            result: {},
+          },
+        },
+        "deliberate",
+      ],
+      [
+        "subsequent execution_completed returns to fast after one-shot consumption",
+        {
+          currentMode: "fast" as const,
+          suggestedMode: "fast" as const,
+          trigger: {
+            type: "execution_completed" as const,
+            externalExecutionId: "exec_next",
+            result: {},
+          },
+        },
+        "fast",
+      ],
+    ] as const) {
+      if (label.startsWith("post-respawn")) acuteEmergency = false;
+      assert.equal(setbackPolicy.evaluate(input).mode, expectedMode, label);
+    }
   });
 });
 

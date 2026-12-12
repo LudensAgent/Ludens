@@ -3647,3 +3647,102 @@ test("protects progress facts and recent findings from focus truncation and repo
   assert.match(calmFocus, /Current method: Survey the eastern ridge steadily\./);
   assert.doesNotMatch(calmFocus, /Progress fact:/);
 });
+
+test("Setback fact surfaces stage setbacks since last progress and stays protected under tight focus limits", () => {
+  const openStage = workspaceOf({
+    workspaceId: "ws_cave",
+    horizon: "stage",
+    goalKind: "exploration",
+    currentMethod: "Descend southern cave with torches.",
+    checklist: [
+      { id: "chk_1", text: "Light lower gallery", status: "active", updatedAt: 10 },
+    ],
+    anchors: Array.from({ length: 6 }, (_, i) => ({
+      id: `anc_${i}`,
+      label: `checkpoint_${i}`,
+      location: `(${i * 15}, 42, ${-i * 10})`,
+      note: "Long anchor note consuming focus budget ahead of method and setback facts",
+      createdAt: i,
+    })),
+  });
+  const longSummary = `[overworld] player died at (12,41,-8) ${"x".repeat(120)}`;
+  const cases = [
+    {
+      label: "open stage with setback and long summary truncates summary at 100 chars",
+      workspace: openStage,
+      facts: {
+        stageWorkspaceId: "ws_cave",
+        setbacksSinceProgress: 2,
+        lastSetbackSummary: longSummary,
+      } satisfies WorkspaceRuntimeFacts,
+      expected: `Setback fact: 2 severe setback(s) since last checklist/milestone completion (latest: ${longSummary.slice(0, 100)}...).`,
+    },
+    {
+      label: "open stage with whitespace-only summary omits latest parenthetical",
+      workspace: openStage,
+      facts: {
+        stageWorkspaceId: "ws_cave",
+        setbacksSinceProgress: 1,
+        lastSetbackSummary: "   ",
+      } satisfies WorkspaceRuntimeFacts,
+      expected: "Setback fact: 1 severe setback(s) since last checklist/milestone completion.",
+    },
+    {
+      label: "zero setbacks omits Setback fact",
+      workspace: openStage,
+      facts: { stageWorkspaceId: "ws_cave", setbacksSinceProgress: 0 } satisfies WorkspaceRuntimeFacts,
+      expected: undefined,
+    },
+    {
+      label: "mismatched stageWorkspaceId omits Setback fact",
+      workspace: openStage,
+      facts: { stageWorkspaceId: "ws_other", setbacksSinceProgress: 3, lastSetbackSummary: "ambush" } satisfies WorkspaceRuntimeFacts,
+      expected: undefined,
+    },
+    {
+      label: "completed checklist omits Setback fact",
+      workspace: workspaceOf({
+        ...openStage,
+        checklist: [{ id: "chk_1", text: "Light lower gallery", status: "done", updatedAt: 20 }],
+      }),
+      facts: { stageWorkspaceId: "ws_cave", setbacksSinceProgress: 1, lastSetbackSummary: "ambush" } satisfies WorkspaceRuntimeFacts,
+      expected: undefined,
+    },
+    {
+      label: "project workspace omits stage Setback fact",
+      workspace: workspaceOf({
+        workspaceId: "ws_proj",
+        horizon: "project",
+        milestones: [{ id: "m1", title: "Reach stronghold", status: "pending", updatedAt: 10 }],
+      }),
+      facts: { stageWorkspaceId: "ws_proj", setbacksSinceProgress: 2, lastSetbackSummary: "ambush" } satisfies WorkspaceRuntimeFacts,
+      expected: undefined,
+    },
+    {
+      label: "suspended stage omits Setback fact",
+      workspace: workspaceOf({ ...openStage, lifecycle: "suspended" }),
+      facts: { stageWorkspaceId: "ws_cave", setbacksSinceProgress: 1, lastSetbackSummary: "ambush" } satisfies WorkspaceRuntimeFacts,
+      expected: undefined,
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const overview = renderWorkingContextOverview(tc.workspace, DEFAULT_WORKING_CONTEXT_LIMITS, tc.facts);
+    const line = overview.split("\n").find((l) => l.startsWith("Setback fact:"));
+    assert.equal(line, tc.expected, tc.label);
+  }
+
+  // Protected under tight split-focus budget alongside Current method.
+  const { activeFocus } = renderWorkingContextSplit(
+    openStage,
+    { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 520 },
+    {
+      stageWorkspaceId: "ws_cave",
+      setbacksSinceProgress: 1,
+      lastSetbackSummary: "[overworld] fatal blast at (12,41,-8); light=0/15",
+    }
+  );
+  assert.match(activeFocus, /Current method: Descend southern cave with torches\./);
+  assert.match(activeFocus, /Setback fact: 1 severe setback\(s\) since last checklist\/milestone completion \(latest: \[overworld\] fatal blast at \(12,41,-8\); light=0\/15\)\./);
+  assert.match(activeFocus, /workspace overview truncated/);
+});
