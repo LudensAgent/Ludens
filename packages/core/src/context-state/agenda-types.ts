@@ -23,6 +23,11 @@ export interface AgendaItem extends AgendaItemSummary {
 
 export type AgendaAddInput = Pick<AgendaItem, "text" | "note"> & Partial<Pick<AgendaItem, "kind" | "horizon">>;
 export type AgendaUpdateInput = Partial<AgendaAddInput> & { id: string };
+export type AgendaBatchOp =
+  | ({ op: "add" } & AgendaAddInput)
+  | ({ op: "update" } & AgendaUpdateInput)
+  | { op: "done" | "drop"; id: string; note?: string };
+export type AgendaBatchResult = AgendaItem & { deduplicated?: boolean };
 
 export interface AgendaLimits {
   maxOpenItems: number;
@@ -54,6 +59,7 @@ export interface AgendaStore {
   add(items: readonly AgendaAddInput[]): Promise<(AgendaItem & { deduplicated: boolean })[]>;
   update(input: AgendaUpdateInput): Promise<AgendaItem>;
   setStatus(id: string, status: AgendaItemStatus, opts?: { note?: string }): Promise<AgendaItem>;
+  batch?(ops: readonly AgendaBatchOp[]): Promise<AgendaBatchResult[]>;
   activateForWorkspace(id: string, workspaceId: string): Promise<AgendaItem>;
   releaseWorkspace(workspaceId: string): Promise<void>;
   list(options?: { status?: AgendaItemStatus | "all"; limit?: number }): Promise<AgendaItem[]>;
